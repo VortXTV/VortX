@@ -14918,17 +14918,17 @@ struct TVPlayerView: View {
 
     private var automaticEpisodeRoute: WholeEpisodeRoute {
         guard let index = episodeIndex else { return .stop }
-        return projectedEpisodeRoute(after: index, snapshot: episodeSnapshot)
+        return projectedEpisodeRoute(after: index, snapshot: episodeSnapshot, current: curMeta)
     }
 
-    private func projectedEpisodeRoute(after index: Int, snapshot: AppleEpisodeNavigationOrder<CoreVideo>.Snapshot) -> WholeEpisodeRoute {
-        guard allowsWholeEpisodeChoices, let current = curMeta, current.type == "series",
-              meta?.libraryId == current.libraryId,
+    private func projectedEpisodeRoute(after index: Int, snapshot: AppleEpisodeNavigationOrder<CoreVideo>.Snapshot,
+                                       current: PlaybackMeta?) -> WholeEpisodeRoute {
+        guard let current, current.type == "series" else { return .stop }
+        guard allowsWholeEpisodeChoices, meta?.libraryId == current.libraryId,
               authoritativeSeriesEpisodes.map({ $0.id == current.libraryId && $0.type == "series" }) ?? true
         else {
-            guard let active = curMeta, active.type == "series" else { return .stop }
-            return WholeEpisodeIndex.ordinary(series: active.libraryId, after: index,
-                current: .init(id: active.videoId, season: active.season, episode: active.episode),
+            return WholeEpisodeIndex.ordinary(series: current.libraryId, after: index,
+                current: .init(id: current.videoId, season: current.season, episode: current.episode),
                 rows: snapshot.navigation)
         }
         return wholeEpisodePlayback.route(after: index, current: current, snapshot: snapshot,
@@ -14958,12 +14958,22 @@ struct TVPlayerView: View {
               !skipTimingPending, currentSkip?.manualOnly != true, !skipTimeline.holdsAdvance(at: currentTime),
               duration.isFinite, duration > 60, currentTime > 0, currentTime < duration,
               (activeEndCredits != nil || duration - currentTime <= 20),
-              let current = curMeta, current.type == "series", meta?.libraryId == current.libraryId,
+              let meta, meta.type == "series", let current = curMeta, current.type == "series",
+              meta.libraryId == current.libraryId,
               let owner = coordinator.player?.activeLoadToken, callbackBelongsToCommittedMedia(owner),
-              ownsEpisodeEnd,
-              let index = automaticEpisodeRoute.next, allEpisodes.indices.contains(index) else { return nil }
-        let row = allEpisodes[index]
-        guard row.id != current.videoId, episodeHasAired(row.id) else { return nil }
+              ownsEpisodeEnd else { return nil }
+
+        // Build the ticket from one inventory so its route, release date and coordinates agree.
+        let snapshot = episodeSnapshot
+        guard let origin = AppleManualEpisodeNavigationPolicy.currentIndex(
+            currentID: current.videoId, currentSeason: current.season, currentEpisode: current.episode,
+            inventory: snapshot.navigation
+        ), let index = projectedEpisodeRoute(after: origin, snapshot: snapshot, current: current).next,
+           snapshot.navigation.indices.contains(index) else { return nil }
+        let row = snapshot.navigation[index]
+        guard row.id != current.videoId else { return nil }
+        let release = automaticReleaseDate(row.id, fallback: snapshot.ordered[index].released)
+        if let release, release > Date() { return nil }
         return EndTicket(series: current.libraryId, current: current.videoId,
             video: .init(id: row.id, season: row.season, episode: row.episode),
             episode: episodeSwitchGeneration, source: sourceSwitchGeneration,
@@ -15030,7 +15040,7 @@ struct TVPlayerView: View {
     private var hasAiredNextEpisode: Bool {
         guard let index = episodeIndex else { return false }
         let snapshot = episodeSnapshot
-        guard let next = projectedEpisodeRoute(after: index, snapshot: snapshot).next else { return false }
+        guard let next = projectedEpisodeRoute(after: index, snapshot: snapshot, current: curMeta).next else { return false }
         let date = automaticReleaseDate(snapshot.ids[next], fallback: snapshot.ordered[next].released)
         return date.map { $0 <= Date() } ?? true
     }

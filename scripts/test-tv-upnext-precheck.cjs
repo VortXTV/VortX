@@ -56,6 +56,10 @@ for (const [source, marker] of [[models, '    var orderedBySeasonEpisode:'], [na
 fs.mkdirSync(actual + '/app/_build', {recursive: true});
 const parent = fs.realpathSync(actual + '/app/_build');
 if (parent !== actual + '/app/_build') throw Error('Unexpected build-directory symlink');
+// A ticket may only be issued for an active series with a valid, advancing clock.
+// These are the precise legacy positives that must now stay hidden.
+const inactive = ['pending', 'movie-exact', 'live-exact'];
+const invalidClocks = ['at-end', 'past-end', 'd-pos-inf', 't-nan', 't-pos-inf', 't-neg-inf', 'both-inf', 't-zero', 't-negative'];
 let baseline;
 if (mode === 'current') {
   const baselineStage = fs.realpathSync(process.argv[3]);
@@ -79,39 +83,77 @@ if (mode === 'current') {
     '        a.rawID == b.rawID && a.rawSeason == b.rawSeason && a.rawEpisode == b.rawEpisode && a.released == b.released',
     '    }'
   ].join('\n'));
-  // A negative clock is now before even the default zero boundary. It
-  // must dismiss stale credits. Keep the previous fixture immutable.
-  for (const clock of ['"t-neg-inf",600,-.infinity', '"t-negative",600,-1']) {
-    const probe = clock + ',true,false,false,true,nil,true)';
-    one(fixture, probe);
-    fixture = fixture.replace(probe, clock + ',true,false,false,true,nil,false)');
+  function changeProbe(name, suffix) {
+    const at = one(fixture, '("' + name + '",');
+    const tail = fixture.indexOf(suffix, at);
+    const end = tail + suffix.length - 1;
+    const probe = fixture.slice(at, end + 1);
+    if (tail < at || probe.includes('\n') || probe.includes('), (') || !probe.endsWith(suffix)) throw Error('Unexpected baseline probe: ' + name);
+    fixture = fixture.replace(probe, probe.slice(0, -suffix.length) + ',false)');
   }
+  for (const name of invalidClocks) changeProbe(name, ',true)');
+  for (const name of inactive) changeProbe(name, ', true)');
   // Keep the 111 cost rows comparable. Exercise each new reason to withhold
   // automatic advance separately, without counting those probes as navigation.
   fixture = fixture.replace('struct FixtureSkip { let kind: FixtureSkipKind }',
     'struct FixtureSkip { let kind: FixtureSkipKind; var manualOnly = false }');
   fixture = fixture.replace('final class Fixture {', [
+    'extension FixtureMeta {',
+    '    var type: String { usesSeriesLifecycle ? "series" : "movie" }',
+    '    var libraryId: String { "series" }',
+    '}',
+    'struct EndTicket {',
+    '    let series: String, current: String, video: AppleManualEpisodeNavigationCandidate',
+    '    let episode: Int, source: Int, epoch: UInt64, load: Int',
+    '}',
     'struct FixtureTimeline {',
     '    var protectedUntil = 0.0',
     member(captured[5].bytes.toString(), '    func holdsAdvance(at position:'),
     '}',
     'final class Fixture {',
+    // Simulate the SDK and session boundaries, not the eligibility test or the ticket lookup.
+    '    var meta: FixtureMeta? { metadata }',
+    '    var leftPlayback = false, showPlaybackProblem = false, ownsEpisodeEnd = true',
+    '    var allowsWholeEpisodeChoices: Bool { !isCurrentLiveStream }',
+    '    func acceptsPlayerCommand() -> Bool { hasStartedPlaying && !loadFailed && !pendingAdvance }',
+    '    enum Phase { case active, background }',
+    '    var watchPartyScenePhase = Phase.active',
+    '    struct Timing { var earTool: Int? }',
+    '    var subtitleTiming = Timing()',
+    '    struct Player { var activeLoadToken: Int? = 1 }',
+    '    struct Coordinator { var player: Player? = Player() }',
+    '    var coordinator = Coordinator()',
+    '    func callbackBelongsToCommittedMedia(_ load: Int) -> Bool { load == 1 }',
+    '    var activeEndCredits: FixtureSkip? { currentSkip?.kind == .credits ? currentSkip : nil }',
+    '    var episodeSwitchGeneration = 0, sourceSwitchGeneration = 0',
+    '    struct Countdown { let epoch: UInt64 = 0 }',
+    '    let autoSkipCountdown = Countdown()',
     '    var skipTimingPending = false, skipTimeline = FixtureTimeline()',
     '    private let episodeOrder = AppleEpisodeNavigationOrder<CoreVideo>()',
     '    var authoritativeSeriesEpisodes: (id: String, type: String, rows: [CoreVideo])?',
     member(tv, '    private func automaticReleaseDate(_ id: String, fallback:'),
     // The historical cost ledger has no active profile or labels. Use the production ordinary route
     // with that snapshot. The annotated path is exercised separately in WholeEpisodeChoicesTests.
-    '    private func projectedEpisodeRoute(after index: Int, snapshot: AppleEpisodeNavigationOrder<CoreVideo>.Snapshot) -> WholeEpisodeRoute {',
+    '    private func projectedEpisodeRoute(after index: Int, snapshot: AppleEpisodeNavigationOrder<CoreVideo>.Snapshot, current: FixtureMeta?) -> WholeEpisodeRoute {',
     '        WholeEpisodeRoute(after: index, rows: snapshot.navigation)',
     '    }',
-    member(tv, '    private var hasAiredNextEpisode:'),
+    member(tv, '    private var episodeEndTicket:'),
     member(tv, '    private var episodeSnapshot:')
   ].join('\n'));
   const probes = '            let identities:';
   one(fixture, probes);
   fixture = fixture.replace(probes, [
     '            f.metadata = meta("e1", 1, 1)',
+    '            precondition(f.measured() == (20, true, true))',
+    '            f.ownsEpisodeEnd = false',
+    '            precondition(f.measured() == (nil, false, false))',
+    '            f.ownsEpisodeEnd = true',
+    '            f.coordinator.player?.activeLoadToken = 2',
+    '            precondition(f.measured() == (nil, false, false))',
+    '            f.coordinator.player?.activeLoadToken = 1',
+    '            f.watchPartyScenePhase = .background',
+    '            precondition(f.measured() == (nil, false, false))',
+    '            f.watchPartyScenePhase = .active',
     '            precondition(f.measured() == (20, true, true))',
     '            f.skipTimingPending = true',
     '            precondition(f.measured() == (nil, false, false))',
@@ -233,13 +275,20 @@ function ledgers(output) {
     result.ledgers = ledgers(result.runtime[0].output);
     if (mode === 'current') for (let i = 0; i < 111; i++) {
       const current = result.ledgers[i], prior = baseline.ledgers[i];
-      const expected = prior.value.replace(/^(PASS (?:20|1000|5000)\/t-(?:neg-inf|negative) r=nil) c=true hidden=true$/, '$1 c=false hidden=false');
-      if (current.value !== expected || current.cost.some((n, j) => n > prior.cost[j])) throw Error('Result/cost regression');
+      const key = prior.value.split(' r=')[0];
+      const name = key.split('/')[1];
+      let expected = prior.value;
+      if (invalidClocks.includes(name) || inactive.includes(name)) {
+        const remaining = inactive.includes(name) ? 'Optional(20)' : 'nil';
+        if (prior.value !== key + ' r=' + remaining + ' c=true hidden=true') throw Error('Unexpected legacy state: ' + key);
+        expected = key + ' r=nil c=false hidden=false';
+      }
+      if (current.value !== expected || current.cost.some((n, j) => n > prior.cost[j])) throw Error('Result/cost regression: ' + key);
       if (/\/(far|suppressed|short60) /.test(current.value) &&
           (current.cost.some(n => n !== 0) || !prior.cost.some(n => n > 0))) throw Error('Required work reduction absent');
       if (/\/final20 /.test(current.value) &&
-          (current.cost[0] !== prior.cost[0] || current.cost[2] !== prior.cost[2] ||
-           current.cost[1] !== 0 || prior.cost[1] <= 0)) throw Error('Eligible lookup must check the current source and metadata without another sort');
+          (current.cost[0] * 2 !== prior.cost[0] || current.cost[2] !== prior.cost[2] ||
+           current.cost[1] !== 0 || prior.cost[1] <= 0)) throw Error('Eligible lookup must read one snapshot and current metadata without another sort');
     }
     result.accepted = unchanged() && !interrupted;
   } catch (error) { result.failure = String(error); }
