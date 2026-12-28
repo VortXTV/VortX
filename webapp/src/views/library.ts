@@ -1,3 +1,4 @@
+import { bindMovieWatchBadges } from "./movieWatchBadges";
 import { bindPosterOwner, capturePosterViewer } from "../lib/posterOwner";
 import {
   browserLibraryItems, continueWatching, hasNativeAccountProjection, nativeLibraryItems,
@@ -163,6 +164,7 @@ export function renderLibrary(host: HTMLElement, addons: Addon[] = [], mixes?: M
         sort.hidden = !rows.length;
         rail.hidden = !shown.length;
         rail.innerHTML = shown.map(card).join("");
+        badges?.paint(rail);
         rail.scrollLeft = scroll;
         if (timing) rail.querySelectorAll(".poster").forEach((poster, i) => {
           const label = document.createElement("span");
@@ -199,6 +201,8 @@ export function renderLibrary(host: HTMLElement, addons: Addon[] = [], mixes?: M
   host.innerHTML = `<div class="board">${viewer && hasTitles ? finishControls() : ""}${sections}${note}${mixSection}${mdblistSectionHtml()}</div>`;
   const board = host.querySelector?.<HTMLElement>(".board");
   if (board) bindPosterOwner(board, capturePosterViewer());
+  const badges = board && viewer ? bindMovieWatchBadges(board) : undefined;
+  if (badges) lifetime.signal.addEventListener("abort", badges.dispose, { once: true });
   for (const mount of bind) mount();
   mountSeriesMixes(host, addons, mixes);
   mountMdblistLists(host);

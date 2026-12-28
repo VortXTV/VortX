@@ -404,15 +404,17 @@ fun LibraryScreen(
                 libraryHeader()
                 ErrorState(s.message, onRetry = viewModel::retry)
             }
-            is UiState.Success -> PosterGrid(
-                items = plan.items,
-                finishPlan = plan.takeIf { finish != FinishWithin.OFF },
-                onItem = onItem,
-                emptyHint = if (finish == FinishWithin.OFF && activeFilters.isEmpty() && genreChoice == LibraryGenrePolicy.Choice.All) "Titles you save appear here."
-                            else stringResource(R.string.library_no_matches),
-                onRemove = viewModel::remove,
-                header = libraryHeader,
-            )
+            is UiState.Success -> com.vortx.android.ui.components.LibraryMoviePlays(s.data.owner, genreScope.second) {
+                PosterGrid(
+                    items = plan.items,
+                    finishPlan = plan.takeIf { finish != FinishWithin.OFF },
+                    onItem = onItem,
+                    emptyHint = if (finish == FinishWithin.OFF && activeFilters.isEmpty() && genreChoice == LibraryGenrePolicy.Choice.All) "Titles you save appear here."
+                                else stringResource(R.string.library_no_matches),
+                    onRemove = viewModel::remove,
+                    header = libraryHeader,
+                )
+            }
         }
     }
 }
@@ -964,6 +966,7 @@ internal fun PosterGrid(
                             title = item.name,
                             subtitle = cinemaCardFacts(item),
                             onClick = { if (watch.canOpen(homeCatalog) && edits?.current() != false) onItem(item) },
+                            moviePlayItem = item.takeIf { onRemove != null || homeCatalog != null },
                             progress = item.progress,
                             watched = item.watched || homeCatalog != null && watch?.board?.dimmed(homeCatalog, item) == true,
                             menuItem = if (showMenu) item else null,

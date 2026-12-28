@@ -101,6 +101,7 @@ fun PosterCard(
     showLabels: Boolean? = null,
     description: String? = null,
     reserveLabelSpace: Boolean = false,
+    moviePlayItem: MetaItem? = null,
     art: @Composable BoxScope.() -> Unit = { DefaultPosterArt(title) },
 ) {
     val colors = VortXTheme.colors
@@ -181,6 +182,7 @@ fun PosterCard(
                         .size(20.dp),
                 )
             }
+            moviePlayItem?.let { MoviePlayBadge(it) }
             if (progress != null && progress in 0f..1f) {
                 Box(
                     modifier = Modifier

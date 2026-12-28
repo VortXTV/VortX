@@ -44,6 +44,7 @@ internal fun HomeWatchControls(tv: Boolean, options: HomeWatchOptions, save: (Ho
     choices(R.string.home_watch_recent, R.string.home_watch_recent_help,
         Triple("no-recent", R.string.home_watch_hide, options.copy(recent = false)),
         Triple("recent", R.string.home_watch_show, options.copy(recent = true)))
+    MoviePlaySetting(tv, options.watched)
     XperienceAction(stringResource(R.string.home_watch_reset), tv, enabled = options != HomeWatchOptions(),
         modifier = Modifier.testTag("watch-reset")) { save(HomeWatchOptions()) }
 }

@@ -87,8 +87,7 @@ internal class HomeGenreRow(
                 return
             }
             if (!fetched.current()) return
-            val items = (before.items.asSequence() + fetched.items.asSequence()).distinctBy { it.type to it.id }
-                .take(MAX_ITEMS + 1).toList()
+            val items = com.vortx.android.home.mergeHomePreviews(before.items, fetched.items, MAX_ITEMS + 1)
             currentCoroutineContext().ensureActive()
             if (!current() || !fetched.current()) return
             page = fetched

@@ -97,6 +97,7 @@ struct DetailView: View {
     /// JUST ABOVE More Like This. The meta's plain name list (`m.cast`) is the fallback so the rail never
     /// blanks without TMDB. `creditsKey` de-dupes the fetch per imdb id (mirrors iOSDetailView bug-10 work).
     @State private var castMembers: [TMDBClient.CastMember] = []
+    @State private var castMatchRoute: CastMatchRoute?
     @State private var creditsKey: String?
     @AppStorage("vortx.detail.showFinancials") private var showFinancials = true   // budget + box office on movie detail (movies only, needs a TMDB key)
 
@@ -246,6 +247,7 @@ struct DetailView: View {
 
         .recommendationNotice($recommendationNotice)
         .supplementalEpisodeDestination($supplementalChoice, requestedID: metaRequestID, core: core, profiles: profiles)
+        .castMatchDestination($castMatchRoute)
         // BEGIN RANDOM PICK EPISODE LIFECYCLE
         .sheet(isPresented: randomEpisodePreviewPresented) {
             if let ticket = randomEpisodePreview {
@@ -731,11 +733,13 @@ struct DetailView: View {
         guard creditsKey != key else { return }
         creditsKey = key
         castMembers = []
+        let viewer = RecommendationFeedback.shared.viewer
         Task {
             guard let result = await TMDBClient.credits(imdbID: imdb, type: requestedType) else { return }
             await MainActor.run {
                 guard creditsKey == key, effectiveType == requestedType, ratingsImdbID == imdb else { return }
                 if !result.cast.isEmpty { castMembers = result.cast }
+                CastMatchCredits.remember(result, type: requestedType, imdb: imdb, for: viewer)
             }
         }
     }
@@ -916,6 +920,8 @@ struct DetailView: View {
                     .padding(.horizontal, Theme.Space.screenEdge)
                     .padding(.vertical, Theme.Space.lg)
                 }
+                CastMatchButton(id: id, requestID: metaRequestID, type: effectiveType, route: $castMatchRoute)
+                    .padding(.horizontal, Theme.Space.screenEdge)
             }
         }
         if !LiveTypes.contains(type), let directors = fencedMeta?.directors, !directors.isEmpty {
@@ -1554,6 +1560,7 @@ struct DetailView: View {
                             VStack(alignment: .leading, spacing: Theme.Space.sm) {
                                 titleOrLogo(m)
                                 metaRow(m)
+                                MovieWatchDetail(type: m.type, id: m.id)
                                 financialsRow()
                                 releaseDatesRow()
                                 if let d = m.description, !d.isEmpty {

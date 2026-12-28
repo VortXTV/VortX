@@ -1314,6 +1314,7 @@ fun VortXApp(
             // library item), so it opens NO engine playback session -- exactly as Apple plays trailers through
             // dedicated player instances that never touch the library. Keyed on the history identity so an
             // in-player episode switch ends the finished episode's session and begins the new one.
+            val movieCompletion = com.vortx.android.ui.components.rememberMovieCompletion(historyIdentity.playable, historyOwnerToken)
             DisposableEffect(historyIdentity) {
                 // Bind THIS play's immutable identity into the history session: for a local download
                 // the repository must never scrape resident metadata (it may still describe another
@@ -1328,8 +1329,10 @@ fun VortXApp(
                 }
                 onDispose {
                     if (beginHistory) {
+                        val completion = movieCompletion.value
                         lastProgress.end { receipt ->
                             onDurableWatchReceipt(receipt)
+                            completion?.accept(receipt)
                         }
                     }
                 }
@@ -1343,6 +1346,7 @@ fun VortXApp(
                     playable = playable,
                     watchPartyRoom = partyRoom,
                     partySource = { advanceVm?.partyAcceptedSource(it) },
+                    onMoviePresentation = movieCompletion.value?.coverage?.observe,
                     onDownloadedNaturalEnd = downloadedEnd@{ ended, admission ->
                         fun isCurrent() = admission.isCurrent() && downloadHandoffCurrent()
                         if (ended !== playable || !isCurrent()) return@downloadedEnd false

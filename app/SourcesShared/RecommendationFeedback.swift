@@ -9,8 +9,8 @@ import Foundation
     private static let prefix = "vortx.local.hiddenRecommendations.v1."
 
     struct Viewer: Equatable {
-        fileprivate let target: PlaybackMutationTarget
-        fileprivate let stamp: String
+        let target: PlaybackMutationTarget
+        let stamp: String
         fileprivate let key: String
         fileprivate let epoch: UInt64
     }
@@ -81,6 +81,7 @@ import Foundation
     /// before an identifier can reappear in a later acknowledged roster.
     func reconcile(retaining profiles: Set<UUID>) {
         guard profiles.isEmpty || profiles != roster else { return }
+        MovieWatchCounts.shared.reconcile(retaining: profiles)
         roster = profiles
         if case .native(let active?)? = installation?.target, !profiles.contains(active.profileID) { retire() }
         let live = Set(profiles.map { Self.prefix + $0.uuidString })
@@ -111,6 +112,7 @@ import Foundation
         let key = Self.prefix + active.profileID.uuidString
         let stamp = Self.digest(active.credential.namespace + "/" + active.profileID.uuidString + "/" + binding)
         guard installation?.target != target || installation?.stamp != stamp else { return }
+        MovieWatchCounts.shared.install(profileID: active.profileID, stamp: stamp)
         installation = (target, stamp, key)
         if let data = defaults.data(forKey: key), read(data, stamp: stamp) == nil {
             // A later return to the same slot cannot resurrect a replaced viewer's labels.

@@ -1,0 +1,14 @@
+<resources>
+    <string name="cast_match_title">More with this cast</string>
+    <string name="cast_match_no_cast">No confirmed cast credits for this title.</string>
+    <string name="cast_match_no_titles">Open another film or series with this cast to see connections here.</string>
+    <string name="cast_match_choose">From titles opened this session. Choose one or two performers to narrow the list.</string>
+    <string name="cast_match_session">From titles opened this session.</string>
+    <string name="cast_match_all">All cast</string>
+    <string name="cast_match_no_pair">No shared titles for this pair yet. Try another performer.</string>
+    <string name="cast_match_open">Open details</string>
+    <string name="cast_match_film">Film</string>
+    <string name="cast_match_series">Series</string>
+    <string name="cast_match_with">Both feature %1$s</string>
+    <string name="cast_match_genres">Shared genres · %1$s</string>
+</resources>

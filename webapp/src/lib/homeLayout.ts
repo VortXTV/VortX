@@ -1,6 +1,7 @@
 import { acceptsCatalog, admitsPublicCatalog, catalogRefs, supportsCatalogGenre, type CatalogRef } from "./addon";
 import type { Addon } from "./types";
-import { catalogKey } from "./homeChoices";
+import { catalogKey, openHomeViewer } from "./homeChoices";
+import { activeProfile } from "./profiles";
 import { canonicalJSONHashSync } from "./nativeProfileEvents";
 import { communityExclusions, isRailHidden, libraryText } from "./store";
 import { catalogLayoutDigest } from "./nativeSyncProjection";
@@ -68,6 +69,39 @@ export function readLayout(raw: string | null): HomeLayout | null {
 
 export function hiddenByLayout(saved: HomeLayout, key: string): boolean {
   return saved.hidden.includes(key) || saved.folders.some(group => saved.hidden.includes(group.id) && group.rows.includes(key));
+}
+
+function unrestricted(value: unknown): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const row = value as Record<string, unknown>;
+  return !row.kids && !row.isKids && !row.restricted && !row.locked && !row.pending && !row.pinHash &&
+    row.maturityCeiling == null;
+}
+
+function viewerAllowed(value: unknown): boolean {
+  if (!unrestricted(value)) return false;
+  const row = value as Record<string, unknown>;
+  return [row.parental, row.settings, row.look].every(field => field == null || unrestricted(field));
+}
+
+/** Recheck the current viewer's synced, local-folder and legacy catalogue exclusions on use. */
+export function recommendationVisible(ref: CatalogRef, viewer = openHomeViewer()): boolean {
+  try {
+    const home = viewer?.current();
+    const profile = activeProfile();
+    if (!viewer || !home || !viewerAllowed(profile)) return false;
+    if (!profile.nativeBinding) {
+      const roster = JSON.parse(localStorage.getItem("vortx.web.profiles.v1") ?? "null");
+      if (!Array.isArray(roster) || !viewerAllowed(roster.find(row => row?.id === profile.id))) return false;
+    }
+    const { addon, def } = ref;
+    const digest = catalogLayoutDigest([addon.transportUrl, def.type, def.id].join("|"));
+    const rail = [def.type, def.id, addon.manifest.id ?? ""].join(":");
+    const saved = readLayout(localStorage.getItem("vortx.web.catalog-layout.v1." + viewer.binding));
+    const legacy = JSON.parse(localStorage.getItem("vortx.web.hiddenRails.v1") ?? "[]");
+    return !home.catalogLayout?.hidden.includes(digest) && !!saved && !hiddenByLayout(saved, catalogKey(ref)) &&
+      Array.isArray(legacy) && !legacy.includes(rail);
+  } catch { return false; }
 }
 
 /** Recognition is local. A display name or a lookalike domain is never authority for a catalogue. */

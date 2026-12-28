@@ -5011,6 +5011,7 @@ struct iOSDiscoverView: View {
     @ObservedObject private var catalogPrefs = CatalogPreferences.shared
     /// Presents the advanced filter panel (genre / year / age rating / duration / seasons / upcoming).
     @State private var showFilters = false
+    @State private var showTogether = false
     @State private var filteredFill = CoreDiscover.FilteredFill()
     /// Current calendar year, used by the year-window + upcoming-only filters.
     private static let currentYear = Calendar.current.component(.year, from: Date())
@@ -5053,7 +5054,7 @@ struct iOSDiscoverView: View {
                         mergedSearchResults
                     } else {
                     FeaturedHeroView(model: hero, onOpen: { path.append($0) })
-                        .trailerAutoplayCovered(!isActive || !path.isEmpty || showFilters)
+                        .trailerAutoplayCovered(!isActive || !path.isEmpty || showFilters || showTogether)
                     // Below the hero: once this marker scrolls away the back-to-top button appears (#8).
                     // This marker lives only in the browse branch, so `active: isActive` suffices here.
                     Color.clear.frame(height: 0).backToTopMarker(key: TabScrollKeys.discover, active: isActive)
@@ -5143,7 +5144,7 @@ struct iOSDiscoverView: View {
         // Re-tapping the active Discover tab pops a pushed detail/category browse back to root (#22).
         .popToRootOnBump(TabScrollKeys.discover, path: $path)
         .controllerMenuShortcut(when: isActive && path.isEmpty
-            && !showFilters && !controllerSearchFocused && searchQuery.isEmpty)
+            && !showFilters && !showTogether && !controllerSearchFocused && searchQuery.isEmpty)
         .onValueChange(of: path.count) { onNavigationDepthChanged?($0) }
         .onAppear { onNavigationDepthChanged?(path.count) }
         // Keep the filtered grid full: when a page settles or the filter set changes, pull the next page
@@ -5353,7 +5354,7 @@ struct iOSDiscoverView: View {
     /// engine type/catalog/genre chip rows so it reads as the "advanced" layer over the catalog's own extras.
     private func filterBar(_ discover: CoreDiscover) -> some View {
         let filters = catalogPrefs.discoverFilters
-        return HStack(spacing: Theme.Space.sm) {
+        return FlowLayout(spacing: Theme.Space.xs, constrainOversizedItems: true) {
             Button { showFilters = true } label: {
                 Label(filters.isActive ? "Filters (\(filters.activeCount))" : "Filters",
                       systemImage: "line.3.horizontal.decrease.circle")
@@ -5363,7 +5364,11 @@ struct iOSDiscoverView: View {
                 Button { catalogPrefs.discoverFilters = .empty } label: { Text("Clear") }
                     .buttonStyle(ChipButtonStyle(selected: false))
             }
-            Spacer(minLength: 0)
+            PickTogetherButton(presented: $showTogether, isActive: isActive && path.isEmpty && !showFilters) { item in
+                guard isActive, path.isEmpty else { return }
+                hero.noteInteraction()
+                path.append(FeaturedHeroItem.from(meta: item))
+            }
         }
         .padding(.horizontal, Theme.Space.md)
     }
@@ -6719,6 +6724,7 @@ private enum OpenLinkMagnet {
 /// the left and left a ragged right gutter, which read as "left-aligned". Centering the columns and
 /// the trailing remainder keeps the grid even across the width at every breakpoint (iPhone → Mac).
 struct PosterGrid: View {
+    @Environment(\.movieWatchCounts) private var movieCounts
     let items: [RailItem]
     let onTap: (RailItem) -> Void
     /// Explicit Watch is distinct from Details: callers can route it through the detail owner's
@@ -6763,13 +6769,15 @@ struct PosterGrid: View {
     var body: some View {
         LazyVGrid(columns: columns, alignment: .center, spacing: Theme.Space.md) {
             ForEach(items, id: \.catalogIdentity) { item in
+                let moviePlays = movieCounts.count(type: item.type, id: item.id)
                 Button {
                     if shouldPresentQuickView(for: item) { presentQuickView(item) }
                     else { onTap(item) }
                 } label: {
                     PosterCardiOS(id: item.id, type: item.type, name: item.name, poster: item.poster, fallbackArt: item.background, imdbRating: item.imdbRating,
                                   releaseInfo: item.releaseInfo, progress: item.progress, resumeSeconds: item.resumeSeconds, menu: menu,
-                                  isWatched: showWatchedBadges && watchedIndex.ids.contains(item.id))
+                                  isWatched: showWatchedBadges && watchedIndex.ids.contains(item.id),
+                                  moviePlays: moviePlays)
                 }
                 // S3: the shared card treatment (resting depth shadow, Mac pointer-hover lift, designed
                 // press, Reduce-Motion aware) instead of a flat button. scale 1.04 is touch-tuned, gentler
@@ -6778,7 +6786,7 @@ struct PosterGrid: View {
                 .buttonStyle(CardFocusStyle(scale: 1.04))
                 .environment(\.cinemaCardHasExternalLift, true)
                 .accessibilityElement(children: .ignore)
-                .accessibilityLabel(item.name)
+                .accessibilityLabel(Text(MovieWatchBadge.title(item.name, count: moviePlays)))
                 .accessibilityHint("Opens details")
                 .accessibilityValue(item.progress > 0 ? "\(Int(item.progress * 100)) percent watched" : "")
                 // Infinite scroll: when the last card materializes (LazyVGrid only builds visible
@@ -6885,6 +6893,7 @@ private struct MacPosterSourceLookup: ViewModifier {
 #endif
 
 private struct PosterRailBody: View {
+    @Environment(\.movieWatchCounts) private var movieCounts
     let title: String
     /// An optional dim uppercase kicker above the shelf title (the redesign mockup's "Pick up where you left
     /// off" style eyebrow). Tertiary-toned to match the mockup's shelf eyebrows and the tvOS RailHeader
@@ -7003,6 +7012,8 @@ private struct PosterRailBody: View {
     /// into view, all additive modifiers so touch / VoiceOver / the existing tap + long-press are unchanged.
     @ViewBuilder private func railCard(_ item: RailItem, proxy: ScrollViewProxy) -> some View {
         let titleOnly = serverRow && item.poster == nil
+        let moviePlays = movieCounts.count(type: item.type, id: item.id,
+            privateArtwork: accessibilityProvenance != nil || serverRow || fixtureCardPresentation != nil)
         let base = Button {
             // Continue Watching carries a concrete resumed source and must never be interposed by a
             // generic preview. Catalog and Library cards can use the quick view, which routes back to
@@ -7036,7 +7047,7 @@ private struct PosterRailBody: View {
                     PosterCardiOS(id: item.id, type: item.type, name: item.name, poster: item.poster, fallbackArt: item.background, caption: item.caption, imdbRating: item.imdbRating,
                                   releaseInfo: item.releaseInfo, progress: item.progress, resumeSeconds: item.resumeSeconds, menu: menu,
                                   isWatched: showWatchedBadges && watchedIDs.contains(item.id),
-                                  dimHomeArtwork: item.dimHomeArtwork,
+                                  dimHomeArtwork: item.dimHomeArtwork, moviePlays: moviePlays,
                                   onDetails: onDetails.map { od in { od(item) } },
                                   privateArtwork: accessibilityProvenance != nil || titleOnly, serverTitleOnly: titleOnly)
                 }
@@ -7048,9 +7059,9 @@ private struct PosterRailBody: View {
         .environment(\.cinemaCardHasExternalLift, true)
         .id(item.catalogIdentity)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(
-            accessibilityProvenance.map { "\(item.name), \($0)" } ?? item.name
-        )
+        .accessibilityLabel(Text(MovieWatchBadge.title(
+            accessibilityProvenance.map { "\(item.name), \($0)" } ?? item.name, count: moviePlays
+        )))
         .accessibilityHint("Opens details")
         .accessibilityValue(item.progress > 0 ? "\(Int(item.progress * 100)) percent watched" : "")
         .recommendationMenu(recommendation.map { actions in
@@ -7490,6 +7501,7 @@ private struct CinemaPosterCardBody: View {
     /// per-profile `WatchedIndex` set; the default keeps every other card pixel-identical.
     var isWatched: Bool = false
     var dimHomeArtwork = false
+    var moviePlays: Int? = nil
     /// Per-card "open details" action, wired into the Continue Watching menu's Details item.
     var onDetails: (() -> Void)? = nil
     /// Account-private remote rows may reuse only already-warm local art. They must not enrich, resolve,
@@ -7585,7 +7597,7 @@ private struct CinemaPosterCardBody: View {
                         // the native overlay to avoid a double badge. Also skipped on a watched card, whose
                         // topTrailing corner carries the check badge instead (mirror of tvOS PosterCard).
                         if !presentation.usesInertArtwork,
-                           !isWatched, let rating = imdbRating, !rating.isEmpty,
+                           !isWatched, moviePlays == nil, let rating = imdbRating, !rating.isEmpty,
                            (landscape && privateArtwork || !PosterArtwork.bakesRatings(forID: id)) {
                             HStack(spacing: 2) {
                                 Image(systemName: "star.fill").font(.system(size: 8))
@@ -7625,7 +7637,7 @@ private struct CinemaPosterCardBody: View {
                     .overlay(alignment: .topTrailing) {
                         // Watched check badge (#111, exact mirror of tvOS PosterCard's treatment): a filled
                         // accent checkmark in the topTrailing corner. The whole poster dims to 55% below.
-                        if isWatched {
+                        if isWatched, moviePlays == nil {
                             Image(systemName: "checkmark.circle.fill")
                                 .font(.title3).foregroundStyle(Theme.Palette.accent)
                                 .padding(6).shadow(radius: 3)
@@ -7634,6 +7646,9 @@ private struct CinemaPosterCardBody: View {
                     }
                     .opacity(isWatched ? 0.55 : 1)   // mirror tvOS: a watched poster (and its badges) reads at 55%
                     .opacity(dimHomeArtwork ? 0.62 : 1)
+                    .overlay(alignment: .topTrailing) {
+                        if let moviePlays { MovieWatchBadge(count: moviePlays) }
+                    }
                 if !isWatched, progress > 0.01 {
                     // A rounded progress track inset from the card edges (a capsule, not a square-cornered
                     // bar flush to the rounded poster) so it reads as an intentional part of the card.
@@ -7704,6 +7719,7 @@ struct PosterCardiOS: View {
     var menu: iOSPosterMenu = .none
     var isWatched: Bool = false
     var dimHomeArtwork = false
+    var moviePlays: Int? = nil
     var onDetails: (() -> Void)? = nil
     var privateArtwork = false
     var serverTitleOnly = false
@@ -7715,7 +7731,7 @@ struct PosterCardiOS: View {
         CinemaPosterCardBody(
             id: id, type: type, name: name, poster: poster, fallbackArt: fallbackArt, caption: caption,
             imdbRating: imdbRating, releaseInfo: releaseInfo, progress: progress, resumeSeconds: resumeSeconds,
-            menu: menu, isWatched: isWatched, dimHomeArtwork: dimHomeArtwork,
+            menu: menu, isWatched: isWatched, dimHomeArtwork: dimHomeArtwork, moviePlays: moviePlays,
             onDetails: onDetails, privateArtwork: privateArtwork,
             serverTitleOnly: serverTitleOnly,
             presentation: .init(

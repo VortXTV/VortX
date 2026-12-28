@@ -163,6 +163,7 @@ struct VortXTVApp: App {
                     TVPlayerView(url: SelftestSource.url, title: "Player Test, Oceans")
                 } else {
                     RootView()   // player OR shell, never both, the only reliable tvOS focus isolation
+                        .modifier(MovieWatchScope(playerActive: core.playerActive))
                 }
             }
             .modifier(EpisodeReminderLifecycle())

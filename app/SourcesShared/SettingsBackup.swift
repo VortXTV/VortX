@@ -167,6 +167,7 @@ enum SettingsBackup {
         "vortx.streams.localBadgePack.v1.", // Exported only by the badge editor, without its owner or profile key.
         // Local folder names and source choices belong to one viewer on this installation.
         "vortx.local.homeLayout.v1.",
+        "vortx.local.movieWatchCounts.v1.",
         "vortx.local.seriesMixes.v1.",
         "vortx.streams.focusLookup.v1.",
         // Local viewer choices and recents. Legacy search keys carry no account identity.

@@ -352,8 +352,19 @@ struct DevicePlaybackMemoryTests {
             LastStreamStore.keyPrefix, PreparedEpisodePickStore.keyPrefix, SubtitleTimingContract.MEMORY_KEY_PREFIX,
             Fixture.subtitleMemoryPrefix, SourceQuickFilterMemoryKeys.savedPrefix, DeviceAudioPresetSlot.audioPresetPrefix,
             "vortx.streams.sourceLimits.patternSync.", Fixture.captionPrefix,
+            "vortx.local.movieWatchCounts.v1.",
         ] + Fixture.skipPrefixes + ["vortx.local.hiddenRecommendations.v1."] + Fixture.livePrefixes
         Fixture.removeEverything()
+
+        let counts = "vortx.local.movieWatchCounts.v1." + owner.uuidString
+        let secondCounts = "vortx.local.movieWatchCounts.v1." + second.uuidString
+        defaults.set(Data([1]), forKey: counts)
+        defaults.set(Data([2]), forKey: secondCounts)
+        DevicePlaybackMemory.purge(profileID: owner, defaults: defaults)
+        expect(defaults.data(forKey: counts) == nil && defaults.data(forKey: secondCounts) == Data([2]),
+               "profile deletion removes its own movie counts and consent")
+        DevicePlaybackMemory.purgeForSignOut(defaults: defaults)
+        expect(defaults.data(forKey: secondCounts) == nil, "sign-out forgets local movie counts and consent")
 
         let patternKey = "vortx.streams.sourceLimits.patternSync." + owner.uuidString + ".viewer"
         let otherPatternKey = "vortx.streams.sourceLimits.patternSync." + second.uuidString + ".viewer"

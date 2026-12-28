@@ -987,6 +987,7 @@ private struct PosterSourcePressStyle: ButtonStyle {
 /// focus (scale + ember glow + lift) comes from `CardFocusStyle`. Optional progress stripe for
 /// in-progress titles.
 struct PosterCard: View {
+    @Environment(\.movieWatchCounts) private var movieCounts
     let title: String
     let poster: String?
     let type: String
@@ -1089,7 +1090,8 @@ struct PosterCard: View {
     }
 
     private var legacyCardLabel: some View {
-        Group {
+        let moviePlays = movieCounts.count(type: type, id: id, privateArtwork: privateArtwork || serverTitleOnly)
+        return Group {
             VStack(alignment: .leading, spacing: Theme.Space.sm) {
                 Group {
                     if serverTitleOnly {
@@ -1130,7 +1132,7 @@ struct PosterCard: View {
                         }
                     }
                     .overlay(alignment: .topTrailing) {
-                        if isWatched {
+                        if isWatched, moviePlays == nil {
                             Image(systemName: "checkmark.circle.fill")
                                 .font(.title2).foregroundStyle(Theme.Palette.accent)
                                 .padding(8).shadow(radius: 3)
@@ -1139,6 +1141,9 @@ struct PosterCard: View {
                     }
                     .opacity(isWatched ? 0.55 : 1)
                     .opacity(dimHomeArtwork ? 0.62 : 1)
+                    .overlay(alignment: .topTrailing) {
+                        if let moviePlays { MovieWatchBadge(count: moviePlays) }
+                    }
                 if !catalogPrefs.hidePosterLabels {
                     Text(displayTitle)
                         .font(.system(size: 18, weight: .medium))

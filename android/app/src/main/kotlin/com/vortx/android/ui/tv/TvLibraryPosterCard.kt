@@ -38,6 +38,7 @@ import androidx.tv.material3.ClickableSurfaceDefaults
 import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.Surface
 import com.vortx.android.R
+import com.vortx.android.ui.components.MoviePlayBadge
 import com.vortx.android.model.MetaItem
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.prefs.PosterStylePreferences
@@ -132,6 +133,7 @@ internal fun TvLibraryPosterCard(
                     modifier = Modifier.align(Alignment.TopEnd).padding(8.dp).size(24.dp),
                 )
             }
+            MoviePlayBadge(item)
             val progress = item.progress
             if (progress != null && progress in 0f..1f) {
                 Box(

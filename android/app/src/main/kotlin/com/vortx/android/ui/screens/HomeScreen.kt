@@ -160,6 +160,7 @@ fun HomeScreen(
                     com.vortx.android.ui.components.MovieFocusHome(viewModel, s.data, modifier,
                         usesQuickView = opensQuickView) { homeModifier ->
                         HomeContent(
+                            s.data,
                             genres,
                             collections,
                             hubOrder,
@@ -185,6 +186,7 @@ fun HomeScreen(
 
 @Composable
 private fun HomeContent(
+    sourceRows: List<Catalog>,
     genres: HomeGenreBoard,
     collections: CollectionsHubSnapshot,
     hubOrder: List<HomeRail>,
@@ -316,6 +318,9 @@ private fun HomeContent(
                 val recommendations = com.vortx.android.ui.components.LocalHomeRecommendations.current
                 com.vortx.android.ui.randompick.HomeSurpriseControl(
                     onPick = { viewModel.pickHomeSurprise(recommendations?.snapshot)?.let { onItem(it); true } ?: false },
+                )
+                com.vortx.android.ui.components.HomePickTogether(
+                    viewModel, sourceRows, rows, genres, onItem, tv = false,
                 )
                 HomeLayoutButton(false, onAddons, onImportedCollections, onItem = onItem)
             }

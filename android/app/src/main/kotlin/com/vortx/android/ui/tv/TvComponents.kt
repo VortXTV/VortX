@@ -63,6 +63,7 @@ import com.vortx.android.R
 import com.vortx.android.VortXApplication
 import com.vortx.android.home.HOME_RECENT_ID
 import com.vortx.android.model.Catalog
+import com.vortx.android.ui.components.MoviePlayBadge
 import com.vortx.android.model.MetaItem
 import com.vortx.android.ui.components.HomeHistoryArt
 import com.vortx.android.ui.components.LocalHomeReleaseDay
@@ -196,6 +197,7 @@ fun TvPosterCard(
             }
             // Continue Watching items carry a watched fraction; draw the accent progress track under the
             // art the same way the phone [com.vortx.android.ui.components.PosterCard] does.
+            MoviePlayBadge(item)
             val progress = item.progress
             if (progress != null && progress in 0f..1f) {
                 Box(

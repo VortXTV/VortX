@@ -62,6 +62,9 @@ private class State {
     var terminalRewindGate = Gate()
     var onlineTitle = false
     var expectedRuntimeSeconds: Double?
+    var movieCompletions = 0
+    func observeMovieWatch(_ meta: Meta, event: PlayerTimePositionEvent, duration: Double) {}
+    func completeMovieWatch(_ meta: Meta, owner: PlayerLoadToken?, duration: Double) { movieCompletions += 1 }
     var exits = 0
     var completionOnly = false
     var armsTerminalDeadline = false
@@ -168,14 +171,18 @@ private final class TV: State {
             expect(stable.core.marks == 1, "\(name) five seconds genuine advancement marks once")
             stable.sample(906, at: 6); expect(stable.core.marks == 1, "\(name) marks once")
             if stable is IOS { stable.exit(); expect(stable.core.finishes == 1, "\(name) proven film exit removes CW") }
+            expect(stable.movieCompletions == 1, "\(name) one automatic movie completion for sustained playback")
+            expect(single.movieCompletions == 0, "\(name) no movie completion from progress")
             let rewind = make(); flowing(rewind); rewind.currentTime = 100
             if rewind is IOS { rewind.exit(); expect(rewind.core.finishes == 0 && rewind.terminalRewindGate.permitsExitProgressFlush, "\(name) watched film rewind retains new resume progress") }
             let eof = make(); eof.duration = 2; eof.currentTime = 2; eof.eof()
             if eof is IOS { eof.exit(); expect(eof.core.finishes == 1, "\(name) true EOF film exit removes CW") }
             expect(eof.core.marks == 1, "\(name) true EOF still completes short film")
+            expect(eof.movieCompletions == 1, "\(name) accepted EOF invokes the movie completion gate")
             let errorClip = make(); errorClip.onlineTitle = true
             errorClip.duration = 30.016; errorClip.currentTime = 29.9; errorClip.eof()
             expect(errorClip.core.marks == 0 && errorClip.exits == 1, "\(name) short online error clip exits without a watched mark")
+            expect(errorClip.movieCompletions == 0, "\(name) error clip cannot complete a movie")
             if errorClip is IOS {
                 errorClip.exit()
                 expect(errorClip.core.finishes == 0, "\(name) short online error clip preserves the resume entry")

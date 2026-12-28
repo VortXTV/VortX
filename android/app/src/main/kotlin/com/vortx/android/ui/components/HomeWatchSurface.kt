@@ -23,6 +23,8 @@ import com.vortx.android.engine.NativeCatalogRepository
 import com.vortx.android.home.HOME_RECENT_ID
 import com.vortx.android.home.HomeLayoutAccess
 import com.vortx.android.home.HomeRailPreferences
+import com.vortx.android.home.HomeWatchedVisibility
+import com.vortx.android.home.MoviePlayCounts
 import com.vortx.android.home.HomeWatchBoard
 import com.vortx.android.home.HomeWatchLabels
 import com.vortx.android.home.HomeWatchOptions
@@ -32,7 +34,10 @@ import com.vortx.android.model.MetaItem
 import com.vortx.android.ui.viewmodel.HomeViewModel
 import kotlinx.coroutines.flow.map
 
-internal class HomeWatchDisplay(val board: HomeWatchBoard, val owner: ContinueWatchingOwner, val current: () -> Boolean)
+internal class HomeWatchDisplay(
+    val board: HomeWatchBoard, val owner: ContinueWatchingOwner,
+    val moviePlays: MoviePlayCounts.Projection?, val current: () -> Boolean,
+)
 internal val LocalHomeWatch = compositionLocalOf<HomeWatchDisplay?> { null }
 
 internal fun HomeWatchDisplay?.canOpen(catalog: Catalog?) = catalog?.id != HOME_RECENT_ID || this?.current?.invoke() == true
@@ -72,14 +77,18 @@ private fun HomeWatchRows(
     val repository = (LocalContext.current.applicationContext as? VortXApplication)?.catalogRepository as? NativeCatalogRepository
     // Release-only choices need the same native admission, with no history read or block on ordinary rows.
     val watching = options != HomeWatchOptions()
+    val counts = rememberMovieSnapshot()?.takeIf { it.enabled && it.hasRepeats && options.watched != HomeWatchedVisibility.HIDE }
+    // The same history projection serves the board and repeat badges. Never dim a row just to read it.
+    val readOptions = if (counts != null && !options.needsHistory)
+        options.copy(watched = HomeWatchedVisibility.DIM) else options
     val releaseSources = rememberReleaseLayout(access)?.layout?.releaseSources.orEmpty()
-    val display = if (access != null && (watching || releaseSources.isNotEmpty()) && repository != null) {
+    val display = if (access != null && (watching || counts != null || releaseSources.isNotEmpty()) && repository != null) {
         val owner = viewModel.homeWatchOwner.collectAsStateWithLifecycle().value
         val generation = viewModel.contentOwnerGeneration.collectAsStateWithLifecycle().value
         if (owner == null || !access.owner.admitsNative(owner.principal, owner.profileId)) null
-        else key(access, viewModel, repository, owner, generation) {
+        else key(access, viewModel, repository, owner, generation, readOptions) {
             val observation = remember {
-                repository.homeWatchUpdates(owner, options) { mount, profile ->
+                repository.homeWatchUpdates(owner, readOptions) { mount, profile ->
                     viewModel.homeWatchOwnerCurrent(owner, generation) && access.admits(mount, profile)
                 }.map(::HomeWatchResult)
             }
@@ -90,8 +99,11 @@ private fun HomeWatchRows(
                 if (!viewModel.homeWatchCurrent(rows, owner, generation)) return LoadingRail()
                 val labels = HomeWatchLabels(stringResource(R.string.home_watch_movies), stringResource(R.string.home_watch_series),
                     stringResource(R.string.home_watch_other), stringResource(R.string.home_watch_recent))
-                remember(PublishedHomeRows(rows), PublishedHomeRows(projected), admitted, labels) {
-                    HomeWatchDisplay(options.project(projected, admitted.history, labels), owner) {
+                val plays = remember(admitted, counts, owner) {
+                    counts?.takeIf { it.owner.native == owner }?.projection(admitted.history, options.watched)
+                }
+                remember(PublishedHomeRows(rows), PublishedHomeRows(projected), admitted, labels, plays) {
+                    HomeWatchDisplay(options.project(projected, admitted.history, labels), owner, plays) {
                         admitted.current() && viewModel.homeWatchCurrent(rows, owner, generation)
                     }
                 }

@@ -44,6 +44,7 @@ enum DevicePlaybackMemory {
         LastStreamStore.keyPrefix, PreparedEpisodePickStore.keyPrefix, SubtitleTimingContract.MEMORY_KEY_PREFIX,
         SeriesSubtitleMemory.keyPrefix, SourceQuickFilterMemoryKeys.savedPrefix, DeviceAudioPresetSlot.audioPresetPrefix,
         "vortx.streams.sourceLimits.patternSync.", "vortx.preferAddonSDH.",
+        "vortx.local.movieWatchCounts.v1.",
         "vortx.autoSkipIntro.", "vortx.autoSkipRecap.", "vortx.wholeEpisodes.",
         "vortx.local.hiddenRecommendations.v1.",
     ] + LiveTVPreferences.profileKeyPrefixes

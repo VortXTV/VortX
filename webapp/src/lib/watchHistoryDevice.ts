@@ -1,5 +1,5 @@
 import { canonicalPlaybackIdentity } from "./continue-watching-dedupe";
-import { canonicalJSONHashSync } from "./nativeProfileEvents";
+import { canonicalJSONHashSync, newProfileEditEventID } from "./nativeProfileEvents";
 import type { HistoryPlayback, ViewerHistory } from "./nativeSyncProjection";
 import { canDisplaySavedPosters, captureSessionOwnership, sessionOwner } from "./vault";
 import { episodeAddress, historyEntry, historyFile, historyIdentityGuard, newerHistory, readHistoryFile, type HistoryEntry } from "./watchHistoryFile";
@@ -38,7 +38,9 @@ if (typeof window !== "undefined") {
   });
 }
 
-export function forgetAccountHistory(account: string, roster?: { id: string; binding: string }[]): void {
+export function forgetAccountHistory(account: string, roster?: { id: string; binding: string }[],
+  movieSlots?: (string | undefined)[]): void {
+  if (!roster || movieSlots) retireMovieCounts(account, movieSlots);
   // When sync accepts a new roster, retire deleted or rebound slots only for this account.
   const base = prefix(account) + (roster ? "native." : "");
   const keep = new Set(roster?.map(row => prefix(account) + slot(row.id, row.binding)));
@@ -56,7 +58,16 @@ export function forgetLocalHistory(id: string): void {
   const { session, revision } = sessionOwner();
   if (!canDisplaySavedPosters(revision)) return;
   const key = prefix(session?.account.id) + slot(id);
-  try { localStorage.removeItem(key); localStorage.removeItem(key + recording); localStorage.removeItem(key + marked); }
+  forgetMovieCounts(movieCountKey(session?.account.id, id));
+  try {
+    localStorage.removeItem(key);
+    localStorage.removeItem(key + recording);
+    localStorage.removeItem(key + marked);
+    for (let i = localStorage.length - 1; i >= 0; i--) {
+      const name = localStorage.key(i);
+      if (name?.startsWith(key + ".owner.")) localStorage.removeItem(name);
+    }
+  }
   catch { /* A deleted profile cannot be selected. */ }
 }
 
@@ -66,6 +77,7 @@ const unavailable = (): never => { throw new Error("Reopen Watch history for the
 export function historyArchive(
   id: string, binding: string | undefined, resolve: (account?: string) => Viewer | null,
   snapshot: (completedOnly?: boolean) => ViewerHistory | null, mounted: () => boolean,
+  movieSlot?: () => string | null,
 ) {
   const { session, mode, revision } = sessionOwner();
   const account = session?.account.id;
@@ -74,12 +86,17 @@ export function historyArchive(
       !canDisplaySavedPosters(revision)) return null;
   const owner = selected.owner, epoch = generation;
   const owns = session ? captureSessionOwnership(session) : () => mode === "guest" && canDisplaySavedPosters(revision);
-  const key = prefix(account) + slot(id, binding);
+  // A legacy synchronised main can change while the browser's local owner ID stays the same.
+  // Partition those collections without deleting another viewer's imports on a roster change.
+  const legacyViewer = () => session && !binding ? movieSlot?.() : undefined;
+  const main = legacyViewer();
+  if (main === null) return null;
+  const key = prefix(account) + slot(id, binding) + (main ? ".owner." + main : "");
   let stale = false;
   function current() {
     const live = resolve(account);
     if (!mounted() || !live || live.id !== id || live.binding !== binding || live.owner !== owner ||
-        epoch !== generation || !canDisplaySavedPosters(revision)) stale = true;
+        epoch !== generation || !canDisplaySavedPosters(revision) || main !== legacyViewer()) stale = true;
     return !stale;
   }
   function guard() { if (!current()) unavailable(); }
@@ -190,6 +207,16 @@ export function historyArchive(
   }
   return {
     current, enabled, confirmed,
+    movieCounts() {
+      const slot = movieSlot?.();
+      if (slot == null || !current() || !owns() ||
+          (session && (!(session.dataKey instanceof Uint8Array) || session.dataKey.length !== 32))) return null;
+      const source = snapshot(true);
+      if (!source) return null;
+      const viewer = canonicalJSONHashSync([key, owner, slot, session ? Array.from(session.dataKey) : null], "movie-counter-v1");
+      return movieCountSnapshot(movieCountKey(account, id, binding ? slot : undefined), viewer,
+        () => current() && owns() && movieSlot?.() === slot, source);
+    },
     watchedMovies: () => confirmedMovieIds(confirmed()),
     markedEpisodes(series: string) {
       const result = new Set<string>();
@@ -321,6 +348,15 @@ export function historyArchive(
       const before = raw(), priorMarks = localStorage.getItem(key + marked);
       await write(() => {
         if (before !== raw() || priorMarks !== localStorage.getItem(key + marked)) unavailable();
+        const slot = movieSlot?.();
+        if (slot != null) {
+          const counter = movieCountKey(account, id, binding ? slot : undefined);
+          forgetMovieCounts(counter);
+          window.dispatchEvent(new Event("vortx:movie-counts"));
+          if (localStorage.getItem(counter) !== null) unavailable();
+          guard();
+        }
+        if (before !== raw() || priorMarks !== localStorage.getItem(key + marked)) unavailable();
         localStorage.removeItem(key + marked);
         localStorage.removeItem(key + recording);
         localStorage.removeItem(key);
@@ -329,4 +365,137 @@ export function historyArchive(
       });
     },
   };
+}
+
+// The portable file and received totals can include imports or manual marks. A separately
+// consented device count contains no titles, source IDs, play dates or transferable history.
+const limit = 1024;
+const revoked = new Set<string>();
+const moviePrefix = (account?: string) =>
+  "vortx.web.movie-counts." + canonicalJSONHashSync(account?.toLowerCase() ?? null, "movie-account-v1") + ".";
+
+export function movieCountKey(account: string | undefined, id: string, nativeSlot?: string) {
+  return moviePrefix(account) + (nativeSlot ? "native." : "local.") +
+    canonicalJSONHashSync(nativeSlot ?? id, "movie-viewer-v1") + ".rewatches";
+}
+
+// Only a deliberate settings action writes the permission. Each grant owns a different data
+// key, so even a concurrent film end cannot turn it back on or replace a later grant's rows.
+function countRoot(key: string) {
+  const separator = key.indexOf(".rewatches.");
+  return separator < 0 ? key : key.slice(0, separator + ".rewatches".length);
+}
+
+export function movieCountKeys(account: string | undefined, id: string) {
+  const key = movieCountKey(account, id);
+  try { return [key, ...countFiles(key)]; }
+  catch { return [key]; }
+}
+
+function countFiles(key: string) {
+  const keys: string[] = [];
+  for (let i = 0; i < localStorage.length; i++) {
+    const name = localStorage.key(i);
+    if (name?.startsWith(key + ".")) keys.push(name);
+  }
+  return keys;
+}
+
+function forgetMovieCounts(key: string) {
+  revoked.add(key);
+  try {
+    localStorage.removeItem(key);
+    for (const file of countFiles(key)) localStorage.removeItem(file);
+    if (localStorage.getItem(key) === null) revoked.delete(key);
+  } catch {
+    try { localStorage.setItem(key, "retired"); } catch { /* Remain revoked in this window. */ }
+  }
+}
+
+/** A shared viewer must also retire when a parent is replaced or restricted. */
+function retireMovieCounts(account: string, slots?: (string | undefined)[]) {
+  const base = moviePrefix(account) + (slots ? "native." : "");
+  const keep = new Set(slots?.filter(Boolean).map(slot => movieCountKey(account, "", slot)));
+  try {
+    const stale = new Set<string>();
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (!key?.startsWith(base)) continue;
+      const root = countRoot(key);
+      if (!keep.has(root) || revoked.has(root)) stale.add(root);
+    }
+    for (const key of stale) forgetMovieCounts(key);
+  } catch { /* Every read still verifies the current viewer and vault generation. */ }
+}
+
+function movieCountSnapshot(key: string, owner: string, current: () => boolean, source: ViewerHistory) {
+  try {
+    if (!current()) return null;
+    const raw = localStorage.getItem(key);
+    if (!current() || (raw && raw.length > 256)) return null;
+    const value = raw === null || raw === "retired" ? null : JSON.parse(raw);
+    if (raw !== null && raw !== "retired" && (typeof value?.owner !== "string" || !/^[a-f0-9]{64}$/.test(value.owner) ||
+        typeof value.grant !== "string" || !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(value.grant) ||
+        Object.keys(value).length !== 2)) return null;
+    const on = value?.owner === owner && !revoked.has(key);
+    const file = on ? key + "." + value.grant + ".rewatches" : "";
+    const data = on ? localStorage.getItem(file) : null;
+    if (!current() || (data && data.length > 100000) || (on && localStorage.getItem(key) !== raw)) return null;
+    const entries = data === null ? [] : JSON.parse(data);
+    if (!Array.isArray(entries) || entries.length > limit) return null;
+    const rows = new Map<string, number>();
+    for (const row of entries) {
+      if (!Array.isArray(row) || row.length !== 2 || typeof row[0] !== "string" || !/^[a-f0-9]{64}$/.test(row[0]) ||
+          !Number.isSafeInteger(row[1]) || row[1] < 1 || row[1] > 1_000_000 || rows.has(row[0])) return null;
+      rows.set(row[0], row[1]);
+    }
+    const identity = (id: string) => {
+      const reset = source.retired.get(source.canonical?.(id) ?? id) ?? 0;
+      return canonicalJSONHashSync([owner, id, reset], "local-movie-v1");
+    };
+    const admitted = () => current() && localStorage.getItem(key) === raw && current();
+    function setEnabled(enabled: boolean) {
+      if (on === enabled) return false;
+      try {
+        if (!admitted()) return false;
+        if (!enabled) {
+          forgetMovieCounts(key);
+          return localStorage.getItem(key) === null && !revoked.has(key) && current();
+        }
+        const text = JSON.stringify({ owner, grant: newProfileEditEventID() });
+        localStorage.setItem(key, text);
+        if (localStorage.getItem(key) !== text || !current()) return false;
+        revoked.delete(key);
+        return true;
+      } catch { return false; }
+      finally { window.dispatchEvent(new Event("vortx:movie-counts")); }
+    }
+    return {
+      on, current, grant: on ? value.grant as string : null,
+      permitted() {
+        try { return on && !revoked.has(key) && admitted(); }
+        catch { return false; }
+      },
+      count: (id: string) => rows.size && id.length <= 256 ? rows.get(identity(id)) ?? 0 : 0,
+      setEnabled,
+      finish(id: string) {
+        if (!on || !current()) return;
+        // Reuse the file's exact movie ID validation without reading or promoting any of its rows.
+        const now = Date.now();
+        if (now <= (source.retired.get(source.canonical?.(id) ?? id) ?? 0) * 1000) return;
+        historyEntry({ type: "movie", metaId: id, videoId: id, title: id, watched: true,
+          watchedAt: new Date(now).toISOString(), offsetMs: 0, durationMs: 0, timesWatched: 1 }, now);
+        const unit = identity(id), next = new Map(rows);
+        next.delete(unit);
+        if (next.size === limit) next.delete(next.keys().next().value!);
+        next.set(unit, Math.min(1_000_000, (rows.get(unit) ?? 0) + 1));
+        try {
+          if (!admitted() || revoked.has(key) || localStorage.getItem(file) !== data) return;
+          localStorage.setItem(file, JSON.stringify([...next]));
+          if (localStorage.getItem(key) !== raw || revoked.has(key)) localStorage.removeItem(file);
+        } catch { /* A full or unavailable store never grants permission. */ }
+        finally { window.dispatchEvent(new Event("vortx:movie-counts")); }
+      },
+    };
+  } catch { return null; }
 }

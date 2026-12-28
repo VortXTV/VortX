@@ -1234,7 +1234,7 @@ enum TMDBClient {
         let profileURL: String?
     }
 
-    struct CreditsResult: Hashable { let cast: [CastMember]; let overview: String? }
+    struct CreditsResult: Hashable { let cast: [CastMember]; let overview: String?; let tmdbID: Int }
 
     /// Full cast with character names + headshots, resolved from an IMDb id through the SAME keyless
     /// edge path every other call uses (no user key required). Series use aggregate_credits so recurring
@@ -1246,25 +1246,33 @@ enum TMDBClient {
         let key = ApiKeys.effectiveTMDBKey()
         let media = (type == "series") ? "tv" : "movie"
         guard let found = await get("/find/\(imdbID)?external_source=imdb_id&api_key=\(key)"),
-              let first = (found[media == "tv" ? "tv_results" : "movie_results"] as? [[String: Any]])?.first,
-              let tmdbID = first["id"] as? Int else { return nil }
+              let candidates = found[media == "tv" ? "tv_results" : "movie_results"] as? [[String: Any]],
+              candidates.count == 1, let first = candidates.first,
+              first["media_type"] == nil || first["media_type"] as? String == media,
+              let tmdbID = HomeProjection.providerID(first["id"]) else { return nil }
         let overview = (first["overview"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         let path = media == "tv" ? "/tv/\(tmdbID)/aggregate_credits?api_key=\(key)"
                                  : "/movie/\(tmdbID)/credits?api_key=\(key)"
         guard let payload = await get(path), let cast = payload["cast"] as? [[String: Any]] else {
-            return overview == nil ? nil : CreditsResult(cast: [], overview: overview)
+            return overview == nil ? nil : CreditsResult(cast: [], overview: overview, tmdbID: tmdbID)
         }
-        let members: [CastMember] = cast.compactMap { entry in
-            guard let name = entry["name"] as? String, !name.isEmpty else { return nil }
+        guard payload["id"] == nil || HomeProjection.providerID(payload["id"]) == tmdbID,
+              payload["media_type"] == nil || payload["media_type"] as? String == media else { return nil }
+        let members: [CastMember] = cast.enumerated().compactMap { index, entry in
+            guard let name = entry["name"] as? String, !name.isEmpty,
+                  entry["job"] == nil || ["actor", "acting"].contains((entry["job"] as? String)?.lowercased() ?? ""),
+                  entry["department"] == nil || (entry["department"] as? String)?.lowercased() == "acting"
+            else { return nil }
             // Movies carry `character`; TV aggregate credits carry `roles: [{ character }]`.
             let character = (entry["character"] as? String)
                 ?? ((entry["roles"] as? [[String: Any]])?.first?["character"] as? String)
             let profile = (entry["profile_path"] as? String).map { "https://image.tmdb.org/t/p/w185\($0)" }
-            return CastMember(id: entry["id"] as? Int ?? name.hashValue, name: name,
+            // A missing ID must never look like a real person or open their page.
+            return CastMember(id: HomeProjection.providerID(entry["id"]) ?? -1 - index, name: name,
                               character: character.flatMap { $0.isEmpty ? nil : $0 },
                               profileURL: profile)
         }
-        return CreditsResult(cast: members, overview: overview)
+        return CreditsResult(cast: members, overview: overview, tmdbID: tmdbID)
     }
 
     // MARK: - Franchise / collection (belongs_to_collection -> collection parts)

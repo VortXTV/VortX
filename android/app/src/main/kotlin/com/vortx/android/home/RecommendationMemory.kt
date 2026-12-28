@@ -69,18 +69,32 @@ internal class RecommendationOwner private constructor(
     }
 }
 
+private val movieDatabaseId = Regex("tmdb:(?:(movie|tv|series):)?([1-9][0-9]{0,11})")
+
+/** Only equivalent public spellings participate in exclusions. Never rewrite the provider's actual route. */
+internal fun MetaItem.recommendationIds(): List<String> {
+    if (id.length > 32 || type != MediaType.MOVIE && type != MediaType.SERIES) return listOf(id)
+    val imdb = com.vortx.android.sources.CanonicalContentIdentity.imdb(id.removePrefix("imdb:"))
+    if (imdb != null) return listOf(imdb, "imdb:$imdb")
+    val match = movieDatabaseId.matchEntire(id) ?: return listOf(id)
+    val value = match.groupValues[2]
+    val keys = if (type == MediaType.MOVIE) listOf("tmdb:$value", "tmdb:movie:$value")
+        else listOf("tmdb:$value", "tmdb:tv:$value", "tmdb:series:$value")
+    return if (id in keys) keys else listOf(id)
+}
+
 /** Keep a human label only. Never persist provider IDs, artwork, metadata or playback handles. */
 internal data class HiddenRecommendation(val key: String, val type: MediaType, val name: String?, val year: String?) {
     companion object {
         private val yearPattern = Regex("[0-9]{4}")
         private val keyPattern = Regex("[0-9a-f]{64}")
 
-        fun key(item: MetaItem): String? {
+        fun key(item: MetaItem, id: String = item.id): String? {
             if (item.type != MediaType.MOVIE && item.type != MediaType.SERIES || item.id.isBlank() ||
                 item.id.length > 4096 || item.inferredEditorialType || item.serverTitleOnly ||
                 item.id.toByteArray().decodeToString() != item.id) return null
-            // Provider IDs are opaque. Never lowercase, split, infer an alias or use the display name.
-            return digest(item.type.id, item.id)
+            // Never lowercase, split opaque IDs or use the display name.
+            return digest(item.type.id, id)
         }
 
         fun from(item: MetaItem): HiddenRecommendation? {
@@ -113,7 +127,9 @@ internal class RecommendationSnapshot(
 ) {
     private val hidden = entries.mapTo(hashSetOf()) { it.key }
     fun related(items: List<MetaItem>): List<MetaItem> =
-        if (hidden.isEmpty()) items else items.filterNot { HiddenRecommendation.key(it) in hidden }
+        if (hidden.isEmpty()) items else items.filterNot { item ->
+            item.recommendationIds().any { HiddenRecommendation.key(item, it) in hidden }
+        }
 
     fun home(rows: List<Catalog>): List<Catalog> {
         if (hidden.isEmpty()) return rows

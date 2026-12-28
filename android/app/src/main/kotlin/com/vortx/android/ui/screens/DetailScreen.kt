@@ -385,6 +385,8 @@ fun DetailScreen(
     // out of DetailViewModel (the media-servers wave owns those): a tapped cast tile opens the Person
     // page ([personTarget]); a Person-page filmography tile opens that title's own detail ([titleTarget]).
     // Both are plain overlay state on this screen, so no top-level route is added and neither wave collides.
+    val detailListState = rememberLazyListState()
+    val castMount = remember(viewModel) { com.vortx.android.player.PlaybackOwnerEpoch.capture() }
     var personTarget by remember { mutableStateOf<PersonSeed?>(null) }
     var titleTarget by remember { mutableStateOf<MetaItem?>(null) }
     fun openNested(item: MetaItem) {
@@ -494,7 +496,9 @@ fun DetailScreen(
     }
     val castImdbId = loadedMeta?.data?.id
     val castType = loadedMeta?.data?.type
-    var castMembers by remember(castImdbId, castType) { mutableStateOf<List<CastMember>>(emptyList()) }
+    var credits by remember(viewModel, castImdbId, castType) { mutableStateOf<com.vortx.android.person.CastCredits?>(null) }
+    val castMembers = credits?.members.orEmpty()
+    val castMatches = com.vortx.android.ui.components.rememberCastMatches(viewModel, loadedMeta?.data, credits, castMount)
     var fallbackOverview by remember(castImdbId, castType) { mutableStateOf<String?>(null) }
     // Title language chips ("Also available in"): the languages this title's sources, the files played on this
     // device and the community say it comes in. Display only; Apple's iPhone row, placed after the credits.
@@ -506,10 +510,9 @@ fun DetailScreen(
         limit = TITLE_LANGUAGE_CHIPS_PHONE_LIMIT,
     )
     val hasDescription = !loadedMeta?.data?.description.isNullOrBlank()
-    LaunchedEffect(castImdbId, castType) {
-        castMembers = emptyList()
+    LaunchedEffect(viewModel, castImdbId, castType) {
         if (castImdbId != null && castImdbId.startsWith("tt") && castType != null) {
-            castMembers = TMDBPersonClient.credits(castImdbId, castType)
+            credits = TMDBPersonClient.credits(castImdbId, castType)
         }
     }
     // DET synopsis fallback: reach for TMDB's overview only when the engine meta carries no description.
@@ -720,7 +723,6 @@ fun DetailScreen(
 
     val resolving = playback is Playback.Resolving
     var sourcesOpen by remember(viewModel) { mutableStateOf(viewModel.choosingDownloadSource) }
-    val detailListState = rememberLazyListState()
     val scrolledSources by remember(detailListState) {
         androidx.compose.runtime.derivedStateOf {
             detailListState.layoutInfo.visibleItemsInfo.firstOrNull { it.key == "detail-source-controls" }
@@ -748,7 +750,8 @@ fun DetailScreen(
         (if (currentDetail?.description?.takeIf(String::isNotBlank) != null || fallbackOverview != null) 1 else 0) +
         (if (watchAvail != null && currentDetail != null && !isLiveType(currentDetail.type)) 1 else 0) +
         (if (currentDetail != null && (currentDetail.cast.isNotEmpty() || castMembers.isNotEmpty() || currentDetail.directors.isNotEmpty() || currentDetail.writers.isNotEmpty())) 1 else 0) +
-        (if (titleLanguageChips.isNotEmpty()) 1 else 0)
+        (if (titleLanguageChips.isNotEmpty()) 1 else 0) +
+        (if (castMatches != null) 1 else 0)
     LaunchedEffect(viewModel, currentDetail?.id) {
         if (currentDetail != null && viewModel.choosingDownloadSource && sourcesOpen && viewModel.isRouteAdmissionCurrent())
             detailListState.requestScrollToItem(2 + detailFacts)
@@ -925,6 +928,8 @@ fun DetailScreen(
                             beginUnqueuedPlayback { viewModel.playTrailer() }
                         },
                     )
+                    com.vortx.android.ui.components.MoviePlayDetail(m.data, viewModel,
+                        Modifier.padding(horizontal = VortXTheme.spacing.edge, vertical = VortXTheme.spacing.sm))
                     viewModel.bestSource()?.let(torrentLabel)?.let { route ->
                         Text(route, style = VortXTheme.type.label, modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge))
                     }
@@ -1108,6 +1113,21 @@ fun DetailScreen(
                             chips = titleLanguageChips,
                             tv = false,
                             horizontalPadding = VortXTheme.spacing.edge,
+                        )
+                    }
+                }
+                castMatches?.let { shelf ->
+                    item(key = "cast-matches") {
+                        com.vortx.android.ui.components.CastMatchShelf(
+                            shelf.page, tv = false, onHide = shelf.edits::hide,
+                            onOpen = { item ->
+                                if (onQueueInteraction() && shelf.admits(item)) {
+                                    relatedLookupJob?.cancel()
+                                    relatedLookupFence.invalidate()
+                                    viewModel.clearRandomEpisodePick()
+                                    openNested(item)
+                                }
+                            },
                         )
                     }
                 }

@@ -1,4 +1,6 @@
 import { hasArchive, displayStream } from "./archiveSource";
+import { castEvidence } from "./castMatches";
+import { familySource, recommendationFacts, recommendationIndex } from "./familyPicker";
 import type {
   Addon,
   AddonCatalogDef,
@@ -426,7 +428,8 @@ function catalogCards(list: unknown): MetaItem[] {
 
 /** A provider cursor belongs to one catalogue selection, including its query. The protocol counts
  * raw entries, while end detection counts distinct typed titles, before any local visibility filter. */
-export function catalogPages(ref: CatalogRef, query?: string, options?: { genre?: string; privateCatalog?: boolean; include?: (card: MetaItem) => boolean; retainDuplicate?: (card: MetaItem) => boolean }) {
+export function catalogPages(ref: CatalogRef, query?: string, options?: { genre?: string; privateCatalog?: boolean; include?: (card: MetaItem) => boolean; retainDuplicate?: (card: MetaItem) => boolean;
+  observePage?: (rows: readonly unknown[]) => void }) {
   const { genre, retainDuplicate } = options ?? {};
   const { transportUrl, manifest: { id: manifestID } } = ref.addon;
   const { type, id } = ref.def;
@@ -455,6 +458,8 @@ export function catalogPages(ref: CatalogRef, query?: string, options?: { genre?
         if (!current()) return null;
         if (!Array.isArray(data?.metas)) throw new ProviderError("Invalid catalogue");
         const cards = catalogCards(data.metas);
+        // Even a malformed repeat with no display name can withdraw a previously accepted card.
+        options?.observePage?.(data.metas);
         if (data.metas.length && !cards.length) throw new ProviderError("Invalid catalogue");
         const fresh = distinctTitles(cards, seen);
         issue = "";
@@ -502,45 +507,79 @@ export async function fetchCatalog(ref: CatalogRef, skip = 0, current = () => tr
 type RecommendationSources = Required<MetadataRead> & { visible?: (ref: CatalogRef) => boolean };
 
 /** Only an enabled catalogue explicitly declaring genre may receive a recommendation request. */
-function genreSource(addons: Addon[], type: string, { owner, visible }: RecommendationSources, genre?: string) {
+function genreSource(addons: Addon[], type: string, { owner, visible }: Pick<RecommendationSources, "owner" | "visible">, genre?: string) {
   if (type !== "movie" && type !== "series") return;
   for (const addon of addons) {
-    if (!admitsPublicCatalog(addon) || !owner(addon.transportUrl)) continue;
+    if (!admitsPublicCatalog(addon) || !owner(addon.transportUrl) || !familySource(addon.manifest)) continue;
     for (const def of addon.manifest.catalogs ?? []) {
       const ref = { addon, def };
       // Background reads require an advertised option, not just a legacy required field.
       if (def.type !== type || !catalogText(def.id) || !acceptsValue(def, "genre", genre) ||
-          !supportsCatalogGenre(ref, genre) || (visible && !visible(ref))) continue;
+          !supportsCatalogGenre(ref, genre) || !familySource(def) || (visible && !visible(ref))) continue;
       return ref;
     }
   }
 }
 
-export type RecommendationRead = RecommendationSources & { current(): boolean };
+export type RecommendationPage = { current(): boolean; aliases(id: string): string[] };
+export type RecommendationRead = RecommendationSources & {
+  current(): boolean;
+  admitted?: (page: RecommendationPage) => void;
+};
 
 export async function fetchSimilar(meta: MetaItem, addons: Addon[], request: RecommendationRead): Promise<MetaItem[]> {
   const genre = meta.genres?.[0]?.trim();
   if (!genre || genre.length > 128 || request.signal.aborted || !request.current()) return [];
   try {
+    const seed = recommendationFacts(meta);
+    if (!seed) return [];
     const ref = genreSource(addons, meta.type, request, genre);
     if (!ref) return [];
-    const transport = ref.addon.transportUrl;
+    const { owner, visible } = request;
+    const { transportUrl: transport, manifest: { id: manifest } } = ref.addon;
+    const type = meta.type;
     const url = catalogUrl(ref, { genre });
-    const current = () => !request.signal.aborted && request.current() && request.owner(transport) &&
-      ref.addon.transportUrl === transport && catalogUrl(ref, { genre }) === url &&
-      genreSource([ref.addon], meta.type, request, genre)?.def === ref.def;
+    // A cast hop may outlive the initiating Detail page, never the exact genre source or grant.
+    const source = () => ref.addon.transportUrl === transport && ref.addon.manifest.id === manifest &&
+      owner(transport) && catalogUrl(ref, { genre }) === url &&
+      genreSource([ref.addon], type, { owner, visible }, genre)?.def === ref.def;
+    const current = () => !request.signal.aborted && request.current() && source();
     if (!current()) return [];
     const data = await boundedJson(url, 2 * 1024 * 1024, request.signal) as CatalogResponse;
     if (!current()) return [];
+    const rows = Array.isArray(data.metas) ? data.metas : [];
+    if (rows.length > 1024) return [];
+    const index = recommendationIndex();
+    index.observe(meta, seed);
+    let withheld = 0;
+    // Read every identity before the 18-card limit. Even an unflagged duplicate or a row
+    // without credits may bridge an earlier title to a later veto or a hidden video ID.
+    for (const row of rows) {
+      if (row?.type !== type || !catalogText(row.id) || row.id.length > 256) continue;
+      const facts = recommendationFacts(row);
+      if (!facts && ++withheld > 64) return [];
+      index.observe(row, facts);
+    }
+    const initial = index.group(meta.id)!;
+    if (initial.blocked) return [];
     const seen = new Set([meta.id]);
     const results: MetaItem[] = [];
-    for (const row of validMetas(data.metas)) {
-      const item = detailMeta(row, meta.type, row.id);
-      if (!item || !item.id.trim() || seen.has(item.id)) continue;
-      seen.add(item.id);
-      results.push(item);
-      if (results.length === 18) break;
+    const ids = new Map([[meta.id, [...initial.ids]]]);
+    for (const row of validMetas(rows)) {
+      if (row.type !== type || seen.has(row.id)) continue;
+      const group = index.group(row.id);
+      if (!group) continue;
+      seen.add(row.id);
+      if (!group.blocked && group !== initial) {
+        const item = detailMeta(row, type, row.id, ref.addon);
+        if (item) {
+          results.push(item);
+          ids.set(item.id, [...group.ids]);
+        }
+      }
+      if (seen.size === 19) break;
     }
+    request.admitted?.({ current: source, aliases: id => ids.get(id) ?? [] });
     return results;
   } catch {
     return [];
@@ -704,8 +743,9 @@ function creditText(raw: unknown): string | undefined {
   return value;
 }
 
-// Read only display text from this provider. IDs, actions and profile URLs are not credit fields.
-function detailCredits(meta: MetaItem): NonNullable<MetaItem["detailCredits"]> {
+// Display text and cast identity remain separate. Never follow an action or profile URL.
+function detailCredits(meta: MetaItem, provider?: Addon): NonNullable<MetaItem["detailCredits"]> {
+  const evidence = castEvidence(provider);
   const fields = meta as unknown as Record<string, unknown>;
   const links = Array.isArray(meta.links) ? meta.links.slice(0, 256) : [];
   function people(...keys: string[]) {
@@ -713,7 +753,9 @@ function detailCredits(meta: MetaItem): NonNullable<MetaItem["detailCredits"]> {
     function add(raw: unknown) {
       const row = raw && typeof raw === "object" && !Array.isArray(raw) ? raw as Record<string, unknown> : undefined;
       const name = creditText(row ? row.name : raw);
-      if (!name || (names.size >= 64 && !names.has(name)) || names.get(name)?.character) return;
+      if (!name || (names.size >= 64 && !names.has(name))) return;
+      if (keys[0] === "cast") evidence.add(name, row);
+      if (names.get(name)?.character) return;
       const first = Array.isArray(row?.roles) ? row.roles[0] : undefined;
       const character = creditText(row?.character) ?? creditText(row?.role) ?? creditText(first?.character);
       names.set(name, character ? { name, character } : { name });
@@ -728,21 +770,23 @@ function detailCredits(meta: MetaItem): NonNullable<MetaItem["detailCredits"]> {
     }
     return [...names.values()];
   }
-  return {
+  const credits = {
     cast: people("cast", "actors", "actor"),
     directors: people("director", "directors").map(person => person.name),
     writers: people("writer", "writers").map(person => person.name),
   };
+  evidence.attach(credits);
+  return credits;
 }
 
-export function detailMeta(meta: MetaItem, type: string, id: string): MetaItem | null {
+export function detailMeta(meta: MetaItem, type: string, id: string, provider?: Addon): MetaItem | null {
   if (meta.type !== type || meta.id !== id || typeof meta.name !== "string" || !meta.name.trim()) return null;
   const item = { ...meta };
   for (const key of ["poster", "background", "logo", "description", "releaseInfo", "imdbRating", "runtime"] as const) {
     if (typeof item[key] !== "string") delete item[key];
   }
   item.genres = Array.isArray(meta.genres) ? meta.genres.filter(g => typeof g === "string") : [];
-  item.detailCredits = detailCredits(meta);
+  item.detailCredits = detailCredits(meta, provider);
   for (const key of creditFields) Reflect.deleteProperty(item, key);
   item.links = Array.isArray(meta.links) ? meta.links.filter(l => typeof l?.name === "string" &&
     typeof l.category === "string" && !creditFields.includes(l.category.toLowerCase())) : [];
@@ -774,7 +818,7 @@ export async function fetchMeta(addons: Addon[], type: string, id: string, detai
       if (!current()) return null;
       if (!data?.meta) continue;
       if (!detail) return data.meta;
-      const meta = detailMeta(data.meta, type, id);
+      const meta = detailMeta(data.meta, type, id, addon);
       if (!meta) continue;
       if (type === "series") detail.remaining?.(candidates.slice(index + 1));
       return meta;

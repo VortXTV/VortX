@@ -2,7 +2,7 @@ package com.vortx.android.ui.randompick
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material3.Text
@@ -11,7 +11,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -35,8 +34,8 @@ internal fun HomeSurpriseControl(
     val pick = { unavailable = !onPick() }
     Column(modifier, verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
         if (tv) {
-            Row(horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
-                verticalAlignment = Alignment.CenterVertically) {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
+                verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs)) {
                 TvFilterChip(label = label, selected = false, leadingIcon = Icons.Default.Shuffle, onClick = pick)
                 tvAction?.invoke()
             }

@@ -218,6 +218,7 @@ data class MetaItem(
     @Transient internal val liveScheduleDisabled: Boolean = false,
     /** Full release value from this catalogue preview only. Never infer a date from the display year. */
     @Transient internal val previewRelease: String? = null,
+    @Transient internal val groupPreview: com.vortx.android.home.GroupPreview? = null,
 ) {
     /// The formatted "resume 1:03" affordance for a Continue Watching card, or null when there is
     /// nothing to resume (mirrors Apple `CoreCWItem.resumeSeconds` -> `resumeTimecode`).

@@ -277,6 +277,7 @@ fun PosterRail(
                             },
                             // Continue Watching items carry a watched fraction; the card draws its accent
                             // progress track for them (null on plain catalog items = no track).
+                            moviePlayItem = item.takeUnless { continueWatching },
                             progress = item.progress,
                             watched = item.watched || watch?.board?.dimmed(releaseDay?.source(item) ?: catalog, item) == true,
                             menuItem = item.takeIf { menu != PosterCardMenu.NONE },

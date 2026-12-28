@@ -789,7 +789,7 @@ export function openWatchHistory(id: string, binding?: string, mounted: () => bo
     }
     return { entries, skipped: native?.skipped ?? 0, retired: native?.retired ?? new Map<string, number>(),
       canonical: native?.canonical };
-  }, mounted);
+  }, mounted, () => profileStore.movieCountSlot(id));
 }
 
 /** Reuse the history viewer gate without parsing or promoting imported files. */
@@ -998,8 +998,33 @@ export function cwResumeId(titleId: string): string | null {
 export interface ProgressSyncHint { entry?: CWEntry; removal?: CWTombstone; scope: string; binding?: string }
 let cwSyncPusher: ((hint?: ProgressSyncHint) => void) | null = null;
 let progressAdmission: (() => (() => boolean)) | null = null;
-export function captureProgressAdmission(): () => boolean {
-  return progressAdmission?.() ?? (() => true);
+/** An opted-in movie play keeps the exact viewer and consent from before playback.
+ *  Import, clear, off/on and viewer changes cannot confer credit at the end. */
+export function captureProgressAdmission(item?: { id: string; type: string; resumeId?: string }):
+  (() => boolean) & { movieEnd?: () => void } {
+  const admitted = progressAdmission?.() ?? (() => true);
+  if (item?.type !== "movie" || (item.resumeId ?? item.id) !== item.id) return admitted;
+  try {
+    const id = item.id;
+    const selected = sourcePreferenceProfile(sessionOwner().session?.account.id);
+    if (!selected || !admitted()) return admitted;
+    const archive = openWatchHistory(selected.id, selected.binding);
+    const original = archive?.movieCounts();
+    if (!archive || !original?.on) return admitted;
+    let ended = false;
+    return Object.assign(() => admitted(), {
+      movieEnd() {
+        if (ended) return;
+        ended = true;
+        try {
+          if (!admitted() || !original.current() || item.id !== id || item.type !== "movie" ||
+              (item.resumeId ?? id) !== id) return;
+          const live = archive.movieCounts();
+          if (live?.on && live.grant === original.grant && admitted()) live.finish(id);
+        } catch { /* Losing optional local counts must not interrupt playback. */ }
+      },
+    });
+  } catch { return admitted; }
 }
 export function registerCwSyncPusher(fn: ((hint?: ProgressSyncHint) => void) | null,
   admission: (() => (() => boolean)) | null = null): void {

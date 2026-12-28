@@ -16,6 +16,10 @@ export function historyPanel() {
         <button class="chip" data-history-record aria-pressed="false">Remember future completions on this device</button>
         <button class="chip chip-danger" data-history-clear>Clear local history</button>
       </div>
+      <div class="settings-actions" data-history-counts hidden>
+        <button type="button" class="chip" data-history-rewatches aria-pressed="false" aria-describedby="rewatch-help">Count and show movie rewatches</button>
+        <p class="settings-footer" id="rewatch-help">Count movies you watch at least 80% of and finish in one play on this device. See totals from the second play on posters and in Details. Imports stay separate. Turning this off deletes the counts.</p>
+      </div>
       <p class="settings-footer" role="status" data-history-status></p>
       <div class="settings-actions">
         <button class="chip selected" data-history-confirm hidden></button>
@@ -58,6 +62,8 @@ export function wireHistoryPanel(host: HTMLElement, id: string, binding?: string
   };
   const invalidate = () => {
     reset();
+    get("counts").hidden = true;
+    get("rewatches").setAttribute("aria-pressed", "false");
     buttons.forEach(button => { button.disabled = true; });
     status.textContent = "Watch history is unavailable. Check your profile and reopen Settings.";
   };
@@ -67,7 +73,13 @@ export function wireHistoryPanel(host: HTMLElement, id: string, binding?: string
     invalidate();
     return false;
   }
+  const counter = get("rewatches");
+  let counts: ReturnType<typeof archive.movieCounts>;
   const setRecording = () => {
+    counts = archive.movieCounts();
+    get("counts").hidden = !counts;
+    counter.setAttribute("aria-pressed", String(!!counts?.on));
+    counter.classList.toggle("selected", !!counts?.on);
     const on = archive.enabled();
     record.setAttribute("aria-pressed", String(on));
     record.classList.toggle("selected", on);
@@ -86,6 +98,9 @@ export function wireHistoryPanel(host: HTMLElement, id: string, binding?: string
   }
   window.addEventListener("storage", event => {
     if (event.key === null || event.key.startsWith("vortx.history.") || !current()) changed();
+    else if (event.key.endsWith(".rewatches")) {
+      try { setRecording(); } catch { invalidate(); }
+    }
   }, { signal: lifetime.signal });
 
   const warn = (skipped: number) => skipped ? " " + skipped + " unsupported records left out." : "";
@@ -178,7 +193,7 @@ export function wireHistoryPanel(host: HTMLElement, id: string, binding?: string
   get("clear").addEventListener("click", () => {
     if (!current()) return;
     reset();
-    ask("Delete this profile’s local history, including imports and watched marks, and stop remembering completions? Account history and Continue Watching stay unchanged.",
+    ask("Delete this profile’s local history, including imports, watched marks and movie counts, and stop remembering completions? Account history and Continue Watching stay unchanged.",
       "Delete local copy", archive.clear);
   });
   async function apply(action: () => Promise<void>) {
@@ -197,6 +212,15 @@ export function wireHistoryPanel(host: HTMLElement, id: string, binding?: string
       }
     }
   }
+  counter.addEventListener("click", () => {
+    if (!current() || !counts) return;
+    const enabled = !counts.on;
+    const saved = counts.setEnabled(enabled);
+    if (!current()) return;
+    try { setRecording(); } catch { return invalidate(); }
+    status.textContent = !saved ? "Could not save movie counts. Check this profile and device storage." :
+      enabled ? "Movie counts are on for this device." : "Movie counts deleted.";
+  });
   record.addEventListener("click", () => {
     if (!current()) return;
     const on = record.getAttribute("aria-pressed") === "true";

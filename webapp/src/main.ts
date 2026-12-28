@@ -355,6 +355,11 @@ function wireGlobalClicks(): void {
       return;
     }
     if (el("detail-host")?.classList.contains("active")) {
+      const cast = el("detail-host")?.querySelector<HTMLButtonElement>("[data-cast-return]");
+      if (cast) {
+        (el("detail-host")?.querySelector<HTMLButtonElement>('.trailer-overlay [data-action="close-trailer"]') ?? cast).click();
+        return;
+      }
       navigate({ name: el("detail-host")?.querySelector("[data-mix-return]") ? "library" : "home" });
     }
   });

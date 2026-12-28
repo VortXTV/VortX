@@ -69,7 +69,6 @@ import com.vortx.android.catalog.SimilarClient
 import com.vortx.android.catalog.WatchProvider
 import com.vortx.android.catalog.WatchProvidersClient
 import com.vortx.android.library.WatchlistStore
-import com.vortx.android.person.CastMember
 import com.vortx.android.person.PersonSeed
 import com.vortx.android.person.TMDBPersonClient
 import com.vortx.android.ratings.MdbListRatings
@@ -204,6 +203,7 @@ fun TvDetailScreen(
     focusWatchWhenReady: Boolean = false,
     partyRoom: com.vortx.android.party.WatchPartyRoom? = null,
     liveBackups: LiveBackupMenu? = null,
+    onOpenCastMatch: ((MetaItem, () -> Boolean) -> Unit)? = null,
 ) {
     DisposableEffect(viewModel, autoWatch, partyRoom) {
         viewModel.browsingMovie = !autoWatch
@@ -363,6 +363,7 @@ fun TvDetailScreen(
                 beginUnqueuedPlayback = beginUnqueuedPlayback,
                 beginPlaybackWithEngine = beginPlaybackWithEngine,
                 onOpenTitle = onOpenTitle,
+                onOpenCastMatch = onOpenCastMatch,
                 onManualAction = onAutoWatchCancelled,
                 onQueueInteraction = beginDetailInteraction,
                 downloads = if (onPlayDownloaded != null) downloads else emptyList(),
@@ -403,6 +404,7 @@ private fun TvDetailContent(
     beginUnqueuedPlayback: (() -> Unit) -> Unit,
     beginPlaybackWithEngine: (PlayerEngineRouter.Override, () -> Unit) -> Unit,
     onOpenTitle: (MetaItem) -> Unit,
+    onOpenCastMatch: ((MetaItem, () -> Boolean) -> Unit)?,
     onManualAction: () -> Boolean,
     onQueueInteraction: () -> Boolean,
     downloads: List<DownloadRecord>,
@@ -519,11 +521,13 @@ private fun TvDetailContent(
     // not the shared ViewModel -- the credits fetch is view-local on iOS/tvOS too). Credits come from VortX's
     // keyless, signed catalog edge, keyed off the meta's imdb id and reset per title.
     var personTarget by remember(detail.id) { mutableStateOf<PersonSeed?>(null) }
-    var castMembers by remember(detail.id, detail.type) { mutableStateOf<List<CastMember>>(emptyList()) }
-    LaunchedEffect(detail.id, detail.type) {
-        castMembers = emptyList()
+    val castMount = remember(viewModel) { com.vortx.android.player.PlaybackOwnerEpoch.capture() }
+    var credits by remember(viewModel, detail.id, detail.type) { mutableStateOf<com.vortx.android.person.CastCredits?>(null) }
+    val castMembers = credits?.members.orEmpty()
+    val castMatches = com.vortx.android.ui.components.rememberCastMatches(viewModel, detail, credits, castMount)
+    LaunchedEffect(viewModel, detail.id, detail.type) {
         if (detail.id.startsWith("tt")) {
-            castMembers = TMDBPersonClient.credits(detail.id, detail.type)
+            credits = TMDBPersonClient.credits(detail.id, detail.type)
         }
     }
 
@@ -636,6 +640,8 @@ private fun TvDetailContent(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.padding(top = VortXTheme.spacing.xs),
                 )
+                com.vortx.android.ui.components.MoviePlayDetail(detail, viewModel,
+                    Modifier.padding(top = VortXTheme.spacing.sm))
                 val metaLine = listOfNotNull(
                     detail.releaseInfo,
                     heroRatings?.imdb?.let { "★ ${RatingsFormat.imdb(it)}" },
@@ -1078,6 +1084,19 @@ private fun TvDetailContent(
                 castMembers = castMembers,
                 onPersonTap = { if (onQueueInteraction()) personTarget = it },
             )
+
+            if (castMatches != null && onOpenCastMatch != null) {
+                com.vortx.android.ui.components.CastMatchShelf(
+                    castMatches.page, tv = true, onHide = castMatches.edits::hide,
+                    onOpen = { item ->
+                        if (onQueueInteraction() && castMatches.admits(item)) {
+                            relatedLookupJob?.cancel()
+                            relatedLookupFence.invalidate()
+                            onOpenCastMatch(item, castMatches.page.current)
+                        }
+                    },
+                )
+            }
 
             // Where to Watch: legal region providers (TMDB, keyless edge). Gated off live content (no
             // providers) and an empty result, so it never leaves a blank band.

@@ -3270,6 +3270,7 @@ struct PlayerScreen: View {
     /// (source hop / demote / retry) keeps it unchanged, so the scrobble coordinator's once-latches survive
     /// and a completion recorded before the reload is never re-sent.
     @State private var playbackSessionID = UUID().uuidString
+    @State private var movieWatchSession = MovieWatchSession<PlayerLoadToken>()
 #if os(iOS)
     @State private var playbackIdleTimerOwner = UUID()
 #endif
@@ -5925,6 +5926,7 @@ struct PlayerScreen: View {
             // Mark watched if the 90% tick didn't already, then advance or finish.
             if !markedWatched, !effectivelyLive, let m = curMeta {
                 markedWatched = true
+                completeMovieWatch(m, owner: loadToken, duration: historyDuration)
                 core.markPlaybackWatched(m, target: playbackMutationTarget, sessionToken: playbackSessionID,
                                          allowEngineWrite: engineWritesOpen)
             }
@@ -6802,6 +6804,23 @@ struct PlayerScreen: View {
                      isLive: isLive, engine: engine)
     }
 
+    private func observeMovieWatch(_ meta: PlaybackMeta, event: PlayerTimePositionEvent, duration: Double) {
+        guard privatePlayback == nil, !isTrailer, !effectivelyLive, meta.type == "movie" else { return }
+        movieWatchSession.observe(meta, target: playbackMutationTarget, token: playbackSessionID,
+            owner: event.loadToken, seek: event.mpvSeekSettlement?.generation,
+            time: ProcessInfo.processInfo.systemUptime, position: event.seconds, duration: duration, rate: speed,
+            eligible: hasStartedPlaying && event.positionSettled && !scrubbing && !isPaused && !buffering
+                && assetSanityAttempt.isAccepted(owner: event.loadToken), store: .shared)
+    }
+
+    private func completeMovieWatch(_ meta: PlaybackMeta, owner: PlayerLoadToken?, duration: Double) {
+        guard privatePlayback == nil, !isTrailer, !effectivelyLive, !isEpisodePlaybackContext,
+              let owner, owner == committedLoadToken, owner == coordinator.player?.activeLoadToken,
+              assetSanityAttempt.isAccepted(owner: owner) else { return }
+        movieWatchSession.complete(meta, target: playbackMutationTarget, token: playbackSessionID,
+            owner: owner, duration: duration, time: ProcessInfo.processInfo.systemUptime, store: .shared)
+    }
+
     private func updateWatchedDwell(with event: PlayerTimePositionEvent) {
         guard !markedWatched, let m = curMeta, !skipTimingPending,
               !skipTimeline.holdsAdvance(at: event.seconds),
@@ -6812,6 +6831,7 @@ struct PlayerScreen: View {
             watchedDwell.reset()
             return
         }
+        observeMovieWatch(m, event: event, duration: historyDuration)
         let watched = watchedDwell.observe(
             context: .init(owner: event.loadToken, libraryID: m.libraryId, videoID: m.videoId,
                            episodeGeneration: episodeSwitchGeneration,
@@ -6825,6 +6845,7 @@ struct PlayerScreen: View {
         )
         if watched {
             markedWatched = true
+            completeMovieWatch(m, owner: event.loadToken, duration: historyDuration)
             core.markPlaybackWatched(m, target: playbackMutationTarget, sessionToken: playbackSessionID,
                                      allowEngineWrite: engineWritesOpen)
         }

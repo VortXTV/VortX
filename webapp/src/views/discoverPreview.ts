@@ -47,14 +47,7 @@ function summary(item: MetaItem): string {
 
 /** A title preview uses only existing catalogue text. The separate TV guide button can request one schedule. */
 export function showDiscoverPreview(trigger: HTMLElement, item: MetaItem, allowed: () => boolean, guide: string | null): void {
-  const slot = document.getElementById("discover-preview-slot");
-  if (dismiss || !slot || !trigger.isConnected || !allowed()) return;
-  const dialog = document.createElement("dialog");
-  dialog.id = "discover-preview";
-  dialog.setAttribute("role", "dialog");
-  dialog.setAttribute("aria-modal", "true");
-  dialog.setAttribute("aria-labelledby", "discover-preview-title");
-  dialog.innerHTML = `
+  showDiscoverDialog(trigger, allowed, `
     <div class="discover-preview-panel">
       ${guide ? `<h2 id="discover-preview-title">${escapeHtml(item.name)}</h2>` : summary(item)}
       <div class="discover-preview-actions">
@@ -64,10 +57,29 @@ export function showDiscoverPreview(trigger: HTMLElement, item: MetaItem, allowe
         : `<button type="button" class="btn-primary" data-preview="details">View details</button>`}
       </div>
       ${guide ? '<div class="discover-guide" role="status"></div>' : ""}
-    </div>`;
+    </div>`, (dialog, current, close, back) => {
+    dialog.querySelector<HTMLButtonElement>('[data-preview="details"]')?.addEventListener("click", () => {
+      const open = current();
+      close();
+      if (open) navigate({ name: "detail", type: item.type, id: item.id });
+    });
+    if (guide && current()) return mountGuide(dialog, guide, item, current, back);
+  });
+}
+
+/** Share Discover's focus scope, Back handling and ownership checks across its modal surfaces. */
+export function showDiscoverDialog(trigger: HTMLElement, allowed: () => boolean, html: string,
+  mount: (dialog: HTMLDialogElement, current: () => boolean, close: () => void, back: () => void) => void | (() => void)): void {
+  const slot = document.getElementById("discover-preview-slot");
+  if (dismiss || !slot || !trigger.isConnected || !allowed()) return;
+  const dialog = document.createElement("dialog");
+  dialog.id = "discover-preview";
+  dialog.setAttribute("role", "dialog");
+  dialog.setAttribute("aria-modal", "true");
+  dialog.setAttribute("aria-labelledby", "discover-preview-title");
+  dialog.innerHTML = html;
   const back = dialog.querySelector<HTMLButtonElement>('[data-preview="back"]')!;
-  const details = dialog.querySelector<HTMLButtonElement>('[data-preview="details"]');
-  let disposeGuide: (() => void) | undefined;
+  let disposePanel: void | (() => void);
   const retire = ["hashchange", "pagehide", "vortx:profile-changed", "vortx:addons-changed"];
   const current = () => dismiss === close && dialog.isConnected && trigger.isConnected && allowed();
   function checkAccess(): void {
@@ -84,7 +96,7 @@ export function showDiscoverPreview(trigger: HTMLElement, item: MetaItem, allowe
     window.removeEventListener("storage", checkAccess);
     for (const event of retire) window.removeEventListener(event, close);
     dialog.remove();
-    disposeGuide?.();
+    disposePanel?.();
   }
   function returnToGrid(): void {
     const restore = current();
@@ -98,6 +110,9 @@ export function showDiscoverPreview(trigger: HTMLElement, item: MetaItem, allowe
       ["Escape", "Backspace", "XF86Back", "GoBack", "BrowserBack"].includes(key);
     const activate = key === "Enter" || key === " ";
     if (!leave && !activate && !["Tab", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(key)) return;
+    // The TV layer already moves geometrically in this dialog. Use it for multi-row forms.
+    if (key?.startsWith("Arrow") && document.documentElement.classList.contains("tv") &&
+        dialog.querySelector(".family-picker") && current()) return;
     event.preventDefault();
     event.stopPropagation();
     if (leave || !current()) return returnToGrid();
@@ -113,11 +128,6 @@ export function showDiscoverPreview(trigger: HTMLElement, item: MetaItem, allowe
     controls[key === "Tab" ? (target + count) % count : Math.max(0, Math.min(target, count - 1))].focus();
   }
   back.addEventListener("click", returnToGrid);
-  details?.addEventListener("click", () => {
-    const open = current();
-    close();
-    if (open) navigate({ name: "detail", type: item.type, id: item.id });
-  });
   dialog.addEventListener("cancel", event => { event.preventDefault(); returnToGrid(); });
   dialog.addEventListener("click", event => { if (event.target === dialog) returnToGrid(); });
   dismiss = close;
@@ -128,5 +138,6 @@ export function showDiscoverPreview(trigger: HTMLElement, item: MetaItem, allowe
   window.addEventListener("storage", checkAccess);
   for (const event of retire) window.addEventListener(event, close);
   back.focus({ preventScroll: true });
-  if (guide && current()) disposeGuide = mountGuide(dialog, guide, item, current, returnToGrid);
+  if (current()) disposePanel = mount(dialog, current, close, returnToGrid);
+  else close();
 }

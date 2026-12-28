@@ -5,6 +5,7 @@ import { catalogRefs, catalogPages, type CatalogRef } from "../lib/addon";
 import { escapeHtml, httpUrl } from "../lib/dom";
 import { hashFor } from "../lib/router";
 import { isLiveType } from "../lib/liveGuide";
+import { bindFamilyPicker } from "./familyPicker";
 import { guideAddress } from "./discoverGuide";
 import { mountFeatured, posterCard, updatePageAction } from "./board";
 import { dismissDiscoverPreview, previewAccess, showDiscoverPreview } from "./discoverPreview";
@@ -63,6 +64,8 @@ export function disposeDiscover(): void {
   const previous = cat;
   cat = null;
   previous?.controller.abort();
+  const picker = document.getElementById("family-picker-slot");
+  if (picker) { picker.hidden = true; picker.textContent = ""; }
   dismissDiscoverPreview();
 }
 
@@ -96,6 +99,7 @@ export function renderDiscoverShell(host: HTMLElement, addons: Addon[], type: st
       <section class="featured" id="featured" aria-label="Featured" hidden></section>
       <div class="discover-head">
         <h1 class="page-title">Discover</h1>
+        <span id="family-picker-slot" hidden></span>
         <div class="type-switch" role="tablist" aria-label="Content type">${typeTabs}</div>
       </div>
       ${catChips ? `<div class="catalog-switch" aria-label="Catalogs">${catChips}</div>` : ""}
@@ -134,9 +138,11 @@ async function loadSelectedCatalog(): Promise<void> {
   const live = isLiveType(ref.def.type) && refs.filter(r => catalogKey(r) === curKey).length === 1
     ? addonOrder([ref.addon], "catalog") : null;
   const route = globalThis.location?.hash;
+  const canPreview = previewAccess(ref.addon.transportUrl);
+  const observePage = bindFamilyPicker(ref, () => cat?.token === token && cat.current() && canPreview());
   const state: CatState = {
-    ref, grid, pages: catalogPages(ref), token, controller: new AbortController(),
-    canPreview: previewAccess(ref.addon.transportUrl),
+    ref, grid, pages: catalogPages(ref, undefined, { observePage }), token, controller: new AbortController(),
+    canPreview,
     // The default Discover URL may render a different first available type. previewAccess
     // checks the original route independently, including changes before the next render.
     canGuide: () => !!live?.addons.includes(ref.addon) && live.current() && order.current() &&

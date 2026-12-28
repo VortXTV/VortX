@@ -386,6 +386,38 @@ struct CoreMeta: Decodable, Identifiable, Sendable {
     /// `links` instead, the same place CoreMetaItem (the full detail meta) reads them.
     let links: [CoreLink]?
 
+    /// Some catalogs attach facts directly as well as via links. Keep malformed evidence
+    /// distinct from absence without letting one optional field discard a page of titles.
+    struct PreviewFact<Value: Decodable & Sendable>: Decodable, Sendable {
+        let value: Value?
+        init(from decoder: Decoder) { value = try? decoder.singleValueContainer().decode(Value.self) }
+    }
+    var previewGenres: PreviewFact<[String]>?
+    var previewRuntime, previewDuration: PreviewFact<String>?
+    var previewRuntimeMinutesField, previewDurationMinutes: PreviewFact<Int>?
+    var previewCertification, previewAgeRating, previewContentRating: PreviewFact<String>?
+    var previewMPAA, previewMPAARating, previewRated: PreviewFact<String>?
+    var previewMaturityRating, previewMaturity, previewParentalRating: PreviewFact<String>?
+    var previewRestricted, previewIsRestricted, previewBlocked, previewIsReleased: PreviewFact<Bool>?
+    var previewScheduled, previewIsScheduled, previewUpcoming, previewUnreleased: PreviewFact<Bool>?
+    var previewYear, previewReleaseYear: ReleaseYear?
+    var previewReleaseDate, previewFirstAirDate: ReleaseStamp?
+
+    struct ReleaseYear: Decodable, Sendable {
+        let value: String?
+        init(from decoder: Decoder) {
+            let field = try? decoder.singleValueContainer()
+            let text = (try? field?.decode(String.self)) ?? (try? field?.decode(Int.self)).map(String.init)
+            value = text.flatMap { $0.utf8.count == 4 && $0.utf8.allSatisfy { (48...57).contains($0) } ? $0 : nil }
+        }
+    }
+    var previewAdult, previewIsAdult, previewNSFW, previewIsNSFW: PreviewFact<Bool>?
+    var previewSensitive, previewIsSensitive, previewHidden, previewIsHidden: PreviewFact<Bool>?
+    var previewDismissed, previewNotInterested, previewIsLive, previewRegionBlocked: PreviewFact<Bool>?
+    var previewPrivate, previewIsPrivate, previewLive: PreviewFact<Bool>?
+    var previewVisible, previewAvailable, previewRegionAvailable, previewAvailableInRegion: PreviewFact<Bool>?
+    var previewAllowedRegions, previewAvailableRegions, previewBlockedRegions: PreviewFact<[String]>?
+
     /// A sparse or malformed release field must never discard the rest of the catalogue.
     struct ReleaseStamp: Decodable, Sendable {
         let value: String?
@@ -400,10 +432,46 @@ struct CoreMeta: Decodable, Identifiable, Sendable {
     /// A malformed optional schedule hint must never hide a channel or opt it out of guide reads.
     struct ScheduleHints: Decodable, Sendable {
         let hasScheduledVideos: Bool?
-        private enum CodingKeys: String, CodingKey { case hasScheduledVideos }
+        let excludesGroupPicks: Bool
+        let certificates: [PreviewFact<String>]
+        let releaseStamps: [ReleaseStamp]
+        let years: [ReleaseYear]
+        let defaultVideoId: String?
+        let allowedRegions, availableRegions, blockedRegions: PreviewFact<[String]>?
+        private enum CodingKeys: String, CodingKey, CaseIterable {
+            case hasScheduledVideos, live, isLive, adult, isAdult, nsfw, isNSFW, sensitive, isSensitive
+            case hidden, isHidden, dismissed, notInterested, regionBlocked, isPrivate, `private`
+            case availableInRegion, regionAvailable, available, visible
+            case allowedRegions, availableRegions, blockedRegions
+            case restricted, isRestricted, blocked, isReleased
+            case certification, ageRating, contentRating, mpaa, mpaaRating, rated, maturityRating, maturity, parentalRating
+            case released, releaseDate, alternateDate = "release_date", firstAirDate, year, releaseYear, defaultVideoId
+            case scheduled, isScheduled, upcoming, unreleased
+        }
         init(from decoder: Decoder) {
             let hints = try? decoder.container(keyedBy: CodingKeys.self)
             hasScheduledVideos = try? hints?.decode(Bool.self, forKey: .hasScheduledVideos)
+            allowedRegions = try? hints?.decode(PreviewFact<[String]>.self, forKey: .allowedRegions)
+            availableRegions = try? hints?.decode(PreviewFact<[String]>.self, forKey: .availableRegions)
+            blockedRegions = try? hints?.decode(PreviewFact<[String]>.self, forKey: .blockedRegions)
+            let ratings: [CodingKeys] = [.certification, .ageRating, .contentRating, .mpaa, .mpaaRating, .rated,
+                                          .maturityRating, .maturity, .parentalRating]
+            certificates = ratings.compactMap { try? hints?.decode(PreviewFact<String>.self, forKey: $0) }
+            releaseStamps = [CodingKeys.released, .releaseDate, .alternateDate, .firstAirDate].compactMap {
+                try? hints?.decode(ReleaseStamp.self, forKey: $0)
+            }
+            years = [CodingKeys.year, .releaseYear].compactMap { try? hints?.decode(ReleaseYear.self, forKey: $0) }
+            defaultVideoId = try? hints?.decode(String.self, forKey: .defaultVideoId)
+            excludesGroupPicks = hints == nil || CodingKeys.allCases.contains { key in
+                guard let hints, hints.contains(key), !ratings.contains(key) else { return false }
+                switch key {
+                case .allowedRegions, .availableRegions, .blockedRegions, .released, .releaseDate, .alternateDate,
+                     .firstAirDate, .year, .releaseYear, .defaultVideoId: return false
+                case .availableInRegion, .regionAvailable, .available, .visible, .isReleased:
+                    return (try? hints.decode(Bool.self, forKey: key)) != true
+                default: return (try? hints.decode(Bool.self, forKey: key)) != false
+                }
+            }
         }
     }
     var behaviorHints: ScheduleHints?
@@ -432,10 +500,58 @@ struct CoreMeta: Decodable, Identifiable, Sendable {
     var channelNumber: ChannelNumber?
     var tvgChno: ChannelNumber?
     var providerNumbers: Set<Int> { Set([channelNumber?.value, tvgChno?.value].compactMap { $0 }) }
+
+    /// Catalogue credits are display names only. Never turn an add-on's IDs or links
+    /// into person routes. A malformed optional field must not discard the card.
+    struct PreviewCast: Decodable, Sendable {
+        let names: [String]
+        private enum Key: CodingKey { case name }
+        init(from decoder: Decoder) {
+            func name(_ row: Decoder) -> String? {
+                if let raw = try? row.singleValueContainer().decode(String.self) {
+                    return CoreMetaItem.Credit.text(raw)
+                }
+                guard CoreLink.acting(row), let fields = try? row.container(keyedBy: Key.self) else { return nil }
+                return CoreMetaItem.Credit.text(try? fields.decode(String.self, forKey: .name))
+            }
+            guard var list = try? decoder.unkeyedContainer() else {
+                names = name(decoder).map { [$0] } ?? []
+                return
+            }
+            var result: [String] = []
+            while list.currentIndex < 64, !list.isAtEnd, let row = try? list.superDecoder() {
+                if let person = name(row) { result.append(person) }
+            }
+            names = result
+        }
+    }
+    var castRows, actors, actor: PreviewCast?
+
     private enum CodingKeys: String, CodingKey {
         case id, type, name, poster, posterShape, logo, background, description, releaseInfo, links, channelNumber, behaviorHints
         case hasScheduledVideos, released, releaseDate
+        case castRows = "cast", actors, actor
         case tvgChno = "tvg-chno"
+        case previewGenres = "genres", previewRuntime = "runtime", previewDuration = "duration"
+        case previewCertification = "certification", previewAgeRating = "ageRating"
+        case previewContentRating = "contentRating", previewMPAA = "mpaa"
+        case previewAdult = "adult", previewIsAdult = "isAdult", previewNSFW = "nsfw"
+        case previewIsNSFW = "isNSFW", previewSensitive = "sensitive", previewIsSensitive = "isSensitive"
+        case previewHidden = "hidden", previewIsHidden = "isHidden"
+        case previewRuntimeMinutesField = "runtimeMinutes", previewDurationMinutes = "durationMinutes"
+        case previewMPAARating = "mpaaRating", previewRated = "rated"
+        case previewMaturityRating = "maturityRating", previewMaturity = "maturity", previewParentalRating = "parentalRating"
+        case previewRestricted = "restricted", previewIsRestricted = "isRestricted", previewBlocked = "blocked"
+        case previewIsReleased = "isReleased", previewScheduled = "scheduled", previewIsScheduled = "isScheduled"
+        case previewUpcoming = "upcoming", previewUnreleased = "unreleased"
+        case previewYear = "year", previewReleaseYear = "releaseYear"
+        case previewReleaseDate = "release_date", previewFirstAirDate = "firstAirDate"
+        case previewDismissed = "dismissed", previewNotInterested = "notInterested", previewIsLive = "isLive"
+        case previewPrivate = "private", previewIsPrivate = "isPrivate", previewLive = "live"
+        case previewVisible = "visible", previewAvailable = "available", previewRegionAvailable = "regionAvailable"
+        case previewRegionBlocked = "regionBlocked", previewAvailableInRegion = "availableInRegion"
+        case previewAllowedRegions = "allowedRegions", previewAvailableRegions = "availableRegions"
+        case previewBlockedRegions = "blockedRegions"
     }
 
     var imdbRating: String? {
@@ -1139,12 +1255,13 @@ struct CoreMetaItem: Decodable, Sendable {
         }
 
         private enum Key: CodingKey { case name, character, role, roles }
-        static func read(_ decoder: Decoder) -> Credit? {
+        static func read(_ decoder: Decoder, cast: Bool) -> Credit? {
             if let raw = try? decoder.singleValueContainer().decode(String.self) {
                 return text(raw).map { Credit(name: $0, character: nil) }
             }
             guard let row = try? decoder.container(keyedBy: Key.self),
                   let name = text(try? row.decode(String.self, forKey: .name)) else { return nil }
+            if cast, !CoreLink.acting(decoder) { return nil }
             var character = text(try? row.decode(String.self, forKey: .character))
                 ?? text(try? row.decode(String.self, forKey: .role))
             if character == nil, var roles = try? row.nestedUnkeyedContainer(forKey: .roles),
@@ -1158,13 +1275,14 @@ struct CoreMetaItem: Decodable, Sendable {
     private struct CreditRows: Decodable, Equatable, Sendable {
         let rows: [Credit]
         init(from decoder: Decoder) throws {
+            let cast = ["cast", "actors", "actor"].contains(decoder.codingPath.last?.stringValue ?? "")
             guard var list = try? decoder.unkeyedContainer() else {
-                rows = Credit.read(decoder).map { [$0] } ?? []
+                rows = Credit.read(decoder, cast: cast).map { [$0] } ?? []
                 return
             }
             var people: [Credit] = []
             while list.currentIndex < 128, !list.isAtEnd, let row = try? list.superDecoder() {
-                if let entry = Credit.read(row) { people.append(entry) }
+                if let entry = Credit.read(row, cast: cast) { people.append(entry) }
             }
             rows = people
         }
@@ -1310,6 +1428,34 @@ struct CoreLink: Decodable, Equatable, Sendable {
 
     let character: String?
     private enum CodingKeys: String, CodingKey { case name, category, url, character, role }
+
+    /// A performer can also direct or write. Prefer an explicit acting job on this title
+    /// over a biographical department, but never use a crew credit for a match.
+    fileprivate static func acting(_ decoder: Decoder) -> Bool {
+        enum Key: String, CodingKey {
+            case job, department, knownForDepartment, knownDepartment = "known_for_department"
+            case role, character, type, creditType, creditKind = "credit_type", isActor, isCrew, uncredited
+        }
+        guard let row = try? decoder.container(keyedBy: Key.self) else { return false }
+        func value(_ key: Key) -> String {
+            guard let raw = try? row.decode(String.self, forKey: key), raw.utf8.count <= 160 else { return "" }
+            return raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        }
+        guard !row.contains(.isActor) || (try? row.decode(Bool.self, forKey: .isActor)) == true,
+              !row.contains(.isCrew) || (try? row.decode(Bool.self, forKey: .isCrew)) == false,
+              !row.contains(.uncredited) || (try? row.decode(Bool.self, forKey: .uncredited)) == false else { return false }
+        let current = [Key.job, .department].filter(row.contains)
+        for key in current.isEmpty ? [Key.knownDepartment, .knownForDepartment].filter(row.contains) : current {
+            guard ["acting", "actor", "actress", "cast", "voice actor", "voice actress", "performer"].contains(value(key))
+            else { return false }
+        }
+        for key in [Key.role, .character, .type, .creditType, .creditKind] where row.contains(key) {
+            if ["director", "directing", "writer", "writing", "screenplay", "producer", "production", "executive producer",
+                "crew", "editor", "editing", "composer", "cinematographer", "uncredited"].contains(value(key)) { return false }
+        }
+        return true
+    }
+
     init(from decoder: Decoder) throws {
         // Add-on links are untrusted: a malformed row must not erase all otherwise-valid links.
         guard let c = try? decoder.container(keyedBy: CodingKeys.self) else {
@@ -1322,7 +1468,8 @@ struct CoreLink: Decodable, Equatable, Sendable {
         character = CoreMetaItem.Credit.text(try? c.decode(String.self, forKey: .character))
             ?? CoreMetaItem.Credit.text(try? c.decode(String.self, forKey: .role))
         name = (try? c.decode(String.self, forKey: .name)) ?? ""
-        category = (try? c.decode(String.self, forKey: .category)) ?? ""
+        let kind = (try? c.decode(String.self, forKey: .category)) ?? ""
+        category = ["actor", "actors", "cast"].contains(kind.lowercased()) && !Self.acting(decoder) ? "" : kind
         url = try? c.decode(String.self, forKey: .url)
     }
 }

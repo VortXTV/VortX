@@ -236,6 +236,7 @@ fun PlayerScreen(
     /// Live position/duration (ms) callback for progress writeback. The host wires it to the engine so
     /// Continue Watching updates; a no-op by default keeps the screen usable in isolation.
     onProgress: (PlayerProgressSnapshot) -> Unit = {},
+    onMoviePresentation: ((Any, PlayerState?) -> Unit)? = null,
     /** Fired once only after this screen's final decoder and every bound playback lease are released. */
     onResourcesReleased: () -> Unit = {},
     /// Called when the source fails unrecoverably: the host returns to the ranked source list. Defaults
@@ -3458,6 +3459,16 @@ fun PlayerScreen(
             onDispose { progressTimeline.exit(engine.state.value, currentPlayable) }
         }
 
+        if (onMoviePresentation != null && currentPlayable.privateSession == null && playable.privateSession == null) {
+            val source = remember(playbackSessionKey, engine) { Any() }
+            SideEffect {
+                val mounted = !castOwned && !playerExitRequested && !sourceSwitchState.isSwitching &&
+                    !awaitingQuality && !stallError && !runtimeMismatch && !knownAudioMismatch && !qualityMismatch &&
+                    originalPlaybackOwner?.isActive == true && currentPlayable.playbackContext == playable.playbackContext &&
+                    playbackSessionKey.ownsPlaybackReceipt(sourceSwitchState.sessionKey, engineHolder.get() === engine)
+                onMoviePresentation(source, playerState.takeIf { mounted })
+            }
+        }
         PlaybackScrobbleEffect(playbackSessionKey, currentPlayable, playerState, progressTimeline, trackViewer,
             awaitingQuality || runtimeMismatch || knownAudioMismatch || qualityMismatch)
     }

@@ -13,7 +13,7 @@ function productionFunction(path, start, end, name, extras = {}) {
   const bindings = { ...dom, ...extras };
   return Function(...Object.keys(bindings), js + `;return ${name};`)(...Object.values(bindings));
 }
-const detailShell = productionFunction("../views/detail.ts", "function detailShell(", "/** The title block:", "detailShell");
+const detailShell = productionFunction("../views/detail.ts", "function detailShell(", "/** The title block:", "detailShell", { castBack: () => "" });
 const featuredHero = productionFunction("../views/board.ts", "function featuredHero(", "/** ★ imdb", "featuredHero",
   { hashFor: () => "#/detail/movie/fixture", icon: () => "", featuredMeta: () => "" });
 const decodeHTML = (text) => text.replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");

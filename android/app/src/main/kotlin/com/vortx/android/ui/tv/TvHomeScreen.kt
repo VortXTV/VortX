@@ -194,6 +194,11 @@ fun TvHomeScreen(
                             modifier = homeModifier,
                             forYouShowInvite = forYouUi.showInvite,
                             onTuneForYou = { openInterests(false) },
+                            groupAction = { rows ->
+                                com.vortx.android.ui.components.HomePickTogether(
+                                    viewModel, s.data, rows, genres, onItem, tv = true,
+                                )
+                            },
                             onSurprise = { viewModel.pickHomeSurprise(recommendations?.snapshot)?.let { onItem(it); true } ?: false },
                             partyRoom = partyRoom,
                         )
@@ -211,6 +216,7 @@ internal fun TvHomeQuickActions(
     onImportedCollections: (() -> Unit)? = null,
     onItem: ((MetaItem) -> Unit)? = null,
     onLayoutFocused: () -> Unit = {},
+    groupAction: (@Composable () -> Unit)? = null,
     onSurprise: () -> Boolean,
 ) {
     com.vortx.android.ui.randompick.HomeSurpriseControl(
@@ -218,6 +224,7 @@ internal fun TvHomeQuickActions(
         tv = true,
         modifier = Modifier.padding(horizontal = TvDimens.edge),
         tvAction = {
+            groupAction?.invoke()
             if (partyRoom != null) TvWatchPartyAction(partyRoom)
             HomeLayoutButton(true, onAddons, onImportedCollections,
                 Modifier.onFocusChanged { if (it.isFocused) onLayoutFocused() }, onItem = onItem)
@@ -248,6 +255,7 @@ private fun TvHomeContent(
     modifier: Modifier,
     forYouShowInvite: Boolean = false,
     onTuneForYou: () -> Unit = {},
+    groupAction: @Composable (List<HomeRowItem>) -> Unit,
     onSurprise: () -> Boolean = { false },
     partyRoom: WatchPartyRoom?,
 ) {
@@ -397,7 +405,7 @@ private fun TvHomeContent(
             trailerVisible = !releaseHero && browseCatalogId == null)
         // Outside the lazy rail list: existing row indices and D-pad focus recovery stay unchanged.
         TvHomeQuickActions(partyRoom, onAddons, onImportedCollections, onItem,
-            onLayoutFocused = { hasReceivedFocus = true }, onSurprise = onSurprise)
+            onLayoutFocused = { hasReceivedFocus = true }, groupAction = { groupAction(rows) }, onSurprise = onSurprise)
         if (catalogLayout == HomeCatalogLayout.WALL) {
             TvCatalogWall(
                 rows = rows,

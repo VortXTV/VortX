@@ -1,5 +1,6 @@
 package com.vortx.android.engine
 
+import com.vortx.android.home.withGroupEvidence
 import com.vortx.android.iptv.LiveGuidePolicy
 import com.vortx.android.model.AddonOrder
 import com.vortx.android.model.AuthState
@@ -87,12 +88,16 @@ internal object EngineState {
                 }
                 val content = page.readyArray("content") ?: continue
                 for (metaIdx in 0 until content.length()) {
-                    val item = content.optJSONObject(metaIdx)?.let { parseMetaPreview(it) } ?: continue
+                    val raw = content.optJSONObject(metaIdx) ?: continue
+                    val evidence = com.vortx.android.home.GroupPreview.from(raw)
+                    val item = parseMetaPreview(raw, evidence)
                     val first = indices.putIfAbsent(item.type to item.id, items.size)
                     if (first == null) items += item
-                    else if (item.liveScheduleDisabled && !items[first].liveScheduleDisabled) {
-                        // Keep the first preview, but respect an explicit opt-out on a later page.
-                        items[first] = items[first].copy(liveScheduleDisabled = true)
+                    else {
+                        // Keep the first display hints. A later page can revoke a limit or a live schedule.
+                        val merged = items[first].withGroupEvidence(item)
+                        items[first] = if (item.liveScheduleDisabled && !merged.liveScheduleDisabled)
+                            merged.copy(liveScheduleDisabled = true) else merged
                     }
                 }
             }
@@ -903,7 +908,10 @@ internal object EngineState {
     /// Mirrors Apple `CoreMeta`: `posterShape`/`logo`/`background` are top-level preview fields, while
     /// `imdbRating`/`genres` are read from `links` (the engine emits no top-level rating/genres for a
     /// preview -- category "imdb" carries the rating in its name, category "Genres" carries each genre).
-    private fun parseMetaPreview(obj: JSONObject): MetaItem = MetaItem(
+    private fun parseMetaPreview(
+        obj: JSONObject, groupPreview: com.vortx.android.home.GroupPreview? = null,
+    ): MetaItem = MetaItem(
+        groupPreview = groupPreview,
         liveScheduleDisabled = LiveTypes.contains(obj.optString("type")) && LiveGuidePolicy.scheduleDisabled(obj),
         providerNumbers = listOf(obj.opt("channelNumber"), obj.opt("tvg-chno")).mapNotNull { field ->
             when (field) {
@@ -1124,6 +1132,8 @@ internal object EngineState {
         val people = linkedMapOf<String, CastMember>()
         fun add(raw: Any?) {
             val row = raw as? JSONObject
+            if (row != null && "cast" in categories &&
+                !com.vortx.android.person.TMDBPersonClient.performance(row)) return
             val name = creditText(row?.opt("name") ?: raw) ?: return
             val prior = people[name]
             if (prior?.character != null || (prior == null && people.size >= 64)) return

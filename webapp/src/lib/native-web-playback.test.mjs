@@ -34,7 +34,8 @@ const tvMocks = {
   "./playerControls": "export const hidePlayerControls=()=>false;",
 };
 const nativeMocks = {
-  "./store": `export const captureProgressAdmission=()=>{const a=f.account;return ()=>a===f.account};
+  "./store": `export const captureProgressAdmission=item=>{const a=f.account;return Object.assign(()=>a===f.account,
+      {movieEnd:item?.type==="movie"?()=>f.movieEnds++:undefined})};
     export const recordProgress=(item,t,d,admitted)=>{if(admitted())f.recorded.push(item.resumeId)};
     export const cwPosition=()=>f.resume;`,
   "./settings": `export const getSettings=()=>({timeLabelMode:"total",showClock:false});
@@ -92,7 +93,7 @@ async function open(hash="#/watch/series/tt9?s=1&e=1") {
 async function setup(hash, legacy = false) {
   const f=fixture;
   Object.assign(f,{player:element(),detail:element(),profile:{id:"A",nativeBinding:"a"},account:1,token:0,
-    metadata:null,providers:[],backup:null,creates:[],commands:[],urls:[],starts:[],addresses:[],requests:[],web:[],recorded:[],resume:75,rows:async()=>rows(),
+    metadata:null,providers:[],backup:null,movieEnds:0,creates:[],commands:[],urls:[],starts:[],addresses:[],requests:[],web:[],recorded:[],resume:75,rows:async()=>rows(),
     progress:null,status:"playing",readStatus:null,delayed:null,failed:false,stopped:false,pause:null,manifest:null});
   f.player.id = "player";
   f.player.classList.add("hidden");
@@ -532,6 +533,35 @@ test("repeated rejected or malformed status replies show a recoverable warning w
   assert.deepEqual(f.recorded, []);
   assert.deepEqual(f.requests, ["tt9:1:1"]);
 });
+
+for (const playback of ["end only", "resumed tail", "rewind", "jump", "seek", "played"]) {
+  test("desktop movie count requires forward playback and confirmed EOF · " + playback, async t => {
+    const f = await setup("#/watch/movie/tt5");
+    let clock = 100;
+    t.mock.method(performance, "now", () => clock);
+    await press();
+    const report = seconds => f.progress({ payload: { sessionId: "1", positionMs: seconds * 1000, durationMs: 100000 } });
+    if (playback !== "end only") {
+      const run = (start, end) => {
+        for (let i = start; i <= end; i += 5) { report(i); clock += 5000; }
+      };
+      if (playback === "resumed tail") run(88, 93);
+      else if (playback === "rewind") { run(48, 93); run(48, 93); }
+      else if (playback === "jump") { run(3, 8); run(88, 93); }
+      else run(3, 93);
+      if (playback === "seek") {
+        f.player.onclick({ target: f.player.querySelector('[data-native-action="fwd10"]') });
+        await flush();
+      }
+    }
+    clock += 5000;
+    report(98);
+    assert.equal(f.movieEnds, 0, "progress alone is never a play");
+    f.readStatus = () => eof();
+    await pollStatus();
+    assert.equal(f.movieEnds, Number(playback === "played"));
+  });
+}
 
 test("the shell must confirm this file before a near-end report can finish it", async () => {
   const f = await setup();

@@ -81,6 +81,12 @@ enum DevicePlaybackMemory {
     static func suppressHousekeeping(_ writes: @escaping @MainActor () -> Void) { writes() }
 }
 
+@MainActor final class MovieWatchCounts {
+    static let shared = MovieWatchCounts()
+    func reconcile(retaining profiles: Set<UUID>) {}
+    func install(profileID: UUID, stamp: String) {}
+}
+
 @main @MainActor enum RecommendationFeedbackTests {
     static func main() {
         let defaults = Values(suiteName: nil)!

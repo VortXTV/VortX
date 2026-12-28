@@ -1437,7 +1437,7 @@ internal class NativeCatalogRepository(
             requireSettled(page)
             val next = EngineState.parseCatalogs(board(listOf(page), listOf(previous.spec.addon), read, slot)).flatMap { it.items }
             val cursor = CatalogCursor(session, previous.spec, page, previous.cursor)
-            val items = (previous.catalog.items + next).distinctBy { it.type to it.id }
+            val items = com.vortx.android.home.mergeHomePreviews(previous.catalog.items, next)
             val updated = previous.catalog.copy(items = items, hasNextPage = cursor.more, pageGeneration = cursor.generation,
                 pagePrompt = if (cursor.more && items.size == previous.catalog.items.size) CatalogPagePrompt.CONTINUE else null)
             session.publish(slot, read.owner, listOf(page)) {

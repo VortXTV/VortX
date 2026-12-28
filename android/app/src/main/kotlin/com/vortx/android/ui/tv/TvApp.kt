@@ -267,6 +267,7 @@ fun TvApp(
                 confirmButton = { androidx.compose.material3.TextButton(onClick = { unavailableContinueWatching = null }) { androidx.compose.material3.Text("OK") } })
         }
         var detailGeneration by remember { mutableStateOf(0L) }
+        val castReturn = remember(repo, activeProfile) { com.vortx.android.person.CastMatchReturn() }
         var liveVisit by remember(activeProfile) { mutableStateOf<LiveChannelVisit?>(null) }
         var importedCollectionsEntry by rememberSaveable { mutableStateOf<String?>(null) }
         var importedFromHome by rememberSaveable { mutableStateOf(true) }
@@ -834,11 +835,15 @@ fun TvApp(
             }
             // D-pad Back pops the player back to the detail page rather than exiting the app.
             BackHandler(onBack = ::exitPlayer)
+            val movieCompletion = com.vortx.android.ui.components.rememberMovieCompletion(historyIdentity.playable, historyOwnerToken)
             DisposableEffect(historyIdentity) {
                 val beginHistory = playable.downloadedPlaybackAdmission == null || isDownloadedPlaybackAdmissionCurrent(playable)
                 if (beginHistory) playbackHistory.begin()
                 onDispose {
-                    if (beginHistory) playbackHistory.end()
+                    if (beginHistory) {
+                        val completion = movieCompletion.value
+                        playbackHistory.end { receipt -> completion?.accept(receipt) }
+                    }
                 }
             }
             val queueMount = remember(playable) { pendingQueuePlay?.takeIf { pendingQueueAccepted && it.ownsMount(playable) } }
@@ -849,6 +854,7 @@ fun TvApp(
                 watchPartyRoom = partyRoom,
                 partySource = { playerVm?.partyAcceptedSource(it) },
                 playable = playable,
+                onMoviePresentation = movieCompletion.value?.coverage?.observe,
                 onDownloadedNaturalEnd = downloadedEnd@{ ended, admission ->
                     fun isCurrent() = admission.isCurrent() && ended === playable && playing === playable &&
                         launchedPlayerPrincipal == currentPlayerPrincipal &&
@@ -1202,10 +1208,21 @@ fun TvApp(
                         partyRoom = partyRoom,
                         title = current.name,
                         onBack = {
-                            detailVm.abandonPlaybackRoute()
-                            retireLibraryPlayRoute()
-                            detailGeneration += 1
-                            detail = null
+                            if (routeGeneration == detailGeneration && detail === current) {
+                                detailVm.abandonPlaybackRoute()
+                                retireLibraryPlayRoute()
+                                detailGeneration += 1
+                                detail = castReturn.pop(current, routeGeneration, detailGeneration)
+                            }
+                        },
+                        onOpenCastMatch = { target, admitted ->
+                            if (routeGeneration == detailGeneration && detail === current &&
+                                !fileRecoveryPausedNow() && playing == null && admitted()) {
+                                openDetail(target)
+                                if (detail === target) {
+                                    castReturn.push(current, routeGeneration, target, detailGeneration, admitted)
+                                }
+                            }
                         },
                         onPlay = { resolved, loadedMeta, requestedEngine ->
                             if (resolved.privateSession != null) {
@@ -1493,8 +1510,8 @@ internal class TvPlaybackHistorySession(
         progress?.report(point)
     }
 
-    fun end() {
-        progress?.end()
+    fun end(onDurableWatch: (com.vortx.android.data.DurableWatchedPlaybackReceipt) -> Unit = {}) {
+        progress?.end(onDurableWatch)
     }
 }
 

@@ -748,6 +748,7 @@ struct iOSDetailView: View {
     /// horizontally scrollable cast rail. The meta's plain name list is the fallback so the rail never
     /// blanks without TMDB. `creditsKey` de-dupes the fetch per imdb id.
     @State private var castMembers: [TMDBClient.CastMember] = []
+    @State private var castMatchRoute: CastMatchRoute?
     @State private var creditsKey: String?
     /// TMDB's overview for this title, used when the engine meta carries no description (a hub-seeded
     /// tt id not yet in Cinemeta loads meta=nil, which used to leave the synopsis empty).
@@ -1132,6 +1133,7 @@ struct iOSDetailView: View {
     private var detailLifecycle: some View {
         detailScene
 
+        .castMatchDestination($castMatchRoute)
         // BEGIN RANDOM PICK EPISODE LIFECYCLE
         .sheet(isPresented: randomEpisodePreviewPresented) {
             if let ticket = randomEpisodePreview {
@@ -1706,6 +1708,7 @@ struct iOSDetailView: View {
             VStack(alignment: .leading, spacing: Theme.Space.sm) {
                 titleOrLogo
                 metaRow
+                if let meta { MovieWatchDetail(type: meta.type, id: meta.id) }
                 financialsRow
                 releaseDatesRow
                 // #9: a clamped synopsis reads WITH the ratings block on the hero art; the full
@@ -2359,6 +2362,7 @@ struct iOSDetailView: View {
                 }
                 .padding(.vertical, 2)
             }
+            CastMatchButton(id: id, requestID: metaRequestID, type: effectiveType, route: $castMatchRoute)
         }
     }
 
@@ -3493,11 +3497,13 @@ struct iOSDetailView: View {
         creditsKey = key
         castMembers = []
         fallbackOverview = nil
+        let viewer = RecommendationFeedback.shared.viewer
         Task {
             guard let result = await TMDBClient.credits(imdbID: imdb, type: requestedType) else { return }
             await MainActor.run {
                 guard creditsKey == key, effectiveType == requestedType, ratingsImdbID == imdb else { return }
                 if !result.cast.isEmpty { castMembers = result.cast }
+                CastMatchCredits.remember(result, type: requestedType, imdb: imdb, for: viewer)
                 if fallbackOverview == nil { fallbackOverview = result.overview }
             }
         }

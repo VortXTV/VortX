@@ -16,6 +16,7 @@ struct DiscoverView: View {
     private var showCollectionsHub: Bool { catalogPrefs.showCollectionsDiscover }
     /// Presents the advanced filter panel (genre / year / age rating / duration / seasons / upcoming).
     @State private var showFilters = false
+    @State private var showTogether = false
     @State private var filteredFill = CoreDiscover.FilteredFill()
     @State private var detail: CoreDiscover.ReturnTarget?
     @State private var posterReturn = TVPosterReturn<CoreDiscover.ReturnTarget>()
@@ -59,7 +60,7 @@ struct DiscoverView: View {
                         .padding(.bottom, Theme.Space.xl)
                     }
                     .task(id: detail) {
-                        guard detail == nil, !showFilters, engineActive, scenePhase == .active,
+                        guard detail == nil, !showFilters, !showTogether, engineActive, scenePhase == .active,
                               let key = posterReturn.begin(canRestore) else { return }
                         proxy.scrollTo(key, anchor: .center)
                     }
@@ -199,6 +200,11 @@ struct DiscoverView: View {
             Text("Discover").screenTitleStyle()
             Spacer(minLength: Theme.Space.md)
             if hasCatalog {
+                PickTogetherButton(presented: $showTogether, isActive: detail == nil && !showFilters,
+                                   onBegin: { posterReturn.cancel() }) { item in
+                    guard detail == nil, engineActive else { return }
+                    detail = core.discover?.returnTarget(for: item)
+                }
                 Button { posterReturn.cancel(); showFilters = true } label: {
                     Label(filters.isActive ? "Filters (\(filters.activeCount))" : "Filters",
                           systemImage: "line.3.horizontal.decrease.circle")
@@ -289,7 +295,7 @@ struct DiscoverView: View {
                     .id(item.catalogIdentity)
                     .focused($focusedTitle, equals: item.catalogIdentity)
                     .whenPosterVisible(posterReturn.ticket(for: item.catalogIdentity)) { ticket in
-                        guard detail == nil, !showFilters, engineActive, scenePhase == .active,
+                        guard detail == nil, !showFilters, !showTogether, engineActive, scenePhase == .active,
                               posterReturn.finish(ticket, key: item.catalogIdentity, canRestore) else { return }
                         focusedTitle = item.catalogIdentity
                     }

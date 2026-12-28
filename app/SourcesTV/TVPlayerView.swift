@@ -747,6 +747,7 @@ struct TVPlayerView: View {
     /// hop, AVPlayer->libmpv demote, retry) keep it unchanged so the coordinator's once-latches survive and a
     /// completion recorded before the reload is never re-sent as a duplicate history record.
     @State private var playbackSessionID = UUID().uuidString
+    @State private var movieWatchSession = MovieWatchSession<PlayerLoadToken>()
     @State private var appliedVolume = false   // D5: the persisted default-volume apply runs once per load (re-armed on source switch/reload)
     @State private var appliedSize = false     // the persisted aspect-ratio pick applies once per load, mirroring iOS PlayerScreen
     @AppStorage("stremiox.videoSize") private var videoSize = "original"   // same key iOS uses; re-applied on every load
@@ -3587,6 +3588,7 @@ struct TVPlayerView: View {
             }
             if !markedWatched, let m = curMeta {
                 markedWatched = true
+                completeMovieWatch(m, owner: loadToken, duration: historyDuration)
                 core.markPlaybackWatched(
                     m, target: playbackMutationTarget, sessionToken: playbackSessionID, allowEngineWrite: EpisodePlaybackIdentity.engineWritesAllowed(
                         boundVideoID: isEpisodePlaybackContext ? enginePlayerVideoId : m.videoId,
@@ -8749,6 +8751,23 @@ struct TVPlayerView: View {
                      isLive: isCurrentLiveStream, engine: engine)
     }
 
+    private func observeMovieWatch(_ meta: PlaybackMeta, event: PlayerTimePositionEvent, duration: Double) {
+        guard privatePlayback == nil, !isTrailer, !isCurrentLiveStream, meta.type == "movie" else { return }
+        movieWatchSession.observe(meta, target: playbackMutationTarget, token: playbackSessionID,
+            owner: event.loadToken, seek: event.mpvSeekSettlement?.generation,
+            time: ProcessInfo.processInfo.systemUptime, position: event.seconds, duration: duration, rate: playSpeed,
+            eligible: hasStartedPlaying && event.positionSettled && !scrubbing && !isPaused && !buffering
+                && assetSanityAttempt.isAccepted(owner: event.loadToken), store: .shared)
+    }
+
+    private func completeMovieWatch(_ meta: PlaybackMeta, owner: PlayerLoadToken?, duration: Double) {
+        guard privatePlayback == nil, !isTrailer, !isCurrentLiveStream, !isEpisodePlaybackContext,
+              let owner, owner == committedLoadToken, owner == coordinator.player?.activeLoadToken,
+              assetSanityAttempt.isAccepted(owner: owner) else { return }
+        movieWatchSession.complete(meta, target: playbackMutationTarget, token: playbackSessionID,
+            owner: owner, duration: duration, time: ProcessInfo.processInfo.systemUptime, store: .shared)
+    }
+
     private func updateWatchedDwell(with event: PlayerTimePositionEvent) {
         guard !markedWatched, let m = curMeta, !skipTimingPending,
               !skipTimeline.holdsAdvance(at: event.seconds),
@@ -8759,6 +8778,7 @@ struct TVPlayerView: View {
             watchedDwell.reset()
             return
         }
+        observeMovieWatch(m, event: event, duration: historyDuration)
         let watched = watchedDwell.observe(
             context: .init(owner: event.loadToken, libraryID: m.libraryId, videoID: m.videoId,
                            episodeGeneration: episodeSwitchGeneration,
@@ -8772,6 +8792,7 @@ struct TVPlayerView: View {
         )
         if watched {
             markedWatched = true
+            completeMovieWatch(m, owner: event.loadToken, duration: historyDuration)
             core.markPlaybackWatched(
                 m, target: playbackMutationTarget, sessionToken: playbackSessionID, allowEngineWrite: EpisodePlaybackIdentity.engineWritesAllowed(
                     boundVideoID: isEpisodePlaybackContext ? enginePlayerVideoId : m.videoId,

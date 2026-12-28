@@ -299,6 +299,9 @@ class ProfileStore private constructor(context: Context) {
                 .retainRecommendations(account.id, account.generation, profiles)
         }
         badgeMirror.publish(prefs, roster, acceptedBadges?.takeIf { NativeSourceBadges.enabled })
+        if (previous?.account != account || previous.profiles !== profiles) {
+            com.vortx.android.home.HomeRailPreferences.shared(appContext).retainMoviePlays(account.id, account.generation, profiles)
+        }
         _pickerRoster.value = roster
     }
 

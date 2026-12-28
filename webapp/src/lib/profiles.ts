@@ -11,7 +11,7 @@ import { canonicalJSONHashSync } from "./nativeProfileEvents";
 import { recommendationRestricted } from "./nativeSyncProjection";
 import { SUBTITLE_TIMING_STORE_KEY } from "./subtitleTimingContract";
 import { forgetLiveProfile } from "./liveGuide";
-import { forgetAccountHistory, forgetLocalHistory } from "./watchHistoryDevice";
+import { forgetAccountHistory, forgetLocalHistory, movieCountKeys } from "./watchHistoryDevice";
 import { canDisplaySavedPosters, captureSessionOwnership, sessionOwner, type Session } from "./vault";
 
 /** The subset of Settings a profile owns (its "look" + preferred languages). */
@@ -158,7 +158,7 @@ export function setNativeProfiles(scope: string, roster: (SyncedProfile & { look
   const changed = previous !== JSON.stringify(nativeRoster);
   if (roster && nativeRoster && scope.startsWith("account.")) {
     if (changed) {
-      forgetAccountHistory(scope.slice(8), roster);
+      forgetAccountHistory(scope.slice(8), roster, nativeRoster.map(row => row.recommendationSlot));
       forgetAccountSeriesData(scope.slice(8), roster);
     }
     if (changed || failedRetirements.size) retireNativeRecommendations(scope, nativeRoster);
@@ -382,7 +382,7 @@ function unrestrictedLocal(row: Profile) {
 function preferenceKeys(account: string, id: string, owner: boolean): string[] {
   const slot = [account, id, null, owner ? "captions" : "captions." + id];
   return ["home.hidden", "playback-choices"].map(name =>
-    "vortx.web." + name + "." + canonicalJSONHashSync(slot, name + "-v1"));
+    "vortx.web." + name + "." + canonicalJSONHashSync(slot, name + "-v1")).concat(movieCountKeys(account, id));
 }
 
 export function localRecommendationSlot(id: string): string | null {
@@ -401,6 +401,13 @@ export function localRecommendationSlot(id: string): string | null {
     if (cache && (cache.find(p => p.id === id)?.recommendationSlot ?? "") !== slot) return null;
     return slot;
   } catch { return null; }
+}
+
+/** A retained local row alone cannot authorise an account. Native slots include the
+ *  positively projected parental restrictions and every shared account binding. */
+export function movieCountSlot(id: string): string | null {
+  if (!nativeRoster && sessionOwner().session && !copyAccess) return null;
+  return localRecommendationSlot(id);
 }
 
 export function savedPosterProfile(scope: string) {

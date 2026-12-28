@@ -1,3 +1,4 @@
+import { desktopMovieCoverage } from "./movieCoverage";
 import type { PlayerBrowse } from "./playerBrowse";
 import { mountPlayerBrowser } from "./playerBrowseView";
 import { mountActionBar } from "./playerActions";
@@ -526,7 +527,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
   host.classList.remove("hidden");
   host.setAttribute("aria-hidden", "false");
   setStatus(host, "Starting…");
-  const admitted = captureProgressAdmission();
+  const admitted = captureProgressAdmission(options.live ? undefined : options.item);
   const replayViewer = viewerLocal("player-actions");
   const mounted = captureMount(host);
   let playbackCurrent: ReturnType<typeof captureNativePlayback> | undefined;
@@ -558,6 +559,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
   // Back must remain available during startup or when the bridge disappears, never for a replacement file.
   const ownsControls = () => mounted() && (!playbackCurrent || playbackCurrent() || !nativePlaybackOwned());
   let nearEnd: { at: number; duration: number } | null = null;
+  const coverage = admitted.movieEnd ? desktopMovieCoverage() : null;
   let seekRevision = 0;
   let seeksPending = 0;
   let previousSample: number | undefined;
@@ -574,6 +576,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
   let failedMount: (() => boolean) | undefined;
   const move = async <T>(action: () => Promise<T>) => {
     nearEnd = null;
+    coverage?.interrupt();
     seekRevision++;
     info?.update(nativeInfo());
     transferTime = undefined;
@@ -738,6 +741,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     previousSample = position.seconds;
     replay?.progress(progress);
     transferTime = position.seconds;
+    coverage?.sample(position.seconds, position.duration);
     problem?.sample(true);
     // The store removes a nearly finished item. Wait for confirmed EOF before making that change.
     if (progress.positionMs / progress.durationMs >= FINISHED_FRACTION) {
@@ -754,6 +758,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
   let pending: { expired: boolean } | null = null;
   const missed = () => {
     nearEnd = null;
+    coverage?.interrupt();
     if (++misses === 2) {
       problem?.sample();
       setStatus(host, "Playback status unavailable. You can still use the controls or go back.");
@@ -808,6 +813,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     // A stop, initial idle or legacy state without an explicit end only dismisses the overlay.
     const finished = status.reason === "eof" && nearEnd && performance.now() - nearEnd.at < MAX_PROGRESS_AGE_MS;
     if (item && finished && nearEnd && !requestedNext) {
+      if (coverage?.sufficient()) admitted.movieEnd?.();
       recordProgress(item, nearEnd.duration, nearEnd.duration, admitted);
     }
     const stopped = closeNative();

@@ -80,6 +80,7 @@ function closePlayer() {
     sessionFallbacks: [],
     sessionIndex: 0,
     sessionOptions: {},
+    sessionProgressAdmission: () => true,
   }, "close");
   close();
 }

@@ -1,3 +1,4 @@
+import { playedMovie } from "./movieCoverage";
 import type { PreviewTarget } from "./hostedPreview";
 import type { PlayerBrowse } from "./playerBrowse";
 import { replayCaptions } from "./replayCaptions";
@@ -259,7 +260,7 @@ let sessionIndex = 0;
 let sessionTitle = "";
 let playerLauncher: HTMLElement | null = null;
 let sessionOptions: PlayOptions = {};
-let sessionProgressAdmission: () => boolean = () => true;
+let sessionProgressAdmission: ReturnType<typeof captureProgressAdmission> = () => true;
 // The play's start from a link (PlayOptions.startSeconds) until a source of this play loads, then null.
 let sessionStartSeconds: number | null = null;
 // The floor retained after this play's one stall hop. Null until a hop succeeds.
@@ -365,7 +366,7 @@ export async function play(url: string, title: string, opts: PlayOptions = {}): 
   // is just this single url.
   sessionTitle = title;
   sessionOptions = opts;
-  sessionProgressAdmission = privateAdmission ?? captureProgressAdmission();
+  sessionProgressAdmission = privateAdmission ?? captureProgressAdmission(opts.live ? undefined : opts.item);
   const start = opts.startSeconds;
   sessionStartSeconds = start !== undefined && Number.isFinite(start) && start >= 0 ? start : null;
   sessionFallbacks = opts.fallbacks && opts.fallbacks.length ? opts.fallbacks.slice() : [url];
@@ -931,7 +932,7 @@ async function mountAndLoad(
       () => {
         refreshTiming?.(true);
         return vid.currentTime < protectedUntil;
-      });
+      }, sessionProgressAdmission.movieEnd ?? null);
   }
   wireKeyboard(host, vid, selectSubtitle, ownsPlay, nextEpisode);
   wireMobileAudio(vid, ownsPlay);
@@ -1777,7 +1778,8 @@ function wireResume(video: HTMLVideoElement, item: CWItem, admitted: () => boole
 
 /** Save at most every 5s. A credits sample can finish on Back or confirmed end, never on truncation. */
 function wireProgress(video: HTMLVideoElement, item: CWItem, admitted: () => boolean,
-  canRecord: () => boolean = () => true, storyAhead: () => boolean = () => false): () => void {
+  canRecord: () => boolean = () => true, storyAhead: () => boolean = () => false,
+  movieEnd: (() => void) | null = captureProgressAdmission(item).movieEnd ?? null): () => void {
   let last = 0;
   let offered = false;
   let completed = false;
@@ -1801,6 +1803,7 @@ function wireProgress(video: HTMLVideoElement, item: CWItem, admitted: () => boo
     // A truncated stream can end early even without chapter markers.
     if (!admitted() || !canRecord() || completed || !video.ended || !settled() || video.currentTime + 0.25 < video.duration) return;
     completed = true;
+    if (movieEnd && !offered && playedMovie(video)) movieEnd();
     recordProgress(item, video.duration, video.duration, admitted);
     if (offered || !admitted()) return;
     offered = true;
@@ -2758,6 +2761,7 @@ export function close(): void {
   sessionFallbacks = [];
   sessionIndex = 0;
   sessionOptions = {};
+  if (sessionProgressAdmission.movieEnd) delete sessionProgressAdmission.movieEnd;
   manualAudio = null;
   teardownMedia(host);
   endSessionMemory();

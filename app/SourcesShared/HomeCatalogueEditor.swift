@@ -245,6 +245,7 @@ private struct HomeCatalogueEditor: View {
             }
             Text("Show the last 20 movies and series with finished plays from this profile’s local history.")
                 .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+            MovieWatchCountSettings(target: owner.target, hidden: options.visibility == .hide)
         }
         .padding(Theme.Space.md).vortxSettingsCard()
     }

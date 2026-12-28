@@ -13,7 +13,11 @@ import { createFakeDom, FakeEvent, keydown } from "./fixtures/fakeDom.mjs";
 const mocks = {
   "../lib/addon": `export const fetchMeta=(a,t,id)=>globalThis.tvFocusFixture.meta(id);
     export const fetchStreams=(a,t,id)=>globalThis.tvFocusFixture.streams(id);
-    export const fetchSimilar=async()=>globalThis.tvFocusFixture.similar ?? []; export const fetchSubtitles=async()=>[];`,
+    export async function fetchSimilar(_title, _addons, request) {
+      const items = await (globalThis.tvFocusFixture.similar ?? []);
+      request?.admitted?.({ current: () => true, aliases: id => [id] });
+      return items;
+    } export const fetchSubtitles=async()=>[];`,
   "../lib/player": `export const play=async(url)=>{globalThis.tvFocusFixture.played.push(url);}; export const currentPlayToken=()=>1; export const setSkipSegments=()=>{};
     export const close=()=>{}; export const isPlayerOpen=()=>false;`,
   "../lib/desktop": `export const isDesktop=()=>false; export const nativePlaybackOwned=()=>false;`,

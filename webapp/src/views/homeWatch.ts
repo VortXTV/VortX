@@ -1,3 +1,4 @@
+import { bindMovieWatchBadges } from "./movieWatchBadges";
 import { bindPosterOwner, capturePosterViewer } from "../lib/posterOwner";
 import { continueWatchingIdentityKeys } from "../lib/continue-watching-dedupe";
 import type { HomeWatchOptions, openHomeChoices } from "../lib/homeChoices";
@@ -73,6 +74,8 @@ export function bindHomeWatch(viewer: Viewer, current: () => boolean,
   let watched = new Set<string>();
   const active = () => !!host?.isConnected && current() && (!viewer || !!viewer.current());
   if (host) bindPosterOwner(host, viewer ? () => !!viewer.current() : capturePosterViewer());
+  const board = host?.closest<HTMLElement>(".board");
+  const badges = board && viewer ? bindMovieWatchBadges(board) : undefined;
   const filtering = () => saved.visibility !== "show" || saved.recent;
   const control = (name: string) => document.getElementById("home-" + name);
 
@@ -81,6 +84,7 @@ export function bindHomeWatch(viewer: Viewer, current: () => boolean,
     const wasInside = !!focus && host.contains(focus);
     const previous = wasInside && (focus.closest(".card-wrap")?.querySelector("a.poster") ?? focus).getAttribute("href");
     host.innerHTML = rails(progress, saved.split, titles);
+    badges?.paint(host);
     host.hidden = !host.children.length;
     if (wasInside) {
       const links = Array.from(host.querySelectorAll<HTMLElement>("a.poster"));
@@ -118,7 +122,7 @@ export function bindHomeWatch(viewer: Viewer, current: () => boolean,
     const rebuild = next.recent !== saved.recent || next.split !== saved.split;
     saved = next;
     if (!refresh(rebuild)) return false;
-    if (repaint) changed();
+    if (repaint) { badges?.refresh(); changed(); }
     if (status && next !== defaults) status.textContent = "Home watch options saved.";
     return true;
   }
@@ -169,10 +173,12 @@ export function bindHomeWatch(viewer: Viewer, current: () => boolean,
           name.insertBefore(check, name.firstChild);
         } else name?.querySelector('[aria-label="Watched"]')?.remove();
       }
+      badges?.decorate(card);
       return !card.hidden;
     },
     reset: () => save(defaults),
     dispose() {
+      badges?.dispose();
       window.removeEventListener("vortx:library-changed", projection);
       window.removeEventListener("vortx:progress-removed", update);
       window.removeEventListener("storage", storage);

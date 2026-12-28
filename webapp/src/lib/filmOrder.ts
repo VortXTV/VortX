@@ -11,6 +11,12 @@ export function filmKey(item: MetaItem) {
   return item.type === "movie" ? byID.get(item.id)?.film.imdb ?? item.id : item.id;
 }
 
+/** The offline guide is also evidence when a recommendation uses a different provider ID. */
+export function movieAliases(id: string) {
+  const film = byID.get(id)?.film;
+  return film ? [film.imdb, "tmdb:" + film.tmdb, "tmdb:movie:" + film.tmdb] : [];
+}
+
 type MovieMarks = ReadonlySet<string> | null;
 export function filmOrder(item: MetaItem, release = false, marks?: MovieMarks | (() => MovieMarks)) {
   const match = item.type === "movie" && !isSchedule(item) && byID.get(item.id);

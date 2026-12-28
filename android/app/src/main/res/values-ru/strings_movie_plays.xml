@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="movie_plays_title">Количество просмотров фильмов</string>
+    <string name="movie_plays_help" formatted="false">Учитывать фильмы, которые вы досмотрите в этом профиле на этом устройстве после включения функции. Для зачёта нужно посмотреть не менее 90% фильма за один сеанс. Значок появится после второго просмотра. При отключении счётчики обнулятся.</string>
+    <string name="movie_plays_hidden">Значки скрыты, пока на главной странице включено скрытие просмотренных фильмов.</string>
+    <string name="movie_plays_off">Выкл.</string>
+    <string name="movie_plays_on">Считать на этом устройстве</string>
+    <string name="movie_plays_badge">%1$d×</string>
+    <plurals name="movie_plays_local">
+        <item quantity="one">На этом устройстве — %1$d просмотр</item>
+        <item quantity="few">На этом устройстве — %1$d просмотра</item>
+        <item quantity="many">На этом устройстве — %1$d просмотров</item>
+        <item quantity="other">На этом устройстве — %1$d просмотра</item>
+    </plurals>
+</resources>

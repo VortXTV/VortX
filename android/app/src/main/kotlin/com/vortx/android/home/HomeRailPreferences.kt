@@ -190,6 +190,20 @@ class HomeRailPreferences private constructor(context: Context) {
             { value -> layoutFile.edit().putString(key, value).commit() }, create)
     }
 
+    // Local-only storage, excluded from automatic backup and device transfer.
+    internal val moviePlays = MoviePlayCounts(
+        read = { try { layoutFile.getString(it, null) } catch (_: ClassCastException) { null } },
+        write = { key, value -> layoutFile.edit().putString(key, value).apply() },
+    )
+
+    internal fun hasMoviePlaySetting(slot: String) = layoutFile.contains(MoviePlayCounts.storageKey(slot))
+
+    internal fun retainMoviePlays(account: String, epoch: Long, profiles: List<com.vortx.android.profile.UserProfile>) {
+        moviePlays.retain(layoutFile.all.keys, profiles.filterNot { it.isKids }.mapTo(hashSetOf()) {
+            RecommendationOwner.slot(account, epoch, it.id)
+        })
+    }
+
     private val prefs = context.applicationContext.getSharedPreferences(
         com.vortx.android.profile.ProfileStore.PREFS_FILE,
         Context.MODE_PRIVATE,

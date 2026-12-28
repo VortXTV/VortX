@@ -153,6 +153,7 @@ struct VortXiOSApp: App {
 
         var body: some View {
             iOSRootView(launchReady: launchReady)
+                .modifier(MovieWatchScope(playerActive: core.playerActive))
                 // ScenePhase's initial value does not necessarily emit a change on cold launch. Starting here
                 // closes that gap; UpdateChecker makes repeated root/scene calls idempotent and single-flight.
                 .onAppear { UpdateChecker.shared.startMonitoring() }

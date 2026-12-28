@@ -1,3 +1,4 @@
+import { bindMovieWatchBadges } from "./movieWatchBadges";
 import { bindPosterOwner } from "../lib/posterOwner";
 import { hasArchive, archiveNotice } from "../lib/archiveSource";
 import type { LiveChannelLookup } from "../lib/liveGuide";
@@ -7,11 +8,12 @@ import { addonOrder, captureMetadataScope } from "../lib/addonOrder";
 import { streamLookup, type BackupSearch, type StreamLookup } from "../lib/streamBackups";
 import type { Addon, MetaItem, Stream, Video } from "../lib/types";
 import { pickKey } from "../lib/homeChoices";
+import { recommendationVisible } from "../lib/homeLayout";
 import { hiddenRecommendations, pickFailure, pickLabel } from "../lib/hiddenRecommendations";
 import { filmOrder } from "../lib/filmOrder";
 import { rating, relatedTitles, type PlayerBrowse } from "../lib/playerBrowse";
 import { streamSubtitleChoices } from "../lib/streamSubtitles";
-import { fetchMeta, fetchSimilar, type RecommendationRead, fetchStreams, fetchSubtitles, type StreamGroup } from "../lib/addon";
+import { fetchMeta, fetchSimilar, type RecommendationPage, type RecommendationRead, fetchStreams, fetchSubtitles, type StreamGroup } from "../lib/addon";
 import { posterCard } from "./board";
 import {
   applyStreamFilters,
@@ -68,6 +70,7 @@ import { bindEpisodeWatch, episodeWatchButton } from "./episodeWatch";
 import { episodeChoices, episodeSequence, type EpisodeKind, type SeriesChoices } from "../lib/episodeChoices";
 import { episodeFailure, episodeNames, episodeOptions, episodeToggle, labelButtons } from "./episodeOptions";
 import { bindEpisodeCovers } from "./episodeCovers";
+import { castPage, castRail, forgetCastVisit } from "./castRail";
 import { ambiguousEpisodeIds, chartable, SeasonChart, seasonLabel } from "./seasonChart";
 import { play, setSkipSegments, currentPlayToken, close as closePlayer, isPlayerOpen, type SourceOutcome } from "../lib/player";
 import { usenetRecovery } from "../lib/usenetRecovery";
@@ -138,6 +141,7 @@ interface DetailState {
   meta: MetaItem | null;
   groups: StreamGroup[]; // streams for the current movie / open episode
   postersCurrent?: () => boolean;
+  movieBadges?: ReturnType<typeof bindMovieWatchBadges>;
   listingCurrent?: () => boolean;
   desktopRefreshAfterTrailer?: boolean;
   backups?: BackupSearch;
@@ -157,6 +161,8 @@ interface DetailState {
   renderedSources?: SourceListSnapshot;
   marks?: ReturnType<typeof sourceMarks>;
   mix?: MixVisit;
+  castPage: ReturnType<typeof castPage>;
+  castRail?: ReturnType<typeof castRail>;
   presentations: WeakMap<Stream, { language: string; row: SourceRowFacts }>;
   renderedVariants?: Stream[];
   renderedFocus?: { source?: Stream; variant?: Stream };
@@ -259,6 +265,7 @@ export async function openDetail(
   dismissBadges = null;
   retireBadges();
   removePageStatus();
+  state?.movieBadges?.dispose();
   // A second navigation to this title can subscribe before the old page detaches.
   if (state) cancelTorrentCheck(state);
   cancelLookups(state);
@@ -280,6 +287,7 @@ export async function openDetail(
   else disarmLinkFocus();
   state = {
     metadata: new AbortController(),
+    castPage: castPage(type, id),
     liveChannel,
     type,
     id,
@@ -312,7 +320,19 @@ export async function openDetail(
     bingeHeld: false,
     torrentRejected: false,
   };
-  host.innerHTML = `<div class="detail"><div class="detail-loading">Loading…</div></div>`;
+  host.innerHTML = `<div class="detail">${castBack()}<div class="detail-loading">Loading…</div></div>`;
+  if (state.castPage.blocked) {
+    focused?.cancel();
+    navigate({ name: "home" });
+    return;
+  }
+  const page = state;
+  page.castPage.watch?.(() => {
+    if (state !== page) return;
+    page.castPage = {};
+    host.querySelector("[data-cast-return]")?.remove();
+  }, page.metadata.signal);
+  bindCastBack(host, state);
 
   const mixUnavailable = () => {
     host.innerHTML = `<div class="detail"><div class="detail-loading">This mix episode is unavailable.
@@ -374,7 +394,8 @@ export async function openDetail(
       host.querySelector<HTMLElement>('[data-action="live-alternative"]')?.focus();
       return;
     }
-    host.innerHTML = `<div class="detail"><div class="detail-loading">Could not load this title.</div></div>`;
+    host.innerHTML = `<div class="detail">${castBack()}<div class="detail-loading">Could not load this title.</div></div>`;
+    bindCastBack(host, state);
     return;
   }
 
@@ -413,7 +434,7 @@ export async function openDetail(
     });
     if (off) state.metadata.signal.addEventListener("abort", off, { once: true });
     state.similarReady = loadSimilar(meta, installed, {
-      current: metadataCurrent, owner: grant, signal: openedState.metadata.signal,
+      current: metadataCurrent, owner: grant, signal: openedState.metadata.signal, visible: recommendationVisible,
     });
   }
   void loadTrailer(meta); // full trailer via trailer.vortx.tv; repaints when it resolves (fail-soft)
@@ -568,10 +589,17 @@ async function loadTrailer(meta: MetaItem): Promise<void> {
 
 async function loadSimilar(meta: MetaItem, providers: Addon[], request: RecommendationRead): Promise<void> {
   const owner = state;
-  const similar = await fetchSimilar(meta, providers, request);
+  let page: RecommendationPage | undefined;
+  const similar = await fetchSimilar(meta, providers, { ...request, admitted: access => { page = access; } });
   if (!state || state !== owner || state.meta?.id !== meta.id || state.meta.type !== meta.type ||
-      request.signal.aborted || !request.current()) return;
-  if (!similar.length) return;
+      request.signal.aborted || !request.current() || !page?.current()) return;
+  const source = page;
+  state.similarCurrent = () => request.current() && source.current();
+  if (!owner.liveChannel && !owner.mix && meta.id === owner.id && meta.type === owner.type) {
+    state.castRail = castRail(meta, similar, providers, request, source, state.castPage.restore,
+      () => document.hidden || isPlayerOpen() || !!dismissBadges || !!hostEl?.querySelector(".trailer-overlay"));
+  }
+  if (!similar.length && !state.castRail) return;
   state.similar = similar;
   if (!state.openEpisode) render();
 }
@@ -1032,6 +1060,8 @@ async function refreshStreams(): Promise<boolean> {
 
 /** Tear down the Detail surface (called by the router when leaving the route). */
 export function closeDetail(): void {
+  forgetCastVisit();
+  state?.movieBadges?.dispose();
   if (state) cancelTorrentCheck(state);
   cancelLookups(state);
   state?.metadata.abort();
@@ -1070,6 +1100,7 @@ function sourcesCurrent(owner: DetailState): boolean {
   dismissBadges?.();
   dismissBadges = null;
   retireBadges();
+  owner.movieBadges?.dispose();
   owner.sourcesCurrent = undefined;
   owner.episodeNavigation = undefined;
   hostEl?.querySelector(".episodes-section")?.remove();
@@ -1468,7 +1499,9 @@ function render(focus?: DetailState["renderedFocus"]): void {
     (state.episodeChart && document.activeElement?.closest(".episode-chart")) ||
     (state.episodeNavigation?.chartPick && document.activeElement?.matches(".episode[aria-current]")) || (state.episodeChoice &&
     document.activeElement === hostEl.querySelector('[data-action="find-episodes"]')));
-  const before = keepFocus ? focusedControl(hostEl) : null;
+  const castFocus = !focus && ((state.castRail && document.activeElement?.closest?.("[data-cast-matches]")) ||
+    (state.castPage.back && document.activeElement?.closest?.("[data-cast-return]")));
+  const before = keepFocus || castFocus ? focusedControl(hostEl) : null;
   // Film posters are links. A late provider redraw must keep the same film
   // focused even when the active title is many pages away.
   const active = !focus && !focusWishes.length ? document.activeElement : null;
@@ -1508,8 +1541,10 @@ function render(focus?: DetailState["renderedFocus"]): void {
     .find(link => link.getAttribute("href") === filmLink) : undefined;
   const here = poster ?? hostEl.querySelector<HTMLElement>(".film-order .poster[aria-current]");
   if (here?.parentElement) here.parentElement.scrollLeft = here.offsetLeft - (here.parentElement.firstElementChild as HTMLElement).offsetLeft;
+  bindCastBack(hostEl, state);
+  const returned = state.castRail?.mount(hostEl);
   if (poster) poster.focus({ preventScroll: true });
-  else if (keepFocus) restoreControlFocus(hostEl, before, wishes);
+  else if (!returned && (keepFocus || castFocus)) restoreControlFocus(hostEl, before, wishes);
   if (!dismissBadges) landLinkFocus(hostEl);
   if (state.sourceListMode) {
     bindSourceSearch(hostEl, state, wishes.length ? null : caret);
@@ -1599,10 +1634,17 @@ function renderMovie(host: HTMLElement, meta: MetaItem): void {
      ${meta.description ? `<p class="desc t-body">${escapeHtml(meta.description)}</p>` : ""}
      ${streamPanel(groups)}
      ${creditsRow(meta)}
+     ${state.castRail?.html ?? ""}
      ${filmOrderRow(guide)}
      ${moreLikeThis(guide?.parts)}`,
   );
   host.querySelector<HTMLElement>("[data-live-alternatives]")?.addEventListener("keydown", blockHeldActivation);
+  const owner = state;
+  if (owner.type === "movie" && meta.type === "movie" && owner.id === meta.id && !owner.liveChannel && !isSchedule(meta)) {
+    if (owner.movieBadges) owner.movieBadges.paint();
+    else owner.movieBadges = bindMovieWatchBadges(host, { id: meta.id,
+      visible: () => !!owner.postersCurrent?.() && !owner.privatePlayback });
+  }
 }
 
 function seriesLabels(owner: DetailState): SeriesChoices | undefined {
@@ -1733,6 +1775,7 @@ function renderSeries(host: HTMLElement, meta: MetaItem): void {
        : seasonSelector(seasons, !!owner.chartCurrent && videos.some(v =>
            !owner.ambiguousEpisodes?.has(v.id) && chartable(v, owner.liveEpisodes))) +
          options + '<div class="episode-nav"></div><div class="episodes"></div>'}</div>` : ""}
+     ${state.castRail?.html ?? ""}
      ${moreLikeThis()}`,
   );
   if (owner.episodeChart) {
@@ -1751,6 +1794,21 @@ function renderSeries(host: HTMLElement, meta: MetaItem): void {
       }
     });
   } else if (videos.length) mountEpisodes(host, owner, visible, state.selectedSeason, before);
+}
+
+function castBack() {
+  return state?.castPage.back ? `<button type="button" class="back" data-action="cast-return" data-cast-return>${icon("back")}<span>Back to cast</span></button>` : "";
+}
+
+function bindCastBack(host: HTMLElement, owner: DetailState) {
+  if (!owner.castPage.back) return;
+  const button = host.querySelector<HTMLButtonElement>("[data-cast-return]");
+  button?.addEventListener("keydown", blockHeldActivation);
+  button?.addEventListener("click", event => {
+    event.stopPropagation();
+    if (state === owner && button.isConnected && !document.hidden && !isPlayerOpen() && !dismissBadges &&
+        !host.querySelector(".trailer-overlay")) owner.castPage.back?.();
+  });
 }
 
 function canShowOrder(meta: MetaItem): boolean {
@@ -1844,7 +1902,7 @@ function detailShell(bg: string, back: string, body: string): string {
     <div class="detail detail-immersive">
       <div class="detail-bg"${bg ? ` style="background-image:${escapeHtml(cssImageURL(bg))}"` : ""}></div>
       <div class="detail-scrim"></div>
-      ${back}
+      ${back || castBack()}
       <div class="detail-body">${body}</div>
     </div>`;
 }
@@ -1922,6 +1980,7 @@ function setPrivatePlayback(owner: DetailState, enabled: boolean, blocked = fals
   owner.privatePlayback = enabled ? owner.privatePlayback ?? {} : undefined;
   if (slot && owner.openEpisode) slot.innerHTML = enabled ? "" : openWatchButton(owner, owner.openEpisode);
   if (enabled) paintObservedStarts(owner, undefined, true);
+  owner.movieBadges?.paint();
   if (held !== undefined && !enabled) refreshPrimaryWords();
   if (!enabled) clearPageStatus();
   const button = hostEl.querySelector<HTMLElement>('[data-action="private-playback"]');

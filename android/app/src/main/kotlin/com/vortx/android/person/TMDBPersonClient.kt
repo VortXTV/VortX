@@ -89,36 +89,52 @@ object TMDBPersonClient {
     }
 
     /// Full cast with character names + headshots for the detail page's cast rail, resolved from an IMDb
-    /// id. Series use `aggregate_credits` so recurring roles across seasons resolve; movies use
-    /// `/credits`. Ported from `TMDBClient.credits(imdbID:type:)` (the cast half; the Apple overview
-    /// fallback is not needed on Android, whose synopsis comes from the engine meta). [] on anything but
-    /// a genuine cast list, so the detail screen falls back to the engine's plain-name cast.
-    suspend fun credits(imdbId: String, type: MediaType): List<CastMember> {
-        if (!imdbId.startsWith("tt")) return emptyList()
+    /// id. Keep the verified title alias from the existing lookup for local comparisons.
+    internal suspend fun credits(imdbId: String, type: MediaType): CastCredits {
+        if (!imdbId.startsWith("tt")) return CastCredits()
         val media = mediaPath(type)
-        val found = getJson("/find/$imdbId?external_source=imdb_id") ?: return emptyList()
-        val resultsKey = if (media == "tv") "tv_results" else "movie_results"
-        val first = found.optJSONArray(resultsKey)?.optJSONObject(0) ?: return emptyList()
-        val tmdbId = first.optInt("id", 0).takeIf { it > 0 } ?: return emptyList()
+        val found = getJson("/find/$imdbId?external_source=imdb_id") ?: return CastCredits()
+        val tmdbId = creditTitle(found, media) ?: return CastCredits()
         val path = if (media == "tv") "/tv/$tmdbId/aggregate_credits" else "/movie/$tmdbId/credits"
-        val payload = getJson(path) ?: return emptyList()
-        val cast = payload.optJSONArray("cast") ?: return emptyList()
+        return castSheet(tmdbId, getJson(path))
+    }
+
+    internal fun creditTitle(found: JSONObject, media: String): Int? {
+        val rows = found.optJSONArray(if (media == "tv") "tv_results" else "movie_results") ?: return null
+        if (rows.length() != 1) return null
+        val row = rows.optJSONObject(0) ?: return null
+        if (row.has("media_type") && row.opt("media_type") != media) return null
+        return (row.opt("id") as? Int)?.takeIf { it > 0 }
+    }
+
+    private val performanceRoles = setOf("acting", "actor", "actress", "voice", "voice actor", "voice actress", "cast")
+
+    // known_for_department describes the person. Only the actual credit can disqualify a role.
+    internal fun performance(entry: JSONObject): Boolean =
+        (!entry.has("job") || (entry.opt("job") as? String)?.trim()?.lowercase() in performanceRoles) &&
+            (!entry.has("department") || (entry.opt("department") as? String)?.trim()?.lowercase() in performanceRoles)
+
+    internal fun castSheet(tmdbId: Int, payload: JSONObject?): CastCredits {
+        if (payload?.opt("id") != tmdbId) return CastCredits(tmdbId)
+        val cast = payload.optJSONArray("cast") ?: return CastCredits(tmdbId)
         val out = ArrayList<CastMember>(cast.length())
         for (i in 0 until cast.length()) {
             val entry = cast.optJSONObject(i) ?: continue
-            val name = entry.optStringOrNull("name") ?: continue
+            if (!performance(entry)) continue
+            val id = (entry.opt("id") as? Int)?.takeIf { it > 0 } ?: continue
+            val name = (entry.opt("name") as? String)?.takeIf { it.isNotBlank() } ?: continue
             // Movies carry `character`; TV aggregate credits carry `roles: [{ character }]`.
             val character = entry.optStringOrNull("character")
                 ?: entry.optJSONArray("roles")?.optJSONObject(0)?.optStringOrNull("character")
             val profile = entry.optStringOrNull("profile_path")?.let { "$IMAGE_BASE/w185$it" }
             out += CastMember(
-                id = entry.optInt("id", 0),
+                id = id,
                 name = name,
                 character = character,
                 profileUrl = profile,
             )
         }
-        return out
+        return CastCredits(tmdbId, out)
     }
 
     /// TMDB's overview for a title, resolved from an IMDb id off the keyless edge (the `/find` result's

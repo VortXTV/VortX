@@ -130,7 +130,7 @@ fun TvLibraryScreen(
         when (val s = state) {
             is UiState.Loading -> TvLoading()
             is UiState.Error -> TvError(s.message, onRetry = viewModel::retry)
-            is UiState.Success -> TvLibraryContent(
+            is UiState.Success -> com.vortx.android.ui.components.LibraryMoviePlays(s.data.owner, genreScope.second) { TvLibraryContent(
                 result = s.data,
                 genreChoice = genreChoice,
                 onSelectGenre = { genreChoice = it },
@@ -175,7 +175,7 @@ fun TvLibraryScreen(
                         randomPickHeader()
                     }
                 },
-            )
+            ) }
         }
     }
 }
