@@ -3202,6 +3202,7 @@ class DetailViewModel(
         // which case playback simply doesn't scrobble.
         val ref = if (manualEpisode == null) currentMediaRef() else null
         val skipIdentity = (_meta.value as? UiState.Success)?.data?.skipIdentity(metaId, type, request.targetId, episode)
+        val advisories = (_meta.value as? UiState.Success)?.data?.contentAdvisories
         playbackResolveJob?.cancel()
         // Capture, rather than re-read a nullable guard: retiring a random intent must never turn
         // a late resolver into an ordinary, unguarded one.
@@ -3274,6 +3275,7 @@ class DetailViewModel(
                             userForcedSource = playable.userForcedSource || manualPick,
                             mediaRef = ref,
                             skipIdentity = skipIdentity,
+                            contentAdvisories = advisories,
                             watchPartyVideoId = episode?.id ?: id,
                             expectedDurationMs = expectedRuntimeMs(),
                             posterUrl = nowPlayingPoster(episode),
@@ -3332,6 +3334,7 @@ class DetailViewModel(
         val actionOwner = debridKeys.ownerToken()
         val ref = if (manualDetail == null) currentMediaRef() else null
         val skipIdentity = (_meta.value as? UiState.Success)?.data?.skipIdentity(metaId, type, request.targetId, episode)
+        val advisories = (_meta.value as? UiState.Success)?.data?.contentAdvisories
         val playAdmission = providerPlayAdmission(!automatic && switchIsCurrent != null, actionOwner) {
             manualSelectionCurrent() && switchIsCurrent?.invoke() == true && sourceSwitchCommitGate.isValid() &&
                 sourceRequestFence.accepts(request, sourceSticky.currentProfileId())
@@ -3357,6 +3360,7 @@ class DetailViewModel(
                     inheritedAudioIntent = selection?.inheritedAudioIntent,
                     mediaRef = ref,
                     skipIdentity = skipIdentity,
+                    contentAdvisories = advisories,
                     watchPartyVideoId = episode?.id ?: id,
                     expectedDurationMs = expectedRuntimeMs(),
                     posterUrl = nowPlayingPoster(episode),
@@ -3581,6 +3585,7 @@ class DetailViewModel(
                         startPositionMs = 0L,
                         mediaRef = mediaRef,
                         skipIdentity = detail.skipIdentity(metaId, type, target.id, target),
+                        contentAdvisories = detail.contentAdvisories,
                         watchPartyVideoId = target.id,
                         expectedDurationMs = expectedRuntimeMs(),
                         posterUrl = nowPlayingPoster(target),
@@ -3654,6 +3659,7 @@ class DetailViewModel(
                 inheritedAudioIntent = selection?.inheritedAudioIntent,
                 mediaRef = buildMediaRef(type, id, target, detail.name, detail.releaseInfo?.take(4)?.toIntOrNull()),
                 skipIdentity = detail.skipIdentity(metaId, type, target.id, target),
+                contentAdvisories = detail.contentAdvisories,
                 watchPartyVideoId = target.id,
                 expectedDurationMs = expectedRuntimeMs(), posterUrl = nowPlayingPoster(target),
                 isLive = isLivePlayback(), episodeTitle = target.title.takeIf { it.isNotBlank() },
@@ -4005,6 +4011,7 @@ class DetailViewModel(
         val ref = currentMediaRef()
         val episode = currentModelEpisode()
         val skipIdentity = (_meta.value as? UiState.Success)?.data?.skipIdentity(metaId, type, request.targetId, episode)
+        val advisories = (_meta.value as? UiState.Success)?.data?.contentAdvisories
         val actionOwner = debridKeys.ownerToken()
         val classWrite = if (type == MediaType.SERIES) sourceSticky.capture(id) else null
         playbackResolveJob?.cancel()
@@ -4042,6 +4049,7 @@ class DetailViewModel(
                                 playable.startPositionMs, resumeMs, requestedStart, fromStart),
                             mediaRef = ref,
                             skipIdentity = skipIdentity,
+                            contentAdvisories = advisories,
                             watchPartyVideoId = episode?.id ?: id,
                             expectedDurationMs = expectedRuntimeMs(),
                             posterUrl = nowPlayingPoster(episode),
@@ -5025,6 +5033,12 @@ class DetailViewModel(
     // Every mutation swaps [_meta] with the engine's freshly re-pulled [MetaDetail]
     // (see [CatalogRepository]'s watched-state doc comment) so ticks/progress/the library chip update live; a
     // failure is surfaced via [mutationError] instead of clobbering the loaded page with [UiState.Error].
+
+    internal fun canReviewAdvisories(shown: MetaDetail): Boolean =
+        shown.type == type && shown.id == metaId && !shown.hasEpisodeChoices && liveStation == null &&
+            seriesViewer != null && seriesAccess() === seriesViewer && isRouteAdmissionCurrent() &&
+            (_meta.value as? UiState.Success)?.data === shown &&
+            playback.value !is Playback.Resolving && playback.value !is Playback.Ready
 
     // Use the effective series ID carried by PlaybackContext, including a recovered metadata ID.
     internal fun canReviewSeriesSubtitles(shown: MetaDetail): Boolean =

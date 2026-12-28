@@ -1,11 +1,13 @@
 package com.vortx.android.engine
 
+import com.vortx.android.home.GroupPreview
 import com.vortx.android.home.withGroupEvidence
 import com.vortx.android.iptv.LiveGuidePolicy
 import com.vortx.android.model.AddonOrder
 import com.vortx.android.model.AuthState
 import com.vortx.android.model.Catalog
 import com.vortx.android.model.cwItemIsFinished
+import com.vortx.android.model.mergeDiscoverPreviews
 import com.vortx.android.model.DiscoverCatalogOption
 import com.vortx.android.model.DiscoverFilters
 import com.vortx.android.model.DiscoverGenreOption
@@ -60,7 +62,15 @@ internal object EngineState {
     /// (outer = catalog, inner = pages). We flatten pages and title each row from [titleMap] (the
     /// installed add-ons' real manifest + catalog names, see [parseAddonCatalogTitles]) when a match
     /// exists, falling back to the bare request path otherwise (a still-loading/unofficial catalog).
-    fun parseCatalogs(json: String, titleMap: Map<String, String> = emptyMap()): List<Catalog> {
+    fun parseCatalogs(json: String, titleMap: Map<String, String> = emptyMap()): List<Catalog> =
+        parseCatalogs(json, titleMap, discover = false)
+
+    internal fun parseDiscoverCatalogs(json: String, catalogue: GroupPreview? = null): List<Catalog> =
+        parseCatalogs(json, emptyMap(), discover = true, catalogue = catalogue)
+
+    private fun parseCatalogs(
+        json: String, titleMap: Map<String, String>, discover: Boolean, catalogue: GroupPreview? = null,
+    ): List<Catalog> {
         val root = json.toJsonObjectOrNull() ?: return emptyList()
         val catalogs = root.optJSONArray("catalogs") ?: return emptyList()
         val rows = mutableListOf<Catalog>()
@@ -89,8 +99,15 @@ internal object EngineState {
                 val content = page.readyArray("content") ?: continue
                 for (metaIdx in 0 until content.length()) {
                     val raw = content.optJSONObject(metaIdx) ?: continue
-                    val evidence = com.vortx.android.home.GroupPreview.from(raw)
-                    val item = parseMetaPreview(raw, evidence)
+                    // Only Discover needs a veto for a live card. On the board a station
+                    // has no film limits and must retain its ordinary guide identity.
+                    val evidence = if (!discover && LiveTypes.contains(raw.optString("type"))) null
+                        else GroupPreview.from(raw).withinCatalogue(catalogue)
+                    val item = parseMetaPreview(raw, evidence, discover)
+                    if (discover) {
+                        items += item
+                        continue
+                    }
                     val first = indices.putIfAbsent(item.type to item.id, items.size)
                     if (first == null) items += item
                     else {
@@ -105,7 +122,7 @@ internal object EngineState {
                 rows += Catalog(
                     id = rowId ?: "row-$catalogIdx",
                     title = title ?: "Catalog",
-                    items = items,
+                    items = if (discover) mergeDiscoverPreviews(items) else items,
                     engineIndex = catalogIdx,
                     hasNextPage = true,
                     pageLoading = pageLoading,
@@ -199,7 +216,6 @@ internal object EngineState {
         // after "Load more" appended the offending page. Dedupe by id HERE, at the single place every
         // page gets flattened into one list, so no caller (Discover today, any future consumer) can ever
         // see a repeated id regardless of which page the duplicate came from.
-        val seenIds = mutableSetOf<String>()
         var title: String? = null
         var rowId: String? = selected?.second
         for (pageIdx in 0 until pages.length()) {
@@ -214,12 +230,13 @@ internal object EngineState {
             }
             val content = page.readyArray("content") ?: continue
             for (metaIdx in 0 until content.length()) {
-                val meta = content.optJSONObject(metaIdx)?.let { parseMetaPreview(it) } ?: continue
-                if (seenIds.add(meta.id)) items += meta
+                val raw = content.optJSONObject(metaIdx) ?: continue
+                items += parseMetaPreview(raw, GroupPreview.from(raw), discover = true)
             }
         }
         if (items.isEmpty()) return emptyList()
-        return listOf(Catalog(id = rowId ?: "discover", title = title ?: "Discover", items = items))
+        return listOf(Catalog(id = rowId ?: "discover", title = title ?: "Discover",
+            items = mergeDiscoverPreviews(items, byIdOnly = true)))
     }
 
     /// The selected entry of `selectable.catalogs` (the engine marks exactly one `selected: true`),
@@ -574,6 +591,7 @@ internal object EngineState {
             directTrailer = if (youtube == null) com.vortx.android.trailer.DirectTrailer.from(metaObj, type, archiveKeys.keys) else null,
             relations = parseRelations(metaObj),
             movieVideoId = VortxResourceProjection.movieVideoId(metaObj),
+            contentAdvisories = com.vortx.android.advisories.ContentAdvisories.selected(metaObj),
         )
     }
 
@@ -909,7 +927,7 @@ internal object EngineState {
     /// `imdbRating`/`genres` are read from `links` (the engine emits no top-level rating/genres for a
     /// preview -- category "imdb" carries the rating in its name, category "Genres" carries each genre).
     private fun parseMetaPreview(
-        obj: JSONObject, groupPreview: com.vortx.android.home.GroupPreview? = null,
+        obj: JSONObject, groupPreview: GroupPreview? = null, discover: Boolean = false,
     ): MetaItem = MetaItem(
         groupPreview = groupPreview,
         liveScheduleDisabled = LiveTypes.contains(obj.optString("type")) && LiveGuidePolicy.scheduleDisabled(obj),
@@ -927,6 +945,7 @@ internal object EngineState {
         poster = obj.optStringOrNull("poster"),
         year = obj.optStringOrNull("releaseInfo"),
         previewRelease = obj.previewRelease(),
+        discoverFacts = if (discover) com.vortx.android.model.DiscoverFacts.read(obj) else null,
         description = obj.optStringOrNull("description"),
         posterShape = obj.optStringOrNull("posterShape"),
         logo = obj.optStringOrNull("logo"),

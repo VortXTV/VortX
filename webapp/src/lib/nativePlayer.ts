@@ -1,4 +1,5 @@
 import { desktopMovieCoverage } from "./movieCoverage";
+import type { StartAdvisory } from "./contentAdvisories";
 import type { PlayerBrowse } from "./playerBrowse";
 import { mountPlayerBrowser } from "./playerBrowseView";
 import { mountActionBar } from "./playerActions";
@@ -54,6 +55,7 @@ interface NativeItem {
 }
 
 export interface NativePlayOptions {
+  advisory?: StartAdvisory;
   live?: boolean;
   /** Native torrent playback cannot offer a private session. */
   privatePlayback?: boolean;
@@ -94,6 +96,7 @@ let info: ReturnType<typeof openInfo> | undefined;
 let controlsMenu: ReturnType<typeof nativeControlsMenu> | undefined;
 let replay: ReturnType<typeof nativeReplay> | undefined;
 let problem: ReturnType<typeof mountPlaybackProblem>;
+let dismissAdvisory: (() => boolean) | undefined;
 
 // A rejected start can leave a Back-only overlay after the bridge releases ownership.
 export function retireNativeProblem() {
@@ -104,7 +107,7 @@ export function retireNativeProblem() {
 export function dismissNativeBrowser() {
   if (problem?.dismiss()) return true;
   if (info) { info.dismiss(); return true; }
-  return controlsMenu?.dismiss() || (browser?.dismiss() ?? false);
+  return controlsMenu?.dismiss() || browser?.dismiss() || !!dismissAdvisory?.();
 }
 
 /** A different handler for every started file, even when the same overlay is reused. */
@@ -301,6 +304,8 @@ function stopMonitoring(): void {
 }
 
 function teardown(keepProblem = false): void {
+  dismissAdvisory?.();
+  dismissAdvisory = undefined;
   if (!keepProblem) retireNativeProblem();
   replay?.dispose();
   replay = undefined;
@@ -481,7 +486,7 @@ function wireControls(host: HTMLElement, mounted: () => boolean, current: () => 
     switch (shortcut) {
       case "Escape":
         event.stopImmediatePropagation();
-        void closeNative();
+        if (!dismissAdvisory?.()) void closeNative();
         break;
       case "Space":
       case "k":
@@ -723,6 +728,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     if (retired || mine !== session) return false;
     if (current() && (requestedNext || options.canControl?.() !== false)) return true;
     retired = true;
+    dismissAdvisory?.();
     replay?.dispose();
     retireNativeProblem();
     controlsMenu?.close(false);
@@ -730,6 +736,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     stopMonitoring();
     return false;
   };
+  let advisory = options.live ? undefined : options.advisory;
   // Event registration can hang independently of the command bridge. Start polling immediately.
   void onNativeProgress((progress, sessionBound) => {
     if (!ownsMonitor() || seeksPending > 0 || progress.durationMs <= 0) return;
@@ -737,8 +744,14 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     renderTime(host);
     if (!sessionBound || requestedNext) return;
     // A launch or saved position alone says nothing about actual progress.
-    if (previousSample !== undefined && position.seconds > previousSample) reportStart("started");
+    const advanced = previousSample !== undefined && position.seconds > previousSample;
+    if (advanced) reportStart("started");
     previousSample = position.seconds;
+    if (advanced && advisory && item && !paused && progress.positionMs > 0 && progress.positionMs < progress.durationMs && canControl()) {
+      try { dismissAdvisory = advisory(host, canControl, item); }
+      catch { /* A local notice cannot interrupt progress reporting. */ }
+      advisory = undefined;
+    }
     replay?.progress(progress);
     transferTime = position.seconds;
     coverage?.sample(position.seconds, position.duration);

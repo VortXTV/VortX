@@ -529,6 +529,28 @@ class LiveTVPreferences(
         current() && layoutCurrent(expected, publisher) && storage.read(OWNER_KEY) == expected.ownerTag &&
             current() && layoutCurrent(expected, publisher)
 
+    // The profile cleanup prefix includes fixture choices. A stale dialog cannot edit a newer selection.
+    @Synchronized
+    internal fun fixtures(
+        expected: State, publisher: ContinueWatchingOwner, current: () -> Boolean,
+    ): FixtureSettings? {
+        if (!admitsLayout(expected, publisher, current)) return null
+        val raw = try { storage.read(viewerLayoutPrefix(expected, publisher) + "fixtures") }
+            catch (_: ClassCastException) { return null }
+        return FixtureSettings.decode(raw)?.takeIf { admitsLayout(expected, publisher, current) }
+    }
+
+    @Synchronized
+    internal fun saveFixtures(
+        expected: State, publisher: ContinueWatchingOwner, previous: FixtureSettings, next: FixtureSettings,
+        current: () -> Boolean,
+    ): Boolean {
+        val encoded = try { next.encode() } catch (_: IllegalArgumentException) { return false }
+        if (fixtures(expected, publisher, current) != previous || !admitsLayout(expected, publisher, current)) return false
+        storage.write(viewerLayoutPrefix(expected, publisher) + "fixtures", encoded)
+        return admitsLayout(expected, publisher, current)
+    }
+
     // Each slot belongs to one viewer and one exact primary station. A station digest already
     // includes the full installation, media type and station ID. Profile removal clears this prefix.
     private fun backupSlot(expected: State, publisher: ContinueWatchingOwner, primary: String) =
@@ -787,6 +809,16 @@ class LiveTVPreferences(
         return channel
     }
 
+    /** Revoke open fixture dialogs as well as all remembered publisher slots for this profile. */
+    @Synchronized
+    internal fun retireFixtures(account: String, profileId: String) {
+        if (!retireFixtures(storage, account, profileId)) return
+        val previous = mutableState.value
+        if (previous.profileId == profileId && previous.ownerTag == ownerTag(account)) {
+            mutableState.value = previous.copy(binding = Any())
+        }
+    }
+
     /** A removed profile's favourites, recent channels and reminders go with it, saved and on screen. */
     @Synchronized
     fun forgetProfile(profileId: String, nowMs: Long = System.currentTimeMillis()) {
@@ -868,6 +900,18 @@ class LiveTVPreferences(
         internal fun ownerTag(owner: String): String =
             MessageDigest.getInstance("SHA-256").digest("live-tv-owner|$owner".toByteArray())
                 .joinToString("") { "%02x".format(it) }.take(OWNER_TAG_CHARS)
+
+        private fun retireFixtures(storage: LiveTVStorage, account: String, profileId: String): Boolean {
+            if (account.isBlank() || profileId.isBlank() || storage.read(OWNER_KEY) != ownerTag(account)) return false
+            storage.keys(layoutPrefix(profileId)).filter { it.endsWith(".fixtures") }.forEach { storage.write(it, null) }
+            return true
+        }
+
+        @Synchronized
+        internal fun retireFixtures(context: Context, account: String, profileId: String) {
+            instance?.retireFixtures(account, profileId)
+                ?: retireFixtures(SharedPreferencesLiveTVStorage(context), account, profileId)
+        }
 
         /** Removes one profile's favourites, recent channels and reminders from [storage]. */
         fun forget(storage: LiveTVStorage, profileId: String) {

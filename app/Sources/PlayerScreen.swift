@@ -3258,6 +3258,7 @@ struct PlayerScreen: View {
     @State private var awaitedFreshSources = false
     @State private var hasStartedPlaying = false
     @State private var firstFrameCover = PlayerFirstFrameCoverPolicy<PlayerLoadToken>()
+    @State private var advisories = ContentAdvisoryPresentation()
     /// Wall-clock uptime of the genuine first-frame event (set only alongside the true `hasStartedPlaying =
     /// true` transition below, never at the "foreground re-mount was not issued, restore the playing state"
     /// site - that one never actually stopped presentation, so resetting this there would wrongly reopen the
@@ -4092,6 +4093,11 @@ struct PlayerScreen: View {
             }
 
             if upNextRemaining != nil, panel == nil, !loadFailed, hasStartedPlaying { upNextBand }
+            if let notice = activeAdvisory {
+                ContentAdvisoryBanner(notice: notice) { advisories.dismiss(notice.id) }
+                    .padding(.top, controlsVisible ? 96 : 48)
+                    .id(notice.id)
+            }
 
             #if os(iOS) || os(macOS)
             // Transient engine notice, top-centred and auto-hiding.
@@ -4747,11 +4753,16 @@ struct PlayerScreen: View {
         // Delayed acceptance must also reveal; keep this before the existing one-shot effects latch.
         if pendingAdvance == nil, assetSanityDeferredStartToken == loadToken,
            assetSanityAttempt.isAccepted(owner: loadToken) {
-            firstFrameCover.acceptStart(callbackOwner: loadToken,
+            let firstStart = firstFrameCover.revealedMedia != firstFrameCoverMedia
+            if firstFrameCover.acceptStart(callbackOwner: loadToken,
                 activeOwner: coordinator.player?.activeLoadToken,
                 mountGeneration: (coordinator.player as? AVPlayerEngineController)?.currentItemGeneration ?? 0,
                 media: firstFrameCoverMedia, accepted: true,
-                contextCurrent: !playbackExited && playbackMutationTarget.stillOwnsCurrentContext(core: core))
+                contextCurrent: !playbackExited && playbackMutationTarget.stillOwnsCurrentContext(core: core)),
+               firstStart, privatePlayback == nil, !isTrailer, watchPartyScenePhase == .active,
+               PlaybackProblemViewer.inPlayer(coordinator.player), !effectivelyLive, !castOwnsPlayback {
+                advisories.start(curMeta, target: playbackMutationTarget)
+            }
         }
         guard assetSanityAttempt.isAccepted(owner: loadToken) else { return }
         if assetSanityStartEffectsToken != loadToken {
@@ -14236,6 +14247,13 @@ struct PlayerScreen: View {
         }
     }
 
+    private var activeAdvisory: ContentAdvisoryPresentation.Notice? {
+        guard let notice = advisories.notice, acceptsPlayerCommand(), !castOwnsPlayback,
+              watchPartyScenePhase == .active, upNextRemaining == nil, subtitleTiming.earTool == nil,
+              PlaybackProblemViewer.inPlayer(coordinator.player), notice.current else { return nil }
+        return notice
+    }
+
     private var keyboardPresentationAvailable: Bool {
         !playbackExited && !showPlaybackProblem && !showExternalChooser && !showShare && !showWatchParty &&
         grabbedFrame == nil && !externalLinkDead && !subtitleLoadFailed
@@ -14359,6 +14377,7 @@ struct PlayerScreen: View {
             // Let the system dismiss native sheets, and leave the still-watching decision to its buttons.
             guard !stillWatchingPrompt else { return false }
             if isRepeat { return true }
+            if let notice = activeAdvisory { advisories.dismiss(notice.id); return true }
             if panel == .episodes, playerBrowser?.policy.clearEpisodeNavigation(focusEpisode: false) == true { return true }
             if panel != nil { close() }
             else if touchOptionsVisible { touchOptionsVisible = false }

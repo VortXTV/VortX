@@ -106,6 +106,16 @@ internal class GroupPool private constructor(val titles: List<GroupTitle>) {
                 """)(?![\p{L}\p{N}])""",
         )
 
+        /** Shared by group picks and Discover draws. Never infer a public row from the poster alone. */
+        internal fun ordinaryCatalogue(id: String, title: String, type: String?): Boolean {
+            if (type != "movie" && type != "series" || title.length > 256 || id.length > 8192 ||
+                !HomeLayout.validLabel(title) || GroupPreview.sensitive(title) || personal.containsMatchIn(title.lowercase())) return false
+            val origin = id.substringBeforeLast("|$type|", "")
+            if ("://" in origin && !HomeCatalogueSource.ordinarySearch(origin)) return false
+            val name = id.substringAfterLast(CatalogLayoutKey.SEPARATOR)
+            return !GroupPreview.sensitive(name) && !personal.containsMatchIn(name.lowercase())
+        }
+
         private fun safe(item: MetaItem, today: LocalDate, region: String?): Boolean {
             if (item.groupPreview?.sensitive != false || !item.groupPreview.visibleIn(region) || item.watched ||
                 item.continueWatchingPermit != null || item.continueWatchingActivityAtMillis != null || item.continueWatchingAdmission != null ||
@@ -125,14 +135,8 @@ internal class GroupPool private constructor(val titles: List<GroupTitle>) {
             var budget = LIMIT
             val today = LocalDate.now()
             for (row in rows.take(ROW_LIMIT)) {
-                if (!CatalogLayoutPolicy.isAddonCatalog(row) || row.readOnly || row.type !in listOf("movie", "series") ||
-                    row.engineIndex == null && row.pageGeneration == null || row.title.length > 256 ||
-                    row.id.length > 8192 || !HomeLayout.validLabel(row.title) || GroupPreview.sensitive(row.title) ||
-                    personal.containsMatchIn(row.title.lowercase())) continue
-                val origin = row.id.substringBeforeLast("|" + row.type + "|", "")
-                if ("://" in origin && !HomeCatalogueSource.ordinarySearch(origin)) continue
-                val catalogName = row.id.substringAfterLast(CatalogLayoutKey.SEPARATOR)
-                if (GroupPreview.sensitive(catalogName) || personal.containsMatchIn(catalogName.lowercase())) continue
+                if (!CatalogLayoutPolicy.isAddonCatalog(row) || row.readOnly ||
+                    row.engineIndex == null && row.pageGeneration == null || !ordinaryCatalogue(row.id, row.title, row.type)) continue
                 val items = row.items.take(minOf(PER_ROW, budget))
                 budget -= items.size
                 for (item in visible(items)) {

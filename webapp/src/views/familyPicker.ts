@@ -16,7 +16,7 @@ const ratings = new Map([[0, "G / U"], [7, "7+"], [10, "PG / 10"], [12, "12"], [
 
 /** Discover can show ordinary posters for a protected or hidden catalogue. Picking together needs
  * both a positive recommendation grant and the active viewer's current Home visibility. */
-export function bindFamilyPicker(ref: CatalogRef, allowed: () => boolean) {
+export function bindFamilyPicker(ref: CatalogRef, allowed: () => boolean, matches: () => ReadonlySet<string> | undefined) {
   const slot = document.getElementById("family-picker-slot");
   const { addon, def } = ref;
   if (!slot || (def.type !== "movie" && def.type !== "series") || !admitsPublicCatalog(addon) ||
@@ -60,9 +60,11 @@ export function bindFamilyPicker(ref: CatalogRef, allowed: () => boolean) {
         return;
       }
       const skipped = new Set([...choices.choices.dismissed, ...list.entries.map(entry => entry.key)]);
-      const pool = catalogue.titles(item => skipped.has(pickKey(item)));
+      const selection = matches();
+      if (!selection) return;
+      const pool = catalogue.titles(item => skipped.has(pickKey(item))).filter(item => selection.has(item.id));
       const snapshot = list.entries.map(entry => entry.key).join("");
-      const valid = () => current() && choices.ownsChoices() &&
+      const valid = () => current() && matches() === selection && choices.ownsChoices() &&
         hidden.read()?.entries.map(entry => entry.key).join("") === snapshot;
       showDiscoverDialog(trigger, valid, `
         <div class="discover-preview-panel family-picker">
@@ -96,7 +98,7 @@ function mountTurns(dialog: HTMLElement, pool: Parameters<typeof rankFamily>[0],
   const turn = dialog.querySelector<HTMLElement>(".family-turn")!;
   if (!pool.length) {
     turn.innerHTML = `<h3>No eligible titles in this catalogue</h3>
-      <p>Try another movie or series catalogue. Hidden titles stay hidden.</p>`;
+      <p>Try changing your filters or choosing another catalogue. Hidden titles stay hidden.</p>`;
     return;
   }
   let votes: FamilyVote[] = [];
@@ -106,7 +108,7 @@ function mountTurns(dialog: HTMLElement, pool: Parameters<typeof rankFamily>[0],
   const episode = type === "series";
   turn.innerHTML = `
     <h3>How many people are watching?</h3>
-    <p>Take turns choosing what you like. We’ll use up to ${familyLimit} titles already loaded in this catalogue.
+    <p>Take turns choosing what you like. We’ll use up to ${familyLimit} loaded titles that match your Discover filters.
       Your choices disappear when you close this window.</p>
     <div class="family-options" role="group" aria-label="People watching">
       ${[2, 3, 4, 5, 6].map(n => control("count-" + n, String(n))).join("")}

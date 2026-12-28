@@ -347,7 +347,7 @@ export function admitsPublicCatalog(addon: Addon): boolean {
 
 /** Add-ons may list their catalogue types separately. Broad declarations must not
  * override specific lists, including an explicitly empty list. */
-function admitsCatalogType({ manifest }: Addon, type: string): boolean {
+export function admitsCatalogType({ manifest }: Addon, type: string): boolean {
   if (manifest.types && !manifest.types.includes(type)) return false;
   const catalogs = manifest.resources?.filter(row => (typeof row === "string" ? row : row.name) === "catalog");
   const typed = catalogs?.filter((resource): resource is AddonResource =>

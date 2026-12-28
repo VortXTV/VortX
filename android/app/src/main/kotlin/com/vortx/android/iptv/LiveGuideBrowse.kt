@@ -50,7 +50,7 @@ internal object GuideBrowse {
         "futebol|fu(?:ß|ss)ball|футбол|cricket|rugby|tennis|теннис|basketball|баскетбол|hockey|хоккей|golf|boxing|бокс|" +
         "motorsport|formula 1|f1|premier league|champions league|nba|nfl|olympics|live (?:events?|concerts?)")
     val bulletin = terms("news|bulletin|headlines|weather|noticias|nouvelles|actualit[eé]s|nachrichten|новости|погода")
-    private val fixture = Regex("""\S\s+(?:v|vs)\.?\s+\S""", RegexOption.IGNORE_CASE)
+    private val fixture = Regex("""\S\s+(?:v|vs|versus)\.?\s+\S""", RegexOption.IGNORE_CASE)
     private val event = terms("events?|eventos?|[eé]v[eé]nements?|события")
 
     fun category(label: String) = sports.containsMatchIn(label) || event.containsMatchIn(label)
@@ -75,6 +75,16 @@ internal object GuideBrowse {
         return signal
     }
 
+    fun eventTitle(title: String) = sports.containsMatchIn(title) || fixture.containsMatchIn(title)
+
+    fun eventStation(channel: LiveGuideChannel) = !bulletin.containsMatchIn(channel.name) &&
+        (channel.eventChannel ?: sports.containsMatchIn(channel.name))
+
+    fun eventProgramme(station: Boolean, programme: LiveGuideProgramme) =
+        !bulletin.containsMatchIn(programme.title) && (programme.eventCategory ?: (station ||
+            !programme.guideTeams.isNullOrEmpty() || programme.guideLeague != null ||
+            eventTitle(programme.title)))
+
     fun search(
         visible: List<LiveGuideChannel>, schedules: Map<String, LiveGuideLoader.Schedule>, now: Long,
         query: String, eventsOnly: Boolean, filter: GuideFilter = GuideFilter.ALL, checkActive: () -> Unit = {},
@@ -86,8 +96,7 @@ internal object GuideBrowse {
         for (channel in visible) {
             checkActive()
             val stationMatch = channel.name.contains(text, ignoreCase = true)
-            val eventStation = eventsOnly && !bulletin.containsMatchIn(channel.name) &&
-                (channel.eventChannel ?: sports.containsMatchIn(channel.name))
+            val eventStation = eventsOnly && eventStation(channel)
             if ((filter == GuideFilter.ALL || filter == GuideFilter.STATIONS) && stationMatch && (!eventsOnly || eventStation)) {
                 stations += GuideMatch(channel, null)
             }
@@ -99,9 +108,7 @@ internal object GuideBrowse {
                     !stationMatch && !programme.title.contains(text, ignoreCase = true)) continue
                 if (filter == GuideFilter.NOW && programme.slot(now) != GuideSlot.NOW ||
                     filter == GuideFilter.UPCOMING && programme.startMs <= now) continue
-                if (eventsOnly && (bulletin.containsMatchIn(programme.title) ||
-                        !(programme.eventCategory ?: (eventStation || sports.containsMatchIn(programme.title) ||
-                            fixture.containsMatchIn(programme.title))))) continue
+                if (eventsOnly && !eventProgramme(eventStation, programme)) continue
                 val target = if (programme.startMs > now) upcoming else current
                 target += GuideMatch(channel, programme, index)
             }

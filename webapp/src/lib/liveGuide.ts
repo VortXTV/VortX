@@ -64,6 +64,9 @@ export interface LiveGuideProgramme {
   estimatedEnd?: boolean;
   ambiguousStart?: boolean;
   event?: boolean;
+  /** An empty list means incomplete or conflicting provider fields. Never fill it from the title. */
+  teams?: string[];
+  league?: string;
   occurrence?: { stationKey: string; event: string };
 }
 
@@ -161,6 +164,8 @@ export function guideText(text: string): string {
   // Fold common Latin accents, preserving vowel signs and voicing marks in other scripts.
   return text.normalize("NFD").replace(/[\u0300-\u036f]/g, "").normalize("NFC").toLowerCase().trim();
 }
+
+export const matchupDelimiter = /\s+v(?:s)?\.?\s+/i;
 
 // Only titles and explicit categories are signals. An overview can mention a match in passing.
 const eventWords = /\b(?:sports?|esports?|deportes?|desporto|sportivi|sportif|sportarten|football|futbol|futebol|fussball|fußball|calcio|soccer|cricket|rugby|tennis|basketball|baseball|golf|hockey|boxing|motorsport|grand prix|formula 1|premier league|champions league|world cup|nba|nfl|nhl|olympics|concerts?|live events?|eventos en vivo|evenements en direct)\b|体育|體育|スポーツ|رياضة|खेल/u;
@@ -312,7 +317,25 @@ export function programmes(videos: Video[] | undefined, station?: LiveGuideChann
     while (next < dated.length && dated[next].start <= start) next++;
     const overview = text(video.overview) || text(video.description);
     const title = text(video.title) || text(video.name);
-    const event = eventTag(video, title);
+    // Keep only explicitly published names. The title and synopsis are never metadata.
+    const fields = video as unknown as Record<string, unknown>;
+    const label = (field: unknown) => {
+      const name = text(field && typeof field === "object" && "name" in field ? field.name : field);
+      return name.length <= 80 && /\p{L}/u.test(name) && !/[\p{Cc}\p{Cf}\uD800-\uDFFF]|:\/\/|(?:token|api[_-]?key|password)=/iu.test(name)
+        ? name : "";
+    };
+    const participants = "teams" in fields || "homeTeam" in fields || "awayTeam" in fields;
+    const names = "teams" in fields ? fields.teams : [fields.homeTeam, fields.awayTeam];
+    const teams = Array.isArray(names) && names.length === 2 ? names.map(label) : [];
+    const pair = teams.length === 2 && teams.every(Boolean) && teams[0] !== teams[1] &&
+      (!("homeTeam" in fields) || label(fields.homeTeam) === teams[0]) &&
+      (!("awayTeam" in fields) || label(fields.awayTeam) === teams[1]);
+    const league = label(fields.league) || label(fields.competition);
+    // A literal matchup can be listed on a general channel. Explicit bulletins
+    // still take precedence, and title fragments never become provider fields.
+    const sides = title.length <= 512 ? title.split(matchupDelimiter) : [];
+    const matchup = sides.length === 2 && sides.every(side => /\p{L}/u.test(side));
+    const event = eventTag(video, title, league) ?? (pair || league || matchup ? true : undefined);
     const id = text(video.id);
     const occurrence = station?.stationKey && station.id && station.addonBase && id && id === video.id &&
       id !== station.id && id.toLowerCase() !== "null" && title && !/^(programme|null)$/i.test(title) &&
@@ -323,6 +346,8 @@ export function programmes(videos: Video[] | undefined, station?: LiveGuideChann
       id: typeof video.id === "string" && video.id ? video.id : `p${index}`,
       title: title || "Programme",
       ...(event !== undefined ? { event } : {}),
+      ...(participants ? { teams: pair ? teams : [] } : {}),
+      ...(league ? { league } : {}),
       ...(next === dated.length ? { estimatedEnd: true } : {}),
       ...(slots.get(Math.round(start / 1000)) !== 1 ? { ambiguousStart: true } : {}),
       ...(occurrence ? { occurrence } : {}),
@@ -761,6 +786,13 @@ export function purgeAllLiveMemory(): void {
 
 export function liveLineupPrefix(profileId: string): string {
   return LIVE_KEY_PREFIX + "lineup.v1." + canonicalJSONHashSync(profileId, "live-lineup-profile-v1") + ".";
+}
+
+/** Keep agenda records within the Live purge boundary. Native slots already encode
+ * the account, profile binding and every shared parent. */
+export const nativeAgendaKey = (slot: string) => LIVE_KEY_PREFIX + "agenda." + slot;
+export function localAgendaKey(id: string, account: string | undefined, owner: boolean): string {
+  return liveLineupPrefix(id) + "agenda." + canonicalJSONHashSync([account ?? null, owner], "agenda-viewer-v1");
 }
 
 /** Removes only the deleted profile's Live TV memory, across all its playlists. */

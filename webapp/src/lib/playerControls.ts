@@ -126,6 +126,7 @@ interface OfferedSubtitle {
 }
 
 export interface PlayerControlsCtx {
+  dismissAdvisory?: () => boolean;
   replay?: ReplaySource;
   privatePlayback?: boolean;
   browse?: PlayerBrowse;
@@ -1401,7 +1402,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     if (pinch) { endHold(); return true; }
     if (cancelSeek()) return true;
     if (timing.escape()) return true;
-    if (!openMenu) return dismissUpcoming("back") || cancelCountdown();
+    if (!openMenu) return dismissUpcoming("back") || cancelCountdown() || !!ctx.dismissAdvisory?.();
     if (actions.dismissEditor()) return true;
     const restore = openMenu === "settings" && settingsMenu.contains(document.activeElement);
     const invoker = backups && !backups.hidden && backups.getAttribute("aria-expanded") === "true" ? backups : actions.more;

@@ -293,6 +293,9 @@ internal class NativeCatalogRepository(
         val id: String get() = catalog.getString("id")
         val title: String get() = catalog.optString("name", id)
         val key: String get() = com.vortx.android.home.CatalogLayoutKey.of(addon.transportUrl, type, id)
+        val drawEvidence by lazy { com.vortx.android.home.GroupPreview.from(catalog) }
+        val drawRow: String? get() = if (com.vortx.android.home.GroupPool.ordinaryCatalogue(key, title, type) &&
+            !drawEvidence.sensitive) com.vortx.android.home.HomeLayout.rowKey(key) else null
         val extras: List<JSONObject> get() = catalog.optJSONArray("extra").objects()
         fun accepts(name: String, value: String): Boolean {
             val declared = extras.firstOrNull { it.getString("name") == name }
@@ -1487,14 +1490,16 @@ internal class NativeCatalogRepository(
         check(canLoad(spec, extras.map { it.first }.toSet())) { "Catalog requires a selection" }
         val page = session.load("discover", read.owner, listOf(spec.request(extras) to listOf(spec.addon))).single()
         requireSettled(page)
-        val items = EngineState.parseCatalogs(board(listOf(page), listOf(spec.addon), read, "discover")).flatMap { it.items }
+        val items = EngineState.parseDiscoverCatalogs(board(listOf(page), listOf(spec.addon), read, "discover"),
+            spec.drawEvidence).flatMap { it.items }
         val cursor = CatalogCursor(session, spec, page)
         session.publish("discover", read.owner, listOf(page)) {
             synchronized(this) {
                 check(sessionProvider() === session && discoverSelection == selection)
                 discoverPage = DiscoverPage(read.owner, spec, extras, items, cursor)
             }
-            DiscoverResult(items, discoverFilters(specs, spec, extras, cursor))
+            DiscoverResult(items, discoverFilters(specs, spec, extras, cursor),
+                spec.drawRow, owner(read.owner))
         }
     }
 
@@ -1513,20 +1518,23 @@ internal class NativeCatalogRepository(
             entry
         }
         if (!previous.cursor.more) return@attempt DiscoverResult(previous.items,
-            discoverFilters(catalogs(read), previous.spec, previous.extra, previous.cursor))
+            discoverFilters(catalogs(read), previous.spec, previous.extra, previous.cursor),
+            previous.spec.drawRow, owner(read.owner))
         try {
             val request = previous.spec.request(previous.extra + ("skip" to previous.cursor.offset.toString()))
             val page = session.load("discover", read.owner, listOf(request to listOf(previous.spec.addon))).single()
             requireSettled(page)
-            val next = EngineState.parseCatalogs(board(listOf(page), listOf(previous.spec.addon), read, "discover")).flatMap { it.items }
-            val items = (previous.items + next).distinctBy { it.type to it.id }
+            val next = EngineState.parseDiscoverCatalogs(board(listOf(page), listOf(previous.spec.addon), read, "discover"),
+                previous.spec.drawEvidence).flatMap { it.items }
+            val items = com.vortx.android.model.mergeDiscoverPreviews(previous.items + next)
             val cursor = CatalogCursor(session, previous.spec, page, previous.cursor)
             session.publish("discover", read.owner, listOf(page)) {
                 synchronized(this) {
                     check(sessionProvider() === session && discoverPage === previous)
                     discoverPage = previous.copy(items = items, cursor = cursor)
                 }
-                DiscoverResult(items, discoverFilters(catalogs(read), previous.spec, previous.extra, cursor))
+                DiscoverResult(items, discoverFilters(catalogs(read), previous.spec, previous.extra, cursor),
+                    previous.spec.drawRow, owner(read.owner))
             }
         } finally { synchronized(this) { previous.cursor.loading = false } }
     }

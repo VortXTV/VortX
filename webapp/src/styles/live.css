@@ -479,3 +479,36 @@
   .pl-has-backups .pl-title { flex: 1 1 0; min-width: 0; }
   #pl-live-alternatives { padding-inline: .5rem; }
 }
+
+/* A short page of events keeps the guide usable on a remote and at large text sizes. */
+#live-agenda, #agenda-rows, #agenda-broadcasts, .agenda-cards, #live-agenda label {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-sm);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+#live-agenda {
+  --live-height: 5rem;
+  --live-title: 1rem;
+  --live-time: 0.9rem;
+}
+.agenda-cards { grid-template-columns: repeat(auto-fill, minmax(min(100%, 19rem), 1fr)); }
+.agenda-cards .live-match { background: var(--surface); padding: var(--space-sm); gap: var(--space-xs); }
+#agenda-note:empty, #agenda-rows:empty, #live-agenda-link[hidden] { display: none; }
+#live-agenda label { flex: 1 1 12rem; max-width: 24rem; gap: var(--space-xs); }
+.agenda-filters { align-items: flex-end; }
+#live-agenda .field { min-width: 0; width: 100%; }
+#live-agenda .chip, [data-action="live-agenda"] {
+  min-height: 44px;
+  min-width: 44px;
+  justify-self: start;
+  max-width: 100%;
+  white-space: normal;
+  text-align: start;
+}
+#live-agenda [aria-pressed="true"] { background: var(--glass-selected); color: var(--glass-selected-ink); }
+#live-agenda button:focus-visible { outline: 2px solid var(--accent-bright); outline-offset: 2px; }
+@media (prefers-reduced-motion: reduce) {
+  #live-agenda button, [data-action="live-agenda"] { transition: none; }
+}

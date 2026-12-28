@@ -117,5 +117,5 @@ export function hiddenRecommendations() {
       window.removeEventListener("vortx:addons-changed", check);
     };
   }
-  return { key, read, observe, current, id, binding };
+  return { key, read, observe, current, id, binding, owner };
 }

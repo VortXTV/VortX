@@ -258,7 +258,7 @@ fun LiveNumberOverlay(input: LiveNumberInput, modifier: Modifier = Modifier) {
     val missing = input.missing
     val caption = when {
         missing != null -> stringResource(R.string.live_no_channel, missing)
-        input.preview != null -> input.preview?.name.orEmpty()
+        input.preview != null -> input.preview?.let { guideStationText(it) }.orEmpty()
         else -> stringResource(R.string.live_channel_number)
     }
     Column(
@@ -323,8 +323,8 @@ fun LiveReminderBanner(
         Column(modifier = Modifier.weight(1f).semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite }) {
             Text(stringResource(if (reminder.startMs <= nowMs) R.string.live_on_now else R.string.live_starting_soon),
                 style = VortXTheme.type.label.copy(color = colors.accentBright, fontWeight = FontWeight.SemiBold))
-            Text(reminder.title, style = VortXTheme.type.cardTitle.copy(color = colors.textPrimary), maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(stringResource(R.string.live_reminder_channel_time, channelName, time),
+            Text(guideListingText(reminder.title), style = VortXTheme.type.cardTitle.copy(color = colors.textPrimary), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(stringResource(R.string.live_reminder_channel_time, guideListingText(channelName), time),
                 style = VortXTheme.type.label.copy(color = colors.textSecondary), maxLines = 1, overflow = TextOverflow.Ellipsis)
             if (!available) {
                 Text(stringResource(R.string.live_channel_unavailable),
@@ -362,11 +362,11 @@ fun LiveChannelMenu(
         if (preview != null && live.isCurrent(state)) {
             val time = remember { DateFormat.getTimeInstance(DateFormat.SHORT) }
             preview.first?.let { current ->
-                Text(stringResource(R.string.live_guide_now, current.title), modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                Text(stringResource(R.string.live_guide_now, guideProgrammeText(channel, current)), modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
                     style = VortXTheme.type.label, maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
             preview.second?.let { next ->
-                Text(stringResource(R.string.live_guide_next, time.format(Date(next.startMs)), next.title),
+                Text(stringResource(R.string.live_guide_next, time.format(Date(next.startMs)), guideProgrammeText(channel, next)),
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
                     style = VortXTheme.type.label, maxLines = 2, overflow = TextOverflow.Ellipsis)
             }

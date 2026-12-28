@@ -769,6 +769,11 @@ private fun TvDetailContent(
                     if (detail.type == MediaType.MOVIE || detail.type == MediaType.SERIES) item(key = "private-play") {
                         PrivatePlaybackAction(tv = true, enabled = !resolving && !playbackPending, onClick = privatePlay)
                     }
+                    item(key = "content-advisories") {
+                        com.vortx.android.advisories.AdvisoryControl(
+                            viewModel, detail, selectedEpisodeId, tv = true, manual = onQueueInteraction,
+                        )
+                    }
                     if (partyRoom != null) item(key = "watch-party") { TvWatchPartyAction(partyRoom) }
                     item {
                         TraktManualCheckInAction(

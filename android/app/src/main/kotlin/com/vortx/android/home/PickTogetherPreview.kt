@@ -21,6 +21,14 @@ data class GroupPreview internal constructor(
         return market !in blocked && (allowed == null || market in allowed)
     }
 
+    // Catalogue limits narrow visibility only. A row has no authority over a title's age or runtime.
+    internal fun withinCatalogue(row: GroupPreview?): GroupPreview {
+        if (row == null || !row.sensitive && row.allowed == null && row.blocked.isEmpty()) return this
+        return copy(sensitive = sensitive || row.sensitive,
+            allowed = if (allowed == null) row.allowed else row.allowed?.intersect(allowed) ?: allowed,
+            blocked = blocked + row.blocked)
+    }
+
     internal fun intersect(other: GroupPreview) = GroupPreview(
         rating.takeIf { it == other.rating }, minutes.takeIf { it == other.minutes }, sensitive || other.sensitive,
         extraGenres + other.extraGenres,
@@ -45,16 +53,22 @@ data class GroupPreview internal constructor(
         }
 
         private val code = Regex("[A-Z]{2}")
+        internal fun fieldName(key: String) = key.trim().lowercase().replace(separators, "")
+
         private val denied = listOf(
             "adult", "isAdult", "sensitive", "isSensitive", "explicit", "nsfw", "isNSFW", "hidden", "isHidden",
             "live", "isLive", "hasScheduledVideos", "isScheduled", "scheduled", "regionBlocked", "geoBlocked", "blocked", "restricted",
             "private", "isPrivate", "dismissed", "unavailable", "watched", "watchlist", "inLibrary", "personalized",
+            "isBlocked", "isRestricted", "isUnavailable", "isWatched", "isDismissed", "isExplicit", "isRegionBlocked",
         )
-        private val required = listOf("visible", "available", "isAvailable", "regionAllowed", "regionAvailable", "availableInRegion")
-        private val territories = listOf("allowedRegions", "availableRegions", "blockedRegions", "excludedRegions")
+        private val required = listOf("visible", "isVisible", "available", "isAvailable", "regionAllowed", "regionAvailable", "availableInRegion")
+        private val territories = setOf("allowedregions", "availableregions", "blockedregions", "excludedregions")
 
-        private fun JSONObject.deniesGroup() = denied.any { !isNull(it) && opt(it) != false } ||
-            required.any { !isNull(it) && opt(it) != true }
+        private fun hasOneIdentity(meta: JSONObject): Boolean {
+            val id = meta.opt("id") ?: meta.opt("_id")
+            return id is String && id.length in 1..4096 && id.isNotBlank() && id == id.trim() &&
+                id.none(Char::isISOControl) && (!meta.has("_id") || meta.opt("_id") == id)
+        }
 
         private fun regionCodes(source: JSONObject, field: String): Set<String>? {
             val array = source.optJSONArray(field) ?: return null
@@ -94,14 +108,14 @@ data class GroupPreview internal constructor(
             return duration?.takeIf { it in 1..1440 }
         }
 
-        private val releaseFields = listOf("releaseInfo", "releaseDate", "released", "year")
+        private val releaseFields = setOf("releaseinfo", "releasedate", "released", "year", "firstairdate")
         private val yearLabel = Regex("""([1-9][0-9]{3})(?:\s*[-–—]\s*(?:[1-9][0-9]{3})?)?""")
 
         // Preserve later release constraints even when the displayed preview came from an earlier result.
         private fun latestRelease(sources: List<JSONObject>): LocalDate? {
             var date: LocalDate? = null
-            for (source in sources) for (field in releaseFields) {
-                if (source.isNull(field)) continue
+            for (source in sources) for (field in source.keys()) {
+                if (field.length > 32 || fieldName(field) !in releaseFields || source.isNull(field)) continue
                 val label = when (val raw = source.opt(field)) {
                     is Int -> raw.toString()
                     is String -> if (raw.length <= 40) raw.trim() else return LocalDate.MAX
@@ -119,19 +133,15 @@ data class GroupPreview internal constructor(
         fun from(meta: JSONObject): GroupPreview {
             val links = meta.optJSONArray("links")
             val hints = meta.optJSONObject("behaviorHints")
+            val alternate = meta.optJSONObject("behavior_hints")
             val tags = meta.optJSONArray("genres")
-            if (meta.opt("type") != "movie" && meta.opt("type") != "series" || (links?.length() ?: 0) > 128 ||
-                !meta.isNull("behaviorHints") && hints == null || meta.deniesGroup() || hints?.deniesGroup() == true ||
-                (tags?.length() ?: 0) > 32) return GroupPreview(null, null, true)
+            if (meta.opt("type") != "movie" && meta.opt("type") != "series" || !hasOneIdentity(meta) ||
+                (links?.length() ?: 0) > 128 || !meta.isNull("links") && links == null ||
+                !meta.isNull("behaviorHints") && hints == null || !meta.isNull("behavior_hints") && alternate == null ||
+                !meta.isNull("genres") && tags == null || (tags?.length() ?: 0) > 32) return GroupPreview(null, null, true)
             var allowed: Set<String>? = null
             var blocked = emptySet<String>()
-            val sources = listOfNotNull(meta, hints)
-            for (source in sources) for (field in territories) {
-                if (source.isNull(field)) continue
-                val codes = regionCodes(source, field) ?: return GroupPreview(null, null, true)
-                if (field == "blockedRegions" || field == "excludedRegions") blocked = blocked + codes
-                else allowed = allowed?.intersect(codes) ?: codes
-            }
+            val sources = listOfNotNull(meta, hints, alternate)
             val extra = if (tags == null) emptySet() else {
                 val labels = List(tags.length()) { i ->
                     val label = tags.opt(i) as? String ?: return GroupPreview(null, null, true)
@@ -157,9 +167,20 @@ data class GroupPreview internal constructor(
                 if (value == null || time != null && time != value) ambiguousTime = true
                 time = value
             }
-            for (source in sources) {
-                for (field in ratingFields) if (!source.isNull(field)) addRating(source.opt(field))
-                for (field in timeFields) if (!source.isNull(field)) addTime(source.opt(field))
+            for (source in sources) for (field in source.keys()) {
+                if (field.length > 32 || source.isNull(field)) continue
+                val value = source.opt(field)
+                when (val name = fieldName(field)) {
+                    in ratingLinks -> addRating(value)
+                    in timeLinks -> addTime(value)
+                    in blockedLinks -> if (value != false) restricted = true
+                    in visibilityLinks -> if (value != true) restricted = true
+                    in territories -> {
+                        val codes = regionCodes(source, field) ?: return GroupPreview(null, null, true)
+                        if (name == "blockedregions" || name == "excludedregions") blocked = blocked + codes
+                        else allowed = allowed?.intersect(codes) ?: codes
+                    }
+                }
             }
             if (links != null) for (index in 0 until links.length()) {
                 val link = links.optJSONObject(index) ?: continue

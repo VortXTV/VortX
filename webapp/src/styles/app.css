@@ -4066,6 +4066,46 @@ video::cue {
   .sb-editor-preview { position: sticky; top: calc(var(--brandbar-h) + 5vh); }
 }
 
+/* Discover filters use native text fields and the same focusable chips as the catalog switch. */
+#discover-filters { margin-bottom: var(--space-md); overflow-wrap: anywhere; }
+#discover-editor {
+  padding: var(--space-md);
+  margin-block: var(--space-sm);
+  background: var(--surface);
+  border-radius: var(--radius-card);
+}
+#discover-editor p, .discover-filter-row { margin-block: var(--space-sm); }
+.discover-filter-row:not([hidden]) { display: flex; gap: var(--space-xs); align-items: center; flex-wrap: wrap; }
+.discover-filter-row .chip { min-height: 44px; justify-content: center; white-space: normal; }
+.discover-filter-row [data-discover="choice"], [data-discover="saved"] span { flex: 1 1 12rem; min-width: 0; }
+.discover-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr));
+  gap: var(--space-sm);
+  margin-block: var(--space-sm);
+}
+#discover-editor label { min-width: 0; font-size: .93rem; font-weight: 600; }
+#discover-editor input {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 44px;
+  margin-top: .35rem;
+  padding: .6rem .75rem;
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--muted-2);
+  border-radius: var(--radius-chip);
+  font: 400 max(1rem, 16px) var(--font);
+}
+.discover-store { border-top: 1px solid var(--hairline); padding-top: var(--space-sm); align-items: end; }
+#discover-filters :focus-visible { outline: 2px solid var(--accent-bright); outline-offset: 3px; }
+.discover-facts { margin-top: .45rem; font-size: .85rem; overflow-wrap: anywhere; }
+@media (max-width: 440px) {
+  .discover-filter-row .chip { flex: 1 1 auto; }
+  .discover-store label { flex: 1 1 100%; }
+}
+
 /* Discover previews and channel guides leave the poster link and grid position intact. */
 .discover-card { min-width: 0; }
 .discover-card .discover-preview-trigger, .discover-card .discover-guide-trigger {

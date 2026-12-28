@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="discover_words">Words and phrases</string>
+    <string name="discover_words_hint">Separate phrases with commas. Matches parts of titles, summaries and genres in this catalogue.</string>
+    <string name="discover_words_all">Include all</string>
+    <string name="discover_words_any">Include at least one</string>
+    <string name="discover_words_exclude">Exclude any</string>
+    <string name="discover_votes_min">Minimum votes</string>
+    <string name="discover_votes_invalid">Enter a whole number from 0 to 2147483647 or leave it empty.</string>
+    <string name="discover_facts_hint">These filters use loaded titles only. A vote, status or release filter skips titles without reliable information. Choose either a series status or a movie release stage.</string>
+    <string name="discover_status">Series status</string>
+    <string name="discover_status_returning">Returning</string>
+    <string name="discover_status_running">Running</string>
+    <string name="discover_status_ended">Ended</string>
+    <string name="discover_status_canceled">Cancelled</string>
+    <string name="discover_status_planned">Planned</string>
+    <string name="discover_status_production">In production</string>
+    <string name="discover_status_pilot">Pilot</string>
+    <string name="discover_stage">Movie release</string>
+    <string name="discover_stage_announced">Announced</string>
+    <string name="discover_stage_theatrical">In cinemas</string>
+    <string name="discover_stage_home">Home release</string>
+    <string name="discover_draws">Saved filters</string>
+    <string name="discover_draws_hint">Save a combination for this profile on this device. Choose a saved set and tap Done to apply it to this catalogue.</string>
+    <string name="discover_draw_save">Save filters</string>
+    <string name="discover_draw_confirm">Save</string>
+    <string name="discover_draw_name">Filter name</string>
+    <string name="discover_draw_invalid">Use a unique name and plain text without links.</string>
+    <string name="discover_draw_limit">Remove a saved set to make room for another.</string>
+    <string name="discover_draw_remove">Remove %1$s</string>
+    <string name="discover_draw_delete">Confirm removal</string>
+    <string name="discover_draw_cancel">Cancel</string>
+    <string name="discover_draw_failed">Could not update saved filters. Reopen Filters and try again.</string>
+    <string name="discover_draw_pick">Random pick</string>
+    <string name="discover_draw_empty">No eligible movies or series in the loaded results. Change filters or load more titles.</string>
+    <string name="discover_draw_movie">Movie</string>
+    <string name="discover_draw_series">Series</string>
+</resources>

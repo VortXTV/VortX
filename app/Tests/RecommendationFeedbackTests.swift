@@ -75,6 +75,13 @@ enum DevicePlaybackMemory {
     @Published var isSignedIn = true
     @Published var accountRestoreState = Restore.ready
     @Published var accountReconnectRequired = false
+    @Published var backupUploadReconnectRequired = false
+    var accountReconnectChanges: AnyPublisher<Bool, Never> {
+        $accountReconnectRequired.removeDuplicates().eraseToAnyPublisher()
+    }
+    var backupUploadReconnectChanges: AnyPublisher<Bool, Never> {
+        $backupUploadReconnectRequired.removeDuplicates().eraseToAnyPublisher()
+    }
     @Published var nativeOwnAccountResyncUnavailable: [UUID] = []
     var account: Account?
     static let credentialScopeDidChangeNote = Notification.Name("fixture.owner.changed")
@@ -152,6 +159,15 @@ enum DevicePlaybackMemory {
         sync.accountRestoreState = .restoring
         precondition(store.viewer == nil)
         sync.accountRestoreState = .ready
+        let beforePull = store.viewer!
+        sync.accountReconnectRequired = true
+        precondition(store.viewer == nil)
+        sync.accountReconnectRequired = false
+        let beforeUpload = store.viewer!
+        precondition(beforePull != beforeUpload && store.hide(series, for: beforePull) == nil)
+        sync.backupUploadReconnectRequired = true
+        sync.backupUploadReconnectRequired = false
+        precondition(store.viewer != beforeUpload && store.hide(series, for: beforeUpload) == nil)
         let old = store.viewer!
         install(b, account)
         precondition(store.entries(for: old).isEmpty && store.visible(source) == source)

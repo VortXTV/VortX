@@ -938,6 +938,10 @@ fun DetailScreen(
                         choose = { if (onQueueInteraction()) sourcesOpen = true },
                         modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge, vertical = VortXTheme.spacing.sm),
                     )
+                    com.vortx.android.advisories.AdvisoryControl(
+                        viewModel, m.data, selectedEpisodeId, tv = false, manual = beginDetailInteraction,
+                        modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge),
+                    )
                     if (liveBackups != null && !resolving && playback !is Playback.Ready) {
                         LiveBackupButton(liveBackups, tv = false, canSwitch = { viewModel.isRouteAdmissionCurrent() &&
                             viewModel.playback.value !is Playback.Resolving && viewModel.playback.value !is Playback.Ready },

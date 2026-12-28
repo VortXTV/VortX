@@ -95,10 +95,10 @@ struct LiveView: View {
             if let key = live.previousKey, let previous = board.byKey[key] {
                 let open = self.open
                 Button { open(previous) } label: {
-                    Label { Text("Previous: \(previous.name)") } icon: { Image(systemName: "arrow.uturn.backward") }
+                    Label { Text("Previous: \(previous.channel.guideName)") } icon: { Image(systemName: "arrow.uturn.backward") }
                 }
                 .buttonStyle(ChipButtonStyle(selected: false))
-                .accessibilityLabel(Text("Previous channel, \(previous.name)"))
+                .accessibilityLabel(Text("Previous channel, \(previous.channel.guideName)"))
             }
         }
         .padding(.horizontal, Theme.Space.screenEdge)
@@ -138,7 +138,10 @@ struct LiveView: View {
 
     /// First render shows the first channel's art, so the hero is never an empty canvas.
     private func seed() {
-        focusModel.seedIfEmpty(LiveStationAccess().catalogue?.visible.rows.first?.items.first?.meta.focusedHero)
+        let item = LiveStationAccess().catalogue?.visible.rows.first?.items.first
+        if let item, !item.channel.isEventListing, !LiveAgendaCaption.protected(item.name) {
+            focusModel.seedIfEmpty(item.meta.focusedHero)
+        }
     }
 
     /// When no installed add-on exposes a live catalog, point the user at Add-ons rather than a blank page.
@@ -163,14 +166,19 @@ struct CoreChannelRowView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.md) {
-            RailHeader(title: row.title)
+            RailHeader(title: LiveAgendaCaption.safe(row.title))
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: Theme.Space.lg) {
                     let access = LiveStationAccess()
                     ForEach(row.items) { item in
                         ChannelTile(meta: item.meta, channel: item.channel, onOpen: { onOpen(item) },
                                     onFocus: focusModel.map { model in
-                                        { if access.accepts(item.channel) { model.focus(item.meta.focusedHero) } }
+                                        {
+                                            guard access.accepts(item.channel) else { return }
+                                            if item.channel.isEventListing || LiveAgendaCaption.protected(item.name) {
+                                                model.resetFocus()
+                                            } else { model.focus(item.meta.focusedHero) }
+                                        }
                                     })
                     }
                 }
@@ -197,7 +205,10 @@ struct ChannelTile: View {
     private let side: CGFloat = kPosterWidth   // square, matching the poster column width
 
     /// Logo first (the channel mark), else poster; both are channel-identifying art.
-    private var artURL: URL? { URL(string: meta.logo ?? meta.poster ?? "") }
+    private var artURL: URL? {
+        guard !channel.isEventListing, !LiveAgendaCaption.protected(meta.name) else { return nil }
+        return URL(string: meta.logo ?? meta.poster ?? "")
+    }
 
     var body: some View {
         Button(action: onOpen) { tileLabel }
@@ -227,7 +238,7 @@ struct ChannelTile: View {
                 RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
                     .strokeBorder(Theme.Palette.hairline, lineWidth: 0.5)
             )
-            Text(meta.name)
+            Text(verbatim: LiveAgendaCaption.safe(meta.name, event: channel.isEventListing))
                 .font(.system(size: 18, weight: .medium))
                 .lineLimit(1).truncationMode(.tail)
                 .foregroundStyle(Theme.Palette.textSecondary)

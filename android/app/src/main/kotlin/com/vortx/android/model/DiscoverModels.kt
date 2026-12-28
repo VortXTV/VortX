@@ -49,6 +49,9 @@ data class LibraryFilters(
 data class DiscoverResult(
     val items: List<MetaItem> = emptyList(),
     val filters: DiscoverFilters = DiscoverFilters(),
+    /** Opaque catalogue key for checking local row visibility without exposing the source URL. */
+    @Transient internal val catalogRow: String? = null,
+    @Transient internal val owner: com.vortx.android.data.ContinueWatchingOwner? = null,
 )
 
 /// One Library load: the filtered/sorted items alongside the pivot chips, same one-round-trip

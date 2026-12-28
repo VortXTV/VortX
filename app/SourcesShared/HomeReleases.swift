@@ -137,7 +137,7 @@ struct HomeReleases: Sendable {
 
     /// A full timestamp must identify an instant. Validate the local part before
     /// applying its explicit offset so Foundation cannot normalise impossible dates.
-    private static func timestamp(_ text: String) -> Date? {
+    static func timestamp(_ text: String) -> Date? {
         guard (20...35).contains(text.utf8.count),
               text.range(of: #"\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?(?:Z|[+-](?:(?:0[0-9]|1[0-3]):[0-5][0-9]|14:00))\z"#,
                          options: .regularExpression) != nil else { return nil }

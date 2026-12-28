@@ -1005,6 +1005,7 @@ final class CoreBridge: ObservableObject {
         // Use the slot already resolved for this acknowledged projection. A pending own-account
         // profile has no settled viewer yet and cannot borrow its previous labels.
         RecommendationFeedback.shared.reconcile(retaining: Set(profiles.map(\.id)))
+        ContentAdvisoryMemory.reconcile(retaining: Set(profiles.map(\.id)), target: projection)
         let feedbackBinding = try? VortxNativeProfiles.expectedBinding(state: state, profileID: activeID)
         let parental = state["roster"]?["profiles"]?[active]?["parental"]
         let ceiling = parental?["maturityCeiling"]

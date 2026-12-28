@@ -2,6 +2,7 @@ package com.vortx.android.home
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.vortx.android.data.DiscoverDraws
 import com.vortx.android.model.Catalog
 import com.vortx.android.profile.ProfileCopyGroup
 import com.vortx.android.profile.ProfilePreferenceCopy
@@ -162,12 +163,19 @@ class HomeRailPreferences private constructor(context: Context) {
         write = { key, value -> layoutFile.edit().putString(key, value).apply() },
     )
 
+    internal val discoverDraws = DiscoverDraws(
+        load = { try { layoutFile.getString(it, null) } catch (_: ClassCastException) { null } },
+        write = { key, value -> layoutFile.edit().putString(key, value).apply() },
+    )
+
     internal fun retainRecommendations(account: String, epoch: Long, profiles: List<com.vortx.android.profile.UserProfile>) {
         val keys = layoutFile.all.keys
-        if (keys.none { it.startsWith(RecommendationOwner.PREFIX) }) return
-        recommendations.retain(keys, profiles.filterNot { it.isKids }.mapTo(hashSetOf()) {
+        if (keys.none { it.startsWith(RecommendationOwner.PREFIX) || it.startsWith(DiscoverDraws.PREFIX) }) return
+        val active = profiles.filterNot { it.isKids }.mapTo(hashSetOf()) {
             RecommendationOwner.slot(account, epoch, it.id)
-        })
+        }
+        recommendations.retain(keys, active)
+        discoverDraws.retain(keys, active, account)
     }
 
     internal val homeLayout = HomeLayoutStore(

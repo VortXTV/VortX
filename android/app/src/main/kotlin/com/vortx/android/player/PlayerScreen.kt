@@ -1011,6 +1011,7 @@ fun PlayerScreen(
     // wraps this screen). Deliberately AFTER the orientation/immersive effect so the connecting frame is
     // already landscape + edge-to-edge.
     val engine = builtEngine
+    val advisories = com.vortx.android.advisories.rememberPlayerAdvisories()
     val gamepad = rememberPlayerGamepadInput(hostActivity, controllerEnabled)
     DisposableEffect(playbackSessionKey, engine) {
         onDispose { cancelAddonSubtitlePreparation() }
@@ -4058,6 +4059,7 @@ fun PlayerScreen(
             .onPreviewKeyEvent { event ->
                 val native = event.nativeKeyEvent
                 if (!keyboardOverlayOpen() && !pip.isInPip && problem?.key(native) == true) return@onPreviewKeyEvent true
+                if (advisories.key(native)) return@onPreviewKeyEvent true
                 if (gamepad.key(native)) return@onPreviewKeyEvent true
                 val key = native.deviceId to native.keyCode
                 // Pair a handled down with its up, even if that down opened a sheet or changed focus.
@@ -4765,6 +4767,14 @@ fun PlayerScreen(
             },
             modifier = Modifier.fillMaxSize(),
         )
+
+        if (!awaitingQuality && playable.privateSession == null && currentPlayable.privateSession == null) {
+            advisories.Banner(currentPlayable, playerState, originalPlaybackOwner,
+                allowed = evidenceActive() && !pip.isInPip && !overlayOpen && !controlsLocked && !showStartupCover &&
+                    canObserveLocalBuffering(partyUi?.phase, partyPanelOpen),
+                tv = isTvPlayer, chrome = controlsVisible, skipOwnsBack = isTvPlayer && !controlsVisible && visibleSkip != null,
+                modifier = Modifier.align(Alignment.TopStart))
+        }
 
         // The Skip Intro / Skip Recap / Skip Credits affordance, drawn OVER the chrome (declared last) at
         // the bottom-right, clear of the transport bar. A tap seeks to the resolved segment end.

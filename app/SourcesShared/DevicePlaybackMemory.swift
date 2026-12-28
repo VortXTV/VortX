@@ -46,7 +46,7 @@ enum DevicePlaybackMemory {
         "vortx.streams.sourceLimits.patternSync.", "vortx.preferAddonSDH.",
         "vortx.local.movieWatchCounts.v1.",
         "vortx.autoSkipIntro.", "vortx.autoSkipRecap.", "vortx.wholeEpisodes.",
-        "vortx.local.hiddenRecommendations.v1.",
+        "vortx.local.hiddenRecommendations.v1.", "vortx.local.contentAdvisories.v1.", "vortx.local.discoverDraws.v1.",
     ] + LiveTVPreferences.profileKeyPrefixes
     /// Device-wide values of the same class: the pending external player handoffs, the usenet releases this
     /// device remembers as missing everywhere or played, its verified track facts and local playback undo.

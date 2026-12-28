@@ -1208,3 +1208,300 @@ test("Live alternatives recheck restrictions, dormant links and stale dispatch b
   renderLive(host, backupProviders);
   assert.equal(find(action("alternatives")), null);
 });
+
+const agendaAction = op => action("agenda-" + op);
+const agendaSource = { ...addon, manifest: { ...addon.manifest, resources: ["catalog", "meta", "stream"] } };
+const agendaRows = [
+  station("one", "Arena", { genres: ["Sports"] }), station("two", "Court", { genres: ["Sports"] }),
+  station("three", "Stadium", { genres: ["Sports"] }), station("other", "Local"),
+];
+const agendaNoon = new Date(2027, 0, 15, 12).getTime();
+const fixture = (id, name, m, fields) => programme(id, name, (agendaNoon - base) / minute + m, fields);
+const agendaShows = {
+  one: [fixture("earlier", "Lions v Owls", -30), fixture("final", "Blue 3–0 Red", -5,
+    { teams: ["Blue", "Red"], league: "Spring Cup", overview: "Blue won 3-0" }), fixture("tail", "News", 35)],
+  two: [fixture("other-final", "Blue 3–0 Red", -5,
+    { homeTeam: "Blue", awayTeam: "Red", competition: "Spring Cup" }), fixture("next", "News", 40)],
+  three: [fixture("other", "Blue v Red", -4, { league: "Winter Cup" }), fixture("end", "News", 40)],
+};
+function openAgendaGuide() {
+  now = agendaNoon;
+  return open(agendaRows, agendaShows, agendaSource);
+}
+const agendaKey = () => [...saved.keys()].find(k => k.includes(".agenda."));
+const agendaCards = () => host.querySelectorAll(agendaAction("event"));
+function agendaSearch(id, name) {
+  const input = find("#agenda-" + id);
+  input.focus();
+  input.value = name;
+  input.dispatchEvent(new FakeEvent("input", { bubbles: true }));
+  assert.ok(input.isConnected && document.activeElement === input);
+}
+
+test("sports agenda keeps scores out of text and accessibility, groups exact broadcasts and restores the sport search", async () => {
+  await openAgendaGuide();
+  assert.doesNotMatch(host.innerHTML, /3–0|3-0|Blue won/);
+  click(action("sport"));
+  assert.doesNotMatch(host.innerHTML, /3–0|3-0|Blue won/);
+  const before = reads.length;
+  click("#live-body " + action("agenda"));
+  assert.equal(agendaCards().length, 3);
+  assert.match(agendaCards()[1].textContent, /2 channels/);
+  assert.doesNotMatch(host.innerHTML, /3–0|3-0|Blue won|private-fixture/);
+  click(agendaCards()[1]);
+  assert.equal(host.querySelectorAll(agendaAction("open")).length, 2);
+  assert.doesNotMatch(host.innerHTML, /3–0|3-0|Blue won|private-fixture/);
+  key("Unidentified", { keyCode: 10009 });
+  assert.ok(document.activeElement === agendaCards()[1]);
+  key("Unidentified", { keyCode: 461 });
+  assert.ok(document.activeElement === find("#live-body " + action("agenda")));
+  assert.equal(find(action("sport")).getAttribute("aria-pressed"), "true");
+  assert.equal(reads.length, before);
+});
+
+test("sports agenda filters, follows, pins and unfollows locally without leaking across profiles or overwriting concurrent edits", async () => {
+  await openAgendaGuide();
+  click(action("agenda"));
+  agendaSearch("team", "blue");
+  assert.equal(agendaCards().length, 2);
+  agendaSearch("league", "spring");
+  assert.equal(agendaCards().length, 1);
+  click(agendaCards()[0]);
+  quota = true;
+  click(agendaAction("follow"));
+  assert.match(find("#agenda-note").textContent, /could not save/i);
+  assert.equal(agendaKey(), undefined);
+  quota = false;
+  click(agendaAction("follow"));
+  const k = agendaKey();
+  assert.ok(k);
+  assert.doesNotMatch(k + saved.get(k), /Blue|Red|Spring|one|http|private|final|3–0/);
+  assert.match(find(agendaAction("follow")).textContent, /Unfollow Blue/);
+  key("Escape");
+  click(agendaAction("reset"));
+  assert.match(agendaCards()[0].textContent, /Pinned/);
+  click(agendaAction("following"));
+  assert.equal(agendaCards().length, 2);
+  await openAgendaGuide();
+  click(action("agenda"));
+  assert.match(agendaCards()[0].textContent, /Pinned/);
+  click(agendaCards()[0]);
+  const undo = find(agendaAction("follow"));
+  saved.delete(k);
+  click(undo);
+  assert.equal(agendaKey(), undefined);
+  assert.match(find("#agenda-note").textContent, /changed/i);
+  click(agendaAction("follow"));
+  click(agendaAction("follow"));
+  assert.equal(agendaKey(), undefined);
+  click(host.querySelectorAll(agendaAction("follow")).at(-1));
+  key("Escape");
+  click(agendaAction("following"));
+  assert.equal(agendaCards().length, 1, "a league follow is distinct from a team follow");
+  saved.set(selected, "two");
+  window.dispatchEvent(new Event("vortx:profile-changed"));
+  assert.doesNotMatch(host.textContent, /Pinned|Spring Cup|Unfollow/);
+  await openAgendaGuide();
+  click(action("agenda"));
+  assert.doesNotMatch(host.textContent, /Pinned|Unfollow/);
+});
+
+test("sports agenda saves a manual channel, clears it and opens only an explicit verified choice with normal backups", async () => {
+  await openAgendaGuide();
+  linkBackup();
+  const readsBefore = reads.length;
+  click(action("agenda"));
+  click(agendaCards()[1]);
+  click(agendaAction("correct"));
+  agendaSearch("channel", "Local");
+  assert.equal(host.querySelectorAll(agendaAction("choose")).length, 1);
+  click(agendaAction("choose"));
+  assert.match(find(agendaAction("open")).textContent, /Local/);
+  assert.doesNotMatch(saved.get(agendaKey()), /Local|other|station|Arena|private/);
+  assert.equal(location.hash, "#/live");
+  assert.equal(reads.length, readsBefore);
+  key("Escape");
+  click(agendaCards()[1]);
+  click(agendaAction("remove"));
+  assert.equal(agendaKey(), undefined);
+  assert.equal(location.hash, "#/live");
+  click(agendaAction("open"));
+  assert.match(location.hash, /^#\/detail\/tv\/one\?station=station\.[0-9a-f]{64}$/);
+  assert.equal(liveChannelLookup("tv", "one").alternatives().length, 1);
+  assert.equal(reads.length, readsBefore);
+});
+
+test("sports agenda excludes hidden stations and stale or withdrawn programme grants", async () => {
+  await openAgendaGuide();
+  manage();
+  click(edit("channels", 0));
+  click(edit("toggle", 1));
+  saveList();
+  click(action("agenda"));
+  assert.doesNotMatch(host.innerHTML, /Court/);
+  click(agendaCards()[1]);
+  click(agendaAction("correct"));
+  assert.doesNotMatch(host.innerHTML, /Court/);
+  assert.equal(controllerNavigate("back"), true);
+  const route = find(agendaAction("open"));
+  now += 16 * minute;
+  click(route);
+  assert.equal(location.hash, "#/live");
+  assert.equal(find(agendaAction("open")), null);
+  assert.match(host.textContent, /check the TV guide/i);
+  const stale = find(agendaAction("follow"));
+  saved.set(roster, JSON.stringify([{ ...viewers[0], kids: true }, viewers[1]]));
+  click(stale);
+  assert.equal(agendaKey(), undefined);
+  assert.doesNotMatch(host.textContent, /Spring Cup|Court/);
+});
+
+test("sports agenda respects local midnight, explicit dates, unknown ends, missing schedules and delayed reads", async () => {
+  const late = Promise.withResolvers();
+  const midnight = new Date(base);
+  midnight.setHours(24, 0, 0, 0);
+  now = +midnight - 2 * minute;
+  const at = (id, name, m) => programme(id, name, (+midnight - base) / minute + m);
+  await open(agendaRows.slice(0, 2), id => id === "two" ? late.promise :
+    [at("cross", "Night v Owl", -5), at("next", "Day v Dawn", 10)], agendaSource);
+  click(action("agenda"));
+  const count = reads.length;
+  assert.equal(agendaCards().length, 1);
+  const firstDay = find("#agenda-date").textContent;
+  now += 2 * minute;
+  poll();
+  assert.notEqual(find("#agenda-date").textContent, firstDay);
+  assert.equal(agendaCards().length, 2);
+  click(agendaAction("prev-day"));
+  assert.equal(find("#agenda-date").textContent, firstDay);
+  click(agendaAction("today"));
+  agendaSearch("team", "Dawn");
+  const input = document.activeElement;
+  late.resolve([at("second", "Dawn vs Moon", 20)]);
+  await tick();
+  assert.equal(agendaCards().length, 2);
+  assert.ok(document.activeElement === input && input.isConnected);
+  click(agendaCards()[0]);
+  assert.equal(find(agendaAction("open")), null);
+  key("Escape");
+  click(agendaAction("next-day"));
+  assert.match(host.textContent, /No events/i);
+  assert.equal(reads.length, count);
+  await open([agendaRows[3]], {}, agendaSource);
+  click(action("agenda"));
+  assert.match(host.textContent, /No events/i);
+  assert.match(host.textContent, /TV guide/);
+});
+
+test("sports agenda pages competing broadcasts, protects station names and exposes no stale live status", async () => {
+  const many = Array.from({ length: 51 }, (_, i) => station("arena" + i, i ? "Arena " + i : "Blue 2–1 Red", { genres: ["Sports"] }));
+  await open(many, id => [programme(id, "Blue v Red", -1), programme("news", "News", 50)], agendaSource);
+  click(action("sport"));
+  assert.doesNotMatch(host.innerHTML, /Blue 2–1 Red/);
+  click(action("agenda"));
+  assert.equal(agendaCards().length, 1);
+  assert.match(agendaCards()[0].textContent, /51 channels/);
+  click(agendaCards()[0]);
+  const choices = () => host.querySelectorAll(agendaAction("open"));
+  assert.equal(choices().length, 20);
+  click(agendaAction("next"));
+  assert.ok(document.activeElement === choices()[0]);
+  assert.match(choices()[0].textContent, /Arena 20/);
+  click(agendaAction("next"));
+  assert.equal(choices().length, 11);
+  key("Escape");
+  now += 16 * minute;
+  poll();
+  assert.doesNotMatch(agendaCards()[0].textContent, /On now/i);
+  assert.match(agendaCards()[0].textContent, /check the TV guide/i);
+});
+
+test("sports agenda scopes a correction to the displayed airing even if its title is hidden", async () => {
+  const list = id => key => key === "one" ? [programme(id, "Match result 2–1", -1), programme("news", "News", 30)] : [];
+  const rows = [agendaRows[0], agendaRows[3]];
+  await open(rows, list("first"), agendaSource);
+  click(action("agenda"));
+  click(agendaCards()[0]);
+  click(agendaAction("correct"));
+  click(host.querySelectorAll(agendaAction("choose"))[1]);
+  assert.match(find(agendaAction("open")).textContent, /Local/);
+  const key = agendaKey(), original = saved.get(key);
+  await open(rows, list("changed"), agendaSource);
+  click(action("agenda"));
+  click(agendaCards()[0]);
+  assert.doesNotMatch(host.textContent, /Your choice|Local|Match result/);
+  await open(rows, list("first"), agendaSource);
+  click(action("agenda"));
+  click(agendaCards()[0]);
+  assert.match(find(agendaAction("open")).textContent, /Local/);
+  click(agendaAction("open"));
+  assert.match(location.hash, /^#\/detail\/tv\/other\?station=station\.[0-9a-f]{64}$/);
+  assert.equal(saved.get(key), original);
+  assert.ok(liveChannelLookup("tv", "other").accepts(new URLSearchParams(location.hash.split("?")[1]).get("station"), agendaSource.transportUrl));
+});
+
+test("sports agenda never opens a withdrawn channel, including a late schedule opt-out while the picker is open", async () => {
+  const late = Promise.withResolvers();
+  const disabled = station("off", "Explicit opt-out", { behaviorHints: { hasScheduledVideos: false } });
+  await open([agendaRows[0], agendaRows[3], disabled], id => id === "other" ? late.promise :
+    [programme("first", "Falcons v Owls", -1), programme("next", "News", 20)], agendaSource);
+  click(action("agenda"));
+  click(agendaCards()[0]);
+  click(agendaAction("correct"));
+  assert.doesNotMatch(host.textContent, /Explicit opt-out/);
+  click(host.querySelectorAll(agendaAction("choose"))[1]);
+  assert.match(find(agendaAction("open")).textContent, /Local/);
+  const old = find(agendaAction("open"));
+  late.resolve({ behaviorHints: { hasScheduledVideos: false }, videos: [] });
+  await tick();
+  old.click();
+  assert.equal(location.hash, "#/live");
+  assert.match(host.textContent, /Saved channel unavailable/);
+  assert.doesNotMatch(host.textContent, /Local/);
+  click(agendaAction("correct"));
+  assert.doesNotMatch(host.textContent, /Explicit opt-out|Local/);
+  key("Escape");
+  click(agendaAction("remove"));
+  assert.equal(agendaKey(), undefined);
+});
+
+test("sports agenda checks a saved broadcaster's own end time at render and at activation", async () => {
+  const schedules = id => [programme("kickoff", "Green v Gold", -1), programme("news", "News", id === "one" ? 5 : 30)];
+  await open(agendaRows.slice(0, 2), schedules, agendaSource);
+  click(action("agenda"));
+  click(agendaCards()[0]);
+  click(agendaAction("correct"));
+  click(agendaAction("choose"));
+  const early = find(agendaAction("open"));
+  assert.match(early.textContent, /Arena/);
+  now += 6 * minute;
+  click(early);
+  assert.equal(location.hash, "#/live");
+  const active = host.querySelectorAll(agendaAction("open"));
+  assert.equal(active.length, 1);
+  assert.match(active[0].textContent, /Court/);
+  assert.match(host.textContent, /Ended/);
+});
+
+test("sports agenda withdraws saved choices and editing as soon as the viewer becomes restricted", async () => {
+  await openAgendaGuide();
+  click(action("agenda"));
+  click(agendaCards()[1]);
+  click(agendaAction("follow"));
+  click(agendaAction("correct"));
+  click(agendaAction("choose"));
+  assert.match(host.textContent, /Your choice/);
+  const stale = find(agendaAction("follow")), slot = agendaKey(), snapshot = saved.get(slot);
+  saved.set(roster, JSON.stringify([{ ...viewers[0], maturityCeiling: 12 }, viewers[1]]));
+  window.dispatchEvent(Object.assign(new Event("storage"), { key: roster }));
+  stale.click();
+  assert.equal(saved.get(slot), snapshot);
+  assert.doesNotMatch(host.textContent, /Pinned|Your choice|Unfollow/);
+  await openAgendaGuide();
+  click(action("agenda"));
+  assert.ok(!agendaCards().some(row => row.textContent.includes("Pinned")));
+  click(agendaCards()[1]);
+  assert.ok(find(agendaAction("follow")).disabled);
+  assert.ok(!find(agendaAction("correct")));
+  assert.doesNotMatch(host.textContent, /Your choice|Unfollow/);
+});

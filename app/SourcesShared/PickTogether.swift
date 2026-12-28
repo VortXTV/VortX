@@ -100,6 +100,9 @@ struct PickTogether {
     /// Apply the bound before flattening pages, checking feedback or decoding any catalog text.
     /// A second record with contradictory evidence disqualifies the whole typed identity.
     static func titles(in discover: CoreDiscover, filters: DiscoverFilters, region: String? = nil,
+                       inspectLoadedPages: Bool = false, includeFuture: Bool = false,
+                       matches: (CoreMeta) -> Bool = { _ in true },
+                       sameEvidence: (CoreMeta, CoreMeta) -> Bool = { _, _ in true },
                        allows: (_ type: String, _ id: String) -> Bool) -> [Title] {
         guard let first = discover.catalog.first, first.pageGeneration?.isEmpty == false,
               publicOrigin(first.request.base), first.request.path.resource == "catalog", ["movie", "series"].contains(first.request.path.type)
@@ -107,12 +110,19 @@ struct PickTogether {
         let year = Calendar.current.component(.year, from: Date())
         var ordered = [Data](), accepted = [Data: Title](), rejected = Set<Data>()
         var previews = [CoreMeta]()
-        var budget = limit
-        for page in discover.catalog.prefix(12) {
+        // A UI pick must account for disagreements on later pages, including an alias
+        // absent from the filtered grid. Decline an oversized or unsettled snapshot.
+        var budget = inspectLoadedPages ? 4_096 : limit
+        if inspectLoadedPages && discover.catalog.count > 64 { return [] }
+        for page in discover.catalog.prefix(inspectLoadedPages ? 64 : 12) {
             guard budget > 0, page.pageGeneration?.isEmpty == false, let items = page.content?.ready,
                   page.request.base == first.request.base, page.request.path.resource == "catalog",
                   page.request.path.id == first.request.path.id, page.request.path.type == first.request.path.type
-            else { break }
+            else {
+                if inspectLoadedPages { return [] }
+                break
+            }
+            if inspectLoadedPages, items.count > budget { return [] }
             let pageItems = items.prefix(budget)
             budget -= pageItems.count
             previews.append(contentsOf: pageItems)
@@ -124,9 +134,10 @@ struct PickTogether {
             let key = CatalogueAdmission.key(id: meta.id, aliases: aliases)
             guard !rejected.contains(key), allows(meta.type, meta.id),
                   aliases.allSatisfy({ $0 == meta.id || allows(meta.type, $0) }),
-                  let title = CatalogueAdmission.preview(meta, region: region),
-                  !filters.isActive || visible(title, filters: filters, year: year),
-                  accepted[key]?.sameFacts(as: title) != false else {
+                  let title = CatalogueAdmission.preview(meta, region: region, includeFuture: includeFuture),
+                  matches(meta), !filters.isActive || visible(title, filters: filters, year: year),
+                  accepted[key]?.sameFacts(as: title) != false,
+                  accepted[key].map({ sameEvidence($0.meta, meta) }) != false else {
                 rejected.insert(key)
                 continue
             }
@@ -195,17 +206,17 @@ enum CatalogueAdmission {
             return true
         }
 
-        mutating func release(_ raw: String, info: Bool = false) -> Bool {
+        mutating func release(_ raw: String, info: Bool = false, includeFuture: Bool = false) -> Bool {
             let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             let start = text.utf8.prefix(4)
             guard start.count == 4, start.allSatisfy({ (48...57).contains($0) }) else { return info }
             let year = String(text.prefix(4))
-            guard let number = Int(year), number <= Calendar.current.component(.year, from: Date()) else { return false }
+            guard let number = Int(year), includeFuture || number <= Calendar.current.component(.year, from: Date()) else { return false }
             let date = text.prefix(10)
             if date.count == 10, date.dropFirst(4).first == "-", date.dropFirst(7).first == "-" {
                 let instant = String(date) + "T00:00:00Z"
                 guard let parsed = try? Date(instant, strategy: .iso8601), parsed.ISO8601Format() == instant,
-                      parsed <= Date() else { return false }
+                      includeFuture || parsed <= Date() else { return false }
                 return merge(.init(year: year, day: String(date)))
             }
             return info && merge(.init(year: year))
@@ -355,20 +366,27 @@ enum CatalogueAdmission {
         return codes.contains(where: { $0.uppercased() == region.uppercased() }) == allowed
     }
 
-    private static func visible(_ meta: CoreMeta, region: String?) -> Bool {
+    private static func visible(_ meta: CoreMeta, region: String?, includeFuture: Bool) -> Bool {
         let denied = [meta.previewAdult, meta.previewIsAdult, meta.previewNSFW, meta.previewIsNSFW,
                       meta.previewSensitive, meta.previewIsSensitive, meta.previewHidden, meta.previewIsHidden,
                       meta.previewDismissed, meta.previewNotInterested, meta.previewIsLive, meta.previewRegionBlocked,
-                      meta.previewPrivate, meta.previewIsPrivate, meta.previewLive,
+                      meta.previewPrivate, meta.previewIsPrivate, meta.previewLive, meta.snakeLiveFlag,
                       meta.previewRestricted, meta.previewIsRestricted, meta.previewBlocked, meta.previewScheduled,
-                      meta.previewIsScheduled, meta.previewUpcoming, meta.previewUnreleased]
+                      meta.previewIsScheduled, meta.previewGeoBlocked, meta.previewHiddenRecommendations, meta.previewSnakeSchedule]
         let required = [meta.previewAvailableInRegion, meta.previewRegionAvailable, meta.previewVisible,
-                        meta.previewAvailable, meta.previewIsReleased]
+                        meta.previewAvailable]
+        if let alias = meta.previewAliasID, alias.value?.utf8.elementsEqual(meta.id.utf8) != true { return false }
+        for flag in [meta.previewUpcoming, meta.previewUnreleased].compactMap({ $0 }) {
+            guard let value = flag.value, !value || includeFuture else { return false }
+        }
+        if let released = meta.previewIsReleased, released.value != true && !(includeFuture && released.value == false) {
+            return false
+        }
         let hints = meta.behaviorHints
         guard denied.compactMap({ $0 }).allSatisfy({ $0.value == false }),
               required.compactMap({ $0 }).allSatisfy({ $0.value == true }),
               meta.hasScheduledVideos == nil || meta.hasScheduledVideos?.value == false,
-              hints?.excludesGroupPicks != true else { return false }
+              hints?.excludesGroupPicks != true, includeFuture || hints?.futureOnly != true else { return false }
         for (field, allowed) in [(meta.previewAllowedRegions, true), (meta.previewAvailableRegions, true),
                                  (meta.previewBlockedRegions, false), (hints?.allowedRegions, true),
                                  (hints?.availableRegions, true), (hints?.blockedRegions, false)] {
@@ -378,21 +396,21 @@ enum CatalogueAdmission {
         return true
     }
 
-    static func preview(_ meta: CoreMeta, region: String?) -> Title? {
+    static func preview(_ meta: CoreMeta, region: String?, includeFuture: Bool = false) -> Title? {
         guard meta.id.first?.isWhitespace == false, meta.id.last?.isWhitespace == false, safe(meta.id),
               safe(meta.name), !meta.name.trimmingCharacters(in: .whitespaces).isEmpty,
               (meta.links?.count ?? 0) <= 64, (meta.releaseInfo?.utf8.count ?? 0) <= 128 else { return nil }
-        guard visible(meta, region: region) else { return nil }
+        guard visible(meta, region: region, includeFuture: includeFuture) else { return nil }
         var evidence = Evidence()
-        if let info = meta.releaseInfo, !evidence.release(info, info: true) { return nil }
+        if let info = meta.releaseInfo, !evidence.release(info, info: true, includeFuture: includeFuture) { return nil }
         let years = [meta.previewYear, meta.previewReleaseYear].compactMap { $0 } + (meta.behaviorHints?.years ?? [])
         for year in years {
-            guard let text = year.value, evidence.release(text, info: true) else { return nil }
+            guard let text = year.value, evidence.release(text, info: true, includeFuture: includeFuture) else { return nil }
         }
         let stamps = [meta.released, meta.releaseDate, meta.previewReleaseDate, meta.previewFirstAirDate]
             .compactMap { $0 } + (meta.behaviorHints?.releaseStamps ?? [])
         for stamp in stamps {
-            guard let text = stamp.value, evidence.release(text) else { return nil }
+            guard let text = stamp.value, evidence.release(text, includeFuture: includeFuture) else { return nil }
         }
         var genres = Set<String>(), ratings = Set<String>(), times = Set<Int>()
         var unknownTime = false
@@ -429,7 +447,7 @@ enum CatalogueAdmission {
                 guard addGenre(link.name) else { return nil }
             case "released", "releasedate", "releaseinfo", "firstairdate", "year", "releaseyear":
                 let yearOnly = ["releaseinfo", "year", "releaseyear"].contains(category)
-                guard link.name.utf8.count <= 128, evidence.release(link.name, info: yearOnly) else { return nil }
+                guard link.name.utf8.count <= 128, evidence.release(link.name, info: yearOnly, includeFuture: includeFuture) else { return nil }
             case "certification", "mpaa", "mpaarating", "rated", "contentrating", "agerating",
                  "maturityrating", "maturity", "parentalrating":
                 guard safeRating(link.name) else { return nil }
@@ -440,9 +458,13 @@ enum CatalogueAdmission {
                 times.insert(value)
             case "adult", "isadult", "sensitive", "issensitive", "nsfw", "isnsfw", "hidden", "ishidden",
                  "dismissed", "notinterested", "regionblocked", "live", "islive", "hasscheduledvideos", "private", "isprivate",
-                 "restricted", "isrestricted", "blocked", "scheduled", "isscheduled", "upcoming", "unreleased":
+                 "restricted", "isrestricted", "blocked", "scheduled", "isscheduled",
+                 "geoblocked", "hiddenfromrecommendations":
                 guard link.name.utf8.count <= 5, link.name.lowercased() == "false" else { return nil }
-            case "availableinregion", "regionavailable", "available", "visible", "isreleased":
+            case "upcoming", "unreleased", "isreleased":
+                guard link.name.utf8.count <= 5, let flag = Bool(link.name.lowercased()),
+                      includeFuture || flag == (category == "isreleased") else { return nil }
+            case "availableinregion", "regionavailable", "available", "visible":
                 guard link.name.utf8.count <= 4, link.name.lowercased() == "true" else { return nil }
             case "allowedregions", "availableregions", "blockedregions":
                 guard link.name.utf8.count <= 1024 else { return nil }

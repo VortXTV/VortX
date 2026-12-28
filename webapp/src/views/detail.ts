@@ -69,6 +69,7 @@ import { flagEpisodeConflicts, prefixInventory } from "../lib/episodePrefix";
 import { bindEpisodeWatch, episodeWatchButton } from "./episodeWatch";
 import { episodeChoices, episodeSequence, type EpisodeKind, type SeriesChoices } from "../lib/episodeChoices";
 import { episodeFailure, episodeNames, episodeOptions, episodeToggle, labelButtons } from "./episodeOptions";
+import { detailAdvisories } from "./contentAdvisories";
 import { bindEpisodeCovers } from "./episodeCovers";
 import { castPage, castRail, forgetCastVisit } from "./castRail";
 import { ambiguousEpisodeIds, chartable, SeasonChart, seasonLabel } from "./seasonChart";
@@ -131,6 +132,7 @@ interface DetailLookup extends StreamLookup {
 }
 
 interface DetailState {
+  advisories?: ReturnType<typeof detailAdvisories>;
   // Armed for this movie or episode until a source takes ownership of the choice.
   privatePlayback?: { position?: number };
   privatePlayToken?: number;
@@ -269,6 +271,7 @@ export async function openDetail(
   // A second navigation to this title can subscribe before the old page detaches.
   if (state) cancelTorrentCheck(state);
   cancelLookups(state);
+  state?.advisories?.retire();
   const previous = state?.metadata;
   if (previous) queueMicrotask(() => previous.abort());
   // An overlapping Live station cannot fall back to whichever provider wins the generic lookup.
@@ -402,6 +405,9 @@ export async function openDetail(
   const series = isSeries(type);
   state.meta = meta;
   state.sourcesCurrent = current;
+  if (!kids && !station && !liveChannel && meta.id === id && meta.type === type) {
+    state.advisories = detailAdvisories(meta, metadataCurrent);
+  }
   if (series) {
     if (!kids && !liveChannel && meta.type === type && meta.id === id && !isSchedule(meta)) {
       state.chartCurrent = metadataCurrent;
@@ -450,6 +456,7 @@ function listedEpisodes(owner: DetailState, meta: MetaItem, source: "original" |
   if (owner.chartCurrent && owner.meta && videos.length) {
     owner.prefix = prefixInventory(owner.meta, meta, videos, owner.liveEpisodes, owner.ambiguousEpisodes);
   }
+  owner.advisories?.observeEpisodes(meta, videos, owner.ambiguousEpisodes, owner.liveEpisodes);
   if (Array.isArray(meta.videos) && videos.length < meta.videos.length) owner.incompleteEpisodes = true;
   return videos;
 }
@@ -1064,6 +1071,7 @@ export function closeDetail(): void {
   state?.movieBadges?.dispose();
   if (state) cancelTorrentCheck(state);
   cancelLookups(state);
+  state?.advisories?.retire();
   state?.metadata.abort();
   dismissBadges?.();
   dismissBadges = null;
@@ -1101,6 +1109,7 @@ function sourcesCurrent(owner: DetailState): boolean {
   dismissBadges = null;
   retireBadges();
   owner.movieBadges?.dispose();
+  owner.advisories?.retire();
   owner.sourcesCurrent = undefined;
   owner.episodeNavigation = undefined;
   hostEl?.querySelector(".episodes-section")?.remove();
@@ -1141,6 +1150,7 @@ if (typeof window !== "undefined") {
   window.addEventListener?.("vortx:addons-changed", checkSources);
   window.addEventListener?.("vortx:profile-changed", checkSources);
   window.addEventListener?.("storage", ({ key }) => {
+    state?.advisories?.verify();
     if (!key || key === "vortx.session.v1" || key.startsWith("vortx.web.") || key.startsWith("vortx.live.lineup.")) {
       checkSources();
       if (state?.liveChannel && !state.liveChannel.alternatives?.().length) hostEl?.querySelector("[data-live-alternatives]")?.remove();
@@ -1281,6 +1291,7 @@ export async function handleDetailClick(target: EventTarget | null): Promise<boo
       setPrivatePlayback(state, !state.privatePlayback);
       // Only an explicit cancellation should reveal earlier activity again.
       if (!state.privatePlayback) paintObservedStarts(state, observedStarts(state), true);
+      if (!state.privatePlayback) paintAdvisories(state);
       announceOnPage(state.privatePlayback ? PRIVATE_NOTE : "Private playback off.");
       return true;
     case "retry-provider":
@@ -1493,7 +1504,7 @@ function render(focus?: DetailState["renderedFocus"]): void {
   // Every draw replaces the overlay's buttons, so on the TV the remote's place is carried across it.
   const editing = state.renderedSources ? hostEl.querySelector<HTMLInputElement>(".source-query") : null;
   const caret = editing && editing === document.activeElement ? [editing.selectionStart, editing.selectionEnd] : null;
-  const keepFocus = !focus && (tvFocusOn() || document.activeElement?.closest?.("[data-similar]") || focusWishes[0]?.action === "season-chart" ||
+  const keepFocus = !focus && (tvFocusOn() || document.activeElement?.closest?.(".content-advisories") || document.activeElement?.closest?.("[data-similar]") || focusWishes[0]?.action === "season-chart" ||
     (state.labels && (focusWishes.some(wish => wish.action === "episode-options") ||
       document.activeElement?.closest?.(".episode-options, .episode-label-row"))) ||
     (state.episodeChart && document.activeElement?.closest(".episode-chart")) ||
@@ -1519,6 +1530,7 @@ function render(focus?: DetailState["renderedFocus"]): void {
   state.refreshEpisodeMarks = undefined;
   if (isSeries(state.type)) renderSeries(hostEl, state.meta);
   else renderMovie(hostEl, state.meta);
+  paintAdvisories(state);
   state.paintSimilar?.();
   hostEl.querySelector<HTMLElement>("[data-similar]")?.addEventListener("keydown", blockHeldActivation);
   const surface = hostEl.querySelector<HTMLElement>(".detail");
@@ -1617,6 +1629,15 @@ function linkedChannels(owner: DetailState): string {
   </div>`;
 }
 
+function paintAdvisories(owner: DetailState) {
+  if (!owner.advisories || !hostEl) return;
+  const host = hostEl;
+  const slot = host.querySelector<HTMLElement>("[data-advisories]");
+  const privatePlayer = owner.privatePlayToken === currentPlayToken() && isPlayerOpen();
+  if (slot) owner.advisories.paint(slot, owner.openEpisode, !!owner.privatePlayback || privatePlayer,
+    () => state !== owner || isPlayerOpen() || !!host.querySelector(".trailer-overlay"));
+}
+
 function renderMovie(host: HTMLElement, meta: MetaItem): void {
   if (!state) return;
   const guide = canShowOrder(meta) ? filmOrder(meta, state.releaseOrder, completedMovieIds) : null;
@@ -1630,6 +1651,7 @@ function renderMovie(host: HTMLElement, meta: MetaItem): void {
     `${titleBlock(meta, logo)}
      ${heroActions(groups, extra)}
      ${streamStatusNote(groups)}${providerIssues()}${preview}
+     ${state.advisories ? '<div data-advisories></div>' : ""}
      ${linkedChannels(state)}
      ${meta.description ? `<p class="desc t-body">${escapeHtml(meta.description)}</p>` : ""}
      ${streamPanel(groups)}
@@ -1725,6 +1747,7 @@ function renderSeries(host: HTMLElement, meta: MetaItem): void {
        ${heroActions(groups, state.mix ? '<a class="chip" href="#/library" data-mix-return>Series Mixes</a>' : "")}
        <div data-episode-watch>${state.privatePlayback ? "" : openWatchButton(state, open)}</div>
        ${streamStatusNote(groups)}${providerIssues()}${preview}
+       ${state.advisories ? '<div data-advisories></div>' : ""}
        ${overview ? `<p class="desc t-body">${escapeHtml(overview)}</p>` : ""}
        ${streamPanel(groups)}`,
     );
@@ -1767,6 +1790,7 @@ function renderSeries(host: HTMLElement, meta: MetaItem): void {
     `${titleBlock(meta, logo)}
      ${videos.length ? "" : `<p class="desc t-body" role="status">${choice?.pending ? "Looking for episodes…" : "No episodes listed for this series."}</p>`}
      <div class="hero-actions">${find || seriesPrimaryButton(videos)}${extra}</div>
+     ${state.advisories ? '<div data-advisories></div>' : ""}
      ${reminderNote ? `<p class="muted small" role="status">${reminderNote}</p>` : ""}
      ${meta.description ? `<p class="desc t-body">${escapeHtml(meta.description)}</p>` : ""}
      ${creditsRow(meta)}
@@ -1981,6 +2005,7 @@ function setPrivatePlayback(owner: DetailState, enabled: boolean, blocked = fals
   if (slot && owner.openEpisode) slot.innerHTML = enabled ? "" : openWatchButton(owner, owner.openEpisode);
   if (enabled) paintObservedStarts(owner, undefined, true);
   owner.movieBadges?.paint();
+  if (enabled) paintAdvisories(owner);
   if (held !== undefined && !enabled) refreshPrimaryWords();
   if (!enabled) clearPageStatus();
   const button = hostEl.querySelector<HTMLElement>('[data-action="private-playback"]');
@@ -3294,6 +3319,7 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" =
     await playNative(file, title, {
       live,
       privatePlayback,
+      advisory: privatePlayback ? undefined : owner?.advisories?.start(episode ?? null),
       browse: browser(() => token, null, () => stream),
       onSourceStart: owner && !kids && checkedFile && checkedFile.index === stream.fileIdx ? outcome => {
         if (ownsSelection() && ownsProfile() && owner.groups === groupsAtPlay && token === currentPlayToken() &&
@@ -3476,6 +3502,11 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" =
   const currentLivePlayer = () => subtitleTarget?.token === currentPlayToken() && !!currentStation();
   const playing = play(stream.url, title, {
     privatePlayback,
+    onPrivateEnded: owner?.advisories && privatePlayback ? () => {
+      if (current() && !isPlayerOpen()) paintAdvisories(owner);
+    } : undefined,
+    advisory: owner?.advisories && !privatePlayback && !liveProgramme && !isSchedule(stream as Parameters<typeof isSchedule>[0])
+      ? owner.advisories.start(episode ?? null) : undefined,
     browse: !privatePlayback && !liveProgramme ? browser(() => token, () => automatic() ? watched : null, url => byUrl.get(url)) : undefined,
     preloadedRow: how === "binge" && minimum && !liveProgramme && resumeAt === undefined ? stream : undefined,
     skipTimingPending: readTiming,

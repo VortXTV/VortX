@@ -104,10 +104,10 @@ struct iOSLiveView: View {
                 if let key = live.previousKey, let previous = board.byKey[key] {
                     let handleTap = self.handleTap
                     Button { handleTap(previous) } label: {
-                        Label { Text("Previous: \(previous.name)") } icon: { Image(systemName: "arrow.uturn.backward") }
+                        Label { Text("Previous: \(previous.channel.guideName)") } icon: { Image(systemName: "arrow.uturn.backward") }
                     }
                     .buttonStyle(ChipButtonStyle(selected: false))
-                    .accessibilityLabel(Text("Previous channel, \(previous.name)"))
+                    .accessibilityLabel(Text("Previous channel, \(previous.channel.guideName)"))
                 }
             }
             .padding(.horizontal, Theme.Space.md)
@@ -161,12 +161,12 @@ private struct ChannelRail: View {
     @EnvironmentObject private var theme: ThemeManager   // observe textScale so Theme.Typography repaints live
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
-            Text(title).font(Theme.Typography.cardTitle).foregroundStyle(Theme.Palette.textPrimary)
+            Text(verbatim: LiveAgendaCaption.safe(title)).font(Theme.Typography.cardTitle).foregroundStyle(Theme.Palette.textPrimary)
                 .padding(.horizontal, Theme.Space.md)
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(spacing: Theme.Space.sm) {
                     ForEach(items) { item in
-                        Button { onTap(item) } label: { ChannelTile(meta: item.meta) }
+                        Button { onTap(item) } label: { ChannelTile(meta: item.meta, channel: item.channel) }
                             .buttonStyle(.plain)
                             .liveChannelMenu(item.channel)
                     }
@@ -184,12 +184,16 @@ private struct ChannelRail: View {
 /// tile so the row stays uniform. The channel name sits below, like a poster card.
 private struct ChannelTile: View {
     let meta: CoreMeta
+    let channel: LiveGuideChannel
     @EnvironmentObject private var theme: ThemeManager   // observe textScale so Theme.Typography repaints live
 
     private let side: CGFloat = 132
 
     /// Logo first (the channel mark), else poster; both are channel-identifying art.
-    private var artURL: URL? { URL(string: meta.logo ?? meta.poster ?? "") }
+    private var artURL: URL? {
+        guard !channel.isEventListing, !LiveAgendaCaption.protected(meta.name) else { return nil }
+        return URL(string: meta.logo ?? meta.poster ?? "")
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -213,7 +217,7 @@ private struct ChannelTile: View {
                 RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
                     .strokeBorder(Theme.Palette.hairline, lineWidth: 0.5)
             )
-            Text(meta.name)
+            Text(verbatim: LiveAgendaCaption.safe(meta.name, event: channel.isEventListing))
                 .font(Theme.Typography.label)
                 .foregroundStyle(Theme.Palette.textSecondary)
                 .lineLimit(1).frame(width: side, alignment: .leading)

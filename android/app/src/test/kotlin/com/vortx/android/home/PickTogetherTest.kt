@@ -316,4 +316,17 @@ class PickTogetherTest {
         assertNull(choice.admitted({ valid }) { valid = false; it })
         assertNull(choice.admitted({ valid }) { error("must not admit after revocation") })
     }
+
+    @Test fun alternateMetadataSpellingsAndConflictingIdentitiesCannotBypassGroupPolicy() {
+        val valid = meta("Rated" to "PG", "Runtime" to "85 min")
+        assertEquals(1, pool(parsed(valid)).rank(viewers).size)
+        for (entry in listOf(meta().put("is_private", true), meta().put("is_live", true),
+            meta().put("behavior_hints", JSONObject().put("is_hidden", true)),
+            meta().put("behaviorHints", JSONObject().put("region_blocked", true)),
+            meta().put("blocked_regions", JSONArray().put("GB")), meta().put("_id", "different"),
+            meta().put("release_date", "2999-01-01"))) {
+            assertTrue(pool(parsed(entry)).rank(listOf(any, any)).isEmpty())
+        }
+        assertTrue(pool(parsed(valid.put("duration_minutes", 130))).rank(viewers).isEmpty())
+    }
 }

@@ -74,6 +74,8 @@ import com.vortx.android.model.AdvancedDiscoverFilters
 import com.vortx.android.model.Catalog
 import com.vortx.android.model.CoreSearchSuggestion
 import com.vortx.android.model.DiscoverResult
+import com.vortx.android.model.DiscoverQuery
+import com.vortx.android.model.DiscoverRefinement
 import com.vortx.android.model.LibraryResult
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaItem
@@ -1267,10 +1269,33 @@ class DiscoverViewModel(
     private val _pageFailed = MutableStateFlow(false)
     val pageFailed = _pageFailed.asStateFlow()
     private var automaticPages = 0
-    private data class GridReturn(val type: MediaType, val id: String, val filters: AdvancedDiscoverFilters)
+    private data class GridReturn(val type: MediaType, val id: String, val query: DiscoverQuery)
     private var gridReturn: GridReturn? = null
 
     val advancedFilters: StateFlow<AdvancedDiscoverFilters> = catalogPreferences.filters
+    private val _refinement = MutableStateFlow(DiscoverRefinement())
+    internal val refinement = _refinement.asStateFlow()
+    private var selectedOwner: ContinueWatchingOwner? = null
+    private val _localOnly = MutableStateFlow(false)
+    internal val localOnly = _localOnly.asStateFlow()
+    private val query get() = DiscoverQuery(advancedFilters.value, refinement.value)
+
+    internal fun isCurrentDiscover(result: DiscoverResult): Boolean =
+        (_state.value as? UiState.Success)?.data === result && selectJob?.isActive != true &&
+            result.owner == repo.continueWatchingOwner()
+
+    internal fun acceptsDiscoverItem(result: DiscoverResult, item: MetaItem, shown: DiscoverQuery): Boolean =
+        shown == query && isCurrentDiscover(result) && result.items.any { it === item } &&
+            shown.matches(item, java.time.Clock.systemDefaultZone(), currentYear(), localOnly.value) && isCurrentDiscover(result)
+
+    internal fun applyDiscoverQuery(result: DiscoverResult, next: DiscoverQuery, restored: Boolean = false): Boolean {
+        if (!next.refinement.valid || !isCurrentDiscover(result)) return false
+        _localOnly.value = restored || next.refinement.activeCount > 0
+        if (query != next) gridReturn = null
+        _refinement.value = next.refinement
+        catalogPreferences.setFilters(next.filters)
+        return true
+    }
 
     private var currentRequestJson: String? = null
     private var everLoaded = false
@@ -1318,22 +1343,32 @@ class DiscoverViewModel(
     /// add-on was the one removed), the fresh default result IS the reconciled state: the dead
     /// channels and the dead chip are both gone, with no chip tap or restart needed.
     private fun reconcileSelection() {
+        val owner = repo.continueWatchingOwner()
+        val changed = selectedOwner != owner
+        if (changed) {
+            currentRequestJson = null
+            _refinement.value = DiscoverRefinement()
+            _localOnly.value = false
+        }
+        selectedOwner = owner
         val requestJson = currentRequestJson
-        val showLoading = !everLoaded
-        val token = beginSelection(showLoading)
+        val token = beginSelection(!everLoaded || changed)
         selectJob = viewModelScope.launch {
             val fresh = repo.discover(null)
-            if (selectionGeneration.get() != token) return@launch
+            if (selectionGeneration.get() != token || owner != repo.continueWatchingOwner()) return@launch
             val stillOffered = requestJson != null && fresh.getOrNull()?.filters?.let { f ->
                 f.types.any { it.requestJson == requestJson } ||
                     f.catalogs.any { it.requestJson == requestJson } ||
                     f.genres.any { it.requestJson == requestJson }
             } == true
-            if (selectionGeneration.get() != token) return@launch
+            if (selectionGeneration.get() != token || owner != repo.continueWatchingOwner()) return@launch
             val result = if (stillOffered) repo.discover(requestJson) else fresh
-            if (selectionGeneration.get() != token) return@launch
+            if (selectionGeneration.get() != token || owner != repo.continueWatchingOwner()) return@launch
             currentRequestJson = if (stillOffered) requestJson else null
-            _state.value = result.map(pagination::surface).toUiState()
+            _state.value = result.mapCatching {
+                check(it.owner == null || it.owner == owner)
+                pagination.surface(it.copy(owner = owner))
+            }.toUiState()
             everLoaded = true
         }
         selectJob?.autoFillOnSuccess(token)
@@ -1345,12 +1380,17 @@ class DiscoverViewModel(
     /// change while the user is already browsing a selection) so the grid doesn't flash back to the
     /// shimmer underneath them.
     fun select(requestJson: String?, showLoading: Boolean = true) {
+        val owner = repo.continueWatchingOwner()
+        if (owner != selectedOwner) return
         currentRequestJson = requestJson
         val token = beginSelection(showLoading)
         selectJob = viewModelScope.launch {
             val result = repo.discover(requestJson)
-            if (selectionGeneration.get() != token) return@launch
-            _state.value = result.map(pagination::surface).toUiState()
+            if (selectionGeneration.get() != token || owner != repo.continueWatchingOwner()) return@launch
+            _state.value = result.mapCatching {
+                check(it.owner == null || it.owner == owner)
+                pagination.surface(it.copy(owner = owner))
+            }.toUiState()
             everLoaded = true
         }
         selectJob?.autoFillOnSuccess(token)
@@ -1359,28 +1399,33 @@ class DiscoverViewModel(
     fun retry() = select(currentRequestJson)
 
     internal fun rememberGridReturn(item: MetaItem) {
-        if (selectJob?.isActive != true) gridReturn = GridReturn(item.type, item.id, advancedFilters.value)
+        if (selectJob?.isActive != true) gridReturn = GridReturn(item.type, item.id, query)
     }
 
     internal fun takeGridReturn(): MetaItem? {
         val target = gridReturn ?: return null
         gridReturn = null
-        if (target.filters != advancedFilters.value) return null
+        if (target.query != query) return null
         val result = (_state.value as? UiState.Success)?.data ?: return null
         return filteredItems(result).firstOrNull { it.type == target.type && it.id == target.id }
     }
 
-    fun setAdvancedFilters(filters: AdvancedDiscoverFilters) = catalogPreferences.setFilters(filters)
+    fun setAdvancedFilters(filters: AdvancedDiscoverFilters) {
+        val result = (_state.value as? UiState.Success)?.data ?: return
+        applyDiscoverQuery(result, DiscoverQuery(filters))
+    }
 
-    fun clearAdvancedFilters() = catalogPreferences.clearFilters()
+    fun clearAdvancedFilters() = setAdvancedFilters(AdvancedDiscoverFilters.EMPTY)
 
     fun filteredItems(result: DiscoverResult): List<MetaItem> {
-        val filters = advancedFilters.value
-        return if (filters.isActive) {
-            result.items.filter { filters.matches(it, currentYear()) }
-        } else {
-            result.items
-        }
+        if (result.owner != repo.continueWatchingOwner()) return emptyList()
+        val applied = query
+        if (applied.activeCount == 0) return result.items
+        val clock = java.time.Clock.systemDefaultZone()
+        val snapshot = java.time.Clock.fixed(clock.instant(), clock.zone)
+        val year = currentYear()
+        val strict = localOnly.value
+        return result.items.filter { applied.matches(it, snapshot, year, strict) }
     }
 
     fun advancedGenreOptions(result: DiscoverResult): List<String> = advancedDiscoverGenreOptions(result)
@@ -1397,7 +1442,7 @@ class DiscoverViewModel(
 
     private fun requestPage() {
         val current = (_state.value as? UiState.Success)?.data ?: return
-        if (!current.filters.hasNextPage || _loadingMore.value || selectJob?.isActive == true) return
+        if (!current.filters.hasNextPage || _loadingMore.value || !isCurrentDiscover(current)) return
         val token = pagination.begin(current.items.size)
         _loadingMore.value = true
         _pageFailed.value = false
@@ -1406,7 +1451,9 @@ class DiscoverViewModel(
             try {
                 val page = current.filters.pageGeneration?.let { repo.discoverNextPage(it) } ?: repo.discoverNextPage()
                 page.onSuccess { result ->
-                    pagination.settle(token, result)?.let {
+                    if (current.owner != repo.continueWatchingOwner() ||
+                        result.owner != null && result.owner != current.owner) return@onSuccess
+                    pagination.settle(token, result.copy(owner = current.owner))?.let {
                         _state.value = UiState.Success(it)
                         shouldAutoFill = true
                     }
@@ -1426,7 +1473,7 @@ class DiscoverViewModel(
     private fun maybeAutoFillFilteredGrid() {
         val current = (_state.value as? UiState.Success)?.data ?: return
         val filters = advancedFilters.value
-        if (!filters.isActive || filteredItems(current).size >= filterFillFloor ||
+        if (localOnly.value || !filters.isActive || filteredItems(current).size >= filterFillFloor ||
             !current.filters.hasNextPage || _pageFailed.value || _loadingMore.value || automaticPages >= MAX_AUTOMATIC_PAGES) return
         automaticPages++
         requestPage()

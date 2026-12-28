@@ -524,6 +524,15 @@ class ProfileStore private constructor(context: Context) {
         return NativeProjectionEffects(guard.owner, epoch, checkpoint.snapshot(), clearLegacy, providerRevision, acknowledgement)
     }
 
+    private fun retireViewerPreferences(account: com.vortx.android.sync.SessionOwnerSnapshot.Account?, next: List<UserProfile>) {
+        if (account == null || account != acknowledgedNativeAccount || account.id.isBlank() || profiles == next) return
+        com.vortx.android.advisories.retiredAdvisoryProfiles(profiles, next).forEach { id ->
+            com.vortx.android.advisories.forgetAdvisories(appContext, account.id, id)
+            com.vortx.android.home.HomeRailPreferences.shared(appContext).discoverDraws.forget(account.id, account.generation, id)
+            com.vortx.android.iptv.LiveTVPreferences.retireFixtures(appContext, account.id, id)
+        }
+    }
+
     /** Only the admitted immutable payload is consumed here. Switch listeners must schedule captures. */
     private fun applyPreparedNativeProjection(value: NativeProfileGateway.Projection, effects: NativeProjectionEffects, forceSettings: Boolean) {
         noteRestoreProfileWrite()
@@ -538,6 +547,7 @@ class ProfileStore private constructor(context: Context) {
             if (forceSettings || profiles != value.profiles || activeID != value.activeID ||
                 transition == PlaylistScopeTransition.AUTHORITY_BOUNDARY) {
                 ContinueWatchingOwnerGate.transition(::captureActiveProfileBinding) {
+                    retireViewerPreferences(effects.account, value.profiles)
                     profiles = value.profiles; activeID = value.activeID
                     active?.let { activateProfileState(it, resetUnset = true, playlistTransition = transition) }
                         ?: run { notifyHomeTransitionListeners(); notifyPlaylistScopeListeners(transition) }
@@ -634,6 +644,7 @@ class ProfileStore private constructor(context: Context) {
             return
         }
         ContinueWatchingOwnerGate.transition(::captureActiveProfileBinding) {
+            retireViewerPreferences(providerGuard?.owner, acknowledged.profiles)
             profiles = acknowledged.profiles; activeID = acknowledged.activeID
             active?.let { activateProfileState(it, resetUnset = true, playlistTransition = transition) }
                 ?: run { notifyHomeTransitionListeners(); notifyPlaylistScopeListeners(transition) }
@@ -1515,6 +1526,7 @@ class ProfileStore private constructor(context: Context) {
         val pruned = profiles.filterNot { deletedProfileIDs.contains(it.id) && !it.isOwner }
         if (pruned == beforeProfiles) return@withDirectProfileWrite
         ContinueWatchingOwnerGate.transition(::captureActiveProfileBinding) {
+            retireViewerPreferences(beforeAccount, pruned)
             profiles = pruned
             if (activeID == null || profiles.none { it.id == activeID }) activeID = profiles.firstOrNull()?.id
             persist(touch = false)
@@ -1548,6 +1560,7 @@ class ProfileStore private constructor(context: Context) {
             val beforeBinding = captureActiveProfileBinding(profiles, activeID)
             val beforeAccount = acknowledgedNativeAccount
             val beforeTraktEpoch = acknowledgedNativeTraktEpoch
+            retireViewerPreferences(beforeAccount, remote)
             profiles = remote
             afterRosterFold(beforeBinding, beforeAccount, beforeTraktEpoch)
         }
@@ -1587,6 +1600,7 @@ class ProfileStore private constructor(context: Context) {
             transition = transition,
             replaceProfiles = { merged ->
                 ContinueWatchingOwnerGate.transition(::captureActiveProfileBinding) {
+                    retireViewerPreferences(beforeAccount, merged)
                     profiles = merged
                     afterRosterFold(beforeBinding, beforeAccount, beforeTraktEpoch)
                 }
@@ -1698,7 +1712,9 @@ class ProfileStore private constructor(context: Context) {
         }
         if (dropIDs.isEmpty()) return
         dropIDs.forEach { tombstone(it) }   // durable: never resurrects via the union-merge
-        profiles = profiles.filterNot { dropIDs.contains(it.id) }
+        val retained = profiles.filterNot { dropIDs.contains(it.id) }
+        retireViewerPreferences(acknowledgedNativeAccount, retained)
+        profiles = retained
         if (activeID != null && dropIDs.contains(activeID)) activeID = profiles.firstOrNull()?.id
     }
 

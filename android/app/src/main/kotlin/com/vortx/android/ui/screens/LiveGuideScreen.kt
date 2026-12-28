@@ -57,6 +57,9 @@ import com.vortx.android.iptv.GuideTimeline
 import com.vortx.android.iptv.GuideMatch
 import com.vortx.android.iptv.LiveTVStorage
 import com.vortx.android.iptv.SharedPreferencesLiveTVStorage
+import com.vortx.android.ui.components.FixtureAgendaButton
+import com.vortx.android.ui.components.guideProgrammeText
+import com.vortx.android.ui.components.guideStationText
 import com.vortx.android.ui.components.GuideMetrics
 import com.vortx.android.ui.components.GuideOverlays
 import com.vortx.android.ui.components.GuideRuler
@@ -133,7 +136,7 @@ internal fun LiveGuideContent(
     val shown = remember(channels, favouritesOnly, state.favourites) {
         if (favouritesOnly) channels.filter { state.favouriteKey(it) in state.favourites } else channels
     }
-    GuideOverlays(tools, false, shown, favouritesOnly, now, schedules, loader, live, state, onOpen)
+    GuideOverlays(tools, false, shown, favouritesOnly, now, schedules, loader, live, state, numbers.byKey, onOpen)
     val previous = state.previousKey?.let { key -> channels.singleOrNull { it.key == key || it.legacyKey == key } }
 
     Column(modifier = Modifier.fillMaxSize()) {
@@ -160,6 +163,7 @@ internal fun LiveGuideContent(
                 timeline = timeline.reset()
             })
             Chip(stringResource(R.string.live_guide_sport), false, { tools.findEvents = true })
+            FixtureAgendaButton(tools, tv = false)
             Chip("Earlier", selected = false, onClick = { timeline = timeline.shift(now, -PAGE_HALF_HOURS) })
             Chip("Later", selected = false, onClick = { timeline = timeline.shift(now, PAGE_HALF_HOURS) })
             if (state.favourites.isNotEmpty() || favouritesOnly) {
@@ -167,8 +171,9 @@ internal fun LiveGuideContent(
                     onClick = { favouritesOnly = !favouritesOnly })
             }
             if (previous != null) {
-                val description = stringResource(R.string.live_previous_description, previous.name)
-                Chip(stringResource(R.string.live_previous, previous.name), selected = false, leadingIcon = VortXIcons.back,
+                val name = guideStationText(previous)
+                val description = stringResource(R.string.live_previous_description, name)
+                Chip(stringResource(R.string.live_previous, name), selected = false, leadingIcon = VortXIcons.back,
                     onClick = { onOpen(previous) }, modifier = Modifier.semantics { contentDescription = description })
             }
         }
@@ -205,7 +210,9 @@ internal fun LiveGuideContent(
                 Box {
                     LazyColumn(contentPadding = PaddingValues(bottom = VortXTheme.spacing.xl), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         items(shown, key = { it.key }) { channel ->
-                            LaunchedEffect(loader, channel.stationKey, now) { loader.request(channel, stillListed = current) }
+                            LaunchedEffect(loader, channel.stationKey, now) {
+                                if (!tools.agenda) loader.request(channel, stillListed = current)
+                            }
                             GuideRow(channel, loader, numbers.byKey[channel.key], state, live, schedules[channel.stationKey], window, dpPerMinute, trackWidth,
                                 channelWidth, now, timeFormat, metrics, onSelect = { tools.selected = GuideMatch(channel, it) }) { onOpen(channel) }
                         }
@@ -241,12 +248,13 @@ private fun GuideRow(
     Row(Modifier.testTag("guide-row"), verticalAlignment = Alignment.CenterVertically) {
         val favourite = state.favouriteKey(channel) in state.favourites
         val favouriteLabel = stringResource(R.string.live_favourite)
+        val name = guideStationText(channel)
         val numberLabel = number?.let { stringResource(R.string.live_channel_number_description, it) }
         Row(
             modifier = guideStation(channelWidth, metrics, onOpen)
                 .padding(end = 4.dp)
                 .semantics(mergeDescendants = true) {
-                    contentDescription = listOfNotNull(numberLabel, channel.name, favouriteLabel.takeIf { favourite }).joinToString(", ")
+                    contentDescription = listOfNotNull(numberLabel, name, favouriteLabel.takeIf { favourite }).joinToString(", ")
                 },
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -254,10 +262,10 @@ private fun GuideRow(
             if (number != null) {
                 Text(number.toString(), style = VortXTheme.type.label.copy(color = VortXTheme.colors.textTertiary), maxLines = 1)
             }
-            if (channelWidth >= 120.dp && channel.logo != null) {
+            if (channelWidth >= 120.dp && name == channel.name && channel.logo != null) {
                 AsyncImage(model = channel.logo, contentDescription = null, modifier = Modifier.size(28.dp))
             }
-            Text(channel.name, style = metrics.title, maxLines = 2, modifier = Modifier.weight(1f, fill = false))
+            Text(name, style = metrics.title, maxLines = 2, modifier = Modifier.weight(1f, fill = false))
             if (favourite) Icon(VortXIcons.starFill, contentDescription = null, tint = VortXTheme.colors.accentBright, modifier = Modifier.size(14.dp))
         }
         val cell: @Composable (String, String?, Dp, Boolean, LiveGuideProgramme?) -> Unit = { title, detail, width, onAir, programme ->
@@ -273,7 +281,7 @@ private fun GuideRow(
                         segments.forEach { segment ->
                             when (segment) {
                                 is LiveGuideSegment.Gap -> Spacer(Modifier.width(segment.width.dp))
-                                is LiveGuideSegment.Cell -> cell(segment.cell.programme.title, range(segment.cell.programme, timeFormat),
+                                is LiveGuideSegment.Cell -> cell(guideProgrammeText(channel, segment.cell.programme), range(segment.cell.programme, timeFormat),
                                     segment.cell.width.dp, segment.cell.programme.isOn(now), segment.cell.programme)
                             }
                         }

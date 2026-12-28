@@ -33,8 +33,10 @@ struct LiveAlternativeDirectory {
 
     private(set) var entries: [Entry] = []
     private(set) var byKey: [String: Entry] = [:]
+    private(set) var groups: Set<String> = []
 
-    init(board: LiveStationBoard, installed: [CoreDescriptor], hidden: Set<String>, disabled: Set<String>) {
+    init(board: LiveStationBoard, installed: [CoreDescriptor], hidden: Set<String>, disabled: Set<String>,
+         includeEvents: Bool = false) {
         let sources = Dictionary(grouping: installed, by: { LiveGuideChannel.digest($0.transportUrl) })
         var groups: [String: String] = [:]
         var disputed = Set<String>()
@@ -54,10 +56,11 @@ struct LiveAlternativeDirectory {
         for group in board.rows {
             guard !disputed.contains(group.id), groups[group.id] == group.playlist,
                   let source = sources[group.playlist]?.first else { continue }
+            self.groups.insert(group.id)
             for item in group.items {
                 let station = item.channel
                 guard byKey[item.id] == nil, !board.disputedStations.contains(item.id),
-                      station.isLinearStation, !station.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                      station.isLinearStation || (includeEvents && station.isEventListing), !station.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                       !station.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                       station.addonBase.utf8.elementsEqual(source.transportUrl.utf8),
                       Self.canResolve(station, with: source),
@@ -99,11 +102,16 @@ struct LiveAlternativeDirectory {
 }
 
 final class LiveAlternativeIndex {
+    private let includeEvents: Bool
+
+    init(includeEvents: Bool = false) { self.includeEvents = includeEvents }
+
     private var cached: (hidden: Set<String>, disabled: Set<String>, directory: LiveAlternativeDirectory)?
 
     @MainActor func directory(for board: LiveStationBoard, hidden: Set<String>, disabled: Set<String>) -> LiveAlternativeDirectory {
         if let cached, cached.hidden == hidden, cached.disabled == disabled { return cached.directory }
-        let result = LiveAlternativeDirectory(board: board, installed: CoreBridge.shared.addons, hidden: hidden, disabled: disabled)
+        let result = LiveAlternativeDirectory(board: board, installed: CoreBridge.shared.addons, hidden: hidden,
+                                              disabled: disabled, includeEvents: includeEvents)
         cached = (hidden, disabled, result)
         return result
     }

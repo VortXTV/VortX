@@ -67,6 +67,7 @@ import { episodeChoices, type EpisodeChoices } from "../lib/episodeChoices";
 import { episodeButtons, episodeFailure, episodeHint, episodeKinds, episodeNames, episodeToggle } from "./episodeOptions";
 import { ALERT_CAPS, episodeAlertSettings } from "../lib/episodeAlerts";
 import { viewerLocal } from "../lib/viewerLocal";
+import { advisoryPreferences, categories, durations, kinds, observeAdvisoryViewer } from "../lib/contentAdvisories";
 import { STILL_WATCHING_EPISODE_CHOICES, parseStillWatchingEpisodes } from "../lib/stillWatching";
 import { controllerSettingDescription, type GlyphFamily } from "../lib/gamepad";
 import { connectedControllerFamily } from "../lib/controllerInput";
@@ -161,6 +162,9 @@ let releasesNotice = "";
 let captions: ReturnType<typeof captionEditor>;
 let previews: ReturnType<typeof previewEditor>;
 let retryEditor: ReturnType<typeof badSourceAutoRetrySetting> = null;
+let advisoryEditor: ReturnType<typeof advisoryPreferences>;
+let closeAdvisorySettings: (() => void) | undefined;
+let refreshSettingsSearch: ReturnType<typeof wireSettingsSearch>;
 let alertEditor: ReturnType<typeof episodeAlertSettings> = null;
 let skipEditor: ReturnType<typeof autoSkipKindSetting> = null;
 let episodeEditor: EpisodeChoices | null = null;
@@ -178,6 +182,7 @@ let installed: Addon[] = [];
 if (typeof window !== "undefined") {
   window.addEventListener("vortx:theme-refreshed", () => checkTheme?.());
   window.addEventListener("storage", event => {
+    checkAdvisorySettings();
     if (event.key?.startsWith("vortx.web.theme-colours.")) checkTheme?.(event.key);
     if (event.key?.startsWith("vortx.web.source-badges.")) badgePanel?.current();
   });
@@ -208,7 +213,21 @@ onMarkChange(() => {
   if (panel && !markEditor?.choices()) panel.textContent = "Reopen Settings to see your badges.";
 });
 
+function checkAdvisorySettings() {
+  if (!advisoryEditor || advisoryEditor.current()) return;
+  const section = host?.querySelector("[data-advisory-error]")?.closest(".settings-section");
+  const focused = section?.contains(document.activeElement);
+  section?.remove();
+  closeAdvisorySettings?.();
+  closeAdvisorySettings = advisoryEditor = undefined;
+  refreshSettingsSearch?.();
+  if (focused) host?.querySelector<HTMLElement>("#settings-search")?.focus();
+}
+
 export function disposeSettingsHistory(): void {
+  refreshSettingsSearch = undefined;
+  closeAdvisorySettings?.();
+  closeAdvisorySettings = advisoryEditor = undefined;
   closeProfileCopy?.();
   closeProfileCopy = undefined;
   installed = [];
@@ -236,6 +255,8 @@ export function renderSettings(target: HTMLElement, addons: Addon[] = []): void 
   const unavailable = active.restricted || (hasNativeProfiles() && !active.nativeBinding);
   previews = unavailable || active.kids ? undefined : previewEditor(active.id, active.nativeBinding);
   retryEditor = unavailable || active.kids ? null : badSourceAutoRetrySetting(active.id, active.nativeBinding);
+  advisoryEditor = unavailable || active.kids ? undefined : advisoryPreferences();
+  if (advisoryEditor?.id !== active.id || advisoryEditor.binding !== active.nativeBinding) advisoryEditor = undefined;
   alertEditor = unavailable || active.kids ? null : episodeAlertSettings();
   if (alertEditor?.viewer.id !== active.id || alertEditor.viewer.binding !== active.nativeBinding) alertEditor = null;
   const skipViewer = unavailable || active.kids ? null : viewerLocal("auto-skip-kinds");
@@ -270,6 +291,7 @@ export function renderSettings(target: HTMLElement, addons: Addon[] = []): void 
         "On Apple devices and Android phones, open Settings → Integrations. On Android TV, open Settings → Trakt & SIMKL. Android offers optional read-only watched badges on the owner’s Home screen. Playback here does not scrobble to Trakt."))}
       ${metadataSection(s.mdblistKey, s.tmdbKey)}
       ${playbackSection(s.directLinksOnly, s.skipStep, s.preferredQuality, s.autoplayTrailers, s, retryEditor?.enabled, skipEditor?.values, skipEditor?.introPromptSeconds)}
+      ${advisorySection()}
       ${episodeEditor ? episodeSection(episodeEditor) : ""}
       ${unavailable || active.kids ? "" : notificationsSection()}
       ${streamsSection(s)}
@@ -293,6 +315,9 @@ export function renderSettings(target: HTMLElement, addons: Addon[] = []): void 
       .forEach(button => { button.disabled = true; });
   }
   wireSettings(target);
+  if (advisoryEditor && typeof window !== "undefined") {
+    closeAdvisorySettings = observeAdvisoryViewer(checkAdvisorySettings);
+  }
   closeProfileCopy = wireProfileCopy(target, active.id, installed, rerender);
   const actionViewer = unavailable || active.kids ? null : viewerLocal("player-actions");
   wirePlayerEditors(target, isDesktop(), () => !!actionViewer && actionViewer.id === active.id &&
@@ -303,7 +328,7 @@ export function renderSettings(target: HTMLElement, addons: Addon[] = []): void 
   closeHistory = wireHistoryPanel(target, active.id, active.nativeBinding);
   const owner = JSON.stringify([sessionOwner().revision, active.id, active.nativeBinding, unavailable, !!active.kids]);
   const layout = unavailable || active.kids ? null : viewerLocal("settings-order");
-  wireSettingsSearch(target, previous, owner, !!currentSession(), hasNativeProfiles(),
+  refreshSettingsSearch = wireSettingsSearch(target, previous, owner, !!currentSession(), hasNativeProfiles(),
     layout?.id === active.id && layout.binding === active.nativeBinding ? layout : null, () => diagnostic?.dispose());
   badgePanel = wireBadgeEditor(target, badgeEditor, s, preview, rerender);
   playbackCheck = wirePlaybackCheck(target, active, isDesktop(), () => diagnostic?.dispose());
@@ -488,6 +513,22 @@ function previewRow(): string {
 type PlaybackRowFields = Pick<Settings, "timeLabelMode" | "showClock" | "holdSpeed" | "verticalSwipes" | "trailerLanguage" | "autoSkipDelaySeconds"
   | "trailerAutoplayAllowed" | "trailerAutoplaySound" | "trailerAutoplayOrder" | "trailerAutoplayTeasersOnly"
   | "stillWatchingPrompt" | "stillWatchingAfterEpisodes">;
+
+function advisorySection(): string {
+  if (!advisoryEditor?.current()) return "";
+  const { enabled, seconds, hidden } = advisoryEditor.choices;
+  const duration = segmented(durations.map(value => ({
+    value: String(value), label: value ? value + "s" : "Details only", on: seconds === value,
+  })), "advisory-seconds", "seconds", "Time on screen");
+  const names = kinds.map(key => row(categories[key], toggle("advisory-category", !hidden.includes(key),
+    false, categories[key], key))).join("");
+  return group("advisories", "Content advisories", row("Show content advisories",
+    toggle("toggle-advisories", enabled, false, "Show content advisories"),
+    "See supplied categories and severity on details and when playback starts. Create a personal guide on a film, series or episode page.") +
+    (enabled ? row("Time on screen", duration, "Spoilers stay hidden during playback. Reveal them on the detail page.") + names : "") +
+    '<p role="status" class="settings-footer" data-advisory-error></p>',
+    "Guides stay on this device. Coverage varies and may be incomplete. Age ratings are separate.");
+}
 
 function playbackSection(
   directLinksOnly: boolean,
@@ -988,9 +1029,10 @@ function segmented(opts: { value: string; label: string; on: boolean }[], action
 
 /** A switch. A locked one (`locked`) shows its state but cannot be pressed; its row says why. `label` gives it its
  *  own spoken name when the row's text alone is not enough for a screen reader. */
-function toggle(action: string, on: boolean, locked = false, label?: string): string {
+function toggle(action: string, on: boolean, locked = false, label?: string, category?: string): string {
   const name = label ? ` aria-label="${escapeHtml(label)}"` : "";
-  return `<button class="switch${on ? " on" : ""}" role="switch" aria-checked="${on ? "true" : "false"}"${name} data-action="${action}"${
+  const kind = category ? ` data-category="${escapeHtml(category)}"` : "";
+  return `<button class="switch${on ? " on" : ""}" role="switch" aria-checked="${on ? "true" : "false"}"${name}${kind} data-action="${action}"${
     locked ? " disabled" : ""}><span class="switch-knob"></span></button>`;
 }
 
@@ -1077,6 +1119,17 @@ export function handleSettingsClick(target: EventTarget | null): boolean {
       if (notice && (!saved || !edit)) notice.textContent = saved ? "Episode choices cleared." : episodeFailure;
       return true;
     }
+    case "toggle-advisories":
+    case "advisory-seconds":
+    case "advisory-category":
+      if (advisoryEditor && host?.contains(hit.node) && !document.hidden) {
+        if (advisoryEditor.configure(hit.action, d)) rerender();
+        else {
+          const status = host.querySelector("[data-advisory-error]");
+          if (status) status.textContent = "Could not save. Reopen Settings and check device storage.";
+        }
+      }
+      return true;
     case "playback-sample":
     case "restart-sample":
       diagnostic?.click(hit.node);

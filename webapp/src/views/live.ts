@@ -7,10 +7,14 @@ import { icon } from "../lib/icons";
 import { acceptNewLocalViewer, activeProfileId, onProfilesChange } from "../lib/profiles";
 import { sessionOwner } from "../lib/vault";
 import { sourcePreferenceProfile } from "../lib/store";
+import { hiddenRecommendations } from "../lib/hiddenRecommendations";
 import { LiveLineup } from "../lib/liveLineup";
 import { LiveAlternatives, linearStation } from "../lib/liveAlternatives";
 import { AlternativeEditor } from "./liveAlternatives";
 import { LiveEditor } from "./liveEditor";
+import { AgendaMemory, eventLabel, type AgendaStation } from "../lib/liveAgenda";
+import { LiveAgenda } from "./liveAgenda";
+import { canonicalJSONHashSync } from "../lib/nativeProfileEvents";
 import type { LivePlaylist } from "./liveEditor";
 import { readProviderText } from "../lib/responseBytes";
 import { hashFor, parseRoute } from "../lib/router";
@@ -104,6 +108,8 @@ interface LivePage {
   visibleKeys: Set<string>;
   filtering: boolean;
   editor?: LiveEditor | AlternativeEditor;
+  agenda?: LiveAgenda;
+  agendaFromSport?: boolean;
 }
 let guideCurrent: LivePage | undefined;
 let visit = 0;
@@ -199,6 +205,7 @@ function sameLineup(page: LivePage): boolean {
 function returnToLive(page: LivePage, changedElsewhere = false): void {
   const backups = page.editor instanceof AlternativeEditor;
   page.editor = undefined;
+  page.agenda = undefined;
   if (!page.current()) return retireListing();
   projectLineup(page);
   if (!page.current()) return retireListing();
@@ -211,7 +218,8 @@ function returnToLive(page: LivePage, changedElsewhere = false): void {
 }
 
 function checkLineup(page: LivePage): boolean {
-  if (sameLineup(page) && (!(page.editor instanceof AlternativeEditor) || page.alternatives?.current())) return true;
+  if (sameLineup(page) && (!page.agenda?.memory.editable || page.agenda.memory.admitted()) &&
+      (!(page.editor instanceof AlternativeEditor) || page.alternatives?.current())) return true;
   if (page === guideCurrent) returnToLive(page, true);
   return false;
 }
@@ -371,7 +379,7 @@ export function liveChannelLookup(type: string, id: string): LiveChannelLookup |
       now >= schedule.at && now - schedule.at < SCHEDULE_FRESH_MS ? schedule.list : [];
     const playing = list.find(p => !p.estimatedEnd && !p.ambiguousStart && isOn(p, now));
     const next = list.find(p => p.start > now);
-    const label = [target.name, playing && "Now " + playing.title, next && "Next " + next.title].filter(Boolean).join(" · ");
+    const label = [stationLabel(target), playing && "Now " + programmeLabel(target, playing), next && "Next " + programmeLabel(target, next)].filter(Boolean).join(" · ");
     return { label, open() {
       if (!current()) return;
       retired = true;
@@ -391,8 +399,8 @@ export function liveChannelLookup(type: string, id: string): LiveChannelLookup |
         const playing = !target.noSchedule && schedule?.state === "loaded" && schedule.attributed &&
           schedule.failedAt === undefined && now >= schedule.at && now - schedule.at < SCHEDULE_FRESH_MS
           ? restartProgramme(schedule.list, target.id, now) : undefined;
-        return { key: target.stationKey, label: target.name, primary,
-          detail: row.source + (playing ? " · Now " + playing.title : " · Programme unavailable"),
+        return { key: target.stationKey, label: stationLabel(target), primary,
+          detail: row.source + (playing ? " · Now " + programmeLabel(target, playing) : " · Programme unavailable"),
           open() {
             if (document.hidden || !current() || !links.connected(station, target)) return false;
             retired = true;
@@ -445,6 +453,10 @@ function wire(root: HTMLElement): void {
   const onKey = (event: KeyboardEvent) => { if (alive()) handleKey(event); else stop(); };
   const onInput = (event: Event) => {
     const input = event.target as HTMLInputElement;
+    if (owner?.agenda && owner === guideCurrent && guideVisible()) {
+      if (checkLineup(owner)) owner.agenda.search(input);
+      return;
+    }
     if (owner?.editor && owner === guideCurrent && guideVisible() && input.id === "live-list-filter") {
       if (checkLineup(owner)) owner.editor.search(input.value);
       return;
@@ -460,15 +472,21 @@ function wire(root: HTMLElement): void {
   function checkViewer(): void {
     if (!alive() || !owner || owner !== guideCurrent) return;
     const viewer = activeProfileId();
-    if (viewer !== memory().profileId || !owner.current()) retireListing();
+    if (viewer !== memory().profileId || !owner.current() ||
+        (owner.agenda?.memory.editable && !owner.agenda.memory.admitted())) retireListing();
     memory().bind(viewer);
   }
   const stopProfiles = onProfilesChange(checkViewer);
   const onRemoteProfile = (event: Event) => {
-    if (owner?.editor || (event as CustomEvent).detail?.fromSync || memory().profileId !== activeProfileId()) checkViewer();
+    if (owner?.editor || owner?.agenda || (event as CustomEvent).detail?.fromSync || memory().profileId !== activeProfileId()) checkViewer();
   };
   const onLineup = ({ key }: StorageEvent) => {
     if (!alive() || !owner || owner !== guideCurrent) return;
+    if (owner.agenda && key === owner.agenda.memory.key) {
+      if (parseRoute().name !== "live") return retireListing();
+      if (checkLineup(owner)) owner.agenda.refresh(true);
+      return;
+    }
     if (key === owner.alternatives?.key) {
       if (parseRoute().name !== "live") return retireListing();
       if (!(owner.editor instanceof LiveEditor)) returnToLive(owner, true);
@@ -484,6 +502,10 @@ function wire(root: HTMLElement): void {
   const timer = window.setInterval(() => {
     if (!alive()) return stop();
     if (owner !== guideCurrent || owner?.editor || !guideVisible() || document.hidden) return;
+    if (owner?.agenda) {
+      if (checkLineup(owner)) owner.agenda.tick(Date.now());
+      return;
+    }
     paintBanner();
     if (view !== "guide") return;
     const now = Date.now();
@@ -526,7 +548,7 @@ function wire(root: HTMLElement): void {
 }
 
 function paint(): void {
-  if (guideCurrent?.editor) return;
+  if (guideCurrent?.editor || guideCurrent?.agenda) return;
   forgetRows();
   paintBanner();
   paintBar();
@@ -567,13 +589,14 @@ function paintBar(): void {
     `<button class="chip${view === id ? " selected" : ""}" type="button" data-action="live-view" data-view="${id}" aria-pressed="${view === id}">${label}</button>`;
   bar.innerHTML = `
     ${tab("channels", "Channels")}${tab("guide", "TV guide")}
+    ${guideCurrent?.bound ? '<button class="chip" type="button" data-action="live-agenda">Sports schedule</button>' : ""}
     ${playlists.some(p => p.lineup.editable) ? '<button class="chip" type="button" data-action="live-organise">Manage channels</button>' : ""}
     ${guideCurrent?.alternatives?.editable && channels.length > 1
       ? '<button class="chip" type="button" data-action="live-alternatives">Channel backups</button>' : ""}
     <span class="muted small" role="status" id="live-lineup-note">${playlists.some(p => !p.lineup.editable) || guideCurrent?.alternatives?.editable === false
       ? "Some channel settings could not be read on this device." : ""}</span>
     ${previous ? `<a class="chip" href="${escapeHtml(detailHref(previous))}" data-action="live-open" data-key="${escapeHtml(keyOf(previous))}"
-        aria-label="Previous channel, ${escapeHtml(previous.name)}">${icon("back")}Previous: ${escapeHtml(previous.name)}</a>` : ""}`;
+        aria-label="Previous channel, ${escapeHtml(stationLabel(previous))}">${icon("back")}Previous: ${escapeHtml(stationLabel(previous))}</a>` : ""}`;
 }
 
 /** Each control advances only its own catalogue. Never put a configured address in the DOM. */
@@ -704,7 +727,7 @@ function channelsMarkup(): string {
 }
 
 function card(channel: LiveGuideChannel): string {
-  const name = escapeHtml(channel.name);
+  const name = escapeHtml(stationLabel(channel));
   const art = httpUrl(channel.logo);
   return `
     <div class="card-wrap live-card" role="listitem">
@@ -723,7 +746,7 @@ function favouriteKey(channel: LiveGuideChannel): string {
 
 function favouriteButton(channel: LiveGuideChannel, cls: string): string {
   const on = memory().isFavourite(favouriteKey(channel));
-  const label = `${on ? "Remove" : "Add"} ${channel.name} ${on ? "from" : "to"} favourites`;
+  const label = `${on ? "Remove" : "Add"} ${stationLabel(channel)} ${on ? "from" : "to"} favourites`;
   return `<button class="${cls}${on ? " on" : ""}" type="button" data-action="live-fav" data-key="${escapeHtml(keyOf(channel))}"
     aria-pressed="${on}" aria-label="${escapeHtml(label)}" title="${escapeHtml(label)}">${icon("star")}</button>`;
 }
@@ -768,6 +791,7 @@ function guideMarkup(): string {
         <input type="search" class="field" id="live-filter" aria-label="Find a programme or channel"
           placeholder="Programme or channel" maxlength="100" autocomplete="off" spellcheck="false" value="${escapeHtml(browse.query)}">
         <button type="button" class="chip" data-action="live-sport" aria-pressed="false">Sport &amp; live events</button>
+        ${guideCurrent?.bound ? '<button type="button" class="chip" data-action="live-agenda" id="live-agenda-link" hidden>Day-by-day schedule</button>' : ""}
         ${favouritesChip}
         <button type="button" class="chip" data-action="live-clear" id="live-clear" aria-label="Clear search and events" hidden>Clear</button>
       </div>
@@ -834,7 +858,7 @@ function searchResults(now: number): string {
   const query = guideText(browse.query);
   const playing: Selection[] = [], upcoming: Selection[] = [], started: Selection[] = [], matches: LiveGuideChannel[] = [];
   for (const channel of guideChannels()) {
-    const station = !query || guideText(channel.name).includes(query);
+    const station = !query || guideText(stationLabel(channel)).includes(query);
     const schedule = schedules.get(channel);
     const eventChannel = channel.eventChannel || (schedule?.state === "loaded" && schedule.eventChannel);
     if (station && (!browse.sport || eventChannel)) matches.push(channel);
@@ -843,7 +867,7 @@ function searchResults(now: number): string {
     for (let index = 0; index < schedule.list.length; index++) {
       const show = schedule.list[index];
       if (show.end <= now || (browse.sport && !(show.event ?? eventChannel)) ||
-          (!station && !guideText(show.title).includes(query))) continue;
+          (!station && !guideText(programmeLabel(channel, show)).includes(query))) continue;
       const current = isOn(show, now);
       browse.nextUpdate = Math.min(browse.nextUpdate, current ? show.end : show.start);
       const section = !current ? upcoming : show.estimatedEnd ? started : playing;
@@ -859,14 +883,14 @@ function searchResults(now: number): string {
       ${rows.slice(0, browse.limit).map(({ channel, show, index }) => `
         <button type="button" class="live-match" data-action="live-show" data-key="${escapeHtml(channel.stationKey)}"
           data-index="${index}" data-start="${show.start}">
-          <strong>${escapeHtml(show.title)}</strong>
-          <span>${escapeHtml(channel.name)} · ${airing(show)}</span>
+          <strong>${escapeHtml(programmeLabel(channel, show))}</strong>
+          <span>${escapeHtml(stationLabel(channel))} · ${airing(show)}</span>
         </button>`).join("")}
     </section>` : "";
   const stations = matches.length ? `
     <section id="live-matching-channels" aria-label="Channels"><h2>Channels</h2>
       <div class="live-guide-bar">${matches.slice(0, browse.limit).map(c =>
-        `<a class="chip" href="${escapeHtml(detailHref(c))}" data-action="live-open" data-key="${escapeHtml(c.stationKey)}">${escapeHtml(c.name)}</a>`).join("")}</div>
+        `<a class="chip" href="${escapeHtml(detailHref(c))}" data-action="live-open" data-key="${escapeHtml(c.stationKey)}">${escapeHtml(stationLabel(c))}</a>`).join("")}</div>
     </section>` : "";
   const count = playing.length + upcoming.length + started.length + matches.length;
   const more = Math.max(playing.length, upcoming.length, started.length, matches.length) > browse.limit;
@@ -899,10 +923,10 @@ function programmeDetails(selected: Selection, now: number): string {
     schedule ? schedule.at + SCHEDULE_FRESH_MS : Infinity);
   return `<div class="live-guide-bar">
       <button class="chip" type="button" data-action="live-close">${icon("back")}${finding() ? "Back to results" : "Back to guide"}</button>
-      <span class="muted">${status} · ${escapeHtml(channel.name)} · ${airing(show)}</span>
+      <span class="muted">${status} · ${escapeHtml(stationLabel(channel))} · ${airing(show)}</span>
     </div>
-    <h2 id="live-programme-title">${escapeHtml(show.title)}</h2>
-    ${show.overview ? `<p>${escapeHtml(show.overview)}</p>` : ""}
+    <h2 id="live-programme-title">${escapeHtml(programmeLabel(channel, show))}</h2>
+    ${show.overview ? `<p>${escapeHtml(programmeLabel(channel, show, show.overview))}</p>` : ""}
     ${show.estimatedEnd ? '<p class="small muted">The schedule does not list an end time.</p>' : ""}
     ${!show.estimatedEnd && now >= show.end ? '<p class="small muted">This guide has no catch-up link for this programme.</p>' : ""}
     ${!schedule ? '<p class="small muted">This listing could not be verified. Check the latest guide.</p>' : ""}
@@ -946,6 +970,8 @@ function paintBrowse(expanded = false): void {
   const sport = document.querySelector<HTMLElement>('#live-body [data-action="live-sport"]');
   sport?.classList.toggle("selected", browse.sport);
   sport?.setAttribute("aria-pressed", String(browse.sport));
+  const agendaLink = document.getElementById("live-agenda-link");
+  if (agendaLink) agendaLink.hidden = !browse.sport;
   const clear = document.getElementById("live-clear");
   if (clear) clear.hidden = !finding();
   const hideGrid = finding() || !!browse.selected;
@@ -1011,7 +1037,7 @@ function row(channel: LiveGuideChannel, number: number | undefined, now: number)
         ${number === undefined ? "" : `<span class="live-num" aria-label="Channel ${number}">${number}</span>`}
         ${art ? `<img class="live-logo" loading="lazy" referrerpolicy="no-referrer" src="${escapeHtml(art)}" alt="" />` : ""}
         <a class="live-chan-name" href="${escapeHtml(detailHref(channel))}" data-action="live-open" data-key="${key}"
-          aria-label="Open live channel ${escapeHtml(channel.name)}">${escapeHtml(channel.name)}</a>
+          aria-label="Open live channel ${escapeHtml(stationLabel(channel))}">${escapeHtml(stationLabel(channel))}</a>
         ${favouriteButton(channel, "live-fav-mini")}
       </div>
       <div class="live-track">${track(channel, now)}</div>
@@ -1022,7 +1048,7 @@ function track(channel: LiveGuideChannel, now: number): string {
   const schedule = schedules.get(channel);
   const open = (label: string) => `<a class="live-cell live-cell-wide" href="${escapeHtml(detailHref(channel))}" data-action="live-open"
     data-key="${escapeHtml(keyOf(channel))}"><span class="live-cell-title">${label}</span></a>`;
-  if (channel.noSchedule || schedule?.state === "none") return open(`Watch ${escapeHtml(channel.name)}`);
+  if (channel.noSchedule || schedule?.state === "none") return open(`Watch ${escapeHtml(stationLabel(channel))}`);
   if (!schedule) return open("Loading the schedule");
   const next = schedule.list.find(p => p.end > now);
   nextChange.set(channel, next ? (now < next.start ? next.start : next.end) : Infinity);
@@ -1039,14 +1065,15 @@ function track(channel: LiveGuideChannel, now: number): string {
       ? LiveReminderPolicy.forProgramme(channel, programme, live.reminders) : undefined;
     const reminded = candidate && LiveReminderPolicy.slot(candidate, live.reminders) === "set";
     const range = programmeRange(programme);
-    const label = `${channel.name}, ${programme.title}, ${range}, ${statusOf(programme, now)}${reminded ? ", reminder set" : ""}. Programme details`;
+    const title = programmeLabel(channel, programme);
+    const label = `${stationLabel(channel)}, ${title}, ${range}, ${statusOf(programme, now)}${reminded ? ", reminder set" : ""}. Programme details`;
     const remind = candidate && LiveReminderPolicy.canRemind(programme, now)
       ? `<button class="live-remind${reminded ? " on" : ""}" type="button" data-action="live-remind" data-key="${escapeHtml(keyOf(channel))}"
-          data-start="${programme.start}" aria-pressed="${reminded}" aria-label="${escapeHtml(`${reminded ? "Cancel reminder" : "Remind me"}: ${programme.title} at ${time(programme.start)}`)}">${BELL}</button>` : "";
+          data-start="${programme.start}" aria-pressed="${reminded}" aria-label="${escapeHtml(`${reminded ? "Cancel reminder" : "Remind me"}: ${title} at ${time(programme.start)}`)}">${BELL}</button>` : "";
     return `
       <div class="live-cell${onAir ? " on-air" : ""}${programme.estimatedEnd ? " unknown-end" : ""}" style="left:${x.toFixed(3)}%;width:${width.toFixed(3)}%">
         <a href="${escapeHtml(detailHref(channel))}" data-action="live-open" data-key="${escapeHtml(keyOf(channel))}" data-start="${programme.start}" aria-label="${escapeHtml(label)}">
-          <span class="live-cell-title">${reminded ? BELL : ""}${escapeHtml(programme.title)}</span>
+          <span class="live-cell-title">${reminded ? BELL : ""}${escapeHtml(title)}</span>
           <span class="live-cell-time">${escapeHtml(time(programme.start))}${programme.estimatedEnd ? "" : `<span> to ${escapeHtml(time(programme.end))}</span>`}</span>
         </a>${remind}
       </div>`;
@@ -1137,6 +1164,10 @@ function pump(): void {
           : { state: "none", at: now });
       }
       if (guideVisible()) {
+        if (owner.agenda) {
+          if (checkLineup(owner)) owner.agenda.refresh();
+          return;
+        }
         repaintRow(channel);
         if (channel.noSchedule && browse.selected?.channel === channel) closeProgramme();
         else if (finding() || browse.selected?.channel === channel) paintBrowse();
@@ -1205,7 +1236,7 @@ function handleKey(event: KeyboardEvent): void {
     event.stopImmediatePropagation();
     return;
   }
-  if (guideCurrent?.editor && guideVisible()) {
+  if ((guideCurrent?.editor || guideCurrent?.agenda) && guideVisible()) {
     if (event.key === "Escape" && !event.isComposing) {
       event.preventDefault();
       event.stopImmediatePropagation();
@@ -1252,7 +1283,7 @@ function waitForNumber(): void {
 }
 
 function commitNumber(): void {
-  if (view !== "guide" || !guideVisible() || !guideCurrent || guideCurrent.editor || !checkLineup(guideCurrent)) return clearNumber();
+  if (view !== "guide" || !guideVisible() || !guideCurrent || guideCurrent.editor || guideCurrent.agenda || !checkLineup(guideCurrent)) return clearNumber();
   window.clearTimeout(numberTimer);
   const number = LiveNumberEntry.number(entry);
   entry = LiveNumberEntry.empty;
@@ -1286,7 +1317,7 @@ function paintNumber(): void {
     return;
   }
   const preview = typed !== null ? numbers.byNumber.get(typed) : null;
-  const caption = missing !== null ? `No channel ${missing}` : preview ? preview.name : "Channel number";
+  const caption = missing !== null ? `No channel ${missing}` : preview ? stationLabel(preview) : "Channel number";
   node.hidden = false;
   node.innerHTML = `<span class="live-number-digits">${escapeHtml(entry.digits || String(missing))}</span>
     <span class="live-number-caption">${escapeHtml(caption)}</span>`;
@@ -1323,13 +1354,92 @@ function paintBanner(): void {
       <span class="live-banner-icon" aria-hidden="true">${BELL}</span>
       <div class="live-banner-text">
         <strong>${started ? "On now" : "Starting soon"}</strong>
-        <span class="live-banner-title">${escapeHtml(reminder.title)}</span>
-        <span class="muted small">${escapeHtml(`${station?.name ?? reminder.channelName} at ${time(reminder.start)}`)}</span>
+        <span class="live-banner-title">${escapeHtml(eventLabel(reminder.title))}</span>
+        <span class="muted small">${escapeHtml(`${station ? stationLabel(station) : eventLabel(reminder.channelName, "Event channel")} at ${time(reminder.start)}`)}</span>
         ${listed ? "" : `<span class="muted small">This channel is not available right now</span>`}
       </div>
       ${listed ? `<button class="btn-primary" type="button" data-action="live-watch" data-id="${id}">${icon("play")}Watch</button>` : ""}
       <button class="chip${listed ? "" : " selected"}" type="button" data-action="live-dismiss" data-id="${id}">Dismiss</button>
     </div>`;
+}
+
+/** The agenda receives the same projected station instances as the visible guide.
+ * A correction can point to a channel with no schedule, never a hidden installation. */
+function openAgenda(page: LivePage, opener: HTMLElement): void {
+  const body = document.getElementById("live-body");
+  const account = sessionOwner().session?.account.id;
+  const profile = page.bound && sourcePreferenceProfile(account);
+  const current = () => page === guideCurrent && sameLineup(page) && memory().profileId === activeProfileId();
+  if (!body || !profile || profile.id !== memory().profileId || page.reading || !current()) return;
+  const sources = new Map(page.playlists.map((p, i) => [p.channels[0]?.addonBase, { ...p, number: i + 1 }]));
+  const stations: AgendaStation[] = [];
+  for (const channel of view === "guide" ? guideChannels() : channels) {
+    const source = sources.get(channel.addonBase);
+    if (!source?.lineup.editable || channel.ambiguousStation || !isLiveType(channel.type) || !channel.id.trim() ||
+        channel.id.trim() !== channel.id || /[\uD800-\uDFFF]|:\/\/|(?:token|api[_-]?key|password)=/iu.test(channel.id)) continue;
+    const number = numbers.byKey.get(channel.stationKey);
+    const position = number ? "Channel " + number : "Position " + (stations.length + 1);
+    const name = eventLabel(channel.name, "") || position;
+    stations.push({
+      channel,
+      key: canonicalJSONHashSync([source.lineup.sourceDigest, channel.stationKey], "agenda-station-v1"),
+      label: name + (name === position ? "" : " · " + position) + " · Source " + source.number,
+      playable: () => !channel.noSchedule && source.supports(channel),
+      listing() {
+        const schedule = schedules.get(channel);
+        return schedule?.state === "loaded" ? schedule : undefined;
+      },
+    });
+  }
+  // A visible guide alone cannot authorise private follows or channel corrections.
+  const viewer = hiddenRecommendations();
+  const settings = new AgendaMemory(localStorage, { ...profile, account }, () => current() &&
+    viewer?.id === profile.id && viewer.binding === profile.binding && viewer.current(), viewer?.owner);
+  if (!current()) return;
+  page.agendaFromSport = body.contains(opener);
+  clearNumber();
+  forgetRows();
+  bannerShown = "";
+  for (const id of ["live-bar", "live-more-wrap", "live-banner"]) {
+    const node = document.getElementById(id);
+    if (node) node.innerHTML = "";
+  }
+  page.agenda = new LiveAgenda(body, stations, settings, SCHEDULE_FRESH_MS);
+}
+
+function handleAgenda(page: LivePage, node: HTMLElement): void {
+  const result = page.agenda?.handle(node);
+  if (!result || !checkLineup(page)) return;
+  if (typeof result !== "string") {
+    if (page.bound && !result.noSchedule && page.visibleKeys.has(result.stationKey) && memory().profileId === activeProfileId() &&
+        (!page.alternatives?.editable || page.alternatives.current())) openChannel(result);
+    return;
+  }
+  page.agenda = undefined;
+  if (result === "guide") {
+    view = "guide";
+    browse.query = "";
+    browse.sport = false;
+    browse.selected = undefined;
+    followingNow = true;
+    guideSpan = guideWindow(Date.now(), GUIDE_HOURS);
+  }
+  paint();
+  paintMore(page);
+  const opener = result === "guide" ? "#live-filter" : page.agendaFromSport ? "#live-agenda-link" : '#live-bar [data-action="live-agenda"]';
+  document.querySelector<HTMLElement>(opener)?.focus();
+}
+
+function stationLabel(channel: LiveGuideChannel): string {
+  const schedule = schedules.get(channel);
+  if (!channel.eventChannel && !(schedule?.state === "loaded" && schedule.eventChannel)) return channel.name;
+  const number = numbers.byKey.get(channel.stationKey);
+  return eventLabel(channel.name, number ? "Event channel " + number : "Event channel");
+}
+
+function programmeLabel(channel: LiveGuideChannel, show: LiveGuideProgramme, text = show.title): string {
+  const schedule = schedules.get(channel);
+  return (show.event ?? (channel.eventChannel || (schedule?.state === "loaded" && schedule.eventChannel))) ? eventLabel(text) : text;
 }
 
 // ---- Clicks -----------------------------------------------------------------------------------------------------------
@@ -1338,6 +1448,7 @@ function handleClick(event: MouseEvent): void {
   const node = (event.target as HTMLElement | null)?.closest<HTMLElement>("[data-action^='live-']");
   if (!node) return;
   const page = guideCurrent;
+  if (page?.agenda) return handleAgenda(page, node);
   if (page?.editor) {
     const result = page.editor.handle(node);
     if (result) returnToLive(page);
@@ -1349,6 +1460,9 @@ function handleClick(event: MouseEvent): void {
   }
   const live = memory();
   switch (node.dataset.action) {
+    case "live-agenda":
+      if (page) openAgenda(page, node);
+      return;
     case "live-alternatives":
     case "live-organise": {
       const body = document.getElementById("live-body");

@@ -219,6 +219,7 @@ data class MetaItem(
     /** Full release value from this catalogue preview only. Never infer a date from the display year. */
     @Transient internal val previewRelease: String? = null,
     @Transient internal val groupPreview: com.vortx.android.home.GroupPreview? = null,
+    @Transient internal val discoverFacts: DiscoverFacts? = null,
 ) {
     /// The formatted "resume 1:03" affordance for a Continue Watching card, or null when there is
     /// nothing to resume (mirrors Apple `CoreCWItem.resumeSeconds` -> `resumeTimecode`).
@@ -352,6 +353,7 @@ data class MetaDetail(
     @Transient internal val directTrailer: com.vortx.android.trailer.DirectTrailer? = null,
     val castCredits: List<CastMember> = emptyList(),
     @Transient internal val movieVideoId: String? = null,
+    @Transient internal val contentAdvisories: com.vortx.android.advisories.ContentAdvisories? = null,
     @Transient internal val filmGuide: com.vortx.android.catalog.FilmWatchOrders.Match? = null,
 ) {
     // Keep a role-bearing cast intact when a separate TMDB lookup finishes later.
@@ -925,6 +927,7 @@ data class Playable(
     private val providerAdmission: (() -> Boolean)? = null,
     /** Timing reads only. Never persisted or used for progress, tracking or contributions. */
     @Transient val skipIdentity: com.vortx.android.skip.MountedSkipIdentity? = null,
+    @Transient internal val contentAdvisories: com.vortx.android.advisories.ContentAdvisories? = null,
     @Transient val torrentObservation: com.vortx.android.engine.LocalTorrentObservation? = null,
     @Transient val liveProgramme: com.vortx.android.iptv.LiveProgrammeAccess? = null,
     /** Bound once before launch and retained across decoder changes. Never serialized or restored. */

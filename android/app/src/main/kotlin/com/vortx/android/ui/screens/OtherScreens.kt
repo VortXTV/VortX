@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
@@ -90,6 +91,7 @@ import com.vortx.android.ui.components.CollectionsBrowseScreen
 import com.vortx.android.ui.components.cinemaCardFacts
 import com.vortx.android.ui.components.CinemaLandscapeArt
 import com.vortx.android.ui.components.rememberDiscoverHub
+import com.vortx.android.ui.components.rememberDiscoverTools
 import kotlinx.coroutines.launch
 import com.vortx.android.ui.components.EmptyState
 import com.vortx.android.ui.components.ErrorState
@@ -146,9 +148,7 @@ fun DiscoverScreen(
     val state by viewModel.state.collectAsStateWithLifecycle()
     val loadingMore by viewModel.loadingMore.collectAsStateWithLifecycle()
     val pageFailed by viewModel.pageFailed.collectAsStateWithLifecycle()
-    val advancedFilters by viewModel.advancedFilters.collectAsStateWithLifecycle()
     val filters = (state as? UiState.Success<DiscoverResult>)?.data?.filters
-    var showAdvancedFilters by remember { mutableStateOf(false) }
     val gridState = rememberLazyGridState()
     LaunchedEffect(reselectSignal) {
         if (reselectSignal > 0) gridState.animateScrollToItem(0)
@@ -177,23 +177,27 @@ fun DiscoverScreen(
         return
     }
 
+    val tools = rememberDiscoverTools(viewModel, (state as? UiState.Success)?.data, tv = false, onItem)
     Column(modifier = modifier.fillMaxSize()) {
         if (filters != null) {
             ChipScrollRow {
                 Chip(
-                    label = if (advancedFilters.isActive) {
-                        stringResource(R.string.discover_filters_count, advancedFilters.activeCount)
+                    label = if (tools.isActive) {
+                        stringResource(R.string.discover_filters_count, tools.query.activeCount)
                     } else {
                         stringResource(R.string.discover_filters)
                     },
-                    selected = advancedFilters.isActive,
-                    onClick = { showAdvancedFilters = true },
+                    selected = tools.isActive,
+                    onClick = tools.edit,
                 )
-                if (advancedFilters.isActive) {
+                tools.pick?.let { pick ->
+                    Chip(label = stringResource(R.string.discover_draw_pick), selected = false, onClick = pick)
+                }
+                if (tools.isActive) {
                     Chip(
                         label = stringResource(R.string.discover_clear),
                         selected = false,
-                        onClick = viewModel::clearAdvancedFilters,
+                        onClick = tools.clear,
                     )
                 }
             }
@@ -203,11 +207,11 @@ fun DiscoverScreen(
             is UiState.Loading -> ShimmerGrid()
             is UiState.Error -> ErrorState(s.message, onRetry = viewModel::retry)
             is UiState.Success -> {
-                val shown = viewModel.filteredItems(s.data)
-                if (advancedFilters.isActive && s.data.items.isNotEmpty()) {
-                    Row(
+                val shown = tools.shown
+                if (tools.isActive && s.data.items.isNotEmpty()) {
+                    FlowRow(
                         modifier = Modifier.fillMaxWidth().padding(horizontal = VortXTheme.spacing.edge),
-                        verticalAlignment = Alignment.CenterVertically,
+                        itemVerticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
                     ) {
                         Text(
@@ -217,14 +221,14 @@ fun DiscoverScreen(
                         Chip(
                             label = stringResource(R.string.discover_clear_filters),
                             selected = false,
-                            onClick = viewModel::clearAdvancedFilters,
+                            onClick = tools.clear,
                         )
                     }
                 }
                 PosterGrid(
                     items = shown,
-                    onItem = onItem,
-                    emptyHint = if (advancedFilters.isActive && s.data.items.isNotEmpty()) {
+                    onItem = { if (viewModel.acceptsDiscoverItem(s.data, it, tools.query)) onItem(it) },
+                    emptyHint = if (tools.isActive && s.data.items.isNotEmpty()) {
                         stringResource(R.string.discover_no_matches_message)
                     } else {
                         stringResource(R.string.discover_catalog_empty)
@@ -242,15 +246,6 @@ fun DiscoverScreen(
                         null
                     },
                 )
-                if (showAdvancedFilters) {
-                    DiscoverFilterSheet(
-                        filters = advancedFilters,
-                        genreOptions = viewModel.advancedGenreOptions(s.data),
-                        showSeasons = viewModel.showsAdvancedSeasonFilters(s.data),
-                        onChange = viewModel::setAdvancedFilters,
-                        onDismiss = { showAdvancedFilters = false },
-                    )
-                }
             }
         }
     }

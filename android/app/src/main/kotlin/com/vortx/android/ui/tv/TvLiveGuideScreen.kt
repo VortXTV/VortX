@@ -63,6 +63,9 @@ import com.vortx.android.iptv.GuideTimeline
 import com.vortx.android.iptv.GuideMatch
 import com.vortx.android.iptv.LiveTVStorage
 import com.vortx.android.iptv.SharedPreferencesLiveTVStorage
+import com.vortx.android.ui.components.FixtureAgendaButton
+import com.vortx.android.ui.components.guideProgrammeText
+import com.vortx.android.ui.components.guideStationText
 import com.vortx.android.ui.components.GuideMetrics
 import com.vortx.android.ui.components.GuideOverlays
 import com.vortx.android.ui.components.GuideRuler
@@ -144,7 +147,7 @@ internal fun TvLiveGuideContent(
     val shown = remember(channels, favouritesOnly, state.favourites) {
         if (favouritesOnly) channels.filter { state.favouriteKey(it) in state.favourites } else channels
     }
-    GuideOverlays(tools, true, shown, favouritesOnly, now, schedules, loader, live, state, onOpen)
+    GuideOverlays(tools, true, shown, favouritesOnly, now, schedules, loader, live, state, numbers.byKey, onOpen)
     val previous = state.previousKey?.let { key -> channels.singleOrNull { it.key == key || it.legacyKey == key } }
 
     Box(modifier = Modifier.fillMaxSize()) {
@@ -161,6 +164,7 @@ internal fun TvLiveGuideContent(
             TvFilterChip(stringResource(R.string.live_guide_back), false, onBack)
             Text(stringResource(R.string.live_guide_title), style = VortXTheme.type.sectionTitle)
             TvFilterChip(stringResource(R.string.live_guide_sport), false, { tools.findEvents = true })
+            FixtureAgendaButton(tools, tv = true)
             TvFilterChip(stringResource(R.string.live_guide_search), false, { tools.findEvents = false }, leadingIcon = VortXIcons.search)
             GuideSizeButton(tools, tv = true)
         }
@@ -186,8 +190,9 @@ internal fun TvLiveGuideContent(
                     onClick = { favouritesOnly = !favouritesOnly })
             }
             if (previous != null) {
-                val description = stringResource(R.string.live_previous_description, previous.name)
-                TvFilterChip(stringResource(R.string.live_previous, previous.name), selected = false, leadingIcon = VortXIcons.back,
+                val name = guideStationText(previous)
+                val description = stringResource(R.string.live_previous_description, name)
+                TvFilterChip(stringResource(R.string.live_previous, name), selected = false, leadingIcon = VortXIcons.back,
                     onClick = { onOpen(previous) }, modifier = Modifier.semantics { contentDescription = description })
             }
             Text(stringResource(R.string.live_number_hint), style = VortXTheme.type.label.copy(color = VortXTheme.colors.textTertiary),
@@ -229,7 +234,9 @@ internal fun TvLiveGuideContent(
                         verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs),
                     ) {
                         items(shown, key = { it.key }) { channel ->
-                            LaunchedEffect(loader, channel.stationKey, now) { loader.request(channel, stillListed = current) }
+                            LaunchedEffect(loader, channel.stationKey, now) {
+                                if (!tools.agenda) loader.request(channel, stillListed = current)
+                            }
                             TvGuideRow(channel, loader, numbers.byKey[channel.key], state, live, schedules[channel.stationKey], window, dpPerMinute, trackWidth,
                                 channelWidth, now, timeFormat, metrics, onSelect = { tools.selected = GuideMatch(channel, it) }) { onOpen(channel) }
                         }
@@ -267,12 +274,13 @@ private fun TvGuideRow(
     Row(Modifier.testTag("guide-row"), verticalAlignment = Alignment.CenterVertically) {
         val favourite = state.favouriteKey(channel) in state.favourites
         val favouriteLabel = stringResource(R.string.live_favourite)
+        val name = guideStationText(channel)
         val numberLabel = number?.let { stringResource(R.string.live_channel_number_description, it) }
         Row(
             modifier = guideStation(channelWidth, metrics, onOpen)
                 .padding(end = VortXTheme.spacing.xs)
                 .semantics(mergeDescendants = true) {
-                    contentDescription = listOfNotNull(numberLabel, channel.name, favouriteLabel.takeIf { favourite }).joinToString(", ")
+                    contentDescription = listOfNotNull(numberLabel, name, favouriteLabel.takeIf { favourite }).joinToString(", ")
                 },
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs),
@@ -281,10 +289,10 @@ private fun TvGuideRow(
                 Text(number.toString(), style = VortXTheme.type.label.copy(color = VortXTheme.colors.textTertiary), maxLines = 1,
                     modifier = if (channelWidth >= 220.dp) Modifier.width(56.dp) else Modifier)
             }
-            if (channelWidth >= 220.dp && channel.logo != null) {
+            if (channelWidth >= 220.dp && name == channel.name && channel.logo != null) {
                 AsyncImage(model = channel.logo, contentDescription = null, modifier = Modifier.size(48.dp))
             }
-            Text(channel.name, style = metrics.title, maxLines = 2, modifier = Modifier.weight(1f, fill = false))
+            Text(name, style = metrics.title, maxLines = 2, modifier = Modifier.weight(1f, fill = false))
             if (favourite) Icon(VortXIcons.starFill, contentDescription = null, tint = VortXTheme.colors.accentBright, modifier = Modifier.size(20.dp))
         }
         val cell: @Composable (String, String?, Dp, Boolean, LiveGuideProgramme?) -> Unit = { title, detail, width, onAir, programme ->
@@ -302,7 +310,7 @@ private fun TvGuideRow(
                             when (segment) {
                                 is LiveGuideSegment.Gap -> Spacer(Modifier.width(segment.width.dp))
                                 is LiveGuideSegment.Cell -> cell(
-                                    segment.cell.programme.title, range(segment.cell.programme, timeFormat),
+                                    guideProgrammeText(channel, segment.cell.programme), range(segment.cell.programme, timeFormat),
                                     segment.cell.width.dp, segment.cell.programme.isOn(now), segment.cell.programme,
                                 )
                             }

@@ -1,4 +1,5 @@
 import { playedMovie } from "./movieCoverage";
+import type { StartAdvisory } from "./contentAdvisories";
 import type { PreviewTarget } from "./hostedPreview";
 import type { PlayerBrowse } from "./playerBrowse";
 import { replayCaptions } from "./replayCaptions";
@@ -76,6 +77,9 @@ export type SourceOutcome = { kind: "played"; width?: number; height?: number } 
  *  failure), the intro/outro skip segments, and a next-episode hook. All optional so `play(url, title)`
  *  still works for simple callers. */
 export interface PlayOptions {
+  advisory?: StartAdvisory;
+  /** Restore a redacted guide only after the private player has left the screen. */
+  onPrivateEnded?: () => void;
   /** One local film or episode. All replacement sources inherit this decision. */
   privatePlayback?: boolean;
   /** Omitted for ordinary playback. Only an explicit protected selection can carry a host permit. */
@@ -176,6 +180,7 @@ const PLAYER_HOST_ID = "player";
 const HLS_EXT = /\.m3u8(\?|$)/i;
 
 let hls: Hls | null = null;
+let dismissAdvisory: (() => boolean) | undefined;
 let keyHandler: ((e: KeyboardEvent) => void) | null = null;
 // Removes the one-shot unmute listeners wired by wireMobileAudio (on the PERSISTENT #player host AND on
 // document, so the FIRST interaction anywhere - overlay tap, play button, keypress - restores sound). The
@@ -205,6 +210,8 @@ function isHls(url: string): boolean {
  *  <video> itself. Shared by play() (so re-opening or switching source never leaks the previous session)
  *  and close(). Does NOT change the overlay's visibility; the caller owns that. */
 function teardownMedia(host: HTMLElement | null): void {
+  dismissAdvisory?.();
+  dismissAdvisory = undefined;
   nativePlayer.retireNativeProblem?.();
   episodeVideo?.cancel();
   episodeVideo = undefined;
@@ -333,7 +340,7 @@ export async function play(url: string, title: string, opts: PlayOptions = {}): 
     // later fallback cannot re-enable a writer or hand off to a different episode.
     opts = {
       ...opts, privatePlayback: true, fallbacks: opts.fallbacks?.filter(address => privateDirect(address, opts)),
-      browse: undefined, preloadedRow: undefined, onSourceOutcome: undefined,
+      advisory: undefined, browse: undefined, preloadedRow: undefined, onSourceOutcome: undefined,
       onNextEpisode: undefined, onPrepareNextEpisode: undefined, onPreloadNextEpisode: undefined,
       receiverEligible: undefined, momentSource: undefined, seriesSubtitleCurrent: undefined,
     };
@@ -755,6 +762,7 @@ async function mountAndLoad(
     !opts.subtitleEpisode && !opts.onNextEpisode && opts.startSeconds === undefined;
   controller = mountControls(host, vid, {
     title,
+    dismissAdvisory: () => !!dismissAdvisory?.(),
     replay: item && replayId && !channel && (replayType === "movie" || replayType === "series") ? {
       captions: temporary,
       current: () => ownsPlay() && positioned && credited() && episodeAdvance !== "requested" && !dismissLower &&
@@ -961,6 +969,10 @@ async function mountAndLoad(
     outcomeReported = true;
     try {
       opts.onSourceOutcome?.(url, outcome);
+      if (outcome.kind === "played" && opts.advisory && item && !channel && !protectedPlay && !opts.privatePlayback &&
+          ownsPlay() && !vid.paused && !vid.ended && !vid.error && vid.readyState >= 2 && vid.videoHeight > 0 && vid.videoWidth > 0) {
+        dismissAdvisory = opts.advisory(host, ownsPlay, item);
+      }
     } catch {
       // An observer must never break playback.
     }
@@ -2753,6 +2765,7 @@ export function close(): void {
   if (nativePlaybackOwned()) nativePlayer.releaseNative();
   const host = controller?.host ?? el(PLAYER_HOST_ID);
   const launcher = playerLauncher;
+  const privateEnded = sessionOptions.privatePlayback ? sessionOptions.onPrivateEnded : undefined;
   playerLauncher = null;
   const restoreFocus = launcher?.isConnected && host?.contains(document.activeElement) &&
     sessionProgressAdmission() && (sessionOptions.continuity?.current() ?? true);
@@ -2771,6 +2784,7 @@ export function close(): void {
     host.classList.add("hidden");
     host.setAttribute("aria-hidden", "true");
   }
+  try { privateEnded?.(); } catch { /* A guide must never prevent focus restoration. */ }
   if (restoreFocus && launcher.isConnected && !launcher.closest('[hidden], .hidden, [disabled], [inert], [aria-hidden="true"]')) {
     launcher.focus({ preventScroll: true });
   }

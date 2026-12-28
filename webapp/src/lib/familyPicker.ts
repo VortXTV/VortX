@@ -45,11 +45,13 @@ const sensitive = /(?:^|[^a-z])(?:adult|xxx|nsfw|erotic[as]?|porn(?:ography)?|he
 
 // Apply one policy to provider fields, hints and typed links. Neither a favourable field nor
 // a cosmetic variation in another key can hide a conflicting restriction.
-type Evidence = { ages: unknown[]; years: number[]; days: string[] };
+type Evidence = { ages: unknown[]; years: number[]; days: string[]; announced: boolean };
 const releaseFields = new Set(["year", "releaseyear", "releaseinfo", "released", "releasedate", "firstairdate", "premiered"]);
 function admitsField(key: string, value: unknown, facts: Evidence, link: boolean): boolean {
   const flag = key.replace(/^is/, "");
   const text = link && typeof value === "string" && value.length <= 16 ? value.trim().toLowerCase() : "";
+  // A confirmed future premiere can appear in Discover's Announced filter only.
+  if (facts.announced && (flag === "upcoming" || flag === "unreleased") && value === true) return true;
   if (denied.has(flag)) return value === false || value === 0 || /^(no|false|0)$/.test(text);
   if (positive.has(flag)) return value === true || /^(yes|true|1)$/.test(text);
   if (unresolved.test(flag) || market.test(flag)) return false;
@@ -62,11 +64,11 @@ function admitsField(key: string, value: unknown, facts: Evidence, link: boolean
     if (!date) return true;
     if (date.length > 48 || !/^(?:18|19|20)\d\d\b/.test(date)) return false;
     if (/^\d{4}-\d\d-/.test(date)) {
-      if (!episodeHasAired({ id: "", released: date })) return false;
+      if (!episodeHasAired({ id: "", released: date }, facts.announced ? Infinity : Date.now())) return false;
       facts.days.push(date.slice(0, 10));
     }
     const year = Number(date.slice(0, 4));
-    if (year > new Date().getUTCFullYear()) return false;
+    if (!facts.announced && year > new Date().getUTCFullYear()) return false;
     facts.years.push(year);
   }
   if (/^genres?$/.test(key)) {
@@ -129,8 +131,8 @@ function agreed(values: (number | null)[]): number | null {
 
 type Facts = { age: number | null; rating: string | null; year: number | null; day: string | null };
 
-export function recommendationFacts(row: unknown): Facts | null {
-  const facts: Evidence = { ages: [], years: [], days: [] };
+export function recommendationFacts(row: unknown, announced = false): Facts | null {
+  const facts: Evidence = { ages: [], years: [], days: [], announced };
   if (!record(row) || isSchedule(row) || !familyVisible(row, facts) ||
       (typeof row.name === "string" && sensitive.test(row.name))) return null;
   const ages = facts.ages.map(certificate);
@@ -185,14 +187,23 @@ export function recommendationIndex() {
       for (const id of known.ids) ids.add(id);
     }
     // Never let a run of contradictory movie hints amplify a single card into unbounded lookups.
-    if (ids.size > 64) group.blocked = true;
+    if (ids.size > 64) {
+      group.blocked = true;
+      // Keep every ID vetoed, without copying an ever-growing alias chain on each repeat.
+      group.ids = new Set();
+    }
     for (const id of ids) byId.set(id, group);
+    return ids;
   }
   return { observe, group: (id: string) => byId.get(id) };
 }
 
+export function recommendationCard(row: unknown, type: string): row is MetaItem {
+  return record(row) && row.type === type && clean(row.id, 256) && clean(row.name, 180);
+}
+
 function candidate(row: Row, type: string, facts: Facts | null): FamilyTitle | null {
-  if (!facts || row.type !== type || !clean(row.id, 256) || !clean(row.name, 180) || row.name.trim() === row.id.trim() ||
+  if (!facts || !recommendationCard(row, type) || row.name.trim() === row.id.trim() ||
       (row.genres != null && (!Array.isArray(row.genres) || row.genres.length > 32))) return null;
   const genres = new Set<string>();
   const genre = (value: unknown) => {

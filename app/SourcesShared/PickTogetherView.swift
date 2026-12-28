@@ -2,6 +2,7 @@ import SwiftUI
 
 struct PickTogetherButton: View {
     @Binding var presented: Bool
+    @ObservedObject var draws: DiscoverDrawSession
     let isActive: Bool
     var onBegin: () -> Void = {}
     let open: (CoreMeta) -> Void
@@ -14,7 +15,7 @@ struct PickTogetherButton: View {
 
     var body: some View {
         Button {
-            guard isActive, !presented, let access = PickTogetherAccess() else { unavailable = true; return }
+            guard isActive, !presented, let access = PickTogetherAccess(draws: draws) else { unavailable = true; return }
             onBegin()
             pending = nil
             presented = true

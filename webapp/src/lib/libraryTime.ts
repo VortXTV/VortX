@@ -4,8 +4,11 @@ import type { MetaItem } from "./types";
 
 /** Only accept whole, explicitly labelled movie lengths. A bare number or clock has ambiguous units. */
 export function movieMinutes(item: MetaItem): number | null {
-  const value = item.runtime;
-  if (item.type !== "movie" || item.behaviorHints?.isLive || typeof value !== "string" || value.length > 48) return null;
+  return item.type === "movie" && !item.behaviorHints?.isLive ? labelledMinutes(item.runtime) : null;
+}
+
+export function labelledMinutes(value: unknown): number | null {
+  if (typeof value !== "string" || value.length > 48) return null;
   const text = value.trim();
   const minutes = /^(\d{1,5})\s*m(?:in(?:ute)?s?)?$/i.exec(text);
   if (minutes) return Number(minutes[1]) || null;

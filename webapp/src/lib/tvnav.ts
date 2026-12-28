@@ -200,6 +200,21 @@ function move(dir: Dir): void {
   if (!roots.length) return;
   const current = ensureSeated(roots);
   if (!current) return;
+  // Left and right move the caret. Traverse every field in reading order, including
+  // adjacent columns, with just the two remaining remote or controller directions.
+  const filters = current.closest<HTMLElement>("#discover-editor");
+  if (filters && (dir === "up" || dir === "down")) {
+    const save = filters.querySelector<HTMLElement>('[data-discover="save"]:not([disabled])');
+    const name = filters.querySelector<HTMLElement>('[data-filter="name"]');
+    if (current === name && dir === "down" && save) { focusEl(save); return; }
+    if (current === save && dir === "up" && name) { focusEl(name); return; }
+    const fields = [...filters.querySelectorAll<HTMLElement>(".discover-fields input")];
+    const index = fields.indexOf(current);
+    const entry = filters.querySelector<HTMLElement>('[data-value][aria-pressed="true"]');
+    const target = index >= 0 ? (dir === "up" ? fields[index - 1] : fields[index + 1] ?? entry)
+      : dir === "up" && current.hasAttribute("data-value") ? fields[fields.length - 1] : null;
+    if (target) { focusEl(target); return; }
+  }
   const from = current.getBoundingClientRect();
   const candidates = focusablesIn(roots);
   let best: HTMLElement | null = null;
@@ -233,6 +248,9 @@ function back(canExit = true): boolean {
   if (detail && detail.classList.contains("active")) {
     const cancelMarks = detail.querySelector<HTMLButtonElement>("[data-cancel-prefix]");
     if (cancelMarks) { cancelMarks.click(); return true; }
+    const guide = detail.querySelector<HTMLButtonElement>('[data-action="advisory-edit"][aria-expanded="true"]') ??
+      detail.querySelector<HTMLButtonElement>('[data-action="advisory-reveal"][aria-pressed="true"]');
+    if (guide && !detail.querySelector(".trailer-overlay")) { guide.click(); return true; }
     const chart = detail.querySelector<HTMLButtonElement>('[data-action="season-chart"][aria-expanded="true"]');
     if (chart) {
       const trailer = detail.querySelector<HTMLButtonElement>('.trailer-overlay [data-action="close-trailer"]');
@@ -253,6 +271,11 @@ function back(canExit = true): boolean {
   const arrange = el("settings-order-editor");
   if (arrange && !arrange.closest("[hidden]") && arrange.contains(document.activeElement)) {
     arrange.querySelector<HTMLButtonElement>('[data-section-op="done"]')?.click();
+    return true;
+  }
+  const filters = el("discover-editor");
+  if (filters && !filters.hidden && parseRoute().name === "discover") {
+    filters.querySelector<HTMLElement>('[data-discover="cancel"]')?.click();
     return true;
   }
   const review = el("main")?.querySelector<HTMLElement>("#playback-check:not([hidden]) [data-check-close]");
@@ -317,7 +340,8 @@ function exitApp(): void {
 function onKeydown(e: KeyboardEvent): void {
   if (!active) return;
   const editing = isTextInput(document.activeElement);
-  if (editing && document.activeElement?.classList.contains("episode-query") && (e.isComposing || e.keyCode === 229)) return;
+  if (editing && (e.isComposing || e.keyCode === 229) &&
+      (document.activeElement?.classList.contains("episode-query") || document.activeElement?.closest("#discover-editor"))) return;
 
   // BACK first, on every surface (including over the player).
   if (

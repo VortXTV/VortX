@@ -2014,6 +2014,8 @@ final class ProfileStore: ObservableObject {
         let deleted = deletedProfileIDs.union(restored).filter { UUID(uuidString: $0) != UserProfile.ownerID }
         let prefix = Self.sourceBadgeOwnerPrefix
         SourceBadgeChoice.removeDeleted(deleted, prefix: prefix)
+        ContentAdvisoryMemory.removeDeleted(deleted)
+        RecommendationFeedback.shared.removeDeleted(deleted)
         for id in deleted {
             UserDefaults.standard.removeObject(forKey: SourceFocus.keyPrefix + prefix + id)
             UserDefaults.standard.removeObject(forKey: SubtitleStyle.Local.prefix + prefix + id)

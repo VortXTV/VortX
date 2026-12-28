@@ -42,6 +42,7 @@ const aliases: Record<string, string> = {
   "set-hold-speed": "playback speed",
   "toggle-bad-source-auto-retry": "automatic retry failed bad source fallback stall recovery",
   "toggle-still-watching": "idle binge",
+  "toggle-advisories": "content warnings parents guide personal guide spoilers severity",
   "toggle-alerts": "notifications reminders daily limit cap quiet hours schedule series",
   "toggle-sub-timing": "sync delay",
   "set-quality": "resolution 4k",
@@ -56,6 +57,7 @@ const aliases: Record<string, string> = {
 // settings lists, including the three account-only overrides and the mixed quality preset.
 const profile = new Set(["set-accent", "set-bg", "text-size", "badge-style", "audio-lang", "subtitle-lang", "subtitles-mode"]);
 const localProfile = new Set([
+  "toggle-advisories", "advisory-seconds", "advisory-category",
   "toggle-alerts", "alert-cap", "alert-quiet", "alert-from", "alert-until",
   "playback-check", "profile-name", "set-avatar", "delete-profile", "import-theme", "source-marks", "badge-layout", "caption-style",
   "forget-usenet-releases", "toggle-bad-source-auto-retry", "toggle-auto-quality", "toggle-unknown-size", "toggle-unknown-audio",
@@ -89,7 +91,7 @@ const owners = new WeakMap<HTMLInputElement, string>();
 export function wireSettingsSearch(
   host: HTMLElement, previous: HTMLInputElement | null, owner: string, signedIn: boolean, accountProfiles: boolean,
   viewer: SectionViewer | null, stopSample: () => void,
-): void {
+): (() => void) | undefined {
   const page = host.querySelector<HTMLElement>(".settings-page");
   const input = page?.querySelector<HTMLInputElement>("#settings-search");
   if (!page || !input) return;
@@ -147,8 +149,9 @@ export function wireSettingsSearch(
     first?.removeAttribute("tabindex");
     first = undefined;
     // A title such as “Backup & Restore” should outrank a row such as “Backup audio language”.
-    const titleMatch = terms.length ? sections.find(item => matches(normalize(item.title))) : undefined;
-    for (const { section, title, heading, rows } of sections) {
+    const mounted = sections.filter(item => item.section.parentNode === page);
+    const titleMatch = terms.length ? mounted.find(item => matches(normalize(item.title))) : undefined;
+    for (const { section, title, heading, rows } of mounted) {
       const row = rows.find(item => matches(item.words)) ?? rows.find(item => matches(heading + " " + item.words));
       const hide = terms.length ? !row && !matches(heading) : hidden.has(section.dataset.section!);
       if (hide && !section.hidden && section.dataset.section === "playback") stopSample();
@@ -201,4 +204,5 @@ export function wireSettingsSearch(
   back.addEventListener("click", returnToSearch);
   clear.addEventListener("click", reset);
   filter();
+  return filter;
 }

@@ -1912,6 +1912,9 @@ struct DetailView: View {
                             }
                             if let titleShareURL { TVTitleShareChip(url: titleShareURL).id(titleShareURL) }
                             WatchlistChip()
+                            ContentAdvisoryButton(subject: .init(type: m.type, id: m.id)) {
+                                randomPlayIntent?.revoke()
+                            }
                             ratingChip
                             // "I'm watching this" on Trakt, for a cinema or someone else's TV. A series checks
                             // into an EPISODE, so it passes the same episode the Play button above would start;
@@ -4364,6 +4367,12 @@ struct CoreStreamList: View {
                         }
                     }
                     WatchlistChip()
+                    if let meta, !isLive {
+                        ContentAdvisoryButton(subject: .init(playback: meta)) {
+                            randomPlayIntent?.revoke()
+                            didAutoPick = true
+                        }
+                    }
                     if let meta, let candidate = PlaybackTitleQueuePolicy.Candidate(
                         contentID: meta.libraryId, type: meta.type, title: meta.name,
                         videoIDHint: meta.type == "series" ? meta.videoId : nil,

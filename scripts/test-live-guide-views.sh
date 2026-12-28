@@ -25,12 +25,21 @@ trap 'rm -rf "$dir"' EXIT
   printf '%s\n' 'struct ForYouInterests {}' 'struct SmartCollection {}' 'struct CurationNativeEdit {}' 'struct VortxNativeHostFieldEdit {}'
   # NetworkShareViewStubs shares the player launch type. The guide has no share store.
   printf '%s\n' 'struct NetworkShareCaptions {}'
+  cat <<'SWIFT'
+@MainActor final class RecommendationFeedback: ObservableObject {
+    static let shared = RecommendationFeedback()
+    struct Viewer: Equatable { let stamp: String }
+    let revision: UInt64 = 0
+    let viewer: Viewer? = nil
+}
+SWIFT
 } > "$dir/support.swift"
 shared=(
   "$dir/support.swift" app/Tests/ForYouViewStubs.swift app/Tests/NetworkShareViewStubs.swift app/Tests/LiveGuideViewStubs.swift
   app/Tests/LiveViewStubs.swift app/SourcesShared/ValueChangeObservation.swift
   app/SourcesShared/LiveStationAlternatives.swift app/SourcesShared/ProfileAddonPreferences.swift app/SourcesShared/TabBarPrefs.swift
   app/SourcesShared/LiveGuide.swift app/SourcesShared/LiveGuideGrid.swift app/SourcesShared/LiveProgrammePlayback.swift
+  app/SourcesShared/LiveSportsAgenda.swift app/SourcesShared/LiveSportsAgendaView.swift
   app/SourcesShared/LiveTVPreferences.swift app/SourcesShared/LiveTVControls.swift app/SourcesShared/LiveChannelManagement.swift
 )
 check() {
@@ -130,6 +139,25 @@ for (const file of ['app/SourcesiOS/iOSLiveView.swift', 'app/SourcesTV/LiveView.
 
 const grid = read('app/SourcesShared/LiveGuideGrid.swift');
 const controls = read('app/SourcesShared/LiveTVControls.swift');
+const agenda = read('app/SourcesShared/LiveSportsAgendaView.swift');
+check(grid.includes('LiveSportsAgendaView(') && grid.includes('Label("Sports schedule"') &&
+      agenda.includes('model.schedules') && !/URLSession|AsyncImage|\.request\(|loadMeta\(|loadStreams\(|beginPlayback/.test(agenda),
+      'the shared sports schedule reads only existing guide data');
+check(agenda.includes('access.allowsAlternatives') && agenda.includes('access.allowsSchedule(') &&
+      agenda.includes('choice.canCorrect(using: model)') &&
+      read('app/SourcesShared/LiveSportsAgenda.swift').includes('model.admitsReminder(') && agenda.includes('.canOpen(in:') &&
+      agenda.includes('onOpen(') && agenda.includes('saveAgenda('),
+      'channel choices recheck the viewer, visibility and on-air occurrence before normal navigation');
+check(agenda.includes('presented && scenePhase == .active') &&
+      agenda.includes('page == .event(event.id) || page == .channels(event.id)') &&
+      agenda.includes('guard page == .channels(event.id), grant.accepts(channel), canCorrect(event)'),
+      'retired pages, stale schedules and offscreen views cannot save an event correction');
+check(grid.includes('!channel.isEventListing || access.allowsLinearDetail') &&
+      grid.includes('(channel.isLinearStation || channel.isEventListing) && !choice.access.allowsLinearDetail'),
+      'profile or PIN changes revoke event detail and delayed source admission');
+check(agenda.includes('.focused(') && agenda.includes('onExitCommand') && agenda.includes('accessibility') &&
+      grid.includes('cell.programme.guideTitle(on: channel, category: category)') && controls.includes('LiveAgendaCaption.safe(reminder.title, event: event)'),
+      'schedule keyboard and remote focus, captions and announcements are protected');
 for (const [name, player] of [['Apple TV', tvPlayer], ['iPhone, iPad and Mac', phonePlayer]]) {
   const command = slice(player, 'private func chooseLiveAlternative(', '\n    }');
   check(command.includes('liveAlternativePicker?.id ==') && command.includes('ownsLivePresentation()') &&

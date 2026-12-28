@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="advisory_title">Предупреждения о содержании</string>
+    <string name="advisory_description">Используются выбранные метаданные или ваш личный справочник на этом устройстве. Сведения могут быть неполными. Если категория отсутствует, данных о ней нет.</string>
+    <string name="advisory_enable">Включить предупреждения</string>
+    <string name="advisory_disable">Отключить предупреждения</string>
+    <string name="advisory_movie">Фильм</string>
+    <string name="advisory_series">Сериал</string>
+    <string name="advisory_episode">Сезон %1$d, серия %2$d</string>
+    <string name="advisory_episode_unavailable">Нет данных о серии. Выберите серию с указанными номерами сезона и серии.</string>
+    <string name="advisory_metadata">Выбранные метаданные</string>
+    <string name="advisory_personal">Личный справочник</string>
+    <string name="advisory_personal_help">Ваши записи для выбранного материала имеют приоритет. Очистите категорию, чтобы снова использовать метаданные.</string>
+    <string name="advisory_edit">Изменить личный справочник</string>
+    <string name="advisory_options">Настройки показа</string>
+    <string name="advisory_overview">Посмотреть предупреждения</string>
+    <string name="advisory_categories">Показывать категории</string>
+    <string name="advisory_select_one">Выберите хотя бы одну категорию.</string>
+    <string name="advisory_duration">Показывать в начале просмотра</string>
+    <string name="advisory_detail_only">Только в описании</string>
+    <string name="advisory_seconds">%1$d сек.</string>
+    <string name="advisory_spoilers_playback">Показывать спойлеры в начале просмотра</string>
+    <string name="advisory_spoiler_mark">Отметить как спойлер</string>
+    <string name="advisory_spoilers_show">Показать спойлеры</string>
+    <string name="advisory_spoilers_hide">Скрыть спойлеры</string>
+    <string name="advisory_spoilers_hidden">Спойлеры скрыты</string>
+    <string name="advisory_unavailable">Нет данных</string>
+    <string name="advisory_violence">Насилие</string>
+    <string name="advisory_sex">Секс и обнажённые тела</string>
+    <string name="advisory_language">Ненормативная лексика</string>
+    <string name="advisory_substances">Алкоголь и наркотики</string>
+    <string name="advisory_frightening">Пугающие сцены</string>
+    <string name="advisory_mild">Слабо</string>
+    <string name="advisory_moderate">Умеренно</string>
+    <string name="advisory_severe">Сильно</string>
+    <string name="advisory_pair">%1$s · %2$s</string>
+    <string name="advisory_clear">Очистить</string>
+    <string name="advisory_save">Сохранить</string>
+    <string name="advisory_cancel">Отмена</string>
+    <string name="advisory_close">Закрыть</string>
+    <string name="advisory_failed">Не удалось сохранить изменения. Закройте справочник и попробуйте снова.</string>
+    <string name="advisory_dismiss">Скрыть предупреждения</string>
+    <string name="advisory_back">Нажмите «Назад», чтобы скрыть</string>
+    <string name="advisory_touch">Коснитесь, чтобы скрыть</string>
+    <string name="advisory_partial">Нет данных по некоторым категориям</string>
+</resources>

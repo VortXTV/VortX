@@ -47,10 +47,22 @@ private struct LastStreamStore {
         writes.append("scrobble")
     }
 }
-private struct Cover {
+private final class Cover {
+    private(set) var revealedMedia: Int?
     func acceptStart(callbackOwner: Int, activeOwner: Int?, mountGeneration: Int, media: Int,
-                     accepted: Bool, contextCurrent: Bool) {}
+                     accepted: Bool, contextCurrent: Bool) -> Bool {
+        guard callbackOwner == activeOwner, accepted, contextCurrent else { return false }
+        revealedMedia = media
+        return true
+    }
     func reset() {}
+}
+private enum PlaybackProblemViewer {
+    static func inPlayer(_ player: Player?) -> Bool { player != nil }
+}
+private final class AdvisorySpy {
+    private(set) var starts = 0
+    func start(_ meta: Meta?, target: Target) { starts += 1 }
 }
 private struct Target { func stillOwnsCurrentContext(core: Core) -> Bool { true } }
 private class Player { var activeLoadToken: Int? = 1 }
@@ -140,6 +152,9 @@ private enum DiagnosticsLog { static func log(_ topic: String, _ message: String
     var lastReported = 0.0, enginePlayerVideoId: String? = "episode"
     let playbackSessionID = UUID(), playbackQueueToken: Int? = 1
     let firstFrameCover = Cover(), localTrickplayCaptureBreaker = Cover(), firstFrameCoverMedia = 1
+    enum Phase { case active, background }
+    var watchPartyScenePhase = Phase.active, castOwnsPlayback = false
+    let advisories = AdvisorySpy()
     var pendingAdvance: Int?, assetSanityDeferredStartToken: Int? = 1, assetSanityStartEffectsToken: Int?
     var historyStartEffectsToken: Int?, curDebridRef: Reference?
     var effectivelyLive = false, curIsTorrent = false, curTitle = "Fixture"
@@ -221,14 +236,35 @@ private enum DiagnosticsLog { static func log(_ topic: String, _ message: String
         print(failed ? "FAIL" : "PASS", "private close, overlapping ordinary close, next ordinary close")
         for privacy in [true, false] {
             writes = []
-            Touch(privacy).exercise()
-            Television(privacy).exercise()
+            let touch = Touch(privacy), television = Television(privacy)
+            touch.exercise()
+            television.exercise()
+            let expected = privacy ? 0 : 1
+            let admitted = touch.advisories.starts == expected && television.advisories.starts == expected
+            print(admitted ? "PASS" : "FAIL", "advisory start calls after decoder replacement", expected)
+            if !admitted { failed = true }
             for _ in 0..<100 { await Task.yield() }
             let passed = privacy ? writes.isEmpty
                 : Set(writes) == ["edition", "account", "engine", "sync", "audio", "progress", "seek", "identity",
                                   "tracker", "queue", "last source", "release", "choice", "scrobble", "duration"]
             print(passed ? "PASS" : "FAIL", privacy ? "private callbacks" : "normal next session", writes.sorted())
             if !passed { failed = true }
+        }
+        for mode in ["live", "trailer", "background", "stale"] {
+            let touch = Touch(false), television = Television(false)
+            for player in [touch as State, television as State] {
+                switch mode {
+                case "live": player.isCurrentLiveStream = true; player.effectivelyLive = true
+                case "trailer": player.isTrailer = true
+                case "background": player.watchPartyScenePhase = .background
+                default: player.leftPlayback = true; player.playbackExited = true
+                }
+            }
+            touch.exercise()
+            television.exercise()
+            let quiet = touch.advisories.starts == 0 && television.advisories.starts == 0
+            print(quiet ? "PASS" : "FAIL", mode, "skips advisory lookup")
+            if !quiet { failed = true }
         }
         if failed { exit(1) }
     }

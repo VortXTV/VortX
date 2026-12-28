@@ -353,7 +353,7 @@ struct DevicePlaybackMemoryTests {
             Fixture.subtitleMemoryPrefix, SourceQuickFilterMemoryKeys.savedPrefix, DeviceAudioPresetSlot.audioPresetPrefix,
             "vortx.streams.sourceLimits.patternSync.", Fixture.captionPrefix,
             "vortx.local.movieWatchCounts.v1.",
-        ] + Fixture.skipPrefixes + ["vortx.local.hiddenRecommendations.v1."] + Fixture.livePrefixes
+        ] + Fixture.skipPrefixes + ["vortx.local.hiddenRecommendations.v1.", "vortx.local.contentAdvisories.v1.", "vortx.local.discoverDraws.v1."] + Fixture.livePrefixes
         Fixture.removeEverything()
 
         let counts = "vortx.local.movieWatchCounts.v1." + owner.uuidString
@@ -370,12 +370,24 @@ struct DevicePlaybackMemoryTests {
         let otherPatternKey = "vortx.streams.sourceLimits.patternSync." + second.uuidString + ".viewer"
         let hiddenKey = "vortx.local.hiddenRecommendations.v1." + owner.uuidString
         let otherHiddenKey = "vortx.local.hiddenRecommendations.v1." + second.uuidString
+        let guideKey = "vortx.local.contentAdvisories.v1." + owner.uuidString + ".account"
+        let otherGuideKey = "vortx.local.contentAdvisories.v1." + second.uuidString + ".account"
+        defaults.set("one", forKey: guideKey)
+        defaults.set("two", forKey: otherGuideKey)
+        let drawKey = "vortx.local.discoverDraws.v1." + owner.uuidString + ".slot"
+        let otherDrawKey = "vortx.local.discoverDraws.v1." + second.uuidString + ".slot"
+        defaults.set("one", forKey: drawKey)
+        defaults.set("two", forKey: otherDrawKey)
         defaults.set("one", forKey: hiddenKey)
         defaults.set("two", forKey: otherHiddenKey)
         defaults.set(true, forKey: patternKey)
         defaults.set("v1\nremux", forKey: patternKey + ".except")
         defaults.set(true, forKey: otherPatternKey)
         DevicePlaybackMemory.purge(profileID: owner, defaults: defaults)
+        expect(defaults.object(forKey: guideKey) == nil && defaults.string(forKey: otherGuideKey) == "two",
+               "deleting a profile purges only its local content advisories")
+        expect(defaults.object(forKey: drawKey) == nil && defaults.string(forKey: otherDrawKey) == "two",
+               "deleting a profile purges its own Discover draws")
         expect(defaults.object(forKey: hiddenKey) == nil && defaults.string(forKey: otherHiddenKey) == "two",
                "deleting a profile purges its hidden recommendation labels alone")
         expect(defaults.object(forKey: patternKey) == nil && defaults.object(forKey: patternKey + ".except") == nil
@@ -383,6 +395,8 @@ struct DevicePlaybackMemoryTests {
         let playbackUndo = "vortx.playbackCheck.undo.v1"
         defaults.set(Data([1, 2, 3]), forKey: playbackUndo)
         DevicePlaybackMemory.purgeForSignOut(defaults: defaults)
+        expect(defaults.object(forKey: otherGuideKey) == nil, "sign-out purges local content advisories")
+        expect(defaults.object(forKey: otherDrawKey) == nil, "sign-out purges local Discover draws")
         expect(defaults.object(forKey: otherHiddenKey) == nil, "sign-out purges hidden recommendation labels")
         expect(defaults.object(forKey: playbackUndo) == nil, "sign-out forgets local playback check undo")
         defaults.removeObject(forKey: playbackUndo)
@@ -391,7 +405,7 @@ struct DevicePlaybackMemoryTests {
 
         // The class this purge covers is exactly the stores' own keys.
         expect(DevicePlaybackMemory.profileKeyPrefixes == classPrefixes,
-               "the per-profile families are the last stream, the prepared pick, the saved subtitle timings, the per-series subtitle choices, the remembered source list chips, the local audio preset, source pattern choices, add-on caption preference, skip choices, hidden recommendations and the Live TV favourites, recent channels and reminders")
+               "the per-profile families are the last stream, the prepared pick, the saved subtitle timings, the per-series subtitle choices, the remembered source list chips, the local audio preset, source pattern choices, add-on caption preference, skip choices, hidden recommendations, content advisories and the Live TV favourites, recent channels and reminders")
         expect(DevicePlaybackMemory.deviceKeys
                 == [InfuseReturnPolicy.storeKey, UsenetReleaseMemory.storeKey, VerifiedTrackFactsStore.storeKey, playbackUndo],
                "the device-wide family is the pending external player handoffs, the remembered usenet releases, the verified track facts and playback check undo")

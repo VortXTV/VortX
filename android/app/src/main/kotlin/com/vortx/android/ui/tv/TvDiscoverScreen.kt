@@ -32,6 +32,7 @@ import com.vortx.android.model.DiscoverFilters
 import com.vortx.android.model.DiscoverResult
 import com.vortx.android.model.MetaItem
 import com.vortx.android.ui.UiState
+import com.vortx.android.ui.components.rememberDiscoverTools
 import com.vortx.android.ui.search.searchResultItemKey
 import com.vortx.android.ui.theme.VortXTheme
 import com.vortx.android.ui.viewmodel.DiscoverViewModel
@@ -84,15 +85,14 @@ fun TvDiscoverScreen(
     val state by viewModel.state.collectAsStateWithLifecycle()
     val loadingMore by viewModel.loadingMore.collectAsStateWithLifecycle()
     val pageFailed by viewModel.pageFailed.collectAsStateWithLifecycle()
-    val advancedFilters by viewModel.advancedFilters.collectAsStateWithLifecycle()
     val filters = (state as? UiState.Success<DiscoverResult>)?.data?.filters
-    var showAdvancedFilters by remember { mutableStateOf(false) }
 
     val successData = (state as? UiState.Success<DiscoverResult>)?.data
-    val shownItems = successData?.let(viewModel::filteredItems).orEmpty()
-    var focusedItem by remember(advancedFilters) { mutableStateOf<MetaItem?>(null) }
+    val tools = rememberDiscoverTools(viewModel, successData, tv = true, onItem)
+    val shownItems = tools.shown
+    var focusedItem by remember(tools.query, successData?.owner) { mutableStateOf<MetaItem?>(null) }
     val heroItem = focusedItem?.takeIf { it in shownItems } ?: shownItems.firstOrNull()
-    val enriched = rememberEnrichedHeroItem(heroItem)
+    val enriched = if (tools.localOnly) heroItem else rememberEnrichedHeroItem(heroItem)
     val heroHeight = (LocalConfiguration.current.screenHeightDp * 0.44f).dp.coerceIn(240.dp, 400.dp)
 
     // Re-selecting the active Discover tab scrolls the browse grid back to the top (Apple `scrollToTopOnBump`).
@@ -105,8 +105,8 @@ fun TvDiscoverScreen(
     val returnFocus = remember { FocusRequester() }
     var target by remember(viewModel) { mutableStateOf(viewModel.takeGridReturn()) }
     val headerCount = (if (snapshot.isVisible) 1 else 0) +
-        (if (advancedFilters.isActive && successData?.items?.isNotEmpty() == true) 1 else 0)
-    LaunchedEffect(target, headerCount, advancedFilters, successData?.filters?.pageGeneration) {
+        (if (tools.isActive && successData?.items?.isNotEmpty() == true) 1 else 0)
+    LaunchedEffect(target, headerCount, tools.query, successData?.filters?.pageGeneration) {
         val selected = target ?: return@LaunchedEffect
         val index = shownItems.indexOfFirst { it.type == selected.type && it.id == selected.id }
         if (index >= 0) {
@@ -131,31 +131,32 @@ fun TvDiscoverScreen(
         false
     }) {
         TvAmbientHero(enriched, modifier = Modifier.fillMaxWidth().height(heroHeight),
-            trailerVisible = !showAdvancedFilters)
+            trailerVisible = !tools.dialogOpen && !tools.localOnly)
         TvDiscoverFilters(
             filters = filters,
-            advancedFilterCount = advancedFilters.activeCount,
+            advancedFilterCount = tools.query.activeCount,
             onSelect = viewModel::select,
-            onOpenAdvanced = { showAdvancedFilters = true },
-            onClearAdvanced = viewModel::clearAdvancedFilters,
+            onOpenAdvanced = tools.edit,
+            onPick = tools.pick,
+            onClearAdvanced = tools.clear,
         )
         when (val s = state) {
             is UiState.Loading -> TvLoading(Modifier.weight(1f))
             is UiState.Error -> TvError(s.message, onRetry = viewModel::retry, modifier = Modifier.weight(1f))
             is UiState.Success -> TvBrowseGrid(
                 items = shownItems,
-                emptyHint = if (advancedFilters.isActive && s.data.items.isNotEmpty()) {
+                emptyHint = if (tools.isActive && s.data.items.isNotEmpty()) {
                     stringResource(R.string.discover_no_matches_message)
                 } else {
                     stringResource(R.string.discover_catalog_empty)
                 },
                 modifier = Modifier.fillMaxWidth().weight(1f),
                 gridState = discoverGridState,
-                header = if (snapshot.isVisible || advancedFilters.isActive) {
+                header = if (snapshot.isVisible || tools.isActive) {
                     {
-                        if (advancedFilters.isActive && s.data.items.isNotEmpty()) {
+                        if (tools.isActive && s.data.items.isNotEmpty()) {
                             item(span = { GridItemSpan(maxLineSpan) }) {
-                                TvDiscoverFilterSummary(shownItems.size, viewModel::clearAdvancedFilters)
+                                TvDiscoverFilterSummary(shownItems.size, tools.clear)
                             }
                         }
                         if (snapshot.isVisible) {
@@ -180,8 +181,10 @@ fun TvDiscoverScreen(
                 TvPosterCard(
                     item = item,
                     onClick = {
-                        viewModel.rememberGridReturn(item)
-                        onItem(item)
+                        if (viewModel.acceptsDiscoverItem(s.data, item, tools.query)) {
+                            viewModel.rememberGridReturn(item)
+                            onItem(item)
+                        }
                     },
                     focusRequester = returnFocus.takeIf { target?.type == item.type && target?.id == item.id },
                     onFocused = { focusedItem = item },
@@ -189,15 +192,6 @@ fun TvDiscoverScreen(
                 )
             }
         }
-    }
-    if (showAdvancedFilters && successData != null) {
-        TvDiscoverFilterPanel(
-            filters = advancedFilters,
-            genreOptions = viewModel.advancedGenreOptions(successData),
-            showSeasons = viewModel.showsAdvancedSeasonFilters(successData),
-            onChange = viewModel::setAdvancedFilters,
-            onDismiss = { showAdvancedFilters = false },
-        )
     }
 }
 
@@ -232,6 +226,7 @@ private fun TvDiscoverFilters(
     advancedFilterCount: Int,
     onSelect: (String) -> Unit,
     onOpenAdvanced: () -> Unit,
+    onPick: (() -> Unit)?,
     onClearAdvanced: () -> Unit,
 ) {
     if (filters == null) return
@@ -252,11 +247,18 @@ private fun TvDiscoverFilters(
                         value = "filters",
                     ),
                 )
+                if (onPick != null) add(TvChipModel(stringResource(R.string.discover_draw_pick), false, "draw"))
                 if (advancedFilterCount > 0) {
                     add(TvChipModel(stringResource(R.string.discover_clear), false, "clear"))
                 }
             },
-            onChipClick = { if (it.value == "clear") onClearAdvanced() else onOpenAdvanced() },
+            onChipClick = {
+                when (it.value) {
+                    "clear" -> onClearAdvanced()
+                    "draw" -> onPick?.invoke()
+                    else -> onOpenAdvanced()
+                }
+            },
         )
         if (filters.types.isNotEmpty()) {
             TvChipRow(filters.types.map { TvChipModel(it.label, it.selected, it.requestJson) }, onChipClick = { onSelect(it.value) })

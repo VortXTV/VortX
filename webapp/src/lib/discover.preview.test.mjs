@@ -832,3 +832,483 @@ test("Discover gestures stay with the current catalogue and yield to the open pr
   assert.equal(title(), film.name);
   assert.equal(requests.length, 1);
 });
+
+const filters = (action) => host.querySelector('[data-discover="' + action + '"]');
+const field = (name) => host.querySelector('[data-filter="' + name + '"]');
+const posters = () => host.querySelectorAll("#discover-grid a.poster").map(card => card.getAttribute("title"));
+const newFilm = (name, votes = 500) => ({ ...film, id: name, name, imdbVotes: votes, releaseStage: "Home release" });
+const pool = [newFilm("Sea Wind"), newFilm("Sea Air"), newFilm("Sea Rain", 10), { ...newFilm("River Mist"), description: "Upstream" }];
+
+test("local Discover filters apply and cancel without reads or writes. Saved draws restore the exact catalogue and never start playback", async () => {
+  initTvPlatform();
+  await setup(pool);
+  const open = filters("edit");
+  assert.ok(open);
+  open.focus();
+  key("Enter");
+  assert.equal(open.getAttribute("aria-expanded"), "true");
+  field("all").value = "Wind";
+  key("Unidentified", { keyCode: 461 });
+  assert.equal(document.activeElement, open);
+  assert.deepEqual(posters(), pool.map(item => item.name));
+  open.click();
+  assert.equal(field("all").value, "");
+  field("all").value = "Sea";
+  field("minVotes").value = "100";
+  field("genre").value = "Drama";
+  field("maxMinutes").value = "110";
+  host.querySelectorAll('[data-discover="stage"]').find(button => button.dataset.value === "Home release").click();
+  filters("apply").click();
+  assert.deepEqual(posters(), ["Sea Wind", "Sea Air"]);
+  assert.ok(document.getElementById("featured").hidden);
+  assert.equal(requests.length, 1);
+  assert.deepEqual(writes, []);
+  filters("edit").click();
+  field("name").value = "Ocean night";
+  filters("save").click();
+  assert.equal(writes.length, 1);
+  const [slot] = writes;
+  assert.doesNotMatch(slot + saved.get(slot), /private|catalog.invalid|manifest|Sea Wind|Sea Air|fixture|synthetic/);
+  try {
+    await selectDiscoverCatalog(host.querySelectorAll(".catalog-switch .chip")[1].dataset.key);
+    filters("edit").click();
+    assert.doesNotMatch(host.textContent, /Ocean night/);
+    await selectDiscoverCatalog(host.querySelectorAll(".catalog-switch .chip")[0].dataset.key);
+    await setup(pool);
+    filters("edit").click();
+    assert.match(host.textContent, /Ocean night/);
+    filters("saved-draw").click();
+    assert.deepEqual(posters(), ["Sea Wind", "Sea Air"]);
+    const pick = () => filters("choice").textContent;
+    const previous = pick();
+    assert.match(previous, /Sea Wind|Sea Air/);
+    filters("draw").focus();
+    key("Enter", { repeat: true });
+    assert.equal(previous, pick());
+    key("Enter");
+    assert.notEqual(previous, pick());
+    assert.equal(location.hash, "#/discover/movie");
+    assert.deepEqual(writes, []);
+    assert.equal(requests.length, 1);
+    filters("edit").click();
+    assert.equal(field("minVotes").value, "100");
+    filters("cancel").click();
+    const selected = pick();
+    filters("details").click();
+    assert.match(decodeURIComponent(location.hash), /#\/detail\/movie\/Sea (Air|Wind)$/);
+    assert.ok(selected.includes(decodeURIComponent(location.hash).split("/").pop()));
+    assert.equal(requests.length, 1);
+    await setup(pool);
+    filters("edit").click();
+    filters("remove").click();
+    assert.doesNotMatch(host.textContent, /Ocean night/);
+    assert.equal(saved.has(slot), false);
+  } finally { saved.delete(slot); }
+});
+
+test("filtering across Load more preserves real offsets, focus, hot drafts and a zero-match state until explicit clear", async () => {
+  await setup(pool);
+  assert.ok(filters("edit"));
+  filters("edit").click();
+  field("minVotes").value = "2e3";
+  filters("apply").click();
+  assert.match(filters("feedback").textContent, /vote/i);
+  field("minVotes").value = "2500";
+  filters("apply").click();
+  assert.deepEqual(posters(), []);
+  assert.match(filters("count").textContent, /0 of 4/);
+  assert.equal(filters("draw").disabled, true);
+  assert.equal(requests.length, 1);
+  const later = Promise.withResolvers();
+  globalThis.fetch = url => { requests.push(url); return later.promise; };
+  const more = host.querySelector(".discover-more");
+  more.focus();
+  const pending = loadMoreDiscover(more);
+  filters("edit").click();
+  field("all").value = "unsaved";
+  later.resolve(Response.json({ metas: [pool[0], newFilm("Tiny"), newFilm("Popular", 2500)] }));
+  await pending;
+  assert.equal(field("all").value, "unsaved");
+  assert.deepEqual(posters(), ["Popular"]);
+  assert.equal(requests.length, 2);
+  assert.match(requests[1], /skip=4\.json$/);
+  filters("cancel").click();
+  filters("clear").click();
+  assert.equal(posters().length, 6);
+  assert.deepEqual(writes, []);
+});
+
+test("saved filters and picks retire on owner changes and do not widen hidden, restricted or ambiguous catalogues", async () => {
+  const { hiddenRecommendations } = await import("./hiddenRecommendations.ts");
+  await setup(pool.slice(0, 2));
+  const recommendations = hiddenRecommendations();
+  assert.ok(recommendations.read().hide(pool[0]));
+  try {
+    await setup(pool.slice(0, 2));
+    assert.ok(filters("draw"));
+    filters("draw").click();
+    assert.match(filters("choice").textContent, /Sea Air/);
+    const stale = filters("details");
+    assert.ok(recommendations.read().hide(pool[1]));
+    stale.click();
+    assert.equal(location.hash, "#/discover/movie");
+    assert.doesNotMatch(document.getElementById("discover-filters").textContent, /Sea Air/);
+    await setup(pool);
+    filters("edit").click();
+    field("all").value = "Only me";
+    field("name").value = "Private choice";
+    const save = filters("save");
+    saved.set("vortx.web.activeProfile.v1", "two");
+    changed("vortx.web.activeProfile.v1");
+    save.click();
+    assert.equal(filters("edit"), null);
+    assert.deepEqual(writes, []);
+    saved.delete("vortx.web.activeProfile.v1");
+    saved.set("vortx.web.hiddenRails.v1", JSON.stringify(["movie:recent:catalog"]));
+    await setup(pool);
+    assert.equal(filters("edit"), null);
+    saved.delete("vortx.web.hiddenRails.v1");
+    activeProfile().kids = true;
+    await setup(pool);
+    assert.equal(filters("draw"), null);
+    assert.equal(requests.length, 1);
+  } finally {
+    saved.delete(recommendations.key);
+    saved.delete("vortx.web.hiddenRails.v1");
+  }
+});
+
+test("series status chips filter only stated metadata. TV Back and controller Back discard edits without a new request", async () => {
+  initTvPlatform();
+  const shows = ["Returning Series", "Ended", undefined].map((status, i) => ({
+    ...film, type: "series", name: "Show " + i, id: "s" + i, status,
+  }));
+  await setup(shows, "series");
+  assert.ok(filters("edit"));
+  filters("edit").click();
+  host.querySelector('[data-value="Returning"]').click();
+  filters("apply").click();
+  assert.deepEqual(posters(), ["Show 0"]);
+  filters("edit").click();
+  host.querySelector('[data-value="Ended"]').click();
+  assert.equal(controllerNavigate("back"), true);
+  assert.deepEqual(posters(), ["Show 0"]);
+  filters("edit").click();
+  assert.equal(key("Unidentified", { keyCode: 10009 }).defaultPrevented, true);
+  assert.equal(document.activeElement, filters("edit"));
+  assert.equal(location.hash, "#/discover/series");
+  assert.equal(requests.length, 1);
+});
+
+test("active criteria retire before a withdrawn row can send another page or open an old preview", async () => {
+  for (const attempt of [() => loadMoreDiscover(), () => triggers()[0].click()]) {
+    await setup(pool);
+    filters("edit").click();
+    field("all").value = "Sea Wind";
+    filters("apply-draw").click();
+    const stale = filters("details");
+    const legacy = "vortx.web.hiddenRails.v1";
+    saved.set(legacy, JSON.stringify(["movie:recent:catalog"]));
+    try {
+      await attempt();
+      assert.equal(requests.length, 1, "guard before another cursor read");
+      assert.equal(modal(), null);
+      assert.deepEqual(posters(), []);
+      stale.click();
+      assert.equal(location.hash, "#/discover/movie");
+      assert.deepEqual(writes, []);
+    } finally { saved.delete(legacy); }
+  }
+});
+
+test("one admitted title has no reroll and a change of viewer cancels a page with an active draw", async () => {
+  await setup(pool);
+  filters("edit").click();
+  field("any").value = "Sea Air, needle";
+  filters("apply-draw").click();
+  assert.equal(filters("draw").disabled, true);
+  assert.equal(document.activeElement, filters("details"));
+  const stale = filters("details");
+  const late = Promise.withResolvers();
+  let signal;
+  globalThis.fetch = (_, options) => { signal = options.signal; return late.promise; };
+  const reading = loadMoreDiscover();
+  await settle();
+  saved.set("vortx.web.activeProfile.v1", "two");
+  changed("vortx.web.activeProfile.v1");
+  late.resolve(Response.json({ metas: [newFilm("Needle")] }));
+  await reading;
+  assert.ok(signal.aborted);
+  assert.equal(filters("edit"), null);
+  assert.doesNotMatch(document.getElementById("discover-grid").textContent, /Sea Air|Needle/);
+  stale.click();
+  assert.equal(location.hash, "#/discover/movie");
+  assert.deepEqual(writes, []);
+});
+
+test("damaged or stale saved sets cannot widen, overwrite, or disclose an earlier viewer's draw", async () => {
+  await setup(pool);
+  filters("edit").click();
+  field("any").value = "Sea Air";
+  field("name").value = "Danger <img>";
+  filters("save").click();
+  assert.equal(writes.length, 1);
+  const [slot] = writes;
+  const good = saved.get(slot);
+  try {
+    saved.set("vortx.web.activeProfile.v1", "two");
+    changed("vortx.web.activeProfile.v1");
+    await setup(pool);
+    filters("edit").click();
+    assert.doesNotMatch(host.textContent, /Danger/);
+    saved.delete("vortx.web.activeProfile.v1");
+    changed("vortx.web.activeProfile.v1");
+    await setup(pool);
+    filters("edit").click();
+    assert.match(filters("saved").textContent, /Danger <img>/);
+    assert.equal(filters("saved").querySelector("img"), null);
+    const stale = filters("saved-draw");
+    saved.set(slot, good.replace('"minVotes":""', '"minVotes":"unknown"'));
+    stale.click();
+    assert.equal(filters("choice"), null);
+    assert.deepEqual(writes, []);
+    await setup(pool);
+    filters("edit").click();
+    assert.equal(filters("saved-draw"), null);
+    assert.equal(filters("save").disabled, true);
+    assert.deepEqual(writes, []);
+  } finally { saved.delete(slot); }
+});
+
+test("cached matches survive typing and rerolls. Applying a set changes only membership and never replaces poster elements", async () => {
+  const titles = Array.from({ length: 120 }, (_, i) => newFilm((i % 3 === 0 ? "Read " : "Skip ") + i));
+  await setup(titles);
+  const before = host.querySelectorAll("#discover-grid a.poster");
+  filters("edit").click();
+  const query = field("all");
+  for (const text of ["R", "Re", "Rea", "Read"]) {
+    query.value = text;
+    query.dispatchEvent(new FakeEvent("input", { bubbles: true }));
+    assert.equal(host.querySelectorAll("#discover-grid a.poster").length, titles.length);
+  }
+  query.focus();
+  key("Enter");
+  const filtered = host.querySelectorAll("#discover-grid a.poster");
+  assert.equal(filtered.length, 40);
+  assert.ok(filtered.every((node, i) => node === before[i * 3]));
+  for (let i = 0; i < 15; i++) filters("draw").click();
+  filters("clear").click();
+  assert.ok(host.querySelectorAll("#discover-grid a.poster").every((node, i) => node === before[i]));
+  assert.equal(requests.length, 1);
+  assert.deepEqual(writes, []);
+});
+
+test("remote and controller vertical keys reach every filter without stealing caret movement or composition", async () => {
+  initTvPlatform();
+  await setup(pool);
+  filters("edit").click();
+  const fields = host.querySelectorAll(".discover-fields input");
+  assert.equal(fields.length, 10);
+  for (let i = 0; i < fields.length; ++i) {
+    assert.ok(document.activeElement === fields[i], String(i));
+    assert.equal(key("ArrowRight").defaultPrevented, false);
+    assert.equal(key("ArrowDown", { isComposing: true }).defaultPrevented, false);
+    assert.ok(document.activeElement === fields[i]);
+    if (i + 1 < fields.length) key("ArrowDown");
+  }
+  controllerNavigate("moveDown");
+  assert.ok(document.activeElement === filters("stage"));
+  controllerNavigate("moveUp");
+  for (let i = fields.length - 1; i >= 0; --i) {
+    assert.ok(document.activeElement === fields[i], String(i));
+    if (i) controllerNavigate("moveUp");
+  }
+  field("name").focus();
+  controllerNavigate("moveDown");
+  assert.ok(document.activeElement === filters("save"));
+  key("ArrowUp");
+  assert.ok(document.activeElement === field("name"));
+  key("Escape");
+  assert.ok(document.activeElement === filters("edit"));
+  assert.deepEqual(writes, []);
+});
+
+test("a channel date passing during an active draw cannot open the former stage", async t => {
+  const at = Date.parse("2026-12-01T00:00:00Z");
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: at - 10 });
+  await setup([{ ...film, theatricalReleaseDate: "2026-12-01T00:00:00Z", releaseStage: "Announced" }]);
+  filters("edit").click();
+  host.querySelector('[data-value="Announced"]').click();
+  filters("apply-draw").click();
+  const stale = filters("details");
+  assert.equal(posters().length, 1);
+  t.mock.timers.tick(10);
+  stale.click();
+  assert.equal(location.hash, "#/discover/movie");
+  assert.deepEqual(posters(), []);
+  assert.equal(requests.length, 1);
+  assert.deepEqual(writes, []);
+});
+
+test("an ambiguous catalog, a narrower explicit resource, a hidden folder and a maturity ceiling cannot contribute draws", async () => {
+  const { catalogKey, openHomeViewer } = await import("./homeChoices.ts");
+  const { blankLayout, folderID } = await import("./homeLayout.ts");
+  const original = addon.manifest.resources;
+  try {
+    for (const types of [[], ["series"]]) {
+      addon.manifest.resources = ["catalog", { name: "catalog", types }];
+      await setup(pool);
+      assert.equal(!!filters("draw"), false);
+    }
+  } finally { addon.manifest.resources = original; }
+  addon.manifest.catalogs.push({ ...addon.manifest.catalogs[0] });
+  try {
+    await setup(pool);
+    assert.equal(filters("draw"), null);
+  } finally { addon.manifest.catalogs.pop(); }
+  const slot = "vortx.web.catalog-layout.v1." + openHomeViewer().binding;
+  const id = folderID(["catalog"]);
+  const key = catalogKey({ addon, def: addon.manifest.catalogs[0] });
+  try {
+    saved.set(slot, JSON.stringify({ ...blankLayout(), hidden: [id], folders: [{ id, name: "Hidden", rows: [key] }] }));
+    await setup(pool);
+    assert.equal(filters("draw"), null);
+    saved.delete(slot);
+    saved.set(rosterKey, JSON.stringify([{ ...roster[0], maturityLimit: 15 }, roster[1]]));
+    await setup(pool);
+    assert.equal(filters("edit"), null);
+    assert.deepEqual(writes, []);
+  } finally { saved.delete(slot); }
+});
+
+test("Discover picks require a public source and every raw copy, including terminal pages and malformed aliases", async () => {
+  const row = { ...newFilm("Harbour Watch"), id: "tt123456789" };
+  const denied = [{ regionBlocked: true }, { available: false }, { adult: true }, { hiddenFromRecommendations: true },
+    { private: true }, { links: [{ category: "Geo blocked", name: "yes" }] }, { behaviorHints: { isRestricted: true } }];
+  for (const flags of denied) {
+    await setup([{ ...row, ...flags }]);
+    assert.deepEqual(posters(), [row.name]);
+    assert.ok(filters("draw").disabled);
+    assert.ok(!host.querySelector(".discover-facts"));
+    filters("edit").click();
+    field("all").value = "Harbour";
+    filters("apply-draw").click();
+    assert.deepEqual(posters(), []);
+    assert.ok(!filters("choice").textContent);
+    filters("clear").click();
+    assert.deepEqual(posters(), [row.name]);
+  }
+  for (const flags of [{ hidden: true }, { name: null, restricted: true }, { isLive: true, id: "imdb:" + row.id },
+    { certification: "18" }, { imdbVotes: 1 }, { runtime: "4h" }, { releaseStage: "Theatrical" }]) {
+    const veto = { ...row, ...flags };
+    for (const later of [false, true]) {
+      await setup(later ? [row] : [row, veto]);
+      filters("edit").click();
+      field("minVotes").value = "100";
+      filters("apply-draw").click();
+      const held = filters("details");
+      if (later) {
+        assert.match(filters("choice").textContent, /Harbour/);
+        globalThis.fetch = async url => { requests.push(url); return Response.json({ metas: [veto] }); };
+        await loadMoreDiscover();
+      }
+      held.click();
+      assert.equal(location.hash, "#/discover/movie");
+      assert.deepEqual(posters(), [], JSON.stringify(flags));
+      assert.ok(!filters("choice").textContent);
+      assert.equal(requests.length, later ? 2 : 1);
+      assert.deepEqual(writes, []);
+    }
+  }
+});
+
+test("a draw uses the first alias once, checks every hidden alias and never mixes a series into a movie group", async () => {
+  const { hiddenRecommendations } = await import("./hiddenRecommendations.ts");
+  const row = { ...pool[0], id: "tmdb:movie:123456789" };
+  const alias = { ...row, id: "tmdb:123456789" };
+  const show = { ...row, type: "series", restricted: true };
+  await setup([row, alias, show]);
+  assert.equal(posters().length, 3);
+  filters("edit").click();
+  field("genre").value = "Drama";
+  filters("apply-draw").click();
+  assert.deepEqual(posters(), [row.name]);
+  assert.ok(filters("draw").disabled);
+  filters("clear").click();
+  const hidden = hiddenRecommendations();
+  assert.ok(hidden.read().hide({ ...row, id: "imdb:tt123456789" }));
+  try {
+    await setup([row]);
+    filters("draw").click();
+    const old = filters("details");
+    globalThis.fetch = async () => Response.json({ metas: [{ ...alias, videos: [], behaviorHints: { defaultVideoId: "tt123456789" } }] });
+    await loadMoreDiscover();
+    old.click();
+    assert.equal(location.hash, "#/discover/movie");
+    assert.ok(!filters("choice").textContent);
+    assert.ok(filters("draw").disabled);
+    assert.equal(posters().length, 2, "ordinary posters keep both routes");
+  } finally { saved.delete(hidden.key); }
+});
+
+test("a long public catalog still admits solo filters and a late veto closes its filtered preview", async () => {
+  const row = { ...pool[0], id: "tt234567890" };
+  const publicTitle = { ...pool[1], id: "tt234567891" };
+  await setup(Array.from({ length: 1024 }, () => row));
+  filters("edit").click();
+  field("all").value = "Sea";
+  filters("apply").click();
+  globalThis.fetch = async () => Response.json({ metas: [publicTitle] });
+  await loadMoreDiscover();
+  assert.deepEqual(posters(), [row.name, publicTitle.name]);
+  open();
+  const held = details();
+  globalThis.fetch = async () => Response.json({ metas: [{ ...row, id: "imdb:" + row.id, regionBlocked: true }] });
+  await loadMoreDiscover();
+  assert.ok(!modal());
+  held.click();
+  assert.equal(location.hash, "#/discover/movie");
+  assert.deepEqual(posters(), [publicTitle.name]);
+  filters("draw").click();
+  assert.ok(filters("choice").textContent.includes(publicTitle.name));
+  assert.deepEqual(writes, []);
+});
+
+test("a late veto closes the preview of a withdrawn filtered title, even when no fresh cards arrive", async () => {
+  await setup(pool);
+  filters("edit").click();
+  field("all").value = "Sea Wind";
+  filters("apply").click();
+  open();
+  const held = details();
+  globalThis.fetch = async () => Response.json({ metas: [{ ...pool[0], hidden: true }] });
+  await loadMoreDiscover();
+  assert.ok(!modal());
+  held.click();
+  assert.equal(location.hash, "#/discover/movie");
+  assert.deepEqual(posters(), []);
+});
+
+test("repeated titles must agree on every release milestone beyond the first upcoming transition", async t => {
+  const first = Date.parse("2027-01-01T00:00:00Z");
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: first - 1000 });
+  const premiere = { ...film, id: "tt234567892", name: "Bay", theatricalReleaseDate: "2027-01-01T00:00:00Z",
+    digitalReleaseDate: "2027-01-01T00:00:02Z" };
+  const conflict = { ...premiere, digitalReleaseDate: "2027-01-01T00:00:04Z" };
+  const consistent = { ...premiere, id: "tt234567893", name: "Harbour" };
+  const alias = { ...consistent, digitalReleaseDate: undefined, digital_release_date: "2027-01-01T01:00:02+01:00" };
+  const late = { ...premiere, id: "tt234567894", name: "Coast" };
+  await setup([premiere, conflict, consistent, alias, late]);
+  filters("edit").click();
+  host.querySelectorAll('[data-discover="stage"]').find(button => button.dataset.value === "Home release").click();
+  filters("apply-draw").click();
+  assert.deepEqual(posters(), []);
+  globalThis.fetch = async () => Response.json({ metas: [{ ...conflict, id: "imdb:" + late.id, name: late.name }] });
+  await loadMoreDiscover();
+  t.mock.timers.tick(3500);
+  assert.deepEqual(posters(), ["Harbour"]);
+  filters("draw").click();
+  assert.ok(filters("choice").textContent.includes("Harbour"));
+  assert.ok(filters("draw").disabled);
+  assert.deepEqual(writes, []);
+});

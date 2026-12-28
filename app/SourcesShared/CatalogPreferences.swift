@@ -954,7 +954,9 @@ extension CoreMeta {
         while !scanner.isAtEnd {
             guard let n = scanner.scanInt(), n >= 0 else { break }
             let unit = scanner.scanCharacters(from: CharacterSet.lowercaseLetters) ?? ""
-            total += unit.hasPrefix("h") ? n * 60 : n   // bare number or "min" -> minutes
+            let multiplier = unit.hasPrefix("h") ? 60 : 1
+            guard n <= (Int.max - total) / multiplier else { return nil }
+            total += n * multiplier
             matched = true
         }
         return matched && total > 0 ? total : nil

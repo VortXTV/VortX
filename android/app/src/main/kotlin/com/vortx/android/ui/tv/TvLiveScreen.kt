@@ -69,6 +69,10 @@ import com.vortx.android.ui.components.LiveChannelMenu
 import com.vortx.android.ui.components.LiveChannelEditor
 import com.vortx.android.ui.components.LocalLiveStationBoard
 import com.vortx.android.ui.components.rememberLiveBoard
+import com.vortx.android.ui.components.FixtureViewer
+import com.vortx.android.ui.components.guideListingText
+import com.vortx.android.ui.components.guideStationText
+import com.vortx.android.ui.components.LocalFixtureViewer
 import com.vortx.android.ui.components.LocalLiveBoardCurrent
 import com.vortx.android.ui.components.LiveNumberOverlay
 import com.vortx.android.ui.components.LiveReminderBanner
@@ -125,7 +129,8 @@ fun TvLiveScreen(viewModel: LiveViewModel, onItem: (MetaItem, String) -> Unit, m
                 // The wall, guide and remote share the same visible lineup.
                 val channels = board.channels
                 androidx.compose.runtime.key(publisher, openedFor.binding) {
-                    CompositionLocalProvider(LocalLiveBoardCurrent provides current, LocalLiveStationBoard provides board) {
+                    CompositionLocalProvider(LocalLiveBoardCurrent provides current, LocalLiveStationBoard provides board,
+                        LocalFixtureViewer provides backupAccess?.let { FixtureViewer(publisher, it) }) {
                         if (editingBackups && backupAccess != null) {
                             LiveBackupEditor(viewModel, s, board, live, openedFor, publisher, backupAccess,
                                 tv = true, modifier = modifier) { editingBackups = false }
@@ -193,7 +198,7 @@ private fun TvLiveContent(
         }
     }
     var heroItem by remember(board) {
-        mutableStateOf(rows.firstOrNull { it.items.isNotEmpty() }?.items?.firstOrNull()?.item)
+        mutableStateOf(rows.firstOrNull { it.items.isNotEmpty() }?.items?.firstOrNull())
     }
     val firstCardFocus = remember { FocusRequester() }
     var hasReceivedFocus by remember { mutableStateOf(false) }
@@ -236,8 +241,8 @@ private fun TvLiveContent(
                         TvFilterChip(stringResource(R.string.live_backups), false, onBackups)
                     }
                     if (previous != null) {
-                        val description = stringResource(R.string.live_previous_description, previous.item.name)
-                        TvFilterChip(stringResource(R.string.live_previous, previous.item.name), selected = false, leadingIcon = VortXIcons.back,
+                        val description = stringResource(R.string.live_previous_description, guideStationText(previous.channel))
+                        TvFilterChip(stringResource(R.string.live_previous, guideStationText(previous.channel)), selected = false, leadingIcon = VortXIcons.back,
                             onClick = { onItem(previous) }, modifier = Modifier.semantics { contentDescription = description })
                     }
                 }
@@ -278,11 +283,13 @@ private fun TvLiveContent(
 /// fade to canvas), with the bottom-left name block. The 10-foot analogue of the phone tile's quieter
 /// presentation, and the Live twin of the Home `TvHero`.
 @Composable
-private fun TvLiveHero(item: MetaItem?, modifier: Modifier) {
+private fun TvLiveHero(listing: LiveStationBoard.Listing?, modifier: Modifier) {
+    val item = listing?.item
+    val name = listing?.let { guideStationText(it.channel) }
     val colors = VortXTheme.colors
     Box(modifier = modifier) {
         TvBackdrop(
-            url = item?.background ?: item?.logo ?: item?.poster,
+            url = if (item?.name == name) item?.background ?: item?.logo ?: item?.poster else null,
             seed = item?.id ?: "vortx-live",
             modifier = Modifier.fillMaxSize(),
         )
@@ -296,7 +303,7 @@ private fun TvLiveHero(item: MetaItem?, modifier: Modifier) {
                 .fillMaxSize()
                 .background(Brush.verticalGradient(0.35f to Color.Transparent, 1f to colors.canvas)),
         )
-        if (item != null) {
+        if (name != null) {
             Column(
                 modifier = Modifier
                     .align(Alignment.BottomStart)
@@ -305,7 +312,7 @@ private fun TvLiveHero(item: MetaItem?, modifier: Modifier) {
             ) {
                 Text(text = "LIVE TV", style = VortXTheme.type.eyebrow)
                 Text(
-                    text = item.name,
+                    text = name,
                     style = VortXTheme.type.hero,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
@@ -324,12 +331,12 @@ private fun TvChannelRow(
     state: LiveTVPreferences.State,
     live: LiveTVPreferences,
     onItem: (LiveStationBoard.Listing) -> Unit,
-    onFocused: (MetaItem) -> Unit,
+    onFocused: (LiveStationBoard.Listing) -> Unit,
     firstCardFocus: FocusRequester?,
 ) {
     Column(modifier = Modifier.focusGroup()) {
         Text(
-            text = rail.title,
+            text = guideListingText(rail.title),
             style = VortXTheme.type.sectionTitle,
             modifier = Modifier.padding(start = TvDimens.edge, bottom = VortXTheme.spacing.sm),
         )
@@ -344,7 +351,7 @@ private fun TvChannelRow(
                     state = state,
                     live = live,
                     onClick = { onItem(item) },
-                    onFocused = { onFocused(item.item) },
+                    onFocused = { onFocused(item) },
                     focusRequester = if (i == 0) firstCardFocus else null,
                 )
             }
@@ -368,6 +375,7 @@ private fun TvChannelCard(
     focusRequester: FocusRequester?,
 ) {
     val colors = VortXTheme.colors
+    val name = guideStationText(channel)
     val artUrl = item.logo?.takeUnless { it.isBlank() } ?: item.poster?.takeUnless { it.isBlank() }
     var focused by remember { mutableStateOf(false) }
     var menuOpen by remember(state.binding, channel.key) { mutableStateOf(false) }
@@ -381,7 +389,7 @@ private fun TvChannelCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(1f)
-                .semantics { customActions = actions }
+                .semantics { customActions = actions; contentDescription = name }
                 .onFocusChanged {
                     focused = it.isFocused
                     if (it.isFocused) onFocused()
@@ -410,10 +418,10 @@ private fun TvChannelCard(
                     tint = colors.textTertiary,
                     modifier = Modifier.size(44.dp),
                 )
-                if (artUrl != null) {
+                if (artUrl != null && name == item.name) {
                     AsyncImage(
                         model = artUrl,
-                        contentDescription = item.name,
+                        contentDescription = null,
                         contentScale = ContentScale.Fit,
                         modifier = Modifier.fillMaxSize().padding(VortXTheme.spacing.md),
                     )
@@ -429,7 +437,7 @@ private fun TvChannelCard(
             }
         }
         Text(
-            text = item.name,
+            text = name,
             style = VortXTheme.type.cardTitle.copy(
                 color = if (focused) colors.textPrimary else colors.textPrimary.copy(alpha = 0.85f),
             ),

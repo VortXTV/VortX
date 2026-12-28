@@ -20,6 +20,9 @@ import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.pressKey
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.vortx.android.data.ContinueWatchingOwner
+import com.vortx.android.ui.components.FixtureViewer
+import com.vortx.android.ui.components.LocalFixtureViewer
 import com.vortx.android.iptv.LiveGuideChannel
 import com.vortx.android.iptv.LiveGuideLoader
 import com.vortx.android.iptv.LiveTVPreferences
@@ -52,22 +55,23 @@ class LiveGuideScreenTest {
     private var reads = 0
     private lateinit var mode: InputModeManager
 
-    private fun mount(tv: Boolean, tied: Boolean = false) {
+    private fun mount(tv: Boolean, tied: Boolean = false, scored: Boolean = false) {
         val now = System.currentTimeMillis()
         fun programme(minutes: Int, title: String) = JSONObject().put("id", "show$minutes")
             .put("title", title).put("released", Instant.ofEpochMilli(now + minutes * 60_000L).toString())
             .put("overview", "About $title")
         val meta = JSONObject().put("id", channel.id).put("type", channel.type).put("videos",
-            JSONArray().put(programme(-10, "City v United")).put(programme(40, "Tennis"))
+            JSONArray().put(programme(-10, if (scored) "City v United 3-1" else "City v United")).put(programme(40, "Tennis"))
                 .put(programme(85, "News")).put(programme(200, "Film")))
         if (tied) meta.getJSONArray("videos").put(programme(40, "Cricket").put("id", "other"))
         val live = LiveTVPreferences(storage, owner = { "test" })
+        val viewer = FixtureViewer(ContinueWatchingOwner(live.state.value.profileId, "slot", "account.test", true, 1)) { true }
         compose.setContent {
             mode = LocalInputModeManager.current
             val scope = rememberCoroutineScope()
             val loader = remember { LiveGuideLoader(scope) { reads++; JSONObject().put("meta", meta).toString() } }
             VortXTheme {
-                CompositionLocalProvider(LocalLiveBoardCurrent provides { true }) {
+                CompositionLocalProvider(LocalLiveBoardCurrent provides { true }, LocalFixtureViewer provides viewer) {
                     if (tv) TvLiveGuideContent(listOf(channel), { opened = it }, {}, live, loader, storage)
                     else LiveGuideContent(listOf(channel), { opened = it }, {}, live, loader, storage)
                 }
@@ -135,6 +139,48 @@ class LiveGuideScreenTest {
         assertNull(opened)
         compose.onNodeWithText("About City v United").assertExists()
         select("Watch live")
+        assertEquals(channel, opened)
+        assertEquals(1, reads)
+    }
+
+    @Test fun touchAgendaFollowsAndCorrectsWithoutTuningOrLoading() {
+        mount(false)
+        compose.onNodeWithText("Sports agenda").performScrollTo().performClick()
+        compose.waitUntil(5_000) { compose.onAllNodes(androidx.compose.ui.test.hasTestTag("fixture-card"))
+            .fetchSemanticsNodes().isNotEmpty() }
+        compose.onAllNodes(androidx.compose.ui.test.hasTestTag("fixture-card"))[0].performClick()
+        compose.onNodeWithText("Follow City").performScrollTo().performClick()
+        compose.waitUntil(5_000) { compose.onAllNodes(androidx.compose.ui.test.hasText("Unfollow City"))
+            .fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("Correct channel").performScrollTo().performClick()
+        compose.waitUntil(5_000) { compose.onAllNodes(androidx.compose.ui.test.hasTestTag("fixture-choice"))
+            .fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("fixture-choice").performClick()
+        compose.waitUntil(5_000) { compose.onAllNodes(androidx.compose.ui.test.hasText("Clear correction"))
+            .fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("Clear correction").performScrollTo().performClick()
+        assertNull(opened)
+        assertEquals(1, reads)
+    }
+
+    @Test fun tvAgendaMasksScoresAndWaitsForExplicitChannelSelection() {
+        mount(true, scored = true)
+        compose.runOnIdle { assertTrue(mode.requestInputMode(InputMode.Keyboard)) }
+        fun select(node: androidx.compose.ui.test.SemanticsNodeInteraction) {
+            node.performSemanticsAction(SemanticsActions.RequestFocus)
+            node.assertIsFocused().performKeyInput { pressKey(Key.DirectionCenter) }
+            compose.waitForIdle()
+        }
+        select(compose.onNodeWithText("Sports agenda"))
+        compose.waitUntil(5_000) { compose.onAllNodes(androidx.compose.ui.test.hasTestTag("fixture-card"))
+            .fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("3-1", substring = true).assertDoesNotExist()
+        select(compose.onAllNodes(androidx.compose.ui.test.hasTestTag("fixture-card"))[0])
+        compose.onNodeWithText("3-1", substring = true).assertDoesNotExist()
+        assertNull(opened)
+        compose.waitUntil(5_000) { compose.onAllNodes(androidx.compose.ui.test.hasTestTag("fixture-watch"))
+            .fetchSemanticsNodes().isNotEmpty() }
+        select(compose.onNodeWithTag("fixture-watch"))
         assertEquals(channel, opened)
         assertEquals(1, reads)
     }

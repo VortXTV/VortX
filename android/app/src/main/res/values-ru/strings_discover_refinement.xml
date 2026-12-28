@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="discover_words">Слова и фразы</string>
+    <string name="discover_words_hint">Разделяйте фразы запятыми. Поиск по фрагментам названий, описаний и жанров в этом каталоге.</string>
+    <string name="discover_words_all">Все слова или фразы</string>
+    <string name="discover_words_any">Хотя бы одно слово или фраза</string>
+    <string name="discover_words_exclude">Исключить любое совпадение</string>
+    <string name="discover_votes_min">Минимум голосов</string>
+    <string name="discover_votes_invalid">Введите целое число от 0 до 2147483647 или оставьте поле пустым.</string>
+    <string name="discover_facts_hint">Фильтры применяются к загруженным названиям. Если данные о голосах, статусе или выходе недоступны, такой фильтр исключит название. Выберите статус сериала или этап выхода фильма.</string>
+    <string name="discover_status">Статус сериала</string>
+    <string name="discover_status_returning">Продлён</string>
+    <string name="discover_status_running">Идёт</string>
+    <string name="discover_status_ended">Завершён</string>
+    <string name="discover_status_canceled">Отменён</string>
+    <string name="discover_status_planned">Запланирован</string>
+    <string name="discover_status_production">В производстве</string>
+    <string name="discover_status_pilot">Пилот</string>
+    <string name="discover_stage">Выход фильма</string>
+    <string name="discover_stage_announced">Анонсирован</string>
+    <string name="discover_stage_theatrical">В кинотеатрах</string>
+    <string name="discover_stage_home">Вышел для дома</string>
+    <string name="discover_draws">Сохранённые фильтры</string>
+    <string name="discover_draws_hint">Сохраните сочетание для этого профиля на устройстве. Выберите набор и нажмите «Готово», чтобы применить его к текущему каталогу.</string>
+    <string name="discover_draw_save">Сохранить фильтры</string>
+    <string name="discover_draw_confirm">Сохранить</string>
+    <string name="discover_draw_name">Название набора</string>
+    <string name="discover_draw_invalid">Введите уникальное название и обычный текст без ссылок.</string>
+    <string name="discover_draw_limit">Удалите один из наборов, чтобы сохранить новый.</string>
+    <string name="discover_draw_remove">Удалить «%1$s»</string>
+    <string name="discover_draw_delete">Подтвердить удаление</string>
+    <string name="discover_draw_cancel">Отмена</string>
+    <string name="discover_draw_failed">Не удалось обновить сохранённые фильтры. Откройте фильтры и повторите попытку.</string>
+    <string name="discover_draw_pick">Случайный выбор</string>
+    <string name="discover_draw_empty">Среди загруженных результатов нет подходящих фильмов или сериалов. Измените фильтры или загрузите ещё.</string>
+    <string name="discover_draw_movie">Фильм</string>
+    <string name="discover_draw_series">Сериал</string>
+</resources>

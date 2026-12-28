@@ -7,12 +7,14 @@ import Foundation
     static let shared = RecommendationFeedback()
     static let limit = 100
     private static let prefix = "vortx.local.hiddenRecommendations.v1."
+    private static let drawPrefix = "vortx.local.discoverDraws.v1."
 
     struct Viewer: Equatable {
         let target: PlaybackMutationTarget
         let stamp: String
         fileprivate let key: String
         fileprivate let epoch: UInt64
+        let drawKey: String
     }
 
     struct Entry: Codable, Identifiable, Equatable {
@@ -71,10 +73,38 @@ import Foundation
         observe(profiles.$pickedThisLaunch)
         let sync = VortXSyncManager.shared
         observe(sync.$isSignedIn.removeDuplicates())
+        observe(sync.accountReconnectChanges)
+        observe(sync.backupUploadReconnectChanges)
         observe(sync.$nativeOwnAccountResyncUnavailable.removeDuplicates())
         observe(sync.$accountRestoreState.removeDuplicates())
         NotificationCenter.default.publisher(for: VortXSyncManager.credentialScopeDidChangeNote)
             .sink { [weak self] _ in self?.invalidate() }.store(in: &observations)
+    }
+
+    /// Only the agenda suffix belongs to this viewer. Layout and alternative stations
+    /// have independent lifetimes under the same live preference prefix.
+    private static func auxiliaryProfile(_ key: String) -> UUID? {
+        let agenda = "vortx.live.layout."
+        let prefix: String
+        if key.hasPrefix(drawPrefix) { prefix = drawPrefix }
+        else if key.hasPrefix(agenda), key.hasSuffix(".agenda") { prefix = agenda }
+        else { return nil }
+        let fields = key.dropFirst(prefix.count).split(separator: ".", maxSplits: 1)
+        guard fields.count == 2 else { return nil }
+        return UUID(uuidString: String(fields[0]))
+    }
+
+    func removeDeleted(_ deleted: Set<String>) {
+        let ids = Set(deleted.compactMap(UUID.init(uuidString:)))
+        guard !ids.isEmpty else { return }
+        if case .native(let active?)? = installation?.target, ids.contains(active.profileID) { retire() }
+        let stale = defaults.dictionaryRepresentation().keys.filter { key in
+            Self.auxiliaryProfile(key).map(ids.contains) ?? false
+        }
+        guard !stale.isEmpty else { return }
+        VortXSyncManager.suppressHousekeeping { [defaults] in
+            for key in stale { defaults.removeObject(forKey: key) }
+        }
     }
 
     /// Remote removals can bypass the on-device delete button. Forget inactive slots too,
@@ -85,7 +115,10 @@ import Foundation
         roster = profiles
         if case .native(let active?)? = installation?.target, !profiles.contains(active.profileID) { retire() }
         let live = Set(profiles.map { Self.prefix + $0.uuidString })
-        let stale = defaults.dictionaryRepresentation().keys.filter { $0.hasPrefix(Self.prefix) && !live.contains($0) }
+        let stale = defaults.dictionaryRepresentation().keys.filter { key in
+            if let id = Self.auxiliaryProfile(key) { return !profiles.contains(id) }
+            return key.hasPrefix(Self.prefix) && !live.contains(key)
+        }
         guard !stale.isEmpty else { return }
         VortXSyncManager.suppressHousekeeping { [defaults] in
             for key in stale { defaults.removeObject(forKey: key) }
@@ -114,6 +147,13 @@ import Foundation
         guard installation?.target != target || installation?.stamp != stamp else { return }
         MovieWatchCounts.shared.install(profileID: active.profileID, stamp: stamp)
         installation = (target, stamp, key)
+        let slot = Self.drawPrefix + active.profileID.uuidString + "."
+        let replaced = defaults.dictionaryRepresentation().keys.filter { $0.hasPrefix(slot) && $0 != slot + stamp }
+        if !replaced.isEmpty {
+            VortXSyncManager.suppressHousekeeping { [defaults] in
+                for key in replaced { defaults.removeObject(forKey: key) }
+            }
+        }
         if let data = defaults.data(forKey: key), read(data, stamp: stamp) == nil {
             // A later return to the same slot cannot resurrect a replaced viewer's labels.
             VortXSyncManager.suppressHousekeeping { [defaults] in defaults.removeObject(forKey: key) }
@@ -139,7 +179,8 @@ import Foundation
         case .signedOutDevice:
             guard !sync.isSignedIn, sync.account == nil, recorded == DevicePlaybackMemory.signedOutOwner else { return nil }
         }
-        return Viewer(target: installation.target, stamp: installation.stamp, key: installation.key, epoch: epoch)
+        return Viewer(target: installation.target, stamp: installation.stamp, key: installation.key, epoch: epoch,
+                      drawKey: Self.drawPrefix + binding.profileID.uuidString + "." + installation.stamp)
     }
 
     private nonisolated static func digest(_ value: String) -> String {

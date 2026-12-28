@@ -1778,6 +1778,11 @@ struct iOSDetailView: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: Theme.Space.readableColumn, alignment: .leading)
             }
+            if let meta, meta.behaviorHints?.hasScheduledVideos != true, presentation == nil {
+                ContentAdvisoryButton(subject: .init(type: meta.type, id: meta.id)) {
+                    cancelPendingQuickWatch()
+                }
+            }
             creditsRows
             languageChips
         }
@@ -7042,6 +7047,10 @@ struct iOSEpisodeStreams: View {
                                   season: shownVideo.season, episode: shownVideo.episode)
         return VStack(alignment: .leading, spacing: Theme.Space.md) {
         if !suspended {
+            ContentAdvisoryButton(subject: .init(playback: target)) {
+                didAutoPick = true
+                cancelPendingAutoPick()
+            }
             WatchPartyEntry(meta: target, overview: shownVideo.overview ?? meta.description, artwork: meta.poster,
                             onInteraction: { cancelPendingAutoPick() })
             WatchPartySourceChoice(meta: target, list: sourceList, pin: sourcePin, play: { stream, origin, grant in

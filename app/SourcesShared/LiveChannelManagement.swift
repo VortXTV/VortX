@@ -6,6 +6,7 @@ import Combine
 struct LiveStationCatalogue {
     let id = UUID()
     let alternatives = LiveAlternativeIndex()
+    let agenda = LiveAlternativeIndex(includeEvents: true)
     let complete: LiveStationBoard
     let visible: LiveStationBoard
     let layouts: [String: LiveChannelLayout]

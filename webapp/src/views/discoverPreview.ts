@@ -26,8 +26,9 @@ export function previewAccess(transport: string): () => boolean {
 }
 
 let dismiss: (() => void) | null = null;
-export function dismissDiscoverPreview(): void {
-  dismiss?.();
+let opener: HTMLElement | undefined;
+export function dismissDiscoverPreview(withdrawnCard?: HTMLElement): void {
+  if (dismiss && (!withdrawnCard || (opener && withdrawnCard.contains(opener)))) dismiss();
 }
 
 function summary(item: MetaItem): string {
@@ -90,6 +91,7 @@ export function showDiscoverDialog(trigger: HTMLElement, allowed: () => boolean,
   function close(): void {
     if (dismiss !== close) return;
     dismiss = null;
+    opener = undefined;
     stopAuthority();
     stopProfiles();
     window.removeEventListener("keydown", onKey, true);
@@ -131,6 +133,7 @@ export function showDiscoverDialog(trigger: HTMLElement, allowed: () => boolean,
   dialog.addEventListener("cancel", event => { event.preventDefault(); returnToGrid(); });
   dialog.addEventListener("click", event => { if (event.target === dialog) returnToGrid(); });
   dismiss = close;
+  opener = trigger;
   slot.appendChild(dialog);
   if (typeof dialog.showModal === "function") dialog.showModal();
   else dialog.setAttribute("open", ""); // Older TV browsers lack native modal support.

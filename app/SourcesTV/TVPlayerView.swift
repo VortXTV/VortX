@@ -735,6 +735,7 @@ struct TVPlayerView: View {
     @State private var awaitedFreshSources = false
     @State private var hasStartedPlaying = false
     @State private var firstFrameCover = PlayerFirstFrameCoverPolicy<PlayerLoadToken>()
+    @State private var advisories = ContentAdvisoryPresentation()
     /// Wall-clock uptime of the genuine first-frame event (set only alongside the true `hasStartedPlaying =
     /// true` transition below, never at the "foreground re-mount was not issued, restore the playing state"
     /// sites - those never actually stopped presentation, so resetting this there would wrongly reopen the
@@ -1450,6 +1451,11 @@ struct TVPlayerView: View {
             if controlsHidden, let d = hiddenSeekDelta { hiddenSeekPill(d) }
             if controlsHidden, upNextRemaining != nil || isCreditsUpNext { upNextBand }
             if playbackInfoVisible { statsOverlay }
+            if let notice = activeAdvisory {
+                ContentAdvisoryBanner(notice: notice) { advisories.dismiss(notice.id) }
+                    .padding(.top, 60)
+                    .id(notice.id)
+            }
             if showStreamQR, let link = shareLink {
                 StreamLinkQRView(title: isTorrentPlayback ? "Magnet link" : "Stream link", link: link,
                                  onClose: { showStreamQR = false }, closeHighlighted: !stillWatching)
@@ -2284,11 +2290,16 @@ struct TVPlayerView: View {
         // Delayed acceptance must also reveal; keep this before the existing one-shot effects latch.
         if pendingAdvance == nil, assetSanityDeferredStartToken == loadToken,
            assetSanityAttempt.isAccepted(owner: loadToken) {
-            firstFrameCover.acceptStart(callbackOwner: loadToken,
+            let firstStart = firstFrameCover.revealedMedia != firstFrameCoverMedia
+            if firstFrameCover.acceptStart(callbackOwner: loadToken,
                 activeOwner: coordinator.player?.activeLoadToken,
                 mountGeneration: (coordinator.player as? AVPlayerEngineController)?.currentItemGeneration ?? 0,
                 media: firstFrameCoverMedia, accepted: true,
-                contextCurrent: !leftPlayback && playbackMutationTarget.stillOwnsCurrentContext(core: core))
+                contextCurrent: !leftPlayback && playbackMutationTarget.stillOwnsCurrentContext(core: core)),
+               firstStart, privatePlayback == nil, !isTrailer, watchPartyScenePhase == .active,
+               PlaybackProblemViewer.inPlayer(coordinator.player), !isCurrentLiveStream {
+                advisories.start(curMeta, target: playbackMutationTarget)
+            }
         }
         guard assetSanityAttempt.isAccepted(owner: loadToken),
               assetSanityStartEffectsToken != loadToken,
@@ -3810,6 +3821,10 @@ struct TVPlayerView: View {
             return
         }
         if handlePlaybackProblemPress(type) { return }
+        if type == .menu, let notice = activeAdvisory, skipPillSegment == nil {
+            advisories.dismiss(notice.id)
+            return
+        }
         if refinding {
             // A re-find is settling fresh sources: only Back cancels it (returns to the details page).
             if type == .menu { refindTask?.cancel(); refinding = false; saveProgress(at: currentTime); leavePlayback() }
@@ -4207,6 +4222,15 @@ struct TVPlayerView: View {
               let media = curURL, curDebridRef?.url == media, let lease = curDebridRef?.nativeUsenetLease,
               coordinator.nativePlaybackLease === lease else { return nil }
         return lease.selectedMissingParts(for: media)
+    }
+
+    private var activeAdvisory: ContentAdvisoryPresentation.Notice? {
+        guard let notice = advisories.notice, acceptsPlayerCommand(), !leftPlayback,
+              !showWatchParty, !showPlaybackProblem, !playbackInfoVisible,
+              upNextRemaining == nil, !isCreditsUpNext, subtitleTiming.earTool == nil,
+              watchPartyScenePhase == .active, PlaybackProblemViewer.inPlayer(coordinator.player),
+              notice.current else { return nil }
+        return notice
     }
 
     private var playbackInfoVisible: Bool {
@@ -17196,6 +17220,9 @@ struct TVPlayerView: View {
             return items
         }
 
+        let advisoryItems: [RemoteCatcher.AccessibilityItem] = activeAdvisory.map { notice in
+            [.init(id: "advisories.dismiss", label: String(localized: "Dismiss content advisories"), value: notice.summary)]
+        } ?? []
         if controlsHidden, let segment = skipPillSegment {
             var items: [RemoteCatcher.AccessibilityItem] = []
             if !skipActionDelayed {
@@ -17210,7 +17237,7 @@ struct TVPlayerView: View {
                     traits: skipActionDelayed || skipPillFocusedCancel ? [.button, .selected] : .button
                 ))
             }
-            return items
+            return items + advisoryItems
         }
 
         if controlsHidden, upNextRemaining != nil || isCreditsUpNext {
@@ -17253,10 +17280,10 @@ struct TVPlayerView: View {
                     isAdjustable: control == .scrub
                 )
             }
-            return playbackInfoAccessibilityItems + clock + buttons + browse + problemAccessibilityItems
+            return playbackInfoAccessibilityItems + clock + buttons + browse + problemAccessibilityItems + advisoryItems
         }
 
-        return playbackInfoAccessibilityItems + problemAccessibilityItems + [
+        return playbackInfoAccessibilityItems + problemAccessibilityItems + advisoryItems + [
             .init(id: "hidden.show-controls", label: "Show playback controls", traits: .button),
             .init(id: "hidden.play-pause", label: isPaused ? "Resume playback" : "Pause playback", traits: .button)
         ]
@@ -17320,6 +17347,7 @@ struct TVPlayerView: View {
         if let pending = pendingAdvance {
             return PlayerTimeLabelCore.Words.device.loading(season: pending.meta.season ?? 0, episode: pending.meta.episode ?? 0)
         }
+        if let notice = activeAdvisory { return notice.summary }
         if reconnecting { return PlayerTimeChrome.control("Reconnecting playback") }
         if sourceHops > 0, !hasStartedPlaying { return PlayerTimeChrome.control("Source failed. Trying another source") }
         return nil
@@ -17427,6 +17455,7 @@ struct TVPlayerView: View {
         guard !showWatchParty else { return }
         guard remoteAccessibilityItems.contains(where: { $0.id == identity && $0.isEnabled }) else { return }
         noteInteraction()
+        if identity == "advisories.dismiss", let notice = activeAdvisory { advisories.dismiss(notice.id); return }
         if identity == "problem.open" { openPlaybackProblem(); return }
         if identity == "problem.mark" { problemRecorder.accept(.mark, read: playbackProblemReading); return }
         if showingFailure || refinding {

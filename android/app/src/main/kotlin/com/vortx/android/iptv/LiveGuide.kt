@@ -53,6 +53,8 @@ data class LiveGuideProgramme(
     // The last hour is a layout fallback. Never advertise its end as a provider-supplied time.
     internal val knownEnd: Boolean = true,
     internal val ambiguousSlot: Boolean = false,
+    internal val guideTeams: List<String>? = null,
+    internal val guideLeague: String? = null,
 ) {
     fun isOn(nowMs: Long): Boolean = nowMs in startMs until endMs
 }
@@ -160,6 +162,7 @@ object LiveGuidePolicy {
                 endMs = ends[start] ?: (start + DEFAULT_LENGTH_MS),
                 overview = (video.opt("overview") as? String)?.trim()?.takeIf { it.isNotEmpty() },
                 knownEnd = start in ends, ambiguousSlot = ambiguous,
+                guideTeams = guideTeamLabels(video), guideLeague = guideLeagueLabel(video),
                 eventCategory = if (title.isEmpty()) false else GuideBrowse.programmeCategory(video),
                 occurrence = occurrence, stationKey = station?.stationKey, displayOnly = !attributed,
             )
@@ -349,6 +352,20 @@ class LiveGuideLoader(
         }.invokeOnCompletion {
             synchronized(this@LiveGuideLoader) { pending.remove(key) }
         }
+    }
+
+    // Unavailable may also mean a transient outage. Explicit withdrawals veto even a saved correction.
+    @Synchronized
+    internal fun fixtureExclusions(): Set<String> = optedOut.toSet()
+
+    /** Corrections belong only to a current or future listing on the same fresh, ordered schedule. */
+    @Synchronized
+    internal fun admitsCorrection(channel: LiveGuideChannel, programme: LiveGuideProgramme): Boolean {
+        val now = clock()
+        if (programme.slot(now) !in listOf(GuideSlot.NOW, GuideSlot.UPCOMING)) return false
+        val rows = freshRows(channel, programme, now) ?: return false
+        val index = rows.binarySearchBy(programme.startMs) { it.startMs }
+        return index >= 0 && rows[index] == programme
     }
 
     // A menu or TalkBack action can outlive the board that offered it.

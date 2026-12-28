@@ -321,3 +321,79 @@ test("a repeat that supplies a hidden movie video alias vetoes every spelling ac
   assert.equal(f.find("[data-family-title]").textContent, story.name);
   assert.equal(f.button("another"), null);
 });
+
+test("Pick together retains every applied rule, including after saving, restoring and relaxing likes", async () => {
+  const rows = [story, tale, film("hidden", { name: "Another day", imdbVotes: 50 }),
+    film("low", { name: "Another film", imdbVotes: 5 }), film("long", { name: "Another film", runtime: "180 min", imdbVotes: 50 })]
+    .map(row => ({ ...row, imdbVotes: row.imdbVotes ?? 50, releaseStage: "Theatrical" }));
+  const f = await discover(rows);
+  const press = action => f.find('[data-discover="' + action + '"]').click();
+  press("edit");
+  for (const [key, value] of Object.entries({ all: "another, drama", any: "film, music", exclude: "day", genre: "Drama",
+    minVotes: "20", maxMinutes: "100", name: "Shared night" })) f.find('[data-filter="' + key + '"]').value = value;
+  f.find('[data-value="Theatrical"]').click();
+  press("save");
+  press("clear");
+  press("edit");
+  press("saved-apply");
+  f.begin();
+  f.click("genre-Western"); f.click("next"); f.click("next"); f.click("relax");
+  assert.equal(f.find("[data-family-title]").textContent, tale.name);
+  assert.ok(!f.button("another"));
+  const held = f.button("details");
+  press("clear");
+  held.click();
+  assert.equal(location.hash, "#/discover/movie");
+  assert.ok(!f.picker());
+  press("edit");
+  f.find('[data-filter="all"]').value = "missing";
+  press("apply");
+  if (f.button("open")) f.click("open");
+  assert.ok(!f.button("count-2"));
+  assert.equal(f.requests.length, 1);
+});
+
+test("both pickers require a single eligible public catalog while ordinary posters remain available", async () => {
+  for (const change of [
+    manifest => manifest.catalogs.push({ ...manifest.catalogs[0] }),
+    manifest => manifest.resources.push({ name: "catalog", types: ["series"] }),
+    manifest => { manifest.catalogs[0].name = "Your Watchlist"; },
+    manifest => { manifest.regionBlocked = true; },
+  ]) {
+    const f = await discover([story], { defer: true });
+    change(f.addon.manifest);
+    await f.load();
+    assert.ok(f.find(".discover-card"));
+    assert.ok(!f.button("open") && !f.find('[data-discover="draw"]'));
+  }
+  const f = await discover([story]);
+  f.find('[data-discover="draw"]').click();
+  const solo = f.find('[data-discover="details"]');
+  f.choose();
+  const group = f.button("details");
+  f.addon.manifest.regionBlocked = true;
+  group.click(); solo.click();
+  assert.equal(location.hash, "#/discover/movie");
+  assert.ok(!f.picker());
+});
+
+test("future premieres remain discoverable, while retained group results expire at a stage change", async t => {
+  const instant = "2027-01-01T00:00:00Z";
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.parse(instant) - 100 });
+  const f = await discover([{ ...story, released: instant, releaseInfo: "2027" },
+    { ...tale, releaseStage: "Theatrical", digitalReleaseDate: instant }]);
+  const press = action => f.find('[data-discover="' + action + '"]').click();
+  press("edit"); f.find('[data-value="Announced"]').click(); press("apply-draw");
+  assert.ok(f.find('[data-discover="choice"]').textContent.includes(story.name));
+  f.click("open");
+  assert.ok(!f.button("count-2"));
+  f.picker().querySelector('[data-preview="back"]').click();
+  press("edit"); f.find('[data-value="Theatrical"]').click(); press("apply");
+  f.choose();
+  const stale = f.button("details");
+  assert.equal(f.find("[data-family-title]").textContent, tale.name);
+  t.mock.timers.tick(100);
+  stale.click();
+  assert.ok(!f.picker());
+  assert.equal(location.hash, "#/discover/movie");
+});

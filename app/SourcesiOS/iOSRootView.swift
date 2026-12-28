@@ -5010,12 +5010,11 @@ struct iOSDiscoverView: View {
     @State private var path = NavigationPath()
     @ObservedObject private var catalogPrefs = CatalogPreferences.shared
     /// Presents the advanced filter panel (genre / year / age rating / duration / seasons / upcoming).
-    @State private var showFilters = false
     @State private var showTogether = false
+    @StateObject private var draws = DiscoverDrawSession()
+    private var showFilters: Bool { draws.editor != nil }
+    private var query: DiscoverQuery { draws.query }
     @State private var filteredFill = CoreDiscover.FilteredFill()
-    /// Current calendar year, used by the year-window + upcoming-only filters.
-    private static let currentYear = Calendar.current.component(.year, from: Date())
-
     /// The hero pool: the first few items of the currently selected catalog. Catalog metas carry their
     /// own `background` + preview fields, so the hero is rich immediately and enriches for logo/trailer.
     private var heroCandidates: [FeaturedHeroItem] {
@@ -5054,7 +5053,7 @@ struct iOSDiscoverView: View {
                         mergedSearchResults
                     } else {
                     FeaturedHeroView(model: hero, onOpen: { path.append($0) })
-                        .trailerAutoplayCovered(!isActive || !path.isEmpty || showFilters || showTogether)
+                        .trailerAutoplayCovered(!isActive || !path.isEmpty || showFilters || showTogether || draws.route != nil)
                     // Below the hero: once this marker scrolls away the back-to-top button appears (#8).
                     // This marker lives only in the browse branch, so `active: isActive` suffices here.
                     Color.clear.frame(height: 0).backToTopMarker(key: TabScrollKeys.discover, active: isActive)
@@ -5107,6 +5106,7 @@ struct iOSDiscoverView: View {
                              active: isActive && !(mergeDiscoverSearch && hasSearchQuery))
             .background(Theme.Palette.canvas.ignoresSafeArea())
             .stremioWordmarkTitle(String(localized: "Discover"), isActive: isActive, showsPhoneParty: path.isEmpty)
+            .modifier(DiscoverDrawDestination(draws: draws))
             .navigationDestination(for: FeaturedHeroItem.self) { item in
                 // Thread the hub card's already-resolved art so the detail hero never blanks while (or if)
                 // Cinemeta meta is nil for a new/unreleased title.
@@ -5133,19 +5133,20 @@ struct iOSDiscoverView: View {
             // Advanced filter panel. Presented as a sheet (never a `.toolbar` item, which realizes on the
             // single shared macOS window toolbar and crashes in _insertNewItemWithItemIdentifier, the same
             // NSToolbar-insert crash class the wordmark/search items are gated for).
-            .sheet(isPresented: $showFilters) {
+            .sheet(item: $draws.editor) { draft in
                 if let discover = core.discover {
-                    iOSDiscoverFilterPanel(prefs: catalogPrefs,
-                                           genreOptions: genreOptions(discover),
-                                           showSeasons: isSeriesContext(discover)) { showFilters = false }
+                    DiscoverFilterEditor(draft: draft, draws: draws) { filters in
+                        iOSDiscoverFilterPanel(f: filters, genreOptions: genreOptions(discover), showSeasons: isSeriesContext(discover))
+                    }
                 }
             }
         }
         // Re-tapping the active Discover tab pops a pushed detail/category browse back to root (#22).
         .popToRootOnBump(TabScrollKeys.discover, path: $path)
         .controllerMenuShortcut(when: isActive && path.isEmpty
-            && !showFilters && !showTogether && !controllerSearchFocused && searchQuery.isEmpty)
+            && !showFilters && !showTogether && draws.route == nil && !controllerSearchFocused && searchQuery.isEmpty)
         .onValueChange(of: path.count) { onNavigationDepthChanged?($0) }
+        .onValueChange(of: draws.route?.id) { _ in onNavigationDepthChanged?(draws.route == nil ? path.count : 1) }
         .onAppear { onNavigationDepthChanged?(path.count) }
         // Keep the filtered grid full: when a page settles or the filter set changes, pull the next page
         // while too few cards match and more pages exist (loadDiscoverNextPage self-guards duplicate loads).
@@ -5154,7 +5155,7 @@ struct iOSDiscoverView: View {
             if core.discover?.catalog.count == 1 { filteredFill = .init() }
             autoFillFilteredGrid()
         }
-        .onValueChange(of: catalogPrefs.discoverFilters) { _ in
+        .onValueChange(of: query) { _ in
             filteredFill = .init()
             autoFillFilteredGrid()
         }
@@ -5353,24 +5354,21 @@ struct iOSDiscoverView: View {
     /// The Filters entry: an active-count badge, plus a one-tap Clear when a filter is on. Sits above the
     /// engine type/catalog/genre chip rows so it reads as the "advanced" layer over the catalog's own extras.
     private func filterBar(_ discover: CoreDiscover) -> some View {
-        let filters = catalogPrefs.discoverFilters
-        return FlowLayout(spacing: Theme.Space.xs, constrainOversizedItems: true) {
-            Button { showFilters = true } label: {
+        let filters = query
+        return chipScroll {
+            Button { draws.edit() } label: {
                 Label(filters.isActive ? "Filters (\(filters.activeCount))" : "Filters",
                       systemImage: "line.3.horizontal.decrease.circle")
             }
             .buttonStyle(ChipButtonStyle(selected: filters.isActive))
-            if filters.isActive {
-                Button { catalogPrefs.discoverFilters = .empty } label: { Text("Clear") }
-                    .buttonStyle(ChipButtonStyle(selected: false))
-            }
-            PickTogetherButton(presented: $showTogether, isActive: isActive && path.isEmpty && !showFilters) { item in
+            PickTogetherButton(presented: $showTogether, draws: draws, isActive: isActive && path.isEmpty && !showFilters && draws.route == nil && !hasSearchQuery) { item in
                 guard isActive, path.isEmpty else { return }
                 hero.noteInteraction()
                 path.append(FeaturedHeroItem.from(meta: item))
             }
+            DiscoverPickButton(draws: draws, page: discover.pageGeneration, query: filters,
+                               isActive: isActive && path.isEmpty && !showFilters && !showTogether && !hasSearchQuery)
         }
-        .padding(.horizontal, Theme.Space.md)
     }
 
     /// The visible catalog cards: `discover.items` narrowed by the active filters (shared
@@ -5378,26 +5376,24 @@ struct iOSDiscoverView: View {
     /// grid `ForEach` keyed by id would warn and drop later cells). Identical to the old path when no filter
     /// is active, so the unfiltered browse is byte-for-byte unchanged.
     private func shownMetas(_ discover: CoreDiscover) -> [CoreMeta] {
-        let filters = catalogPrefs.discoverFilters
-        let raw = filters.isActive
-            ? discover.items.filter { filters.matches($0, currentYear: Self.currentYear) }
-            : discover.items
-        return dedupedMetasById(raw)
+        dedupedMetasById(draws.matching(discover))
     }
 
     /// The results band: a "N shown / Clear" summary while a filter is on, a clear empty state when a filter
     /// matches none of the loaded items, otherwise the poster grid. Mirrors the tvOS Discover results.
     @ViewBuilder private func discoverResults(_ discover: CoreDiscover) -> some View {
-        let filters = catalogPrefs.discoverFilters
+        let filters = query
         let shown = shownMetas(discover)
-        if filters.isActive, !discover.items.isEmpty {
+        if filters.isActive {
+            let viewer = SearchHistoryStore.currentViewer(includingKids: true)
             HStack(spacing: Theme.Space.sm) {
                 Text("\(shown.count) shown").font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
-                Button { catalogPrefs.discoverFilters = .empty } label: { Text("Clear filters") }
+                Button { draws.clear(for: viewer) } label: { Text("Clear filters") }
                     .buttonStyle(ChipButtonStyle(selected: false))
                 Spacer(minLength: 0)
             }
             .padding(.horizontal, Theme.Space.md)
+            .task(id: draws.expiration) { await draws.refreshAtBoundary() }
         }
         if filters.isActive, shown.isEmpty, !discover.items.isEmpty {
             ContentUnavailableViewCompat(title: "No matches", systemImage: "line.3.horizontal.decrease.circle",
@@ -5408,7 +5404,9 @@ struct iOSDiscoverView: View {
                          background: $0.background, description: $0.description,
                          releaseInfo: $0.releaseInfo, imdbRating: $0.imdbRating, genres: $0.genres)
             }, onTap: handleTap, onWatch: watchFromQuickView, showWatchedBadges: true,
-               onReachEnd: { core.loadDiscoverNextPage(for: discover) })
+               onReachEnd: {
+                   if query.permitsAutomaticPaging { core.loadDiscoverNextPage(for: discover) }
+               })
         }
         if discover.hasFailedPage, !discover.isLoadingPage {
             Button("Retry") { core.retryDiscover(discover) }
@@ -5425,9 +5423,9 @@ struct iOSDiscoverView: View {
     /// Load another Discover page when an active filter has left the visible grid thin and the catalog still
     /// has pages. No-op with no filters, at the catalog end, or while a page is already loading.
     private func autoFillFilteredGrid() {
-        let filters = catalogPrefs.discoverFilters
-        guard filters.isActive, let discover = core.discover, core.discoverHasNextPage else { return }
-        let shownCount = discover.items.filter { filters.matches($0, currentYear: Self.currentYear) }.count
+        let filters = query
+        guard filters.isActive, filters.permitsAutomaticPaging, let discover = core.discover, core.discoverHasNextPage else { return }
+        let shownCount = draws.matching(discover).count
         if filteredFill.claim(visibleCount: shownCount) { core.loadDiscoverNextPage(for: discover) }
     }
 
@@ -5468,59 +5466,24 @@ struct iOSDiscoverView: View {
 
 // MARK: - Discover filter panel (iOS / macOS)
 
-/// The touch/Mac advanced Discover filter sheet: genre include/exclude (tri-state chips), a release-year
-/// window (decade chips read as a range), an upcoming-only switch, age ratings, a runtime window, and a
-/// season-count window (series). Every control binds to the shared `CatalogPreferences.discoverFilters`, so a
-/// change persists and the grid behind the sheet re-filters live. Mirrors the tvOS `DiscoverFilterPanel` on
-/// the same shared model / option catalogs / `ChipButtonStyle`, presented as a sheet (never a `.toolbar`
-/// item, which crashes the single shared macOS window toolbar).
+/// Classic chips participate in the same cancellable draft as terms and metadata.
 struct iOSDiscoverFilterPanel: View {
-    @ObservedObject var prefs: CatalogPreferences
+    @Binding var f: DiscoverFilters
     let genreOptions: [String]
     let showSeasons: Bool
-    let onClose: () -> Void
 
-    private var f: DiscoverFilters { prefs.discoverFilters }
     private func update(_ change: (inout DiscoverFilters) -> Void) {
-        var next = prefs.discoverFilters
+        var next = f
         change(&next)
-        prefs.discoverFilters = next
+        f = next
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: Theme.Space.lg) {
-                headerRow
-                if !genreOptions.isEmpty { genreSection }
-                yearSection
-                ageSection
-                durationSection
-                if showSeasons { seasonSection }
-            }
-            .padding(.horizontal, Theme.Space.md)
-            .padding(.vertical, Theme.Space.lg)
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .vortxDialogSurface()
-        #if os(iOS)
-        .presentationDetents([.medium, .large])
-        .presentationDragIndicator(.visible)
-        #endif
-    }
-
-    // MARK: sections
-
-    private var headerRow: some View {
-        HStack(alignment: .firstTextBaseline, spacing: Theme.Space.md) {
-            Text("Filters").font(Theme.Typography.cardTitle).foregroundStyle(Theme.Palette.textPrimary)
-            Spacer(minLength: Theme.Space.md)
-            if f.isActive {
-                Button { prefs.discoverFilters = .empty } label: { Text("Clear all") }
-                    .buttonStyle(ChipButtonStyle(selected: false, accent: Theme.Palette.danger, accentText: Theme.Palette.danger))
-            }
-            Button { onClose() } label: { Text("Done") }
-                .buttonStyle(ChipButtonStyle(selected: true))
-        }
+        if !genreOptions.isEmpty { genreSection }
+        yearSection
+        ageSection
+        durationSection
+        if showSeasons { seasonSection }
     }
 
     private var genreSection: some View {
@@ -5543,7 +5506,7 @@ struct iOSDiscoverFilterPanel: View {
     }
 
     private var yearSection: some View {
-        section("Release years", caption: "Pick a decade, or two to span a range. Upcoming keeps this year and later.") {
+        section("Release years", caption: "Pick a decade, or two to span a range. Upcoming requires a known future release date.") {
             ForEach(DiscoverFilterOptions.decades) { d in
                 Button { toggleDecade(d) } label: { Text(d.label) }
                     .buttonStyle(ChipButtonStyle(selected: selectedDecades.contains(d.id)))

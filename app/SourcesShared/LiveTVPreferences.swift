@@ -513,6 +513,7 @@ final class LiveTVPreferences: ObservableObject {
 
     @Published private(set) var layoutRevision = UUID()
     @Published private(set) var alternativeRevision = UUID()
+    @Published private(set) var agendaRevision = UUID()
 
     private func layoutKey(_ scope: LiveChannelLayout.Scope) -> String? {
         guard scope.binding == binding, scope.viewer.uuidString == profileID, let partition = scope.partition else { return nil }
@@ -779,5 +780,70 @@ final class LiveTVPreferences: ObservableObject {
 
     private func saveReminders() {
         storage.setData(reminders.isEmpty ? nil : LiveReminderPolicy.encode(reminders), forKey: key(Self.remindersKey))
+    }
+}
+
+/// Only opaque guide labels and station identities are retained on this device.
+/// The shared partition allows one viewer to follow the same team across providers.
+struct LiveAgendaPreferences: Codable, Equatable, Sendable {
+    static let partition = LiveGuideChannel.digest("sports-agenda-v1")
+    private(set) var followed: Set<String> = []
+    private(set) var corrections: [String: String] = [:]
+    private var order: [String] = []
+
+    mutating func toggle(_ key: String) {
+        if !followed.insert(key).inserted { followed.remove(key) }
+    }
+
+    mutating func correct(_ event: String, channel: String?) {
+        order.removeAll { $0 == event }
+        corrections[event] = channel
+        if channel != nil { order.append(event) }
+        if order.count > 500 { corrections[order.removeFirst()] = nil }
+    }
+
+    func channel(for event: String, visible: [String: LiveGuideChannel]) -> LiveGuideChannel? {
+        guard let key = corrections[event], let target = visible[key], target.key == key,
+              target.isLinearStation else { return nil }
+        return target
+    }
+
+    fileprivate var valid: Bool {
+        followed.count <= 500 && followed.allSatisfy(LiveChannelLayout.digest) &&
+            order.count == corrections.count && order.count <= 500 && Set(order) == Set(corrections.keys) &&
+            order.allSatisfy(LiveChannelLayout.digest) && corrections.values.allSatisfy {
+                $0.hasPrefix("station.") && LiveChannelLayout.digest(String($0.dropFirst(8)))
+            }
+    }
+}
+
+extension LiveTVPreferences {
+    private func agendaSlot(_ scope: LiveChannelLayout.Scope) -> String? {
+        guard scope.playlist == LiveAgendaPreferences.partition, let slot = layoutKey(scope) else { return nil }
+        return slot + ".agenda"
+    }
+
+    func agenda(for scope: LiveChannelLayout.Scope, current: () -> Bool) -> LiveAgendaPreferences? {
+        guard let slot = agendaSlot(scope), current() else { return nil }
+        let data = storage.data(forKey: slot)
+        guard current(), scope.binding == binding else { return nil }
+        guard let data else {
+            guard !storage.containsValue(forKey: slot), current(), scope.binding == binding else { return nil }
+            return .init()
+        }
+        guard data.count <= 200_000, let saved = try? JSONDecoder().decode(LiveAgendaPreferences.self, from: data),
+              saved.valid else { return nil }
+        return saved
+    }
+
+    func saveAgenda(_ next: LiveAgendaPreferences, replacing prior: LiveAgendaPreferences,
+                    scope: LiveChannelLayout.Scope, current: () -> Bool) -> Bool {
+        guard let slot = agendaSlot(scope), next.valid, agenda(for: scope, current: current) == prior,
+              let data = try? LiveTVJSON.encoder().encode(next), data.count <= 200_000,
+              current(), scope.binding == binding else { return false }
+        storage.setData(next == LiveAgendaPreferences() ? nil : data, forKey: slot)
+        guard agenda(for: scope, current: current) == next else { return false }
+        agendaRevision = UUID()
+        return true
     }
 }

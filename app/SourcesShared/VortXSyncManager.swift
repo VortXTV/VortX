@@ -161,6 +161,16 @@ final class VortXSyncManager: ObservableObject {
         return isSignedIn && accountReconnectFailureCapture == current && isCurrent(current)
     }
 
+    /// A rejected pull and a later accepted conditional pull may publish no other state.
+    /// Expose only a change in the gate, never its account capture.
+    var accountReconnectChanges: AnyPublisher<Bool, Never> {
+        $accountReconnectFailureCapture.map { $0 != nil }.removeDuplicates().eraseToAnyPublisher()
+    }
+
+    var backupUploadReconnectChanges: AnyPublisher<Bool, Never> {
+        $backupUploadReconnectFailureCapture.map { $0 != nil }.removeDuplicates().eraseToAnyPublisher()
+    }
+
     private func accountReconnectRequired(for capture: CredentialScopeRegistry.Capture) -> Bool {
         accountReconnectFailureCapture == capture && isCurrent(capture)
     }

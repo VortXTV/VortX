@@ -6,6 +6,7 @@ import { escapeHtml, httpUrl } from "../lib/dom";
 import { hashFor } from "../lib/router";
 import { isLiveType } from "../lib/liveGuide";
 import { bindFamilyPicker } from "./familyPicker";
+import { bindDiscoverFilters } from "./discoverFilters";
 import { guideAddress } from "./discoverGuide";
 import { mountFeatured, posterCard, updatePageAction } from "./board";
 import { dismissDiscoverPreview, previewAccess, showDiscoverPreview } from "./discoverPreview";
@@ -53,6 +54,8 @@ interface CatState {
   pages: ReturnType<typeof catalogPages>;
   controller: AbortController;
   grid: HTMLElement;
+  filters?: ReturnType<typeof bindDiscoverFilters>;
+  started?: boolean;
   token: number;
   canPreview: () => boolean;
   canGuide: () => boolean;
@@ -63,6 +66,7 @@ let cat: CatState | null = null;
 export function disposeDiscover(): void {
   const previous = cat;
   cat = null;
+  previous?.filters?.dispose();
   previous?.controller.abort();
   const picker = document.getElementById("family-picker-slot");
   if (picker) { picker.hidden = true; picker.textContent = ""; }
@@ -103,6 +107,7 @@ export function renderDiscoverShell(host: HTMLElement, addons: Addon[], type: st
         <div class="type-switch" role="tablist" aria-label="Content type">${typeTabs}</div>
       </div>
       ${catChips ? `<div class="catalog-switch" aria-label="Catalogs">${catChips}</div>` : ""}
+      <section id="discover-filters" aria-label="Filter and pick" hidden></section>
       <div class="grid" id="discover-grid" role="list">${gridSkeleton()}</div>
       <div class="discover-more-wrap" id="discover-more-wrap"></div>
       <div id="discover-preview-slot"></div>
@@ -139,19 +144,38 @@ async function loadSelectedCatalog(): Promise<void> {
     ? addonOrder([ref.addon], "catalog") : null;
   const route = globalThis.location?.hash;
   const canPreview = previewAccess(ref.addon.transportUrl);
-  const observePage = bindFamilyPicker(ref, () => cat?.token === token && cat.current() && canPreview());
+  let observeFamily: ReturnType<typeof bindFamilyPicker>;
   const state: CatState = {
-    ref, grid, pages: catalogPages(ref, undefined, { observePage }), token, controller: new AbortController(),
+    ref, grid, pages: catalogPages(ref, undefined, {
+      observePage(rows) {
+        if (state.filters?.observePage(rows)) observeFamily?.(rows);
+      },
+    }), token, controller: new AbortController(),
     canPreview,
     // The default Discover URL may render a different first available type. previewAccess
     // checks the original route independently, including changes before the next render.
     canGuide: () => !!live?.addons.includes(ref.addon) && live.current() && order.current() &&
       curType === ref.def.type && catalogKey(ref) === curKey,
-    current: () => token === reqToken && globalThis.location?.hash === route &&
+    current: () => token === reqToken && !state.controller.signal.aborted && globalThis.location?.hash === route &&
       document.getElementById("discover-grid") === grid && order.current(),
   };
   cat = state;
-  bindPosterOwner(grid, order.current);
+  bindPosterOwner(grid, () => gridCurrent(state));
+  const filters = document.getElementById("discover-filters");
+  if (filters && order.bound && refs.filter(row => catalogKey(row) === curKey).length === 1) {
+    state.filters = bindDiscoverFilters(filters, ref, grid, () => cat === state && state.current() && state.canPreview(),
+      active => {
+        const hero = document.getElementById("featured");
+        if (hero) hero.hidden = active || !hero.querySelector(".featured-content");
+      }, () => {
+        state.controller.abort();
+        dismissDiscoverPreview();
+        grid.textContent = "The selection changed. Reopen Discover to refresh.";
+        if (wrap) wrap.innerHTML = "";
+      });
+    if (state.filters) observeFamily = bindFamilyPicker(ref,
+      () => cat === state && state.current() && canPreview(), state.filters.groupMatches);
+  }
   grid.innerHTML = gridSkeleton();
   if (wrap) wrap.innerHTML = "";
   await loadMoreDiscover();
@@ -167,12 +191,16 @@ export async function selectDiscoverCatalog(key: string): Promise<void> {
   await loadSelectedCatalog();
 }
 
+function gridCurrent(state: CatState): boolean {
+  return state.current() && state.filters?.admitted() !== false;
+}
+
 /** Append the selected catalog's next page (the Load more click handler). */
 export async function loadMoreDiscover(action?: HTMLElement): Promise<void> {
   const state = cat;
   if (action && !document.getElementById("discover-more-wrap")?.contains(action)) return;
   if (!state) return;
-  const fresh = await state.pages.read(state.current, state.controller.signal);
+  const fresh = await state.pages.read(() => gridCurrent(state), state.controller.signal);
   if (state !== cat || state.token !== reqToken || state.grid !== document.getElementById("discover-grid")) return;
   const { grid, pages } = state;
   const wrap = document.getElementById("discover-more-wrap");
@@ -181,20 +209,32 @@ export async function loadMoreDiscover(action?: HTMLElement): Promise<void> {
     return;
   }
   if (!fresh) return;
-  const initial = !grid.querySelector(".discover-card");
+  if (state.filters && !state.filters.check()) {
+    if (!state.current()) return;
+    state.filters = undefined;
+  }
+  const initial = !state.started;
+  let appended = 0;
   if (initial) grid.innerHTML = "";
   if (fresh.length) {
-    appendCards(grid, fresh, state);
+    state.started = true;
+    appended = appendCards(grid, fresh, state);
+    state.filters?.pageAdded();
     if (initial) mountFeatured(fresh.filter(m => httpUrl(m.background) || httpUrl(m.poster)).slice(0, 5), state.current, state.canPreview);
   } else if (initial) {
     grid.textContent = pages.failed ? "Could not load this catalog." : "No titles in this catalog yet.";
   }
-  if (wrap) updatePageAction(wrap, pages.done ? "" : moreButton(pages.issue), grid, fresh.length, action);
+  if (wrap) {
+    const lost = pages.done && wrap.contains(document.activeElement) && !grid.querySelector("a.poster");
+    updatePageAction(wrap, pages.done ? "" : moreButton(pages.issue), grid, appended, action);
+    if (lost) document.querySelector<HTMLElement>('[data-discover="edit"]')?.focus();
+  }
 }
 
 /** Keep the ordinary poster link and the optional preview as sibling controls. */
-function appendCards(grid: HTMLElement, items: MetaItem[], state: CatState): void {
-  const allowed = () => state === cat && state.token === reqToken && state.canPreview();
+function appendCards(grid: HTMLElement, items: MetaItem[], state: CatState): number {
+  let count = 0;
+  const allowed = () => state === cat && state.token === reqToken && state.filters?.admitted() !== false && state.canPreview();
   const offer = allowed();
   const offerGuide = offer && state.canGuide();
   for (const item of items) {
@@ -216,8 +256,12 @@ function appendCards(grid: HTMLElement, items: MetaItem[], state: CatState): voi
       button.addEventListener("click", () => showDiscoverPreview(button, item, current, guide));
       card.appendChild(button);
     }
-    grid.appendChild(card);
+    if (!state.filters || state.filters.add(item, card)) {
+      grid.appendChild(card);
+      count++;
+    }
   }
+  return count;
 }
 
 function moreButton(issue: string): string {

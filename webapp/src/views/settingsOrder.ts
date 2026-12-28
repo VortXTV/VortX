@@ -70,7 +70,7 @@ export function wireSettingsOrder(page: HTMLElement, sections: { section: HTMLEl
   const entries = new Map(sections.map(({ section, title }) => [section.dataset.section!, {
     section, title, pin: section.querySelector<HTMLElement>("[data-section-pin]")!,
   }]));
-  const defaults = [...entries.keys()];
+  let defaults = [...entries.keys()];
   const root = page.querySelector<HTMLElement>(".settings-arrange")!;
   const toggle = root.querySelector<HTMLButtonElement>("[data-section-editor-toggle]")!;
   const note = root.querySelector<HTMLElement>("#settings-order-note")!;
@@ -184,6 +184,15 @@ export function wireSettingsOrder(page: HTMLElement, sections: { section: HTMLEl
 
   let displayed = [...defaults];
   return (searching: boolean) => {
+    // A profile change can withdraw an entire section while this page remains mounted.
+    // Retire it from both orderings before moving any nodes or rendering the editor.
+    for (const [id, { section }] of entries) if (section.parentNode !== page) entries.delete(id);
+    if (entries.size !== defaults.length) {
+      defaults = [...entries.keys()];
+      displayed = displayed.filter(id => entries.has(id));
+      layout = decode(raw, defaults);
+      render();
+    }
     const order = searching ? defaults : [...layout.pinned, ...layout.order.filter(id => !layout.pinned.includes(id))];
     for (const [index, id] of order.entries()) {
       const { section, pin } = entries.get(id)!;

@@ -63,11 +63,14 @@ private struct LiveTVProfileBinding: ViewModifier {
 
     var catalogue: LiveStationCatalogue? { LiveStationIndex.shared.catalogue(self) }
 
-    func layoutScope(for playlist: String) -> LiveChannelLayout.Scope? {
+    func layoutScope(for playlist: String, viewerStamp: String? = nil) -> LiveChannelLayout.Scope? {
         guard isCurrent, case .native(let target?) = owner,
               target.profileID == ProfileStore.shared.activeID, target.profileID.uuidString == registry?.profileID,
               !ProfileStore.shared.needsPicker else { return nil }
-        return .init(binding: binding, viewer: target.profileID, owner: target.credential.namespace, playlist: playlist)
+        let namespace = target.credential.namespace
+        guard !namespace.isEmpty else { return nil }
+        let partition = viewerStamp.map { namespace + "." + $0 } ?? namespace
+        return .init(binding: binding, viewer: target.profileID, owner: partition, playlist: playlist)
     }
 
     func allowsSchedule(_ channel: LiveGuideChannel) -> Bool {
@@ -208,6 +211,7 @@ struct LiveReminderBanner: View {
     private func banner(_ reminder: LiveReminder, channelName: String) -> some View {
         let access = LiveStationAccess()
         let started = reminder.start <= now
+        let caption = presentation(reminder, on: channelName, access: access)
         let watchable = canWatch(reminder.channelKey)
         let time = reminder.start.formatted(date: .omitted, time: .shortened)
         return HStack(spacing: Theme.Space.sm) {
@@ -215,8 +219,8 @@ struct LiveReminderBanner: View {
             VStack(alignment: .leading, spacing: 2) {
                 (started ? Text("On now") : Text("Starting soon"))
                     .font(Theme.Typography.label.weight(.semibold)).foregroundStyle(Theme.Palette.accent)
-                Text(reminder.title).font(Theme.Typography.cardTitle).foregroundStyle(Theme.Palette.textPrimary).lineLimit(1)
-                Text("\(channelName) at \(time)").font(Theme.Typography.label)
+                Text(verbatim: caption.title).font(Theme.Typography.cardTitle).foregroundStyle(Theme.Palette.textPrimary).lineLimit(1)
+                Text("\(caption.name) at \(time)").font(Theme.Typography.label)
                     .foregroundStyle(Theme.Palette.textSecondary).lineLimit(1)
                 if !watchable {
                     Text("This channel is not available right now").font(Theme.Typography.label)
@@ -241,11 +245,19 @@ struct LiveReminderBanner: View {
         }
     }
 
+    private func presentation(_ reminder: LiveReminder, on name: String, access: LiveStationAccess) -> (title: String, name: String) {
+        let channel = access.catalogue?.visible.byKey[reminder.channelKey]?.channel
+        let event = channel?.isEventListing == true || LiveGuideDiscovery.kind(name, category: true) == .event ||
+            LiveGuideDiscovery.kind(reminder.title) == .event
+        return (LiveAgendaCaption.safe(reminder.title, event: event), LiveAgendaCaption.safe(name, event: channel?.isEventListing == true))
+    }
+
     private func announce(_ reminder: LiveReminder, started: Bool, access: LiveStationAccess) {
         guard let channelName = access.catalogue?.reminderName(reminder),
               announced.insert(reminder.id).inserted else { return }
-        let text = started ? String(localized: "On now: \(reminder.title) on \(channelName)")
-            : String(localized: "Starting soon: \(reminder.title) on \(channelName)")
+        let (title, name) = presentation(reminder, on: channelName, access: access)
+        let text = started ? String(localized: "On now: \(title) on \(name)")
+            : String(localized: "Starting soon: \(title) on \(name)")
         if #available(iOS 17.0, macOS 14.0, tvOS 17.0, *) {
             AccessibilityNotification.Announcement(text).post()
         }
@@ -341,7 +353,7 @@ struct LiveChannelNumberOverlay: View {
 
     private var caption: Text {
         if let missing = model.missing { return Text("No channel \(String(missing))") }
-        if let channel = model.preview { return Text(channel.name) }
+        if let channel = model.preview { return Text(verbatim: channel.guideName) }
         return Text("Channel number")
     }
 }

@@ -7,17 +7,22 @@ import Foundation
     private let viewer: RecommendationFeedback.Viewer
     private let navigation: CoreBridge.NativeAcceptedNavigationTarget
     private let region: String
+    private let draws: DiscoverDrawSession
+    private let query: DiscoverQuery
     private var subscriptions = Set<AnyCancellable>()
     @Published private(set) var retired = false
     let titles: [PickTogether.Title]
     let genres: [String]
 
-    init?() {
+    init?(draws: DiscoverDrawSession) {
+        self.draws = draws
+        let query = draws.query
+        self.query = query
         let feedback = RecommendationFeedback.shared
         let core = CoreBridge.shared
         let prefs = CatalogPreferences.shared
         guard let viewer = feedback.viewer, let navigation = core.captureNativeAcceptedNavigationTarget(),
-              let titles = Self.available() else { return nil }
+              let titles = Self.available(query: query) else { return nil }
         self.viewer = viewer
         self.navigation = navigation
         self.region = Self.regionCode
@@ -33,6 +38,8 @@ import Foundation
         func revoke<P: Publisher>(_ publisher: P) where P.Failure == Never {
             publisher.dropFirst().sink { [weak self] _ in self?.retired = true }.store(in: &subscriptions)
         }
+        draws.objectWillChange.sink { [weak self] _ in self?.retired = true }.store(in: &subscriptions)
+        revoke(HomeRailPreferences.shared.$hidden.removeDuplicates())
         revoke(feedback.$revision)
         // Observe the roster change itself, without interpreting anyone else's profile.
         revoke(ProfileStore.shared.$profiles.map { _ in () })
@@ -53,18 +60,19 @@ import Foundation
     }
 
     var isCurrent: Bool {
-        !retired && Self.regionCode == region && RecommendationFeedback.shared.viewer == viewer
+        !retired && draws.query == query && draws.editor == nil && draws.route == nil
+            && Self.regionCode == region && RecommendationFeedback.shared.viewer == viewer
             && CoreBridge.shared.nativeAcceptedNavigationTargetIsCurrent(navigation)
     }
 
     /// Check again after dismissal, before handing the actual preview to normal Discover navigation.
     func open(_ title: PickTogether.Title) -> CoreMeta? {
         guard isCurrent, titles.contains(where: title.agrees),
-              let item = Self.available()?.first(where: title.agrees), isCurrent else { return nil }
+              let item = Self.available(query: query)?.first(where: title.agrees), isCurrent else { return nil }
         return item.meta
     }
 
-    private static func available() -> [PickTogether.Title]? {
+    private static func available(query: DiscoverQuery) -> [PickTogether.Title]? {
         let core = CoreBridge.shared, prefs = CatalogPreferences.shared
         let feedback = RecommendationFeedback.shared
         guard let mask = feedback.mask, let discover = core.discover else { return nil }
@@ -81,6 +89,8 @@ import Foundation
         let key = CatalogLayoutKey.make(base: request.base, type: path.type, id: path.id)
         // Ask the current installed registry for its explicit-only policy. This never runs a search.
         guard core.installedSearchChoice(for: request.base)?.explicitOnly == false,
+              !HomeRailPreferences.shared.isHidden(.addonCatalogs), HomeCatalogueStore.shared.owner != nil,
+              !CatalogPrefsStore.hidden().contains(key), core.allCatalogs.contains(where: { $0.key == key }),
               !prefs.hidden.contains(key), HomeCatalogueStore.shared.layout.admitsCatalogue(key),
               !ProfileStore.activeDisabledAddons().contains(ProfileAddonPreferencesPolicy.identity(request.base)),
               PickTogether.safeCatalog(path.id),
@@ -88,6 +98,6 @@ import Foundation
               PickTogether.safeCatalog(addon.manifest.name),
               let catalog = addon.manifest.catalogs.first(where: { $0.type == path.type && $0.id == path.id }),
               catalog.permitsHome, PickTogether.safeCatalog(catalog.name ?? path.id) else { return [] }
-        return PickTogether.titles(in: discover, filters: prefs.discoverFilters, region: regionCode, allows: mask.allows)
+        return DiscoverPicks.titles(in: discover, query: query, mask: mask, region: regionCode, now: Date())
     }
 }

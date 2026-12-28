@@ -4,8 +4,6 @@ import androidx.annotation.StringRes
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
@@ -27,18 +25,36 @@ import com.vortx.android.model.GenreFilterState
 import com.vortx.android.model.selectedDecadeStarts
 import com.vortx.android.model.toggleDecade
 import com.vortx.android.ui.components.Chip
+import com.vortx.android.ui.components.DiscoverDrawAccess
+import com.vortx.android.ui.components.DiscoverFilterDraft
+import com.vortx.android.ui.components.DiscoverRefinementFields
 import com.vortx.android.ui.theme.VortXTheme
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun DiscoverFilterSheet(
-    filters: AdvancedDiscoverFilters,
+internal fun DiscoverFilterSheet(
+    draft: DiscoverFilterDraft,
     genreOptions: List<String>,
     showSeasons: Boolean,
-    onChange: (AdvancedDiscoverFilters) -> Unit,
+    access: DiscoverDrawAccess?,
+    onApply: () -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val filters = draft.filters
+    val onChange = { next: AdvancedDiscoverFilters -> draft.filters = next }
     ModalBottomSheet(onDismissRequest = onDismiss) {
+        FlowRow(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = VortXTheme.spacing.edge),
+            itemVerticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(stringResource(R.string.discover_filters), style = VortXTheme.type.sectionTitle)
+            if (draft.active) TextButton(onClick = { draft.replace() }) {
+                Text(stringResource(R.string.discover_clear_all))
+            }
+            TextButton(onClick = onDismiss) { Text(stringResource(R.string.discover_draw_cancel)) }
+            TextButton(onClick = onApply, enabled = draft.valid) { Text(stringResource(R.string.discover_done)) }
+        }
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -47,16 +63,7 @@ fun DiscoverFilterSheet(
                 .padding(horizontal = VortXTheme.spacing.edge, vertical = VortXTheme.spacing.md),
             verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.lg),
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(stringResource(R.string.discover_filters), style = VortXTheme.type.sectionTitle)
-                Spacer(Modifier.weight(1f))
-                if (filters.isActive) {
-                    TextButton(onClick = { onChange(AdvancedDiscoverFilters.EMPTY) }) {
-                        Text(stringResource(R.string.discover_clear_all))
-                    }
-                }
-                TextButton(onClick = onDismiss) { Text(stringResource(R.string.discover_done)) }
-            }
+            DiscoverRefinementFields(draft, access, tv = false)
 
             if (genreOptions.isNotEmpty()) {
                 FilterSection(R.string.discover_genres, R.string.discover_genre_caption) {

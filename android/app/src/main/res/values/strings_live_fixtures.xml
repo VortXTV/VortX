@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="live_fixture_agenda">Sports agenda</string>
+    <string name="live_fixture_previous">Previous day</string>
+    <string name="live_fixture_today">Today</string>
+    <string name="live_fixture_next">Next day</string>
+    <string name="live_fixture_teams">All teams</string>
+    <string name="live_fixture_leagues">All leagues</string>
+    <string name="live_fixture_followed">Following</string>
+    <string name="live_fixture_pinned">Pinned</string>
+    <string name="live_fixture_follow">Follow %1$s</string>
+    <string name="live_fixture_unfollow">Unfollow %1$s</string>
+    <string name="live_fixture_clear_follows">Unfollow all</string>
+    <string name="live_fixture_clear_confirm">Remove all team and league follows for this profile on this device?</string>
+    <string name="live_fixture_back">Back</string>
+    <string name="live_fixture_empty">No events in the loaded guide for this day. Browse channels in the TV guide to load more listings.</string>
+    <string name="live_fixture_filtered">No events match these filters.</string>
+    <string name="live_fixture_reset">Clear filters</string>
+    <string name="live_fixture_limited">Only part of this large guide is shown. Try narrowing it to favourite channels.</string>
+    <string name="live_fixture_note">Local times from loaded listings. Team and league labels come from guide fields or matchup titles. Follows pin events on this device.</string>
+    <string name="live_fixture_hidden">Listing hidden to avoid spoilers</string>
+    <string name="live_fixture_reveal">Show original listing</string>
+    <string name="live_fixture_hide">Hide scores</string>
+    <string name="live_fixture_correct">Correct channel</string>
+    <string name="live_fixture_correct_note">Pick a channel for this event only. Check the broadcast yourself. Nothing will play or record automatically.</string>
+    <string name="live_fixture_clear">Clear correction</string>
+    <string name="live_fixture_override">Your choice</string>
+    <string name="live_fixture_missing">Your chosen channel is unavailable.</string>
+    <string name="live_fixture_selection">Choose a live channel</string>
+    <string name="live_fixture_channel">Channel %1$d · %2$s</string>
+    <string name="live_fixture_alternatives">Broadcasts listed · %1$d</string>
+    <string name="live_fixture_find">Filter list</string>
+    <string name="live_fixture_error">Could not save changes on this device. Reopen the agenda and try again.</string>
+    <string name="live_fixture_read_error">Saved choices are unavailable. You can still browse this guide.</string>
+    <string name="live_fixture_not_live">Only verified live listings can open a channel here.</string>
+</resources>

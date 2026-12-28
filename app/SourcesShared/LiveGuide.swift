@@ -62,6 +62,8 @@ struct LiveGuideChannel: Identifiable, Hashable, Sendable, CustomStringConvertib
         ["event", "events", "sport", "sports"].contains(type.lowercased())
     }
 
+    var guideName: String { LiveAgendaCaption.safe(name, event: isEventListing) }
+
     static func digest(_ value: String) -> String {
         let hex = Array("0123456789abcdef".utf8)
         var result: [UInt8] = []
@@ -94,6 +96,9 @@ struct LiveGuideProgramme: Identifiable, Equatable, Sendable {
     // Retain a bad boundary in the timeline without displaying it or extending a neighbouring slot.
     var validRange = true
     var kind: LiveGuideDiscovery.Kind = .other
+    // nil denotes absent team metadata. An empty list denotes conflicting or partial names.
+    var teams: [String]?
+    var league: String?
 
     /// This grants only the normal live source picker. An archive cannot be inferred from a listing.
     func canChooseLive(on channel: LiveGuideChannel, in rows: [Self], now: Date) -> Bool {
@@ -110,6 +115,17 @@ struct LiveGuideProgramme: Identifiable, Equatable, Sendable {
     }
 
     func isOn(at now: Date) -> Bool { start <= now && now < end }
+
+    func isGuideEvent(on channel: LiveGuideChannel, category: LiveGuideDiscovery.Kind?) -> Bool {
+        if kind == .bulletin { return false }
+        if kind == .event || channel.isEventListing { return true }
+        let source = (category ?? .other).combining(LiveGuideDiscovery.kind(channel.name, category: true))
+        return source == .event
+    }
+
+    func guideTitle(on channel: LiveGuideChannel, category: LiveGuideDiscovery.Kind?) -> String {
+        LiveAgendaCaption.safe(title, event: isGuideEvent(on: channel, category: category))
+    }
 }
 
 /// One programme placed on the guide's time axis: offset and width in points from the window's start.
@@ -178,6 +194,39 @@ struct LiveGuideTimeline {
     }
 }
 
+/// Labels and spoken text share one conservative presentation. Never extract a score,
+/// a winner or a result from the listing. Original text is available on explicit reveal.
+enum LiveAgendaCaption {
+    private static let outcome = try! NSRegularExpression(
+        pattern: #"(?iu)\b(?:win[s]?|won|beat[s]?|beaten|defeat(?:ed|s)?|lost|lose[s]?|winner[s]?|draw[n]?|tied|victory|clinche[ds]|prevail(?:s|ed)?|nil|result[s]?|score[s]?|scored|gan[oó]|venci[oó]|derrot[oó]|gagn[eé]|victoire|sieg|besiegt|vittoria|venceu|vencedor|побед(?:а|ил))\b|获胜|勝利|勝者|فاز|⚽.*⚽|\b(?:zero|one|two|three|four|five|six|seven|eight|nine|ten)[\s\-–—−]+(?:zero|one|two|three|four|five|six|seven|eight|nine|ten)\b"#)
+    private static let metadata = try! NSRegularExpression(
+        pattern: #"(?i)\b(?:(?:series|season|episode)\s+\d+|(?:4|8)k)\b"#)
+
+    private static let scorePart = #"(?:\p{N}{1,3}|zero|nil|one|two|three|four|five|six|seven|eight|nine|ten)"#
+    private static let scoreboard = try! NSRegularExpression(
+        pattern: #"(?i)(?<![\p{L}\p{N}])\#(scorePart)\s*[-:：/–—−×]\s*\#(scorePart)(?![\p{L}\p{N}])"#)
+
+    static func protected(_ text: String, event: Bool = false) -> Bool {
+        guard text.utf8.count <= 1024 else { return event }
+        if scoreboard.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil { return true }
+        guard event else { return false }
+        // Includes non-ASCII numerals, detached scores on either side of a team,
+        // and punctuation variants. A lone channel number is still useful.
+        var numbers = 0, inNumber = false
+        let label = metadata.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text), withTemplate: "")
+        for character in label {
+            if character.isNumber && !inNumber { numbers += 1 }
+            if numbers > 1 { return true }
+            inNumber = character.isNumber
+        }
+        return outcome.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil
+    }
+
+    static func safe(_ text: String, event: Bool = false) -> String {
+        protected(text, event: event) ? String(localized: "Event details hidden") : text
+    }
+}
+
 /// Only catalogue fields and schedules the viewer has already loaded participate in discovery.
 struct LiveGuideDiscovery {
     struct Hit: Identifiable {
@@ -242,7 +291,7 @@ struct LiveGuideDiscovery {
                                        locale: .current) != nil
         }
         for channel in channels where channel.isLinearStation || channel.isEventListing {
-            let stationMatch = matches(channel.name)
+            let stationMatch = text.isEmpty || matches(channel.guideName)
             let station = sportsOnly ? (events[channel.stationKey] ?? .other)
                 .combining(Self.kind(channel.name, category: true)) : .other
             let includeStation = !sportsOnly || (station != .bulletin && (station == .event || channel.isEventListing))
@@ -250,7 +299,7 @@ struct LiveGuideDiscovery {
             guard !disabled.contains(channel.stationKey), case let .loaded(rows) = schedules[channel] else { continue }
             for (index, row) in rows.enumerated() where row.validRange && row.end > now && row.kind != .untitled {
                 if sportsOnly && (row.kind == .bulletin || (!includeStation && row.kind != .event)) { continue }
-                guard stationMatch || matches(row.title) else { continue }
+                guard stationMatch || matches(row.guideTitle(on: channel, category: events[channel.stationKey])) else { continue }
                 let hit = Hit(channel: channel, programme: row, index: index)
                 if row.start > now { upcoming.append(hit) }
                 else if row.estimatedEnd { startOnly.append(hit) }
@@ -298,8 +347,56 @@ enum LiveGuidePolicy {
         var genres: Categories?
         var type: Categories?
         var groupTitle: Categories?
+
+        // Providers may use plain names or objects. A malformed optional field cannot
+        // revoke the schedule. Never use IDs, descriptions or participant statistics.
+        struct Names: Decodable, Sendable {
+            private struct Item: Decodable {
+                let name: String?
+                enum CodingKeys: CodingKey { case name }
+                init(from decoder: Decoder) {
+                    let object = try? decoder.container(keyedBy: CodingKeys.self)
+                    name = (try? decoder.singleValueContainer().decode(String.self))
+                        ?? (try? object?.decode(String.self, forKey: .name))
+                }
+            }
+            let values: [String]
+            init(from decoder: Decoder) throws {
+                if var items = try? decoder.unkeyedContainer() {
+                    guard items.count == 2, let first = try items.decode(Item.self).name,
+                          let second = try items.decode(Item.self).name else { values = []; return }
+                    values = [first, second]
+                } else { values = [Item(from: decoder).name].compactMap { $0 } }
+            }
+            var single: String? { values.count == 1 ? values.first : nil }
+        }
+        var league: Names?
+        var competition: Names?
+        var homeTeam: Names?
+        var awayTeam: Names?
+        var teams: Names?
+
+        var conflictingCompetition: Bool {
+            if league != nil && league?.single == nil { return true }
+            if competition != nil && competition?.single == nil { return true }
+            guard let a = league?.single, let b = competition?.single else { return false }
+            return a != b
+        }
+
+        var participants: [String]? {
+            // An explicit empty list also disables the title parser for a disputed event.
+            if conflictingCompetition { return [] }
+            if homeTeam != nil || awayTeam != nil {
+                guard let home = homeTeam?.single, let away = awayTeam?.single,
+                      teams == nil || teams?.values == [home, away] else { return [] }
+                return [home, away]
+            }
+            guard let teams else { return nil }
+            return teams.values.count == 2 ? teams.values : []
+        }
         private enum CodingKeys: String, CodingKey {
             case id, title, name, released, overview, category, categories, genre, genres, type
+            case league, competition, homeTeam, awayTeam, teams
             case groupTitle = "group-title"
         }
 
@@ -307,7 +404,8 @@ enum LiveGuidePolicy {
             guard !title.isEmpty, title.lowercased() != "null" else { return .untitled }
             let titleKind = LiveGuideDiscovery.kind(title)
             let fields = [category, categories, genre, genres, type, groupTitle]
-            return fields.reduce(titleKind) { $0.combining($1?.kind ?? .other) }
+            let sport = participants?.count == 2 || league?.single != nil || competition?.single != nil
+            return fields.reduce(sport ? titleKind.combining(.event) : titleKind) { $0.combining($1?.kind ?? .other) }
         }
     }
 
@@ -350,7 +448,9 @@ enum LiveGuidePolicy {
             return LiveGuideProgramme(id: id, title: title.isEmpty ? String(localized: "Programme") : title,
                                       start: start, end: end, overview: video.overview, occurrence: occurrence,
                                       attribution: attribution, estimatedEnd: next == dated.count,
-                                      validRange: validRange, kind: video.kind(for: title))
+                                      validRange: validRange, kind: video.kind(for: title),
+                                      teams: video.participants,
+                                      league: video.conflictingCompetition ? nil : (video.league?.single ?? video.competition?.single))
         }
     }
 
@@ -599,7 +699,10 @@ final class LiveGuideModel: ObservableObject {
         }
     }
 
-    @Published private(set) var schedules: [LiveGuideChannel: Schedule] = [:]
+    private(set) var scheduleRevision: UInt64 = 0
+    @Published private(set) var schedules: [LiveGuideChannel: Schedule] = [:] {
+        didSet { scheduleRevision &+= 1 }
+    }
     private var attempts: [LiveGuideChannel: (at: Date, failed: Bool)] = [:]
     private var pending: [LiveGuideChannel: UUID] = [:]
     private var queue: [LiveGuideChannel] = []

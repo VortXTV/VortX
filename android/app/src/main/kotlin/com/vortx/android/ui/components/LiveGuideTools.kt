@@ -80,9 +80,10 @@ internal class GuideTools(private val storage: LiveTVStorage) {
     var size by mutableStateOf(GuideSize.stored(storage.read(GuideSize.KEY)))
         private set
     var sizing by mutableStateOf(false)
+    var agenda by mutableStateOf(false)
     var findEvents by mutableStateOf<Boolean?>(null)
     var selected by mutableStateOf<GuideMatch?>(null)
-    val isOpen get() = sizing || findEvents != null || selected != null
+    val isOpen get() = agenda || sizing || findEvents != null || selected != null
 
     fun resize(value: GuideSize) {
         size = value
@@ -155,7 +156,7 @@ private fun Action(tv: Boolean, label: String, modifier: Modifier = Modifier, se
 }
 
 @Composable
-private fun GuideDialog(close: () -> Unit, body: @Composable () -> Unit) {
+internal fun GuideDialog(close: () -> Unit, body: @Composable () -> Unit) {
     Dialog(onDismissRequest = close, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Surface(modifier = Modifier.imePadding().widthIn(max = 680.dp).fillMaxWidth().padding(12.dp),
             shape = VortXShapes.card, color = VortXTheme.colors.canvas) {
@@ -168,7 +169,7 @@ private fun GuideDialog(close: () -> Unit, body: @Composable () -> Unit) {
 internal fun GuideOverlays(
     tools: GuideTools, tv: Boolean, shown: List<LiveGuideChannel>, favouritesOnly: Boolean, now: Long,
     schedules: Map<String, LiveGuideLoader.Schedule>, loader: LiveGuideLoader, live: LiveTVPreferences,
-    state: LiveTVPreferences.State, onOpen: (LiveGuideChannel) -> Unit,
+    state: LiveTVPreferences.State, numbers: Map<String, Int>, onOpen: (LiveGuideChannel) -> Unit,
 ) {
     if (!tools.isOpen) return
     val current = LocalLiveBoardCurrent.current
@@ -191,12 +192,22 @@ internal fun GuideOverlays(
     tools.findEvents?.let { events ->
         val close = { tools.findEvents = null }
         GuideDialog(close) {
-            GuideFinder(tv, shown, schedules, favouritesOnly, now, events, close) { result ->
+            GuideFinder(tools, tv, shown, schedules, favouritesOnly, now, events, close) { result ->
                 if (current() && live.isCurrent(state) && result.channel in shown) {
                     if (result.programme == null) onOpen(result.channel) else tools.selected = result
                 }
             }
         }
+    }
+    if (tools.agenda) {
+        val viewer = LocalFixtureViewer.current
+        if (viewer?.active?.invoke() == true) {
+            key(viewer, remember(shown) { Any() }, state.binding, loader) {
+                LiveFixtureAgendaDialog(viewer, tv, shown, favouritesOnly, now, schedules, loader, live, state, numbers, onOpen) {
+                    tools.agenda = false
+                }
+            }
+        } else LaunchedEffect(Unit) { tools.agenda = false }
     }
     val match = tools.selected ?: return
     val programme = match.programme ?: return
@@ -215,12 +226,10 @@ internal fun GuideOverlays(
         val actions = liveChannelActions(channel, state, live, programme, now, loader)
         Column(Modifier.verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(channel.name, style = VortXTheme.type.label, modifier = Modifier.weight(1f))
+                Text(guideStationText(channel), style = VortXTheme.type.label, modifier = Modifier.weight(1f))
                 Action(tv, stringResource(R.string.live_guide_close), Modifier.focusRequester(focus), click = close)
             }
-            Text(programme.title, style = VortXTheme.type.sectionTitle)
-            Text(programmeCaption(programme, now), style = VortXTheme.type.label)
-            programme.overview?.let { Text(it, style = VortXTheme.type.body) }
+            FixtureListing(programme, now, tv, GuideBrowse.eventProgramme(GuideBrowse.eventStation(channel), programme))
             val note = when {
                 failed || slot == GuideSlot.NOW && !watch -> R.string.live_guide_changed
                 slot == GuideSlot.ENDED -> R.string.live_guide_no_recording
@@ -244,14 +253,14 @@ internal fun GuideOverlays(
 }
 
 @Composable
-private fun programmeCaption(programme: LiveGuideProgramme, now: Long): String {
+internal fun programmeCaption(programme: LiveGuideProgramme, now: Long): String {
     val status = stringResource(when (programme.slot(now)) {
         GuideSlot.NOW -> R.string.live_on_now
         GuideSlot.UPCOMING -> R.string.live_guide_later
         GuideSlot.STARTED -> R.string.live_guide_started
         GuideSlot.ENDED -> R.string.live_guide_ended
     })
-    val format = remember { DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT) }
+    val format = remember(java.time.ZoneId.systemDefault()) { DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT) }
     val end = if (programme.knownEnd) " – ${format.format(Date(programme.endMs))}" else ""
     return "$status · ${format.format(Date(programme.startMs))}$end"
 }
@@ -265,7 +274,7 @@ private val GuideFilter.label get() = when (this) {
 
 @Composable
 private fun GuideFinder(
-    tv: Boolean, shown: List<LiveGuideChannel>, schedules: Map<String, LiveGuideLoader.Schedule>, favouritesOnly: Boolean,
+    tools: GuideTools, tv: Boolean, shown: List<LiveGuideChannel>, schedules: Map<String, LiveGuideLoader.Schedule>, favouritesOnly: Boolean,
     now: Long, events: Boolean, close: () -> Unit, select: (GuideMatch) -> Unit,
 ) {
     var query by remember { mutableStateOf("") }
@@ -293,6 +302,7 @@ private fun GuideFinder(
             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Action(tv, stringResource(R.string.live_guide_close), click = close)
                 Action(tv, stringResource(R.string.live_guide_sport), Modifier.focusRequester(focus), sport) { sport = !sport }
+                if (sport) FixtureAgendaButton(tools, tv, dialog = true)
             }
         }
         item {
@@ -328,8 +338,9 @@ private fun GuideFinder(
                 .background(colors.control, VortXShapes.control)
                 .then(if (focused) Modifier.border(2.dp, colors.accentBright, VortXShapes.control) else Modifier)
                 .clickable { select(hit) }.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(hit.programme?.title ?: hit.channel.name, style = VortXTheme.type.cardTitle)
-                Text(hit.programme?.let { "${hit.channel.name} · ${programmeCaption(it, now)}" }
+                Text(hit.programme?.let { guideProgrammeText(hit.channel, it) } ?: guideStationText(hit.channel),
+                    style = VortXTheme.type.cardTitle)
+                Text(hit.programme?.let { "${guideStationText(hit.channel)} · ${programmeCaption(it, now)}" }
                     ?: stringResource(R.string.live_guide_station), style = VortXTheme.type.label)
             }
         }

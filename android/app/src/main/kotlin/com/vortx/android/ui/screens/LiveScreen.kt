@@ -57,6 +57,10 @@ import com.vortx.android.ui.components.LiveChannelMenu
 import com.vortx.android.ui.components.LiveChannelEditor
 import com.vortx.android.ui.components.LocalLiveStationBoard
 import com.vortx.android.ui.components.rememberLiveBoard
+import com.vortx.android.ui.components.FixtureViewer
+import com.vortx.android.ui.components.guideListingText
+import com.vortx.android.ui.components.guideStationText
+import com.vortx.android.ui.components.LocalFixtureViewer
 import com.vortx.android.ui.components.LocalLiveBoardCurrent
 import com.vortx.android.ui.components.LiveReminderBanner
 import com.vortx.android.ui.components.LoadingRail
@@ -110,7 +114,8 @@ fun LiveScreen(viewModel: LiveViewModel, onItem: (MetaItem, String) -> Unit, mod
                     if (current() && live.isCurrent(openedFor) && current()) onItem(listing.item, listing.channel.key)
                 }
                 androidx.compose.runtime.key(publisher, openedFor.binding) {
-                    CompositionLocalProvider(LocalLiveBoardCurrent provides current, LocalLiveStationBoard provides board) {
+                    CompositionLocalProvider(LocalLiveBoardCurrent provides current, LocalLiveStationBoard provides board,
+                        LocalFixtureViewer provides backupAccess?.let { FixtureViewer(publisher, it) }) {
                         if (editingBackups && backupAccess != null) {
                             LiveBackupEditor(viewModel, s, board, live, openedFor, publisher, backupAccess,
                                 tv = false, modifier = modifier) { editingBackups = false }
@@ -186,8 +191,8 @@ private fun LiveContent(
                     Chip(stringResource(R.string.live_backups), false, onBackups)
                 }
                 if (previous != null) {
-                    val description = stringResource(R.string.live_previous_description, previous.item.name)
-                    Chip(stringResource(R.string.live_previous, previous.item.name), selected = false, leadingIcon = VortXIcons.back,
+                    val description = stringResource(R.string.live_previous_description, guideStationText(previous.channel))
+                    Chip(stringResource(R.string.live_previous, guideStationText(previous.channel)), selected = false, leadingIcon = VortXIcons.back,
                         onClick = { open(previous) }, modifier = Modifier.semantics { contentDescription = description })
                 }
             }
@@ -221,7 +226,7 @@ private fun ChannelRail(
     open: (LiveStationBoard.Listing) -> Unit,
 ) {
     Column {
-        RailHeader(title = title)
+        RailHeader(title = guideListingText(title))
         LazyRow(
             contentPadding = PaddingValues(horizontal = VortXTheme.spacing.edge),
             horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
@@ -241,6 +246,7 @@ private fun ChannelRail(
 private fun ChannelTile(item: MetaItem, channel: LiveGuideChannel, state: LiveTVPreferences.State, live: LiveTVPreferences, onClick: () -> Unit) {
     val colors = VortXTheme.colors
     // Logo first (the channel mark), else poster; both are channel-identifying art.
+    val name = guideStationText(channel)
     val artUrl = item.logo?.takeUnless { it.isBlank() } ?: item.poster?.takeUnless { it.isBlank() }
     val key = state.favouriteKey(channel)
     var menuOpen by remember(state.binding, channel.key) { mutableStateOf(false) }
@@ -268,10 +274,10 @@ private fun ChannelTile(item: MetaItem, channel: LiveGuideChannel, state: LiveTV
                 tint = colors.textTertiary,
                 modifier = Modifier.size(32.dp),
             )
-            if (artUrl != null) {
+            if (artUrl != null && name == item.name) {
                 AsyncImage(
                     model = artUrl,
-                    contentDescription = item.name,
+                    contentDescription = null,
                     contentScale = ContentScale.Fit,
                     modifier = Modifier.fillMaxSize().padding(VortXTheme.spacing.sm),
                 )
@@ -286,7 +292,7 @@ private fun ChannelTile(item: MetaItem, channel: LiveGuideChannel, state: LiveTV
             }
         }
         Text(
-            text = item.name,
+            text = name,
             style = VortXTheme.type.label.copy(color = colors.textSecondary),
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
