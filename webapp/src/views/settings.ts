@@ -69,6 +69,7 @@ import { episodeChoices, type EpisodeChoices } from "../lib/episodeChoices";
 import { episodeButtons, episodeFailure, episodeHint, episodeKinds, episodeNames, episodeToggle } from "./episodeOptions";
 import { ALERT_CAPS, episodeAlertSettings } from "../lib/episodeAlerts";
 import { playerPosterSetting, viewerLocal } from "../lib/viewerLocal";
+import { cinemaPreferences } from "../lib/cinemaIntro";
 import { advisoryPreferences, categories, durations, kinds, observeAdvisoryViewer } from "../lib/contentAdvisories";
 import { STILL_WATCHING_EPISODE_CHOICES, parseStillWatchingEpisodes } from "../lib/stillWatching";
 import { controllerSettingDescription, type GlyphFamily } from "../lib/gamepad";
@@ -166,8 +167,9 @@ let captions: ReturnType<typeof captionEditor>;
 let previews: ReturnType<typeof previewEditor>;
 let endEditor: ReturnType<typeof postPlaySetting> = null;
 let retryEditor: ReturnType<typeof badSourceAutoRetrySetting> = null;
+let cinemaEditor: ReturnType<typeof cinemaPreferences>;
 let advisoryEditor: ReturnType<typeof advisoryPreferences>;
-let closeAdvisorySettings: (() => void) | undefined;
+let closeFilmSettings: (() => void) | undefined;
 let refreshSettingsSearch: ReturnType<typeof wireSettingsSearch>;
 let alertEditor: ReturnType<typeof episodeAlertSettings> = null;
 let posters: ReturnType<typeof playerPosterSetting>;
@@ -188,7 +190,7 @@ let installed: Addon[] = [];
 if (typeof window !== "undefined") {
   window.addEventListener("vortx:theme-refreshed", () => checkTheme?.());
   window.addEventListener("storage", event => {
-    checkAdvisorySettings();
+    checkFilmSettings();
     if (event.key?.startsWith("vortx.web.theme-colours.")) checkTheme?.(event.key);
     if (event.key?.startsWith("vortx.web.source-badges.")) badgePanel?.current();
   });
@@ -219,22 +221,33 @@ onMarkChange(() => {
   if (panel && !markEditor?.choices()) panel.textContent = "Reopen Settings to see your badges.";
 });
 
-function checkAdvisorySettings() {
-  if (!advisoryEditor || advisoryEditor.current()) return;
-  const section = host?.querySelector("[data-advisory-error]")?.closest(".settings-section");
-  const focused = section?.contains(document.activeElement);
-  section?.remove();
-  closeAdvisorySettings?.();
-  closeAdvisorySettings = advisoryEditor = undefined;
-  refreshSettingsSearch?.();
-  if (focused) host?.querySelector<HTMLElement>("#settings-search")?.focus();
+function checkFilmSettings() {
+  function remove(selector: string) {
+    const section = host?.querySelector(selector)?.closest(".settings-section");
+    const focused = section?.contains(document.activeElement);
+    section?.remove();
+    refreshSettingsSearch?.();
+    if (focused) host?.querySelector<HTMLElement>("#settings-search")?.focus();
+  }
+  if (advisoryEditor && !advisoryEditor.current()) {
+    advisoryEditor = undefined;
+    remove("[data-advisory-error]");
+  }
+  if (cinemaEditor && !cinemaEditor.current()) {
+    cinemaEditor = undefined;
+    remove("[data-cinema-error]");
+  }
+  if (!advisoryEditor && !cinemaEditor) {
+    closeFilmSettings?.();
+    closeFilmSettings = undefined;
+  }
 }
 
 export function disposeSettingsHistory(): void {
   posters = null;
   refreshSettingsSearch = undefined;
-  closeAdvisorySettings?.();
-  closeAdvisorySettings = advisoryEditor = undefined;
+  closeFilmSettings?.();
+  closeFilmSettings = advisoryEditor = cinemaEditor = undefined;
   closeServiceHealth?.();
   closeServiceHealth = undefined;
   closeProfileCopy?.();
@@ -265,6 +278,8 @@ export function renderSettings(target: HTMLElement, addons: Addon[] = []): void 
   previews = unavailable || active.kids ? undefined : previewEditor(active.id, active.nativeBinding);
   endEditor = unavailable || active.kids ? null : postPlaySetting(active.id, active.nativeBinding);
   retryEditor = unavailable || active.kids ? null : badSourceAutoRetrySetting(active.id, active.nativeBinding);
+  cinemaEditor = unavailable || active.kids ? undefined : cinemaPreferences();
+  if (cinemaEditor?.id !== active.id || cinemaEditor.binding !== active.nativeBinding) cinemaEditor = undefined;
   advisoryEditor = unavailable || active.kids ? undefined : advisoryPreferences();
   if (advisoryEditor?.id !== active.id || advisoryEditor.binding !== active.nativeBinding) advisoryEditor = undefined;
   alertEditor = unavailable || active.kids ? null : episodeAlertSettings();
@@ -302,6 +317,7 @@ export function renderSettings(target: HTMLElement, addons: Addon[] = []): void 
         "On Apple devices and Android phones, open Settings → Integrations. On Android TV, open Settings → Trakt & SIMKL. Android offers optional read-only watched badges on the owner’s Home screen. Playback here does not scrobble to Trakt."))}
       ${metadataSection(s.mdblistKey, s.tmdbKey)}
       ${playbackSection(s.directLinksOnly, s.skipStep, s.preferredQuality, s.autoplayTrailers, s, retryEditor?.enabled, skipEditor?.values, skipEditor?.introPromptSeconds, endEditor?.enabled)}
+      ${cinemaSection()}
       ${advisorySection()}
       ${episodeEditor ? episodeSection(episodeEditor) : ""}
       ${unavailable || active.kids ? "" : notificationsSection()}
@@ -327,8 +343,8 @@ export function renderSettings(target: HTMLElement, addons: Addon[] = []): void 
       .forEach(button => { button.disabled = true; });
   }
   wireSettings(target);
-  if (advisoryEditor && typeof window !== "undefined") {
-    closeAdvisorySettings = observeAdvisoryViewer(checkAdvisorySettings);
+  if ((advisoryEditor || cinemaEditor) && typeof window !== "undefined") {
+    closeFilmSettings = observeAdvisoryViewer(checkFilmSettings);
   }
   closeProfileCopy = wireProfileCopy(target, active.id, installed, rerender);
   const actionViewer = unavailable || active.kids ? null : viewerLocal("player-actions");
@@ -529,6 +545,21 @@ function previewRow(): string {
 type PlaybackRowFields = Pick<Settings, "timeLabelMode" | "showClock" | "holdSpeed" | "verticalSwipes" | "trailerLanguage" | "autoSkipDelaySeconds"
   | "trailerAutoplayAllowed" | "trailerAutoplaySound" | "trailerAutoplayOrder" | "trailerAutoplayTeasersOnly"
   | "stillWatchingPrompt" | "stillWatchingAfterEpisodes">;
+
+function cinemaSection(): string {
+  if (!cinemaEditor?.current()) return "";
+  const { enabled, ratings, facts, trailer } = cinemaEditor.choices;
+  return group("cinema-intro", "Cinema intro",
+    row("Show a cinema intro", toggle("toggle-cinema-intro", enabled),
+      "When you choose Watch on a film, show each available card for five seconds. Skip starts the film immediately. Back cancels.") +
+    (enabled ? row("Ratings and guidance", toggle("cinema-ratings", ratings),
+      "Show the certificate and IMDb score when available. Content advisories follow your playback settings.") +
+      row("Film facts", toggle("cinema-facts", facts), "Show the release year and running time.") +
+      row("Offer a trailer preview", toggle("cinema-trailer", trailer),
+        "Choose Preview during the intro to watch up to 15 seconds without sound. Trailers never start on their own.") : "") +
+    '<p role="status" class="settings-footer" data-cinema-error></p>',
+    "Only on this device. Resume, private playback, shared links and individual source choices skip the intro.");
+}
 
 function advisorySection(): string {
   if (!advisoryEditor?.current()) return "";
@@ -1152,6 +1183,18 @@ export function handleSettingsClick(target: EventTarget | null): boolean {
       if (notice && (!saved || !edit)) notice.textContent = saved ? "Episode choices cleared." : episodeFailure;
       return true;
     }
+    case "toggle-cinema-intro":
+    case "cinema-ratings":
+    case "cinema-facts":
+    case "cinema-trailer":
+      if (cinemaEditor && host?.contains(hit.node) && !document.hidden) {
+        if (cinemaEditor.toggle(hit.action)) rerender();
+        else {
+          const status = host.querySelector("[data-cinema-error]");
+          if (status) status.textContent = "Could not save. Reopen Settings and check device storage.";
+        }
+      }
+      return true;
     case "toggle-advisories":
     case "advisory-seconds":
     case "advisory-category":

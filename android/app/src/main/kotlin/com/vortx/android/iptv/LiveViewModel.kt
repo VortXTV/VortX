@@ -2,6 +2,7 @@ package com.vortx.android.iptv
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.vortx.android.data.AddonManagementSnapshot
 import com.vortx.android.data.CatalogRepository
 import com.vortx.android.data.ContinueWatchingOwner
 import com.vortx.android.model.MetaItem
@@ -78,7 +79,20 @@ class LiveViewModel internal constructor(
     internal suspend fun backupIndex(
         board: LiveStationBoard, expected: UiState.Success<List<Catalog>>, publisher: ContinueWatchingOwner,
         current: () -> Boolean,
-    ): LiveBackupIndex? {
+    ): LiveBackupIndex? = localIndex(board, expected, publisher, current)?.second
+
+    internal suspend fun recordingSources(
+        board: LiveStationBoard, expected: UiState.Success<List<Catalog>>, publisher: ContinueWatchingOwner,
+        current: () -> Boolean,
+    ): LiveRecordSources? {
+        val (snapshot, index) = localIndex(board, expected, publisher, current) ?: return null
+        return LiveRecordSources(snapshot, index).takeIf { it.current() && current() }
+    }
+
+    private suspend fun localIndex(
+        board: LiveStationBoard, expected: UiState.Success<List<Catalog>>, publisher: ContinueWatchingOwner,
+        current: () -> Boolean,
+    ): Pair<AddonManagementSnapshot, LiveBackupIndex>? {
         fun valid() = current() && isCurrentBoard(expected, publisher, publisher.profileId)
         if (!valid()) return null
         val snapshot = repo.addonManagementSnapshot().getOrNull() ?: return null
@@ -86,7 +100,7 @@ class LiveViewModel internal constructor(
         if (!valid() || repo.admitClientHomeRows(expected.data, publisher).getOrNull() != expected.data) return null
         val index = LiveBackupIndex(expected.data, board, snapshot.addons)
         currentCoroutineContext().ensureActive()
-        return index.takeIf { snapshot.publishIfCurrent {} && valid() }
+        return (snapshot to index).takeIf { snapshot.publishIfCurrent {} && valid() }
     }
 
     /** A manual station change opens the selected list's own detail page, never a programme or an

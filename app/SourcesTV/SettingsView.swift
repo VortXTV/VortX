@@ -766,6 +766,7 @@ struct SettingsView: View {
             if let timing = IntroPromptControl(core: core) {
                 timing.id(profiles.activeID)
             }
+            CinemaIntroSettings()
             choiceRow(String(localized: "Skip timestamps source"), [("theintrodb", "TheIntroDB"), ("skipdb", "SkipDB"), ("both", "Both")],
                       selection: $skipProvider)
             NavigationLink { SkipKeysView() } label: {

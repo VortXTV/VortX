@@ -328,6 +328,12 @@ private fun buildAmbientTrailerPlayer(context: Context, playable: Playable): Exo
         repeatMode = Player.REPEAT_MODE_ALL
         playWhenReady = true
     }
+    prepareTrailerSource(appContext, player, playable)
+    return player
+}
+
+@androidx.annotation.OptIn(markerClass = [UnstableApi::class])
+internal fun prepareTrailerSource(appContext: Context, player: ExoPlayer, playable: Playable) {
     val ua = playable.userAgent?.takeIf { it.isNotEmpty() }
     when {
         playable.audioUrl != null -> {
@@ -363,5 +369,4 @@ private fun buildAmbientTrailerPlayer(context: Context, playable: Playable): Exo
         }
     }
     player.prepare()
-    return player
 }

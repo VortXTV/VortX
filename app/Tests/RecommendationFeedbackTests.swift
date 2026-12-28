@@ -88,6 +88,11 @@ enum DevicePlaybackMemory {
     static func suppressHousekeeping(_ writes: @escaping @MainActor () -> Void) { writes() }
 }
 
+enum LiveRecordingStorage {
+    static func retire(profileID: UUID) { preconditionFailure("Fixture defaults must not remove installed recordings") }
+    static func reconcile(retaining: Set<UUID>) { preconditionFailure("Fixture defaults must not prune installed recordings") }
+}
+
 @MainActor final class MovieWatchCounts {
     static let shared = MovieWatchCounts()
     func reconcile(retaining profiles: Set<UUID>) {}

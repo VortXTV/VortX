@@ -16,6 +16,7 @@ import com.vortx.android.engine.VortxNativeSession
 import com.vortx.android.home.RecommendationOwner
 import com.vortx.android.player.PlaybackOwnerEpoch
 import com.vortx.android.player.captionFile
+import com.vortx.android.preshow.PreshowSettings
 import com.vortx.android.profile.ContinueWatchingOwnerGate
 import com.vortx.android.profile.ProfileStore
 import com.vortx.android.profile.UserProfile
@@ -50,6 +51,26 @@ internal class AdvisoryViewer(
     private val admit: ((() -> Boolean) -> Boolean)?,
     val current: () -> Boolean,
 ) {
+    // The same local viewer binding, backup exclusion and profile retirement cover these switches.
+    fun preshow(): PreshowSettings? {
+        if (!current()) return null
+        return try {
+            PreshowSettings.read(file.getString("$slot.preshow", null)).takeIf { current() }
+        } catch (_: ClassCastException) { null }
+    }
+
+    fun preshowCurrent(settings: PreshowSettings, guide: AdvisorySnapshot?): Boolean =
+        preshow() == settings && (guide == null || read(guide.guides.keys, playing = true) == guide)
+
+    fun savePreshow(original: PreshowSettings, next: PreshowSettings): Boolean =
+        ContinueWatchingOwnerGate.serialized {
+            admit?.invoke {
+                if (preshow() != original || !current()) return@invoke false
+                file.edit().putString("$slot.preshow", next.encode()).apply()
+                true
+            } == true
+        }
+
     fun read(subjects: Set<AdvisorySubject>, playing: Boolean = false): AdvisorySnapshot? {
         if (!current()) return null
         return try {

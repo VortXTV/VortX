@@ -27,7 +27,7 @@ internal object IPTVHttp {
 
     /// Status 0 is reserved for a transport failure (no HTTP response reached). A real HTTP status passes
     /// through untouched so the caller can branch on 2xx vs the worker's error codes exactly as Apple does.
-    data class Response(val status: Int, val body: String, val redirected: Boolean = false) {
+    data class Response(val status: Int, val body: String, val redirected: Boolean = false, val recordingDenied: Boolean = false) {
         override fun toString(): String = "Response(status=$status)"
         val isSuccess: Boolean get() = status in 200..299
         val confirmedRevocation: Boolean get() = status == 200 || status == 204
@@ -81,7 +81,12 @@ internal object IPTVHttp {
             }
             val stream = if (status in 200..399) connection.inputStream else connection.errorStream
             val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
-            Response(status, text, redirected = redirect != null || connection.url.toExternalForm() != urlString)
+            // Retain only the recording decision. Raw provider headers never enter the guide or its cache.
+            val recordingDenied = guideGet && connection.headerFields.any { (name, values) ->
+                name != null && !LiveRecordRights.response(name, values.orEmpty())
+            }
+            Response(status, text, redirected = redirect != null || connection.url.toExternalForm() != urlString,
+                recordingDenied = recordingDenied)
         } catch (_: IOException) {
             // Offline / DNS / TLS / timeout: report a transport failure (status 0) rather than throwing, so a
             // network outage never crashes the add-playlist flow.

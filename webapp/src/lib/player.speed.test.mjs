@@ -1153,3 +1153,54 @@ for (const native of [true, false]) test("Live alternatives keep " + (native ? "
   assert.equal(failed, 1);
   assert.equal(opens, 0, "recovery never switches to the primary automatically");
 });
+
+test("a refreshed HLS playlist or fragment can withdraw recording without stopping ordinary playback", async t => {
+  const ui = await frameFixture(t);
+  const url = "https://media.invalid/live.m3u8", selector = '[data-action="player-recording"]';
+  const m3u8 = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:3\n#EXTINF:4,\na.ts\n";
+  let engine;
+  globalThis.TestAnimationHls = class {
+    static isSupported() { return true; }
+    static Events = { MANIFEST_LOADED: "master", LEVEL_LOADED: "level", FRAG_LOADED: "fragment",
+      KEY_LOADING: "key", AUDIO_TRACKS_UPDATED: "audio", MEDIA_ATTACHED: "attached", ERROR: "error" };
+    handlers = new Map();
+    config = { emeEnabled: false };
+    latestLevelDetails = { url, live: true, fragments: [{ encrypted: false }], encryptedFragments: [], m3u8 };
+    levels = [{ attrs: {}, _attrs: [{}], details: this.latestLevelDetails }];
+    currentLevel = 0;
+    audioTracks = [];
+    on(event, handler) { this.handlers.set(event, [...(this.handlers.get(event) ?? []), handler]); }
+    emit(event, data) { for (const handler of this.handlers.get(event) ?? []) handler(event, data); }
+    loadSource(address) { this.url = address; }
+    attachMedia(video) {
+      engine = this;
+      this.media = video;
+      video.src = video.currentSrc = "blob:https://media.invalid/source";
+      this.emit("master", { url, levels: this.levels, iframeVariants: [], sessionKeys: null,
+        networkDetails: { responseURL: url, responseText: m3u8, getResponseHeader: () => null } });
+    }
+    destroy() {}
+  };
+  for (const event of ["level", "fragment"]) {
+    await ui.player.play(url, "Channel", {
+      live: true, liveChannel: () => undefined, viewerSelectedSource: true, receiverEligible: () => true,
+      item: { id: "news", type: "tv", name: "Channel", resumeId: "news" },
+      liveRecording: { station: "station." + "a".repeat(64), owner: { current: () => true },
+        current: () => true, programmes: () => [] },
+      continuity: { current: () => true, automatic: () => true, minimumHeight: null, minimumFloor: 0,
+        choose() {}, measured() {}, audioChanged() {} },
+    });
+    const video = ui.video();
+    Object.assign(video, { duration: Infinity, currentTime: 30, mediaKeys: null, srcObject: null });
+    video.dispatchEvent(new FakeEvent("loadedmetadata"));
+    await video.play();
+    video.dispatchEvent(new FakeEvent("playing"));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.ok(ui.open().querySelector(selector), "clear rendition can be selected");
+    ui.closeMenu();
+    engine.emit(event, { networkDetails: { responseURL: url,
+      getResponseHeader: key => key === "X-Allow-Recording" ? "false" : null } });
+    assert.equal(!!ui.open().querySelector(selector), false, event);
+    assert.equal(video.paused, false, "ordinary playback continues");
+  }
+});

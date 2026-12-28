@@ -670,6 +670,8 @@ struct iOSDetailView: View {
     @State private var quickWatchRouteGeneration = 0
     @State private var trackerPlaybackTask: Task<Void, Never>?
     @State private var moviePlaybackMessage: String?
+    @State private var cinemaIntro: CinemaIntroSession?
+    @FocusState private var movieWatchFocused: Bool
     @State private var retryServerSelection: UUID?
     @StateObject private var movieFiles = MovieFileChooser()
     /// The TorBox waits this page began for tapped NZB rows; leaving the page stops them and keeps the jobs.
@@ -1323,6 +1325,7 @@ struct iOSDetailView: View {
 
     var body: some View {
         detailLifecycle
+        .cinemaIntroCover($cinemaIntro, routeID: metaRequestID)
         .recommendationNotice($recommendationNotice)
         .movieFileDialog(movieFiles)
         .alert("Playback", isPresented: Binding(
@@ -2880,6 +2883,8 @@ struct iOSDetailView: View {
             // Width-capped per platform (heroCtaMaxWidth) so it doesn't span the whole Mac window (#6).
             heroPrimaryRow {
                 Button {
+                    guard cinemaIntro == nil else { return }
+                    if let displayedBest, presentCinemaIntro(displayedBest, early: earlyWatch) { return }
                     if let earlyWatch, let displayedBest {
                         watchEarlyMovie(displayedBest, offer: earlyWatch)
                     } else if sourceList.isSettled {
@@ -2911,6 +2916,7 @@ struct iOSDetailView: View {
                     }
                 }
                 .buttonStyle(HeroPlayButtonStyle())
+                .focused($movieWatchFocused)
                 .disabled(!primaryReady || preparing)
                 .opacity(primaryReady || movieLoadingSources || preparing ? 1 : 0.55)
             }
@@ -3704,6 +3710,40 @@ struct iOSDetailView: View {
             initialResumeSeconds == nil && initialTraktNextEpisodeOffer == nil && initialContinueWatchingIntent == nil &&
             !WatchPartyLobby.shared.isPartyPage(watchPartyPage) && movieResumeSeconds == nil &&
             sourceList.watchCanSkipRenewal(for: moviePlaybackMeta.libraryId)
+    }
+
+    /// Only the ordinary movie Watch button can insert an intro. Keep the two Watch
+    /// admissions distinct so the early direct link can never turn into a different pick.
+    private func presentCinemaIntro(_ stream: CoreStream, early: SourceListModel.EarlyWatch?) -> Bool {
+        guard !preparing, presentation == nil, CinemaIntroSession.optedIn else { return false }
+        let entry = CinemaIntro.Entry(titleID: metaRequestID,
+            offset: core.engineResumeSeconds(for: moviePlaybackMeta) ?? profiles.resumeOffset(for: moviePlaybackMeta),
+            resume: initialResumeSeconds != nil || initialContinueWatchingIntent != nil ||
+                initialTraktSessionID != nil || initialTraktNextEpisodeOffer != nil,
+            episode: isEpisodic || effectiveType != "movie" || liveChannelPage != nil,
+            automatic: autoPlayOnAppear || randomPickPlayIntent != nil,
+            linked: initialResumeFromLink || linkEpisode != nil,
+            party: watchPartyPage != nil, queued: playbackQueueToken != nil,
+            playerOverride: launchEnginePreference != nil, otherPlayback: quickWatchTask != nil || downloadLaunchID != nil)
+        let scope = captureQuickWatchScope(titleType: "movie")
+        guard let session = CinemaIntroSession(entry: entry, source: stream, early: early, list: sourceList,
+            pin: sourcePin, rating: ratingsKey == currentRatingsRequest ? mdbRatings?.imdb : nil,
+            routeIsCurrent: {
+                quickWatchScopeIsCurrent(scope) && !preparing && launchEnginePreference == nil &&
+                    (core.engineResumeSeconds(for: moviePlaybackMeta) ?? profiles.resumeOffset(for: moviePlaybackMeta)) == 0
+            }, restoreFocus: { movieWatchFocused = true }, launch: { session in
+                Task { @MainActor in
+                    guard !Task.isCancelled, session.current, cinemaIntro == nil else { return }
+                    guard session.sourceIsCurrent(pin: sourcePin) else {
+                        moviePlaybackMessage = String(localized: "Sources changed. Press Watch again.")
+                        return
+                    }
+                    if let early = session.early { watchEarlyMovie(session.source, offer: early) }
+                    else { await playMovie(explicitSourceChoice: true) }
+                }
+            }) else { return false }
+        cinemaIntro = session
+        return true
     }
 
     private func watchEarlyMovie(_ displayedBest: CoreStream, offer: SourceListModel.EarlyWatch) {

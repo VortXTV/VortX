@@ -46,6 +46,11 @@ extension CoreBridge {
 }
 
 #if os(tvOS)
+struct TVTabStackAnchor: View {
+    let tab: Int
+    var body: some View { Color.clear }
+}
+
 let kPosterWidth: CGFloat = 200
 
 @propertyWrapper

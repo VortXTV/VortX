@@ -245,6 +245,7 @@ internal fun GuideOverlays(
                         onOpen(channel)
                     } else failed = true
                 }
+                LiveRecordGuideButton(tv, channel, programme, loader)
                 for (action in actions) Action(tv, action.label) { if (!action.action()) failed = true }
             }
         }

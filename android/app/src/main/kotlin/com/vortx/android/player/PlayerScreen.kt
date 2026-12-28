@@ -10,6 +10,7 @@ import android.app.Activity
 import com.vortx.android.engine.ArchiveReplayPolicy
 import com.vortx.android.iptv.LivePlayerChannels
 import com.vortx.android.ui.components.rememberLiveBackupAction
+import com.vortx.android.ui.components.rememberLiveRecording
 import com.vortx.android.iptv.isGuideChannel
 import android.content.ActivityNotFoundException
 import android.content.ComponentCallbacks2
@@ -4450,6 +4451,11 @@ fun PlayerScreen(
                 else -> null
             },
             onLiveRestart = restartLive,
+            onLiveRecording = rememberLiveRecording(liveChannels, currentPlayable, liveEngine, isTvPlayer,
+                ::userSetPlaying, ::seekLocalTo) {
+                localPlayback && evidenceActive() && !castManager.state.value.isConnected &&
+                    sourceSwitchCoordinator.ownsOuterSession(outerPlaybackSessionId) && sourceSwitchState.playable === currentPlayable
+            },
             // Failure offers the same explicit alternatives. Never treat a failed decoder as
             // playback evidence, or let its action outlive an in-flight source replacement.
             onLiveBackup = rememberLiveBackupAction(liveChannels?.backups, isTvPlayer, canSwitch = {

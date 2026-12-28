@@ -1,5 +1,8 @@
 import { hasArchive, displayStream } from "./archiveSource";
 import { AddonHttpError, healthGeneration, measureService } from "./serviceHealth";
+import { isLiveType, recordingDenied, recordingHeaders, recordingMetadataDenied, refuseRecording } from "./liveGuide";
+import { wallHeaders } from "./liveMultiviewPolicy";
+import { readStrictJson } from "./themeJson";
 import { castEvidence } from "./castMatches";
 import { familySource, recommendationFacts, recommendationIndex } from "./familyPicker";
 import type {
@@ -58,13 +61,17 @@ function providerIssue(error: unknown): string {
 
 interface ResourceRead {
   privateCatalog?: boolean;
+  /** Validate response-wide rights and limits before the display projection loses them. */
+  observeHeaders?: (headers: Headers) => void;
+  acceptResponse?: (data: unknown, headers: Headers, strict: boolean) => boolean;
   focusedTitle?: boolean;
   refind?: boolean;
   foreground?: boolean;
   signal?: AbortSignal;
 }
 
-async function resourceJson<T>(url: string, current: () => boolean, read?: ResourceRead, until?: number, generation?: symbol): Promise<T> {
+async function resourceJson<T>(url: string, current: () => boolean, read?: ResourceRead, until?: number, generation?: symbol,
+  observe?: (headers: Headers, redirected: boolean) => void, inspect?: (strict: boolean, data: T) => void): Promise<T> {
   if (read?.signal?.aborted) throw new ProviderError("Request cancelled");
   const controller = new AbortController();
   // A resumed promise can run ahead of its overdue timer on a busy browser event loop.
@@ -115,20 +122,32 @@ async function resourceJson<T>(url: string, current: () => boolean, read?: Resou
     });
     check();
     responseStatus = response.status;
+    observe?.(response.headers, response.redirected);
     if (read?.privateCatalog && response.redirected) throw new ProviderError("Unexpected catalogue redirect");
-    if (!response.ok) throw new ProviderError(`HTTP ${response.status}`);
+    if (read?.acceptResponse && response.url !== new URL(url).href) throw new ProviderError("Unsupported response");
+    read?.observeHeaders?.(response.headers);
+    // Even a failed live response can withdraw a provider limit. Never display its contents.
+    if (!response.ok && !read?.acceptResponse && !inspect) throw new ProviderError(`HTTP ${response.status}`);
     if (response.status === 206 || response.headers.has("content-range")) throw new ProviderError("Incomplete response");
     if (!response.body?.getReader) throw new ProviderError("Invalid response");
     const bytes = await readCappedBytes(response, read?.focusedTitle ? FOCUS_BYTES : RESOURCE_BYTES, controller.signal);
     if (!bytes) throw new ProviderError("Response too large");
     check();
-    let result: T;
+    let result: T, text: string;
     try {
-      result = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+      text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+      result = JSON.parse(text);
     } catch {
       throw new ProviderError("Invalid response");
     }
     if (expired()) throw timeoutIssue();
+    if (read?.acceptResponse || inspect) {
+      check();
+      const strict = readStrictJson(text, 12) !== undefined;
+      inspect?.(strict, result);
+      if (read?.acceptResponse && !read.acceptResponse(result, response.headers, strict)) throw new ProviderError("Unsupported response");
+    }
+    if (!response.ok) throw new ProviderError(`HTTP ${response.status}`);
     health?.finish(response.status);
     return result;
   } catch (error) {
@@ -164,7 +183,7 @@ function addonBaseDir(transportUrl: string): string {
 
 /** A bounded fetch + JSON parse. Throws on non-2xx or timeout so callers can fall back per add-on. */
 async function fetchJson<T>(url: string, generation?: symbol, controller = new AbortController(),
-  read: (text: string) => T = JSON.parse,
+  read: (text: string, headers: Headers, redirected: boolean) => T = text => JSON.parse(text),
   options?: Pick<RequestInit, "redirect" | "credentials" | "referrerPolicy">,
   reportable?: () => boolean): Promise<T> {
   const health = measureService("addons", generation);
@@ -183,7 +202,7 @@ async function fetchJson<T>(url: string, generation?: symbol, controller = new A
     if (!res.ok) throw new AddonHttpError(res.status);
     const text = await readProviderText(res, controller.signal);
     try {
-      const result = read(text);
+      const result = read(text, res.headers, res.redirected);
       if (!controller.signal.aborted) health?.finish(res.status, reportable);
       return result;
     } catch { throw new Error("Invalid add-on response"); }
@@ -241,7 +260,8 @@ function communityTransport(raw: unknown): URL | null {
   } catch { return null; }
 }
 
-async function boundedJson(url: string, maxBytes: number, signal: AbortSignal): Promise<unknown> {
+async function boundedJson(url: string, maxBytes: number, signal: AbortSignal,
+  read: (text: string, headers: Headers, redirected: boolean) => unknown = text => JSON.parse(text)): Promise<unknown> {
   const request = new AbortController();
   const abort = () => request.abort();
   if (signal.aborted) throw new Error("Cancelled");
@@ -255,7 +275,7 @@ async function boundedJson(url: string, maxBytes: number, signal: AbortSignal): 
     if (!response.ok || response.redirected || !response.body?.getReader) throw new Error("Unavailable");
     const bytes = await readCappedBytes(response, maxBytes, request.signal);
     if (!bytes || request.signal.aborted) throw new Error("Unavailable");
-    return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+    return read(new TextDecoder("utf-8", { fatal: true }).decode(bytes), response.headers, response.redirected);
   } finally {
     clearTimeout(timer);
     signal.removeEventListener("abort", abort);
@@ -280,14 +300,32 @@ export async function communityListings(signal: AbortSignal): Promise<CommunityL
   return rows;
 }
 
+// Keep only the derived limits for this exact load. Never persist response headers in an add-on or account.
+const manifestPolicies = new WeakMap<AddonManifest, { wall: number; noRecording: boolean }>();
+export const manifestRecordingDenied = (manifest: AddonManifest) => manifestPolicies.get(manifest)?.noRecording ?? false;
+export const manifestWallLimit = (manifest: AddonManifest) => manifestPolicies.get(manifest)?.wall ?? 4;
+
+function readManifest(text: string, headers: Headers, redirected: boolean): AddonManifest {
+  const manifest = JSON.parse(text) as AddonManifest;
+  if (Array.isArray(manifest?.catalogs) && manifest.catalogs.some(def => typeof def?.type === "string" && isLiveType(def.type))) {
+    const strict = !redirected && readStrictJson(text, 12) !== undefined;
+    const policy = wallHeaders(headers);
+    manifestPolicies.set(manifest, {
+      wall: strict && policy.allowed ? policy.capacity : 0,
+      noRecording: !strict || !recordingHeaders(key => headers.get(key)),
+    });
+  }
+  return manifest;
+}
+
 /** Load an add-on's manifest from its transport URL, returning the installable Addon record. The returned
  *  transportUrl is the normalized (https) form, so callers persist exactly what was loaded. */
 export async function loadAddon(transportUrl: string, review?: CommunityReview): Promise<Addon> {
   const url = normalizeAddonUrl(transportUrl);
   if (review && communityTransport(transportUrl)?.href !== url) throw new Error("Unavailable");
   const manifest = review
-    ? await boundedJson(url, 512 * 1024, review.signal) as AddonManifest
-    : await fetchJson<AddonManifest>(url);
+    ? await boundedJson(url, 512 * 1024, review.signal, readManifest) as AddonManifest
+    : await fetchJson<AddonManifest>(url, undefined, undefined, readManifest);
   // Validate every known shape consumed by catalog/resource UI before installation. Public
   // manifests may omit version; supply that default only to the native shape validator, while
   // retaining the original document and all unknown extensions unchanged for callers.
@@ -459,7 +497,7 @@ function catalogCards(list: unknown): MetaItem[] {
 /** A provider cursor belongs to one catalogue selection, including its query. The protocol counts
  * raw entries, while end detection counts distinct typed titles, before any local visibility filter. */
 export function catalogPages(ref: CatalogRef, query?: string, options?: { genre?: string; privateCatalog?: boolean; include?: (card: MetaItem) => boolean; retainDuplicate?: (card: MetaItem) => boolean;
-  observePage?: (rows: readonly unknown[]) => void }) {
+  observePage?: (rows: readonly unknown[], envelope: unknown, headers: Headers, strict: boolean, redirected: boolean) => void }) {
   const { genre, retainDuplicate } = options ?? {};
   const { transportUrl, manifest: { id: manifestID } } = ref.addon;
   const { type, id } = ref.def;
@@ -482,14 +520,24 @@ export function catalogPages(ref: CatalogRef, query?: string, options?: { genre?
       if (query !== undefined) extra.search = query;
       if (genre !== undefined) extra.genre = genre;
       if (skip) extra.skip = skip;
+      const live = options?.observePage && isLiveType(type);
+      let headers: Headers | undefined, redirected = false, observed = false;
+      const observe = (strict: boolean, data: CatalogResponse) => {
+        if (!headers || observed || !current()) return;
+        observed = true;
+        const rows = Array.isArray(data?.metas) ? data.metas : [];
+        options?.observePage?.(rows, data, headers, strict, redirected);
+      };
       try {
         const url = catalogUrl(ref, Object.keys(extra).length ? extra : undefined);
-        const data = await resourceJson<CatalogResponse>(url, current, { signal, privateCatalog: query !== undefined || options?.privateCatalog });
+        const data = await resourceJson<CatalogResponse>(url, current, { signal, privateCatalog: query !== undefined || options?.privateCatalog },
+          undefined, undefined, options?.observePage ? (fields, moved) => { headers = fields; redirected = moved; } : undefined,
+          live ? observe : undefined);
         if (!current()) return null;
         if (!Array.isArray(data?.metas)) throw new ProviderError("Invalid catalogue");
         const cards = catalogCards(data.metas);
         // Even a malformed repeat with no display name can withdraw a previously accepted card.
-        options?.observePage?.(data.metas);
+        if (!live) observe(true, data);
         if (data.metas.length && !cards.length) throw new ProviderError("Invalid catalogue");
         const fresh = distinctTitles(cards, seen);
         issue = "";
@@ -505,6 +553,8 @@ export function catalogPages(ref: CatalogRef, query?: string, options?: { genre?
         return cards.filter(card => added.has(card) || retainDuplicate(card));
       } catch (error) {
         if (!current()) return null;
+        // A later page with no readable body may still carry a header veto.
+        if (live) observe(true, {});
         issue = providerIssue(error);
         return [];
       } finally { loading = false; }
@@ -701,14 +751,29 @@ interface DetailRequest extends MetadataRead {
   remaining?(addons: Addon[]): void;
 }
 
+// Duplicate resource declarations cannot hide a refusal behind an earlier permissive entry.
+export function recordingInstallationDenied(addon: Addon, type: string, id: string, catalog?: AddonCatalogDef): boolean {
+  const { manifest } = addon;
+  if (recordingDenied(addon) || manifestRecordingDenied(manifest) || recordingDenied(manifest)) return true;
+  return !!manifest.resources?.some(resource => {
+    if (typeof resource === "string") return false;
+    const listing = resource.name === "catalog" && catalog;
+    if (!listing && resource.name !== "meta" && resource.name !== "stream") return false;
+    if (resource.types?.length && !resource.types.includes(listing ? listing.type : type)) return false;
+    if (resource.idPrefixes?.length && !resource.idPrefixes.some(prefix => (listing ? listing.id : id).startsWith(prefix))) return false;
+    return recordingDenied(resource);
+  });
+}
+
 interface MetadataFlight {
+  recordingBlocked?: boolean;
   owner?: (transport: string) => boolean;
   controller: AbortController;
   waiting: Map<(text: string | null) => void, () => boolean>;
 }
 const metadataFlights = new Map<string, MetadataFlight>();
 
-function startMetadata(key: string, url: string, owner: MetadataRead["owner"], generation: symbol): MetadataFlight {
+function startMetadata(key: string, url: string, owner: MetadataRead["owner"], generation: symbol, live: boolean): MetadataFlight {
   const controller = new AbortController();
   const flight: MetadataFlight = { controller, owner, waiting: new Map() };
   if (owner) metadataFlights.set(key, flight);
@@ -719,7 +784,10 @@ function startMetadata(key: string, url: string, owner: MetadataRead["owner"], g
   };
   // Retire waiters even when a transport ignores abort. Their grant decides whether to fall back.
   controller.signal.addEventListener("abort", () => finish(null), { once: true });
-  void fetchJson<string>(url, generation, controller, text => text, {
+  void fetchJson<string>(url, generation, controller, (text, headers, redirected) => {
+    flight.recordingBlocked = live && recordingMetadataDenied(text, headers, redirected);
+    return text;
+  }, {
     redirect: "error", credentials: "omit", referrerPolicy: "no-referrer",
   }, () => [...flight.waiting.values()].some(active => active())).then(finish, () => finish(null));
   return flight;
@@ -728,7 +796,14 @@ function startMetadata(key: string, url: string, owner: MetadataRead["owner"], g
 /** Only the pending response text is shared. Each consumer parses its own tree, validates the
  *  title and walks its own remaining providers. No response, failure or address is persisted. */
 async function readMetadata(addon: Addon, url: string, type: string, id: string, generation: symbol, request?: DetailRequest) {
-  if (!request) return fetchJson<MetaResponse>(url, generation);
+  const live = isLiveType(type);
+  function parse(text: string, blocked: boolean) {
+    const data = JSON.parse(text) as MetaResponse;
+    if (blocked && data && typeof data === "object") refuseRecording(data);
+    return data;
+  }
+  if (!request) return fetchJson<MetaResponse>(url, generation, undefined, (text, headers, redirected) =>
+    parse(text, live && recordingMetadataDenied(text, headers, redirected)));
   const { transportUrl, manifest } = addon;
   const key = JSON.stringify([transportUrl, manifest.id, manifest.version, type, id, globalThis.navigator?.languages]);
   const pending = request.owner && metadataFlights.get(key);
@@ -739,7 +814,7 @@ async function readMetadata(addon: Addon, url: string, type: string, id: string,
     if (!availableReaders || transportUrl !== CINEMETA_URL || !request.owner?.(transportUrl)) return null;
     return resourceJson<MetaResponse>(url, request.current, { signal: request.signal, privateCatalog: true, focusedTitle: true }, undefined, generation);
   }
-  const flight = pending && !pending.controller.signal.aborted ? pending : startMetadata(key, url, request.owner, generation);
+  const flight = pending && !pending.controller.signal.aborted ? pending : startMetadata(key, url, request.owner, generation, live);
   const { signal } = request;
   const text = await new Promise<string | null>(resolve => {
     function done(value: string | null) {
@@ -759,7 +834,7 @@ async function readMetadata(addon: Addon, url: string, type: string, id: string,
     else signal?.addEventListener("abort", cancel, { once: true });
   });
   if (request.focused && text && (text.length > FOCUS_BYTES || new TextEncoder().encode(text).length > FOCUS_BYTES)) return null;
-  return text === null ? null : JSON.parse(text) as MetaResponse;
+  return text === null ? null : parse(text, !!flight.recordingBlocked);
 }
 
 const creditFields = ["cast", "actors", "actor", "director", "directors", "writer", "writers"];
@@ -848,10 +923,11 @@ export async function fetchMeta(addons: Addon[], type: string, id: string, detai
       const data = await readMetadata(addon, url, type, id, generation, detail);
       if (!current()) return null;
       if (!data?.meta) continue;
-      if (!detail) return data.meta;
-      const meta = detailMeta(data.meta, type, id, addon);
+      const meta = detail ? detailMeta(data.meta, type, id, addon) : data.meta;
       if (!meta) continue;
-      if (type === "series") detail.remaining?.(candidates.slice(index + 1));
+      if (isLiveType(type) && typeof meta === "object" &&
+          (recordingDenied(data) || recordingDenied(data.meta) || recordingInstallationDenied(addon, type, id))) refuseRecording(meta);
+      if (type === "series") detail?.remaining?.(candidates.slice(index + 1));
       return meta;
     } catch {
       // Try the next add-on that claims to serve this meta.
@@ -867,6 +943,7 @@ export interface StreamGroup {
   addonName: string;
   transportUrl: string;
   streams: Stream[];
+  recordingBlocked?: true;
   /** A short, safe explanation for an empty group. Raw provider data never goes in this field. */
   issue?: string;
 }
@@ -910,6 +987,15 @@ export async function fetchStreams(addons: Addon[], type: string, id: string,
     candidates.push({ addon, requestID });
   }
   const generation = healthGeneration("addons");
+  // A malformed or protected duplicate may disappear from the display projection. Keep
+  // its refusal for the same media path across this listing, including URL aliases.
+  // Mark matching rows before any onGroup callback, even if a later provider returns
+  // a veto without a usable display row or the viewer stops waiting for the others.
+  const recordingRows = new Map<string, Stream[] | false>();
+  const mediaPath = (raw: string) => {
+    try { const url = new URL(raw); return url.origin + decodeURIComponent(url.pathname); }
+    catch { return raw; }
+  };
   let pending = candidates.length;
   const read = async ({ addon, requestID }: typeof candidates[number]): Promise<StreamGroup | null> => {
     const { transportUrl, manifest: { name: addonName } } = addon;
@@ -920,17 +1006,40 @@ export async function fetchStreams(addons: Addon[], type: string, id: string,
     try {
       const url = (video: string) => `${addonBaseDir(transportUrl)}/stream/${encodeURIComponent(type)}/${encodeId(video)}.json`;
       const deadline = requestID === id ? undefined : performance.now() + REQUEST_TIMEOUT_MS;
-      let data = await resourceJson<StreamResponse>(url(requestID), active, listing, deadline, generation);
+      let blocked = false;
+      const observe = isLiveType(type) ? (headers: Headers, redirected: boolean) => {
+        blocked ||= redirected || !recordingHeaders(key => headers.get(key));
+      } : undefined;
+      const inspect = observe ? (strict: boolean) => { blocked ||= !strict; } : undefined;
+      let data = await resourceJson<StreamResponse>(url(requestID), active, listing, deadline, generation, observe, inspect);
       // Some installations advertise both IDs but only populate the catalog one.
       if (requestID !== id && Array.isArray(data?.streams) && !data.streams.length && active() &&
           supportsResource(addon, "stream", type, id)) {
         recovering = true;
-        data = await resourceJson<StreamResponse>(url(id), active, listing, deadline, generation);
+        data = await resourceJson<StreamResponse>(url(id), active, listing, deadline, generation, observe, inspect);
       }
       if (!Array.isArray(data?.streams)) throw new ProviderError("Invalid response");
+      if (observe) {
+        blocked ||= recordingDenied(data) || recordingInstallationDenied(addon, type, id);
+        for (const row of data.streams) if (typeof row?.url === "string" &&
+            (blocked || !isStreamRow(row) || hasArchive(row) || recordingDenied(row))) {
+          const key = mediaPath(row.url);
+          const earlier = recordingRows.get(key);
+          if (earlier) earlier.forEach(refuseRecording);
+          recordingRows.set(key, false);
+        }
+      }
       const streams = data.streams.map(displayStream).filter(isStreamRow);
       if (!streams.length) throw new ProviderError(data.streams.length ? "Invalid sources" : "No sources");
+      if (observe) for (const row of streams) if (row.url) {
+        const key = mediaPath(row.url);
+        const previous = recordingRows.get(key);
+        if (previous === false) refuseRecording(row);
+        else if (previous) previous.push(row);
+        else recordingRows.set(key, [row]);
+      }
       group = { addonName, transportUrl, streams };
+      if (blocked) group.recordingBlocked = true;
     } catch (error) {
       return listing && active() ? { addonName, transportUrl, streams: [], issue: providerIssue(error) } : null;
     } finally {

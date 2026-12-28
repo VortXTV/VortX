@@ -182,5 +182,12 @@ export function detailAdvisories(meta: MetaItem, allowed: () => boolean) {
       return dismiss;
     };
   }
-  return { observeEpisodes, paint, start, retire, verify };
+  // Even an explicit reveal on Detail never authorises revealing a spoiler during the intro.
+  function cinemaGuidance() {
+    if (type !== "movie" || !usable(null) || !prefs.choices.seconds) return;
+    const { guides, hidden } = prefs.choices;
+    const { lines } = summary(guides[identity(null)] ?? [], title, hidden, false);
+    return lines.find(line => line.startsWith("Selected metadata"));
+  }
+  return { observeEpisodes, paint, start, retire, verify, cinemaGuidance };
 }

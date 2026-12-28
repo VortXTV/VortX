@@ -465,6 +465,12 @@ export function nativePlaybackOwned(): boolean {
   return nativePlaybackActive() || pendingGeneration !== null && pendingGeneration === requestedGeneration;
 }
 
+/** A deferred Watch must not replace a newer native request, even one already stopped. */
+export function captureIdlePlayback(): () => boolean {
+  const generation = requestedGeneration, bridge = tauriInvoke(), owner = currentServer();
+  return () => generation === requestedGeneration && bridge === tauriInvoke() && owner === currentServer() && !nativePlaybackOwned();
+}
+
 /** Play a torrent stream in native mpv, optionally resuming at `startSeconds`. Resolves true once mpv owns
  *  playback, false when this request was superseded or the source cannot be played natively. */
 export function playTorrent(stream: Stream, startSeconds = 0, item?: TorrentItem, checked?: CheckedTorrentFile,

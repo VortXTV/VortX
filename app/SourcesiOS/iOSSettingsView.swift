@@ -1006,6 +1006,7 @@ struct iOSSettingsView: View {
             if let timing = IntroPromptControl(core: core) {
                 timing.id(profiles.activeID)
             }
+            CinemaIntroSettings()
             Picker("Skip timestamps source", selection: $skipProvider) {
                 Text("TheIntroDB").tag("theintrodb")
                 Text("SkipDB").tag("skipdb")

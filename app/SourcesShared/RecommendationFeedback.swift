@@ -10,6 +10,7 @@ import Foundation
     private static let prefix = "vortx.local.hiddenRecommendations.v1."
     private static let drawPrefix = "vortx.local.discoverDraws.v1."
     private static let postPlayPrefix = "vortx.local.postPlay.v1."
+    private static let introPrefix = "vortx.local.cinemaIntro.v1."
 
     struct Viewer: Equatable {
         let target: PlaybackMutationTarget
@@ -91,6 +92,7 @@ import Foundation
         if key.hasPrefix(postPlayPrefix) { return UUID(uuidString: String(key.dropFirst(postPlayPrefix.count))) }
         if key.hasPrefix(drawPrefix) { prefix = drawPrefix }
         else if key.hasPrefix(readingPrefix) { prefix = readingPrefix }
+        else if key.hasPrefix(introPrefix) { prefix = introPrefix }
         else if key.hasPrefix(agenda), key.hasSuffix(".agenda") { prefix = agenda }
         else { return nil }
         let fields = key.dropFirst(prefix.count).split(separator: ".", maxSplits: 1)
@@ -101,6 +103,9 @@ import Foundation
     func removeDeleted(_ deleted: Set<String>) {
         let ids = Set(deleted.compactMap(UUID.init(uuidString:)))
         guard !ids.isEmpty else { return }
+        if defaults === UserDefaults.standard {
+            for id in ids { LiveRecordingStorage.retire(profileID: id) }
+        }
         if case .native(let active?)? = installation?.target, ids.contains(active.profileID) { retire() }
         let stale = defaults.dictionaryRepresentation().keys.filter { key in
             Self.auxiliaryProfile(key).map(ids.contains) ?? false
@@ -116,6 +121,7 @@ import Foundation
     func reconcile(retaining profiles: Set<UUID>) {
         guard profiles.isEmpty || profiles != roster else { return }
         MovieWatchCounts.shared.reconcile(retaining: profiles)
+        if defaults === UserDefaults.standard { LiveRecordingStorage.reconcile(retaining: profiles) }
         roster = profiles
         if case .native(let active?)? = installation?.target, !profiles.contains(active.profileID) { retire() }
         let live = Set(profiles.flatMap { [Self.prefix + $0.uuidString, Self.postPlayPrefix + $0.uuidString] })
@@ -151,10 +157,9 @@ import Foundation
         guard installation?.target != target || installation?.stamp != stamp else { return }
         MovieWatchCounts.shared.install(profileID: active.profileID, stamp: stamp)
         installation = (target, stamp, key)
-        let slot = Self.drawPrefix + active.profileID.uuidString + "."
-        let glossary = Self.readingPrefix + active.profileID.uuidString + "."
-        let replaced = defaults.dictionaryRepresentation().keys.filter {
-            ($0.hasPrefix(slot) && $0 != slot + stamp) || ($0.hasPrefix(glossary) && $0 != glossary + stamp)
+        let slots = [Self.drawPrefix, Self.introPrefix, Self.readingPrefix].map { $0 + active.profileID.uuidString + "." }
+        let replaced = defaults.dictionaryRepresentation().keys.filter { key in
+            slots.contains { key.hasPrefix($0) && key != $0 + stamp }
         }
         if !replaced.isEmpty {
             VortXSyncManager.suppressHousekeeping { [defaults] in

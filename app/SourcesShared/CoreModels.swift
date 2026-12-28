@@ -419,6 +419,135 @@ struct CoreMeta: Decodable, Identifiable, Sendable {
     var previewPrivate, previewIsPrivate, previewLive: PreviewFact<Bool>?
     var previewVisible, previewAvailable, previewRegionAvailable, previewAvailableInRegion: PreviewFact<Bool>?
     var previewAllowedRegions, previewAvailableRegions, previewBlockedRegions: PreviewFact<[String]>?
+    var recordable, allowRecording, allowMultiview, drm, isDrm, encrypted, protected: PreviewFact<Bool>?
+
+    var canPlay, allowPlayback, canRecord, recordingAllowed, allowTimeShift, allowTimeshift, noRecord, noRecording: PreviewFact<Bool>?
+
+    /// Keep only counts and denials, never an account dictionary or credentials.
+    /// Failed conversions reduce availability instead of invalidating a catalogue.
+    struct LiveAllowance: Decodable, Sendable {
+        struct Count: Decodable, Sendable {
+            let value: UInt16?
+            init(from decoder: Decoder) {
+                let field = try? decoder.singleValueContainer()
+                if let text = try? field?.decode(String.self) {
+                    value = text.utf8.count <= 5 && text.utf8.allSatisfy { (48...57).contains($0) } ? UInt16(text) : nil
+                } else {
+                    value = try? field?.decode(UInt16.self)
+                }
+            }
+        }
+
+        private var maximum: UInt16?
+        private var used: UInt16 = 0
+        private var playbackDenied = false
+        private var recordingDenied = false
+        private var multiviewDenied = false
+        var remaining: Int? { maximum.map { max(0, Int($0) - Int(used)) } ?? (used > 0 ? 0 : nil) }
+
+        init() {}
+        func permits(recording: Bool) -> Bool {
+            !playbackDenied && !(recording ? recordingDenied : multiviewDenied)
+        }
+        mutating func restrict(to value: Int) {
+            maximum = min(maximum ?? .max, UInt16(exactly: value) ?? 0)
+        }
+        mutating func observe(active: Int) { used = max(used, UInt16(clamping: active)) }
+        mutating func merge(_ other: Self?) {
+            guard let other else { return }
+            if let maximum = other.maximum { restrict(to: Int(maximum)) }
+            used = max(used, other.used)
+            playbackDenied = playbackDenied || other.playbackDenied
+            recordingDenied = recordingDenied || other.recordingDenied
+            multiviewDenied = multiviewDenied || other.multiviewDenied
+        }
+
+        mutating func combine(_ limits: [Count?], _ active: [Count?]) {
+            for case let field? in limits { restrict(to: Int(field.value ?? 0)) }
+            for case let field? in active {
+                guard let count = field.value else { restrict(to: 0); return }
+                observe(active: Int(count))
+            }
+        }
+
+        private enum Key: String, CodingKey {
+            case maxConnections, max_connections, maxStreams, max_streams, maxConcurrentStreams
+            case max_concurrent_streams, connectionLimit, streamLimit, concurrentStreams
+            case active_cons, activeConnections, active_connections, activeStreams, active_streams
+            case user_info, userInfo, behaviorHints, manifest, catalogs, resources, rights, permissions
+            case canPlay, allowPlayback, allowMultiview, recordable, allowRecording, canRecord, recordingAllowed
+            case allowTimeShift, allowTimeshift, noRecord, noRecording, drm, isDrm, encrypted, protected, blocked, restricted
+            case isRestricted, geoBlocked, regionBlocked, hidden, isHidden, isPrivate, `private`, visible
+            case available, availableInRegion, regionAvailable, upcoming, unreleased, isReleased
+        }
+
+        init(from decoder: Decoder) {
+            self.init()
+            read(decoder, depth: 0)
+        }
+
+        /// A bare resource name has no additional policy. Metadata and movie-only
+        /// resources must not change the budget of a linear stream.
+        private enum ResourceKey: CodingKey { case name, types }
+
+        private static func isStreamResource(_ decoder: Decoder) -> Bool {
+            guard let resource = try? decoder.container(keyedBy: ResourceKey.self),
+                  (try? resource.decode(String.self, forKey: .name)) == "stream" else { return false }
+            guard let types = try? resource.decode([String].self, forKey: .types) else { return true }
+            return types.contains { ["tv", "channel", "channels", "live", "linear", "iptv"].contains($0.lowercased()) }
+        }
+
+        private mutating func read(_ decoder: Decoder, depth: Int) {
+            guard depth < 6, let fields = try? decoder.container(keyedBy: Key.self) else { restrict(to: 0); return }
+            for key in fields.allKeys {
+                switch key {
+                case .user_info, .userInfo, .behaviorHints, .manifest, .rights, .permissions:
+                    if (try? fields.decodeNil(forKey: key)) == true { continue }
+                    guard let nested = try? fields.superDecoder(forKey: key) else { restrict(to: 0); continue }
+                    read(nested, depth: depth + 1)
+                case .catalogs, .resources:
+                    if (try? fields.decodeNil(forKey: key)) == true { continue }
+                    guard var list = try? fields.nestedUnkeyedContainer(forKey: key) else { restrict(to: 0); continue }
+                    while !list.isAtEnd {
+                        guard let child = try? list.superDecoder() else { restrict(to: 0); return }
+                        if key == .resources && !Self.isStreamResource(child) { continue }
+                        read(child, depth: depth + 1)
+                    }
+                case .active_cons, .activeConnections, .active_connections, .activeStreams, .active_streams:
+                    guard let value = try? fields.decode(Count.self, forKey: key).value else { restrict(to: 0); continue }
+                    observe(active: Int(value))
+                case .canPlay, .allowPlayback, .visible, .available, .availableInRegion, .regionAvailable, .isReleased:
+                    if (try? fields.decode(Bool.self, forKey: key)) != true { playbackDenied = true }
+                case .drm, .isDrm, .encrypted, .protected, .blocked, .restricted, .isRestricted, .geoBlocked,
+                     .regionBlocked, .hidden, .isHidden, .isPrivate, .private, .upcoming, .unreleased:
+                    if (try? fields.decode(Bool.self, forKey: key)) != false { playbackDenied = true }
+                case .allowMultiview:
+                    if (try? fields.decode(Bool.self, forKey: key)) != true { multiviewDenied = true }
+                case .allowRecording, .recordable, .canRecord, .allowTimeShift, .allowTimeshift, .recordingAllowed:
+                    if (try? fields.decode(Bool.self, forKey: key)) != true { recordingDenied = true }
+                case .noRecord, .noRecording:
+                    if (try? fields.decode(Bool.self, forKey: key)) != false { recordingDenied = true }
+                default:
+                    restrict(to: Int((try? fields.decode(Count.self, forKey: key).value) ?? 0))
+                }
+            }
+        }
+    }
+    var maxConnections, max_connections, maxStreams, max_streams, maxConcurrentStreams: LiveAllowance.Count?
+    var max_concurrent_streams, connectionLimit, streamLimit, concurrentStreams: LiveAllowance.Count?
+    var active_cons, activeConnections, active_connections, activeStreams, active_streams: LiveAllowance.Count?
+    var user_info, userInfo, rights, permissions: LiveAllowance?
+    var liveAllowance: LiveAllowance {
+        var result = behaviorHints?.liveAllowance ?? LiveAllowance()
+        result.merge(user_info)
+        result.merge(userInfo)
+        result.merge(rights)
+        result.merge(permissions)
+        result.combine([maxConnections, max_connections, maxStreams, max_streams, maxConcurrentStreams,
+                        max_concurrent_streams, connectionLimit, streamLimit, concurrentStreams],
+                       [active_cons, activeConnections, active_connections, activeStreams, active_streams])
+        return result
+    }
 
     /// A sparse or malformed release field must never discard the rest of the catalogue.
     struct ReleaseStamp: Decodable, Sendable {
@@ -454,6 +583,8 @@ struct CoreMeta: Decodable, Identifiable, Sendable {
         let hasScheduledVideos: Bool?
         let indicatesLive: Bool
         let excludesGroupPicks: Bool
+        let deniesLiveType: Bool
+        let liveAllowance: LiveAllowance
         let futureOnly: Bool
         let certificates: [PreviewFact<String>]
         let releaseStamps: [ReleaseStamp]
@@ -474,6 +605,10 @@ struct CoreMeta: Decodable, Identifiable, Sendable {
         }
         init(from decoder: Decoder) {
             let hints = try? decoder.container(keyedBy: CodingKeys.self)
+            liveAllowance = LiveAllowance(from: decoder)
+            deniesLiveType = hints == nil || [CodingKeys.isLive, .live, .snakeLive].contains { key in
+                hints?.contains(key) == true && (try? hints?.decode(Bool.self, forKey: key)) != true
+            }
             hasScheduledVideos = try? hints?.decode(Bool.self, forKey: .hasScheduledVideos)
             indicatesLive = [CodingKeys.isLive, .live, .snakeLive].contains { key in
                 (try? hints?.decode(Bool.self, forKey: key)) == true
@@ -568,6 +703,11 @@ struct CoreMeta: Decodable, Identifiable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case id, type, name, poster, posterShape, logo, background, description, releaseInfo, links, channelNumber, behaviorHints
         case hasScheduledVideos, released, releaseDate
+        case recordable, allowRecording, allowMultiview, drm, isDrm, encrypted, protected
+        case maxConnections, max_connections, maxStreams, max_streams, maxConcurrentStreams
+        case max_concurrent_streams, connectionLimit, streamLimit, concurrentStreams
+        case active_cons, activeConnections, active_connections, activeStreams, active_streams, user_info, userInfo
+        case canPlay, allowPlayback, canRecord, recordingAllowed, allowTimeShift, allowTimeshift, noRecord, noRecording, rights, permissions
         case castRows = "cast", actors, actor
         case voteCount, votes, imdbVotes, status, seriesStatus, releaseStage
         case snakeLiveFlag = "is_live"
@@ -676,6 +816,7 @@ struct CoreDescriptor: Decodable, Identifiable, CustomStringConvertible, CustomD
     let manifest: CoreManifest
     let transportUrl: String
     let flags: CoreDescriptorFlags?
+    var liveAllowance: CoreMeta.LiveAllowance?
     var id: String { transportUrl }
     /// Default addons (Cinemeta, the local addon) the engine refuses to uninstall.
     var isProtected: Bool { flags?.protected ?? false }
@@ -727,6 +868,18 @@ struct CoreDescriptor: Decodable, Identifiable, CustomStringConvertible, CustomD
         if providesMeta { caps.append("Metadata") }
         if providesSubtitles { caps.append("Subtitles") }
         return caps.isEmpty ? "Add-on" : caps.joined(separator: " · ")
+    }
+}
+
+extension CoreDescriptor {
+    private enum Key: CodingKey { case manifest, transportUrl, flags }
+
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: Key.self)
+        manifest = try fields.decode(CoreManifest.self, forKey: .manifest)
+        transportUrl = try fields.decode(String.self, forKey: .transportUrl)
+        flags = try fields.decodeIfPresent(CoreDescriptorFlags.self, forKey: .flags)
+        liveAllowance = CoreMeta.LiveAllowance(from: decoder)
     }
 }
 

@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="live_wall_title">Мультиэкран</string>
+    <string name="live_wall_two">2 окна</string>
+    <string name="live_wall_four">4 окна</string>
+    <string name="live_wall_count">Потоки %1$d/%2$d</string>
+    <string name="live_wall_pick">Выбрать канал %1$d</string>
+    <string name="live_wall_picker">Смотреть в окне %1$d</string>
+    <string name="live_wall_play">Смотреть</string>
+    <string name="live_wall_explain">Выберите канал для просмотра. Для звука выберите окно с видео. Поддерживаются только открытые прямые эфиры HLS по HTTPS с видео MPEG-TS.</string>
+    <string name="live_wall_tuning">Подключение…</string>
+    <string name="live_wall_buffering">Буферизация…</string>
+    <string name="live_wall_playing">В эфире</string>
+    <string name="live_wall_failed">Недоступно</string>
+    <string name="live_wall_audio">Со звуком</string>
+    <string name="live_wall_silent">Без звука</string>
+    <string name="live_wall_mute">Выключить звук</string>
+    <string name="live_wall_unmute">Включить звук</string>
+    <string name="live_wall_swap">Поменять с первым</string>
+    <string name="live_wall_resize">Увеличить</string>
+    <string name="live_wall_equal">Поровну</string>
+    <string name="live_wall_fullscreen">Во весь экран</string>
+    <string name="live_wall_grid">К окнам</string>
+    <string name="live_wall_retry">Повторить</string>
+    <string name="live_wall_replace">Заменить</string>
+    <string name="live_wall_remove">Убрать</string>
+    <string name="live_wall_permission">Лимит потоков на этот сеанс</string>
+    <string name="live_wall_warning">Укажите только разрешённое провайдером число одновременных потоков. Каждый канал использует трафик и декодер. Лимит устройства — %1$d.</string>
+    <string name="live_wall_confirm">Подтвердить лимит %1$d</string>
+    <string name="live_wall_limit">Достигнут лимит сеанса. Уберите канал или увеличьте лимит.</string>
+    <string name="live_wall_provider">У провайдера более строгий лимит. Уберите канал и повторите попытку.</string>
+    <string name="live_wall_duplicate">Этот канал уже открыт.</string>
+    <string name="live_wall_occupied">Сначала уберите лишние каналы.</string>
+    <string name="live_wall_device">Нет свободного декодера. Уберите канал или откройте обычный плеер.</string>
+    <string name="live_wall_unavailable">Этот эфир недоступен в мультиэкране. Повторите попытку или откройте его в разделе ТВ.</string>
+    <string name="live_wall_empty">Нет подходящих каналов. Проверьте видимые каналы и включённые плейлисты HTTPS.</string>
+    <string name="live_wall_select">Выбрать это окно для звука</string>
+</resources>

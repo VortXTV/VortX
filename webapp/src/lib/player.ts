@@ -20,7 +20,7 @@ import type { SourceRowFacts } from "./streamRanking";
 import { mountedSkipTimeline, type CreditScenes, type SkipTimeline } from "./skip";
 import { mountControls, type PlayerController, type SkipSegment } from "./playerControls";
 import type { ControllerInputEvent } from "./gamepad";
-import { isLiveType, type LiveChannelLookup, type LiveGuideProgramme } from "./liveGuide";
+import { isLiveType, recordingHeaders, type LiveChannelLookup, type LiveGuideProgramme } from "./liveGuide";
 import type { SpeedMemory } from "./playbackSpeed";
 import type { TimingAction } from "./playerTiming";
 import { nativePlaybackOwned } from "./desktop";
@@ -93,6 +93,7 @@ export interface PlayOptions {
   /** Live or scheduled metadata can describe a finite window on a series or movie. */
   live?: boolean;
   liveChannel?: LiveChannelLookup;
+  liveRecording?: import("./liveRecorder").RecordingStation;
   liveAlternatives?: LiveChannelLookup["alternatives"];
   liveProgramme?: (url: string, now: number) => LiveGuideProgramme | null | undefined;
   subtitles?: Promise<SubtitleTrack[]>;
@@ -770,6 +771,9 @@ async function mountAndLoad(
     !!opts.receiverEligible?.(url) && (!file || file.current());
   const initialSource = sourceGen === initialSkipSource;
   let scenes: CreditScenes | undefined;
+  const recording = opts.liveRecording && initialSource && capture && playlist && opts.viewerSelectedSource &&
+    !opts.privatePlayback ? new AbortController() : undefined;
+  let recordingPicture = "";
   let timingPending = initialSource && opts.skipTimingPending === true;
   let protectedUntil = timingPending ? Infinity : 0;
   let maySkipScene: ((start: number, end: number) => boolean) | undefined;
@@ -844,6 +848,10 @@ async function mountAndLoad(
     autoSkipMemory: sessionAutoSkipMemory,
     speedMemory: sessionSpeed,
     live: opts.live || isLiveType(opts.item?.type),
+    liveRecording: liveStation && recording && opts.liveRecording ? { ...opts.liveRecording, url, signal: recording.signal,
+        current: () => ownsPlay() && !dismissLower && episodeAdvance !== "requested" &&
+          !!opts.receiverEligible?.(url) && !!opts.liveRecording?.current(),
+        clear: () => !!recordingPicture && recordingPicture === vid.src && clearPicture() } : undefined,
     liveProgramme: opts.liveProgramme && opts.live && item && isLiveType(item.type) && item.id === item.resumeId &&
       !opts.subtitleEpisode && !opts.onNextEpisode && opts.startSeconds === undefined && isHls(url) && /^https:\/\//i.test(url)
       ? now => !dismissLower && episodeAdvance !== "requested" && ownsPlay() &&
@@ -1357,6 +1365,25 @@ async function mountAndLoad(
         });
         instance.on(HlsCtor.Events.KEY_LOADING, deny);
       }
+      if (recording) {
+        // Record only the exact direct media playlist witnessed by the mounted
+        // browser player. The local replay loader has no network response.
+        instance.on(HlsCtor.Events.MANIFEST_LOADED, (_, data) => {
+          const request = data.networkDetails;
+          if (!request) return;
+          if (data.url === url && "responseURL" in request && request.responseURL === url &&
+              recordingHeaders(key => request.getResponseHeader(key)) && clearAnimationManifest(data))
+            recordingPicture = vid.src;
+          else recording.abort();
+        });
+        const checkRecording = (request: Response | XMLHttpRequest | null) => {
+          if (request && (!("getResponseHeader" in request) || !recordingHeaders(key => request.getResponseHeader(key))))
+            recording.abort();
+        };
+        instance.on(HlsCtor.Events.LEVEL_LOADED, (_, data) => checkRecording(data.networkDetails));
+        instance.on(HlsCtor.Events.FRAG_LOADED, (_, data) => checkRecording(data.networkDetails));
+        instance.on(HlsCtor.Events.KEY_LOADING, () => recording.abort());
+      }
       instance.loadSource(url);
       instance.attachMedia(vid);
       if (capture) attachedPicture = vid.src;
@@ -1369,6 +1396,7 @@ async function mountAndLoad(
       });
       instance.on(HlsCtor.Events.ERROR, (_evt: unknown, data: ErrorData) => {
         if (!data.fatal || failed || hls !== instance || !ownsPlay()) return;
+        recording?.abort();
         const choose = opts.badSourceAutoRetry?.() === false || (guard && (!guard.language || !playedHeight || !guard.automatic()));
         const network = data.type === mod.ErrorTypes.NETWORK_ERROR;
         const media = data.type === mod.ErrorTypes.MEDIA_ERROR;

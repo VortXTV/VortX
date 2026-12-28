@@ -170,6 +170,7 @@ enum SettingsBackup {
         "vortx.local.homeLayout.v1.",
         "vortx.local.playerShortcuts.v1.", // Physical inputs and bindings belong to this device.
         "vortx.local.movieWatchCounts.v1.",
+        "vortx.local.cinemaIntro.v1.",
         "vortx.local.seriesMixes.v1.",
         "vortx.streams.focusLookup.v1.",
         // Local viewer choices and recents. Legacy search keys carry no account identity.

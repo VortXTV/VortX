@@ -62,6 +62,7 @@ import com.vortx.android.player.MpvEngineFactory
 import com.vortx.android.player.PlayerEngineRouter
 import com.vortx.android.player.PlayerLaunchChoice
 import com.vortx.android.player.PlayerLaunchPolicy
+import com.vortx.android.preshow.rememberMovieWatch
 import com.vortx.android.catalog.CollectionClient
 import com.vortx.android.catalog.DiscoverRegion
 import com.vortx.android.catalog.FinancialsClient
@@ -203,6 +204,7 @@ fun TvDetailScreen(
     /** A VortX link opened this page: Watch takes focus once it is ready, unless the viewer has moved. */
     focusWatchWhenReady: Boolean = false,
     partyRoom: com.vortx.android.party.WatchPartyRoom? = null,
+    preshowRoute: () -> MetaItem? = { null },
     liveBackups: LiveBackupMenu? = null,
     onOpenCastMatch: ((MetaItem, () -> Boolean) -> Unit)? = null,
 ) {
@@ -350,6 +352,7 @@ fun TvDetailScreen(
                 partyRoom = partyRoom,
                 viewModel = viewModel,
                 detail = meta.data,
+                preshowRoute = preshowRoute,
                 onPrivatePlay = { onPlay(it, meta.data, launchEnginePreference) },
                 torBoxStatuses = torBoxStatuses,
                 streamsState = streamsState,
@@ -391,6 +394,7 @@ private fun TvDetailContent(
     partyRoom: com.vortx.android.party.WatchPartyRoom?,
     viewModel: DetailViewModel,
     detail: MetaDetail,
+    preshowRoute: () -> MetaItem?,
     onPrivatePlay: (Playable) -> Unit,
     torBoxStatuses: Map<String, TorBoxUsenetWaitBoard.Status>,
     streamsState: UiState<List<com.vortx.android.model.StreamGroup>>,
@@ -426,6 +430,9 @@ private fun TvDetailContent(
         if (action == TorBoxWaitAction.STOP_WAITING) viewModel.stopTorBoxWait(key) else viewModel.dismissTorBoxWait(key)
     }
     val playFocus = remember { FocusRequester() }
+    val advisoryViewer = com.vortx.android.advisories.rememberAdvisoryViewer()
+    val watch = rememberMovieWatch(viewModel, detail, preshowRoute, advisoryViewer, partyRoom,
+        launchEnginePreference, beginPlayback, playFocus, tv = true)
     val secondaryFocus = remember { FocusRequester() }
     val sourcesFocus = remember { FocusRequester() }
     val seriesAction = if (detail.type == MediaType.SERIES && !detail.hasEpisodeChoices && detail.videos.isNotEmpty()) {
@@ -682,7 +689,7 @@ private fun TvDetailContent(
                             else -> "Watch"
                         },
                         enabled = hasSources && !resolving,
-                        onClick = { beginPlayback { viewModel.playBest() } },
+                        onClick = watch,
                         focusRequester = playFocus,
                     )
                     heroDownload(
@@ -773,7 +780,7 @@ private fun TvDetailContent(
                     }
                     item(key = "content-advisories") {
                         com.vortx.android.advisories.AdvisoryControl(
-                            viewModel, detail, selectedEpisodeId, tv = true, manual = onQueueInteraction,
+                            viewModel, detail, selectedEpisodeId, tv = true, manual = onQueueInteraction, viewer = advisoryViewer,
                         )
                     }
                     if (partyRoom != null) item(key = "watch-party") { TvWatchPartyAction(partyRoom) }

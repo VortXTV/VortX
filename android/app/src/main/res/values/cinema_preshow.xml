@@ -1,0 +1,26 @@
+<resources>
+    <string name="preshow_title">Cinema pre-show</string>
+    <string name="preshow_enable">Before a movie</string>
+    <string name="preshow_detail">Show short, silent cards when you choose Watch. Skip at any time or go back to cancel.</string>
+    <string name="preshow_local">For this profile on this device. Resuming a movie always skips the pre-show.</string>
+    <string name="preshow_ratings">Ratings and advisories</string>
+    <string name="preshow_ratings_detail">Show available ratings and up to two spoiler-free warnings from your enabled advisory categories.</string>
+    <string name="preshow_facts">Film facts</string>
+    <string name="preshow_facts_detail">Show the release year and running time when known.</string>
+    <string name="preshow_trailer_option">Offer a trailer</string>
+    <string name="preshow_trailer_detail">Choose a silent preview of up to 15 seconds before the movie starts.</string>
+    <string name="preshow_choose">Choose at least one item to see a pre-show.</string>
+    <string name="preshow_save_error">Couldn’t save this change. Check your profile and try again.</string>
+    <string name="preshow_skip">Skip to movie</string>
+    <string name="preshow_trailer">Preview trailer</string>
+    <string name="preshow_preview">Silent trailer preview</string>
+    <string name="preshow_available">Trailer available</string>
+    <string name="preshow_cancel">Cancel</string>
+    <string name="preshow_starts">Movie starts automatically</string>
+    <string name="preshow_countdown">Movie starts in %1$ds</string>
+    <string name="preshow_certificate">Rated %1$s</string>
+    <string name="preshow_imdb">IMDb %1$s / 10</string>
+    <string name="preshow_release">Released in %1$s</string>
+    <string name="preshow_runtime">%1$d min</string>
+    <string name="preshow_changed">Playback changed. Choose Watch again.</string>
+</resources>

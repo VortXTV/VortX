@@ -101,6 +101,14 @@ class LivePlayerChannels internal constructor(
     internal fun canChooseBackup() = backups?.visit === visit && live.backupsCurrent(original, visit.owner) &&
         mounted() && visit.current() && backups.current()
 
+    internal fun recordingBoard() = live.stationBoard(visit.board.data, original, visit.owner, visit.current)
+
+    internal fun recordingViewerCurrent() = live.layoutCurrent(original, visit.owner)
+
+    internal fun recordingCurrent(playable: Playable) = mounted() && visit.current() &&
+        recordingViewerCurrent() && playable.privateSession == null &&
+        playable.playbackContext != null && playable.isGuideChannel(visit.item, visit.owner) && playable.providerIsCurrent()
+
     internal fun confirmPlayback(playable: Playable, state: PlayerState) {
         if (visit.recorded || !state.hasPlaybackReceipt() || !playable.isGuideChannel(visit.item, visit.owner) ||
             !live.isCurrent(original, visit.owner) || !mounted() ||

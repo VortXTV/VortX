@@ -45,7 +45,7 @@ enum DevicePlaybackMemory {
         SeriesSubtitleMemory.keyPrefix, SourceQuickFilterMemoryKeys.savedPrefix, DeviceAudioPresetSlot.audioPresetPrefix,
         "vortx.streams.shortlist.v1.",
         "vortx.streams.sourceLimits.patternSync.", "vortx.preferAddonSDH.",
-        "vortx.local.movieWatchCounts.v1.", "vortx.local.sceneCare.v1.", "vortx.local.readingGlossary.v1.",
+        "vortx.local.movieWatchCounts.v1.", "vortx.local.cinemaIntro.v1.", "vortx.local.sceneCare.v1.", "vortx.local.readingGlossary.v1.",
         "vortx.autoSkipIntro.", "vortx.autoSkipRecap.", "vortx.wholeEpisodes.",
         "vortx.local.hiddenRecommendations.v1.", "vortx.local.contentAdvisories.v1.", "vortx.local.discoverDraws.v1.",
         "vortx.local.postPlay.v1.",
@@ -70,7 +70,10 @@ enum DevicePlaybackMemory {
     /// never memory with no owner record, which it would take for memory from before the update and keep.
     static func purge(defaults: UserDefaults = .standard, recentPlayback: RecentPlayback = .shared) {
         defaults.set(unclaimedOwner, forKey: ownerKey)
-        if defaults === UserDefaults.standard { recentPlayback.retire() }
+        if defaults === UserDefaults.standard {
+            recentPlayback.retire()
+            LiveRecordingStorage.retire()
+        }
         remove(from: defaults) { key in
             deviceKeys.contains(key) || profileKeyPrefixes.contains { key.hasPrefix($0) }
         }
@@ -86,7 +89,10 @@ enum DevicePlaybackMemory {
     /// Forget the deleted profile's entries and the anonymous summary, which cannot identify its profile.
     /// A pending handoff applies only to the profile that started it and expires within a day, so it stays.
     static func purge(profileID: UUID, defaults: UserDefaults = .standard) {
-        if defaults === UserDefaults.standard { RecentPlayback.shared.retire() }
+        if defaults === UserDefaults.standard {
+            RecentPlayback.shared.retire()
+            LiveRecordingStorage.retire(profileID: profileID)
+        }
         let owned = profileKeyPrefixes.map { $0 + profileID.uuidString }
         remove(from: defaults) { key in owned.contains { key.hasPrefix($0) } }
     }
@@ -117,7 +123,10 @@ enum DevicePlaybackMemory {
     /// owner, so the caller does not reconcile on it. Returns whether the memory was forgotten.
     @discardableResult
     static func reconcile(savedAccountID: String?, defaults: UserDefaults = .standard) -> Bool {
-        if defaults === UserDefaults.standard { RecentPlayback.shared.removeExpired() }
+        if defaults === UserDefaults.standard {
+            RecentPlayback.shared.removeExpired()
+            LiveRecordingStorage.reconcile()
+        }
         let recorded = defaults.string(forKey: ownerKey)
         guard recorded != (savedAccountID ?? signedOutOwner) else { return false }
         guard recorded != nil else {

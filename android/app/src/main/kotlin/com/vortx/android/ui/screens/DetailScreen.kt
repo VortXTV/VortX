@@ -76,6 +76,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
@@ -157,6 +158,7 @@ import com.vortx.android.player.MpvEngineFactory
 import com.vortx.android.player.PlayerEngineRouter
 import com.vortx.android.player.PlayerLaunchChoice
 import com.vortx.android.player.PlayerLaunchPolicy
+import com.vortx.android.preshow.rememberMovieWatch
 import com.vortx.android.metadata.PosterArtwork
 import com.vortx.android.metadata.rememberBackdropTint
 import com.vortx.android.metadata.MetadataProviderKeys
@@ -303,6 +305,8 @@ fun DetailScreen(
     onShowQueue: (() -> Unit)? = null,
     onQueueInteraction: () -> Boolean = onAutoWatchCancelled,
     partyRoom: com.vortx.android.party.WatchPartyRoom? = null,
+    preshowRoute: () -> MetaItem? = { null },
+    preshowParentCurrent: () -> Boolean = { false },
     liveBackups: LiveBackupMenu? = null,
     onPartyTitle: ((MetaItem) -> Unit)? = null,
     privateRoom: com.vortx.android.party.WatchPartyRoom? = partyRoom,
@@ -432,6 +436,8 @@ fun DetailScreen(
             onPlay = onPlay,
             onPlayDownloaded = onPlayDownloaded,
             privateRoom = privateRoom,
+            preshowRoute = { target.takeIf { titleTarget === target && preshowParentCurrent() } },
+            preshowParentCurrent = { titleTarget === target && preshowParentCurrent() },
             beginPrivate = { beginPrivate().also { if (it) nestedVm.abandonPlaybackRoute() } },
             modifier = modifier,
         )
@@ -739,6 +745,10 @@ fun DetailScreen(
         }
     }
     val currentDetail = (metaState as? UiState.Success)?.data
+    val advisoryViewer = com.vortx.android.advisories.rememberAdvisoryViewer()
+    val watchFocus = remember(viewModel) { FocusRequester() }
+    val watch = rememberMovieWatch(viewModel, currentDetail, preshowRoute, advisoryViewer, privateRoom,
+        launchEnginePreference, beginManualPlayback, watchFocus, tv = false)
     val privatePlay = rememberPrivateDetailPlayback(
         viewModel, currentDetail, selectedEpisodeId, downloads, privateRoom,
         begin = { downloadLaunch?.cancel(); beginPrivate() },
@@ -920,7 +930,8 @@ fun DetailScreen(
                         launchPlayerChoices = launchPlayerChoices,
                         launchEnginePreference = launchEnginePreference,
                         onSelectLaunchEngine = { launchEnginePreference = it },
-                        onWatch = { beginManualPlayback { viewModel.playBest() } },
+                        onWatch = watch,
+                        watchFocus = watchFocus,
                         onPrivatePlay = privatePlay.takeUnless { autoWatch || playback is Playback.Ready },
                         onPlayDownloaded = heroDownload(
                             downloads, m.data.type,
@@ -954,7 +965,7 @@ fun DetailScreen(
                         modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge, vertical = VortXTheme.spacing.sm),
                     )
                     com.vortx.android.advisories.AdvisoryControl(
-                        viewModel, m.data, selectedEpisodeId, tv = false, manual = beginDetailInteraction,
+                        viewModel, m.data, selectedEpisodeId, tv = false, manual = beginDetailInteraction, viewer = advisoryViewer,
                         modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge),
                     )
                     if (liveBackups != null && !resolving && playback !is Playback.Ready) {
@@ -1737,6 +1748,7 @@ private fun ActionsCluster(
     launchEnginePreference: PlayerEngineRouter.Override,
     onSelectLaunchEngine: (PlayerEngineRouter.Override) -> Unit,
     onWatch: () -> Unit,
+    watchFocus: FocusRequester,
     onPrivatePlay: (() -> Unit)?,
     onPlayDownloaded: (() -> Unit)?,
     playFromStartEnabled: Boolean,
@@ -1778,6 +1790,7 @@ private fun ActionsCluster(
         ) {
             PrimaryButton(
                 text = watchLabel,
+                modifier = Modifier.focusRequester(watchFocus),
                 onClick = onWatch,
                 enabled = watchEnabled,
                 loading = resolving,

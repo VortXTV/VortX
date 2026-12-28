@@ -1,6 +1,9 @@
 package com.vortx.android.ui.screens
 
+import com.vortx.android.ui.components.LiveMultiview
 import com.vortx.android.ui.components.LiveBackupEditor
+import com.vortx.android.ui.components.LiveRecordLibraryButton
+import com.vortx.android.ui.components.LocalLiveRecordViewModel
 import com.vortx.android.ui.components.rememberLiveBackupAccess
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -108,6 +111,7 @@ fun LiveScreen(viewModel: LiveViewModel, onItem: (MetaItem, String) -> Unit, mod
                 val board = rememberLiveBoard(s.data, live, openedFor, publisher, current) ?: return LiveLoadingColumn(modifier)
                 var editing by remember(board) { mutableStateOf(false) }
                 val backupAccess = rememberLiveBackupAccess(publisher)
+                var multiview by remember(board, backupAccess) { mutableStateOf(false) }
                 var editingBackups by remember(board, backupAccess, openedFor.backupRevision) { mutableStateOf(false) }
                 // The tile, guide, Previous and reminders all lead to source selection.
                 val open: (LiveStationBoard.Listing) -> Unit = { listing ->
@@ -115,8 +119,11 @@ fun LiveScreen(viewModel: LiveViewModel, onItem: (MetaItem, String) -> Unit, mod
                 }
                 androidx.compose.runtime.key(publisher, openedFor.binding) {
                     CompositionLocalProvider(LocalLiveBoardCurrent provides current, LocalLiveStationBoard provides board,
+                        LocalLiveRecordViewModel provides viewModel,
                         LocalFixtureViewer provides backupAccess?.let { FixtureViewer(publisher, it) }) {
-                        if (editingBackups && backupAccess != null) {
+                        if (multiview && backupAccess != null) {
+                            LiveMultiview(viewModel, s, board, publisher, backupAccess, tv = false) { multiview = false }
+                        } else if (editingBackups && backupAccess != null) {
                             LiveBackupEditor(viewModel, s, board, live, openedFor, publisher, backupAccess,
                                 tv = false, modifier = modifier) { editingBackups = false }
                         } else if (editing) {
@@ -130,6 +137,9 @@ fun LiveScreen(viewModel: LiveViewModel, onItem: (MetaItem, String) -> Unit, mod
                             )
                         } else {
                             LiveContent(board, live, open, modifier, onGuide = { showGuide = true },
+                                onMultiview = backupAccess?.let { allowed -> {
+                                    if (allowed() && current()) multiview = true
+                                } },
                                 onManage = { if (current()) editing = true },
                                 onBackups = backupAccess?.let { allowed -> {
                                     if (allowed() && current()) editingBackups = true
@@ -148,6 +158,7 @@ private fun LiveContent(
     open: (LiveStationBoard.Listing) -> Unit,
     modifier: Modifier,
     onGuide: () -> Unit,
+    onMultiview: (() -> Unit)?,
     onManage: () -> Unit,
     onBackups: (() -> Unit)?,
 ) {
@@ -186,10 +197,14 @@ private fun LiveContent(
                 horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs),
             ) {
                 if (board.channels.isNotEmpty()) Chip(stringResource(R.string.live_guide_title), false, onGuide)
+                if (onMultiview != null && board.channels.isNotEmpty()) {
+                    Chip(stringResource(R.string.live_wall_title), false, onMultiview)
+                }
                 if (board.playlists.isNotEmpty()) Chip(stringResource(R.string.live_manage_channels), false, onManage)
                 if (onBackups != null && board.channels.isNotEmpty()) {
                     Chip(stringResource(R.string.live_backups), false, onBackups)
                 }
+                LiveRecordLibraryButton(tv = false)
                 if (previous != null) {
                     val description = stringResource(R.string.live_previous_description, guideStationText(previous.channel))
                     Chip(stringResource(R.string.live_previous, guideStationText(previous.channel)), selected = false, leadingIcon = VortXIcons.back,

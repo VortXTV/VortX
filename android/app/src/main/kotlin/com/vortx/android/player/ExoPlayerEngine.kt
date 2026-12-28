@@ -1135,6 +1135,22 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
         _state.value = interrupted.copy(sessionAudioPreset = SessionAudioPresetState())
     }
 
+    /** Hand off the same decoder only while this exact foreground load is still on screen. */
+    internal fun recordingMount(playable: Playable): LiveRecordMount? {
+        val mounted = lastPlayable ?: return null
+        val mount = liveMount ?: return null
+        val load = embeddedReferenceLoad ?: return null
+        if (playable.liveProgramme == null || mounted.liveProgramme !== playable.liveProgramme ||
+            mounted.mountIdentity !== playable.mountIdentity || mounted.url != playable.url ||
+            !_state.value.hasPlaybackReceipt() || _state.value.startupEvidence != PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME) return null
+        fun owns() = !subtitleReleased && liveMount === mount && embeddedReferenceLoad === load &&
+            lastPlayable === mounted && canControlPlayback() && playable.providerIsCurrent()
+        if (!owns()) return null
+        return LiveRecordMount.offered(player, playable, load, ::owns) {
+            if (owns()) load(mounted.copy(startPositionMs = 0), player.playWhenReady)
+        }
+    }
+
     /** A dated, single clear HLS window on the actual reader. Never extrapolate from a VOD duration. */
     internal fun liveWindow(playable: Playable): LiveProgrammeAccess.Window? {
         val mounted = lastPlayable ?: return null

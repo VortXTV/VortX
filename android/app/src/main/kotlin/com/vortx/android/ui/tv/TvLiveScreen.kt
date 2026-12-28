@@ -1,6 +1,9 @@
 package com.vortx.android.ui.tv
 
+import com.vortx.android.ui.components.LiveMultiview
 import com.vortx.android.ui.components.LiveBackupEditor
+import com.vortx.android.ui.components.LiveRecordLibraryButton
+import com.vortx.android.ui.components.LocalLiveRecordViewModel
 import com.vortx.android.ui.components.rememberLiveBackupAccess
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
@@ -121,6 +124,7 @@ fun TvLiveScreen(viewModel: LiveViewModel, onItem: (MetaItem, String) -> Unit, m
                 val board = rememberLiveBoard(s.data, live, openedFor, publisher, current) ?: return TvLoading(modifier)
                 var editing by remember(board) { mutableStateOf(false) }
                 val backupAccess = rememberLiveBackupAccess(publisher)
+                var multiview by remember(board, backupAccess) { mutableStateOf(false) }
                 var editingBackups by remember(board, backupAccess, openedFor.backupRevision) { mutableStateOf(false) }
                 // The tile, guide, Previous and reminders all lead to source selection.
                 val open: (LiveStationBoard.Listing) -> Unit = { listing ->
@@ -130,8 +134,11 @@ fun TvLiveScreen(viewModel: LiveViewModel, onItem: (MetaItem, String) -> Unit, m
                 val channels = board.channels
                 androidx.compose.runtime.key(publisher, openedFor.binding) {
                     CompositionLocalProvider(LocalLiveBoardCurrent provides current, LocalLiveStationBoard provides board,
+                        LocalLiveRecordViewModel provides viewModel,
                         LocalFixtureViewer provides backupAccess?.let { FixtureViewer(publisher, it) }) {
-                        if (editingBackups && backupAccess != null) {
+                        if (multiview && backupAccess != null) {
+                            LiveMultiview(viewModel, s, board, publisher, backupAccess, tv = true) { multiview = false }
+                        } else if (editingBackups && backupAccess != null) {
                             LiveBackupEditor(viewModel, s, board, live, openedFor, publisher, backupAccess,
                                 tv = true, modifier = modifier) { editingBackups = false }
                         } else if (editing) {
@@ -151,7 +158,12 @@ fun TvLiveScreen(viewModel: LiveViewModel, onItem: (MetaItem, String) -> Unit, m
                                     .fillMaxSize()
                                     .onPreviewKeyEvent { event -> event.type == KeyEventType.KeyDown && numberInput.onKey(event.nativeKeyEvent.keyCode) },
                             ) {
-                                TvLiveContent(board, live, open, Modifier, onGuide = { showGuide = true },
+                                TvLiveContent(board, live, open, Modifier, onGuide = { numberInput.cancel(); showGuide = true },
+                                    onOpenRecordings = numberInput::cancel,
+                                    onMultiview = backupAccess?.let { allowed -> {
+                                        numberInput.cancel()
+                                        if (allowed() && current()) multiview = true
+                                    } },
                                     onManage = {
                                         numberInput.cancel()
                                         if (current()) editing = true
@@ -178,6 +190,8 @@ private fun TvLiveContent(
     onItem: (LiveStationBoard.Listing) -> Unit,
     modifier: Modifier,
     onGuide: () -> Unit,
+    onOpenRecordings: () -> Unit,
+    onMultiview: (() -> Unit)?,
     onManage: () -> Unit,
     onBackups: (() -> Unit)?,
 ) {
@@ -233,6 +247,9 @@ private fun TvLiveContent(
                     horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
                 ) {
                     if (board.channels.isNotEmpty()) TvFilterChip(stringResource(R.string.live_guide_title), false, onGuide)
+                    if (onMultiview != null && board.channels.isNotEmpty()) {
+                        TvFilterChip(stringResource(R.string.live_wall_title), false, onMultiview)
+                    }
                     if (board.playlists.isNotEmpty()) {
                         TvFilterChip(stringResource(R.string.live_manage_channels), false, onManage,
                             modifier = if (rails.isEmpty()) Modifier.focusRequester(firstCardFocus) else Modifier)
@@ -240,6 +257,7 @@ private fun TvLiveContent(
                     if (onBackups != null && board.channels.isNotEmpty()) {
                         TvFilterChip(stringResource(R.string.live_backups), false, onBackups)
                     }
+                    LiveRecordLibraryButton(tv = true, beforeOpen = onOpenRecordings)
                     if (previous != null) {
                         val description = stringResource(R.string.live_previous_description, guideStationText(previous.channel))
                         TvFilterChip(stringResource(R.string.live_previous, guideStationText(previous.channel)), selected = false, leadingIcon = VortXIcons.back,

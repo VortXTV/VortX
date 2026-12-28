@@ -847,3 +847,72 @@ extension LiveTVPreferences {
         return true
     }
 }
+
+/// Device playback memory owns the sign-out, adoption, launch and profile-deletion
+/// boundaries. A command-line fixture never resolves an installed application's store.
+enum LiveRecordingStorage {
+    static let retention: TimeInterval = 7 * 86_400
+
+    static var root: URL? {
+        #if os(tvOS)
+        let location = FileManager.SearchPathDirectory.cachesDirectory
+        #else
+        let location = FileManager.SearchPathDirectory.applicationSupportDirectory
+        #endif
+        guard Bundle.main.bundleURL.pathExtension == "app", let identifier = Bundle.main.bundleIdentifier,
+              identifier.range(of: #"^[a-zA-Z0-9.-]+\z"#, options: .regularExpression) != nil,
+              let base = FileManager.default.urls(for: location, in: .userDomainMask).first else { return nil }
+        return base.appendingPathComponent(identifier + ".live-recordings", isDirectory: true)
+    }
+
+    static func retire(profileID: UUID? = nil, root: URL? = root) {
+        guard let root, directory(root) else { return }
+        let retiring = profileID.map { root.appendingPathComponent($0.uuidString, isDirectory: true) } ?? root
+        try? FileManager.default.removeItem(at: retiring)
+    }
+
+    private static func directory(_ url: URL) -> Bool {
+        guard let info = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]) else { return false }
+        return info.isDirectory == true && info.isSymbolicLink != true
+    }
+
+    private static func children(_ url: URL) -> [URL] {
+        guard directory(url) else { return [] }
+        return (try? FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys:
+            [.isDirectoryKey, .isSymbolicLinkKey, .creationDateKey])) ?? []
+    }
+
+    /// A fresh binding for the same profile must never recover its predecessor's files.
+    static func retireReplacedBindings(in profile: URL, retaining stamp: String) {
+        for slot in children(profile) where slot.lastPathComponent != stamp &&
+            slot.lastPathComponent.range(of: #"^[0-9a-f]{64}\z"#, options: .regularExpression) != nil {
+            try? FileManager.default.removeItem(at: slot)
+        }
+    }
+
+    /// Only an acknowledged account roster can establish removal. Leave retained sessions intact.
+    static func reconcile(retaining profiles: Set<UUID>, root: URL? = root) {
+        guard let root else { return }
+        for folder in children(root) {
+            guard let id = UUID(uuidString: folder.lastPathComponent), !profiles.contains(id), directory(folder) else { continue }
+            try? FileManager.default.removeItem(at: folder)
+        }
+    }
+
+    /// Runs before any player can open at launch. Interrupted buffers and expired media
+    /// from inactive profiles cannot wait for those viewers to return to Recordings.
+    static func reconcile(root: URL? = root, now: Date = Date()) {
+        guard let root else { return }
+        for profile in children(root) where UUID(uuidString: profile.lastPathComponent) != nil {
+            for slot in children(profile) where slot.lastPathComponent.range(of: #"^[0-9a-f]{64}\z"#, options: .regularExpression) != nil {
+                for item in children(slot) {
+                    if item.lastPathComponent == "buffer" { try? FileManager.default.removeItem(at: item) }
+                    guard item.pathExtension == "ts", UUID(uuidString: item.deletingPathExtension().lastPathComponent) != nil,
+                          let date = try? item.resourceValues(forKeys: [.creationDateKey]).creationDate,
+                          now.timeIntervalSince(date) >= retention else { continue }
+                    try? FileManager.default.removeItem(at: item)
+                }
+            }
+        }
+    }
+}

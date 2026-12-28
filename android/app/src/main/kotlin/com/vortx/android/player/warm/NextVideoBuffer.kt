@@ -250,7 +250,7 @@ internal class NextVideoBuffer private constructor(
             val fields = (0 until url.querySize).map { url.queryParameterName(it).lowercase() to url.queryParameterValue(it) }
             return fields.mapNotNull { (key, value) ->
                 when (key) {
-                    "expires", "expiry", "exp", "e" -> {
+                    "expires", "expire", "expiry", "exp", "e" -> {
                         val raw = value?.toLongOrNull()?.takeIf { it > 0 } ?: return 0L
                         if (raw > 10_000_000_000L) raw else raw * 1000
                     }

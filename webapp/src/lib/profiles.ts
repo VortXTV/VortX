@@ -10,7 +10,7 @@ import { BADGE_DEFAULTS, BADGE_KEYS, PROFILE_BADGE_SYNC, badgeSettings, badgeLoo
 import { canonicalJSONHashSync } from "./nativeProfileEvents";
 import { nativeLandscapeCards, recommendationRestricted } from "./nativeSyncProjection";
 import { SUBTITLE_TIMING_STORE_KEY } from "./subtitleTimingContract";
-import { forgetLiveProfile, localAgendaKey, nativeAgendaKey } from "./liveGuide";
+import { forgetLiveProfile, localAgendaKey, nativeAgendaKey, removeLiveSlot } from "./liveGuide";
 import { forgetSeasonSubtitles, retireSeasonSubtitles } from "./seasonSubtitleStore";
 import { forgetAccountHistory, forgetLocalHistory, movieCountKeys } from "./watchHistoryDevice";
 import { canDisplaySavedPosters, captureSessionOwnership, sessionOwner, type Session } from "./vault";
@@ -131,14 +131,14 @@ function retireNativeRecommendations(scope: string, roster: Profile[]) {
   const prefix = recommendationPrefix(scope);
   const keep = new Set(roster.flatMap(row => row.recommendationSlot
     ? [row.recommendationSlot, row.recommendationSlot + ".choices", row.recommendationSlot + ".advisories", row.recommendationSlot + ".post-play", row.recommendationSlot + ".shortlist",
-      row.recommendationSlot + ".draws", row.recommendationSlot + ".posters", row.recommendationSlot + ".reading", row.recommendationSlot + ".scenes", nativeAgendaKey(row.recommendationSlot), ...shortcutModes(row.recommendationSlot + ".shortcuts")] : []));
+      row.recommendationSlot + ".cinema-intro", row.recommendationSlot + ".draws", row.recommendationSlot + ".posters", row.recommendationSlot + ".reading", row.recommendationSlot + ".scenes", nativeAgendaKey(row.recommendationSlot), nativeAgendaKey(row.recommendationSlot) + ".recordings", ...shortcutModes(row.recommendationSlot + ".shortcuts")] : []));
   try {
     for (let index = localStorage.length - 1; index >= 0; index--) {
       const key = localStorage.key(index);
       if (!key || (!key.startsWith(prefix) && !key.startsWith(nativeAgendaKey(prefix))) ||
           (keep.has(key) && !failedRetirements.has(key))) continue;
       try {
-        localStorage.removeItem(key);
+        removeLiveSlot(key);
         failedRetirements.delete(key);
       } catch {
         failedRetirements.add(key);
@@ -396,18 +396,19 @@ export function localGlossaryKey(account: string | undefined, id: string) {
 
 function preferenceKeys(account: string, id: string, owner: boolean): string[] {
   const slot = [account, id, null, owner ? "captions" : "captions." + id];
-  const keys = ["home.hidden", "playback-choices", "advisories", "player-posters", "scene-care", "post-play", "source-shortlist"].map(name =>
+  const keys = ["home.hidden", "playback-choices", "advisories", "cinema-intro", "player-posters", "scene-care", "post-play", "source-shortlist"].map(name =>
     "vortx.web." + name + "." + canonicalJSONHashSync(slot, name + "-v1"));
-  return [...keys, keys[0] + ".draws", localAgendaKey(id, account, owner), localGlossaryKey(account, id), ...movieCountKeys(account, id), ...localShortcutKeys(slot)];
+  return [...keys, keys[0] + ".draws", localAgendaKey(id, account, owner), localAgendaKey(id, account, owner) + ".recordings", localGlossaryKey(account, id), ...movieCountKeys(account, id), ...localShortcutKeys(slot)];
 }
 
 export function localRecommendationSlot(id: string): string | null {
   if (nativeRoster) {
     const key = nativeRoster.find(row => row.id === id)?.recommendationSlot;
     return key && !failedRetirements.has(key) && !failedRetirements.has(key + ".choices") && !failedRetirements.has(key + ".reading") &&
-      !failedRetirements.has(key + ".scenes") && !failedRetirements.has(key + ".advisories") && !failedRetirements.has(key + ".draws") &&
+      !failedRetirements.has(key + ".cinema-intro") && !failedRetirements.has(key + ".scenes") && !failedRetirements.has(key + ".advisories") && !failedRetirements.has(key + ".draws") &&
       !failedRetirements.has(key + ".posters") && !failedRetirements.has(key + ".post-play") &&
       !failedRetirements.has(key + ".shortlist") && !failedRetirements.has(nativeAgendaKey(key)) &&
+      !failedRetirements.has(nativeAgendaKey(key) + ".recordings") &&
       !shortcutModes(key + ".shortcuts").some(mode => failedRetirements.has(mode)) ? key : null;
   }
   try {
@@ -642,6 +643,9 @@ function forgetLocalPlayback(id: string): void {
     if (!owns()) return;
     try { localStorage.removeItem("vortx.web.post-play." + canonicalJSONHashSync(slot, "post-play-v1")); }
     catch { /* Continue with the remaining preferences. */ }
+    const intro = "vortx.web.cinema-intro." + canonicalJSONHashSync(slot, "cinema-intro-v1");
+    if (!owns()) return;
+    try { localStorage.removeItem(intro); } catch { /* Continue with the other device preferences. */ }
     const hidden = "vortx.web.home.hidden." + canonicalJSONHashSync(slot, "home.hidden-v1");
     if (!owns()) return;
     try { localStorage.removeItem(hidden); } catch { /* Continue with the other device preferences. */ }
@@ -814,7 +818,7 @@ export function mergeSyncedProfiles(roster: SyncedProfile[], admitted?: Readonly
         if (!denied && !replaced && !failedRetirements.has(key)) continue;
         if (!owns()) return false;
         try {
-          if (localStorage.getItem(key) !== null) localStorage.removeItem(key);
+          if (localStorage.getItem(key) !== null) removeLiveSlot(key);
           failedRetirements.delete(key);
         } catch {
           failedRetirements.add(key);

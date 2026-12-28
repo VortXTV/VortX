@@ -427,6 +427,7 @@ interface LiveTVStorage {
  */
 class SharedPreferencesLiveTVStorage(context: Context) : LiveTVStorage {
     private val prefs = context.applicationContext.getSharedPreferences(FILE, Context.MODE_PRIVATE)
+    private val app = context.applicationContext
 
     override fun read(key: String): String? = prefs.getString(key, null)
     override fun keys(prefix: String) = prefs.all.keys.filterTo(mutableSetOf()) { it.startsWith(prefix) }
@@ -436,6 +437,7 @@ class SharedPreferencesLiveTVStorage(context: Context) : LiveTVStorage {
     }
 
     override fun clear() {
+        LiveRecordStore.retire(app.noBackupFilesDir)
         prefs.edit().clear().apply()
     }
 
@@ -909,6 +911,8 @@ class LiveTVPreferences(
 
         @Synchronized
         internal fun retireFixtures(context: Context, account: String, profileId: String) {
+            if (account.isNotBlank() && SharedPreferencesLiveTVStorage(context).read(OWNER_KEY) == ownerTag(account))
+                LiveRecordStore.retire(context.noBackupFilesDir, profileId)
             instance?.retireFixtures(account, profileId)
                 ?: retireFixtures(SharedPreferencesLiveTVStorage(context), account, profileId)
         }
@@ -922,6 +926,7 @@ class LiveTVPreferences(
 
         /** A removed profile's Live TV memory goes with it, through the app's store when one is running. */
         fun forgetProfile(context: Context, profileId: String) {
+            LiveRecordStore.retire(context.noBackupFilesDir, profileId)
             instance?.forgetProfile(profileId) ?: forget(SharedPreferencesLiveTVStorage(context), profileId)
         }
 

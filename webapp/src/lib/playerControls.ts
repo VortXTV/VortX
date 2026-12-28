@@ -146,6 +146,7 @@ export interface PlayerControlsCtx {
   speedMemory?: SpeedMemory;
   live?: boolean;
   liveChannel?: LiveChannelLookup;
+  liveRecording?: import("./liveRecorder").RecordingSource;
   liveAlternatives?: LiveChannelLookup["alternatives"];
   liveProgramme?: (now: number) => LiveGuideProgramme | null | undefined;
   animationSource?: () => Hls | null;
@@ -298,6 +299,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   stageRoot.innerHTML = `
       <div class="pl-touch-seek" id="pl-touch-seek" aria-hidden="true" hidden></div>
       <div class="pl-touch-volume" id="pl-touch-volume" aria-hidden="true" hidden></div>
+      ${ctx.liveRecording ? '<span id="pl-recording" role="status" hidden></span>' : ""}
       <div class="pl-spinner" id="pl-spinner" aria-hidden="true"></div>
 
       <div class="pl-top">
@@ -1007,6 +1009,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   let shownMoments: ReturnType<NonNullable<typeof moments>> = null;
   let momentNotice = "";
   const subtitleInvoker = () => settingsMenu.contains($("pl-subs-btn")) ? actions.more : $("pl-subs-btn")!;
+  let recorder: ReturnType<typeof import("./liveRecorder").mountLiveRecorder> | undefined;
   const backups = $("pl-live-alternatives");
   const linked = () => ctx.live && ownsVideo() ? ctx.liveAlternatives?.() ?? [] : [];
   // Only the currently open surface owns a route back. A dismissal, selection or replacement drops it.
@@ -1025,6 +1028,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     backups?.setAttribute("aria-expanded", "false");
     settingsMenu.querySelector(".pl-linked")?.remove();
     settingsMenu.querySelector(".pl-moments")?.remove();
+    recorder?.dismiss();
     shownMoments = null;
     momentNotice = "";
     subsMenu.hidden = true;
@@ -1118,6 +1122,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     const focused = focusedItem(settingsMenu);
     const sections: string[] = [];
     const alternatives = linked();
+    if (recorder) sections.push(recorder.menu());
     if (alternatives.length) {
       sections.push(`<div class="pl-linked"><div class="pl-menu-h">Linked channels · Open sources</div>
         ${alternatives.map(row => `<button type="button" class="pl-menu-item pl-menu-two" role="menuitem"
@@ -1212,6 +1217,9 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       const selected = settingsMenu.querySelector<HTMLElement>('[data-action="player-aspect"][aria-checked="true"]');
       (selected ?? $("pl-settings-btn"))?.focus();
     } else refocus(settingsMenu, focused);
+    if (focused?.action === "player-recording" && !settingsMenu.contains(document.activeElement)) {
+      (settingsMenu.querySelector<HTMLElement>('[data-action="player-recording"]') ?? $("pl-settings-btn"))?.focus();
+    }
     if (focused?.action === "player-animation" && !settingsMenu.contains(document.activeElement)) $("pl-settings-btn")?.focus();
   };
   // The Timing snapshot identifies an app file. Only its exact, sole showing track is editable.
@@ -1600,7 +1608,8 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     // Removal restores focus to Save. A held remote button must not activate that new target.
     if (openMenu === "settings" && e.repeat && (e.key === "Enter" || e.key === " ") &&
         e.target instanceof HTMLElement && settingsMenu.contains(e.target) &&
-        (e.target.dataset.action?.startsWith("player-moment-") || e.target.dataset.action === "player-live-alternative" || e.target.hasAttribute("data-replay") || e.target.hasAttribute("data-scene"))) {
+        (e.target.dataset.action?.startsWith("player-moment-") || e.target.dataset.action === "player-live-alternative" ||
+          e.target.dataset.action === "player-recording" || e.target.hasAttribute("data-replay") || e.target.hasAttribute("data-scene"))) {
       e.preventDefault();
       e.stopImmediatePropagation();
       return;
@@ -1629,6 +1638,10 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     if (action && timing.click(action, value, (e as MouseEvent).detail > 0)) return;
     if (action === "player-info") {
       if (openMenu === "settings" && settingsMenu.contains(btn)) showInfo(btn);
+    } else if (action === "player-recording") {
+      if (disposed || document.hidden || openMenu !== "settings" || settingsMenu.hidden || !settingsMenu.contains(btn) ||
+          !actions.panel.hidden || stillWatching.isPrompting()) return;
+      void recorder?.act(value);
     } else if (action === "player-live-alternative") {
       if (disposed || document.hidden || openMenu !== "settings" || !settingsMenu.contains(btn) ||
           settingsMenu.hidden || !actions.panel.hidden || stillWatching.isPrompting()) return;
@@ -2663,6 +2676,19 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     reviewFailure(leave) { return problem?.reviewFailure(leave) ?? false; },
     setHls(next: Hls | null) {
       if (next !== hls) {
+        recorder?.dispose();
+        recorder = undefined;
+        const source = ctx.liveRecording;
+        if (source && next) void import("./liveRecorder").then(({ mountLiveRecorder }) => {
+          if (disposed || next !== hls || !source.current()) return;
+          recorder = mountLiveRecorder(video, next, source, (badge, message) => {
+            const status = $("pl-recording");
+            if (status) { status.hidden = !badge; status.textContent = badge; }
+            if (message) flash(message);
+            if (openMenu === "settings") buildSettingsMenu();
+          });
+          if (openMenu === "settings") buildSettingsMenu();
+        }).catch(() => { /* An unavailable optional recorder never interrupts ordinary playback. */ });
         if (hls) scaling?.retire();
         hlsInfo?.dispose();
         hlsInfo = next ? observeHlsInfo(next) : undefined;
@@ -2727,6 +2753,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       menuBack = undefined;
       postPlay?.dismiss(false);
       shortcuts?.dispose();
+      recorder?.dispose();
       problem?.dispose();
       info?.dismiss(false);
       hlsInfo?.dispose();

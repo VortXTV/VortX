@@ -1,7 +1,7 @@
 import { bindMovieWatchBadges } from "./movieWatchBadges";
 import { bindPosterOwner } from "../lib/posterOwner";
 import { hasArchive, archiveNotice } from "../lib/archiveSource";
-import type { LiveChannelLookup } from "../lib/liveGuide";
+import { recordingDenied, recordingVeto, type LiveChannelLookup } from "../lib/liveGuide";
 import type { ResumeVisit } from "./homeWatch";
 import type { MixVisit } from "./seriesMixes";
 import type { FocusedMovie } from "../lib/focusLookup";
@@ -30,7 +30,7 @@ import {
   isTorrent,
   isWebReady,
   linkAvailability,
-  matchesResumeFile,
+  matchesResumeFile, sourceExpired,
   pickPreferred,
   playableGroups,
   playbackFallbacks,
@@ -74,6 +74,8 @@ import { flagEpisodeConflicts, prefixInventory } from "../lib/episodePrefix";
 import { bindEpisodeWatch, episodeWatchButton } from "./episodeWatch";
 import { episodeChoices, episodeSequence, type EpisodeKind, type SeriesChoices } from "../lib/episodeChoices";
 import { episodeFailure, episodeNames, episodeOptions, episodeToggle, labelButtons } from "./episodeOptions";
+import { cinemaCards, cinemaFilm, cinemaPreferences, cinemaTrailer } from "../lib/cinemaIntro";
+import { showCinemaIntro } from "./cinemaIntro";
 import { detailAdvisories } from "./contentAdvisories";
 import { bindEpisodeCovers } from "./episodeCovers";
 import { castPage, castRail, forgetCastVisit } from "./castRail";
@@ -143,6 +145,9 @@ interface DetailLookup extends StreamLookup {
 
 interface DetailState {
   advisories?: ReturnType<typeof detailAdvisories>;
+  cinemaCurrent?: () => boolean;
+  cancelIntro?: () => void;
+  startedFromIntro?: boolean;
   // Armed for this movie or episode until a source takes ownership of the choice.
   privatePlayback?: { position?: number };
   privatePlayToken?: number;
@@ -283,6 +288,7 @@ export async function openDetail(
 ): Promise<void> {
   state?.comments?.close();
   seasonDialog?.dispose();
+  state?.cancelIntro?.();
   dismissBadges?.();
   dismissBadges = null;
   retireBadges();
@@ -456,6 +462,12 @@ export async function openDetail(
         here.season === route.season && here.episode === route.episode && metadataCurrent() && !concealStarts(openedState) &&
         !isPlayerOpen() && !desktop.nativePlaybackOwned() && !seasonDialog && !dismissBadges && !host.querySelector(".trailer-overlay");
     });
+    // A plain /watch link can carry neither a time nor a play flag. Require the normal Detail route.
+    if (type === "movie" && !link && !mix && route.name === "detail" && route.type === type && route.id === id &&
+        /^#\/?detail\//.test(location.hash)) {
+      const address = location.hash;
+      state.cinemaCurrent = () => location.hash === address && !openedState.metadata.signal.aborted && metadataCurrent();
+    }
   }
   if (series) {
     if (!kids && !liveChannel && meta.type === type && meta.id === id && !isSchedule(meta)) {
@@ -1189,6 +1201,7 @@ async function refreshStreams(): Promise<boolean> {
 /** Tear down the Detail surface (called by the router when leaving the route). */
 export function closeDetail(): void {
   state?.comments?.close();
+  state?.cancelIntro?.();
   forgetCastVisit();
   state?.movieBadges?.dispose();
   if (state) cancelTorrentCheck(state);
@@ -1230,6 +1243,7 @@ function sourcesCurrent(owner: DetailState): boolean {
   owner.comments?.close();
   if (owner.comments) hostEl?.querySelector('[data-action="trakt-comments"]')?.remove();
   cancelTorrentCheck(owner);
+  owner.cancelIntro?.();
   cancelLookups(owner);
   seasonDialog?.dispose();
   dismissBadges?.();
@@ -1370,6 +1384,8 @@ function toggleSourceRoutes(node: HTMLElement, paging: boolean): boolean {
 /** Handle a click inside the Detail surface. Returns true if it consumed the event. */
 export async function handleDetailClick(target: EventTarget | null): Promise<boolean> {
   const hit = actionOf(target);
+  if (state?.cancelIntro || (state?.startedFromIntro && hit?.action === "play-best" &&
+      (state.torrentCheck || isPlayerOpen() || desktop.nativePlaybackOwned()))) return true;
   if (hit?.action === "live-alternative") {
     // Linked channels remain usable even when this channel's metadata failed.
     if (!state || !hostEl?.contains(hit.node) || !hit.node.closest("[data-live-alternatives]") ||
@@ -3362,6 +3378,27 @@ async function checkDesktopFile(owner: DetailState, stream: Stream,
   renderFocusing({ action: movie ? "choose-movie-file" : "confirm-torrent-file" });
 }
 
+function claimListing(owner: DetailState): boolean {
+  // The exact listing now belongs to file verification and playback. Retire background
+  // lookups before the first await, including the gap before the native player takes over.
+  if (owner.loading || owner.retrying?.size || owner.backups?.busy) {
+    if (owner.loading && !owner.listingCurrent?.()) return false;
+    const preview = owner.loading;
+    ++streamReqToken;
+    owner.loading?.cancel();
+    owner.loading = undefined;
+    owner.streamsLoading = false;
+    cancelFollowUps(owner);
+    if (owner.backups) owner.backups.busy = false;
+    if (preview) {
+      // Avoid ranking and drawing the entire open source list again inside the click.
+      hostEl?.querySelector("[data-source-loading]")?.remove();
+      hostEl?.querySelector('[data-action="refresh-sources"]')?.removeAttribute("disabled");
+    } else render();
+  }
+  return true;
+}
+
 /** A deliberate play always opens the chosen row. Automatic recovery and next-episode
  *  selection need separate evidence of continuity (see bingePick). */
 async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" | ResumeStart = "viewer", minimum: WatchedSource | null = null, resumeAt?: number,
@@ -3390,23 +3427,7 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
   const movie = torrentMovie(owner);
   const torrent = desktop.isDesktop() && isTorrent(stream);
   const file = torrent ? desktop.torrentFile(checkedFile ? { ...stream, fileIdx: checkedFile.index } : stream) : null;
-  // The exact listing now belongs to file verification and playback. Retire background
-  // lookups before the first await, including the gap before the native player takes over.
-  if (owner && (owner.loading || owner.retrying?.size || owner.backups?.busy)) {
-    if (owner.loading && !owner.listingCurrent?.()) return;
-    const preview = owner.loading;
-    ++streamReqToken;
-    owner.loading?.cancel();
-    owner.loading = undefined;
-    owner.streamsLoading = false;
-    cancelFollowUps(owner);
-    if (owner.backups) owner.backups.busy = false;
-    if (preview) {
-      // Avoid ranking and drawing the entire open source list again inside the click.
-      hostEl?.querySelector("[data-source-loading]")?.remove();
-      hostEl?.querySelector('[data-action="refresh-sources"]')?.removeAttribute("disabled");
-    } else render();
-  }
+  if (owner && !claimListing(owner)) return;
   if (torrent && owner && !checkedFile && (movie || file)) {
     return checkDesktopFile(owner, stream, file, how, selectedPosition);
   }
@@ -3747,6 +3768,12 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
     owner.privatePlayToken = currentPlayToken() + 1;
   }
   const currentLivePlayer = () => subtitleTarget?.token === currentPlayToken() && !!currentStation();
+  const recording = provider && station && choice === "viewer" && !privatePlayback && !isUsenetDirect(stream) &&
+    !hasArchive(stream) && groupsAtPlay?.filter(group => group.transportUrl === provider).length === 1 &&
+    groupsAtPlay.flatMap(group => group.streams).filter(row => row.url === stream.url).length === 1
+    ? station.recording?.(provider) : undefined;
+  const deniedProgramme = recording && recordingVeto(meta?.videos);
+  const watchedAddress = stream.url;
   const playing = play(stream.url, title, {
     privatePlayback,
     // Home's transient Cancel link disappears when the listing lands. A later
@@ -3762,6 +3789,12 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
     browse: !privatePlayback && !liveProgramme ? browser(() => token, () => automatic() ? watched : null, url => byUrl.get(url)) : undefined,
     preloadedRow: how === "binge" && minimum && !liveProgramme && resumeAt === undefined ? stream : undefined,
     skipTimingPending: readTiming,
+    liveRecording: recording && { ...recording,
+      permits: (start, end) => (recording.permits?.(start, end) ?? true) && !deniedProgramme?.(start, end),
+      current: () => currentLivePlayer() && recording.current() &&
+      stream.url === watchedAddress && !deniedProgramme?.(Date.now()) && !declaresProtection(stream) && !recordingDenied(meta) && !recordingDenied(stream) &&
+      !providers?.[0].recordingBlocked && providers?.[0].transportUrl === provider &&
+      !!providers?.[0].streams.includes(stream) },
     liveProgramme: provider && station?.programme
       ? (url, now) => url === stream.url && currentStation() ? station.programme?.(provider, now) : undefined
       : undefined,
@@ -4342,14 +4375,83 @@ async function playEpisodeById(episode: Video | "choose", owner: DetailState, to
   if (withdrawn()) return choose();
 }
 
-async function playBest(): Promise<boolean> {
-  if (!state) return true;
-  // Honor the user's preferred-quality cap (Settings): the best stream at or under it, else the absolute best.
+function bestNow() {
   // Keep the release order at the press, then recheck live verdicts when picking.
   const snapshot = releases();
-  const top = watchPick(playableGroups(filteredGroups(), snapshot), releases());
-  if (top) await playStream(top, "best");
-  else render(); // A newly enabled check may have retired the displayed choice.
+  return watchPick(playableGroups(filteredGroups(), snapshot), releases());
+}
+
+function offerCinemaIntro(owner: DetailState, stream: Stream): boolean {
+  const host = hostEl, meta = owner.meta, visit = owner.cinemaCurrent;
+  if (!host || !meta || !visit || owner.privatePlayback || owner.link || owner.openEpisode || owner.liveChannel ||
+      owner.mix || !cinemaFilm(meta) || isSchedule(stream as Parameters<typeof isSchedule>[0]) ||
+      hasArchive(stream) || declaresProtection(stream) || document.hidden || isPlayerOpen() ||
+      desktop.nativePlaybackOwned() || document.pictureInPictureElement || dismissBadges || host.querySelector(".trailer-overlay")) return false;
+  const prefs = cinemaPreferences();
+  if (!prefs?.choices.enabled || cwPosition(owner.id) !== 0) return false;
+  const profile = activeProfile();
+  if (profile.kids || profile.restricted || profile.id !== prefs.id || profile.nativeBinding !== prefs.binding) return false;
+  const guidance = () => prefs.choices.ratings ? owner.advisories?.cinemaGuidance() : undefined;
+  const originalGuide = guidance();
+  const cards = cinemaCards(meta, prefs.choices, owner.ratings?.imdb, originalGuide);
+  const trailer = prefs.choices.trailer ? cinemaTrailer(meta, owner.trailerUrl, userTrailerLang(getSettings().audioLang)) : undefined;
+  if (!cards.length && !trailer) return false;
+  if (!cards.length) cards.push({ title: "Before the film", lines: ["Preview the trailer for up to 15 seconds without sound."] });
+
+  // Stop the same pending provider reads as immediate Watch. Do not open any file, request
+  // subtitles, probe a trailer or let a later reply silently substitute another release.
+  if (!claimListing(owner)) return true;
+  const action = ++detailActionToken, token = currentPlayToken(), groups = owner.groups;
+  const idle = desktop.captureIdlePlayback();
+  const group = groups.find(row => row.streams.includes(stream));
+  const identity = () => {
+    const settings = getSettings();
+    return JSON.stringify([group?.transportUrl, stream.url, stream.infoHash, stream.fileIdx, stream.sources,
+      stream.behaviorHints, stream.title, stream.name, stream.description, stream.externalUrl, stream.ytId,
+      sourceRules(settings), settings.preferredQuality, settings.trailerLanguage]);
+  };
+  const original = identity();
+  const current = () => state === owner && host === hostEl && host.isConnected && owner.meta === meta &&
+    action === detailActionToken && token === currentPlayToken() && !isPlayerOpen() && idle() &&
+    !document.pictureInPictureElement && !owner.privatePlayback && !owner.openEpisode && !owner.link &&
+    !owner.torrentCheck && !owner.streamsLoading && owner.groups === groups && !!group?.streams.includes(stream) &&
+    owner.id === meta.id && owner.type === meta.type && visit() && !!owner.listingCurrent?.() && prefs.current() &&
+    cwPosition(owner.id) === 0 && cinemaFilm(meta) && !isSchedule(stream as Parameters<typeof isSchedule>[0]) &&
+    !hasArchive(stream) && !declaresProtection(stream) && original === identity() && guidance() === originalGuide && (!trailer || trailer === owner.trailerUrl);
+  // Keep the original release. Its delivery may expire even when the ranking has not changed.
+  let url: URL | undefined;
+  try { if (stream.url) url = new URL(stream.url); } catch { /* Deferred resolution uses the normal player checks. */ }
+  const expired = () => !!url && sourceExpired(url);
+  const offerRefresh = () => {
+    host.querySelector<HTMLElement>('[data-action="refresh-sources"]')?.focus({ preventScroll: true });
+    announceOnPage("This link expired. Refresh sources to try again.");
+  };
+  if (!current()) return true;
+  if (expired()) { offerRefresh(); return true; }
+  owner.cancelIntro = showCinemaIntro(cards, trailer, () => current() && !expired(), result => {
+    owner.cancelIntro = undefined;
+    if (!current()) return;
+    if (expired() && !document.hidden) { offerRefresh(); return; }
+    if (result === "retire") return;
+    // The regular player's Back action remembers the focused launcher when it opens.
+    host.querySelector<HTMLElement>('[data-action="play-best"]')?.focus({ preventScroll: true });
+    if (result === "back") return;
+    if (bestNow() !== stream || !current() || expired()) {
+      renderFocusing({ action: "play-best" });
+      return;
+    }
+    owner.startedFromIntro = true;
+    // Skip must enter the regular player synchronously while the browser gesture is live.
+    void playStream(stream, "best");
+  });
+  return true;
+}
+
+async function playBest(): Promise<boolean> {
+  if (!state) return true;
+  const top = bestNow();
+  if (!top) render(); // A newly enabled check may have retired the displayed choice.
+  else if (!offerCinemaIntro(state, top)) await playStream(top, "best");
   return true;
 }
 

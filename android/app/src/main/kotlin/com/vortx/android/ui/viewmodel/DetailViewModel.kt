@@ -104,6 +104,7 @@ import com.vortx.android.trailer.TrailerCoordinator
 import com.vortx.android.usenet.UsenetPlayedLatch
 import com.vortx.android.usenet.UsenetReleaseMemory
 import com.vortx.android.profile.LastStreamStore
+import com.vortx.android.preshow.PreshowTarget
 import com.vortx.android.profile.ProfileStore
 import com.vortx.android.ui.randompick.RandomEpisodeAccess
 import com.vortx.android.ui.randompick.RandomEpisodePickModel
@@ -4016,22 +4017,30 @@ class DetailViewModel(
                 } == true)
         }
         playbackResolveJob = viewModelScope.launch {
-            val playable = if (ytId == null) {
-                detail.manualDirectTrailer(trackPrefs.trailerAudioLanguages)
-            } else TrailerCoordinator.trailerPlayable(
-                context = app,
-                youTubeId = ytId,
-                title = detail.name,
-                imdbId = id.takeIf { it.startsWith("tt") },
-                year = detail.releaseInfo?.take(4),
-                mediaType = if (type == MediaType.SERIES) "series" else "movie",
-            )
+            val playable = resolveManualTrailer(detail)
             publishPlaybackResolve(
                 resolveLease,
                 playable?.let { Playback.Ready(it) }
                     ?: Playback.Failed("This trailer isn't available right now."),
             )
         }
+    }
+
+    private suspend fun resolveManualTrailer(detail: MetaDetail): Playable? {
+        val ytId = detail.trailerYouTubeId ?: return detail.manualDirectTrailer(trackPrefs.trailerAudioLanguages)
+        return TrailerCoordinator.trailerPlayable(
+            context = app,
+            youTubeId = ytId,
+            title = detail.name,
+            imdbId = id.takeIf { it.startsWith("tt") },
+            year = detail.releaseInfo?.take(4),
+            mediaType = if (type == MediaType.SERIES) "series" else "movie",
+        )
+    }
+
+    internal suspend fun preshowTrailer(shown: MetaDetail, ticket: PreshowTarget): Playable? {
+        if (!shown.hasManualTrailer || !acceptsPreshow(shown, ticket)) return null
+        return resolveManualTrailer(shown)?.takeIf { acceptsPreshow(shown, ticket) }
     }
 
     /// The hero Watch/Resume action: play the LABELED BEST source, but robustly. Three tiers, in order:
@@ -4053,6 +4062,25 @@ class DetailViewModel(
     fun playBest(fromStart: Boolean = false) {
         clearRandomEpisodePick()
         playBest(fromStart, startPositionOverrideMs = linkStartOverrideMs().takeUnless { fromStart }, userPlay = true)
+    }
+
+    internal fun preshowTarget(shown: MetaDetail): PreshowTarget? {
+        if (type != MediaType.MOVIE || !browsingMovie || continueWatchingAdmission != null || linkStart != null ||
+            !canReviewAdvisories(shown) || resumeAvailable() || _selectedEpisodeId.value != null ||
+            moviePartyActive?.invoke() == true || seriesMix != null || pendingAutoPick) return null
+        val request = sourceRequestFence.currentToken() ?: return null
+        if (request.targetId != null || !sourceRequestFence.accepts(request, sourceSticky.currentProfileId())) return null
+        return PreshowTarget.capture(bestSource(), request.generation, playbackResolveFence.attemptGeneration)
+    }
+
+    internal fun acceptsPreshow(shown: MetaDetail, ticket: PreshowTarget): Boolean =
+        ticket.matches(preshowTarget(shown)?.source, torrentRouteGeneration, playbackResolveFence.attemptGeneration)
+
+    internal fun playAfterPreshow(shown: MetaDetail, ticket: PreshowTarget, admitted: () -> Boolean) {
+        if (!admitted() || !acceptsPreshow(shown, ticket)) return
+        clearRandomEpisodePick()
+        playBest(fromStart = false, startPositionOverrideMs = null, admission = admitted, userPlay = true,
+            expected = ticket.source)
     }
 
     // An optional contributor, linked source, or newer publication stays on the normal path.
@@ -4085,6 +4113,7 @@ class DetailViewModel(
         admission: () -> Boolean = { true },
         userPlay: Boolean = false,
         delayedPlay: (() -> Boolean)? = null,
+        expected: StreamSource? = null,
     ) {
         if (!admission()) return
         if (_playback.value is Playback.Resolving) return
@@ -4092,6 +4121,7 @@ class DetailViewModel(
         if (!sourceRequestFence.accepts(request, sourceSticky.currentProfileId())) return
         if ((_streams.value as? UiState.Success)?.data == null) return
         val best = bestSource() ?: return
+        if (expected != null && best !== expected) return
         if (userPlay) retireAutomaticSourcePick()
         if (freshPlayback) resetPlaybackAudioIntent()
         if (freshPlayback) {

@@ -304,6 +304,8 @@ fun PlaybackSettingsScreen(
         ) {
             PlaybackCheckSection(onOpenDownloads) { audioMode = AudioOutputMode.current(appContext) }
 
+            com.vortx.android.preshow.PreshowSettingsSection()
+
             StreamingServerSettingsSection()
 
             com.vortx.android.player.ProtectedReferenceControl()

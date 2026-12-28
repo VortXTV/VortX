@@ -100,7 +100,13 @@ struct iOSLiveView: View {
                 }
                 .buttonStyle(ChipButtonStyle(selected: false))
                 .disabled(board.channels.isEmpty)
+                #if !CINEMA_UI_SMOKE_RENDERER
+                LiveMultiviewButton()
+                #endif
                 LiveChannelManagementButton()
+                #if !CINEMA_UI_SMOKE_RENDERER
+                LiveRecordingsButton()
+                #endif
                 if let key = live.previousKey, let previous = board.byKey[key] {
                     let handleTap = self.handleTap
                     Button { handleTap(previous) } label: {

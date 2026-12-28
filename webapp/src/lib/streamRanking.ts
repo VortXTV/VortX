@@ -1083,19 +1083,35 @@ function conflictingEpisode(text: string, episode: Video): boolean {
   return false;
 }
 
+/** A signed source may expire during a long pause or the optional cinema intro.
+ * Check every declared deadline so a later one cannot conceal an earlier one. */
+export function sourceExpired(url: URL, now = Date.now()): boolean {
+  for (const [name, value] of url.searchParams) {
+    if (/^(?:expires?|expiry|exp)$/i.test(name) && /^\d+$/.test(value)) {
+      const expires = Number(value);
+      if ((expires < 1e12 ? expires * 1000 : expires) <= now) return true;
+    } else if (/^x-(?:amz|goog)-expires$/i.test(name)) {
+      const key = name.slice(0, -7).toLowerCase() + "date";
+      const starts = [...url.searchParams].filter(([field]) => field.toLowerCase() === key);
+      const stamp = starts[0]?.[1]?.match(/^(\d{4})(\d\d)(\d\d)T(\d\d)(\d\d)(\d\d)Z$/);
+      if (starts.length !== 1 || !stamp || !/^\d{1,6}$/.test(value) || +value < 1 || +value > 604800) return true;
+      const issued = Date.parse(stamp[1] + "-" + stamp[2] + "-" + stamp[3] + "T" + stamp[4] + ":" + stamp[5] + ":" + stamp[6] + "Z");
+      if (!Number.isFinite(issued) || issued + Number(value) * 1000 <= now) return true;
+    }
+  }
+  return false;
+}
+
 /** A deliberate resume names the video but not a release. Refuse contradictory file labels
  *  without requiring an add-on to supply language or binge metadata for a first selection. */
 export function matchesResumeFile(row: Stream, episode: Video | null): boolean {
   if ("archive" in row || !linkAvailability(row) || !isWebReady(row)) return false;
   try {
     const url = new URL(row.url!);
-    if (url.username || url.password) return false;
+    if (url.username || url.password || sourceExpired(url)) return false;
     const members = [decodeURIComponent(url.pathname)];
     for (const [name, value] of url.searchParams) {
       if (/^(?:file(?:name)?|name|path)$/i.test(name)) members.push(value);
-      if (!/^(?:expires?|expiry|exp)$/i.test(name) || !/^\d+$/.test(value)) continue;
-      const expires = Number(value);
-      if ((expires < 1e12 ? expires * 1000 : expires) <= Date.now()) return false;
     }
     const text = reportedText(row, "\n") + "\n" + members.join("\n").toLowerCase();
     if (members.some(member => /\.(?:torrent|nzb|rar|zip|7z|tar|tgz)$/i.test(member.trim())) ||

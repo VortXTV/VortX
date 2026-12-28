@@ -36,7 +36,9 @@ struct LiveView: View {
                         if !core.liveBoardRows.isEmpty, let board = LiveStationAccess().catalogue?.visible {
                             LiveReminderBanner(canWatch: { board.byKey[$0] != nil }, onWatch: watch)
                                 .padding(.horizontal, Theme.Space.screenEdge)
-                            chips(board)
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                chips(board).padding(.vertical, Theme.Space.sm)
+                            }
                             if board.channels.isEmpty {
                                 Text("All channels are hidden. Use Manage channels to show them again.")
                                     .font(Theme.Typography.body).foregroundStyle(Theme.Palette.textSecondary)
@@ -91,7 +93,11 @@ struct LiveView: View {
             }
             .buttonStyle(ChipButtonStyle(selected: false))
             .disabled(board.channels.isEmpty)
+            LiveMultiviewButton()
             LiveChannelManagementButton()
+            #if !CINEMA_UI_SMOKE_RENDERER
+            LiveRecordingsButton()
+            #endif
             // Keep the selected value stable when playback reorders the rail.
             if let key = live.previousKey, let previous = board.byKey[key] {
                 let open = self.open

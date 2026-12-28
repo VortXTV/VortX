@@ -1,7 +1,7 @@
 import { addonOrder, affectsAddonOrder } from "../lib/addonOrder";
 import "../styles/live.css";
 import type { Addon, MetaItem } from "../lib/types";
-import { catalogRefs, catalogPages, supportsResource } from "../lib/addon";
+import { catalogRefs, catalogPages, recordingInstallationDenied, supportsResource } from "../lib/addon";
 import { escapeHtml, httpUrl } from "../lib/dom";
 import { icon } from "../lib/icons";
 import { acceptNewLocalViewer, activeProfileId, onProfilesChange } from "../lib/profiles";
@@ -14,6 +14,11 @@ import { AlternativeEditor } from "./liveAlternatives";
 import { LiveEditor } from "./liveEditor";
 import { AgendaMemory, eventLabel, type AgendaStation } from "../lib/liveAgenda";
 import { LiveAgenda } from "./liveAgenda";
+import { observeWallSchedule, wallSource, wallStations } from "../lib/liveMultiview";
+import { readStrictJson } from "../lib/themeJson";
+import { openMultiview } from "./liveMultiview";
+import { showRecordings } from "./liveRecordings";
+import { recordingOwner } from "../lib/liveRecordingStore";
 import { canonicalJSONHashSync } from "../lib/nativeProfileEvents";
 import type { LivePlaylist } from "./liveEditor";
 import { readProviderText } from "../lib/responseBytes";
@@ -21,7 +26,7 @@ import { hashFor, parseRoute } from "../lib/router";
 import {
   LiveChannelNumbers, LiveLibraryPolicy, LiveNumberEntry, LivePrefs, LiveReminderPolicy, onLiveMemoryPurged,
   cells, channelsFrom, guideText, guideWindow, hasEventTag, isLiveType, isOn, keyOf, marks, metaUrl, programmes,
-  restartProgramme, scheduleDisabled, segments, shiftedWindow,
+  recordingDenied, recordingHeaders, recordingVeto, restartProgramme, scheduleDisabled, segments, shiftedWindow,
 } from "../lib/liveGuide";
 import type { LiveChannelLookup, LiveGuideChannel, LiveGuideProgramme, LiveGuideWindow, LiveNumberState, LiveStorage } from "../lib/liveGuide";
 
@@ -90,6 +95,7 @@ let followingNow = true;
 let guideSpan: LiveGuideWindow = guideWindow(Date.now(), GUIDE_HOURS);
 // Channel IDs can be reused by a different installation or viewer. Each loaded guide owns its own previews.
 const schedules = new WeakMap<LiveGuideChannel, Schedule>();
+const recordingVetoes = new WeakMap<LiveGuideChannel, ReturnType<typeof recordingVeto>>();
 const nextChange = new WeakMap<LiveGuideChannel, number>();
 const pending = new WeakSet<LiveGuideChannel>();
 const visibleRows = new Set<LiveGuideChannel>();
@@ -98,6 +104,8 @@ interface LivePage {
   bound: boolean;
   current(): boolean;
   sources: { addonBase: string; manifestId: string; category?: string; groupName?: string; label: string;
+    wall: ReturnType<typeof wallSource>;
+    permitsRecording(channel: LiveGuideChannel): boolean;
     supports: (channel: LiveGuideChannel) => boolean;
     hasSchedule: (item: MetaItem) => boolean; cursor: ReturnType<typeof catalogPages> }[];
   reading: boolean;
@@ -110,6 +118,7 @@ interface LivePage {
   editor?: LiveEditor | AlternativeEditor;
   agenda?: LiveAgenda;
   agendaFromSport?: boolean;
+  closeWall?: () => void;
 }
 let guideCurrent: LivePage | undefined;
 let visit = 0;
@@ -203,6 +212,7 @@ function sameLineup(page: LivePage): boolean {
 }
 
 function returnToLive(page: LivePage, changedElsewhere = false): void {
+  page.closeWall?.();
   const backups = page.editor instanceof AlternativeEditor;
   page.editor = undefined;
   page.agenda = undefined;
@@ -240,6 +250,7 @@ function deviceStorage(): LiveStorage {
 
 // Retire the listing before a profile bind can synchronously notify its observers.
 function retireListing(): void {
+  guideCurrent?.closeWall?.();
   guideCurrent = undefined;
   browse = browseState();
   favouritesOnly = false;
@@ -311,19 +322,35 @@ export async function loadLive(addons: Addon[]): Promise<void> {
     const manifestId = manifest.id;
     const { type, id, name } = def;
     const position = manifest.catalogs?.indexOf(def) ?? -1;
+    const wall = wallSource(addon, def, counts.get(transportUrl) === 1);
+    const refused = new Set<string>();
+    let blocked = false;
     const label = typeof manifest.name === "string" && !manifest.name.includes("://") ? manifest.name : "";
     return {
-      addonBase: transportUrl, manifestId, category: /^(?:sports?|events?)$/i.test(type) ? type : name,
+      addonBase: transportUrl, manifestId, wall, category: /^(?:sports?|events?)$/i.test(type) ? type : name,
       groupName: name, label: "Source " + (index + 1) + (label ? " · " + label : ""),
       current: () => addon.transportUrl === transportUrl && addon.manifest === manifest && manifest.id === manifestId &&
         manifest.catalogs?.[position] === def && def.id === id && def.type === type && def.name === name,
+      permitsRecording: (channel: LiveGuideChannel) => !blocked && !recordingInstallationDenied(addon, channel.type, channel.id, def) &&
+        !recordingDenied(def) && !refused.has(JSON.stringify([channel.type, channel.id])),
       // A backup switches to this exact installation. A metadata-only catalogue
       // cannot authorise another installation to answer for the same channel ID.
       supports: (channel: LiveGuideChannel) => counts.get(transportUrl) === 1 &&
         supportsResource(addon, "meta", channel.type, channel.id) && supportsResource(addon, "stream", channel.type, channel.id),
       hasSchedule: (item: MetaItem) => supportsResource(addon, "meta", item.type, item.id),
       // Duplicate cards can contribute another group or withdraw the schedule.
-      cursor: catalogPages({ addon: { ...addon }, def: { ...def } }, undefined, { retainDuplicate: () => true }),
+      cursor: catalogPages({ addon: { ...addon }, def: { ...def } }, undefined, {
+        retainDuplicate: () => true,
+        observePage(rows, envelope, headers, strict, redirected) {
+          wall.observe(rows, envelope, headers, strict, redirected);
+          blocked ||= !strict || redirected || recordingDenied(envelope) || !recordingHeaders(key => headers.get(key));
+          for (const row of rows) {
+            if (!row || typeof row !== "object" || !("id" in row) || typeof row.id !== "string" || !recordingDenied(row)) continue;
+            const category = "type" in row && typeof row.type === "string" && row.type.trim() ? row.type : type;
+            refused.add(JSON.stringify([category, row.id]));
+          }
+        },
+      }),
     };
   });
   const current = () => visit === issued && root.isConnected && order.current() && sources.every(source => source.current());
@@ -415,6 +442,23 @@ export function liveChannelLookup(type: string, id: string): LiveChannelLookup |
         live.recordOpened(station.stationKey, station.legacyKey);
     };
   }
+  if (linear && selectedKey === station.stationKey && recordingChannel(admitted, station)) {
+    lookup.recording = source => {
+      const owner = recordingOwner();
+      if (!owner || source !== station.addonBase || !current()) return;
+      const guide = schedules.get(station), now = Date.now();
+      const verified = guide?.state === "loaded" && guide.attributed && guide.failedAt === undefined &&
+        now >= guide.at && now - guide.at < SCHEDULE_FRESH_MS && !station.noSchedule;
+      const valid = () => owner.current() && current() && recordingChannel(admitted, station) && source === station.addonBase &&
+        !recordingVetoes.get(station)?.(Date.now());
+      const key = recordingKey(admitted, station);
+      const list = verified ? guide.list.map(show => recordingShow(key, show)) : [];
+      return { station: key, owner, current: valid,
+        permits: (start, end) => !recordingVetoes.get(station)?.(start, end),
+        programmes: (approvedAt = Date.now()) => verified && valid() && schedules.get(station) === guide && !station.noSchedule &&
+          approvedAt >= guide.at && approvedAt - guide.at < SCHEDULE_FRESH_MS ? list : [] };
+    };
+  }
   lookup.programme = (source, now) => {
     if (!linear || !current() || !source || station.addonBase !== source) return;
     const schedule = schedules.get(station);
@@ -444,7 +488,7 @@ function wire(root: HTMLElement): void {
   const alive = () => root.isConnected;
   const owner = guideCurrent;
   const onClick = (event: MouseEvent) => {
-    if (!owner || owner !== guideCurrent || !alive() || parseRoute().name !== "live" || !checkLineup(owner)) {
+    if (!owner || owner.closeWall || owner !== guideCurrent || !alive() || parseRoute().name !== "live" || !checkLineup(owner)) {
       event.preventDefault();
       return;
     }
@@ -501,7 +545,7 @@ function wire(root: HTMLElement): void {
   window.addEventListener("vortx:profile-changed", onRemoteProfile);
   const timer = window.setInterval(() => {
     if (!alive()) return stop();
-    if (owner !== guideCurrent || owner?.editor || !guideVisible() || document.hidden) return;
+    if (owner !== guideCurrent || owner?.editor || owner?.closeWall || !guideVisible() || document.hidden) return;
     if (owner?.agenda) {
       if (checkLineup(owner)) owner.agenda.tick(Date.now());
       return;
@@ -531,6 +575,7 @@ function wire(root: HTMLElement): void {
   root.addEventListener("input", onInput);
   document.addEventListener("keydown", onKey, true);
   function stop(): void {
+    owner?.closeWall?.();
     forgetRows();
     root.removeEventListener("click", onClick);
     root.removeEventListener("input", onInput);
@@ -548,7 +593,7 @@ function wire(root: HTMLElement): void {
 }
 
 function paint(): void {
-  if (guideCurrent?.editor || guideCurrent?.agenda) return;
+  if (guideCurrent?.editor || guideCurrent?.agenda || guideCurrent?.closeWall) return;
   forgetRows();
   paintBanner();
   paintBar();
@@ -579,6 +624,25 @@ function paint(): void {
 
 // ---- The bar: Channels / TV guide, and the previous channel ---------------------------------------------------------
 
+// Keep the established route and reminder identity stable. A replacement installation
+// at the same address must not inherit saved files, series matches or completed events.
+function recordingKey(page: LivePage, station: LiveGuideChannel): string {
+  const source = page.sources.find(row => row.addonBase === station.addonBase);
+  return "station." + canonicalJSONHashSync([station.stationKey, source?.manifestId], "recording-station-v1");
+}
+
+function recordingShow(key: string, show: LiveGuideProgramme): LiveGuideProgramme {
+  if (!show.occurrence) return show;
+  return { ...show, occurrence: { stationKey: key, event: canonicalJSONHashSync([key, show.occurrence.event]) },
+    seriesKey: show.seriesKey && canonicalJSONHashSync([key, show.seriesKey], "recorded-series-v1") };
+}
+
+function recordingChannel(page: LivePage, station: LiveGuideChannel): boolean {
+  return page.bound && page.visibleKeys.has(station.stationKey) && !station.ambiguousStation && !station.recordingDenied &&
+    linearStation(station.type) && page.sources.every(source => source.addonBase !== station.addonBase || source.permitsRecording(station)) &&
+    page.playlists.some(list => list.lineup.editable && list.channels[0]?.addonBase === station.addonBase && list.supports(station));
+}
+
 function paintBar(): void {
   const bar = document.getElementById("live-bar");
   if (!bar) return;
@@ -590,9 +654,12 @@ function paintBar(): void {
   bar.innerHTML = `
     ${tab("channels", "Channels")}${tab("guide", "TV guide")}
     ${guideCurrent?.bound ? '<button class="chip" type="button" data-action="live-agenda">Sports schedule</button>' : ""}
+    ${guideCurrent?.bound && channels.length ? '<button class="chip" type="button" data-action="live-multiview" aria-haspopup="dialog">Multiview</button>' : ""}
     ${playlists.some(p => p.lineup.editable) ? '<button class="chip" type="button" data-action="live-organise">Manage channels</button>' : ""}
     ${guideCurrent?.alternatives?.editable && channels.length > 1
       ? '<button class="chip" type="button" data-action="live-alternatives">Channel backups</button>' : ""}
+    ${guideCurrent?.bound && recordingOwner()
+      ? '<button class="chip" type="button" data-action="live-recordings" aria-haspopup="dialog">Recordings</button>' : ""}
     <span class="muted small" role="status" id="live-lineup-note">${playlists.some(p => !p.lineup.editable) || guideCurrent?.alternatives?.editable === false
       ? "Some channel settings could not be read on this device." : ""}</span>
     ${previous ? `<a class="chip" href="${escapeHtml(detailHref(previous))}" data-action="live-open" data-key="${escapeHtml(keyOf(previous))}"
@@ -644,6 +711,7 @@ async function moreChannels(action: HTMLElement): Promise<void> {
       const next = channelsFrom([{ ...source, items }], page.all);
       if (next.length > count || next.some((station, i) => station.providerNumbers !== page.all[i]?.providerNumbers ||
           station.groups?.size !== page.all[i]?.groups?.size || station.eventChannel !== page.all[i].eventChannel ||
+          station.recordingDenied !== page.all[i].recordingDenied ||
           station.noSchedule !== page.all[i].noSchedule || station.ambiguousStation !== page.all[i].ambiguousStation)) {
         page.all = next.map((station, index) => {
           const existing = page.all[index];
@@ -653,6 +721,7 @@ async function moreChannels(action: HTMLElement): Promise<void> {
           existing.groups = station.groups;
           existing.eventChannel = station.eventChannel;
           existing.noSchedule = station.noSchedule;
+          existing.recordingDenied = station.recordingDenied;
           existing.ambiguousStation = station.ambiguousStation;
           if (station.noSchedule) {
             schedules.delete(existing);
@@ -932,6 +1001,9 @@ function programmeDetails(selected: Selection, now: number): string {
     ${!schedule ? '<p class="small muted">This listing could not be verified. Check the latest guide.</p>' : ""}
     ${canRestart ? '<p class="small muted">If the stream covers the start, choose Restart programme in the player.</p>' : ""}
     ${schedule && onAir ? `<a class="btn-primary" data-action="live-channel" href="${escapeHtml(detailHref(channel))}">Open live channel</a>` : ""}
+    ${schedule?.attributed && show.occurrence && !show.recordingDenied && !show.estimatedEnd && now < show.end && guideCurrent &&
+      recordingChannel(guideCurrent, channel) && recordingOwner()
+      ? '<button class="chip" type="button" data-action="live-schedule-recording" aria-haspopup="dialog">Schedule recording</button>' : ""}
     ${candidate ? `<button class="chip" type="button" data-action="live-remind" data-key="${escapeHtml(channel.stationKey)}"
       data-start="${show.start}" aria-pressed="${reminded}">${BELL}${reminded ? "Cancel reminder" : "Remind me"}</button>` : ""}`;
 }
@@ -1187,15 +1259,28 @@ async function loadSchedule(channel: LiveGuideChannel, bound: boolean): Promise<
     const url = metaUrl(channel);
     if (!url) return;
     const response = await fetch(url, { signal: controller.signal, cache: "no-store", headers: { Accept: "application/json" } });
-    if (!response.ok) return;
-    const data = JSON.parse(await readProviderText(response, controller.signal)) as { meta?: MetaItem };
+    if (response.redirected || !recordingHeaders(key => response.headers.get(key))) channel.recordingDenied = true;
+    // A provider can lower its limit without supplying a programme, including on an error.
+    observeWallSchedule(channel, response.headers, !response.redirected);
+    const text = await readProviderText(response, controller.signal);
+    if (!text.trim()) return;
+    const strict = readStrictJson(text, 12) !== undefined;
+    if (!strict) {
+      channel.recordingDenied = true;
+      observeWallSchedule(channel, response.headers, false);
+    }
+    const data = JSON.parse(text) as { meta?: MetaItem };
     const meta = data?.meta;
-    if (!meta || ("id" in meta && meta.id !== channel.id) || ("type" in meta && meta.type !== channel.type)) return;
+    if (recordingDenied(data) || (meta && recordingDenied(meta))) channel.recordingDenied = true;
+    observeWallSchedule(channel, response.headers, strict, data, meta);
+    if (!response.ok || !meta || ("id" in meta && meta.id !== channel.id) || ("type" in meta && meta.type !== channel.type)) return;
     // Manual slots require this station. Restart also needs an exact event and real boundaries.
     const stationVerified = !response.redirected && response.url === new URL(url).href &&
       !!channel.id && !!channel.type && meta.id === channel.id && meta.type === channel.type;
-    if (scheduleDisabled(meta)) return stationVerified ? "disabled" : undefined;
     const list = programmes(meta.videos, bound && stationVerified ? channel : undefined);
+    if (Array.isArray(meta.videos) && meta.videos.some(recordingDenied))
+      recordingVetoes.set(channel, recordingVeto(meta.videos, list));
+    if (scheduleDisabled(meta)) return stationVerified ? "disabled" : undefined;
     const attributed = stationVerified && list.length === meta.videos?.length &&
       meta.videos.every(v => typeof v.id === "string" && !!v.id && typeof v.released === "string" &&
         /^\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.0+)?(?:Z|[+-]\d\d:\d\d)$/.test(v.released) &&
@@ -1226,6 +1311,7 @@ function repaintRow(channel: LiveGuideChannel): void {
 // ---- Typed channel numbers (the guide only) ---------------------------------------------------------------------------
 
 function handleKey(event: KeyboardEvent): void {
+  if (guideCurrent?.closeWall || document.getElementById("live-recordings")) return;
   // Some remotes report the platform Back code and Escape on the same keydown.
   if (event.key === "Escape" && event.defaultPrevented) return;
   // Native buttons also repeat on desktop. A redraw may have moved focus to
@@ -1460,6 +1546,16 @@ function handleClick(event: MouseEvent): void {
   }
   const live = memory();
   switch (node.dataset.action) {
+    case "live-multiview": {
+      if (!page?.bound || page.reading || page.closeWall || document.hidden || !node.isConnected) return;
+      const current = () => page === guideCurrent && guideVisible() && sameLineup(page) && live.profileId === activeProfileId();
+      const installed = new Set(page.playlists.filter(p => p.lineup.editable).map(p => p.channels[0]?.addonBase).filter((s): s is string => !!s));
+      const stations = wallStations(view === "guide" ? guideChannels() : channels, page.sources.map(s => s.wall), installed, numbers.byKey);
+      if (!current()) return;
+      clearNumber();
+      page.closeWall = openMultiview(node, stations, current, () => { page.closeWall = undefined; });
+      return;
+    }
     case "live-agenda":
       if (page) openAgenda(page, node);
       return;
@@ -1478,6 +1574,27 @@ function handleClick(event: MouseEvent): void {
         if (node) node.innerHTML = "";
       }
       page.editor = backups ? new AlternativeEditor(body, backups) : new LiveEditor(body, options);
+      return;
+    }
+    case "live-schedule-recording":
+    case "live-recordings": {
+      if (!page?.bound || page.reading || !guideVisible() || !sameLineup(page)) return;
+      const selected = node.dataset.action === "live-schedule-recording" ? browse.selected : undefined;
+      const lineup = channels;
+      const valid = () => page === guideCurrent && lineup === channels && guideVisible() && sameLineup(page) && !page.editor && !page.agenda;
+      const eligible = () => !!selected && selected === browse.selected && !selected.show.estimatedEnd && !selected.show.recordingDenied &&
+        selected.show.end > Date.now() && !!selected.show.occurrence && !!freshSelection(selected, Date.now())?.attributed &&
+        recordingChannel(page, selected.channel);
+      if (node.dataset.action === "live-schedule-recording" && !eligible()) return paintBrowse();
+      clearNumber();
+      const visible = new Map(channels.filter(channel => recordingChannel(page, channel))
+        .map(channel => [recordingKey(page, channel), channel]));
+      showRecordings(node, valid, (key, start, end) => {
+        const channel = visible.get(key);
+        if (!channel || !recordingChannel(page, channel) ||
+            (start !== undefined && recordingVetoes.get(channel)?.(start, end))) return;
+        return stationLabel(channel);
+      }, selected && { show: recordingShow(recordingKey(page, selected.channel), selected.show), current: eligible });
       return;
     }
     case "live-size": {

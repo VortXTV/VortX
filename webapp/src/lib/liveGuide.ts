@@ -11,6 +11,7 @@
 // (account.ts), and a deleted profile's memory goes with it (profiles.ts).
 
 import { canonicalJSONHashSync } from "./nativeProfileEvents";
+import { readStrictJson } from "./themeJson";
 import type Hls from "hls.js";
 import type { MetaItem, Video } from "./types";
 
@@ -40,6 +41,7 @@ export interface LiveGuideChannel {
   /** Conflicting names in one group cannot establish a unique backup. */
   ambiguousStation?: boolean;
   noSchedule?: boolean;
+  recordingDenied?: boolean;
 }
 
 export type LiveAlternative = { key: string; label: string; detail: string; primary: boolean; open(): boolean };
@@ -52,6 +54,7 @@ export interface LiveChannelLookup {
   allowsSharedSources?: boolean;
   alternatives?: () => LiveAlternative[];
   confirmPlayback?: () => void;
+  recording?: (source: string) => import("./liveRecorder").RecordingStation | undefined;
   programme?: (source: string, now: number) => LiveGuideProgramme | null | undefined;
 }
 
@@ -68,6 +71,9 @@ export interface LiveGuideProgramme {
   teams?: string[];
   league?: string;
   occurrence?: { stationKey: string; event: string };
+  seriesKey?: string;
+  repeat?: boolean;
+  recordingDenied?: boolean;
 }
 
 export interface LiveGuideWindow {
@@ -194,6 +200,64 @@ export function hasEventTag(item: MetaItem, category?: string): boolean {
   return eventTag(item, category, item.name, genres) === true;
 }
 
+/** Check only exposed response headers. Missing headers never confer rights. */
+export function recordingHeaders(read: (key: string) => string | null): boolean {
+  try {
+    for (const key of ["X-Max-Connections", "X-Max-Streams", "X-Max-Concurrent-Streams", "X-Stream-Limit"]) {
+      const limit = read(key);
+      if (limit !== null && (!/^\d+$/.test(limit) || !Number.isSafeInteger(Number(limit)) || Number(limit) < 1)) return false;
+    }
+    for (const key of ["X-No-Record", "X-No-Recording", "X-No-Capture", "X-No-DVR", "X-No-Time-Shift", "X-No-Timeshift",
+      "X-No-Playback", "X-DRM", "X-Encrypted", "X-Protected", "X-Copy-Protected", "X-Blocked", "X-Restricted",
+      "X-Hidden", "X-Private", "X-Geo-Blocked", "X-Region-Blocked"]) {
+      const value = read(key);
+      if (value !== null && value.trim().toLowerCase() !== "false") return false;
+    }
+    return ["X-Recordable", "X-Allow-Recording", "X-Allow-Record", "X-Can-Record", "X-Recording-Allowed", "X-Allow-Capture",
+      "X-Can-Capture", "X-Capture-Allowed", "X-Allow-DVR", "X-DVR-Allowed", "X-Allow-Time-Shift", "X-Allow-Timeshift",
+      "X-Allow-Playback", "X-Playback-Allowed"].every(key => {
+      const value = read(key);
+      return value === null || value.trim().toLowerCase() === "true";
+    });
+  } catch { return false; }
+}
+
+// Preserve refusals on the exact projected object without adding provider fields or storing URLs and headers.
+const refusals = new WeakSet<object>();
+export function refuseRecording(row: object) { refusals.add(row); }
+
+export function recordingMetadataDenied(text: string, headers: Headers, redirected: boolean): boolean {
+  return redirected || !recordingHeaders(key => headers.get(key)) || readStrictJson(text, 12) === undefined;
+}
+
+/** Rights metadata can only veto capture. It never grants permission. */
+export function recordingDenied(value: unknown): boolean {
+  function denied(fields: unknown, depth: number): boolean {
+    if (!fields || typeof fields !== "object" || Array.isArray(fields) || depth > 3 || refusals.has(fields)) return true;
+    for (const [name, flag] of Object.entries(fields)) {
+      const key = name.toLowerCase().replace(/[-_]/g, "");
+      if (/^(?:behaviou?rhints|rights|permissions|limits|userinfo)$/.test(key)) {
+        if (denied(flag, depth + 1)) return true;
+      } else if (/^(?:max(?:imum)?(?:simultaneous|concurrent)?(?:streams|connections|playbacks|decoders)|(?:concurrent|simultaneous)?(?:stream|connection|decoder)limit|concurrentstreams)$/.test(key)) {
+        const n = typeof flag === "string" && /^\d+$/.test(flag) ? Number(flag) : flag;
+        if (typeof n !== "number" || !Number.isSafeInteger(n) || n < 1) return true;
+      } else if (/^(?:is|has)?(?:drm(?:protected)?|(?:copy)?protected|encrypted|private|blocked|notwebready|restricted|hidden|geoblocked|regionblocked|georestricted|regionrestricted)$/.test(key)) {
+        if (flag !== false) return true;
+      } else if (/^(?:is)?(?:available|visible|availableinregion|allowed)$/.test(key)) {
+        if (flag !== true) return true;
+      } else if (/^(?:(?:allowed|available|blocked|denied|restricted|excluded)?(?:regions|countries|territories)|(?:geo|region|country)(?:restrictions?|allowlist|blocklist|whitelist|blacklist))$/.test(key)) {
+        return true; // No trusted viewer location to evaluate a territorial grant.
+      } else if (/^(?:no|disable|disallow)(?:record|recording|timeshift|dvr|capture|playback)$/.test(key)) {
+        if (flag !== false) return true;
+      } else if (/^(?:is|allow|can)?(?:recordable|record|recording|timeshift|dvr|capture|play|playable|playback|drmfree)(?:allowed|enabled)?$/.test(key)) {
+        if (flag !== true) return true;
+      } else if (/^(?:contentprotection|keysystems?|widevine|fairplay|playready|clearkey|pssh|licen[cs]eurl)$/.test(key)) return true;
+    }
+    return false;
+  }
+  return denied(value, 0);
+}
+
 /** Both forms can decline a schedule. Neither grants a metadata request on its own. */
 export function scheduleDisabled(item: MetaItem): boolean {
   return item.behaviorHints?.hasScheduledVideos === false ||
@@ -235,6 +299,7 @@ export function channelsFrom(groups: GuideGroup[], existing: readonly LiveGuideC
       if (typeof item.type !== "string" || typeof item.id !== "string") continue;
       const key = JSON.stringify([group.addonBase, item.type, item.id]);
       const eventChannel = hasEventTag(item, group.category);
+      const denyCapture = recordingDenied(item);
       const noSchedule = scheduleDisabled(item) || group.hasSchedule?.(item) === false;
       // Only explicit numeric metadata is evidence. Never parse names, IDs, or the manifest URL.
       const claims = [item.channelNumber, item["tvg-chno"]].flatMap(value => {
@@ -253,6 +318,7 @@ export function channelsFrom(groups: GuideGroup[], existing: readonly LiveGuideC
         }
         if (eventChannel) earlier.eventChannel = true;
         if (noSchedule) earlier.noSchedule = true;
+        if (denyCapture) earlier.recordingDenied = true;
         if (claims.length) earlier.providerNumbers = [...new Set([...(earlier.providerNumbers ?? []), ...claims])];
         continue;
       }
@@ -261,6 +327,7 @@ export function channelsFrom(groups: GuideGroup[], existing: readonly LiveGuideC
         logo: presentation.logo, addonBase: group.addonBase, stationKey, groups: new Map(labels.map(label => [label, presentation])) };
       if (eventChannel) channel.eventChannel = true;
       if (noSchedule) channel.noSchedule = true;
+      if (denyCapture) channel.recordingDenied = true;
       if (claims.length) channel.providerNumbers = [...new Set(claims)];
       seen.set(key, channel);
       const oldKey = channelKey(item.type, item.id);
@@ -342,7 +409,16 @@ export function programmes(videos: Video[] | undefined, station?: LiveGuideChann
       ids.get(id) === 1 && slots.get(Math.round(start / 1000)) === 1 &&
       validReminderTime(video.released) && (next === dated.length || validReminderTime(dated[next].video.released))
       ? { stationKey: station.stationKey, event: canonicalJSONHashSync([station.stationKey, id]) } : undefined;
+    const series = text(fields.seriesId);
+    const seriesKey = occurrence && series && series === fields.seriesId && series.length <= 256 &&
+      !/[\p{Cc}\p{Cf}\uD800-\uDFFF]|:\/\//u.test(series) && series !== station?.id && series.toLowerCase() !== "null"
+      ? canonicalJSONHashSync([occurrence.stationKey, series], "recorded-series-v1") : undefined;
+    const repeat = [fields.rerun, fields.isRepeat, fields.isRerun, fields.repeat]
+      .some(value => value !== undefined && value !== false);
     return {
+      ...(recordingDenied(video) ? { recordingDenied: true } : {}),
+      ...(seriesKey ? { seriesKey } : {}),
+      ...(repeat ? { repeat } : {}),
       id: typeof video.id === "string" && video.id ? video.id : `p${index}`,
       title: title || "Programme",
       ...(event !== undefined ? { event } : {}),
@@ -356,6 +432,19 @@ export function programmes(videos: Video[] | undefined, station?: LiveGuideChann
       ...(overview ? { overview } : {}),
     };
   });
+}
+
+/** A missing ID prevents scheduling, never a refusal. Keep denials separately
+ * from guide freshness. A missing boundary cannot prove that a veto ended. */
+export function recordingVeto(videos: Video[] | undefined, list?: LiveGuideProgramme[]) {
+  if (!Array.isArray(videos)) return () => false;
+  const denied = videos.filter(recordingDenied);
+  if (!denied.length) return () => false;
+  if (denied.some(video => !Number.isFinite(publishedStart(video?.released)))) return () => true;
+  const rows = (list ?? programmes(videos)).filter(row => row.recordingDenied);
+  // An undated live window cannot prove which side of a refusal it belongs to.
+  return (start?: number, end?: number) => start === undefined ||
+    rows.some(row => row.start < (end ?? start + 1) && (row.estimatedEnd || row.end > start));
 }
 
 /** The window the guide opens on: from the current half hour, `hours` long. */
@@ -758,6 +847,24 @@ function browserStorage(): Storage | null {
   }
 }
 
+// Keep unstamped pointers purgeable, but never use them to reopen a recording.
+export const recordingPointer = (value: string) =>
+  /^(vortx\.live\.recordings\.[a-f0-9]{32})(?:\.([a-f0-9]{64}))?$/.exec(value);
+
+/** Each database has a random, device-local name. Forget the pointer synchronously
+ * on a profile purge even if the browser cannot finish deleting the files yet. */
+export function removeLiveSlot(key: string): void {
+  const storage = browserStorage();
+  if (!storage) throw new Error("Storage unavailable");
+  if (key.startsWith(LIVE_KEY_PREFIX) && key.endsWith(".recordings")) {
+    try {
+      const name = recordingPointer(storage.getItem(key) ?? "")?.[1];
+      if (name) indexedDB.deleteDatabase(name);
+    } catch { /* Continue with retirement of the address. */ }
+  }
+  storage.removeItem(key);
+}
+
 function purgeLivePrefix(prefix: string): void {
   const storage = browserStorage();
   const owned: string[] = [];
@@ -771,7 +878,7 @@ function purgeLivePrefix(prefix: string): void {
   }
   for (const key of owned) {
     try {
-      storage?.removeItem(key);
+      removeLiveSlot(key);
     } catch {
       // Storage disabled: nothing more can be removed now.
     }

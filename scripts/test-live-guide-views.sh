@@ -5,6 +5,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 # Run guide behaviour alongside the platform checks, including the loaded-schedule fixtures.
 bash scripts/test-live-guide.sh
+bash scripts/test-live-multiview.sh
 mkdir -p app/build
 dir=$(mktemp -d app/build/live-guide-views.XXXXXX)
 trap 'rm -rf "$dir"' EXIT
@@ -38,8 +39,16 @@ shared=(
   "$dir/support.swift" app/Tests/ForYouViewStubs.swift app/Tests/NetworkShareViewStubs.swift app/Tests/LiveGuideViewStubs.swift
   app/Tests/LiveViewStubs.swift app/SourcesShared/ValueChangeObservation.swift
   app/SourcesShared/LiveStationAlternatives.swift app/SourcesShared/ProfileAddonPreferences.swift app/SourcesShared/TabBarPrefs.swift
+  app/SourcesShared/ReceiverURLPolicy.swift app/SourcesShared/AirPlayVideoPolicy.swift
+  app/SourcesShared/LiveResponsePermissions.swift
+  app/SourcesShared/LiveRecordingMedia.swift app/SourcesShared/LiveRecordingRules.swift app/SourcesShared/LiveRecordingVault.swift
+  app/SourcesShared/LiveRecordingPlayback.swift app/SourcesShared/LiveRecordingSession.swift app/SourcesShared/LiveRecordingView.swift
   app/SourcesShared/LiveGuide.swift app/SourcesShared/LiveGuideGrid.swift app/SourcesShared/LiveProgrammePlayback.swift
   app/SourcesShared/LiveSportsAgenda.swift app/SourcesShared/LiveSportsAgendaView.swift
+  app/Tests/LiveMultiviewStubs.swift app/SourcesShared/LiveViewer{Lease,Eligibility}.swift app/SourcesShared/FullscreenPlaybackGate.swift
+  app/SourcesShared/JSProviders/{JSProviderURLPolicy,PinnedHTTPClient,CommunityStreamGateway}.swift
+  app/Sources/Player/StreamRequestHeaderPolicy.swift app/SourcesShared/ThemeFileJSON.swift
+  app/SourcesShared/LiveMultiview{Direct,Media,Playback,Player,Session,Grid,View}.swift
   app/SourcesShared/LiveTVPreferences.swift app/SourcesShared/LiveTVControls.swift app/SourcesShared/LiveChannelManagement.swift
 )
 check() {
@@ -58,6 +67,9 @@ check iphonesimulator arm64-apple-ios16.0-simulator "${shared[@]}" app/SourcesiO
 xcrun --sdk macosx swiftc -swift-version 5 -target arm64-apple-macos14.0 -parse-as-library "${shared[@]}" \
   app/SourcesiOS/iOSLiveGuideView.swift app/SourcesiOS/iOSLiveView.swift app/Tests/LiveGuideRenderingTests.swift -o "$dir/guide-ui"
 "$dir/guide-ui"
+xcrun --sdk macosx swiftc -swift-version 5 -target arm64-apple-macos14.0 -parse-as-library "${shared[@]}" \
+  app/SourcesiOS/iOSLiveGuideView.swift app/SourcesiOS/iOSLiveView.swift app/Tests/LiveMultiviewPresentationTests.swift -o "$dir/multiview-ui"
+"$dir/multiview-ui"
 echo "TV guide and Live TV views: type-checked on tvOS (and Lite), iOS and macOS"
 # The screens' wiring the type check cannot see.
 node - <<'NODE'
@@ -186,7 +198,8 @@ check(!/URLSession|AsyncImage|loadMeta\(|loadStreams\(|fetch\(|loadEnginePlayer|
       grid.includes('authorization.allows(access, backup:') && grid.includes('original?.primary.map(access.accepts)'),
       'alternative discovery is local and delayed source selection still checks the linked viewer');
 check(phonePlayer.includes('onValueChange(of: liveAlternativeExpired)') && tvPlayer.includes('onChange(of: liveAlternativeExpired)') &&
-      tvPlayer.includes('case .liveAlternatives: closeLiveAlternatives()') &&
+      slice(tvPlayer, '.onChange(of: liveAlternativeExpired)', '\n        }').includes('if expired { closePanel() }') &&
+      slice(tvPlayer, 'private func closePanel()', '\n    }').includes('if panelKind == .liveAlternatives { liveAlternativePicker = nil; panelRows = [] }') &&
       alternatives.includes('onExitCommand') && alternatives.includes('.onSubmit') && alternatives.includes('.focused('),
       'retired actions close the picker and keyboard and remote focus can leave search');
 const bridge = read('app/SourcesShared/CoreBridge.swift');

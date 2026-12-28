@@ -46,6 +46,7 @@ const aliases: Record<string, string> = {
   "toggle-bad-source-auto-retry": "automatic retry failed bad source fallback stall recovery",
   "toggle-post-play": "after credits next movie collection series finale similar titles recommendations",
   "toggle-still-watching": "idle binge",
+  "toggle-cinema-intro": "preshow pre-show film movie cards certificate rating trivia facts trailer preview",
   "toggle-advisories": "content warnings parents guide personal guide spoilers severity",
   "toggle-alerts": "notifications reminders daily limit cap quiet hours schedule series",
   "toggle-sub-timing": "sync delay",
@@ -61,6 +62,7 @@ const aliases: Record<string, string> = {
 // settings lists, including the three account-only overrides and the mixed quality preset.
 const profile = new Set(["set-accent", "set-bg", "text-size", "badge-style", "audio-lang", "subtitle-lang", "subtitles-mode"]);
 const localProfile = new Set([
+  "toggle-cinema-intro", "cinema-ratings", "cinema-facts", "cinema-trailer",
   "player-posters", "toggle-advisories", "advisory-seconds", "advisory-category",
   "toggle-alerts", "alert-cap", "alert-quiet", "alert-from", "alert-until",
   "playback-shortcuts", "playback-check", "profile-name", "set-avatar", "delete-profile", "import-theme", "source-marks", "badge-layout", "caption-style",

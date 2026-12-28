@@ -78,6 +78,7 @@ import com.vortx.android.player.PlayerBrowseHost
 import com.vortx.android.player.allowsPostPlay
 import com.vortx.android.player.PlayerEpisodeHandoffRequest
 import com.vortx.android.player.advancePlayerEpisodeHistory
+import com.vortx.android.preshow.preshowPreview
 import com.vortx.android.profile.ProfileStore
 import com.vortx.android.BuildConfig
 import com.vortx.android.profile.ProfileSelectionRequest
@@ -1203,10 +1204,18 @@ fun TvApp(
                         }
                         return@keyedContent
                     }
+                    val preshowMovie = remember(current) { current.preshowPreview() }
                     TvDetailScreen(
                         liveBackups = backups,
                         viewModel = detailVm,
                         partyRoom = partyRoom,
+                        preshowRoute = {
+                            preshowMovie?.takeIf {
+                                detail === current && detailGeneration == routeGeneration && playing == null && pageLink == null &&
+                                    pendingQueuePlay == null && showingPlaybackQueueFor == null && pendingLibraryPlay == null &&
+                                    pendingLocalResume == null && showingSavedPlaylistFor == null && !fileRecoveryPausedNow()
+                            }
+                        },
                         title = current.name,
                         onBack = {
                             if (routeGeneration == detailGeneration && detail === current) {

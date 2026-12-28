@@ -9,6 +9,7 @@ import com.vortx.android.iptv.LiveGuideChannel
 import com.vortx.android.iptv.LiveGuidePolicy
 import com.vortx.android.iptv.LiveGuideProgramme
 import com.vortx.android.iptv.LiveProgrammeAccess
+import com.vortx.android.iptv.LiveRecordRights
 import com.vortx.android.mediaserver.JellyfinProgress
 import com.vortx.android.mediaserver.JellyfinWatchMark
 import com.vortx.android.mediaserver.MediaServerPlayback
@@ -372,6 +373,7 @@ internal class NativeCatalogRepository(
     }
     private class LivePublication(
         val schedule: List<LiveGuideProgramme>, private val installation: SourceInstallation,
+        val recordable: Boolean,
         private val url: String, private val headers: Map<String, String>,
     ) {
         fun accepts(row: StreamSource) = row.sourceInstallation === installation &&
@@ -2409,7 +2411,8 @@ internal class NativeCatalogRepository(
                 allowed.filter { it.request == metaRequest }.flatMap { it.groups }.groupBy { it.addonId }
                     .mapNotNull { (key, replies) ->
                         val addon = addons.singleOrNull { it.id == key } ?: return@mapNotNull null
-                        val meta = replies.singleOrNull()?.items(metaRequest.resource)?.singleOrNull() ?: return@mapNotNull null
+                        val metaReply = replies.singleOrNull() ?: return@mapNotNull null
+                        val meta = metaReply.items(metaRequest.resource).singleOrNull() ?: return@mapNotNull null
                         if (meta.opt("id") != id || meta.opt("type") != type.id) return@mapNotNull null
                         val videos = meta.optJSONArray("videos") ?: return@mapNotNull null
                         if ((0 until videos.length()).any {
@@ -2417,7 +2420,15 @@ internal class NativeCatalogRepository(
                         }) return@mapNotNull null
                         val station = LiveGuideChannel(id, type.id, "", null, addon.transportUrl)
                         val guide = LiveGuidePolicy.programmes(videos, station)
-                        if (guide.size < 2 || guide.size != videos.length()) null else addon.transportUrl to guide
+                        if (guide.size < 2 || guide.size != videos.length()) return@mapNotNull null
+                        // A rendered row drops unknown provider fields. Grant capture only from the
+                        // matching, unambiguous raw direct reply on this exact foreground station.
+                        val streamReply = if (context.station?.channel?.addonBase == addon.transportUrl)
+                            allowed.filter { it.request == stream }.flatMap { it.groups }
+                                .singleOrNull { it.addonId == key }?.takeIf { it.status == "ready" } else null
+                        val direct = if (streamReply != null && LiveRecordRights.permitsEnvelope(metaReply.contentJson) &&
+                            LiveRecordRights.permitsEnvelope(streamReply.contentJson)) streamReply.items(stream.resource) else emptyList()
+                        addon.transportUrl to (guide to LiveRecordRights.urls(meta, direct))
                     }.toMap()
             } else emptyMap()
             val currentDetail = projection.detail
@@ -2556,12 +2567,15 @@ internal class NativeCatalogRepository(
                         if (detail != null) binding.context = playbackContext
                         val row = source.copy(nativePlaybackToken = token, sourceInstallation = installation)
                             .withIndexedTorrentEvidence(source)
-                        val schedule = guides[group.base]
+                        val guide = guides[group.base]
+                        val schedule = guide?.first
                         val url = row.url
                         if (liveRows != null && schedule != null && installation != null && url != null &&
                             poolBinding == null && !source.isUsenet && source.infoHash == null) {
-                            liveRows[binding] = binding.liveGuide?.takeIf { it.accepts(row) && it.schedule == schedule }
-                                ?: LivePublication(schedule, installation, url, row.requestHeaders.toMap())
+                            val recordable = url in guide.second
+                            liveRows[binding] = binding.liveGuide?.takeIf {
+                                it.accepts(row) && it.schedule == schedule && it.recordable == recordable
+                            } ?: LivePublication(schedule, installation, recordable, url, row.requestHeaders.toMap())
                         }
                         row
                     })
@@ -3992,7 +4006,8 @@ internal class NativeCatalogRepository(
             val policy = ArchiveReplayPolicy(owner.profileID, {
                 runCatching { lifetime.retained() && binding.liveGuide === publication }.getOrDefault(false)
             }) { query -> session.resolve(query, owner) }
-            LiveProgrammeAccess(binding.context.videoId, playable.url, playable.headers.toMap(), publication.schedule, policy)
+            LiveProgrammeAccess(binding.context.videoId, playable.url, playable.headers.toMap(), publication.schedule,
+                policy, publication.recordable)
         } else null
         playable.copy(playbackContext = binding.context, liveProgramme = access)
     }

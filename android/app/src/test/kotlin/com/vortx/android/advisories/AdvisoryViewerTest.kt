@@ -6,6 +6,7 @@ import com.vortx.android.party.WatchPartyWire
 import com.vortx.android.player.PlaybackStartupEvidence
 import com.vortx.android.player.canObserveLocalBuffering
 import com.vortx.android.profile.UserProfile
+import com.vortx.android.preshow.PreshowSettings
 import java.io.File
 import java.lang.reflect.Proxy
 import org.junit.Assert.*
@@ -49,6 +50,50 @@ class AdvisoryViewerTest {
         assertTrue(viewer.save(draft, original) { true })
         assertNull(viewer.read(selection, playing = true))
         assertEquals(setOf(slot), saved.keys)
+    }
+
+    @Test fun preshowIsOptInAndFollowsTheExactLocalViewerWithoutTouchingGuides() {
+        val file = preferences()
+        val slot = advisorySlot("account", 1, "profile", "bound")!!
+        val original = PreshowSettings()
+        var current = true
+        var admitted = false
+        fun viewer(key: String) = AdvisoryViewer("profile", key, file, { action -> admitted && action() }) { current }
+        val first = viewer(slot)
+        val enabled = original.copy(enabled = true, trailer = true)
+        assertEquals(original, first.preshow())
+        assertFalse(first.savePreshow(original, enabled))
+        admitted = true
+        assertTrue(first.savePreshow(original, enabled))
+        assertFalse(first.savePreshow(original, original))
+        assertEquals(enabled, viewer(slot).preshow())
+        assertEquals(original, viewer(advisorySlot("account", 1, "other", "bound")!!).preshow())
+        assertEquals(original, viewer(advisorySlot("account", 1, "profile", "new")!!).preshow())
+        assertEquals(original, viewer(advisorySlot("account", 2, "profile", "bound")!!).preshow())
+        assertEquals(AdvisorySettings(), first.read(emptySet())!!.settings)
+        assertTrue(saved.keys.single().startsWith(advisoryPrefix("account", "profile")))
+        assertEquals(enabled.encode(), saved.values.single())
+        current = false
+        assertNull(first.preshow())
+        assertFalse(first.savePreshow(enabled, original))
+        assertEquals(1, commits)
+    }
+
+    @Test fun switchingWarningsToDetailOnlyRetiresTheVisiblePreshow() {
+        val viewer = AdvisoryViewer("profile", "slot", preferences(), { it() }) { true }
+        val options = PreshowSettings(enabled = true)
+        assertTrue(viewer.savePreshow(PreshowSettings(), options))
+        val subject = AdvisorySubject.title("movie", "synthetic-film")!!
+        val initial = viewer.read(setOf(subject))!!
+        val selected = initial.copy(settings = AdvisorySettings(enabled = true))
+        assertTrue(viewer.save(initial, selected) { true })
+        assertTrue(viewer.preshowCurrent(options, selected))
+        val hidden = selected.copy(settings = selected.settings.copy(seconds = 0))
+        assertTrue(viewer.save(selected, hidden) { true })
+        assertFalse(viewer.preshowCurrent(options, selected))
+        assertTrue(viewer.preshowCurrent(options, null))
+        assertTrue(viewer.savePreshow(options, PreshowSettings()))
+        assertFalse(viewer.preshowCurrent(options, null))
     }
 
     @Test fun partyCapableMovieAndEpisodeStillStartLocally() {

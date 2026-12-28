@@ -113,6 +113,7 @@ struct DetailView: View {
         let youTubeID: String?
         let presentation: UUID
     }
+    @State private var cinemaIntro: CinemaIntroSession?
     @State private var trailerActionID = UUID()
     @State private var trailerActionTask: Task<Void, Never>?
     @State private var trailerUnavailable = false
@@ -251,6 +252,7 @@ struct DetailView: View {
         }
 
         .environment(\.tvDetailEntry, entryFocus)
+        .cinemaIntroCover($cinemaIntro, routeID: metaRequestID)
         .recommendationNotice($recommendationNotice)
         .supplementalEpisodeDestination($supplementalChoice, requestedID: metaRequestID, core: core, profiles: profiles)
         .castMatchDestination($castMatchRoute)
@@ -1603,6 +1605,8 @@ struct DetailView: View {
                                                                   name: m.name, poster: m.poster,
                                                                   season: nil, episode: nil),
                                                watchPartyOverview: m.description,
+                                               cinemaIntro: $cinemaIntro,
+                                               introRating: ratingsKey == currentRatingsRequest ? mdbRatings?.imdb : nil,
                                                titleMatchTarget: SourceTitleMatch.Target(title: m.name,
                                                    year: SourceTitleMatch.year(from: m.releaseInfo)),
                                                identityRoles: sourceIndexRoles,
@@ -3670,6 +3674,9 @@ struct CoreStreamList: View {
     @ObservedObject var profiles: ProfileStore
     var meta: PlaybackMeta? = nil
     var watchPartyOverview: String? = nil
+    // Only the movie page supplies a presentation slot. Episode and live pages cannot opt in.
+    var cinemaIntro: Binding<CinemaIntroSession?>? = nil
+    var introRating: Double? = nil
     /// The mounting movie or episode owns the release target. Live pages leave it nil.
     var titleMatchTarget: SourceTitleMatch.Target? = nil
     var episodes: [CoreVideo] = []               // the season's episodes (series only), for the player's Prev/Next/Episodes
@@ -4171,6 +4178,8 @@ struct CoreStreamList: View {
                     HStack(spacing: Theme.Space.sm) {
                         Button {
                             if primaryReady, earlyWatch != nil || sourceList.isSettled {
+                                guard cinemaIntro?.wrappedValue == nil else { return }
+                                if presentCinemaIntro(best, early: earlyWatch) { return }
                                 playBest(best, in: groups, earlyWatch: earlyWatch)
                             }
                         } label: {
@@ -5230,6 +5239,31 @@ struct CoreStreamList: View {
         WatchPartyLobby.shared.sources.manualPick(videoID: videoID)
     }
 
+    private func presentCinemaIntro(_ stream: CoreStream, early: SourceListModel.EarlyWatch?) -> Bool {
+        guard let cinemaIntro, let meta, !watchPreparation.isActive, presenter.request == nil,
+              privateOffer == nil, CinemaIntroSession.optedIn else { return false }
+        let entry = CinemaIntro.Entry(titleID: meta.libraryId,
+            offset: core.engineResumeSeconds(for: meta) ?? profiles.resumeOffset(for: meta),
+            resume: initialStartAtSeconds != nil || initialContinueWatchingIntent != nil ||
+                initialTraktSessionID != nil || initialTraktNextEpisodeOffer != nil,
+            episode: episodeStreamId != nil || meta.type != "movie" || isLive || liveChannelPage != nil,
+            automatic: autoPlayOnAppear || randomPlayIntent != nil,
+            linked: initialResumeFromLink, party: watchPartyPage != nil, queued: playbackQueueToken != nil,
+            playerOverride: launchEnginePreference != nil, otherPlayback: downloadLaunchID != nil || usenetResolutionInFlight)
+        let generation = presenter.requestGeneration
+        guard let session = CinemaIntroSession(entry: entry, source: stream, early: early, list: sourceList,
+            pin: sourcePin, rating: introRating, routeIsCurrent: {
+                presenter.request == nil && presenter.requestGeneration == generation && privateOffer == nil &&
+                    (core.engineResumeSeconds(for: meta) ?? profiles.resumeOffset(for: meta)) == 0 && launchEnginePreference == nil
+            }, restoreFocus: { watchFocused = true }, launch: { session in
+                playBest(session.source, in: sourceList.groups, earlyWatch: session.early, intro: session)
+            }) else { return false }
+        sourceHandoff.retire()
+        trackerPlaybackTask?.cancel()
+        cinemaIntro.wrappedValue = session
+        return true
+    }
+
     /// Watch resolves the exact ranked source once. The ordinary path remains available
     /// only when the provider has not been asked to resolve the row.
     /// `resumeSuggestion` is "Play from start" generalized past 0:00: begin at an explicit second, still WITHOUT
@@ -5242,7 +5276,8 @@ struct CoreStreamList: View {
         explicitSourceChoice: Bool = true,
         fromStart: Bool = false,
         resumeSuggestion: AcceptedTrackerResume? = nil,
-        earlyWatch: SourceListModel.EarlyWatch? = nil
+        earlyWatch: SourceListModel.EarlyWatch? = nil,
+        intro: CinemaIntroSession? = nil
     ) {
         guard !watchPreparation.isActive else { return }
         downloadLaunchID = nil
@@ -5272,6 +5307,13 @@ struct CoreStreamList: View {
             }
             guard !Task.isCancelled, presenter.request == nil,
                   targetIsCurrent(videoID: target, generation: generation) else { return }
+            if let intro {
+                guard intro.current else { return }
+                guard intro.sourceIsCurrent(pin: sourcePin) else {
+                    sourcePlaybackMessage = String(localized: "Sources changed. Press Watch again.")
+                    return
+                }
+            }
             let earlyOrigin: SourceOrigin?
             if let earlyWatch {
                 guard let stillCurrent, stillCurrent() else { return }

@@ -570,6 +570,7 @@ fun TvSettingsScreen(
     val controlSearchTerms = stringResource(R.string.player_controls_search)
     val autoRetryLabel = stringResource(R.string.player_auto_retry)
     val checkTitle = stringResource(R.string.playback_check_title)
+    val preshowTitle = stringResource(R.string.preshow_title)
     val sourceFocusLabel = stringResource(R.string.source_movie_focus)
     val introPromptLabel = stringResource(R.string.intro_prompt_title)
     val episodeChoiceLabel = stringResource(R.string.whole_episode_title)
@@ -794,7 +795,7 @@ fun TvSettingsScreen(
             }
 
             section(SettingsSlot.PLAYBACK, stringResource(R.string.settings_order_playback), show(
-                    "playback", "player", checkTitle, "still watching", "seek", "volume", "default volume",
+                    "playback", "player", checkTitle, preshowTitle, "preshow", "cinema", "still watching", "seek", "volume", "default volume",
                     keyEditorLabel, keySearchTerms, controlEditorLabel, controlSearchTerms, "customize player controls", "reorder player controls",
                     autoRetryLabel, "auto retry", "auto-retry", "automatic retry", "failed stream",
                     "gamepad", "game controller", "skip forward", "skip back", "chapter",

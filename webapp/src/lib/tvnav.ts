@@ -74,6 +74,10 @@ function isTextInput(node: EventTarget | null): boolean {
  *  shell: brand, main content, and the tabbar. */
 function scopeRoots(): HTMLElement[] {
   if (isPlayerOpen()) return [];
+  const intro = el("cinema-intro");
+  if (intro) return [intro];
+  const recordings = el("live-recordings");
+  if (recordings) return [recordings];
   const comments = el("trakt-reader");
   if (comments) return [comments];
   const menu = el("card-menu");
@@ -82,6 +86,8 @@ function scopeRoots(): HTMLElement[] {
   if (chooser) return [chooser];
   const preview = el("discover-preview");
   if (preview) return [preview];
+  const multiview = el("live-multiview");
+  if (multiview) return [multiview];
   const detail = el("detail-host");
   if (detail && detail.classList.contains("active")) return [detail];
   const roots: HTMLElement[] = [];
@@ -253,6 +259,10 @@ function back(canExit = true): boolean {
     if (!dismissPlayerSurface() && !hidePlayerControls()) closePlayer();
     return true;
   }
+  const intro = el("cinema-intro")?.querySelector<HTMLElement>('[data-cinema="cancel"]');
+  if (intro) { intro.click(); return true; }
+  const recordingsBack = el("live-recordings")?.querySelector<HTMLElement>('[data-record="close"]');
+  if (recordingsBack) { recordingsBack.click(); return true; }
   const comments = el("trakt-reader")?.querySelector<HTMLElement>("[data-trakt-close]");
   if (comments) { comments.click(); return true; }
   const menu = el("card-menu") ?? el("card-trailer-status");
@@ -321,6 +331,8 @@ function back(canExit = true): boolean {
 
   if (fallback) { fallback.click(); return true; }
   if (parseRoute().name === "live") {
+    const wallBack = el("live-multiview")?.querySelector<HTMLElement>('[data-wall="back"]');
+    if (wallBack) { wallBack.click(); return true; }
     const close = el("live-programme")?.querySelector<HTMLElement>('[data-action="live-close"]') ?? el("live-clear");
     if (close && !close.hidden) { close.click(); return true; }
   }

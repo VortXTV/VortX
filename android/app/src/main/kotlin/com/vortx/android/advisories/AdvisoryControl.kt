@@ -60,11 +60,11 @@ internal val Severity.word get() = when (this) {
 @Composable
 internal fun AdvisoryControl(
     viewModel: DetailViewModel, detail: MetaDetail, selectedEpisodeId: String?, tv: Boolean,
-    manual: () -> Boolean, modifier: Modifier = Modifier,
+    manual: () -> Boolean, viewer: AdvisoryViewer?, modifier: Modifier = Modifier,
 ) {
     val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateFlow.collectAsState()
     if (lifecycle != Lifecycle.State.RESUMED || !viewModel.canReviewAdvisories(detail)) return
-    val viewer = rememberAdvisoryViewer() ?: return
+    if (viewer == null) return
     val title = remember(detail.id, detail.type) { AdvisorySubject.title(detail.type.id, detail.id) } ?: return
     val series = detail.type == MediaType.SERIES
     val episode = remember(detail, selectedEpisodeId) {

@@ -344,6 +344,7 @@ internal fun PlayerChrome(
     liveChannels: List<LivePlayerChannel> = emptyList(),
     liveRestartLabel: String? = null,
     onLiveRestart: (() -> Unit)? = null,
+    onLiveRecording: (() -> Unit)? = null,
     onLiveBackup: (() -> Unit)? = null,
     onLiveChannel: (LivePlayerChannel) -> Unit = {},
     jellyfinProgress: JellyfinProgressChoice? = null,
@@ -1503,6 +1504,15 @@ internal fun PlayerChrome(
                         add(SheetOption(liveRestartLabel ?: "Programme restart unavailable for this source", false,
                             enabled = onLiveRestart != null, dismissOnPick = false, onPick = {
                                 if (openSheet == ControlSheet.MORE) onLiveRestart?.invoke()
+                            }))
+                    }
+                    if (playable.isLive && onLiveRecording != null) {
+                        add(SheetOption(stringResource(R.string.record_controls), false, showChevron = true,
+                            dismissOnPick = false, onPick = {
+                                if (openSheet == ControlSheet.MORE) {
+                                    openSheet = ControlSheet.NONE
+                                    onLiveRecording()
+                                }
                             }))
                     }
                     if (playable.isLive && onLiveBackup != null) {

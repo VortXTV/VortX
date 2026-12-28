@@ -49,7 +49,7 @@ private extension ContentAdvisory.Source {
     }
 }
 
-private extension ContentAdvisory.Report {
+extension ContentAdvisory.Report {
     var summary: String {
         var parts = [String]()
         for source in [ContentAdvisory.Source.personal, .metadata] {
@@ -102,7 +102,7 @@ private extension ContentAdvisory.Report {
 
 /// Keep the original native viewer through a sheet, a save and a player presentation.
 /// The device owner and the acknowledged parental record must both still match.
-@MainActor private struct AdvisoryViewer: Equatable {
+@MainActor struct AdvisoryViewer: Equatable {
     let grant: RecommendationFeedback.Viewer
     var target: PlaybackMutationTarget { grant.target }
     let epoch: UInt64

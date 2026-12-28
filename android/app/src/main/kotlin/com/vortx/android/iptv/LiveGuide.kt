@@ -55,6 +55,10 @@ data class LiveGuideProgramme(
     internal val ambiguousSlot: Boolean = false,
     internal val guideTeams: List<String>? = null,
     internal val guideLeague: String? = null,
+    internal val recordingSeries: String? = null,
+    internal val recordingEpisode: String? = null,
+    internal val recordingRerun: Boolean = false,
+    internal val recordingDenied: Boolean = false,
 ) {
     fun isOn(nowMs: Long): Boolean = nowMs in startMs until endMs
 }
@@ -66,9 +70,16 @@ class LiveProgrammeAccess internal constructor(
     private val headers: Map<String, String>,
     private val schedule: List<LiveGuideProgramme>,
     private val policy: ArchiveReplayPolicy,
+    private val recordable: Boolean = false,
 ) {
     internal fun current(id: String?, location: String, requestHeaders: Map<String, String>) =
         id == channel && location == url && requestHeaders == headers && policy.current()
+
+    internal fun recordingSchedule(station: LiveGuideChannel, location: String, now: Long): List<LiveGuideProgramme>? {
+        if (!recordable || station.scheduleDisabled || !current(station.id, location, emptyMap())) return null
+        val show = showing(now) ?: return null
+        return schedule.takeIf { show.mayRecord(station.stationKey) }
+    }
 
     private fun showing(now: Long) = LiveGuidePolicy.restartProgramme(schedule, now)
 
@@ -163,6 +174,9 @@ object LiveGuidePolicy {
                 overview = (video.opt("overview") as? String)?.trim()?.takeIf { it.isNotEmpty() },
                 knownEnd = start in ends, ambiguousSlot = ambiguous,
                 guideTeams = guideTeamLabels(video), guideLeague = guideLeagueLabel(video),
+                recordingSeries = LiveRecordRights.identity(video, "seriesId"),
+                recordingEpisode = LiveRecordRights.identity(video, "episodeId"),
+                recordingRerun = LiveRecordRights.rerun(video), recordingDenied = !LiveRecordRights.permits(video),
                 eventCategory = if (title.isEmpty()) false else GuideBrowse.programmeCategory(video),
                 occurrence = occurrence, stationKey = station?.stationKey, displayOnly = !attributed,
             )
@@ -466,7 +480,10 @@ class LiveGuideLoader(
         // Only the station itself can withdraw its schedule. Retry an unverified veto as a failed refresh.
         if (LiveGuidePolicy.scheduleDisabled(meta)) return if (attributed) null else Schedule.Unavailable
         val programmes = LiveGuidePolicy.programmes(meta.optJSONArray("videos"), channel, attributed)
-        return if (programmes.isEmpty()) Schedule.Unavailable else Schedule.Loaded(programmes)
+        if (programmes.isEmpty()) return Schedule.Unavailable
+        val mayRecord = attributed && !response.recordingDenied && LiveRecordRights.permitsEnvelope(response.body) &&
+            LiveRecordRights.permits(meta)
+        return Schedule.Loaded(if (mayRecord) programmes else programmes.map { it.copy(recordingDenied = true) })
     }
 
     private companion object {

@@ -147,6 +147,7 @@ import com.vortx.android.ui.screens.SavedPlaylistScreen
 import com.vortx.android.ui.components.rememberPlaybackQueuePresentation
 import com.vortx.android.player.PlayerEpisodeHandoffRequest
 import com.vortx.android.player.advancePlayerEpisodeHistory
+import com.vortx.android.preshow.preshowPreview
 import com.vortx.android.profile.ProfileStore
 import com.vortx.android.BuildConfig
 import com.vortx.android.VortXApplication
@@ -473,6 +474,7 @@ fun VortXApp(
                 null
             }
         }
+        var preshowMovie by remember(activeProfile) { mutableStateOf<MetaItem?>(null) }
         var pendingDirectResumeTarget by remember { mutableStateOf<ContinueWatchingRequest?>(null) }
         // The title page visit a VortX link opened, so that page takes the link's time. Any other route forgets it.
         var linkRoute by remember { mutableStateOf<com.vortx.android.deeplink.VortXLinkRoute?>(null) }
@@ -503,6 +505,7 @@ fun VortXApp(
             showPlaybackQueue = false
             savedPlaylistOwner = null
             backupDetail = null
+            preshowMovie = item?.preshowPreview()
             liveDetailAdmission = item?.continueWatchingAdmission
             // A stopped peer row must be selected again after recreation. A plain restored title
             // would lose both its viewer check and the exact episode requirement.
@@ -2355,10 +2358,17 @@ fun VortXApp(
                     detailVm.abandonPlaybackRoute()
                     openDetail(null)
                 }
+                val preshowParentCurrent = {
+                    randomDetailRouteIsCurrent() && playing == null && pageLink == null &&
+                        pendingRandomTitlePlayRequest == null && pendingQueueToken == null && !showPlaybackQueue &&
+                        pendingDirectResumeTarget == null && quickWatchForDetail == null && !fileRecoveryPausedNow()
+                }
                 DetailScreen(
                     liveBackups = backups,
                     viewModel = detailVm,
                     partyRoom = partyRoom,
+                    preshowParentCurrent = preshowParentCurrent,
+                    preshowRoute = { preshowMovie?.takeIf { it.id == current.id && preshowParentCurrent() } },
                     onPartyTitle = { target ->
                         if (detailVm.isRouteAdmissionCurrent() && openDetail(target)) {
                             detailVm.abandonPlaybackRoute()
