@@ -1534,13 +1534,9 @@ class DetailViewModel(
 
     private fun automaticAccess(): AutomaticAccess? {
         val profile = ProfileStore.sharedOrNull()?.preparedPlaybackAccess ?: return null
-        val metered = runCatching {
-            val connectivity = app.getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
-            connectivity.isActiveNetworkMetered
-        }.getOrNull() ?: return null
         val language = playbackAudioPreference.languages(_sourceAudioLanguageHint.value, trackPrefs.current.audioLanguages)
             .firstOrNull()?.let { com.vortx.android.player.playbackAudioLanguage(it) }
-        return AutomaticAccess(profile, playbackAudioPreference.revision, language, debridKeys.currentCredentialRevision(), metered)
+        return AutomaticAccess(profile, playbackAudioPreference.revision, language, debridKeys.currentCredentialRevision())
     }
 
     private fun mounted(source: StreamSource, playable: Playable): AcceptedMount? {
@@ -1595,7 +1591,7 @@ class DetailViewModel(
 
         fun current(): Boolean {
             if (acceptedMount !== mount || mount.height != proof.measuredHeight || mount.decodedClass != measuredClass ||
-                inheritedAudioIntent == null || !access.accepts(automaticAccess()) || !isRouteAdmissionCurrent() ||
+                inheritedAudioIntent == null || !access.acceptsOnline(automaticAccess(), playbackOnline()) || !isRouteAdmissionCurrent() ||
                 mount.owner != repo.continueWatchingOwner() || !mount.playable.providerIsCurrent()) return false
             val selected = _selectedEpisodeId.value ?: id
             if (sameEpisode) return selected == target
@@ -1637,8 +1633,7 @@ class DetailViewModel(
         val mount = acceptedMount ?: return null
         val access = automaticAccess() ?: return null
         // A deliberate audio selection may change the wanted track. Every subsequent await fences that intent.
-        if (mount.access.profile !== access.profile || mount.access.credentialRevision != access.credentialRevision ||
-            mount.access.metered != access.metered) return null
+        if (!mount.access.sameOwner(access)) return null
         val proof = WatchedRelease.capture(mount.source, mount.playable, mount.height, access.language,
             DebridKeys.credentialRevision.value, mount.decodedClass, mount.file,
             observedEnglish = observedEnglish?.invoke(mount.playable) == true) ?: return null
@@ -3507,7 +3502,7 @@ class DetailViewModel(
     }
 
     internal fun partyAutoAllowed(row: StreamSource): Boolean =
-        autoPickEnabled && automaticAccess()?.metered == false && row.partyDirectMedia() && row.infoHash == null &&
+        autoPickEnabled && playbackOnline() && automaticAccess() != null && row.partyDirectMedia() && row.infoHash == null &&
             !row.isUsenet && !row.isTorrent && row.requestHeaders.isEmpty() && row.externalSubtitles.isEmpty() &&
             row.externalSubtitleTracks.isEmpty() && row.notWebReady != true && !ProviderHealth.penaltyActive(row.addon) &&
             row.nativePlaybackToken != null && row.nativePlaybackToken == bestSource()?.nativePlaybackToken &&
@@ -3516,9 +3511,7 @@ class DetailViewModel(
     internal fun playPartyMatch(choice: PartyRecommendation, row: StreamSource, automatic: Boolean, live: () -> Boolean) {
         if (_playback.value is Playback.Resolving || _playback.value is Playback.Ready) return
         val access = automaticAccess() ?: return
-        fun current(): Boolean = live() && automaticAccess()?.let {
-            access.profile === it.profile && access.credentialRevision == it.credentialRevision && access.metered == it.metered
-        } == true &&
+        fun current(): Boolean = live() && access.sameOwner(automaticAccess()) &&
             partyCandidate(choice)?.nativePlaybackToken == row.nativePlaybackToken &&
             (!automatic || partyAutoAllowed(row))
         if (!current()) return
@@ -5173,12 +5166,12 @@ class DetailViewModel(
     internal fun stopNextVideo() = preparedEpisodeSlot.stopVideo()
 
     /** Save Data pauses automatic trailers. An active binge only needs an online connection. */
-    private fun nextEpisodeOnline(): Boolean =
+    private fun playbackOnline(): Boolean =
         (app as? com.vortx.android.VortXApplication)?.networkUse?.state?.value?.online == true
 
     /** A moving playhead can precede the decoded picture and the accepted release. */
     internal fun canPrepareNextEpisode(playing: Playable, episodeId: String): Boolean =
-        type == MediaType.SERIES && liveStation == null && nextEpisodeOnline() &&
+        type == MediaType.SERIES && liveStation == null && playbackOnline() &&
             partyAcceptedSource(playing) != null && automaticChoiceForAdvance(episodeId) != null
 
     /** Only a confirmed player tick can open a selected successor. Browsing and ranking remain local. */
@@ -5201,7 +5194,7 @@ class DetailViewModel(
         val job = prepared.nextVideo.start(viewModelScope, playing, positionMs, durationMs,
             com.vortx.android.player.MpvEngineFactory.transportUserAgent, finalTransportEnabled(),
             canRequest = {
-                nextEpisodeOnline() && finalTransportEnabled() && access.accepts(automaticAccess()) && prepared.preparation.isCurrent()
+                finalTransportEnabled() && access.acceptsOnline(automaticAccess(), playbackOnline()) && prepared.preparation.isCurrent()
             }) {
             lifetime.isActive && PlaybackOwnerEpoch.isCurrent(epoch) && isRouteAdmissionCurrent() &&
                 ProfileStore.sharedOrNull()?.preparedPlaybackAccess === profile &&
@@ -5217,7 +5210,7 @@ class DetailViewModel(
     private fun admitsPreparedEpisode(prepared: PreparedEpisode, preference: SeriesSourceSticky.Preference?): Boolean {
         val instantOnly = preference?.keepsInstantSource == true
         val selection = automaticChoiceForAdvance(prepared.episodeId) ?: return false
-        return nextEpisodeOnline() && selection.accepts(prepared.source, prepared.preparation.groups) &&
+        return playbackOnline() && selection.accepts(prepared.source, prepared.preparation.groups) &&
             selection.proof.permits(prepared.playable) && !(instantOnly && prepared.playable.isTorrent) &&
             StreamRanking.admitsBingeSource(prepared.source, preference, instantOnly, allowDebridResolution = true)
     }
@@ -5251,7 +5244,7 @@ class DetailViewModel(
     /** Warms the prepared next episode again in place: never a new preparation, a new resolve or a debrid link. */
     suspend fun rewarmPreparedNextEpisode(episodeId: String): Boolean {
         if (!SourceWarmer.canReadMediaBeforePlay) return false
-        if (type != MediaType.SERIES || !nextEpisodeOnline()) return false
+        if (type != MediaType.SERIES || !playbackOnline()) return false
         currentCoroutineContext().ensureActive()
         if (nextEpisode()?.id != episodeId) return false
         return preparedEpisodeSlot.rewarm(episodeId)
@@ -5266,7 +5259,7 @@ class DetailViewModel(
         // Preparation searches the general registry. A playlist-specific visit stays on the scoped foreground path.
         if (type != MediaType.SERIES || liveStation != null) return false
         currentCoroutineContext().ensureActive()
-        if (!nextEpisodeOnline()) return false
+        if (!playbackOnline()) return false
         if (hasPreparedNextEpisode(episodeId)) return true
         val detail = (_meta.value as? UiState.Success)?.data ?: return false
         val target = detail.videos.firstOrNull { it.id == episodeId } ?: return false
@@ -5441,8 +5434,7 @@ class DetailViewModel(
         val profile = request.profileId
         val settings = SourceSettingsRevision.revision.value
         val access = automaticAccess() ?: return false
-        if (access.metered != mount.access.metered || access.profile !== mount.access.profile ||
-            access.credentialRevision != mount.access.credentialRevision) return false
+        if (!mount.access.sameOwner(access)) return false
         val hint = lastStreamStore.directRetryHint(id, type, video, failed,
             sourcePublicationBridge.currentGroups(request) ?: return false, profile) ?: return false
         val language = playbackAudioPreference.language
@@ -5452,7 +5444,7 @@ class DetailViewModel(
         fun current() = acceptedMount === mount && mount.owner == repo.continueWatchingOwner() &&
             moviePartyActive?.invoke() != true && sourceSwitchCommitGate.isValid() &&
             isRouteAdmissionCurrent() && request.targetId == _selectedEpisodeId.value &&
-            (_meta.value as? UiState.Success)?.data === detail && access.accepts(automaticAccess()) &&
+            (_meta.value as? UiState.Success)?.data === detail && access.acceptsOnline(automaticAccess(), playbackOnline()) &&
             sourceSticky.currentProfileId() == profile && ProfileStore.sharedOrNull()?.active?.isKids == false &&
             settings == SourceSettingsRevision.revision.value && BadSourceAutoRetrySetting.isEnabled(app)
         if (!current()) return false

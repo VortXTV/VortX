@@ -55,8 +55,8 @@ class NextEpisodePreloadHostTest {
         assertFalse(".saving" in player)
         val warm = vm.substringAfter("fun canPrepareNextEpisode(").substringBefore("recordPreparedPick(target, ticket")
         assertFalse("a validated connection can be metered", ".metered" in warm)
-        assertTrue("canRequest" in warm && "nextEpisodeOnline()" in warm.substringAfter("canRequest").substringBefore("})"))
-        assertTrue("nextEpisodeOnline()" in warm.substringAfter("suspend fun warmNextEpisode(")
+        assertTrue("canRequest" in warm && "playbackOnline()" in warm.substringAfter("canRequest").substringBefore("})"))
+        assertTrue("playbackOnline()" in warm.substringAfter("suspend fun warmNextEpisode(")
             .substringBefore("repo.openSourcePreparation("))
     }
 

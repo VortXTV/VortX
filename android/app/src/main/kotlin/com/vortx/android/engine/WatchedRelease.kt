@@ -61,9 +61,15 @@ internal data class AutomaticAccess(
     val audioRevision: Long,
     val language: String?,
     val credentialRevision: Long,
-    val metered: Boolean,
 ) {
-    fun accepts(current: AutomaticAccess?) = current != null && profile === current.profile && this == current
+    // The viewer can choose another track while watching. Snapshot that choice at the
+    // start of each operation, then require it to stay current through publication.
+    fun sameOwner(current: AutomaticAccess?) = current != null && profile === current.profile &&
+        credentialRevision == current.credentialRevision
+    fun accepts(current: AutomaticAccess?) = sameOwner(current) && this == current
+
+    // Connectivity belongs to this request, never to the mounted file.
+    fun acceptsOnline(current: AutomaticAccess?, online: Boolean) = online && accepts(current)
 }
 
 /** Process-only failure memory. Never penalise every configuration that shares this add-on's label. */

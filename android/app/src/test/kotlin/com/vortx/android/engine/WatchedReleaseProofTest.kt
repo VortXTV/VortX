@@ -9,6 +9,7 @@ import com.vortx.android.model.Playable
 import com.vortx.android.model.SourceInstallation
 import com.vortx.android.model.StreamGroup
 import com.vortx.android.model.StreamSource
+import com.vortx.android.ui.prefs.NetworkUse
 import com.vortx.android.usenet.UsenetReleaseMemory
 import org.junit.Assert.*
 import org.junit.Test
@@ -225,15 +226,38 @@ class WatchedReleaseProofTest {
         assertEquals(4, vm.split("inheritedAudioIntent = selection?.inheritedAudioIntent").size - 1)
     }
 
-    @Test fun admissionBindsMeteringOwnerAndAudioAndRejectsAStaleResult() {
+    @Test fun aMeteringChangeDoesNotRevokeTheViewerOrAudioIntent() {
         val owner = Any()
-        val access = AutomaticAccess(owner, 3L, "en", 10L, false)
-        assertTrue(access.accepts(access.copy()))
+        val access = AutomaticAccess(owner, 3L, "en", 10L)
+        val wifi = NetworkUse.Cost.from(validated = true, cellular = false, metered = false, limited = false)
+        val mobile = NetworkUse.Cost.from(validated = true, cellular = true, metered = true, limited = false)
+        for (mode in NetworkUse.Mode.entries) {
+            val route = listOf(wifi, mobile, NetworkUse.Cost.OFFLINE, mobile, wifi, NetworkUse.Cost.UNKNOWN, wifi)
+            val admission = route.map { cost -> access.acceptsOnline(access.copy(), NetworkUse(mode, cost).online) }
+            assertEquals(listOf(true, true, false, true, true, false, true), admission)
+        }
+        assertTrue(access.sameOwner(access.copy(audioRevision = 4L)))
+        assertFalse(access.sameOwner(access.copy(profile = Any())))
+        assertFalse(access.sameOwner(access.copy(credentialRevision = 11L)))
         assertFalse(access.accepts(access.copy(profile = Any())))
-        assertFalse(access.accepts(access.copy(metered = true)))
         assertFalse(access.accepts(access.copy(audioRevision = 4L)))
         assertFalse(access.accepts(access.copy(language = "fr")))
         assertFalse(access.accepts(access.copy(credentialRevision = 11L)))
         assertFalse(access.accepts(null))
+    }
+
+    @Test fun mountedPlaybackNeverRequiresTheOriginalNetworkCost() {
+        val vm = java.io.File("src/main/kotlin/com/vortx/android/ui/viewmodel/DetailViewModel.kt").readText()
+        val choice = vm.substringAfter("private fun automaticChoice(").substringBefore("private fun automaticChoiceForAdvance(")
+        val retry = vm.substringAfter("fun retryDirectSource(").substringBefore("fun retrySameSource(")
+        val party = vm.substringAfter("fun partyAutoAllowed(").substringBefore("private fun playAutomatically(")
+        for (entry in listOf(choice, retry, party)) {
+            assertFalse("network price cannot own playback", ".metered" in entry)
+            assertTrue("keep ownership checks", ".sameOwner(" in entry)
+        }
+        val pending = vm.substringAfter("private inner class AutomaticChoice(").substringBefore("fun eligible(")
+        for (entry in listOf(pending, retry)) assertTrue("access.acceptsOnline(automaticAccess(), playbackOnline())" in entry)
+        assertTrue("autoPickEnabled && playbackOnline()" in party)
+        assertFalse(vm.contains("isActiveNetworkMetered"))
     }
 }
