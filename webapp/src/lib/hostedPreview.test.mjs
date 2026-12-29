@@ -334,6 +334,35 @@ test("returning to a tab reopens a verified sheet offline on the next scrub only
   } finally { navigator.onLine = true; f.frames.dispose(); }
 });
 
+for (const interruption of ["pointer", "visibility"]) {
+  test("a second scrub can finish an interrupted cache-only decode after " + interruption, async () => {
+    let finish, delayed;
+    const f = fixture({ captureLocal: false, decode: bitmap => {
+      const image = { ...bitmap };
+      if (f.decoded.length !== 2) return image;
+      delayed = image;
+      return new Promise(resolve => { finish = () => resolve(image); });
+    } });
+    try {
+      f.frames.show(12);
+      await until(() => !f.canvas.hidden);
+      document.dispatchEvent(new FakeEvent("visibilitychange"));
+      navigator.onLine = false;
+      f.frames.show(4);
+      await until(() => !!finish);
+      if (interruption === "pointer") f.frames.hide();
+      else document.dispatchEvent(new FakeEvent("visibilitychange"));
+      f.frames.show(12);
+      finish();
+      await until(() => delayed.closed);
+      await until(() => !f.canvas.hidden);
+      assert.notEqual(f.draws.at(-1)[0], delayed);
+      assert.equal(f.decoded.length, 3);
+      assert.equal(f.calls.length, 2);
+    } finally { finish?.(); navigator.onLine = true; f.frames.dispose(); }
+  });
+}
+
 for (const outcome of ["hit", "denied", "cancelled"]) {
   test("one hosted attempt per mounted source survives output and visibility resets after " + outcome, async () => {
     const reply = outcome === "denied" ? () => { throw new TypeError("denied"); } :

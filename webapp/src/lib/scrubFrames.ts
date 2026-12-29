@@ -78,7 +78,11 @@ export function scrubFrames(video: HTMLVideoElement, frame: HTMLCanvasElement, s
     if (timer !== undefined) window.clearTimeout(timer);
     timer = undefined;
     active = undefined;
-    if (!moving && hosted && !hosted.ready()) hosted.dispose();
+    if (!moving && hosted && !hosted.ready()) {
+      // A cancelled local decode can be repeated without another download.
+      reopen ||= hosted.decodingSaved();
+      hosted.dispose();
+    }
   }
   function hide() {
     cancel();

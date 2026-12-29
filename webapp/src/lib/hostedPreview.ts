@@ -299,6 +299,7 @@ export function hostedFrames(target: PreviewTarget, duration: number, current: (
   }
   void load().catch(() => undefined).finally(() => { clearTimeout(timer); if (!image) dispose(); });
   return {
+    decodingSaved: () => !!saved && !image && !signal.aborted,
     ready: () => !!image,
     tile(time: number) {
       if (!index || !image) return;
