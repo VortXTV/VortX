@@ -22,6 +22,9 @@ final class AetherPlaybackTrace {
 
     private let mount = UUID().uuidString
     private var startup: UInt64?
+    private var nextPictureSample: UInt64?
+    private var pictureIndex = 0
+    private var lastPicture: String?
     private var seek: Seek?
     private let now: () -> UInt64
     private static let window: UInt64 = 20_000_000_000
@@ -39,11 +42,48 @@ final class AetherPlaybackTrace {
         VXProbe.log("aether", "mount=\(mount) seek=\(seek?.id ?? 0) stage=\(stage) \(fields)")
     }
 
+    private static func safeRoute(_ route: String) -> String {
+        ["software", "remoteBypass", "loopback", "audio"].contains(route) ? route : "unknown"
+    }
+
     func firstFrame(route: String) {
         guard let start = startup else { return }
         startup = nil
-        let safe = ["software", "remoteBypass", "loopback", "audio"].contains(route) ? route : "unknown"
-        report("first-frame", "route=\(safe) mount_ms=\(Self.milliseconds(now(), start))")
+        let stamp = now()
+        nextPictureSample = stamp
+        report("first-frame", "route=\(Self.safeRoute(route)) mount_ms=\(Self.milliseconds(stamp, start))")
+    }
+
+    /// HDMI can settle after first frame. Reuse clock callbacks for at most five readings
+    /// (at startup, then roughly 2, 6, 15 and 60 seconds). Do not log identical samples.
+    func samplePicture(_ player: any VortXAetherBridging) {
+        guard let due = nextPictureSample else { return }
+        let stamp = now()
+        guard stamp >= due else { return }
+        guard VXProbe.enabled else { nextPictureSample = nil; return }
+        guard !player.isSeeking else { return }
+        let delays: [UInt64] = [2, 4, 9, 45]
+        nextPictureSample = pictureIndex < delays.count ? stamp &+ delays[pictureIndex] * 1_000_000_000 : nil
+        pictureIndex += 1
+
+        func range(_ value: String) -> String {
+            ["sdr", "hdr10", "hdr10Plus", "hlg", "dolbyVision"].contains(value) ? value : "unknown"
+        }
+        let sample = player.playbackReadings ?? [:]
+        let source = PlaybackInfo.resolution(player.videoWidth, player.videoHeight) ?? "unknown"
+        let presented = PlaybackInfo.resolution(sample["presentationWidth"] as? Int ?? 0,
+                                                sample["presentationHeight"] as? Int ?? 0) ?? "unknown"
+        let route = Self.safeRoute(player.videoRoute)
+        let master = route == "loopback" ? sample["servesMaster"] as? Bool : nil
+        let profile = player.sourceDolbyVisionProfile?.intValue ?? 0
+        let confidence = (sample["rangeConfirmed"] as? Bool).map { $0 ? "confirmed" : "sent" }
+        let fields = "route=\(route) playlist=\(master.map { $0 ? "master" : "media" } ?? "unknown")"
+            + " source=\(source) presentation=\(presented) input=\(range(player.sourceVideoFormat))"
+            + " dv_profile=\((1...10).contains(profile) ? String(profile) : "unknown")"
+            + " renderer=\(range(player.videoFormat)) confidence=\(confidence ?? "unknown")"
+        guard fields != lastPicture else { return }
+        lastPicture = fields
+        report("picture", fields)
     }
 
     func retire(_ stage: String) {

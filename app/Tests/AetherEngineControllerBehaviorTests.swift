@@ -426,6 +426,44 @@ enum SubtitleFileFetcher {
             VXProbe.enabled = false; VXProbe.records.removeAll()
         }
         do {
+            VXProbe.enabled = true
+            var seconds: UInt64 = 0
+            let trace = AetherPlaybackTrace(atLoad: true, now: { seconds * 1_000_000_000 })
+            let fake = FakeAetherBridge()
+            fake.videoRoute = "loopback"; fake.sourceVideoFormat = "dolbyVision"; fake.videoFormat = "dolbyVision"
+            fake.sourceDolbyVisionProfile = 8; fake.videoWidth = 3840; fake.videoHeight = 1744
+            fake.playbackReadings = ["presentationWidth": 3836, "presentationHeight": 1744,
+                "servesMaster": true, "rangeConfirmed": false, "container": "secret.test/session"]
+            trace.samplePicture(fake)
+            check(VXProbe.records.isEmpty, "no picture readings before the first frame")
+            trace.firstFrame(route: fake.videoRoute)
+            trace.samplePicture(fake)
+            func pictures() -> [String] { VXProbe.records.filter { $0.contains("stage=picture ") } }
+            check(pictures().count == 1 && pictures()[0].contains("playlist=master source=3840×1744 presentation=3836×1744")
+                && pictures()[0].contains("input=dolbyVision dv_profile=8 renderer=dolbyVision confidence=sent"),
+                "first picture separates the source, the presentation and an unconfirmed HDR signal")
+            fake.playbackReadings["rangeConfirmed"] = true
+            seconds = 1; trace.samplePicture(fake)
+            check(pictures().count == 1, "display diagnostics do not poll the kit on every tick")
+            seconds = 2; trace.samplePicture(fake)
+            seconds = 6; trace.samplePicture(fake)
+            check(pictures().count == 2 && pictures().last?.contains("confidence=confirmed") == true,
+                "late display confirmation is recorded once")
+            fake.playbackReadings["servesMaster"] = false; fake.videoFormat = "hdr10"
+            seconds = 15; trace.samplePicture(fake)
+            check(pictures().last?.contains("playlist=media") == true && pictures().last?.contains("renderer=hdr10") == true,
+                "a playlist fallback is distinguishable from the Dolby Vision request")
+            fake.videoFormat = "secret-format"; fake.videoRoute = "secret-route"; fake.sourceVideoFormat = "secret-source"
+            fake.videoWidth = -1; fake.playbackReadings["presentationHeight"] = Int.max
+            seconds = 60; trace.samplePicture(fake)
+            check(pictures().last?.contains("route=unknown playlist=unknown source=unknown presentation=unknown") == true
+                && !VXProbe.records.joined().contains("secret"), "invalid picture readings and arbitrary bridge values never enter logs")
+            fake.videoFormat = "hlg"
+            seconds = 3600; trace.samplePicture(fake)
+            check(pictures().count == 4, "picture samples end after a fixed startup budget")
+            VXProbe.enabled = false; VXProbe.records.removeAll()
+        }
+        do {
             let fake = ReportingBridge(); AetherEngineLoader.next = fake
             let controller = AetherEngineController()
             let token = controller.loadFile(source, headers: nil, live: false, audioSidecar: nil, reusing: nil)
@@ -435,6 +473,7 @@ enum SubtitleFileFetcher {
             controller.loadFile(source, headers: nil, live: false, audioSidecar: nil, reusing: token)
             fake.onBuffering?(true); fake.onBuffering?(false); fake.onFirstFrame?(); fake.onFirstFrame?()
             check(VXProbe.records.filter { $0.contains("stage=first-frame ") }.count == 1
+                && VXProbe.records.filter { $0.contains("stage=picture ") }.count == 1
                 && !VXProbe.records.contains { $0.contains("stage=post-land") },
                 "startup gets one first frame and cannot be counted as a post-landing stall")
             controller.seek(to: 25); controller.seekExactly(to: 25)
@@ -774,6 +813,12 @@ enum SubtitleFileFetcher {
             check(live["Input range"] == "Dolby Vision" && live["Renderer range"] == "HDR10"
                 && live["Video decoder"] == "VideoToolbox HEVC (HW)" && live["Display buffer"] == "P010 (x420)",
                 "a sample-buffer route can use hardware and change range before display")
+            fake.playbackReadings["rangeConfirmed"] = false
+            check(rows()["Renderer range"] == nil && rows()["Renderer request"] == "HDR10",
+                "unconfirmed Aether range is shown as a renderer request only")
+            fake.playbackReadings["rangeConfirmed"] = true
+            check(rows()["Renderer request"] == nil && rows()["Renderer range"] == "HDR10",
+                "a confirmed range replaces the tentative renderer request")
             check(live["Audio codec"] == "TrueHD" && live["Audio format"] == "8ch · 7.1 · 44.1 kHz"
                 && live["Audio pipeline"] == "TrueHD → FLAC bridge" && live["Passthrough"] == nil,
                 "track zero, native sample rate and bridge delivery remain distinct")

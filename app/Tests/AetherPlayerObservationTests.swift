@@ -3,6 +3,7 @@ import AppKit
 import AVFoundation
 
 private final class SplitBufferItem: AVPlayerItem, @unchecked Sendable {
+    override var presentationSize: CGSize { CGSize(width: 3836, height: 1744) }
     override func currentTime() -> CMTime { CMTime(value: 8, timescale: 1) }
     override var loadedTimeRanges: [NSValue] {
         [(0, 10), (20, 500)].map { start, end in
@@ -135,6 +136,37 @@ struct Sample: Sendable { let time: Double; let settled: Bool }
             let item = SplitBufferItem(asset: AVMutableComposition())
             engine.currentAVPlayerItem = item
             engine.currentAVPlayer = AVPlayer(playerItem: item)
+            engine.videoRoute = "loopback"
+            engine.nativeSubtitleRenditionsServed = true
+            engine.sourceVideoFormat = .dolbyVision
+            engine.videoFormat = .sdr
+            engine.dynamicRangeState = .unconfirmedSent(.dolbyVision)
+            let pending = player.playbackReadings
+            check(player.videoFormat == "dolbyVision" && player.videoDynamicRange == "unknown"
+                && !player.isDolbyVisionPresented && pending["rangeConfirmed"] as? Bool == false,
+                "an unconfirmed Dolby Vision request is neither confirmed output nor an SDR fallback")
+            check(pending["servesMaster"] as? Bool == true && pending["presentationWidth"] as? Int == 3836
+                && pending["presentationHeight"] as? Int == 1744 && player.videoWidth == 1920,
+                "an attached native item reports its presentation dimensions separately from the source")
+            engine.dynamicRangeState = .confirmed(.dolbyVision)
+            check(player.videoDynamicRange == "dolbyVision" && player.isDolbyVisionPresented
+                && player.playbackReadings["rangeConfirmed"] as? Bool == true,
+                "late display confirmation supersedes the initial SDR clamp")
+            engine.nativeSubtitleRenditionsServed = false
+            engine.videoFormat = .dolbyVision
+            engine.dynamicRangeState = .confirmed(.hdr10)
+            check(player.videoFormat == "hdr10" && !player.isDolbyVisionPresented && player.videoDynamicRange == "pq"
+                && player.sourceVideoFormat == "dolbyVision" && player.playbackReadings["servesMaster"] as? Bool == false,
+                "a Dolby Vision title can fall back to the HDR base layer after the load")
+            engine.isSeeking = true
+            check(player.playbackReadings["presentationWidth"] == nil && player.playbackReadings["servesMaster"] == nil,
+                "a seek hides the previous item's presentation and playlist")
+            engine.isSeeking = false
+            engine.videoRoute = "software"
+            engine.softwareDisplaySize = CGSize(width: 1280, height: 720)
+            check(player.playbackReadings["presentationWidth"] as? Int == 1280
+                && player.playbackReadings["servesMaster"] == nil, "a retiring AVPlayer item cannot replace the software display size")
+            engine.softwareDisplaySize = nil; engine.videoRoute = "loopback"
             engine.liveTelemetry?.forwardBufferSeconds = 492
             check(player.playbackReadings["contiguousBuffer"] as? Double == 2
                 && player.playbackReadings["forwardBuffer"] == nil, "future islands cannot inflate the native buffer")
@@ -151,9 +183,14 @@ struct Sample: Sendable { let time: Double; let settled: Bool }
                   rates["transferMbps"] as? Double == 12 && rates["sourceEpoch"] as? UInt64 == 3 &&
                   rates["frameDelay"] as? Double == 0.25, "consumer, source and rendering counters remain distinct")
             engine.currentAVPlayer?.replaceCurrentItem(with: nil)
-            check(player.playbackReadings["contiguousBuffer"] == nil, "a stale native item publishes no buffer")
+            check(player.playbackReadings["contiguousBuffer"] == nil && player.playbackReadings["presentationWidth"] == nil
+                && player.playbackReadings["servesMaster"] == nil, "a stale native item publishes no buffer or picture telemetry")
             engine.currentAVPlayer = nil; engine.currentAVPlayerItem = nil
             engine.videoRoute = "software"
+            engine.softwareDisplaySize = CGSize(width: CGFloat.infinity, height: 720)
+            check(player.playbackReadings["presentationWidth"] == nil && player.playbackReadings["presentationHeight"] == nil,
+                "invalid presentation dimensions are not reported")
+            engine.softwareDisplaySize = nil
             engine.softwareHostFramesEnqueued = 8
             check(player.playbackReadings["queuedFrames"] as? Int == 8,
                   "the sample buffer route reports only the queue counter")

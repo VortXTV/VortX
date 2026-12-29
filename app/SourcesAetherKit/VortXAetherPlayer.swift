@@ -372,8 +372,11 @@ public final class VortXAetherPlayer {
     public var videoWidth: Int { Int(engine.sourceVideoWidth) }
     public var videoHeight: Int { Int(engine.sourceVideoHeight) }
     public var videoFrameRate: Double? { engine.sourceVideoFrameRate }
+    // The load-time format can still say SDR during a display switch, or Dolby Vision
+    // after the mounted item has fallen back to its HDR base layer.
     public var videoDynamicRange: String {
-        switch engine.videoFormat {
+        guard case .confirmed(let format) = engine.dynamicRangeState else { return "unknown" }
+        switch format {
         case .sdr: return "sdr"
         case .hdr10, .hdr10Plus: return "pq"
         case .hlg: return "hlg"
@@ -388,6 +391,11 @@ public final class VortXAetherPlayer {
     /// titles, user preferences and network identifiers out of the runtime boundary.
     var playbackReadings: [String: Any] {
         var result: [String: Any] = [:]
+        switch engine.dynamicRangeState {
+        case .confirmed: result["rangeConfirmed"] = true
+        case .unconfirmedSent: result["rangeConfirmed"] = false
+        @unknown default: break
+        }
         result["container"] = engine.sourceContainerFormat
         result["videoCodec"] = engine.sourceVideoCodecName
         if let decoded = engine.decodedVideoFormat {
@@ -399,7 +407,12 @@ public final class VortXAetherPlayer {
             result["layout"] = audio.channelLayout
             result["sampleRate"] = audio.sampleRate
         }
-        if videoRoute == "software" { result["queuedFrames"] = engine.softwareHostFramesEnqueued }
+        var presentationSize: CGSize?
+        let route = videoRoute
+        if route == "software" {
+            result["queuedFrames"] = engine.softwareHostFramesEnqueued
+            if !engine.isSeeking { presentationSize = engine.softwareDisplaySize }
+        }
         if let live = engine.liveTelemetry {
             result["observedFPS"] = live.observedFps
             result["bitrateMbps"] = live.instantBitrateMbps
@@ -414,6 +427,11 @@ public final class VortXAetherPlayer {
         // Only use the range covering this item’s actual presentation time.
         if !engine.isSeeking, let native = engine.currentAVPlayer, let item = engine.currentAVPlayerItem,
            native.currentItem === item {
+            if route == "loopback" {
+                // The SDK exposes which playlist is mounted through this flag, even without subtitles.
+                result["servesMaster"] = engine.nativeSubtitleRenditionsServed
+            }
+            if route == "loopback" || route == "remoteBypass" { presentationSize = item.presentationSize }
             let now = item.currentTime().seconds
             let current = item.loadedTimeRanges.compactMap { value -> ClosedRange<Double>? in
                 let range = value.timeRangeValue
@@ -427,9 +445,14 @@ public final class VortXAetherPlayer {
                 result["contiguousBuffer"] = current.upperBound - now
             }
         }
+        // Presentation dimensions account for aperture and aspect ratio. They are not the HDMI mode.
+        if let size = presentationSize, (1...65536).contains(size.width), (1...65536).contains(size.height) {
+            result["presentationWidth"] = Int(size.width.rounded())
+            result["presentationHeight"] = Int(size.height.rounded())
+        }
         return result
     }
-    public var videoFormat: String { String(describing: engine.videoFormat) }
+    public var videoFormat: String { String(describing: engine.dynamicRangeState.videoFormat) }
     public var sourceVideoFormat: String { String(describing: engine.sourceVideoFormat) }
     public var sourceDolbyVisionProfile: Int? { engine.sourceDVProfile }
     public var videoDecoder: String? { engine.activeVideoDecoder }
@@ -437,7 +460,7 @@ public final class VortXAetherPlayer {
     public var audioDelivery: String { engine.audioDelivery.rawValue }
     public var videoRoute: String { String(describing: engine.videoRoute) }
     public var isDolbyVisionPresented: Bool {
-        if case .dolbyVision = engine.videoFormat { return true }
+        if case .confirmed(.dolbyVision) = engine.dynamicRangeState { return true }
         return false
     }
 

@@ -162,9 +162,13 @@ final class AetherEngineController: NSObject, PlayerEngine {
             guard let self, ownsMount(generation) else { return }
             hasFirstFrame = true
             trace?.firstFrame(route: self.player?.videoRoute ?? "")
+            if terminalMount != generation, let current = self.player { trace?.samplePicture(current) }
         }
         player.onTime = { [weak self] (seconds: Double) in
             guard let self, ownsMount(generation) else { return }
+            if let trace, terminalMount != generation, !awaitingSeekCompletion, let current = self.player {
+                trace.samplePicture(current)
+            }
             publishTime(seconds)
         }
         player.onDuration = { [weak self] (seconds: Double) in
@@ -989,7 +993,8 @@ final class AetherEngineController: NSObject, PlayerEngine {
             add("Video codec", PlaybackInfo.videoCodec(sample["videoCodec"] as? String))
             add("Frame rate", PlaybackInfo.fps(containerFrameRate()))
             add("Input range", PlaybackInfo.range(player.sourceVideoFormat))
-            add("Renderer range", PlaybackInfo.range(player.videoFormat))
+            let sentOnly = sample["rangeConfirmed"] as? Bool == false
+            add(sentOnly ? "Renderer request" : "Renderer range", PlaybackInfo.range(player.videoFormat))
             if let profile = player.sourceDolbyVisionProfile?.intValue, (1...10).contains(profile) {
                 add("Dolby Vision profile", String(profile))
             }

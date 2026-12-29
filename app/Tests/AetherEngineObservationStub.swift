@@ -7,6 +7,14 @@ import Foundation
 // and the public 7.82.0 seek-event shape (unchanged since 7.81.0); the maintained VortXAetherPlayer is unchanged.
 public enum PlaybackState: Equatable { case idle, loading, playing, paused, seeking, ended, error(String) }
 public enum VideoFormat { case sdr, hdr10, hdr10Plus, hlg, dolbyVision }
+public enum VideoDynamicRangeState {
+    case confirmed(VideoFormat), unconfirmedSent(VideoFormat)
+    public var videoFormat: VideoFormat {
+        switch self {
+        case .confirmed(let value), .unconfirmedSent(let value): value
+        }
+    }
+}
 public enum VideoGravity { case resizeAspect, resizeAspectFill, resize }
 public enum AudioDelivery: String { case pcm }
 public enum SpatialSpeakerLayout: String { case l512 = "5.1.2", l514 = "5.1.4", l712 = "7.1.2", l714 = "7.1.4", l916 = "9.1.6" }
@@ -125,6 +133,8 @@ public final class AetherPlayerView: NSView {}
     public var decodedVideoFormat: DecodedVideoFormat?, liveTelemetry: LiveTelemetry?
     public var sourceVideoFrameRate: Double? = 24
     public var videoFormat = VideoFormat.sdr, sourceVideoFormat = VideoFormat.sdr
+    public var dynamicRangeState = VideoDynamicRangeState.confirmed(.sdr)
+    public var nativeSubtitleRenditionsServed = false
     public var sourceDVProfile: Int?
     public var activeVideoDecoder: String?, activeAudioDecoder: String?
     public var audioDelivery = AudioDelivery.pcm
