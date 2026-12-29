@@ -197,6 +197,43 @@ private enum NextVideoBufferTests {
         check((try? gateway.register(upstream: target)) != nil, "listener restarts after stopping")
     }
 
+    @MainActor private static func episodeExpiry() async throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let origin = Origin()
+        let slot = NextVideoPreloader(now: { now }, prepare: { url, _, current in
+            try await NextVideoBuffer.load(source: url, expectedSize: nil, headBytes: headBytes,
+                                           tailBytes: tailBytes, stream: await origin.stream,
+                                           current: current)
+        })
+        defer { slot.stop() }
+        func episode(_ query: String) -> URL { URL(string: source.absoluteString + "?" + query)! }
+        for query in ["s=1&e=2&expires=1799999990", "e=2&EXP=1799999990000&expires=1800000500",
+                      "e=2&e=1799999990"] {
+            let url = episode(query)
+            check(slot.sourceExpiry(url) == now.addingTimeInterval(-10) && !slot.canUseSource(url),
+                  "the earliest signed deadline survives an episode field in \(query)")
+        }
+        for query in ["e=2&expires=invalid", "e=2&X-Amz-Expires=120", "e=2&exp=2", "e=invalid"] {
+            check(!slot.canUseSource(episode(query)), "invalid or expired deadline fails closed in \(query)")
+        }
+        let selection = episode("s=1&e=2")
+        await origin.signed(selection)
+        let key = NextVideoPreloader.Key(episode: "episode-2", generation: 1, source: selection)
+        slot.update(key, position: 800, duration: 1000, eligible: true, expectedSize: nil,
+                    allow: { true }, current: { true })
+        for _ in 0..<200 where slot.busy { try await Task.sleep(nanoseconds: 5_000_000) }
+        guard let ready = slot.take(key), let local = slot.open(ready, episode: key.episode, source: selection) else {
+            check(false, "a partial same-URL opening with s=1&e=2 can reach playback")
+            return
+        }
+        slot.didLoad(local)
+        let middle = try await get(local, "80-95")
+        let calls = await origin.calls
+        check(middle.1 == 206 && middle.0 == content.subdata(in: 80..<96) &&
+              calls.count == 3 && calls.allSatisfy { $0.url == selection },
+              "a partial episode opening serves an uncached range from the unmodified URL")
+    }
+
     @MainActor private static func sessions() async throws {
         let viewer = Viewer(), origin = Origin(), gateway = CommunityStreamGateway.shared
         let key = NextVideoPreloader.Key(episode: "episode-2", generation: 7, source: source)
@@ -789,6 +826,7 @@ private enum NextVideoBufferTests {
         try await edgeCases()
         try await directMovies()
         try await competingReads()
+        try await episodeExpiry()
         try await sessions()
         try await socketDeadlines()
         if failures > 0 { exit(1) }

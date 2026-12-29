@@ -86,6 +86,9 @@ enum VideoDelivery {
             switch name {
             case "expires", "expire", "expiry", "exp", "e":
                 guard let value = item.value, let stamp = Int64(value), stamp > 0 else { return .distantPast }
+                // Add-ons also use e for an episode number. Skip only that field before
+                // comparing deadlines so it cannot hide an expiry elsewhere in the URL.
+                if name == "e", stamp <= 999_999 { return nil }
                 return Date(timeIntervalSince1970: stamp > 10_000_000_000 ? Double(stamp) / 1000 : Double(stamp))
             case "x-amz-expires", "x-goog-expires":
                 let key = name == "x-amz-expires" ? "x-amz-date" : "x-goog-date"
@@ -595,10 +598,7 @@ final class NextVideoPreloader {
     // At most one signed date parse per selection, even on a four-Hz playback clock.
     func sourceExpiry(_ source: URL) -> Date? {
         if deadline?.source != source { deadline = (source, VideoDelivery.expiry(source)) }
-        // An add-on can use e=2 for an episode number. Only a plausible Unix timestamp
-        // can discard a ranked selection. Delivery validation stays stricter.
-        guard let expires = deadline?.expires, expires.timeIntervalSince1970 >= 1_000_000_000 else { return nil }
-        return expires
+        return deadline?.expires
     }
 
     func canUseSource(_ source: URL) -> Bool {
