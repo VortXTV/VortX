@@ -603,10 +603,8 @@ enum YouTubeDirectResolver {
     ///      URL->UA registry the player/proxy consult, so URL and minting UA always travel together.
     ///   4. mn= CDN probe: each returned googlevideo leg is raced across its mirror hosts and the first
     ///      reachable (200/206) host wins; a leg with NO reachable node falls to the HLS master.
-    ///   5. HLS-master fallback: when format selection fails (or the probe kills every node), the client's
-    ///      `hlsManifestUrl` is returned as an `isManifest` Resolved (audioURL nil, plays directly in libmpv).
-    /// Selection itself (pickMuxed / pickAdaptiveVideo / pickAudio incl. the preferred-language audio fix) is
-    /// THE SAME `pick` the flag-off path uses; V2 only changes which clients feed it and what happens after.
+    ///   5. Use the same delivery selection for both paths. A supplied HLS master already
+    ///      carries its own audio and needs no separate track preparation.
     private static func resolveV2(videoID: String, maxHeight: Int, wantMuxedOnly: Bool,
                                   prefLangs: [String], cacheKey: String) async -> Resolved? {
         var config = await watchConfigStore.config(videoID: videoID, forceRefresh: false)
@@ -616,7 +614,6 @@ enum YouTubeDirectResolver {
             // The first usable manifest seen while walking the ladder, kept as the post-ladder fallback when
             // no rung yields a direct pick. A muxed-only caller cannot take a manifest (no mpv path), so the
             // lane is gated off for it.
-            var manifestFallback: Resolved?
 
             for client in v2Clients {
                 let outcome = await fetchPlayer(videoID: videoID, client: client,
@@ -634,17 +631,12 @@ enum YouTubeDirectResolver {
                 }
                 guard let streaming else { continue }
 
-                let manifest = manifestURL(streaming.hlsManifestUrl)
-
-                guard let picked = pick(from: streaming, maxHeight: maxHeight, wantMuxedOnly: wantMuxedOnly,
-                                        preferredLanguages: prefLangs) else {
-                    // Adaptive/muxed selection failed for this rung: remember its manifest and keep walking.
-                    if manifestFallback == nil, !wantMuxedOnly, let manifest {
-                        manifestFallback = Resolved(videoURL: manifest, audioURL: nil, height: 0, isMuxed: false,
-                                                    requiredUserAgent: client.ua, isManifest: true)
-                    }
-                    continue
+                guard let picked = delivery(from: streaming, maxHeight: maxHeight, wantMuxedOnly: wantMuxedOnly,
+                                            preferredLanguages: prefLangs, userAgent: client.ua) else { continue }
+                if picked.isManifest {
+                    return await finishV2(picked, cacheKey: cacheKey, videoID: videoID, clientName: client.name)
                 }
+                let manifest = picked.alternate
 
                 // mn= CDN reachability probe: swap each leg to its first reachable mirror. A leg with no
                 // reachable node at all -> this rung's manifest (per-node 403s defeat the direct pair).
@@ -661,9 +653,6 @@ enum YouTubeDirectResolver {
                 }
             }
 
-            if let manifestFallback {
-                return await finishV2(manifestFallback, cacheKey: cacheKey, videoID: videoID, clientName: "manifest")
-            }
             if sawLoginRequired, pass == 0 {
                 // Every playable answer was LOGIN_REQUIRED: the visitor/config went stale. Invalidate, force a
                 // fresh watch-page scrape, and retry the ladder exactly once.

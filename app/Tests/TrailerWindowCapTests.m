@@ -8,6 +8,12 @@
 static atomic_uint fixtureRequests;
 static dispatch_semaphore_t fixtureBegan;
 
+static NSUInteger VXFixtureLength(NSString *name) {
+    if ([name isEqualToString:@"track-audio"]) return 2817735;
+    if ([name isEqualToString:@"track-video"] || [name isEqualToString:@"track-cut"]) return 35823579;
+    return 2097189;
+}
+
 @interface VXFixtureProtocol : NSURLProtocol
 @end
 @implementation VXFixtureProtocol
@@ -19,6 +25,59 @@ static dispatch_semaphore_t fixtureBegan;
     NSString *name = self.request.URL.lastPathComponent;
     assert([self.request.URL.scheme isEqualToString:@"vxwindow"]);
     assert([[self.request valueForHTTPHeaderField:@"User-Agent"] isEqualToString:@"fixture"]);
+    if ([name hasPrefix:@"track-"]) {
+        // A normal full-range press keeps the supplied route (including its escaping)
+        // unchanged and must not make a fresh URL for every MiB.
+        assert([self.request.URL.query isEqualToString:@"clip=A%2FB%2BC&language=en"]);
+        if ([name isEqualToString:@"track-redirect"]) {
+            NSURL *other = [NSURL URLWithString:@"vxwindow://other.invalid/not-registered"];
+            NSHTTPURLResponse *redirect = [[NSHTTPURLResponse alloc] initWithURL:self.request.URL statusCode:302
+                HTTPVersion:@"HTTP/1.1" headerFields:@{@"Location": other.absoluteString}];
+            [self.client URLProtocol:self wasRedirectedToRequest:[NSURLRequest requestWithURL:other] redirectResponse:redirect];
+            return;
+        }
+        BOOL audio = [name isEqualToString:@"track-audio"];
+        BOOL cut = [name isEqualToString:@"track-cut"];
+        BOOL refused = [name isEqualToString:@"track-denied"];
+        BOOL overrun = [name isEqualToString:@"track-overrun"];
+        BOOL mistargeted = [name isEqualToString:@"track-wrong"];
+        BOOL clipped = [name isEqualToString:@"track-clipped"];
+        BOOL tiny = [name isEqualToString:@"track-tiny"];
+        NSUInteger size = VXFixtureLength(name);
+        NSUInteger first = clipped ? (attempt - 1) * 65536 : (cut && attempt == 2 ? 1048576 : 0);
+        NSUInteger limit = clipped ? MIN(first + 65536, size) : tiny ? 1 : size;
+        NSString *range = [NSString stringWithFormat:@"bytes=%lu-%lu", (unsigned long)first, (unsigned long)size-1];
+        assert([[self.request valueForHTTPHeaderField:@"Range"] isEqualToString:range]);
+        NSMutableDictionary *fields = [@{@"Content-Type": audio ? @"audio/mp4" : @"video/mp4",
+                                           @"Content-Length": @(limit-first).stringValue} mutableCopy];
+        if (!audio) {
+            fields[@"Content-Range"] = [NSString stringWithFormat:@"bytes %lu-%lu/%lu",
+                                         (unsigned long)(mistargeted ? 33 : first),
+                                         (unsigned long)limit-1, (unsigned long)size];
+        }
+        NSHTTPURLResponse *head = [[NSHTTPURLResponse alloc] initWithURL:self.request.URL
+            statusCode:refused ? 403 : (audio ? 200 : 206) HTTPVersion:@"HTTP/1.1" headerFields:fields];
+        [self.client URLProtocol:self didReceiveResponse:head cacheStoragePolicy:NSURLCacheStorageNotAllowed];
+        if (refused || mistargeted) return;
+        if ([name isEqualToString:@"track-cancel"]) { dispatch_semaphore_signal(fixtureBegan); return; }
+        NSUInteger end = cut && attempt == 1 ? 1048576 + 413 : limit;
+        for (NSUInteger i = first; i < end;) {
+            @autoreleasepool {
+                NSUInteger count = MIN(end - i, 98317);
+                NSMutableData *piece = [NSMutableData dataWithLength:count];
+                uint8_t *data = piece.mutableBytes;
+                for (NSUInteger j = 0; j < count; j++) data[j] = (uint8_t)((i+j) % 251);
+                [self.client URLProtocol:self didLoadData:piece];
+                i += count;
+            }
+        }
+        if (overrun) {
+            [self.client URLProtocol:self didLoadData:[NSMutableData dataWithLength:1]];
+            return;
+        }
+        [self.client URLProtocolDidFinishLoading:self];
+        return;
+    }
     if ([name isEqualToString:@"slow"]) {
         if (attempt == 1) {
             assert([self.request.URL.query isEqualToString:@"range=64-1048639"]);
@@ -108,8 +167,21 @@ static dispatch_semaphore_t fixtureBegan;
 @interface VXFixtureOwner : VXTrailerNetworkOwner
 @property(nonatomic, strong) dispatch_semaphore_t done;
 @property(nonatomic, assign) NSUInteger delivered;
+@property(nonatomic, assign) NSUInteger lastTaskID;
+@property(nonatomic, copy) void (^pendingWrite)(BOOL);
 @end
 @implementation VXFixtureOwner
+- (void)windowResponse:(NSData *)data status:(NSInteger)status errorCode:(NSInteger)errorCode
+             retryable:(BOOL)retryable taskID:(NSUInteger)taskID leaseID:(uint64_t)leaseID
+          connectionID:(uint64_t)connectionID {
+    // Each new URLSession would start at task 1 again.
+    if ([self.leases[@(leaseID)].connections[@(connectionID)].upstreamURL.lastPathComponent isEqualToString:@"track-clipped"]) {
+        assert(taskID > self.lastTaskID);
+        self.lastTaskID = taskID;
+    }
+    [super windowResponse:data status:status errorCode:errorCode retryable:retryable taskID:taskID
+                  leaseID:leaseID connectionID:connectionID];
+}
 - (void)sendData:(NSData *)data connection:(VXTrailerConnectionState *)state
       completion:(void (^)(BOOL))completion {
     if ([state.upstreamURL.lastPathComponent isEqualToString:@"slow"] ||
@@ -119,7 +191,18 @@ static dispatch_semaphore_t fixtureBegan;
             assert(received[i] == (uint8_t)((64 + self.delivered + i) % 251));
         }
     }
+    if ([state.upstreamURL.lastPathComponent hasPrefix:@"track-"]) {
+        assert(data.length > 0 && data.length <= 256 * 1024);
+        const uint8_t *bytes = data.bytes;
+        for (NSUInteger i = 0; i < data.length; i++) assert(bytes[i] == (self.delivered + i) % 251);
+    }
     self.delivered += data.length;
+    if ([state.upstreamURL.lastPathComponent hasPrefix:@"track-pause"] && self.delivered == data.length) {
+        assert(!self.pendingWrite);
+        self.pendingWrite = completion;
+        dispatch_semaphore_signal(fixtureBegan);
+        return;
+    }
     completion(YES);
 }
 - (void)cancelConnection:(VXTrailerConnectionState *)state {
@@ -156,15 +239,37 @@ static void VXCheckFixture(NSString *name, NSUInteger delivered, unsigned expect
         state.rangeEnd = state.fileLength - 1;
         state.promisedLength = delivered;
     }
+    BOOL track = [name hasPrefix:@"track-"];
+    if (track) {
+        state.upstreamURL = [NSURL URLWithString:[state.upstreamURL.absoluteString stringByAppendingString:@"?clip=A%2FB%2BC&language=en"]];
+        state.fileLength = VXFixtureLength(name);
+        state.rangeEnd = state.fileLength - 1;
+        state.promisedLength = state.fileLength;
+        state.mime = [name isEqualToString:@"track-audio"] ? @"audio/mp4" : @"video/mp4";
+    }
     dispatch_sync(owner.queue, ^{
         VXTrailerLeaseState *lease = [[VXTrailerLeaseState alloc] init];
         lease.leaseID = state.leaseID;
         lease.accepting = YES;
         lease.connections[@(state.connectionID)] = state;
         owner.leases[@(lease.leaseID)] = lease;
-        [owner streamWindowsForConnection:state position:64 sent:0];
+        [owner streamWindowsForConnection:state position:track ? 0 : 64 sent:0];
     });
-    if ([name isEqualToString:@"cancel"]) {
+    if ([name hasPrefix:@"track-pause"]) {
+        assert(dispatch_semaphore_wait(fixtureBegan, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0);
+        BOOL abandon = [name isEqualToString:@"track-pause-cancel"];
+        // Hold the first decoder send past the old 15 second cutoff.
+        [NSThread sleepForTimeInterval:abandon ? 0.6 : 15.5];
+        dispatch_sync(owner.queue, ^{
+            assert(owner.pendingWrite && state.bytesSent == 0 && reports.count == 0);
+            assert(state.windowTask && state.windowTask.state == NSURLSessionTaskStateSuspended);
+            if (abandon) [owner stopLeaseOnQueue:state.leaseID state:owner.leases[@(state.leaseID)]];
+            owner.pendingWrite(YES);
+            owner.pendingWrite = nil;
+            assert(state.bytesSent == (abandon ? 0 : 256 * 1024));
+        });
+    }
+    if ([name isEqualToString:@"cancel"] || [name isEqualToString:@"track-cancel"]) {
         assert(dispatch_semaphore_wait(fixtureBegan, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0);
         dispatch_sync(owner.queue, ^{
             [owner stopLeaseOnQueue:state.leaseID state:owner.leases[@(state.leaseID)]];
@@ -176,7 +281,12 @@ static void VXCheckFixture(NSString *name, NSUInteger delivered, unsigned expect
         abort();
     }
     dispatch_sync(owner.queue, ^{
-        assert(state.windowTask == nil && owner.delivered == delivered);
+        if ([name isEqualToString:@"track-overrun"]) {
+            assert(owner.delivered > 0 && owner.delivered < state.fileLength);
+            assert(reports.count == 1 && [reports.firstObject containsString:@"failed"]);
+        } else {
+            assert(state.windowTask == nil && owner.delivered == delivered);
+        }
         assert(owner.leases[@(state.leaseID)].connections.count == 0);
         assert(atomic_load(&fixtureRequests) == expectedRequests);
         if ([name isEqualToString:@"cut-middle"]) {
@@ -193,11 +303,45 @@ static void VXCheckFixture(NSString *name, NSUInteger delivered, unsigned expect
             assert(reports.count == 1 && [reports.firstObject containsString:@"retries=0 status=403"]);
         }
     });
+    if ([name isEqualToString:@"track-denied"]) {
+        // MPV reopens the same denied leg. A sibling route still works.
+        for (NSUInteger index = 2; index <= 3; ++index) {
+            dispatch_sync(owner.queue, ^{
+                VXTrailerConnectionState *retry = [[VXTrailerConnectionState alloc] init];
+                retry.connectionID = index;
+                retry.leaseID = state.leaseID;
+                retry.requestUserAgent = state.requestUserAgent;
+                retry.upstreamURL = index == 2 ? state.upstreamURL :
+                    [NSURL URLWithString:@"vxwindow://fixture.invalid/track-audio?clip=A%2FB%2BC&language=en"];
+                retry.fileLength = index == 2 ? state.fileLength : VXFixtureLength(@"track-audio");
+                retry.rangeEnd = retry.fileLength - 1;
+                retry.promisedLength = retry.fileLength;
+                retry.mime = index == 2 ? state.mime : @"audio/mp4";
+                owner.leases[@(state.leaseID)].connections[@(index)] = retry;
+                [owner streamWindowsForConnection:retry position:0 sent:0];
+            });
+            assert(dispatch_semaphore_wait(owner.done, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0);
+            assert(atomic_load(&fixtureRequests) == index - 1);
+            assert(owner.delivered == (index == 2 ? 0 : VXFixtureLength(@"track-audio")));
+        }
+    }
     [owner.session invalidateAndCancel];
 }
 
 int main(void) {
     @autoreleasepool {
+        VXCheckFixture(@"track-redirect", 0, 1);
+        VXCheckFixture(@"track-pause-cancel", 256 * 1024, 1);
+        VXCheckFixture(@"track-clipped", 2097189, 33);
+        VXCheckFixture(@"track-tiny", 0, 1);
+        VXCheckFixture(@"track-pause", 2097189, 1);
+        VXCheckFixture(@"track-video", 35823579, 1);
+        VXCheckFixture(@"track-audio", 2817735, 1);
+        VXCheckFixture(@"track-cut", 35823579, 2);
+        VXCheckFixture(@"track-wrong", 0, 1);
+        VXCheckFixture(@"track-denied", 0, 1);
+        VXCheckFixture(@"track-overrun", 0, 1);
+        VXCheckFixture(@"track-cancel", 0, 1);
         VXCheckFixture(@"declared", 0, 1);
         VXCheckFixture(@"overflow", 0, 1);
         VXCheckFixture(@"cut-middle", 3 * 1024 * 1024, 4);

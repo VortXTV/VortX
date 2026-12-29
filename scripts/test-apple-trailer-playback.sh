@@ -8,6 +8,10 @@ trap 'rm -rf "$dir"' EXIT
 python3 - <<'WIRING'
 from pathlib import Path
 root = Path("app")
+resolver = (root / "SourcesShared/YouTubeDirectResolver.swift").read_text()
+secondary = resolver.split("private static func resolveV2(", 1)[1].split("private static func finishV2(", 1)[0]
+assert "delivery(from: streaming" in secondary, "both trailer routes must honor the same dub and HLS selection"
+assert secondary.index("if picked.isManifest") < secondary.index("await probeLegs(")
 controller = (root / "Sources/Player/MPVMetalViewController.swift").read_text()
 load = controller[controller.index("if needsTrailerProxy {"):]
 park = controller.split("func parkAfterTerminalFailure(owner:", 1)[1].split("func takeLateOpenGrace", 1)[0]
