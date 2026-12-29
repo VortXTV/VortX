@@ -132,6 +132,54 @@ struct PlayerRepeatedBufferingWindow<Owner: Equatable> {
     }
 }
 
+/// Observed at AVPlayer's wait edge, evaluated by the existing six-second screen watchdog.
+/// A loaded range can support an immediate play at the same rate. A published HLS range
+/// alone cannot. It can prove that replacing the consumer would preserve the playhead.
+struct AVPlayerBufferedWait {
+    enum Action: String { case none, observe, resume, requestReplacement }
+
+    private(set) var timer = AVPlayerMidPlaybackRecoveryPolicy.HardStallTimer()
+    private var baseline = 0.0
+    private var attempted: (generation: UInt64, position: Double, uptime: TimeInterval)?
+
+    mutating func begin(generation: UInt64, position: Double, now: TimeInterval) {
+        guard position.isFinite, position >= 0, now.isFinite else { end(); return }
+        if timer.generation != generation || abs(position - baseline) >= 0.1 {
+            end()
+            baseline = position
+        }
+        _ = timer.elapsed(generation: generation, hardStallObserved: true, now: now)
+    }
+
+    // A pause, seek or transport flip ends the observation, never the anti-thrash budget.
+    mutating func end() { timer.reset() }
+
+    mutating func poll(generation: UInt64, position: Double, now: TimeInterval, rate: Double,
+                       loadedAhead: Double, bufferEmpty: Bool, healthyWindow: ClosedRange<Double>?) -> Action {
+        guard timer.generation == generation, let started = timer.sinceUptime,
+              position.isFinite, position >= 0, abs(position - baseline) < 0.1,
+              rate.isFinite, rate > 0, now.isFinite, now >= started, now - started <= 24 else {
+            end()
+            return .none
+        }
+        let elapsed = now - started
+        guard elapsed >= PlayerMidPlaybackStallPolicy.pollIntervalSeconds else { return .none }
+        let prior = attempted?.generation == generation ? attempted : nil
+        let mayResume = prior.map { now - $0.uptime >= 60 && abs(position - $0.position) >= 6 } ?? true
+        if mayResume, !bufferEmpty, loadedAhead.isFinite, loadedAhead >= max(3, 3 * rate) {
+            attempted = (generation, position, now)
+            return .resume
+        }
+        guard elapsed >= AVPlayerMidPlaybackRecoveryPolicy.consumerWedgeRecoverySeconds,
+              prior.map({ now - $0.uptime >= PlayerMidPlaybackStallPolicy.pollIntervalSeconds }) ?? true,
+              let healthyWindow, healthyWindow.lowerBound.isFinite, healthyWindow.upperBound.isFinite,
+              healthyWindow.contains(position),
+              PlayerMidPlaybackStallPolicy.prefersBufferedReloadBeforeRetirement(
+                  bufferedAheadSeconds: healthyWindow.upperBound - position) else { return .observe }
+        return .requestReplacement
+    }
+}
+
 /// The engine-side admission contract for a post-first-frame AVPlayer replacement.  A replacement is much
 /// more invasive than a seek nudge: it tears down AVFoundation's item-local decoder, media selections and
 /// display route.  It is therefore available only for a proven surface freeze on a healthy *local* HLS mount

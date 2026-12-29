@@ -815,6 +815,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     /// by the periodic time observer (end, only once the media clock proves forward progress). Reset alongside
     /// the other item-scoped latches in `loadFile`.
     private var stallEpisode = AVPlayerStallEpisodeState()
+    private var bufferedWait = AVPlayerBufferedWait()
     /// Last producer sample used by the engine-owned mid-play recovery contract. It is deliberately item
     /// generation scoped: a previous title's byte or playlist movement must never suppress recovery here.
     private var lastMidPlaybackRecoveryProgress: VortXMKVRemuxStream.MountProgress?
@@ -1228,6 +1229,62 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     private func recordMidPlaybackRecoveryProgressSnapshot() {
         lastMidPlaybackRecoveryProgress = remuxMountProgress
         midPlaybackRecoveryProgressGeneration = itemGeneration
+    }
+
+    /// Use the screen's existing watchdog so scrubbing, transitions and lifecycle holds
+    /// still own admission. Never seek, change wait policy or open another input here.
+    func inspectBufferedWait(expectedItemGeneration: UInt64) -> AVPlayerBufferedWait.Action {
+        guard let started = bufferedWait.timer.sinceUptime, itemGeneration == expectedItemGeneration else { return .none }
+        guard let item, let token = activeLoadToken, owns(item, loadToken: token),
+              nativeMediaAdmission?() != false, videoFrameEverProduced, !lastLoadLive,
+              playbackRequested, requestedRate > 0, player.rate == requestedRate,
+              isReady, item.status == .readyToPlay, item.error == nil,
+              player.timeControlStatus == .waitingToPlayAtSpecifiedRate,
+              player.reasonForWaitingToPlay == .toMinimizeStalls,
+              !player.isExternalPlaybackActive, !player.isOutputObscuredDueToInsufficientExternalProtection,
+              !fatalErrorEmitted, !terminalLatch.hasEmitted, eventOwnedRecoveryTask == nil,
+              deferredEventOwnedRecovery == nil, pendingPlaybackIntent == nil,
+              remuxSeekRemountTarget == nil, replayInterstitials.currentEvent == nil,
+              pendingRequestedSourcePositionSeconds == nil, recoveryPinnedSourceSeconds == nil,
+              !seekEndBoundary.isPending, !nativeStartupClock.isSeekPending(generation: itemGeneration)
+        else {
+            bufferedWait.end()
+            return .none
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - started >= PlayerMidPlaybackStallPolicy.pollIntervalSeconds else { return .none }
+        let position = item.currentTime().seconds
+        let ahead = AVPlaybackInfo.bufferAhead(at: position, ranges: item.loadedTimeRanges.map {
+            let range = $0.timeRangeValue
+            return (range.start.seconds, range.end.seconds)
+        }) ?? 0
+        let empty = item.isPlaybackBufferEmpty
+        var window: ClosedRange<Double>?
+        if forwardBufferMount == .localRemux, !midPlaybackRecoveryBudget.replacementUsed,
+           let server = remuxHLSServer, let progress = remuxMountProgress,
+           !progress.inputOpenInFlight, !progress.failed, !progress.ended, progress.initPublished,
+           server.isMountHealthy {
+            window = server.publishedPlayerWindowSeconds
+        }
+        let action = bufferedWait.poll(
+            generation: expectedItemGeneration, position: position, now: now, rate: Double(requestedRate),
+            loadedAhead: ahead, bufferEmpty: empty, healthyWindow: window)
+        if action != .none {
+            let seconds = String(format: "wait=%.1f position=%.2f loaded=%.2f published=%.2f",
+                                 now - started, position, ahead, window.map { $0.upperBound - position } ?? -1)
+            DiagnosticsLog.log("avplayer", "buffer wait \(seconds) empty=\(empty) action=\(action.rawValue)")
+        }
+        switch action {
+        case .resume:
+            player.playImmediately(atRate: requestedRate)
+        case .requestReplacement:
+            // Only carry the measured, uninterrupted interval. The existing transaction
+            // rechecks ownership, producer state and budget, and restores source time.
+            midPlaybackSurfaceStallTimer = bufferedWait.timer
+        case .observe, .none:
+            break
+        }
+        return action
     }
 
     private func resetSurfaceStallEvidence() {
@@ -3167,6 +3224,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     }
     func pause() {
         playbackRequested = false
+        bufferedWait.end()
         // A deliberate pause is an intent boundary, not a frozen-consumer receipt. Any later Play observes a
         // fresh surface interval and can never spend a recovery from before the pause.
         resetSurfaceStallEvidence()
@@ -3240,6 +3298,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
             // arrives later. `supersedeSeekRequest` below fences its native work and HLS receipt ownership.
             recoverySeekSettlement.supersede()
         }
+        bufferedWait.end()
         let seekRequestID = supersedeSeekRequest()
         if let recoveryTicket,
            !recoverySeekSettlement.bind(requestID: seekRequestID, ticket: recoveryTicket) {
@@ -5856,7 +5915,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         observations.append(player.observe(\.timeControlStatus, options: [.new]) { [weak self] player, _ in
             Task { @MainActor in
                 guard let self, self.owns(item, loadToken: loadToken) else { return }
-                // Diagnostic: a player stuck at .waitingToPlayAtSpecifiedRate (2) with a buffering wait-reason
+                // Diagnostic: a player stuck at .waitingToPlayAtSpecifiedRate (1) with a buffering wait-reason
                 // is the "mounts but never plays" signature; logging the reason pinpoints it in one test.
                 DiagnosticsLog.log("avplayer", "timeControlStatus=\(player.timeControlStatus.rawValue) waitReason=\(player.reasonForWaitingToPlay?.rawValue ?? "none")")
                 // AUTO-RESUME GUARD. The DV / remux lane is served to AVPlayer as a LIVE, indefinite-duration
@@ -5888,6 +5947,11 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
                 // only proven media-clock progress does, in the periodic time observer below.
                 if waiting {
                     let baseline = player.currentTime().seconds
+                    if self.videoFrameEverProduced, !self.lastLoadLive, self.playbackRequested,
+                       !self.seekEndBoundary.isPending, self.recoveryPinnedSourceSeconds == nil {
+                        self.bufferedWait.begin(generation: observedGeneration, position: baseline,
+                                                now: ProcessInfo.processInfo.systemUptime)
+                    }
                     switch self.stallEpisode.enteredWaiting(
                         reason: player.reasonForWaitingToPlay,
                         position: baseline.isFinite ? baseline : 0
@@ -5897,6 +5961,8 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
                     case .reasonChanged, .none, .ended:
                         break
                     }
+                } else {
+                    self.bufferedWait.end()
                 }
                 self.emit(
                     MPVProperty.pausedForCache, waiting,
@@ -5956,6 +6022,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
                 // `.playing` transitions never end the episode on their own; only actual forward movement of
                 // this clock does.
                 if case .ended = self.stallEpisode.mediaAdvanced(to: time.seconds) {
+                    self.bufferedWait.end()
                     VXProbe.event("player", "stall end")
                 }
                 if self.midPlaybackRecoveryBudget.recordMediaPosition(
@@ -7253,6 +7320,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     }
 
     private func teardownObservers() {
+        bufferedWait.end()
         audioCaptionSnapshot = nil
         movieRouteObservation = nil
         replacementReadyDeadlineTask?.cancel()

@@ -9064,6 +9064,21 @@ struct TVPlayerView: View {
                     stallStableProgressTicks = 0
                     continue
                 }
+                if let av = coordinator.player as? AVPlayerEngineController,
+                   let generation = avStallWatchdogItemGeneration,
+                   !isTrailer, !switchingEpisode, !hasUncommittedIssuedMedia, !watchPartySleepHold,
+                   !isTorrentPlayback, watchPartyModel?.connected != true,
+                   watchPartyScenePhase == .active, postFrameResumeSeekWatchdogTarget == nil,
+                   duration - currentTime > 8, playbackMutationTarget.stillOwnsCurrentContext(core: core) {
+                    let action = av.inspectBufferedWait(expectedItemGeneration: generation)
+                    if action == .resume || action == .requestReplacement {
+                        if action == .requestReplacement { recoverFromStall(stalledTicksAtRecovery: stalledTicks) }
+                        lastObservedTime = -1
+                        stalledTicks = 0
+                        stallStableProgressTicks = 0
+                        continue
+                    }
+                }
                 if lastObservedTime < 0 {
                     // Just resumed observing: no prior position to compare against, so this tick is neither
                     // a stall nor progress. Mirrors iOS PlayerScreen.
