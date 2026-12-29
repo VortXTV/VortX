@@ -184,21 +184,14 @@ object VXTrailerProxy {
         var pos = start
         while (pos <= end) {
             val stop = pos + minOf(end - pos, TrailerWindowReader.WINDOW_SIZE - 1L)
-            val windowUrl = appendRange(upstream, pos, stop) ?: return
-            val data = windows.read(upstream, pos, stop, length) {
+            pos = windows.transfer(upstream, pos, stop, length, out) { next ->
+                val windowUrl = appendRange(upstream, next, stop)
                 (URL(windowUrl).openConnection() as HttpURLConnection).apply {
                     requestMethod = "GET"
                     useCaches = false
                     if (userAgent.isNotEmpty()) setRequestProperty("User-Agent", userAgent)
                 }
             } ?: return
-            try {
-                out.write(data)
-                out.flush()
-            } catch (_: IOException) {
-                return // client went away
-            }
-            pos += data.size
         }
     }
 
@@ -238,7 +231,7 @@ object VXTrailerProxy {
     private fun sanitizeUa(raw: String): String = raw.filter { it >= ' ' && it != '\u007F' }
 
     /// Append (or replace) the bounded `&range=start-stop` window on a googlevideo URL.
-    private fun appendRange(url: String, start: Long, stop: Long): String? {
+    private fun appendRange(url: String, start: Long, stop: Long): String {
         val hashIdx = url.indexOf('#')
         val fragment = if (hashIdx >= 0) url.substring(hashIdx) else ""
         val beforeFragment = if (hashIdx >= 0) url.substring(0, hashIdx) else url
