@@ -1,10 +1,16 @@
 package com.vortx.android.ui.search
 
 import com.vortx.android.engine.EngineState
+import com.vortx.android.engine.VortxResourceAddon
+import com.vortx.android.engine.VortxResourceGroup
+import com.vortx.android.engine.VortxResourceProjection
+import com.vortx.android.engine.VortxResourceRequest
 import com.vortx.android.home.GroupPreview
 import com.vortx.android.model.Catalog
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaItem
+import org.json.JSONArray
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -47,6 +53,35 @@ class SearchHomeIndexTest {
                 movie.copy(groupPreview = GroupPreview(null, null, sensitive = true)))),
         ), listOf("hidden"))
         assertTrue(index.matches("F").titles.isEmpty())
+    }
+
+    @Test fun deniedPagesAndItemsCannotReappearInSearchWhileAnotherPageLoads() {
+        val addon = VortxResourceAddon("catalog", "https://catalog.example/manifest.json")
+        fun page(body: String) = VortxResourceProjection.entry(
+            VortxResourceGroup(addon.id, "ready", body, null),
+            VortxResourceRequest(VortxResourceRequest.Resource.CATALOG, "movie", "top"), listOf(addon),
+        )
+        val pages = JSONArray()
+            .put(page("""{"visible":false,"metas":[{"id":"a","type":"movie","name":"From"}]}"""))
+            .put(page("""{"hiddenFromSearch":true,"metas":[{"id":"e","type":"movie","name":"From Above"}]}"""))
+            .put(page("""{"metas":[
+                {"id":"b","type":"movie","name":"From a distance","permissions":{"visible":false}},
+                {"id":"c","type":"movie","name":"From Earth","behaviorHints":{"hiddenFromSearch":true}},
+                {"id":"d","type":"movie","name":"From Here"}
+            ]}"""))
+            .put(JSONObject().put("content", JSONObject().put("type", "Loading")))
+        val json = JSONObject().put("selected", JSONObject()).put("catalogs", JSONArray().put(pages)).toString()
+        val home = EngineState.parseHomeCatalogs(json, mapOf((addon.transportUrl + "|movie|top") to GroupPreview(null, null)))
+        assertEquals(listOf("a", "e", "b", "c", "d"), home.single().items.map { it.id })
+        assertTrue(home.single().items[1].searchDenied)
+        assertEquals(false, home.single().items[1].groupPreview?.sensitive)
+        assertEquals(listOf("d"), SearchHomeIndex(home, null).matches("f").titles.map { it.id })
+        val direct = EngineState.parseSearchCatalogs(json, emptyMap()).single()
+        assertTrue(direct.pageLoading)
+        assertEquals(listOf("d"), direct.items.map { it.id })
+        val (flat, loading) = EngineState.parseSearchUpdate(json, 0)
+        assertTrue(loading)
+        assertEquals(listOf("d"), flat.map { it.id })
     }
 
     @Test fun exactMatchSurvivesTheLimitAndScriptsRetainTheirFirstCharacter() {

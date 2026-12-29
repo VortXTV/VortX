@@ -115,7 +115,10 @@ internal object EngineState {
                     pageLoading = true
                 }
                 val content = page.readyArray("content") ?: continue
-                val displayDenied = page.optJSONObject("content")?.optBoolean("displayDenied") == true
+                val envelope = page.optJSONObject("content")
+                val displayDenied = envelope?.optBoolean("displayDenied") == true
+                val searchPageDenied = displayDenied || envelope?.optBoolean("searchDenied") == true
+                if (search && searchPageDenied) continue
                 // Live entries are already bound to a playlist by the board. General cards
                 // travel separately through Search, Discover and other presentation caches.
                 val source = if (rowType?.let(LiveTypes::contains) == true) null
@@ -127,17 +130,18 @@ internal object EngineState {
                     // Ordinary stations have no movie limits. Retain a provider veto through
                     // projection and pagination so local transfers cannot expose a denied station.
                     val live = LiveTypes.contains(raw.optString("type"))
+                    val denied = !discover && (displayDenied || !LivePublicationAccess.catalogItem(raw, live))
+                    val searchDenied = (search || homeLimits != null) &&
+                        (searchPageDenied || denied || !SearchTitleFacts.visible(raw))
+                    if (search && searchDenied) continue
                     val evidence = when {
-                        !discover && (displayDenied || !LivePublicationAccess.catalogItem(raw, live)) -> GroupPreview(null, null, true)
+                        denied -> GroupPreview(null, null, true)
                         !discover && live -> null
                         else -> GroupPreview.from(raw).withinCatalogue(limits)
                     }
-                    val item = parseMetaPreview(raw, evidence, discover, source,
-                        searchDenied = homeLimits != null && (displayDenied || !SearchTitleFacts.visible(raw)))
+                    val item = parseMetaPreview(raw, evidence, discover, source, searchDenied = searchDenied)
                     if (search) {
-                        if (SearchTitleFacts.visible(raw)) {
-                            items += item.copy(searchFacts = SearchTitleFacts.read(raw, source, titleMap[rowId]))
-                        }
+                        items += item.copy(searchFacts = SearchTitleFacts.read(raw, source, titleMap[rowId]))
                         continue
                     }
                     if (discover) {
@@ -194,8 +198,12 @@ internal object EngineState {
                     hasLoadingPages = true
                 }
                 val ready = page.readyArray("content") ?: continue
+                if (content?.optBoolean("displayDenied") == true || content?.optBoolean("searchDenied") == true) continue
                 for (metaIndex in 0 until ready.length()) {
-                    val item = ready.optJSONObject(metaIndex)?.let(::parseMetaPreview) ?: continue
+                    val raw = ready.optJSONObject(metaIndex) ?: continue
+                    if (!LivePublicationAccess.catalogItem(raw, LiveTypes.contains(raw.optString("type"))) ||
+                        !SearchTitleFacts.visible(raw)) continue
+                    val item = parseMetaPreview(raw)
                     if (seen.add(item.type to item.id)) items += item
                 }
             }
