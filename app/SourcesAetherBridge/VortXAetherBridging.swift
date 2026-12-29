@@ -50,6 +50,7 @@ struct VortXAetherFeatures: Sendable {
     static let scrubKey = "vortx.aether.scrubStills"
     static let curves = "DolbyVisionFelCurves"
     static let dual = "DualLayerDolbyVision"
+    static let automaticLayout = "auto"
     static let layouts = ["5.1.2", "5.1.4", "7.1.2", "7.1.4", "9.1.6"]
 
     var defaultPicture: String { hasCurves ? Self.curves : "off" }
@@ -74,7 +75,7 @@ struct VortXAetherFeatures: Sendable {
         dtsX = spatialAudio && names.contains("DTSXObjectAudio")
     }
 
-    // A kit that gains a decoder must obtain a fresh opt-in before rendering that codec.
+    // A manual room configuration belongs to that specific combination of decoders.
     var audioKey: String { "vortx.aether.layout." + (trueHD ? "truehd" : "") + (dtsX ? "dtsx" : "") }
     var audioTitle: String? {
         if trueHD && dtsX { return "TrueHD Atmos and DTS:X" }

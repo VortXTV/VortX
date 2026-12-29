@@ -1,4 +1,6 @@
 import AVFoundation
+import AudioToolbox
+import CoreAudio
 #if os(iOS) || os(tvOS)
 import AVKit
 #endif
@@ -16,6 +18,71 @@ internal import AetherEngine
 // The only file that imports AetherEngine. This framework is where the engine is linked, so its FFmpeg
 // references resolve to the AetherLib* frameworks here instead of the app's static MPVKit FFmpeg. The apps
 // reach it only through `VortXAetherBridgePlayer` (VortXAetherBridging.swift), loaded at runtime.
+
+/// Aether chooses the decoder and delivery format. Only request a height bed when
+/// the output reports all of its positions. A count or a list of supported formats
+/// cannot identify the room (5.1.4 and 7.1.2 both have ten channels).
+enum VortXAetherAudioRoute {
+    private static let layouts = VortXAetherFeatures.layouts.compactMap(SpatialSpeakerLayout.init(rawValue:))
+
+    static func match(labels: [AudioChannelLabel]) -> SpatialSpeakerLayout? {
+        let positions = Set(labels)
+        guard positions.count == labels.count else { return nil }
+        return layouts.first { layout in
+            guard layout.channelCount == labels.count else { return false }
+            var tag = layout.channelLayoutTag
+            var expanded = ManagedAudioChannelLayout(maximumDescriptions: layout.channelCount)
+            var size = UInt32(expanded.sizeInBytes)
+            let expected = size
+            return expanded.withUnsafeMutablePointer { output in
+                guard AudioFormatGetProperty(kAudioFormatProperty_ChannelLayoutForTag,
+                          UInt32(MemoryLayout.size(ofValue: tag)), &tag, &size, output) == noErr,
+                      size == expected, output.pointee.mNumberChannelDescriptions == labels.count else { return false }
+                return Set(AudioChannelLayout.UnsafePointer(output).map(\.mChannelLabel)) == positions
+            }
+        }
+    }
+
+    #if os(macOS)
+    // Core Audio may return just a tag, or a variable number of descriptions.
+    // Check the returned byte count before accessing those descriptions.
+    static func preferredLayout(
+        read: (UnsafeMutablePointer<AudioChannelLayout>, inout UInt32) -> OSStatus
+    ) -> SpatialSpeakerLayout? {
+        guard let limit = layouts.map(\.channelCount).max(),
+              let header = MemoryLayout<AudioChannelLayout>.offset(of: \.mChannelDescriptions) else { return nil }
+        var storage = ManagedAudioChannelLayout(maximumDescriptions: limit)
+        let capacity = UInt32(storage.sizeInBytes)
+        var size = capacity
+        return storage.withUnsafeMutablePointer { output in
+            guard read(output, &size) == noErr, size >= header, size <= capacity else { return nil }
+            let tag = output.pointee.mChannelLayoutTag
+            if tag != kAudioChannelLayoutTag_UseChannelDescriptions {
+                return layouts.first { $0.channelLayoutTag == tag }
+            }
+            let count = Int(output.pointee.mNumberChannelDescriptions)
+            guard count <= limit, header + count * MemoryLayout<AudioChannelDescription>.stride <= size else { return nil }
+            return match(labels: AudioChannelLayout.UnsafePointer(output).map(\.mChannelLabel))
+        }
+    }
+    #endif
+
+    static func current() -> SpatialSpeakerLayout? {
+        #if os(macOS)
+        guard #available(macOS 26, *), let device = try? AudioHardwareSystem.shared.defaultOutputDevice else { return nil }
+        var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyPreferredChannelLayout,
+            mScope: kAudioDevicePropertyScopeOutput, mElement: kAudioObjectPropertyElementMain)
+        let layout = preferredLayout { output, size in
+            AudioObjectGetPropertyData(device.id, &address, 0, nil, &size, output)
+        }
+        return (try? AudioHardwareSystem.shared.defaultOutputDevice?.id) == device.id ? layout : nil
+        #else
+        let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
+        guard outputs.count == 1, let channels = outputs.first?.channels else { return nil }
+        return match(labels: channels.map(\.channelLabel))
+        #endif
+    }
+}
 
 /// One audio or subtitle track, in plain values.
 public struct VortXAetherTrack: Sendable, Equatable {
@@ -76,6 +143,12 @@ public final class VortXAetherPlayer {
 
     static var builtFeatures: [String] {
         AetherEngine.OptionalComponent.allCases.filter { $0.isBuiltIn }.map { $0.traitName }
+    }
+
+    // Reading a route can block on the audio service. Re-read at each load and leave
+    // mid-play route changes to Aether and the OS without restarting the video.
+    var detectAudioLayout: @MainActor () async -> SpatialSpeakerLayout? = {
+        await Task.detached(priority: .userInitiated) { VortXAetherAudioRoute.current() }.value
     }
 
     private let preferences: UserDefaults
@@ -233,10 +306,19 @@ public final class VortXAetherPlayer {
         options.foldsDolbyVisionFEL = !live && features.hasCurves && mode == VortXAetherFeatures.curves
         options.preferDualLayerDolbyVision = !live && features.hasDualLayer && mode == VortXAetherFeatures.dual
         if !live, features.audioTitle != nil,
-           let raw = preferences.string(forKey: features.audioKey),
-           VortXAetherFeatures.layouts.contains(raw), let layout = SpatialSpeakerLayout(rawValue: raw) {
-            options.objectAudioRendering = .render(layout)
-            options.rendersDTSXObjectAudio = features.dtsX
+           let raw = (preferences.object(forKey: features.audioKey) ?? VortXAetherFeatures.automaticLayout) as? String {
+            let layout: SpatialSpeakerLayout?
+            if raw == VortXAetherFeatures.automaticLayout {
+                let generation = observationGeneration
+                layout = await detectAudioLayout()
+                guard observationGeneration == generation, !Task.isCancelled else { throw CancellationError() }
+            } else {
+                layout = VortXAetherFeatures.layouts.contains(raw) ? SpatialSpeakerLayout(rawValue: raw) : nil
+            }
+            if let layout {
+                options.objectAudioRendering = .render(layout)
+                options.rendersDTSXObjectAudio = features.dtsX
+            }
         }
         // VortX has custom controls. No background reader or AVKit I-frame playlist.
         options.generatesBackgroundScrubPreviews = false

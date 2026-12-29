@@ -1,4 +1,5 @@
 import AppKit
+import AudioToolbox
 import AVFoundation
 import Combine
 import Foundation
@@ -17,7 +18,19 @@ public enum VideoDynamicRangeState {
 }
 public enum VideoGravity { case resizeAspect, resizeAspectFill, resize }
 public enum AudioDelivery: String { case pcm }
-public enum SpatialSpeakerLayout: String { case l512 = "5.1.2", l514 = "5.1.4", l712 = "7.1.2", l714 = "7.1.4", l916 = "9.1.6" }
+public enum SpatialSpeakerLayout: String, Sendable {
+    case l512 = "5.1.2", l514 = "5.1.4", l712 = "7.1.2", l714 = "7.1.4", l916 = "9.1.6"
+    public var channelLayoutTag: AudioChannelLayoutTag {
+        switch self {
+        case .l512: kAudioChannelLayoutTag_Atmos_5_1_2
+        case .l514: kAudioChannelLayoutTag_Atmos_5_1_4
+        case .l712: kAudioChannelLayoutTag_Atmos_7_1_2
+        case .l714: kAudioChannelLayoutTag_Atmos_7_1_4
+        case .l916: kAudioChannelLayoutTag_Atmos_9_1_6
+        }
+    }
+    public var channelCount: Int { Int(channelLayoutTag & 0xffff) }
+}
 public enum ObjectAudioRendering: Equatable { case off, render(SpatialSpeakerLayout) }
 public struct LoadOptions {
     public var preferDualLayerDolbyVision = false

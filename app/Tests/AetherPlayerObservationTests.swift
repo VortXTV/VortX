@@ -13,6 +13,8 @@ private final class SplitBufferItem: AVPlayerItem, @unchecked Sendable {
     }
 }
 import Foundation
+import CoreAudio
+import AudioToolbox
 
 @MainActor final class Receipt<Value: Sendable> {
     var result: Value?
@@ -49,6 +51,7 @@ struct Sample: Sendable { let time: Double; let settled: Bool }
         let all = AetherEngine.OptionalComponent.allCases.map(\.traitName)
         AetherEngine.builtFeatures = Set(all)
         let kit = try VortXAetherPlayer(preferences: defaults)
+        kit.detectAudioLayout = { nil }
         let engine = AetherEngine.latest!
         let sample = URL(string: "https://example.invalid/demo.mkv")!
         func open(live: Bool = false) async throws {
@@ -120,8 +123,117 @@ struct Sample: Sendable { let time: Double; let settled: Bool }
         check(engine.lastOptions.objectAudioRendering == .off, "a build without spatial traits cannot enable them")
     }
 
+    static func exerciseAudioRoutes() async throws {
+        let bed = [kAudioChannelLabel_Left, kAudioChannelLabel_Right, kAudioChannelLabel_Center,
+                   kAudioChannelLabel_LFEScreen, kAudioChannelLabel_LeftSurround, kAudioChannelLabel_RightSurround]
+        let rear = [kAudioChannelLabel_RearSurroundLeft, kAudioChannelLabel_RearSurroundRight]
+        let wide = [kAudioChannelLabel_LeftWide, kAudioChannelLabel_RightWide]
+        let middle = [kAudioChannelLabel_LeftTopMiddle, kAudioChannelLabel_RightTopMiddle]
+        let frontBack = [kAudioChannelLabel_VerticalHeightLeft, kAudioChannelLabel_VerticalHeightRight,
+                         kAudioChannelLabel_LeftTopRear, kAudioChannelLabel_RightTopRear]
+        let cases: [(SpatialSpeakerLayout, [AudioChannelLabel])] = [
+            (.l512, bed + middle), (.l514, bed + frontBack), (.l712, bed + rear + middle),
+            (.l714, bed + rear + frontBack), (.l916, bed + rear + wide + middle + frontBack)
+        ]
+        func tagged(_ tag: AudioChannelLayoutTag) -> SpatialSpeakerLayout? {
+            VortXAetherAudioRoute.preferredLayout { output, size in
+                output.pointee.mChannelLayoutTag = tag
+                output.pointee.mNumberChannelDescriptions = 0
+                size = 12
+                return noErr
+            }
+        }
+        for (layout, labels) in cases {
+            check(VortXAetherAudioRoute.match(labels: labels.reversed()) == layout,
+                  "auto matches \(layout.rawValue) from positions in any order")
+            check(tagged(layout.channelLayoutTag) == layout,
+                  "auto accepts preferred \(layout.rawValue) macOS layout")
+        }
+        for labels in [[], bed + rear, bed + middle + middle, bed + wide, bed + [0, 0]] {
+            check(VortXAetherAudioRoute.match(labels: labels) == nil,
+                  "missing, duplicate, unknown and non-height labels cannot select heights by count")
+        }
+        let descriptions = (bed + rear + middle).map { label in
+            var item = AudioChannelDescription()
+            item.mChannelLabel = label
+            return item
+        }
+        let source = ManagedAudioChannelLayout(channelDescriptions: descriptions)
+        let reported = VortXAetherAudioRoute.preferredLayout { output, size in
+            size = UInt32(source.sizeInBytes)
+            source.withUnsafePointer { input in
+                UnsafeMutableRawPointer(output).copyMemory(from: input, byteCount: Int(size))
+            }
+            return noErr
+        }
+        check(reported == .l712, "macOS explicit positions work without a named layout")
+        let truncated = VortXAetherAudioRoute.preferredLayout { output, size in
+            output.pointee.mChannelLayoutTag = kAudioChannelLayoutTag_UseChannelDescriptions
+            output.pointee.mNumberChannelDescriptions = 10
+            size = 12
+            return noErr
+        }
+        check(truncated == nil, "incomplete speaker descriptions are rejected before reading labels")
+        check(tagged(kAudioChannelLayoutTag_MPEG_7_1_A) == nil,
+              "macOS 7.1 is not 5.1.2")
+
+        guard #available(macOS 26, *) else { return }
+        let suite = "VortX.AetherTest." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            AetherEngine.builtFeatures = []
+        }
+        AetherEngine.builtFeatures = ["TrueHDObjectAudio", "DTSXObjectAudio"]
+        let key = VortXAetherFeatures(VortXAetherPlayer.builtFeatures).audioKey
+        let kit = try VortXAetherPlayer(preferences: defaults)
+        let engine = AetherEngine.latest!
+        func open(live: Bool = false) async throws {
+            try await kit.load(url: URL(string: "https://example.invalid/route")!, headers: nil, live: live, startPosition: nil)
+        }
+        var reads = 0
+        kit.detectAudioLayout = { reads += 1; return .l514 }
+        try await open()
+        check(engine.lastOptions.objectAudioRendering == .render(.l514) && engine.lastOptions.rendersDTSXObjectAudio,
+              "unset preferences use the reported layout for both enabled codecs")
+        defaults.set("auto", forKey: key)
+        kit.detectAudioLayout = { reads += 1; return nil }
+        try await open()
+        check(engine.lastOptions.objectAudioRendering == .off, "a new unknown route cannot reuse the previous room")
+        kit.detectAudioLayout = { reads += 1; return .l712 }
+        try await open()
+        check(engine.lastOptions.objectAudioRendering == .render(.l712), "Auto tracks a route change on the next load")
+        try await open(live: true)
+        defaults.set("off", forKey: key)
+        try await open()
+        check(reads == 3 && engine.lastOptions.objectAudioRendering == .off, "live and explicit Off skip route checks")
+        defaults.set(["7.1.4"], forKey: key)
+        try await open()
+        check(reads == 3 && engine.lastOptions.objectAudioRendering == .off, "invalid setting types do not enable Auto")
+        defaults.set("7.1.4", forKey: key)
+        try await open()
+        check(reads == 3 && engine.lastOptions.objectAudioRendering == .render(.l714), "manual layouts always win")
+        AetherEngine.builtFeatures = ["TrueHDObjectAudio"]
+        try await open()
+        check(engine.lastOptions.objectAudioRendering == .render(.l712) && !engine.lastOptions.rendersDTSXObjectAudio,
+              "TrueHD-only automatic selection does not enable DTS:X")
+        AetherEngine.builtFeatures = ["DTSXObjectAudio"]
+        try await open()
+        check(engine.lastOptions.objectAudioRendering == .render(.l712) && engine.lastOptions.rendersDTSXObjectAudio,
+              "DTS:X-only kits use Auto without requiring the TrueHD decoder")
+        kit.detectAudioLayout = { [weak kit] in kit?.stop(); return .l916 }
+        defer { kit.detectAudioLayout = { nil } }
+        do {
+            try await open()
+            check(false, "a stopped audio query must not open a new session")
+        } catch is CancellationError {
+            check(engine.lastOptions.objectAudioRendering == .render(.l712), "a late result cannot restart stopped playback")
+        }
+    }
+
     static func main() async throws {
         try await exerciseOptionalComponents()
+        try await exerciseAudioRoutes()
         let player = try VortXAetherPlayer(); let engine = AetherEngine.latest!
         do {
             engine.sourceContainerFormat = "matroska,webm"; engine.sourceVideoCodecName = "av1"

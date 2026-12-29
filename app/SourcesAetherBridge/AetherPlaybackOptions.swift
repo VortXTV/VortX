@@ -38,7 +38,7 @@ private struct AetherPlaybackControls: View {
     init(features: VortXAetherFeatures) {
         self.features = features
         _picture = AppStorage(wrappedValue: features.defaultPicture, VortXAetherFeatures.pictureKey)
-        _layout = AppStorage(wrappedValue: "off", features.audioKey)
+        _layout = AppStorage(wrappedValue: VortXAetherFeatures.automaticLayout, features.audioKey)
     }
 
     private var pictureModes: [(String, String)] {
@@ -73,9 +73,10 @@ private struct AetherPlaybackControls: View {
             note("Fill missing previews from the local playback cache while you scrub, including Dolby Vision Profile 5 and 10.0. These images stay on this device.")
         }
         if let title = features.audioTitle {
-            choice(title, options: [("off", String(localized: "Off"))] + VortXAetherFeatures.layouts.map { ($0, $0) },
+            choice(title, options: [(VortXAetherFeatures.automaticLayout, String(localized: "Auto")),
+                                    ("off", String(localized: "Off"))] + VortXAetherFeatures.layouts.map { ($0, $0) },
                    selection: $layout)
-            note("Choose your speaker layout to render height channels from compatible 48 kHz tracks. VortX sends rendered audio to the output device.")
+            note("Auto checks speaker positions at playback start. If your output doesn’t report a supported layout, standard audio plays. Choose a layout to override Auto.")
         }
     }
 
