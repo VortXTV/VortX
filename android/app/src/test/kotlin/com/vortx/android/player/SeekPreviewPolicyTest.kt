@@ -64,7 +64,7 @@ class SeekPreviewPolicyTest {
         val session = LocalTrickplayFrameCache()
         val next = LocalTrickplayFrameCache()
         assertTrue(session.store(24_000, frame))
-        assertSame(frame, session.previewAt(25_000, shield, 55_000, PreviewDensity.DENSE))
+        assertSame(frame, session.previewAt(25_000, shield, 55_000, PreviewDensity.DENSE)?.jpeg)
         assertNull(next.previewAt(25_000, shield, 55_000, PreviewDensity.DENSE))
         assertNull(session.previewAt(23_999, shield, 55_000, PreviewDensity.DENSE))
         assertNull(session.previewAt(24_000, shield, 24_000, PreviewDensity.OFF))
@@ -72,7 +72,7 @@ class SeekPreviewPolicyTest {
         assertNull(session.previewAt(34_000, shield, 55_000, PreviewDensity.LIGHT))
         assertTrue(session.store(50_000, frame))
         assertNull(session.previewAt(63_000, shield, 76_000, PreviewDensity.STANDARD))
-        assertSame(frame, session.previewAt(63_000, shield, 76_000, PreviewDensity.LIGHT))
+        assertSame(frame, session.previewAt(63_000, shield, 76_000, PreviewDensity.LIGHT)?.jpeg)
         assertNull(session.previewAt(73_000, shield, 76_000, PreviewDensity.LIGHT))
         assertTrue(session.store(29_200, frame))
         assertNull("A revised scene can cover the capture margin",

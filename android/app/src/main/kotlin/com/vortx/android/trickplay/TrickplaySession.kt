@@ -59,7 +59,6 @@ class TrickplaySession internal constructor(
     private val publication = TrickplayPublication<CommunityTrickplay.Sheet>()
     private val sourcePrefs by lazy { SourcePreferencesStore(context) }
     private var savedKey: String? = null
-    private var readAttempts = 0
     private var readControl: CommunityTrickplayRequestControl? = null
     private var sourceOwner: TrickplayPublication.SourceClaim? = null
 
@@ -123,6 +122,7 @@ class TrickplaySession internal constructor(
     /** Invalidates every contribution admitted before an opt-out, even if the viewer opts back in later. */
     private val consentGate = TrickplayConsentGate()
     private val mountGeneration = consentGate.admit()
+    private val profileId = viewer?.profileId
     private val sharing = viewer?.takeIf { it.epoch === owner }?.let { PreviewSharing(context, it) }
     private val permissions = TrickplayPermissions(
         local = { !stopped && owner?.isActive == true && sharing?.retained() == true },
@@ -141,6 +141,11 @@ class TrickplaySession internal constructor(
             permissions.revokeRead()
             revokeContributionConsent()
         }
+    }
+
+    private val observerDrain = TrickplayObserverDrain {
+        readObserver.close()
+        sharingObserver?.close()
     }
 
     private fun contributionIsCurrent(generation: Long): Boolean =
@@ -182,7 +187,6 @@ class TrickplaySession internal constructor(
     /** Called under the publication monitor; retainedRevision stays monotonic across resets. */
     private fun resetRetainedState() {
         savedKey = null
-        readAttempts = 0
         readControl = null
         contentKey = null
         imdbId = null
@@ -210,22 +214,16 @@ class TrickplaySession internal constructor(
             playable.communityJsTransport || !playable.providerIsCurrent()) return
         val ref = playable.mediaRef
         val seconds = durationMs / 1_000.0
-        configure(ref, seconds)
-        if (ref == null || sharing == null) return
-        val attribution = playable.playbackContext
-        val skip = playable.skipIdentity
-        val video = previewVideo(ref, playable.watchPartyVideoId ?: attribution?.videoId ?: skip?.videoId) ?: return
-        if (skip != null && (skip.videoId != video || skip.metaId != ref.imdb ||
-            skip.season != ref.season || skip.episode != ref.episode)) return
-        if (attribution != null && (attribution.videoId != video || attribution.contentId != ref.imdb ||
-            attribution.type != (if (ref.isSeries) "series" else "movie") ||
-            attribution.season != ref.season || attribution.episode != ref.episode ||
-            (attribution.season == 0 && !attribution.hasExplicitSeason))) return
+        val video = verifiedPreviewVideo(playable, profileId)
+        // On disagreement only session memory is available. Never publish a title first and
+        // attempt to withdraw it after recording can already admit a contribution.
+        configure(ref.takeIf { video != null }, seconds)
+        if (video == null || ref == null || sharing == null) return
         val fileKey = if (playable.subtitleMetadata.videoHash == null) null else sharing.replayBinding()?.let {
             replayKey(it, video, durationMs, playable.subtitleMetadata)
         }
-        val hintKey = if (playable.downloadedPlaybackAdmission == null)
-            CommunityTrickplay.contentKey(ref.imdb ?: return, ref.season, ref.episode, seconds) else null
+        val hintKey = if (playable.downloadedPlaybackAdmission == null && ref.imdb != null)
+            CommunityTrickplay.contentKey(ref.imdb, ref.season, ref.episode, seconds) else null
         publication.withState {
             val request = publication.snapshot()?.request ?: return@withState
             if (!permissions.local() || !publication.isCurrent(request)) return@withState
@@ -235,7 +233,7 @@ class TrickplaySession internal constructor(
     }
 
     /** Bind an opaque local publication. Readiness never resolves a title or requests a sheet. */
-    fun configure(mediaRef: MediaRef?, durationSeconds: Double) {
+    private fun configure(mediaRef: MediaRef?, durationSeconds: Double) {
         if (!permissions.local()) return
         if (!durationSeconds.isFinite() || durationSeconds <= 0.0) return
         val ref = mediaRef ?: MediaRef(isSeries = false)
@@ -320,7 +318,9 @@ class TrickplaySession internal constructor(
     }
 
     /** Bounded prefetch after presentation. Dragging never starts a request or resolves an ID. */
-    internal fun beginCommunityPreview(shield: PreviewShield, mounted: () -> Boolean): AutoCloseable? {
+    internal fun beginCommunityPreview(
+        shield: PreviewShield, budget: CommunityPreviewBudget, mounted: () -> Boolean,
+    ): AutoCloseable? {
         if (!shield.permitsCommunity || !readAllowed()) return null
         val expected = publication.snapshot() ?: return null
         if (expected.key == "local" || expected.sheet != null) return null
@@ -330,8 +330,7 @@ class TrickplaySession internal constructor(
                 publication.isCurrent(expected) && readAllowed()
         }
         val admitted = publication.withState {
-            if (!control.isActive() || readControl != null || readAttempts >= 2) return@withState false
-            readAttempts++
+            if (!control.isActive() || readControl != null || !budget.admit(expected.key)) return@withState false
             readControl = control
             activeRequests += control
             true
@@ -342,7 +341,7 @@ class TrickplaySession internal constructor(
                 val sheet = CommunityTrickplay.fetch(expected.key, control)
                 publication.withState {
                     if (readControl !== control || !control.isActive()) return@withState
-                    readAttempts = 2 // A definitive miss is settled too.
+                    budget.settle(expected.key)
                     if (sheet != null && publication.publish(expected.request, expected.key, sheet)) previewChanged()
                 }
             } catch (cancelled: CancellationException) {
@@ -388,11 +387,14 @@ class TrickplaySession internal constructor(
             currentCoroutineContext().ensureActive()
             if (!current()) return@withLock null
             val key = publication.withState { savedKey?.takeIf { publication.isCurrent(expected) } }
-            val jpeg = localCache.previewAt(targetMs, shield, playedMs, density) ?: key?.let {
-                withContext(Dispatchers.IO) { saved(it).read(targetMs, shield, playedMs, density) }
+            val memory = localCache.previewAt(targetMs, shield, playedMs, density)
+            val closer = if (key == null || memory?.timeMs == targetMs) null else withContext(Dispatchers.IO) {
+                saved(key).read(targetMs, shield, playedMs, density, newerThan = memory?.timeMs ?: -1L)
             }
             if (!current()) return@withLock null
-            val local = jpeg?.takeIf { validFrameSize(it) }?.let { BitmapFactory.decodeByteArray(it, 0, it.size) }
+            fun decode(jpeg: ByteArray?) = jpeg?.takeIf { validFrameSize(it) }
+                ?.let { BitmapFactory.decodeByteArray(it, 0, it.size) }
+            val local = decode(closer) ?: decode(memory?.jpeg)
             if (local != null) return@withLock local.takeIf { current() }
             val sheet = expected.sheet ?: return@withLock null
             if (!readAllowed()) return@withLock null
@@ -429,6 +431,7 @@ class TrickplaySession internal constructor(
                 savedKey
             }
             key?.let { saved(it).save(timeMs, jpeg) { permissions.local() && publication.isCurrent(request) } }
+            if (source.identity.imdb == null && source.identity.tmdb == null) return@enqueue
             if (!contributionIsCurrent(source.consentGeneration)) return@enqueue
             prepareContribution(request)
             val push = publication.withState {
@@ -529,7 +532,7 @@ class TrickplaySession internal constructor(
      * this is the last chance to store the fullest set.
      */
     fun finishAndFlush() {
-        publication.withState {
+        val teardown = publication.withState {
             val source = publication.close()
             localCache.clear()
             previewChanged()
@@ -539,8 +542,8 @@ class TrickplaySession internal constructor(
                 }
                 push?.let(::launchUpload)
             }
-        }
-        readObserver.close()
+        } ?: return
+        observerDrain.seal(teardown)
         publication.withState { readControl }?.cancel()
         cancelReads()
     }
@@ -624,7 +627,7 @@ class TrickplaySession internal constructor(
     }
 
     private fun launchUpload(push: PendingUpload) {
-        scope.launch { pushUpload(push) }
+        observerDrain.trackUpload(scope.launch { pushUpload(push) })
     }
 
     /** Build + POST off the main thread. The coordinator latch is cleared from finally for every exit. */

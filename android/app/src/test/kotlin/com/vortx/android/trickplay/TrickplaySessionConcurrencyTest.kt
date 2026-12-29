@@ -15,9 +15,58 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class TrickplaySessionConcurrencyTest {
+
+    @Test fun durationJitterCannotMintAnotherDownloadBudget() {
+        val budget = CommunityPreviewBudget()
+        val keys = List(8) { index ->
+            val seconds = (180_000 + index % 2) / 1_000.0
+            requireNotNull(CommunityTrickplay.contentKey("tt1234567", 1, 3, seconds))
+        }
+        assertEquals(1, keys.distinct().size)
+        assertEquals(2, keys.count { budget.admit(it) })
+        assertFalse(budget.admit("new duration bucket"))
+        val otherLoad = CommunityPreviewBudget()
+        assertTrue(otherLoad.admit(keys.first()))
+        otherLoad.settle(keys.first())
+        assertFalse(otherLoad.admit(keys.first()))
+        assertTrue(otherLoad.admit("new duration bucket"))
+    }
+
+    @Test fun optOutDuringDetachedFlushSurvivesImmediateReenableUntilAllUploadsDrain() {
+        var master = true
+        var observing = true
+        val permissions = TrickplayPermissions({ true }, { master }, { master })
+        val drain = TrickplayObserverDrain { observing = false }
+        val queued = CompletableDeferred<Unit>()
+        val active = CompletableDeferred<Unit>()
+        val deferred = CompletableDeferred<Unit>()
+        drain.trackUpload(active)
+        drain.seal(queued)
+        queued.complete(Unit)
+        assertTrue(observing)
+        drain.trackUpload(deferred)
+        active.complete(Unit)
+        assertTrue(observing)
+        master = false
+        if (observing) assertFalse(permissions.canUpload())
+        master = true
+        assertFalse(permissions.canUpload())
+        deferred.cancel()
+        assertFalse(observing)
+    }
+
+    @Test fun consentObserverIsReleasedEvenWhenTeardownAndPushFinishedBeforeRegistration() {
+        var releases = 0
+        val drain = TrickplayObserverDrain { releases++ }
+        drain.trackUpload(CompletableDeferred(Unit))
+        assertEquals(0, releases)
+        drain.seal(CompletableDeferred(Unit))
+        assertEquals(1, releases)
+    }
 
     @Test
     fun `teardown waits for issued frame admission and closes the queue`() = runBlocking {

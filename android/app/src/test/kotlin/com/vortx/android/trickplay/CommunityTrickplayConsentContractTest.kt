@@ -61,6 +61,27 @@ class CommunityTrickplayConsentContractTest {
         assertFalse(phoneSettings.contains("CommunityTrickplay.setEnabled(appContext, !it)"))
     }
 
+    @Test fun sharedRequestsAndContributionsRequireAnAdmittedVideoAndRetainTheirOwnLifetimes() {
+        val session = projectFile("src/main/kotlin/com/vortx/android/trickplay/TrickplaySession.kt")
+        val host = projectFile("src/main/kotlin/com/vortx/android/player/PlaybackPicture.kt")
+        val setup = session.substringAfter("fun attach(").substringBefore("private fun configure(")
+        val verify = setup.indexOf("verifiedPreviewVideo(playable, profileId)")
+        assertTrue(verify >= 0 && setup.indexOf("configure(ref.takeIf { video != null }, seconds)") > verify)
+        assertFalse(setup.contains("configure(ref, seconds)"))
+        val enqueue = session.substringAfter("fun recordFrame(").substringBefore("private suspend fun keepFrame")
+        val deny = enqueue.indexOf("if (source.identity.imdb == null && source.identity.tmdb == null) return@enqueue")
+        assertTrue(deny >= 0 && deny < enqueue.indexOf("prepareContribution(request)"))
+        assertTrue(host.contains("remember(key, engine, state.seekLoad) { CommunityPreviewBudget() }"))
+        assertTrue(host.contains("session.beginCommunityPreview(shield, downloads)"))
+        assertTrue(session.contains("!budget.admit(expected.key)"))
+        assertTrue(session.contains("newerThan = memory?.timeMs ?: -1L"))
+        assertTrue(session.contains("decode(closer) ?: decode(memory?.jpeg)"))
+        val finish = session.substringAfter("fun finishAndFlush()").substringBefore("private fun uploadDecision")
+        assertFalse(finish.contains("readObserver.close()"))
+        assertTrue(finish.contains("observerDrain.seal(teardown)"))
+        assertTrue(session.contains("observerDrain.trackUpload(scope.launch { pushUpload(push) })"))
+    }
+
     @Test
     fun phoneExplainsTheSharingOfScrubPreviews() {
         val phoneSettings = projectFile("src/main/kotlin/com/vortx/android/ui/screens/PlaybackSettingsScreen.kt")

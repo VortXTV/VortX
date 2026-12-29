@@ -8,6 +8,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.vortx.android.skip.SkipTimeline
 import com.vortx.android.sources.TrackViewer
+import com.vortx.android.trickplay.CommunityPreviewBudget
 import com.vortx.android.trickplay.PreviewSharing
 import com.vortx.android.trickplay.TrickplaySession
 import com.vortx.android.VortXApplication
@@ -47,6 +48,7 @@ internal fun rememberPlaybackPicture(
 ): PlaybackPicture? {
     val playable = key.playable
     val renderer = engine as? PictureRenderer ?: return null
+    val downloads = remember(key, engine, state.seekLoad) { CommunityPreviewBudget() }
     if (privateSession || viewer == null || playable.isLive || playable.isTrailer ||
         playable.playbackContext?.owner?.profileId?.let { it != viewer.profileId } == true ||
         !state.startupEvidence.canPrepareQualityMenu || state.startupEvidence == PlaybackStartupEvidence.AUDIO_ONLY ||
@@ -125,7 +127,7 @@ internal fun rememberPlaybackPicture(
     if (source != null && session != null && shield.permitsCommunity) {
         val network = (context as? VortXApplication)?.networkUse?.state?.collectAsState()?.value
         DisposableEffect(session, shield, network) {
-            val download = if (active()) session.beginCommunityPreview(shield) {
+            val download = if (active()) session.beginCommunityPreview(shield, downloads) {
                 mounted() && engine.state.value.let {
                     it.seekLoad == load && it.durationMs == duration
                 }

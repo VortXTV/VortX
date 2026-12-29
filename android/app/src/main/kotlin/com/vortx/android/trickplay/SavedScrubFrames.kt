@@ -1,6 +1,7 @@
 package com.vortx.android.trickplay
 
 import com.vortx.android.model.MediaRef
+import com.vortx.android.model.Playable
 import com.vortx.android.model.SubtitleRequestMetadata
 import com.vortx.android.player.PreviewDensity
 import com.vortx.android.player.PreviewShield
@@ -15,8 +16,11 @@ private val videoHash = Regex("[0-9a-fA-F]{16}")
 
 /** Require both the selected video ID and independent movie/episode fields to agree. */
 internal fun previewVideo(ref: MediaRef, selected: String?): String? {
-    val id = ref.imdb ?: return null
-    if (!imdb.matches(id)) return null
+    val id = when {
+        ref.imdb != null && ref.tmdb == null && imdb.matches(ref.imdb) -> ref.imdb
+        ref.imdb == null && ref.tmdb != null && ref.tmdb > 0 -> "tmdb:${ref.tmdb}"
+        else -> return null
+    }
     val expected = if (ref.isSeries) {
         val season = ref.season ?: return null
         val episode = ref.episode ?: return null
@@ -27,6 +31,24 @@ internal fun previewVideo(ref: MediaRef, selected: String?): String? {
         id
     }
     return expected.takeIf { it == selected }
+}
+
+/** Only catalogue selection or playback attribution may identify a shared preview. */
+internal fun verifiedPreviewVideo(playable: Playable, profileId: String?): String? {
+    if (profileId.isNullOrBlank()) return null
+    val ref = playable.mediaRef ?: return null
+    val context = playable.playbackContext
+    val video = previewVideo(ref, playable.watchPartyVideoId ?: context?.videoId) ?: return null
+    val content = ref.imdb ?: "tmdb:${ref.tmdb}"
+    if (context != null && (context.owner.profileId != profileId || context.videoId != video ||
+        context.contentId != content || context.type != (if (ref.isSeries) "series" else "movie") ||
+        context.season != ref.season || context.episode != ref.episode ||
+        ref.isSeries && (!context.hasExplicitSeason || !context.hasExplicitEpisode))) return null
+    // Timing-only evidence can veto a contradiction. It cannot supply a missing selection.
+    val timing = playable.skipIdentity
+    if (timing != null && (timing.videoId != video || timing.metaId != content ||
+        timing.season != ref.season || timing.episode != ref.episode)) return null
+    return video
 }
 
 /** A filename, expiring address or duration bucket cannot establish file identity. */
@@ -58,9 +80,12 @@ internal fun coveredPreview(
 internal class SavedScrubFrames(private val directory: File, private val key: String) {
     fun read(
         target: Long, shield: PreviewShield, played: Long, density: PreviewDensity, sameInstant: Boolean = false,
+        newerThan: Long = -1L,
     ): ByteArray? {
         if (density == PreviewDensity.OFF || target !in 0 until shield.duration) return null
-        val earliest = maxOf(0, target - if (sameInstant) 1_000L else density.everyMs + 2_000L)
+        if (newerThan >= target) return null
+        val window = if (sameInstant) 1_000L else density.everyMs + 2_000L
+        val earliest = maxOf(0L, newerThan + 1L, target - window)
         // At most six direct probes, with no directory scan on a seek.
         for (bucket in target / SLOT_MS downTo earliest / SLOT_MS) {
             val file = File(directory, "$key-$bucket.frame")

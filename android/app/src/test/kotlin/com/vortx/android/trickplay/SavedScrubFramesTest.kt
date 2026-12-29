@@ -1,6 +1,9 @@
 package com.vortx.android.trickplay
 
 import com.vortx.android.model.MediaRef
+import com.vortx.android.model.Playable
+import com.vortx.android.model.PlaybackContext
+import com.vortx.android.skip.MountedSkipIdentity
 import com.vortx.android.model.SubtitleRequestMetadata
 import com.vortx.android.player.PreviewDensity
 import com.vortx.android.player.PreviewShield
@@ -37,6 +40,47 @@ class SavedScrubFramesTest {
         assertNull(previewVideo(show.copy(episode = 0), "tt1234567:1:0"))
         assertNull(previewVideo(show.copy(season = null), video))
         assertNull(previewVideo(movie.copy(episode = 1), movie.imdb))
+    }
+
+    @Test fun onlyIndependentMatchingCatalogueOrPlaybackAttributionCanSupplyAPreviewIdentity() {
+        val timing = requireNotNull(MountedSkipIdentity.create("series", "tt1234567", video, 1, 3, false))
+        val next = requireNotNull(MountedSkipIdentity.create("series", "tt1234567", "tt1234567:1:4", 1, 4, false))
+        val selected = Playable(url = "unused", title = "A", mediaRef = show, watchPartyVideoId = video)
+        val context = PlaybackContext(
+            PlaybackContext.Owner("p1", false), "tt1234567", video, "series", 1, 3, "A", null,
+            PlaybackContext.Provenance(null, null, false, null, null),
+        )
+        assertEquals(video, verifiedPreviewVideo(selected.copy(skipIdentity = timing), "p1"))
+        assertEquals(video, verifiedPreviewVideo(selected.copy(watchPartyVideoId = null, playbackContext = context), "p1"))
+        assertNull(verifiedPreviewVideo(selected.copy(watchPartyVideoId = null, skipIdentity = timing), "p1"))
+        assertNull(verifiedPreviewVideo(selected.copy(watchPartyVideoId = "tt1234567:1:4"), "p1"))
+        assertNull(verifiedPreviewVideo(selected.copy(skipIdentity = next), "p1"))
+        assertNull(verifiedPreviewVideo(selected.copy(playbackContext = context), "p2"))
+        for (bad in listOf(
+            context.copy(videoId = "tt1234567:1:4"), context.copy(contentId = "tt7654321"),
+            context.copy(type = "movie"), context.copy(season = 2), context.copy(episode = 4),
+            context.copy(hasExplicitSeason = false), context.copy(hasExplicitEpisode = false),
+        )) assertNull(verifiedPreviewVideo(selected.copy(playbackContext = bad), "p1"))
+        val tmdb = selected.copy(watchPartyVideoId = "tmdb:123:1:3", mediaRef = show.copy(imdb = null, tmdb = 123))
+        assertEquals("tmdb:123:1:3", verifiedPreviewVideo(tmdb, "p1"))
+        assertNull(verifiedPreviewVideo(tmdb.copy(watchPartyVideoId = "tmdb:124:1:3"), "p1"))
+    }
+
+    @Test fun aSavedFrameAtTheDestinationBeatsAnOlderSafeFrameInMemory() {
+        val disk = SavedScrubFrames(temp.newFolder(), "k")
+        val memory = LocalTrickplayFrameCache()
+        val old = byteArrayOf(1)
+        val exact = byteArrayOf(2)
+        assertTrue(memory.store(100_000, old))
+        disk.save(110_000, exact) { true }
+        assertArrayEquals(exact, disk.read(110_000, shield, 0, density, sameInstant = true))
+        val candidate = requireNotNull(memory.previewAt(110_000, shield, 0, density))
+        assertEquals(100_000L, candidate.timeMs)
+        assertArrayEquals(exact, disk.read(110_000, shield, 0, density, newerThan = candidate.timeMs))
+        assertNull(disk.read(112_000, shield, 0, density, newerThan = 111_000L))
+        assertNull(disk.read(110_000, shield, 0, density, newerThan = 110_000L))
+        val hidden = listOf(SceneRange(109_000, 111_000, SceneAction.SKIP))
+        assertNull(disk.read(110_000, shield.copy(scenes = hidden), 0, density, newerThan = candidate.timeMs))
     }
 
     @Test fun localReplaysRequireTheSameViewerEpisodeMeasuredDurationAndFile() {

@@ -1,11 +1,44 @@
 package com.vortx.android.trickplay
 
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+/** Two starts per native load, even if the renderer adjusts the measured duration repeatedly. */
+internal class CommunityPreviewBudget {
+    private var starts = 0
+    private val settled = mutableSetOf<String>()
+
+    @Synchronized fun admit(key: String): Boolean {
+        if (starts >= 2 || key in settled) return false
+        starts++
+        return true
+    }
+
+    @Synchronized fun settle(key: String) { settled += key }
+}
+
+/** The queue owns the first lease. A push registers any deferred successor before it completes. */
+internal class TrickplayObserverDrain(private val release: () -> Unit) {
+    private val leases = AtomicInteger(1)
+
+    fun trackUpload(job: Job) {
+        leases.incrementAndGet()
+        job.invokeOnCompletion { releaseOne() }
+    }
+
+    fun seal(teardown: Job) {
+        teardown.invokeOnCompletion { releaseOne() }
+    }
+
+    private fun releaseOne() {
+        if (leases.decrementAndGet() == 0) release()
+    }
+}
 
 /**
  * Serializes frame admission without putting sheet builds or network uploads on the serial lane.

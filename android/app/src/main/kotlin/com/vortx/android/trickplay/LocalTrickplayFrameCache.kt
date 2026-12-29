@@ -5,9 +5,10 @@ import com.vortx.android.player.PreviewShield
 import java.util.TreeMap
 
 /**
- * One load owns this memory cache. Separate, edition-bound saved frames are read only on a miss.
+ * One load owns this memory cache. A saved capture may be closer to the scrub destination.
  */
 internal class LocalTrickplayFrameCache {
+    class Frame(val timeMs: Long, val jpeg: ByteArray)
     private val frames = TreeMap<Long, ByteArray>()
     private var bytes = 0
 
@@ -21,10 +22,11 @@ internal class LocalTrickplayFrameCache {
     }
 
     @Synchronized
-    fun previewAt(targetMs: Long, shield: PreviewShield, playedMs: Long, density: PreviewDensity): ByteArray? {
+    fun previewAt(targetMs: Long, shield: PreviewShield, playedMs: Long, density: PreviewDensity): Frame? {
         if (density == PreviewDensity.OFF || targetMs !in 0 until shield.duration) return null
         val frame = frames.floorEntry(targetMs) ?: return null
-        return frame.value.takeIf { permitsFrame(frame.key, targetMs, shield, playedMs, density) }
+        if (!permitsFrame(frame.key, targetMs, shield, playedMs, density)) return null
+        return Frame(frame.key, frame.value)
     }
 
     @Synchronized
