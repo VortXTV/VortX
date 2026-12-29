@@ -214,7 +214,8 @@ func iOSResolveEpisodeStream(videoId: String, in videos: [CoreVideo], seriesId: 
                                             strictEpisode: preserveChosenRelease,
                                             providerPenalty: { ProviderHealth.penaltyActive(addonName: $0) },
                                             debridCachedHashes: providers?.hashes ?? [])
-            .filter { !SeriesSourceSticky.rejectedStreams.contains($0.id) }
+            .filter { !SeriesSourceSticky.rejectedStreams.contains($0.id)
+                && EpisodeRedirectVeto.permits($0.url, excluding: EpisodeRedirectVeto.resolving) }
     }
     guard let (groups, candidates) = await resolutionBudget.collectRanked(
         firstDeadline: firstDeadline,
@@ -8185,7 +8186,8 @@ struct iOSEpisodeStreams: View {
                                                 keepInstantSource: choice.keepsInstantSource, strictEpisode: true,
                                                 providerPenalty: { ProviderHealth.penaltyActive(addonName: $0) },
                                                 debridCachedHashes: providers.hashes)
-                .filter { !SeriesSourceSticky.rejectedStreams.contains($0.id) }
+                .filter { !SeriesSourceSticky.rejectedStreams.contains($0.id)
+                    && EpisodeRedirectVeto.permits($0.url, excluding: EpisodeRedirectVeto.resolving) }
         }
         guard let (groups, candidates) = await resolutionBudget.collectRanked(
             firstDeadline: firstDeadline,

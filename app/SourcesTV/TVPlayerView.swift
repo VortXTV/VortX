@@ -7415,6 +7415,7 @@ struct TVPlayerView: View {
         // never reaches switchStream), and recording an auto-hop would teach the store the failure, not the taste.
         manualSourceToRemember = userInitiated ? (addon, curBinge) : nil
         if userInitiated {
+            nextVideo.clearRejectedSource()
             observedAudioLanguage = nil
             pendingAutomaticAudioLanguage = nil
             incomingEpisodeChoice = nil
@@ -7462,12 +7463,14 @@ struct TVPlayerView: View {
               let proof = EpisodeSourceOwner(core: core, account: account).watchedRelease(choice) else { return nil }
         let keepInstant = choice.keepsInstantSource || mountedInstant
         let target = pendingAdvance?.meta ?? curMeta
+        let conflictingURL = nextVideo.rejectedSource(episode: target?.videoId)
         let eligible = proof.groups(currentSourceGroups, directOnly: true, advancing: pendingAdvance != nil, matchesTarget: { s in
             guard s != curSourceStream, !languageRejectedStreams.contains(s.id),
                   WatchedRelease.matchesEpisode(s, season: target?.season, episode: target?.episode),
                   !StreamRanking.continuityLanguageMismatch(s, desired: choice.audioLanguage),
                   let url = playableURL(for: s) else { return false }
-            return url != curURL && !exhaustedURLs.contains(url)
+            return url != curURL && !exhaustedURLs.contains(url) && url != conflictingURL
+                && EpisodeRedirectVeto.permits(s.url, excluding: conflictingURL)
         })
         let remaining = StreamRanking.automaticEpisodeGroups(
             eligible, qualityFloor: choice.resolution, keepInstantSource: keepInstant, allowDebridResolution: false
@@ -15774,9 +15777,7 @@ struct TVPlayerView: View {
             languageRejectedStreams = []
         }
         let rejectedStreams = languageRejectedStreams
-        // Snapshot before take retires the preparation generation. A new ranking must
-        // not feed the rejected origin straight back to the unbuffered player.
-        let conflictingURL = nextVideo.conflictingSource(episode: v.id, generation: preloadGeneration)
+        let conflictingURL = nextVideo.beginAdvance(episode: v.id, generation: preloadGeneration)
         incomingEpisodeChoice = choice
         manualSourceToRemember = nil
         let preserveQualityHop = retryingAudio && qualityFloorHopUsed
@@ -16117,9 +16118,8 @@ struct TVPlayerView: View {
                     providerPenalty: { ProviderHealth.penaltyActive(addonName: $0) },
                     debridCachedHashes: debridCachedHashes
                 ).filter { stream in
-                    guard !rejectedStreams.contains(stream.id) else { return false }
-                    guard let conflictingURL, let raw = stream.url else { return true }
-                    return URL(string: raw) != conflictingURL
+                    !rejectedStreams.contains(stream.id)
+                        && EpisodeRedirectVeto.permits(stream.url, excluding: conflictingURL)
                 }
             }
             guard let (groups, candidates) = await resolutionBudget.collectRanked(

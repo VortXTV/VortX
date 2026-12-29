@@ -10773,12 +10773,14 @@ struct PlayerScreen: View {
               let proof = EpisodeSourceOwner(core: core, account: account).watchedRelease(choice) else { return nil }
         let keepInstant = choice.keepsInstantSource || mountedInstant
         let target = pendingAdvance?.meta ?? curMeta
+        let conflictingURL = nextVideo.rejectedSource(episode: target?.videoId)
         let eligible = proof.groups(currentSourceGroups, directOnly: true, advancing: pendingAdvance != nil, matchesTarget: { s in
             guard s != curSourceStream, !languageRejectedStreams.contains(s.id),
                   WatchedRelease.matchesEpisode(s, season: target?.season, episode: target?.episode),
                   !StreamRanking.continuityLanguageMismatch(s, desired: choice.audioLanguage),
                   let url = playableURL(for: s) else { return false }
-            return url != curURL && !exhaustedURLs.contains(url)
+            return url != curURL && !exhaustedURLs.contains(url) && url != conflictingURL
+                && EpisodeRedirectVeto.permits(s.url, excluding: conflictingURL)
         })
         let remaining = StreamRanking.automaticEpisodeGroups(
             eligible, qualityFloor: choice.resolution, keepInstantSource: keepInstant, allowDebridResolution: false
@@ -11137,6 +11139,7 @@ struct PlayerScreen: View {
         // episode advance also passes `userInitiated: true` (it closes panels and resets the failover budget
         // the same way), and only the sources and quality panels set `explicitPick`. Recording an auto-hop or
         // an advance would teach the store the failure, not the taste.
+        if explicitPick { nextVideo.clearRejectedSource() }
         if explicitPick, seriesStickyKey != nil {
             manualSourceToRemember = (addon, stream.behaviorHints?.bingeGroup)
             incomingEpisodeChoice = nil
@@ -12684,15 +12687,8 @@ struct PlayerScreen: View {
             return false
         }
         let heldGeneration = nextEpisodePreparationGeneration
-        // Exclude the rejected row during ranking and its URL at final admission even
-        // if another provider returns the same location under a different row ID.
-        let conflictingURL = nextVideo.conflictingSource(episode: videoId, generation: heldGeneration)
-        let rejectedStreams: Set<String>
-        if let held = preparedEpisode, held.url == conflictingURL {
-            rejectedStreams = languageRejectedStreams.union([held.stream.id])
-        } else {
-            rejectedStreams = languageRejectedStreams
-        }
+        let conflictingURL = nextVideo.beginAdvance(episode: videoId, generation: heldGeneration)
+        let rejectedStreams = languageRejectedStreams
         let retainedPreparedEpisode = takePreparedEpisode(for: videoId)
         let buffered = nextVideo.take(retainedPreparedEpisode.map {
             .init(episode: $0.meta.videoId, generation: heldGeneration, source: $0.url)
@@ -12800,7 +12796,9 @@ struct PlayerScreen: View {
                             await SeriesSourceSticky.resolveIfCurrent(choice) {
                                 await SeriesSourceSticky.$resolvingChoice.withValue(choice) {
                                     await SeriesSourceSticky.$rejectedStreams.withValue(rejectedStreams) {
-                                        await AppleEpisodeResolverAdmission.resolve(resolverRoute)
+                                        await EpisodeRedirectVeto.$resolving.withValue(conflictingURL) {
+                                            await AppleEpisodeResolverAdmission.resolve(resolverRoute)
+                                        }
                                     }
                                 }
                             }
@@ -12830,7 +12828,7 @@ struct PlayerScreen: View {
             }
             guard let es = resolved, resolutionBudget.canAdmit(at: ProcessInfo.processInfo.systemUptime),
                   es.url != conflictingURL,
-                  conflictingURL == nil || es.stream.url.flatMap({ URL(string: $0) }) != conflictingURL,
+                  EpisodeRedirectVeto.permits(es.stream.url, excluding: conflictingURL),
                   es.debridRef != nil || sourceOwner.watchedRelease(choice)?.admitsPrepared(
                     es.stream, url: es.url, base: es.engineAddonBase
                   ) == true || sourceReceipt.admitsDirectNext(es.stream, url: es.url, base: es.engineAddonBase,

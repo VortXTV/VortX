@@ -109,6 +109,17 @@ enum VideoDelivery {
 
 typealias NextVideoLocationCheck = @Sendable (URL) -> Bool
 
+/// An add-on can rename a row without changing its URL. Scope the exclusion to
+/// one in-player resolver task so a manual selection keeps the complete list.
+enum EpisodeRedirectVeto {
+    @TaskLocal static var resolving: URL?
+
+    static func permits(_ raw: String?, excluding conflict: URL?) -> Bool {
+        guard let conflict, let raw else { return true }
+        return URL(string: raw) != conflict
+    }
+}
+
 #if CINEMA_UI_SMOKE_RENDERER
 // The offline screenshot target excludes every live network path.
 @MainActor
@@ -119,6 +130,9 @@ final class NextVideoPreloader {
     func needsSignedRenewal(_ key: Key, preparedAt: Date?, position: Double, duration: Double) -> Bool { false }
     func canUseSource(_ key: Key) -> Bool { true }
     func conflictingSource(episode: String, generation: Int) -> URL? { nil }
+    func beginAdvance(episode: String, generation: Int) -> URL? { nil }
+    func rejectedSource(episode: String?) -> URL? { nil }
+    func clearRejectedSource() {}
     func update(_ key: Key, position: Double, duration: Double, eligible: Bool, expectedSize: Int64?,
                 permitsMediaLocation: NextVideoLocationCheck, onConflict: () -> Void,
                 authorized: () -> Bool, allow: () -> Bool, current: () -> Bool) {}
@@ -604,7 +618,12 @@ final class NextVideoPreloader {
     private var opening: NextVideoInput?
     private var active: URL?
     private var deadline: (source: URL, expires: Date?)?
-    private var conflict: Key?
+    private struct Conflict {
+        let key: Key
+        let current: Owner
+    }
+    private var conflict: Conflict?
+    private var playbackConflict: Conflict?
     var busy: Bool { task != nil }
 
     // At most one signed date parse per selection, even on a four-Hz playback clock.
@@ -617,7 +636,7 @@ final class NextVideoPreloader {
     /// remains usable. Both players check the exact opening before replacing the selection.
     func needsSignedRenewal(_ key: Key, preparedAt: Date?, position: Double, duration: Double) -> Bool {
         let clock = now()
-        guard conflict != key, PreparedEpisodeAttemptPolicy.needsSignedRenewal(
+        guard conflict?.key != key, PreparedEpisodeAttemptPolicy.needsSignedRenewal(
             preparedAt: preparedAt, now: clock, position: position, duration: duration,
             sourceExpiry: sourceExpiry(key.source)) else { return false }
         guard let ready, ready.key == key, fresh(ready) else { return true }
@@ -626,12 +645,33 @@ final class NextVideoPreloader {
     }
 
     func conflictingSource(episode: String, generation: Int) -> URL? {
-        guard let conflict, conflict.episode == episode, conflict.generation == generation else { return nil }
-        return conflict.source
+        guard let conflict, conflict.key.episode == episode, conflict.key.generation == generation,
+              conflict.current() else { return nil }
+        return conflict.key.source
     }
 
+    /// Transfer the refusal before take retires the preparation. A replacement
+    /// decoder or audio retry can retire many preparations for this same episode.
+    func beginAdvance(episode: String, generation: Int) -> URL? {
+        guard !Task.isCancelled else { return nil }
+        if conflictingSource(episode: episode, generation: generation) != nil {
+            playbackConflict = conflict
+        } else if playbackConflict?.key.episode != episode {
+            clearRejectedSource()
+        }
+        return rejectedSource(episode: episode)
+    }
+
+    func rejectedSource(episode: String?) -> URL? {
+        guard !Task.isCancelled, let playbackConflict, playbackConflict.key.episode == episode else { return nil }
+        guard playbackConflict.current() else { clearRejectedSource(); return nil }
+        return playbackConflict.key.source
+    }
+
+    func clearRejectedSource() { playbackConflict = nil }
+
     func canUseSource(_ key: Key) -> Bool {
-        guard conflict != key else { return false }
+        guard conflict?.key != key, rejectedSource(episode: key.episode) != key.source else { return false }
         guard let expires = sourceExpiry(key.source), expires <= now() else { return true }
         return ready.map { $0.key == key && fresh($0) } ?? false
     }
@@ -750,7 +790,7 @@ final class NextVideoPreloader {
             } catch is NextVideoBuffer.ConflictingLocation {
                 guard !Task.isCancelled, let self, self.attempt == key, permitted() else { return }
                 self.ready = nil
-                self.conflict = key
+                self.conflict = Conflict(key: key, current: current)
                 onConflict()
                 DiagnosticsLog.log("binge", "next video rejected conflicting episode")
             } catch {
@@ -829,6 +869,7 @@ final class NextVideoPreloader {
     }
 
     func stop() {
+        clearRejectedSource()
         invalidate()
         didLoad(nil)
     }

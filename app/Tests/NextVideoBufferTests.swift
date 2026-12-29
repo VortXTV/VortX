@@ -258,6 +258,62 @@ private enum NextVideoBufferTests {
         }
     }
 
+    @MainActor private static func automaticRetryAfterConflict() async throws {
+        let key = NextVideoPreloader.Key(episode: "s1e2", generation: 12, source: source)
+        let other = URL(string: "https://delivery.example/C.mkv")!
+        let viewer = Viewer(), origin = Origin()
+        await origin.signed(URL(string: target.absoluteString + "?s=1&e=3")!)
+        let slot = NextVideoPreloader(prepare: { _, _, permits, _ in try await load(origin, permits: permits) })
+        defer { slot.stop() }
+        func advance(_ target: String, generation: Int) -> URL? {
+            slot.beginAdvance(episode: target, generation: generation)
+        }
+        func prepare() async throws {
+            slot.update(key, position: 850, duration: 1_000, eligible: true, expectedSize: nil,
+                        permitsMediaLocation: { $0 == source }, allow: { true }, current: { viewer.valid })
+            for _ in 0..<200 where slot.busy { try await Task.sleep(nanoseconds: 5_000_000) }
+            check(advance(key.episode, generation: key.generation) == source, "A is refused on first advance")
+            _ = slot.take(nil)
+        }
+        try await prepare()
+        // B has no matching audio. The player invalidates preparation and acquires a new generation
+        // before trying the same episode again. The add-on may change A's display name and row ID.
+        slot.invalidate()
+        let blocked = advance(key.episode, generation: key.generation + 1)
+        let rows = [("A renamed", source), ("B", target), ("C", other)]
+        let audioFailures: Set<String> = ["B"]
+        let candidates = EpisodeRedirectVeto.$resolving.withValue(blocked) {
+            rows.filter {
+                !audioFailures.contains($0.0)
+                    && EpisodeRedirectVeto.permits($0.1.absoluteString, excluding: EpisodeRedirectVeto.resolving)
+            }
+        }
+        check(candidates.map { $0.0 } == ["C"] && audioFailures.count == 1,
+              "B failing audio cannot re-admit A or consume another audio retry")
+        let ordinary = slot.rejectedSource(episode: key.episode)
+        check(rows.filter { EpisodeRedirectVeto.permits($0.1.absoluteString, excluding: ordinary) }
+                .map { $0.0 } == ["B", "C"],
+              "ordinary automatic failover excludes a renamed A from a new listing")
+        check(EpisodeRedirectVeto.resolving == nil && slot.rejectedSource(episode: "s1e3") == nil,
+              "the rejection cannot filter a manual listing or another episode")
+        check(!slot.canUseSource(.init(episode: key.episode, generation: 14, source: source)),
+              "a new preparation generation cannot be used to reopen A")
+        slot.clearRejectedSource()
+        check(advance(key.episode, generation: 14) == nil && slot.canUseSource(key),
+              "an accepted manual selection clears the refusal")
+        try await prepare()
+        check(advance("s1e3", generation: 14) == nil && advance(key.episode, generation: 15) == nil,
+              "changing episode retires a previous refusal for a later visit")
+        try await prepare()
+        viewer.valid = false
+        check(slot.rejectedSource(episode: key.episode) == nil, "the original source owner retired")
+        viewer.valid = true
+        check(advance(key.episode, generation: 15) == nil, "a replacement owner cannot inherit a stale refusal")
+        try await prepare()
+        slot.stop()
+        check(slot.rejectedSource(episode: key.episode) == nil, "leaving playback retires the in-memory refusal")
+    }
+
     @MainActor private static func pauseAfterBuffering() async throws {
         // The origin survives the initial 150 s countdown, but no longer does after a 200 s pause.
         // Use both a complete direct file and a partial opening with its own delivery deadline.
@@ -953,6 +1009,7 @@ private enum NextVideoBufferTests {
         try await competingReads()
         try await episodeExpiry()
         try await episodeLocations()
+        try await automaticRetryAfterConflict()
         try await pauseAfterBuffering()
         try await sessions()
         try await socketDeadlines()
