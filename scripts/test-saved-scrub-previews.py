@@ -136,6 +136,7 @@ enum PreviewState { case hidden, loading, ready, unavailable }
     struct Network { var saving = false }
     var networkUse = Network()
 }
+@MainActor enum FixtureClock { static var now = 100.0 }
 @MainActor final class Store {
     var viewer = SeekPreviewViewer.current()
     var options = SeekPreviewOptions()
@@ -191,7 +192,8 @@ enum PreviewState { case hidden, loading, ready, unavailable }
     var uploadedForCurrentKey: Bool { communityExistingFrameCount > 0 }
     func shouldSkipCapture(_ t: Double, _ v: SeekPreviewVisit) -> Bool { savedPreviewCovers(t, visit: v) }
 '''
-    + cut(thumbnails, "    private struct SavedVisit:", "    private var activeScrubTime:")
+    + cut(thumbnails, "    private struct SavedVisit:", "    private var activeScrubTime:").replace(
+        "ProcessInfo.processInfo.systemUptime", "FixtureClock.now")
     + cut(thumbnails, "    func configureCommunity(imdbId ", "    private var showToken =")
     + cut(thumbnails, "    private func accept(_ next:", "    func beginCapture(")
     + cut(thumbnails, "    func visibleImage(at time:", "    func clear()")
@@ -211,12 +213,14 @@ struct Flags: Sendable {
 actor FakeNet {
     static let shared = FakeNet()
     var operations = [String]()
+    var buckets = [String]()
     var kind = "good"
     private var gate: CheckedContinuation<Void, Never>?
     func reset(_ kind: String = "good") {
         precondition(gate == nil)
         self.kind = kind
         operations = []
+        buckets = []
     }
     func waiting() -> Bool { gate != nil }
     func release() {
@@ -233,8 +237,10 @@ actor FakeNet {
         let tag = kind
         if url.path.hasPrefix("/tp/") {
             operations.append("metadata")
-            if tag == "held" {
+            buckets.append(url.lastPathComponent)
+            if tag == "held" || (tag == "heldMiss" && buckets.count == 1) {
                 await withCheckedContinuation { gate = $0 }
+                if tag == "heldMiss" { return (Data(), 404) }
             }
             if tag == "404" { return (Data(), 404) }
             let s = tag == "badSprite" ? "other.invalid" : "worker.invalid"
@@ -429,6 +435,24 @@ import Foundation
             t.captureDurations.observe(further.window.duration, source: v.owner.source)
             check(!t.shouldSkipCapture(16, moved), "native duration outside the bound cannot suppress a new capture")
         }
+        await net.reset("heldMiss")
+        let retry = Store(); retry.prime(m, v); retry.run(m, v)
+        await awaitMetadata()
+        let firstKey = retry.communityKey!
+        let shifted = timed(99.999)
+        retry.prime(m, shifted)
+        let secondKey = retry.communityKey!
+        retry.run(m, shifted)
+        await net.release()
+        await settle(retry)
+        retry.run(m, shifted)
+        check(!retry.fetching && !retry.hasFrames, "a bucket transition does not reset the retry delay")
+        FixtureClock.now += 31
+        retry.run(m, shifted)
+        await settle(retry)
+        check(await net.buckets == [firstKey, secondKey] && firstKey != secondKey && retry.uploadedForCurrentKey,
+              "a quiet retry after a miss reads the new measured bucket")
+        check(!retry.shouldSkipCapture(16, timed(97.49)), "a successful retry keeps the first clock as its anchor")
         for disallow in ["profile", "latest", "disabled", "hidden", "provisional", "mapping", "duration", "badVideo", "badSeason", "pending"] {
             await net.reset()
             let test = Store()

@@ -389,20 +389,22 @@ final class ScrubThumbnailsStore: ObservableObject {
         else { retireSavedPreviews(); return }
         // Read against the first admitted clock. Jitter can straddle the Worker's
         // ten-second bucket, but must never walk the anchor or authorize an upload.
-        let claim: SavedVisit
+        let anchor: Double
         if let savedVisit, canReadSavedPreviews, savedVisit.matches(visit, measured: measured) {
-            claim = savedVisit
+            anchor = savedVisit.durationAnchor
         } else {
             retireSavedPreviews()
             guard communityDurationBucket == CommunityTrickplay.durationBucket(measured)
                 || communityDurationBucket == CommunityTrickplay.durationBucket(visit.window.duration) else { return }
-            claim = SavedVisit(key: activeKey, endpoint: endpoint, viewer: owner.viewer, session: owner.session,
-                               episode: owner.episodeGeneration, source: owner.sourceGeneration,
-                               localKey: localCacheKey, imdb: imdb, season: metadata.season,
-                               number: metadata.episode, durationAnchor: measured)
-            savedVisit = claim
+            anchor = measured
         }
         guard savedFetch.begin(now: ProcessInfo.processInfo.systemUptime) else { return }
+        // Only a permitted retry after a miss may follow a new measured bucket.
+        let claim = SavedVisit(key: activeKey, endpoint: endpoint, viewer: owner.viewer, session: owner.session,
+                               episode: owner.episodeGeneration, source: owner.sourceGeneration,
+                               localKey: localCacheKey, imdb: imdb, season: metadata.season,
+                               number: metadata.episode, durationAnchor: anchor)
+        savedVisit = claim
         let epoch = savedEpoch
         let key = claim.key
         VXProbe.log("tp", "saved preview lookup started")
