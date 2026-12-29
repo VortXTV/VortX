@@ -62,7 +62,7 @@ enum HDRDisplayMode {
         var settled = true
         #if os(tvOS)
         var epoch: UInt64 = 0
-        var pendingTimerEpoch: UInt64?
+        var pendingTimer: SwitchTimerReason?
         var timeout: Task<Void, Never>?
         #endif
     }
@@ -115,8 +115,7 @@ enum HDRDisplayMode {
             // criteria manager. Every Start closes the gate and supersedes
             // all older timers atomically. Bound a missing End even if the
             // requesting player retires during the blackout.
-            let epoch = beginNoSwitchWindow(unsettled: true)
-            armNoSwitchTimer(epoch: epoch, delay: 6, reason: .missingEnd)
+            scheduleSwitchTimer(.missingEnd, delay: 6)
             DiagnosticsLog.logSync("hdr", "display mode switch STARTED (system notification)")
         }
         center.addObserver(forName: .AVDisplayManagerModeSwitchEnd, object: nil, queue: .main) { _ in
@@ -127,31 +126,33 @@ enum HDRDisplayMode {
             // past ModeSwitchEnd instead, reusing the SAME epoch/timer machinery as the no-switch settle so a
             // newer request() (or reset()) supersedes this pending settle by advancing the epoch.
             // A late End after reset or timeout leaves an already-settled gate open.
-            let epoch = beginNoSwitchWindow()
-            armNoSwitchTimer(epoch: epoch, delay: modeSwitchSettleDwellSeconds, reason: .dwell)
+            scheduleSwitchTimer(.dwell, delay: modeSwitchSettleDwellSeconds)
             DiagnosticsLog.logSync("hdr", "display mode switch ENDED (system notification); settling master gate in \(modeSwitchSettleDwellSeconds)s")
         }
     }
 
-    /// Retire the prior timer and advance the epoch in the same transaction that closes a new request's
-    /// gate. Cancellation happens after releasing the state lock: the epoch already rejects a timer that is
-    /// running, and cancellation never introduces another lock order inside the state transaction.
-    private static func beginNoSwitchWindow(unsettled: Bool = false) -> UInt64 {
-        let retired = switchState.withLock { state in
+    private enum SwitchTimerReason: Sendable { case noSwitch, dwell, missingEnd }
+
+    /// AVKit can post Start inside the criteria setter. A fallback for an
+    /// absent Start must never replace that real switch, a newer dwell or
+    /// an earlier switch still waiting for End. Check this while advancing
+    /// the epoch so the HLS master and the renderer see the same state.
+    private static func scheduleSwitchTimer(_ reason: SwitchTimerReason, delay: TimeInterval,
+                                            assignmentEpoch: UInt64? = nil) {
+        let retired = switchState.withLock { state -> (epoch: UInt64, timeout: Task<Void, Never>?)? in
+            if let assignmentEpoch, state.epoch != assignmentEpoch || state.pendingTimer == .missingEnd {
+                return nil
+            }
             let timeout = state.timeout
             state.timeout = nil
             state.epoch &+= 1
-            state.pendingTimerEpoch = state.epoch
-            if unsettled { state.settled = false }
+            state.pendingTimer = reason
+            if reason != .dwell { state.settled = false }
             return (epoch: state.epoch, timeout: timeout)
         }
+        guard let retired else { return }
         retired.timeout?.cancel()
-        return retired.epoch
-    }
-
-    private enum SwitchTimerReason { case noSwitch, dwell, missingEnd }
-
-    private static func armNoSwitchTimer(epoch: UInt64, delay: TimeInterval, reason: SwitchTimerReason = .noSwitch) {
+        let epoch = retired.epoch
         // Capture the deadline at the producer event, rather than when the main-actor task first runs.
         // Like DispatchTime's uptime deadline, SuspendingClock does not advance during system sleep.
         let deadline = SuspendingClock.now.advanced(by: .seconds(delay))
@@ -170,7 +171,7 @@ enum HDRDisplayMode {
             }
         }
         let admitted = switchState.withLock { state in
-            guard state.epoch == epoch, state.pendingTimerEpoch == epoch else { return false }
+            guard state.epoch == epoch, state.pendingTimer == reason else { return false }
             state.timeout = timer
             return true
         }
@@ -183,7 +184,7 @@ enum HDRDisplayMode {
         let retired = switchState.withLock { state in
             let timeout = state.timeout
             state.timeout = nil
-            state.pendingTimerEpoch = nil
+            state.pendingTimer = nil
             state.epoch &+= 1
             state.settled = settled
             return timeout
@@ -193,10 +194,10 @@ enum HDRDisplayMode {
 
     private static func settleIfCurrent(epoch: UInt64) -> Bool {
         switchState.withLock { state in
-            guard state.epoch == epoch, state.pendingTimerEpoch == epoch else { return false }
+            guard state.epoch == epoch, state.pendingTimer != nil else { return false }
             state.settled = true
             state.timeout = nil
-            state.pendingTimerEpoch = nil
+            state.pendingTimer = nil
             return true
         }
     }
@@ -295,6 +296,7 @@ enum HDRDisplayMode {
             return true
         }
         let previousCriteria = manager.preferredDisplayCriteria
+        let assignmentEpoch = switchState.withLock { $0.epoch }
         manager.preferredDisplayCriteria = criteria
         let readbackCriteria = manager.preferredDisplayCriteria
         let applied = readbackCriteria != nil && readbackCriteria !== previousCriteria
@@ -306,8 +308,7 @@ enum HDRDisplayMode {
         criteriaManager = manager
         storedCriteria = readbackCriteria
         nativeCriteriaSource = criteria
-        let epoch = beginNoSwitchWindow(unsettled: true)
-        armNoSwitchTimer(epoch: epoch, delay: noSwitchSettleSeconds)
+        scheduleSwitchTimer(.noSwitch, delay: noSwitchSettleSeconds, assignmentEpoch: assignmentEpoch)
         note("native asset-owned display criteria applied before AVPlayerItem attach; switchInProgress=\(manager.isDisplayModeSwitchInProgress)")
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
             note("native display criteria +2.5s: switchInProgress=\(manager.isDisplayModeSwitchInProgress) criteriaStillSet=\(manager.preferredDisplayCriteria != nil)")
@@ -403,6 +404,7 @@ enum HDRDisplayMode {
         // rejected setter that leaves an old non-nil criterion in place cannot masquerade as this request's
         // success; an accepted copy has a distinct manager readback even when it is not identical to `criteria`.
         let previousCriteria = manager.preferredDisplayCriteria
+        let assignmentEpoch = switchState.withLock { $0.epoch }
         manager.preferredDisplayCriteria = criteria
         let readbackCriteria = manager.preferredDisplayCriteria
         let applied = readbackCriteria != nil && readbackCriteria !== previousCriteria
@@ -414,19 +416,7 @@ enum HDRDisplayMode {
         criteriaManager = manager
         storedCriteria = readbackCriteria
         nativeCriteriaSource = nil
-        // Close the master-parse race at its earliest point: a switch is now pending but the ModeSwitchStart
-        // notification has not necessarily fired yet, so mark unsettled here rather than waiting on Start. The
-        // early returns above (no window, SDR reset, Match Dynamic Range OFF, criteria build failure) never
-        // reach this line, so the gate stays a no-op whenever no switch is actually requested.
-        let epoch = beginNoSwitchWindow(unsettled: true)
-        // tvOS posts ModeSwitchStart/End only when it actually renegotiates the HDMI link. When the panel is
-        // already in the target mode (a second Dolby Vision play in a row, or a TV already in Dolby Vision
-        // mode) it renegotiates nothing and posts neither, so the flag set false just above would never
-        // return to true and every later master fetch would eat the full serveMaster fail-open. Arm a short
-        // timer: if Start has not posted within the window no switch is needed and the gate settles; if Start
-        // does post it cancels this timer and the ModeSwitchEnd path settles the gate as before, so the
-        // pre-Start race stays closed either way.
-        armNoSwitchTimer(epoch: epoch, delay: noSwitchSettleSeconds)
+        scheduleSwitchTimer(.noSwitch, delay: noSwitchSettleSeconds, assignmentEpoch: assignmentEpoch)
         note("display switch requested: \(range.rawValue) @\(rate)fps \(width)x\(height) criteriaRange=\(encoded) switchInProgress=\(manager.isDisplayModeSwitchInProgress)")
         // The HDMI renegotiation takes a beat; record whether tvOS actually started one.
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {

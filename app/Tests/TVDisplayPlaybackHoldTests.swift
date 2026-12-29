@@ -142,6 +142,7 @@ private extension Notification.Name {
 @MainActor private final class Transport {
     enum Status { case paused, playing }
     var timeControlStatus = Status.playing
+    var rate: Float = 1 { didSet { timeControlStatus = rate > 0 ? .playing : .paused } }
     func pause() { timeControlStatus = .paused }
     func play() { timeControlStatus = .playing }
 }
@@ -153,7 +154,36 @@ private extension Notification.Name {
     var nativeMediaAdmission: (() -> Bool)?
     var item: NSObject? = NSObject()
     func owns(_ item: NSObject, loadToken: Int) -> Bool { self.item === item && activeLoadToken == loadToken }
-    func play() { player.play() }
+    // Only the real transport methods drive pause, resume and display intent.
+    // Recovery and EOF cannot fire in these non-terminal test mounts.
+    enum Terminal { case error(String) }
+    enum EndDecision { case contentEOF, remuxFailure(String), recoverablePublishedTail }
+    struct Deferred {
+        let receipt: (loadToken: Int, generation: Int, mountIdentity: Int)
+        let terminal: Terminal, reason: String, claimsPublishedTailRetry: Bool
+    }
+    struct NoRecovery {
+        func end() {}
+        func consume(generation: Int) -> Terminal? { nil }
+    }
+    let deferredTerminal = NoRecovery(), bufferedWait = NoRecovery()
+    let requestedRate: Float = 1.25, playbackMountIdentity = 1
+    static let pausedExpiryRecoveryReason = "expired"
+    var pendingPlaybackIntent: Bool?
+    var deferredEventOwnedRecovery: Deferred?
+    func refreshPendingIntentTransport() {}
+    func resetSurfaceStallEvidence() {}
+    func logTransport(_ text: String) {}
+    func emit(_ name: String, _ flag: Bool) {}
+    func deliverTerminal(_ event: Terminal, loadToken: Int, generation: Int) { fatalError() }
+    func eventReceiptStillOwnsCurrentItem(_ receipt: Any, item: NSObject) -> Bool { fatalError() }
+    func currentRemuxItemEndDecision() -> EndDecision { fatalError() }
+    func resumeFinalizedEvent(receipt: Any, eventItem: NSObject, terminal: Terminal,
+                              claimsPublishedTailRetry: Bool) { fatalError() }
+    func pausedExpiryAdmitsImmediateReplacement(_ item: NSObject) -> Bool { fatalError() }
+    func retryFreshItemOnHealthyMount(reason: String, claimsPublishedTailRetry: Bool) -> Bool { fatalError() }
+    func scheduleEventOwnedRecovery(receipt: Any, eventItem: NSObject, terminal: Terminal,
+                                    reason: String, claimsPublishedTailRetry: Bool) -> Bool { fatalError() }
 }
 @MainActor private final class AetherEngineController {
     let displayHold = TVDisplayPlaybackHold()
@@ -204,16 +234,32 @@ private extension Notification.Name {
     av.displayHold.tick(elapsed: 1)
     precondition(av.player.timeControlStatus == .playing)
     av.holdForDisplaySwitch { true }
-    av.playbackRequested = false
+    av.pause()
     av.displayHold.tick(elapsed: 1)
     precondition(av.player.timeControlStatus == .paused)
-    // Already paused when HDMI Starts. Play arrives while the screen is black.
+    av.play()
+    // PiP or an interruption can pause AVPlayer while the app's last
+    // explicit command is still Play. A display change cannot undo that.
+    av.player.pause()
+    precondition(av.didStart && av.playbackRequested)
+    av.holdForDisplaySwitch { true }
+    av.displayHold.tick(elapsed: 1)
+    precondition(av.player.timeControlStatus == .paused, "a system pause must survive display matching")
     av.holdForDisplaySwitch { true }
     precondition(av.displayHold.isHolding, "mounted paused AVPlayer must also accept a switch")
-    av.playbackRequested = true
+    av.play()
+    av.holdForDisplaySwitch { false }
     precondition(av.player.timeControlStatus == .paused)
     av.displayHold.tick(elapsed: 1)
-    precondition(av.player.timeControlStatus == .playing)
+    precondition(av.player.timeControlStatus == .playing && av.player.rate == av.requestedRate)
+    av.player.pause()
+    av.holdForDisplaySwitch { true }
+    av.togglePause()
+    precondition(av.displayHold.requestedPause == false)
+    av.pause()
+    av.displayHold.tick(elapsed: 1)
+    precondition(av.player.timeControlStatus == .paused)
+    av.play()
     av.player.pause()
     av.didStart = false
     av.holdForDisplaySwitch { true }

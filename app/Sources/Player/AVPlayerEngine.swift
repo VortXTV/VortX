@@ -3177,6 +3177,9 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
 
     func play() {
         playbackRequested = true
+        #if os(tvOS)
+        _ = displayHold.updateIntent(paused: false)
+        #endif
         refreshPendingIntentTransport()
         if let loadToken = activeLoadToken,
            let deferred = deferredTerminal.consume(generation: itemGeneration) {
@@ -3259,6 +3262,9 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     }
     func pause() {
         playbackRequested = false
+        #if os(tvOS)
+        _ = displayHold.updateIntent(paused: true)
+        #endif
         bufferedWait.end()
         // A deliberate pause is an intent boundary, not a frozen-consumer receipt. Any later Play observes a
         // fresh surface interval and can never spend a recovery from before the pause.
@@ -3270,6 +3276,12 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     }
     func togglePause() {
         logTransport("togglePause")
+        #if os(tvOS)
+        if let paused = displayHold.requestedPause {
+            paused ? play() : pause()
+            return
+        }
+        #endif
         playbackRequested ? pause() : play()
     }
 
@@ -7485,8 +7497,12 @@ extension AVPlayerEngineController: TVDisplayPlaybackParticipant {
               let item, let owner = activeLoadToken, owns(item, loadToken: owner),
               nativeMediaAdmission?() != false, !fatalErrorEmitted, !terminalLatch.hasEmitted else { return }
         let generation = itemGeneration
-        displayHold.begin(paused: !playbackRequested, until: settled) { [weak self, weak item] _ in
-            guard let self, let item, self.owns(item, loadToken: owner),
+        // Interruption and PiP pauses are observed without changing the
+        // app's last command. Leave an already-paused ready item alone
+        // unless Play arrives while black. Pre-ready rate zero is normal.
+        let alreadyPaused = didStart && player.timeControlStatus == .paused
+        displayHold.begin(paused: !playbackRequested || alreadyPaused, until: settled) { [weak self, weak item] paused in
+            guard !paused, let self, let item, self.owns(item, loadToken: owner),
                   self.itemGeneration == generation, self.nativeMediaAdmission?() != false,
                   self.didStart, self.playbackRequested, !self.fatalErrorEmitted,
                   !self.terminalLatch.hasEmitted else { return }

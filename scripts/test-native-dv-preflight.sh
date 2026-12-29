@@ -61,6 +61,12 @@ xcrun swiftc -parse-as-library -strict-concurrency=complete -warnings-as-errors 
   -o "$preflight_test_dir/preflight"
 "$preflight_test_dir/preflight"
 
+emit_switch_clock() {
+  sed -n '/^    private struct SwitchState: Sendable {/,/^    private static func settleSwitchEndIfCurrent(/p' \
+    app/Sources/Player/HDRDisplayMode.swift | sed '/^[[:space:]]*#if os(tvOS)/d; /^[[:space:]]*#endif/d'
+  sed -n '/^    private static func settleSwitchEndIfCurrent(/,/^    }/p' app/Sources/Player/HDRDisplayMode.swift | sed '1d'
+}
+
 # Run display requests, readbacks and release against a copying display manager.
 {
   printf '%s\n' 'enum DVPlaybackPolicy {'
@@ -69,8 +75,11 @@ xcrun swiftc -parse-as-library -strict-concurrency=complete -warnings-as-errors 
   printf '%s\n' '}'
   sed -n '/^enum ContentDynamicRange: String {/,/^}/p' app/Sources/Player/HDRDisplayMode.swift
   sed '/^    \/\/ PRODUCTION/,$d' app/Tests/TVDisplayOwnershipTests.swift
+  emit_switch_clock
+  printf '%s\n' '    @MainActor'
   sed -n '/^    private static var displayRequestLedger = /,/^    static func request(/p' app/Sources/Player/HDRDisplayMode.swift
   sed -n '/^    static func request(/,/^    }/p' app/Sources/Player/HDRDisplayMode.swift | sed '1d'
+  printf '%s\n' '    @MainActor'
   sed -n '/^    static func reset(in window: UIWindow?)/,/^    }/p' app/Sources/Player/HDRDisplayMode.swift
   sed -n '/^    \/\/ PRODUCTION/,$p' app/Tests/TVDisplayOwnershipTests.swift
 } > "$preflight_test_dir/display.swift"
@@ -86,9 +95,7 @@ player=app/Sources/Player
   # The app may receive AVKit's Start before VortX has ever set display criteria.
   printf '%s\n' 'private enum SwitchFixture {' '    @MainActor static var criteriaManager: DisplayManager?' \
     '    static func note(_ text: String) {}'
-  sed -n '/^    private struct SwitchState: Sendable {/,/^    private static func settleSwitchEndIfCurrent(/p' \
-    "$player/HDRDisplayMode.swift" | sed '/^[[:space:]]*#if os(tvOS)/d; /^[[:space:]]*#endif/d'
-  sed -n '/^    private static func settleSwitchEndIfCurrent(/,/^    }/p' "$player/HDRDisplayMode.swift" | sed '1d'
+  emit_switch_clock
   printf '%s\n' '    @MainActor'
   sed -n '/^    static var nativeDisplaySwitchSettled: Bool {/,/^    }/p' "$player/HDRDisplayMode.swift"
   printf '%s\n' '}'
@@ -96,7 +103,9 @@ player=app/Sources/Player
                 "$player/AetherEngine/AetherEngineController.swift"; do
     sed -n '/^extension .*: TVDisplayPlaybackParticipant {/,/^}/p' "$source"
   done
-  printf '%s\n' 'extension MPVMetalViewController {'
+  printf '%s\n' 'extension AVPlayerEngineController {'
+  sed -n '/^    func play() {$/,/^    }/p; /^    func pause() {$/,/^    }/p; /^    func togglePause() {$/,/^    }/p' "$player/AVPlayerEngine.swift"
+  printf '%s\n' '}' 'extension MPVMetalViewController {'
   sed -n '/^    private func getFlag(_ name: String) -> Bool {/,/^    }/p' "$player/MPVMetalViewController.swift"
   printf '%s\n' '    @discardableResult'
   sed -n '/^    private func setFlag(_ name: String, _ flag: Bool) -> Bool {/,/^    }/p' "$player/MPVMetalViewController.swift"
