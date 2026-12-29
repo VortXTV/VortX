@@ -177,7 +177,7 @@ enum PreviewState { case hidden, loading, ready, unavailable }
         prepareSavedPreviews(metadata: meta, visit: v){ [weak self] in self?.target }
     }
     func move(_ v: SeekPreviewVisit, to t: Double) -> Bool {
-        guard accept(v, time: t) else { return false }
+        guard accept(v, time: t, display: true) else { return false }
         clear()
         activeScrubTime = t
         previewWindow = v.window
@@ -185,6 +185,7 @@ enum PreviewState { case hidden, loading, ready, unavailable }
         previewState = previewStateForRemoteState()
         return displaySavedPreview(at: t)
     }
+    func acceptsCapture(_ v: SeekPreviewVisit) -> Bool { accept(v, time: 16) }
     var fetching: Bool { savedPreviewTask != nil }
     var hasFrames: Bool { savedFrames != nil }
     func shouldSkipCapture(_ t: Double, _ v: SeekPreviewVisit) -> Bool { savedPreviewCovers(t, visit: v) }
@@ -396,6 +397,32 @@ import Foundation
         check(firstMount.scopedFrameKey != secondMount.scopedFrameKey, "new physical file invalidates local alias")
         s.retireSavedPreviews()
         check(s.visibleImage(at: 16) == nil, "retirement clears shared frame")
+        func timed(_ seconds: Double) -> SeekPreviewVisit {
+            var changed = v
+            changed.window = .init(duration: seconds, pending: false, protected: [])
+            return changed
+        }
+        for shift in [-2.49, -0.001, 0.001, 2.49] {
+            await net.reset("held")
+            let t = Store(); t.prime(m, v)
+            let moved = timed(100 + shift)
+            t.target = moved
+            _ = t.move(moved, to: 16)
+            check(t.scopedFrameKey != nil, "first preview accepts whole-second duration jitter \(shift)")
+            check(!t.acceptsCapture(moved), "a display tolerance must never authorize capture \(shift)")
+            t.run(m, moved)
+            await awaitMetadata()
+            t.captureDurations.observe(100 + shift, source: v.owner.source)
+            t.run(m, moved)
+            await net.release()
+            await settle(t)
+            check(await net.count() == 3 && t.move(moved, to: 16) && t.shouldSkipCapture(16, moved),
+                  "duration jitter reuses one saved sheet across in-flight metadata and preview \(shift)")
+            let further = timed(shift < 0 ? 97.49 : 102.51)
+            check(!t.shouldSkipCapture(16, further), "successive small changes cannot move the anchor \(shift)")
+            t.captureDurations.observe(further.window.duration, source: v.owner.source)
+            check(!t.shouldSkipCapture(16, moved), "native duration outside the bound cannot suppress a new capture")
+        }
         for disallow in ["profile", "latest", "disabled", "hidden", "provisional", "mapping", "duration", "badVideo", "badSeason", "pending"] {
             await net.reset()
             let test = Store()
@@ -409,7 +436,7 @@ import Foundation
             test.prime(meta, a, real: disallow != "provisional")
             if disallow == "profile" { test.viewer = .init(viewer: .init(stamp: "other")) }
             if disallow == "latest" { test.target = nil }
-            if disallow == "duration" { test.captureDurations.observe(101, source: a.owner.source) }
+            if disallow == "duration" { test.captureDurations.observe(102.51, source: a.owner.source) }
             if disallow == "disabled" { Flags.shared.withLock { $0.enabled = false } }
             test.run(meta, a)
             await settle(test)
@@ -451,7 +478,7 @@ import Foundation
             case "endpoint": Flags.shared.withLock { $0.endpoint = "https://different.invalid" }
             case "hidden": t.target = hidden
             case "owner": t.target = next
-            case "duration": t.captureDurations.observe(99, source: v.owner.source)
+            case "duration": t.captureDurations.observe(97.49, source: v.owner.source)
             default: break
             }
             await net.release()

@@ -212,7 +212,8 @@ final class ScrubThumbnailsStore: ObservableObject {
         let sameDuration = SeekPreviewWindow.matchesDuration(measured, anchor: displayDurationAnchor)
             && SeekPreviewWindow.matchesDuration(next.window.duration, anchor: displayDurationAnchor)
         // A capture must still match the attributed native callback exactly.
-        guard measured == next.window.duration || (display && sameFile && sameDuration) else { return false }
+        guard measured == next.window.duration || (display && (!sameFile || sameDuration)
+            && SeekPreviewWindow.matchesDuration(next.window.duration, anchor: measured)) else { return false }
         if !sameFile || !sameDuration {
             // A remux seek swaps AVPlayerItems under one logical load. Retire
             // all callbacks and upload evidence, but keep this file's local tiles.
@@ -234,7 +235,7 @@ final class ScrubThumbnailsStore: ObservableObject {
             if !sameRemount || scopedFrameKey == nil {
                 guard let keys = SeekPreviewFrameKeys(viewer: next.owner.viewer.viewer.stamp,
                     media: localCacheKey, file: next.edition?.localFingerprint ?? next.localFile,
-                    duration: next.window.duration)
+                    duration: measured)
                 else { return false }
                 scopedFrameKey = keys.primary
                 alternateFrameKeys = keys.alternatives
@@ -325,7 +326,15 @@ final class ScrubThumbnailsStore: ObservableObject {
         let episode: Int
         let source: Int
         let localKey: String
-        let durationBucket: Int
+        let durationAnchor: Double
+
+        func matches(_ visit: SeekPreviewVisit, measured: Double?) -> Bool {
+            viewer == visit.owner.viewer && session == visit.owner.session
+                && episode == visit.owner.episodeGeneration && source == visit.owner.sourceGeneration
+                && SeekPreviewWindow.matchesDuration(visit.window.duration, anchor: durationAnchor)
+                && SeekPreviewWindow.matchesDuration(measured, anchor: durationAnchor)
+                && SeekPreviewWindow.matchesDuration(visit.window.duration, anchor: measured)
+        }
     }
     private var savedVisit: SavedVisit?
     private var savedPreviewTask: Task<Void, Never>?
@@ -367,14 +376,21 @@ final class ScrubThumbnailsStore: ObservableObject {
               let localCacheKey, localCacheKey == "v:\(metadata.libraryId):\(metadata.videoId)",
               communitySeason == metadata.season, communityEpisode == metadata.episode,
               metadata.matchesPreviewTimeline, let imdb = CommunityTrickplay.cachedIMDbID(for: metadata.libraryId) ?? (metadata.libraryId.hasPrefix("tt") ? metadata.libraryId : nil),
-              imdb == communityImdb, captureDurations.duration(for: owner.source) == visit.window.duration,
-              communityDurationBucket == CommunityTrickplay.durationBucket(visit.window.duration)
+              imdb == communityImdb, let measured = captureDurations.duration(for: owner.source),
+              SeekPreviewWindow.matchesDuration(visit.window.duration, anchor: measured)
         else { retireSavedPreviews(); return }
-        let claim = SavedVisit(key: key, endpoint: endpoint, viewer: owner.viewer, session: owner.session,
-                               episode: owner.episodeGeneration, source: owner.sourceGeneration,
-                               localKey: localCacheKey, durationBucket: communityDurationBucket)
-        if savedVisit != claim {
+        // Read against the first admitted clock. Jitter can straddle the Worker's
+        // ten-second bucket, but must never walk the anchor or authorize an upload.
+        let claim: SavedVisit
+        if let savedVisit, canReadSavedPreviews, savedVisit.matches(visit, measured: measured) {
+            claim = savedVisit
+        } else {
             retireSavedPreviews()
+            guard communityDurationBucket == CommunityTrickplay.durationBucket(measured)
+                || communityDurationBucket == CommunityTrickplay.durationBucket(visit.window.duration) else { return }
+            claim = SavedVisit(key: key, endpoint: endpoint, viewer: owner.viewer, session: owner.session,
+                               episode: owner.episodeGeneration, source: owner.sourceGeneration,
+                               localKey: localCacheKey, durationAnchor: measured)
             savedVisit = claim
         }
         guard savedFetch.begin(now: ProcessInfo.processInfo.systemUptime) else { return }
@@ -384,8 +400,8 @@ final class ScrubThumbnailsStore: ObservableObject {
             let stillCurrent: @MainActor @Sendable () -> Bool = { [weak self] in
                 guard let self, self.savedEpoch == epoch, self.savedVisit == claim,
                       self.canReadSavedPreviews, let now = current(), now.owner == owner,
-                      self.captureDurations.duration(for: owner.source) == now.window.duration,
-                      now.window.duration == visit.window.duration, !now.window.pending,
+                      claim.matches(now, measured: self.captureDurations.duration(for: owner.source)),
+                      !now.window.pending,
                       !now.window.hasHiddenScenes else { return false }
                 return true
             }
@@ -410,11 +426,9 @@ final class ScrubThumbnailsStore: ObservableObject {
     }
 
     private func savedPreviewCovers(_ time: Double, visit: SeekPreviewVisit) -> Bool {
-        guard let savedFrames, let savedVisit, savedVisit.session == visit.owner.session,
-              savedVisit.source == visit.owner.sourceGeneration,
-              savedVisit.episode == visit.owner.episodeGeneration,
-              savedVisit.durationBucket == CommunityTrickplay.durationBucket(visit.window.duration),
-              canReadSavedPreviews else { return false }
+        guard let savedFrames, let savedVisit, canReadSavedPreviews,
+              savedVisit.matches(visit, measured: captureDurations.duration(for: visit.owner.source))
+        else { return false }
         return savedFrames.covers(time, in: visit.window)
     }
 
