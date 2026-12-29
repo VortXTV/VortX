@@ -11,7 +11,7 @@ import { releaseWithheld, stationAllowed } from "../lib/liveMultiviewPolicy";
 import type { LiveStationPanel } from "../lib/liveStation";
 import type { ResumeVisit } from "./homeWatch";
 import { cwSource, directFileRecovery, playedFile, preferredFile } from "../lib/continueSource";
-import { continueInventoryAvailable, rememberContinueEpisodes } from "../lib/continueView";
+import { continueInventoryAvailable, reliableMetadata, rememberContinueEpisodes } from "../lib/continueView";
 import type { MixVisit } from "./seriesMixes";
 import type { FocusedMovie } from "../lib/focusLookup";
 import type { SearchVisit } from "../lib/searchIntent";
@@ -264,7 +264,7 @@ interface DetailState {
   alerts?: ReturnType<typeof seriesAlerts>;
   alertError?: boolean;
   incompleteEpisodes?: boolean;
-  episodeChoice?: { remaining: Addon[]; current: () => boolean; pending: Addon | null; link: DetailLink | null;
+  episodeChoice?: { remaining: Addon[]; current: () => boolean; pending: Addon | null; link: DetailLink | null; confirmedResume?: string;
     grant: ReturnType<typeof captureMetadataScope> };
   ratings: Ratings | null; // MDBList IMDb/RT/TMDB, fetched async when an MDBList key is set
   similar: MetaItem[]; // "More Like This" - keyless Cinemeta genre catalog, fetched async
@@ -528,6 +528,23 @@ export async function openDetail(
     host.innerHTML = '<div class="detail"><div class="detail-loading" role="status">This edition could not be verified. Go back to choose another result.</div></div>';
     return;
   }
+  // A catalogue can serve the title card but no episode list. A deliberate Continue
+  // Watching play can ask one more installed metadata provider to verify this episode.
+  let confirmed: MetaItem | undefined;
+  const supplier = remaining[0];
+  if (meta && supplier && offered && !offered.chooseSource && page.resuming && ready() &&
+      grant && metadataCurrent() && !locks.restricted && !page.incompleteEpisodes &&
+      emptyResumeListing(meta, offered.entry)) {
+    const active = () => !!page.resuming && ready() && metadataCurrent() && grant(supplier.transportUrl);
+    let incomplete = false;
+    const peer = await fetchMeta([supplier], type, id, { current: active, owner: grant, signal: page.metadata.signal,
+      received: (_, partial) => { incomplete = partial; } });
+    if (state !== page || hostEl !== host || !routeHere() || page.metadata.signal.aborted) return;
+    if (peer && active() && !incomplete && matchesSeries(meta, peer) && confirmsResumeEpisode(peer, offered.entry.resumeId)) {
+      confirmed = peer;
+      page.episodeSource = supplier;
+    }
+  }
   if (!meta || !metadataCurrent()) {
     if (!demand && type === "series" && metadataCurrent()) rememberContinueEpisodes(id, undefined, [], undefined, grant);
     cancelLookups(openedState);
@@ -579,14 +596,21 @@ export async function openDetail(
     if (!demand && !kids && !liveChannel && meta.type === type && meta.id === id && !isSchedule(meta)) {
       state.chartCurrent = metadataCurrent;
     }
-    const videos = listedEpisodes(state, meta, "original");
+    const videos = listedEpisodes(state, confirmed ?? meta, confirmed ? "alternate" : "original");
+    if (confirmed) {
+      // Keep the original artwork and title. A secondary inventory is scoped to this
+      // visit and cannot confer queue or resume authority on another episode.
+      state.queueMeta = undefined;
+      state.episodeChoice = { remaining: [], current: metadataCurrent, grant, pending: null, link,
+        confirmedResume: offered?.entry.resumeId };
+    }
     if (!demand && !kids && !station && !liveChannel && meta.id === id && meta.type === type) {
-      rememberContinueEpisodes(id, meta.videos, continueInventoryAvailable(meta) ? videos : [],
+      rememberContinueEpisodes(id, meta.videos, !confirmed && continueInventoryAvailable(meta) ? videos : [],
         state.ambiguousEpisodes, grant, state.liveEpisodes, meta);
     }
     state.meta = { ...meta, videos };
-    if (!demand) bindNumbering(state, meta, videos);
-    if (!demand && !kids && !station && !liveChannel && meta.id === id) state.alerts = seriesAlerts(state.meta, state.liveEpisodes);
+    if (!demand) bindNumbering(state, confirmed ?? meta, videos);
+    if (!confirmed && !demand && !kids && !station && !liveChannel && meta.id === id) state.alerts = seriesAlerts(state.meta, state.liveEpisodes);
     if (!videos.length && !kids && remaining.length && !isSchedule(meta)) {
       state.episodeChoice = { remaining, current: metadataCurrent, grant, pending: null, link };
     }
@@ -664,6 +688,23 @@ export async function openDetail(
   void loadTrailer(meta); // full trailer via trailer.vortx.tv; repaints when it resolves (fail-soft)
   // loadStreams already drew the pending state. Keep its controls and focus in place.
   if (sourceId === null) render();
+}
+
+function emptyResumeListing(meta: MetaItem, entry: ResumeVisit["entry"]) {
+  return meta.id === entry.id && entry.type === "series" && continueInventoryAvailable(meta) &&
+    !releaseWithheld(meta) && stationAllowed(meta) && (meta.videos == null || (Array.isArray(meta.videos) && !meta.videos.length)) &&
+    episodeAddress(meta.id, entry.resumeId) && /^[1-9]\d*:[1-9]\d*$/.test(entry.resumeId.slice(meta.id.length + 1)) &&
+    (entry.nativeAccepted || entry.position / entry.duration < 0.95);
+}
+
+function confirmsResumeEpisode(meta: MetaItem, id: string) {
+  if (!continueInventoryAvailable(meta) || releaseWithheld(meta) || !stationAllowed(meta) || !Array.isArray(meta.videos) ||
+      meta.videos.some(video => releaseWithheld(video) || !stationAllowed(video))) return false;
+  const matches = meta.videos.filter(video => video?.id === id);
+  const row = matches[0];
+  // The projected list and resumeTarget still veto conflicting numbers, ambiguous aliases and live rows.
+  return matches.length === 1 && Number.isInteger(row.season) && Number.isInteger(row.episode) &&
+    id === meta.id + ":" + row.season + ":" + row.episode && reliableMetadata(meta.id, row, row) && episodeHasAired(row);
 }
 
 /** A resume is never a request for the first episode. Native watch state owns its
@@ -944,7 +985,8 @@ function automaticGroups(groups: RankedGroup[]): RankedGroup[] {
 function ordinaryResume(owner: DetailState) {
   const episode = owner.openEpisode;
   return !owner.privatePlayback && !owner.onDemand && !owner.fromQueue && !owner.mix && !owner.link &&
-    !owner.episodeChoice && !owner.incompleteEpisodes && !!owner.sourcesCurrent?.() && privateAvailable(owner) &&
+    (!owner.episodeChoice || (!!episode && owner.episodeChoice.confirmedResume === episode.id && owner.episodeChoice.current())) &&
+    !owner.incompleteEpisodes && !!owner.sourcesCurrent?.() && privateAvailable(owner) &&
     (!episode || (!owner.ambiguousEpisodes?.has(episode.id) && episodeHasAired(episode)));
 }
 

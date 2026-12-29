@@ -39,7 +39,7 @@ const series = { id: "tt72", type: "series", name: "Seaside", videos: [1, 2, 3].
 const media = { name: "1080p WEB-DL", url: "https://media.invalid/film.mp4" };
 let realm = 0;
 async function setup(t, meta, resumeId = meta.type === "movie" ? meta.id : "tt72:1:2", split = false, native, localRows, restored,
-                     transportUrl = "https://fixture.invalid/manifest.json") {
+                     transportUrl = "https://fixture.invalid/manifest.json", alternates = []) {
   const query = "?auth-fixture=continue" + ++realm;
   globalThis.HTMLElement = class extends EventTarget {};
   globalThis.document = createFakeDom({ Base: HTMLElement }).document;
@@ -54,12 +54,15 @@ async function setup(t, meta, resumeId = meta.type === "movie" ? meta.id : "tt72
   local.setItem("vortx.web.activeProfile.v1", "owner");
   const addons = [{ transportUrl, manifest: {
     id: "demo", name: "Example", resources: ["meta", "stream"], types: ["movie", "series"] } }];
+  alternates.forEach((_, index) => addons.push({ transportUrl: "https://meta" + index + ".invalid/manifest.json",
+    manifest: { id: "meta" + index, name: "Metadata", resources: ["meta"], types: ["series"] } }));
   local.setItem("vortx.web.addons.v1", JSON.stringify(addons.map(addon => addon.transportUrl)));
   const f = { meta, streams: [media], requests: [], visits: [], plays: globalThis.plays = [], local };
   globalThis.fetch = async (url, options) => {
-    const { pathname } = new URL(url);
+    const { pathname, hostname } = new URL(url);
     f.requests.push(pathname);
-    if (pathname.includes("/meta/")) return Response.json({ meta: await f.meta });
+    const secondary = /^meta(\d+)\.invalid$/.exec(hostname);
+    if (pathname.includes("/meta/")) return Response.json({ meta: await (secondary ? alternates[+secondary[1]] : f.meta) });
     if (pathname.includes("/stream/")) {
       f.cache = options?.cache;
       return Response.json({ streams: await f.streams });
@@ -85,9 +88,8 @@ async function setup(t, meta, resumeId = meta.type === "movie" ? meta.id : "tt72
         durationMs: native.duration ?? 0, updatedAt: 100 } },
     };
     const view = projectNativeSync({ nativeSync });
-    const identity = nativeAddonIdentity(addons[0].transportUrl);
-    view.addonsByProfile.owner = [{ addon: addons[0], identity }];
-    view.addonOrderByProfile.owner = [identity];
+    view.addonsByProfile.owner = addons.map(addon => ({ addon, identity: nativeAddonIdentity(addon.transportUrl) }));
+    view.addonOrderByProfile.owner = view.addonsByProfile.owner.map(({ identity }) => identity);
     setNativeProfiles(view.scope, view.profiles.map(p => ({ ...p, look: {}, restricted: false })));
     store.setNativeAccountProjection(view);
   } else if (localRows) local.setItem("vortx.web.cw.v1", JSON.stringify(localRows));
@@ -526,6 +528,94 @@ for (const [position, duration] of [[0, 0], [99000, 100000], [42500, 0]]) {
     assert.equal(f.plays[0].options.item.resumeId, "tt72:1:2");
     assert.equal(f.plays[0].options.startSeconds, position / 1000);
     assert.equal(f.plays[0].options.continuity.requiredStart, position ? position / 1000 : undefined);
+  });
+}
+
+const emptySeries = { ...series, videos: [], releaseInfo: "2024" };
+const upNext = { position: 0, duration: 0 };
+const fallbackSeries = (t, alternate, first = emptySeries) =>
+  setup(t, first, "tt72:1:2", true, upNext, undefined, undefined, undefined, [alternate, series]);
+
+test("Up Next confirms the exact episode with one more metadata add-on after an empty series reply", async t => {
+  const f = await fallbackSeries(t, { ...series, description: "Do not replace original title details" });
+  f.streams = [paired("now")];
+  await f.click();
+  assert.deepEqual(f.requests, ["/meta/series/tt72.json", "/meta/series/tt72.json", "/stream/series/tt72:1:2.json"]);
+  assert.equal(f.plays.length, 1);
+  assert.equal(f.plays[0].options.item.resumeId, "tt72:1:2");
+  assert.equal(f.plays[0].options.startSeconds, 0);
+  assert.doesNotMatch(f.host.textContent, /Do not replace/);
+});
+
+test("a second inventory can confirm a browser resume without losing the remembered release", async t => {
+  const before = await rememberPlay(t, series, paired("old"));
+  const f = await setup(t, emptySeries, undefined, false, null, null, before.local, undefined, [series]);
+  f.streams = [better, paired("fresh")];
+  await f.click();
+  assert.equal(f.plays.length, 1);
+  assert.equal(f.plays[0].url, f.streams[1].url);
+  assert.equal(f.plays[0].options.startSeconds, 43);
+});
+
+for (const [reason, peer] of [
+  ["another title", { ...series, id: "tt73" }],
+  ["another year", { ...series, releaseInfo: "2023" }],
+  ["a hidden listing", { ...series, hidden: true }],
+  ["an inventory containing a withheld neighbour", { ...series, videos: [{ ...series.videos[0], hidden: true }, series.videos[1]] }],
+  ["a partial listing", { ...series, partial: true }],
+  ["a missing episode", { ...series, videos: [series.videos[0]] }],
+  ["a duplicate", { ...series, videos: [...series.videos, series.videos[1]] }],
+  ...[ { released: "2999-01-01" }, { live: true }, { parentId: "tt99" }, { hidden: true }, { episode: 99 } ]
+    .map(change => [Object.keys(change)[0], { ...series, videos: [{ ...series.videos[1], ...change }] }]),
+]) test("Up Next refuses " + reason + " in a second listing without trying a third", async t => {
+  const f = await fallbackSeries(t, peer);
+  await f.click();
+  assert.deepEqual(f.requests, ["/meta/series/tt72.json", "/meta/series/tt72.json"]);
+  assert.deepEqual(f.plays, []);
+});
+
+for (const [reason, meta] of [
+  ["a hidden title", { ...emptySeries, private: true }],
+  ["a partial title", { ...emptySeries, hasMore: true }],
+  ["an unaired episode", { ...series, videos: [{ ...series.videos[1], released: "2999-01-01" }] }],
+  ["a conflict", { ...series, videos: [...series.videos, series.videos[1]] }],
+]) test("Up Next cannot use a second listing to bypass " + reason, async t => {
+  const f = await fallbackSeries(t, series, meta);
+  await f.click();
+  assert.deepEqual(f.requests, ["/meta/series/tt72.json"]);
+  assert.deepEqual(f.plays, []);
+});
+
+for (const change of ["Cancel", "profile", "native sign-out", "add-on", "visibility"]) {
+  test("Up Next discards a pending second inventory after " + change, async t => {
+    const reply = deferred();
+    const f = change === "profile" ?
+      await setup(t, emptySeries, undefined, true, null, null, null, undefined, [reply.promise]) :
+      await fallbackSeries(t, reply.promise);
+    await f.click();
+    assert.equal(f.requests.length, 2);
+    if (change === "Cancel") f.host.querySelector("[data-cancel-resume]").click();
+    if (change === "profile") f.local.setItem("vortx.web.activeProfile.v1", "other");
+    if (change === "native sign-out") f.store.setNativeAccountProjection(null);
+    if (change === "add-on") f.addons[1].transportUrl = "https://changed.invalid/manifest.json";
+    if (change === "visibility") document.hidden = true;
+    reply.resolve(series);
+    await tick();
+    assert.equal(f.requests.length, 2);
+    assert.deepEqual(f.plays, []);
+  });
+}
+
+for (const action of ["details", "sources"]) {
+  test("Continue Watching set to " + action + " never launches the automatic episode check", async t => {
+    const f = await setup(t, emptySeries, undefined, false, null, null, null, undefined, [series]);
+    cwControl("options").click();
+    cwControl(action).click();
+    f.card = cwCard();
+    f.card.dispatchEvent(new FakeEvent("click", { bubbles: true, pointerType: "touch", button: 0 }));
+    await tick();
+    assert.ok(f.requests.length <= 1);
+    assert.deepEqual(f.plays, []);
   });
 }
 
