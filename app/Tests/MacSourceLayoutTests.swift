@@ -99,11 +99,12 @@ enum MacSourceLayoutTests {
         profiles.active = .init(id: id, isKids: false)
         profiles.sourceBadgeViewer = viewer
         let visit = profiles.editableBadgeVisit!
-        precondition(PlayerSourceBadges.Style(defaults: defaults)?.compact == true)
+        precondition(PlayerSourceBadges.Style(defaults: defaults)?.compact == false)
         precondition(PlayerSourceBadges.Style(defaults: defaults)?.showSourceExplanations == false)
         defaults.set(false, forKey: "vortx.streams.compactLabels")
         precondition(PlayerSourceBadges.Style(defaults: defaults)?.compact == false)
         defaults.set(true, forKey: "vortx.streams.compactLabels")
+        precondition(PlayerSourceBadges.Style(defaults: defaults)?.compact == true)
         let facts = SourceRowFacts(quality: "4K", pills: ["DV", "CAM"],
             facts: ["WEB", "HEVC", "8.3 GB"], showsCached: true, languageCodes: [], flavorTags: [], size: "8.3 GB")
         let stream = try! JSONDecoder().decode(CoreStream.self, from: Data(#"{"name":"Example"}"#.utf8))

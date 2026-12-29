@@ -10119,7 +10119,7 @@ struct iOSStreamLabel: View {
     var reason: String? = nil
     /// Compact rows (#117): keep only the parsed line (quality badge + flavour tags + size + add-on) and
     /// hide the raw release-name line beneath it. Device-local display preference; tvOS reads the SAME key.
-    @AppStorage("vortx.streams.compactLabels") private var compactLabels = true
+    @AppStorage("vortx.streams.compactLabels") private var compactLabels = false
 
     var body: some View {
         // One parse per row: the quality, range and audio pills, the Mac facts line and the CACHED pill. A row

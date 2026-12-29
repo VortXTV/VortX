@@ -153,6 +153,19 @@ private func runSourceRowBadgeContracts() throws {
     expect(iosRow.contains("let release = StreamRanking.releaseLabel(stream)")
            && iosRow.contains("release: release, compactLabels: compactLabels)"),
            "the iPhone, iPad and Mac row pills the remembered release")
+    let appleRows = [detail, iosDetail]
+    let settings = [try source("app/SourcesTV/SettingsView.swift"), try source("app/SourcesiOS/iOSSettingsView.swift")]
+    for view in appleRows + settings {
+        let compact = view.components(separatedBy: .newlines).filter { $0.contains(#"@AppStorage("vortx.streams.compactLabels")"#) }
+        expect(compact.count == 1 && compact[0].hasSuffix(" = false"),
+               "the source list and Settings must agree on full add-on formatting unless the viewer opts into compact rows")
+    }
+    for row in [tvRow, iosRow] {
+        expect(row.contains("stream.name?.addonDisplayParagraph")
+               && row.contains("stream.description?.addonDisplayParagraph")
+               && row.contains("Text(verbatim:"),
+               "the normal badge strip keeps the original multi-line add-on text")
+    }
     print("SourceRowBadgeContractTests: \(checks) checks passed")
 }
 

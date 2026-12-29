@@ -166,7 +166,7 @@ struct iOSSettingsView: View {
     @AppStorage("vortx.mergeDiscoverSearch") private var mergeDiscoverSearch = false   // fold Search into Discover (one surface)
     @AppStorage("vortx.mergeHomeDiscover") private var mergeHomeDiscover = true
     // Compact source rows (#117): parsed quality line instead of the raw release name. SAME key as tvOS.
-    @AppStorage("vortx.streams.compactLabels") private var compactStreamLabels = true
+    @AppStorage("vortx.streams.compactLabels") private var compactStreamLabels = false
     @AppStorage("vortx.streams.showSourceExplanations") private var showSourceExplanations = false
     // Remember filters: the source list's chips carry to the next title for this profile on this device.
     // Device-local (SettingsBackup.deviceLocalKeys). SAME key tvOS and Android bind.

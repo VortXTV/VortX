@@ -18,14 +18,16 @@ class PlaybackDefaultsTest {
         assertFalse(MatchFrameRateSetting.isEnabled(context))
     }
 
-    @Test fun compactLabelsAndRememberedFiltersKeepOptOutsAndDoNotEnableExplanationText() {
+    @Test fun fullAddonRowsWithRememberedFiltersKeepExplicitChoicesAndExplanationsOff() {
         val context = NativeAccountSyncTest.TestContext()
         val sources = SourcePreferencesStore(context)
         val memory = SourceQuickFilterMemory(context)
-        assertTrue(sources.compactStreamLabels)
+        assertFalse(sources.compactStreamLabels)
         assertTrue(memory.enabled)
         assertFalse(sources.showSourceExplanations)
         memory.setEnabled(false)
+        sources.compactStreamLabels = true
+        assertTrue(SourcePreferencesStore(context).compactStreamLabels)
         sources.compactStreamLabels = false
         assertFalse(SourcePreferencesStore(context).compactStreamLabels)
         assertFalse(SourceQuickFilterMemory(context).enabled)
