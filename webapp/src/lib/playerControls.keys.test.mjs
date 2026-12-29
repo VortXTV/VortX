@@ -1633,6 +1633,49 @@ test("scrolling the editor leaves media alone and dismissing the menu resumes au
   } finally { ui.dispose(); }
 });
 
+test("TV Down reaches transport then titles without changing volume or skipping a layer on hold", () => {
+  document.documentElement.classList.add("tv");
+  dom.FakeElement.prototype.append = function (...nodes) {
+    for (const node of nodes) this.appendChild(node);
+  };
+  const ui = mount({ context: { browse: {
+    item: { type: "series", id: "tt0000001", name: "Series" }, current: () => true,
+    metadataKey: () => "", episodes: () => [], related: async () => [], sources: () => [],
+  } } });
+  const down = init => {
+    const event = keydown("ArrowDown", init);
+    document.activeElement.dispatchEvent(event);
+    return event.defaultPrevented;
+  };
+  try {
+    const active = () => document.activeElement.id;
+    ui.stage.focus();
+    assert.ok(down(), "the first Down belongs to the transport, never the volume shortcut");
+    assert.equal(active(), "pl-play");
+    assert.equal(ui.host.querySelector(".pb-titles"), null);
+    assert.ok(down({ repeat: true }));
+    assert.equal(ui.host.querySelector(".pb-titles"), null);
+    assert.ok(down());
+    assert.ok(ui.host.querySelector(".pb-titles"));
+    assert.equal(ui.controller.dismissSurface(), true);
+    assert.equal(active(), "pl-browse");
+    fire(3000);
+    assert.ok(ui.hidden());
+    assert.ok(down());
+    assert.equal(ui.hidden(), false);
+    assert.equal(ui.host.querySelector(".pb-titles"), null, "first wake never opens a drawer");
+    assert.equal(active(), "pl-play");
+    ui.stage.focus();
+    document.documentElement.classList.remove("tv");
+    assert.equal(down(), false, "the desktop volume shortcut is still available");
+    assert.equal(ui.video.volume, 0.5);
+    assert.equal(ui.video.currentTime, 600);
+  } finally {
+    ui.dispose(); document.documentElement.classList.remove("tv");
+    delete dom.FakeElement.prototype.append;
+  }
+});
+
 test("TV can reach a pinned action on the visible bar, Sources returns to More and Down still opens titles", () => {
   store.set(actionKey, JSON.stringify({ bar: ["sleep"], more: ["sources", "subtitles", "frame", "cast", "pip"] }));
   document.documentElement.classList.add("tv");

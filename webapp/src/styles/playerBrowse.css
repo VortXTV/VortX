@@ -18,9 +18,10 @@
   padding-top: .36em;
 }
 #player > .pb-opener, #player > .pb-sources-btn { position: absolute; z-index: 3; }
-#player > .pb-opener { bottom: 6px; left: 50%; transform: translateX(-50%); }
+#player > .pb-opener { bottom: calc(6px + env(safe-area-inset-bottom, 0px)); left: 50%; transform: translateX(-50%); }
+.pl-bottom > .pb-opener { margin-bottom: env(safe-area-inset-bottom, 0px); }
 #player > .pb-sources-btn { top: 1rem; right: 1rem; }
-#player:has(> .pb-opener) .native-transport { bottom: 3.75rem; }
+#player:has(> .pb-opener) .native-transport { bottom: calc(3.75rem + env(safe-area-inset-bottom, 0px)); }
 .pl-stage > :is(.pl-top, .pl-center, .pl-bottom, .pl-corner)[inert],
 #player > :is(.player-close, .player-title, .native-transport, .pb-opener, .pb-sources-btn)[inert] { visibility: hidden; }
 .pb-overlay {
@@ -90,7 +91,7 @@
   padding: 0;
   margin: 0;
   background: transparent;
-  border-radius: 10px;
+  border-radius: var(--pb-radius);
   color: var(--text);
   text-align: start;
 }
@@ -110,7 +111,7 @@ html.tv .pb-overlay button { scroll-margin: 0; }
   width: 100%;
   aspect-ratio: 2/3;
   background: var(--surface-2);
-  border-radius: 9px;
+  border-radius: var(--pb-radius);
   overflow: hidden;
 }
 .pb-episode .pb-art, .pb-landscape .pb-art { aspect-ratio: 16/9; }
@@ -158,7 +159,7 @@ html.tv .pb-overlay button { scroll-margin: 0; }
   font-size: .86rem;
   height: 2.6em;
 }
-.pb-overlay button:focus-visible, .pb-card:hover, .pb-source:hover {
+.pb-overlay button:focus-visible, .pb-source:hover {
   outline: 2px solid var(--accent-bright);
   outline-offset: 3px;
 }
@@ -305,7 +306,28 @@ html.tv .pb-overlay button:focus { outline: 3px solid var(--accent-bright); outl
 
 /* Keep the video visible through a single tinted pane. The header sits outside the
    scroller so it never needs an opaque backing to mask labels underneath it. */
-.pb-titles { background: transparent; }
+.pb-titles {
+  --pb-radius: 16px;
+  --pb-gutter: 14px;
+  --pb-scale: 1.04;
+  --pb-lift: -3px;
+  background: transparent;
+}
+@media (min-width: 960px) {
+  .pb-titles { --pb-radius: 19px; }
+}
+html.tv .pb-titles {
+  --inset: 5vw;
+  --pb-radius: 26px;
+  --pb-gutter: max(21px, .6vw + 5px);
+  --pb-scale: 1.055;
+  --pb-lift: -6px;
+}
+html.tv .pb-titles .pb-strip {
+  --episode-width: min(55vh, clamp(20.3vw, 390px, 28vw));
+  gap: max(1rem, .6vw + 10px);
+}
+
 .pb-titles .pb-panel {
   display: flex;
   flex-direction: column;
@@ -323,7 +345,8 @@ html.tv .pb-overlay button:focus { outline: 3px solid var(--accent-bright); outl
 .pb-titles .pb-header {
   position: static;
   flex: none;
-  padding-inline: var(--inset);
+  padding-left: max(var(--inset), env(safe-area-inset-left, 0px));
+  padding-right: max(var(--inset), env(safe-area-inset-right, 0px));
   background: transparent;
 }
 .pb-content {
@@ -331,21 +354,26 @@ html.tv .pb-overlay button:focus { outline: 3px solid var(--accent-bright); outl
   overflow-y: auto;
   overscroll-behavior: contain;
   scrollbar-width: thin;
-  scroll-padding-block: .5rem 1rem;
-  padding: .5rem var(--inset) max(1rem, env(safe-area-inset-bottom));
+  scroll-padding-block: .5rem;
+  padding: .5rem max(var(--inset), env(safe-area-inset-right, 0px))
+    max(1rem, env(safe-area-inset-bottom, 0px)) max(var(--inset), env(safe-area-inset-left, 0px));
 }
 .pb-titles, .pb-titles input, .pb-titles button { text-shadow: var(--glass-ink); }
 .pb-titles .chip[aria-pressed="true"] { text-shadow: none; }
 .pb-titles .episode-query::placeholder { color: var(--text); opacity: 1; }
 .pb-titles .pb-strip {
-  padding-block: 10px;
+  /* Keep the full focus halo inside the horizontal scrollport, including both end cards. */
+  padding: var(--pb-gutter);
   margin-block: -4px;
+  margin-inline: calc(-1 * var(--pb-gutter));
+  scroll-padding-inline: var(--pb-gutter);
 }
 .pb-titles .pb-card {
   box-shadow: none;
-  scroll-margin-block: 2rem .5rem;
-  transition: transform var(--dur-state) var(--ease-spring), outline-color var(--duration-fast) ease;
+  transform-origin: center 35%;
+  transition: transform 280ms var(--ease-spring), outline-color var(--duration-fast) ease;
 }
+.pb-titles .pb-card, html.tv .pb-titles .pb-card { scroll-margin-block: 2rem 0; }
 .pb-titles .pb-art {
   box-shadow: var(--glass-rim), var(--glass-lift);
   transition: box-shadow var(--dur-state) var(--ease-spring);
@@ -398,14 +426,20 @@ html.tv .pb-titles .pb-card:focus { outline: none; }
 }
 .pb-menu strong { text-align: center; }
 @media (prefers-reduced-motion: no-preference) {
-  html:not([data-perf="reduced"]) .pb-titles .pb-card:focus { transform: translateY(-3px); }
-  html:not([data-perf="reduced"]) .pb-titles .pb-rail { animation: pb-row 200ms var(--ease); }
+  html:not([data-perf="reduced"]):not([data-lightweight="true"]) .pb-titles .pb-card:focus {
+    transform: translateY(var(--pb-lift)) scale(var(--pb-scale));
+  }
+  html:not([data-perf="reduced"]):not([data-lightweight="true"]) .pb-titles .pb-rail { animation: pb-row 200ms var(--ease); }
 }
 @keyframes pb-row {
   from { opacity: 0; transform: translateY(.6rem); }
 }
-@media (hover: hover) and (prefers-reduced-motion: no-preference) {
-  html:not([data-perf="reduced"]) .pb-titles .pb-card:hover { transform: translateY(-3px); }
+/* A stationary pointer can land over a second card as the drawer enters.
+   Episode pointer movement already transfers focus and reveals that card. */
+@media (hover: hover) {
+  .pb-titles .pb-card:not(.pb-episode):hover:not(:focus) .pb-art {
+    box-shadow: var(--glass-rim), var(--elev-focus);
+  }
 }
 @media (prefers-reduced-motion: reduce) {
   .pb-titles * { transition: none !important; }
@@ -554,7 +588,7 @@ html.tv .pb-titles .pb-card:focus { outline: none; }
   .pl-stage.pl-upcoming .pb-opener {
     position: absolute;
     inset-inline-start: clamp(.75rem, 3vw, 2rem);
-    bottom: 6px;
+    bottom: calc(6px + env(safe-area-inset-bottom, 0px));
     margin: 0;
     padding: 0;
   }

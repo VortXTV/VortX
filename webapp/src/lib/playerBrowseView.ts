@@ -30,6 +30,7 @@ function image(box: HTMLElement, url?: string, focused = false) {
   if (typeof url !== "string" || !/^https?:\/\//i.test(url)) return;
   const img = element("img", "pb-image");
   img.alt = "";
+  img.decoding = "async";
   img.loading = focused ? "eager" : "lazy";
   img.referrerPolicy = "no-referrer";
   img.src = url;
@@ -38,7 +39,7 @@ function image(box: HTMLElement, url?: string, focused = false) {
 }
 
 function motion() {
-  return document.documentElement.dataset.perf !== "reduced" &&
+  return document.documentElement.dataset.perf !== "reduced" && document.documentElement.dataset.lightweight !== "true" &&
     !(typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches);
 }
 
@@ -299,15 +300,21 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
     shell.classList.toggle("pb-landscape", landscape);
     slide(surface, "translateY(3rem)");
     // Use a real wide image when one exists. Keep a mismatched fallback intact, including its lettering.
-    function artwork(box: HTMLElement, item: Pick<MetaItem, "poster" | "posterShape" | "background">) {
+    function artwork(box: HTMLElement, item: Pick<MetaItem, "poster" | "posterShape" | "background">,
+        stills?: (string | undefined)[], focused = false) {
+      const wide = landscape || !!stills;
       const widePoster = item.posterShape === "landscape";
-      const poster = { url: item.poster, fit: widePoster !== landscape || item.posterShape === "square" };
-      const backdrop = { url: item.background, fit: !landscape };
-      const choices = landscape && !widePoster ? [backdrop, poster] : [poster, backdrop];
+      const poster = { url: item.poster, fit: widePoster !== wide || item.posterShape === "square" };
+      const backdrop = { url: item.background, fit: !wide };
+      const choices = wide && !widePoster ? [backdrop, poster] : [poster, backdrop];
+      if (stills) choices.unshift(...stills.map(url => ({ url, fit: false })));
+      const attempted = new Set<string>();
       const next = () => {
         const choice = choices.shift();
         if (!choice) return;
-        const img = image(box, choice.url);
+        if (!choice.url || attempted.has(choice.url)) return next();
+        attempted.add(choice.url);
+        const img = image(box, choice.url, focused);
         if (!img) return next();
         img.classList.toggle("pb-fit", choice.fit);
         img.addEventListener("error", () => {
@@ -393,7 +400,8 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
           box.replaceChildren();
           box.classList.toggle("pb-concealed", !show);
           if (show) {
-            image(box, ep.thumbnail || extra?.images.get(ep.episode!), card === target);
+            // Only revealed episodes may request stills. A broken still must not leave the card blank.
+            artwork(box, model.item, [ep.thumbnail, extra?.images.get(ep.episode!)], card === target);
             const score = rating(ep.rating) || extra?.ratings.get(ep.episode!);
             if (score) box.append(element("span", "pb-score", "★ " + score));
           }

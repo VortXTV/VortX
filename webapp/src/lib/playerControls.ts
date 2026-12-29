@@ -1871,6 +1871,22 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       e.stopImmediatePropagation();
       return;
     }
+    // A TV remote starts on the picture. Reach the bar before Down opens the titles,
+    // and consume a held Down so it cannot change volume or step through two surfaces.
+    if (browser && e.key === "ArrowDown" && document.documentElement.classList.contains("tv") &&
+        !e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.target instanceof HTMLElement &&
+        !panelOpen() && !info && !stillWatching.isPrompting() && actions.panel.hidden &&
+        previewTime === null && !pinch && !holdFrom &&
+        (e.target === stage || (e.repeat || stage.classList.contains("pl-hidden")) &&
+          stage.contains(e.target) && e.target.matches(".pl-bar button, #pl-browse"))) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      if (!e.repeat) {
+        show();
+        $("pl-play")?.focus({ preventScroll: true });
+      }
+      return;
+    }
     if (postPlay?.key(e) || problem?.key(e) || (!stillWatching.isPrompting() && actions.key(e)) || info?.key(e) || (!info && browser?.key(e))) {
       e.preventDefault();
       e.stopImmediatePropagation();
