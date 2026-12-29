@@ -62,6 +62,41 @@ beforeEach(() => {
   renderSettings(host);
 });
 
+test("Remember filters follows this viewer on the browser and TV, leaving Compact rows off", async t => {
+  const { viewerLocal } = await import("./viewerLocal.ts");
+  const original = profiles.activeProfileId();
+  const key = viewerLocal("source-filters").key;
+  const second = profiles.addProfile("Guest", profiles.PROFILE_AVATARS[1]);
+  t.after(() => { profiles.setActiveProfile(original); profiles.deleteProfile(second.id); values.delete(key); });
+  for (const platform of ["browser", "webOS", "Tizen"]) {
+    document.documentElement.classList.toggle("tv", platform !== "browser");
+    profiles.setActiveProfile(original);
+    values.delete(key);
+    renderSettings(host);
+    const toggle = () => action("toggle-remember-filters");
+    assert.equal(toggle()?.getAttribute("aria-checked"), "true");
+    assert.equal(scope('[data-action="toggle-remember-filters"]'), "This profile on this browser");
+    assert.equal(action("toggle-compact-rows")?.getAttribute("aria-checked"), "false");
+    assert.equal(action("toggle-source-explanations")?.getAttribute("aria-checked"), "false");
+    apply("remember filters");
+    assert.ok(visible().includes("Streams"));
+    toggle().click();
+    assert.equal(toggle().getAttribute("aria-checked"), "false");
+    assert.match(values.get(key), /"filters":false/);
+    const stale = toggle();
+    profiles.setActiveProfile(second.id);
+    stale.click();
+    renderSettings(host);
+    assert.equal(toggle().getAttribute("aria-checked"), "true");
+    profiles.setActiveProfile(original);
+    renderSettings(host);
+    assert.equal(toggle().getAttribute("aria-checked"), "false");
+    toggle().click();
+    assert.equal(toggle().getAttribute("aria-checked"), "true");
+    apply("");
+  }
+});
+
 test("night sound and volume limits stay with the selected viewer on browser, webOS and Tizen", async t => {
   const { viewerLocal } = await import("./viewerLocal.ts");
   const original = profiles.activeProfileId();

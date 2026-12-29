@@ -1214,6 +1214,7 @@ input:focus-visible {
   color: var(--accent-bright);
 }
 .stream-name {
+  white-space: pre-wrap;
   font-size: 0.95rem;
   font-weight: 600;
   color: var(--text);
@@ -1858,7 +1859,7 @@ html.tv .source-guidance, html.tv .source-start { font-size: 1rem; }
   gap: var(--space-md, 1rem);
   flex-wrap: wrap;
 }
-.addon-desc, .desc, .stream-name, .episode-overview, .featured-synopsis, .discover-preview-panel p {
+.addon-desc, .desc, .episode-overview, .featured-synopsis, .discover-preview-panel p {
   white-space: pre-line;
 }
 .detail-titleblock, .featured-meta, .featured-title, .rail-title, .meta-facts {

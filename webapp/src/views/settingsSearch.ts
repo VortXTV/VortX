@@ -19,6 +19,7 @@ const aliases: Record<string, string> = {
   "toggle-focus-lookup": "focus prefetch preload hover movie details add-on metadata",
   "toggle-addon-order": "addon add-on order",
   "toggle-auto-quality": "automatic playback quality autoplay SD cam",
+  "toggle-remember-filters": "remember source filters range codec quick list",
   "toggle-unknown-size": "missing unknown file size",
   "toggle-unknown-audio": "missing unknown audio language",
   "toggle-keyword-patterns": "regex regular expressions",
@@ -96,7 +97,7 @@ const localProfile = new Set([
   "toggle-alerts", "alert-cap", "alert-quiet", "alert-from", "alert-until",
   "preview-density", "preview-delay",
   "playback-shortcuts", "playback-check", "profile-name", "set-avatar", "delete-profile", "import-theme", "source-marks", "badge-layout", "caption-style",
-  "forget-usenet-releases", "toggle-bad-source-auto-retry", "toggle-auto-quality", "toggle-unknown-size", "toggle-unknown-audio",
+  "forget-usenet-releases", "toggle-remember-filters", "toggle-bad-source-auto-retry", "toggle-auto-quality", "toggle-unknown-size", "toggle-unknown-audio",
   "up-next", "toggle-post-play", "toggle-auto-intros", "toggle-auto-recaps", "set-intro-prompt", "toggle-focus-lookup",
   "hide-recaps", "hide-fillers", "reset-episode-choices",
 ]);

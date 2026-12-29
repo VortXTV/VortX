@@ -120,15 +120,15 @@ export function sourceTools(view: SourceToolsView): string {
     ? `<span class="muted small">Instant filter</span>${sortButtons(view.sort, "source-sort", "Sort links matching the Instant filter")}
        <span class="muted small">Other sources</span>${sortButtons(view.otherSort, "source-other-sort", "Sort other sources")}`
     : sortButtons(view.sort, "source-sort", "Sort sources by");
-  const usenet = view.usenet ? `<div class="source-quick usenet-order" role="group" aria-label="Sort direct Usenet links" aria-describedby="usenet-order-help">
+  const usenet = view.usenet ? `<div class="source-quick usenet-order" role="group" aria-label="Sort direct Usenet links"${view.showExplanations ? ' aria-describedby="usenet-order-help"' : ""}>
       <span>Usenet</span>${usenetOrders.map(({ id, title }) =>
         `<button type="button" class="chip${view.usenet === id ? " selected" : ""}" data-action="usenet-sort" data-sort="${id}" aria-pressed="${view.usenet === id}">${title}</button>`
       ).join("")}
-    </div><p class="source-guidance" id="usenet-order-help">${view.usenet === "availability"
+    </div>${view.showExplanations ? `<p class="source-guidance" id="usenet-order-help">${view.usenet === "availability"
       ? "Links marked instant by the add-on come first. This does not confirm a cache hit."
       : view.usenet === "status" ? "Previously played links come first when history is visible. Unavailable links come last."
       : view.usenet === "original" ? "Original follows the list order above. Only direct Usenet links move."
-      : "Unknown sizes come last. Other sources keep their places."}</p>` : "";
+      : "Unknown sizes come last. Other sources keep their places."}</p>` : ""}` : "";
   const limit = view.extra ? `<button class="chip" data-action="source-limit" aria-pressed="${view.limited}">${view.limited
     ? "Show " + view.extra + " more" : view.otherSort ? "Top 3 per add-on in each group" : "Top 3 per add-on"}</button>` : "";
   const reset = active ? `<button class="chip" data-action="quick-reset">Reset list filters</button>` : "";

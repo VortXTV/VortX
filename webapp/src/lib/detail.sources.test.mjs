@@ -59,6 +59,11 @@ globalThis.document = { title: "" };
 globalThis.sessionStorage = new Storage();
 const browserStorage = globalThis.localStorage = new Storage();
 browserStorage.setItem("vortx.web.profiles.v1", JSON.stringify([{ id: "local", name: "Viewer", look: {} }]));
+// List memory is device-local. Each scenario starts on a fresh install unless it opts out below.
+test.beforeEach(() => {
+  for (const key of browserStorage.values.keys())
+    if (key.startsWith("vortx.web.source-filters.")) browserStorage.removeItem(key);
+});
 const { openDetail: openPage, closeDetail, handleDetailClick } = await import("../views/detail.ts");
 let currentHost;
 function openDetail(host, ...args) {
@@ -68,7 +73,8 @@ function openDetail(host, ...args) {
 const flush = () => new Promise(resolve => setImmediate(resolve));
 const action = (name, data = {}) => {
   const control = new Element({ action: name, ...data });
-  if (name === "play-best" && currentHost.innerHTML.includes('data-action="play-best"')) control.parentNode = currentHost;
+  if ((name === "play-best" && currentHost.innerHTML.includes('data-action="play-best"')) ||
+      name === "quick-pick" || name === "quick-reset") control.parentNode = currentHost;
   return handleDetailClick(control);
 };
 const group = (base, count = 1) => ({ transportUrl: base, addonName: base,
@@ -786,7 +792,67 @@ test("hiding them again after Show anyway closes the list it opened, leaving one
   });
 });
 
-test("range and codec filters narrow the list only, count each choice, and reset for the next title", async () => {
+test("the next title remembers Range and Codec without hiding Watch, and Reset clears them", async () => {
+  await withSettings({ useAddonOrder: true }, async () => {
+    const f = fixture(movie, async () => [titled("a", ["Film 1080p H.264", "Film 2160p DV HEVC"])]);
+    const host = new Element();
+    await openDetail(host, [], "movie", "tt1"); await flush();
+    await action("toggle-sources");
+    await action("quick-pick", { menu: "range", facet: "dv" });
+    await action("quick-pick", { menu: "codec", facet: "hevc" });
+    closeDetail();
+    await openDetail(host, [], "movie", "tt2"); await flush();
+    await action("toggle-sources");
+    assert.match(host.innerHTML, />Range: Dolby Vision</);
+    assert.match(host.innerHTML, />Codec: HEVC \/ H\.265</);
+    assert.equal(rowIds(host.innerHTML).length, 1);
+    await action("play-best");
+    assert.equal(f.played.at(-1).url, "https://media.invalid/a/0", "Watch keeps the add-on's first choice");
+    await action("quick-reset");
+    closeDetail();
+    await openDetail(host, [], "movie", "tt3"); await flush();
+    await action("toggle-sources");
+    assert.match(host.innerHTML, />Range: All</);
+    assert.match(host.innerHTML, />Codec: All</);
+    assert.equal(rowIds(host.innerHTML).length, 2);
+  });
+});
+
+test("detached and private controls never overwrite the viewer's source picks", async t => {
+  const page = globalThis.document;
+  t.after(() => { closeDetail(); globalThis.document = page; });
+  globalThis.document = {
+    ...page, body: { appendChild() {} },
+    createElement: () => ({ setAttribute() {}, remove() {}, style: {} }),
+  };
+  fixture(movie, async () => [titled("a", ["Film 2160p DV HEVC", "Film 1080p H.264"])]);
+  const host = new Element();
+  host.querySelectorAll = () => [];
+  await openDetail(host, [], "movie", "tt1"); await flush();
+  await action("toggle-sources");
+  await action("quick-pick", { menu: "range", facet: "dv" });
+  await handleDetailClick(new Element({ action: "quick-reset" }));
+  assert.match(host.innerHTML, />Range: Dolby Vision</);
+  await handleDetailClick(Object.assign(new Element({ action: "private-playback" }), { parentNode: host }));
+  await action("quick-reset");
+  await action("quick-pick", { menu: "codec", facet: "hevc" });
+  assert.match(host.innerHTML, />Range: All</);
+  assert.match(host.innerHTML, />Codec: HEVC \/ H\.265</);
+  closeDetail();
+  await openDetail(host, [], "movie", "tt2"); await flush();
+  await action("toggle-sources");
+  assert.match(host.innerHTML, />Range: Dolby Vision</);
+  assert.match(host.innerHTML, />Codec: All</);
+  closeDetail();
+});
+
+async function forgetFilters() {
+  const { sourceFilterMemory } = await import("./sourceQuickFilterMemory.ts");
+  assert.equal(sourceFilterMemory({ id: "local" }).toggle(), true);
+}
+
+test("with Remember filters off, range and codec narrow the list only and reset for the next title", async () => {
+  await forgetFilters();
   await withSettings({ showSourceExplanations: true }, async () => {
     const f = fixture(movie, async () => [titled("a", ["Film 2160p DV HEVC", "Film 1080p HDR10 x264", "Film 1080p x265", "Film 720p"])]);
     const host = new Element();
@@ -863,7 +929,8 @@ test("with one add-on chosen, the range and codec choices count only that add-on
   });
 });
 
-test("a list filter is kept across a refresh and cleared for the next episode", async () => {
+test("with Remember filters off, a list filter is kept across a refresh and cleared for the next episode", async () => {
+  await forgetFilters();
   await withSettings({}, async () => {
     fixture(() => series, async (id) => [titled("a", [`${id} 2160p DV`, `${id} 1080p`])]);
     const host = new Element();
@@ -901,7 +968,24 @@ function assertFreshEpisodeList(host) {
   assert.match(host.innerHTML, /1 source hidden by your filters\./);
 }
 
-test("opening the next episode straight from an open one starts its list unfiltered", async () => {
+test("next episode keeps the viewer's range without carrying revealed results or an open menu", async () => {
+  await withSettings({ hideWords: "cam" }, async () => {
+    fixture(() => series, async id => [titled("a", [id + " 2160p DV", id + " 1080p", id + " 720p DV CAM"])]);
+    const host = new Element();
+    await openDetail(host, [], "series", series.id);
+    await action("open-episode", { videoId: "tt123:1:1" }); await flush();
+    await narrowEpisodeList(host);
+    await action("open-episode", { videoId: "tt123:1:2" }); await flush();
+    await action("toggle-sources");
+    assert.match(host.innerHTML, />Range: Dolby Vision</);
+    assert.doesNotMatch(host.innerHTML, /aria-expanded="true"/);
+    assert.equal(rowIds(host.innerHTML).length, 1);
+    assert.match(host.innerHTML, /1 source hidden by your filters\./);
+  });
+});
+
+test("with Remember filters off, opening the next episode directly starts its list unfiltered", async () => {
+  await forgetFilters();
   await withSettings({ hideWords: "cam" }, async () => {
     fixture(() => series, async (id) => [titled("a", [`${id} 2160p DV`, `${id} 1080p`, `${id} 720p CAM`])]);
     const host = new Element();
@@ -914,7 +998,8 @@ test("opening the next episode straight from an open one starts its list unfilte
   });
 });
 
-test("the episode the player moves on to starts its list unfiltered", async () => {
+test("with Remember filters off, the episode the player moves on to starts its list unfiltered", async () => {
+  await forgetFilters();
   await withSettings({ hideWords: "cam" }, async () => {
     const f = fixture(() => series, async (id) => {
       const group = titled("a", [`${id} 2160p DV English`, `${id} 1080p`, `${id} 720p CAM`]);
@@ -932,6 +1017,65 @@ test("the episode the player moves on to starts its list unfiltered", async () =
     assert.deepEqual(f.played.map((p) => p.title), ["Series · S1E1", "Series · S1E2"], "the next episode plays");
     await action("toggle-sources");
     assertFreshEpisodeList(host);
+  });
+});
+
+test("full rows keep distinct add-on name, release title and formatted description alongside badges", async () => {
+  await withSettings({}, async () => {
+    const item = {
+      url: "https://media.invalid/example-transport/1",
+      name: "⚡ Harbor · 4K", title: "Harbor.2026.2160p.WEB-DL.DV.HDR10P.DDP5.1.Atmos.H265-NIMBUS",
+      description: "🎧 English   •   Original\n📦 18.4 GB &amp; more\n🔖 Group <b>HD</b>",
+    };
+    fixture(movie, async () => [{ transportUrl: "a", addonName: "Harbor", streams: [item] }]);
+    const host = new Element();
+    await openDetail(host, [], "movie", "tt1"); await flush();
+    await action("toggle-sources");
+    const [row] = rowsOf(host.innerHTML);
+    const visual = row.slice(row.indexOf("stream-text"));
+    assert.ok(visual.includes(item.title), "the name must not replace the original release title");
+    assert.ok(visual.includes(item.name));
+    assert.match(visual, /🎧 English   •   Original\n📦 18\.4 GB &amp; more\n🔖 Group &lt;b&gt;HD&lt;\/b&gt;/);
+    assert.ok(row.slice(0, row.indexOf("stream-text")).includes(item.title), "screen readers also get the release");
+    for (const badge of ["4K", "HARBOR", "DV", "HDR10+", "ATMOS 5.1", "HEVC"]) assert.ok(visual.includes(badge), badge);
+    await action("quick-menu", { menu: "range" });
+    assert.doesNotMatch(host.innerHTML, /List only:|Add-ons with matches|Estimated from reported formats|Follows add-on order/);
+    assert.doesNotMatch(row, /example-transport|<b>HD/);
+  });
+});
+
+test("source labels never render private URLs or split credentials, including screen reader text", async () => {
+  await withSettings({}, async () => {
+    const item = { url: "https://media.invalid/private/", name: "Harbor 1080p",
+      title: "Title.WEB-DL.mp4\nAuthorization:", description: "sample-secret-value\nEnglish\nh&#116;tps&#58;//private.invalid/a\n📦 2.5 GB" };
+    fixture(movie, async () => [{ transportUrl: "a", addonName: "Harbor", streams: [item] }]);
+    const host = new Element();
+    await openDetail(host, [], "movie", "tt2"); await flush();
+    await action("toggle-sources");
+    const [row] = rowsOf(host.innerHTML);
+    assert.doesNotMatch(row, /sample-secret-value|Authorization:|private\.invalid|media\.invalid/i);
+    assert.match(row, /Title\.WEB-DL\.mp4/);
+    assert.match(row, /English/);
+    assert.match(row, /📦 2\.5 GB/);
+  });
+});
+
+test("release names and codec slashes remain as formatted by the add-on, without duplicating identical fields", async () => {
+  await withSettings({}, async () => {
+    const title = "Secret.Garden.2160p.WEB-DL.H265.mkv";
+    fixture(movie, async () => [{ transportUrl: "a", addonName: "Harbor", streams: [
+      { url: "https://media.invalid/a", name: "⚡ Harbor\n  4K", title,
+        description: "🎧 English/Hindi\n🔍 DebridAccount • Provider\n\n✨ DV/HDR10+" },
+      { url: "https://media.invalid/b", name: "Two", title, description: title },
+    ] }]);
+    const host = new Element();
+    await openDetail(host, [], "movie", "tt4"); await flush();
+    await action("toggle-sources");
+    const [first, other] = rowsOf(host.innerHTML).map(row => row.slice(row.indexOf("stream-text")));
+    assert.ok(first.includes(title));
+    assert.ok(first.includes("⚡ Harbor\n  4K"));
+    assert.ok(first.includes("🎧 English/Hindi\n🔍 DebridAccount • Provider\n\n✨ DV/HDR10+"));
+    assert.equal(other.split(title).length, 2);
   });
 });
 

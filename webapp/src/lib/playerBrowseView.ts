@@ -1,6 +1,6 @@
-import { displayText } from "./displayText";
+import { displayText, isolateDisplayText } from "./displayText";
 import { displayPick } from "./hiddenRecommendations";
-import { browseCatalog, browseIndex, episodePreview, rating, relatedTitles, sourceLines,
+import { browseCatalog, browseIndex, episodePreview, rating, relatedTitles, sourceLines, sourceText,
   type BrowseSource, type PlayerBrowse, type SeasonExtras } from "./playerBrowse";
 import { EPISODES_PER_PAGE, episodePage, guardEpisodeScroll, mountEpisodeTools, type EpisodeNavigation } from "./episodeNavigation";
 import { mountEpisodeShuffle } from "./episodeShuffle";
@@ -81,11 +81,12 @@ function sourceButton(row: BrowseSource, summary: ReturnType<typeof sourceLabels
     badges.innerHTML = summary(facts);
     labels.append(badges);
   }
-  const [name, ...lines] = sourceLines([stream.name, stream.title, stream.description], stream.behaviorHints?.filename);
-  node.append(element("strong", "", name || "Source"), labels);
+  const { label, description, file } = sourceText(stream, true);
+  node.append(element("strong", "", isolateDisplayText(label) || "Source"), labels);
   const reason = row.explain?.();
   if (reason) node.append(element("span", "source-guidance", reason));
-  for (const line of lines) node.append(element("span", "pb-line", line));
+  if (description) node.append(element("span", "pb-line", isolateDisplayText(description)));
+  if (file) node.append(element("span", "pb-line", file));
   return node;
 }
 
@@ -261,7 +262,7 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
           const end = Math.min(index + 32, list.length);
           for (; index < end; index++) {
             const entry = list[index];
-            const label = sourceLines([entry.addon])[0] || "Add-on";
+            const label = sourceText({ name: entry.addon }).label || "Add-on";
             if (label !== addon) cards.append(element("h3", "", addon = label));
             const card = sourceButton(entry, summary);
             card.onclick = () => {

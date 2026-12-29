@@ -16,6 +16,7 @@ import { previewEditor } from "../lib/hostedPreview";
 import { playbackChoices, previewDelays, previewDensities } from "../lib/playbackChoices";
 import { badSourceAutoRetrySetting } from "../lib/badSourceAutoRetry";
 import { sourcePreferenceEditor } from "../lib/sourcePreferences";
+import { sourceFilterMemory } from "../lib/sourceQuickFilterMemory";
 import { exportBackup, hasWatchClockWarning, importBackup } from "../lib/store";
 import { webReleaseMemory } from "../lib/usenetReleaseMemory";
 import {
@@ -189,6 +190,7 @@ let posters: ReturnType<typeof playerPosterSetting>;
 let skipEditor: ReturnType<typeof autoSkipKindSetting> = null;
 let episodeEditor: EpisodeChoices | null = null;
 let sourceEditor: ReturnType<typeof sourcePreferenceEditor> = null;
+let filterMemory: ReturnType<typeof sourceFilterMemory> = null;
 let markEditor: ReturnType<typeof sourceMarks> = null;
 let badgePanel: ReturnType<typeof wireBadgeEditor>;
 let checkTheme: ReturnType<typeof wireThemeControls>;
@@ -297,6 +299,7 @@ export function renderSettings(target: HTMLElement, addons: Addon[] = []): void 
   sourceEditor = sourcePreferenceEditor();
   if (sourceEditor?.id !== active.id) sourceEditor = null;
   const unavailable = active.restricted || (hasNativeProfiles() && !active.nativeBinding);
+  filterMemory = unavailable ? null : sourceFilterMemory(active);
   const editor = unavailable || active.kids ? undefined : viewLayoutEditor();
   const view = editor?.id === active.id && editor.binding === active.nativeBinding ? editor : undefined;
   const previewViewer = unavailable || active.kids ? null : viewerLocal("playback-choices");
@@ -1018,6 +1021,8 @@ function streamsSection(s: Settings): string {
       "Hides a release that clearly has one other audio language. Several languages or none stated pass this check.") +
     row("Max file size", maxS) +
     row("Sort sources by", sort, "Each title starts in this order. A sort chosen on the title lasts for that visit.") +
+    row("Remember filters", toggle("toggle-remember-filters", !!filterMemory?.enabled, !filterMemory),
+      "Keep Range and Codec for this profile on this device. Turn off to clear both.") +
     row("Compact source rows", toggle("toggle-compact-rows", s.compactLabels),
       "Show each source's quality pills and size without the full release name.") +
     row("Show source explanations", toggle("toggle-source-explanations", s.showSourceExplanations),
@@ -1444,9 +1449,10 @@ export function handleSettingsClick(target: EventTarget | null): boolean {
       }
       return true;
     }
+    case "toggle-remember-filters":
     case "toggle-post-play":
     case "toggle-bad-source-auto-retry": {
-      const editor = hit.action === "toggle-post-play" ? endEditor : retryEditor;
+      const editor = hit.action === "toggle-remember-filters" ? filterMemory : hit.action === "toggle-post-play" ? endEditor : retryEditor;
       if (editor && host?.contains(hit.node)) {
         const saved = editor.toggle();
         rerender();

@@ -1,5 +1,5 @@
 import { providerName } from "../lib/homeLayout";
-import { displayText, plainDisplayText, isolateDisplayText } from "../lib/displayText";
+import { displayText, isolateDisplayText } from "../lib/displayText";
 import { bindMovieWatchBadges } from "./movieWatchBadges";
 import { mountWatchTrip, noteEpisodeLengths } from "./tripReview";
 import { bindPosterOwner } from "../lib/posterOwner";
@@ -24,7 +24,7 @@ import { recommendationVisible } from "../lib/homeLayout";
 import { hiddenRecommendations, displayPick, pickFailure, pickLabel } from "../lib/hiddenRecommendations";
 import { filmOrder } from "../lib/filmOrder";
 import { postPlayHistory, postPlayPicks, postPlaySetting } from "../lib/postPlay";
-import { rating, relatedTitles, type PlayerBrowse } from "../lib/playerBrowse";
+import { rating, relatedTitles, sourceText, type PlayerBrowse } from "../lib/playerBrowse";
 import { streamSubtitleChoices } from "../lib/streamSubtitles";
 import { fetchMeta, fetchSimilar, type RecommendationPage, type RecommendationRead, fetchStreams, fetchSubtitles, type StreamGroup } from "../lib/addon";
 import { posterCard } from "./board";
@@ -112,6 +112,7 @@ import { getSettings, updateSettings } from "../lib/settings";
 import { badSourceAutoRetrySetting } from "../lib/badSourceAutoRetry";
 import { assessment, sourceExplanation, startKey, viewerStarts, type StartResult } from "../lib/sourceGuidance";
 import { captureSourceChecks, sourcePreferences } from "../lib/sourcePreferences";
+import { sourceFilterMemory } from "../lib/sourceQuickFilterMemory";
 import { movieSeconds, shortlistIndex, sourceMeasurements, tripFileSizes, type ShortlistRow } from "../lib/sourceShortlist";
 import { sourceShortlist } from "./sourceShortlist";
 import { activeProfile } from "../lib/profiles";
@@ -231,9 +232,9 @@ interface DetailState {
   recommendations?: ReturnType<typeof hiddenRecommendations>;
   paintSimilar?: () => void;
   undoPick?: string;
-  // The source list's range and codec filters, the open choices, and whether the sources the Streams settings
-  // hide are listed too. All three are for this title or episode only and never saved.
+  // Only Range and Codec can carry over. The menu, compatibility estimate and revealed rows stay local.
   quickFilters: SourceQuickFilters;
+  filterMemory?: ReturnType<typeof sourceFilterMemory>;
   compatibleOnly?: boolean;
   watchSource?: Stream;
   shortlists: WeakMap<Stream, WatchShortlist>;
@@ -470,7 +471,12 @@ export async function openDetail(
   const openedState = state;
   const transports = installed.map(addon => addon.transportUrl);
   const admitted = captureProgressAdmission();
-  const { id: profileId, nativeBinding, badgeAccount, kids } = activeProfile();
+  const viewer = activeProfile();
+  const { id: profileId, nativeBinding, badgeAccount, kids } = viewer;
+  if (!demand && !liveChannel && !station) {
+    openedState.filterMemory = sourceFilterMemory(viewer);
+    openedState.quickFilters = openedState.filterMemory?.filters() ?? NO_QUICK_FILTERS;
+  }
   if (!demand && !kids && !liveChannel && !station) openedState.starts = viewerStarts(profileId, nativeBinding);
   openedState.marks = kids || demand ? null : sourceMarks({ id: profileId, nativeBinding });
   const sameOwner = () => {
@@ -1072,7 +1078,7 @@ function displayedGroups(snapshot: ReleaseSnapshot, query = EMPTY_SOURCE_SEARCH,
   return state ? new SourceQuickFilterIndex(listed).matchingGroups(state.quickFilters) : listed;
 }
 
-/** A new title or episode starts its source list unfiltered: the list filters and Show them last one visit. */
+/** Only the viewer’s remembered range and codec cross episode boundaries. */
 function resetListSession(s: DetailState): void {
   s.choosingNext = undefined;
   s.homeEpisode = undefined;
@@ -1093,7 +1099,7 @@ function resetListSession(s: DetailState): void {
   s.limitPerAddon = false;
   s.sourceSearch = EMPTY_SOURCE_SEARCH;
   s.compatibleOnly = false;
-  s.quickFilters = NO_QUICK_FILTERS;
+  s.quickFilters = s.filterMemory?.filters() ?? NO_QUICK_FILTERS;
   s.quickMenu = null;
   s.showFiltered = false;
 }
@@ -1770,7 +1776,8 @@ export async function handleDetailClick(target: EventTarget | null): Promise<boo
   }
   if (hit.action === "chart-status") return true;
   if (hit.action.startsWith("detail-")) return presentationAction(state, hit.node);
-  if (hit.action === "source-compatible" && !hostEl?.contains(hit.node)) return true;
+  if ((hit.action === "source-compatible" || hit.action === "quick-pick" || hit.action === "quick-reset") &&
+      !hostEl?.contains(hit.node)) return true;
   if (handleEpisodeOptions(state, hit.action, hit.node)) return true;
   if ((hit.action === "open-episode" || hit.action === "select-season") &&
       hit.node.matches?.(".episode, .btn-primary, .chip") && !hostEl?.contains(hit.node)) return true;
@@ -1953,6 +1960,7 @@ export async function handleDetailClick(target: EventTarget | null): Promise<boo
       const next = menu ? pickQuickFacet(state.quickFilters, menu, hit.node.dataset.facet) : null;
       if (next && menu) {
         state.quickFilters = next;
+        if (!concealStarts(state)) state.filterMemory?.save(next);
         state.quickMenu = null;
         state.sourcePage = new SourcePage();
         renderFocusing({ action: "quick-menu", menu }); // the choices close, so back to their chip
@@ -1977,6 +1985,7 @@ export async function handleDetailClick(target: EventTarget | null): Promise<boo
       state.compatibleOnly = false;
       state.sourceSearch = EMPTY_SOURCE_SEARCH;
       state.quickFilters = NO_QUICK_FILTERS;
+      if (!concealStarts(state)) state.filterMemory?.save(NO_QUICK_FILTERS);
       state.quickMenu = null;
       state.sourcePage = new SourcePage();
       renderFocusing({ action: "quick-menu", menu: "range" }); // Reset goes away with the filters
@@ -3348,8 +3357,9 @@ function sourceResults(snapshot: SourceListSnapshot, focused?: Stream): { count:
   const total = streamCount(snapshot.listed);
   return {
     count: `${page.total + revealed} of ${total} ${total === 1 ? "source" : "sources"}`,
-    html: `${filterBar}${tools}${snapshot.shortlist?.html ?? ""}<p class="source-guidance">Add-ons with matches · ${chips.filter(g => g.streams.length).length} of ${listed.length}${settings.showSourceExplanations
-      ? ". Format estimates use reported details. Watch and Quality are unchanged." : ""}</p>${hidden}${back}<div class="streams">${rows}</div>${empty}${pageNav}`,
+    html: `${filterBar}${tools}${snapshot.shortlist?.html ?? ""}${settings.showSourceExplanations
+      ? `<p class="source-guidance">Add-ons with matches · ${chips.filter(g => g.streams.length).length} of ${listed.length}. Format estimates use reported details. Watch and Quality are unchanged.</p>`
+      : ""}${hidden}${back}<div class="streams">${rows}</div>${empty}${pageNav}`,
   };
 }
 
@@ -3487,8 +3497,7 @@ function streamRow(owner: DetailState, snapshot: SourceListSnapshot, group: Rank
   // Apply visibility on the first text paint too. Optional artwork can arrive in a later frame.
   const drawn = paint?.now || paint?.pack ? draw(paint.now) : undefined;
   const brief = compact && (drawn?.detailsVisible ?? (!!facts.quality || !!facts.factsLine));
-  const label = plainDisplayText(stream.name || stream.title);
-  const description = plainDisplayText(stream.description);
+  const { label, description } = sourceText(stream);
   const name = label && !brief ? `<div class="stream-name">${escapeHtml(isolateDisplayText(label))}</div>` : "";
   const desc = description && !brief ? `<div class="stream-desc">${escapeHtml(isolateDisplayText(description))}</div>` : "";
   const prefix = alternative ? `Alternative ${alternative}` : "";

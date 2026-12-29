@@ -194,14 +194,14 @@ html.tv .pb-overlay button { scroll-margin: 0; }
   border-radius: var(--radius-control);
   padding: .8rem .9rem;
 }
-.pb-source > strong { font-size: 1.05rem; line-height: 1.25; }
+.pb-source > strong { font-size: 1.05rem; line-height: 1.25; white-space: pre-wrap; }
 .pb-sources .pb-source[aria-current] { border-color: var(--accent-bright); }
 /* Keep focus distinct from Playing on both the TV and controller focus paths. */
 .pb-sources .pb-choices .pb-source:focus {
   outline: 3px solid var(--text);
   outline-offset: 2px;
 }
-.pb-line { font-size: .89rem; color: var(--muted); white-space: pre-line; }
+.pb-line { font-size: .89rem; color: var(--muted); white-space: pre-wrap; }
 .pb-facts {
   display: flex;
   flex-wrap: wrap;
