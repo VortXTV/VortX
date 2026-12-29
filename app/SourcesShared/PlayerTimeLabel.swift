@@ -24,7 +24,7 @@ enum PlayerTimeLabelCore {
     }
 
     static let defaultMode: Mode = .total
-    static let defaultShowClock = false
+    static let defaultShowClock = true
     static let defaultHoldSpeed = 2.0
     static let holdSpeedChoices: [Double] = [1.5, 2.0, 2.5, 3.0]
 

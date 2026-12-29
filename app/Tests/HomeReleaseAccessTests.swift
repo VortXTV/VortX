@@ -92,6 +92,7 @@ enum VortxNativeCoreFacade {
             HomeReleaseVisit.capture(owner: owner, history: .init(), watchRequest: request, filtered: [:], clock: clock)
         }
         var layout = store.layout
+        precondition(layout == .fresh && !layout.watching.split)
         let folder = layout.createFolder("Group")!
         layout.place(id, in: folder)
         precondition(store.save(layout, for: owner))
@@ -103,7 +104,7 @@ enum VortxNativeCoreFacade {
         layout.hideRepeats = true
         precondition(store.save(layout, for: owner) && store.revision == revision)
         precondition(store.window == window && core.refreshCount == refreshes)
-        layout.releaseSources = [id]
+        precondition(layout.useAllReleaseSources)
         precondition(store.save(layout, for: owner) && store.revision == revision)
         precondition(store.window == window && core.refreshCount == refreshes)
         precondition(visit() == nil)
@@ -147,8 +148,9 @@ enum VortxNativeCoreFacade {
         precondition(visit() == nil)
         HomeRailPreferences.hidden = false
         precondition(visit()?.key == original)
-        layout.releaseSources = []
+        layout.useAllReleaseSources = false
         precondition(store.save(layout, for: owner) && visit() == nil)
+        precondition(store.releaseRevision != original.selection)
         layout.releaseSources = [id]
         precondition(store.save(layout, for: owner) && visit()?.key != original)
         precondition(core.refreshCount == refreshes)
@@ -171,7 +173,7 @@ enum VortxNativeCoreFacade {
         let other = UUID()
         profiles.active = .init(id: other)
         bind(other)
-        precondition(store.layout[style: id] == .init() && !store.layout.hideRepeats)
+        precondition(store.layout == .fresh && store.layout[style: id] == .init())
         precondition(!store.save(layout, for: owner))
         precondition(visit(store.watchRequest) == nil && store.layout.releaseSources.isEmpty)
         profiles.active = .init(id: profile)

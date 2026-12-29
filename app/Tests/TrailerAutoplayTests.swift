@@ -8,11 +8,11 @@ enum TrailerAutoplayTests {
         let last = TrailerAutoplay(order: .latest)
         let teasers = TrailerAutoplay(teasersOnly: true)
         let latestTeaser = TrailerAutoplay(order: .latest, teasersOnly: true)
-        precondition(!normal.sound && !normal.requiresSelection && !normal.teasersOnly)
+        precondition(normal.sound && !normal.requiresSelection && !normal.teasersOnly)
         precondition(first.requiresSelection && last.requiresSelection && teasers.requiresSelection)
-        precondition(!TrailerAutoplay(sound: true).requiresSelection)
-        precondition(normal.audioVolume(100, visible: true, muted: false) == nil)
-        let audible = TrailerAutoplay(sound: true)
+        let silent = TrailerAutoplay(sound: false)
+        precondition(!silent.requiresSelection && silent.audioVolume(100, visible: true, muted: false) == nil)
+        let audible = normal
         // The player retains a positive slider value when the viewer toggles mute.
         let volumes = [false, true, false].map { audible.audioVolume(35, visible: true, muted: $0) }
         precondition(volumes == [35, nil, 35])

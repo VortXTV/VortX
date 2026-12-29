@@ -74,23 +74,17 @@ private struct TrailerIdleScope: ViewModifier {
     @State private var clock = TrailerIdleClock()
 
     func body(content: Content) -> some View {
-        // tvOS starts silently. Waiting for audible output before starting the idle timer
-        // would prevent the very transition that opens the audio gate.
-        #if os(tvOS)
+        // All previews start silently. Waiting for audible output here would prevent
+        // the transition that opens the audio gate.
         let preview = moving
-        #else
-        let preview = audible
-        #endif
         let active = TrailerIdleClock.canFade(moving: preview, activeScene: scenePhase == .active,
                                               voiceOver: voiceOver, highContrast: contrast == .increased,
                                               reduceTransparency: reduceTransparency, reduceMotion: reduceMotion)
         content
             .environment(\.trailerChromeReceded, active && receded)
-            #if os(tvOS)
             .onPreferenceChange(TrailerBackdropMovingKey.self) { [binding = $moving] in
                 binding.wrappedValue = $0
             }
-            #endif
             .onPreferenceChange(TrailerBackdropPlayingKey.self) { [binding = $audible] in
                 binding.wrappedValue = $0
             }
@@ -100,8 +94,9 @@ private struct TrailerIdleScope: ViewModifier {
             .onPreferenceChange(TrailerBackdropBufferingHoldKey.self) { [binding = $bufferingHold] in
                 binding.wrappedValue = $0
             }
-            // Expansion and a brief owned refill can retain Home's current title without sound.
-            .onValueChange(of: audible || expanded || bufferingHold) { playing in onPlaying(playing) }
+            // Hold the featured title through the idle delay, even when a slow start
+            // left less than five seconds before the next automatic rotation.
+            .onValueChange(of: active || audible || expanded || bufferingHold) { playing in onPlaying(playing) }
             .onDisappear {
                 onPlaying(false)
                 moving = false

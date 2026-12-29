@@ -78,6 +78,16 @@ private final class MeterSplitItem: AVPlayerItem, @unchecked Sendable {
             if !condition { failures += 1 }
             print(condition ? "PASS" : "FAIL", label)
         }
+        // Use an isolated suite without asking a display to switch modes.
+        let key = FrameRateFixture.matchFrameRateKey
+        let defaults = FrameRateFixture.UserDefaults.standard
+        defer { defaults.removePersistentDomain(forName: FrameRateFixture.suite) }
+        check(FrameRateFixture.enabled, "match frame rate on by default")
+        defaults.set(false, forKey: key)
+        check(!FrameRateFixture.enabled, "match frame rate preserves explicit off")
+        defaults.set(true, forKey: key)
+        check(FrameRateFixture.enabled, "match frame rate reads the next choice")
+
         let mpv = MPVFixture()
         func read() -> [String: String] { Dictionary(uniqueKeysWithValues: mpv.playbackStats()) }
         mpv.strings = ["video-format": "hevc", "file-format": "matroska,webm",

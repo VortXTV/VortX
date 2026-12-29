@@ -3992,7 +3992,7 @@ struct CoreStreamList: View {
     @AppStorage("stremiox.downloadEvictionAck") private var downloadEvictionAck = false
     /// Compact rows (#117): show each source as its parsed quality line (resolution · format · size)
     /// instead of the add-on's raw release name/blurb. Device-local; iOS/Mac read the SAME key.
-    @AppStorage("vortx.streams.compactLabels") private var compactLabels = false
+    @AppStorage("vortx.streams.compactLabels") private var compactLabels = true
     @AppStorage("vortx.streams.showSourceExplanations") private var showSourceExplanations = false
     /// Drives the first-download confirmation dialog; carries the resolve closure to run on confirm.
     @State private var pendingDownload: (() -> Void)?

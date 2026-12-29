@@ -202,7 +202,7 @@ import Foundation
         precondition(layout.persist(in: defaults, key: a, current: { true }))
         precondition(defaults.data(forKey: b) == nil && defaults.data(forKey: c) == nil)
         precondition(Layout.read(defaults.data(forKey: a)!) == layout)
-        precondition(Layout().persist(in: defaults, key: a, current: { true }))
+        precondition(Layout.fresh.persist(in: defaults, key: a, current: { true }))
         precondition(defaults.data(forKey: a) == nil)
     }
 }

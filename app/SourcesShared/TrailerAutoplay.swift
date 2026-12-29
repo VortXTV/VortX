@@ -7,7 +7,7 @@ struct TrailerAutoplay: Hashable, Sendable {
 
     var order: Order = .any
     var teasersOnly = false
-    var sound = false
+    var sound = true
 
     /// With no filter, use the exact source the surface would have used before.
     var requiresSelection: Bool { order != .any || teasersOnly }

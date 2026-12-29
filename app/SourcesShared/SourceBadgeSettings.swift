@@ -187,7 +187,7 @@ struct SourceBadgePreview: View {
         @MainActor init?(defaults: UserDefaults = .standard) {
             guard let visit = PlayerSourceBadges.currentVisit else { return nil }
             self.visit = visit
-            compact = defaults.bool(forKey: "vortx.streams.compactLabels")
+            compact = defaults.object(forKey: "vortx.streams.compactLabels") as? Bool ?? true
             showSourceExplanations = defaults.bool(forKey: "vortx.streams.showSourceExplanations")
             let pack = SourceBadgePack.read(visit.viewer.key, defaults: defaults)
             layout = pack?.layout

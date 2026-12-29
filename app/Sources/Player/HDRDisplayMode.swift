@@ -18,7 +18,7 @@ enum ContentDynamicRange: String {
 }
 
 /// Drives the Apple TV's HDMI display-mode switch so HDR content lights the TV's
-/// HDR mode instead of being tone-mapped to SDR, and (opt-in) so SDR content is sent
+/// HDR mode instead of being tone-mapped to SDR, and so SDR content is sent
 /// at its own frame rate instead of the panel's default.
 ///
 /// tvOS has no extended-dynamic-range flag on CAMetalLayer (that API is iOS and
@@ -47,7 +47,7 @@ enum HDRDisplayMode {
     /// iOS/Mac Settings screens bind the same key so the preference exists identically on every app (and the
     /// account restores one key, not one per platform).
     static let matchFrameRateKey = "vortx.player.matchFrameRate"
-    static let defaultMatchFrameRate = false
+    static let defaultMatchFrameRate = true
 
     private static func note(_ message: String) {
         log.log("\(message, privacy: .public)")

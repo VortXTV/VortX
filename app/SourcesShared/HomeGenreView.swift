@@ -272,7 +272,7 @@ private struct HomeGenrePage: View {
 
     private var releasePage: [String: HomeReleasePage] {
         let style = store.layout[style: visit.row]
-        guard !grid, store.layout.releaseSources.contains(visit.row) || store.layout.hideRepeats || style.ranking != .provider,
+        guard !grid, store.layout.includesReleaseSource(visit.row) || store.layout.hideRepeats || style.ranking != .provider,
               visit.current, !results.items.isEmpty else { return [:] }
         let page = HomeReleasePage(origin: ObjectIdentifier(results), count: results.items.count) { [visit] in
             visit.current ? visit.results.items.excludingUnboundLive(LiveStationPrivacy.membership, provider: visit.source.stationProvider) : nil

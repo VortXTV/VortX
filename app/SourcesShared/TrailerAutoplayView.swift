@@ -31,11 +31,7 @@ struct TrailerAutoplayView: View {
     var fetchDefault: (@MainActor (TrailerAutoplay) async -> TrailerRequest?)?
     var stillFocused: @MainActor () -> Bool = { true }
 
-    #if os(tvOS)
     @AppStorage("stremiox.trailerAutoplaySound") private var sound = true
-    #else
-    @AppStorage("stremiox.trailerAutoplaySound") private var sound = false
-    #endif
     @AppStorage("stremiox.trailerAutoplayOrder") private var order = "any"
     @AppStorage("stremiox.trailerAutoplayTeasersOnly") private var teasersOnly = false
     @AppStorage(BrowseRendering.delayKey) private var delay = "auto"
@@ -176,7 +172,7 @@ struct TrailerAutoplayView: View {
                                         allowSound: receded, timing: request.timing, isCurrent: isCurrent)
                     #else
                     InHeroTrailerView(url: source.url, height: height, audioSidecar: source.audio, volume: request.volume,
-                                      timing: request.timing, isCurrent: isCurrent)
+                                      allowSound: receded, timing: request.timing, isCurrent: isCurrent)
                     #endif
                 }
             }

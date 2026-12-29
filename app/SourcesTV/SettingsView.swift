@@ -172,11 +172,11 @@ struct SettingsView: View {
     // writes this same key, so the last level persists; this picker sets it explicitly. SAME key as iOS/Mac.
     @AppStorage("stremiox.playerVolume") private var playerVolume = 100.0
     // Compact source rows (#117): parsed quality line instead of the raw release name. SAME key as iOS/Mac.
-    @AppStorage("vortx.streams.compactLabels") private var compactStreamLabels = false
+    @AppStorage("vortx.streams.compactLabels") private var compactStreamLabels = true
     @AppStorage("vortx.streams.showSourceExplanations") private var showSourceExplanations = false
     // Remember filters: the source list's chips carry to the next title for this profile on this device.
-    // Off by default and device-local (SettingsBackup.deviceLocalKeys). SAME key iOS/Mac and Android bind.
-    @AppStorage(SourceQuickFilterMemory.enabledKey) private var rememberQuickFilters = false
+    // Device-local (SettingsBackup.deviceLocalKeys). SAME key iOS/Mac and Android bind.
+    @AppStorage(SourceQuickFilterMemory.enabledKey) private var rememberQuickFilters = true
     /// Deterministic Down-chain insurance across the three top account rows so the spatial focus
     /// engine cannot skip Log Out (it stranded far-right before 80fb9d2 and the owner could not reach it).
     private enum AccountFocus: Hashable { case vortx, importStremio }

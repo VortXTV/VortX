@@ -90,9 +90,13 @@ for part in ['TrailerBackdropPlayingKey.self', 'AmbientActivityProbe', 'UIFocusS
     assert part in chrome, part
 assert 'allowSound: receded' in layer and r'@Environment(\.trailerChromeReceded)' in layer
 assert 'receded' not in layer[layer.index('private struct Request'):layer.index('private struct Preview')]
-assert 'allowSound: receded' not in layer.split('#else')[-1], 'desktop and phone retain their own audio settings'
-assert 'private var trailerAutoplaySound = true' in source('SourcesTV/SettingsView.swift')
-assert 'private var trailerAutoplaySound = false' in source('SourcesiOS/iOSSettingsView.swift')
+assert layer.count('allowSound: receded') == 2, 'all platforms wait for idle before unmuting'
+assert 'active || audible || expanded || bufferingHold' in chrome, 'reserve the hero through the idle delay'
+assert 'TrailerBackdropMovingKey.self, value: showClip && volume != nil' in source('SourcesiOS/InHeroTrailerView.swift')
+assert '@AppStorage("stremiox.trailerAutoplaySound") private var sound = true' in layer
+for path in ['SourcesTV/SettingsView.swift', 'SourcesiOS/iOSSettingsView.swift']:
+    assert '@AppStorage("stremiox.trailerAutoplaySound") private var trailerAutoplaySound = true' in source(path)
+    assert '@AppStorage("stremiox.autoplayTrailers") private var autoplayTrailers = true' in source(path)
 print('Apple autoplay settings, all four preview surfaces, visibility and audio routing verified')
 WIRING
 

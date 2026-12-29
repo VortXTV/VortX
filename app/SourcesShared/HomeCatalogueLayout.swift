@@ -96,15 +96,37 @@ struct HomeCatalogueLayout: Codable, Equatable {
         rowStyles = next.rowStyles
         suppressRepeats = next.suppressRepeats
     }
+    // Apply these defaults only to a verified viewer without a saved layout.
+    // Older documents omitted both an empty source choice and "show repeats".
+    static var fresh: Self {
+        var layout = Self()
+        layout.hideRepeats = true
+        layout.useAllReleaseSources = true
+        return layout
+    }
+
     // Source choices are local display preferences. They never widen Home's load window.
+    private var allReleaseCatalogues: Bool?
     private var latestReleases: Set<String>?
+    var useAllReleaseSources: Bool {
+        get { allReleaseCatalogues == true }
+        set { allReleaseCatalogues = newValue ? true : nil }
+    }
+    var showsReleases: Bool { useAllReleaseSources || !releaseSources.isEmpty }
+    func includesReleaseSource(_ id: String) -> Bool {
+        id.hasPrefix("r.") && (useAllReleaseSources || releaseSources.contains(id))
+    }
     var releaseSources: Set<String> {
         get { latestReleases ?? [] }
-        set { latestReleases = newValue.isEmpty ? nil : newValue }
+        set {
+            latestReleases = newValue.isEmpty ? nil : newValue
+            useAllReleaseSources = false
+        }
     }
     var resetKeepingReleaseSources: Self {
-        var reset = Self()
-        reset.releaseSources = releaseSources
+        var reset = Self.fresh
+        reset.latestReleases = latestReleases
+        reset.allReleaseCatalogues = allReleaseCatalogues
         return reset
     }
     // Absent in earlier layouts. Returning to defaults leaves the original document unchanged.
@@ -305,7 +327,7 @@ struct HomeCatalogueLayout: Codable, Equatable {
 
     func persist(in defaults: UserDefaults, key: String, current: () -> Bool) -> Bool {
         guard let data = try? encoded(), !Task.isCancelled, current() else { return false }
-        if self == Self() { defaults.removeObject(forKey: key) }
+        if self == Self.fresh { defaults.removeObject(forKey: key) }
         else { defaults.set(data, forKey: key) }
         return true
     }

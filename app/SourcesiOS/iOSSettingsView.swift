@@ -166,11 +166,11 @@ struct iOSSettingsView: View {
     @AppStorage("vortx.mergeDiscoverSearch") private var mergeDiscoverSearch = false   // fold Search into Discover (one surface)
     @AppStorage("vortx.mergeHomeDiscover") private var mergeHomeDiscover = true
     // Compact source rows (#117): parsed quality line instead of the raw release name. SAME key as tvOS.
-    @AppStorage("vortx.streams.compactLabels") private var compactStreamLabels = false
+    @AppStorage("vortx.streams.compactLabels") private var compactStreamLabels = true
     @AppStorage("vortx.streams.showSourceExplanations") private var showSourceExplanations = false
     // Remember filters: the source list's chips carry to the next title for this profile on this device.
-    // Off by default and device-local (SettingsBackup.deviceLocalKeys). SAME key tvOS and Android bind.
-    @AppStorage(SourceQuickFilterMemory.enabledKey) private var rememberQuickFilters = false
+    // Device-local (SettingsBackup.deviceLocalKeys). SAME key tvOS and Android bind.
+    @AppStorage(SourceQuickFilterMemory.enabledKey) private var rememberQuickFilters = true
     #if os(iOS) || os(macOS)
     @AppStorage(PlayerEngineRouter.overrideKey) private var playerEngine = PlayerEngineRouter.Override.auto.rawValue
     // Dolby Vision for MKV (Beta): in-app remux -> AVPlayer. Stored as an OPTIONAL Bool for the same reason
@@ -189,7 +189,7 @@ struct iOSSettingsView: View {
     @AppStorage(SourceIndexClient.serveKey) private var singularityServe = true
     @AppStorage(SkipTimestampService.providerKey) private var skipProvider = "both"
     @AppStorage("stremiox.autoplayTrailers") private var autoplayTrailers = true
-    @AppStorage("stremiox.trailerAutoplaySound") private var trailerAutoplaySound = false
+    @AppStorage("stremiox.trailerAutoplaySound") private var trailerAutoplaySound = true
     @AppStorage("stremiox.trailerAutoplayOrder") private var trailerAutoplayOrder = "any"
     @AppStorage("stremiox.trailerAutoplayTeasersOnly") private var trailerAutoplayTeasersOnly = false
     /// Trailer language (D11): the ISO-639-1 code the trailer picker prefers when choosing the YouTube id.

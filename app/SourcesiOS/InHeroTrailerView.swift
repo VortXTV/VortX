@@ -131,7 +131,7 @@ struct InHeroTrailerView: View {
                     .overlay(scrim.trailerChrome())
                     .preference(key: TrailerExpandKey.self, value: expandAction)
                     .preference(key: TrailerExpandedKey.self, value: presentation.expanded)
-                    .preference(key: TrailerBackdropMovingKey.self, value: showClip)
+                    .preference(key: TrailerBackdropMovingKey.self, value: showClip && volume != nil)
                     .preference(key: TrailerBackdropPlayingKey.self,
                                 value: showClip && soundAllowed && soundEnabled && bufferingGrace.ticket == nil)
                     .preference(key: TrailerBackdropBufferingHoldKey.self,

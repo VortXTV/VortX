@@ -45,11 +45,11 @@ extension HomeCataloguePresentation {
     /// Keep the same group order and current window as the actual Home rows. A missing
     /// ordinary row may only be supplied by its independently admitted filtered page.
     func releaseIDs(layout: HomeCatalogueLayout, expanded: String?) -> [String] {
-        guard !layout.releaseSources.isEmpty else { return [] }
+        guard layout.showsReleases else { return [] }
         return groups.flatMap { group -> [String] in
             guard layout.visible(group.id) else { return [] }
             let ids = group.id == expanded ? group.children : [group.id]
-            return ids.filter { layout.releaseSources.contains($0) && layout.visible($0) }
+            return ids.filter { layout.includesReleaseSource($0) && layout.visible($0) }
         }
     }
 }

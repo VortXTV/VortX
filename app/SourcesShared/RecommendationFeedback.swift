@@ -220,7 +220,7 @@ import Foundation
         for prefix in [Self.postPlayPrefix, Self.rewindPrefix] {
             let consent = prefix + active.profileID.uuidString
             if let saved = defaults.string(forKey: consent), saved != stamp,
-               !(prefix == Self.postPlayPrefix && saved == "off." + stamp) {
+               saved != "off." + stamp {
                 VortXSyncManager.suppressHousekeeping { [defaults] in defaults.removeObject(forKey: consent) }
             }
         }
@@ -318,18 +318,18 @@ import Foundation
         return read(data, stamp: owner.stamp)?.entries ?? []
     }
 
-    /// The opt-in stores only this binding's stamp. Track identity stays in the current player.
+    /// Only this viewer's preference is stored. Track identity stays in the current player.
     func rewindCaptionsEnabled(for owner: Viewer) -> Bool {
         guard viewer == owner, case .native(let active?) = owner.target else { return false }
-        return defaults.string(forKey: Self.rewindPrefix + active.profileID.uuidString) == owner.stamp
+        let key = Self.rewindPrefix + active.profileID.uuidString
+        return defaults.object(forKey: key) == nil || defaults.string(forKey: key) == owner.stamp
     }
 
     func setRewindCaptions(_ enabled: Bool, for owner: Viewer) {
         guard viewer == owner, case .native(let active?) = owner.target else { return }
         let key = Self.rewindPrefix + active.profileID.uuidString
         VortXSyncManager.suppressHousekeeping { [defaults] in
-            if enabled { defaults.set(owner.stamp, forKey: key) }
-            else { defaults.removeObject(forKey: key) }
+            defaults.set(enabled ? owner.stamp : "off." + owner.stamp, forKey: key)
         }
         revision &+= 1
     }

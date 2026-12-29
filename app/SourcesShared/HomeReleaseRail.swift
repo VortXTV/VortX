@@ -60,7 +60,7 @@ enum HomeReleaseKeyboard: PreferenceKey {
         guard store.owner == owner, !HomeRailPreferences.shared.isHidden(.addonCatalogs),
               let board = core.currentHomeReleaseBoard else { return nil }
         let layout = store.layout
-        guard !layout.releaseSources.isEmpty,
+        guard layout.showsReleases,
               layout.watching.visibility != .hide || watchRequest == store.watchRequest else { return nil }
         let hidden = CatalogPrefsStore.hidden(), disabled = ProfileStore.activeDisabledAddons()
         let visible = presentation ?? HomeCataloguePresentation(board: core.boardRows, layout: layout,
@@ -73,7 +73,7 @@ enum HomeReleaseKeyboard: PreferenceKey {
                 let key = CatalogLayoutKey.make(base: addon.transportUrl, type: catalog.type, id: catalog.id)
                 guard !hidden.contains(key) else { continue }
                 let row = HomeCatalogueLayout.catalogue(key)
-                if layout.releaseSources.contains(row) { installed[row] = catalog.type }
+                if layout.includesReleaseSource(row) { installed[row] = catalog.type }
             }
         }
         var generations: [String: String] = [:]
