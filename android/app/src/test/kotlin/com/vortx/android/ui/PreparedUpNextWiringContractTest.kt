@@ -75,7 +75,7 @@ class PreparedUpNextWiringContractTest {
         assertTrue(start.contains("awaitRememberedPublication("))
         assertTrue(start.contains("playbackResolveFence.attemptGeneration != generation"))
         assertTrue(start.contains("PreparedEpisodePickPolicy.sourceToStart("))
-        assertTrue(start.contains("preparedAdmission = { accepts(source) }"))
+        assertTrue(start.contains("preparedAdmission = { accepts(source) && source.currentContinueLink() }"))
         assertTrue(start.contains("source !== preparedRow || preparedCurrent(prepared)"))
         val resolve = model.substringAfter("val resolveLease = playbackResolveFence.begin(request) {")
             .substringBefore("val nextPlayback = result.fold(")
@@ -86,7 +86,12 @@ class PreparedUpNextWiringContractTest {
 
     @Test fun `a fresh explicit press uses an admitted current source without authorizing a provider write`() {
         val target = start.indexOf("continueWatchingStart(item, detail, request.targetId)")
-        val choice = start.indexOf("continueWatchingSources(remembered, best, ranked, floor, target.episode, debridHash)")
+        val choice = start.indexOf("continueWatchingSources(remembered, best, ranked, floor, target.episode, debridHash,")
+        assertTrue(start.contains("requireRemembered = saved != null"))
+        assertTrue(start.contains("missingDirectRelease(saved, profile, raw)"))
+        assertTrue(start.contains("refreshed != null && saved != refreshed"))
+        assertTrue(start.contains("refreshed = saved"))
+        assertTrue(start.contains("!BadSourceAutoRetrySetting.isEnabled(app)"))
         val resolve = start.indexOf("play(source, manualPick = false")
         assertTrue(target >= 0 && choice > target && resolve > choice)
         assertFalse(start.contains("providerPlayAdmission("))
@@ -95,6 +100,37 @@ class PreparedUpNextWiringContractTest {
         assertTrue(start.contains("preparedRow != null && !prepared.torrent"))
         assertTrue(start.contains("saved?.takeIf { it.debridService != null }?.infoHash"))
         assertTrue(start.contains("startPositionOverrideMs = target.offsetMs.takeIf { upNext == null }"))
+    }
+
+    @Test fun `both hosts renew one failed mount from new admitted rows before the existing retry ladder`() {
+        for (host in listOf(phone, tv)) {
+            val failure = host.substringAfter("onSourceFailed = if (").substringBefore("onProgress = ")
+            val refresh = failure.indexOf(".retryDirectSource(failed, positionMs)")
+            assertTrue(refresh >= 0 && refresh < failure.indexOf(".retrySameSource(positionMs)"))
+        }
+        val retry = model.substringAfter("fun retryDirectSource(").substringBefore("fun retrySameSource(")
+        assertTrue(retry.contains("sourcePresentation?.failedRow(video)"))
+        assertTrue(retry.contains("sameSourceReresolved = true"))
+        assertTrue(retry.contains("startSourceLoad(request.targetId, forceRefresh = true)"))
+        assertTrue(retry.contains("awaitRememberedPublication("))
+        assertTrue(retry.contains("renewedDirectSource("))
+        assertTrue(retry.contains("manualPick = false"))
+        assertTrue(retry.contains("startPositionOverrideMs = resumePositionMs"))
+        assertFalse(retry.contains("providerPlayAdmission("))
+        assertTrue(retry.contains("BadSourceAutoRetrySetting.isEnabled(app)"))
+        val unwind = model.substringAfter("val nextPlayback = result.fold(").substringBefore("if (!publishPlaybackResolve(")
+        assertTrue(unwind.contains("directRetry != null && nextPlayback !is Playback.Ready"))
+        assertTrue(unwind.contains("retireRejectedPlaybackResolve(resolveLease)"))
+        // The new delivery may itself reach the decoder and fail. Neither the Home path
+        // nor the player path should then hand that mount back to the retry ladder.
+        val start = model.substringAfter("suspend fun playContinueWatching(").substringBefore("fun recordLastStreamProgress(")
+        assertTrue(start.contains("if (refreshed != null) markRenewedDelivery(result.playable)"))
+        assertTrue(model.contains("if (directRetry != null) markRenewedDelivery(nextPlayback.playable)"))
+        val renewed = model.substringAfter("fun markRenewedDelivery(").substringBefore("\n    }")
+        assertTrue(renewed.contains("sameSourceReresolved = true"))
+        assertTrue(renewed.contains("renewedDeliveryMount = playable.mountIdentity"))
+        val next = model.substringAfter("fun retryNextSource(").substringBefore("val targetId =")
+        assertTrue(next.contains("renewedDeliveryMount != null && renewedDeliveryMount === acceptedMount?.playable?.mountIdentity"))
     }
 
     @Test fun `manual episode source choice still shows and focuses the source picker`() {

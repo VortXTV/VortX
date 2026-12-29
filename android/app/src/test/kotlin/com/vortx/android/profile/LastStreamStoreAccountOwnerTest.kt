@@ -15,6 +15,8 @@ import com.vortx.android.sources.SourceRequestFence
 import com.vortx.android.ui.viewmodel.EpisodeSourceSettlement
 import com.vortx.android.ui.viewmodel.awaitRememberedPublication
 import com.vortx.android.ui.viewmodel.currentRememberedSource
+import com.vortx.android.ui.viewmodel.missingDirectRelease
+import com.vortx.android.ui.viewmodel.renewedDirectSource
 import com.vortx.android.sync.RevisionContext
 import java.io.File
 import kotlinx.coroutines.CoroutineStart
@@ -151,6 +153,60 @@ class LastStreamStoreAccountOwnerTest {
         present(old.copy(videoHash = null, videoSize = null))
         val weak = requireNotNull(store().load("tt0001", MediaType.SERIES))
         assertNull(currentRememberedSource(listOf(shown), weak, profile))
+    }
+
+    @Test fun retryUsesOneFreshDeliveryOfTheExactFileWithoutRecordingTheFailedStart() {
+        LastStreamStore.activateAccount("account-a")
+        val base = "https://addon.invalid/manifest.json"
+        val descriptor = JSONObject().put("transportUrl", base).put("manifest", JSONObject().put("name", "Same"))
+        val origin = SourcePinOrigin.installed(profile, listOf(descriptor)).getValue(base)
+        fun groups(vararg rows: StreamSource) = listOf(StreamGroup("Same", rows.toList(), base, origin))
+        val url = "https://media.invalid/file?sig=fixture-old"
+        val old = StreamSource(url, "Same", "Film 1080p", url = url, filename = "Film.1080p.mkv",
+            videoHash = "abcdef0123456789", videoSize = 4567890, sourceInstallation = SourceInstallation(),
+            nativePlaybackToken = "fixture-original")
+        val movie = Playable(url, "Film", watchPartyVideoId = "title")
+        fun hint(row: StreamSource) = store().directRetryHint("title", MediaType.MOVIE, movie, row, groups(row), profile)
+        val saved = requireNotNull(hint(old))
+        assertNull(store().load("title", MediaType.MOVIE))
+        assertFalse(saved.toString().contains("fixture-"))
+        assertNull(hint(old.copy(isTorrent = true)))
+        assertNull(hint(old.copy(url = "https://media.invalid/different")))
+        assertNull(hint(old.copy(videoHash = null, videoSize = null)))
+        assertNull(hint(old.copy(requestHeaders = mapOf("Authorization" to "fixture-header"))))
+        assertNull(store().directRetryHint("title", MediaType.MOVIE,
+            movie.copy(headers = mapOf("Authorization" to "fixture-mount")), old, groups(old), profile))
+        assertNull(store().directRetryHint("title", MediaType.MOVIE,
+            movie.copy(communityJsTransport = true), old, groups(old), profile))
+        val fresh = old.copy(id = "new", url = "https://media.invalid/file?sig=fixture-new",
+            nativePlaybackToken = "fixture-next")
+        val expired = fresh.copy(url = "https://media.invalid/file?exp=1")
+        val sibling = fresh.copy(videoSize = 4567891)
+        fun pick(row: StreamSource, raw: List<StreamGroup> = groups(row)) =
+            renewedDirectSource(saved, old, profile, groups(row), raw)
+        assertTrue(pick(fresh) === fresh)
+        assertTrue(pick(fresh, groups(expired, fresh)) === fresh)
+        assertNull(pick(old))
+        assertNull(pick(expired))
+        assertNull(pick(sibling))
+        assertNull(pick(fresh.copy(sourceInstallation = SourceInstallation())))
+        assertNull(pick(fresh.copy(nativePlaybackToken = old.nativePlaybackToken)))
+        assertNull(pick(fresh.copy(url = "https://media.invalid/file?sig=next&file=other")))
+        assertNull(pick(fresh.copy(url = "https://different.invalid/file?sig=next")))
+        assertNull(pick(fresh.copy(url = "https://127.0.0.1/file?sig=next")))
+        assertNull(pick(fresh.copy(filename = "Film.480p.mkv")))
+        assertNull(pick(fresh.copy(isMediaServer = true)))
+        assertNull(pick(fresh.copy(communityJsTransport = true)))
+        assertNull(pick(fresh.copy(nzbUrl = "https://other.invalid/release.nzb")))
+        assertNull(pick(fresh.copy(requestHeaders = mapOf("Authorization" to "fixture-late"))))
+        assertNull(pick(fresh, groups(fresh, fresh.copy(nativePlaybackToken = "other"))))
+        assertNull(renewedDirectSource(saved, old, profile, groups(sibling), groups(fresh, sibling)))
+        assertTrue(missingDirectRelease(saved, profile, groups(expired)))
+        assertTrue(missingDirectRelease(saved, profile, groups(sibling)))
+        assertFalse(missingDirectRelease(saved, profile, groups(fresh)))
+        assertFalse(missingDirectRelease(saved, profile, groups(old, fresh)))
+        assertFalse(missingDirectRelease(saved, profile, groups(expired) + groups(expired)))
+        assertFalse(missingDirectRelease(saved.copy(fileKey = null), profile, groups(expired)))
     }
 
     @Test fun privateRequestsStayOutOfPreferencesEvenAfterProgressAndRestart() {

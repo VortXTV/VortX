@@ -37,7 +37,12 @@ class ContinueWatchingStartTest {
             val text = source(shell)
             assertTrue(shell, text.contains("DownloadedContinueWatchingResult.Missing"))
             assertTrue(shell, text.contains("ContinueWatchingLaunch("))
+            assertTrue(shell, text.contains("continueWatchingCard = resume?.takeIf"))
         }
+        val model = source("viewmodel/DetailViewModel")
+        val startup = model.substringAfter("private suspend fun loadMetaAndSources(").substringBefore("private suspend fun loadMetaWithRecovery(")
+        assertTrue(startup.indexOf("confirmedContinueSeries(") in 0 until startup.indexOf("loadMetaWithRecovery("))
+        assertTrue(model.substringAfter("suspend fun playContinueWatching(").contains("confirmedContinueSeries("))
         assertFalse(source("tv/TvCinemaCards").contains("onDetails = onClick"))
         assertFalse(source("components/Poster").contains("onDetails = if (menu == PosterCardMenu.CONTINUE_WATCHING) ({ onItem(item) })"))
     }
@@ -51,6 +56,35 @@ class ContinueWatchingStartTest {
         progress = 0f, resumeSeconds = 0.0)
     private val finished = meta.copy(watchedVideoIds = setOf(first.id))
     private fun history(video: String?, offset: Long) = LibraryItemInfo("title", false, false, video, offset, 500_000, 0)
+
+    @Test fun cachedInventoryCanStartOnlyTheExactCurrentEpisodeOrConfirmedSuccessor() {
+        val id = "tt1234567"
+        val origin = first.copy(id = "$id:1:1")
+        val next = second.copy(id = "$id:1:2")
+        val card = upNext.copy(id = id, preferredEpisode = PreferredEpisode(1, 1, origin.id, upNext = true))
+        val lib = history(origin.id, 0).copy(id = id)
+        val detail = finished.copy(id = id, videos = listOf(next, origin),
+            watchedVideoIds = setOf(origin.id), libraryItem = lib)
+        assertEquals(next.id, cachedContinueEpisode(card, detail)?.id)
+        val resume = series.copy(id = id, preferredEpisode = PreferredEpisode(1, 1, origin.id))
+        val current = detail.copy(watchedVideoIds = emptySet(), libraryItem = lib.copy(timeOffsetMs = 123456))
+        assertEquals(origin.id, cachedContinueEpisode(resume, current)?.id)
+        assertNull(cachedContinueEpisode(resume, current.copy(libraryItem = lib)))
+        assertNull(cachedContinueEpisode(card, detail.copy(libraryItem = null)))
+        assertNull(cachedContinueEpisode(card, detail.copy(libraryItem = lib.copy(videoId = next.id))))
+        assertNull(cachedContinueEpisode(card, detail.copy(id = "tt7654321")))
+        assertNull(cachedContinueEpisode(card, detail.copy(watchedVideoIds = emptySet())))
+        assertNull(cachedContinueEpisode(card, detail.copy(videos = listOf(origin))))
+        fun reject(row: Episode) = assertNull(cachedContinueEpisode(card, detail.copy(videos = listOf(origin, row))))
+        reject(next.copy(id = "tt7654321:1:2"))
+        reject(next.copy(id = "ambiguous"))
+        reject(next.copy(id = "$id:1:3", episode = 3))
+        reject(next.copy(hasExplicitSeason = false))
+        reject(next.copy(released = "2999-01-01"))
+        assertNull(cachedContinueEpisode(card, detail.copy(videos = listOf(origin, next, next.copy(id = "other")))))
+        assertNull(cachedContinueEpisode(card, detail.withEpisodeChoices { listOf(next) }))
+        assertNull(cachedContinueEpisode(card, detail.copy(liveEvidence = true)))
+    }
 
     @Test fun crossDeviceCardSuppliesMillisecondsWithoutAnyRememberedSource() {
         val detail = MetaDetail("title", MediaType.MOVIE, "Movie")
@@ -138,6 +172,11 @@ class ContinueWatchingStartTest {
             1080, first, requireRemembered = true)
         assertTrue(row.currentContinueLink())
         assertEquals(listOf(row), picks(row))
+        // An exact admitted release does not need an unrelated Smart Source suggestion.
+        assertEquals(listOf(row), continueWatchingSources(row, null, listOf(sibling),
+            1080, first, requireRemembered = true))
+        assertTrue(continueWatchingSources(null, null, listOf(sibling),
+            1080, first, requireRemembered = true).isEmpty())
         val expired = row.copy(url = "https://example.invalid/file?exp=1")
         assertFalse(expired.currentContinueLink())
         assertTrue(picks(expired).isEmpty())

@@ -130,7 +130,37 @@ internal class LastStreamStore(
             remove(prefix, digest(mediaType.id, mediaId))
             return
         }
-        val record = Record(
+        val saved = releaseHint(mediaId, mediaType, playable, source, ref, linkSavedAtMs, video, installation)
+        if (receipt.account != owner() || receipt.profile != activeProfileId()) return
+        if (saved == null) {
+            remove(prefix, digest(mediaType.id, mediaId))
+            return
+        }
+        write(saved, receipt)
+        latestPosition = receipt
+    }
+
+    /** A load can fail before there is a history receipt. Match this mount in memory only. */
+    fun directRetryHint(
+        mediaId: String, mediaType: MediaType, playable: Playable, source: StreamSource,
+        groups: List<StreamGroup>, profile: String,
+    ): Record? {
+        if (playable.privateSession != null || playable.isTrailer || playable.isLive || playable.isTorrent ||
+            playable.providerRenewal != null || playable.playbackLease != null || playable.url != source.url ||
+            playable.communityJsTransport || playable.headers.isNotEmpty() ||
+            !source.isFeatureCandidate || source.isTorrent || source.infoHash != null || source.liveEvidence ||
+            source.requestHeaders.isNotEmpty()) return null
+        val video = playable.watchPartyVideoId?.takeIf { it.isNotBlank() } ?: return null
+        val installation = installationFor(groups, source, profile) ?: return null
+        return releaseHint(mediaId, mediaType, playable, source, null, null, digest(video), installation)
+            ?.takeIf { it.fileKey != null && it.releaseKey != null }
+    }
+
+    private fun releaseHint(
+        mediaId: String, mediaType: MediaType, playable: Playable, source: StreamSource,
+        ref: DebridCoordinator.DebridPlaybackRef?, linkSavedAtMs: Long?, video: String?, installation: String?,
+    ): Record? {
+        return reference(Record(
             mediaId = mediaId,
             mediaType = mediaType,
             title = playable.mediaRef?.title ?: playable.title,
@@ -149,15 +179,7 @@ internal class LastStreamStore(
             installation = installation,
             videoKey = video,
             fileKey = if (installation != null && video != null) fileKeyFor(source, video) else null,
-        )
-        val saved = reference(record)
-        if (receipt.account != owner() || receipt.profile != activeProfileId()) return
-        if (saved == null) {
-            remove(prefix, digest(mediaType.id, mediaId))
-            return
-        }
-        write(saved, receipt)
-        latestPosition = receipt
+        ))
     }
 
     fun saveProgress(mediaId: String, progressOwner: String, positionMs: Long, force: Boolean = false): Unit = synchronized(lock) {

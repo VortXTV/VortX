@@ -124,8 +124,10 @@ class BingePrefetchScreenWiringTest {
     }
 
     @Test fun `a rejected end cannot send its discarded position to the phone or TV retry ladder`() {
-        val retry = screen.substringAfter("val dispatch = currentOnSourceFailed ?: return@LaunchedEffect")
+        val retry = screen.substringAfter("val dispatch = currentOnSourceFailed?.let", "")
             .substringBefore("// The auto-hide countdown")
+        assertTrue(retry.contains("ownsFailure && !runtimeMismatch && (stallError || latestState.hasError)"))
+        assertTrue(retry.contains("failed(positionMs, renewable)"))
         assertTrue("retry still forwards the discarded terminal sample",
             retry.contains("dispatch(progressTimeline.retryPositionMs(latestState, currentPlayable, admission.position.positionMs))"))
         assertFalse(retry.contains("dispatch(latestState.positionMs"))

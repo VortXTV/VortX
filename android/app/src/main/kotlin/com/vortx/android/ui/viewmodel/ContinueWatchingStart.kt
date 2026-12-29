@@ -12,6 +12,7 @@ import com.vortx.android.model.MetaItem
 import com.vortx.android.model.StreamSource
 import com.vortx.android.model.Playable
 import com.vortx.android.player.warm.NextVideoBuffer
+import com.vortx.android.sources.CanonicalContentIdentity
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import kotlin.math.roundToLong
 
@@ -64,6 +65,20 @@ internal fun continueWatchingStart(
     if (lib != null && lib.durationMs > 0L && start >= lib.durationMs) return null
     if (start == 0L && (item.continueWatchingActivityAtMillis == null || (item.progress ?: 0f) > 0f)) return null
     return ContinueWatchingStart(target, start)
+}
+
+/** A cached inventory may scope a fresh lookup, never invent an episode from a card.
+ * Both ends of an Up Next transition must be canonical and independently confirmed. */
+internal fun cachedContinueEpisode(item: MetaItem, detail: MetaDetail): Episode? {
+    if (item.type != MediaType.SERIES || item.liveEvidence || detail.liveEvidence || detail.hasEpisodeChoices) return null
+    val lib = detail.libraryItem ?: return null
+    val hint = item.preferredEpisode ?: return null
+    if (lib.id != item.id || hint.videoIdentity == null || lib.videoId != hint.videoIdentity ||
+        hint.videoIdentity != CanonicalContentIdentity.imdb(item.id, hint.season, hint.episode)) return null
+    val target = detailEpisodeTargetForRoute(detail.videos, hint, null, detail.watchedVideoIds) ?: return null
+    if (target.id != CanonicalContentIdentity.imdb(item.id, target.season, target.episode)) return null
+    val checked = continueWatchingStart(item, detail, target.id) ?: return null
+    return checked.episode?.takeIf { checked.offsetMs == lib.timeOffsetMs }
 }
 
 /** Bring the existing manual source list into view only for the captured title and verified episode. */
@@ -127,9 +142,9 @@ internal fun continueWatchingSources(
     remembered: StreamSource?, best: StreamSource?, ranked: List<StreamSource>, floor: Int?, episode: Episode? = null,
     rememberedDebridHash: String? = null, requireRemembered: Boolean = false,
 ): List<StreamSource> {
-    if (best == null) return emptyList()
     val candidates = when {
         requireRemembered -> listOfNotNull(remembered)
+        best == null -> return emptyList()
         best.isMediaServer -> listOfNotNull(remembered, best)
         else -> listOfNotNull(remembered, best) + ranked
     }

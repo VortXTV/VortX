@@ -1596,12 +1596,13 @@ fun VortXApp(
                     // detail ViewModel exists (a local download / ad-hoc play) or the kill switch
                     // [BadSourceAutoRetrySetting] is off.
                     onSourceFailed = if (advanceVm != null && BadSourceAutoRetrySetting.isEnabled(appContext)) {
-                        failed@{ positionMs ->
+                        failed@{ positionMs, failed ->
                             if (!ownsReplacement() || retryingSource || manualSourcePick) return@failed
                             retryResumePositionMs = positionMs
                             // SAME-SOURCE TIER FIRST (audit 05.1): a fresh mount of the same source heals
                             // link-shaped failures without a quality/continuity downgrade; hop only after.
-                            val healed = advanceVm.retrySameSource(positionMs) || advanceVm.retryNextSource(positionMs)
+                            val healed = (failed != null && advanceVm.retryDirectSource(failed, positionMs)) ||
+                                advanceVm.retrySameSource(positionMs) || advanceVm.retryNextSource(positionMs)
                             if (healed) retryingSource = true else manualSourcePick = true
                         }
                     } else {
@@ -2323,6 +2324,9 @@ fun VortXApp(
                             current.name,
                             current.preferredEpisode,
                             current.continueWatchingAdmission,
+                            continueWatchingCard = resume?.takeIf {
+                                it.localChecked && it.matches(current, detailGeneration) && it.isCurrent()
+                            }?.item,
                             liveStation = liveVisit?.selectionFor(detailGeneration, current),
                             seriesMix = mixLaunch,
                             queueAdmission = queueTokenForDetail?.let {

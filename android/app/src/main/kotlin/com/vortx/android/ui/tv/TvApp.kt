@@ -1077,7 +1077,7 @@ fun TvApp(
                     }
                 },
                 onSourceFailed = if (playerVm != null && playerVm === launchedPlayerViewModel && !advancingEpisode && BadSourceAutoRetrySetting.isEnabled(appContext)) {
-                    { positionMs ->
+                    { positionMs, failed ->
                         if (!ownsReplacement()) {
                             exitPlayer()
                         } else if (!retryingSource) {
@@ -1085,7 +1085,8 @@ fun TvApp(
                             advancingEpisode = false
                             retryResumePositionMs = positionMs
                             retryingSource = true
-                            if (!playerVm.retrySameSource(positionMs) && !playerVm.retryNextSource(positionMs)) {
+                            if ((failed == null || !playerVm.retryDirectSource(failed, positionMs)) &&
+                                !playerVm.retrySameSource(positionMs) && !playerVm.retryNextSource(positionMs)) {
                                 manualSourcePick = true
                             }
                         }
@@ -1245,6 +1246,9 @@ fun TvApp(
                                 current.name,
                                 current.preferredEpisode,
                                 current.continueWatchingAdmission,
+                                continueWatchingCard = resume?.takeIf {
+                                    it.localChecked && it.matches(current, detailGeneration) && it.isCurrent()
+                                }?.item,
                                 liveStation = liveVisit?.selectionFor(detailGeneration, current),
                                 seriesMix = mixLaunch,
                                 queueAdmission = queuePlayRequest?.let {

@@ -268,7 +268,7 @@ fun PlayerScreen(
     /// expected to auto-retry the next ranked source (the phone shell's bad-source ladder) WITHOUT
     /// bouncing the viewer out. Null (the default) keeps the pre-existing behavior exactly: the
     /// error overlay with its manual "Choose another source" action (the TV shell today).
-    onSourceFailed: ((positionMs: Long) -> Unit)? = null,
+    onSourceFailed: ((positionMs: Long, renewable: Playable?) -> Unit)? = null,
     /// Ranked alternates and best-per-resolution choices for the in-player Sources / Quality sheets.
     /// Leave unset for trailers, downloads and ad-hoc links.
     sourceOptions: PlayerSourceMenu = PlayerSourceMenu.Empty,
@@ -2003,11 +2003,16 @@ fun PlayerScreen(
                 playerExitRequested
         ) return@LaunchedEffect
         if (currentPlayable.serverPlaybackIssue()?.stopRetry == true || currentPlayable.serverAccessEnded()) return@LaunchedEffect
-        if (!castOwned && !partyFollower() && engineHolder.get() === engine && sourceSwitchState.playable === currentPlayable &&
-            sourceSwitchCoordinator.ownsOuterSession(outerPlaybackSessionId) && originalPlaybackOwner?.isActive == true) {
-            sourceOptions.observations?.failed(currentPlayable, runtimeMismatch, stallError)
-        }
-        val dispatch = currentOnSourceFailed ?: return@LaunchedEffect
+        val ownsFailure = !castOwned && !partyFollower() && engineHolder.get() === engine &&
+            sourceSwitchState.playable === currentPlayable &&
+            sourceSwitchCoordinator.ownsOuterSession(outerPlaybackSessionId) && originalPlaybackOwner?.isActive == true
+        if (ownsFailure) sourceOptions.observations?.failed(currentPlayable, runtimeMismatch, stallError)
+        // A wrong-length file will still be wrong after a link refresh. Only the failing
+        // local decoder can authorize replacing its own delivery, including before first frame.
+        val dispatch = currentOnSourceFailed?.let { failed ->
+            val renewable = if (ownsFailure && !runtimeMismatch && (stallError || latestState.hasError)) currentPlayable else null
+            { positionMs: Long -> failed(positionMs, renewable) }
+        } ?: return@LaunchedEffect
         if (currentPlayable.privateSession != null || pip.isInPip) return@LaunchedEffect
         sourceFailureDispatched = true
         if (!awaitingQuality && latestState.isRejectedPlayerEnd(currentPlayable)) {
