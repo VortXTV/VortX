@@ -433,14 +433,15 @@ enum SubtitleFileFetcher {
             fake.videoRoute = "loopback"; fake.sourceVideoFormat = "dolbyVision"; fake.videoFormat = "dolbyVision"
             fake.sourceDolbyVisionProfile = 8; fake.videoWidth = 3840; fake.videoHeight = 1744
             fake.playbackReadings = ["presentationWidth": 3836, "presentationHeight": 1744,
-                "servesMaster": true, "rangeConfirmed": false, "container": "secret.test/session"]
+                "servesMaster": true, "rangeConfirmed": false, "perFrameHDR": true, "container": "secret.test/session"]
             trace.samplePicture(fake)
             check(VXProbe.records.isEmpty, "no picture readings before the first frame")
             trace.firstFrame(route: fake.videoRoute)
             trace.samplePicture(fake)
             func pictures() -> [String] { VXProbe.records.filter { $0.contains("stage=picture ") } }
             check(pictures().count == 1 && pictures()[0].contains("playlist=master source=3840×1744 presentation=3836×1744")
-                && pictures()[0].contains("input=dolbyVision dv_profile=8 renderer=dolbyVision confidence=sent"),
+                && pictures()[0].contains("input=dolbyVision dv_profile=8 renderer=dolbyVision confidence=sent")
+                && pictures()[0].contains("per_frame_hdr=true edr=unknown potential_edr=unknown"),
                 "first picture separates the source, the presentation and an unconfirmed HDR signal")
             fake.playbackReadings["rangeConfirmed"] = true
             seconds = 1; trace.samplePicture(fake)
@@ -455,8 +456,10 @@ enum SubtitleFileFetcher {
                 "a playlist fallback is distinguishable from the Dolby Vision request")
             fake.videoFormat = "secret-format"; fake.videoRoute = "secret-route"; fake.sourceVideoFormat = "secret-source"
             fake.videoWidth = -1; fake.playbackReadings["presentationHeight"] = Int.max
+            fake.playbackReadings["perFrameHDR"] = "secret-metadata"
             seconds = 60; trace.samplePicture(fake)
             check(pictures().last?.contains("route=unknown playlist=unknown source=unknown presentation=unknown") == true
+                && pictures().last?.contains("per_frame_hdr=unknown") == true
                 && !VXProbe.records.joined().contains("secret"), "invalid picture readings and arbitrary bridge values never enter logs")
             fake.videoFormat = "hlg"
             seconds = 3600; trace.samplePicture(fake)

@@ -60,3 +60,20 @@ xcrun swiftc -parse-as-library -strict-concurrency=complete -warnings-as-errors 
   "$preflight_test_dir/production-methods.swift" app/Tests/NativeDVPreflightMethodTests.swift \
   -o "$preflight_test_dir/preflight"
 "$preflight_test_dir/preflight"
+
+# Run display requests, readbacks and release against a copying display manager.
+{
+  printf '%s\n' 'enum DVPlaybackPolicy {'
+  sed -n '/^    struct DisplayRequest: Equatable {/,/^    struct DisplayRequestLedger {/p' app/Sources/Player/DVPlaybackPolicy.swift
+  sed -n '/^    struct DisplayRequestLedger {/,/^    }/p' app/Sources/Player/DVPlaybackPolicy.swift | sed '1d'
+  printf '%s\n' '}'
+  sed -n '/^enum ContentDynamicRange: String {/,/^}/p' app/Sources/Player/HDRDisplayMode.swift
+  sed '/^    \/\/ PRODUCTION/,$d' app/Tests/TVDisplayOwnershipTests.swift
+  sed -n '/^    private static var displayRequestLedger = /,/^    static func request(/p' app/Sources/Player/HDRDisplayMode.swift
+  sed -n '/^    static func request(/,/^    }/p' app/Sources/Player/HDRDisplayMode.swift | sed '1d'
+  sed -n '/^    static func reset(in window: UIWindow?)/,/^    }/p' app/Sources/Player/HDRDisplayMode.swift
+  sed -n '/^    \/\/ PRODUCTION/,$p' app/Tests/TVDisplayOwnershipTests.swift
+} > "$preflight_test_dir/display.swift"
+xcrun swiftc -parse-as-library -strict-concurrency=complete -warnings-as-errors \
+  "$preflight_test_dir/display.swift" -o "$preflight_test_dir/display"
+"$preflight_test_dir/display"

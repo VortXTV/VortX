@@ -225,15 +225,25 @@ enum HDRDisplayMode {
     @MainActor
     private static var displayRequestLedger = DVPlaybackPolicy.DisplayRequestLedger()
     @MainActor
-    private static weak var nativeCriteriaManager: AVDisplayManager?
+    private static weak var criteriaManager: AVDisplayManager?
     @MainActor
     private static weak var nativeCriteriaSource: AVDisplayCriteria?
+    // Other renderers, including Aether, own their display changes. Remember the
+    // copy tvOS actually accepted, never the object we passed to its setter.
+    @MainActor
+    private static weak var storedCriteria: AVDisplayCriteria?
+
+    @MainActor
+    private static func ownsCriteria(on manager: AVDisplayManager) -> Bool {
+        guard manager === criteriaManager, let storedCriteria else { return false }
+        return manager.preferredDisplayCriteria === storedCriteria
+    }
 
     /// Cover a switch already in progress when the criteria setter returns. A synchronous
     /// mode-start notification can precede the timer that bounds an absent notification.
     @MainActor
     static var nativeDisplaySwitchSettled: Bool {
-        isSwitchSettled && nativeCriteriaManager?.isDisplayModeSwitchInProgress != true
+        isSwitchSettled && criteriaManager?.isDisplayModeSwitchInProgress != true
     }
 
     /// Apply the exact criteria Apple derived from the native asset. Custom AVPlayer hosts are expected to
@@ -259,9 +269,7 @@ enum HDRDisplayMode {
             }
             return false
         }
-        if nativeCriteriaManager === manager,
-           nativeCriteriaSource === criteria,
-           manager.preferredDisplayCriteria != nil {
+        if nativeCriteriaSource === criteria, ownsCriteria(on: manager) {
             note("native display criteria skipped: same loaded criteria already applied to this manager")
             return true
         }
@@ -273,7 +281,9 @@ enum HDRDisplayMode {
             note("native display criteria failed: display manager rejected the asset-owned criteria")
             return false
         }
-        nativeCriteriaManager = manager
+        displayRequestLedger.reset()
+        criteriaManager = manager
+        storedCriteria = readbackCriteria
         nativeCriteriaSource = criteria
         let epoch = beginNoSwitchWindow(unsettled: true)
         armNoSwitchTimer(epoch: epoch, delay: noSwitchSettleSeconds)
@@ -361,6 +371,9 @@ enum HDRDisplayMode {
         // manager replacements remain eligible.
         let thisRequest = DVPlaybackPolicy.DisplayRequest(
             range: range.rawValue, rate: rate, width: width, height: height)
+        if displayRequestLedger.isApplied(thisRequest, manager: manager), !ownsCriteria(on: manager) {
+            displayRequestLedger.reset()
+        }
         if !displayRequestLedger.begin(thisRequest, manager: manager) {
             note("display switch skipped: already asking for \(range.rawValue) @\(rate)fps \(width)x\(height)")
             return displayRequestLedger.isApplied(thisRequest, manager: manager)
@@ -377,6 +390,9 @@ enum HDRDisplayMode {
             note("display switch failed: display manager rejected preferred criteria")
             return false
         }
+        criteriaManager = manager
+        storedCriteria = readbackCriteria
+        nativeCriteriaSource = nil
         // Close the master-parse race at its earliest point: a switch is now pending but the ModeSwitchStart
         // notification has not necessarily fired yet, so mark unsettled here rather than waiting on Start. The
         // early returns above (no window, SDR reset, Match Dynamic Range OFF, criteria build failure) never
@@ -503,6 +519,8 @@ enum HDRDisplayMode {
     /// Return the TV to its default display mode. Safe to call repeatedly.
     @MainActor
     static func reset(in window: UIWindow?) {
+        // A detached surface can finish retiring after the new window takes over.
+        if let window, let manager = criteriaManager, displayManager(of: window) !== manager { return }
         // Teardown or an SDR request must never leave the master gate closed for the next playback. Cancel any
         // pending no-switch timer and settle the flag up front, ahead of the window/manager guards below that
         // can return early (the player view is often already detached from its window during teardown).
@@ -510,14 +528,15 @@ enum HDRDisplayMode {
         // Clear request memory even when teardown has already detached the window. The ledger is manager-owned,
         // so a replacement manager can never inherit a stale successful or pending request.
         displayRequestLedger.reset()
-        nativeCriteriaManager = nil
+        let manager = criteriaManager
+        let previous = storedCriteria
+        criteriaManager = nil
+        storedCriteria = nil
         nativeCriteriaSource = nil
-        guard let window = window ?? fallbackWindow,
-              let manager = displayManager(of: window) else { return }
-        if manager.preferredDisplayCriteria != nil {
-            manager.preferredDisplayCriteria = nil
-            note("display criteria cleared, back to default mode")
-        }
+        // A late stop must never clear a replacement renderer's HDMI request.
+        guard let manager, let previous, manager.preferredDisplayCriteria === previous else { return }
+        manager.preferredDisplayCriteria = nil
+        note("display criteria cleared, back to default mode")
     }
 
     /// The display manager, only where the runtime actually implements it.

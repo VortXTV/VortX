@@ -78,6 +78,19 @@ private final class MeterSplitItem: AVPlayerItem, @unchecked Sendable {
             if !condition { failures += 1 }
             print(condition ? "PASS" : "FAIL", label)
         }
+        let samples = PlaybackPictureProbe()
+        check(!samples.take(at: 0, ready: false), "a missing picture does not consume the sample")
+        var readyChecks = 0
+        func pictureReady() -> Bool { readyChecks += 1; return true }
+        let times = (0...70).filter { samples.take(at: UInt64($0) * 1_000_000_000, ready: pictureReady()) }
+        check(readyChecks == 5, "display sampling avoids polling player state between readings")
+        check(times == [0, 2, 6, 15, 60] && samples.finished, "display snapshots retire after five readings")
+        check(samples.changed("A") && !samples.changed("A") && samples.changed("B"),
+              "unchanged display snapshots stay quiet")
+        check(PlaybackPictureProbe.fields(metadata: false, current: 1.42, potential: 2.0)
+            == "per_frame_hdr=false edr=1.42 potential_edr=2.00", "display headroom is separate from the item's metadata flag")
+        check(PlaybackPictureProbe.fields(metadata: nil, current: .nan, potential: .infinity)
+            == "per_frame_hdr=unknown edr=unknown potential_edr=unknown", "missing or invalid display readings stay unknown")
         // Use an isolated suite without asking a display to switch modes.
         let key = FrameRateFixture.matchFrameRateKey
         let defaults = FrameRateFixture.UserDefaults.standard

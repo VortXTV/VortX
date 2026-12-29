@@ -705,6 +705,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     }
 
     private var nativeStartupClock = ApplePlaybackStartPolicy.NativeClockProgress()
+    private var pictureProbe: PlaybackPictureProbe?
     var playbackStartEvidence: ApplePlaybackStartPolicy.AVPlayerEvidence {
         .init(requiresVideoFrame: contentIsDolbyVision || isRemuxMounted,
               renderedVideoFrame: hasProducedPlayableVideoFrame,
@@ -5895,6 +5896,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         #endif
         let observedGeneration = itemGeneration
         nativeStartupClock.reset(generation: observedGeneration)
+        pictureProbe = VXProbe.enabled ? PlaybackPictureProbe() : nil
         observations.append(item.observe(\.status, options: [.initial, .new]) { [weak self] observedItem, _ in
             Task { @MainActor in self?.handleStatus(observedItem, loadToken: loadToken) }
         })
@@ -6020,6 +6022,18 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
                     generation: observedGeneration, playerSeconds: time.seconds,
                     transportRunning: self.playbackRequested && self.player.timeControlStatus == .playing,
                     positionSettled: positionSettled)
+                if let probe = self.pictureProbe, positionSettled,
+                   probe.take(at: DispatchTime.now().uptimeNanoseconds, ready: self.playerLayer?.isReadyForDisplay == true) {
+                    let enabled = VXProbe.enabled
+                    if probe.finished || !enabled { self.pictureProbe = nil }
+                    if enabled {
+                        let fields = PlaybackPictureProbe.display(
+                            metadata: item.appliesPerFrameHDRDisplayMetadata, view: self.subtitleOverlay)
+                        if probe.changed(fields) {
+                            VXProbe.log("avplayer", "stage=picture \(fields)")
+                        }
+                    }
+                }
                 self.emit(
                     MPVProperty.timePos,
                     PlayerTimePositionEvent(seconds: position, loadToken: loadToken,

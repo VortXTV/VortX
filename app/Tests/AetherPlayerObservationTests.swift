@@ -264,7 +264,11 @@ struct Sample: Sendable { let time: Double; let settled: Bool }
             engine.sourceVideoFormat = .dolbyVision
             engine.videoFormat = .sdr
             engine.dynamicRangeState = .unconfirmedSent(.dolbyVision)
+            item.appliesPerFrameHDRDisplayMetadata = true
             let pending = player.playbackReadings
+            item.appliesPerFrameHDRDisplayMetadata = false
+            check(pending["perFrameHDR"] as? Bool == true && player.playbackReadings["perFrameHDR"] as? Bool == false,
+                "per-frame HDR metadata tracks the mounted AVPlayer item")
             check(player.videoFormat == "dolbyVision" && player.videoDynamicRange == "unknown"
                 && !player.isDolbyVisionPresented && pending["rangeConfirmed"] as? Bool == false,
                 "an unconfirmed Dolby Vision request is neither confirmed output nor an SDR fallback")
@@ -282,13 +286,15 @@ struct Sample: Sendable { let time: Double; let settled: Bool }
                 && player.sourceVideoFormat == "dolbyVision" && player.playbackReadings["servesMaster"] as? Bool == false,
                 "a Dolby Vision title can fall back to the HDR base layer after the load")
             engine.isSeeking = true
-            check(player.playbackReadings["presentationWidth"] == nil && player.playbackReadings["servesMaster"] == nil,
+            check(player.playbackReadings["presentationWidth"] == nil && player.playbackReadings["servesMaster"] == nil
+                && player.playbackReadings["perFrameHDR"] == nil,
                 "a seek hides the previous item's presentation and playlist")
             engine.isSeeking = false
             engine.videoRoute = "software"
             engine.softwareDisplaySize = CGSize(width: 1280, height: 720)
             check(player.playbackReadings["presentationWidth"] as? Int == 1280
-                && player.playbackReadings["servesMaster"] == nil, "a retiring AVPlayer item cannot replace the software display size")
+                && player.playbackReadings["servesMaster"] == nil
+                && player.playbackReadings["perFrameHDR"] == nil, "a retiring AVPlayer item cannot replace the software display size")
             engine.softwareDisplaySize = nil; engine.videoRoute = "loopback"
             engine.liveTelemetry?.forwardBufferSeconds = 492
             check(player.playbackReadings["contiguousBuffer"] as? Double == 2
@@ -307,7 +313,8 @@ struct Sample: Sendable { let time: Double; let settled: Bool }
                   rates["frameDelay"] as? Double == 0.25, "consumer, source and rendering counters remain distinct")
             engine.currentAVPlayer?.replaceCurrentItem(with: nil)
             check(player.playbackReadings["contiguousBuffer"] == nil && player.playbackReadings["presentationWidth"] == nil
-                && player.playbackReadings["servesMaster"] == nil, "a stale native item publishes no buffer or picture telemetry")
+                && player.playbackReadings["servesMaster"] == nil
+                && player.playbackReadings["perFrameHDR"] == nil, "a stale native item publishes no buffer or picture telemetry")
             engine.currentAVPlayer = nil; engine.currentAVPlayerItem = nil
             engine.videoRoute = "software"
             engine.softwareDisplaySize = CGSize(width: CGFloat.infinity, height: 720)

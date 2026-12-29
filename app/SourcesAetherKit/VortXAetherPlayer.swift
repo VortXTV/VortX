@@ -515,7 +515,10 @@ public final class VortXAetherPlayer {
                 // The SDK exposes which playlist is mounted through this flag, even without subtitles.
                 result["servesMaster"] = engine.nativeSubtitleRenditionsServed
             }
-            if route == "loopback" || route == "remoteBypass" { presentationSize = item.presentationSize }
+            if route == "loopback" || route == "remoteBypass" {
+                presentationSize = item.presentationSize
+                result["perFrameHDR"] = item.appliesPerFrameHDRDisplayMetadata
+            }
             let now = item.currentTime().seconds
             let current = item.loadedTimeRanges.compactMap { value -> ClosedRange<Double>? in
                 let range = value.timeRangeValue

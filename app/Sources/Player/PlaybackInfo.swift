@@ -1,4 +1,76 @@
 import Foundation
+#if os(macOS)
+import AppKit
+#else
+import UIKit
+#if os(tvOS) && !targetEnvironment(simulator)
+import AVKit
+#endif
+#endif
+
+/// Compare the mounted AVPlayerItem and its own screen across Apple renderers.
+/// Headroom describes the OS rendering budget. Panel brightness still requires hardware verification.
+/// Reuse clock callbacks for five readings while the display settles, then retire.
+@MainActor final class PlaybackPictureProbe {
+    private var due: UInt64 = 0
+    private var index = 0
+    private var last: String?
+    private static let delays: [UInt64] = [2, 4, 9, 45]
+    var finished: Bool { index > Self.delays.count }
+
+    func take(at now: UInt64, ready: @autoclosure () -> Bool) -> Bool {
+        guard !finished, now >= due, ready() else { return false }
+        if index < Self.delays.count { due = now &+ Self.delays[index] * 1_000_000_000 }
+        index += 1
+        return true
+    }
+
+    func changed(_ fields: String) -> Bool {
+        guard last != fields else { return false }
+        last = fields
+        return true
+    }
+
+    static func fields(metadata: Bool?, current: CGFloat?, potential: CGFloat?) -> String {
+        func headroom(_ value: CGFloat?) -> String {
+            guard let value, value.isFinite, value > 0 else { return "unknown" }
+            return String(format: "%.2f", locale: Locale(identifier: "en_US_POSIX"), Double(value))
+        }
+        return "per_frame_hdr=\(metadata.map(String.init) ?? "unknown")"
+            + " edr=\(headroom(current)) potential_edr=\(headroom(potential))"
+    }
+
+    #if os(macOS)
+    static func display(metadata: Bool?, view: NSView?) -> String {
+        let screen = view?.window?.screen
+        return fields(metadata: metadata, current: screen?.maximumExtendedDynamicRangeColorComponentValue,
+                      potential: screen?.maximumPotentialExtendedDynamicRangeColorComponentValue)
+    }
+    #else
+    static func display(metadata: Bool?, view: UIView?) -> String {
+        let window = view?.window
+        let screen = window?.windowScene?.screen
+        var result = fields(metadata: metadata, current: screen?.currentEDRHeadroom, potential: screen?.potentialEDRHeadroom)
+        #if compiler(>=6.2)
+        if #available(iOS 26, tvOS 26, *), let view, window != nil {
+            switch view.traitCollection.hdrHeadroomUsageLimit {
+            case .active: result += " headroom_limit=active"
+            case .inactive: result += " headroom_limit=inactive"
+            case .unspecified: result += " headroom_limit=unspecified"
+            @unknown default: result += " headroom_limit=unknown"
+            }
+        }
+        #endif
+        #if os(tvOS) && !targetEnvironment(simulator)
+        if let window, window.responds(to: NSSelectorFromString("avDisplayManager")) {
+            let manager = window.avDisplayManager
+            result += " switching=\(manager.isDisplayModeSwitchInProgress) criteria_set=\(manager.preferredDisplayCriteria != nil)"
+        }
+        #endif
+        return result
+    }
+    #endif
+}
 
 /// Only engine measurements cross into the readout. In particular, never pass through
 /// a track title, URL, file name, device name or unrecognised decoder string.
