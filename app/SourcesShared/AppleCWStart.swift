@@ -49,10 +49,26 @@ struct AppleCWCard: Hashable {
                     options: .regularExpression) == nil
     }
 
-    /// Inspect only declared member names. Never interpret provider tokens as file evidence.
+    /// A signed link can rotate without changing its filename. A declared episode pair must
+    /// still identify this episode. Long e values are expiry timestamps, not episode numbers.
+    private static func permitsCoordinates(_ fields: [URLQueryItem], season: Int?, episode: Int?) -> Bool {
+        let seasons = fields.filter { ["s", "season"].contains($0.name.lowercased()) }
+        guard !seasons.isEmpty else { return true }
+        let episodes = fields.filter {
+            let key = $0.name.lowercased()
+            return key == "episode" || (key == "e" && (Int64($0.value ?? "") ?? -1) <= 999_999)
+        }
+        guard !episodes.isEmpty else { return true }
+        guard seasons.count == 1, episodes.count == 1, let season, let episode,
+              season >= 0, episode > 0 else { return false }
+        return Int(seasons[0].value ?? "") == season && Int(episodes[0].value ?? "") == episode
+    }
+
+    /// Inspect only declared coordinates and member names. Never use provider tokens as file evidence.
     static func permitsMediaLocation(_ url: URL?, season: Int?, episode: Int?, filename: String? = nil) -> Bool {
         guard let url else { return true }
         guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              permitsCoordinates(parts.queryItems ?? [], season: season, episode: episode),
               permitsMedia(url.path, season: season, episode: episode, filename: filename) else { return false }
         for field in parts.queryItems ?? [] where ["filename", "file", "path", "name"].contains(field.name.lowercased()) {
             let value = field.value?.replacingOccurrences(of: "+", with: " ")

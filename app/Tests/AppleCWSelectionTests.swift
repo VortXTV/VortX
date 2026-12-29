@@ -128,6 +128,14 @@ enum AppleCWSelectionTests {
             known.resumeMatch(for: card, target: target, in: replies, profile: viewer, pin: nil, cached: [])?.stream
         }
         check(resumeSource(resume, sameEpisode) == received, "exact episode after advertised language and resolution disappear")
+        for (query, accepted) in [("s=1&e=2", true), ("s=1&e=3", false), ("season=1&episode=3", false),
+                                  ("s=1&e=2&episode=2", false)] {
+            let offer = link("sig=renewed&exp=4102444800&" + query, name: "WEB", file: "Example.S01E02.Collection.mkv")
+            let rotatedGroup = [group(primary, [offer])]
+            let result = known.resumeMatch(for: resume, target: sameEpisode, in: rotatedGroup,
+                                           profile: viewer, pin: nil, cached: [])?.stream
+            check((result == offer) == accepted, "URL coordinates must agree with the remembered release: " + query)
+        }
         let source = SourceOrigin(id: primary, addon: replies[1].addon)
         func fast(_ offer: CoreStream, _ origin: SourceOrigin, target: AppleCWCard.Target? = nil) -> Bool {
             known.immediateResume(for: resume, target: target ?? sameEpisode, in: replies, profile: viewer,

@@ -64,6 +64,18 @@ enum AppleCWStartTests {
             let location = URL(string: "https://example.invalid/stream?" + query)!
             return AppleCWCard.permitsMediaLocation(location, season: 1, episode: 2)
         }
+        for query in ["s=01&e=02", "season=1&episode=2", "Episode=2&S=1&e=4102444800",
+                      "s=signature&e=4102444800", "s=1&e=2&expires=4102444800"] {
+            precondition(acceptsMember(query), query)
+        }
+        for query in ["s=1&e=3", "s=0&episode=2", "s=1&e=2&E=2", "s=1&season=1&e=2", "season=1&e=2&episode=3",
+                      "season=1&episode=bad", "s=1&e=0", "season=bad&episode=2", "season=1&episode=3&e=4102444800"] {
+            precondition(!acceptsMember(query), query)
+        }
+        for query in ["s=1&e=2", "Season=1&Episode=2"] {
+            let movie = URL(string: "https://example.invalid/stream?" + query)!
+            precondition(!AppleCWCard.permitsMediaLocation(movie, season: nil, episode: nil))
+        }
         precondition(!acceptsMember("filename=Seaside.S01E03.mkv"))
         precondition(!acceptsMember("File=S01E02.mkv&file=S01E03.mkv"))
         precondition(!acceptsMember("path=Season+2%2FEpisode+2.mp4"))
