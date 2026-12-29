@@ -786,11 +786,20 @@ struct StreamFramer: Sendable {
     private(set) var isComplete = false
 
     init(method: String, limits: PinnedHTTPClient.Limits) { self.method = method; self.limits = limits }
-    var bufferedByteCount: Int { pending.count }
+    var bufferedRange: Range<Int> { pending.indices }
 
     mutating func consume(_ bytes: Data, endOfStream: Bool) throws -> [Event] {
         guard !isComplete else { return [] }
-        pending.append(bytes)
+        if pending.isEmpty && bytes.startIndex == 0 { pending = bytes }
+        else { pending.append(bytes) }
+        // Data.removeFirst advances a slice without releasing the consumed prefix.
+        // Between reads retain only an unfinished header or chunk delimiter, never
+        // the preceding video. Rebase once per read, not once per HTTP chunk.
+        defer {
+            if pending.startIndex != 0 {
+                pending = pending.isEmpty ? Data() : pending.subdata(in: pending.indices)
+            }
+        }
         var events: [Event] = []
         if head == nil {
             guard let parsed = try PinnedHTTPClient.decodeHead(pending, limits: limits) else {
