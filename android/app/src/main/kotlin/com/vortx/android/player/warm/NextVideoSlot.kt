@@ -72,7 +72,8 @@ internal class NextVideoSlot(
                             throw java.io.IOException("Preparation unavailable")
                         reads.checkCurrent()
                     }
-                    val video = NextVideoBuffer.load(reads, selected.url, expectedSize)
+                    val video = NextVideoBuffer.load(reads, selected.url, expectedSize,
+                        context = selected.playbackContext?.takeIf { it.videoId == episode })
                     reads.checkCurrent()
                     if (!canRequest() || held?.confirms(video) == false) throw java.io.IOException("Preparation expired")
                     reads.pendingAccess = null

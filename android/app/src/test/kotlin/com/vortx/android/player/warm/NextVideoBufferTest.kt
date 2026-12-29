@@ -1,5 +1,6 @@
 package com.vortx.android.player.warm
 
+import com.vortx.android.model.PlaybackContext
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
@@ -274,6 +275,36 @@ class NextVideoBufferTest {
         assertFalse(usable("X-Goog-Expires=600"))
         assertTrue(usable("X-Goog-Date=20260101T080000Z&X-Goog-Expires=600"))
         assertTrue(usable("token=opaque"))
+        assertTrue(usable("e=1750000121"))
+        assertFalse(usable("e=1750000120"))
+        assertFalse(usable("e=1750000120000"))
+    }
+
+    @Test fun theInitialRequestAndEveryRedirectMustNameTheSelectedEpisode() {
+        val target = PlaybackContext(PlaybackContext.Owner("viewer", true), "show", "second", "series", 1, 2,
+            "Show", null, PlaybackContext.Provenance(null, null, false, null, null))
+        val now = 1_750_000_000_000L
+        fun buffered(query: String, source: String = EpisodeOrigin.link, context: PlaybackContext? = target,
+                     origin: EpisodeOrigin = EpisodeOrigin()): NextVideoBuffer {
+            origin.redirect = "https://media.example/file?$query"
+            return NextVideoBuffer.load(origin.connection(), source, origin.data.size.toLong(), 32, 12, context)
+        }
+        assertTrue(buffered("s=1&e=2").canContinue(now))
+        assertTrue(buffered("season=01&episode=02&e=1750000121", EpisodeOrigin.link + "&s=1&e=2").canContinue(now))
+        assertFalse(buffered("s=1&e=2&expires=1750000120").canContinue(now))
+        assertFalse(buffered("s=1&e=2&X-Amz-Expires=120").canContinue(now))
+        assertFalse(buffered("season=1&episode=2&e=1750000120").canContinue(now))
+        val denied = EpisodeOrigin()
+        assertThrows(IOException::class.java) { buffered("token=opaque", EpisodeOrigin.link + "&s=1&e=3", origin = denied) }
+        assertTrue(denied.requests.isEmpty())
+        for (conflict in listOf("s=1&e=3", "season=1&episode=3", "s=1&e=2&episode=2", "s=1", "s=1&e=two")) {
+            val origin = EpisodeOrigin()
+            assertThrows(IOException::class.java) { buffered(conflict, origin = origin) }
+            assertEquals(1, origin.requests.size)
+        }
+        assertThrows(IOException::class.java) { buffered("s=1&e=2", context = null) }
+        assertThrows(IOException::class.java) { buffered("s=1&e=2", context = target.copy(type = "movie")) }
+        assertThrows(IOException::class.java) { buffered("s=1&e=2", context = target.copy(hasExplicitSeason = false)) }
     }
 
     @Test fun resolverIsRecheckedAfterConnectingAndOnlySentOnce() {

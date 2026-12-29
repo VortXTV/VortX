@@ -294,4 +294,35 @@ class ContinueWatchingStartTest {
         assertFalse(continueWatchingPositionMatches(555L, 123L))
         assertFalse(continueWatchingPositionMatches(0L, 123L))
     }
+    @Test fun episodeSelectorsAgreeBeforeChoosingAReleaseAndAfterResolution() {
+        val target = ContinueWatchingStart(second, 2000L)
+        val film = ContinueWatchingStart(null, 2000L)
+        fun row(query: String) = StreamSource("stream", "First", "Show S01E02 1080p",
+            url = "https://cdn.invalid/show.S01E02.mkv?$query")
+        fun admitted(query: String, expected: Boolean) {
+            val source = row(query)
+            assertEquals(query, expected, continueWatchingSources(source, null, emptyList(), 1080, second,
+                requireRemembered = true).isNotEmpty())
+            assertEquals(query, expected, target.acceptsPlayback(Playable(requireNotNull(source.url), "Show"),
+                "title", "viewer", 1080))
+        }
+        for (query in listOf("s=1&e=2", "season=01&E=02", "episode=2&s=1&token=opaque",
+            "%73=1&%65=2", "season=1&episode=2&e=4102444800", "s=1&e=2&expires=4102444800")) {
+            admitted(query, true)
+            val movie = row(query).copy(title = "Movie", url = "https://cdn.invalid/movie.mp4?$query")
+            assertTrue(query, continueWatchingSources(movie, null, emptyList(), 1080, requireRemembered = true).isEmpty())
+            assertFalse(query, film.acceptsPlayback(Playable(requireNotNull(movie.url), "Movie"), "title", "viewer", 1080))
+        }
+        for (query in listOf("s=1&e=3", "season=1&episode=3", "season=1", "episode=2", "e=2", "s=1&e=0",
+            "s=1&season=1&e=2", "s=1&e=2&episode=2", "s=1&E=2&e=3", "s=1&e=2&e=4102444800",
+            "s=1&e=4102444800", "s=1&episode=two", "s=-1&e=2", "s=1.0&e=2", "S=1&%65pisode=+2",
+            "s=1&e=2%26e%3D3", "season=1&episode=2&exp=1", "s=1&e=2&X-Goog-Expires=600",
+            "s=1&e=2&filename=Show.S01E03.mkv", "season=1&episode=2&e=1700000000")) admitted(query, false)
+        assertFalse(target.acceptsPlayback(Playable("https://cdn.invalid/Show.S01E02.mkv", "Show",
+            transportUrl = "https://cdn.invalid/redirect?season=1&episode=3"), "title", "viewer", 1080))
+        admitted("e=4102444800", true)
+        admitted("e=1700000000", false)
+        assertTrue(film.acceptsPlayback(Playable("https://cdn.invalid/movie.mp4?e=4102444800", "Movie"), "title", "viewer", 1080))
+    }
+
 }

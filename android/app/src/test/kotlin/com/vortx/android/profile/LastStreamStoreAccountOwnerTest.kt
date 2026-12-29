@@ -150,6 +150,30 @@ class LastStreamStoreAccountOwnerTest {
         assertNull(currentRememberedSource(listOf(shown), saved, profile, listOf(group(listOf(fresh, duplicate)))))
         assertNull(currentRememberedSource(emptyList(), saved, profile, listOf(shown)))
         assertNull(currentRememberedSource(listOf(shown, shown), saved, profile))
+        val numberedLink = "$signed&s=1&e=2"
+        val numbered = old.copy(id = numberedLink, url = numberedLink)
+        store().saveReady("tt0001", MediaType.SERIES, movie.copy(url = numberedLink), numbered,
+            null, null, "numbered", listOf(group(listOf(numbered))))
+        LastStreamStore.resetOwnerForTest()
+        LastStreamStore.activateAccount("account-a")
+        val held = requireNotNull(store().load("tt0001", MediaType.SERIES))
+        fun rotated(query: String): StreamSource? {
+            val row = fresh.copy(url = "$link&$query")
+            return currentRememberedSource(listOf(group(listOf(row))), held, profile)
+        }
+        assertTrue(rotated("s=1&e=2") != null)
+        assertTrue(rotated("episode=02&Season=1") != null)
+        // The previous build saved this fixture with the short e excluded from the signed-link digest.
+        val original = held.copy(fileKey = "d3feaca5428e63bc6ea336b16681afd89e7346a40002873629b76dc3371ce5a8")
+        val replacement = fresh.copy(url = "$link&s=1&e=2")
+        assertTrue(original.sameFile(replacement))
+        assertFalse(original.sameFile(replacement.copy(url = "$link&s=1&e=3")))
+        assertFalse(original.sameFile(replacement.copy(videoSize = 1L)))
+        assertFalse(original.copy(mediaRef = null).sameFile(replacement))
+        assertFalse(original.copy(mediaType = MediaType.MOVIE).sameFile(replacement))
+        for (query in listOf("s=1&e=3", "s=1&episode=3", "s=1&e=2&e=3", "s=1&e=2&file=other", "s=1"))
+            assertNull(query, rotated(query))
+        assertFalse(prefs.all.toString().contains("fixture-"))
         present(old.copy(videoHash = null, videoSize = null))
         val weak = requireNotNull(store().load("tt0001", MediaType.SERIES))
         assertNull(currentRememberedSource(listOf(shown), weak, profile))
@@ -178,6 +202,9 @@ class LastStreamStoreAccountOwnerTest {
             movie.copy(headers = mapOf("Authorization" to "fixture-mount")), old, groups(old), profile))
         assertNull(store().directRetryHint("title", MediaType.MOVIE,
             movie.copy(communityJsTransport = true), old, groups(old), profile))
+        val numbered = old.copy(url = "$url&s=1&e=2")
+        assertNull(store().directRetryHint("title", MediaType.MOVIE, movie.copy(url = requireNotNull(numbered.url)),
+            numbered, groups(numbered), profile))
         val fresh = old.copy(id = "new", url = "https://media.invalid/file?sig=fixture-new",
             nativePlaybackToken = "fixture-next")
         val expired = fresh.copy(url = "https://media.invalid/file?exp=1")

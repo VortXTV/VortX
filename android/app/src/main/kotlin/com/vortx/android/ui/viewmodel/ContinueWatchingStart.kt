@@ -12,6 +12,7 @@ import com.vortx.android.model.MetaItem
 import com.vortx.android.model.StreamSource
 import com.vortx.android.model.Playable
 import com.vortx.android.player.warm.NextVideoBuffer
+import com.vortx.android.player.warm.episodeQuery
 import com.vortx.android.sources.CanonicalContentIdentity
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import kotlin.math.roundToLong
@@ -116,7 +117,9 @@ internal fun StreamSource.currentContinueLink(): Boolean =
 
 private fun Episode?.acceptsLink(url: String?, floor: Int?): Boolean {
     val link = url?.toHttpUrlOrNull() ?: return true // Non-HTTP sources are owned by their resolver.
-    if (NextVideoBuffer.expiresAt(link)?.let { it <= System.currentTimeMillis() } == true) return false
+    val target = this?.takeIf { it.hasExplicitSeason && it.hasExplicitEpisode }
+    if (!link.episodeQuery().agreesWith(target?.season, target?.episode) ||
+        NextVideoBuffer.expiresAt(link)?.let { it <= System.currentTimeMillis() } == true) return false
     if (!acceptsLabel(link.pathSegments.joinToString("/"), floor)) return false
     // Check every decoded filename, including repeated fields. Opaque parameters are not media labels.
     for (index in 0 until link.querySize) {
@@ -128,7 +131,8 @@ private fun Episode?.acceptsLink(url: String?, floor: Int?): Boolean {
 
 internal fun ContinueWatchingStart.acceptsPlayback(playable: Playable, id: String, profile: String, floor: Int?): Boolean {
     if (playable.isTorrent || playable.isLive || playable.isTrailer || playable.privateSession != null ||
-        !episode.acceptsLink(playable.url, floor) || !episode.acceptsLabel(playable.title, floor)) return false
+        !episode.acceptsLink(playable.url, floor) || !episode.acceptsLink(playable.transportUrl, floor) ||
+        !episode.acceptsLabel(playable.title, floor)) return false
     val video = episode?.id ?: id
     if (playable.watchPartyVideoId?.let { it != video } == true) return false
     val context = playable.playbackContext ?: return true

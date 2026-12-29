@@ -2,6 +2,7 @@ package com.vortx.android.player.warm
 
 import com.vortx.android.engine.DeadlinePublicDns
 import com.vortx.android.engine.PublicAddressPolicy
+import com.vortx.android.model.PlaybackContext
 import okhttp3.Call
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -247,10 +248,13 @@ internal class NextVideoBuffer private constructor(
         }
 
         internal fun expiresAt(url: HttpUrl): Long? {
+            if (url.querySize == 0) return null
+            if (url.episodeQuery() == EpisodeLinkQuery.Invalid) return 0L
             val fields = (0 until url.querySize).map { url.queryParameterName(it).lowercase() to url.queryParameterValue(it) }
             return fields.mapNotNull { (key, value) ->
                 when (key) {
                     "expires", "expire", "expiry", "exp", "e" -> {
+                        if (key == "e" && !EpisodeLinkQuery.isEpoch(value)) return@mapNotNull null
                         val raw = value?.toLongOrNull()?.takeIf { it > 0 } ?: return 0L
                         if (raw > 10_000_000_000L) raw else raw * 1000
                     }
@@ -310,12 +314,14 @@ internal class NextVideoBuffer private constructor(
         }
 
         fun load(requests: NextVideoRequests, source: String, expectedSize: Long?,
-                 headBytes: Int = HEAD, tailBytes: Int = TAIL): NextVideoBuffer {
+                 headBytes: Int = HEAD, tailBytes: Int = TAIL, context: PlaybackContext? = null): NextVideoBuffer {
             if (headBytes !in 16..HEAD || tailBytes !in 1..TAIL) refused()
             var url = source.requireBoundedURL().toHttpUrlOrNull() ?: refused()
             val seen = mutableSetOf<HttpUrl>()
             val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30)
             while (seen.size <= 3 && seen.add(url)) {
+                // A redirect cannot retarget a verified add-on row to another episode.
+                if (!url.episodeQuery().agreesWith(context)) refused()
                 val opening = requests.fetch(url, 0, headBytes.toLong(), null, deadline) { response ->
                     if (response.code in listOf(301, 302, 303, 307, 308)) {
                         val location = response.field("Location")?.requireBoundedURL() ?: refused()

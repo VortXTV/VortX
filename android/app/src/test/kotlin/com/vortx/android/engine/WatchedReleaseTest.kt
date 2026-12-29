@@ -2,6 +2,7 @@ package com.vortx.android.engine
 
 import com.vortx.android.model.Episode
 import com.vortx.android.model.Playable
+import com.vortx.android.model.PlaybackContext
 import com.vortx.android.model.SourceInstallation
 import com.vortx.android.usenet.UsenetReleaseMemory
 import com.vortx.android.model.StreamGroup
@@ -199,4 +200,38 @@ class WatchedReleaseTest {
         assertTrue(ranked(listOf(group.copy(streams = listOf(next, next.copy(id = "other", url = "https://cdn.invalid/other",
             nativePlaybackToken = "unknown-cut"))))).isEmpty())
     }
+    @Test fun aQueryCanVetoButNeverSelectASuccessor() {
+        fun row(query: String) = next.copy(url = "https://cdn.invalid/Show.S01E02.mkv?$query")
+        fun accepts(vararg rows: StreamSource) = ranked(listOf(group.copy(streams = rows.toList()))).isNotEmpty()
+        for (query in listOf("s=1&e=2", "Season=1&episode=02", "season=1&episode=2&e=4102444800"))
+            assertTrue(query, accepts(row(query)))
+        for (query in listOf("s=1&e=3", "season=1&episode=3", "season=1", "episode=2", "e=2", "S=1&s=1&e=2",
+            "s=1&e=2&episode=2", "s=1&e=2&exp=1", "e=1700000000", "s=1&e=2&X-Amz-Expires=60"))
+            assertFalse(query, accepts(row(query)))
+        assertFalse(accepts(row("s=1&e=2"), row("s=1&e=3").copy(nativePlaybackToken = "other")))
+    }
+
+    @Test fun sameFileRefreshKeepsTheMountedEpisodeAndChecksTheResolvedLink() {
+        val context = PlaybackContext(PlaybackContext.Owner("viewer", true), "show", "1", "series", 1, 1,
+            "Show", null, PlaybackContext.Provenance(null, null, false, null, null))
+        val old = watched.copy(url = watched.url + "?s=1&e=1&exp=1", videoHash = "12345678abcdef12", videoSize = 300L)
+        val mounted = Playable(requireNotNull(old.url), "Show", watchPartyVideoId = "1", playbackContext = context)
+        val held = requireNotNull(WatchedRelease.capture(old, mounted, 1080, "en", 2L))
+        fun check(query: String, allowed: Boolean) {
+            val fresh = old.copy(url = "https://cdn.invalid/file?$query", nativePlaybackToken = "fresh")
+            val rows = held.eligible(listOf(group.copy(streams = listOf(fresh))), null, 2L, UsenetReleaseMemory.Snapshot.EMPTY) { false }
+            assertEquals(query, allowed, rows.isNotEmpty())
+            assertEquals(query, allowed, held.permits(mounted.copy(url = requireNotNull(fresh.url))))
+        }
+        check("season=1&episode=1&e=4102444800", true)
+        check("s=1&e=1&sig=renewed", true)
+        check("s=1&e=2", false)
+        check("s=1&e=1&expires=1", false)
+        check("season=1&episode=1&episode=1", false)
+        assertFalse(held.permits(mounted.copy(url = "https://cdn.invalid/file?s=1&e=1",
+            playbackContext = context.copy(type = "movie"))))
+        assertFalse(held.permits(mounted.copy(url = "https://cdn.invalid/file?s=1&e=1",
+            transportUrl = "https://cdn.invalid/other?s=1&e=2")))
+    }
+
 }

@@ -342,4 +342,14 @@ class ColdEpisodeAdvanceTest {
             frame.copy(audioTracks = listOf(selected.copy(fileAudio = false))), frame.copy(audioTracks = listOf(selected.copy(lang = "fra"))),
             frame.copy(audioTracks = listOf(selected, selected.copy(id = 2))))) assertFalse(bad.confirmedEpisodeEnglish(video, video))
     }
+    @Test fun aRotatedDirectFileCanNameOnlyItsOwnEpisodeWithoutOpeningArbitrarySelectors() {
+        val nextLink = candidate.copy(url = candidate.url + "?s=1&e=2&token=renewed&exp=4102444800")
+        val seen = watched.copy(url = watched.url + "?season=1&episode=1&sig=prior&expires=1")
+        assertEquals(listOf(nextLink), fresh(nextLink, source = seen))
+        assertTrue(fresh(nextLink, source = seen.copy(url = watched.url + "?s=1&e=2")).isEmpty())
+        for (query in listOf("season=1&episode=3", "s=1&e=2&e=2", "s=1&e=2&file=episode2", "s=1&e=2&expiry=1",
+            "s=1&e=2&source=other", "s=1&e=2&token=a&Token=b", "s=1&e=2&token=a%26source%3Dother"))
+            assertTrue(query, fresh(candidate.copy(url = candidate.url + "?" + query)).isEmpty())
+    }
+
 }
