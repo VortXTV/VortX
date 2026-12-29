@@ -13,6 +13,7 @@ internal class TrailerPictureProgress(private val preview: Boolean) {
     private var startedAt = 0L
     private var movedAt: Long? = null
     private var movedClock = 0L
+    private var waitingForBuffer = false
     private var attempted = false
     private var finished = false
     var resumeMs = 0L
@@ -54,15 +55,18 @@ internal class TrailerPictureProgress(private val preview: Boolean) {
         if (!buffering && picture != null && previousPicture != null && picture > previousPicture &&
             clockMs > previousClock && picturePositionMs > 0) {
             movedAt = nowMs
+            waitingForBuffer = false
             movedClock = clockMs
             resumeMs = picturePositionMs
             return Action.MOVING
         }
         val moved = movedAt
         if (preview) {
-            // Brief cache waits can recover. Repeated waits never extend the original deadline.
+            // The ready callback can precede the first moving picture after a cache wait.
+            // Keep its original deadline until a frame advances, even if the counter disappears.
+            if (buffering) waitingForBuffer = true
             if (moved == null && nowMs - startedAt < 15_000L) return Action.WAIT
-            if (moved != null && nowMs - moved < (if (buffering) 6_000L else 2_000L)) return Action.WAIT
+            if (moved != null && nowMs - moved < (if (waitingForBuffer) 6_000L else 2_000L)) return Action.WAIT
         } else {
             if (moved == null && !attempted) return Action.WAIT
             if (nowMs - (moved ?: startedAt) < 6_000L || clockMs - movedClock < 3_000L) return Action.WAIT

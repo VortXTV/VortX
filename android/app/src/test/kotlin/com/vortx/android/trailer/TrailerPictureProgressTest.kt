@@ -33,6 +33,18 @@ class TrailerPictureProgressTest {
         assertEquals(Action.STOP, p.sample(12_000, 1_300, 12, buffering = true))
     }
 
+    @Test fun temporaryCounterLossDoesNotKillThePreviewWhenTheDecoderResumes() {
+        val p = TrailerPictureProgress(preview = true)
+        p.sample(0, 0, 4)
+        assertEquals(Action.MOVING, p.sample(500, 500, 12))
+        for (i in 2L..8L) assertEquals(Action.WAIT, p.sample(i * 500, 500, null, buffering = true))
+        assertEquals(Action.WAIT, p.sample(4_500, 500, 12))
+        assertEquals(Action.MOVING, p.sample(5_000, 820, 19))
+        // The next ordinary frozen picture still gets the short deadline.
+        assertEquals(Action.WAIT, p.sample(6_000, 1_820, 19))
+        assertEquals(Action.STOP, p.sample(7_000, 2_820, 19))
+    }
+
     @Test fun oneManualRetryReturnsToTheLastMovingPictureAndASecondFailureStops() {
         val p = TrailerPictureProgress(preview = false)
         p.sample(0, 59_000, 101)
