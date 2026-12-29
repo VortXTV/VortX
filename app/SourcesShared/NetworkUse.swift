@@ -1,10 +1,20 @@
-/// This device's optional network work only. Never use this to rank or start a stream.
+import Foundation
+
+/// This device's explicit automatic-trailer preference. Network cost is informational for everything else.
 struct NetworkUse: Equatable, Sendable {
+    static let settingKey = "vortx.networkUse.v1"
+
     enum Mode: String, CaseIterable, Sendable {
         case usual, metered, always
 
         init(stored: String?) {
             self = stored.flatMap(Self.init(rawValue:)) ?? .usual
+        }
+
+        static func deviceChoice(in defaults: UserDefaults, domain: String?) -> Self {
+            guard let domain else { return .usual }
+            // Ignore registration and global defaults. Only a saved choice in this app counts.
+            return Mode(stored: defaults.persistentDomain(forName: domain)?[NetworkUse.settingKey] as? String)
         }
     }
 
@@ -22,7 +32,7 @@ struct NetworkUse: Equatable, Sendable {
     var mode: Mode
     var cost: Cost = .unknown
 
-    var saving: Bool {
+    var pausesAutomaticTrailers: Bool {
         mode == .always || (mode == .metered && cost != .unmetered)
     }
 }

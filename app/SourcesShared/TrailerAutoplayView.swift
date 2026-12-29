@@ -64,7 +64,7 @@ struct TrailerAutoplayView: View {
     }
 
     private var request: Request? {
-        guard appeared, onScreen, isEnabled, !covered, !network.networkUse.saving,
+        guard appeared, onScreen, isEnabled, !covered, !network.networkUse.pausesAutomaticTrailers,
               scenePhase == .active, routeVisible, !ambientShowing,
               !playbackGate.playerActive, !LiveTypes.contains(type),
               let owner, owner.stillOwnsCurrentContext(core: .shared), stillFocused(),
@@ -147,7 +147,7 @@ struct TrailerAutoplayView: View {
         if !onScreen { return "offscreen" }
         if !isEnabled || covered || !routeVisible || ambientShowing || scenePhase != .active { return "covered" }
         if playbackGate.playerActive { return "player" }
-        if network.networkUse.saving { return "data-saving" }
+        if network.networkUse.pausesAutomaticTrailers { return "data-saving mode=\(network.networkUse.mode.rawValue) cost=\(network.networkUse.cost)" }
         if !stillFocused() { return "focus" }
         if accountGeneration != account.credentialBoundaryGeneration ||
             owner?.stillOwnsCurrentContext(core: .shared) != true { return "owner" }
@@ -180,7 +180,7 @@ struct TrailerAutoplayView: View {
         }
 
         private func isCurrent() -> Bool {
-            !ConnectivityMonitor.shared.networkUse.saving && stillFocused() && request.owner.stillOwnsCurrentContext(core: .shared)
+            !ConnectivityMonitor.shared.networkUse.pausesAutomaticTrailers && stillFocused() && request.owner.stillOwnsCurrentContext(core: .shared)
                 && PosterTrailerSession.permitted(.shared)
         }
 

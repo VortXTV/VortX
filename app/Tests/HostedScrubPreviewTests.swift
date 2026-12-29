@@ -129,7 +129,12 @@ enum HostedScrubPreviewTests {
         precondition(show.parse(Data(repeating: 0x20, count: TrickplayDownloadBudget.indexBytes + 1)) == nil)
 
         let manifest = Data(vtt.utf8)
-        for shift in [0.001, -0.001, 0.5, -0.5] {
+        for shift in [0.001, -0.001, 0.5, -0.5, 2, -2, 2.49, -2.49] {
+            let rounded = make(video: "tt1234567:1:2", type: "series", season: 1, episode: 2, duration: 60 + shift)!
+            let original = rounded.parse(manifest)
+            precondition(original?.cues.last?.end == 60, "Reuse the exact edition within two rounded seconds without retiming")
+        }
+        for shift in [-3.0, 3, 2.5, -2.51, 40] {
             let otherTimeline = make(video: "tt1234567:1:2", type: "series", season: 1, episode: 2,
                                      duration: 60 + shift)!
             precondition(otherTimeline.parse(manifest) == nil, "A matching edition cannot authorize another timeline")
@@ -231,6 +236,8 @@ enum HostedScrubPreviewTests {
                      "httpCookieStorage = nil", "httpShouldHandleCookies = false", "body.append(byte)"] {
             precondition(client.contains(gate))
         }
+        precondition(!client.contains("allowsExpensiveNetworkAccess = false")
+                     && !client.contains("allowsConstrainedNetworkAccess = false"))
         precondition(!client.contains("VXProbe") && !client.contains("Authorization"))
         let store = try read("SourcesShared/ScrubThumbnails.swift")
         for gate in ["playableURL(isEpisode: isEpisode)?.absoluteString == mountedURL.absoluteString",

@@ -54,12 +54,12 @@ struct NetworkUseSettings: View {
             #endif
             VStack(alignment: .leading, spacing: Theme.Space.xs) {
                 Text(connection).bold()
-                if network.networkUse.saving {
-                    Text("Automatic previews and next episode preloading are paused.")
+                if network.networkUse.pausesAutomaticTrailers {
+                    Text("Save data has paused automatic trailers. You can still play trailers manually.")
                 } else {
-                    Text("Usual preview and preload settings apply.")
+                    Text("Automatic trailers follow your autoplay setting.")
                 }
-                Text("Metered includes mobile, Low Data Mode, offline and unknown connections. This choice stays on this device. Playback quality, downloads and manual choices stay the same.")
+                Text("Metered pauses automatic trailers on mobile, limited or unknown connections. This setting only affects this device. Seek previews and next episode preloading stay available.")
             }
             #if os(tvOS)
             .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)

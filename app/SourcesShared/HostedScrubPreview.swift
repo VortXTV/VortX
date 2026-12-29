@@ -131,7 +131,9 @@ struct HostedScrubPreview: Equatable, Sendable {
         guard columns <= count, let cues = TrickplayTimeline.parseVTT(
             text, frameCount: count, cols: columns, tileW: tileWidth, tileH: tileHeight
         ), cues.first?.start == 0, let last = cues.last,
-           let measured = TrickplayTimeline.milliseconds(duration), TrickplayTimeline.milliseconds(last.end) == measured,
+           // File identity and the complete contiguous grid must already match.
+           // Different decoders can round the final timestamp differently.
+           abs(duration.rounded() - last.end.rounded()) <= 2,
            zip(cues, cues.dropFirst()).allSatisfy({ pair in pair.0.end == pair.1.start }) else { return nil }
         let index = Index(cues: cues, columns: columns, tileWidth: tileWidth, tileHeight: tileHeight,
                           jpegSHA256: jpegSHA256)
@@ -208,8 +210,6 @@ struct HostedScrubPreview: Equatable, Sendable {
         config.urlCredentialStorage = nil
         config.httpCookieStorage = nil
         config.httpShouldSetCookies = false
-        config.allowsConstrainedNetworkAccess = false
-        config.allowsExpensiveNetworkAccess = false
         config.timeoutIntervalForResource = 6
         let session = URLSession(configuration: config, delegate: NoRedirects(), delegateQueue: nil)
         defer { session.invalidateAndCancel() }
