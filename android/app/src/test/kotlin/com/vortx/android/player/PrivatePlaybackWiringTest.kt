@@ -71,9 +71,11 @@ class PrivatePlaybackWiringTest {
     @Test fun privatePlaybackNeverBindsAndOnlyConfirmedVideoSurfaceFramesMayBeSaved() {
         val host = source("player/PlaybackPicture")
         val admitted = host.indexOf("!before.matches(after)")
-        val bind = host.indexOf("it.attach(playable, duration)")
+        val timeline = host.indexOf("val anchor = previous.follow(key, engine, prefs, load, duration)")
+        val bind = host.indexOf("it.attach(playable, anchor.durationMs)")
         val gate = host.indexOf("if (privateSession || viewer == null")
-        assertTrue(gate >= 0 && bind > gate && bind < admitted && admitted < host.indexOf("session.recordFrame("))
+        assertTrue(gate >= 0 && gate < timeline && timeline < bind && bind < admitted &&
+            admitted < host.indexOf("session.recordFrame("))
         assertTrue("state.durationMs <= 0 || isJunkPlayerDuration" in host.substringBefore("it.attach("))
         assertTrue("shield.permitsCommunity" in host.substringBefore("session.beginCommunityPreview("))
         assertTrue("engine.permitsStoredPreview(load)" in host)

@@ -6,6 +6,8 @@
     <string name="player_gesture_volume">Громкость</string>
     <string name="player_gesture_seconds">%1$s%2$d с</string>
     <string name="player_close_back">Назад</string>
+    <string name="player_match_frame_rate">Подстраивать частоту обновления</string>
+    <string name="player_match_frame_rate_detail">Если устройство поддерживает эту функцию, частота обновления экрана будет подстраиваться под частоту кадров видео.</string>
     <string name="player_code_description">QR-код для %1$s</string>
     <string name="player_code_failed">Не удалось создать код для этой ссылки.</string>
     <string name="player_skip_intro">Пропустить заставку</string>
