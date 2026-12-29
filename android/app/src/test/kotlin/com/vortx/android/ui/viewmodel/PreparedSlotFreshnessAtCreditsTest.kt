@@ -64,8 +64,14 @@ class PreparedSlotFreshnessAtCreditsTest {
         var pauseLeft = 0L
         var paused = false
         while (position < durationMs) {
+            if (pauseLeft > 0L) {
+                // A sleeping device emits no progress ticks.
+                advanceTimeBy(pauseLeft)
+                runCurrent()
+                pauseLeft = 0L
+            }
             slot.retireExpiringSelection(EPISODE, position, durationMs)
-            if (policy.isReady(target) && !slot.hasReady(EPISODE)) policy.warmFailed(target)
+            if (policy.isReady(target) && !slot.hasReady(EPISODE)) policy.warmFailed(target, testScheduler.currentTime)
             policy.evaluate(target, position, durationMs, testScheduler.currentTime, attemptTimeoutMs)?.let { attempt ->
                 launch {
                     val ok = slot.prepare(slot.begin(Unit), EPISODE, TimedPreparation(preparationMs),
@@ -82,14 +88,29 @@ class PreparedSlotFreshnessAtCreditsTest {
                 paused = true
                 pauseLeft = pauseMs
             }
-            if (pauseLeft > 0L) pauseLeft -= TICK_MS else position += TICK_MS
+            if (pauseLeft == 0L) position += TICK_MS
         }
         val freshAtEnd = slot.hasReady(EPISODE)
         advanceTimeBy(UP_NEXT_COUNTDOWN_MS)
         runCurrent()
         val afterCountdown = freshAtEnd && slot.hasReady(EPISODE)
-        val reopened = policy.isReady(target) && !afterCountdown && policy.warmFailed(target)
+        val reopened = policy.isReady(target) && !afterCountdown && policy.warmFailed(target, testScheduler.currentTime)
         return Outcome(readyAtRemaining, freshAtEnd, afterCountdown, reopened)
+    }
+
+    @Test
+    fun suspendedDeviceDoesNotGrantExtraLifetimeToAnOldLink() = runTest {
+        var elapsed = 500L
+        val slot = PreparedEpisodeSlot<Unit>({ true }, nowMs = { 0L }, selectionNowMs = { elapsed })
+        val ticket = slot.begin(Unit)
+        assertTrue(slot.prepare(ticket, EPISODE, TimedPreparation(0L), { it.first().streams.first() }))
+        elapsed += PreparedEpisodeSlot.FRESHNESS_MS - 1
+        assertTrue(slot.hasReady(EPISODE))
+        assertTrue(slot.peekSettled(EPISODE, 1L) == null)
+        elapsed++
+        assertFalse(slot.hasReady(EPISODE))
+        assertFalse(slot.accepts(ticket))
+        assertTrue(slot.claim(EPISODE) == null)
     }
 
     @Test
@@ -148,12 +169,13 @@ class PreparedSlotFreshnessAtCreditsTest {
     }
 
     @Test
-    fun aLongPauseNeverExtendsTheLeaseOrCreatesAnUnboundedRetry() = runTest {
+    fun aLongPauseAfterTheSixMinuteRefreshReplacesTheExpiredLeaseOnceOnResume() = runTest {
         val outcome = replay(durationMs = HOUR_MS, pauseAtRemainingMs = 40_000L, pauseMs = 1_900_000L)
-        assertFalse(outcome.freshAtEnd)
-        assertFalse(outcome.freshAfterUpNextCountdown)
+        assertTrue("a stale six-minute replacement should be renewed on resume: $outcome", outcome.freshAtEnd)
+        assertTrue(outcome.freshAfterUpNextCountdown)
         assertFalse(outcome.reopenedAfterEnd)
-        assertEquals(2, outcome.readyAtRemainingMs.size)
+        assertEquals(3, outcome.readyAtRemainingMs.size)
+        assertTrue(outcome.readyAtRemainingMs.last() in 30_000L..40_000L)
     }
 
     private companion object {

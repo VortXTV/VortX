@@ -20,7 +20,6 @@ import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.produceIn
-import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -80,6 +79,7 @@ internal class PreparedEpisode(
     private val remaining: ReceiveChannel<StreamLoadUpdate>? = null,
 ) : AutoCloseable {
     val hasPendingSources get() = remaining != null
+    fun stopBackgroundSources() { remaining?.cancel() }
 
     /** Continue the same lookup after host acceptance. Retiring the foreground also retires the producer. */
     suspend fun followSources(current: () -> Boolean, publish: (StreamLoadUpdate) -> Unit) {
@@ -139,6 +139,8 @@ internal class PreparedEpisodeSlot<C : Any>(
     private val isAuthorityCurrent: (C) -> Boolean,
     private val nowMs: () -> Long = { System.nanoTime() / 1_000_000L },
     private val freshnessMs: Long = FRESHNESS_MS,
+    // Include device sleep in selection age. Final URL timestamps keep their engine clock.
+    private val selectionNowMs: () -> Long = nowMs,
     private val warmTorrent: suspend (Playable) -> Boolean =
         com.vortx.android.engine.StreamingServerTransport::warmPreparedTorrent,
     /** The user agent of the engine that would open a final URL, or null to never probe (no such engine, switch off). */
@@ -149,30 +151,20 @@ internal class PreparedEpisodeSlot<C : Any>(
 ) {
     data class Ticket<C>(val generation: Long, val capture: C) {
         val publication = CompletableDeferred<Unit>()
-        val advanceRequested = CompletableDeferred<Unit>()
-        fun requestAdvance() { advanceRequested.complete(Unit) }
     }
 
     /** The view owns the lookup because the preload task retires as soon as the host can claim it. */
     class Advance(val scope: CoroutineScope, val matches: (StreamLoadUpdate) -> Boolean)
 
-    private suspend fun awaitSelection(ticket: Ticket<C>, replies: ReceiveChannel<StreamLoadUpdate>,
+    private suspend fun awaitSelection(preparation: SourcePreparation, replies: ReceiveChannel<StreamLoadUpdate>,
         advance: Advance): StreamLoadUpdate? {
-        var requested = false
-        var latest: StreamLoadUpdate? = null
-        while (true) {
-            val open = select {
-                if (!requested) ticket.advanceRequested.onAwait { requested = true; true }
-                replies.onReceiveCatching { result ->
-                    result.exceptionOrNull()?.let { throw it }
-                    latest = result.getOrNull()
-                    result.isSuccess
-                }
-            }
-            if (!open) return null
-            // The matching group may already be waiting when the viewer presses Next.
-            latest?.takeIf { it.selectionReady || requested && advance.matches(it) }?.let { return it }
+        for (update in replies) {
+            // One installation can settle before the rest of the picker. An exact direct match
+            // is enough to stage the opening, even when the viewer hasn't pressed Next yet.
+            if (update.selectionReady || update.sourcePublicationId != null &&
+                update.sourcePublicationId == preparation.sourcePublicationId && advance.matches(update)) return update
         }
+        return null
     }
 
     @Synchronized fun pendingTicket(): Ticket<C>? =
@@ -211,13 +203,15 @@ internal class PreparedEpisodeSlot<C : Any>(
 
     @Synchronized fun accepts(ticket: Ticket<C>): Boolean =
         active === ticket && isAuthorityCurrent(ticket.capture) &&
-            (readyAt?.let { nowMs() - it < freshnessMs } != false)
+            (readyAt?.let { selectionNowMs() - it in 0L until freshnessMs } != false)
 
     @Synchronized fun pauseVideoRead() {
+        ready?.stopBackgroundSources()
         ready?.nextVideo?.pauseLoading()
     }
 
     @Synchronized fun stopVideo() {
+        ready?.stopBackgroundSources()
         ready?.nextVideo?.close()
     }
 
@@ -226,8 +220,8 @@ internal class PreparedEpisodeSlot<C : Any>(
         val at = readyAt ?: return
         if (ready?.episodeId != episodeId ||
             !NextEpisodePreloadPolicy.isTransportRewarmEligible(positionMs, durationMs)) return
-        val age = nowMs() - at
-        if (age < 0 || age >= freshnessMs - (durationMs - positionMs) - 15_000L) invalidate()
+        val age = selectionNowMs() - at
+        if (age < 0 || age >= freshnessMs - (durationMs - positionMs) - NextEpisodePreloadPolicy.ADVANCE_MARGIN_MS) invalidate()
     }
 
     @Synchronized fun hasReady(episodeId: String): Boolean {
@@ -256,7 +250,8 @@ internal class PreparedEpisodeSlot<C : Any>(
     @Synchronized fun peekSettled(episodeId: String, holdMs: Long): Peek? {
         if (!hasReady(episodeId) || !readyTransportSettled) return null
         val at = readyAt ?: return null
-        if (nowMs() - at + holdMs.coerceAtLeast(0L) >= freshnessMs) return null
+        val age = selectionNowMs() - at
+        if (age < 0 || age >= freshnessMs - holdMs.coerceAtLeast(0L)) return null
         return Peek(requireNotNull(ready), readyTransport)
     }
 
@@ -343,7 +338,7 @@ internal class PreparedEpisodeSlot<C : Any>(
                         // Each receipt is a complete snapshot. Keep only the latest during host handoff.
                         val replies = updates.buffer(Channel.CONFLATED).produceIn(advance.scope)
                         remaining = replies
-                        awaitSelection(ticket, replies, advance)
+                        awaitSelection(preparation, replies, advance)
                     }
                 } ?: return@withTimeoutOrNull false
                 if (selected.selectionReady) {
@@ -368,7 +363,7 @@ internal class PreparedEpisodeSlot<C : Any>(
                 synchronized(this@PreparedEpisodeSlot) {
                     if (!accepts(ticket) || !preparation.isCurrent() || playable.url.isBlank()) false else {
                         ready = value
-                        readyAt = nowMs()
+                        readyAt = selectionNowMs()
                         readyTransport = null
                         readyTransportSettled = false
                         true
@@ -430,7 +425,7 @@ internal class PreparedEpisodeSlot<C : Any>(
 
     companion object {
         /** A prepared value is never consumed when older than this (Apple `preparedValueMaxAge`). */
-        const val FRESHNESS_MS = 30L * 60_000L
+        const val FRESHNESS_MS = NextEpisodePreloadPolicy.SELECTION_FRESHNESS_MS
         private const val TRANSPORT_PROBE_BYTES = 1 shl 20
         private const val TRANSPORT_PROBE_TIMEOUT_MS = 8_000
     }

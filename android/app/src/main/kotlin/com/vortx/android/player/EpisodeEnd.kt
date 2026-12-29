@@ -3,6 +3,7 @@ package com.vortx.android.player
 import androidx.compose.runtime.*
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.vortx.android.model.Episode
+import com.vortx.android.model.MediaType
 import com.vortx.android.model.Playable
 import com.vortx.android.skip.SkipTimeline
 import com.vortx.android.ui.UiState
@@ -15,6 +16,7 @@ class EpisodeEndSession internal constructor(
     private val admitted: () -> Boolean,
 ) {
     private val epoch = PlaybackOwnerEpoch.capture()
+    internal val preload = if (vm?.routeType == MediaType.SERIES) NextEpisodePreloadSignal() else null
     internal var watchingCredits by mutableStateOf(false)
     internal var presentingCredits by mutableStateOf(false)
     internal var holdsCredits by mutableStateOf(false)

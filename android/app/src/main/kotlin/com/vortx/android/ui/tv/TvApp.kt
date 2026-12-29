@@ -1018,11 +1018,15 @@ fun TvApp(
                     )
                 },
                 onSourcePresented = { video, progressOwner ->
-                    if (ownsReplacement()) playerVm?.confirmPresentedSource(video, progressOwner)
+                    if (ownsReplacement()) {
+                        playerVm?.confirmPresentedSource(video, progressOwner)
+                        episodeEnd.preload?.wake()
+                    }
                 },
                 onBingeDimensions = { video, width, height ->
                     if (playing === playable && launchedPlayerViewModel === playerVm && launchedPlayerPrincipal == currentPlayerPrincipal && repo.continueWatchingOwner() == historyOwnerToken) {
                         playerVm?.recordBingeDimensions(video, width, height)
+                        episodeEnd.preload?.wake()
                     }
                 },
                 onWarmNext = onWarmNext@{ positionMs, durationMs, playingVideo ->
@@ -1030,12 +1034,14 @@ fun TvApp(
                     if (launchedPlayerViewModel !== playerVm) return@onWarmNext null
                     if (launchedPlayerPrincipal != currentPlayerPrincipal) return@onWarmNext null
                     val vm = playerVm ?: return@onWarmNext null
+                    if (playingVideo == null || !NextEpisodePreloadPolicy.isCommitted(positionMs, durationMs)) return@onWarmNext null
                     val next = vm.nextEpisode() ?: return@onWarmNext null
-                    if (playingVideo != null && visibleQueueState?.entries.isNullOrEmpty()) {
+                    if (visibleQueueState?.entries.isNullOrEmpty()) {
                         vm.preloadNextVideo(playingVideo, next.id, positionMs, durationMs)
                     }
                     val target = NextEpisodePreloadPolicy.Target(next.id, historyIdentity.acceptedRevision)
-                    if (preloadPolicy.isReady(target) && !vm.hasPreparedNextEpisode(next.id)) preloadPolicy.warmFailed(target)
+                    val now = android.os.SystemClock.elapsedRealtime()
+                    if (preloadPolicy.isReady(target) && !vm.hasPreparedNextEpisode(next.id)) preloadPolicy.warmFailed(target, now)
                     // The warm the ready value got when it became ready: the only one it may get again.
                     val retained = vm.preparedNextRetained(next.id)
                     // The next episode's prefetch arm: the prepared value, read without claiming it, once it stays
@@ -1046,9 +1052,10 @@ fun TvApp(
                             preloadPolicy.isTransportSettled(target, retained) }
                         ?.let { vm.preparedNextForPrefetch(next.id, it) }
                     val attempt = preloadPolicy.evaluate(
-                        target, positionMs, durationMs, android.os.SystemClock.elapsedRealtime(),
+                        target, positionMs, durationMs, now,
                         attemptTimeoutMs = vm.nextEpisodePreparationTimeoutMs(),
                         retained = retained,
+                        readyForLookup = { vm.canPrepareNextEpisode(playingVideo, next.id) },
                     ) ?: return@onWarmNext prefetch
                     preloadTaskOwner.launch(
                         target = target,
@@ -1061,7 +1068,8 @@ fun TvApp(
                             }
                         },
                         onComplete = { ready ->
-                            preloadPolicy.complete(attempt, ready, android.os.SystemClock.elapsedRealtime())
+                            val result = preloadPolicy.complete(attempt, ready, android.os.SystemClock.elapsedRealtime())
+                            if (result == NextEpisodePreloadPolicy.Completion.READY) episodeEnd.preload?.wake()
                         },
                         timeoutMs = (attempt.deadlineMs - android.os.SystemClock.elapsedRealtime()).coerceAtLeast(0L),
                     )

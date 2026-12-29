@@ -83,6 +83,60 @@ class NextEpisodeArrivalTest {
         override fun adopt() = null
     }
 
+    @Test fun aSettledWatchedReleaseCanBufferBeforeNextEvenWithOtherAddonsOutstanding() = runTest {
+        val preparation = Preparation {
+            delay(50)
+            emit(partial.copy(sourcePublicationId = "foreign"))
+            delay(40)
+            emit(partial.copy(settledEpisodeSources = emptyMap()))
+            delay(30)
+            emit(partial)
+            delay(4_880)
+            emit(partial.copy(terminal = true, selectionReady = true))
+        }
+        val slot = PreparedEpisodeSlot<Int>({ it == 1 })
+        val ticket = slot.begin(1)
+        val prepared = async {
+            slot.prepare(ticket, target.id, preparation, ::choose,
+                advance = PreparedEpisodeSlot.Advance(this@runTest, ::exact))
+        }
+        advanceTimeBy(119)
+        assertNull(slot.peek(target.id))
+        assertEquals(0, preparation.resolves)
+        advanceTimeBy(1)
+        runCurrent()
+        assertTrue("the wanted add-on settled at 120 ms", prepared.isCompleted)
+        assertTrue(prepared.await())
+        assertEquals(next, slot.peek(target.id)?.source)
+        assertEquals(1, preparation.requests)
+        assertEquals(1, preparation.resolves)
+        slot.invalidate()
+    }
+
+    @Test fun aDataSaverChangeOrExitRetiresOutstandingBackgroundAddonsAfterEarlySelection() = runTest {
+        for (leaving in listOf(false, true)) {
+            var stopped = false
+            val preparation = Preparation {
+                try {
+                    emit(partial)
+                    delay(5_000)
+                    emit(partial.copy(terminal = true, selectionReady = true))
+                } finally { stopped = true }
+            }
+            val slot = PreparedEpisodeSlot<Int>({ it == 1 })
+            val ticket = slot.begin(1)
+            assertTrue(slot.prepare(ticket, target.id, preparation, ::choose,
+                advance = PreparedEpisodeSlot.Advance(this, ::exact)))
+            assertFalse(stopped)
+            if (leaving) slot.stopVideo() else slot.pauseVideoRead()
+            runCurrent()
+            assertTrue(stopped)
+            assertEquals(next, slot.peek(target.id)?.source)
+            slot.invalidate()
+            assertEquals(1, preparation.closes)
+        }
+    }
+
     @Test fun pendingNextCanClaimAnExistingMatchWithoutRepeatingTheLookup() = runTest {
         for (pressBeforeReply in listOf(false, true)) {
             val preparation = Preparation {
@@ -103,10 +157,10 @@ class NextEpisodeArrivalTest {
             }, onComplete = { policy.complete(attempt, it, testScheduler.currentTime) }, attempt = attempt)
             advanceTimeBy(if (pressBeforeReply) 30 else 250)
             runCurrent()
-            assertEquals(0, preparation.resolves)
-            val pending = requireNotNull(slot.pendingTicket())
-            pending.requestAdvance()
-            assertTrue(owner.handoff(policy, incoming, pending.publication, 20_000) { slot.accepts(pending) })
+            assertEquals(if (pressBeforeReply) 0 else 1, preparation.resolves)
+            val pending = slot.pendingTicket()
+            assertEquals(pressBeforeReply, pending != null)
+            assertTrue(owner.handoff(policy, incoming, pending?.publication, 20_000) { slot.accepts(ticket) })
             val elapsed = testScheduler.currentTime - start
             println("Pending advance: reply at 120 ms, pressed before reply=$pressBeforeReply, ready at $elapsed ms")
             assertEquals(if (pressBeforeReply) 120L else 250L, elapsed)
@@ -137,7 +191,6 @@ class NextEpisodeArrivalTest {
         val advance = PreparedEpisodeSlot.Advance(this, ::exact)
         val lookup = async { slot.prepare(ticket, target.id, preparation, ::choose, advance = advance) }
         advanceTimeBy(250)
-        ticket.requestAdvance()
         assertTrue(lookup.await())
         val prepared = requireNotNull(slot.claim(target.id)).episode
         assertEquals(250L, testScheduler.currentTime)
@@ -171,7 +224,6 @@ class NextEpisodeArrivalTest {
             }
             val slot = PreparedEpisodeSlot<Int>({ it == 1 })
             val ticket = slot.begin(1)
-            ticket.requestAdvance()
             assertTrue(slot.prepare(ticket, target.id, preparation, ::choose,
                 advance = PreparedEpisodeSlot.Advance(this, ::exact)))
             val prepared = requireNotNull(slot.claim(target.id)).episode
@@ -211,13 +263,12 @@ class NextEpisodeArrivalTest {
         assertFalse(slot.prepare(slot.begin(1), target.id, exhausted, ::choose, advance = advance))
         assertEquals(17L, testScheduler.currentTime)
         assertEquals(1, exhausted.closes)
-        val cancelled = Preparation { emit(partial); delay(4_880) }
+        val cancelled = Preparation { emit(partial.copy(settledEpisodeSources = emptyMap())); delay(4_880) }
         val ticket = slot.begin(1)
         val job = launch { slot.prepare(ticket, target.id, cancelled, ::choose, advance = advance) }
         runCurrent()
         slot.invalidate()
         job.cancel()
-        ticket.requestAdvance()
         job.join()
         assertEquals(0, cancelled.resolves)
         assertEquals(1, cancelled.closes)

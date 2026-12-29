@@ -1520,18 +1520,23 @@ fun VortXApp(
                     // policy access stays on this composition dispatcher (the tick and the launch both run on
                     // it), so the plain state machine is never touched concurrently.
                     onSourcePresented = { video, progressOwner ->
-                        if (ownsReplacement()) advanceVm?.confirmPresentedSource(video, progressOwner)
+                        if (ownsReplacement()) {
+                            advanceVm?.confirmPresentedSource(video, progressOwner)
+                            episodeEnd.preload?.wake()
+                        }
                     },
                     onBingeDimensions = { video, width, height ->
                         if (ownsReplacement()) {
                             advanceVm?.recordBingeDimensions(video, width, height)
+                            episodeEnd.preload?.wake()
                         }
                     },
                     onWarmNext = onWarmNext@{ pos, dur, playingVideo ->
                         if (!ownsReplacement() || retryingSource || manualSourcePick) return@onWarmNext null
                         val vm = advanceVm ?: return@onWarmNext null
+                        if (playingVideo == null || !NextEpisodePreloadPolicy.isCommitted(pos, dur)) return@onWarmNext null
                         val next = vm.nextEpisode() ?: return@onWarmNext null
-                        if (playingVideo != null && visibleQueueState?.entries.isNullOrEmpty()) {
+                        if (visibleQueueState?.entries.isNullOrEmpty()) {
                             vm.preloadNextVideo(playingVideo, next.id, pos, dur)
                         }
                         val target = NextEpisodePreloadPolicy.Target(
@@ -1539,7 +1544,7 @@ fun VortXApp(
                             generation = historyIdentity.acceptedRevision,
                         )
                         val now = android.os.SystemClock.elapsedRealtime()
-                        if (preloadPolicy.isReady(target) && !vm.hasPreparedNextEpisode(next.id)) preloadPolicy.warmFailed(target)
+                        if (preloadPolicy.isReady(target) && !vm.hasPreparedNextEpisode(next.id)) preloadPolicy.warmFailed(target, now)
                         // The warm the ready value got when it became ready: the only one it may get again.
                         val retained = vm.preparedNextRetained(next.id)
                         // The next episode's prefetch arm: the prepared value, read without claiming it, once it
@@ -1551,6 +1556,7 @@ fun VortXApp(
                         val attempt = preloadPolicy.evaluate(target, pos, dur, now,
                             attemptTimeoutMs = vm.nextEpisodePreparationTimeoutMs(),
                             retained = retained,
+                            readyForLookup = { vm.canPrepareNextEpisode(playingVideo, next.id) },
                         ) ?: return@onWarmNext prefetch
                         preloadTaskOwner.launch(
                             target = target,
@@ -1563,7 +1569,8 @@ fun VortXApp(
                                 }
                             },
                             onComplete = { ok ->
-                                preloadPolicy.complete(attempt, ok, android.os.SystemClock.elapsedRealtime())
+                                val result = preloadPolicy.complete(attempt, ok, android.os.SystemClock.elapsedRealtime())
+                                if (result == NextEpisodePreloadPolicy.Completion.READY) episodeEnd.preload?.wake()
                             },
                             timeoutMs = (attempt.deadlineMs - android.os.SystemClock.elapsedRealtime()).coerceAtLeast(0L),
                         )

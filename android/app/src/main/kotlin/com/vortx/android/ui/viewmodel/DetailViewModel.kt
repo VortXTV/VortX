@@ -1827,6 +1827,7 @@ class DetailViewModel(
     private val warmNextLock = Any()
     private var warmNextGeneration = 0L
     private val preparedEpisodeSlot = PreparedEpisodeSlot<PreparedEpisodeAuthority>(::isCurrentWarmNextCapture,
+        selectionNowMs = { android.os.SystemClock.elapsedRealtime() },
         // Keep local staging available. Neither the engine nor a remote switch can authorize a media read.
         warmTorrent = { false },
         transportUserAgent = {
@@ -3845,7 +3846,6 @@ class DetailViewModel(
                 (_meta.value as? UiState.Success)?.data.let { live ->
                     live === detail || selection != null && detail.sameEpisodeProgress(live, outgoing)
                 } && selection?.current() != false && (pending == null || preparedEpisodeSlot.accepts(pending))
-            if (pending != null && current()) pending.requestAdvance()
             val accepted = settleWarm(budget.sourceRemainingMs(), pending?.publication, ::current)
             currentCoroutineContext().ensureActive()
             if (!accepted || !current()) return Result.failure(IllegalStateException("Episode switch superseded"))
@@ -5171,6 +5171,11 @@ class DetailViewModel(
 
     internal fun pauseNextVideoRead() = preparedEpisodeSlot.pauseVideoRead()
     internal fun stopNextVideo() = preparedEpisodeSlot.stopVideo()
+
+    /** A moving playhead can precede the decoded picture and the accepted release. */
+    internal fun canPrepareNextEpisode(playing: Playable, episodeId: String): Boolean =
+        type == MediaType.SERIES && liveStation == null && partyAcceptedSource(playing) != null &&
+            automaticChoiceForAdvance(episodeId)?.access?.metered == false
 
     /** Only a confirmed player tick can open a selected successor. Browsing and ranking remain local. */
     internal fun preloadNextVideo(playing: Playable, episodeId: String, positionMs: Long, durationMs: Long) {

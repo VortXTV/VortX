@@ -1133,7 +1133,6 @@ class NativeProviderBatchTest {
             val slot = PreparedEpisodeSlot<Int>({ it == 1 })
             val ticket = slot.begin(1)
             try {
-                ticket.requestAdvance()
                 val advance = PreparedEpisodeSlot.Advance(this) { it.settledEpisodeSources.isNotEmpty() }
                 assertTrue(slot.prepare(ticket, episode.id, preparation, { it.single().streams.single() },
                     timeoutMs = 3_000, advance = advance))

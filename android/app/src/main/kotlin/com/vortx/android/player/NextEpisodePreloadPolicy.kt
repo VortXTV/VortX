@@ -50,6 +50,7 @@ internal class NextEpisodePreloadPolicy {
         val kind: AttemptKind,
         val startedAtMs: Long,
         val deadlineMs: Long,
+        val coversCredits: Boolean,
     )
 
     enum class Completion {
@@ -83,6 +84,7 @@ internal class NextEpisodePreloadPolicy {
 
     private var nextSequence = 0L
     private var replacingExpiredValue = false
+    private var resumedAfterExpiry = false
 
     fun evaluate(
         requestedTarget: Target,
@@ -91,17 +93,18 @@ internal class NextEpisodePreloadPolicy {
         nowMs: Long,
         attemptTimeoutMs: Long = ATTEMPT_TIMEOUT_MS,
         retained: Retained = Retained.NONE,
+        readyForLookup: () -> Boolean = { true },
     ): Attempt? {
         if (target != requestedTarget) reset(requestedTarget)
         if (!isCommitted(positionMs, durationMs)) return null
         if (ready) return rewarmIfDue(positionMs, durationMs, nowMs, retained)
 
+        val inCredits = isNearCredits(positionMs, durationMs)
         activeAttempt?.let { active ->
-            if (
-                isNearCredits(positionMs, durationMs) &&
-                active.kind == AttemptKind.REGULAR &&
-                !nearCreditsAttempted
-            ) {
+            // A seek far ahead can interrupt an old lookup. If playback could reach
+            // the credits inside the request's own budget, let that reply arrive.
+            if (inCredits && active.kind == AttemptKind.REGULAR && !active.coversCredits && !nearCreditsAttempted) {
+                if (!readyForLookup()) return null
                 activeAttempt = null
                 nearCreditsAttempted = true
                 nextRetryAtMs = null
@@ -117,20 +120,25 @@ internal class NextEpisodePreloadPolicy {
             nextRetryAtMs = nowMs
         }
 
-        if (regularAttempts == 0) return launchRegular(nowMs, attemptTimeoutMs)
-
-        // An expired selection gets one replacement early enough to buffer it.
+        // Ask the host for live playback evidence only when a lookup is due. A late
+        // picture size or audio decision never spends a provider attempt.
         val replaceNow = replacingExpiredValue && isTransportRewarmEligible(positionMs, durationMs)
-        if ((replaceNow || isNearCredits(positionMs, durationMs)) && !nearCreditsAttempted) {
+        val urgent = regularAttempts > 0 && (replaceNow || inCredits) && !nearCreditsAttempted
+        val retryAt = nextRetryAtMs
+        if (regularAttempts > 0 && !urgent &&
+            (regularAttempts >= MAX_REGULAR_ATTEMPTS || retryAt == null || nowMs < retryAt)) return null
+        if (!readyForLookup()) return null
+        if (urgent) {
             nearCreditsAttempted = true
             nextRetryAtMs = null
             regularAttempts = MAX_REGULAR_ATTEMPTS
             return launch(AttemptKind.NEAR_CREDITS, nowMs, attemptTimeoutMs)
         }
 
-        val retryAt = nextRetryAtMs
-        if (regularAttempts >= MAX_REGULAR_ATTEMPTS || retryAt == null || nowMs < retryAt) return null
-        return launchRegular(nowMs, attemptTimeoutMs)
+        regularAttempts++
+        nextRetryAtMs = null
+        val positionAtDeadline = saturatedAdd(positionMs, attemptTimeoutMs.coerceAtLeast(0L))
+        return launch(AttemptKind.REGULAR, nowMs, attemptTimeoutMs, isNearCredits(positionAtDeadline, durationMs))
     }
 
     fun complete(attempt: Attempt, success: Boolean, nowMs: Long): Completion {
@@ -159,8 +167,16 @@ internal class NextEpisodePreloadPolicy {
      * A prepared URL can expire before credits. Reopen only the final credits attempt, without reviving
      * the regular retry schedule.
      */
-    fun warmFailed(requestedTarget: Target): Boolean {
-        if (target != requestedTarget || !ready || activeAttempt != null || nearCreditsAttempted) return false
+    fun warmFailed(requestedTarget: Target, nowMs: Long): Boolean {
+        if (target != requestedTarget || !ready || activeAttempt != null) return false
+        if (nearCreditsAttempted) {
+            // An hour-long episode may already have replaced its 40% pick. Allow a
+            // single fresh lookup if a long pause also aged out that replacement.
+            val at = readyAtMs ?: return false
+            if (resumedAfterExpiry || nowMs < at || nowMs - at < MINIMUM_EXPIRY_AGE_MS) return false
+            resumedAfterExpiry = true
+            nearCreditsAttempted = false
+        }
         ready = false
         replacingExpiredValue = true
         regularAttempts = MAX_REGULAR_ATTEMPTS
@@ -241,19 +257,14 @@ internal class NextEpisodePreloadPolicy {
     }
 
     private fun clearRewarmState() {
+        resumedAfterExpiry = false
         readyAtMs = null
         transportRewarmSettled = false
         torrentKeepWarmSettled = false
         transportRefreshSettled = false
     }
 
-    private fun launchRegular(nowMs: Long, attemptTimeoutMs: Long): Attempt {
-        regularAttempts += 1
-        nextRetryAtMs = null
-        return launch(AttemptKind.REGULAR, nowMs, attemptTimeoutMs)
-    }
-
-    private fun launch(kind: AttemptKind, nowMs: Long, attemptTimeoutMs: Long): Attempt {
+    private fun launch(kind: AttemptKind, nowMs: Long, attemptTimeoutMs: Long, coversCredits: Boolean = false): Attempt {
         val currentTarget = requireNotNull(target)
         nextSequence += 1L
         return Attempt(
@@ -262,6 +273,7 @@ internal class NextEpisodePreloadPolicy {
             kind = kind,
             startedAtMs = nowMs,
             deadlineMs = saturatedAdd(nowMs, attemptTimeoutMs.coerceAtLeast(0L)),
+            coversCredits = coversCredits,
         ).also { activeAttempt = it }
     }
 
@@ -287,6 +299,9 @@ internal class NextEpisodePreloadPolicy {
         val RETRY_DELAYS_MS = listOf(20_000L, 60_000L)
 
         private const val VIDEO_REMAINING_MS = 6 * 60_000L
+        const val SELECTION_FRESHNESS_MS = 30 * 60_000L
+        const val ADVANCE_MARGIN_MS = 15_000L
+        private const val MINIMUM_EXPIRY_AGE_MS = SELECTION_FRESHNESS_MS - VIDEO_REMAINING_MS - ADVANCE_MARGIN_MS
         const val TRANSPORT_REFRESH_REMAINING_MS = 150_000L
         /** A value that became ready (or was warmed) this recently is already fresh for a re-warm window. */
         const val TRANSPORT_REWARM_MIN_AGE_MS = 120_000L

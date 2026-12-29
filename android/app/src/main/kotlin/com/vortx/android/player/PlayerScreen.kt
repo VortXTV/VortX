@@ -3554,7 +3554,13 @@ fun PlayerScreen(
         // [isJunkDuration] read of the same snapshot, so even the first tick after the duration lands can
         // never race the verdict state and slip a poisoned ratio through. A genuine mid-play error is NOT
         // gated (a real 30-minute watch that then dies still deserves its resume point).
-        LaunchedEffect(engine) {
+        LaunchedEffect(engine, episodeEnd) {
+            val preload = episodeEnd?.preload
+            if (preload != null) launch {
+                engine.state.map { it.nextEpisodeWindow() }.distinctUntilChanged().collect { window ->
+                    if (window != NextEpisodeWindow.WAITING) preload.wake()
+                }
+            }
             val network = (context.applicationContext as? VortXApplication)?.networkUse?.state
             if (network != null) launch {
                 network.map { it.saving }.distinctUntilChanged().collect { saving ->
@@ -3563,14 +3569,19 @@ fun PlayerScreen(
                     }
                 }
             }
+            var reportAt = SystemClock.elapsedRealtime() + PROGRESS_REPORT_MS
             while (true) {
-                delay(PROGRESS_REPORT_MS)
+                val report = if (preload == null) {
+                    delay(PROGRESS_REPORT_MS)
+                    true
+                } else preload.awaitReport(reportAt) { SystemClock.elapsedRealtime() }
+                if (report) reportAt = SystemClock.elapsedRealtime() + PROGRESS_REPORT_MS
                 val s = engine.state.value
                 if (!s.isPaused && !awaitingQuality && !runtimeMismatch && !knownAudioMismatch && !qualityMismatch &&
                     !s.hasEnded && canReportPlayerProgress(currentPlayable, s.positionMs, s.durationMs)) {
                     if (currentPlayable.serverAccessEnded()) continue
                     if (s.seekPending) continue
-                    progressTimeline.local(s.positionMs, s.durationMs, buffering = s.isBuffering)
+                    if (report) progressTimeline.local(s.positionMs, s.durationMs, buffering = s.isBuffering)
                     // A resumed engine can report a position in the credits before its first frame.
                     // Don't spend both preparation attempts while this mount still lacks playback evidence.
                     if (!s.hasPlaybackReceipt()) continue
