@@ -203,6 +203,33 @@ class TrailerAutoplayTest {
         }
     }
 
+    @Test fun discoveringAClipDoesNotReinterpretInvalidProviderKeysOrPublicIds() = runBlocking {
+        val invalid = listOf(movie.copy(trailerYouTubeId = "../bad"),
+            movie.copy(trailerYouTubeId = null, id = "tt0000000"),
+            movie.copy(trailerYouTubeId = null, id = "tt9999999999999"))
+        for (item in invalid) {
+            val calls = mutableListOf<String>()
+            assertNull(autoplayTrailerId(item, TrailerAutoplay(), "en", discoverMissing = true) {
+                calls += it
+                null
+            })
+            assertTrue("Unexpected public request for invalid metadata", calls.isEmpty())
+        }
+    }
+
+    @Test fun titleOrProfileChangesCancelTheSecondCatalogueLookup() = runBlocking {
+        var active = true
+        val item = movie.copy(id = "tt1234567", trailerYouTubeId = null)
+        val requests = mutableListOf<String>()
+        val key = autoplayTrailerId(item, TrailerAutoplay(), "en", discoverMissing = true, current = { active }) {
+            requests += it
+            active = false
+            JSONObject("""{"movie_results":[{"id":42}]}""")
+        }
+        assertNull(key)
+        assertEquals(listOf("/find/tt1234567?external_source=imdb_id"), requests)
+    }
+
     @Test fun theExistingPlayerMuteAndVolumeLimitEveryAudiblePreview() {
         assertEquals(0f, ambientTrailerVolume(sound = true, visible = true, muted = true, volume = 85.0))
         assertEquals(0f, ambientTrailerVolume(sound = true, visible = true, muted = false, volume = 0.0))

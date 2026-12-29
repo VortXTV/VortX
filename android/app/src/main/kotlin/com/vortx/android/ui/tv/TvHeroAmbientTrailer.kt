@@ -72,6 +72,7 @@ import com.vortx.android.trailer.previewFrame
 import com.vortx.android.trailer.resolveAfterDwell
 import com.vortx.android.trailer.TrailerAutoplay
 import com.vortx.android.trailer.TrailerCoordinator
+import com.vortx.android.trailer.TrailerPictureProgress
 import com.vortx.android.trailer.previewVolume
 import com.vortx.android.trailer.observeTrailerIdle
 import com.vortx.android.trailer.autoplayTrailerId
@@ -79,8 +80,11 @@ import com.vortx.android.ui.prefs.currentVisualEffects
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXTheme
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeoutOrNull
 
 internal class HeroTrailerChrome {
+    var preparing by mutableStateOf(false)
     var playing by mutableStateOf(false)
     var idle by mutableStateOf(false)
     var presented by mutableStateOf(false)
@@ -264,45 +268,59 @@ private class PreviewViewport(context: Context) : FrameLayout(context) {
 /// Cross-fade duration for revealing the clip over the still backdrop. Mirrors Apple's 0.6s reveal.
 private const val HERO_TRAILER_FADE_MS = 600
 
+/** Keep the phone carousel on this title during the bounded lookup and first render. */
+@Composable
+private fun HoldHeroRotation(chrome: HeroTrailerChrome) {
+    DisposableEffect(chrome) {
+        chrome.preparing = true
+        onDispose { chrome.preparing = false }
+    }
+}
+
 /** The calling layer keys the entire subtree on viewer, focused title, trailer id and filters. */
 @Composable
 internal fun rememberHeroTrailerPlayable(
     item: MetaItem,
     options: TrailerAutoplay,
     language: String,
-    phone: Boolean,
+    chrome: HeroTrailerChrome,
     admitted: () -> Boolean,
 ): Playable? {
     if (LocalTvAmbientShowing.current) return null
     val context = LocalContext.current.applicationContext
     var playable by remember { mutableStateOf<Playable?>(null) }
     val current by rememberUpdatedState(admitted)
+    var resolving by remember { mutableStateOf(true) }
+    if (resolving) HoldHeroRotation(chrome)
     LaunchedEffect(options.delay) {
         try {
-            playable = resolveAfterDwell(options.delay, { current() }, {
-                autoplayTrailerId(item, options, language, discoverMissing = phone)
-            }) { ytId ->
-                TrailerCoordinator.trailerPlayable(
-                    context = context,
-                    youTubeId = ytId,
-                    title = item.name,
-                    imdbId = item.id.takeIf { it.startsWith("tt") },
-                    year = item.year,
-                    mediaType = item.type.id,
-                    autoplay = true,
-                )
+            playable = withTimeoutOrNull(options.delay.millis + 15_000L) {
+                resolveAfterDwell(options.delay, { current() }, {
+                    autoplayTrailerId(item, options, language, discoverMissing = true, current = { current() })
+                }) { ytId ->
+                    TrailerCoordinator.trailerPlayable(
+                        context = context,
+                        youTubeId = ytId,
+                        title = item.name,
+                        imdbId = item.id.takeIf { it.startsWith("tt") },
+                        year = item.year,
+                        mediaType = item.type.id,
+                        autoplay = true,
+                    )
+                }
             }
         } catch (cancellation: CancellationException) {
             throw cancellation
         } catch (_: Exception) {
             // Keep the artwork when either the catalogue or the playback route is unavailable.
+        } finally {
+            resolving = false
         }
     }
     return playable
 }
 
-/// The looping, chromeless ambient trailer surface. Fades in over the still backdrop once the first
-/// frame decodes; a load error keeps it hidden so the still art (and its Ken Burns) stays. Non-interactive.
+/// Reveal the ambient clip only after its picture advances. Failure or end restores the artwork.
 @androidx.annotation.OptIn(UnstableApi::class)
 @Composable
 internal fun TvHeroAmbientTrailer(
@@ -330,10 +348,12 @@ internal fun TvHeroAmbientTrailer(
     val viewport = remember(player) { PreviewViewport(context) }
     val inline = viewport.video
     var video by remember(player) { mutableStateOf(VideoSize.UNKNOWN) }
+    var firstFrame by remember(player) { mutableStateOf(false) }
     var showClip by remember(player) { mutableStateOf(false) }
     var failed by remember(player) { mutableStateOf(false) }
     var ended by remember(player) { mutableStateOf(false) }
     var hasAudio by remember(player) { mutableStateOf(false) }
+    if (!showClip && !failed && !ended) HoldHeroRotation(chrome)
     DisposableEffect(player, lifecycle, host) {
         inline.player = player
         fun stop() {
@@ -354,7 +374,7 @@ internal fun TvHeroAmbientTrailer(
         val listener = object : Player.Listener {
             override fun onVideoSizeChanged(videoSize: VideoSize) { video = videoSize }
 
-            override fun onRenderedFirstFrame() { showClip = true }
+            override fun onRenderedFirstFrame() { firstFrame = true }
 
             override fun onPlayerError(error: PlaybackException) { failed = true }
 
@@ -365,9 +385,11 @@ internal fun TvHeroAmbientTrailer(
                 }
                 ended = player.playbackState == Player.STATE_ENDED
                 hasAudio = player.currentTracks.isTypeSelected(C.TRACK_TYPE_AUDIO)
-                chrome.playing = showClip && !failed && !ended && player.isPlaying &&
-                    player.currentTracks.isTypeSelected(C.TRACK_TYPE_VIDEO)
-                if (!chrome.playing) player.volume = 0f
+                if (failed || ended || !player.isPlaying || !player.currentTracks.isTypeSelected(C.TRACK_TYPE_VIDEO)) {
+                    chrome.playing = false
+                    chrome.idle = false
+                    player.volume = 0f
+                }
             }
         }
         player.addListener(listener)
@@ -388,6 +410,35 @@ internal fun TvHeroAmbientTrailer(
         }
     }
 
+    LaunchedEffect(player) {
+        val progress = TrailerPictureProgress(preview = true)
+        while (!player.isReleased && !ended && !failed && current()) {
+            val count = if (firstFrame && player.isPlaying && player.currentTracks.isTypeSelected(C.TRACK_TYPE_VIDEO)) {
+                player.videoDecoderCounters?.let { counters ->
+                    counters.ensureUpdated()
+                    counters.renderedOutputBufferCount.toLong()
+                }
+            } else null
+            val action = progress.sample(
+                android.os.SystemClock.elapsedRealtime(), player.currentPosition, count,
+                buffering = player.playbackState == Player.STATE_BUFFERING,
+            )
+            chrome.playing = action == TrailerPictureProgress.Action.MOVING
+            if (chrome.playing) {
+                showClip = true
+            } else {
+                chrome.idle = false
+                player.volume = 0f
+                if (action == TrailerPictureProgress.Action.STOP) {
+                    failed = true
+                    player.stop()
+                    break
+                }
+            }
+            delay(500L)
+        }
+    }
+
     val playing = chrome.playing && !reducedMotion
     val target = expansion.target(playing, chrome.idle)
     val allowed = previewVolume(playing, chrome.idle || target == PreviewTarget.EXPANDED,
@@ -395,8 +446,7 @@ internal fun TvHeroAmbientTrailer(
     if (playing) TrailerIdleMonitor(chrome, player, inline, target, expansion, framing, focal, video, admitted)
     val output = expansion.volume(target, chrome.presented, allowed)
     LaunchedEffect(player, output, chrome.presented, ended) {
-        if (chrome.presented || ended) player.repeatMode = Player.REPEAT_MODE_OFF
-        val actual = if (current() && player.isPlaying) output else 0f
+        val actual = if (current() && player.isPlaying && chrome.playing && !ended && !failed) output else 0f
         player.setAudioAttributes(AudioAttributes.DEFAULT, actual > 0f)
         player.volume = actual
     }
@@ -448,7 +498,7 @@ internal fun TvHeroAmbientTrailer(
     }
 }
 
-/// Build a lightweight looping [ExoPlayer] for the ambient clip. Mirrors the media-source
+/// Build a lightweight one-shot [ExoPlayer] for the ambient clip. Mirrors the media-source
 /// construction in [com.vortx.android.player.ExoPlayerEngine.load]: an adaptive client-resolved trailer is a
 /// video + audio merge over a UA-locked data source; a muxed / worker trailer is a single stream (with its
 /// UA when set). Starts silent until the first frame. Decorative playback never scrobbles.
@@ -457,7 +507,7 @@ private fun buildAmbientTrailerPlayer(context: Context, playable: Playable): Exo
     val appContext = context.applicationContext
     val player = ExoPlayer.Builder(appContext).setHandleAudioBecomingNoisy(true).build().apply {
         volume = 0f
-        repeatMode = Player.REPEAT_MODE_ALL
+        repeatMode = Player.REPEAT_MODE_OFF
         playWhenReady = false
     }
     // Wait for the visible, current preview to install its listeners before preparing.

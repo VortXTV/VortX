@@ -1991,6 +1991,8 @@ fun PlayerScreen(
     // overlay remains the recovery surface.
     var sourceFailureDispatched by remember(playbackSessionKey) { mutableStateOf(false) }
     LaunchedEffect(playbackSessionKey, effectiveError, sourceSwitchState.isSwitching, playerExitRequested) {
+        // A manual trailer belongs to its own player. The detail resolver would start the feature.
+        if (currentPlayable.isTrailer) return@LaunchedEffect
         if (
             !effectiveError || knownAudioMismatch || qualityMismatch || sourceFailureDispatched || isLocalSession ||
                 sourceTerminalFence.suppress(

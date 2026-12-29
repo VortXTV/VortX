@@ -35,6 +35,7 @@ import com.vortx.android.player.PlaybackOwnerEpoch
 import com.vortx.android.profile.ProfileStore
 import com.vortx.android.trailer.TrailerCoordinator
 import com.vortx.android.trailer.cardTrailerTarget
+import com.vortx.android.trailer.catalogueTrailerId
 import com.vortx.android.trailer.resolveCardTrailer
 import com.vortx.android.trailer.supportsCardTrailer
 import kotlinx.coroutines.CancellationException
@@ -137,12 +138,14 @@ internal fun CardTrailerMenu(
                 resolveCardTrailer(target, languages, ::current, metadata = { title ->
                     // Cached Details omit live and private flags. Check the selected response itself.
                     repo.cardTrailerMetadata(title, owner, epoch)
-                }) { key ->
+                }, youtube = { key ->
                     TrailerCoordinator.trailerPlayable(
                         app, key, target.name, target.id.takeIf { it.startsWith("tt") },
                         target.year?.take(4), target.type.id, forcedAudioLanguage = languages.firstOrNull(),
                     )
-                }
+                }, discover = { title ->
+                    catalogueTrailerId(title, languages.firstOrNull() ?: "en", ::current)
+                })
             }
         } catch (cancelled: CancellationException) {
             throw cancelled

@@ -51,6 +51,7 @@ internal suspend fun resolveCardTrailer(
     current: () -> Boolean,
     metadata: suspend (MetaItem) -> MetaDetail?,
     youtube: suspend (String) -> Playable?,
+    discover: suspend (MetaItem) -> String? = { null },
 ): Playable? {
     suspend fun admitted(): Boolean {
         currentCoroutineContext().ensureActive()
@@ -62,11 +63,14 @@ internal suspend fun resolveCardTrailer(
         if (!admitted() || loaded.type != item.type || loaded.id != item.id) return null
         loaded
     }
-    val key = item.trailerYouTubeId ?: detail?.trailerYouTubeId
-    val result = when {
-        key == null -> detail?.manualDirectTrailer(languages)
-        trailerKey.matches(key) -> youtube(key)
-        else -> null
+    val result = if (detail?.directTrailer != null && detail.trailerYouTubeId == null) {
+        detail.manualDirectTrailer(languages)
+    } else {
+        // A public title that matched its provider can lack a clip. Never substitute a clip after an
+        // invalid response, a rejected direct file, a private title or an owner change.
+        val key = item.trailerYouTubeId ?: detail?.trailerYouTubeId ?: discover(item) ?: return null
+        if (!admitted() || !trailerKey.matches(key)) return null
+        youtube(key)
     } ?: return null
     return result.takeIf { admitted() && it.isTrailer && it.mediaRef == null && it.playbackContext == null }
 }

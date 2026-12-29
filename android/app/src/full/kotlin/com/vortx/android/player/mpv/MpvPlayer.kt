@@ -6,6 +6,7 @@ import android.graphics.BitmapFactory
 import android.os.SystemClock
 import com.vortx.android.player.warm.NextVideoPlayback
 import com.vortx.android.player.withPlaybackError
+import com.vortx.android.trailer.TrailerPictureProgress
 import com.vortx.android.player.warm.PreparedTransportFallback
 import android.util.Log
 import android.view.SurfaceHolder
@@ -1110,11 +1111,60 @@ class MpvPlayer private constructor(
         // START/FILE_LOADED can precede command return. Reconcile both arrival orders without
         // republishing tracks, rearming audio health, or issuing another native load command.
         refreshTracks(rearmHealth = false, metadataOnly = true)
+        if (playable.isTrailer) observeTrailerPicture(loadGeneration)
 
         // WHY audit 07.5: never hand an untrusted remote subtitle URL to mpv. Download under the same
         // 8 MiB / 20s bounds as Apple, then mount only the local cache file. Failure never affects playback.
         for (sub in MpvExternalSubtitleTransport.normalizedTracks(playable)) {
             mountExternalSubtitle(sub, loadGeneration, initialSubtitleSelection)
+        }
+    }
+
+    /** With an active picture mpv's time-pos follows video. Check for advancing audio separately.
+     * The load scope cancels on replacement. The gate also fences an observation already in flight. */
+    private fun observeTrailerPicture(generation: Long) {
+        subtitleLoadScope.launch {
+            val progress = TrailerPictureProgress(preview = false)
+            var revision: Long? = null
+            while (isActive) {
+                delay(1_000L)
+                synchronized(subtitleGenerationGate) {
+                    if (released.get() || originalPlaybackOwner?.isActive != true ||
+                        subtitleLoadGeneration.get() != generation) return@launch
+                    val state = _state.value
+                    if (state.hasEnded || state.hasError) return@launch
+                    if (revision != state.seekRevision) progress.interrupted()
+                    revision = state.seekRevision
+                    if (!playbackStarted || videoInBackground || state.isPaused || state.isBuffering || state.seekPending) {
+                        progress.interrupted()
+                        return@synchronized
+                    }
+                    val read = metadataLoadIdentity.capture(generation, currentPlayingEntryID())
+                    if (read == null || !transportSettled() || mpv.getPropertyBoolean(PROP_PAUSE) != false ||
+                        mpv.getPropertyBoolean(PROP_PAUSED_FOR_CACHE) != false || mpv.getPropertyBoolean("vo-configured") != true ||
+                        mpv.getPropertyString("vid")?.toIntOrNull() == null || mpv.getPropertyString("aid")?.toIntOrNull() == null) {
+                        progress.interrupted()
+                        return@synchronized
+                    }
+                    val audio = mpv.getPropertyDouble("audio-pts")
+                    val video = mpv.getPropertyDouble(PROP_TIME_POS)
+                    if (audio == null || video == null || !audio.isFinite() || !video.isFinite() ||
+                        !metadataLoadIdentity.accepts(read, generation, currentPlayingEntryID())) {
+                        progress.interrupted()
+                        return@synchronized
+                    }
+                    val videoMs = (video * 1000).toLong()
+                    val action = progress.sample(SystemClock.elapsedRealtime(), (audio * 1000).toLong(),
+                        videoMs, picturePositionMs = videoMs)
+                    if (action == TrailerPictureProgress.Action.RECOVER && canReplay(state.seekLoad)) {
+                        issueSeek(progress.resumeMs, relative = false)
+                    } else if (action == TrailerPictureProgress.Action.STOP || action == TrailerPictureProgress.Action.RECOVER) {
+                        pause()
+                        _state.update { it.withPlaybackError().copy(startupEvidence = PlaybackStartupEvidence.UNAVAILABLE) }
+                        return@launch
+                    }
+                }
+            }
         }
     }
 

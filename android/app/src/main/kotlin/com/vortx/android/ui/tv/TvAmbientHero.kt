@@ -166,7 +166,7 @@ internal fun HeroTrailerLayer(
     if (!admitted()) return
     key(trackStore, chrome, item.type, item.id, item.trailerYouTubeId, autoplay.order,
         autoplay.teasersOnly, autoplay.delay, settings.language) {
-        val trailer = rememberHeroTrailerPlayable(item, autoplay, settings.language, phone, admitted)
+        val trailer = rememberHeroTrailerPlayable(item, autoplay, settings.language, chrome, admitted)
         if (trailer != null) {
             TvHeroAmbientTrailer(
                 playable = trailer,

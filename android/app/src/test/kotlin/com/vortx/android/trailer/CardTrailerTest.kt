@@ -37,7 +37,7 @@ class CardTrailerTest {
         suspend fun play(item: MetaItem) = resolveCardTrailer(item, listOf("en"), { true }, {
             lookups++
             detail.copy(type = it.type, id = it.id)
-        }) { id -> resolved += id; trailer }
+        }, youtube = { id -> resolved += id; trailer })
         assertTrue(movie.supportsCardTrailer())
         assertEquals(0, lookups)
         assertSame(trailer, play(movie.copy(type = MediaType.SERIES, trailerYouTubeId = "preview0001")))
@@ -101,6 +101,27 @@ class CardTrailerTest {
         request.join()
         assertTrue(request.isCancelled)
         assertFalse(played)
+    }
+
+    @Test fun aMatchedPublicTitleWithoutATrailerCanDiscoverOneButNeverAfterTheCardIsRetired() = runTest {
+        val empty = detail.copy(trailerYouTubeId = null)
+        var current = true
+        var discoveries = 0
+        var plays = 0
+        suspend fun lookup(result: MetaDetail?, retire: Boolean = false) = resolveCardTrailer(
+            movie, listOf("en"), { current }, { result },
+            youtube = { id -> assertEquals("trailer0001", id); plays++; trailer },
+            discover = { discoveries++; if (retire) current = false; "trailer0001" },
+        )
+        assertNull(lookup(null))
+        assertNull(lookup(empty.copy(id = "tt7654321")))
+        assertNull(lookup(empty.copy(type = MediaType.SERIES)))
+        assertNull(lookup(empty.copy(trailerYouTubeId = "../bad")))
+        assertEquals(0, discoveries)
+        assertSame(trailer, lookup(empty))
+        assertNull(lookup(empty, retire = true))
+        assertEquals(2, discoveries)
+        assertEquals(1, plays)
     }
 
     @Test fun rejectMismatchedMetadataBadKeysOrFeaturePlayables() = runTest {

@@ -31,6 +31,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.hls.HlsManifest
 import androidx.media3.exoplayer.hls.playlist.HlsMediaPlaylist
 import com.vortx.android.engine.ArchiveReplayPolicy
+import com.vortx.android.trailer.TrailerPictureProgress
 import com.vortx.android.iptv.LiveProgrammeAccess
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.DefaultDataSource
@@ -241,6 +242,7 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
     private class PendingSidecar(val formatId: String, val original: PlayerSubtitleSelection)
     private var pendingSidecar: PendingSidecar? = null
     private var subtitleReleased = false
+    private var trailerProgress: TrailerPictureProgress? = null
 
     private var embeddedReference: Media3EmbeddedReferenceCapture? = null
     @Volatile private var embeddedReferenceLoad: Any? = null
@@ -390,7 +392,10 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
             publish()
         }
 
-        override fun onIsPlayingChanged(isPlaying: Boolean) = publish()
+        override fun onIsPlayingChanged(isPlaying: Boolean) {
+            if (!isPlaying) trailerProgress?.interrupted()
+            publish()
+        }
         override fun onCues(cueGroup: CueGroup) {
             updateCaptionClearance(cueGroup.cues, owned = false)
             if (sceneMask != null && ownedSubtitle == null) showSceneCues(cueGroup.cues)
@@ -553,6 +558,7 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
                 settleSeek(poll = true)
                 publish()
             }
+            trailerProgress?.let(::sampleTrailerPicture)
             mainHandler.postDelayed(this, POSITION_POLL_MS)
         }
     }
@@ -566,6 +572,34 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
     /// Snapshot the current player state into an immutable [PlayerState] and republish. `buffering` /
     /// `ended` are passed from the callback that knows them (they aren't cheap to derive otherwise);
     /// tracks are re-read from [player] when a track callback fires.
+    /** A fast audio clock can hide a frozen picture from the ordinary transport stall detector. */
+    private fun sampleTrailerPicture(progress: TrailerPictureProgress) {
+        val state = _state.value
+        val surface = (playerView?.videoSurfaceView as? SurfaceView)?.holder?.surface
+        if (subtitleReleased || !canControlPlayback() || embeddedReferenceLoad == null ||
+            player.currentMediaItem?.localConfiguration?.tag !== embeddedReferenceLoad ||
+            !player.isPlaying || player.isPlayingAd || state.seekPending || state.hasError || state.hasEnded ||
+            surface?.isValid != true || !player.currentTracks.isTypeSelected(C.TRACK_TYPE_VIDEO) ||
+            !player.currentTracks.isTypeSelected(C.TRACK_TYPE_AUDIO)
+        ) return progress.interrupted()
+        val frames = player.videoDecoderCounters?.let { counters ->
+            counters.ensureUpdated()
+            counters.renderedOutputBufferCount.toLong()
+        }
+        when (progress.sample(SystemClock.elapsedRealtime(), player.currentPosition, frames)) {
+            TrailerPictureProgress.Action.RECOVER -> if (canReplay(state.seekLoad)) {
+                seekTo(progress.resumeMs)
+                return
+            }
+            TrailerPictureProgress.Action.STOP -> Unit
+            else -> return
+        }
+        if (trailerProgress !== progress || !canControlPlayback()) return
+        trailerProgress = null
+        player.pause()
+        _state.value = _state.value.withPlaybackError().copy(startupEvidence = PlaybackStartupEvidence.UNAVAILABLE)
+    }
+
     private fun publish(
         buffering: Boolean = _state.value.isBuffering,
         ended: Boolean = _state.value.hasEnded,
@@ -949,6 +983,7 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
         _state.value = freshPlayerStateForLoad().copy(isPaused = !playWhenReady, startupEvidence = presentation,
             seekLoad = revision, seekRevision = revision)
         lastPlayable = playable
+        trailerProgress = if (playable.isTrailer) TrailerPictureProgress(preview = false) else null
         liveMount = if (playable.isLive && playable.liveProgramme != null) ArchiveReplayPolicy.Mount() else null
         // A fresh stream starts with no chapters; the ID3 frames for the new file repopulate the store.
         chapterStore.clear()
@@ -1282,6 +1317,7 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
         if (!canControlPlayback() || player.isPlayingAd ||
             !player.isCommandAvailable(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM)) return
         val target = positionMs.coerceIn(0L, player.duration.takeIf { it > 0 } ?: Long.MAX_VALUE)
+        trailerProgress?.interrupted()
         // Media3 can send callbacks synchronously and already expose the requested position.
         _state.value = _state.value.copy(seekRevision = seekReceipt.begin(target), seekPending = true,
             seekTargetMs = target, seekLandingMs = null)
