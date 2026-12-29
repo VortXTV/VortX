@@ -256,6 +256,7 @@ final class VXProbeState: Sendable {
 
     private struct State {
         var route = "-"
+        var playerScreen: UUID?
         var playerState = "idle"
         var posSec = 0
         var durSec = 0
@@ -267,8 +268,21 @@ final class VXProbeState: Sendable {
     }
     private let state = OSAllocatedUnfairLock(initialState: State())
 
-    func setRoute(_ value: String) {
-        state.withLock { $0.route = value }
+    func setRoute(_ value: String, playerScreen: UUID? = nil) {
+        state.withLock { state in
+            state.route = value
+            state.playerScreen = playerScreen
+        }
+    }
+
+    /// A terminal AVPlayer stop removes the observers before they can report a final state.
+    /// Keep the last position for the error panel, but ignore a retired screen's callback.
+    func failPlayer(_ screen: UUID) {
+        state.withLock { state in
+            guard state.playerScreen == screen else { return }
+            state.playerState = "failed"
+            state.buffering = false
+        }
     }
 
     func setPlayer(state playerState: String? = nil, pos: Int? = nil, dur: Int? = nil,
@@ -285,6 +299,7 @@ final class VXProbeState: Sendable {
 
     func clearPlayer() {
         state.withLock { state in
+            state.playerScreen = nil
             state.playerState = "idle"
             state.posSec = 0
             state.durSec = 0

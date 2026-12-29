@@ -10,5 +10,6 @@ xcrun swiftc -parse-as-library -strict-concurrency=complete -warnings-as-errors 
 "$issue240_test_dir/failure-boundaries"
 xcrun swiftc -parse-as-library -strict-concurrency=complete -warnings-as-errors \
   app/Sources/Player/TerminalLoadFailurePolicy.swift \
+  app/SourcesShared/{DiagnosticsLog,ServerDiagnostics,VXDiagExportPolicy,VXProbeRedaction,VXProbe}.swift \
   app/Tests/TerminalLoadFailureContractTests.swift -o "$issue240_test_dir/terminal-retirement"
 "$issue240_test_dir/terminal-retirement"

@@ -4687,7 +4687,7 @@ struct PlayerScreen: View {
             firstFrameCover.beginPresentation()
             persistenceBlockedForExit = false
             // Diagnostic-only: this is the player surface, so the heartbeat reports the player route.
-            VXProbeState.shared.setRoute("player")
+            VXProbeState.shared.setRoute("player", playerScreen: playbackGateToken)
             // Mark the engine player-active so CoreBridge skips the library-branch In-Library re-decode of
             // the (possibly huge) meta_details payload while the covered detail page is not visible. Cleared
             // in onDisappear. Depth-counted, so a trailer-over-detail then a real player stays active.
@@ -8182,6 +8182,7 @@ struct PlayerScreen: View {
                 }
                 srcProbe("terminal failure -> retiring AVPlayer engine BEFORE the overlay (option A)")
                 coordinator.player?.stop()
+                VXProbeState.shared.failPlayer(playbackGateToken)
             },
             publish: { withAnimation { loadFailed = true } }
         )

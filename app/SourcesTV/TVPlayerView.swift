@@ -1592,7 +1592,7 @@ struct TVPlayerView: View {
             refreshAutoSkipSettings()
             firstFrameCover.beginPresentation()
             if downloadedPlayback != nil { downloadProfileID = ProfileStore.shared.activeID }
-            VXProbeState.shared.setRoute("player")
+            VXProbeState.shared.setRoute("player", playerScreen: progressUploadHoldToken)
             startGameController()
             ApplePlaybackLifecycle.shared.mount(progressUploadHoldToken) { playbackContinuityInput }
             // Mark the engine player-active so CoreBridge skips the library-branch In-Library re-decode of
@@ -9943,6 +9943,7 @@ struct TVPlayerView: View {
                 }
                 DiagnosticsLog.log("player", "terminal failure: retiring AVPlayer engine before the overlay (option A)")
                 coordinator.player?.stop()
+                VXProbeState.shared.failPlayer(progressUploadHoldToken)
             },
             publish: {
                 if showOptions { closePanel() }
