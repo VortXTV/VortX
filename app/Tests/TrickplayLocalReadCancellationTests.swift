@@ -1,6 +1,41 @@
 import Foundation
 import CryptoKit
+import ImageIO
+import UniformTypeIdentifiers
 import AppKit
+
+/// The real hosted reader stops between transfer stages while the user keeps dragging.
+actor HostedDragFixture {
+    static let shared = HostedDragFixture()
+    private var assets = [String: Data]()
+    private var paused = [String: [CheckedContinuation<Void, Never>]]()
+    private(set) var calls = [String]()
+
+    func reset(manifest: Data, sprite: Data) {
+        precondition(paused.isEmpty)
+        assets = ["vtt": manifest, "jpg": sprite]
+        calls = []
+    }
+
+    func read(_ url: URL) async -> Data? {
+        let stage = url.pathExtension
+        calls.append(stage)
+        await withCheckedContinuation { paused[stage, default: []].append($0) }
+        return assets[stage]
+    }
+
+    func waitFor(_ stage: String) async {
+        for _ in 0..<500 {
+            if paused[stage] != nil { return }
+            try? await Task.sleep(for: .milliseconds(2))
+        }
+        fatalError("missing transfer stage \(stage) after \(calls)")
+    }
+
+    func release(_ stage: String) {
+        for waiter in paused.removeValue(forKey: stage) ?? [] { waiter.resume() }
+    }
+}
 
 @main @MainActor
 private enum TrickplayLocalReadCancellationTests {
@@ -94,6 +129,126 @@ private enum TrickplayLocalReadCancellationTests {
         await settles(reopened, to: 40)
         expect(value(reopened.visibleImage(at: 200)) == 40, "restore the previous build's exact cache")
         reopened.clear()
+    }
+
+    static func testHostedDrag(cache: LocalTrickplayFrameCache) async {
+        let edition = HostedScrubPreview.Edition(torrent: false, videoHash: "0123456789abcdef", videoSize: 123)!
+        let preview = HostedScrubPreview(origin: URL(string: "https://preview.invalid")!, type: "series",
+            id: "tt1234567", video: "tt1234567:1:2", season: 1, episode: 2, duration: 60, edition: edition)!
+        let canvas = CGContext(data: nil, width: 320, height: 90, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+        canvas.setFillColor(red: 0, green: 0, blue: 0, alpha: 1)
+        canvas.fill(CGRect(x: 0, y: 0, width: 160, height: 90))
+        canvas.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+        canvas.fill(CGRect(x: 160, y: 0, width: 160, height: 90))
+        let bytes = NSMutableData()
+        let encoder = CGImageDestinationCreateWithData(bytes, UTType.jpeg.identifier as CFString, 1, nil)!
+        CGImageDestinationAddImage(encoder, canvas.makeImage()!, nil)
+        precondition(CGImageDestinationFinalize(encoder))
+        let sprite = bytes as Data
+        let checksum = SHA256.hash(data: sprite).map { String(format: "%02x", $0) }.joined()
+        let index = Data("""
+        WEBVTT
+
+        NOTE VORTX-EDITION-V1 \(edition.localFingerprint) \(checksum)
+
+        00:00:00.000 --> 00:00:30.000
+        2.jpg#xywh=0,0,160,90
+
+        00:00:30.000 --> 00:01:00.000
+        2.jpg#xywh=160,0,160,90
+        """.utf8)
+        let reader = HostedDragFixture.shared
+        await reader.reset(manifest: index, sprite: sprite)
+        let host = PreviewHarness(cache: cache, key: "hosted")
+        var visit = SeekPreviewVisit(window: .init(duration: 60, pending: false, protected: []), edition: edition)
+        let claim = HostedScrubClaim(source: visit.owner.source, preview: preview, localKey: "hosted",
+                                     grantID: HostedPreviewConsent.shared.grant!)
+        host.observeNativeCaptureDuration(60, source: claim.source)
+        func move(_ t: Double) {
+            host.requestPreview(at: t, visit: visit, current: { visit }) {
+                host.showPreview(time: t) { claim }
+            }
+        }
+        move(8)
+        await reader.waitFor("vtt")
+        visit.window = .init(duration: 62.49, pending: false, protected: [])
+        host.observeNativeCaptureDuration(62.49, source: claim.source)
+        expect(host.hostedDuration(62.49, for: claim.source) == 60, "two seconds from the original remain valid")
+        for t in [15.0, 17, 22, 28] { move(t); await Task.yield() }
+        expect(host.hostedAttempts == 1 && host.fetching, "drag exhausted the hosted preview request budget")
+        await reader.release("vtt")
+        await reader.waitFor("jpg")
+        visit.window = .init(duration: 57.5, pending: false, protected: [])
+        host.observeNativeCaptureDuration(57.5, source: claim.source)
+        for t in [29.0, 25, 31, 42] { move(t); await Task.yield() }
+        await reader.release("jpg")
+        await settles(host, to: 210)
+        let calls = await reader.calls
+        expect(calls == ["vtt", "jpg"], "one manifest and one image per allowed drag")
+        expect(host.visibleImage(at: 8) == nil && value(host.visibleImage(at: 42)) == 210,
+               "late sheet renders the last tile only")
+        move(3)
+        expect(value(host.visibleImage(at: 3)) == 40, "completed hosted sheet remains reusable")
+        host.observeNativeCaptureDuration(57.49, source: claim.source)
+        expect(host.hostedDuration(57.49, for: claim.source) == nil && host.visibleImage(at: 3) == nil,
+               "a later tick one second from the previous must still honor the original ±2 boundary")
+        host.clear()
+
+        for mode in ["hide", "source", "scene", "grant", "stale", "duration", "settling"] {
+            await reader.reset(manifest: index, sprite: sprite)
+            HostedPreviewConsent.shared.grant = UUID()
+            let player = PreviewHarness(cache: cache, key: "hosted")
+            var target = SeekPreviewVisit(window: .init(duration: 60, pending: false, protected: []), edition: edition)
+            let original = target.owner.source
+            player.observeNativeCaptureDuration(60, source: original)
+            let initial = HostedScrubClaim(source: original, preview: preview, localKey: "hosted",
+                grantID: HostedPreviewConsent.shared.grant!)
+            var visible = true
+            func request(_ time: Double) {
+                player.requestPreview(at: time, visit: target, current: { visible ? target : nil }) {
+                    player.showPreview(time: time) { initial }
+                }
+            }
+            request(8)
+            await reader.waitFor("vtt")
+            await reader.release("vtt")
+            await reader.waitFor("jpg")
+            switch mode {
+            case "hide": player.clear()
+            case "source":
+                target.owner.source = .init()
+                player.observeNativeCaptureDuration(60, source: target.owner.source)
+            case "scene":
+                target.window = .init(duration: 60, pending: false, protected: [18..<24], hasHiddenScenes: true)
+                // A new position outside the protected scene must still invalidate the old read.
+                player.options.delay = .long
+                target.options = player.options
+                request(42)
+            case "grant": HostedPreviewConsent.shared.grant = nil
+            case "stale": visible = false
+            case "duration":
+                player.observeNativeCaptureDuration(62, source: original)
+                player.observeNativeCaptureDuration(62.5, source: original)
+            default:
+                player.options.delay = .long
+                target.options = player.options
+                request(42)
+            }
+            if mode != "stale" && mode != "settling" {
+                expect(!player.fetching, "pending hosted read must retire on \(mode)")
+            }
+            await reader.release("jpg")
+            if mode == "settling" {
+                await settles(player, to: 210)
+                expect(value(player.visibleImage(at: 42)) == 210 && player.hostedAttempts == 1,
+                       "a completed sheet can satisfy the latest target during the debounce")
+            } else {
+                for _ in 0..<200 where player.fetching { try? await Task.sleep(for: .milliseconds(2)) }
+                expect(!player.fetching && player.image == nil, "delayed image escaped after \(mode)")
+            }
+            player.clear()
+        }
     }
 
     static func main() async throws {
@@ -233,6 +388,7 @@ private enum TrickplayLocalReadCancellationTests {
         crossing.clear()
 
         try await testDurationReuse(cache: cache, disk: disk, data: oldData)
+        await testHostedDrag(cache: cache)
 
         // Park the real serial worker: cancelled requests must not publish after clear or A→B→A.
         let parked = DispatchSemaphore(value: 0), resumed = DispatchSemaphore(value: 0)

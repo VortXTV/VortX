@@ -18365,7 +18365,7 @@ struct TVPlayerView: View {
                   let metadata = curMeta, let load = coordinator.player?.activeLoadToken,
                   callbackBelongsToCommittedMedia(load), assetSanityAttempt.isAccepted(owner: load),
                   audioAllowsEffects(load), let source = TrickplayCaptureSource(player: coordinator.player, loadToken: load),
-                  let duration = automaticHistoryDuration(owner: load),
+                  let duration = scrubThumbnails.hostedDuration(automaticHistoryDuration(owner: load), for: source),
                   playbackMutationTarget.stillOwnsCurrentContext(core: core),
                   let edition = curSourceStream?.hostedPreviewEdition(playing: curURL ?? url,
                                                                       isEpisode: isEpisodePlaybackContext) else { return nil }

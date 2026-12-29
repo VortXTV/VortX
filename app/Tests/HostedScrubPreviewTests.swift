@@ -243,8 +243,9 @@ enum HostedScrubPreviewTests {
         for gate in ["playableURL(isEpisode: isEpisode)?.absoluteString == mountedURL.absoluteString",
                      "mediaServerSelectionID == nil", "vortxProvider == nil", "nzbUrl == nil", "edition: edition",
                      "grant.viewer.target == target", "current() == claim", "claim.localKey == localCacheKey",
-                     "captureDurations.duration(for: claim.source) == claim.preview.duration",
-                     "self.activeScrubTime == time", "guard previewWindow != nil, let claim = current()",
+                     "hostedDuration(claim.preview.duration, for: claim.source) == claim.preview.duration",
+                     "let latest = self.activeScrubTime", "self.previewWindow?.permits(latest) == true",
+                     "self.showHostedCrop(at: latest)", "guard previewWindow != nil, let claim = current()",
                      "if !showHostedCrop(at: time) { show(time: time) }"] {
             precondition(store.contains(gate))
         }

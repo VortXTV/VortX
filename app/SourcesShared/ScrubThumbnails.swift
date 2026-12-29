@@ -204,12 +204,16 @@ final class ScrubThumbnailsStore: ObservableObject {
 
     /// Exact identified files can reuse this viewer's previous session on the
     /// same measured timeline. Unidentified files get a fresh, load-only key.
-    private func accept(_ next: SeekPreviewVisit, time: Double) -> Bool {
+    private func accept(_ next: SeekPreviewVisit, time: Double, display: Bool = false) -> Bool {
         guard enabled, let localCacheKey, viewer == next.owner.viewer, options == next.options,
-              next.window.permits(time),
-              captureDurations.duration(for: next.owner.source) == next.window.duration else { return false }
-        if visit?.owner != next.owner || visit?.edition != next.edition || visit?.localFile != next.localFile
-            || visit?.window.duration != next.window.duration {
+              next.window.permits(time), let measured = captureDurations.duration(for: next.owner.source)
+        else { return false }
+        let sameFile = visit?.owner == next.owner && visit?.edition == next.edition && visit?.localFile == next.localFile
+        let sameDuration = SeekPreviewWindow.matchesDuration(measured, anchor: displayDurationAnchor)
+            && SeekPreviewWindow.matchesDuration(next.window.duration, anchor: displayDurationAnchor)
+        // A capture must still match the attributed native callback exactly.
+        guard measured == next.window.duration || (display && sameFile && sameDuration) else { return false }
+        if !sameFile || !sameDuration {
             // A remux seek swaps AVPlayerItems under one logical load. Retire
             // all callbacks and upload evidence, but keep this file's local tiles.
             let prior = visit
@@ -220,7 +224,7 @@ final class ScrubThumbnailsStore: ObservableObject {
                 && prior?.owner.episodeGeneration == next.owner.episodeGeneration
                 && prior?.owner.sourceGeneration == next.owner.sourceGeneration
                 && prior?.edition == next.edition && prior?.localFile == next.localFile
-                && prior?.window.duration == next.window.duration
+                && sameDuration
             clear()
             retireHostedPreview()
             cancelDurableCaptureSet()
@@ -234,7 +238,11 @@ final class ScrubThumbnailsStore: ObservableObject {
                 else { return false }
                 scopedFrameKey = keys.primary
                 alternateFrameKeys = keys.alternatives
+                displayDurationAnchor = measured
             }
+        } else if visit?.window.sameSceneRules(as: next.window) != true {
+            clear()
+            retireHostedPreview()
         }
         visit = next
         return true
@@ -252,17 +260,28 @@ final class ScrubThumbnailsStore: ObservableObject {
 
     func requestPreview(at time: Double, visit: SeekPreviewVisit?,
                         current: @escaping @MainActor () -> SeekPreviewVisit?, show: @escaping @MainActor () -> Void) {
-        guard let visit, accept(visit, time: time) else { clear(); return }
-        schedulePreview(time: time, in: visit.window, delay: options.delayMilliseconds,
-                        current: { current() == visit }) { [weak self] in
-            guard let self else { return }
-            self.stopPendingPreview = { [weak self] in self?.stopRequests() }
-            show()
-        }
+        guard let visit, accept(visit, time: time, display: true),
+              let anchor = displayDurationAnchor else { clear(); return }
+        schedulePreview(time: time, in: visit.window, delay: options.delayMilliseconds, current: {
+            guard let now = current(), now.owner == visit.owner, now.options == visit.options,
+                  now.edition == visit.edition, now.localFile == visit.localFile,
+                  now.window.sameSceneRules(as: visit.window), now.window.permits(time) else { return false }
+            return SeekPreviewWindow.matchesDuration(now.window.duration, anchor: anchor)
+        }, show: show)
     }
 
-    /// A completed sheet is reusable for a new position. In-flight work belongs
-    /// only to the request which started it and never migrates with the thumb.
+    /// Keep the hosted file identity stable across small timing adjustments.
+    /// Source, scene and permission checks still run at each transfer boundary.
+    func hostedDuration(_ current: Double?, for source: TrickplayCaptureSource) -> Double? {
+        guard visit?.owner.source == source, let anchor = displayDurationAnchor,
+              SeekPreviewWindow.matchesDuration(current, anchor: anchor),
+              SeekPreviewWindow.matchesDuration(captureDurations.duration(for: source), anchor: anchor)
+        else { return nil }
+        return anchor
+    }
+
+    /// A hide ends an in-flight read. An allowed move within this exact file
+    /// can reuse both pending and complete sheets.
     private func stopRequests() {
         if hostedTask != nil {
             hostedTask?.cancel()
@@ -272,6 +291,7 @@ final class ScrubThumbnailsStore: ObservableObject {
         }
     }
 
+    private var displayDurationAnchor: Double?
     private var hostedClaim: HostedScrubClaim?
     private var hostedTask: Task<Void, Never>?
     private var hostedSheet: HostedScrubPreview.Sheet?
@@ -497,6 +517,7 @@ final class ScrubThumbnailsStore: ObservableObject {
         clear()
         captureCurrent = nil
         visit = nil
+        displayDurationAnchor = nil
         scopedFrameKey = nil
         alternateFrameKeys = []
         retireHostedPreview()
@@ -584,7 +605,7 @@ final class ScrubThumbnailsStore: ObservableObject {
     func showPreview(time: Double, current: @escaping @MainActor @Sendable () -> HostedScrubClaim?) {
         guard time.isFinite, time >= 0 else { clear(); return }
         guard previewWindow != nil, let claim = current(), claim.localKey == localCacheKey,
-              captureDurations.duration(for: claim.source) == claim.preview.duration else {
+              hostedDuration(claim.preview.duration, for: claim.source) == claim.preview.duration else {
             retireHostedPreview()
             show(time: time)
             return
@@ -602,15 +623,20 @@ final class ScrubThumbnailsStore: ObservableObject {
                 let admitted: @MainActor @Sendable () -> Bool = { [weak self] in
                     guard let self else { return false }
                     return self.previewCurrent?() == true && self.hostedClaim == claim && self.localCacheKey == claim.localKey
-                        && self.captureDurations.duration(for: claim.source) == claim.preview.duration
+                        && self.hostedDuration(claim.preview.duration, for: claim.source) == claim.preview.duration
                         && current() == claim
                 }
                 let sheet = await claim.preview.fetch(current: admitted)
-                guard !Task.isCancelled, let self, admitted(), self.activeScrubTime == time else { return }
+                guard !Task.isCancelled, let self, self.hostedClaim == claim else { return }
                 self.hostedTask = nil
+                guard admitted(), let latest = self.activeScrubTime,
+                      self.previewWindow?.permits(latest) == true else {
+                    self.retireHostedPreview()
+                    return
+                }
                 self.hostedSheet = sheet
-                if !self.showHostedCrop(at: time), self.image == nil, self.pendingLocalReadToken == nil {
-                    self.previewState = .unavailable
+                if !self.showHostedCrop(at: latest), self.image == nil, self.pendingLocalReadToken == nil {
+                    self.previewState = self.previewStateForRemoteState()
                 }
             }
         }
@@ -640,8 +666,18 @@ final class ScrubThumbnailsStore: ObservableObject {
     #endif
 
     private func showHostedCrop(at time: Double) -> Bool {
-        guard let window = previewWindow, previewCurrent?() == true,
-              let crop = hostedSheet?.crop(at: time, permitting: { window.permits($0, through: $1) }) else { return false }
+        guard let window = previewWindow, window.permits(time), previewCurrent?() == true,
+              let sheet = hostedSheet, let last = sheet.index.cues.last,
+              let crop = sheet.crop(at: time, permitting: { start, end in
+                  if end <= window.duration { return window.permits(start, through: end) }
+                  // An admitted final cue may slightly overrun the player's
+                  // measured end. Never relax a hidden scene boundary.
+                  return !window.hasHiddenScenes && end == last.end
+                      && SeekPreviewWindow.matchesDuration(end, anchor: displayDurationAnchor)
+                      && SeekPreviewWindow.matchesDuration(end, anchor: window.duration)
+                      && window.permits(start, through: window.duration)
+              }) else { return false }
+        delayGate.cancel()
         cancelPendingLocalRead()
         pendingLocalReadToken = nil
         showToken &+= 1
@@ -721,7 +757,6 @@ final class ScrubThumbnailsStore: ObservableObject {
     private var alternateFrameKeys: [String] = []
     private var previewWindow: SeekPreviewWindow?
     private var previewCurrent: (@MainActor () -> Bool)?
-    private var stopPendingPreview: (() -> Void)?
     private let delayGate = SeekPreviewDebounce()
 
     /// Approximate frames and renderer stills have no provable cue boundaries.
@@ -732,15 +767,17 @@ final class ScrubThumbnailsStore: ObservableObject {
 
     func schedulePreview(time: Double, in window: SeekPreviewWindow, delay: Int,
                          current: @escaping @MainActor () -> Bool, show: @escaping @MainActor () -> Void) {
-        clear()
-        guard window.permits(time), current() else { return }
+        guard window.permits(time), current() else { clear(); return }
+        // The per-position lease and renderer still belong to the old thumb.
+        // Keep only the file-bound sheet transfer across a move.
+        resetPosition()
+        activeScrubTime = time
         previewWindow = window
         previewCurrent = current
         // A TV press commits after 600 ms. Delaying even resident pictures
         // until the last repeat left little or no time to see them. Display
         // admitted in-memory tiles immediately. Only settled positions start I/O.
         if delay > 0, let key = scopedFrameKey {
-            activeScrubTime = time
             let allowed = window.localBuckets(at: time, seconds: LocalTrickplayFramePolicy.bucketSeconds)
             let keys = [key] + alternateFrameKeys
             if displayReadyPreview(at: time, keys: keys, allowed: allowed) { return }
@@ -769,12 +806,14 @@ final class ScrubThumbnailsStore: ObservableObject {
     }
 
     func clear() {
+        stopRequests()
+        resetPosition()
+    }
+
+    private func resetPosition() {
         delayGate.cancel()
         previewCurrent = nil
         previewWindow = nil
-        let stop = stopPendingPreview
-        stopPendingPreview = nil
-        stop?()
         cancelPendingLocalRead()
         showToken &+= 1; activeScrubTime = nil; pendingLocalReadToken = nil; image = nil; previewState = .hidden
     }
@@ -847,9 +886,11 @@ final class ScrubThumbnailsStore: ObservableObject {
     /// duration before its first-frame commit. Content association is created only by its accepted capture.
     func observeNativeCaptureDuration(_ seconds: Double, source: TrickplayCaptureSource) {
         if let visit, visit.owner.source != source || visit.window.duration != seconds {
-            clear()
             captureCurrent = nil
-            retireHostedPreview()
+            if visit.owner.source != source || !SeekPreviewWindow.matchesDuration(seconds, anchor: displayDurationAnchor) {
+                clear()
+                retireHostedPreview()
+            }
         }
         let previous = captureDurations.duration(for: source)
         captureDurations.observe(seconds, source: source)

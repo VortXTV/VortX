@@ -155,6 +155,7 @@ enum PreviewState { case hidden, loading, ready, unavailable }
     var alternateFrameKeys: [String] = []
     var captureCurrent: (() -> Bool)?
     var hostedAttempts = 0
+    var displayDurationAnchor: Double?
     var sessionFrames = [Int]()
     var target: SeekPreviewVisit?
     var communityKey: String?, communityImdb: String?, communitySeason: Int?, communityEpisode: Int?

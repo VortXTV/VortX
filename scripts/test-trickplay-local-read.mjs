@@ -18,12 +18,21 @@ function section(start, end) {
 }
 const fallback = section('    #if VORTX_AETHER_ENGINE\n    /// Fills only a still-missing preview', '    private func showHostedCrop(');
 const show = section('    func show(time: Double)', '    nonisolated static func decodeCapturedFrame');
+const accept = section('    private func accept(_ next:', '    func beginCapture(');
+const observe = section('    func observeNativeCaptureDuration(', '    private func cancelDurableCaptureSet()');
+const hostedRequest = section('    func requestPreview(at time:', '    private static let localFrameCache');
+const hosted = section('    func retireHostedPreview()', '    #if VORTX_AETHER_ENGINE');
+const hostedCrop = section('    private func showHostedCrop(', '    /// A missing hosted cue');
+const fetch = 'claim.preview.fetch(current: admitted)';
+if (!hosted.includes(fetch)) throw Error('Refusing to start with an unverified preview transport');
+const fakeTransport = hosted.replace(fetch, 'claim.preview.fetch(current: admitted, read: { url, _ in await HostedDragFixture.shared.read(url) })');
 const cancel = section('    private func cancelPendingLocalRead()', '    func configure(localCacheKey: String?)');
 for (const required of [
   'cancelPendingLocalRead()\n        retireCommunityUploadIfNeeded()',
   'pendingLocalReadLease?.cancel()',
   'hostedTask?.cancel()',
-  'self.activeScrubTime == time',
+  'let latest = self.activeScrubTime',
+  'self.showHostedCrop(at: latest)',
   'self.previewCurrent?() == true',
 ]) if (!source.includes(required)) throw Error('Preview lifecycle wiring missing: ' + required);
 for (const required of ['metadata.matchesPreviewTimeline', 'savedPreviewCovers(time, visit: visit)',
@@ -45,12 +54,58 @@ const harness = `
         if current() { request = completion }
     }
 }
+struct TrickplayCaptureSource: Equatable {
+    var engine = 1
+    var mountGeneration = 0
+    var loadToken = UUID()
+}
+struct FixtureViewer: Equatable {
+    struct Stamp: Equatable { let stamp = "user" }
+    var viewer = Stamp()
+}
+struct HostedScrubClaim: Equatable {
+    var source: TrickplayCaptureSource
+    let preview: HostedScrubPreview
+    let localKey: String
+    var grantID: UUID
+}
+@MainActor final class HostedPreviewConsent {
+    static let shared = HostedPreviewConsent()
+    @Published var grant: UUID? = UUID()
+}
+struct SeekPreviewVisit: Equatable {
+    struct Owner: Equatable {
+        var viewer = FixtureViewer()
+        var source = TrickplayCaptureSource()
+        var session = "watch"
+        var episodeGeneration = 0
+        var sourceGeneration = 0
+    }
+    var window: SeekPreviewWindow
+    var owner = Owner()
+    var edition: HostedScrubPreview.Edition?
+    var localFile: String?
+    var options = SeekPreviewOptions(delay: .instant)
+}
+extension SeekPreviewOptions {
+    var delayMilliseconds: Int { delay.milliseconds(tv: true) }
+}
 @MainActor final class PreviewHarness {
     static var localFrameCache: LocalTrickplayFrameCache!
     var image: ScrubImage?
     var previewState: PreviewState = .hidden
-    var localCacheKey: String? { get { scopedFrameKey } set { scopedFrameKey = newValue } }
-    var hostedTask: Task<Void, Never>?
+    var localCacheKey: String? { didSet { scopedFrameKey = localCacheKey } }
+    var hostedAttempts = 0
+    var options = SeekPreviewOptions(delay: .instant)
+    var captureDurations = TrickplayCaptureDurationEvidence<TrickplayCaptureSource>()
+    var viewer = FixtureViewer()
+    var enabled = true
+    var visit: SeekPreviewVisit?
+    var captureCurrent: (() -> Bool)?
+    var sessionFrames = [Int]()
+    var durableCaptureSet: SeekPreviewVisit.Owner?
+    func cancelDurableCaptureSet() {}
+    var fetching: Bool { hostedTask != nil }
     var savedPreviewTask: Task<Void, Never>?
     var savedFrameToken: Int?
     var canReadSavedPreviews: Bool { false }
@@ -60,9 +115,14 @@ const harness = `
     var pendingLocalReadToken: Int?
     var pendingLocalReadLease: TrickplayLocalReadLease?
     init(cache: LocalTrickplayFrameCache, key: String) {
-        Self.localFrameCache = cache; localCacheKey = key
+        Self.localFrameCache = cache; localCacheKey = key; scopedFrameKey = key
     }
     func readAliases(_ keys: [String]) { alternateFrameKeys = keys }
+${accept}
+${observe}
+${hostedRequest}
+${fakeTransport}
+${hostedCrop}
 ${cancel}
 ${fallback}
 ${show}
@@ -76,11 +136,12 @@ enum CommunityTrickplay {
 enum PreviewState { case hidden, loading, ready, unavailable }
 `;
 fs.writeFileSync(path.join(dir,'cache.swift'),
-  'import Foundation\nimport AppKit\nimport CryptoKit\nimport os\ntypealias ScrubImage = NSImage\n' + cache + harness);
+  'import Foundation\nimport AppKit\nimport Combine\nimport CryptoKit\nimport os\ntypealias ScrubImage = NSImage\n' + cache + harness);
 const binary = path.join(dir,'run');
 const compile = spawnSync('xcrun',['swiftc','-swift-version','6','-strict-concurrency=complete',
   '-warnings-as-errors','-num-threads','1','-j','1','-D','VORTX_AETHER_ENGINE','-D','TRICKPLAY_E2E_POLICY_TESTING','-parse-as-library','-o',binary,
   path.join(root,'app/SourcesShared/SeekPreviewTuning.swift'),
+  path.join(root,'app/SourcesShared/HostedScrubPreview.swift'),
   path.join(root,'app/SourcesShared/TrickplayUploadPolicy.swift'),
   path.join(root,'app/SourcesShared/CommunityTrickplay.swift'),path.join(dir,'cache.swift'),
   path.join(root,'app/Tests/TrickplayLocalReadCancellationTests.swift')],

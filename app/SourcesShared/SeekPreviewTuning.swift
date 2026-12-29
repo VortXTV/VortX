@@ -128,6 +128,17 @@ struct SeekPreviewWindow: Equatable, Sendable {
     // omits a hidden scene, so those timelines can use only edition-bound images.
     var hasHiddenScenes = false
 
+    /// Compare against the first accepted measurement, never the previous tick.
+    static func matchesDuration(_ seconds: Double?, anchor: Double?) -> Bool {
+        guard let seconds, let anchor, seconds.isFinite, anchor.isFinite,
+              seconds > 0, anchor > 0, seconds <= 604_800, anchor <= 604_800 else { return false }
+        return abs(seconds.rounded() - anchor.rounded()) <= 2
+    }
+
+    func sameSceneRules(as other: Self) -> Bool {
+        pending == other.pending && protected == other.protected && hasHiddenScenes == other.hasHiddenScenes
+    }
+
     func permitsSharedFrame(at time: Double, start: Double, end: Double) -> Bool {
         !hasHiddenScenes && start <= time && time < end && time - start <= 30 &&
         permits(start, through: end) && permitsCapture(at: start)
