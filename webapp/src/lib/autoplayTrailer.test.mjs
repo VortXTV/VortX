@@ -530,6 +530,121 @@ test("a resolved play promise alone cannot pin a frozen hero", async t => {
   assert.equal(f.host.classList.contains("preview-playing"), false);
 });
 
+function instrumentFrames(clip) {
+  const callbacks = new Map();
+  let next = 0;
+  Object.assign(clip, {
+    duration: 90, seekable: { length: 1, start: () => 0, end: () => 90 },
+    requestVideoFrameCallback(callback) { callbacks.set(++next, callback); return next; },
+    cancelVideoFrameCallback(id) { callbacks.delete(id); },
+    present(seconds) {
+      this.currentTime = seconds;
+      for (const [id, callback] of [...callbacks]) {
+        callbacks.delete(id);
+        callback(0, { mediaTime: seconds });
+      }
+    },
+    callbacks,
+  });
+}
+
+test("audio advancing over a frozen picture cannot hide the catalogue or keep the trailer audible", async t => {
+  const f = await hero(t, { ...prefs, trailerAutoplaySound: true }, instrumentFrames);
+  await f.open();
+  const clip = f.video();
+  clip.present(0.1);
+  clip.currentTime = 5;
+  f.tickFor(5000);
+  assert.equal(f.host.classList.contains("preview-idle"), false);
+  assert.equal(clip.muted, true);
+  clip.currentTime = 10;
+  f.tickFor(10000);
+  assert.equal(f.video(), null);
+  assert.equal(clip.callbacks.size, 0);
+  assert.deepEqual(f.starts, [true]);
+});
+
+test("older TVs can reject a stalled picture from frame counters even when their audio clock advances", async t => {
+  const f = await hero(t, { ...prefs, trailerAutoplaySound: true }, clip => {
+    clip.getVideoPlaybackQuality = () => ({ totalVideoFrames: 75, droppedVideoFrames: 4 });
+  });
+  await f.open();
+  const clip = f.video();
+  clip.currentTime = 5;
+  f.tickFor(5000);
+  assert.equal(clip.muted, true);
+  assert.equal(f.host.classList.contains("preview-idle"), false);
+  clip.currentTime = 10;
+  f.tickFor(10000);
+  assert.equal(f.video(), null);
+});
+
+test("a moving picture idles normally but restores artwork if only its audio clock remains", async t => {
+  const f = await hero(t, { ...prefs, trailerAutoplaySound: true }, instrumentFrames);
+  await f.open();
+  const clip = f.video();
+  clip.present(4.95);
+  clip.currentTime = 5;
+  f.tickFor(5000);
+  assert.equal(f.host.classList.contains("preview-idle"), true);
+  assert.equal(clip.muted, false);
+  clip.currentTime = 10;
+  f.tickFor(10000);
+  assert.equal(f.video(), null);
+  assert.equal(clip.muted, true);
+  assert.equal(clip.callbacks.size, 0);
+});
+
+test("expanded playback recovers in place once at the last picture and never replays the beginning", async t => {
+  const f = await hero(t, prefs, instrumentFrames);
+  await f.open();
+  const clip = f.video(), address = clip.src;
+  clip.present(32);
+  f.host.querySelector("[data-expand-trailer]").click();
+  clip.present(33);
+  clip.currentTime = 40;
+  f.tickFor(8000);
+  assert.ok(clip.currentTime >= 33 && clip.currentTime < 33.25);
+  assert.equal(clip.src, address);
+  clip.present(33.14);
+  clip.currentTime = 41;
+  f.tickFor(8000);
+  assert.equal(f.video(), null);
+  assert.equal(clip.callbacks.size, 0);
+  assert.deepEqual(f.starts, [true]);
+  assert.equal(document.activeElement, f.host.querySelector(".featured-actions a"));
+  assert.equal(f.host.querySelector('[role="status"]')?.textContent, "Trailer unavailable.");
+});
+
+test("manual pause, wireless playback and a later user seek retain ownership of an expanded trailer", async t => {
+  const f = await hero(t, prefs, instrumentFrames);
+  await f.open();
+  const clip = f.video();
+  clip.present(32);
+  f.host.querySelector("[data-expand-trailer]").click();
+  clip.paused = true;
+  f.tickFor(8000);
+  f.tickFor(8000);
+  clip.paused = false;
+  clip.webkitCurrentPlaybackTargetIsWireless = true;
+  f.tickFor(8000);
+  f.tickFor(8000);
+  clip.webkitCurrentPlaybackTargetIsWireless = false;
+  clip.currentTime = 11;
+  clip.dispatchEvent(new FakeEvent("seeked"));
+  clip.present(18);
+  f.tickFor(8000);
+  assert.equal(f.video(), clip);
+  assert.equal(clip.currentTime, 18);
+  assert.equal(clip.callbacks.size, 1);
+  f.host.querySelector("[data-trailer-back]").click();
+  assert.equal(clip.callbacks.size, 1, "only the ambient player now watches frames");
+  f.board.disposeFeatured();
+  f.tickFor(8000);
+  assert.equal(clip.callbacks.size, 0);
+  assert.deepEqual(f.starts, [true]);
+});
+
 test("a frozen media clock releases a dimmed hero even with repeated events", async t => {
   const f = await hero(t, { ...prefs, trailerAutoplaySound: true });
   await f.open();
@@ -1139,6 +1254,21 @@ async function posterSurface(t, { tv = true, kids = false, prefs = {}, surface =
   return { ...f, posters, point, dwell, foreground: () => document.body.querySelector(".featured-poster-preview video") };
 }
 
+test("controller input wakes a held poster at the end of a rail without moving focus", async t => {
+  const f = await posterSurface(t);
+  const { controllerNavigate } = await import("./tvnav.ts?auth-fixture=preview" + realm);
+  f.point(0);
+  await f.dwell();
+  const clip = f.foreground();
+  clip.currentTime = 5;
+  f.tickFor(5000);
+  assert.equal(clip.muted, false);
+  document.querySelector = selector => document.body.querySelector(selector);
+  controllerNavigate("moveLeft");
+  assert.equal(clip.muted, true);
+  assert.equal(document.activeElement, f.posters[0]);
+});
+
 test("the focused TV poster owns the backdrop even when the featured title is different", async t => {
   const f = await posterSurface(t);
   const initial = f.video();
@@ -1217,7 +1347,6 @@ test("a mouse can linger on a poster, while touch and ordinary keyboard focus re
   assert.equal(f.foreground(), null);
 });
 
-
 test("a repainted carousel keeps focus with the visible title and stops on a changed profile", async t => {
   const f = await posterSurface(t);
   f.point(0);
@@ -1238,6 +1367,7 @@ test("a repainted carousel keeps focus with the visible title and stops on a cha
 test("a poster preview cannot play after the browser local autoplay switch is off", async t => {
   const f = await posterSurface(t, { prefs: { trailerAutoplayAllowed: false } });
   f.point(0);
+  assert.equal(f.host.classList.contains("preview-on-poster"), false);
   assert.equal(f.observers.length, 0);
   assert.deepEqual(f.starts, []);
 });

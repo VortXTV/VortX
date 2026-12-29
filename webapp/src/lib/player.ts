@@ -1,3 +1,4 @@
+import { watchTrailerPlayback } from "./trailerPlayback";
 import { changeVolume, setPlayerVolume } from "./playerVolume";
 import { playedMovie } from "./movieCoverage";
 import type { StartAdvisory } from "./contentAdvisories";
@@ -92,6 +93,8 @@ export type SourceOutcome = { kind: "played"; width?: number; height?: number } 
  *  still works for simple callers. */
 export interface PlayOptions {
   advisory?: StartAdvisory;
+  /** Explicit full trailer from Details or the title menu. */
+  trailer?: boolean;
   /** Restore a redacted guide only after the private player has left the screen. */
   onPrivateEnded?: () => void;
   /** Resolve the current title control for a one-press Home launch. */
@@ -1165,6 +1168,18 @@ async function mountAndLoad(
     });
   }
   if (!protectedPlay) wireStallHop(host, vid, opts, ownsPlay, recovery);
+  const trailer = opts.trailer && !opts.item && !opts.live && !protectedPlay;
+  if (trailer && subAbort) {
+    const { signal } = subAbort;
+    vid.addEventListener("playing", () => {
+      if (signal.aborted || !ownsPlay()) return;
+      const stop = watchTrailerPlayback(vid, ownsPlay, () => {
+        vid.pause();
+        if (ownsPlay()) controller?.toast("Trailer stopped. Press Play to try again.");
+      });
+      signal.addEventListener("abort", stop, { once: true });
+    }, { once: true });
+  }
   // Surface a clear message when the element fails to load or decode (an expired debrid link, a 404, an
   // unsupported codec). Prefer auto-advancing to the next source; only show the terminal message when the
   // chain is exhausted. The hls.js path has its own fatal-error handler.
@@ -1225,6 +1240,7 @@ async function mountAndLoad(
     }
     reportOutcome({ kind: "failed", code: vid.error?.code ?? 0 });
     if (!ownsPlay()) return; // the outcome observer can start another play synchronously
+    if (trailer) return showError(host, "Trailer unavailable.");
     if (recovery) return recovery.fail();
     if (!advanceSource(host, "decode"))
       showError(host, "This source could not be played. It may be offline or an unsupported format. Try another source.");

@@ -1,3 +1,4 @@
+import { trailerPicture } from "../lib/trailerPlayback";
 import { networkUse, watchNetworkUse } from "../lib/networkUse";
 import { captureTrailerCard } from "../lib/cardmenu";
 import { expandTrailer } from "./expandedTrailer";
@@ -41,6 +42,7 @@ const remoteFocus = () => document.documentElement.classList.contains("tv") ||
 
 /** The painted hero and the focused poster share one preview. Neither records watch progress. */
 export function previewFeatured(host: HTMLElement, item: MetaItem, current: () => boolean): () => void {
+  if (typeof IntersectionObserver === "undefined") return () => {};
   const surface = host.closest<HTMLElement>(".board, .discover");
   let saving = networkUse().saving;
   let stop: (() => void) | undefined;
@@ -52,6 +54,7 @@ export function previewFeatured(host: HTMLElement, item: MetaItem, current: () =
   const release = () => {
     stop?.();
     stop = undefined;
+    host.classList.remove("preview-on-poster");
     backdrop?.remove();
     backdrop = undefined;
   };
@@ -59,7 +62,7 @@ export function previewFeatured(host: HTMLElement, item: MetaItem, current: () =
     if (saving || stop || !host.isConnected || document.hidden || !current()) return;
     const prefs = getSettings("permissions");
     if (prefs.autoplayTrailers !== true || prefs.trailerAutoplayAllowed !== true ||
-        prefs.performance === "reduced" || typeof IntersectionObserver === "undefined") return;
+        prefs.performance === "reduced") return;
     if (!poster) {
       stop = mountPreview(host, item, current, prefs);
       return;
@@ -71,6 +74,7 @@ export function previewFeatured(host: HTMLElement, item: MetaItem, current: () =
       host.isConnected && surface.contains(anchor) && current() && card.current();
     // The carousel may be scrolled completely offscreen. Keep the same poster and its
     // focus ring in place while the actual visible card owns a single decorative layer.
+    host.classList.add("preview-on-poster");
     backdrop = document.createElement("div");
     backdrop.className = "featured featured-poster-preview";
     backdrop.setAttribute("aria-hidden", "true");
@@ -82,7 +86,6 @@ export function previewFeatured(host: HTMLElement, item: MetaItem, current: () =
     release();
     poster = anchor;
     pointing = mouse;
-    host.classList.toggle("preview-on-poster", !!poster);
     restore();
   };
   const focus = (event: FocusEvent) => {
@@ -102,7 +105,6 @@ export function previewFeatured(host: HTMLElement, item: MetaItem, current: () =
   const leave = (event: PointerEvent) => {
     if (pointing && poster && poster === target(event.target) && poster !== target(event.relatedTarget)) select();
   };
-  if (poster) host.classList.add("preview-on-poster");
   surface?.addEventListener("focusin", focus);
   surface?.addEventListener("focusout", blur);
   surface?.addEventListener("pointerover", pointer);
@@ -131,7 +133,6 @@ export function previewFeatured(host: HTMLElement, item: MetaItem, current: () =
     surface?.removeEventListener("focusout", blur);
     surface?.removeEventListener("pointerover", pointer);
     surface?.removeEventListener("pointerout", leave);
-    host.classList.remove("preview-on-poster");
     release();
   }
   return dispose;
@@ -233,13 +234,13 @@ function mountPreview(host: HTMLElement, item: MetaItem, current: () => boolean,
       if (clip.muted || !advancing()) silence();
     };
 
-    // Only a moving media clock can keep the slot occupied. A gesture or a replayed
-    // media event can wake the catalogue but cannot extend this deadline.
+    // A replayed media event may wake the catalogue but cannot extend this deadline.
+    const picture = trailerPicture(clip);
     let observed = clip.currentTime;
     let interruptedAt = observed;
     const verifyProgress = () => {
       if (retired) return;
-      if (!visible() || !(clip.currentTime > observed)) return stop();
+      if (!visible() || !picture.movingSince(observed)) return stop();
       observed = clip.currentTime;
       timer = window.setTimeout(verifyProgress, 10000);
     };
@@ -253,7 +254,7 @@ function mountPreview(host: HTMLElement, item: MetaItem, current: () => boolean,
       if (!advancing() || contrast.matches || request.signal.aborted) return;
       const before = clip.currentTime;
       idle = window.setTimeout(() => {
-        if (!retired && advancing() && canHide() && visible() && clip.currentTime > before) expand();
+        if (!retired && advancing() && canHide() && visible() && picture.movingSince(before)) expand();
       }, 5000);
     };
     wakePreview = wake;
@@ -285,6 +286,7 @@ function mountPreview(host: HTMLElement, item: MetaItem, current: () => boolean,
     sync();
     return () => {
       retired = true;
+      picture.dispose();
       wakePreview = undefined;
       window.clearTimeout(idle);
       for (const type of inputs) document.removeEventListener(type, wake, true);

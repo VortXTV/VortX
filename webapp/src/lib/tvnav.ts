@@ -512,7 +512,10 @@ const CONTROLLER_DIRECTIONS: Readonly<Record<string, Dir>> = { moveUp: "up", mov
  *  Returns whether the press was used. */
 export function controllerNavigate(action: string): boolean {
   // At the end of a rail the controller produces neither a DOM key nor a focus change.
-  if (el("featured")?.classList.contains("preview-playing")) window.dispatchEvent(new Event("vortx:controller-input"));
+  const preview = el("featured")?.classList;
+  if (preview?.contains("preview-playing") || preview?.contains("preview-on-poster")) {
+    window.dispatchEvent(new Event("vortx:controller-input"));
+  }
   if (action === "back") return back(active);
   if (isPlayerOpen() && !miniControls()) return false;
   const roots = scopeRoots();

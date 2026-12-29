@@ -39,7 +39,7 @@ const mocks = {
 };
 registerHooks({ resolve(specifier, context, next) {
   if (mocks[specifier] && /\/player\.ts$/.test(context.parentURL ?? "")) return { url: "data:text/javascript," + encodeURIComponent(mocks[specifier]), shortCircuit: true };
-  if (/^\.\/[\w-]+$/.test(specifier) && /\/(cuePreview|watchTogether|captionTranslation|captionTranslationMenu|captionVoice|miniPlayer|titleSkip|titleSkipMenu|videoReplay|replayMenu|sceneCare|sceneMenu|postPlayView|upNextView|playbackShortcuts|posterOwner|offlinePlayer|offlineViewer|offlineStorage|offlineInventory)\.ts$/.test(context.parentURL ?? "")) {
+  if (/^\.\/[\w-]+$/.test(specifier) && /\/(trailerPlayback|cuePreview|watchTogether|captionTranslation|captionTranslationMenu|captionVoice|miniPlayer|titleSkip|titleSkipMenu|videoReplay|replayMenu|sceneCare|sceneMenu|postPlayView|upNextView|playbackShortcuts|posterOwner|offlinePlayer|offlineViewer|offlineStorage|offlineInventory)\.ts$/.test(context.parentURL ?? "")) {
     return { url: new URL(specifier + ".ts", context.parentURL).href, shortCircuit: true };
   }
   // Pure helper modules the player imports unmocked (e.g. ./subtitleCues, ./subtitleFile, ./subtitleTiming, and the timing
@@ -382,6 +382,38 @@ test("a late change of address cannot claim a picture that started on another fi
   video.dispatchEvent(new Event("timeupdate"));
   assert.deepEqual(confirmed, []);
   player.close();
+});
+
+test("only a full trailer can seek once in place on a stall and its old timer cannot pause a replacement", async t => {
+  let callback;
+  window.setInterval = (fn, ms) => { assert.equal(ms, 8000); callback = fn; return 3; };
+  window.clearInterval = id => { assert.equal(id, 3); callback = undefined; };
+  t.after(() => { player.close(); delete window.setInterval; delete window.clearInterval; });
+  const full = async () => {
+    await player.play("https://media.test/trailer.mp4", "Film · Trailer", { trailer: true });
+    const video = state.controls.at(-1).video;
+    Object.assign(video, { currentTime: 32, seekable: { length: 1, start: () => 0, end: () => 100 } });
+    video.dispatchEvent(new Event("playing"));
+    return video;
+  };
+  const clip = await full();
+  const plays = clip.plays;
+  callback();
+  assert.ok(clip.currentTime > 32 && clip.currentTime < 32.25);
+  assert.equal(clip.plays, plays);
+  clip.dispatchEvent(new Event("playing"));
+  callback();
+  assert.equal(clip.paused, true);
+  assert.equal(callback, undefined);
+  await full();
+  const stale = callback;
+  await player.play("https://media.test/film.mp4", "Film · Trailer");
+  const movie = state.controls.at(-1).video;
+  movie.dispatchEvent(new Event("playing"));
+  assert.equal(callback, undefined);
+  stale();
+  assert.equal(movie.paused, false);
+  assert.equal(movie.currentTime, 0);
 });
 
 test("each source reports whether it failed before playing or started, and only while it is current", async () => {

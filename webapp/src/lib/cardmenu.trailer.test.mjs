@@ -87,7 +87,7 @@ for (const [label, kind, item] of [["catalogue", undefined, movie], ["Continue W
     assert.equal(f.calls[0].url, url);
     assert.equal(f.calls[0].options.referrerPolicy, "no-referrer");
     assert.equal(f.calls[0].options.credentials, "omit");
-    assert.deepEqual(f.plays, [[url, item.name + " · Trailer"]]);
+    assert.deepEqual(f.plays, [[url, item.name + " · Trailer", { trailer: true }]]);
     assert.equal(f.menu(), null);
     assert.equal(location.hash, "#/");
     assert.equal(document.activeElement, card);

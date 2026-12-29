@@ -5381,7 +5381,7 @@ async function playTrailer(): Promise<boolean> {
   // it straight to the <video> element (no hls.js). No CW item / subtitles: a trailer must not record
   // Continue Watching progress or pull subtitle tracks.
   if (state.trailerUrl) {
-    await play(state.trailerUrl, `${state.meta.name} · Trailer`);
+    await play(state.trailerUrl, `${state.meta.name} · Trailer`, { trailer: true });
     return true;
   }
   // FALLBACK: the YouTube iframe embed, when the backend has no trailer but the meta carries a YouTube id.

@@ -122,7 +122,7 @@ async function playTrailer(card: CardRef): Promise<void> {
     if (!url) return unavailable();
     cancel();
     // Detail uses this same full-trailer path. No progress item, movie sources or episode actions.
-    await player.play(url, item.name + " · Trailer");
+    await player.play(url, item.name + " · Trailer", { trailer: true });
   } catch { unavailable(); }
 }
 

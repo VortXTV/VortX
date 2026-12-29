@@ -1,3 +1,5 @@
+import { watchTrailerPlayback } from "../lib/trailerPlayback";
+
 /** Expand the exact live element in place. Moving a video between parents can restart it
  *  on a TV. Only the presentation changes, without a second player or a progress entry. */
 export function expandTrailer(layer: HTMLElement, clip: HTMLVideoElement, title: string,
@@ -19,6 +21,7 @@ export function expandTrailer(layer: HTMLElement, clip: HTMLVideoElement, title:
   let retired = false;
   let resuming = false;
   const live = () => !retired && layer.isConnected && current();
+  const stopWatch = watchTrailerPlayback(clip, live, stop);
   function refreshSound() {
     const focused = document.activeElement === sound;
     sound.hidden = !soundAllowed();
@@ -99,6 +102,7 @@ export function expandTrailer(layer: HTMLElement, clip: HTMLVideoElement, title:
     refreshSound,
     dispose() {
       retired = true;
+      stopWatch();
       document.removeEventListener("keydown", key, true);
       document.removeEventListener("focusin", focus, true);
       document.documentElement.classList.remove("trailer-open");
