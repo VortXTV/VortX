@@ -100,7 +100,7 @@ class SubtitleAppearanceTest {
         assertTrue(menu().save(0, top))
         val stale = menu()
         viewer = b
-        assertEquals(CaptionLooks(), file.captionLooks(viewer))
+        assertEquals(CaptionLooks(captionsOnRewind = true), file.captionLooks(viewer))
         assertFalse(apply(stale, raised))
         assertTrue(menu().save(1, old))
         viewer = a.copy(selection = Any())
@@ -111,7 +111,7 @@ class SubtitleAppearanceTest {
         val returned = menu()
         viewer = other
         assertFalse(apply(returned, raised))
-        assertEquals(CaptionLooks(), menu().looks)
+        assertEquals(CaptionLooks(captionsOnRewind = true), menu().looks)
         viewer = a.copy(generation = 3L)
         assertFalse(apply(returned, raised))
         assertTrue(apply(menu(), raised))
@@ -133,7 +133,7 @@ class SubtitleAppearanceTest {
         forgetCaptionLooks(file, "owner", "two")
         assertEquals(top, file.captionLooks(a).first)
         forgetCaptionLooks(file, "owner", "one")
-        assertEquals(CaptionLooks(), file.captionLooks(a))
+        assertEquals(CaptionLooks(captionsOnRewind = true), file.captionLooks(a))
         assertEquals(old, file.captionLooks(b).second)
     }
 

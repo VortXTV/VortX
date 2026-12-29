@@ -28,7 +28,7 @@ class TrailerAutoplayTest {
 
     private fun videos(vararg rows: JSONObject) = JSONObject().put("results", JSONArray(rows.toList()))
 
-    @Test fun upgradedViewersKeepTvAutoplayAndStartWithMutedAnyAndPhoneOff() {
+    @Test fun activeViewersDefaultToAutoplayAndIdleSoundWhileKeepingSavedOff() {
         val context = NativeAccountSyncTest.TestContext()
         fun viewer(owner: String, profile: String) = TrackPreferenceViewer(trackViewerKey(owner, profile), 1, Any())
         var active: TrackPreferenceViewer? = viewer("owner", "a")
@@ -37,7 +37,13 @@ class TrailerAutoplayTest {
         assertTrue(first.autoplayTrailers)
         val defaults = TrailerAutoplay()
         assertEquals(defaults, first.trailerAutoplay)
-        assertFalse(defaults.sound || defaults.teasersOnly || defaults.phoneEnabled)
+        assertTrue(defaults.sound && defaults.phoneEnabled)
+        assertFalse(defaults.teasersOnly)
+        assertEquals(0f, previewVolume(true, false, true, defaults.sound, false, 75.0))
+        assertEquals(0.75f, previewVolume(true, true, true, defaults.sound, false, 75.0))
+        first.trailerAutoplay = defaults.copy(sound = false, phoneEnabled = false)
+        assertEquals(TrailerAutoplay.DISABLED, mounted().trailerAutoplay)
+        assertEquals(TrailerAutoplay.DISABLED, TrailerAutoplay.decode("{"))
         assertEquals("any", defaults.order.storageValue)
         first.autoplayTrailers = false
         val chosen = oldest.copy(sound = true, teasersOnly = true, phoneEnabled = true,
@@ -51,7 +57,7 @@ class TrailerAutoplayTest {
         assertTrue(raw.getBoolean("trailerAutoplaySound"))
         assertTrue(raw.getBoolean("trailerAutoplayTeasersOnly"))
         active = viewer("owner", "b")
-        assertEquals(defaults, first.trailerAutoplay)
+        assertEquals(TrailerAutoplay.DISABLED, first.trailerAutoplay)
         assertEquals(defaults, mounted().trailerAutoplay)
         mounted().trailerAutoplay = latest
         active = viewer("other", "a")
@@ -64,14 +70,14 @@ class TrailerAutoplayTest {
         active = viewer("owner", "b")
         assertEquals(latest, mounted().trailerAutoplay)
         local.edit().putString(active.key, """{"trailerAutoplaySound":"true","trailerAutoplayOrder":"final"}""").apply()
-        assertEquals(defaults, mounted().trailerAutoplay)
+        assertEquals(defaults.copy(sound = false), mounted().trailerAutoplay)
         active = null
         mounted().trailerAutoplay = chosen
-        assertEquals(defaults, mounted().trailerAutoplay)
+        assertEquals(TrailerAutoplay.DISABLED, mounted().trailerAutoplay)
     }
 
     @Test fun anyPreservesTheExistingIdWithoutARequestEvenWithSound() = runBlocking {
-        for (option in listOf(TrailerAutoplay(), TrailerAutoplay(sound = true))) {
+        for (option in listOf(TrailerAutoplay(sound = false), TrailerAutoplay())) {
             assertEquals("manual00001", autoplayTrailerId(movie, option, "en") { error("unexpected lookup") })
             assertNull(autoplayTrailerId(movie.copy(trailerYouTubeId = null), option, "en") { error("unexpected lookup") })
         }

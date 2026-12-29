@@ -19,12 +19,12 @@ internal enum class TrailerAutoplayOrder(val storageValue: String, val label: St
     }
 }
 
-/** Local to a viewer. The existing TV autoplay switch is independent of the new phone opt-in. */
+/** Local to a viewer. TV and phone use independent switches. Sound waits for idle playback. */
 internal data class TrailerAutoplay(
-    val sound: Boolean = false,
+    val sound: Boolean = true,
     val order: TrailerAutoplayOrder = TrailerAutoplayOrder.ANY,
     val teasersOnly: Boolean = false,
-    val phoneEnabled: Boolean = false,
+    val phoneEnabled: Boolean = true,
     val delay: PreviewDelay = PreviewDelay.AUTO,
     val framing: PreviewFraming = PreviewFraming.FILL,
     val focal: PreviewFocal = PreviewFocal.CENTER,
@@ -40,13 +40,16 @@ internal data class TrailerAutoplay(
         .toString()
 
     companion object {
+        val DISABLED = TrailerAutoplay(sound = false, phoneEnabled = false)
+
         fun decode(raw: String?): TrailerAutoplay {
-            val obj = raw?.let { runCatching { JSONObject(it) }.getOrNull() } ?: return TrailerAutoplay()
+            if (raw == null) return TrailerAutoplay()
+            val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return DISABLED
             return TrailerAutoplay(
-                sound = obj.opt("trailerAutoplaySound") == true,
+                sound = !obj.has("trailerAutoplaySound") || obj.opt("trailerAutoplaySound") == true,
                 order = TrailerAutoplayOrder.fromStorage(obj.opt("trailerAutoplayOrder") as? String),
                 teasersOnly = obj.opt("trailerAutoplayTeasersOnly") == true,
-                phoneEnabled = obj.opt("phoneEnabled") == true,
+                phoneEnabled = !obj.has("phoneEnabled") || obj.opt("phoneEnabled") == true,
                 delay = PreviewDelay.entries.firstOrNull { it.name == obj.opt("delay") } ?: PreviewDelay.AUTO,
                 framing = PreviewFraming.entries.firstOrNull { it.name == obj.opt("framing") } ?: PreviewFraming.FILL,
                 focal = PreviewFocal.entries.firstOrNull { it.name == obj.opt("focal") } ?: PreviewFocal.CENTER,

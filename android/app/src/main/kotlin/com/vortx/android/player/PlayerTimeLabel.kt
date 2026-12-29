@@ -36,7 +36,7 @@ object PlayerTimeLabel {
     const val KEY_HOLD_SPEED = "vortx.player.holdSpeed"
 
     val DEFAULT_MODE: Mode = Mode.TOTAL
-    const val DEFAULT_SHOW_CLOCK = false
+    const val DEFAULT_SHOW_CLOCK = true
     const val DEFAULT_HOLD_SPEED = 2.0
     val HOLD_SPEED_CHOICES: List<Double> = listOf(1.5, 2.0, 2.5, 3.0)
 

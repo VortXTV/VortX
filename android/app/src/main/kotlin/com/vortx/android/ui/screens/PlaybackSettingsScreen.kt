@@ -53,6 +53,7 @@ import com.vortx.android.player.SoundSettingsRows
 import com.vortx.android.player.rememberSoundSettings
 import com.vortx.android.player.AutoAddLibrarySetting
 import com.vortx.android.player.BadSourceAutoRetrySetting
+import com.vortx.android.player.MatchFrameRateSetting
 import com.vortx.android.player.DiskCacheSetting
 import com.vortx.android.player.MpvEngineFactory
 import com.vortx.android.player.PlaybackBehaviorSettings
@@ -172,6 +173,7 @@ fun PlaybackSettingsScreen(
     var autoSkipDelaySeconds by remember {
         mutableStateOf(PlaybackBehaviorSettings.autoSkipDelaySeconds(appContext))
     }
+    var matchFrameRate by remember(appContext) { mutableStateOf(MatchFrameRateSetting.isEnabled(appContext)) }
     var autoRetry by remember(appContext) {
         mutableStateOf(BadSourceAutoRetrySetting.isEnabled(appContext))
     }
@@ -397,6 +399,15 @@ fun PlaybackSettingsScreen(
                     onCheckedChange = { next ->
                         BadSourceAutoRetrySetting.setEnabled(appContext, next)
                         autoRetry = BadSourceAutoRetrySetting.isEnabled(appContext)
+                    },
+                )
+                if (!tv) ToggleRow(
+                    label = stringResource(R.string.player_match_frame_rate),
+                    detail = stringResource(R.string.player_match_frame_rate_detail),
+                    checked = matchFrameRate,
+                    onCheckedChange = { next ->
+                        MatchFrameRateSetting.setEnabled(appContext, next)
+                        matchFrameRate = next
                     },
                 )
                 PickerRow(

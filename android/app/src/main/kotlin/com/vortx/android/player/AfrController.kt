@@ -23,30 +23,17 @@ data class VideoFrameProfile(
     val height: Int,
 )
 
-/**
- * "Match Frame Rate" preference. Byte-for-byte the SAME key and default as the Apple app
- * (`HDRDisplayMode.matchFrameRateKey = "vortx.player.matchFrameRate"`, default `false`), so the toggle
- * rides the exact same cross-device settings blob as every other `vortx.*` / `stremiox.*` player key and
- * the account restores ONE key, not one per platform (the settings-parity mandate). Stored in the shared
- * `vortx_settings` file, the same store the sibling player settings use.
- *
- * There is no bespoke Settings UI wired here yet (the key is flippable via the shared settings file and
- * the account restore), exactly like [BadSourceAutoRetrySetting] / [BufferTuningSetting] shipped their
- * kill switches. Read fresh per play so a change applies to the next title without an app restart, which
- * is what Apple gets for free from `@AppStorage`.
- */
+/** Shared with Apple. Read per play, and only applied when the display offers a matching mode. */
 object MatchFrameRateSetting {
     const val KEY = "vortx.player.matchFrameRate"
-
-    /** Apple `HDRDisplayMode.defaultMatchFrameRate`. OFF until the viewer opts in. */
-    const val DEFAULT = false
+    const val DEFAULT = true
 
     private const val SETTINGS_FILE = "vortx_settings"
 
     private fun prefs(context: Context) =
         context.applicationContext.getSharedPreferences(SETTINGS_FILE, Context.MODE_PRIVATE)
 
-    /** Whether AFR is armed. Read at player start, per play. Defaults to [DEFAULT] (OFF). */
+    /** Whether AFR is armed. Read at player start, per play. Defaults to [DEFAULT]. */
     fun isEnabled(context: Context): Boolean = prefs(context).getBoolean(KEY, DEFAULT)
 
     /** Persist the viewer's choice. The write side of [isEnabled]. */

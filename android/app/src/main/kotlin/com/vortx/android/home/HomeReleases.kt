@@ -75,19 +75,22 @@ internal fun projectHomeReleases(
     var next = today.plusDays(1).atStartOfDay(zone).toInstant()
     fun unchanged() = HomeReleaseBoard(rows, emptyList(), next)
     fun ready() = access.isReleaseCurrent() && current()
-    val selected = access.layout.releaseSources
-    if (selected.isEmpty() || !ready()) return unchanged()
+    val layout = access.layout
+    if (!layout.releasesEnabled || !ready()) return unchanged()
+    var slot = -1
     val recent = mutableListOf<Release>()
     val earlier = mutableListOf<Release>()
     val visited = hashSetOf<String>()
-    for (row in rows) {
-        if (row !is HomeRowItem.CatalogRow || row.key !in selected || !visited.add(row.key) || !access.visible(row.key)) continue
+    for ((position, row) in rows.withIndex()) {
+        if (row !is HomeRowItem.CatalogRow || (!layout.automaticReleases && row.key !in layout.releaseSources) ||
+            !visited.add(row.key) || !access.visible(row.key)) continue
         val catalog = row.catalog
         if (!CatalogLayoutPolicy.isAddonCatalog(catalog) || catalog.readOnly ||
             catalog.type != MediaType.MOVIE.id && catalog.type != MediaType.SERIES.id) continue
         val coordinate = "|${catalog.type}|"
         val split = catalog.id.lastIndexOf(coordinate)
         if (split <= 0 || split + coordinate.length >= catalog.id.length) continue
+        if (slot < 0) slot = position
         for ((index, item) in catalog.items.withIndex()) {
             if (index % 64 == 0 && !current()) return unchanged()
             if (item.type.id != catalog.type) continue
@@ -131,8 +134,7 @@ internal fun projectHomeReleases(
         addDay(TODAY, todayLabel, recent)
         addDay(YESTERDAY, yesterdayLabel, earlier.filterNot { prior -> recent.any { it.key == prior.key } }.take(DAY_LIMIT))
     }
-    if (days.isEmpty()) return unchanged()
-    val slot = rows.indexOfFirst { it is HomeRowItem.CatalogRow && it.key in selected }
+    if (days.isEmpty() || slot < 0) return unchanged()
     val result = rows.toMutableList().apply { addAll(slot, days.map { HomeRowItem.CatalogRow(it.catalog, it) }) }
     return HomeReleaseBoard(result, days, next)
 }

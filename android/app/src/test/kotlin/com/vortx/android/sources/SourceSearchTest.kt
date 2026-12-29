@@ -162,8 +162,8 @@ class SourceSearchTest {
     }
 
     @Test
-    fun `remember filters is off by default and never stores the search`() {
-        val store = MemoryStore()
+    fun `remember filters respects off and never stores the search`() {
+        val store = MemoryStore(enabled = false)
         val memory = memory(store)
         val chips = SourceQuickFilters(SourceCacheFacet.CONFIRMED, SourceRangeFacet.HDR10_PLUS, SourceCodecFacet.AV1, SourceSearchQuery("kestrel"))
         assertFalse(memory.enabled)

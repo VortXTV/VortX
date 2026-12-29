@@ -502,7 +502,7 @@ class SourcePreferencesStore(context: Context) {
         const val DEFAULT_HIDE_UNKNOWN_RESOLUTION = false
         const val DEFAULT_PREFERRED_AUDIO_ONLY = false
         const val DEFAULT_USE_ADDON_ORDER = false
-        const val DEFAULT_COMPACT_LABELS = false
+        const val DEFAULT_COMPACT_LABELS = true
         const val DEFAULT_PREFER_KEYWORDS = ""
         const val DEFAULT_AVOID_BEHAVIOR = "hide"
         const val DEFAULT_AUTO_PICK_BEST = false

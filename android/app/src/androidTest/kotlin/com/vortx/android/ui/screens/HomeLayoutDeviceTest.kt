@@ -353,7 +353,7 @@ class HomeLayoutDeviceTest {
         compose.onNodeWithTag("layout-style-save").assertIsDisplayed().performClick()
         compose.runOnIdle {
             assertEquals(HomeRowStyle(HomeRank.EARLIEST, false), saved.value.rowStyles[row.localId])
-            assertTrue(saved.value.hideRepeats)
+            assertFalse(saved.value.hideRepeats)
         }
         tap(target)
         tap("layout-style")
@@ -361,7 +361,7 @@ class HomeLayoutDeviceTest {
         compose.onNodeWithTag("layout-style-save").assertIsDisplayed().performClick()
         compose.runOnIdle {
             assertTrue(saved.value.rowStyles.isEmpty())
-            assertTrue(saved.value.hideRepeats)
+            assertFalse(saved.value.hideRepeats)
             assertEquals(folder, saved.value.folders.single().id)
         }
     }
@@ -379,7 +379,7 @@ class HomeLayoutDeviceTest {
         enter("layout-style-save", pinned = true)
         compose.onNodeWithTag(target).assertIsFocused()
         compose.runOnIdle {
-            assertTrue(saved.value.hideRepeats)
+            assertFalse(saved.value.hideRepeats)
             assertEquals(HomeRowStyle(HomeRank.LATEST, true), saved.value.rowStyles[row.localId])
         }
     }

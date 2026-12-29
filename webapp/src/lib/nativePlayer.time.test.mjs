@@ -202,7 +202,7 @@ test("paused, Ends at moves with the clock; the clock shows when it is on", asyn
   updateSettings({ timeLabelMode: "endsAt" });
   await withTimers(async ({ fire }) => {
     const ui = await open();
-    assert.equal(ui.clock().hidden, true, "the clock is off by default");
+    assert.equal(ui.clock().hidden, true, "the saved clock setting is off");
     ui.pause();
     now += 5 * 60_000;
     fire(1000);

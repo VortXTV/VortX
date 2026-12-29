@@ -196,7 +196,7 @@ class VectorOracle(unittest.TestCase):
         self.assertEqual(keys["timeLabelMode"], {"native": "vortx.player.timeLabelMode", "web": "timeLabelMode",
                                                  "default": "total", "values": MODES})
         self.assertEqual(keys["showClock"]["native"], "vortx.player.showClock")
-        self.assertEqual(keys["showClock"]["default"], False, "the clock is off until the viewer turns it on")
+        self.assertEqual(keys["showClock"]["default"], True, "the clock is on unless the viewer turns it off")
         self.assertEqual(keys["holdSpeed"]["native"], "vortx.player.holdSpeed")
         self.assertEqual(keys["holdSpeed"]["default"], 2.0)
         self.assertEqual(keys["holdSpeed"]["choices"], [1.5, 2.0, 2.5, 3.0])
@@ -209,7 +209,7 @@ class VectorOracle(unittest.TestCase):
         for case in self.v["nextMode"]:
             self.assertEqual(case["next"], MODES[(MODES.index(case["mode"]) + 1) % 3])
         for case in self.v["parseShowClock"]:
-            self.assertEqual(case["showClock"], case["raw"] is True, case["id"])
+            self.assertEqual(case["showClock"], case["raw"] is not False, case["id"])
         speed = self.v["keys"]["holdSpeed"]
         for case in self.v["parseHoldSpeed"]:
             self.assertEqual(case["holdSpeed"], parse_hold_speed(case["raw"], speed["choices"], speed["default"]), case["id"])
@@ -277,13 +277,13 @@ class Twins(unittest.TestCase):
                 self.assertIn(f'"{key["native"]}"', text, f"{name} names {key['native']}")
             self.assertIn(f'"{key["web"]}"', web)
         self.assertRegex(swift, r"static let defaultMode: Mode = \.total")
-        self.assertRegex(swift, r"static let defaultShowClock = false")
+        self.assertRegex(swift, r"static let defaultShowClock = true")
         self.assertRegex(swift, r"static let defaultHoldSpeed(: Double)? = 2(\.0)?\b")
         self.assertRegex(kotlin, r"DEFAULT_MODE\b.*= Mode\.TOTAL")
-        self.assertRegex(kotlin, r"DEFAULT_SHOW_CLOCK\b.*= false")
+        self.assertRegex(kotlin, r"DEFAULT_SHOW_CLOCK\b.*= true")
         self.assertRegex(kotlin, r"DEFAULT_HOLD_SPEED\b.*= 2\.0")
         self.assertRegex(web, r'DEFAULT_TIME_LABEL_MODE: TimeLabelMode = "total"')
-        self.assertRegex(web, r"DEFAULT_SHOW_CLOCK = false")
+        self.assertRegex(web, r"DEFAULT_SHOW_CLOCK = true")
         self.assertRegex(web, r"DEFAULT_HOLD_SPEED = 2\b")
         for text, name in ((swift, "Swift"), (kotlin, "Kotlin"), (web, "TypeScript")):
             for key, value in self.v["copy"].items():

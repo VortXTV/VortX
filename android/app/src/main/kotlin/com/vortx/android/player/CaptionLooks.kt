@@ -120,7 +120,7 @@ internal data class CaptionLooks(
             put("named", JSONArray().apply {
                 named.take(CAPTION_PRESET_LIMIT).forEach { put(JSONObject().put("name", it.name).put("style", encodeLook(it.style))) }
             })
-            if (captionsOnRewind) put("captionsOnRewind", true)
+            put("captionsOnRewind", captionsOnRewind)
             put("lockPosition", lockPosition).put("lockSize", lockSize).put("hasFont", hasFont)
         }.toString()
     }
@@ -201,6 +201,8 @@ internal fun captionFile(context: Context): SharedPreferences =
 
 internal fun SharedPreferences.captionLooks(viewer: CaptionViewer?): CaptionLooks {
     if (viewer == null) return CaptionLooks()
+    // Legacy saves omitted false. Only apply the new default when the viewer has no record.
+    if (!contains(viewer.key)) return CaptionLooks(captionsOnRewind = viewer.personal)
     val saved = CaptionLooks.read(runCatching { getString(viewer.key, null) }.getOrNull())
     if (!saved.hasFont && saved.named.isEmpty() && !saved.captionsOnRewind) return saved
     val marker = runCatching { getString(SCOPE_PREFIX + viewer.key, null) }.getOrNull()

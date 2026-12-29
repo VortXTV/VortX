@@ -191,7 +191,7 @@ test("a live stream keeps a plain label", () => {
 test("the clock shows the time of day when it is on, and follows the setting", () => {
   reset();
   const ui = mount();
-  assert.equal(ui.clock().hidden, true, "off by default");
+  assert.equal(ui.clock().hidden, true, "the saved clock setting is off");
   updateSettings({ showClock: true });
   assert.equal(ui.clock().hidden, false);
   assert.equal(ui.clock().textContent, at(21, 0));

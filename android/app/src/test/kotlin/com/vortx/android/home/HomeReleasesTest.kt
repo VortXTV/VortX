@@ -181,6 +181,31 @@ class HomeReleasesTest {
         assertEquals(HomeCatalogPresentation.RAIL, HomeCatalogLayoutPolicy.presentation(day.catalog, HomeCatalogLayout.WALL))
     }
 
+    @Test fun oldLayoutsKeepTheirSelectionsAndNewLayoutOptOutsSurviveRestarts() {
+        val old = JSONObject(HomeLayout().togglePin(HomeLayout.rowKey(first)).encode())
+        old.remove("automaticReleases")
+        old.remove("hideRepeats")
+        val previous = HomeLayout.decode(old.toString())
+        assertFalse(previous.releasesEnabled)
+        assertFalse(previous.hideRepeats)
+        assertFalse(previous.resetLayout().releasesEnabled)
+        val manual = previous.toggleReleaseSource(HomeLayout.rowKey(first))
+        assertFalse(manual.automaticReleases)
+        assertTrue(manual.releasesEnabled)
+        assertEquals(manual, HomeLayout.decode(manual.encode()))
+        val saved = mutableMapOf<String, String?>()
+        fun store() = HomeLayoutStore({ owner }, saved::get) { key, raw -> saved[key] = raw }
+        val settings = store()
+        val fresh = settings.read(owner)
+        assertTrue(fresh.automaticReleases && fresh.hideRepeats)
+        assertTrue(settings.save(owner, fresh.copy(automaticReleases = false)))
+        assertEquals(0L, settings.revision.value)
+        assertEquals(1L, settings.releaseRevision.value)
+        val off = fresh.copy(automaticReleases = false, hideRepeats = false)
+        assertTrue(settings.save(owner, off))
+        assertEquals(off, store().read(owner))
+    }
+
     @Test fun onlySelectedVisibleOpenRowsParticipateAndTheFinalPagingBoundaryDoesNotMoveToTheNewRail() {
         val row = catalog(first, title(1))
         val extra = catalog(second, title(2))
@@ -189,7 +214,10 @@ class HomeReleasesTest {
         val folder = HomeLayout.folderKey("folder")
         val grouped = selection.group(folder, "Folder", listOf(key))
         val rows = listOf(row, extra)
-        assertTrue(board(rows, HomeLayout()).days.isEmpty())
+        val defaults = HomeLayout.decode(null)
+        assertEquals(listOf(title(1), title(2)), board(rows, defaults).days.single().catalog.items)
+        assertEquals(listOf(title(2)), board(rows, defaults.toggleHidden(key)).days.single().catalog.items)
+        assertTrue(board(rows, defaults.copy(automaticReleases = false)).days.isEmpty())
         assertTrue(board(rows, grouped).days.isEmpty())
         assertTrue(board(rows, grouped.toggleHidden(folder), folder).days.isEmpty())
         assertTrue(board(rows, grouped.toggleHidden(key), folder).days.isEmpty())

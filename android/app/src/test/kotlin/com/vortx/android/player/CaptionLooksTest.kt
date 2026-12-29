@@ -241,7 +241,7 @@ class CaptionLooksTest {
             forgetCaptionLooks(prefs, "child", "other", root)
             assertFalse(CaptionFont.file(root, second.key).exists())
             assertFalse(retained.exists())
-            assertEquals(CaptionLooks(), prefs.captionLooks(second))
+            assertEquals(CaptionLooks(captionsOnRewind = true), prefs.captionLooks(second))
         } finally { root.deleteRecursively() }
     }
 
@@ -322,7 +322,7 @@ class CaptionLooksTest {
                 mapOf("first" to "shared", "relinked" to "independent"))
             assertEquals(retained, prefs.captionLooks(relinked))
             assertFalse(CaptionFont.file(root, relinked.key).exists())
-            assertEquals(CaptionLooks(), prefs.captionLooks(removed))
+            assertEquals(CaptionLooks(captionsOnRewind = true), prefs.captionLooks(removed))
             assertFalse(CaptionFont.file(root, removed.key).exists())
             assertEquals(retained, prefs.captionLooks(second))
             assertEquals(named, prefs.captionLooks(first))

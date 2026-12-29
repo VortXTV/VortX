@@ -82,8 +82,8 @@ private fun HomeWatchRows(
     // The same history projection serves the board and repeat badges. Never dim a row just to read it.
     val readOptions = if (counts != null && !options.needsHistory)
         options.copy(watched = HomeWatchedVisibility.DIM) else options
-    val releaseSources = rememberReleaseLayout(access)?.layout?.releaseSources.orEmpty()
-    val display = if (access != null && (watching || counts != null || releaseSources.isNotEmpty()) && repository != null) {
+    val releasesEnabled = rememberReleaseLayout(access)?.layout?.releasesEnabled == true
+    val display = if (access != null && (watching || counts != null || releasesEnabled) && repository != null) {
         val owner = viewModel.homeWatchOwner.collectAsStateWithLifecycle().value
         val generation = viewModel.contentOwnerGeneration.collectAsStateWithLifecycle().value
         if (owner == null || !access.owner.admitsNative(owner.principal, owner.profileId)) null

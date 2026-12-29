@@ -49,7 +49,7 @@ class HomeReleaseDeviceTest {
         compose.onNodeWithTag("layout-list").performScrollToNode(hasTestTag(target))
     }
 
-    @Test fun touchOptInAndClearLeaveWatchingPreferencesAlone() {
+    @Test fun manualSelectionAndAutomaticReleasesLeaveWatchingPreferencesAlone() {
         editor(false)
         compose.onNodeWithTag(target).performClick()
         compose.onNodeWithTag("layout-release-source").performScrollTo().performClick()
@@ -58,8 +58,11 @@ class HomeReleaseDeviceTest {
         compose.onNodeWithTag("layout-release-clear").performScrollTo().performClick()
         compose.runOnIdle {
             assertTrue(saved.value.releaseSources.isEmpty())
+            assertFalse(saved.value.releasesEnabled)
             assertTrue(saved.value.watch.recent)
         }
+        compose.onNodeWithTag("layout-release-auto").performScrollTo().performClick()
+        compose.runOnIdle { assertTrue(saved.value.automaticReleases && saved.value.watch.recent) }
     }
 
     @Test fun tvRemoteReturnsToSourceAfterSelection() {
