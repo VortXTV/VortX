@@ -74,6 +74,31 @@ private final class DiscoverRecoveryTransport: VortxResourceTransport, @unchecke
     }
 }
 
+// Let the native projection settle before the Bridge mounts, as happens during
+// a profile switch. No callback or synthetic state mutation fills the empty UI.
+@MainActor
+private final class LibraryScreenFixture {
+    let facade: VortxNativeCoreFacade
+    var library: String?
+    var received: [VortxNativeCoreFacade.ChangeReceipt] = []
+    init(_ facade: VortxNativeCoreFacade) { self.facade = facade }
+
+    @discardableResult func dispatch(action: [String: Any], field: String) -> Bool {
+        guard let bytes = try? JSONSerialization.data(withJSONObject: action) else { return false }
+        return facade.dispatch(data: bytes, field: field)
+    }
+    func retainedLibraryRead() -> (VortxNativeCoreFacade.ChangeReceipt, VortxNativeCoreFacade)? {
+        guard let read = facade.captureHostChange(fields: ["library"]) else { return nil }
+        return (read, facade)
+    }
+    func receiveNativeLegacyHostSeed(_ receipt: VortxNativeCoreFacade.ChangeReceipt, origin: VortxNativeCoreFacade) {
+        guard origin === facade, facade.acceptsChange(receipt, field: "library") else { return }
+        library = receipt.profileID
+        received.append(receipt)
+    }
+    // PRODUCTION_BRIDGE_LOAD_LIBRARY
+}
+
 @main private enum NativeDiscoverRecoveryTests {
     private static func check(_ result: @autoclosure () throws -> Bool, _ label: String) rethrows {
         let passed = try result()
@@ -300,7 +325,28 @@ private final class DiscoverRecoveryTransport: VortxResourceTransport, @unchecke
               "late results and queued legs stay retired even if transport ignores cancellation")
         await deferred.shutdown()
     }
+    @MainActor private static func switchLibrary() async throws {
+        let facade = try await make(DiscoverRecoveryTransport())
+        let screen = LibraryScreenFixture(facade)
+        let old = facade.captureHostChange(fields: ["library"])!
+        for profile in ["kid", "owner", "kid"] {
+            let action = Data(#"{"action":"Vortx","args":{"type":"switch_profile","id":"\#(profile)"}}"#.utf8)
+            check(facade.dispatch(data: action, field: nil), "profile switch admitted")
+            await facade.settled()
+            screen.library = nil
+            let accepted = screen.received.count
+            screen.loadLibrary()
+            check(screen.library == profile && screen.received.count == accepted + 1,
+                  "mount the already acknowledged library without requiring restart or a second change")
+            screen.loadLibrary()
+            check(screen.received.count == accepted + 1, "mounted Library suppresses duplicate publications")
+            check(!facade.acceptsChange(old, field: "library"), "a previous viewer cannot repopulate the Library")
+        }
+        await facade.shutdown()
+    }
+
     static func main() async throws {
+        try await switchLibrary()
         try await searchControls()
         let transport = DiscoverRecoveryTransport(), facade = try await make(transport)
         let genre = request(extra: [["genre", "Drama"]])

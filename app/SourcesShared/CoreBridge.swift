@@ -3842,13 +3842,31 @@ final class CoreBridge: ObservableObject {
         discoverPageInFlight = false
     }
 
+    /// A switch clears our screen after the new owner has already been acknowledged.
+    /// Capture before dispatch so a different sort, session or profile invalidates this
+    /// receipt. A changed result will arrive normally through the engine callback.
+    @MainActor
+    private func retainedLibraryRead() -> (VortxNativeCoreFacade.ChangeReceipt, NativeCallbackOrigin)? {
+        let target = captureNativePlaybackTarget()
+        guard case .native(let binding?) = target, let (producer, profile) = nativePlaybackBinding(target),
+              let origin = nativeInstalledSourceOrigin(producer: producer,
+                  installation: nativeFacadeLock.withLock { nativeCallbackGeneration }, credential: binding.credential),
+              let receipt = producer.captureHostChange(fields: ["library"]),
+              receipt.profileID == profile.uuidString, receipt.accountGeneration == binding.accountGeneration,
+              nativePlaybackBinding(target)?.0 === producer,
+              nativeLegacyReceiptIsCurrent(receipt, origin: origin, field: "library") else { return nil }
+        return (receipt, origin)
+    }
+
     /// Load the Library (all types, most-recent first). Auto-refreshes on library changes.
     @MainActor
     func loadLibrary() {
-        dispatch(action: ["action": "Load",
-                          "args": ["model": "LibraryWithFilters",
-                                   "args": ["request": ["type": NSNull(), "sort": "lastwatched", "page": 1]]]],
-                 field: "library")
+        let retained = library == nil ? retainedLibraryRead() : nil
+        guard dispatch(action: ["action": "Load",
+                                "args": ["model": "LibraryWithFilters",
+                                         "args": ["request": ["type": NSNull(), "sort": "lastwatched", "page": 1]]]],
+                       field: "library"), library == nil, let (receipt, origin) = retained else { return }
+        receiveNativeLegacyHostSeed(receipt, origin: origin)
     }
 
     /// Dispatch `loadLibrary()` and AWAIT the engine populating its `library` field (LibraryWithFilters), so a
@@ -7250,6 +7268,7 @@ final class CoreBridge: ObservableObject {
            CredentialScopeRegistry.shared.isCurrent(origin.credential) {
             searchLibrary = nil
             library = value?.excludingUnboundLive(LiveStationPrivacy.membership)
+            VXProbe.log("library", "published decoded=\(value != nil) items=\(value?.catalog.count ?? 0)")
             if value != nil,
                nativeLegacyReceiptIsCurrent(receipt, origin: origin, field: "library"),
                CredentialScopeRegistry.shared.isCurrent(origin.credential) {

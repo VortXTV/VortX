@@ -21,13 +21,17 @@ function declaration(source, marker) {
 const models = read('app/SourcesShared/CoreModels.swift');
 const fixtures = read('app/Tests/VortxNativeSessionTests.swift');
 const template = read('app/Tests/NativeDiscoverRecoveryTests.swift');
+const bridge = read('app/SourcesShared/CoreBridge.swift');
+const loadLibrary = bridge.match(/^    func loadLibrary\(\) \{[\s\S]*?^    \}/m)?.[0];
+if (!loadLibrary) throw new Error('Missing Library read');
 const selected = ['struct CoreDiscover:', 'struct CoreDiscoverSelectable:', 'struct CoreSelectablePage:',
   'struct CoreSelectableType:', 'struct CoreSelectableCatalog:', 'struct CoreSelectableExtra:', 'struct CoreSelectableExtraOption:',
   'struct CoreSearchSelected:', 'struct CoreBoardState:', 'struct CoreCatalogPage:', 'struct CoreResourceRequest:', 'struct CoreResourcePath:', 'enum CoreLoadable<',
   'struct CoreRequest:', 'struct CoreRequestPath:'].map(marker => declaration(models, marker)).join('\n');
 fs.writeFileSync(`${out}/Combined.swift`, template
   .replace('// SESSION_FIXTURES', ['private final class SessionABI:', 'private final class SessionStore:'].map(marker => declaration(fixtures, marker)).join('\n'))
-  .replace('// DISCOVER_MODELS', selected));
+  .replace('// DISCOVER_MODELS', selected)
+  .replace('    // PRODUCTION_BRIDGE_LOAD_LIBRARY', loadLibrary));
 fs.writeFileSync(`${out}/UserProfile.swift`, read('app/SourcesShared/Profiles.swift').split('/// The profile roster and the active selection.')[0]);
 fs.writeFileSync(`${out}/Discovery.swift`, 'import Foundation\n' + declaration(read('app/SourcesShared/ProfileDiscoveryPreferences.swift'), 'struct ProfileDiscoveryPreferences:'));
 fs.writeFileSync(`${out}/VortxNativeCoreFacade.swift`, ref === 'working-tree' ? read('app/SourcesShared/VortxNativeCoreFacade.swift')
@@ -38,7 +42,7 @@ for (const marker of ['if discover.hasFailedPage, !discover.isLoadingPage', 'cor
   if (!tv.includes(marker)) throw new Error(`Missing TV failure/empty/retry consumer: ${marker}`);
 }
 const hashes = {};
-for (const path of ['app/SourcesShared/CoreModels.swift', 'app/SourcesTV/DiscoverView.swift', 'app/Tests/VortxNativeSessionTests.swift', 'app/Tests/NativeDiscoverRecoveryTests.swift']) {
+for (const path of ['app/SourcesShared/CoreBridge.swift', 'app/SourcesShared/CoreModels.swift', 'app/SourcesTV/DiscoverView.swift', 'app/Tests/VortxNativeSessionTests.swift', 'app/Tests/NativeDiscoverRecoveryTests.swift']) {
   hashes[path] = crypto.createHash('sha256').update(read(path)).digest('hex');
 }
 fs.writeFileSync(`${out}/extraction-receipt.json`, JSON.stringify({ facadeRef: ref,
