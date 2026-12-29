@@ -107,6 +107,8 @@ enum VideoDelivery {
     }
 }
 
+typealias NextVideoLocationCheck = @Sendable (URL) -> Bool
+
 #if CINEMA_UI_SMOKE_RENDERER
 // The offline screenshot target excludes every live network path.
 @MainActor
@@ -116,7 +118,9 @@ final class NextVideoPreloader {
     init(maxAge: TimeInterval) {}
     func needsSignedRenewal(_ key: Key, preparedAt: Date?, position: Double, duration: Double) -> Bool { false }
     func canUseSource(_ key: Key) -> Bool { true }
+    func conflictingSource(episode: String, generation: Int) -> URL? { nil }
     func update(_ key: Key, position: Double, duration: Double, eligible: Bool, expectedSize: Int64?,
+                permitsMediaLocation: NextVideoLocationCheck, onConflict: () -> Void,
                 authorized: () -> Bool, allow: () -> Bool, current: () -> Bool) {}
     func take(_ key: Key?) -> Ready? { nil }
     func open(_ ready: Ready?, episode: String, source: URL) -> URL? { nil }
@@ -136,6 +140,7 @@ final class NextVideoBuffer: Sendable {
     typealias Current = @Sendable () async -> Bool
     private typealias Head = PinnedHTTPClient.ResponseHead
     private typealias Sink = @Sendable (Data) async throws -> Void
+    fileprivate struct ConflictingLocation: Error {}
     private enum Refusal: Error { case invalid, expired, redirect(String) }
     private static let maximumURLBytes = PinnedHTTPClient.Limits().maximumHeaderBytes
 
@@ -339,8 +344,7 @@ final class NextVideoBuffer: Sendable {
     }
 
     private static func admitted(_ url: URL) -> Bool {
-        guard url.absoluteString.utf8.count <= maximumURLBytes,
-              let host = url.host?.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".")),
+        guard let host = url.host?.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".")),
               !host.isEmpty, host != "localhost", !host.hasSuffix(".localhost"), !host.hasSuffix(".local")
         else { return false }
         return url.scheme?.lowercased() == "https" && url.user == nil && url.password == nil &&
@@ -420,11 +424,17 @@ final class NextVideoBuffer: Sendable {
     }
 
     static func load(source: URL, expectedSize: Int64?, headBytes: Int = 8 << 20, tailBytes: Int = 1 << 20,
-                     stream: Stream? = nil, current: @escaping Current) async throws -> NextVideoBuffer {
+                     stream: Stream? = nil, permitsMediaLocation: NextVideoLocationCheck,
+                     current: @escaping Current) async throws -> NextVideoBuffer {
         let expectedSize = expectedSize.flatMap { $0 > 0 ? $0 : nil }
         guard (16...(8 << 20)).contains(headBytes), (1...(1 << 20)).contains(tailBytes) else { throw Refusal.invalid }
         var seen = Set<URL>(), url = source
-        while seen.count <= 3, admitted(url), seen.insert(url).inserted {
+        while true {
+            // Classify a contradictory member before an ordinary transport rejection
+            // could send the same origin to the unbuffered player.
+            guard url.absoluteString.utf8.count <= maximumURLBytes else { throw Refusal.invalid }
+            guard permitsMediaLocation(url) else { throw ConflictingLocation() }
+            guard seen.count <= 3, admitted(url), seen.insert(url).inserted else { throw Refusal.invalid }
             let file: File, start: Data
             do {
                 (file, start) = try await read(url, range: 0..<headBytes, expectedSize: expectedSize,
@@ -451,7 +461,6 @@ final class NextVideoBuffer: Sendable {
             }
             return NextVideoBuffer(source: source, delivery: url, file: file, start: start, end: end, stream: stream)
         }
-        throw Refusal.invalid
     }
 
     /// A long pause with an otherwise valid URL needs only an identity check.
@@ -544,7 +553,9 @@ final class NextVideoPreloader {
     }
 
     typealias Owner = @MainActor @Sendable () -> Bool
-    typealias Prepare = @MainActor @Sendable (URL, Int64?, @escaping NextVideoBuffer.Current) async throws -> NextVideoBuffer
+    typealias Prepare = @MainActor @Sendable (
+        URL, Int64?, @escaping NextVideoLocationCheck, @escaping NextVideoBuffer.Current
+    ) async throws -> NextVideoBuffer
 
     struct Ready {
         fileprivate let ticket = UUID()
@@ -593,6 +604,7 @@ final class NextVideoPreloader {
     private var opening: NextVideoInput?
     private var active: URL?
     private var deadline: (source: URL, expires: Date?)?
+    private var conflict: Key?
     var busy: Bool { task != nil }
 
     // At most one signed date parse per selection, even on a four-Hz playback clock.
@@ -605,7 +617,7 @@ final class NextVideoPreloader {
     /// remains usable. Both players check the exact opening before replacing the selection.
     func needsSignedRenewal(_ key: Key, preparedAt: Date?, position: Double, duration: Double) -> Bool {
         let clock = now()
-        guard PreparedEpisodeAttemptPolicy.needsSignedRenewal(
+        guard conflict != key, PreparedEpisodeAttemptPolicy.needsSignedRenewal(
             preparedAt: preparedAt, now: clock, position: position, duration: duration,
             sourceExpiry: sourceExpiry(key.source)) else { return false }
         guard let ready, ready.key == key, fresh(ready) else { return true }
@@ -613,15 +625,21 @@ final class NextVideoPreloader {
         return lifetime <= duration - position + PreparedEpisodeAttemptPolicy.handoffMargin
     }
 
+    func conflictingSource(episode: String, generation: Int) -> URL? {
+        guard let conflict, conflict.episode == episode, conflict.generation == generation else { return nil }
+        return conflict.source
+    }
+
     func canUseSource(_ key: Key) -> Bool {
+        guard conflict != key else { return false }
         guard let expires = sourceExpiry(key.source), expires <= now() else { return true }
         return ready.map { $0.key == key && fresh($0) } ?? false
     }
 
-    init(maxAge: TimeInterval = 600, now: @escaping () -> Date = Date.init, prepare: @escaping Prepare = { source, size, current in
+    init(maxAge: TimeInterval = 600, now: @escaping () -> Date = Date.init, prepare: @escaping Prepare = { source, size, permits, current in
         try await CommunityStreamGateway.shared.start()
         return try await PinnedHTTPClient.withTimeout(30) {
-            try await NextVideoBuffer.load(source: source, expectedSize: size, current: current)
+            try await NextVideoBuffer.load(source: source, expectedSize: size, permitsMediaLocation: permits, current: current)
         }
     }) {
         self.maxAge = maxAge
@@ -630,6 +648,8 @@ final class NextVideoPreloader {
     }
 
     func update(_ key: Key, position: Double, duration: Double, eligible: Bool, expectedSize: Int64?,
+                permitsMediaLocation: @escaping NextVideoLocationCheck,
+                onConflict: @escaping @MainActor @Sendable () -> Void = {},
                 authorized: @escaping Owner = { true }, allow: () -> Bool, current: @escaping Owner) {
         if let handoff {
             if handoff.key == key {
@@ -662,6 +682,7 @@ final class NextVideoPreloader {
                 guard remaining <= window, permitted(), allow() else { return }
                 self.ready = nil
                 begin(key, position: position, duration: duration, expectedSize: expectedSize,
+                      permitsMediaLocation: permitsMediaLocation, onConflict: onConflict,
                       permitted: permitted, current: current, previous: ready.video)
                 return
             }
@@ -693,10 +714,13 @@ final class NextVideoPreloader {
         attempt = key
         DiagnosticsLog.log("binge", "next video loading remainingSeconds=\(Int(duration - position))")
         begin(key, position: position, duration: duration, expectedSize: expectedSize,
+              permitsMediaLocation: permitsMediaLocation, onConflict: onConflict,
               permitted: permitted, current: current, previous: nil)
     }
 
     private func begin(_ key: Key, position: Double, duration: Double, expectedSize: Int64?,
+                       permitsMediaLocation: @escaping NextVideoLocationCheck,
+                       onConflict: @escaping @MainActor @Sendable () -> Void,
                        permitted: @escaping Owner, current: @escaping Owner, previous: NextVideoBuffer?) {
         let started = now()
         task = Task(priority: .utility) { [weak self, prepare] in
@@ -714,7 +738,7 @@ final class NextVideoPreloader {
                     guard proceed, !Task.isCancelled, permitted() else { return }
                 }
                 #endif
-                let video = try await prepare(key.source, expectedSize, { await permitted() })
+                let video = try await prepare(key.source, expectedSize, permitsMediaLocation, { await permitted() })
                 if let previous {
                     let same = await Task.detached(priority: .utility) { video.sameOpening(as: previous) }.value
                     guard same else { throw URLError(.cannotDecodeContentData) }
@@ -723,6 +747,12 @@ final class NextVideoPreloader {
                 self.ready = Ready(key: key, issued: started, checked: started, video: video, current: current,
                                    renewed: previous != nil)
                 DiagnosticsLog.log("binge", "next video ready bytes=\(video.byteCount)")
+            } catch is NextVideoBuffer.ConflictingLocation {
+                guard !Task.isCancelled, let self, self.attempt == key, permitted() else { return }
+                self.ready = nil
+                self.conflict = key
+                onConflict()
+                DiagnosticsLog.log("binge", "next video rejected conflicting episode")
             } catch {
                 if !Task.isCancelled { DiagnosticsLog.log("binge", "next video unavailable, keeping normal playback") }
             }
@@ -751,6 +781,7 @@ final class NextVideoPreloader {
     }
 
     func invalidate() {
+        conflict = nil
         deadline = nil
         handoff = nil
         pauseSpeculation()

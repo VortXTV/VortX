@@ -129,12 +129,12 @@ private enum NextVideoPlaybackTests {
         let gateway = CommunityStreamGateway.shared
         let origin = Origin(data, mode)
         let key = NextVideoPreloader.Key(episode: "2", generation: 1, source: source)
-        let loader = NextVideoPreloader(prepare: { url, size, current in
+        let loader = NextVideoPreloader(prepare: { url, size, permits, current in
             if mode == .full {
-                return try await NextVideoBuffer.load(source: url, expectedSize: size, stream: origin.stream, current: current)
+                return try await NextVideoBuffer.load(source: url, expectedSize: size, stream: origin.stream, permitsMediaLocation: permits, current: current)
             }
             return try await NextVideoBuffer.load(source: url, expectedSize: size, headBytes: prefix,
-                                                  tailBytes: suffix, stream: origin.stream, current: current)
+                                                  tailBytes: suffix, stream: origin.stream, permitsMediaLocation: permits, current: current)
         })
         defer { loader.stop() }
         var state = NVState()
@@ -153,7 +153,7 @@ private enum NextVideoPlaybackTests {
         var grants = 0
         func tick(_ elapsed: Double, duration: Double = 1440) {
             loader.update(key, position: elapsed, duration: duration, eligible: true, expectedSize: Int64(data.count),
-                          authorized: { true }, allow: { grants += 1; return true }, current: { true })
+                          permitsMediaLocation: { _ in true }, authorized: { true }, allow: { grants += 1; return true }, current: { true })
         }
         tick(2700, duration: 3600)
         try await until("first episode") { s in

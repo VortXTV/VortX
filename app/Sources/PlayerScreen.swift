@@ -11866,6 +11866,7 @@ struct PlayerScreen: View {
     private func updateNextVideo(position: Double, accepted: Bool) {
         guard !ConnectivityMonitor.shared.isOffline else { return }
         guard let held = preparedEpisode, let owner = preparedEpisodeSourceOwner,
+              let season = held.meta.season, season >= 0, let episode = held.meta.episode, episode > 0,
               let choice = preparedEpisodeChoice, let meta = curMeta else { return }
         let key = NextVideoPreloader.Key(episode: held.meta.videoId,
                                          generation: nextEpisodePreparationGeneration, source: held.url)
@@ -11873,7 +11874,13 @@ struct PlayerScreen: View {
         // ownership or policy change revokes a request already sent to the add-on.
         let eligible = accepted && hasStartedPlaying && !buffering && !isPaused && !scrubbing
         nextVideo.update(key, position: position, duration: duration, eligible: eligible,
-                         expectedSize: held.stream.behaviorHints?.videoSize, authorized: {
+                         expectedSize: held.stream.behaviorHints?.videoSize, permitsMediaLocation: {
+            AppleCWCard.permitsMediaLocation($0, season: season, episode: episode)
+        }, onConflict: {
+            guard nextEpisodePreparationGeneration == key.generation,
+                  preparedEpisode?.meta.videoId == key.episode, preparedEpisode?.url == key.source else { return }
+            removePersistedPreparedPick()
+        }, authorized: {
             !loadFailed && !playbackExited && !effectivelyLive && !skipEditActive && !castOwnsPlayback && episodeAdvanceInFlightTarget == nil
                 && !sleepAtEpisodeEnd && !upNextSuppressed && episodeEndAutoplay && downloadedPlayback == nil
                 && (coordinator.player is MPVMetalViewController
@@ -12015,7 +12022,8 @@ struct PlayerScreen: View {
         guard downloadedPlayback == nil else { return }
         guard let warm = warmNextEpisode, let nextID = automaticEpisodeRoute.target
         else { reportPreparationHold(.inventory); return }
-        guard preparingEpisodeID != nextID else { return }
+        guard preparingEpisodeID != nextID,
+              nextVideo.conflictingSource(episode: nextID, generation: nextEpisodePreparationGeneration) == nil else { return }
         // This runs on every accepted tick past the prepare gate. The attempt policy decides on a copy
         // first: the source owner below snapshots every installed add-on manifest, so it is built only
         // when the policy would launch an attempt or change its own state.
@@ -12174,6 +12182,7 @@ struct PlayerScreen: View {
             }
             preparingEpisodeID = nil
             let accepted = result.map {
+                nextVideo.conflictingSource(episode: nextID, generation: generation) != $0.url &&
                 episodeHasAired(nextID) && PreparedEpisodeRetentionPolicy.admitsPreparedValue(
                     requestedEpisodeID: nextID,
                     returnedEpisodeID: $0.meta.videoId
@@ -12674,8 +12683,16 @@ struct PlayerScreen: View {
             presentTerminalLoadFailure()
             return false
         }
-        let rejectedStreams = languageRejectedStreams
         let heldGeneration = nextEpisodePreparationGeneration
+        // Exclude the rejected row during ranking and its URL at final admission even
+        // if another provider returns the same location under a different row ID.
+        let conflictingURL = nextVideo.conflictingSource(episode: videoId, generation: heldGeneration)
+        let rejectedStreams: Set<String>
+        if let held = preparedEpisode, held.url == conflictingURL {
+            rejectedStreams = languageRejectedStreams.union([held.stream.id])
+        } else {
+            rejectedStreams = languageRejectedStreams
+        }
         let retainedPreparedEpisode = takePreparedEpisode(for: videoId)
         let buffered = nextVideo.take(retainedPreparedEpisode.map {
             .init(episode: $0.meta.videoId, generation: heldGeneration, source: $0.url)
@@ -12812,6 +12829,8 @@ struct PlayerScreen: View {
                 return
             }
             guard let es = resolved, resolutionBudget.canAdmit(at: ProcessInfo.processInfo.systemUptime),
+                  es.url != conflictingURL,
+                  conflictingURL == nil || es.stream.url.flatMap({ URL(string: $0) }) != conflictingURL,
                   es.debridRef != nil || sourceOwner.watchedRelease(choice)?.admitsPrepared(
                     es.stream, url: es.url, base: es.engineAddonBase
                   ) == true || sourceReceipt.admitsDirectNext(es.stream, url: es.url, base: es.engineAddonBase,

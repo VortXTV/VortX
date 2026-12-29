@@ -112,6 +112,17 @@ struct NextEpisodePreloadPolicyTests {
             }
             let buffering = source.components(separatedBy: "private func updateNextVideo(").last?
                 .components(separatedBy: "\n    }").first ?? ""
+            expect(buffering.contains("AppleCWCard.permitsMediaLocation(") &&
+                   buffering.contains("permitsMediaLocation:") && buffering.contains("removePersistedPreparedPick()"),
+                   "each player binds redirect checks and retires a contradicted persisted pick")
+            let advance = source.components(separatedBy: path.contains("SourcesTV")
+                ? "private func play(episode" : "private func goToEpisode(").last?
+                .components(separatedBy: "\n    }").first ?? ""
+            expect(plan.contains("nextVideo.conflictingSource("),
+                   "a refresh cannot republish a known conflicting selection")
+            expect(advance.components(separatedBy: "nextVideo.take(").first?.contains("nextVideo.conflictingSource(") == true
+                   && advance.contains(path.contains("SourcesTV") ? "guard url != conflictingURL" : "es.url != conflictingURL"),
+                   "cold advance snapshots the conflict before take and rejects the final matching URL")
             expect(plan.contains("!ConnectivityMonitor.shared.isOffline") && plan.contains("reportPreparationHold(.offline)")
                    && buffering.contains("!ConnectivityMonitor.shared.isOffline"),
                    "offline playback defers both discovery and media without spending a lookup")

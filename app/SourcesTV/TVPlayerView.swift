@@ -15774,6 +15774,9 @@ struct TVPlayerView: View {
             languageRejectedStreams = []
         }
         let rejectedStreams = languageRejectedStreams
+        // Snapshot before take retires the preparation generation. A new ranking must
+        // not feed the rejected origin straight back to the unbuffered player.
+        let conflictingURL = nextVideo.conflictingSource(episode: v.id, generation: preloadGeneration)
         incomingEpisodeChoice = choice
         manualSourceToRemember = nil
         let preserveQualityHop = retryingAudio && qualityFloorHopUsed
@@ -16113,7 +16116,11 @@ struct TVPlayerView: View {
                     strictEpisode: true,
                     providerPenalty: { ProviderHealth.penaltyActive(addonName: $0) },
                     debridCachedHashes: debridCachedHashes
-                ).filter { !rejectedStreams.contains($0.id) }
+                ).filter { stream in
+                    guard !rejectedStreams.contains(stream.id) else { return false }
+                    guard let conflictingURL, let raw = stream.url else { return true }
+                    return URL(string: raw) != conflictingURL
+                }
             }
             guard let (groups, candidates) = await resolutionBudget.collectRanked(
                 firstDeadline: firstDeadline,
@@ -16155,6 +16162,10 @@ struct TVPlayerView: View {
                             isUsenet: candidate.isUsenet, resolvedURL: ref?.url,
                             fallbackURL: candidate.playableURL(isEpisode: true)
                         ) {
+                            guard url != conflictingURL else {
+                                ref?.nativeUsenetLease?.close()
+                                continue
+                            }
                             selected = (candidate, url, ref)
                             break
                         }
@@ -16351,6 +16362,8 @@ struct TVPlayerView: View {
     /// player still shows) is never disturbed.
     private struct PreloadedEpisode {
         let episodeID: String
+        let season: Int?
+        let episode: Int?
         let generation: Int
         let stream: CoreStream
         let selection: EpisodePreparationSelection
@@ -16456,6 +16469,7 @@ struct TVPlayerView: View {
             invalidateNextEpisodePreparation(reason: "next episode changed")
             preloadTarget = .init(episodeID: next.id, generation: preloadGeneration)
         }
+        guard nextVideo.conflictingSource(episode: next.id, generation: preloadGeneration) == nil else { return }
         // Keep the Up next pick so a debrid link can still be re-minted at the press.
         if let held = preloaded, held.episodeID == next.id, held.generation == preloadTarget.generation {
             let clock = Date()
@@ -16619,7 +16633,7 @@ struct TVPlayerView: View {
                     chosenAddon: choice?.addon, supplyingAddon: selected.addon))
                 preloaded?.preparedRemux?.abandon(reason: "replacement tvOS prepared episode")
                 preloaded = PreloadedEpisode(
-                    episodeID: nextID,
+                    episodeID: nextID, season: next.season, episode: next.episode,
                     generation: attempt.target.generation,
                     stream: best,
                     selection: selected.selection,
@@ -17200,6 +17214,7 @@ struct TVPlayerView: View {
     private func updateNextVideo(position: Double, accepted: Bool) {
         guard !ConnectivityMonitor.shared.isOffline else { return }
         guard let held = preloaded, held.generation == preloadGeneration,
+              let season = held.season, season >= 0, let episode = held.episode, episode > 0,
               let owner = preloadedSourceOwner,
               preloadPolicy.isReady(for: .init(episodeID: held.episodeID, generation: held.generation)),
               let choice = held.choice, let meta = curMeta else { return }
@@ -17208,7 +17223,13 @@ struct TVPlayerView: View {
         // ownership or policy change revokes a request already sent to the add-on.
         let eligible = accepted && hasStartedPlaying && !buffering && !isPaused && !scrubbing
         nextVideo.update(key, position: position, duration: duration, eligible: eligible,
-                         expectedSize: held.stream.behaviorHints?.videoSize, authorized: {
+                         expectedSize: held.stream.behaviorHints?.videoSize, permitsMediaLocation: {
+            AppleCWCard.permitsMediaLocation($0, season: season, episode: episode)
+        }, onConflict: {
+            guard preloadGeneration == key.generation,
+                  preloaded?.episodeID == key.episode, preloaded?.url == key.source else { return }
+            removePersistedPreparedPick()
+        }, authorized: {
             !loadFailed && !leftPlayback && !isCurrentLiveStream && !switchingEpisode && pendingAdvance == nil
                 && nextSourceJoin?.isWaiting != true
                 && !sleepAtEpisodeEnd && !upNextSuppressed && episodeEndAutoplay && downloadedPlayback == nil

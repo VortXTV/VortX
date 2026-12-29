@@ -27,7 +27,11 @@ private actor Origin {
     var dateAge = 0
     var playlist = false
     var redirected: URL?
-    func signed(_ url: URL) { redirected = url }
+    var intermediate: URL?
+    func signed(_ url: URL, via: URL? = nil) {
+        intermediate = via
+        redirected = url
+    }
     var fault: Fault?
 
     func useDate(age: Int) { useDate = true; dateAge = age }
@@ -64,10 +68,14 @@ private actor Origin {
             }
             guard released else { throw URLError(.timedOut) }
         }
+        if req.url == intermediate, let redirected {
+            try await head(.init(statusCode: 307, headers: ["location": redirected.absoluteString]))
+            return
+        }
         guard req.url == source || req.url == target || req.url == redirected else { throw URLError(.unsupportedURL) }
         if req.url == source {
             var location = playlist ? "https://delivery.example/playlist.m3u8" : target.absoluteString
-            if let redirected { location = redirected.absoluteString }
+            if let next = intermediate ?? redirected { location = next.absoluteString }
             switch fault {
             case .credentials: location = "https://user:pw@delivery.example/video.mkv"
             case .insecure: location = "http://delivery.example/video.mkv"
@@ -136,10 +144,11 @@ private enum NextVideoBufferTests {
         checks += 1
     }
 
-    static func load(_ origin: Origin, size: Int64? = nil) async throws -> NextVideoBuffer {
+    static func load(_ origin: Origin, size: Int64? = nil,
+                     permits: NextVideoLocationCheck = { _ in true }) async throws -> NextVideoBuffer {
         try await NextVideoBuffer.load(source: source, expectedSize: size, headBytes: headBytes,
                                        tailBytes: tailBytes, stream: await origin.stream,
-                                       current: { await origin.valid })
+                                       permitsMediaLocation: permits, current: { await origin.valid })
     }
 
     static func get(_ url: URL, _ range: String?, head: Bool = false) async throws -> (Data, Int, String?) {
@@ -197,6 +206,58 @@ private enum NextVideoBufferTests {
         check((try? gateway.register(upstream: target)) != nil, "listener restarts after stopping")
     }
 
+    @MainActor private static func episodeLocations() async throws {
+        let key = NextVideoPreloader.Key(episode: "s1e2", generation: 8, source: source)
+        for suffix in ["?s=1&e=3", "?file=Show.S01E03.mkv", "?s=1&e=2", "?opaque=token", "?busy=1", "?s=1&e=3#fragment"] {
+            let origin = Origin()
+            let destination = URL(string: target.absoluteString + suffix)!
+            let disagrees = suffix.contains("e=3") || suffix.contains("S01E03")
+            let busy = suffix == "?busy=1"
+            let via = suffix.contains("file=") ? URL(string: "https://cdn.example/opaque") : nil
+            await origin.signed(destination, via: via)
+            await origin.busy(busy)
+            let slot = NextVideoPreloader(prepare: { _, _, permits, _ in
+                try await PinnedHTTPClient.withTimeout(2) { try await load(origin, permits: permits) }
+            })
+            defer { slot.stop() }
+            var conflicts = 0
+            slot.update(key, position: 850, duration: 1_000, eligible: true, expectedSize: nil,
+                        permitsMediaLocation: { $0 != destination || !disagrees },
+                        onConflict: { conflicts += 1 }, allow: { true }, current: { true })
+            for _ in 0..<200 where slot.busy { try await Task.sleep(nanoseconds: 5_000_000) }
+            let requests = await origin.calls
+            check(!disagrees || requests.map(\.url) == [source, via].compactMap { $0 },
+                  "a contradictory destination receives no request \(suffix)")
+            check(conflicts == (disagrees ? 1 : 0) &&
+                  slot.conflictingSource(episode: key.episode, generation: 8) == (disagrees ? source : nil) &&
+                  slot.conflictingSource(episode: key.episode, generation: 9) == nil &&
+                  slot.conflictingSource(episode: "s1e3", generation: 8) == nil,
+                  "the refusal belongs only to the prepared episode and generation")
+            check(slot.canUseSource(key) == !disagrees, "known wrong media cannot fall through to ordinary playback \(suffix)")
+            check((slot.take(key) != nil) == (!disagrees && !busy),
+                  "only matching and opaque playable redirects can hand off \(suffix)")
+        }
+        for retired in [false, true] {
+            let viewer = Viewer(), origin = Origin()
+            let slot = NextVideoPreloader(prepare: { _, _, permits, _ in
+                if retired { viewer.valid = false }
+                return try await load(origin, permits: permits)
+            })
+            defer { slot.stop() }
+            var conflicts = 0
+            slot.update(key, position: 850, duration: 1_000, eligible: true, expectedSize: nil,
+                        permitsMediaLocation: { _ in false }, onConflict: { conflicts += 1 },
+                        allow: { true }, current: { viewer.valid })
+            for _ in 0..<200 where slot.busy { try await Task.sleep(nanoseconds: 5_000_000) }
+            check(await origin.calls.isEmpty, "a contradictory initial location receives no request")
+            check(slot.canUseSource(key) == retired && conflicts == (retired ? 0 : 1),
+                  "a retired owner cannot retire a new episode pick")
+            slot.invalidate()
+            check(slot.canUseSource(key) && slot.conflictingSource(episode: key.episode, generation: 8) == nil,
+                  "a retired generation cannot block a fresh lookup")
+        }
+    }
+
     @MainActor private static func pauseAfterBuffering() async throws {
         // The origin survives the initial 150 s countdown, but no longer does after a 200 s pause.
         // Use both a complete direct file and a partial opening with its own delivery deadline.
@@ -208,7 +269,7 @@ private enum NextVideoBufferTests {
             let redirect = deliveryLifetime.map { URL(string: target.absoluteString + "?expires=\(1_800_000_000 + $0)")! }
             await origin.signed(redirect ?? selection)
             let upstream = await origin.stream
-            let slot = NextVideoPreloader(now: { viewer.now }, prepare: { url, _, current in
+            let slot = NextVideoPreloader(now: { viewer.now }, prepare: { url, _, permits, current in
                 try await NextVideoBuffer.load(source: url, expectedSize: nil,
                     headBytes: redirect == nil ? content.count : headBytes, tailBytes: tailBytes,
                     stream: { request, head, body in
@@ -217,12 +278,12 @@ private enum NextVideoBufferTests {
                         } else {
                             try await upstream(request, head, body)
                         }
-                    }, current: current)
+                    }, permitsMediaLocation: permits, current: current)
             })
             defer { slot.stop() }
             let key = NextVideoPreloader.Key(episode: "s1e2", generation: 7, source: selection)
             slot.update(key, position: 850, duration: 1_000, eligible: true, expectedSize: nil,
-                        allow: { true }, current: { viewer.valid })
+                        permitsMediaLocation: { _ in true }, allow: { true }, current: { viewer.valid })
             for _ in 0..<200 where slot.busy { try await Task.sleep(nanoseconds: 5_000_000) }
             viewer.now.addTimeInterval(200)
             func shouldReplace(_ candidate: NextVideoPreloader.Key) -> Bool {
@@ -259,10 +320,10 @@ private enum NextVideoBufferTests {
     @MainActor private static func episodeExpiry() async throws {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let origin = Origin()
-        let slot = NextVideoPreloader(now: { now }, prepare: { url, _, current in
+        let slot = NextVideoPreloader(now: { now }, prepare: { url, _, permits, current in
             try await NextVideoBuffer.load(source: url, expectedSize: nil, headBytes: headBytes,
                                            tailBytes: tailBytes, stream: await origin.stream,
-                                           current: current)
+                                           permitsMediaLocation: permits, current: current)
         })
         defer { slot.stop() }
         func episode(_ query: String) -> NextVideoPreloader.Key {
@@ -281,7 +342,7 @@ private enum NextVideoBufferTests {
         let selection = key.source
         await origin.signed(selection)
         slot.update(key, position: 800, duration: 1000, eligible: true, expectedSize: nil,
-                    allow: { true }, current: { true })
+                    permitsMediaLocation: { _ in true }, allow: { true }, current: { true })
         for _ in 0..<200 where slot.busy { try await Task.sleep(nanoseconds: 5_000_000) }
         guard let ready = slot.take(key), let local = slot.open(ready, episode: key.episode, source: selection) else {
             check(false, "a partial same-URL opening with s=1&e=2 can reach playback")
@@ -299,13 +360,13 @@ private enum NextVideoBufferTests {
         let viewer = Viewer(), origin = Origin(), gateway = CommunityStreamGateway.shared
         let key = NextVideoPreloader.Key(episode: "episode-2", generation: 7, source: source)
         let other = NextVideoPreloader.Key(episode: "episode-2", generation: 8, source: source)
-        let slot = NextVideoPreloader(now: { viewer.now }, prepare: { _, _, _ in
+        let slot = NextVideoPreloader(now: { viewer.now }, prepare: { _, _, _, _ in
             viewer.opens += 1
             return try await load(origin)
         })
         func tick(_ position: Double, healthy: Bool = true) {
             slot.update(key, position: position, duration: 1000, eligible: healthy, expectedSize: nil,
-                        authorized: { viewer.approved }, allow: { true }, current: { viewer.valid })
+                        permitsMediaLocation: { _ in true }, authorized: { viewer.approved }, allow: { true }, current: { viewer.valid })
         }
         func settle() async throws {
             for _ in 0..<200 where slot.busy { try await Task.sleep(nanoseconds: 5_000_000) }
@@ -435,7 +496,7 @@ private enum NextVideoBufferTests {
         check(gone.1 == 404, "next load retired the previous file")
         let older = try await renewedReceipt()
         slot.update(other, position: 822, duration: 1000, eligible: false, expectedSize: nil,
-                    allow: { true }, current: { true })
+                    permitsMediaLocation: { _ in true }, allow: { true }, current: { true })
         check(slot.open(older, episode: key.episode, source: key.source) == nil,
               "a changed episode generation revokes an unopened same-URL handoff")
         let remount = slot.open(try await renewedReceipt(), episode: key.episode, source: key.source)!
@@ -498,17 +559,17 @@ private enum NextVideoBufferTests {
         check(try await get(aether, "0-1").1 == 404, "a player change retires the Aether input")
         check(slot.take(key) != nil, "a player change preserves a separate upcoming preparation")
         slot.stop()
-        let slow = NextVideoPreloader(prepare: { _, _, _ in
+        let slow = NextVideoPreloader(prepare: { _, _, _, _ in
             try? await Task.sleep(nanoseconds: 500_000_000)
             return try await load(origin)
         })
         slow.update(key, position: 780, duration: 1000, eligible: true, expectedSize: nil,
-                    allow: { true }, current: { true })
+                    permitsMediaLocation: { _ in true }, allow: { true }, current: { true })
         await Task.yield()
         check(slow.take(key) == nil, "pressing Next never waits")
         try await Task.sleep(nanoseconds: 10_000_000)
         check(slow.take(key) == nil, "a late opener cannot publish")
-        let discontinuity = NextVideoPreloader(prepare: { _, _, _ in
+        let discontinuity = NextVideoPreloader(prepare: { _, _, _, _ in
             viewer.opens += 1
             try await Task.sleep(nanoseconds: 12_000_000)
             return try await load(origin)
@@ -516,7 +577,7 @@ private enum NextVideoBufferTests {
         let before = viewer.opens
         func progress(_ healthy: Bool, _ permission: Bool) {
             discontinuity.update(key, position: 680, duration: 1000, eligible: healthy, expectedSize: nil,
-                                 authorized: { permission }, allow: { true }, current: { viewer.valid })
+                                 permitsMediaLocation: { _ in true }, authorized: { permission }, allow: { true }, current: { viewer.valid })
         }
         progress(true, true)
         progress(false, true)
@@ -541,7 +602,7 @@ private enum NextVideoBufferTests {
         // A signed add-on selection is different from its downstream redirect. An expiring
         // selection must be refreshed by the original source owner before opening media.
         let initial = viewer.opens
-        let directSlot = NextVideoPreloader(now: { viewer.now }, prepare: { _, _, _ in
+        let directSlot = NextVideoPreloader(now: { viewer.now }, prepare: { _, _, _, _ in
             viewer.opens += 1
             return try await load(origin)
         })
@@ -557,7 +618,7 @@ private enum NextVideoBufferTests {
             let expires = Int(viewer.now.timeIntervalSince1970) + lifetime
             let selected = directKey(URL(string: source.absoluteString + "?expires=\(expires)")!)
             directSlot.update(selected, position: 1000 - remaining, duration: 1000, eligible: true, expectedSize: nil,
-                          allow: { true }, current: { true })
+                          permitsMediaLocation: { _ in true }, allow: { true }, current: { true })
             for _ in 0..<100 where directSlot.busy { try await Task.sleep(nanoseconds: 3_000_000) }
         }
         try await visitSigned(remaining: 360, lifetime: 300)
@@ -568,10 +629,10 @@ private enum NextVideoBufferTests {
         directSlot.stop()
 
         let long = Origin()
-        let recheck = NextVideoPreloader(now: { viewer.now }, prepare: { _, _, _ in try await load(long) })
+        let recheck = NextVideoPreloader(now: { viewer.now }, prepare: { _, _, _, _ in try await load(long) })
         func watch(_ pos: Double) async throws {
             recheck.update(key, position: pos, duration: 3000, eligible: true, expectedSize: nil,
-                           allow: { true }, current: { viewer.valid })
+                           permitsMediaLocation: { _ in true }, allow: { true }, current: { viewer.valid })
             for _ in 0..<100 where recheck.busy { try await Task.sleep(nanoseconds: 3_000_000) }
         }
         try await watch(2250)
@@ -596,20 +657,20 @@ private enum NextVideoBufferTests {
         let signed = Origin()
         let expiry = Int(viewer.now.timeIntervalSince1970) + 300
         await signed.signed(URL(string: target.absoluteString + "?expires=\(expiry)")!)
-        let expiring = NextVideoPreloader(now: { viewer.now }, prepare: { _, _, _ in try await load(signed) })
+        let expiring = NextVideoPreloader(now: { viewer.now }, prepare: { _, _, _, _ in try await load(signed) })
         expiring.update(key, position: 640, duration: 1000, eligible: true, expectedSize: nil,
-                        allow: { true }, current: { true })
+                        permitsMediaLocation: { _ in true }, allow: { true }, current: { true })
         for _ in 0..<100 where expiring.busy { try await Task.sleep(nanoseconds: 3_000_000) }
         viewer.now.addTimeInterval(301)
         check(expiring.take(key) == nil, "an expired delivery URL cannot strand playback after the cached prefix")
         for lifetime in [30, 90, 120, 180, 300, 900] {
             let delivery = Origin()
-            let signedSlot = NextVideoPreloader(now: { viewer.now }, prepare: { _, _, _ in try await load(delivery) })
+            let signedSlot = NextVideoPreloader(now: { viewer.now }, prepare: { _, _, _, _ in try await load(delivery) })
             for remaining in stride(from: 360, through: 5, by: -5) {
                 let stamp = Int(viewer.now.timeIntervalSince1970) + lifetime
                 await delivery.signed(URL(string: target.absoluteString + "?expires=\(stamp)")!)
                 signedSlot.update(key, position: Double(1000 - remaining), duration: 1000, eligible: true,
-                                  expectedSize: nil, allow: { true }, current: { true })
+                                  expectedSize: nil, permitsMediaLocation: { _ in true }, allow: { true }, current: { true })
                 for _ in 0..<100 where signedSlot.busy { try await Task.sleep(nanoseconds: 3_000_000) }
                 viewer.now.addTimeInterval(5)
             }
@@ -621,12 +682,12 @@ private enum NextVideoBufferTests {
                   "only one renewal for a \(lifetime)-second link that cannot survive the advance")
         }
         let stale = Origin()
-        let changedSlot = NextVideoPreloader(now: { viewer.now }, prepare: { _, _, _ in try await load(stale) })
+        let changedSlot = NextVideoPreloader(now: { viewer.now }, prepare: { _, _, _, _ in try await load(stale) })
         for pos in [640, 960, 980] {
             if pos == 960 { await stale.replace() }
             await stale.signed(URL(string: target.absoluteString + "?exp=\(Int(viewer.now.timeIntervalSince1970) + 300)")!)
             changedSlot.update(key, position: Double(pos), duration: 1000, eligible: true, expectedSize: nil,
-                               allow: { true }, current: { true })
+                               permitsMediaLocation: { _ in true }, allow: { true }, current: { true })
             for _ in 0..<100 where changedSlot.busy { try await Task.sleep(nanoseconds: 3_000_000) }
             viewer.now.addTimeInterval(pos == 640 ? 320 : 20)
         }
@@ -664,7 +725,7 @@ private enum NextVideoBufferTests {
         for (movie, bytes, type, valid) in inputs {
             let key = NextVideoPreloader.Key(episode: "episode-2", generation: 7, source: movie)
             let viewer = Viewer()
-            let slot = NextVideoPreloader(prepare: { url, size, current in
+            let slot = NextVideoPreloader(prepare: { url, size, permits, current in
                 try await NextVideoBuffer.load(source: url, expectedSize: size, stream: { request, head, body in
                     precondition(request.url == movie && request.headers["Range"] == "bytes=0-8388607")
                     try await head(.init(statusCode: 206, headers: [
@@ -672,11 +733,11 @@ private enum NextVideoBufferTests {
                         "content-range": "bytes 0-\(bytes.count - 1)/\(bytes.count)"
                     ]))
                     try await body(bytes)
-                }, current: current)
+                }, permitsMediaLocation: permits, current: current)
             })
             defer { slot.stop() }
             slot.update(key, position: 640, duration: 1000, eligible: true, expectedSize: Int64(bytes.count),
-                        allow: { true }, current: { viewer.valid })
+                        permitsMediaLocation: { _ in true }, allow: { true }, current: { viewer.valid })
             for _ in 0..<200 where slot.busy { try await Task.sleep(nanoseconds: 5_000_000) }
             guard let local = slot.open(slot.take(key), episode: key.episode, source: key.source),
                   let input = slot.openingInput(matching: local) else { check(false, "missing movie receipt"); continue }
@@ -787,7 +848,8 @@ private enum NextVideoBufferTests {
         await sameSecond.useDate(age: 0)
         check((try? await load(sameSecond)) == nil, "ambiguous modification date")
         let small = Origin(.noValidator)
-        let whole = try? await NextVideoBuffer.load(source: source, expectedSize: nil, stream: await small.stream, current: { true })
+        let whole = try? await NextVideoBuffer.load(source: source, expectedSize: nil, stream: await small.stream,
+                                                   permitsMediaLocation: { _ in true }, current: { true })
         check(whole?.byteCount == content.count, "one complete response needs no splice")
         let mid = Origin(), gateway = CommunityStreamGateway.shared
         let buffered = try await load(mid)
@@ -890,6 +952,7 @@ private enum NextVideoBufferTests {
         try await directMovies()
         try await competingReads()
         try await episodeExpiry()
+        try await episodeLocations()
         try await pauseAfterBuffering()
         try await sessions()
         try await socketDeadlines()
