@@ -1030,8 +1030,15 @@ enum EpisodicAssetSanityPolicy {
     /// a small crop while rejecting even a one-tier drop on an automatic pick.
     static func qualityVerdict(evidence: Evidence, floor: Int?, automatic: Bool, minimumHeight: Int? = nil) -> Verdict {
         guard automatic, !evidence.isLive, !evidence.isTrailer else { return .accept }
-        if let minimumHeight, minimumHeight > 0,
-           evidence.actualWidth <= 0 || evidence.actualHeight < minimumHeight { return .reject }
+        if let minimumHeight, minimumHeight > 0 {
+            // Encoders can vary the crop by a few lines even across the same 4K
+            // release (3840x1744 vs 3840x1740). Keep the independent tier check.
+            let tier = floor == 4000 ? 2160 : (floor ?? 0)
+            let croppedInTier = minimumHeight < tier && widthClass(evidence.actualWidth) == tier
+            let allowance = croppedInTier ? min(16, minimumHeight / 100) : 0
+            guard evidence.actualWidth > 0, evidence.actualHeight >= minimumHeight - allowance
+            else { return .reject }
+        }
         guard let floor, floor > 0, evidence.actualWidth > 0, evidence.actualHeight > 0 else { return .accept }
         let lines = decodedResolutionClass(width: evidence.actualWidth, height: evidence.actualHeight)
         return lines + lines / 20 < (floor == 4000 ? 2160 : floor) ? .reject : .accept

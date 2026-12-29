@@ -91,7 +91,14 @@ final class ProfileStore {
         let policy = ProfileAddonPreferencesPolicy.self
         precondition(policy.identity(" HTTPS://ADDONS.EXAMPLE/Config/A/manifest.json ") == a)
         precondition(policy.identity(a) != policy.identity(b), "configured path case is identity")
-        precondition(policy.sorted([a, b, c], order: [b, a], key: { $0 }) == [b, a, c])
+        var reads = 0
+        func transport(_ value: String) -> String { reads += 1; return value }
+        precondition(policy.sorted([a, b, c], order: [], key: transport) == [a, b, c] && reads == 0)
+        precondition(policy.sorted([a, b, c], order: [b, a], key: transport) == [b, a, c] && reads == 3)
+        let many = (0..<3237).map { "https://fixture.invalid/\($0)" }
+        reads = 0
+        let ordered = policy.sorted(many, order: [many[3000], many[2], many[3000]], key: transport)
+        precondition(reads == many.count && Array(ordered.prefix(4)) == [many[3000], many[2], many[0], many[1]])
         precondition(policy.disabled(override: nil, inherited: [a]) == [a])
         precondition(policy.disabled(override: [], inherited: [a]).isEmpty, "empty override differs from inheritance")
 

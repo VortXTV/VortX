@@ -77,6 +77,10 @@ struct TrailerTiming: Hashable, Sendable {
         return next
     }
 
+    func owns(_ token: UUID, title: Title) -> Bool {
+        ticket == token && current == title
+    }
+
     func leave(_ token: UUID?) {
         guard let token, ticket == token else { return }
         ticket = nil

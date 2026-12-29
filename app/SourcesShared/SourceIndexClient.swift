@@ -907,9 +907,19 @@ enum SourceIndexClient {
             attempts: deadline,
             pollIntervalNanoseconds: UInt64(max(1, pollIntervalMs)) * 1_000_000
         ) {
-            guard !CoreBridge.shared.playerActive else { return [] }
+            guard !Task.isCancelled, !CoreBridge.shared.playerActive else { return [] }
             let groups = resolveGroups()
-            return descriptors(from: groups)
+            guard !groups.isEmpty else { return [] }
+            // Snapshot on the main actor, then parse the potentially large list off it.
+            // A new playback or cancellation invalidates the whole result.
+            let worker = Task.detached(priority: .utility) { descriptors(from: groups) }
+            let result = await withTaskCancellationHandler {
+                await worker.value
+            } onCancel: {
+                worker.cancel()
+            }
+            guard !Task.isCancelled, !CoreBridge.shared.playerActive else { return [] }
+            return result
         }
     }
 

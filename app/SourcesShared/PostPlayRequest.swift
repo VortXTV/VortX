@@ -1,6 +1,6 @@
 import Foundation
 
-/// An opt-in belongs to one profile on this device. The viewer also captures
+/// This preference belongs to one profile on this device. The viewer also captures
 /// account replacement, PIN and profile epochs, including a switch away and back.
 @MainActor
 struct PostPlayAccess {

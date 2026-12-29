@@ -185,7 +185,7 @@ check(warm.includes('var evaluated = nextEpisodeAttemptPolicy')
   'warmNextIfNeeded asks the attempt policy before it builds the source owner');
 check(warm.split('EpisodeSourceOwner(').length - 1 === 1 && !/nextEpisodeAttemptPolicy\.(evaluate|preparedValueExpired)\(/.test(warm),
   'warmNextIfNeeded builds one source owner and changes the attempt policy only under a current owner');
-check(/guard sourceOwner\.isCurrent else \{ return \}\s*nextEpisodeAttemptPolicy = evaluated\s*guard let attempt else \{ return \}/.test(warm),
+check(/guard sourceOwner\.isCurrent else \{ reportPreparationHold\(\.registry\); return \}\s*nextEpisodeAttemptPolicy = evaluated\s*guard let attempt else \{ return \}/.test(warm),
   'a retired source owner leaves the attempt policy untouched');
 
 if (failures.length) {

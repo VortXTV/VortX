@@ -219,7 +219,8 @@ import Foundation
         }
         for prefix in [Self.postPlayPrefix, Self.rewindPrefix] {
             let consent = prefix + active.profileID.uuidString
-            if let saved = defaults.string(forKey: consent), saved != stamp {
+            if let saved = defaults.string(forKey: consent), saved != stamp,
+               !(prefix == Self.postPlayPrefix && saved == "off." + stamp) {
                 VortXSyncManager.suppressHousekeeping { [defaults] in defaults.removeObject(forKey: consent) }
             }
         }
@@ -335,15 +336,16 @@ import Foundation
 
     func postPlayEnabled(for owner: Viewer) -> Bool {
         guard viewer == owner, case .native(let active?) = owner.target else { return false }
-        return defaults.string(forKey: Self.postPlayPrefix + active.profileID.uuidString) == owner.stamp
+        let value = defaults.string(forKey: Self.postPlayPrefix + active.profileID.uuidString)
+        return value == nil || value == owner.stamp
     }
 
     func setPostPlay(_ enabled: Bool, for owner: Viewer) {
         guard viewer == owner, case .native(let active?) = owner.target else { return }
         let key = Self.postPlayPrefix + active.profileID.uuidString
         VortXSyncManager.suppressHousekeeping { [defaults] in
-            if enabled { defaults.set(owner.stamp, forKey: key) }
-            else { defaults.removeObject(forKey: key) }
+            // Preserve old affirmative stamps and make an explicit Off survive restart.
+            defaults.set(enabled ? owner.stamp : "off." + owner.stamp, forKey: key)
         }
         revision &+= 1
     }

@@ -25,6 +25,20 @@ import Foundation
 }
 
 @MainActor enum TMDBClient {
+    struct TitleVideo: Sendable {
+        let key: String
+        let name: String
+        let kind: String
+        var official = false
+        var language = "en"
+        var published: String?
+    }
+    static var videos: [TitleVideo] = []
+    static var requests = 0
+    static func titleVideos(metaID: String, type: String, limit: Int) async -> [TitleVideo] {
+        requests += 1
+        return videos
+    }
     static var preferredTrailerLanguages: [String] = []
     static let trailerLanguageBaseCode = "fr"
     static var pick: (key: String?, matchedPreferred: Bool) = (nil, false)

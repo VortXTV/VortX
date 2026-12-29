@@ -1071,7 +1071,7 @@ struct iOSSettingsView: View {
             PushLink("Your preview server") { HostedPreviewSettings() }
             Toggle("Community scrub previews", isOn: $communityTrickplay)
                 .tint(Theme.Palette.accent)
-            Text("Contribute captured thumbnails and title timing to the community when sharing is enabled. This player only shows your own frames or verified previews from your server.")
+            Text("When sharing is enabled, use saved previews for the same movie or episode and contribute missing thumbnails and timing. Different cuts may vary.")
                 .font(.caption).foregroundStyle(.secondary)
             NetworkUseSettings()
             Toggle("Autoplay trailers", isOn: $autoplayTrailers)

@@ -44,17 +44,25 @@ import Foundation
             .init(kind: .preview, start: 95, end: 100)
         ], protectedUntil: 90, protectedSceneEnds: [90], protectedScenes: [85..<90])
         let protected = SeekPreviewWindow(duration: 100, timeline: timeline, pending: false,
-                                          personal: [20..<25], spoilerSafe: true, watched: false)!
+                                          personal: [20..<25])!
         precondition(protected.permits(1) && !protected.permits(21) && !protected.permits(77))
-        precondition(!protected.permits(88) && !protected.permits(96) && !protected.allowsUnseen)
+        precondition(!protected.permits(88) && !protected.permits(96) && protected.hasHiddenScenes)
         precondition(SeekPreviewWindow(duration: 100, timeline: timeline.retiringDuration(pending: false),
-                                        pending: false, personal: [], spoilerSafe: false, watched: true) == nil)
+                                        pending: false, personal: []) == nil)
         let watched = SeekPreviewWindow(duration: 100, timeline: timeline, pending: false,
-                                        personal: [], spoilerSafe: true, watched: true)!
-        precondition(watched.allowsUnseen && !watched.permits(88))
+                                        personal: [])!
+        precondition(watched.hasHiddenScenes && !watched.permits(88))
         let clear = SeekPreviewWindow(duration: 100, timeline: .init(segments: [], protectedUntil: 0),
-                                      pending: false, personal: [], spoilerSafe: false, watched: false)!
-        precondition(clear.allowsUnseen && clear.permits(88))
+                                      pending: false, personal: [])!
+        precondition(!clear.hasHiddenScenes && clear.permits(88))
+        precondition(clear.permitsSharedFrame(at: 65, start: 61, end: 72))
+        precondition(!clear.permitsSharedFrame(at: 65, start: 10, end: 72))
+        precondition(!clear.permitsSharedFrame(at: 65, start: 65.01, end: 66))
+        precondition(!clear.permitsSharedFrame(at: 65, start: 62, end: 65))
+        precondition(!clear.permitsSharedFrame(at: 99, start: 96, end: 102))
+        precondition(!protected.permitsSharedFrame(at: 5, start: 2, end: 6))
+        precondition(!safe.permitsSharedFrame(at: 29, start: 23, end: 31))
+        precondition(!safe.permitsSharedFrame(at: 41, start: 40, end: 44))
 
         let edit = SeekPreviewWindow(duration: 100, pending: false, protected: [12..<13])
         let beforeEdit = edit.localBuckets(at: 11, seconds: 2)

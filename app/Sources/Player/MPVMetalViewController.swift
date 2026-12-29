@@ -4589,6 +4589,16 @@ final class MPVMetalViewController: PlatformViewController {
     /// completes.  A stored resume must be allowed to fail independently of presentation, so it issues
     /// the same mpv command without adopting that manual-scrub cache hold/watchdog transaction.
     func seekForResume(to seconds: Double) {
+        seekForResume(to: seconds, recoverEOF: true)
+    }
+
+    // Trailer recovery already changed rendition. Reopening the same broken
+    // transport after the resume seek would bypass the presentation's budget.
+    func seekForTrailerResume(to seconds: Double) {
+        seekForResume(to: seconds, recoverEOF: false)
+    }
+
+    private func seekForResume(to seconds: Double, recoverEOF: Bool) {
         if multipartPlayback?.seek(seconds, on: self, resume: true) == true { return }
         retirePendingTrailerPreparation()
         cancelCacheReanchorForExplicitSeek()
@@ -4598,7 +4608,7 @@ final class MPVMetalViewController: PlatformViewController {
         let duration = getDouble(MPVProperty.duration)
         command("seek", args: [String(seconds), "absolute"], returnValueCallback: { [weak self] status in
             DiagnosticsLog.log("playback", "resume seek command target=\(seconds) status=\(status)")
-            guard let self, status >= 0, let owner else { return }
+            guard recoverEOF, let self, status >= 0, let owner else { return }
             self.seekEOFRecovery.begin(
                 owner: owner, target: seconds, wasPaused: wasPaused, duration: duration, origin: .resume,
                 now: ProcessInfo.processInfo.systemUptime)

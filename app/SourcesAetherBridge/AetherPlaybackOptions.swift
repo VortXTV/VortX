@@ -31,12 +31,13 @@ struct AetherPlaybackOptions: View {
 
 private struct AetherPlaybackControls: View {
     let features: VortXAetherFeatures
-    @AppStorage(VortXAetherFeatures.pictureKey) private var picture = "off"
-    @AppStorage(VortXAetherFeatures.scrubKey) private var previews = false
+    @AppStorage private var picture: String
+    @AppStorage(VortXAetherFeatures.scrubKey) private var previews = VortXAetherFeatures.defaultScrubStills
     @AppStorage private var layout: String
 
     init(features: VortXAetherFeatures) {
         self.features = features
+        _picture = AppStorage(wrappedValue: features.defaultPicture, VortXAetherFeatures.pictureKey)
         _layout = AppStorage(wrappedValue: "off", features.audioKey)
     }
 

@@ -309,12 +309,13 @@ struct Superseded { var pending = Pending() }
         let live = SharedChrome(); live.effectivelyLive = true; seed(live, position: 2498.579)
         check(!live.rejectPrematureEOFIfNeeded(loadToken: 2, seekEOF: repeated) && live.overlays == 0,
               "live EOF semantics remain unchanged")
-        let trailer = TVChrome(); trailer.isTrailer = true; seed(trailer, position: 2498.579)
+        let trailer = TVChrome(); trailer.isTrailer = true; trailer.isCurrentLiveStream = true; seed(trailer, position: 2498.579)
         check(trailer.rejectPrematureEOFIfNeeded(loadToken: 2, seekEOF: repeated) && trailer.overlays == 1
                 && trailer.hops == 0 && trailer.ordinaryMidPlayCalls == 0 && trailer.resumeSeconds == 2498.579
                 && trailer.loadErrorMsg == "Trailer unavailable.",
               "TV trailer with an exhausted seek stops once and retains its retry point")
         let sharedTrailer = SharedChrome(); sharedTrailer.isTrailer = true
+        sharedTrailer.effectivelyLive = true  // A trailer without a duration still owns terminal recovery.
         check(sharedTrailer.handleExhaustedSeekEOFRecovery(timeoutFailure, loadToken: 2)
                 && sharedTrailer.overlays == 1 && sharedTrailer.hops == 0
                 && sharedTrailer.midPlayFailureResume == 2499 && sharedTrailer.loadErrorMsg == "Trailer unavailable.",

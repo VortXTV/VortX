@@ -141,6 +141,8 @@ enum LiveRecordingStorage {
         precondition(!store.rewindCaptionsEnabled(for: viewer))
         store.setRewindCaptions(true, for: viewer)
         precondition(store.rewindCaptionsEnabled(for: viewer))
+        precondition(store.postPlayEnabled(for: viewer))
+        store.setPostPlay(false, for: viewer)
         precondition(!store.postPlayEnabled(for: viewer))
         store.setPostPlay(true, for: viewer)
         precondition(store.postPlayEnabled(for: viewer))
@@ -203,7 +205,7 @@ enum LiveRecordingStorage {
         precondition(store.detailData(for: store.viewer!) == nil)
         precondition(store.saveDetailData(Data("other".utf8), for: store.viewer!))
         let secondaryDetails = "vortx.local.detailPresentation.v1." + b.uuidString + "." + store.viewer!.stamp
-        precondition(!store.postPlayEnabled(for: store.viewer!))
+        precondition(store.postPlayEnabled(for: store.viewer!))
         precondition(!store.rewindCaptionsEnabled(for: store.viewer!))
         store.setRewindCaptions(true, for: store.viewer!)
         store.setRewindCaptions(false, for: old)
@@ -305,11 +307,11 @@ enum LiveRecordingStorage {
         precondition(defaults.data(forKey: liveA) == nil)
         guard defaults.string(forKey: viewingA) == nil else { print("FAIL retained replaced viewer time"); exit(1) }
         print("PASS live viewing consent and data revoked on roster deletion and binding replacement")
-        precondition(!store.postPlayEnabled(for: store.viewer!))
+        precondition(store.postPlayEnabled(for: store.viewer!))
         precondition(store.visible(source) == source && store.entries(for: store.viewer!).isEmpty)
         install(a, account)
         precondition(store.entries(for: store.viewer!).isEmpty)
-        precondition(!store.postPlayEnabled(for: store.viewer!))
+        precondition(store.postPlayEnabled(for: store.viewer!))
         precondition(!store.rewindCaptionsEnabled(for: store.viewer!))
         precondition(defaults.string(forKey: tripA) == nil)
         precondition(defaults.string(forKey: guideA) == nil && defaults.string(forKey: layout) == "keep" &&

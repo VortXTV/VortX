@@ -52,6 +52,9 @@ struct VortXAetherFeatures: Sendable {
     static let dual = "DualLayerDolbyVision"
     static let layouts = ["5.1.2", "5.1.4", "7.1.2", "7.1.4", "9.1.6"]
 
+    var defaultPicture: String { hasCurves ? Self.curves : "off" }
+    static let defaultScrubStills = true
+
     let hasCurves: Bool
     let hasDualLayer: Bool
     let hasStills: Bool

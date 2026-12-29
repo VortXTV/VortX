@@ -4542,23 +4542,25 @@ struct CoreStreamList: View {
                     }
                     if let titleShareURL { TVTitleShareChip(url: titleShareURL).id(titleShareURL) }
                     if actionRows.showsDownload, best != nil, let meta {
-                        let choices = downloadSettings.candidates(groups, meta: meta, continuity: remembered,
-                            pin: sourcePin, cached: debridCache.cachedHashes)
-                        if let candidate = choices.first {
-                            downloadChip(ready: watchReady) {
-                                let owner = sourcesOwner
-                                guard owner.ownsDevice, owner.isCurrent else { return }
-                                requestDownload {
-                                    guard owner.ownsDevice, owner.isCurrent, self.meta == meta,
-                                          downloadSettings.candidates(groups, meta: meta, continuity: remembered,
-                                              pin: sourcePin, cached: debridCache.cachedHashes).first == candidate
-                                    else { return }
-                                    Task { await downloadBest(candidate, owner: owner) }
-                                }
+                        // Ranking thousands of possible downloads belongs to the tap, never to
+                        // a redraw. Only a delayed confirmation can change the candidate.
+                        downloadChip(ready: watchReady) {
+                            let owner = sourcesOwner
+                            guard owner.ownsDevice, owner.isCurrent else { return }
+                            guard sourceList.isSettled, self.meta == meta,
+                                  let candidate = downloadSettings.candidates(sourceList.groups, meta: meta, continuity: remembered,
+                                      pin: sourcePin, cached: debridCache.cachedHashes).first else {
+                                sourcePlaybackMessage = String(localized: "No available source meets your download quality or permissions.")
+                                return
                             }
-                        } else {
-                            Text("No available source meets your download quality or permissions.")
-                                .font(Theme.Typography.label).vortxSourceCaption()
+                            let immediate = downloadEvictionAck
+                            requestDownload {
+                                guard owner.ownsDevice, owner.isCurrent, self.meta == meta, sourceList.isSettled,
+                                      immediate || downloadSettings.candidates(sourceList.groups, meta: meta, continuity: remembered,
+                                          pin: sourcePin, cached: debridCache.cachedHashes).first == candidate
+                                else { return }
+                                Task { await downloadBest(candidate, owner: owner) }
+                            }
                         }
                     }
                     WatchlistChip()
@@ -5323,9 +5325,8 @@ struct CoreStreamList: View {
             // Pool-INCLUDED: cache awareness needs raw torrents and TorBox-search NZBs that the Direct-links-only
             // filter would drop, plus Singularity's torrent-only pool sources. Torrents resolve through debrid;
             // TorBox-search NZBs resolve through TorBox. This remains orthogonal to the display filter.
-            debridCache.refresh(from: AuxiliarySourcePipeline.merged(
-                into: torboxBase, target: auxiliaryTarget,
-                torBox: torboxSearch, sourceIndex: sourceIndex
+            debridCache.refresh(from: AuxiliarySourcePipeline.sourceIndexMerged(
+                into: torboxBase, target: auxiliaryTarget, sourceIndex: sourceIndex
             ))
             refreshSourceIndex(torboxMerged: torboxBase,
                                providerByHash: debridCache.cachedProviderByHash) // reuse the base; tag cached facts

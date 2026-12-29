@@ -51,6 +51,7 @@ struct TVInHeroTrailerView: View {
     var timing = TrailerTiming("auto")
     var isCurrent: @MainActor () -> Bool = { true }
     @Environment(\.homeTrailerFocus) private var trailerFocus
+    @Environment(\.playerPreviewSound) private var previewSound
     @StateObject private var presentation = TrailerPresentation()
     @State private var displayedLoad: PlayerLoadToken?
 
@@ -118,6 +119,8 @@ struct TVInHeroTrailerView: View {
                         guard serverReady, engine === coordinator.player, engine.activeLoadToken == owner else { return }
                         handleProperty(engine, name, data)
                     }
+                    // The viewport creates a hosting controller with a fresh environment.
+                    .environment(\.playerPreviewSound, previewSound)
                     .trailerViewport(presentation)
                     .allowsHitTesting(false)   // ambient: never in the focus / hit path
                     .opacity(showClip ? 1 : 0)

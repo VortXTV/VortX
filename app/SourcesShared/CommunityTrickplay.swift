@@ -772,8 +772,7 @@ enum CommunityTrickplay {
 
     /// A community sprite-sheet ready to crop. `tiles` maps a frame index to its (x,y) origin in the sheet;
     /// `tileW`/`tileH` are the per-tile size; `intervalS` the seconds between tiles.
-    struct Sheet {
-        let image: ScrubImage
+    struct Sheet: Sendable {
         let cgImage: CGImage
         let tileW: Int
         let tileH: Int
@@ -782,6 +781,15 @@ enum CommunityTrickplay {
         let cols: Int
         /// nil means legacy metadata had no VTT; advertised VTT metadata is retained only after full validation.
         let cues: [TrickplayTimelineCue]?
+
+        /// A community cue can fill an ordinary scrub gap. It never identifies
+        /// the mounted release and never enters the local capture or upload path.
+        func covers(_ time: Double, in window: SeekPreviewWindow) -> Bool {
+            guard let cues, let cue = TrickplayTimeline.cue(at: time, parsedCues: cues,
+                    frameCount: frameCount, legacyInterval: intervalS, cols: cols, tileW: tileW, tileH: tileH)
+            else { return false }
+            return window.permitsSharedFrame(at: time, start: cue.start, end: cue.end)
+        }
 
         /// The cropped tile covering `time`, drawn from the sheet sub-rect. nil outside genuine VTT coverage.
         func crop(at time: Double) -> ScrubImage? {
@@ -847,7 +855,7 @@ enum CommunityTrickplay {
         }
     }
 
-    enum FetchResult { case hit(Sheet), unavailable(FetchUnavailableReason), cancelled }
+    enum FetchResult: Sendable { case hit(Sheet), unavailable(FetchUnavailableReason), cancelled }
 
     private enum FetchStatus: Sendable {
         case response(data: Data, statusCode: Int); case unavailable, cancelled
@@ -860,12 +868,6 @@ enum CommunityTrickplay {
         case ready(sprite: FetchStatus, vtt: FetchStatus?); case deadline(sprite: FetchStatus?, vtt: FetchStatus?); case cancelled
     }
 
-    private static func remoteURL(_ raw: String) -> URL? {
-        guard let url = URL(string: raw), url.scheme?.lowercased() == "https", url.host != nil else { return nil }
-        return url
-    }
-
-    /// Reclaim verification refuses redirects entirely. Ordinary preview fetch behavior is unchanged.
     private final class ReadbackRedirectGuard: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
         func urlSession(_ session: URLSession, task: URLSessionTask,
                         willPerformHTTPRedirection response: HTTPURLResponse,
@@ -972,12 +974,16 @@ enum CommunityTrickplay {
 
     /// GET the community set for `key` and, on a hit, download + decode the sprite and advertised index.
     /// Every failure is reduced to a finite redacted reason so callers never receive raw transport details.
-    static func fetch(key: String) async -> FetchResult {
+    static func fetch(key: String, endpoint: URL,
+                      current: @MainActor @Sendable () -> Bool) async -> FetchResult {
+        guard !Task.isCancelled, await current() else { return .cancelled }
         guard isEnabled else { return .unavailable(.metadataUnavailable) }
-        guard !Task.isCancelled, let url = URL(string: "\(baseURL)/tp/\(key)") else {
+        guard !Task.isCancelled, endpoint.absoluteString == baseURL, endpoint.scheme == "https",
+              key.utf8.count == 40, key.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
+              let url = URL(string: "\(baseURL)/tp/\(key)") else {
             return Task.isCancelled ? .cancelled : .unavailable(.metadataUnavailable)
         }
-        let metadata = await fetchMetadata(at: url)
+        let metadata = await fetchMetadata(at: url, rejectRedirects: true)
         let data: Data
         switch metadata {
         case .cancelled: return .cancelled
@@ -990,20 +996,25 @@ enum CommunityTrickplay {
         guard !Task.isCancelled, let meta = try? JSONDecoder().decode(FetchResponse.self, from: data) else {
             return Task.isCancelled ? .cancelled : .unavailable(.metadataInvalid)
         }
-        guard meta.frame_count > 0, meta.cols > 0, meta.tile_w > 0, meta.tile_h > 0, meta.interval_s.isFinite, meta.interval_s > 0, let spriteURL = remoteURL(meta.sprite) else {
+        guard endpoint.absoluteString == baseURL, meta.frame_count > 0, meta.cols > 0,
+              meta.tile_w > 0, meta.tile_h > 0, meta.interval_s.isFinite, meta.interval_s > 0,
+              let spriteURL = TrickplayDurableReadbackWitness.workerAsset(meta.sprite, endpoint: endpoint, kind: .sprite) else {
             return .unavailable(.metadataInvalid)
         }
-        let vttURL = meta.vtt.flatMap(remoteURL)
-        guard meta.vtt == nil || vttURL != nil else { return .unavailable(.advertisedIndexInvalid) }
-
-        let assets = await fetchAssets(spriteURL: spriteURL, vttURL: vttURL)
+        // Legacy sheets without real cue timestamps cannot represent a partial watch or a seek.
+        guard let rawVTT = meta.vtt,
+              let vttURL = TrickplayDurableReadbackWitness.workerAsset(rawVTT, endpoint: endpoint, kind: .vtt)
+        else { return .unavailable(.advertisedIndexInvalid) }
+        guard !Task.isCancelled, await current() else { return .cancelled }
+        let assets = await fetchAssets(spriteURL: spriteURL, vttURL: vttURL, readback: true)
+        guard !Task.isCancelled, await current() else { return .cancelled }
         let sprite: FetchStatus
         let advertisedVTT: FetchStatus?
         switch assets {
         case .cancelled: return .cancelled
         case .deadline(let partialSprite, let partialVTT):
             guard partialSprite?.isHTTP200 == true else { return .unavailable(.spriteUnavailable) }
-            guard vttURL == nil || partialVTT?.isHTTP200 == true else { return .unavailable(.advertisedIndexInvalid) }
+            guard partialVTT?.isHTTP200 == true else { return .unavailable(.advertisedIndexInvalid) }
             return .unavailable(.spriteUnavailable)
         case .ready(let readySprite, let readyVTT):
             if case .cancelled = readySprite { return .cancelled }; if let readyVTT, case .cancelled = readyVTT { return .cancelled }
@@ -1029,26 +1040,16 @@ enum CommunityTrickplay {
         // image; a tiny compressed response cannot defer an unbounded full-sheet decode to the UI thread.
         guard !Task.isCancelled else { return .cancelled }
         guard isEnabled else { return .unavailable(.metadataUnavailable) }
-        #if canImport(AppKit)
-        let image = ScrubImage(cgImage: cg, size: NSSize(width: CGFloat(width), height: CGFloat(height)))
-        #else
-        let image = ScrubImage(cgImage: cg)
-        #endif
-        let cues: [TrickplayTimelineCue]?
-        if vttURL != nil {
-            guard let advertisedVTT, case .response(let vttData, 200) = advertisedVTT,
-                  let raw = String(data: vttData, encoding: .utf8),
-                  let parsed = TrickplayTimeline.parseVTT(
-                      raw, frameCount: meta.frame_count, cols: meta.cols,
-                      tileW: meta.tile_w, tileH: meta.tile_h
-                  ), !parsed.isEmpty else {
-                return .unavailable(.advertisedIndexInvalid)
-            }
-            cues = parsed
-        } else {
-            cues = nil
+        guard case .response(let vttData, 200)? = advertisedVTT,
+              let raw = String(data: vttData, encoding: .utf8),
+              let parsed = TrickplayTimeline.parseVTT(
+                raw, frameCount: meta.frame_count, cols: meta.cols,
+                tileW: meta.tile_w, tileH: meta.tile_h
+              ), !parsed.isEmpty else {
+            return .unavailable(.advertisedIndexInvalid)
         }
-        return .hit(Sheet(image: image, cgImage: cg, tileW: meta.tile_w, tileH: meta.tile_h,
+        let cues = parsed
+        return .hit(Sheet(cgImage: cg, tileW: meta.tile_w, tileH: meta.tile_h,
                           intervalS: meta.interval_s, frameCount: meta.frame_count, cols: meta.cols,
                           cues: cues))
     }

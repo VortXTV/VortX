@@ -13,29 +13,46 @@ struct FocusedHero: Equatable {
 struct CoreMetaItem: Decodable {
     let id, type: String
     let indicatesLive: Bool
+    let hasTrailer: Bool
+    struct Stream { let indicatesLive: Bool; let declaredType: String? }
+    var trailerStreams: [Stream]? { nil }
 }
 extension LiveStationPrivacy {
     static func permitsPreview(_ item: CoreMetaItem, endpoint: URL) -> Bool { !item.indicatesLive }
 }
+enum LiveTypes { static func contains(_ value: String) -> Bool { false } }
 struct TrailerRequest {
-    static func from(meta: CoreMetaItem) -> TrailerRequest? { TrailerRequest() }
+    let title: String
+    let youTubeID: String?
+    let directURL: URL?
+    static func videoID(_ key: String?) -> String? { key }
+    static func from(meta: CoreMetaItem, explicit: Bool) -> TrailerRequest? {
+        precondition(!explicit, "Home must not enable manual-only trailer links")
+        return meta.hasTrailer ? .init(title: "Demo", youTubeID: "abcdefghijk", directURL: nil) : nil
+    }
 }
 
 /// A delayed provider completion can still arrive after a registry change.
-@MainActor final class URLSession {
-    static let shared = URLSession()
-    var calls: [URL] = []
-    var suspended: () -> Void = {}
-    var id = "tt1234567"
-    func data(for request: URLRequest) async throws -> (Data, URLResponse) {
-        let url = request.url!
-        precondition(url.host?.hasSuffix(".invalid") == true && request.cachePolicy == .returnCacheDataElseLoad)
+@MainActor enum AddonURLGuard {
+    enum Scope { case publicNetwork }
+    enum Context { case xperienceCatalog }
+    struct Response { let data: Data; let finalURL: URL }
+    static var calls: [URL] = []
+    static var suspended: () -> Void = {}
+    static var id = "tt1234567"
+    static var live = false
+    static var hasTrailer = true
+    static func fetch(_ url: URL, context: Context, timeout: TimeInterval, followRedirects: Bool,
+                      beforeSend: @MainActor @Sendable () -> Bool) async throws -> Response {
+        precondition(url.host?.hasSuffix(".invalid") == true && !followRedirects && beforeSend())
+        precondition(timeout > 0 && timeout <= 2)
         calls.append(url)
         await Task.yield()
         suspended()
-        let payload = #"{"meta":{"type":"movie","id":"\#(id)","indicatesLive":false}}"#
-        return (Data(payload.utf8), HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        let payload = #"{"meta":{"type":"movie","id":"\#(id)","indicatesLive":\#(live),"hasTrailer":\#(hasTrailer)}}"#
+        return Response(data: Data(payload.utf8), finalURL: url)
     }
+    static func validate(_ url: URL, access: Scope) async -> String? { nil }
 }
 
 @main enum TVPreviewFocusTests {
@@ -52,7 +69,7 @@ struct TrailerRequest {
         await settle()
         let first = CoreBridge.Descriptor(baseUrl: "https://first.invalid")
         let next = CoreBridge.Descriptor(baseUrl: "https://second.invalid")
-        let mock = URLSession.shared
+        let mock = AddonURLGuard.self
         let registry = CoreBridge.shared
         let key = ProfileAddonPreferencesPolicy.identity(first.baseUrl)
         func lookup() async -> Bool {
@@ -82,7 +99,42 @@ struct TrailerRequest {
         mock.suspended = { ProfileStore.disabled = [key] }
         let revoked = await lookup()
         precondition(!revoked && mock.calls.count == 5)
-        print("TV Home disabled, duplicate, mismatched, replaced and revoked metadata providers passed")
+        mock.suspended = {}
+        ProfileStore.disabled = []
+        mock.hasTrailer = false
+        TMDBClient.videos = [.init(key: "wrongABCDEF", name: "Sneak peek", kind: "Clip")]
+        let clipsOnly = await lookup()
+        precondition(!clipsOnly, "a clip cannot fill an empty poster preview")
+        TMDBClient.videos.append(.init(key: "abcdefghijk", name: "Official Teaser", kind: "Trailer"))
+        let sparse = await lookup()
+        precondition(sparse, "an eligible, matched title with no trailer can use the catalogue pick")
+        mock.hasTrailer = true
+        let filtered = TrailerAutoplay(order: .latest, teasersOnly: true)
+        TMDBClient.videos = [.init(key: "teaser12345", name: "Official Teaser", kind: "Trailer")]
+        let preferred = await model.fetchTrailer(for: hero, generation: generation, selection: filtered)
+        precondition(preferred?.youTubeID == "teaser12345", "the requested filter wins over the add-on default")
+        let calls = TMDBClient.requests
+        mock.live = true
+        let denied = await model.fetchTrailer(for: hero, generation: generation, selection: filtered)
+        precondition(denied == nil && calls == TMDBClient.requests, "filtered live posters cannot trigger an external lookup")
+        let live = await lookup()
+        precondition(!live, "a live programme cannot fall through to a trailer search")
+        mock.live = false
+        mock.id = "tt7654321"
+        let unrelated = await lookup()
+        precondition(!unrelated, "a mismatched reply cannot grant a catalogue fallback")
+        mock.id = hero.id
+        mock.suspended = { registry.viewer = UUID() }
+        let changedViewer = await lookup()
+        precondition(!changedViewer, "a response must not follow the next viewer")
+        mock.suspended = {}
+        model.privacyChanged()
+        await settle()
+        precondition(model.settledHero(for: generation) == nil)
+        clock.advance(by: .seconds(3))
+        await settle()
+        precondition(model.settledHero(for: generation) == hero, "a current focus can settle again after revocation")
+        print("TV Home guarded providers, sparse metadata, disabled, live, focus and viewer replacement passed")
     }
 
 
@@ -111,6 +163,9 @@ struct TrailerRequest {
         precondition(model.settledHero(for: generation) == nil)
         let second = seat.enter(.init(id: "a", type: "series"))
         seat.leave(first)
+        precondition(!seat.owns(first, title: .init(id: "a", type: "movie")))
+        precondition(!seat.owns(second, title: .init(id: "a", type: "movie")))
+        precondition(seat.owns(second, title: .init(id: "a", type: "series")))
         model.focusChanged(to: b)
         await settle()
         clock.advance(by: .milliseconds(1))

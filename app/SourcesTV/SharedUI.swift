@@ -695,28 +695,54 @@ struct FocusReporter: View {
     @Environment(\.homeTrailerFocus) private var trailerFocus
     var trailerTitle: TrailerFocus.Title? = nil
     @State private var trailerTicket: UUID?
+    @State private var trailerViewer: PlaybackMutationTarget?
     @State private var ticket: UUID?
     var body: some View {
         Color.clear
             .onChange(of: isFocused) {
                 if isFocused {
-                    onFocus()
+                    // Poster focus, including focus restored by Back, is reconciled
+                    // together with its trailer ticket below.
+                    if trailerTitle == nil || trailerFocus == nil { onFocus() }
                     if visible { ticket = lookup?() }
                 } else { leave() }
             }
             .onChange(of: visible) { if !visible { leave() } }
             .onChange(of: isFocused && visible ? trailerTitle : nil, initial: true) { _, title in
-                if let title {
-                    trailerTicket = trailerFocus?.enter(title)
+                if let title, let trailerFocus {
+                    onFocus()
+                    trailerViewer = PlaybackMutationTarget.capture(core: .shared)
+                    trailerTicket = trailerFocus.enter(title)
                 } else {
                     trailerFocus?.leave(trailerTicket)
                     trailerTicket = nil
+                    trailerViewer = nil
+                }
+            }
+            .background {
+                // A catalogue refresh can revoke the old artwork without moving tvOS focus.
+                // Only the currently focused card can reassert itself after that reset.
+                if isFocused, visible, let title = trailerTitle, let token = trailerTicket, let viewer = trailerViewer {
+                    Color.clear
+                        .onReceive(LiveStationPrivacy.shared.$revision.dropFirst().receive(on: DispatchQueue.main)) { _ in
+                            restoreFocus(title, token, viewer)
+                        }
+                        .onReceive(CoreBridge.shared.$addons.dropFirst().receive(on: DispatchQueue.main)) { _ in
+                            restoreFocus(title, token, viewer)
+                        }
                 }
             }
             .onDisappear(perform: leave)
     }
 
+    private func restoreFocus(_ title: TrailerFocus.Title, _ token: UUID, _ viewer: PlaybackMutationTarget) {
+        guard isFocused, visible, trailerTitle == title, trailerFocus?.owns(token, title: title) == true,
+              !ProfileStore.shared.needsPicker, viewer.stillOwnsCurrentContext(core: .shared) else { return }
+        onFocus()
+    }
+
     private func leave() {
+        trailerViewer = nil
         trailerFocus?.leave(trailerTicket)
         trailerTicket = nil
         SourceFocus.shared.leave(ticket)

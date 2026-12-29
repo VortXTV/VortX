@@ -45,7 +45,9 @@ PY
     echo 'import SwiftUI'
     sed -n '/^final class ManualClock:/,/^}$/p' app/Tests/FeaturedHeroPlaybackQuietTests.swift
     sed -n '/^@MainActor final class ProfileStore:/,/^struct PosterTrailer:/{ /^struct PosterTrailer:/!p; }' app/Tests/PosterTrailerSessionTests.swift
-    sed -n '/^struct PosterTrailer:/,/^    struct Playback:/{ /struct Playback:/!p; }' app/SourcesShared/PosterTrailer.swift
+    sed -n '/^enum VXProbe {/,/^}$/p' app/Tests/PosterTrailerSessionTests.swift
+    sed -n '/^@MainActor enum TMDBClient {/,/^}$/p' app/Tests/PosterTrailerTests.swift
+    sed -n '/^struct PosterTrailer:/,/^    @MainActor func resolve(/{ /@MainActor func resolve(/!p; }' app/SourcesShared/PosterTrailer.swift
     echo '}'
     echo '@MainActor enum PosterTrailerSession {'
     sed -n '/^    static func permitted(/,/^    func cancel(card:/{ /func cancel(card:/!p; }' app/SourcesShared/PosterTrailerMenu.swift
@@ -53,6 +55,6 @@ PY
     sed -n '/^@MainActor final class HomeHeroTrailerModel:/,/^}$/p' app/SourcesTV/HomeView.swift
 } > "$dir/PreviewClock.swift"
 swiftc -j 2 -parse-as-library -swift-version 6 -warnings-as-errors \
-    app/SourcesShared/{BrowseRendering,ProfileAddonPreferences}.swift "$dir/PreviewClock.swift" \
+    app/SourcesShared/{BrowseRendering,ProfileAddonPreferences,TrailerAutoplay}.swift "$dir/PreviewClock.swift" \
     app/Tests/TVPreviewFocusTests.swift -o "$dir/preview-clock"
 "$dir/preview-clock"

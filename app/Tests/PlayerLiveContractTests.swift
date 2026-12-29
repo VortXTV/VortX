@@ -390,6 +390,12 @@ enum PlayerLiveContractTests {
     }
 
     private static func testMidPlaybackStallPolicy() {
+        for paused in [false, true] {
+            check("stall policy: durationless trailer follows play intent, paused=\(paused)",
+                  PlayerMidPlaybackStallPolicy.shouldObserve(hasStartedPlaying: true, isPaused: paused,
+                    loadFailed: false, isLive: false, duration: 0, buffering: true,
+                    isTrailer: true) == !paused)
+        }
         check("stall policy: unresolved resume owns recovery instead of reloading an optimistic UI position",
               !PlayerMidPlaybackStallPolicy.shouldObserve(hasStartedPlaying: true, isPaused: false,
                 loadFailed: false, isLive: false, duration: 2_893, buffering: false,

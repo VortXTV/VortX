@@ -1157,6 +1157,26 @@ struct RootTabView: View {
 enum TabBarHealer {
     private static let log = Logger(subsystem: "com.stremiox.app", category: "tabbar")
 
+    static func restoreRoot(_ tabs: UITabBarController, settled: Bool) {
+        let bar = tabs.tabBar
+        let outside = !tabs.view.bounds.intersects(bar.convert(bar.bounds, to: tabs.view))
+        var hidden = bar.isHidden
+        if #available(tvOS 18.0, *) {
+            hidden = hidden || tabs.isTabBarHidden
+            if hidden || (settled && outside) {
+                // A cancelled visibility transition can leave the bar offscreen even
+                // though the controller reports it as visible. Reconcile via UIKit.
+                if !tabs.isTabBarHidden { tabs.setTabBarHidden(true, animated: false) }
+                tabs.setTabBarHidden(false, animated: false)
+            }
+        }
+        if hidden || outside {
+            bar.setNeedsLayout()
+            tabs.view.setNeedsLayout()
+        }
+        VXProbe.log("nav", "root menu settled=\(settled) hidden=\(hidden) outside=\(outside)")
+    }
+
     static func heal(_ reason: String) {
         for case let scene as UIWindowScene in UIApplication.shared.connectedScenes {
             for window in scene.windows {

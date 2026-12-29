@@ -3525,9 +3525,8 @@ struct iOSDetailView: View {
             let torboxBase = AuxiliarySourcePipeline.torBoxMerged(
                 into: core.streamGroups(), target: auxiliaryTarget, torBox: torboxSearch
             )   // pool-EXCLUDED (hoard set)
-            debridCache.refresh(from: AuxiliarySourcePipeline.merged(
-                into: torboxBase, target: auxiliaryTarget,
-                torBox: torboxSearch, sourceIndex: sourceIndex
+            debridCache.refresh(from: AuxiliarySourcePipeline.sourceIndexMerged(
+                into: torboxBase, target: auxiliaryTarget, sourceIndex: sourceIndex
             ))   // pool-INCLUDED (debrid set)
             refreshSourceIndex(torboxMerged: torboxBase,
                                providerByHash: debridCache.cachedProviderByHash) // reuse the base; tag cached facts
@@ -8118,9 +8117,8 @@ struct iOSEpisodeStreams: View {
                 into: core.streamGroups(forStreamId: shownVideo.id), target: episodeTarget,
                 torBox: torboxSearch
             )   // pool-EXCLUDED
-            debridCache.refresh(from: AuxiliarySourcePipeline.merged(
-                into: torboxBase, target: episodeTarget,
-                torBox: torboxSearch, sourceIndex: sourceIndex
+            debridCache.refresh(from: AuxiliarySourcePipeline.sourceIndexMerged(
+                into: torboxBase, target: episodeTarget, sourceIndex: sourceIndex
             ))   // pool-INCLUDED (debrid set)
             refreshSourceIndex(torboxMerged: torboxBase,
                                providerByHash: debridCache.cachedProviderByHash) // reuse the base; tag cached facts

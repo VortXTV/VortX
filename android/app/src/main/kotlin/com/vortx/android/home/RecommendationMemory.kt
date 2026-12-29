@@ -168,12 +168,13 @@ internal class RecommendationMemory(
         return RecommendationSnapshot(owner, changes.value, entries).takeIf { owner.current() }
     }
 
-    // Independent opt-in, stored alongside hidden titles in the same backup-excluded profile file.
+    // Existing affirmative bindings remain valid. Record an explicit Off so a
+    // fresh preference can default on without re-enabling it on every launch.
     @Synchronized fun postPlayEnabled(owner: RecommendationOwner): Boolean =
-        owner.current() && read(owner.slot + POST_PLAY) == owner.binding
+        owner.current() && (read(owner.slot + POST_PLAY) ?: owner.binding) == owner.binding
 
     @Synchronized fun setPostPlay(owner: RecommendationOwner, enabled: Boolean) {
-        if (owner.current()) write(owner.slot + POST_PLAY, owner.binding.takeIf { enabled })
+        if (owner.current()) write(owner.slot + POST_PLAY, if (enabled) owner.binding else "off." + owner.binding)
     }
 
     /** Only our values in the device-local file. A deleted slot must be retired before it can be reused. */

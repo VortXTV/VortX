@@ -189,8 +189,10 @@ enum SubtitleFileFetcher {
     var properties: [String] = []
     var positions: [PlayerTimePositionEvent] = []
     var seekable: [Bool] = []
+    var buffers: [Bool] = []
     func propertyChange(propertyName: String, data: Any?, loadToken: PlayerLoadToken) {
         properties.append(propertyName)
+        if propertyName == MPVProperty.pausedForCache, let value = data as? Bool { buffers.append(value) }
         if let event = data as? PlayerTimePositionEvent { positions.append(event) }
         if propertyName == MPVProperty.seekable, let value = data as? Bool { seekable.append(value) }
     }
@@ -223,6 +225,35 @@ enum SubtitleFileFetcher {
         return completion
     }
     static func main() async {
+        do {
+            let (controller, fake) = fresh(), delegate = Delegate()
+            controller.playDelegate = delegate
+            fake.onState?(.playing, nil)
+            fake.onTime?(59); fake.onTime?(59.25)
+            fake.onFirstFrame?(); fake.onTime?(60.25); fake.onTime?(60.25)
+            check(delegate.buffers.isEmpty, "no spinner clear from a clock before first frame or static resume position")
+            fake.onTime?(60.4); fake.onTime?(60.5); fake.onTime?(61)
+            check(delegate.buffers == [false], "advancing rendered media clears initial spinner once without a buffering edge")
+            fake.onBuffering?(true)
+            fake.onTime?(61); fake.onTime?(61)
+            fake.onState?(.paused, nil); fake.onTime?(61.2)
+            fake.onState?(.playing, nil); fake.onTime?(61.5)
+            fake.isSeeking = true; fake.onTime?(122); fake.onTime?(122.5)
+            fake.isSeeking = false; fake.onTime?(123); fake.onTime?(400)
+            check(delegate.buffers == [false, true], "real waits survive pauses, seeks and clock jumps")
+            fake.onTime?(400.25); fake.onTime?(400.5)
+            check(delegate.buffers == [false, true, false], "stale rebuffer flag ends once motion resumes")
+            fake.onBuffering?(true); fake.onTime?(401)
+            let oldTime = fake.onTime
+            controller.loadFile(source, headers: nil, live: false, audioSidecar: nil, reusing: controller.activeLoadToken)
+            oldTime?(401.25)
+            fake.onFirstFrame?(); fake.onState?(.playing, nil); fake.onTime?(401.5)
+            check(delegate.buffers.last == true, "stale callbacks and prior samples cannot clear a replacement load")
+            fake.onTime?(402)
+            check(delegate.buffers == [false, true, false, true, false], "replacement load independently detects motion")
+            fake.onBuffering?(true); fake.onTime?(402.5); fake.onState?(.failed, nil); fake.onTime?(403)
+            check(delegate.buffers.last == true, "no inferred recovery after a terminal error")
+        }
         do {
             let (controller, fake) = fresh()
             let bytes = PlayerLocalSubtitleSource(data: Data("guarded-local-cues".utf8), permitsUse: { true })

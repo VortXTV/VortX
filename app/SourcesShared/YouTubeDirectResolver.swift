@@ -27,8 +27,7 @@ enum YouTubeDirectResolver {
     // MARK: - V2 feature flag
 
     /// Feature flag for the V2 resolver hardening (ANDROID_VR rung 0, per-URL UA lockstep, watch-page config,
-    /// mn= CDN probe, HLS-master fallback). Default OFF: with the flag off every code path below behaves
-    /// exactly like the pre-V2 resolver (same ladder, same requests, same picks, same UA constant).
+    /// mn= CDN probe). Both paths can play an HLS master provided for this clip.
     static let v2FlagKey = "trailerClientResolverV2"
     static var isV2Enabled: Bool { UserDefaults.standard.bool(forKey: v2FlagKey) }
 
@@ -42,9 +41,7 @@ enum YouTubeDirectResolver {
     /// either leg). Defaults to the IOS-ladder constant so every pre-V2 construction/caller compiles and
     /// behaves unchanged; the V2 path sets it per successful rung.
     ///
-    /// `isManifest` marks the V2 HLS-master fallback: `videoURL` is then an adaptive manifest (not a bare
-    /// media URL), `audioURL` is nil, and the player must open it DIRECTLY in libmpv (never the range-proxy,
-    /// never AVPlayer). Always false on the pre-V2 paths.
+    /// A manifest has no external audio leg and opens directly in libmpv.
     struct Resolved {
         let videoURL: URL      // muxed (audio included) OR video-only adaptive OR (V2) an HLS master manifest
         let audioURL: URL?     // non-nil ONLY when videoURL is video-only (mpv --audio-file sidecar)
@@ -52,16 +49,19 @@ enum YouTubeDirectResolver {
         let isMuxed: Bool
         let requiredUserAgent: String
         let isManifest: Bool
+        // One self-contained alternative from this exact response. Never reuse a split audio leg.
+        let alternate: URL?
 
         init(videoURL: URL, audioURL: URL?, height: Int, isMuxed: Bool,
              requiredUserAgent: String = YouTubeDirectResolver.googlevideoUserAgent,
-             isManifest: Bool = false) {
+             isManifest: Bool = false, alternate: URL? = nil) {
             self.videoURL = videoURL
             self.audioURL = audioURL
             self.height = height
             self.isMuxed = isMuxed
             self.requiredUserAgent = requiredUserAgent
             self.isManifest = isManifest
+            self.alternate = alternate
         }
     }
 
@@ -75,19 +75,16 @@ enum YouTubeDirectResolver {
     /// without re-deriving the ladder. Keep it in lockstep with the IOS `Client.ua` below.
     static let googlevideoUserAgent = "com.google.ios.youtube/21.02.3 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
 
-    /// The UA a returned googlevideo URL must be replayed with. On the pre-V2 paths this is always the IOS
-    /// constant above (byte-identical behavior); the V2 path RECORDS the minting client's UA per returned URL
-    /// (video and audio leg alike) so an ANDROID_VR-minted URL is never replayed with the IOS UA (googlevideo
-    /// 403s the mismatch on BOTH legs). Consumers: MPVMetalViewController's googlevideo UA force-set and
-    /// VXTrailerProxy's upstream window fetches. Unknown URL -> the IOS constant (exactly today's behavior).
+    /// Keep the media request identity attached to the issued clip and its alternative.
     static func requiredUserAgent(for url: URL) -> String {
-        uaRegistry.lookup(url) ?? googlevideoUserAgent
+        uaRegistry.lookup(url)?.ua ?? googlevideoUserAgent
     }
 
-    /// True for an adaptive-manifest URL (HLS master `.m3u8` / DASH `.mpd`, or googlevideo's
-    /// /api/manifest/hls_variant form). The V2 HLS-master fallback is the only resolver path that returns one;
-    /// the player uses this to open the manifest directly in libmpv instead of the range-proxy (which can only
-    /// serve bare `clen`/`&range=` media URLs).
+    static func alternateRendition(for url: URL) -> URL? {
+        uaRegistry.lookup(url)?.alternate
+    }
+
+    /// Only bare media files go through the window proxy. A manifest opens directly in mpv.
     static func isManifestURL(_ url: URL) -> Bool {
         let ext = url.pathExtension.lowercased()
         if ext == "m3u8" || ext == "mpd" { return true }
@@ -95,31 +92,28 @@ enum YouTubeDirectResolver {
         return s.contains(".m3u8") || s.contains("/hls_variant/") || s.contains("/hls_playlist/")
     }
 
-    /// URL -> minting-client UA map behind a lock (sync-readable from the proxy's DispatchQueue and the player
-    /// thread; the async resolver writes it). Only the V2 path records entries, so with the flag off every
-    /// lookup falls back to the IOS constant. Entries are pruned on the googlevideo URL lifetime (~6h, longer
-    /// than the 2h resolve cache) so a cache hit always still has its UA; a small cap bounds the map.
+    /// Synchronous for the player and proxy queues. Cache hits renew the bounded entry.
     private final class UARegistry: @unchecked Sendable {
         private let lock = NSLock()
-        private var entries: [String: (ua: String, stored: Date)] = [:]
+        private var entries: [String: (ua: String, stored: Date, alternate: URL?)] = [:]
         private let ttl: TimeInterval = 6 * 60 * 60
         private let cap = 128
 
-        func record(_ ua: String, for urls: [URL?]) {
+        func record(_ result: Resolved) {
             lock.lock(); defer { lock.unlock() }
             let now = Date()
             entries = entries.filter { now.timeIntervalSince($0.value.stored) < ttl }
             if entries.count >= cap { entries.removeAll() }   // tiny map in practice; a hard reset is fine
-            for url in urls {
-                guard let url else { continue }
-                entries[url.absoluteString] = (ua, now)
+            for url in [result.audioURL, result.alternate, result.videoURL].compactMap({ $0 }) {
+                let alternate = url == result.videoURL ? result.alternate : nil
+                entries[url.absoluteString] = (result.requiredUserAgent, now, alternate)
             }
         }
 
-        func lookup(_ url: URL) -> String? {
+        func lookup(_ url: URL) -> (ua: String, alternate: URL?)? {
             lock.lock(); defer { lock.unlock() }
             guard let e = entries[url.absoluteString], Date().timeIntervalSince(e.stored) < ttl else { return nil }
-            return e.ua
+            return (e.ua, e.alternate)
         }
     }
 
@@ -150,6 +144,7 @@ enum YouTubeDirectResolver {
         let cacheKey = "\(videoID)|\(maxHeight)|\(wantMuxedOnly ? 1 : 0)|\(prefLangs.joined(separator: "-"))"
             + (v2 ? "|v2" : "")
         if let hit = await cache.get(cacheKey) {
+            uaRegistry.record(hit)
             NSLog("[yt-direct] id=%@ client=%@ %@ h=%d", videoID, "cache", hit.isMuxed ? "muxed" : "adaptive", hit.height)
             return hit
         }
@@ -162,8 +157,9 @@ enum YouTubeDirectResolver {
         for client in clients {
             guard let streaming = await fetchStreamingData(videoID: videoID, client: client) else { continue }
 
-            if let resolved = pick(from: streaming, maxHeight: maxHeight, wantMuxedOnly: wantMuxedOnly,
-                                   preferredLanguages: prefLangs) {
+            if let resolved = delivery(from: streaming, maxHeight: maxHeight, wantMuxedOnly: wantMuxedOnly,
+                                       preferredLanguages: prefLangs, userAgent: client.ua) {
+                uaRegistry.record(resolved)
                 await cache.set(cacheKey, resolved)
                 NSLog("[yt-direct] id=%@ client=%@ %@ h=%d",
                       videoID, client.name, resolved.isMuxed ? "muxed" : "adaptive", resolved.height)
@@ -331,8 +327,7 @@ enum YouTubeDirectResolver {
         struct StreamingData: Decodable {
             let formats: [Format]?
             let adaptiveFormats: [Format]?
-            /// The HLS master manifest, when the client exposes one (the V2 fallback lane). Ignored by the
-            /// pre-V2 picks, so decoding it changes nothing with the flag off.
+            /// Some responses include a playable master even when there is no combined MP4.
             let hlsManifestUrl: String?
         }
         let playabilityStatus: PlayabilityStatus?
@@ -416,9 +411,28 @@ enum YouTubeDirectResolver {
     private static func plainURL(_ f: PlayerResponse.Format) -> URL? {
         guard f.signatureCipher == nil, f.cipher == nil,
               let raw = f.url, !raw.isEmpty,
-              let url = URL(string: raw),
-              let host = url.host, host.contains("googlevideo") else { return nil }
+              let url = URL(string: raw), isMediaURL(url) else { return nil }
         return url
+    }
+
+    /// Keep a combined file or an explicitly matched dub. Otherwise prefer the official
+    /// segmented rendition over two independent downloads that can end at different times.
+    private static func delivery(from streaming: PlayerResponse.StreamingData,
+                                 maxHeight: Int, wantMuxedOnly: Bool,
+                                 preferredLanguages: [String], userAgent: String) -> Resolved? {
+        let selected = pick(from: streaming, maxHeight: maxHeight, wantMuxedOnly: wantMuxedOnly,
+                            preferredLanguages: preferredLanguages)
+        let master = wantMuxedOnly ? nil : manifestURL(streaming.hlsManifestUrl)
+        let adaptive = streaming.adaptiveFormats ?? []
+        let matchedDub = selected?.audioURL != nil && distinctAudioLanguages(adaptive).count > 1
+            && pickAudio(adaptive, preferredLanguages: preferredLanguages)?.matchedPreferred == true
+        if let master, selected?.isMuxed != true, !matchedDub {
+            return Resolved(videoURL: master, audioURL: nil, height: 0, isMuxed: false,
+                            requiredUserAgent: userAgent, isManifest: true)
+        }
+        guard let selected else { return nil }
+        return Resolved(videoURL: selected.videoURL, audioURL: selected.audioURL, height: selected.height,
+                        isMuxed: selected.isMuxed, requiredUserAgent: userAgent, alternate: master)
     }
 
     /// Apply the resolution policy to one client's streamingData, honoring the user's preferred AUDIO language.
@@ -636,7 +650,8 @@ enum YouTubeDirectResolver {
                 // reachable node at all -> this rung's manifest (per-node 403s defeat the direct pair).
                 if let legs = await probeLegs(video: picked.videoURL, audio: picked.audioURL, userAgent: client.ua) {
                     let resolved = Resolved(videoURL: legs.video, audioURL: legs.audio, height: picked.height,
-                                            isMuxed: picked.isMuxed, requiredUserAgent: client.ua, isManifest: false)
+                                            isMuxed: picked.isMuxed, requiredUserAgent: client.ua, isManifest: false,
+                                            alternate: wantMuxedOnly ? nil : manifest)
                     return await finishV2(resolved, cacheKey: cacheKey, videoID: videoID, clientName: client.name)
                 }
                 if !wantMuxedOnly, let manifest {
@@ -667,7 +682,7 @@ enum YouTubeDirectResolver {
     /// the player/proxy (including cache hits: the registry TTL outlives the resolve cache TTL).
     private static func finishV2(_ resolved: Resolved, cacheKey: String, videoID: String,
                                  clientName: String) async -> Resolved {
-        uaRegistry.record(resolved.requiredUserAgent, for: [resolved.videoURL, resolved.audioURL])
+        uaRegistry.record(resolved)
         await cache.set(cacheKey, resolved)
         let kind = resolved.isManifest ? "manifest" : (resolved.isMuxed ? "muxed" : "adaptive")
         NSLog("[yt-direct] id=%@ client=%@ %@ h=%d", videoID, clientName, kind, resolved.height)
@@ -680,9 +695,14 @@ enum YouTubeDirectResolver {
 
     /// Parse + sanity-gate a client's `hlsManifestUrl` (same googlevideo host gate as `plainURL`).
     private static func manifestURL(_ raw: String?) -> URL? {
-        guard let raw, !raw.isEmpty, let url = URL(string: raw),
-              let host = url.host, host.contains("googlevideo") else { return nil }
+        guard let raw, let url = URL(string: raw), isMediaURL(url), isManifestURL(url) else { return nil }
         return url
+    }
+
+    private static func isMediaURL(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "https", let host = url.host?.lowercased(),
+              url.user == nil, url.password == nil, url.port == nil || url.port == 443 else { return false }
+        return host == "googlevideo.com" || host.hasSuffix(".googlevideo.com")
     }
 
     // MARK: - V2 watch-page config (INNERTUBE_API_KEY + VISITOR_DATA)

@@ -976,6 +976,23 @@ private enum DiagnosticPlaybackIntegrityPolicyTests {
                && P.qualityVerdict(evidence: evidence(actualWidth: 1920, actualHeight: 720), floor: 2160,
                                    automatic: false, minimumHeight: 1600) == .accept,
                "the same width class cannot hide a drop from a displayed height of 2160")
+        for (width, height, baseline) in [(3840, 1740, 1744), (3836, 1732, 1744), (1920, 800, 804)] {
+            expect(P.qualityVerdict(evidence: evidence(actualWidth: width, actualHeight: height),
+                                    floor: width >= 3200 ? 2160 : 1080, automatic: true,
+                                    minimumHeight: baseline) == .accept,
+                   "automatic same-tier episodes tolerate minor differences in crop or padding")
+        }
+        for (width, height, floor, baseline) in [(1920, 1079, 1080, 1080), (3840, 2159, 2160, 2160),
+                                                 (1910, 1740, 2160, 1744), (3840, 1740, 0, 1744)] {
+            expect(P.qualityVerdict(evidence: evidence(actualWidth: width, actualHeight: height),
+                                    floor: floor, automatic: true, minimumHeight: baseline) == .reject,
+                   "only an already cropped release with the same proven width tier gets a tolerance")
+        }
+        for (width, height) in [(0, 1740), (3840, 1600), (3840, 1727), (1920, 1080)] {
+            expect(P.qualityVerdict(evidence: evidence(actualWidth: width, actualHeight: height),
+                                    floor: 2160, automatic: true, minimumHeight: 1744) == .reject,
+                   "crop allowance cannot excuse unknown dimensions, a large crop or a real downgrade")
+        }
         expect(P.qualityVerdict(evidence: evidence(actualWidth: 0, actualHeight: 0), floor: 1080, automatic: true) == .accept,
                "unknown dimensions fail open")
         expect(P.qualityVerdict(evidence: evidence(isLive: true, actualWidth: 640, actualHeight: 480), floor: 1080, automatic: true) == .accept

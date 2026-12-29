@@ -14,6 +14,7 @@ struct NextEpisodePreloadPolicyTests {
     nonisolated(unsafe) private static var failed = 0
 
     static func main() async {
+        preparationClockHonoursBoundaries()
         tickStormIsBounded()
         retriesAreBounded()
         nearCreditsGetsOneFinalAttempt()
@@ -63,6 +64,32 @@ struct NextEpisodePreloadPolicyTests {
         .init(episodeID: "tt-test:1:2", generation: generation)
     }
 
+    @MainActor
+    private static func preparationClockHonoursBoundaries() {
+        let clock = NextEpisodePreparationClock()
+        func due(_ position: Double, _ now: Double, generation: Int = 1) -> Bool {
+            clock.claim(generation: generation, position: position, duration: 3689.519, now: now)
+        }
+        expect(due(1476, 12), "first committed position after a seek arms metadata")
+        expect(!due(1476.1, 12.1) && !due(1476.2, 12.2), "video events do not repeat registry checks")
+        expect(due(1478, 14), "independent player poll can retry after transient missing authority")
+        expect(due(3330, 14.1), "a jump into the media window primes immediately")
+        expect(due(3591, 14.2), "a jump to credits gets its own attempt")
+        expect(due(3591, 14.3, generation: 2), "replacement load or episode can run immediately")
+        expect(clock.first(.registry, generation: 2) && !clock.first(.registry, generation: 2),
+               "report a guarded reason only once per generation")
+        expect(clock.first(.registry, generation: 3), "a new episode can report a new admission failure")
+        let sources = ["app/SourcesTV/TVPlayerView.swift", "app/Sources/PlayerScreen.swift"]
+        for path in sources {
+            let source = (try? String(contentsOfFile: path, encoding: .utf8)) ?? ""
+            let poll = source.components(separatedBy: "private func startStallWatchdog()").last?.components(separatedBy: "\n    }").first ?? ""
+            expect(poll.contains("serviceEpisodePreparation(position: currentTime") && poll.contains("assetSanityAttempt.isAccepted(owner:"),
+                   "the independent poll can recover a missed preload tick only for an accepted owner")
+            expect(source.contains("serviceEpisodePreparation(position: d, accepted: assetSanityAccepted)"),
+                   "a real playing sample can still prepare immediately")
+        }
+    }
+
     private static func preloadNeverAuthorizesProviderWork() {
         do {
             let tv = try String(contentsOfFile: "app/SourcesTV/TVPlayerView.swift", encoding: .utf8)
@@ -98,8 +125,10 @@ struct NextEpisodePreloadPolicyTests {
             expect(prepare.contains("PreparedEpisodeAttemptPolicy.needsNewSelection("),
                    "replace a selection that cannot last through the end before fetching media")
             if let decision = prepare.range(of: ".evaluate("), let registries = prepare.range(of: "EpisodeSourceOwner("),
-               let successor = prepare.range(of: "guard ownsWatchedRelease, WatchedRelease.isSuccessor(") {
-                expect(decision.lowerBound < registries.lowerBound && decision.lowerBound < successor.lowerBound &&
+               let proof = prepare.range(of: "guard ownsWatchedRelease else"),
+               let successor = prepare.range(of: "guard WatchedRelease.isSuccessor(") {
+                expect(decision.lowerBound < registries.lowerBound && decision.lowerBound < proof.lowerBound &&
+                       proof.lowerBound < successor.lowerBound &&
                        prepare.contains("route: automaticEpisodeRoute") && !prepare.contains("allEpisodes.map"),
                        "idle TV clock ticks do not rebuild provider registries or walk the catalogue")
             } else { expect(false, "owned attempt still checks registries and successor") }

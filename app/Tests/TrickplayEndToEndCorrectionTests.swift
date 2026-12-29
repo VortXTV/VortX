@@ -577,6 +577,11 @@ private enum TrickplayEndToEndCorrectionTests {
         expect(fetch.contains("guard isEnabled else { return .unavailable(.metadataUnavailable) }")
                 && fetch.components(separatedBy: "guard isEnabled else").count >= 4,
                "give-to-get consent must prevent both new fetches and later community asset consumption")
+        expect(fetch.contains("TrickplayDurableReadbackWitness.workerAsset(meta.sprite")
+                && fetch.contains("TrickplayDurableReadbackWitness.workerAsset(rawVTT")
+                && fetch.contains("fetchAssets(spriteURL: spriteURL, vttURL: vttURL, readback: true)")
+                && fetch.contains("fetchMetadata(at: url, rejectRedirects: true)"),
+               "only same-origin signed metadata and indexed assets with redirects denied can supply thumbnails")
         expect(fetch.contains("session.bytes(for: request)") && !fetch.contains(".data(for:")
                 && fetch.contains("defer { session.invalidateAndCancel() }")
                 && fetch.contains("TrickplayDownloadBody(maximumBytes: maximumBytes")
@@ -677,11 +682,16 @@ private enum TrickplayEndToEndCorrectionTests {
                 && show.contains("self.pendingLocalReadLease === lease")
                 && clear.contains("cancelPendingLocalRead()") && clear.contains("delayGate.cancel()"),
                "a newer warm preview or hidden scrub must retire the old lease and delay")
-        expect(!store.contains("CommunityTrickplay.fetch(") && !store.contains("communitySheet")
+        expect(store.contains("CommunityTrickplay.fetch(key: key, endpoint: endpoint, current: stillCurrent)")
+                && store.contains("metadata.matchesPreviewTimeline") && store.contains("!visit.window.hasHiddenScenes")
+                && store.contains("captureDurations.duration(for: owner.source) == visit.window.duration")
+                && store.contains("self.savedVisit == claim, self.savedEpoch == epoch")
+                && store.contains("canReadSavedPreviews") && store.contains("now.owner == owner")
+                && show.contains("displaySavedPreview(at: time)")
                 && !store.contains(".nearestCrop(") && !store.contains("CommunityTrickplay.resolveIMDbID(")
                 && show.contains("activeScrubTime = time") && show.contains("image = nil")
                 && memoryAt < show.range(of: "imageAsync")!.lowerBound,
-               "the shared title bucket has no proof of cut or timeline, even for a covering cue")
+               "a verified episode, measured duration and a current unprotected visit are all required for shared previews")
         expect(store.contains("self.hostedClaim == claim") && store.contains("self.activeScrubTime == time")
                 && store.contains("self.previewCurrent?() == true")
                 && store.contains("guard !Task.isCancelled, let self, admitted()")
@@ -690,11 +700,11 @@ private enum TrickplayEndToEndCorrectionTests {
         expect(clear.contains("showToken &+= 1") && clear.contains("activeScrubTime = nil")
                 && clear.contains("previewState = .hidden") && show.contains("else if self.image == nil")
                 && show.contains("self.previewState = self.previewStateForRemoteState()")
-                && store.contains("hostedTask == nil ? .unavailable : .loading"),
-               "clear must hide, while a local miss remains loading only for an active hosted fetch")
-        expect(ui.contains("Loading previews…") && ui.contains("Previews unavailable") && ui.contains("previewState")
-            && ui.contains("scrubThumbnails.previewState != .hidden") && ui.contains("value: scrubThumbnails.previewState") && !ui.contains("image != nil || scrubThumbnails.previewStatus"),
-               "the TV scrubber must use PreviewState for text-only states and height")
+                && store.contains("hostedTask == nil && savedPreviewTask == nil ? .unavailable : .loading"),
+               "clear must hide, while a local miss remains loading only for an active remote fetch")
+        expect(ui.contains("trickplayStatusBubble(timeString(shown))") && !ui.contains("Previews unavailable")
+            && ui.contains("let bubbleVisible = previewImage != nil") && ui.contains("value: scrubThumbnails.previewState"),
+               "a missing thumbnail still gives an exact seek time without expanding an empty preview")
     }
 
     private static func testProtectedUHDHDRCaptureContract() {

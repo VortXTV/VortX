@@ -71,7 +71,7 @@ assert 'TrailerRequest.from(meta: m)' in block(phone, 'private var detailNativeT
 print('Apple title controls use only public links and separate manual trailer playback')
 PY
 swiftc -j 2 -parse-as-library -swift-version 6 -warnings-as-errors "$dir/Models.swift" \
-    app/SourcesShared/{TrailerRequest,UsenetStreamValidation,PosterTrailer}.swift \
+    app/SourcesShared/{TrailerRequest,UsenetStreamValidation,PosterTrailer,TrailerAutoplay}.swift \
     app/Tests/{ProviderResourceHostStubs,PosterTrailerTests}.swift -o "$dir/poster"
 "$dir/poster"
 

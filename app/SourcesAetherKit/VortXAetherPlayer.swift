@@ -228,7 +228,7 @@ public final class VortXAetherPlayer {
         publishSubtitle(nil)
         var options = LoadOptions()
         let features = VortXAetherFeatures(Self.builtFeatures)
-        let mode = preferences.string(forKey: VortXAetherFeatures.pictureKey)
+        let mode = preferences.string(forKey: VortXAetherFeatures.pictureKey) ?? features.defaultPicture
         // Aether enables the curve fold by default in builds that include it.
         options.foldsDolbyVisionFEL = !live && features.hasCurves && mode == VortXAetherFeatures.curves
         options.preferDualLayerDolbyVision = !live && features.hasDualLayer && mode == VortXAetherFeatures.dual
@@ -240,7 +240,8 @@ public final class VortXAetherPlayer {
         }
         // VortX has custom controls. No background reader or AVKit I-frame playlist.
         options.generatesBackgroundScrubPreviews = false
-        scrubEnabled = !live && features.hasStills && preferences.bool(forKey: VortXAetherFeatures.scrubKey)
+        scrubEnabled = !live && features.hasStills &&
+            ((preferences.object(forKey: VortXAetherFeatures.scrubKey) as? Bool) ?? VortXAetherFeatures.defaultScrubStills)
         options.httpHeaders = headers ?? [:]
         options.autoplay = autoplay
         options.isLive = live

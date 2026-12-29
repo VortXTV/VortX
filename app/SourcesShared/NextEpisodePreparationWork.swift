@@ -281,3 +281,40 @@ enum NextEpisodePreparationBudget {
         return isWanted ? stickyAddonRequestTimeout : addonRequestTimeout
     }
 }
+
+/// The engine and the player watchdog can both offer an accepted playhead.
+/// Bound repeated catalogue/ownership checks without delaying a jump into a
+/// new window. This clock never grants work or consumes the retry budget.
+@MainActor
+final class NextEpisodePreparationClock {
+    enum Block: String { case committed, saving, suppressed, inventory, registry, release, successor, provider, ownership, timeout, selection, buffer }
+    private var generation: Int?
+    private var nextPoll: TimeInterval = 0
+    private var window = 0
+    private var logged = Set<Block>()
+
+    private func resetIfNeeded(_ value: Int) {
+        guard value != generation else { return }
+        generation = value
+        nextPoll = 0
+        window = 0
+        logged.removeAll()
+    }
+
+    func claim(generation: Int, position: Double, duration: Double, now: TimeInterval) -> Bool {
+        guard position.isFinite, duration.isFinite, now.isFinite, position >= 0 else { return false }
+        resetIfNeeded(generation)
+        let media = NextEpisodePreparationBudget.inVideoWindow(position: position, duration: duration)
+        let credits = duration > 0 ? duration - position <= 100 : position >= 300
+        let stage = credits ? 2 : (media ? 1 : 0)
+        guard stage != window || now >= nextPoll else { return false }
+        window = stage
+        nextPoll = now + 2
+        return true
+    }
+
+    func first(_ block: Block, generation: Int) -> Bool {
+        resetIfNeeded(generation)
+        return logged.insert(block).inserted
+    }
+}

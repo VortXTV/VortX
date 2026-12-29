@@ -151,18 +151,24 @@ struct TrailerBufferingGrace<Owner: Equatable> {
     }
 }
 
-/// Scoped to a single pending rebind. A pause, seek, foreground change or any
-/// new media time invalidates both the deferred reload and its error fallback.
-struct TrailerStallRetry {
-    let position: Double
+/// Owned by the presentation, never by an individual decoder mount. A second
+/// failure ends automatic recovery even if the replacement got its first frame.
+struct TrailerRenditionRecovery {
+    struct Retry: Equatable {
+        let url: URL
+        let position: Double
+    }
 
-    func stillNeeded(at currentTime: Double, active: Bool, paused: Bool, seeking: Bool) -> Bool {
-        active && !paused && !seeking && currentTime.isFinite && currentTime == position
+    private(set) var attempted = false
+
+    mutating func take(current: URL, alternate: URL?, position: Double) -> Retry? {
+        guard !attempted, position.isFinite, position >= 0, let alternate,
+              alternate != current, alternate.scheme == "https" else { return nil }
+        attempted = true
+        return Retry(url: alternate, position: position)
     }
 }
 
-/// The audio clock can keep moving after video output stops. Sample the render thread's
-/// drawable generation at the existing playhead cadence. No new timer or per-frame UI update.
 @MainActor
 final class TrailerVideoProgress<Owner: Equatable> {
     enum Action { case waiting, moving, recover, stop }

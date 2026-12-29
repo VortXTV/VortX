@@ -65,7 +65,14 @@ struct SeekPreviewWindow: Equatable, Sendable {
     let duration: Double
     let pending: Bool
     let protected: [Range<Double>]
-    var allowsUnseen = false
+    // A shared timestamp is approximate. It cannot prove that a different cut
+    // omits a hidden scene, so those timelines can use only edition-bound images.
+    var hasHiddenScenes = false
+
+    func permitsSharedFrame(at time: Double, start: Double, end: Double) -> Bool {
+        !hasHiddenScenes && start <= time && time < end && time - start <= 30 &&
+        permits(start, through: end) && permitsCapture(at: start)
+    }
 
     // Both the original capture and subsequent reuse after a scene edit must
     // allow for the renderer clock being on either side of the sampled position.

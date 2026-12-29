@@ -291,7 +291,11 @@ enum SeriesSourceSticky {
             choice.addon = addon
             choice.bingeGroup = release
             choice.measuredResolution = decoded
-            choice.displayedHeight = displayedHeight.flatMap { $0 > 0 ? $0 : nil }
+            // A per-episode padding allowance must not ratchet the quality floor down.
+            choice.displayedHeight = displayedHeight.flatMap { height in
+                guard height > 0 else { return nil }
+                return sameEdition ? max(previous?.displayedHeight ?? 0, height) : height
+            }
         }
         guard previous?.installation != choice.installation || previous?.measuredResolution != choice.measuredResolution
                 || previous?.displayedHeight != choice.displayedHeight

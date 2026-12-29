@@ -63,9 +63,15 @@ struct Sample: Sendable { let time: Double; let settled: Bool }
               "DTS:X approval never enables a newly installed TrueHD decoder")
         try await open()
         let original = engine.lastOptions
-        check(!original.preferDualLayerDolbyVision && !original.foldsDolbyVisionFEL
+        check(!original.preferDualLayerDolbyVision && original.foldsDolbyVisionFEL
               && original.objectAudioRendering == .off && !original.generatesBackgroundScrubPreviews,
-              "compiled options remain opt-in, even with upstream curves and background reads on by default")
+              "supported curves default on without starting dual layer, spatial audio or background reads")
+        check(kit.scrubEnabled && engine.scrubRequests.isEmpty && VortXAetherFeatures([]).defaultPicture == "off",
+              "cache-only previews default on without background work and an absent decoder stays off")
+        defaults.set("off", forKey: VortXAetherFeatures.pictureKey)
+        defaults.set(false, forKey: VortXAetherFeatures.scrubKey)
+        try await open()
+        check(!engine.lastOptions.foldsDolbyVisionFEL && !kit.scrubEnabled, "saved Off overrides both defaults")
         check(!original.autoplay && original.httpHeaders == ["X-Test": "1"] && original.audioDelaySeconds == 0.35,
               "Aether enhancements preserve load arguments")
         defaults.set("DolbyVisionFelCurves", forKey: VortXAetherFeatures.pictureKey)

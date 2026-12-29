@@ -42,25 +42,50 @@ refused = retry.split("guard issuedToken != nil else", 1)[1].split("if isTrailer
 assert "if isTrailer" in refused and "presentTerminalLoadFailure()" in refused
 
 phone = (root / "Sources/PlayerScreen.swift").read_text()
-recovery = phone.split("func recoverFromStall(localNNTPStarvation:", 1)[1].split("private func showEngineNotice", 1)[0]
-assert "guard loadRetryIntoPlayer(" in recovery, "a trailer reload needs the acknowledged seek path"
-assert 'midPlayFailureResume = resume' in recovery, "a later manual Retry keeps the failed target"
-assert 'hopToNextSource(reason: "trailer retry rejected"' in recovery, "refusal must retire the spinner"
+recovery = phone.split("func retryLoad(resetAutoRetries:", 1)[1].split("func presentTerminalLoadFailure", 1)[0]
+assert "guard loadRetryIntoPlayer(" in recovery and "presentTerminalLoadFailure()" in recovery
+assert 'midPlayFailureResume = resume' in phone.split("func handleMidPlayFailure(", 1)[1].split("midPlayRecoveryCount +=", 1)[0]
 for path in ["SourcesTV/TVPlayerView.swift", "Sources/PlayerScreen.swift"]:
     player = (root / path).read_text()
     assert "candidateToken == player.activeLoadToken" in player
+    for route in ["useAVPlayerEngine", "canUseAVPlayerEngine", "routedToAVPlayer"]:
+        getter = player.split("private var " + route + ": Bool {", 1)[1].split("\n    }", 1)[0]
+        assert "if isTrailer" in getter and "isV2Enabled" not in getter
+        if "manualEngineAVPlayer" in getter:
+            assert getter.index("if isTrailer") < getter.index("manualEngineAVPlayer")
     assert "trailerVideoProgress.observe(" in player
     stall = player.split("func handleTrailerVideoStall(", 1)[1].split("func deferTrailerRetry(", 1)[0]
     assert "handleMidPlayFailure(" in stall and "mpv.seek(" not in stall
     assert "trailerVideoProgress.resumePosition(" in player
     assert "if isTrailer, let loadToken, midPlayFailureOwner == loadToken { return }" in player
     assert "guard isTrailer" in player
-    delayed = player.split("func deferTrailerRetry(", 1)[1].split("if ready { retry() }", 1)[0]
-    assert "stall.stillNeeded" in delayed and "watchPartyScenePhase == .active" in delayed
-    assert "scrubbing" in delayed and "isPaused" in delayed
-    assert "deferTrailerRetry(stall: TrailerStallRetry(position: currentTime)" in player
+    retry = player.split("func retryLoad(resetAutoRetries:", 1)[1].split("startLoadTimeout()", 1)[0]
+    assert "trailerRetry?.position ?? " in retry and "trailerRetry?.url ?? liveMountURL()" in retry
+    assert "headers: isTrailer ? nil : curHeaders" in retry
+    assert "player.seekForTrailerResume(to: t)" in player
+    if player == tv:
+        assert "pendingLibmpvResumeSeek = resume" in retry
+        assert "startLibmpvResumeWatchdog(target: resume)" in retry
+    else:
+        issued = player.split("func loadRetryIntoPlayer(", 1)[1].split("return issuedToken", 1)[0]
+        assert "pendingLibmpvResumeSeek = resumeTarget" in issued
+        assert "midPlayFailureResume = resumeTarget" in issued
+    bounded = player.split("func recoverTrailer(at", 1)[1].split("func handleTrailerVideoStall", 1)[0]
+    assert "trailerRecovery.take(" in bounded and "presentTerminalLoadFailure()" in bounded
+    assert "retryLoad(trailerRetry: retry)" in bounded and "hopToNextSource(" not in bounded
+    for event in ["func handleMidPlayFailure(", "func handleLoadFailure(", "func handleStartTimeout(", "func recoverFromStall("]:
+        body = player.split(event, 1)[1].split("private func", 1)[0]
+        assert "if isTrailer" in body and "recoverTrailer(at:" in body, event
+    hard = player.split("func recoverFromStall(", 1)[1].split("recoverTrailer(at:", 1)[0]
+    assert "watchPartyScenePhase == .active" in hard and "!isPaused" in hard and "!scrubbing" in hard
+    assert "trailerVideoProgress.resumePosition" in hard
+    assert "audio: video == url ? audioSidecarURL : nil" in player
 
 WIRING
+
+cat app/SourcesShared/YouTubeDirectResolver.swift app/Tests/TrailerRenditionTests.swift > "$dir/delivery.swift"
+xcrun swiftc -swift-version 6 -parse-as-library "$dir/delivery.swift" -o "$dir/delivery"
+"$dir/delivery"
 
 xcrun swiftc -j 2 -swift-version 6 -warnings-as-errors -parse-as-library \
     app/SourcesShared/TrailerPlaybackPolicy.swift app/SourcesShared/VXTrailerProxy.swift \

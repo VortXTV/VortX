@@ -244,6 +244,19 @@ import Foundation
             && SeriesSourceSticky.currentSnapshot(for: freshSeries).resolution == 1080,
             "with no watched floor yet, an automatic new anchor of unknown size takes its label")
         // Same add-on, another release: an automatic fallback inside the watched add-on is a new anchor too.
+        let cropSeries = "fixture-crop-series"
+        SeriesSourceSticky.record(seriesKey: cropSeries, addon: "X", bingeGroup: "RX", resolution: 2160)
+        func acceptCrop(_ height: Int, manual: Bool) {
+            _ = SeriesSourceSticky.recordWatchedClass(seriesKey: cropSeries, watchedClass: .instant,
+                explicit: manual, decodedResolution: 2160, labelResolution: 2160,
+                addon: "X", bingeGroup: "RX", installation: "token", displayedHeight: height)
+        }
+        acceptCrop(1744, manual: true)
+        acceptCrop(1740, manual: false)
+        precondition(SeriesSourceSticky.currentSnapshot(for: cropSeries).displayedHeight == 1744)
+        acceptCrop(1740, manual: true)
+        precondition(SeriesSourceSticky.currentSnapshot(for: cropSeries).displayedHeight == 1740)
+
         let releaseSeries = "fixture-release-anchor-series"
         SeriesSourceSticky.record(seriesKey: releaseSeries, addon: "X", bingeGroup: "RX", resolution: 1080)
         precondition(SeriesSourceSticky.recordWatchedClass(seriesKey: releaseSeries, watchedClass: .instant,

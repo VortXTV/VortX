@@ -41,36 +41,59 @@ struct PosterTrailer: Equatable, Sendable {
         return meta
     }
 
-    /// Match the explicit Trailer button. A direct file must pass both TrailerRequest's
-    /// admission rules and the public-network check. A rejected file never reaches the player.
-    @MainActor func resolve(sources: [URL], current: @escaping @MainActor @Sendable () -> Bool) async -> Playback? {
-        let label = "\(title) Trailer"
-        let deadline = Date().addingTimeInterval(8)
+    /// A focused preview and the explicit action share the same guarded provider lookup.
+    /// Links marked for manual use stay manual. Browsing has a shorter total wait budget.
+    @MainActor func request(sources: [URL], explicit: Bool, selection: TrailerAutoplay = .init(),
+                            current: @escaping @MainActor @Sendable () -> Bool) async -> TrailerRequest? {
+        let deadline = Date().addingTimeInterval(explicit ? 8 : 4)
+        var matched = false
         var videoID: String?
         for url in sources {
             guard !Task.isCancelled, current() else { return nil }
             let remaining = deadline.timeIntervalSinceNow
             guard remaining > 0 else { break }
-            guard let meta = await metadata(url, timeout: min(4, remaining), current: current) else { continue }
+            guard let meta = await metadata(url, timeout: min(explicit ? 4 : 2, remaining), current: current) else { continue }
             guard !Task.isCancelled, current(), !meta.indicatesLive,
                   meta.trailerStreams?.contains(where: { $0.indicatesLive || LiveTypes.contains($0.declaredType ?? "") }) != true,
                   LiveStationPrivacy.permitsPreview(meta, endpoint: url) else { return nil }
-            guard let request = TrailerRequest.from(meta: meta, explicit: true) else { continue }
+            matched = true
+            if !explicit && selection.requiresSelection { break }
+            guard let request = TrailerRequest.from(meta: meta, explicit: explicit) else { continue }
             if let direct = request.directURL {
                 let allowed = await AddonURLGuard.validate(direct, access: .publicNetwork) == nil
                 guard !Task.isCancelled, current() else { return nil }
-                if allowed { return Playback(title: label, url: direct, audio: nil, youTubeID: request.youTubeID) }
+                if allowed { return request }
             }
             if let yt = request.youTubeID { videoID = yt; break }
         }
-        guard !Task.isCancelled, current() else { return nil }
+        // A missing, disabled, private or mismatched provider alone is not permission
+        // to send a focused title to another catalogue. Require a real title match.
+        guard !Task.isCancelled, current(), explicit || matched else { return nil }
         let languages = TMDBClient.preferredTrailerLanguages.filter { $0 != "en" }
         if !id.hasPrefix("kitsu:"), videoID == nil || !languages.isEmpty {
-            let pick = await TMDBClient.preferredTrailerPick(metaID: id, type: type, preferredLanguages: languages)
-            guard !Task.isCancelled, current() else { return nil }
-            if videoID == nil || pick.matchedPreferred, let key = TrailerRequest.videoID(pick.key) { videoID = key }
+            if explicit {
+                let pick = await TMDBClient.preferredTrailerPick(metaID: id, type: type, preferredLanguages: languages)
+                guard !Task.isCancelled, current() else { return nil }
+                if videoID == nil || pick.matchedPreferred, let key = TrailerRequest.videoID(pick.key) { videoID = key }
+            } else {
+                let videos = await TMDBClient.titleVideos(metaID: id, type: type, limit: .max)
+                guard !Task.isCancelled, current() else { return nil }
+                if let key = selection.selectedID(from: videos), let selected = videos.first(where: { $0.key == key }),
+                   videoID == nil || languages.contains(selected.language) { videoID = key }
+            }
         }
         guard let videoID else { return nil }
+        return TrailerRequest(title: title, youTubeID: videoID, directURL: nil)
+    }
+
+    @MainActor func resolve(sources: [URL], current: @escaping @MainActor @Sendable () -> Bool) async -> Playback? {
+        guard let request = await request(sources: sources, explicit: true, current: current),
+              !Task.isCancelled, current() else { return nil }
+        let label = "\(title) Trailer"
+        if let direct = request.directURL {
+            return Playback(title: label, url: direct, audio: nil, youTubeID: request.youTubeID)
+        }
+        guard let videoID = request.youTubeID else { return nil }
         let resolved = await YouTubeDirectResolver.resolve(videoID: videoID, maxHeight: 1080)
         guard !Task.isCancelled, current(), let url = resolved?.videoURL
                 ?? TrailerRequest(title: title, youTubeID: videoID, directURL: nil)

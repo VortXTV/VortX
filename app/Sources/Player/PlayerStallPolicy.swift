@@ -19,15 +19,15 @@ enum PlayerMidPlaybackStallPolicy {
         isLive: Bool,
         duration: Double,
         buffering _: Bool,
-        deferredResumeInFlight: Bool = false
+        deferredResumeInFlight: Bool = false,
+        isTrailer: Bool = false
     ) -> Bool {
         hasStartedPlaying
             && !deferredResumeInFlight
             && !isPaused
             && !loadFailed
             && !isLive
-            && duration.isFinite
-            && duration > 0
+            && (isTrailer || (duration.isFinite && duration > 0))
     }
 
     static func recoveryTickThreshold(buffering: Bool) -> Int {

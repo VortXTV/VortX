@@ -117,6 +117,18 @@ private struct TVTabNavigationTests {
             router.reset(tab: tag)
         }
 
+        let restored = Stack("Home")
+        router.attach(restored, tab: 0)
+        check(router.canRestoreMenu(restored, tab: 0), "Back may restore the visible root after layout")
+        restored.pages.append("new details")
+        check(!router.canRestoreMenu(restored, tab: 0), "A second push cancels a late menu repair")
+        restored.pages.removeLast()
+        restored.isFrontmost = false
+        check(!router.canRestoreMenu(restored, tab: 0), "No menu repair underneath a modal or another tab")
+        restored.isFrontmost = true
+        router.attach(home, tab: 0)
+        check(!router.canRestoreMenu(restored, tab: 0), "A replaced stack cannot move the current menu")
+
         let focus = TVDetailEntryFocus()
         check(focus.claim(.finding, enabled: true, cancelled: false), "Finding sources has an initial focus target")
         check(!focus.claim(.finding, enabled: true, cancelled: false), "Progress updates cannot repeatedly steal focus")

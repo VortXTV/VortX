@@ -27,8 +27,8 @@ struct TrailerAutoplayView: View {
     var defaultURL: URL?
     var defaultYouTubeID: String?
     var height: CGFloat = 0
-    /// tvOS Home fetches its add-on metadata only after focus settles and only for Any.
-    var fetchDefault: (@MainActor () async -> TrailerRequest?)?
+    /// Home validates the focused poster against its provider before any trailer selection.
+    var fetchDefault: (@MainActor (TrailerAutoplay) async -> TrailerRequest?)?
     var stillFocused: @MainActor () -> Bool = { true }
 
     #if os(tvOS)
@@ -99,9 +99,10 @@ struct TrailerAutoplayView: View {
 
     var body: some View {
         let viewportFallback = fallbackViewport
+        let candidate = request
         ZStack {
             Color.clear
-            if let request {
+            if let request = candidate {
                 Preview(request: request, height: height, fetchDefault: fetchDefault, stillFocused: stillFocused)
                     .environment(\.playerPreviewSound, request.volume == nil ? nil :
                         PlayerSoundProfile(viewer: request.owner, core: .shared))
@@ -112,6 +113,11 @@ struct TrailerAutoplayView: View {
         .allowsHitTesting(false)
         .accessibilityHidden(true)
         .onAppear { appeared = true }
+        #if os(tvOS)
+        .onChange(of: previewStage(ready: candidate != nil), initial: true) { _, stage in
+            if stage != "mounting" { VXProbe.log("trailer", "ambient stage=\(stage)") }
+        }
+        #endif
         .task(id: [metaID, type]) {
             guard !Task.isCancelled else { return }
             initialProfile = profiles.activeID
@@ -137,11 +143,27 @@ struct TrailerAutoplayView: View {
         } action: { visible in onScreen = visible }
     }
 
+    #if os(tvOS)
+    // Report only the transition, never a title, viewer, registry entry or playback URL.
+    private func previewStage(ready: Bool) -> String {
+        if ready { return "admitted" }
+        if !appeared || owner == nil { return "mounting" }
+        if !onScreen { return "offscreen" }
+        if !isEnabled || covered || !routeVisible || ambientShowing || scenePhase != .active { return "covered" }
+        if playbackGate.playerActive { return "player" }
+        if network.networkUse.saving { return "data-saving" }
+        if !stillFocused() { return "focus" }
+        if accountGeneration != account.credentialBoundaryGeneration ||
+            owner?.stillOwnsCurrentContext(core: .shared) != true { return "owner" }
+        return "ineligible"
+    }
+    #endif
+
     private struct Preview: View {
         @Environment(\.trailerChromeReceded) private var receded
         let request: Request
         let height: CGFloat
-        let fetchDefault: (@MainActor () async -> TrailerRequest?)?
+        let fetchDefault: (@MainActor (TrailerAutoplay) async -> TrailerRequest?)?
         let stillFocused: @MainActor () -> Bool
         @State private var source: (url: URL, audio: URL?)?
 
@@ -176,17 +198,20 @@ struct TrailerAutoplayView: View {
             }
             var fallback = request.defaultURL
             var yt = request.defaultYouTubeID
-            if request.selection.requiresSelection {
+            if let fetchDefault {
+                let trailer = await fetchDefault(request.selection)
+                fallback = trailer?.playableURL
+                yt = trailer?.directURL == nil ? trailer?.youTubeID : nil
+            } else if request.selection.requiresSelection {
                 let videos = await TMDBClient.titleVideos(metaID: request.metaID, type: request.type, limit: .max)
                 guard !Task.isCancelled, isCurrent(), !FullscreenPlaybackGate.shared.playerActive,
-                      let selected = request.selection.selectedID(from: videos) else { return }
+                      let selected = request.selection.selectedID(from: videos) else {
+                    if !Task.isCancelled { VXProbe.log("trailer", "ambient selection unavailable") }
+                    return
+                }
                 yt = selected
                 fallback = TrailerRequest(title: "", youTubeID: selected, directURL: nil)
                     .nativeFullTrailerURL(languageCode: TMDBClient.trailerLanguageBaseCode)
-            } else if let fetchDefault {
-                let trailer = await fetchDefault()
-                fallback = trailer?.playableURL
-                yt = trailer?.directURL == nil ? trailer?.youTubeID : nil
             }
             guard isCurrent() else { return }
             guard !Task.isCancelled, !FullscreenPlaybackGate.shared.playerActive, let fallback else { return }
@@ -198,6 +223,7 @@ struct TrailerAutoplayView: View {
             }
             guard isCurrent() else { return }
             guard !Task.isCancelled, !FullscreenPlaybackGate.shared.playerActive else { return }
+            VXProbe.log("trailer", "ambient source resolved sidecar=\(resolved?.audioURL != nil)")
             source = (resolved?.videoURL ?? fallback, request.volume == nil ? nil : resolved?.audioURL)
         }
     }

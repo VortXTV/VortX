@@ -782,6 +782,7 @@ struct HomeView: View {
             ForEach(mediaServerRails.rails) { rail in
                 StreamingRow(title: rail.title, items: rail.items, focusModel: focusModel, serverRowID: rail.id)
                     .environment(\.sourceFocusVisible, false)
+                    .environment(\.homeTrailerFocus, nil)
             }
         case .importedLists:
             // Imported lists (Integrations -> Import a list): each imported public list paints as its own row.
@@ -1037,8 +1038,8 @@ private struct HomeHeroTrailerLayer: View {
     var body: some View {
         ZStack {
             if let presentation, let hero = model.settledHero(for: presentation), model.sourceStillCurrent() {
-                TrailerAutoplayView(metaID: hero.id, type: hero.type, fetchDefault: {
-                    await model.fetchTrailer(for: hero, generation: presentation)
+                TrailerAutoplayView(metaID: hero.id, type: hero.type, fetchDefault: { selection in
+                    await model.fetchTrailer(for: hero, generation: presentation, selection: selection)
                 }, stillFocused: {
                     model.settledHero(for: presentation) == hero && model.sourceStillCurrent()
                 })
@@ -1046,10 +1047,14 @@ private struct HomeHeroTrailerLayer: View {
                 .ignoresSafeArea()
             }
         }
-        .onChange(of: presentation, initial: true) { _, generation in
+        .onAppear {
             model.updateTiming(TrailerTiming(delay))
+            model.updatePresentation(presenter, generation: presentation)
+        }
+        .onChange(of: presentation) { _, generation in
             model.updatePresentation(presenter, generation: generation)
         }
+        .onChange(of: stationPrivacy.revision) { _, _ in model.privacyChanged() }
         .onChange(of: delay) { _, choice in model.updateTiming(TrailerTiming(choice)) }
         .onDisappear { model.updatePresentation(presenter, generation: nil) }
     }
@@ -1076,6 +1081,7 @@ private struct HomeHeroTrailerLayer: View {
     func updateFocus(_ title: TrailerFocus.Title?) {
         guard liveFocus != title else { return }
         liveFocus = title
+        if title != nil { VXProbe.log("trailer", "home poster focused enabled=\(presentationGeneration != nil)") }
         restartPreview()
     }
 
@@ -1106,6 +1112,13 @@ private struct HomeHeroTrailerLayer: View {
         guard self.presenter !== presenter || presentationGeneration != generation else { return }
         self.presenter = presenter
         presentationGeneration = generation
+        VXProbe.log("trailer", "home enabled=\(generation != nil)")
+        restartPreview()
+    }
+
+    func privacyChanged() {
+        // Revoke the captured endpoints immediately. A still-focused poster must pass
+        // a fresh debounce, profile check and provider lookup after a policy change.
         restartPreview()
     }
 
@@ -1124,6 +1137,7 @@ private struct HomeHeroTrailerLayer: View {
         pending = Task { [weak self, clock] in
             do { try await clock.sleep(for: delay) } catch { return }
             guard let self, self.mayResolve(hero, generation: generation) else { return }
+            VXProbe.log("trailer", "home poster settled")
             self.settled = hero
         }
     }
@@ -1137,31 +1151,27 @@ private struct HomeHeroTrailerLayer: View {
 
     /// Use the same live registry and title admission as the explicit poster action. An IMDb id
     /// alone grants no provider access. Preserve the Home cache policy and stop at the first match.
-    func fetchTrailer(for hero: FocusedHero, generation: UUID) async -> TrailerRequest? {
-        struct Response: Decodable { let meta: CoreMetaItem? }
-        guard let title = PosterTrailer(type: hero.type, id: hero.id, title: hero.title) else { return nil }
+    func fetchTrailer(for hero: FocusedHero, generation: UUID, selection: TrailerAutoplay = .init()) async -> TrailerRequest? {
+        guard let title = PosterTrailer(type: hero.type, id: hero.id, title: hero.title),
+              mayResolve(hero, generation: generation) else { return nil }
         let owner = PlaybackMutationTarget.capture(core: .shared)
         let sources = PosterTrailerSession.sources(title)
         let revision = LiveStationPrivacy.shared.revision
-        func current() -> Bool {
-            revision == LiveStationPrivacy.shared.revision && mayResolve(hero, generation: generation) && owner.stillOwnsCurrentContext(core: .shared)
-                && PosterTrailerSession.permitted(.shared) && PosterTrailerSession.sources(title) == sources
+        let current: @MainActor @Sendable () -> Bool = { [weak self] in
+            guard let self, revision == LiveStationPrivacy.shared.revision,
+                  self.mayResolve(hero, generation: generation),
+                  owner.stillOwnsCurrentContext(core: .shared), PosterTrailerSession.permitted(.shared)
+            else { return false }
+            return PosterTrailerSession.sources(title) == sources
         }
-        for url in sources {
-            guard current() else { return nil }
-            var request = URLRequest(url: url)
-            request.timeoutInterval = 6
-            request.cachePolicy = .returnCacheDataElseLoad
-            guard let (data, response) = try? await URLSession.shared.data(for: request),
-                  current(), response.url == url, (response as? HTTPURLResponse)?.statusCode == 200,
-                  let meta = (try? JSONDecoder().decode(Response.self, from: data))?.meta,
-                  meta.type == title.type, meta.id == title.id, !meta.indicatesLive,
-                  LiveStationPrivacy.permitsPreview(meta, endpoint: url),
-                  let trailer = TrailerRequest.from(meta: meta) else { continue }
-            resolvedSources = (title, sources, revision)
-            return trailer
+        VXProbe.log("trailer", "home lookup providers=\(sources.count)")
+        guard let trailer = await title.request(sources: sources, explicit: false, selection: selection, current: current),
+              current() else {
+            if !Task.isCancelled { VXProbe.log("trailer", "home lookup result=\(current() ? "unavailable" : "retired")") }
+            return nil
         }
-        return nil
+        resolvedSources = (title, sources, revision)
+        return trailer
     }
 }
 

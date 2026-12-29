@@ -1408,31 +1408,34 @@ struct CoreMetaDetails: Decodable, Sendable {
     var meta: CoreMetaItem? { preferredMetadata?.meta }
 
     private var preferredMetadata: (entry: CoreMetaEntry, meta: CoreMetaItem)? {
-        var ready: [(entry: CoreMetaEntry, meta: CoreMetaItem)] = []
         let disabled = ProfileStore.activeDisabledAddons()
-        for entry in metaItems where !disabled.contains(ProfileAddonPreferencesPolicy.identity(entry.request.base)) {
-            let display = entry.content?.ready
-                ?? (entry.content?.isLoading == true ? entry.retainedWhileLoading?.ready : nil)
-            if let m = display { ready.append((entry, m)) }
-        }
-        guard let first = ready.first else { return nil }
         let order = ProfileStore.activeAddonOrder(accountOrder: VortXSyncManager.appliedAddonOrder)
-        guard !order.isEmpty else { return first }   // no user order -> engine order, unchanged
-        var rank: [String: Int] = [:]
-        for (i, url) in order.enumerated() where rank[ProfileAddonPreferencesPolicy.identity(url)] == nil {
-            rank[ProfileAddonPreferencesPolicy.identity(url)] = i
-        }
-        // Earliest applied-order add-on wins; add-ons not in the order sort AFTER the ordered ones and keep
-        // engine order among themselves (a stable min: equal ranks fall back to the first ready seen).
-        let best = ready.min { a, b in
-            switch (rank[ProfileAddonPreferencesPolicy.identity(a.entry.request.base)], rank[ProfileAddonPreferencesPolicy.identity(b.entry.request.base)]) {
-            case let (x?, y?): return x < y
-            case (_?, nil):    return true
-            case (nil, _?):    return false
-            case (nil, nil):   return false
+        var ranks: [String: Int] = [:]
+        var best: (entry: CoreMetaEntry, meta: CoreMetaItem)?
+        var bestRank = Int.max
+        for entry in metaItems {
+            guard let display = entry.content?.ready
+                ?? (entry.content?.isLoading == true ? entry.retainedWhileLoading?.ready : nil) else { continue }
+            if order.isEmpty && disabled.isEmpty { return (entry, display) }
+            let identity = ProfileAddonPreferencesPolicy.identity(entry.request.base)
+            guard !disabled.contains(identity) else { continue }
+            if order.isEmpty { return (entry, display) }
+            // Build once, only if any enabled metadata is ready. First appearance wins
+            // both in the profile's ordering and among ties in the engine response.
+            if ranks.isEmpty {
+                for (index, base) in order.enumerated() {
+                    let key = ProfileAddonPreferencesPolicy.identity(base)
+                    if ranks[key] == nil { ranks[key] = index }
+                }
+            }
+            let rank = ranks[identity] ?? Int.max
+            if rank == 0 { return (entry, display) }
+            if best == nil || rank < bestRank {
+                best = (entry, display)
+                bestRank = rank
             }
         }
-        return best ?? first
+        return best
     }
 
     var selectedEpisodeProvider: String? { preferredMetadata?.entry.request.base }

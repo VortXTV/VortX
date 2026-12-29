@@ -237,7 +237,7 @@ enum HostedScrubPreviewTests {
                      "mediaServerSelectionID == nil", "vortxProvider == nil", "nzbUrl == nil", "edition: edition",
                      "grant.viewer.target == target", "current() == claim", "claim.localKey == localCacheKey",
                      "captureDurations.duration(for: claim.source) == claim.preview.duration",
-                     "self.activeScrubTime == time", "previewWindow?.allowsUnseen == true",
+                     "self.activeScrubTime == time", "guard previewWindow != nil, let claim = current()",
                      "if !showHostedCrop(at: time) { show(time: time) }"] {
             precondition(store.contains(gate))
         }

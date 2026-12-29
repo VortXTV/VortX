@@ -43,8 +43,7 @@ struct SeekPreviewVisit: Equatable {
     let edition: HostedScrubPreview.Edition?
 
     @MainActor init?(owner: PlayerVideoVisit?, duration: Double?, timeline: SkipTimeline, pending: Bool,
-                     personal: @autoclosure () -> PlayerSceneCare.Input?, edition: HostedScrubPreview.Edition?,
-                     metadata: PlaybackMeta?, details: CoreMetaDetails?) {
+                     personal: @autoclosure () -> PlayerSceneCare.Input?, edition: HostedScrubPreview.Edition?) {
         guard let owner, let duration, duration.isFinite, duration > 0,
               !pending, !timeline.hasIncompleteCache else { return nil }
         let options = owner.viewer.options
@@ -59,17 +58,8 @@ struct SeekPreviewVisit: Equatable {
         }
         self.owner = owner
         self.options = options
-        let watched: Bool
-        if let metadata, let details, details.meta?.id == metadata.libraryId, details.meta?.type == metadata.type {
-            watched = details.watchedVideoIds?.contains(metadata.videoId) == true
-        } else {
-            watched = false
-        }
-        let safe = UserDefaults.standard.object(forKey: SourcePreferences.spoilerSafeKey) as? Bool
-            ?? SourcePreferences.defaultSpoilerSafe
         guard let window = SeekPreviewWindow(duration: duration, timeline: timeline, pending: pending,
-                                             personal: ranges, spoilerSafe: safe || SpoilerBlurSetting.isEnabled,
-                                             watched: watched) else { return nil }
+                                             personal: ranges) else { return nil }
         self.window = window
         self.edition = edition
     }
@@ -115,7 +105,7 @@ struct SeekPreviewSettings: View {
                 if let shown, profiles.activeID == shown.profile, shown == SeekPreviewViewer.current() {
                     Text("Preview density").font(Theme.Typography.cardTitle)
                     Text("Save a frame at this interval while watching. Off hides previews and stops new captures for this profile on this device.")
-                    Text("Spoiler-safe mode limits unwatched videos to frames you’ve already seen on this device. Protected scenes, credits and episode previews stay hidden.")
+                    Text("Scrub to preview any part of a video, even on your first watch. Hidden scenes, credits and episode previews stay hidden.")
                     ForEach(SeekPreviewOptions.Density.allCases, id: \.self) { density in
                         choice(SeekPreviewOptions.densityLabel(density), selected: density == options.density,
                                next: .init(density: density, delay: options.delay))

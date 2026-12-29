@@ -1884,6 +1884,7 @@ enum StreamRanking {
         guard playable.count > 1 else { return playable.map { (qualityLabel($0), $0) } }
         var bestByLabel: [String: (stream: CoreStream, score: Int)] = [:]
         for s in playable {
+            if Task.isCancelled { return [] }
             let label = qualityLabel(s)
             let rank = scoring(s)
             if let existing = bestByLabel[label], existing.score >= rank { continue }

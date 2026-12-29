@@ -1,8 +1,7 @@
 import Foundation
 
 extension SeekPreviewWindow {
-    init?(duration: Double, timeline: SkipTimeline, pending: Bool, personal: [Range<Double>],
-          spoilerSafe: Bool, watched: Bool) {
+    init?(duration: Double, timeline: SkipTimeline, pending: Bool, personal: [Range<Double>]) {
         // During duration retirement the last boundary can outlive its spans.
         // A partial timeline cannot tell us which side of the scene this tile is on.
         guard duration.isFinite, duration > 0, !pending, !timeline.hasIncompleteCache,
@@ -13,6 +12,7 @@ extension SeekPreviewWindow {
             guard segment.start.isFinite, segment.end.isFinite, segment.start < segment.end else { return nil }
             ranges.append(segment.start..<segment.end)
         }
-        self.init(duration: duration, pending: false, protected: ranges, allowsUnseen: watched || !spoilerSafe)
+        self.init(duration: duration, pending: false, protected: ranges,
+                  hasHiddenScenes: !timeline.protectedScenes.isEmpty || !personal.isEmpty)
     }
 }

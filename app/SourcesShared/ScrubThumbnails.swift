@@ -82,6 +82,15 @@ struct TrickplayCaptureSource: Equatable, Sendable {
     }
 }
 
+extension PlaybackMeta {
+    var matchesPreviewTimeline: Bool {
+        if type == "movie" { return videoId == libraryId && season == nil && episode == nil }
+        guard type == "series", let season, let episode,
+              (0...9999).contains(season), (1...99999).contains(episode) else { return false }
+        return videoId == "\(libraryId):\(season):\(episode)"
+    }
+}
+
 extension CoreStream {
     /// Match the actual selection, never a refreshed source-list row that happens to share a URL.
     /// A native provider's chosen file can differ from its source index and is excluded by both hosts.
@@ -179,16 +188,28 @@ final class ScrubThumbnailsStore: ObservableObject {
               next.window.permits(time),
               captureDurations.duration(for: next.owner.source) == next.window.duration else { return false }
         if visit?.owner != next.owner || visit?.edition != next.edition || visit?.window.duration != next.window.duration {
+            // A remux seek swaps AVPlayerItems under one logical load. Retire
+            // all callbacks and upload evidence, but keep this file's local tiles.
+            let prior = visit
+            let sameRemount = prior?.owner.source.mountGeneration != 0 && next.owner.source.mountGeneration != 0
+                && prior?.owner.source.engine == next.owner.source.engine
+                && prior?.owner.source.loadToken == next.owner.source.loadToken
+                && prior?.owner.viewer == next.owner.viewer && prior?.owner.session == next.owner.session
+                && prior?.owner.episodeGeneration == next.owner.episodeGeneration
+                && prior?.owner.sourceGeneration == next.owner.sourceGeneration
+                && prior?.edition == next.edition && prior?.window.duration == next.window.duration
             clear()
             retireHostedPreview()
             cancelDurableCaptureSet()
             captureCurrent = nil
             sessionFrames = []
             hostedAttempts = 0
-            let file = next.edition?.localFingerprint ?? UUID().uuidString
-            let identity = [next.owner.viewer.viewer.stamp, localCacheKey, file, String(next.window.duration.bitPattern)]
-                .map { String($0.utf8.count) + ":" + $0 }.joined()
-            scopedFrameKey = SHA256.hash(data: Data(identity.utf8)).map { String(format: "%02x", $0) }.joined()
+            if !sameRemount || scopedFrameKey == nil {
+                let file = next.edition?.localFingerprint ?? UUID().uuidString
+                let identity = [next.owner.viewer.viewer.stamp, localCacheKey, file, String(next.window.duration.bitPattern)]
+                    .map { String($0.utf8.count) + ":" + $0 }.joined()
+                scopedFrameKey = SHA256.hash(data: Data(identity.utf8)).map { String(format: "%02x", $0) }.joined()
+            }
         }
         visit = next
         return true
@@ -196,6 +217,7 @@ final class ScrubThumbnailsStore: ObservableObject {
 
     func beginCapture(at time: Double, visit: SeekPreviewVisit, current: @escaping () -> Bool) -> Bool {
         guard accept(visit, time: time), visit.window.permitsCapture(at: time),
+              !savedPreviewCovers(time, visit: visit),
               captureBudget.begin(now: ProcessInfo.processInfo.systemUptime, interval: captureInterval) else { return false }
         captureCurrent = current
         return true
@@ -248,10 +270,121 @@ final class ScrubThumbnailsStore: ObservableObject {
 
     // MARK: Consented community contributions
 
-    // The shared key has a title and a duration bucket, but no edition or
-    // exact timeline. It may route contributions, never authorize a preview.
-    // Keep-fuller admission uses the count acknowledged on this device.
-    private var communityExistingFrameCount: Int { uploadPolicy.progressiveStoredFrameCount ?? 0 }
+    // A shared sheet contains approximate timing for a title, never edition
+    // evidence. It is a read-only fallback for an ordinary, unprotected scrub.
+    private struct SavedVisit: Equatable {
+        let key: String
+        let endpoint: URL
+        let viewer: SeekPreviewViewer
+        let session: String
+        let episode: Int
+        let source: Int
+        let localKey: String
+        let durationBucket: Int
+    }
+    private var savedVisit: SavedVisit?
+    private var savedPreviewTask: Task<Void, Never>?
+    private var savedFrames: CommunityTrickplay.Sheet?
+    private var savedFrameToken: Int?
+    private var savedEpoch: UInt64 = 0
+    private var savedFetch = TrickplayCommunityFetchPolicy()
+    private var communityExistingFrameCount: Int {
+        max(uploadPolicy.progressiveStoredFrameCount ?? 0, savedFrames?.frameCount ?? 0)
+    }
+
+    private var canReadSavedPreviews: Bool {
+        guard let savedVisit, viewer == savedVisit.viewer, viewer == SeekPreviewViewer.current(),
+              localCacheKey == savedVisit.localKey, communityKey == savedVisit.key,
+              CommunityTrickplay.isEnabled, savedVisit.endpoint.absoluteString == CommunityTrickplay.baseURL
+        else { return false }
+        return !ConnectivityMonitor.shared.networkUse.saving
+    }
+
+    func retireSavedPreviews() {
+        savedEpoch &+= 1
+        savedPreviewTask?.cancel()
+        savedPreviewTask = nil
+        savedVisit = nil
+        savedFrames = nil
+        savedFetch.reset()
+        if savedFrameToken == showToken { clear() }
+        savedFrameToken = nil
+    }
+
+    /// Preload once after the real, admitted timeline arrives. The debounced
+    /// scrub can also fill a late metadata miss, independent of the rendering engine.
+    func prepareSavedPreviews(metadata: PlaybackMeta, visit: SeekPreviewVisit,
+                              current: @escaping @MainActor () -> SeekPreviewVisit?) {
+        let owner = visit.owner
+        guard enabled, viewer == owner.viewer, hasRealDuration, let key = communityKey,
+              !visit.window.pending, !visit.window.hasHiddenScenes, !ConnectivityMonitor.shared.networkUse.saving,
+              CommunityTrickplay.isEnabled, let endpoint = URL(string: CommunityTrickplay.baseURL),
+              let localCacheKey, localCacheKey == "v:\(metadata.libraryId):\(metadata.videoId)",
+              communitySeason == metadata.season, communityEpisode == metadata.episode,
+              metadata.matchesPreviewTimeline, let imdb = CommunityTrickplay.cachedIMDbID(for: metadata.libraryId) ?? (metadata.libraryId.hasPrefix("tt") ? metadata.libraryId : nil),
+              imdb == communityImdb, captureDurations.duration(for: owner.source) == visit.window.duration,
+              communityDurationBucket == CommunityTrickplay.durationBucket(visit.window.duration)
+        else { retireSavedPreviews(); return }
+        let claim = SavedVisit(key: key, endpoint: endpoint, viewer: owner.viewer, session: owner.session,
+                               episode: owner.episodeGeneration, source: owner.sourceGeneration,
+                               localKey: localCacheKey, durationBucket: communityDurationBucket)
+        if savedVisit != claim {
+            retireSavedPreviews()
+            savedVisit = claim
+        }
+        guard savedFetch.begin(now: ProcessInfo.processInfo.systemUptime) else { return }
+        let epoch = savedEpoch
+        VXProbe.log("tp", "saved preview lookup started")
+        savedPreviewTask = Task(priority: .utility) { @MainActor [weak self] in
+            let stillCurrent: @MainActor @Sendable () -> Bool = { [weak self] in
+                guard let self, self.savedEpoch == epoch, self.savedVisit == claim,
+                      self.canReadSavedPreviews, let now = current(), now.owner == owner,
+                      self.captureDurations.duration(for: owner.source) == now.window.duration,
+                      now.window.duration == visit.window.duration, !now.window.pending,
+                      !now.window.hasHiddenScenes else { return false }
+                return true
+            }
+            let result = await CommunityTrickplay.fetch(key: key, endpoint: endpoint, current: stillCurrent)
+            guard !Task.isCancelled, let self, self.savedVisit == claim, self.savedEpoch == epoch else { return }
+            savedPreviewTask = nil
+            guard stillCurrent() else { retireSavedPreviews(); return }
+            switch result {
+            case .hit(let sheet):
+                savedFrames = sheet
+                VXProbe.log("tp", "saved preview hit frames=\(sheet.frameCount)")
+                if image == nil, let time = activeScrubTime { _ = displaySavedPreview(at: time) }
+            case .unavailable(let reason):
+                VXProbe.log("tp", "saved preview miss reason=\(reason.diagnosticCode)")
+            case .cancelled: break
+            }
+            savedFetch.finish(now: ProcessInfo.processInfo.systemUptime, succeeded: savedFrames != nil)
+            if image == nil, activeScrubTime != nil, pendingLocalReadToken == nil {
+                previewState = previewStateForRemoteState()
+            }
+        }
+    }
+
+    private func savedPreviewCovers(_ time: Double, visit: SeekPreviewVisit) -> Bool {
+        guard let savedFrames, let savedVisit, savedVisit.session == visit.owner.session,
+              savedVisit.source == visit.owner.sourceGeneration,
+              savedVisit.episode == visit.owner.episodeGeneration,
+              savedVisit.durationBucket == CommunityTrickplay.durationBucket(visit.window.duration),
+              canReadSavedPreviews else { return false }
+        return savedFrames.covers(time, in: visit.window)
+    }
+
+    private func displaySavedPreview(at time: Double) -> Bool {
+        guard let visit, previewCurrent?() == true, activeScrubTime == time,
+              savedPreviewCovers(time, visit: visit), let frame = savedFrames?.crop(at: time)
+        else { return false }
+        cancelPendingLocalRead()
+        pendingLocalReadToken = nil
+        savedFrameToken = showToken
+        image = frame
+        previewState = .ready
+        return true
+    }
+
     private var activeScrubTime: Double?
     private var pendingLocalReadToken: Int?
     private var pendingLocalReadLease: TrickplayLocalReadLease?
@@ -320,6 +453,7 @@ final class ScrubThumbnailsStore: ObservableObject {
     deinit {
         pendingLocalReadLease?.cancel()
         hostedTask?.cancel()
+        savedPreviewTask?.cancel()
         durableCaptureSet?.lease.cancel()
         durableSelectionLease?.cancel()
         durableSelectionTask?.cancel()
@@ -342,6 +476,7 @@ final class ScrubThumbnailsStore: ObservableObject {
         retireHostedPreview()
         cancelPendingLocalRead()
         retireCommunityUploadIfNeeded()
+        retireSavedPreviews()
         cancelDurableCaptureSet()
         showToken &+= 1
         self.localCacheKey = localCacheKey
@@ -391,6 +526,7 @@ final class ScrubThumbnailsStore: ObservableObject {
         if communityKey != nil, !isRealDuration { return }   // keep the provisional key until the real one lands
         let rekeying = communityKey != nil
         VXProbe.log("tp", "community \(rekeying ? "re-keyed" : "keyed"): \(VXProbeRedaction.identityToken(key)) (imdb=\(VXProbeRedaction.identityToken(imdbId)) real=\(isRealDuration ? "yes" : "no"))")
+        retireSavedPreviews()
         communityKey = key
         communityImdb = imdbId
         communitySeason = season
@@ -421,7 +557,7 @@ final class ScrubThumbnailsStore: ObservableObject {
     /// becomes a retry loop. Remote pixels stay in this store and never enter capture or upload.
     func showPreview(time: Double, current: @escaping @MainActor @Sendable () -> HostedScrubClaim?) {
         guard time.isFinite, time >= 0 else { clear(); return }
-        guard previewWindow?.allowsUnseen == true, let claim = current(), claim.localKey == localCacheKey,
+        guard previewWindow != nil, let claim = current(), claim.localKey == localCacheKey,
               captureDurations.duration(for: claim.source) == claim.preview.duration else {
             retireHostedPreview()
             show(time: time)
@@ -511,6 +647,7 @@ final class ScrubThumbnailsStore: ObservableObject {
            let cached = Self.localFrameCache.exactMemoryImage(for: key, time: time) {
             image = cached; previewState = .ready; return
         }
+        if displaySavedPreview(at: time) { return }
         // Show a warm approximate frame immediately, but continue the off-main lookup. A pair of new
         // captures must not conceal the prior session's fuller disk cache across the whole seek bar.
         if let placeholder = Self.localFrameCache.memoryImage(for: key, time: time, allowed: allowed)
@@ -554,7 +691,8 @@ final class ScrubThumbnailsStore: ObservableObject {
 
     /// Approximate frames and renderer stills have no provable cue boundaries.
     private var permitsApproximation: Bool {
-        previewWindow?.allowsUnseen != false && previewWindow?.protected.isEmpty != false
+        guard let window = previewWindow, let time = activeScrubTime else { return false }
+        return !window.hasHiddenScenes && window.permitsCapture(at: time)
     }
 
     func schedulePreview(time: Double, in window: SeekPreviewWindow, delay: Int,
@@ -572,6 +710,7 @@ final class ScrubThumbnailsStore: ObservableObject {
     func visibleImage(at time: Double) -> ScrubImage? {
         guard let image, activeScrubTime == time, previewWindow?.permits(time) == true,
               previewCurrent?() == true else { return nil }
+        if savedFrameToken == showToken && !canReadSavedPreviews { return nil }
         return image
     }
 
@@ -587,7 +726,7 @@ final class ScrubThumbnailsStore: ObservableObject {
     }
 
     private func previewStateForRemoteState() -> PreviewState {
-        hostedTask == nil ? .unavailable : .loading
+        hostedTask == nil && savedPreviewTask == nil ? .unavailable : .loading
     }
 
     /// The capture queue can decode and sample small tiles before updating the store on the main actor.

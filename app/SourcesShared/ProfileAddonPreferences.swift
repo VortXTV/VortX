@@ -41,13 +41,12 @@ enum ProfileAddonPreferencesPolicy {
 
     /// Unlisted new installations remain present and stable after the explicitly ranked entries.
     static func sorted<T>(_ items: [T], order: [String], key: (T) -> String) -> [T] {
+        guard !order.isEmpty, items.count > 1 else { return items }
         let rank = Dictionary(unique(order).enumerated().map { ($0.element, $0.offset) },
                               uniquingKeysWith: { first, _ in first })
-        return items.enumerated().sorted { lhs, rhs in
-            let a = rank[identity(key(lhs.element))] ?? Int.max
-            let b = rank[identity(key(rhs.element))] ?? Int.max
-            return a == b ? lhs.offset < rhs.offset : a < b
-        }.map(\.element)
+        // Parse each transport once. Swift's stable sort preserves ties and new installs.
+        let ranks = items.map { rank[identity(key($0))] ?? Int.max }
+        return items.indices.sorted { ranks[$0] < ranks[$1] }.map { items[$0] }
     }
 
     /// Resolve the pre-feature roster without creating a custom mode simply by selecting a profile.

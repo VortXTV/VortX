@@ -26,7 +26,10 @@ for (const required of [
   'self.activeScrubTime == time',
   'self.previewCurrent?() == true',
 ]) if (!source.includes(required)) throw Error('Preview lifecycle wiring missing: ' + required);
-for (const disallowed of ['CommunityTrickplay.fetch(', 'communitySheet', '.nearestCrop(', 'CommunityTrickplay.resolveIMDbID('])
+for (const required of ['metadata.matchesPreviewTimeline', 'savedPreviewCovers(time, visit: visit)',
+  'savedVisit == claim, self.savedEpoch == epoch', 'previewCurrent?() == true', 'canReadSavedPreviews'])
+  if (!source.includes(required)) throw Error('Missing saved preview boundary: ' + required);
+for (const disallowed of ['.nearestCrop(', 'CommunityTrickplay.resolveIMDbID('])
   if (source.includes(disallowed)) throw Error('An unverified sheet or lookup can enter preview selection: ' + disallowed);
 if (show.indexOf('cancelPendingLocalRead()') > show.indexOf('Self.localFrameCache.exactMemoryImage'))
   throw Error('A new scrub must retire its preceding read before any fast path');
@@ -48,6 +51,10 @@ const harness = `
     var previewState: PreviewState = .hidden
     var localCacheKey: String? { get { scopedFrameKey } set { scopedFrameKey = newValue } }
     var hostedTask: Task<Void, Never>?
+    var savedPreviewTask: Task<Void, Never>?
+    var savedFrameToken: Int?
+    var canReadSavedPreviews: Bool { false }
+    func displaySavedPreview(at time: Double) -> Bool { false }
     var activeScrubTime: Double?
     var showToken = 0
     var pendingLocalReadToken: Int?

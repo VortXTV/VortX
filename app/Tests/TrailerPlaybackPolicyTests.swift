@@ -132,15 +132,21 @@ enum TrailerPlaybackPolicyTests {
         precondition(!grace.expire(retiring, owner: 4, now: opened + .seconds(6)))
         print("Trailer cache grace preserves the audible title through a short refill and expires once for its owner")
 
-        // Both the success and failure of asynchronous rebind belong to the stall that requested it.
-        let stalled = TrailerStallRetry(position: 36.5)
-        precondition(stalled.stillNeeded(at: 36.5, active: true, paused: false, seeking: false))
-        precondition(!stalled.stillNeeded(at: 36.5, active: true, paused: true, seeking: false))
-        precondition(!stalled.stillNeeded(at: 36.5, active: true, paused: false, seeking: true))
-        precondition(!stalled.stillNeeded(at: 36.5, active: false, paused: false, seeking: false))
-        precondition(!stalled.stillNeeded(at: 36.52, active: true, paused: false, seeking: false))
-        precondition(!stalled.stillNeeded(at: 8, active: true, paused: false, seeking: false))
-        precondition(!stalled.stillNeeded(at: .nan, active: true, paused: false, seeking: false))
+        var recovery = TrailerRenditionRecovery()
+        let clip = URL(string: "https://media.invalid/clip.mp4")!
+        let master = URL(string: "https://media.invalid/main.m3u8")!
+        precondition(recovery.take(current: clip, alternate: nil, position: 54) == nil)
+        precondition(recovery.take(current: clip, alternate: clip, position: 54) == nil)
+        precondition(recovery.take(current: clip, alternate: master, position: .nan) == nil)
+        precondition(recovery.take(current: clip, alternate: master, position: -1) == nil)
+        precondition(recovery.take(current: clip, alternate: URL(string: "file:///local"), position: 54) == nil)
+        precondition(recovery.take(current: clip, alternate: master, position: 54.4)
+                     == .init(url: master, position: 54.4))
+        precondition(recovery.take(current: master, alternate: clip, position: 61) == nil)
+        precondition(recovery.take(current: master, alternate: clip, position: 0) == nil)
+        var nextPresentation = TrailerRenditionRecovery()
+        precondition(nextPresentation.take(current: clip, alternate: master, position: 0)?.position == 0)
+        print("A trailer can change rendition once, without restarting a partially watched clip")
         let probe = TrailerVideoProgress<Int>()
         // Advancing audio alone cannot reveal or unmute a preview.
         func tick(_ time: Double, _ count: UInt64, owner: Int = 1, active: Bool = true,

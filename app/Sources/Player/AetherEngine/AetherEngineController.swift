@@ -57,6 +57,10 @@ final class AetherEngineController: NSObject, PlayerEngine {
     private var userVolume = 100.0
     private var isMuted = false
     private var lastPaused: Bool?
+    // The engine publishes changes only. A fast load can stay at false from
+    // before the bridge was attached, while the player chrome starts at true.
+    private var awaitingPlaybackMotion = true
+    private var motionOrigin: Double?
     /// Position ticks count as settled only once this load has shown a frame and no seek is running. The
     /// engine's clock can sit on a resume or seek target before any frame, and the chrome treats a settled
     /// position above zero as "playback started", which retires its no-frame watchdogs.
@@ -148,8 +152,10 @@ final class AetherEngineController: NSObject, PlayerEngine {
                 emitPause(state == .paused)
             case .ended: audioCaptions = nil; trace?.retire("ended"); scheduleTerminal()
             case .failed: audioCaptions = nil; trace?.retire("failed"); scheduleTerminal(error: message ?? "AetherEngine stopped")
-            case .loading: audioCaptions?.phase = .loading; trace?.retire("reload")
-            case .idle, .seeking: break
+            case .loading:
+                motionOrigin = nil
+                audioCaptions?.phase = .loading; trace?.retire("reload")
+            case .idle, .seeking: motionOrigin = nil
             }
         }
         player.onFirstFrame = { [weak self] in
@@ -168,8 +174,7 @@ final class AetherEngineController: NSObject, PlayerEngine {
         }
         player.onBuffering = { [weak self] (buffering: Bool) in
             guard let self, ownsMount(generation) else { return }
-            trace?.buffering(buffering)
-            emit(MPVProperty.pausedForCache, buffering)
+            publishBuffering(buffering)
         }
         player.onBufferedPosition = { [weak self] (seconds: Double) in
             guard let self, ownsMount(generation), seconds.isFinite else { return }
@@ -186,12 +191,36 @@ final class AetherEngineController: NSObject, PlayerEngine {
         }
     }
 
+    private func publishBuffering(_ waiting: Bool) {
+        motionOrigin = nil
+        awaitingPlaybackMotion = waiting
+        trace?.buffering(waiting)
+        emit(MPVProperty.pausedForCache, waiting)
+    }
+
     private func publishTime(_ seconds: Double) {
         guard let token = activeLoadToken, seconds.isFinite, seconds >= 0 else { return }
         let generation = mount
         emitSeekability()
         guard generation == mount else { return }
         let settled = hasFirstFrame && !awaitingSeekCompletion && player?.positionIsSettled == true
+        if awaitingPlaybackMotion {
+            if settled, lastPaused == false, terminalMount != generation {
+                if let origin = motionOrigin, seconds >= origin, seconds - origin <= 3 {
+                    // Accumulate small clock ticks. A single resume/seek position
+                    // or an unmoving clock must never dismiss a real wait.
+                    if seconds - origin >= 0.08 {
+                        VXProbe.log("aether", "stage=buffer-cleared reason=settled-motion")
+                        publishBuffering(false)
+                        guard ownsMount(generation) else { return }
+                    }
+                } else {
+                    motionOrigin = seconds
+                }
+            } else {
+                motionOrigin = nil
+            }
+        }
         if settled {
             settledProgressPosition = seconds
             if lastPaused == false { trace?.advancing(seconds) }
@@ -212,6 +241,7 @@ final class AetherEngineController: NSObject, PlayerEngine {
     private func emitPause(_ paused: Bool) {
         guard paused != lastPaused else { return }
         lastPaused = paused
+        motionOrigin = nil
         emit(MPVProperty.pause, paused)
     }
 
@@ -267,6 +297,8 @@ final class AetherEngineController: NSObject, PlayerEngine {
         awaitingSeekCompletion = false
         contributionLoad = .init(token: token)
         lastPaused = nil
+        awaitingPlaybackMotion = true
+        motionOrigin = nil
         hasFirstFrame = false
         lastSeekable = nil
         subtitleOverlay.setText(nil)
@@ -379,6 +411,7 @@ final class AetherEngineController: NSObject, PlayerEngine {
         seekRevision &+= 1
         let revision = seekRevision
         awaitingSeekCompletion = true
+        motionOrigin = nil
         let complete: () -> Void = { [weak self] in
             Task { @MainActor [weak self] in
                 // The wrapper settles its @Published mutation on the next actor turn.

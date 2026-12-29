@@ -53,7 +53,10 @@ private enum TrickplayLocalReadCancellationTests {
         let fallback = PreviewHarness(cache: cache, key: "no-cache")
         fallback.localCacheKey = nil
         let controller = AetherEngineController()
-        fallback.show(time: 12)
+        let openTimeline = SeekPreviewWindow(duration: 100, pending: false, protected: [])
+        fallback.schedulePreview(time: 12, in: openTimeline, delay: 0, current: { true }) {
+            fallback.show(time: 12)
+        }
         fallback.showAetherFallback(at: 12, player: controller, current: { true })
         controller.request?(recent)
         expect(fallback.image === recent && fallback.previewState == .ready,
@@ -62,18 +65,20 @@ private enum TrickplayLocalReadCancellationTests {
         // require an unrelated physical load to remain empty until its own image arrives.
         cache.store(image: old, data: oldData, for: "title-600", time: 14)
         fallback.localCacheKey = "viewer-episode-cut-b-600"
-        let restricted = SeekPreviewWindow(duration: 100, pending: false, protected: [], allowsUnseen: false)
+        let restricted = SeekPreviewWindow(duration: 100, pending: false, protected: [13..<17], hasHiddenScenes: true)
         controller.request = nil
         fallback.schedulePreview(time: 14, in: restricted, delay: 0, current: { true }) {
             fallback.show(time: 14)
         }
         fallback.showAetherFallback(at: 14, player: controller, current: { true })
-        expect(controller.request == nil, "spoiler-safe mode cannot request unplayed renderer images")
+        expect(controller.request == nil, "an explicit hidden scene cannot request a renderer image")
         _ = await read(cache, key: "viewer-episode-cut-b-600", time: 14)
         expect(fallback.image == nil, "a same-time tile from another cut must not be used")
         fallback.localCacheKey = nil
         fallback.clear()
-        fallback.show(time: 16)
+        fallback.schedulePreview(time: 16, in: openTimeline, delay: 0, current: { true }) {
+            fallback.show(time: 16)
+        }
         fallback.showAetherFallback(at: 16, player: controller, current: { true })
         fallback.show(time: 17)
         controller.request?(recent)

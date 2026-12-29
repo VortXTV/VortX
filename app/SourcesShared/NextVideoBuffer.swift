@@ -561,6 +561,17 @@ final class NextVideoPreloader {
     private let prepare: Prepare
     private var task: Task<Void, Never>?
     private var attempt: Key?
+    private var holdGeneration: Int?
+    private var reportedHolds = Set<String>()
+
+    private func hold(_ key: Key, _ reason: String) {
+        if holdGeneration != key.generation {
+            holdGeneration = key.generation
+            reportedHolds.removeAll()
+        }
+        guard reportedHolds.insert(reason).inserted else { return }
+        DiagnosticsLog.log("binge", "next video deferred reason=\(reason)")
+    }
     private var ready: Ready?
     private var handoff: (key: Key, ticket: UUID)?
     private var opening: NextVideoInput?
@@ -596,7 +607,11 @@ final class NextVideoPreloader {
             // a second account-backed request for this generation.
             return
         }
-        guard eligible, NextVideoBuffer.inWindow(position: position, duration: duration) else { return }
+        guard NextVideoBuffer.inWindow(position: position, duration: duration) else { return }
+        guard eligible else {
+            if attempt == nil { hold(key, "playback") }
+            return
+        }
         let permitted: Owner = { current() && authorized() }
         if let ready, task == nil {
             let checked = now()
@@ -626,7 +641,10 @@ final class NextVideoPreloader {
             }
             return
         }
-        guard attempt == nil, permitted(), allow() else { return }
+        guard attempt == nil else { return }
+        guard current() else { hold(key, "ownership"); return }
+        guard authorized() else { hold(key, "policy"); return }
+        guard allow() else { hold(key, "selection"); return }
         attempt = key
         DiagnosticsLog.log("binge", "next video loading remainingSeconds=\(Int(duration - position))")
         begin(key, position: position, duration: duration, expectedSize: expectedSize,
