@@ -751,7 +751,7 @@ fun TvApp(
             }
             LaunchedEffect(preloadTaskOwner, app) {
                 app?.networkUse?.state?.collect { use ->
-                    if (use.saving) {
+                    if (!use.online) {
                         preloadTaskOwner.pauseSpeculation(preloadPolicy)
                         launchedPlayerViewModel?.pauseNextVideoRead()
                     }

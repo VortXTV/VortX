@@ -113,7 +113,7 @@ class NextEpisodeArrivalTest {
         slot.invalidate()
     }
 
-    @Test fun aDataSaverChangeOrExitRetiresOutstandingBackgroundAddonsAfterEarlySelection() = runTest {
+    @Test fun losingConnectivityOrExitingRetiresOutstandingBackgroundAddonsAfterEarlySelection() = runTest {
         for (leaving in listOf(false, true)) {
             var stopped = false
             val preparation = Preparation {

@@ -1,6 +1,7 @@
 package com.vortx.android.player
 
 import java.io.File
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -36,9 +37,27 @@ class NextEpisodePreloadHostTest {
         assertTrue(signal in 0 until recheck && recheck < admit)
         for (guard in listOf("if (report) progressTimeline.local(", "!s.isPaused", "s.hasPlaybackReceipt()",
             "!castOwned", "!isLocalSession", "!playerExitRequested", "!sourceSwitchState.isSwitching",
-            "!partyFollower()", "!stillWatchingPrompt", "network?.value?.saving != true")) {
+            "!partyFollower()", "!stillWatchingPrompt", "network?.value?.online == true")) {
             assertTrue(guard, guard in loop.substring(recheck, admit))
         }
+    }
+
+    @Test fun saveDataDoesNotDisarmTheNextEpisodeOrBlockItsSelectedRelease() {
+        for (name in hosts) {
+            val owner = base.resolve(name).readText().substringAfter("LaunchedEffect(preloadTaskOwner, app)")
+                .substringBefore("DisposableEffect(")
+            assertTrue(name, "if (!use.online)" in owner && "pauseSpeculation(preloadPolicy)" in owner)
+            assertFalse(name, ".saving" in owner)
+        }
+        val player = base.resolve("player/PlayerScreen.kt").readText()
+            .substringAfter("// Periodic progress writeback").substringBefore("// Save-on-exit")
+        assertTrue("network.map { it.online }" in player)
+        assertFalse(".saving" in player)
+        val warm = vm.substringAfter("fun canPrepareNextEpisode(").substringBefore("recordPreparedPick(target, ticket")
+        assertFalse("a validated connection can be metered", ".metered" in warm)
+        assertTrue("canRequest" in warm && "nextEpisodeOnline()" in warm.substringAfter("canRequest").substringBefore("})"))
+        assertTrue("nextEpisodeOnline()" in warm.substringAfter("suspend fun warmNextEpisode(")
+            .substringBefore("repo.openSourcePreparation("))
     }
 
     @Test fun selectionValidityIncludesDeepSleep() {

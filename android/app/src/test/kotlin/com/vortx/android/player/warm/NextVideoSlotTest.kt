@@ -121,9 +121,9 @@ class NextVideoSlotTest {
     }
 
     @Test fun childCancellationAbortsThePendingResolverAndNeverFollowsItsRedirect() = cancelRead(false)
-    @Test fun savingDataStopsAnUnclaimedRead() = cancelRead(true)
+    @Test fun goingOfflineStopsAnUnclaimedRead() = cancelRead(true)
 
-    private fun cancelRead(saving: Boolean) = runBlocking {
+    private fun cancelRead(offline: Boolean) = runBlocking {
         val entered = CountDownLatch(1)
         val cancelled = CountDownLatch(1)
         var count = 0
@@ -149,7 +149,7 @@ class NextVideoSlotTest {
         val job = requireNotNull(slot.start(this))
         try {
             assertTrue(entered.await(3, TimeUnit.SECONDS))
-            if (saving) slot.pauseLoading() else job.cancel()
+            if (offline) slot.pauseLoading() else job.cancel()
             assertTrue("the blocked call must be cancelled before completing", cancelled.await(1, TimeUnit.SECONDS))
             job.join()
             assertEquals(1, count)

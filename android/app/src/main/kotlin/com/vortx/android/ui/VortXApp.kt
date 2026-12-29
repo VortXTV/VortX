@@ -1285,7 +1285,7 @@ fun VortXApp(
             val preloadTaskOwner = remember(historyIdentity, advanceVm) { NextEpisodePreloadTaskOwner(preloadScope) { android.os.SystemClock.elapsedRealtime() } }
             LaunchedEffect(preloadTaskOwner, app) {
                 app?.networkUse?.state?.collect { use ->
-                    if (use.saving) {
+                    if (!use.online) {
                         preloadTaskOwner.pauseSpeculation(preloadPolicy)
                         advanceVm?.pauseNextVideoRead()
                     }

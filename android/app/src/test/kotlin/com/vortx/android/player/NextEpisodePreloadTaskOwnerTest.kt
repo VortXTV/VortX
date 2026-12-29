@@ -23,7 +23,7 @@ class NextEpisodePreloadTaskOwnerTest {
     private val target = NextEpisodePreloadPolicy.Target("episode-2", generation = 1L)
 
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
-    @Test fun `saving data cancels only background work and keeps a committed Next`() = kotlinx.coroutines.test.runTest {
+    @Test fun `going offline cancels only background work and keeps a committed Next`() = kotlinx.coroutines.test.runTest {
         for (joined in listOf(false, true)) {
             val owner = NextEpisodePreloadTaskOwner(this) { testScheduler.currentTime }
             val policy = NextEpisodePreloadPolicy()

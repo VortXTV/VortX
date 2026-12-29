@@ -5172,10 +5172,14 @@ class DetailViewModel(
     internal fun pauseNextVideoRead() = preparedEpisodeSlot.pauseVideoRead()
     internal fun stopNextVideo() = preparedEpisodeSlot.stopVideo()
 
+    /** Save Data pauses automatic trailers. An active binge only needs an online connection. */
+    private fun nextEpisodeOnline(): Boolean =
+        (app as? com.vortx.android.VortXApplication)?.networkUse?.state?.value?.online == true
+
     /** A moving playhead can precede the decoded picture and the accepted release. */
     internal fun canPrepareNextEpisode(playing: Playable, episodeId: String): Boolean =
-        type == MediaType.SERIES && liveStation == null && partyAcceptedSource(playing) != null &&
-            automaticChoiceForAdvance(episodeId)?.access?.metered == false
+        type == MediaType.SERIES && liveStation == null && nextEpisodeOnline() &&
+            partyAcceptedSource(playing) != null && automaticChoiceForAdvance(episodeId) != null
 
     /** Only a confirmed player tick can open a selected successor. Browsing and ranking remain local. */
     internal fun preloadNextVideo(playing: Playable, episodeId: String, positionMs: Long, durationMs: Long) {
@@ -5193,11 +5197,11 @@ class DetailViewModel(
         // The request fence changes when this very episode is installed. Keep checking the original
         // viewer and provider access across that transfer without crossing JNI on every video packet.
         val media = prepared.playable
-        val access = automaticAccess()?.takeUnless { it.metered } ?: return
+        val access = automaticAccess() ?: return
         val job = prepared.nextVideo.start(viewModelScope, playing, positionMs, durationMs,
             com.vortx.android.player.MpvEngineFactory.transportUserAgent, finalTransportEnabled(),
             canRequest = {
-                finalTransportEnabled() && access.accepts(automaticAccess()) && prepared.preparation.isCurrent()
+                nextEpisodeOnline() && finalTransportEnabled() && access.accepts(automaticAccess()) && prepared.preparation.isCurrent()
             }) {
             lifetime.isActive && PlaybackOwnerEpoch.isCurrent(epoch) && isRouteAdmissionCurrent() &&
                 ProfileStore.sharedOrNull()?.preparedPlaybackAccess === profile &&
@@ -5213,7 +5217,7 @@ class DetailViewModel(
     private fun admitsPreparedEpisode(prepared: PreparedEpisode, preference: SeriesSourceSticky.Preference?): Boolean {
         val instantOnly = preference?.keepsInstantSource == true
         val selection = automaticChoiceForAdvance(prepared.episodeId) ?: return false
-        return !selection.access.metered && selection.accepts(prepared.source, prepared.preparation.groups) &&
+        return nextEpisodeOnline() && selection.accepts(prepared.source, prepared.preparation.groups) &&
             selection.proof.permits(prepared.playable) && !(instantOnly && prepared.playable.isTorrent) &&
             StreamRanking.admitsBingeSource(prepared.source, preference, instantOnly, allowDebridResolution = true)
     }
@@ -5247,7 +5251,7 @@ class DetailViewModel(
     /** Warms the prepared next episode again in place: never a new preparation, a new resolve or a debrid link. */
     suspend fun rewarmPreparedNextEpisode(episodeId: String): Boolean {
         if (!SourceWarmer.canReadMediaBeforePlay) return false
-        if (type != MediaType.SERIES) return false
+        if (type != MediaType.SERIES || !nextEpisodeOnline()) return false
         currentCoroutineContext().ensureActive()
         if (nextEpisode()?.id != episodeId) return false
         return preparedEpisodeSlot.rewarm(episodeId)
@@ -5262,11 +5266,11 @@ class DetailViewModel(
         // Preparation searches the general registry. A playlist-specific visit stays on the scoped foreground path.
         if (type != MediaType.SERIES || liveStation != null) return false
         currentCoroutineContext().ensureActive()
+        if (!nextEpisodeOnline()) return false
         if (hasPreparedNextEpisode(episodeId)) return true
         val detail = (_meta.value as? UiState.Success)?.data ?: return false
         val target = detail.videos.firstOrNull { it.id == episodeId } ?: return false
         val selection = automaticChoiceForAdvance(target.id) ?: return false
-        if (selection.access.metered) return false
         invalidateWarmNextSource()
         val capture = preparationAuthority(episodeId) ?: return false
         val prefs = playbackSourcePreferences()

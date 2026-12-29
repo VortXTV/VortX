@@ -3563,9 +3563,11 @@ fun PlayerScreen(
             }
             val network = (context.applicationContext as? VortXApplication)?.networkUse?.state
             if (network != null) launch {
-                network.map { it.saving }.distinctUntilChanged().collect { saving ->
-                    if (saving && !sourceSwitchState.isSwitching && !playerExitRequested && engineHolder.get() === engine) {
-                        engine.disarmNextEpisodePrefetch("save data")
+                network.map { it.online }.distinctUntilChanged().collect { online ->
+                    if (online) {
+                        preload?.wake()
+                    } else if (!sourceSwitchState.isSwitching && !playerExitRequested && engineHolder.get() === engine) {
+                        engine.disarmNextEpisodePrefetch("offline")
                     }
                 }
             }
@@ -3590,7 +3592,7 @@ fun PlayerScreen(
                     // A LOCAL session never drives it: warming resolves through the host's detail ViewModel,
                     // which for a download play can belong to an earlier streamed title (AND-DL-01).
                     val castOwned = castManager.state.value.let { it.isConnected && it.owner == castOwner }
-                    if (network?.value?.saving != true && !isLocalSession && !castOwned && !sourceSwitchState.isSwitching && !playerExitRequested &&
+                    if (network?.value?.online == true && !isLocalSession && !castOwned && !sourceSwitchState.isSwitching && !playerExitRequested &&
                         episodeEnd?.watchingCredits != true && !currentPlayable.serverAccessEnded()) {
                         val playingVideo = currentPlayable.takeIf {
                             !s.isBuffering && !s.hasError && !sleepAtEpisodeEnd && !partyFollower() &&
