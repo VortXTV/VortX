@@ -26,10 +26,13 @@ enum VortXAetherState { case idle, loading, playing, paused, seeking, ended, fai
     var loads: [URL] = [], seeks: [Double] = [], exactSeeks: [Bool] = []
     var suspendsLoads = false
     var onLoadStarted: (() -> Void)?
+    var beforeEngineEntry: (() -> Void)?
     var continuations: [URL: CheckedContinuation<Void, Never>] = [:]
     var requestedAudioDelaySeconds = 0.0
     func load(url: URL, headers: [String: String]?, live: Bool, startPosition: Double?, autoplay: Bool,
-              audioDelaySeconds: Double) async throws {
+              audioDelaySeconds: Double, admission: (() -> Bool)? = nil) async throws {
+        beforeEngineEntry?()
+        guard admission?() != false else { throw CancellationError() }
         requestedAudioDelaySeconds = audioDelaySeconds
         loads.append(url)
         if suspendsLoads {
@@ -148,6 +151,13 @@ enum VortXAetherState { case idle, loading, playing, paused, seeking, ended, fai
             flag.allowed = false
             check(await refused.value() == VortXAetherBridgeErrorCode.cancelled.rawValue && fake.loads.isEmpty,
                   "a queued load loses its original admission before reaching the engine")
+            flag.allowed = true
+            fake.beforeEngineEntry = { flag.allowed = false }
+            bridge.authoriseNextLoad? { flag.allowed }
+            let expired = issue(bridge, sourceA)
+            check(await expired.value() == VortXAetherBridgeErrorCode.cancelled.rawValue && fake.loads.isEmpty,
+                  "an engine must get the original admission to recheck after route discovery")
+            fake.beforeEngineEntry = nil
             bridge.authoriseNextLoad? { true }
             let current = issue(bridge, sourceB)
             check(await current.value() == 0 && fake.loads == [sourceB], "replacement uses its own admission")

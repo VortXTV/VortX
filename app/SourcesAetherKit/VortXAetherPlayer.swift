@@ -290,7 +290,7 @@ public final class VortXAetherPlayer {
 
     /// `autoplay` false holds the new session paused at mount; `play()` starts it later.
     public func load(url: URL, headers: [String: String]?, live: Bool, startPosition: Double?, autoplay: Bool = true,
-                     audioDelaySeconds: Double = 0) async throws {
+                     audioDelaySeconds: Double = 0, admission: (() -> Bool)? = nil) async throws {
         observationGeneration &+= 1
         #if os(iOS) || os(tvOS)
         retirePictureInPicture()
@@ -328,6 +328,8 @@ public final class VortXAetherPlayer {
         options.autoplay = autoplay
         options.isLive = live
         if audioDelaySeconds.isFinite { options.audioDelaySeconds = min(2, max(-2, audioDelaySeconds)) }
+        // Auto can suspend for the current route. Recheck the original grant at engine entry.
+        guard !Task.isCancelled, admission?() != false else { throw CancellationError() }
         _ = try await engine.load(url: url, startPosition: startPosition, options: options)
     }
 

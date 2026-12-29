@@ -84,7 +84,8 @@ enum VortXAetherState { case idle, loading, playing, paused, seeking, ended, fai
     var continuations: [URL: CheckedContinuation<Void, Never>] = [:]
     var requestedAudioDelaySeconds = 0.0
     func load(url: URL, headers: [String: String]?, live: Bool, startPosition: Double?, autoplay: Bool,
-              audioDelaySeconds: Double) async throws {
+              audioDelaySeconds: Double, admission: (() -> Bool)? = nil) async throws {
+        guard admission?() != false else { throw CancellationError() }
         requestedAudioDelaySeconds = audioDelaySeconds
         loads.append(url)
         if suspendsLoads {

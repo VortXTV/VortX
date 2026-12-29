@@ -221,6 +221,17 @@ struct Sample: Sendable { let time: Double; let settled: Bool }
         try await open()
         check(engine.lastOptions.objectAudioRendering == .render(.l712) && engine.lastOptions.rendersDTSXObjectAudio,
               "DTS:X-only kits use Auto without requiring the TrueHD decoder")
+        // A private route can expire while speaker discovery is suspended, without a stop.
+        var admitted = true
+        kit.detectAudioLayout = { admitted = false; return .l916 }
+        do {
+            try await kit.load(url: URL(string: "https://example.invalid/expired")!, headers: nil, live: false,
+                               startPosition: nil, admission: { admitted })
+            check(false, "an expired route reached the decoder")
+        } catch is CancellationError {
+            check(!admitted && engine.lastOptions.objectAudioRendering == .render(.l712),
+                  "revocation during speaker detection prevents an engine load")
+        }
         kit.detectAudioLayout = { [weak kit] in kit?.stop(); return .l916 }
         defer { kit.detectAudioLayout = { nil } }
         do {

@@ -183,7 +183,7 @@ public final class VortXAetherBridgePlayer: NSObject, VortXAetherBridging {
             }
             do {
                 try await player.load(url: url, headers: headers, live: live, startPosition: start, autoplay: autoplay,
-                                      audioDelaySeconds: delay?() ?? 0)
+                                      audioDelaySeconds: delay?() ?? 0, admission: admission)
                 completion(Task.isCancelled || generation != loadGeneration || admission?() == false ? Self.error(.cancelled) : nil)
             } catch is CancellationError {
                 completion(Self.error(.cancelled))
