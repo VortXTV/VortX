@@ -172,7 +172,7 @@ object VXTrailerProxy {
         }
         out.write(head.toByteArray(Charsets.UTF_8))
         out.flush()
-        streamWindows(out, upstream, userAgent, start, end, clen)
+        streamWindows(out, upstream, userAgent, start, end, clen, audio = mime == "audio/mp4")
     }
 
     // MARK: - Windowed streaming
@@ -180,11 +180,14 @@ object VXTrailerProxy {
     /// Fetch `[start, end]` from googlevideo one <=1 MiB `&range=` window at a time, writing each to the client
     /// before requesting the next (backpressure keeps memory bounded to a single window). Advances by the bytes
     /// ACTUALLY delivered so a short upstream read cannot skip bytes and truncate the fixed-length 206.
-    private fun streamWindows(out: OutputStream, upstream: String, userAgent: String, start: Long, end: Long, length: Long) {
+    private fun streamWindows(
+        out: OutputStream, upstream: String, userAgent: String, start: Long, end: Long, length: Long, audio: Boolean,
+    ) {
         var pos = start
+        var previous: TrailerWindowReader.Window? = null
         while (pos <= end) {
-            val stop = pos + minOf(end - pos, TrailerWindowReader.WINDOW_SIZE - 1L)
-            pos = windows.transfer(upstream, pos, stop, length, out) { next ->
+            val stop = pos + minOf(end - pos, TrailerWindowReader.requestSize(audio, previous) - 1L)
+            previous = windows.transfer(upstream, pos, stop, length, out) { next ->
                 val windowUrl = appendRange(upstream, next, stop)
                 (URL(windowUrl).openConnection() as HttpURLConnection).apply {
                     requestMethod = "GET"
@@ -192,6 +195,7 @@ object VXTrailerProxy {
                     if (userAgent.isNotEmpty()) setRequestProperty("User-Agent", userAgent)
                 }
             } ?: return
+            pos = previous.next
         }
     }
 

@@ -18,6 +18,7 @@ class TrailerWindowReaderTest {
         private val onRead: (Int) -> Unit = {},
     ) : HttpURLConnection(URL("https://synthetic.invalid")) {
         var reads = 0
+        var eofChecked = false
         var closed = false
         override fun connect() = Unit
         override fun usingProxy() = false
@@ -36,7 +37,7 @@ class TrailerWindowReaderTest {
                         onRead(reads)
                     }
                 }
-            override fun read(): Int = super.read().also { if (it >= 0) reads++ }
+            override fun read(): Int = super.read().also { if (it >= 0) reads++ else eofChecked = true }
         }
     }
 
@@ -44,7 +45,7 @@ class TrailerWindowReaderTest {
         track: String, start: Long, stop: Long, length: Long, open: (Long) -> HttpURLConnection,
     ): ByteArray? {
         val out = ByteArrayOutputStream()
-        val next = transfer(track, start, stop, length, out, open)
+        val next = transfer(track, start, stop, length, out, open)?.next
         if (next == null) {
             assertEquals(0, out.size())
             return null
@@ -66,10 +67,68 @@ class TrailerWindowReaderTest {
         }
         val reader = TrailerWindowReader(nowMs = { ms }) { fail("no retry for a flowing track") }
         val length = data.size.toLong()
-        assertEquals(length, reader.transfer("audio", 0, length - 1, length, out) { response })
+        assertEquals(length, reader.transfer("audio", 0, length - 1, length, out) { response }?.next)
         assertTrue(firstFlush!! in 1..500L)
         assertTrue(ms > 20_000L && response.closed)
         assertArrayEquals(data, out.toByteArray())
+    }
+
+    @Test fun slowUnframedAudioKeepsItsIdleBudgetAndDrainsInBlocksOnlyAfterExactEof() {
+        val data = ByteArray(TrailerWindowReader.WINDOW_SIZE) { (it % 239).toByte() }
+        var ms = 0L
+        val response = Response(200, data, declared = null, readSize = 1231) { ms = it * 1000L / 48_000 }
+        val out = object : ByteArrayOutputStream() {
+            override fun write(b: ByteArray, off: Int, len: Int) {
+                assertTrue(response.eofChecked)
+                assertTrue(len in 1..16_384)
+                super.write(b, off, len)
+            }
+        }
+        val reader = TrailerWindowReader(nowMs = { ms }) { fail("no retry for a flowing track") }
+        val length = data.size.toLong()
+        assertEquals(length, reader.transfer("audio", 0, length - 1, length, out) { response }?.next)
+        assertTrue(ms > 20_000L && response.closed)
+        assertArrayEquals(data, out.toByteArray())
+    }
+
+    @Test fun cancellationStopsDrainingTheValidatedUnframedBody() {
+        val response = Response(200, ByteArray(55_000), declared = null, readSize = 1711)
+        val reader = TrailerWindowReader { fail("do not retry a cancelled transfer") }
+        val out = object : ByteArrayOutputStream() {
+            override fun flush() = Thread.currentThread().interrupt()
+        }
+        try {
+            assertNull(reader.transfer("audio", 0, 54_999, 55_000, out) { response })
+            assertTrue(response.eofChecked && response.closed)
+            assertEquals(16_384, out.size())
+        } finally {
+            Thread.interrupted()
+        }
+    }
+
+    @Test fun audioWindowsFitTheWatchdogAndOnlyUnframedAudioKeepsTheSmallerLimit() {
+        for (framed in listOf(false, true)) {
+            val reader = TrailerWindowReader { fail("a successful response cannot retry") }
+            val out = ByteArrayOutputStream()
+            val length = TrailerWindowReader.WINDOW_SIZE.toLong()
+            var previous: TrailerWindowReader.Window? = null
+            var pos = 0L
+            var requests = 0
+            while (pos < length) {
+                assertEquals(1_048_576, TrailerWindowReader.requestSize(false, previous))
+                val limit = TrailerWindowReader.requestSize(true, previous)
+                val count = minOf(limit, (length - pos).toInt())
+                if (!framed || requests == 0) assertTrue(count * 1000L / 48_000 < 6_000)
+                previous = reader.transfer("audio", pos, pos + count - 1, length, out) { offset ->
+                    requests++
+                    assertEquals(pos, offset)
+                    Response(200, ByteArray(count), declared = if (framed) count.toLong() else null, readSize = 1133)
+                } ?: error("incomplete response")
+                pos = previous.next
+            }
+            assertEquals(if (framed) 2 else 6, requests)
+            assertEquals(length, out.size().toLong())
+        }
     }
 
     @Test fun aBrokenUpstreamRetriesOnlyTheUncommittedSuffix() {
@@ -79,7 +138,7 @@ class TrailerWindowReaderTest {
         val out = ByteArrayOutputStream()
         val offsets = mutableListOf<Long>()
         val reader = TrailerWindowReader { }
-        val next = reader.transfer("track", start, length - 1, length, out) { offset ->
+        val result = reader.transfer("track", start, length - 1, length, out) { offset ->
             offsets.add(offset)
             val from = (offset - start).toInt()
             assertEquals(out.size(), from)
@@ -93,7 +152,7 @@ class TrailerWindowReaderTest {
             }
         }
         assertEquals(listOf(start, start + 16_384, start + 32_768), offsets)
-        assertEquals(length, next)
+        assertEquals(length, result?.next)
         assertArrayEquals(data, out.toByteArray())
     }
 
