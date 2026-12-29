@@ -1167,10 +1167,18 @@ fun PlayerScreen(
     // Held outside the effect so the watchdog / trickplay samplers below can read the settle window;
     // same atomic-holder pattern as engineHolder (no recomposition on AFR state).
     val afrHolder = remember { AtomicReference<AfrController?>(null) }
-    DisposableEffect(engine, hostActivity) {
+    DisposableEffect(engine, hostActivity, playbackSessionKey, isTvPlayer) {
         val activity = hostActivity
         val controller = if (activity != null && MatchFrameRateSetting.isEnabled(context)) {
-            AfrController(activity).also { it.start(engine) }
+            val afr = if (isTvPlayer && !currentPlayable.isLive) {
+                val load = engine.state.value.seekLoad
+                AfrController(activity, playbackIntent) {
+                    engineHolder.get() === engine && playbackIntent.isBound(engine) &&
+                        engine.state.value.seekLoad == load && sourceSwitchState.sessionKey == playbackSessionKey &&
+                        !playerExitRequested && originalPlaybackOwner?.isActive == true
+                }
+            } else AfrController(activity)
+            afr.also { it.start(engine) }
         } else {
             null
         }
@@ -1266,7 +1274,7 @@ fun PlayerScreen(
         partyPublisher.get()?.invoke(if (playing) "play" else "pause", engine.state.value.positionMs)
     }
     fun userTogglePlayback() {
-        userSetPlaying(engine.state.value.isPaused || !playbackIntent.snapshot().shouldPlay)
+        userSetPlaying(playbackIntent.snapshot().playOnToggle(engine.state.value.isPaused))
     }
 
     fun setPlayerSpeed(value: Float) {

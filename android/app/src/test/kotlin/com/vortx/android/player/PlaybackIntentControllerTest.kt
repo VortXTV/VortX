@@ -12,6 +12,96 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PlaybackIntentControllerTest {
+    @Test fun tvModeConfirmationPausesOnceAndRestoresWithoutRewindingTheResumedFile() {
+        val subject = PlaybackIntentController()
+        val decoder = RecordingEngine()
+        decoder.state.value = PlayerState(positionMs = 193_250L, seekLoad = 7)
+        subject.bind(decoder)
+        val switch = TvDisplaySwitch(subject, decoder, displayId = 2, targetModeId = 5)
+        assertFalse(switch.observe(2, 1))
+        assertFalse(switch.observe(3, 5))
+        assertEquals(listOf("play"), decoder.actions)
+        assertTrue(switch.observe(2, 5))
+        assertTrue(switch.observe(2, 5))
+        assertEquals(listOf("play", "pause"), decoder.actions)
+        assertFalse(subject.snapshot().shouldPlay)
+        switch.finish(resume = true)
+        switch.finish(resume = true)
+        assertEquals(listOf("play", "pause", "play"), decoder.actions)
+        assertEquals(null, decoder.requested)
+        assertEquals(193_250L, decoder.state.value.positionMs)
+        assertEquals(0L, subject.snapshot().viewerIntentRevision)
+    }
+
+    @Test fun displayHoldNeverOverridesManualPauseOrIndependentBlockers() {
+        for (reason in listOf("already paused", "toggle", "background", "focus", "terminal", "failed", "cancel")) {
+            val subject = PlaybackIntentController()
+            val decoder = RecordingEngine()
+            subject.bind(decoder)
+            if (reason == "already paused") subject.userPause()
+            val switch = TvDisplaySwitch(subject, decoder, 2, 5)
+            switch.observe(2, 5)
+            when (reason) {
+                "toggle" -> {
+                    assertFalse(subject.snapshot().playOnToggle(currentlyPaused = true))
+                    subject.userToggle(currentlyPaused = true)
+                }
+                "background" -> subject.setBlocked(PlaybackBlocker.BACKGROUND, true)
+                "focus" -> subject.setBlocked(PlaybackBlocker.AUDIO_FOCUS, true)
+                "terminal" -> subject.setSourceTerminal(true)
+                "failed" -> decoder.state.value = decoder.state.value.copy(hasError = true)
+            }
+            switch.finish(resume = reason != "cancel")
+            assertEquals(reason, 1, decoder.actions.count { it == "play" })
+            assertFalse(reason, PlaybackBlocker.DISPLAY_CHANGE in subject.snapshot().blockers)
+            if (reason == "toggle") {
+                assertFalse(subject.snapshot().userWantsPlay)
+                assertTrue(subject.snapshot().playOnToggle(currentlyPaused = true))
+            }
+        }
+    }
+
+    @Test fun aCancelledRequestAndAnIndependentlyPausedEngineNeverIssueTransportCommands() {
+        val subject = PlaybackIntentController()
+        val decoder = RecordingEngine()
+        subject.bind(decoder)
+        val cancelled = TvDisplaySwitch(subject, decoder, 2, 5)
+        cancelled.finish(resume = false)
+        assertFalse(cancelled.observe(2, 5))
+        decoder.state.value = decoder.state.value.copy(isPaused = true)
+        val confirmed = TvDisplaySwitch(subject, decoder, 2, 5)
+        confirmed.observe(2, 5)
+        confirmed.finish(resume = true)
+        assertEquals(listOf("play"), decoder.actions)
+    }
+
+    @Test fun retiringAFileCancelsDisplayWorkWithoutTouchingItsSuccessor() {
+        val subject = PlaybackIntentController()
+        val original = RecordingEngine()
+        subject.bind(original)
+        val first = TvDisplaySwitch(subject, original, 2, 5)
+        first.observe(2, 5)
+        subject.unbind(original)
+        assertTrue(subject.snapshot().shouldPlay)
+        assertEquals(listOf("play", "pause"), original.actions)
+        val next = RecordingEngine()
+        subject.bind(next)
+        val second = TvDisplaySwitch(subject, next, 2, 5)
+        second.observe(2, 5)
+        first.finish(resume = true)
+        assertFalse(subject.snapshot().shouldPlay)
+        assertEquals(listOf("play", "pause"), next.actions)
+        next.state.value = next.state.value.copy(seekLoad = 1L)
+        second.finish(resume = true)
+        assertTrue(subject.snapshot().shouldPlay)
+        assertEquals(listOf("play", "pause"), next.actions)
+        val pending = TvDisplaySwitch(subject, next, 2, 5)
+        next.state.value = next.state.value.copy(seekLoad = 2L)
+        pending.observe(2, 5)
+        pending.finish(resume = true)
+        assertEquals(listOf("play", "pause"), next.actions)
+    }
+
     @Test fun externalPauseChangesAfterLocalPlayAndPauseButNotAfterFocusOrLifecycle() {
         val subject = PlaybackIntentController()
         val decoder = RecordingEngine()
