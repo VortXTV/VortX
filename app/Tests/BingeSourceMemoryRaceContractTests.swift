@@ -938,6 +938,10 @@ enum BingeSourceMemoryRaceContractTests {
             stickyAudioLanguage: "en", stickyResolution: 2160, installation: token)
         for (query, accepted) in [("s=1&e=2", true), ("season=01&episode=02", true),
                                   ("s=1&e=3", false), ("season=0&episode=2", false),
+                                  ("s=1&e=2&filename=Show.S01E03.mkv", false),
+                                  ("name=Show.S01E02.mkv&file=Show.S01E03.mkv", false),
+                                  ("path=Show%2FS02E02.mkv", false), ("name=Show.S01E03.mkv", false),
+                                  ("file=Show.S01E02.mkv", true), ("s=opaque&e=4102444800", true),
                                   ("s=1&season=1&e=2", false), ("season=1&e=2&episode=2", false),
                                   ("s=1&e=2&token=opaque", false), ("s=1&e=2&expire=1", false),
                                   ("s=1&e=2&exp=4102444800&sig=x", true), ("s=1&e=2&redirect=other", false)] {

@@ -170,8 +170,7 @@ struct WatchedRelease: Sendable {
               pick.installation == installation,
               pick.bingeGroup == release, !pick.torrent, pick.infoHash == nil, pick.debridService == nil,
               let url = URL(string: pick.url), WatchedRelease.admitsDirectURL(url),
-              let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
-              EpisodePlaybackIdentity.DeliveryQuery(components.queryItems ?? []).matches(season: pick.season, episode: pick.episode),
+              AppleCWCard.permitsMediaLocation(url, season: pick.season, episode: pick.episode),
               let text = pick.qualityText, let label = StreamRanking.knownResolution(text),
               (label == 4000 ? 2160 : label) >= floor else { return false }
         if let file = pick.fileEvidence {
@@ -203,9 +202,11 @@ struct WatchedRelease: Sendable {
         }
         if let name = stream.name, !validLabel(name) { return false }
         if let raw = stream.url, let url = URL(string: raw) {
-            guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
-                  EpisodePlaybackIdentity.DeliveryQuery(components.queryItems ?? []).matches(season: season, episode: episode),
-                  validLabel(url.lastPathComponent) else { return false }
+            // Numeric URL handles need no corroboration. Only consult the separate
+            // filename if the path or an explicit member uses dual numbering.
+            guard AppleCWCard.permitsMediaLocation(url, season: season, episode: episode)
+                || (filename != nil && AppleCWCard.permitsMediaLocation(
+                    url, season: season, episode: episode, filename: filename)) else { return false }
         }
         guard let description = stream.description else { return true }
         // A slash between audio languages is not a directory boundary. Strip only a
