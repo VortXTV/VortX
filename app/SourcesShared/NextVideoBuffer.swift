@@ -111,6 +111,8 @@ final class NextVideoPreloader {
     struct Key { let episode: String; let generation: Int; let source: URL }
     struct Ready {}
     init(maxAge: TimeInterval) {}
+    func sourceExpiry(_ source: URL) -> Date? { nil }
+    func canUseSource(_ source: URL) -> Bool { true }
     func update(_ key: Key, position: Double, duration: Double, eligible: Bool, expectedSize: Int64?,
                 authorized: () -> Bool, allow: () -> Bool, current: () -> Bool) {}
     func take(_ key: Key?) -> Ready? { nil }
@@ -552,7 +554,7 @@ final class NextVideoPreloader {
 
         // An uncached read or initial seek still needs the signed URL after the switch.
         // A fully buffered file has no delivery deadline.
-        private let margin: TimeInterval = 120
+        private let margin = PreparedEpisodeAttemptPolicy.initialReadMargin
 
         fileprivate func canContinue(at now: Date) -> Bool {
             video.deliveryLifetime(from: now).map { $0 > margin } ?? true
@@ -562,8 +564,8 @@ final class NextVideoPreloader {
         fileprivate func renewWithin(at now: Date, remaining: TimeInterval) -> TimeInterval? {
             guard !renewed, video.canRenew(from: key.source),
                   let lifetime = video.deliveryLifetime(from: issued), lifetime > margin,
-                  let left = video.deliveryLifetime(from: now), left <= remaining + margin + 8 else { return nil }
-            return min(90, max(5, lifetime - margin - 8))
+                  let left = video.deliveryLifetime(from: now), left <= remaining + PreparedEpisodeAttemptPolicy.handoffMargin else { return nil }
+            return min(90, max(5, lifetime - PreparedEpisodeAttemptPolicy.handoffMargin))
         }
     }
 
@@ -587,7 +589,23 @@ final class NextVideoPreloader {
     private var handoff: (key: Key, ticket: UUID)?
     private var opening: NextVideoInput?
     private var active: URL?
+    private var deadline: (source: URL, expires: Date?)?
     var busy: Bool { task != nil }
+
+    // At most one signed date parse per selection, even on a four-Hz playback clock.
+    func sourceExpiry(_ source: URL) -> Date? {
+        if deadline?.source != source { deadline = (source, VideoDelivery.expiry(source)) }
+        // An add-on can use e=2 for an episode number. Only a plausible Unix timestamp
+        // can discard a ranked selection. Delivery validation stays stricter.
+        guard let expires = deadline?.expires, expires.timeIntervalSince1970 >= 1_000_000_000 else { return nil }
+        return expires
+    }
+
+    func canUseSource(_ source: URL) -> Bool {
+        guard let expires = sourceExpiry(source), expires <= now() else { return true }
+        // A complete file or still-valid redirected delivery no longer needs the origin.
+        return ready.map { $0.key.source == source && fresh($0) } ?? false
+    }
 
     init(maxAge: TimeInterval = 600, now: @escaping () -> Date = Date.init, prepare: @escaping Prepare = { source, size, current in
         try await CommunityStreamGateway.shared.start()
@@ -655,6 +673,11 @@ final class NextVideoPreloader {
         guard attempt == nil else { return }
         guard current() else { hold(key, "ownership"); return }
         guard authorized() else { hold(key, "policy"); return }
+        if let expires = sourceExpiry(key.source),
+           expires.timeIntervalSince(now()) <= duration - position + PreparedEpisodeAttemptPolicy.handoffMargin {
+            hold(key, "expiry")
+            return
+        }
         guard allow() else { hold(key, "selection"); return }
         attempt = key
         DiagnosticsLog.log("binge", "next video loading remainingSeconds=\(Int(duration - position))")
@@ -717,6 +740,7 @@ final class NextVideoPreloader {
     }
 
     func invalidate() {
+        deadline = nil
         handoff = nil
         pauseSpeculation()
         ready = nil

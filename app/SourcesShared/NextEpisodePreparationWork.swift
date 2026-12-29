@@ -287,7 +287,7 @@ enum NextEpisodePreparationBudget {
 /// new window. This clock never grants work or consumes the retry budget.
 @MainActor
 final class NextEpisodePreparationClock {
-    enum Block: String { case committed, saving, suppressed, inventory, registry, release, successor, provider, ownership, timeout, selection, buffer }
+    enum Block: String { case committed, offline, suppressed, inventory, registry, release, successor, provider, ownership, timeout, selection, buffer }
     private var generation: Int?
     private var nextPoll: TimeInterval = 0
     private var window = 0

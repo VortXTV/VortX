@@ -268,6 +268,7 @@ struct PreparedEpisodeAttemptPolicy: Equatable {
     private(set) var activeAttempt: Attempt?
     private(set) var regularAttempts = 0
     private(set) var nearCreditsAttempted = false
+    private var renewedSignedLink = false
     private(set) var nextRetryAt: TimeInterval?
     private(set) var ready = false
     /// Policy-clock time the retained value became ready (uptime, the same clock as `now`).
@@ -327,11 +328,28 @@ struct PreparedEpisodeAttemptPolicy: Equatable {
         return age >= 0 && age <= preparedValueMaxAge
     }
 
+    // A signed link needs to survive both the countdown and the first uncached reads.
+    static let initialReadMargin: TimeInterval = 120
+    static let handoffMargin = initialReadMargin + 8
+
     /// Keep the existing age limit. Reserve time for the countdown and source admission as well as playback.
     static func needsNewSelection(preparedAt: Date?, now: Date, position: Double, duration: Double) -> Bool {
         guard NextEpisodePreparationBudget.inVideoWindow(position: position, duration: duration) else { return false }
         guard preparedValueIsFresh(preparedAt: preparedAt, now: now), let preparedAt else { return true }
         return now.timeIntervalSince(preparedAt) + (duration - position) + 15 >= preparedValueMaxAge
+    }
+
+    /// A fresh selection from the six-minute age check can itself have a shorter lifetime.
+    static func needsSignedRenewal(preparedAt: Date?, now: Date, position: Double, duration: Double,
+                                   sourceExpiry: @autoclosure () -> Date?) -> Bool {
+        guard NextEpisodePreparationBudget.inVideoWindow(position: position, duration: duration),
+              let preparedAt, let sourceExpiry = sourceExpiry() else { return false }
+        let remaining = duration - position
+        guard sourceExpiry.timeIntervalSince(now) <= remaining + handoffMargin else { return false }
+        // Reserve the final attempt until a link of the observed lifetime can last through the
+        // switch. For very short lifetimes leave the normal add-on lookup time before the end.
+        let lifetime = sourceExpiry.timeIntervalSince(preparedAt)
+        return remaining <= max(NextEpisodePreparationBudget.attemptTimeout, lifetime - handoffMargin)
     }
 
     static func shouldRearmAfterSourceSwitch(
@@ -359,14 +377,18 @@ struct PreparedEpisodeAttemptPolicy: Equatable {
         advanceInFlightTo: String? = nil,
         retainedIsRawTorrent: Bool = false,
         retainedRefreshesTransport: Bool = false,
-        replaceForAdvance: Bool = false
+        replaceForAdvance: Bool = false,
+        renewSignedLink: Bool = false
     ) -> Attempt? {
         guard advanceInFlightTo == nil else { return nil }
         if targetEpisodeID != requestedTarget { reset(for: requestedTarget) }
         guard activeAttempt == nil,
               Self.isCommitted(position: position, duration: duration) else { return nil }
-        if ready && replaceForAdvance && !nearCreditsAttempted &&
+        let replaceAgedValue = replaceForAdvance && (!nearCreditsAttempted || refreshDue)
+        let replaceSignedLink = renewSignedLink && !renewedSignedLink
+        if ready && (replaceAgedValue || replaceSignedLink) &&
             NextEpisodePreparationBudget.inVideoWindow(position: position, duration: duration) {
+            if replaceSignedLink { renewedSignedLink = true }
             // A fresh selection must pass all of the original release and owner checks. Re-warming
             // the old URL could produce usable bytes for a selection the advance is about to discard.
             retainedValueDied()
@@ -381,7 +403,17 @@ struct PreparedEpisodeAttemptPolicy: Equatable {
         }
 
         if regularAttempts < Self.maxRegularAttempts {
-            if let nextRetryAt, now < nextRetryAt { return nil }
+            if let nextRetryAt, now < nextRetryAt {
+                // A late resume can leave less time than the ordinary backoff plus resolution.
+                // Spend the one remaining credits attempt now and close the regular budget.
+                guard !nearCreditsAttempted, duration > position, Self.isNearCredits(position: position, duration: duration),
+                      duration - position <= nextRetryAt - now + NextEpisodePreparationBudget.minimumResolutionBudget
+                else { return nil }
+                regularAttempts = Self.maxRegularAttempts
+                nearCreditsAttempted = true
+                self.nextRetryAt = nil
+                return launch(target: requestedTarget, nearCredits: true, refresh: false, now: now)
+            }
             regularAttempts += 1
             self.nextRetryAt = nil
             return launch(target: requestedTarget, nearCredits: false, refresh: false, now: now)
@@ -537,6 +569,7 @@ struct PreparedEpisodeAttemptPolicy: Equatable {
         activeAttempt = nil
         regularAttempts = 0
         nearCreditsAttempted = false
+        renewedSignedLink = false
         nextRetryAt = nil
         ready = false
         readyAt = nil

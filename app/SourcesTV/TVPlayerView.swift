@@ -1726,9 +1726,6 @@ struct TVPlayerView: View {
             .receive(on: DispatchQueue.main)) { _ in
             refreshAutoSkipSettings()
         }
-        .onReceive(ConnectivityMonitor.shared.$networkUse.map(\.saving).removeDuplicates()) { saving in
-            if saving { pauseNetworkPrefetch() }
-        }
         .onReceive(PlaybackTitleQueue.shared.$change) { _ in
             guard showOptions else { return }
             if panelKind == .queue || panelKind == .queueItem || panelKind == .playerSettings {
@@ -15792,6 +15789,7 @@ struct TVPlayerView: View {
         if let pre = preloaded, pre.episodeID == v.id, preloaded?.choice == choice,
            PreparedEpisodeAttemptPolicy.preparedValueIsFresh(preparedAt: pre.preparedAt, now: Date()),
            pre.generation == preloadGeneration, preloadedSourceOwner?.isCurrent == true,
+           nextVideo.canUseSource(pre.url),
            preloadedSourceOwner?.watchedRelease(choice)?.admitsPrepared(pre.stream, url: pre.url, base: pre.addonBase) == true,
            !pre.isRawTorrent || (choice?.keepsInstantSource != true && pre.torrentWarmed
                 && preloadTorrentLease?.target == NextEpisodePreloadPolicy.Target(episodeID: v.id, generation: pre.generation)
@@ -16400,10 +16398,6 @@ struct TVPlayerView: View {
         let bingeStreamCount: Int
     }
 
-    /// Kick off one owned preload attempt. The pure policy turns the four-Hz player clock into at most three
-    /// ordinary attempts plus one last credits attempt, so failure never becomes a fetch storm.
-    /// A second, independent clock covers a missed engine tick after seeking or changing players.
-    /// Both callers re-read the current playhead and use the same in-flight job and retry budget.
     // The accepted file can publish its tracks before the decoder knows its frame size.
     // Reconcile just the missing evidence. Never replay history, manual picks or track selection.
     private func refreshIncompleteWatchedClass() {
@@ -16444,8 +16438,10 @@ struct TVPlayerView: View {
         DiagnosticsLog.log("binge", "next prepare deferred reason=\(block.rawValue)")
     }
 
+    /// Both clocks share one source lookup and its bounded retries. An accepted value can
+    /// age out after a pause, and a signed link can be renewed once before the handoff.
     private func preloadNextIfNeeded() {
-        guard !ConnectivityMonitor.shared.networkUse.saving else { reportPreparationHold(.saving); return }
+        guard !ConnectivityMonitor.shared.isOffline else { reportPreparationHold(.offline); return }
         guard !upNextSuppressed, !episodeSourceUnavailable else { reportPreparationHold(.suppressed); return }
         guard nextSourceJoin?.isWaiting != true else { return }
         guard downloadedPlayback == nil else { return }
@@ -16460,16 +16456,21 @@ struct TVPlayerView: View {
             invalidateNextEpisodePreparation(reason: "next episode changed")
             preloadTarget = .init(episodeID: next.id, generation: preloadGeneration)
         }
-        // A value older than thirty minutes (a long pause, a sleeping box) is dropped here and prepared again
-        // once in the final six minutes. Its Up next pick stays: a debrid pick can still be re-minted at the press.
-        if let held = preloaded, held.episodeID == next.id, held.generation == preloadTarget.generation,
-           (!PreparedEpisodeAttemptPolicy.preparedValueIsFresh(preparedAt: held.preparedAt, now: Date())
+        // Keep the Up next pick so a debrid link can still be re-minted at the press.
+        if let held = preloaded, held.episodeID == next.id, held.generation == preloadTarget.generation {
+            let clock = Date()
+            let stale = !PreparedEpisodeAttemptPolicy.preparedValueIsFresh(preparedAt: held.preparedAt, now: clock)
                 || PreparedEpisodeAttemptPolicy.needsNewSelection(
-                    preparedAt: held.preparedAt, now: Date(), position: currentTime, duration: duration)),
-           preloadPolicy.preparedValueExpired(for: preloadTarget) {
-            let age = Int(Date().timeIntervalSince(held.preparedAt))
-            DiagnosticsLog.log("binge", "next prepare stale target=\(VXProbeRedaction.identityToken(next.id)) age=\(age)s; preparing again in the final six minutes")
-            discardPreparedEpisode(held, reason: "prepared value expires before advance", keepPersistedPick: true)
+                    preparedAt: held.preparedAt, now: clock, position: currentTime, duration: duration)
+            let renewSignedLink = !stale && !held.isRawTorrent && PreparedEpisodeAttemptPolicy.needsSignedRenewal(
+                preparedAt: held.preparedAt, now: clock, position: currentTime, duration: duration,
+                sourceExpiry: nextVideo.sourceExpiry(held.url))
+            if stale || renewSignedLink,
+               preloadPolicy.preparedValueExpired(for: preloadTarget, renewSignedLink: renewSignedLink) {
+                let age = Int(clock.timeIntervalSince(held.preparedAt))
+                DiagnosticsLog.log("binge", "next prepare stale target=\(VXProbeRedaction.identityToken(next.id)) age=\(age)s; preparing again in the final six minutes")
+                discardPreparedEpisode(held, reason: "prepared value expires before advance", keepPersistedPick: true)
+            }
         }
         var evaluated = preloadPolicy
         guard let attempt = evaluated.evaluate(
@@ -16906,7 +16907,7 @@ struct TVPlayerView: View {
     /// cold start there is what used to cost 30 to 60 seconds. Torrents start
     /// their peer search at the same moment.
     private func warmNextIfReady() {
-        guard !ConnectivityMonitor.shared.networkUse.saving else { return }
+        guard !ConnectivityMonitor.shared.isOffline else { return }
         guard privatePlayback == nil else { return }
         guard NextEpisodePreloadPolicy.isTransportWarmEligible(
             position: currentTime,
@@ -17130,7 +17131,7 @@ struct TVPlayerView: View {
     /// advance opens it. Once inside the near-credits window, read the held pick's head again and a bounded
     /// tail. The head must still meet the measured rate. A failed optional tail never discards the pick.
     private func keepPreparedTorrentWarmIfDue() {
-        guard !ConnectivityMonitor.shared.networkUse.saving else { return }
+        guard !ConnectivityMonitor.shared.isOffline else { return }
         guard let pre = preloaded, pre.selection.speculativeURL == pre.url,
               automaticEpisodeRoute.target == pre.episodeID, PreparedTorrentAdmissionPolicy.keepsWarmNow(
                 warmedRawTorrent: pre.torrentWarmed,
@@ -17196,35 +17197,8 @@ struct TVPlayerView: View {
         }
     }
 
-    private func pauseNetworkPrefetch() {
-        scrubThumbnails.retireHostedPreview()
-        // A viewer pressing Next may already own this lookup or buffered transport.
-        if let flight = nextSourceJoin, flight.isWaiting {
-            flight.afterWaiting { [weak flight] in
-                guard let flight, nextSourceJoin === flight, ConnectivityMonitor.shared.networkUse.saving else { return }
-                pauseNetworkPrefetch()
-            }
-            return
-        }
-        guard !leftPlayback, !switchingEpisode, pendingAdvance == nil else { return }
-        nextVideo.pauseSpeculation()
-        if let owner = committedLoadToken {
-            (coordinator.player as? MPVMetalViewController)?.disarmBingePrefetch(owner: owner, reason: "save data")
-        }
-        warmNextTask?.cancel()
-        warmNextTask = nil
-        transportRefreshTask?.cancel()
-        if let attempt = preloadPolicy.activeAttempt {
-            preloadTask?.cancel()
-            preloadTask = nil
-            nextSourceJoin?.cancel()
-            nextSourceJoin = nil
-            _ = preloadPolicy.complete(attempt, success: false, now: ProcessInfo.processInfo.systemUptime)
-        }
-    }
-
     private func updateNextVideo(position: Double, accepted: Bool) {
-        guard !ConnectivityMonitor.shared.networkUse.saving else { return }
+        guard !ConnectivityMonitor.shared.isOffline else { return }
         guard let held = preloaded, held.generation == preloadGeneration,
               let owner = preloadedSourceOwner,
               preloadPolicy.isReady(for: .init(episodeID: held.episodeID, generation: held.generation)),
@@ -17269,7 +17243,7 @@ struct TVPlayerView: View {
     /// tick whose end would hand off to playNext, once the near-credits refresh can no longer move its URL.
     /// Baked off on Apple TV; the remote switch turns it on.
     private func armBingePrefetchIfEligible(position: Double) {
-        guard !ConnectivityMonitor.shared.networkUse.saving else { return }
+        guard !ConnectivityMonitor.shared.isOffline else { return }
         guard episodeEndAutoplay else { return }
         guard let mpv = coordinator.player as? MPVMetalViewController, mpv.bingePrefetchCanArm,
               BingePrefetchConfig.isEnabled(platform: .current, feature: { RemoteConfig.snapshot.isFeatureOn($0, default: $1) }),
@@ -17325,7 +17299,7 @@ struct TVPlayerView: View {
     /// to libmpv is minutes old (`PreparedTransportPolicy`). Skipped while the switch is off, for headered or
     /// local links and raw torrents, and when the last warm or capture is under two minutes old.
     private func refreshPreparedTransportIfDue() {
-        guard !ConnectivityMonitor.shared.networkUse.saving else { return }
+        guard !ConnectivityMonitor.shared.isOffline else { return }
         guard let pre = preloaded, !pre.transportRefreshed, warmedID == pre.episodeID,
               automaticEpisodeRoute.target == pre.episodeID,
               pre.selection.speculativeURL == pre.url,

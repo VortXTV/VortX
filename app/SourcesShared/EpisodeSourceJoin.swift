@@ -11,7 +11,6 @@ import Foundation
     private var isCurrent: (@MainActor () -> Bool)?
     private var resume: (@MainActor () -> Void)?
     private var wake: Task<Void, Never>?
-    private var deferredPause: (@MainActor () -> Void)?
     private var finished = false
     var isWaiting: Bool { resume != nil }
 
@@ -60,19 +59,11 @@ import Foundation
         }
     }
 
-    /// A data limit can arrive after Play Next claimed the source. Let that press go
-    /// first, then recheck whether its exact lookup is still speculative.
-    func afterWaiting(_ pause: @escaping @MainActor () -> Void) {
-        if isWaiting { deferredPause = pause }
-    }
-
     private func deliver() {
         let advance = isCurrent?() == true ? resume : nil
-        let pause = deferredPause
         wake = nil
         cancel()
         advance?()
-        pause?()
     }
 
     /// Supersede the queued press without discarding a usable preparation.
@@ -85,9 +76,6 @@ import Foundation
         wake = nil
         resume = nil
         if finished { isCurrent = nil }
-        let pause = deferredPause
-        deferredPause = nil
-        pause?()
         return target
     }
 
@@ -96,7 +84,6 @@ import Foundation
         wake?.cancel()
         wake = nil
         resume = nil
-        deferredPause = nil
         isCurrent = nil
     }
 }

@@ -440,6 +440,33 @@ private enum NextVideoBufferTests {
         try await Task.sleep(nanoseconds: 30_000_000)
         check(viewer.opens == sent && discontinuity.take(key) == nil,
               "restoring Wi-Fi does not duplicate a request for the same generation")
+        // A signed add-on selection is different from its downstream redirect. An expiring
+        // selection must be refreshed by the original source owner before opening media.
+        let initial = viewer.opens
+        let directSlot = NextVideoPreloader(now: { viewer.now }, prepare: { _, _, _ in
+            viewer.opens += 1
+            return try await load(origin)
+        })
+        let expiredURL = URL(string: source.absoluteString + "?expires=\(Int(viewer.now.timeIntervalSince1970)-10)")!
+        let episodeURL = URL(string: source.absoluteString + "?s=1&e=2")!
+        check(!directSlot.canUseSource(expiredURL), "an expired signed link cannot reach the player after a pause")
+        check(directSlot.canUseSource(episodeURL) && directSlot.sourceExpiry(episodeURL) == nil,
+              "a short episode query is not a signed timestamp")
+        func visitSigned(remaining: Double, lifetime: Int) async throws {
+            let expires = Int(viewer.now.timeIntervalSince1970) + lifetime
+            let selected = NextVideoPreloader.Key(episode: key.episode, generation: key.generation,
+                source: URL(string: source.absoluteString + "?expires=\(expires)")!)
+            directSlot.update(selected, position: 1000 - remaining, duration: 1000, eligible: true, expectedSize: nil,
+                          allow: { true }, current: { true })
+            for _ in 0..<100 where directSlot.busy { try await Task.sleep(nanoseconds: 3_000_000) }
+        }
+        try await visitSigned(remaining: 360, lifetime: 300)
+        try await visitSigned(remaining: 50, lifetime: 100)
+        check(viewer.opens == initial, "do not spend an opening on a link expiring before handoff or its first reads")
+        try await visitSigned(remaining: 150, lifetime: 300)
+        check(viewer.opens == initial + 1, "the renewed selection buffers once on the same generation")
+        directSlot.stop()
+
         let long = Origin()
         let recheck = NextVideoPreloader(now: { viewer.now }, prepare: { _, _, _ in try await load(long) })
         func watch(_ pos: Double) async throws {

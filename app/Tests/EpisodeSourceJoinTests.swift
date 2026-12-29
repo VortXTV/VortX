@@ -74,17 +74,12 @@ struct EpisodeSourceJoinTests {
         await settle(slow)
         slow.finish() // original source producer completed after cold admission
         precondition(owner.calls == 2 && !join(slow))
-        // A constraint can arrive while Next owns the lookup. Defer until the press
-        // has either claimed it or become speculative again, including seek withdrawal.
+        // A pending Next has exactly one delivery path, even if the player
+        // withdraws the press or changes owner while the lookup completes.
         for action in ["withdraw", "replace", "retire", "deliver"] {
             let flight = make()
             let calls = owner.calls
             precondition(join(flight))
-            var stops = 0
-            flight.afterWaiting {
-                precondition(!flight.isWaiting)
-                if owner.calls == calls { stops += 1 }
-            }
             switch action {
             case "withdraw": precondition(flight.withdraw() == "s1e2")
             case "replace": flight.cancel()
@@ -94,7 +89,7 @@ struct EpisodeSourceJoinTests {
                 await settle(flight)
                 owner.active = true
             }
-            precondition(stops == (action == "withdraw" || action == "retire" ? 1 : 0))
+            precondition(!flight.isWaiting)
             precondition(owner.calls == calls + (action == "deliver" ? 1 : 0))
             flight.cancel()
         }

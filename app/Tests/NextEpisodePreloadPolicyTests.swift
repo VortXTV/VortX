@@ -26,6 +26,7 @@ struct NextEpisodePreloadPolicyTests {
         preparationAndMediaWindows()
         transportWarmEligibilityBoundaries()
         creditsPreemptAnInFlightAttempt()
+        lateLookupKeepsItsOwner()
         timedOutAttemptCannotOwnThePolicyForever()
         expiredSuccessCannotPublishWithoutAnotherTick()
         requestTimeoutMatchesThePoolLease()
@@ -91,6 +92,31 @@ struct NextEpisodePreloadPolicyTests {
                 .components(separatedBy: "\n    }").first ?? ""
             expect(service.contains("updateNextVideo(position: position, accepted: accepted)"),
                    "the poll and player samples service the same authorized media buffer")
+            let plan = source.components(separatedBy: path.contains("SourcesTV")
+                ? "private func preloadNextIfNeeded()" : "private func warmNextIfNeeded()").last?
+                .components(separatedBy: "\n    }").first ?? ""
+            expect(plan.contains("nextVideo.sourceExpiry(") && plan.contains("renewSignedLink"),
+                   "a signed selection can trigger one fresh, owned lookup before expiry")
+            let take = source.components(separatedBy: path.contains("SourcesTV")
+                ? "private func play(episode" : "private func takePreparedEpisode(").last?
+                .components(separatedBy: "\n    }").first ?? ""
+            if path.contains("SourcesTV") {
+                expect(take.contains("nextVideo.canUseSource("), "reject a signed link that expired before a manual advance")
+            } else {
+                expect(take.contains("preparedLinkStillValid") && source.contains("nextVideo.canUseSource("),
+                       "admission uses the same signed-link lifetime as the replacement lookup")
+                expect(plan.contains("if !attempt.refreshesReadyValue {") &&
+                       source.contains("flight.isWaiting || (!preparedLinkStillValid && preparingEpisodeID == videoId"),
+                       "Next can join a replacement while its expired predecessor is still retained")
+            }
+            let buffering = source.components(separatedBy: "private func updateNextVideo(").last?
+                .components(separatedBy: "\n    }").first ?? ""
+            expect(plan.contains("!ConnectivityMonitor.shared.isOffline") && plan.contains("reportPreparationHold(.offline)")
+                   && buffering.contains("!ConnectivityMonitor.shared.isOffline"),
+                   "offline playback defers both discovery and media without spending a lookup")
+            expect(!source.contains("pauseNetworkPrefetch(") && !source.contains("reportPreparationHold(.saving)")
+                   && !source.contains("guard !ConnectivityMonitor.shared.networkUse.saving else"),
+                   "Save data leaves the playing episode, prepared opening and claimed handoff alone")
             let ready = source.components(separatedBy: path.contains("SourcesTV")
                 ? "preloadedSourceOwner = sourceOwner" : "preparedEpisodeChoice = choice").last?
                 .components(separatedBy: "\n    }").first ?? ""
@@ -289,6 +315,14 @@ struct NextEpisodePreloadPolicyTests {
         }
         expect(repeated == 0, "the refresh is one attempt, not a per-tick loop")
         expect(policy.isReady(for: target()), "the refreshed value is ready again")
+        var signed = policy
+        expect(signed.preparedValueExpired(for: target(), renewSignedLink: true),
+               "a short link issued during an age refresh can still be renewed close to handoff")
+        let last = signed.evaluate(target: target(), position: 1_850, duration: 2_000, now: 413)
+        if let last { _ = signed.complete(last, success: true, now: 424) }
+        expect(last?.kind == .nearCredits && signed.isReady(for: target()) &&
+               !signed.preparedValueExpired(for: target(), renewSignedLink: true),
+               "a repeated short link cannot keep launching new requests")
         expect(policy.preparedValueExpired(for: target()),
                "a refreshed value that expires again reopens exactly one more attempt")
         let second = policy.evaluate(target: target(), position: 1_960, duration: 2_000, now: 2_100)
@@ -357,6 +391,32 @@ struct NextEpisodePreloadPolicyTests {
         expect(credits?.kind == .nearCredits, "credits preempt a slow halfway owner")
         expect(policy.complete(halfway, success: true, now: 2) == .stale,
                "the preempted halfway owner cannot publish late")
+    }
+
+    private static func lateLookupKeepsItsOwner() {
+        for start in [1_899.0, 1_971.0] {
+            var policy = NextEpisodePreloadPolicy()
+            let first = policy.evaluate(target: target(), position: start, duration: 2_000, now: 0)!
+            for second in 1...9 {
+                let next = policy.evaluate(target: target(), position: start + Double(second),
+                                           duration: 2_000, now: Double(second))
+                expect(next == nil && policy.accepts(first),
+                       "starting with \(Int(2_000 - start))s left keeps the same lookup through credits")
+            }
+            expect(policy.complete(first, success: true, now: 10) == .ready,
+                   "the late response prepares the next episode without a cold search")
+        }
+        var failed = NextEpisodePreloadPolicy()
+        let initial = failed.evaluate(target: target(), position: 1_971, duration: 2_000, now: 0)!
+        _ = failed.complete(initial, success: false, now: 6)
+        let final = failed.evaluate(target: target(), position: 1_978, duration: 2_000, now: 7)
+        expect(final?.kind == .nearCredits, "a late failure still has the reserved final attempt")
+
+        var hung = NextEpisodePreloadPolicy()
+        let blocked = hung.evaluate(target: target(), position: 1_907, duration: 2_000, now: 0)!
+        let retry = hung.evaluate(target: target(), position: 1_957, duration: 2_000, now: blocked.deadline)
+        expect(retry?.kind == .nearCredits && !hung.accepts(blocked),
+               "the late lookup still loses ownership at the absolute deadline")
     }
 
     private static func timedOutAttemptCannotOwnThePolicyForever() {

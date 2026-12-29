@@ -4823,9 +4823,6 @@ struct PlayerScreen: View {
             refreshAutoSkipSettings()
             refreshSystemNextTrack()
         }
-        .onReceive(ConnectivityMonitor.shared.$networkUse.map(\.saving).removeDuplicates()) { saving in
-            if saving { pauseNetworkPrefetch() }
-        }
         .onReceive(PlaybackTitleQueue.shared.$change) { _ in
             guard let open = panel else { return }
             switch open {
@@ -11859,35 +11856,8 @@ struct PlayerScreen: View {
         return nil
     }
 
-    private func pauseNetworkPrefetch() {
-        scrubThumbnails.retireHostedPreview()
-        // A viewer pressing Next may already own this lookup or buffered transport.
-        if let flight = nextSourceJoin, flight.isWaiting {
-            flight.afterWaiting { [weak flight] in
-                guard let flight, nextSourceJoin === flight, ConnectivityMonitor.shared.networkUse.saving else { return }
-                pauseNetworkPrefetch()
-            }
-            return
-        }
-        guard !playbackExited, episodeAdvanceInFlightTarget == nil else { return }
-        nextVideo.pauseSpeculation()
-        if let owner = committedLoadToken {
-            (coordinator.player as? MPVMetalViewController)?.disarmBingePrefetch(owner: owner, reason: "save data")
-        }
-        if let attempt = nextEpisodeAttemptPolicy.activeAttempt {
-            // A refresh shares the retained file's generation. Cancel only its work so Next
-            // can still claim the original bytes, even before the connection recovers.
-            nextEpisodePreparationTask?.cancel()
-            nextEpisodePreparationTask = nil
-            preparingEpisodeID = nil
-            nextSourceJoin?.cancel()
-            nextSourceJoin = nil
-            _ = nextEpisodeAttemptPolicy.complete(attempt, succeeded: false, now: ProcessInfo.processInfo.systemUptime)
-        }
-    }
-
     private func updateNextVideo(position: Double, accepted: Bool) {
-        guard !ConnectivityMonitor.shared.networkUse.saving else { return }
+        guard !ConnectivityMonitor.shared.isOffline else { return }
         guard let held = preparedEpisode, let owner = preparedEpisodeSourceOwner,
               let choice = preparedEpisodeChoice, let meta = curMeta else { return }
         let key = NextVideoPreloader.Key(episode: held.meta.videoId,
@@ -11932,7 +11902,7 @@ struct PlayerScreen: View {
     /// auto-advance to the prepared episode, once that episode's URL can no longer change before the advance.
     /// The controller arms once per load and refuses another request identity.
     private func armBingePrefetchIfEligible(position: Double) {
-        guard !ConnectivityMonitor.shared.networkUse.saving else { return }
+        guard !ConnectivityMonitor.shared.isOffline else { return }
         guard episodeEndAutoplay else { return }
         guard let mpv = coordinator.player as? MPVMetalViewController, mpv.bingePrefetchCanArm,
               BingePrefetchConfig.isEnabled(platform: .current, feature: { RemoteConfig.snapshot.isFeatureOn($0, default: $1) }),
@@ -11988,13 +11958,6 @@ struct PlayerScreen: View {
                                                   resolvedAt: finalTransport == nil ? nil : prepared.transport?.resolvedAt)
     }
 
-    /// Prepare the next episode through a bounded retry policy. Playback ticks may call this repeatedly,
-    /// but only one active attempt, two delayed retries, and one final credits attempt can be admitted. A
-    /// ready value is re-warmed in place once in the late re-warm window and refreshed once it is thirty
-    /// minutes old. A refresh keeps the same source: the old value stays retained until a same-source re-warm
-    /// succeeds, and a definite HTTP error on that re-warm drops it so the advance resolves cold.
-    /// A second, independent clock covers a missed engine tick after seeking or changing players.
-    /// Both callers re-read the current playhead and use the same in-flight job and retry budget.
     // The accepted file can publish its tracks before the decoder knows its frame size.
     // Reconcile just the missing evidence. Never replay history, manual picks or track selection.
     private func refreshIncompleteWatchedClass() {
@@ -12035,8 +11998,10 @@ struct PlayerScreen: View {
         DiagnosticsLog.log("binge", "next prepare deferred reason=\(block.rawValue)")
     }
 
+    /// Both clocks share one source lookup and its bounded retries. An accepted value can
+    /// age out after a pause, and a signed link can be renewed once before the handoff.
     private func warmNextIfNeeded() {
-        guard !ConnectivityMonitor.shared.networkUse.saving else { reportPreparationHold(.saving); return }
+        guard !ConnectivityMonitor.shared.isOffline else { reportPreparationHold(.offline); return }
         guard !upNextSuppressed, !episodeSourceUnavailable else { reportPreparationHold(.suppressed); return }
         guard privatePlayback == nil else { return }
         guard nextSourceJoin?.isWaiting != true else { return }
@@ -12048,13 +12013,15 @@ struct PlayerScreen: View {
         // first: the source owner below snapshots every installed add-on manifest, so it is built only
         // when the policy would launch an attempt or change its own state.
         var evaluated = nextEpisodeAttemptPolicy
-        let replaceForAdvance = warmedEpisodeID == nextID && preparedEpisode?.isRawTorrent == false
-            && PreparedEpisodeAttemptPolicy.needsNewSelection(
-                preparedAt: preparedEpisodeReadyAt, now: Date(), position: currentTime, duration: duration)
+        let clock = Date()
+        let heldLink = warmedEpisodeID == nextID && preparedEpisode?.isRawTorrent == false
+        let replaceForAdvance = heldLink && PreparedEpisodeAttemptPolicy.needsNewSelection(
+            preparedAt: preparedEpisodeReadyAt, now: clock, position: currentTime, duration: duration)
+        let renewSignedLink = heldLink && !replaceForAdvance && PreparedEpisodeAttemptPolicy.needsSignedRenewal(
+            preparedAt: preparedEpisodeReadyAt, now: clock, position: currentTime, duration: duration,
+            sourceExpiry: preparedEpisode.flatMap { nextVideo.sourceExpiry($0.url) })
         if warmedEpisodeID == nextID,
-           !PreparedEpisodeAttemptPolicy.preparedValueIsFresh(
-            preparedAt: preparedEpisodeReadyAt, now: Date()
-           ) {
+           !PreparedEpisodeAttemptPolicy.preparedValueIsFresh(preparedAt: preparedEpisodeReadyAt, now: clock) {
             evaluated.preparedValueExpired()
         }
         let now = ProcessInfo.processInfo.systemUptime
@@ -12072,7 +12039,8 @@ struct PlayerScreen: View {
                     && PreparedTransportPolicy.refreshesNearCredits(
                         url: $0.url, requestHeaders: $0.stream.requestHeaders, rawTorrent: $0.isRawTorrent)
             } ?? false,
-            replaceForAdvance: replaceForAdvance
+            replaceForAdvance: replaceForAdvance,
+            renewSignedLink: renewSignedLink
         )
         guard attempt != nil || evaluated != nextEpisodeAttemptPolicy else { return }
         guard !playbackExited, playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return }
@@ -12087,7 +12055,7 @@ struct PlayerScreen: View {
             releaseDate: automaticReleaseDate(nextID)
         ) else { reportPreparationHold(.successor); return }
         let sourceOwner: EpisodeSourceOwner
-        if attempt?.refreshesReadyValue == true || replaceForAdvance {
+        if attempt?.refreshesReadyValue == true || replaceForAdvance || renewSignedLink {
             // Never stamp a retained URL and its headers with a newly captured account or inventory.
             guard let retainedOwner = preparedEpisodeSourceOwner, retainedOwner.isCurrent,
                   preparedEpisodeChoice == choice, preparedEpisode?.meta.videoId == nextID else {
@@ -12124,7 +12092,9 @@ struct PlayerScreen: View {
         let retained = attempt.refreshesReadyValue ? preparedEpisode : nil
         nextSourceJoin?.cancel()
         let sourceJoin: EpisodeSourceJoin?
-        if !attempt.refreshesReadyValue && preparedEpisode == nil {
+        // A replacement can still be in flight when a retained link expires. Let Next
+        // share that producer under its original deadline, just like a first lookup.
+        if !attempt.refreshesReadyValue {
             let viewer = playbackMutationTarget, session = playbackSessionID
             let original = curMeta, route = curURL, load = coordinator.player?.activeLoadToken
             let source = sourceSwitchGeneration, episode = episodeSwitchGeneration, retry = resumeRetryGeneration
@@ -12287,13 +12257,17 @@ struct PlayerScreen: View {
         }
     }
 
+    private var preparedLinkStillValid: Bool {
+        guard let preparedEpisode else { return false }
+        return PreparedEpisodeAttemptPolicy.preparedValueIsFresh(preparedAt: preparedEpisodeReadyAt, now: Date())
+            && nextVideo.canUseSource(preparedEpisode.url)
+    }
+
     private func takePreparedEpisode(for videoID: String) -> PlayerEpisodeStream? {
         let choiceIsCurrent = preparedEpisodeChoice == seriesStickyKey.map { SeriesSourceSticky.currentSnapshot(for: $0) }
         // A value prepared long ago (the player sat paused, or the Mac slept) carries a link and a ranking
         // that may no longer hold. Past thirty minutes it is never consumed; the cold resolver runs instead.
-        let fresh = PreparedEpisodeAttemptPolicy.preparedValueIsFresh(
-            preparedAt: preparedEpisodeReadyAt, now: Date()
-        )
+        let fresh = preparedLinkStillValid
         if preparedEpisode != nil, !fresh {
             let age = preparedEpisodeReadyAt.map { Int(Date().timeIntervalSince($0)) } ?? -1
             DiagnosticsLog.log("binge", "next prepare stale target=\(VXProbeRedaction.identityToken(videoID)) age=\(age)s; resolving cold")
@@ -12660,7 +12634,7 @@ struct PlayerScreen: View {
         if inheritedBudget == nil, watchPartyScenePhase == .active,
            resolutionBudget.origin == .manual || resolutionBudget.origin == .automatic,
            let flight = nextSourceJoin,
-           flight.isWaiting || (preparedEpisode == nil && preparingEpisodeID == videoId && nextEpisodePreparationTask?.isCancelled == false),
+           flight.isWaiting || (!preparedLinkStillValid && preparingEpisodeID == videoId && nextEpisodePreparationTask?.isCancelled == false),
            flight.join(episodeID: videoId, generation: nextEpisodePreparationGeneration,
                        startedAt: resolutionBudget.startedAt, admissionDeadline: resolutionBudget.admissionDeadline,
                        resume: { [weak flight] in
