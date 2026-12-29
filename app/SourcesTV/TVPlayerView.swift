@@ -18410,6 +18410,10 @@ struct TVPlayerView: View {
     }
 
     private func maybeCaptureLocalTrickplay(at time: Double) {
+        #if VORTX_AETHER_ENGINE
+        // Aether supplies cache-backed stills on demand only.
+        if coordinator.player is AetherEngineController { return }
+        #endif
         guard scrubThumbnails.enabled, !localTrickplayCaptureBreaker.isOpen else { return }
         guard assetSanityAttempt.isAccepted(owner: coordinator.player?.activeLoadToken) else { return }
         guard TrickplayCaptureCadencePolicy.shouldCapture(

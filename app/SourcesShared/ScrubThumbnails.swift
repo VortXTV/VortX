@@ -644,10 +644,11 @@ final class ScrubThumbnailsStore: ObservableObject {
     }
 
     #if VORTX_AETHER_ENGINE
-    /// Fills only a still-missing preview for an actual scrub. Keep this frame in the
-    /// view, outside the durable frame store and the community capture/upload path.
+    /// Fills only a still-missing preview for an actual scrub. The engine
+    /// returns an already buffered still, never a background decoder grab.
     func showAetherFallback(at time: Double, player: AetherEngineController, current: @escaping () -> Bool) {
-        guard image == nil, activeScrubTime == time, permitsApproximation else { return }
+        guard image == nil, activeScrubTime == time, permitsApproximation,
+              Self.allowsAetherPreviews else { return }
         let token = showToken
         let needed = { [weak self] in
             guard let self else { return false }
@@ -655,12 +656,38 @@ final class ScrubThumbnailsStore: ObservableObject {
                 && image == nil && previewCurrent?() != false && current()
         }
         player.requestScrubImage(at: time, current: needed) { [weak self] frame in
-            guard let self, needed() else { return }
+            guard let self, needed(), Self.allowsAetherPreviews else { return }
             cancelPendingLocalRead()
             pendingLocalReadToken = nil
             image = frame
             previewState = .ready
+
+            guard let visit, visit.edition != nil || visit.localFile != nil,
+                  let key = scopedFrameKey, let pixels = frame.cgImageForCrop,
+                  (1...480).contains(pixels.width), (1...1024).contains(pixels.height),
+                  captureBudget.begin(now: ProcessInfo.processInfo.systemUptime, interval: captureInterval)
+            else { return }
+            Task { @MainActor [weak self] in
+                let data = await Task.detached(priority: .utility) { () -> Data? in
+                    guard let data = pixels.jpegData(quality: 0.7),
+                          TrickplayFrameByteFloor.keepCapture(byteCount: data.count, image: { pixels })
+                    else { return nil }
+                    return data
+                }.value
+                guard let self, let data, showToken == token, activeScrubTime == time, image === frame,
+                      self.visit == visit, scopedFrameKey == key, previewCurrent?() == true, current(),
+                      permitsApproximation, enabled, viewer == visit.owner.viewer, Self.allowsAetherPreviews,
+                      captureBudget.admit(bytes: data.count, now: ProcessInfo.processInfo.systemUptime)
+                else { return }
+                // Local JPEG only. Never create a contribution or durable export receipt.
+                Self.localFrameCache.store(image: frame, data: data, for: "renderer:" + key, time: time)
+            }
         }
+    }
+
+    private static var allowsAetherPreviews: Bool {
+        (UserDefaults.standard.object(forKey: VortXAetherFeatures.scrubKey) as? Bool)
+            ?? VortXAetherFeatures.defaultScrubStills
     }
 
     #endif
@@ -705,7 +732,7 @@ final class ScrubThumbnailsStore: ObservableObject {
         }
         // Only an exact resident bucket can rule out a better frame from an earlier watch on disk.
         let allowed = previewWindow.map { $0.localBuckets(at: time, seconds: LocalTrickplayFramePolicy.bucketSeconds) }
-        let keys = [key] + alternateFrameKeys
+        let keys = readableFrameKeys(key)
         if displayReadyPreview(at: time, keys: keys, allowed: allowed) { return }
         // Show a warm approximate frame immediately, but continue the off-main lookup. A pair of new
         // captures must not conceal the prior session's fuller disk cache across the whole seek bar.
@@ -720,7 +747,7 @@ final class ScrubThumbnailsStore: ObservableObject {
         pendingLocalReadLease = lease
         pendingLocalReadToken = token
         Self.localFrameCache.imageAsync(for: key, time: time, lease: lease, allowed: allowed,
-                                        alternatives: alternateFrameKeys) { [weak self] resolved in
+                                        alternatives: Array(keys.dropFirst())) { [weak self] resolved in
             guard let self,
                   self.pendingLocalReadLease === lease,
                   TrickplayPreviewReadGate.accepts(
@@ -738,6 +765,19 @@ final class ScrubThumbnailsStore: ObservableObject {
                 self.previewState = self.previewStateForRemoteState()
             }
         }
+    }
+
+    private func readableFrameKeys(_ key: String) -> [String] {
+        let keys = [key] + alternateFrameKeys
+        #if VORTX_AETHER_ENGINE
+        // A renderer can return the nearest keyframe. Keep these apart from
+        // precise captures, including after a user adds hidden scenes.
+        if let visit, visit.edition != nil || visit.localFile != nil,
+           permitsApproximation, Self.allowsAetherPreviews {
+            return keys + keys.map { "renderer:" + $0 }
+        }
+        #endif
+        return keys
     }
 
     private func displayReadyPreview(at time: Double, keys: [String], allowed: Range<Int>?) -> Bool {
@@ -779,7 +819,7 @@ final class ScrubThumbnailsStore: ObservableObject {
         // admitted in-memory tiles immediately. Only settled positions start I/O.
         if delay > 0, let key = scopedFrameKey {
             let allowed = window.localBuckets(at: time, seconds: LocalTrickplayFramePolicy.bucketSeconds)
-            let keys = [key] + alternateFrameKeys
+            let keys = readableFrameKeys(key)
             if displayReadyPreview(at: time, keys: keys, allowed: allowed) { return }
             if let warm = Self.localFrameCache.placeholder(for: keys, time: time, allowed: allowed) {
                 image = warm

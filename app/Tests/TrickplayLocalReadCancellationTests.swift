@@ -251,6 +251,88 @@ private enum TrickplayLocalReadCancellationTests {
         }
     }
 
+    static func testAetherReuse(directory: URL) async {
+        let disk = TrickplayFrameDiskStore(directory: directory)
+        let cache = LocalTrickplayFrameCache(diskWorker: .init(directory: directory))
+        let host = PreviewHarness(cache: cache, key: "renderer-replay")
+        let source = AetherEngineController()
+        let edition = HostedScrubPreview.Edition(torrent: false, videoHash: "1234567890ABCDEF", videoSize: 42)!
+        let visit = SeekPreviewVisit(window: .init(duration: 300, pending: false, protected: []), edition: edition)
+        host.observeNativeCaptureDuration(300, source: visit.owner.source)
+        host.requestPreview(at: 17, visit: visit, current: { visit }) {
+            host.show(time: 17)
+            host.showAetherFallback(at: 17, player: source, current: { true })
+        }
+        let key = "renderer:" + host.currentKey!
+        _ = await read(cache, key: "barrier", time: 10)
+        source.request?(frame(188).0)
+        expect(value(host.visibleImage(at: 17)) == 210, "actual scrub returns immediately")
+        for _ in 0..<200 {
+            if cache.exactMemoryImage(for: key, time: 17) != nil { break }
+            try? await Task.sleep(for: .milliseconds(2))
+        }
+        _ = await read(cache, key: "barrier", time: 10)
+        expect(disk.data(mediaKey: key, bucket: 8) != nil,
+               "Aether's verified cache-backed image was discarded after presentation")
+        let receipt = disk.captureReceiptName(mediaKey: key, bucket: 8)
+        expect(host.sessionFrames.isEmpty && disk.data(mediaKey: host.currentKey!, bucket: 8) == nil
+               && !FileManager.default.fileExists(atPath: directory.appendingPathComponent(receipt).path),
+               "on-demand stills have no contribution frame or durable upload receipt")
+        host.clear()
+
+        let restored = LocalTrickplayFrameCache(diskWorker: .init(directory: directory))
+        let other = PreviewHarness(cache: restored, key: "renderer-replay")
+        var remount = visit
+        remount.owner.source = .init()
+        remount.window = .init(duration: 302, pending: false, protected: [])
+        other.observeNativeCaptureDuration(302, source: remount.owner.source)
+        other.requestPreview(at: 17, visit: remount, current: { remount }) { other.show(time: 17) }
+        await settles(other, to: 210)
+        expect(value(other.visibleImage(at: 17)) == 210, "a different player can restore the approved still from disk")
+        other.clear()
+
+        for mode in ["hide a different scene", "turn off Aether previews"] {
+            AetherEngineController.allowsScrubPreviews = mode != "turn off Aether previews"
+            let guarded = PreviewHarness(cache: restored, key: "renderer-replay")
+            var protected = remount
+            if mode == "hide a different scene" {
+                protected.window = .init(duration: 302, pending: false, protected: [99..<105], hasHiddenScenes: true)
+            }
+            guarded.observeNativeCaptureDuration(302, source: protected.owner.source)
+            guarded.requestPreview(at: 17, visit: protected, current: { protected }) { guarded.show(time: 17) }
+            _ = await read(restored, key: "barrier", time: 10)
+            expect(guarded.image == nil, "do not treat approximate renderer still as a precise capture after " + mode)
+            guarded.clear()
+        }
+        AetherEngineController.allowsScrubPreviews = true
+
+        for mode in ["unknown", "binding", "changed", "black", "hidden"] {
+            let candidate = PreviewHarness(cache: cache, key: "renderer-" + mode)
+            var v = visit
+            if mode == "unknown" { v.edition = nil }
+            if mode == "hidden" {
+                v.window = .init(duration: 300, pending: false, protected: [40..<51], hasHiddenScenes: true)
+            }
+            candidate.observeNativeCaptureDuration(300, source: v.owner.source)
+            source.request = nil
+            var owns = true
+            candidate.requestPreview(at: 17, visit: v, current: { v }) {
+                candidate.show(time: 17)
+                candidate.showAetherFallback(at: 17, player: source, current: { owns })
+            }
+            let candidateKey = "renderer:" + candidate.currentKey!
+            _ = await read(cache, key: "barrier", time: 10)
+            if mode == "binding" { owns = false }
+            source.request?(frame(mode == "black" ? 0 : 210).0)
+            if mode == "changed" { candidate.clear() }
+            try? await Task.sleep(for: .milliseconds(35))
+            _ = await read(cache, key: "barrier", time: 10)
+            expect(disk.data(mediaKey: candidateKey, bucket: 8) == nil,
+                   "do not persist unauthorized, stale or black renderer image: \(mode)")
+            candidate.clear()
+        }
+    }
+
     static func main() async throws {
         let directory = URL(fileURLWithPath: CommandLine.arguments[1]).appendingPathComponent("frames")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -443,6 +525,7 @@ private enum TrickplayLocalReadCancellationTests {
                "stale same-key fetch completion cannot change retry state")
         expect(!TrickplayPreviewReadGate.accepts(requestToken: 1, requestMediaKey: "a", currentToken: 3, currentMediaKey: "a"),
                "stale same-media read cannot publish after A→B→A")
+        await testAetherReuse(directory: directory)
         print("Trickplay actual-cache reuse/cancellation/retry: \(checks) passed")
     }
 }

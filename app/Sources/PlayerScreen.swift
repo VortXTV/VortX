@@ -6741,6 +6741,10 @@ struct PlayerScreen: View {
     }
 
     private func maybeCaptureLocalTrickplay(at time: Double) {
+        #if VORTX_AETHER_ENGINE
+        // Aether supplies cache-backed stills on demand only.
+        if coordinator.player is AetherEngineController { return }
+        #endif
         guard scrubThumbnails.enabled, !localTrickplayCaptureBreaker.isOpen else { return }
         // Player-AGNOSTIC capture: both engines emit MPVProperty.timePos (libmpv's coalesced tick and the
         // AVPlayer engine's periodic time observer), so this drives capture on Mac/iOS for libmpv AND AVPlayer.

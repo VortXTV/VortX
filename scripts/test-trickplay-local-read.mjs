@@ -17,6 +17,10 @@ function section(start, end) {
   return source.slice(a, b);
 }
 const fallback = section('    #if VORTX_AETHER_ENGINE\n    /// Fills only a still-missing preview', '    private func showHostedCrop(');
+if (!fallback.includes("UserDefaults.standard.object(forKey: VortXAetherFeatures.scrubKey)"))
+  throw Error('Refusing to exercise renderer cache with live preferences');
+const isolatedFallback = fallback.replace('UserDefaults.standard.object(forKey: VortXAetherFeatures.scrubKey)',
+                                            'AetherEngineController.allowsScrubPreviews as Any');
 const show = section('    func show(time: Double)', '    nonisolated static func decodeCapturedFrame');
 const accept = section('    private func accept(_ next:', '    func beginCapture(');
 const observe = section('    func observeNativeCaptureDuration(', '    private func cancelDurableCaptureSet()');
@@ -26,6 +30,16 @@ const hostedCrop = section('    private func showHostedCrop(', '    /// A missin
 const fetch = 'claim.preview.fetch(current: admitted)';
 if (!hosted.includes(fetch)) throw Error('Refusing to start with an unverified preview transport');
 const fakeTransport = hosted.replace(fetch, 'claim.preview.fetch(current: admitted, read: { url, _ in await HostedDragFixture.shared.read(url) })');
+const byteFloor = section('enum TrickplayFrameByteFloor {', '#if !TRICKPLAY_BYTEFLOOR_TESTING');
+const common = fs.readFileSync(path.join(root, 'app/SourcesShared/CommunityTrickplay.swift'), 'utf8');
+const imageHelpers = common.slice(common.indexOf('extension ScrubImage {'), common.lastIndexOf('\n#endif'));
+for (const host of ['app/Sources/PlayerScreen.swift', 'app/SourcesTV/TVPlayerView.swift']) {
+  const text = fs.readFileSync(path.join(root, host), 'utf8');
+  const start = text.indexOf('private func maybeCaptureLocalTrickplay(at time: Double)');
+  const stop = text.indexOf('TrickplayCaptureCadencePolicy.shouldCapture', start);
+  if (start < 0 || stop < start || !text.slice(start, stop).includes('if coordinator.player is AetherEngineController { return }'))
+    throw Error('Aether must bypass unsupported periodic captures in ' + host);
+}
 const cancel = section('    private func cancelPendingLocalRead()', '    func configure(localCacheKey: String?)');
 for (const required of [
   'cancelPendingLocalRead()\n        retireCommunityUploadIfNeeded()',
@@ -48,7 +62,9 @@ if (!cache.startsWith('private enum LocalTrickplayFramePolicy')) throw Error('Ca
 cache = cache.replaceAll(/private (enum|struct|final class) (LocalTrickplay\w+)/g, '$1 $2')
   .replace('private let ioQueue =', 'let ioQueue =');
 const harness = `
+enum VortXAetherFeatures { static let defaultScrubStills = true }
 @MainActor final class AetherEngineController {
+    static var allowsScrubPreviews = true
     var request: ((NSImage) -> Void)?
     func requestScrubImage(at seconds: Double, current: @escaping () -> Bool, completion: @escaping (NSImage) -> Void) {
         if current() { request = completion }
@@ -102,6 +118,9 @@ extension SeekPreviewOptions {
     var enabled = true
     var visit: SeekPreviewVisit?
     var captureCurrent: (() -> Bool)?
+    var captureBudget = SeekPreviewBudget()
+    var captureInterval: Double { 10 }
+    var currentKey: String? { scopedFrameKey }
     var sessionFrames = [Int]()
     var durableCaptureSet: SeekPreviewVisit.Owner?
     func cancelDurableCaptureSet() {}
@@ -124,7 +143,7 @@ ${hostedRequest}
 ${fakeTransport}
 ${hostedCrop}
 ${cancel}
-${fallback}
+${isolatedFallback}
 ${show}
 }
 // No cloud requests in this fixture. The real selection branch is compiled, with local reuse exercised.
@@ -136,7 +155,7 @@ enum CommunityTrickplay {
 enum PreviewState { case hidden, loading, ready, unavailable }
 `;
 fs.writeFileSync(path.join(dir,'cache.swift'),
-  'import Foundation\nimport AppKit\nimport Combine\nimport CryptoKit\nimport os\ntypealias ScrubImage = NSImage\n' + cache + harness);
+  'import Foundation\nimport AppKit\nimport Combine\nimport CryptoKit\nimport os\ntypealias ScrubImage = NSImage\n' + byteFloor + imageHelpers + '\n' + cache + harness);
 const binary = path.join(dir,'run');
 const compile = spawnSync('xcrun',['swiftc','-swift-version','6','-strict-concurrency=complete',
   '-warnings-as-errors','-num-threads','1','-j','1','-D','VORTX_AETHER_ENGINE','-D','TRICKPLAY_E2E_POLICY_TESTING','-parse-as-library','-o',binary,
