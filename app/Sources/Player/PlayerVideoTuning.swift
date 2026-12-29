@@ -41,9 +41,11 @@ struct SeekPreviewVisit: Equatable {
     let options: SeekPreviewOptions
     let window: SeekPreviewWindow
     let edition: HostedScrubPreview.Edition?
+    let localFile: String?
 
     @MainActor init?(owner: PlayerVideoVisit?, duration: Double?, timeline: SkipTimeline, pending: Bool,
-                     personal: @autoclosure () -> PlayerSceneCare.Input?, edition: HostedScrubPreview.Edition?) {
+                     personal: @autoclosure () -> PlayerSceneCare.Input?, edition: HostedScrubPreview.Edition?,
+                     localFile: @autoclosure () -> String? = nil) {
         guard let owner, let duration, duration.isFinite, duration > 0,
               !pending, !timeline.hasIncompleteCache else { return nil }
         let options = owner.viewer.options
@@ -62,6 +64,7 @@ struct SeekPreviewVisit: Equatable {
                                              personal: ranges) else { return nil }
         self.window = window
         self.edition = edition
+        self.localFile = edition == nil && !window.hasHiddenScenes ? localFile() : nil
     }
 }
 

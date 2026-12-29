@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import AppKit
 
 @main @MainActor
@@ -40,6 +41,59 @@ private enum TrickplayLocalReadCancellationTests {
             try? await Task.sleep(nanoseconds: 10_000_000)
         }
         fatalError("preview did not replace its placeholder with saved frame \(expected)")
+    }
+
+    static func testDurationReuse(cache: LocalTrickplayFrameCache, disk: TrickplayFrameDiskStore,
+                                  data: Data) async throws {
+        func keys(_ seconds: Double, viewer: String = "viewer", media: String = "episode",
+                  file: String? = "release") -> SeekPreviewFrameKeys {
+            SeekPreviewFrameKeys(viewer: viewer, media: media, file: file, duration: seconds)!
+        }
+        let original = keys(3689.518)
+        expect(original.primary == keys(3689.519).primary && original.primary == keys(3689.5).primary,
+               "different players must agree on nearest whole second with halves rounded up")
+        expect(original.primary != keys(3689.499).primary, "half second boundary")
+        let adjacent = keys(3692.49)
+        expect(adjacent.alternatives.contains(original.primary) && keys(3687.5).alternatives.contains(original.primary),
+               "two seconds inclusive across a duration boundary")
+        for other in [keys(3687.499), keys(3692.5), keys(3690, viewer: "other"),
+                      keys(3690, media: "other"), keys(3690, file: "other"), keys(3690, file: nil)] {
+            expect(other.primary != original.primary && !other.alternatives.contains(original.primary),
+                   "an incompatible file, profile, episode or duration must not borrow previews")
+        }
+        expect(keys(3690, file: nil).primary != keys(3690, file: nil).primary,
+               "unproven files remain limited to a single visit")
+        for invalid in [Double.nan, .infinity, -.infinity, -1, 0, 604_801] {
+            expect(SeekPreviewFrameKeys(viewer: "v", media: "e", file: "f", duration: invalid) == nil,
+                   "invalid duration must not become a key")
+        }
+
+        func preview(_ keys: SeekPreviewFrameKeys, time: Double) -> PreviewHarness {
+            let host = PreviewHarness(cache: cache, key: keys.primary)
+            host.readAliases(keys.alternatives)
+            let timeline = SeekPreviewWindow(duration: 3692, pending: false, protected: [])
+            host.schedulePreview(time: time, in: timeline, delay: 0, current: { true }) { host.show(time: time) }
+            return host
+        }
+        try disk.write(data, mediaKey: original.primary, bucket: 15)
+        let switched = preview(adjacent, time: 30)
+        await settles(switched, to: 40)
+        expect(cache.exactMemoryImage(for: adjacent.primary, time: 30) == nil,
+               "a cross-player hit must never move the original duration anchor")
+        switched.clear()
+        let outside = preview(keys(3692.5), time: 30)
+        _ = await read(cache, key: "barrier", time: 30)
+        expect(outside.image == nil, "successive switches must not widen the two-second window")
+        outside.clear()
+
+        let name = ["viewer", "episode", "release", String(3689.518.bitPattern)]
+            .map { String($0.utf8.count) + ":" + $0 }.joined()
+        let legacy = SHA256.hash(data: Data(name.utf8)).map { String(format: "%02x", $0) }.joined()
+        try disk.write(data, mediaKey: legacy, bucket: 100)
+        let reopened = preview(original, time: 200)
+        await settles(reopened, to: 40)
+        expect(value(reopened.visibleImage(at: 200)) == 40, "restore the previous build's exact cache")
+        reopened.clear()
     }
 
     static func main() async throws {
@@ -156,6 +210,29 @@ private enum TrickplayLocalReadCancellationTests {
         let isolated = await read(cache, key: "another-episode", time: 20)
         expect(isolated == nil,
                "same time in a different episode cannot reuse another episode's images")
+
+        // An older out-of-window capture must not hide an admitted later capture on disk.
+        let crossing = PreviewHarness(cache: cache, key: "crossing")
+        try disk.write(oldData, mediaKey: "crossing", bucket: 14)
+        try disk.write(recentData, mediaKey: "crossing", bucket: 45)
+        crossing.schedulePreview(time: 80, in: openTimeline, delay: 0, current: { true }) {
+            crossing.show(time: 80)
+        }
+        await settles(crossing, to: 210)
+        expect(value(crossing.visibleImage(at: 80)) == 210,
+               "distant prior frame must not shadow an allowed future image")
+        crossing.clear()
+
+        var coldReads = 0
+        crossing.schedulePreview(time: 90, in: openTimeline, delay: 500, current: { true }) { coldReads += 1 }
+        expect(value(crossing.visibleImage(at: 90)) == 210 && coldReads == 0,
+               "a TV tap should show the exact resident frame before the configured debounce")
+        crossing.schedulePreview(time: 84, in: openTimeline, delay: 500, current: { true }) { coldReads += 1 }
+        expect(value(crossing.visibleImage(at: 84)) == 210 && coldReads == 0,
+               "a held TV scrub keeps an admitted nearby frame visible between moves")
+        crossing.clear()
+
+        try await testDurationReuse(cache: cache, disk: disk, data: oldData)
 
         // Park the real serial worker: cancelled requests must not publish after clear or A→B→A.
         let parked = DispatchSemaphore(value: 0), resumed = DispatchSemaphore(value: 0)

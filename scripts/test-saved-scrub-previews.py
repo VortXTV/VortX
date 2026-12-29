@@ -90,18 +90,44 @@ struct SeekPreviewViewer: Equatable, Sendable {
     @MainActor static var active: SeekPreviewViewer? = SeekPreviewViewer()
     @MainActor static func current() -> Self? { active }
 }
+struct DebridPlaybackRef {
+    enum Service: String { case provider }
+    var service = Service.provider
+    var url: URL
+    var infoHash = String(repeating: "a", count: 40)
+    var installedServiceID: UUID?
+    var torrentId: Int? = 18
+    var fileId: Int? = 4
+    var usenetRoute: Int?, nativeUsenetLease: Int?
+}
+struct CoreStream {
+    struct Hints {
+        var filename: String? = "series.episode.mkv"
+        var videoSize: Int64? = 123
+        var proxyHeaders: Int?
+    }
+    var url: String?
+    var behaviorHints: Hints? = .init()
+    var indicatesLive = false
+    var mediaServerLinkedFile: Bool?
+    var vortxProvider: Int?, archive: Int?, mediaServerPlaybackURL: Int?, mediaServerSelectionID: Int?
+    var communityPlaybackGrant: Int?, ytId: Int?, externalUrl: Int?, infoHash: Int?, fileIdx: Int?
+    var nzbUrl: Int?, nzbUrls: Int?, servers: Int?
+}
 struct Edition: Equatable { let localFingerprint: String }
 struct SeekPreviewVisit: Equatable {
     var owner: PlayerVideoVisit
     var window: SeekPreviewWindow
     var edition: Edition?
+    var localFile: String? = nil
     let options = SeekPreviewOptions()
 }
 '''
     + cut(player, "struct PlayerVideoVisit: Equatable {", "struct SeekPreviewVisit: Equatable")
     + cut(metadata, "struct PlaybackMeta: Hashable {", "    var usesSeriesLifecycle: Bool")
     + "}\n"
-    + cut(thumbnails, "extension PlaybackMeta {", "extension CoreStream {")
+    + cut(thumbnails, "extension PlaybackMeta {", "    /// Match the actual selection")
+    + "}\n"
     + r'''
 
 enum PreviewState { case hidden, loading, ready, unavailable }
@@ -126,6 +152,7 @@ enum PreviewState { case hidden, loading, ready, unavailable }
     var previewCurrent: (@MainActor () -> Bool)?
     var captureDurations = TrickplayCaptureDurationEvidence<TrickplayCaptureSource>()
     var scopedFrameKey: String?
+    var alternateFrameKeys: [String] = []
     var captureCurrent: (() -> Bool)?
     var hostedAttempts = 0
     var sessionFrames = [Int]()
@@ -264,7 +291,46 @@ import Foundation
         }
         check(false, "fetch should have settled")
     }
+    @MainActor static func verifyFileEvidence() {
+        let a = URL(string: "https://media.invalid/s1.mkv?fixture=1")!
+        let b = URL(string: "https://media.invalid/s1.mkv?fixture=2")!
+        let token = Data(repeating: 1, count: 32).base64EncodedString()
+        func direct(_ item: CoreStream, _ url: URL, _ install: String? = nil) -> String? {
+            CoreStream.localPreviewFile(stream: item, playing: url, installation: install, debrid: nil)
+        }
+        var stream = CoreStream(url: a.absoluteString)
+        let expected = direct(stream, a, token)
+        check(expected != nil && expected?.contains("fixture") == false, "exact direct file is opaque")
+        check(direct(stream, a) == nil && direct(stream, b, token) == nil, "require selected mount and installation")
+        stream.url = b.absoluteString
+        check(direct(stream, b, token) != expected, "never strip a URL selector")
+        stream.url = a.absoluteString
+        stream.behaviorHints?.videoSize = 456
+        check(direct(stream, a, token) != expected, "size helps distinguish files behind a reused URL")
+        stream.behaviorHints?.videoSize = nil
+        check(direct(stream, a, token) == nil, "a file name alone is ambiguous")
+        for raw in ["https://media.invalid/show.m3u8", "https://media.invalid/video.mpd",
+                    "https://name@media.invalid/video.mp4", "file:///movie.mp4"] {
+            check(direct(CoreStream(url: raw), URL(string: raw)!, token) == nil, "exclude ambiguous or credentialed mounts")
+        }
+        var ref = DebridPlaybackRef(url: a)
+        func resolved(_ url: URL) -> String? {
+            CoreStream.localPreviewFile(stream: nil, playing: url, installation: nil, debrid: ref)
+        }
+        let first = resolved(a)
+        check(first != nil && resolved(b) == nil, "provider proof requires actual mounted link")
+        ref.url = b
+        check(resolved(b) == first, "verified provider file survives a fresh signed URL")
+        ref.fileId = 8
+        check(resolved(b) != first, "provider selection is file-specific")
+        ref.fileId = nil
+        check(resolved(b) == nil, "pack hash is insufficient")
+        ref.fileId = 4
+        ref.usenetRoute = 3
+        check(resolved(b) == nil, "do not substitute a torrent identity for a Usenet route")
+    }
     @MainActor static func main() async {
+        verifyFileEvidence()
         let net = FakeNet.shared
         let m = PlaybackMeta(libraryId: "tt1000021", videoId: "tt1000021:1:1", type: "series", name: "Synthetic", poster: nil, season: 1, episode: 1)
         let o = PlayerVideoVisit(viewer: SeekPreviewViewer.current()!, source: .init(), session: "first", sourceGeneration: 1, episodeGeneration: 1)
@@ -302,6 +368,31 @@ import Foundation
         src.loadToken = UUID(); next = remount(src)
         s.prime(m, next); _ = s.move(next, to: 16)
         check(k != s.scopedFrameKey, "new logical source retires unidentified key")
+        let firstMount = Store()
+        var first = v
+        first.edition = Edition(localFingerprint: "confirmed file")
+        first.window = .init(duration: 3689.518, pending: false, protected: [])
+        firstMount.prime(m, first)
+        _ = firstMount.move(first, to: 19)
+        let secondMount = Store()
+        var second = next
+        second.edition = first.edition
+        second.window = .init(duration: 3689.519, pending: false, protected: [])
+        secondMount.prime(m, second)
+        _ = secondMount.move(second, to: 29)
+        check(firstMount.scopedFrameKey != nil && firstMount.scopedFrameKey == secondMount.scopedFrameKey,
+              "confirmed file has one whole-second cache across renderers reporting 3689.518 and 3689.519")
+        first.edition = nil
+        second.edition = nil
+        first.localFile = "exact-provider-file"
+        second.localFile = first.localFile
+        _ = firstMount.move(first, to: 20)
+        _ = secondMount.move(second, to: 31)
+        check(firstMount.scopedFrameKey != nil && firstMount.scopedFrameKey == secondMount.scopedFrameKey,
+              "confirmed provider selection can share a local frame independently of hosted consent")
+        second.localFile = "changed-file"
+        _ = secondMount.move(second, to: 31)
+        check(firstMount.scopedFrameKey != secondMount.scopedFrameKey, "new physical file invalidates local alias")
         s.retireSavedPreviews()
         check(s.visibleImage(at: 16) == nil, "retirement clears shared frame")
         for disallow in ["profile", "latest", "disabled", "hidden", "provisional", "mapping", "duration", "badVideo", "badSeason", "pending"] {
@@ -337,6 +428,15 @@ import Foundation
                 check(!t.fetching, "no instant retry \(kind)")
             }
         }
+        ConnectivityMonitor.shared.networkUse.saving = true
+        await net.reset()
+        let offlineTrailers = Store()
+        offlineTrailers.prime(m, v)
+        offlineTrailers.run(m, v)
+        await settle(offlineTrailers)
+        check(offlineTrailers.move(v, to: 16) && offlineTrailers.shouldSkipCapture(16, v),
+              "pausing automatic trailers leaves consented preview reads available")
+        ConnectivityMonitor.shared.networkUse.saving = false
         for mode in ["disable", "retire", "viewer", "saving", "exit", "endpoint", "hidden", "owner", "duration"] {
             await net.reset("held")
             let t = Store(); t.prime(m, v); t.run(m, v)
@@ -356,7 +456,11 @@ import Foundation
             await net.release()
             await settle(t)
             let count = await net.count()
-            check(!t.hasFrames && count == 1, "change after metadata should skip assets \(mode) calls=\(count)")
+            if mode == "saving" {
+                check(t.hasFrames && count == 3, "pausing automatic trailers does not cancel a preview lookup")
+            } else {
+                check(!t.hasFrames && count == 1, "change after metadata should skip assets \(mode) calls=\(count)")
+            }
             Flags.shared.withLock { $0 = Flags() }; SeekPreviewViewer.active = .init(); ConnectivityMonitor.shared.networkUse.saving = false
         }
         print("PASS saved scrub previews", passes, "checks with offline fixtures")

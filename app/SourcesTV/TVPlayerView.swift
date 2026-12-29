@@ -18326,7 +18326,10 @@ struct TVPlayerView: View {
         let edition = curDebridRef == nil && downloadedPlayback == nil
             ? curSourceStream?.hostedPreviewEdition(playing: curURL ?? url, isEpisode: isEpisodePlaybackContext) : nil
         return SeekPreviewVisit(owner: visit, duration: automaticHistoryDuration(owner: visit.source.loadToken),
-                                timeline: skipTimeline, pending: skipTimingPending, personal: sceneCareInput, edition: edition)
+                                timeline: skipTimeline, pending: skipTimingPending, personal: sceneCareInput, edition: edition,
+                                localFile: downloadedPlayback == nil && curMeta?.matchesPreviewTimeline == true
+                                    ? CoreStream.localPreviewFile(stream: curSourceStream, playing: curURL ?? url,
+                                        installation: mountedInstallation, debrid: curDebridRef) : nil)
     }
 
     private func prepareSavedPreviews() {
@@ -18354,7 +18357,7 @@ struct TVPlayerView: View {
 
     private func showAcceptedScrubPreview(at time: Double) {
         scrubThumbnails.showPreview(time: time) {
-            guard !ConnectivityMonitor.shared.networkUse.saving, HostedPreviewConsent.shared.grant != nil,
+            guard HostedPreviewConsent.shared.grant != nil,
                   !leftPlayback, !isCurrentLiveStream, isSeekable,
                   !loadFailed, !reconnecting, !switchingEpisode, hasStartedPlaying, !isTrailer,
                   downloadedPlayback == nil, curDebridRef == nil,

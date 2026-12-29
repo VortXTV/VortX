@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 /// Stored only on this device. A reused profile ID cannot inherit a replaced binding.
 struct SeekPreviewOptions: Codable, Equatable, Sendable {
@@ -59,6 +60,64 @@ struct SeekPreviewOptions: Codable, Equatable, Sendable {
     }
 }
 
+/// Use a whole second only for local thumbnail lookup. Adjacent duration keys are
+/// read-only. Inserting a recovered frame under a new duration would allow repeated
+/// engine switches to drift arbitrarily far from the original measurement.
+struct SeekPreviewFrameKeys: Equatable {
+    let primary: String
+    let alternatives: [String]
+
+    /// Additional evidence for on-device cache reuse only. Never turn a provider
+    /// selector or a playable link into authority to fetch a hosted storyboard.
+    static func directFile(installation: String?, url: String?, mounted: URL,
+                           name: String?, size: Int64?) -> String? {
+        guard let installation, Data(base64Encoded: installation)?.count == 32,
+              let url, url.utf8.count <= 8192, mounted.absoluteString == url,
+              ["http", "https"].contains(mounted.scheme?.lowercased() ?? ""),
+              mounted.host?.isEmpty == false, mounted.user == nil, mounted.password == nil,
+              mounted.fragment == nil, ["mkv", "mp4", "m4v", "webm", "mov", "avi", "ts", "m2ts"]
+                .contains(mounted.pathExtension.lowercased()),
+              let name, (1...1024).contains(name.utf8.count),
+              !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let size, size > 0 else { return nil }
+        // Retain the exact selected URL including its query only inside the digest.
+        return fingerprint(["direct", installation, url, name, String(size)])
+    }
+
+    static func providerFile(service: String, installation: UUID?, hash: String,
+                             torrent: Int?, file: Int?) -> String? {
+        guard !service.isEmpty, let torrent, torrent > 0, let file, file >= 0, hash.utf8.count == 40,
+              hash.utf8.contains(where: { $0 != 48 }),
+              hash.utf8.allSatisfy({ (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0) })
+        else { return nil }
+        return fingerprint(["provider", service, installation?.uuidString ?? "", hash.lowercased(),
+                            String(torrent), String(file)])
+    }
+
+    private static func fingerprint(_ parts: [String]) -> String {
+        let input = parts.map { String($0.utf8.count) + ":" + $0 }.joined()
+        return Data(SHA256.hash(data: Data(input.utf8))).base64EncodedString()
+    }
+
+    init?(viewer: String, media: String, file: String?, duration: Double) {
+        guard !viewer.isEmpty, !media.isEmpty, duration.isFinite, duration > 0, duration <= 604_800 else { return nil }
+        let second = Int(duration.rounded())
+        let identity = file ?? UUID().uuidString
+        func key(_ measure: String) -> String {
+            let name = [viewer, media, identity, measure].map { String($0.utf8.count) + ":" + $0 }.joined()
+            return SHA256.hash(data: Data(name.utf8)).map { String(format: "%02x", $0) }.joined()
+        }
+        primary = key("s\(second)")
+        guard file != nil else { alternatives = []; return }
+        // The previous build wrote an opaque digest containing the exact native
+        // Double. Retain that lookup without aliasing an unknown file or episode.
+        alternatives = [key(String(duration.bitPattern))] + [-1, 1, -2, 2].compactMap { offset in
+            let candidate = second + offset
+            return (0...604_800).contains(candidate) ? key("s\(candidate)") : nil
+        }
+    }
+}
+
 /// Test the entire image interval, not just the requested thumb position. A tile
 /// starting before a protected scene may still depict that scene.
 struct SeekPreviewWindow: Equatable, Sendable {
@@ -77,6 +136,7 @@ struct SeekPreviewWindow: Equatable, Sendable {
     // Both the original capture and subsequent reuse after a scene edit must
     // allow for the renderer clock being on either side of the sampled position.
     static let captureTolerance: Double = 2
+    static let localRadius: Double = 30
 
     func permitsCapture(at time: Double) -> Bool {
         guard permits(time) else { return false }
@@ -87,7 +147,7 @@ struct SeekPreviewWindow: Equatable, Sendable {
     /// nearby image. Never bridge a gap in the timeline with a distant frame.
     func localBuckets(at time: Double, seconds: Double) -> Range<Int> {
         guard permits(time), duration <= 604_800, seconds.isFinite, seconds >= 1 else { return 0..<0 }
-        var lower = max(0, time - 30), upper = min(duration, time + 30)
+        var lower = max(0, time - Self.localRadius), upper = min(duration, time + Self.localRadius)
         for scene in protected {
             if scene.upperBound <= time { lower = max(lower, scene.upperBound + Self.captureTolerance) }
             if scene.lowerBound > time { upper = min(upper, scene.lowerBound - Self.captureTolerance) }

@@ -62,6 +62,7 @@ const harness = `
     init(cache: LocalTrickplayFrameCache, key: String) {
         Self.localFrameCache = cache; localCacheKey = key
     }
+    func readAliases(_ keys: [String]) { alternateFrameKeys = keys }
 ${cancel}
 ${fallback}
 ${show}
