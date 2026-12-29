@@ -36,8 +36,12 @@ internal fun NetworkUseSettings(tv: Boolean, editable: () -> Boolean) {
             NetworkUse.Mode.METERED to stringResource(R.string.network_metered),
             NetworkUse.Mode.ALWAYS to stringResource(R.string.network_always),
         )) { if (editable()) failed = !device.choose(it) }
-        val message = if (failed) stringResource(R.string.network_save_failed) else
-            stringResource(if (use.saving) R.string.network_paused else R.string.network_normal, connection)
+        val message = when {
+            failed -> stringResource(R.string.network_save_failed)
+            !use.online -> connection
+            use.saving -> stringResource(R.string.network_paused, connection)
+            else -> stringResource(R.string.network_normal, connection)
+        }
         Text(message, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
             style = VortXTheme.type.label.copy(color = VortXTheme.colors.textSecondary))
     }

@@ -1,6 +1,6 @@
 package com.vortx.android.ui.prefs
 
-/** Device-only preview and prefetch policy. Never part of a source or playback decision. */
+/** Network reachability is independent of the device-only automatic trailer preference. */
 internal data class NetworkUse(val mode: Mode, val cost: Cost) {
     enum class Mode {
         USUAL, METERED, ALWAYS;
@@ -23,5 +23,7 @@ internal data class NetworkUse(val mode: Mode, val cost: Cost) {
         }
     }
 
+    val online: Boolean get() = cost != Cost.UNKNOWN && cost != Cost.OFFLINE
+    val allowsAutomaticTrailers: Boolean get() = online && !saving
     val saving: Boolean get() = mode == Mode.ALWAYS || (mode == Mode.METERED && cost != Cost.UNMETERED)
 }

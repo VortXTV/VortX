@@ -55,7 +55,6 @@ import com.vortx.android.moat.MoatConsent
 import com.vortx.android.model.Catalog
 import com.vortx.android.model.MetaItem
 import com.vortx.android.profile.ProfileStore
-import com.vortx.android.sources.SourcePreferencesStore
 import com.vortx.android.sources.SourceSettingsRevision
 import com.vortx.android.sources.TrackViewer
 import com.vortx.android.ui.viewmodel.HomeViewModel
@@ -166,17 +165,15 @@ internal fun MovieFocusHome(viewModel: HomeViewModel, rows: List<Catalog>, modif
     CompositionLocalProvider(LocalMovieFocus provides interest) { content(navigation) }
 }
 
-/** Android's Data Saver source preset has no persisted preset name, only its limits. */
+/** The movie lookup opt-in promises unmetered Wi-Fi or Ethernet. Trailer and quality settings are unrelated. */
 private fun VortXApplication.allowsMovieFocus(): Boolean = runCatching {
     val network = getSystemService(ConnectivityManager::class.java) ?: return false
     val power = getSystemService(PowerManager::class.java) ?: return false
     val current = network.activeNetwork ?: return false
     val caps = network.getNetworkCapabilities(current) ?: return false
-    val preferences = SourcePreferencesStore(this)
-    val saving = networkUse.state.value.saving || network.restrictBackgroundStatus != ConnectivityManager.RESTRICT_BACKGROUND_STATUS_DISABLED ||
-        preferences.instantOnly && preferences.maxResolution in 1..1080 && preferences.maxFileSizeGB in 0.01..4.0
+    val systemSaver = network.restrictBackgroundStatus != ConnectivityManager.RESTRICT_BACKGROUND_STATUS_DISABLED
     movieFocusAllowed(enabled = true, foreground = network.activeNetwork == current,
-        interactive = power.isInteractive, powerSaver = power.isPowerSaveMode, dataSaver = saving,
+        interactive = power.isInteractive, powerSaver = power.isPowerSaveMode, dataSaver = systemSaver,
         unmetered = !network.isActiveNetworkMetered && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED),
         localNetwork = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) || caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET),
         cellular = caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR),
@@ -273,7 +270,6 @@ internal fun rememberMovieFocus(item: MetaItem, quickView: MovieFocusInterest? =
             override fun onReceive(context: Context?, intent: Intent?) = revoke()
         }
         val listener = setting.observe { revoke() }
-        val saving = launch { app.networkUse.state.first { it.saving }; revoke() }
         try {
             app.registerComponentCallbacks(memory)
             connection.registerDefaultNetworkCallback(observer)
@@ -303,7 +299,6 @@ internal fun rememberMovieFocus(item: MetaItem, quickView: MovieFocusInterest? =
             revoke()
         } finally {
             tile.leave(registration.get())
-            saving.cancel()
             listener.close()
             app.unregisterComponentCallbacks(memory)
             try { connection.unregisterNetworkCallback(observer) } catch (_: RuntimeException) { }
