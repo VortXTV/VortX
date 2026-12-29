@@ -677,8 +677,11 @@ private enum TrickplayEndToEndCorrectionTests {
                "the store must own the hosted request, authorization, state and pending read")
         expect(leaseCancellation.lowerBound < fetchCancellation.lowerBound && !teardown.contains("Task {"),
                "deinit must synchronously retire the lease before cancelling the fetch")
-        let memoryAt = show.range(of: "exactMemoryImage")!.lowerBound
-        expect(show.range(of: "cancelPendingLocalRead()")!.lowerBound < memoryAt
+        let memoryAt = show.range(of: "if displayReadyPreview(at: time, keys: keys, allowed: allowed) { return }")!.lowerBound
+        let warmPath = show[show.range(of: "private func displayReadyPreview(")!.lowerBound...]
+        expect(warmPath.range(of: "Self.localFrameCache.exactMemoryImage(")!.lowerBound
+                < warmPath.range(of: "return displaySavedPreview(at: time)")!.lowerBound
+                && show.range(of: "cancelPendingLocalRead()")!.lowerBound < memoryAt
                 && show.contains("self.pendingLocalReadLease === lease")
                 && clear.contains("cancelPendingLocalRead()") && clear.contains("delayGate.cancel()"),
                "a newer warm preview or hidden scrub must retire the old lease and delay")
@@ -695,10 +698,16 @@ private enum TrickplayEndToEndCorrectionTests {
                 && show.contains("activeScrubTime = time") && show.contains("image = nil")
                 && memoryAt < show.range(of: "imageAsync")!.lowerBound,
                "a verified episode, measured duration and a current unprotected visit are all required for shared previews")
-        expect(store.contains("self.hostedClaim == claim") && store.contains("self.activeScrubTime == time")
-                && store.contains("self.previewCurrent?() == true")
-                && store.contains("guard !Task.isCancelled, let self, admitted()")
-                && store.contains("window.permits($0, through: $1)"),
+        expect(store.contains("guard !Task.isCancelled, let self, self.hostedClaim == claim")
+                && store.contains("self.previewCurrent?() == true && self.hostedClaim == claim")
+                && store.contains("guard admitted(), let latest = self.activeScrubTime")
+                && store.contains("self.previewWindow?.permits(latest) == true")
+                && store.contains("self.showHostedCrop(at: latest)")
+                && store.contains("if end <= window.duration { return window.permits(start, through: end) }")
+                && store.contains("!window.hasHiddenScenes && end == last.end")
+                && store.contains("SeekPreviewWindow.matchesDuration(end, anchor: displayDurationAnchor)")
+                && store.contains("SeekPreviewWindow.matchesDuration(end, anchor: window.duration)")
+                && store.contains("window.permits(start, through: window.duration)"),
                "hosted completion must recheck the claim, position, viewer and protected cue boundaries")
         expect(clear.contains("showToken &+= 1") && clear.contains("activeScrubTime = nil")
                 && clear.contains("previewState = .hidden") && show.contains("else if self.image == nil")
