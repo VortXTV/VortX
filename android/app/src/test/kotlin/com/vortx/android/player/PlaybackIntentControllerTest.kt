@@ -101,6 +101,54 @@ class PlaybackIntentControllerTest {
         }
     }
 
+    @Test fun preparedOriginRetryReplacesTheSeekReceiptWithoutLosingAnActiveDisplayHold() {
+        for (pause in listOf(false, true)) {
+            val original = com.vortx.android.model.Playable("https://media.example/video", "Episode", mountIdentity = Any(),
+                startPositionMs = 43_712L, transportUrl = "https://cdn.example/prepared")
+            val subject = PlaybackIntentController()
+            val decoder = RemountingEngine(original)
+            subject.bind(decoder)
+            val switch = TvDisplaySwitch(subject, decoder, 2, 5)
+            val preparedLoad = decoder.state.value.seekLoad
+            assertTrue(switch.observe(2, 5))
+            if (pause) subject.userPause()
+
+            val armed = com.vortx.android.player.warm.PreparedTransportFallback<Any>()
+            val failed = Any()
+            armed.arm(failed)
+            assertFalse(armed.takeFallback(Any(), hasStartedPlaying = false))
+            assertTrue(armed.takeFallback(failed, hasStartedPlaying = false))
+            decoder.mount(original.copy(transportUrl = null), remount = false, retryOrigin = original)
+            assertFalse(armed.takeFallback(failed, hasStartedPlaying = false))
+            assertTrue(decoder.state.value.seekLoad > preparedLoad)
+            assertEquals(decoder.state.value.seekLoad, decoder.state.value.seekRevision)
+            assertEquals(original.startPositionMs, decoder.state.value.positionMs)
+            assertTrue(decoder.state.value.isPaused)
+            assertFalse(subject.snapshot().shouldPlay)
+            switch.finish(resume = true)
+            assertEquals(if (pause) 1 else 2, decoder.actions.count { it == "play" })
+            assertEquals(null, decoder.requested)
+        }
+    }
+
+    @Test fun onlyTheExactArmedPreparedItemCanKeepItsDisplayGenerationOnRetry() {
+        val original = com.vortx.android.model.Playable("https://media.example/video", "Episode", mountIdentity = Any(),
+            transportUrl = "https://cdn.example/prepared")
+        val retry = original.copy(transportUrl = null)
+        for ((origin, next) in listOf(null to retry, original.copy() to retry,
+            original to retry.copy(url = "https://media.example/other"),
+            original to retry.copy(mountIdentity = Any()), original to retry.copy(watchPartyVideoId = "different"))) {
+            val subject = PlaybackIntentController()
+            val decoder = RemountingEngine(original)
+            subject.bind(decoder)
+            val switch = TvDisplaySwitch(subject, decoder, 2, 5)
+            assertTrue(switch.observe(2, 5))
+            decoder.mount(next, remount = false, retryOrigin = origin)
+            switch.finish(resume = true)
+            assertEquals(listOf("play", "pause"), decoder.actions)
+        }
+    }
+
     @Test fun freshMedia3LoadsDoNotInheritDisplayHoldsEvenWhenTheUrlMatches() {
         val file = com.vortx.android.model.Playable("https://media.example/video", "Episode", mountIdentity = Any())
         for ((next, remount) in listOf(file to false, file.copy(mountIdentity = Any()) to true,
@@ -123,15 +171,23 @@ class PlaybackIntentControllerTest {
 
     private class RemountingEngine(private var file: com.vortx.android.model.Playable) :
         RecordingEngine(), TvDisplayLoadOwner {
-        private var generation = 1L
-        init { state.value = PlayerState(seekLoad = generation, positionMs = 13_217L) }
+        private val receipt = PlaybackSeekReceipt()
+        private var generation = receipt.reset()
+        init { state.value = PlayerState(seekLoad = generation, seekRevision = generation, positionMs = 13_217L) }
         override fun displayMediaGeneration() = generation
 
-        fun mount(next: com.vortx.android.model.Playable, remount: Boolean) {
-            val revision = state.value.seekLoad + 1L
-            generation = media3DisplayGeneration(generation, revision, file, next, state.value.positionMs.takeIf { remount })
+        fun mount(
+            next: com.vortx.android.model.Playable,
+            remount: Boolean,
+            retryOrigin: com.vortx.android.model.Playable? = null,
+        ) {
+            val revision = receipt.reset()
+            generation = media3DisplayGeneration(generation, revision, file, next,
+                state.value.positionMs.takeIf { remount }, retryOrigin)
             file = next
-            state.value = state.value.copy(seekLoad = revision, isPaused = true)
+            val position = if (retryOrigin != null) admittedResumePosition(next.startPositionMs) ?: 0L else state.value.positionMs
+            state.value = freshPlayerStateForLoad().copy(seekLoad = revision, seekRevision = revision,
+                isPaused = true, positionMs = position)
         }
     }
 

@@ -51,7 +51,11 @@ class ExoFinalTransportTest {
         assertTrue(fallback >= 0)
         assertTrue("before the error is published", fallback < error.indexOf("withPlaybackError()"))
         assertTrue(error.contains("_state.value.startupEvidence != PlaybackStartupEvidence.AWAITING"))
-        assertTrue(error.contains("load(origin.copy(transportUrl = null))"))
+        assertTrue(error.contains("origin === lastPlayable && failedLoad != null && displayMediaGeneration() != null"))
+        assertTrue(error.contains("NextVideoPlayback.permitsOpen(origin)"))
+        assertTrue(error.contains("load(origin.copy(transportUrl = null), playWhenReady = player.playWhenReady,"))
+        assertTrue(error.contains("remountPositionMs = _state.value.seekTargetMs, retryOrigin = origin"))
+        assertTrue(error.indexOf("sidecarIdentities.reset()") in fallback until error.indexOf("load(origin.copy("))
         assertTrue(error.contains("DiagnosticsLog.log(\"binge\", \"final transport open failed; reopening the add-on link\")"))
     }
 

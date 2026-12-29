@@ -429,11 +429,16 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
             // only while nothing of this load has played.
             val origin = transportOrigin
             val failedLoad = embeddedReferenceLoad
-            if (origin != null && failedLoad != null && NextVideoPlayback.permitsOpen(origin) &&
-                transportFallback.takeFallback(failedLoad,
-                    _state.value.startupEvidence != PlaybackStartupEvidence.AWAITING)) {
+            if (origin != null && origin === lastPlayable && failedLoad != null && displayMediaGeneration() != null &&
+                NextVideoPlayback.permitsOpen(origin) && transportFallback.takeFallback(failedLoad,
+                    _state.value.startupEvidence != PlaybackStartupEvidence.AWAITING) &&
+                subtitleSelections.beginSource() != null) {
                 DiagnosticsLog.log("binge", "final transport open failed; reopening the add-on link")
-                load(origin.copy(transportUrl = null))
+                pendingSidecar = null
+                sidecarIdentities.reset()
+                // Keep a viewer seek made before the first frame, otherwise use the original resume admission.
+                load(origin.copy(transportUrl = null), playWhenReady = player.playWhenReady,
+                    remountPositionMs = _state.value.seekTargetMs, retryOrigin = origin)
                 return
             }
             retireOwnedSubtitle()
@@ -942,7 +947,7 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
     }
 
     private fun load(playable: Playable, playWhenReady: Boolean, remountPositionMs: Long? = null,
-                     conversion: JellyfinVideoRoute? = null) {
+                     conversion: JellyfinVideoRoute? = null, retryOrigin: Playable? = null) {
         if (subtitleReleased || originalPlaybackOwner?.isActive != true) return
         if (conversion != null && (playable.playbackLease as? MediaServerPlayback)?.ownsConversion(conversion) != true) return
         pictureShade.clear()
@@ -975,7 +980,8 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
             priorPresentation != PlaybackStartupEvidence.UNAVAILABLE) PlaybackStartupEvidence.SAME_MEDIA_REMOUNT
             else PlaybackStartupEvidence.AWAITING
         val revision = seekReceipt.reset()
-        displayGeneration = media3DisplayGeneration(displayGeneration, revision, lastPlayable, playable, remountPositionMs)
+        displayGeneration = media3DisplayGeneration(displayGeneration, revision, lastPlayable, playable,
+            remountPositionMs, retryOrigin)
         _state.value = freshPlayerStateForLoad().copy(isPaused = !playWhenReady, startupEvidence = presentation,
             seekLoad = revision, seekRevision = revision)
         lastPlayable = playable
@@ -2396,10 +2402,17 @@ internal fun media3DisplayGeneration(
     previous: Playable?,
     next: Playable,
     remountPositionMs: Long?,
+    retryOrigin: Playable? = null,
 ): Long {
-    if (remountPositionMs == null || previous == null) return revision
+    if (previous == null || previous.mountIdentity !== next.mountIdentity ||
+        previous.playbackLease !== next.playbackLease) return revision
+    if (retryOrigin != null) {
+        // This reference comes only from the current item's consumed, pre-presentation fallback.
+        return if (retryOrigin === previous && !previous.transportUrl.isNullOrBlank() &&
+            previous.copy(transportUrl = null) == next) previousGeneration else revision
+    }
+    if (remountPositionMs == null) return revision
     if (previous === next) return previousGeneration
-    if (previous.mountIdentity !== next.mountIdentity || previous.playbackLease !== next.playbackLease) return revision
     return if (previous.copy(externalSubtitles = next.externalSubtitles,
             externalSubtitleTracks = next.externalSubtitleTracks) == next) previousGeneration else revision
 }
