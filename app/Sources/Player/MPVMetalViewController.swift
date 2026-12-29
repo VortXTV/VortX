@@ -2447,14 +2447,12 @@ final class MPVMetalViewController: PlatformViewController {
         cacheReadaheadRampGeneration &+= 1
 #if os(tvOS)
         cancelSeekRefillWatchdog()   // no pending reseek may fire after teardown
-        // Hand the TV back its default display mode; the view can already be
-        // detached here, so HDRDisplayMode falls back to the app's window.
         // Ambient hero previews (#44, startMuted) never requested a mode, and their teardown runs on
         // every hero change while scrolling (and right as full-screen playback starts), so a preview
         // reset here cleared the MAIN player's criteria and wiped the request ledger: one more HDMI
         // renegotiation per scroll step. Only non-preview instances reset the panel.
         if !startMuted {
-            HDRDisplayMode.reset(in: viewIfLoaded?.window)
+            HDRDisplayMode.releaseDisplay(for: self, in: viewIfLoaded?.window)
         }
 #endif
         appliedDynamicRange = nil
@@ -4471,6 +4469,7 @@ final class MPVMetalViewController: PlatformViewController {
         if startMuted {
             DiagnosticsLog.log("hdr", "display switch suppressed: muted hero preview never drives the panel mode")
         } else {
+            HDRDisplayMode.claimDisplay(for: self)
             HDRDisplayMode.request(range,
                                    fps: getDouble("container-fps"),
                                    width: getInt("video-params/w"),

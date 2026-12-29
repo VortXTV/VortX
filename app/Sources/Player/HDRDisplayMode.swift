@@ -233,6 +233,23 @@ enum HDRDisplayMode {
     @MainActor
     private static weak var storedCriteria: AVDisplayCriteria?
 
+    // AVPlayer and mpv can use the same window, manager and even the same mode.
+    // SwiftUI can dismantle an outgoing controller after its explicit stop.
+    @MainActor
+    private static weak var displayOwner: AnyObject?
+
+    @MainActor
+    static func claimDisplay(for renderer: AnyObject) {
+        displayOwner = renderer
+    }
+
+    @MainActor
+    static func releaseDisplay(for renderer: AnyObject, in window: UIWindow?) {
+        guard displayOwner === renderer else { return }
+        displayOwner = nil
+        reset(in: window)
+    }
+
     @MainActor
     private static func ownsCriteria(on manager: AVDisplayManager) -> Bool {
         guard manager === criteriaManager, let storedCriteria else { return false }

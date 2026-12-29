@@ -46,8 +46,8 @@ import Foundation
 enum TVDisplayOwnershipTests {
     static func main() {
         let window = UIWindow(), manager = window.manager
-        func request(_ width: Int = 3840) -> Bool {
-            DisplayFixture.request(.dolbyVision, fps: 23.976, width: width, height: 1744, in: window)
+        func request(_ width: Int = 3840, range: ContentDynamicRange = .dolbyVision) -> Bool {
+            DisplayFixture.request(range, fps: 23.976, width: width, height: 1744, in: window)
         }
         precondition(request() && request(3836) && manager.writes == 1)
         DisplayFixture.reset(in: UIWindow())
@@ -84,6 +84,28 @@ enum TVDisplayOwnershipTests {
         precondition(request())
         DisplayFixture.reset(in: window)
         precondition(manager.preferredDisplayCriteria == nil, "release the owned copy")
+        // TVPlayerView stops the old controller on swap. SwiftUI dismantles it
+        // a second time after the successor has claimed the same window.
+        let av = NSObject(), mpv = NSObject()
+        DisplayFixture.claimDisplay(for: av)
+        precondition(DisplayFixture.applyNativePreferredCriteria(native, in: window))
+        DisplayFixture.releaseDisplay(for: av, in: nil)
+        precondition(manager.preferredDisplayCriteria == nil, "first AV stop releases native criteria")
+        DisplayFixture.claimDisplay(for: mpv)
+        precondition(request(range: .hdr10))
+        let next = manager.preferredDisplayCriteria
+        DisplayFixture.releaseDisplay(for: av, in: nil)
+        precondition(next != nil && manager.preferredDisplayCriteria === next, "late AV dismantle must preserve mpv")
+        precondition(request(range: .hdr10) && manager.preferredDisplayCriteria === next, "late stop must preserve request memory")
+        DisplayFixture.releaseDisplay(for: mpv, in: window)
+        precondition(manager.preferredDisplayCriteria == nil, "first mpv stop releases its mode")
+        DisplayFixture.claimDisplay(for: av)
+        precondition(DisplayFixture.applyNativePreferredCriteria(native, in: window))
+        let returned = manager.preferredDisplayCriteria
+        DisplayFixture.releaseDisplay(for: mpv, in: window)
+        precondition(returned != nil && manager.preferredDisplayCriteria === returned, "late mpv dismantle must preserve AV")
+        DisplayFixture.releaseDisplay(for: av, in: nil)
+        precondition(manager.preferredDisplayCriteria == nil, "a reused controller can release its next session")
         print("PASS tvOS display ownership across native, remux and third-party replacements")
     }
 }

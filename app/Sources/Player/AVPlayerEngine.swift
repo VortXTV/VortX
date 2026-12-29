@@ -1728,6 +1728,10 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         // The new logical request becomes active before any mount failure or observer can emit.
         invalidateLoadToken()
         activeLoadToken = issuedToken
+        #if os(tvOS)
+        // The remux server can request a display mode on behalf of this load.
+        HDRDisplayMode.claimDisplay(for: self)
+        #endif
         multipartPlayback?.didLoad(url, token: issuedToken, on: self)
         nativePreflightState = AppleAVStartWatchdogPolicy.NativePreflightState()
         externalMountTask?.cancel()
@@ -3784,9 +3788,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         teardownObservers()
         teardownRemux()
         #if os(tvOS)
-        // Return the TV from any Dolby Vision display mode this session requested (idempotent no-op when it
-        // was not DV; only this lane sets DV criteria, and one engine is live at a time).
-        HDRDisplayMode.reset(in: nil)
+        HDRDisplayMode.releaseDisplay(for: self, in: nil)
         #endif
         disableExternalSubtitle(discardingCues: true)   // full teardown: nothing survives the session
         player.pause()
