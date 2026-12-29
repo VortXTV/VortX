@@ -72,6 +72,23 @@ internal data class PreviewShield(
             scenes.none { first < it.endMs && last >= it.startMs }
 }
 
+/** Keep the first duration for a proven source, renderer, viewer binding and load.
+ * Successive estimates must not slide the anchor to another edit. */
+internal class PreviewTimeline(
+    private val key: PlayerPlaybackSessionKey, private val engine: Any, private val viewer: Any,
+    private val load: Long, val durationMs: Long,
+) {
+    private fun seconds(ms: Long) = ms / 1_000L + if (ms % 1_000L >= 500L) 1L else 0L
+
+    fun ownsClock(nextLoad: Long, measured: Long): Boolean =
+        load == nextLoad && measured > 0L && abs(seconds(measured) - seconds(durationMs)) <= 2L
+
+    fun follow(
+        source: PlayerPlaybackSessionKey, renderer: Any, owner: Any, nextLoad: Long, measured: Long,
+    ): PreviewTimeline = if (viewer === owner && key.ownsPlaybackReceipt(source, engine === renderer) &&
+        ownsClock(nextLoad, measured)) this else PreviewTimeline(source, renderer, owner, nextLoad, measured)
+}
+
 internal data class CaptureStamp(val load: Long, val revision: Long, val duration: Long, val position: Long) {
     fun matches(next: CaptureStamp): Boolean = load == next.load && revision == next.revision &&
         duration == next.duration && position in 0 until duration && next.position in position until duration &&

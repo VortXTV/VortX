@@ -4,6 +4,7 @@ import com.vortx.android.skip.SegmentCandidate
 import com.vortx.android.skip.SegmentResolver
 import com.vortx.android.skip.SkipSegment
 import com.vortx.android.skip.SkipTimeline
+import com.vortx.android.model.Playable
 import com.vortx.android.model.TrackPreferencesStore
 import com.vortx.android.sources.TrackViewer
 import com.vortx.android.sources.trackViewerScope
@@ -70,6 +71,44 @@ class SeekPreviewPolicyTest {
         assertEquals("cached", delayed.readAt(12_045, current, { 5_000L }) { "cached" })
         assertEquals(250L, testScheduler.currentTime)
         assertNull(defaults.readAt(30_075, current, { 5_000L }) { error("restricted scene") })
+    }
+
+    @Test fun sameLoadKeepsItsFirstDurationAndSheetOwnerThroughJitter() {
+        val source = PlayerPlaybackSessionKey(7, Playable(url = "unused", title = "HDR"), 1)
+        val engine = Any()
+        val viewer = Any()
+        val first = PreviewTimeline(source, engine, viewer, 17, 3_601_000)
+        for (ms in listOf(3_601_001L, 3_602_000, 3_603_499, 3_598_500, 3_601_000)) {
+            assertTrue(first.ownsClock(17, ms))
+            val same = first.follow(source.copy(), engine, viewer, 17, ms)
+            assertSame(first, same)
+            assertEquals(3_601_000L, same.durationMs)
+        }
+        val jitter = first.follow(source, engine, viewer, 17, 3_603_000)
+        // Same ten-second community bucket. Comparing to the previous tick would drift.
+        val changed = jitter.follow(source, engine, viewer, 17, 3_603_500)
+        assertNotSame(first, changed)
+        assertEquals(3_603_500L, changed.durationMs)
+        assertFalse(changed.ownsClock(17, 3_601_000))
+        assertFalse(first.ownsClock(17, 3_598_499))
+        assertFalse(first.ownsClock(17, 0))
+        assertFalse(first.ownsClock(18, 3_601_000))
+    }
+
+    @Test fun equalDurationCannotCarryASheetAcrossViewerSourceOrLoadChanges() {
+        val source = PlayerPlaybackSessionKey(7, Playable(url = "unused", title = "HDR"), 1)
+        val engine = Any()
+        val viewer = Any()
+        val initial = PreviewTimeline(source, engine, viewer, 17, 3_601_000)
+        val replacements = listOf(
+            initial.follow(source, engine, Any(), 17, 3_601_000),
+            initial.follow(source, Any(), viewer, 17, 3_601_000),
+            initial.follow(source, engine, viewer, 18, 3_601_000),
+            initial.follow(source.copy(revision = 2), engine, viewer, 17, 3_601_000),
+            initial.follow(source.copy(outerSessionId = 8), engine, viewer, 17, 3_601_000),
+            initial.follow(source.copy(playable = source.playable.copy()), engine, viewer, 17, 3_601_000),
+        )
+        for (next in replacements) assertNotSame(initial, next)
     }
 
     @Test fun previewsNeverUseAnotherLoadEvenWithAnIdenticalUrlAndDuration() {

@@ -26,16 +26,19 @@ internal class PlaybackPicture(
 
 /** One immutable request owner per seek revision, visit, protection plan and preview setting. */
 internal class ScrubSource(
-    private val session: TrickplaySession, private val shield: PreviewShield,
+    private val session: TrickplaySession, private val currentShield: () -> PreviewShield,
     private val settings: SeekPreviewSettings, private val current: () -> Long?,
 ) {
     val revision = session.previewRevision
 
     fun isCurrent() = current() != null
-    fun permits(target: Long): Boolean = current()?.let { shield.allows(target, target, it) } == true
+    fun permits(target: Long): Boolean = current()?.let { currentShield().allows(target, target, it) } == true
 
-    suspend fun read(target: Long): Bitmap? = settings.readAt(target, shield, current) { played ->
-        session.loadPreviewAt(target, shield, played, settings.density)
+    suspend fun read(target: Long): Bitmap? {
+        val shield = currentShield()
+        return settings.readAt(target, shield, current) { played ->
+            session.loadPreviewAt(target, shield, played, settings.density)
+        }
     }
 }
 
@@ -48,7 +51,6 @@ internal fun rememberPlaybackPicture(
 ): PlaybackPicture? {
     val playable = key.playable
     val renderer = engine as? PictureRenderer ?: return null
-    val downloads = remember(key, engine, state.seekLoad) { CommunityPreviewBudget() }
     if (privateSession || viewer == null || playable.isLive || playable.isTrailer ||
         playable.playbackContext?.owner?.profileId?.let { it != viewer.profileId } == true ||
         !state.startupEvidence.canPrepareQualityMenu || state.startupEvidence == PlaybackStartupEvidence.AUDIO_ONLY ||
@@ -69,28 +71,42 @@ internal fun rememberPlaybackPicture(
         }
         onDispose { listener.close() }
     }
-    val mounted = remember(key, engine, load, eligible) { coordinator.captureSourceWitness(key.outerSessionId) }
+    val density = settings.density
+    val retained = prefs.retained()
+    val previews = retained && density != PreviewDensity.OFF
+    var previous by remember { mutableStateOf(PreviewTimeline(key, engine, prefs, load, duration)) }
+    val anchor = previous.follow(key, engine, prefs, load, duration)
+    // Only a committed composition may advance the timeline.
+    if (previous !== anchor) SideEffect { previous = anchor }
+    val currentAnchor by rememberUpdatedState(anchor)
+    fun currentClock() = currentAnchor === anchor &&
+        engine.state.value.let { anchor.ownsClock(it.seekLoad, it.durationMs) }
+
+    val mounted = remember(anchor, eligible) { coordinator.captureSourceWitness(key.outerSessionId) }
     val latestIssue by rememberUpdatedState(canIssue)
     val enabled by rememberUpdatedState(eligible)
     fun ownsLoad() = enabled && mounted?.invoke() == true && prefs.retained() && latestIssue() &&
-        lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
-        engine.state.value.let { it.seekLoad == load && it.durationMs == duration }
-    val ready = eligible && phase.isAtLeast(Lifecycle.State.RESUMED) && mounted?.invoke() == true && prefs.retained()
+        lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && currentClock()
+    val ready = eligible && phase.isAtLeast(Lifecycle.State.RESUMED) && mounted?.invoke() == true && retained
     val budget = remember(key, engine, load) { PreviewBudget() }
     val breaker = remember(key, engine, load) { TrickplayCaptureCircuitBreaker() }
     // A deliberate scrub can look ahead. Catalogue spoiler masking still applies to episode cards.
-    val shield = PreviewShield(duration, timeline, scenes, waiting, spoilerSafe = false)
+    val shield = PreviewShield(anchor.durationMs, timeline, scenes, waiting, spoilerSafe = false)
     val liveShield by rememberUpdatedState(shield)
-    val density = settings.density
+    // The cache key is stable. Reads and capture bounds still use the live millisecond clock.
+    fun preciseShield() = shield.copy(duration = engine.state.value.durationMs)
 
     // Keep frames from this load across a pause. Scrubs and captures require a resumed, current visit.
-    val session = if (density == PreviewDensity.OFF || !prefs.retained()) null else
-        remember(key, engine, load, duration, prefs, reset) {
+    val session = if (!previews) null else
+        remember(anchor, reset) {
             create().also {
                 it.setDensity(density)
-                it.attach(playable, duration)
+                it.attach(playable, anchor.durationMs)
             }
         }
+    // A completed request belongs to this session's sheet. A replacement must be able
+    // to fetch the same server key even if it falls into the same ten-second bucket.
+    val downloads = remember(session) { CommunityPreviewBudget() }
     if (session != null) {
         DisposableEffect(session) {
             val initial = reset
@@ -106,7 +122,7 @@ internal fun rememberPlaybackPicture(
     }
 
     if (!ready) return null
-    val visit = remember(key, engine, load, duration, prefs, mounted) {
+    val visit = remember(anchor, mounted) {
         PictureVisit(if (renderer.nativePictureColour) PictureOutput.COLOUR else PictureOutput.SHADE,
             current = { ownsLoad() && engine.canReplay(load) },
             write = { renderer.setPictureValues(load, it.first, it.second, it.third) })
@@ -119,7 +135,7 @@ internal fun rememberPlaybackPicture(
     val source = if (session == null || !state.hasPlaybackReceipt() || waiting || scenes == null || !clearVideo()) null else
         remember(visit, session, shield, settings, revision) {
             val option = settings
-            ScrubSource(session, shield, option) {
+            ScrubSource(session, ::preciseShield, option) {
                 if (settings == option && active()) engine.currentPositionMs else null
             }
         }
@@ -128,9 +144,7 @@ internal fun rememberPlaybackPicture(
         val network = (context as? VortXApplication)?.networkUse?.state?.collectAsState()?.value
         DisposableEffect(session, shield, network?.online) {
             val download = if (active()) session.beginCommunityPreview(shield, downloads) {
-                mounted() && engine.state.value.let {
-                    it.seekLoad == load && it.durationMs == duration
-                }
+                mounted() && currentClock()
             } else null
             onDispose { download?.close() }
         }
@@ -141,13 +155,14 @@ internal fun rememberPlaybackPicture(
                 if (!active() || engine.state.value.isPaused) return null
                 val position = engine.currentPositionMs
                 // A coarse renderer tick may lag the actual frame. Guard the capture on both sides.
-                if (!shield.allows(maxOf(0L, position - 1_000), position + 1_000, duration)) return null
-                return CaptureStamp(load, revision, duration, position)
+                val current = preciseShield()
+                if (!current.allows(maxOf(0L, position - 1_000), position + 1_000, current.duration)) return null
+                return CaptureStamp(load, revision, anchor.durationMs, position)
             }
             while (!breaker.isDisabled() && !budget.exhausted) {
                 delay(density.everyMs)
                 val position = sample()?.position ?: continue
-                if (session.hasSavedCapture(position, shield, density)) continue
+                if (session.hasSavedCapture(position, preciseShield(), density)) continue
                 val before = sample() ?: continue
                 if (!budget.begin(SystemClock.elapsedRealtime(), before.position, density)) continue
                 var frame: ByteArray? = null
