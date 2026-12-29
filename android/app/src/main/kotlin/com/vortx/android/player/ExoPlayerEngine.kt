@@ -381,7 +381,8 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
         }
 
         override fun onPlaybackStateChanged(playbackState: Int) {
-            if (serverInterrupted || !validServerTimeline(playbackState == Player.STATE_ENDED)) return
+            if (metadataInputs.isReleased || serverInterrupted || playbackState != player.playbackState ||
+                !validServerTimeline(playbackState == Player.STATE_ENDED)) return
             if (playbackState == Player.STATE_ENDED) compatibleVideo?.close()
             if (playbackState == Player.STATE_BUFFERING) seekReceipt.moving(_state.value)
             if (playbackState == Player.STATE_READY) settleSeek()
@@ -569,9 +570,6 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
         mainHandler.postDelayed(ticker, POSITION_POLL_MS)
     }
 
-    /// Snapshot the current player state into an immutable [PlayerState] and republish. `buffering` /
-    /// `ended` are passed from the callback that knows them (they aren't cheap to derive otherwise);
-    /// tracks are re-read from [player] when a track callback fires.
     /** A fast audio clock can hide a frozen picture from the ordinary transport stall detector. */
     private fun sampleTrailerPicture(progress: TrailerPictureProgress) {
         val state = _state.value
@@ -600,21 +598,18 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
         _state.value = _state.value.withPlaybackError().copy(startupEvidence = PlaybackStartupEvidence.UNAVAILABLE)
     }
 
-    private fun publish(
-        buffering: Boolean = _state.value.isBuffering,
-        ended: Boolean = _state.value.hasEnded,
-        tracks: Tracks? = null,
-    ) {
-        if (metadataInputs.isReleased || serverInterrupted) return
+    /// Keep the startup indicator until READY or actual playback. A live playing tick can
+    /// retire a stale spinner, but never overwrite a terminal failure with a late sample.
+    private fun publish(tracks: Tracks? = null) {
         val current = _state.value
+        if (metadataInputs.isReleased || serverInterrupted || current.hasError) return
         val mapped = tracks?.let(::mapTracks)
         _state.value = current.copy(
             positionMs = player.currentPosition.coerceAtLeast(0L),
             durationMs = current.observedDurationMs(player.duration),
             bufferedPositionMs = player.bufferedPosition.coerceAtLeast(0L),
             isPaused = !player.playWhenReady,
-            isBuffering = buffering,
-            hasEnded = ended,
+            isBuffering = current.isBuffering && !player.isPlaying,
             audioTracks = mapped?.audio ?: current.audioTracks,
             subtitleTracks = mapped?.subs ?: current.subtitleTracks,
             unsupportedAudioTracks = mapped?.unsupportedAudio ?: current.unsupportedAudioTracks,
@@ -2292,12 +2287,9 @@ internal fun selectMedia3DataSourceFactory(
     trusted: () -> DataSource.Factory,
 ): DataSource.Factory = if (communityJsTransport) restricted() else trusted()
 
-/** Apply a Media3 playback status while preserving the terminal-state exclusivity contract. */
-internal fun PlayerState.withPlaybackStatus(buffering: Boolean, ended: Boolean): PlayerState = copy(
-    isBuffering = buffering && !ended,
-    hasEnded = ended,
-    hasError = if (ended) false else hasError,
-)
+/** Only a fresh load can clear an error. Delayed callbacks must never turn one into an episode end. */
+internal fun PlayerState.withPlaybackStatus(buffering: Boolean, ended: Boolean): PlayerState =
+    if (hasError) this else copy(isBuffering = buffering && !ended, hasEnded = ended)
 
 /** Apply an unrecoverable Media3 failure. A failed item is neither buffering nor successfully ended. */
 internal fun PlayerState.withPlaybackError(): PlayerState = copy(
