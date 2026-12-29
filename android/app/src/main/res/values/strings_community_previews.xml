@@ -1,7 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="community_scrub_preview_sharing">Use frames from the current video when seeking. Adjust the interval and delay in the player. This setting does not grant permission to share.</string>
+    <string name="community_scrub_preview_sharing">Use frames from the current video and saved previews of the same file for this profile. Adjust the interval and delay in the player.</string>
+    <string name="community_scrub_preview_lookup">Download community previews</string>
+    <string name="community_scrub_preview_lookup_detail">Look up timed previews for this movie or episode on unmetered networks. Editions may vary. This does not share your frames.</string>
     <string name="community_scrub_preview_contribution">Share generated thumbnails, title ID and episode details with the community from this profile on this device. Starts with your next video.</string>
     <string name="community_scrub_preview_unavailable">Seek previews require a signed-in adult profile.</string>
-    <string name="community_sharing_settings">Sharing previews is optional. Turn off contributions to stop sharing preview thumbnails.</string>
+    <string name="community_sharing_settings">Turning off community data stops both downloads and contributions. Turn off contributions to stop sharing preview thumbnails.</string>
 </resources>

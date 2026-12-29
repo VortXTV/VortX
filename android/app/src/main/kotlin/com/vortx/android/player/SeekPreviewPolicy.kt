@@ -61,6 +61,11 @@ internal data class PreviewShield(
     val duration: Long, val timeline: SkipTimeline, val scenes: List<SceneRange>?,
     val waiting: Boolean, val spoilerSafe: Boolean,
 ) {
+    // A community sheet is indexed by duration bucket. Never approximate an edited timeline.
+    val permitsCommunity: Boolean
+        get() = !waiting && scenes?.isEmpty() == true && duration > 0 &&
+            timeline.protectedUntil == 0.0 && timeline.permitsPreview(0, 0)
+
     fun allows(first: Long, last: Long, played: Long): Boolean =
         !waiting && scenes != null && first in 0..last && last < duration &&
             (!spoilerSafe || last <= played) && timeline.permitsPreview(first, last) &&

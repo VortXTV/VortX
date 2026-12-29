@@ -1,0 +1,122 @@
+package com.vortx.android.trickplay
+
+import com.vortx.android.model.MediaRef
+import com.vortx.android.model.SubtitleRequestMetadata
+import com.vortx.android.player.PreviewDensity
+import com.vortx.android.player.PreviewShield
+import com.vortx.android.player.SceneAction
+import com.vortx.android.player.SceneRange
+import com.vortx.android.skip.SegmentCandidate
+import com.vortx.android.skip.SegmentResolver
+import com.vortx.android.skip.SkipSegment
+import com.vortx.android.skip.SkipTimeline
+import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+
+class SavedScrubFramesTest {
+    @get:Rule val temp = TemporaryFolder()
+    private val show = MediaRef(isSeries = true, imdb = "tt1234567", season = 1, episode = 3)
+    private val movie = MediaRef(isSeries = false, imdb = "tt1234567")
+    private val video = "tt1234567:1:3"
+    private val file = SubtitleRequestMetadata("a.mp4", "0123456789ABCDEF", 123456789L)
+    private val shield = PreviewShield(200_000, SkipTimeline(emptyList(), 0.0), emptyList(), false, false)
+    private val density = PreviewDensity.STANDARD
+
+    @Test fun confirmExactMovieOrEpisodeWithoutNeedingAWatchHistory() {
+        assertEquals("tt1234567", previewVideo(movie, "tt1234567"))
+        assertEquals(video, previewVideo(show, video))
+        assertEquals("tt1234567:0:3", previewVideo(show.copy(season = 0), "tt1234567:0:3"))
+        assertNull(previewVideo(movie, video))
+        assertNull(previewVideo(show, "tt1234567"))
+        assertNull(previewVideo(show, "tt1234567:1:4"))
+        assertNull(previewVideo(show, null))
+        assertNull(previewVideo(show.copy(imdb = null, tmdb = 100), video))
+        assertNull(previewVideo(show.copy(imdb = "tt1"), "tt1:1:3"))
+        assertNull(previewVideo(show.copy(episode = 0), "tt1234567:1:0"))
+        assertNull(previewVideo(show.copy(season = null), video))
+        assertNull(previewVideo(movie.copy(episode = 1), movie.imdb))
+    }
+
+    @Test fun localReplaysRequireTheSameViewerEpisodeMeasuredDurationAndFile() {
+        val key = requireNotNull(replayKey("p1", video, 200_000, file))
+        assertTrue(key.matches(Regex("[a-f0-9]{64}")))
+        assertEquals(key, replayKey("p1", video, 200_000, file.copy(filename = "different", videoHash = file.videoHash?.lowercase())))
+        assertNotEquals(key, replayKey("p2", video, 200_000, file))
+        assertNotEquals(key, replayKey("p1", "tt1234567:1:4", 200_000, file))
+        assertNotEquals(key, replayKey("p1", video, 200_001, file))
+        assertNotEquals(key, replayKey("p1", video, 200_000, file.copy(videoSize = 9L)))
+        assertNotEquals(key, replayKey("p1", video, 200_000, file.copy(videoHash = "0123456789abcde0")))
+        assertNull(replayKey("", video, 200_000, file))
+        assertNull(replayKey("p1", video, 0, file))
+        listOf(null, "abc", "no-value", "0".repeat(16), "a".repeat(40)).forEach {
+            assertNull(replayKey("p1", video, 200_000, file.copy(videoHash = it)))
+        }
+        assertNull(replayKey("p1", video, 200_000, file.copy(videoSize = null)))
+    }
+
+    @Test fun savedCaptureSurvivesRemountAndKeepsCurrentProtectionAndConsent() {
+        val dir = temp.newFolder()
+        val key = requireNotNull(replayKey("p1", video, 200_000, file))
+        val original = byteArrayOf(7, 11)
+        SavedScrubFrames(dir, key).save(30_000, original) { true }
+        val remount = SavedScrubFrames(dir, key)
+        assertArrayEquals(original, remount.read(34_000, shield, 0, density))
+        assertArrayEquals(original, remount.read(30_500, shield, 0, density, sameInstant = true))
+        assertNull(remount.read(34_000, shield, 0, density, sameInstant = true))
+        assertNull(SavedScrubFrames(dir, "other").read(34_000, shield, 0, density))
+        assertNull(remount.read(29_999, shield, 0, density))
+        assertNull(remount.read(42_001, shield, 0, density))
+        assertNull(remount.read(34_000, shield, 0, PreviewDensity.OFF))
+        assertNull(remount.read(34_000, shield.copy(waiting = true), 0, density))
+        assertNull(remount.read(34_000, shield.copy(scenes = null), 0, density))
+        val hidden = listOf(SceneRange(31_000, 32_000, SceneAction.MUTE))
+        assertNull(remount.read(34_000, shield.copy(scenes = hidden), 0, density))
+        var checks = 0
+        remount.save(30_001, byteArrayOf(99)) { ++checks == 1 }
+        assertArrayEquals(original, remount.read(34_000, shield, 0, density))
+        assertEquals(1, dir.listFiles()!!.size)
+        dir.listFiles()!!.single().writeBytes(byteArrayOf(1, 2))
+        assertNull(remount.read(34_000, shield, 0, density))
+    }
+
+    @Test fun approximateHintsOnlyServeIndexedCoverageOnUneditedTimelines() {
+        val cues = requireNotNull(TrickplayTimeline.parseVtt(
+            "WEBVTT\n\n00:00:20.000 --> 00:00:25.000\nsprite.jpg#xywh=0,0,320,180\n\n" +
+                "00:00:35.000 --> 00:01:10.000\nsprite.jpg#xywh=320,0,320,180\n",
+            2, 2, 320, 180,
+        ))
+        assertEquals(0, coveredPreview(cues, 20_000, shield)?.tileIndex)
+        assertEquals(1, coveredPreview(cues, 35_000, shield)?.tileIndex)
+        for (ms in listOf(-1L, 19_999L, 25_000L, 34_999L, 65_001L, 70_000L, shield.duration)) {
+            assertNull(coveredPreview(cues, ms, shield))
+        }
+        assertNull(coveredPreview(emptyList(), 21_000, shield))
+        assertNull(coveredPreview(cues, 21_000, shield.copy(duration = 24_000)))
+        assertNull(coveredPreview(cues, 21_000, shield.copy(scenes = null)))
+        assertNull(coveredPreview(cues, 21_000, shield.copy(waiting = true)))
+        val hidden = listOf(SceneRange(110_000, 120_000, SceneAction.SKIP))
+        assertNull(coveredPreview(cues, 21_000, shield.copy(scenes = hidden)))
+        val preview = SkipTimeline(listOf(SkipSegment(SkipSegment.Kind.PREVIEW, 23.0, 28.0)), 0.0)
+        assertNull(coveredPreview(cues, 21_000, shield.copy(timeline = preview)))
+        val story = SegmentCandidate.story(100.0, 110.0, SegmentCandidate.Source.SERVER)
+        val protected = SegmentResolver.timeline(listOf(story), 200.0)
+        assertNull(coveredPreview(cues, 21_000, shield.copy(timeline = protected)))
+    }
+
+    @Test fun onlyWorkerBoundMetadataAssetsCanBeFetched() {
+        val sprite = "https://trickplay.vortx.tv/r2/sprites/test.jpg"
+        assertNotNull(previewAsset(sprite, true))
+        assertNotNull(previewAsset("https://trickplay.vortx.tv/r2/vtt/test.vtt?sig=test", false))
+        assertNull(previewAsset(sprite, false))
+        listOf("http://trickplay.vortx.tv", "https://trickplay.vortx.tv.test",
+            "https://trickplay.vortx.tv:9443", "https://other@trickplay.vortx.tv").forEach {
+            assertNull(previewAsset("$it/r2/sprites/test.jpg", true))
+        }
+        assertNull(previewAsset("$sprite#test", true))
+        assertNull(previewAsset("$sprite/../../any.jpg", true))
+        assertNull(previewAsset("$sprite/%2e%2e/any.jpg", true))
+        assertNull(previewAsset("https://trickplay.vortx.tv/tp/test.jpg", true))
+    }
+}

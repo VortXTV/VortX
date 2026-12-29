@@ -2091,6 +2091,14 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
         return VideoFrameProfile(v.frameRate.toDouble(), v.width.coerceAtLeast(0), v.height.coerceAtLeast(0))
     }
 
+    /** A stored seek image can support HDR, but never an unidentified or protected item. */
+    internal fun permitsStoredPreview(load: Long): Boolean {
+        if (!canReplay(load)) return false
+        val video = player.videoFormat ?: return false
+        val item = player.currentMediaItem?.localConfiguration ?: return false
+        return video.cryptoType == C.CRYPTO_TYPE_NONE && video.drmInitData == null && item.drmConfiguration == null
+    }
+
     /** Read only an identified, unprotected SDR frame from the current video surface. */
     override suspend fun captureFrameJpeg(maxWidth: Int): ByteArray? {
         val load = state.value.seekLoad

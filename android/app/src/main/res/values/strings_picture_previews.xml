@@ -24,7 +24,7 @@
     <string name="picture_preview_delay">Show a preview after</string>
     <string name="picture_preview_instant">Instant</string>
     <string name="picture_preview_delay_ms">%1$d ms</string>
-    <string name="picture_preview_how">Drag the seek bar or select it with OK or Enter. Protected scenes stay hidden. Spoiler-safe mode also hides what comes next.</string>
+    <string name="picture_preview_how">Drag the seek bar or select it with OK or Enter. You can preview ahead. Protected scenes stay hidden.</string>
     <string name="picture_preview_failed">This change could not be applied. Try again during playback.</string>
     <string name="picture_preview_reset">Reset picture</string>
     <string name="picture_preview_done">Done</string>

@@ -28,6 +28,16 @@ data class TrickplayTimelineCue(
  */
 object TrickplayTimeline {
 
+    internal fun coveringCue(time: Double, cues: List<TrickplayTimelineCue>): TrickplayTimelineCue? {
+        var lower = 0
+        var upper = cues.size
+        while (lower < upper) {
+            val middle = lower + (upper - lower) / 2
+            if (cues[middle].start <= time) lower = middle + 1 else upper = middle
+        }
+        return cues.getOrNull(lower - 1)?.takeIf { it.contains(time) }
+    }
+
     /** Derive an ordinary retained cadence without allowing a sparse seek gap to become the cadence. */
     fun nominalCadence(captureTimes: List<Double>, fallbackInterval: Double): Double {
         if (!fallbackInterval.isFinite() || fallbackInterval <= 0.0) return 0.0
@@ -253,16 +263,7 @@ object TrickplayTimeline {
         tileH: Int,
     ): TrickplayTimelineCue? {
         if (!time.isFinite() || time < 0.0) return null
-        if (parsedCues != null) {
-            var lower = 0
-            var upper = parsedCues.size
-            while (lower < upper) {
-                val middle = lower + (upper - lower) / 2
-                if (parsedCues[middle].start <= time) lower = middle + 1 else upper = middle
-            }
-            if (lower == 0) return null
-            return parsedCues[lower - 1].takeIf { it.contains(time) }
-        }
+        if (parsedCues != null) return coveringCue(time, parsedCues)
 
         if (frameCount <= 0 || cols <= 0 || tileW <= 0 || tileH <= 0 ||
             !legacyInterval.isFinite() || legacyInterval <= 0.0

@@ -89,6 +89,7 @@ import com.vortx.android.trailer.TrailerAutoplay
 import com.vortx.android.trailer.TrailerAutoplayOrder
 import com.vortx.android.player.PreviewDensity
 import com.vortx.android.trickplay.PreviewSharing
+import com.vortx.android.trickplay.CommunityTrickplay
 import com.vortx.android.ui.tv.TvActivity
 import com.vortx.android.ui.components.Chip
 import com.vortx.android.ui.components.IntroPromptSetting
@@ -199,6 +200,7 @@ fun PlaybackSettingsScreen(
     }
     var seekPreviews by remember(previewSharing) { mutableStateOf(previewSharing?.previews()) }
     var sharePreviews by remember(previewSharing) { mutableStateOf(previewSharing?.enabled() == true) }
+    var readPreviews by remember { mutableStateOf(CommunityTrickplay.isEnabled(appContext)) }
     var communityPool by remember { mutableStateOf(MoatConsent.contributeAndConsume(appContext)) }
 
     var skipProvider by remember {
@@ -532,6 +534,7 @@ fun PlaybackSettingsScreen(
                     onCheckedChange = {
                         MoatConsent.setContribute(appContext, it)
                         communityPool = MoatConsent.contributeAndConsume(appContext)
+                        readPreviews = CommunityTrickplay.isEnabled(appContext)
                     },
                 )
                 if (previewSharing != null) {
@@ -545,6 +548,17 @@ fun PlaybackSettingsScreen(
                             seekPreviews = previewSharing.previews()
                         },
                     )
+                    if (communityPool && CommunityTrickplay.available()) {
+                        ToggleRow(
+                            label = stringResource(R.string.community_scrub_preview_lookup),
+                            detail = stringResource(R.string.community_scrub_preview_lookup_detail),
+                            checked = readPreviews,
+                            onCheckedChange = {
+                                CommunityTrickplay.setEnabled(appContext, it)
+                                readPreviews = CommunityTrickplay.isEnabled(appContext)
+                            },
+                        )
+                    }
                     ToggleRow(
                         label = stringResource(R.string.picture_preview_contribute),
                         detail = stringResource(R.string.community_scrub_preview_contribution),

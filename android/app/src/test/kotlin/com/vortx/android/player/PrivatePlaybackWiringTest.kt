@@ -68,11 +68,19 @@ class PrivatePlaybackWiringTest {
             .substringBefore("sourceFailureDispatched = true"))
     }
 
-    @Test fun onlyAConfirmedCaptureBindsTheSessionAndOnlyTheVideoSurfaceMayBeCopied() {
+    @Test fun privatePlaybackNeverBindsAndOnlyConfirmedVideoSurfaceFramesMayBeSaved() {
         val host = source("player/PlaybackPicture")
         val admitted = host.indexOf("!before.matches(after)")
-        val bind = host.indexOf("session.configure(")
-        assertTrue(admitted >= 0 && bind > admitted && bind < host.indexOf("session.recordFrame("))
+        val bind = host.indexOf("it.attach(playable, duration)")
+        val gate = host.indexOf("if (privateSession || viewer == null")
+        assertTrue(gate >= 0 && bind > gate && bind < admitted && admitted < host.indexOf("session.recordFrame("))
+        assertTrue("state.durationMs <= 0 || isJunkPlayerDuration" in host.substringBefore("it.attach("))
+        assertTrue("shield.permitsCommunity" in host.substringBefore("session.beginCommunityPreview("))
+        assertTrue("engine.permitsStoredPreview(load)" in host)
+        val stored = source("player/ExoPlayerEngine").substringAfter("fun permitsStoredPreview(")
+            .substringBefore("override suspend fun captureFrameJpeg")
+        assertTrue("video.cryptoType == C.CRYPTO_TYPE_NONE" in stored && "video.drmInitData == null" in stored &&
+            "item.drmConfiguration == null" in stored)
         val media = source("player/ExoPlayerEngine").substringAfter("override suspend fun captureFrameJpeg")
             .substringBefore("override fun onEnterBackground(")
         assertTrue("playable.privateSession != null" in media && "item.drmConfiguration == null" in media)

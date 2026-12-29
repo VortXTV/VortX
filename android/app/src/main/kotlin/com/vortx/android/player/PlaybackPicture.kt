@@ -1,7 +1,5 @@
 package com.vortx.android.player
 
-import android.content.Context
-import android.content.SharedPreferences
 import android.graphics.Bitmap
 import android.os.SystemClock
 import androidx.compose.runtime.*
@@ -12,7 +10,7 @@ import com.vortx.android.skip.SkipTimeline
 import com.vortx.android.sources.TrackViewer
 import com.vortx.android.trickplay.PreviewSharing
 import com.vortx.android.trickplay.TrickplaySession
-import com.vortx.android.ui.prefs.HomeDiscoverPreferences
+import com.vortx.android.VortXApplication
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -38,22 +36,6 @@ internal class ScrubSource(
     suspend fun read(target: Long): Bitmap? = settings.readAt(target, shield, current) { played ->
         session.loadPreviewAt(target, shield, played, settings.density)
     }
-}
-
-@Composable
-private fun spoilerProtection(context: Context): Boolean {
-    val prefs = remember(context) { context.getSharedPreferences(HomeDiscoverPreferences.PREFS_FILE, Context.MODE_PRIVATE) }
-    val policy = remember(context) { HomeDiscoverPreferences(context) }
-    var protect by remember(policy) { mutableStateOf(policy.spoilerSafe) }
-    DisposableEffect(prefs) {
-        val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-            if (key == null || key == HomeDiscoverPreferences.KEY_SPOILER_SAFE || key == HomeDiscoverPreferences.KEY_SPOILER_BLUR)
-                protect = policy.spoilerSafe
-        }
-        prefs.registerOnSharedPreferenceChangeListener(listener)
-        onDispose { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
-    }
-    return protect
 }
 
 @Composable
@@ -94,14 +76,18 @@ internal fun rememberPlaybackPicture(
     val ready = eligible && phase.isAtLeast(Lifecycle.State.RESUMED) && mounted?.invoke() == true && prefs.retained()
     val budget = remember(key, engine, load) { PreviewBudget() }
     val breaker = remember(key, engine, load) { TrickplayCaptureCircuitBreaker() }
-    val shield = PreviewShield(duration, timeline, scenes, waiting, spoilerProtection(context))
+    // A deliberate scrub can look ahead. Catalogue spoiler masking still applies to episode cards.
+    val shield = PreviewShield(duration, timeline, scenes, waiting, spoilerSafe = false)
     val liveShield by rememberUpdatedState(shield)
     val density = settings.density
 
     // Keep frames from this load across a pause. Scrubs and captures require a resumed, current visit.
     val session = if (density == PreviewDensity.OFF || !prefs.retained()) null else
         remember(key, engine, load, duration, prefs, reset) {
-            create().also { it.setDensity(density) }
+            create().also {
+                it.setDensity(density)
+                it.attach(playable, duration)
+            }
         }
     if (session != null) {
         DisposableEffect(session) {
@@ -125,9 +111,10 @@ internal fun rememberPlaybackPicture(
     }
     DisposableEffect(visit) { onDispose { visit.close() } }
 
+    fun clearVideo() = engine !is ExoPlayerEngine || engine.permitsStoredPreview(load)
     fun active() = ownsLoad() && engine.state.value.let { it.seekRevision == revision && it.hasPlaybackReceipt() } &&
-        liveShield == shield && engine.canReplay(load)
-    val source = if (session == null || !state.hasPlaybackReceipt() || waiting || scenes == null) null else
+        liveShield == shield && engine.canReplay(load) && clearVideo()
+    val source = if (session == null || !state.hasPlaybackReceipt() || waiting || scenes == null || !clearVideo()) null else
         remember(visit, session, shield, settings, revision) {
             val option = settings
             ScrubSource(session, shield, option) {
@@ -135,6 +122,17 @@ internal fun rememberPlaybackPicture(
             }
         }
 
+    if (source != null && session != null && shield.permitsCommunity) {
+        val network = (context as? VortXApplication)?.networkUse?.state?.collectAsState()?.value
+        DisposableEffect(session, shield, network) {
+            val download = if (active()) session.beginCommunityPreview(shield) {
+                mounted() && engine.state.value.let {
+                    it.seekLoad == load && it.durationMs == duration
+                }
+            } else null
+            onDispose { download?.close() }
+        }
+    }
     if (source != null && session != null && !state.isPaused) {
         LaunchedEffect(source) {
             fun sample(): CaptureStamp? {
@@ -146,6 +144,8 @@ internal fun rememberPlaybackPicture(
             }
             while (!breaker.isDisabled() && !budget.exhausted) {
                 delay(density.everyMs)
+                val position = sample()?.position ?: continue
+                if (session.hasSavedCapture(position, shield, density)) continue
                 val before = sample() ?: continue
                 if (!budget.begin(SystemClock.elapsedRealtime(), before.position, density)) continue
                 var frame: ByteArray? = null
@@ -158,7 +158,6 @@ internal fun rememberPlaybackPicture(
                 currentCoroutineContext().ensureActive()
                 val after = sample() ?: continue
                 if (!accepted || frame == null || !before.matches(after)) continue
-                session.configure(playable.mediaRef, duration / 1000.0)
                 session.recordFrame(frame, before.position / 1000.0, videoHeightOf(engine))
             }
         }

@@ -5,7 +5,13 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.os.SystemClock
 import android.util.Log
+import com.vortx.android.VortXApplication
+import com.vortx.android.moat.MoatConsent
 import com.vortx.android.model.MediaRef
+import com.vortx.android.model.Playable
+import com.vortx.android.sources.SourcePreferencesStore
+import com.vortx.android.ui.prefs.NetworkUse
+import java.io.File
 import com.vortx.android.player.PlaybackOwnerToken
 import com.vortx.android.player.PreviewDensity
 import com.vortx.android.player.PreviewShield
@@ -28,8 +34,8 @@ import kotlinx.coroutines.withContext
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * One playback load owns all its local JPEGs. Community keys do not identify a particular cut, so
- * they are for explicit contributions only. A preview never starts a request or reuses another load.
+ * Only this load's captures enter a contribution. Exact local replays and approximate timed
+ * community hints are read-only inputs to a scrub, with separate identities and permissions.
  */
 class TrickplaySession internal constructor(
     context: Context,
@@ -50,7 +56,11 @@ class TrickplaySession internal constructor(
      */
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    private val publication = TrickplayPublication<Nothing>()
+    private val publication = TrickplayPublication<CommunityTrickplay.Sheet>()
+    private val sourcePrefs by lazy { SourcePreferencesStore(context) }
+    private var savedKey: String? = null
+    private var readAttempts = 0
+    private var readControl: CommunityTrickplayRequestControl? = null
     private var sourceOwner: TrickplayPublication.SourceClaim? = null
 
     /** Orders frame admission and the final snapshot by call time, and closes admission at teardown. */
@@ -70,6 +80,7 @@ class TrickplaySession internal constructor(
         if (stopped) return
         stopped = true
         revokeContributionConsent()
+        readObserver.close()
         sharingObserver?.close()
     }
 
@@ -115,14 +126,21 @@ class TrickplaySession internal constructor(
     private val sharing = viewer?.takeIf { it.epoch === owner }?.let { PreviewSharing(context, it) }
     private val permissions = TrickplayPermissions(
         local = { !stopped && owner?.isActive == true && sharing?.retained() == true },
-        read = { false },
-        upload = { sharing?.enabled() == true && CommunityTrickplay.available() },
+        read = { CommunityTrickplay.isEnabled(context) },
+        upload = { sharing?.enabled() == true && CommunityTrickplay.available() && MoatConsent.contributeAndConsume(context) },
     )
     private val activeRequests = ConcurrentHashMap.newKeySet<CommunityTrickplayRequestControl>()
     private val reads = ConcurrentHashMap.newKeySet<CommunityTrickplayRequestControl>()
     private val sharingObserver = sharing?.observeWithdrawal {
         permissions.revokeUpload()
         revokeContributionConsent()
+    }
+
+    private val readObserver = CommunityTrickplay.observeEnabled(context) { enabled ->
+        if (!enabled) {
+            permissions.revokeRead()
+            revokeContributionConsent()
+        }
     }
 
     private fun contributionIsCurrent(generation: Long): Boolean =
@@ -137,6 +155,7 @@ class TrickplaySession internal constructor(
                 deferredUpload = null
                 uploadCoordinator.revokeAdmissions()
             }
+            if (!permissions.canRead()) publication.discardSheet()
             if (!permissions.local()) {
                 publication.invalidate()
                 resetRetainedState()
@@ -162,6 +181,9 @@ class TrickplaySession internal constructor(
 
     /** Called under the publication monitor; retainedRevision stays monotonic across resets. */
     private fun resetRetainedState() {
+        savedKey = null
+        readAttempts = 0
+        readControl = null
         contentKey = null
         imdbId = null
         season = null
@@ -181,6 +203,36 @@ class TrickplaySession internal constructor(
                 CommunityTrickplayRequestControl(permissions::canUpload).also { activeRequests += it; reads += it }
             }
         }
+
+    /** Bind before the first capture, including renderers whose current HDR surface cannot be sampled. */
+    internal fun attach(playable: Playable, durationMs: Long) {
+        if (!permissions.local() || playable.privateSession != null || playable.isLive || playable.isTrailer ||
+            playable.communityJsTransport || !playable.providerIsCurrent()) return
+        val ref = playable.mediaRef
+        val seconds = durationMs / 1_000.0
+        configure(ref, seconds)
+        if (ref == null || sharing == null) return
+        val attribution = playable.playbackContext
+        val skip = playable.skipIdentity
+        val video = previewVideo(ref, playable.watchPartyVideoId ?: attribution?.videoId ?: skip?.videoId) ?: return
+        if (skip != null && (skip.videoId != video || skip.metaId != ref.imdb ||
+            skip.season != ref.season || skip.episode != ref.episode)) return
+        if (attribution != null && (attribution.videoId != video || attribution.contentId != ref.imdb ||
+            attribution.type != (if (ref.isSeries) "series" else "movie") ||
+            attribution.season != ref.season || attribution.episode != ref.episode ||
+            (attribution.season == 0 && !attribution.hasExplicitSeason))) return
+        val fileKey = if (playable.subtitleMetadata.videoHash == null) null else sharing.replayBinding()?.let {
+            replayKey(it, video, durationMs, playable.subtitleMetadata)
+        }
+        val hintKey = if (playable.downloadedPlaybackAdmission == null)
+            CommunityTrickplay.contentKey(ref.imdb ?: return, ref.season, ref.episode, seconds) else null
+        publication.withState {
+            val request = publication.snapshot()?.request ?: return@withState
+            if (!permissions.local() || !publication.isCurrent(request)) return@withState
+            savedKey = fileKey
+            if (hintKey != null) publication.bind(request, hintKey)
+        }
+    }
 
     /** Bind an opaque local publication. Readiness never resolves a title or requests a sheet. */
     fun configure(mediaRef: MediaRef?, durationSeconds: Double) {
@@ -260,6 +312,73 @@ class TrickplaySession internal constructor(
         }
     }
 
+    private fun readAllowed(): Boolean {
+        if (!permissions.canRead()) return false
+        val network = (context as? VortXApplication)?.networkUse?.state?.value ?: return false
+        if (network.saving || network.cost != NetworkUse.Cost.UNMETERED) return false
+        return !sourcePrefs.let { it.instantOnly && it.maxResolution in 1..1080 && it.maxFileSizeGB in 0.01..4.0 }
+    }
+
+    /** Bounded prefetch after presentation. Dragging never starts a request or resolves an ID. */
+    internal fun beginCommunityPreview(shield: PreviewShield, mounted: () -> Boolean): AutoCloseable? {
+        if (!shield.permitsCommunity || !readAllowed()) return null
+        val expected = publication.snapshot() ?: return null
+        if (expected.key == "local" || expected.sheet != null) return null
+        val start = SystemClock.elapsedRealtime()
+        val control = CommunityTrickplayRequestControl {
+            SystemClock.elapsedRealtime() - start < 10_000 && mounted() &&
+                publication.isCurrent(expected) && readAllowed()
+        }
+        val admitted = publication.withState {
+            if (!control.isActive() || readControl != null || readAttempts >= 2) return@withState false
+            readAttempts++
+            readControl = control
+            activeRequests += control
+            true
+        }
+        if (!admitted) return null
+        scope.launch {
+            try {
+                val sheet = CommunityTrickplay.fetch(expected.key, control)
+                publication.withState {
+                    if (readControl !== control || !control.isActive()) return@withState
+                    readAttempts = 2 // A definitive miss is settled too.
+                    if (sheet != null && publication.publish(expected.request, expected.key, sheet)) previewChanged()
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // An optional preview must not interrupt playback.
+            } finally {
+                publication.withState { if (readControl === control) readControl = null }
+                activeRequests -= control
+            }
+        }
+        return AutoCloseable {
+            publication.withState { if (readControl === control) readControl = null }
+            control.cancel()
+        }
+    }
+
+    private fun validFrameSize(jpeg: ByteArray): Boolean {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, bounds)
+        return bounds.outWidth in 1..480 && bounds.outHeight in 1..480 && bounds.outMimeType == "image/jpeg"
+    }
+
+    private fun saved(key: String) = SavedScrubFrames(File(context.cacheDir, "vortx-scrub-v1"), key)
+
+    /** Skip another surface copy when this precise file and instant were already saved. */
+    internal suspend fun hasSavedCapture(positionMs: Long, shield: PreviewShield, density: PreviewDensity): Boolean {
+        val expected = publication.snapshot() ?: return false
+        val key = publication.withState { savedKey } ?: return false
+        if (!permissions.local() || permissions.canUpload()) return false
+        return withContext(Dispatchers.IO) {
+            val bytes = saved(key).read(positionMs, shield, shield.duration, density, sameInstant = true)
+            bytes != null && validFrameSize(bytes) && permissions.local() && publication.isCurrent(expected)
+        }
+    }
+
     internal suspend fun loadPreviewAt(
         targetMs: Long, shield: PreviewShield, playedMs: Long, density: PreviewDensity,
     ): Bitmap? = withContext(Dispatchers.Default) {
@@ -268,10 +387,18 @@ class TrickplaySession internal constructor(
         decoder.withLock {
             currentCoroutineContext().ensureActive()
             if (!current()) return@withLock null
-            val jpeg = localCache.previewAt(targetMs, shield, playedMs, density) ?: return@withLock null
-            val bitmap = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size)
+            val key = publication.withState { savedKey?.takeIf { publication.isCurrent(expected) } }
+            val jpeg = localCache.previewAt(targetMs, shield, playedMs, density) ?: key?.let {
+                withContext(Dispatchers.IO) { saved(it).read(targetMs, shield, playedMs, density) }
+            }
+            if (!current()) return@withLock null
+            val local = jpeg?.takeIf { validFrameSize(it) }?.let { BitmapFactory.decodeByteArray(it, 0, it.size) }
+            if (local != null) return@withLock local.takeIf { current() }
+            val sheet = expected.sheet ?: return@withLock null
+            if (!readAllowed()) return@withLock null
+            val bitmap = sheet.crop(targetMs, shield)
             currentCoroutineContext().ensureActive()
-            bitmap?.takeIf { current() }
+            bitmap?.takeIf { current() && readAllowed() }
         }
     }
 
@@ -295,10 +422,13 @@ class TrickplaySession internal constructor(
         admissionQueue.enqueue {
             if (!permissions.local()) return@enqueue
             if (!keepFrame(jpeg, timeSeconds)) return@enqueue
-            publication.withState {
-                if (publication.isCurrent(request) && permissions.local() && localCache.store(timeMs, jpeg))
-                    previewChanged()
+            val key = publication.withState {
+                if (!publication.isCurrent(request) || !permissions.local() || !localCache.store(timeMs, jpeg))
+                    return@withState null
+                previewChanged()
+                savedKey
             }
+            key?.let { saved(it).save(timeMs, jpeg) { permissions.local() && publication.isCurrent(request) } }
             if (!contributionIsCurrent(source.consentGeneration)) return@enqueue
             prepareContribution(request)
             val push = publication.withState {
@@ -340,10 +470,7 @@ class TrickplaySession internal constructor(
      * `adb logcat -s trickplay` alone, matching the Apple probe.
      */
     private suspend fun keepFrame(jpeg: ByteArray, timeSeconds: Double): Boolean = withContext(Dispatchers.Default) {
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, bounds)
-        if (bounds.outWidth !in 1..480 || bounds.outHeight !in 1..480 || bounds.outMimeType != "image/jpeg")
-            return@withContext false
+        if (!validFrameSize(jpeg)) return@withContext false
         val bigEnoughToBeReal = jpeg.size >= NON_BLACK_BYTE_FLOOR
         val samplerBlack = if (bigEnoughToBeReal) false else isBlackJpeg(jpeg)
         val kept = bigEnoughToBeReal || !samplerBlack
@@ -413,6 +540,8 @@ class TrickplaySession internal constructor(
                 push?.let(::launchUpload)
             }
         }
+        readObserver.close()
+        publication.withState { readControl }?.cancel()
         cancelReads()
     }
 
