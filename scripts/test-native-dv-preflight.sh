@@ -83,6 +83,15 @@ xcrun swiftc -parse-as-library -strict-concurrency=complete -warnings-as-errors 
 player=app/Sources/Player
 {
   cat app/Tests/TVDisplayPlaybackHoldTests.swift
+  # The app may receive AVKit's Start before VortX has ever set display criteria.
+  printf '%s\n' 'private enum SwitchFixture {' '    @MainActor static var criteriaManager: DisplayManager?' \
+    '    static func note(_ text: String) {}'
+  sed -n '/^    private struct SwitchState: Sendable {/,/^    private static func settleSwitchEndIfCurrent(/p' \
+    "$player/HDRDisplayMode.swift" | sed '/^[[:space:]]*#if os(tvOS)/d; /^[[:space:]]*#endif/d'
+  sed -n '/^    private static func settleSwitchEndIfCurrent(/,/^    }/p' "$player/HDRDisplayMode.swift" | sed '1d'
+  printf '%s\n' '    @MainActor'
+  sed -n '/^    static var nativeDisplaySwitchSettled: Bool {/,/^    }/p' "$player/HDRDisplayMode.swift"
+  printf '%s\n' '}'
   for source in "$player/MPVMetalViewController.swift" "$player/AVPlayerEngine.swift" \
                 "$player/AetherEngine/AetherEngineController.swift"; do
     sed -n '/^extension .*: TVDisplayPlaybackParticipant {/,/^}/p' "$source"
@@ -93,6 +102,7 @@ player=app/Sources/Player
   sed -n '/^    private func setFlag(_ name: String, _ flag: Bool) -> Bool {/,/^    }/p' "$player/MPVMetalViewController.swift"
   printf '%s\n' '}' 'extension AetherEngineController {'
   sed -n '/^    func play() {$/,/^    func togglePause()/p' "$player/AetherEngine/AetherEngineController.swift"
+  sed -n '/^    func togglePause()/,/^    }/p' "$player/AetherEngine/AetherEngineController.swift" | sed '1d'
   printf '%s\n' '}'
 } | sed 's/#if os(tvOS)/#if DISPLAY_FIXTURE/g' > "$preflight_test_dir/display-playback.swift"
 xcrun swiftc -parse-as-library -swift-version 6 -strict-concurrency=complete -warnings-as-errors -D DISPLAY_FIXTURE \

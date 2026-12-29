@@ -61,7 +61,8 @@ final class AetherEngineController: NSObject, PlayerEngine {
     private let displayHold = TVDisplayPlaybackHold()
     private var displayOnDemand = false
     private var displayPlayDeferred = false
-    private var displayPauseIntent = false
+    // An explicit command can predate its bridge acknowledgement.
+    private var pendingDisplayPause: Bool?
     #endif
     // The engine publishes changes only. A fast load can stay at false from
     // before the bridge was attached, while the player chrome starts at true.
@@ -156,19 +157,7 @@ final class AetherEngineController: NSObject, PlayerEngine {
                 if audioCaptions?.phase == .loading { audioCaptions?.phase = .settled }
                 restoreAudioCaptions()
                 #if os(tvOS)
-                if displayHold.isHolding {
-                    if state == .playing {
-                        // The bridge can publish during its own state change.
-                        // Pause after it returns, never re-enter that callback.
-                        Task { @MainActor [weak self] in
-                            guard let self, ownsMount(generation), terminalMount != generation,
-                                  displayHold.isHolding else { return }
-                            displayPlayDeferred = true
-                            self.player?.pause()
-                        }
-                    }
-                    return
-                }
+                if interceptDisplayTransport(paused: state == .paused, generation: generation) { return }
                 #endif
                 emitPause(state == .paused)
             case .ended: audioCaptions = nil; trace?.retire("ended"); scheduleTerminal()
@@ -298,7 +287,7 @@ final class AetherEngineController: NSObject, PlayerEngine {
         displayHold.invalidate()
         displayOnDemand = !live
         displayPlayDeferred = false
-        displayPauseIntent = !autoplay
+        pendingDisplayPause = autoplay ? nil : true
         #endif
         mount &+= 1
         #if os(iOS) || os(tvOS)
@@ -429,7 +418,7 @@ final class AetherEngineController: NSObject, PlayerEngine {
 
     func play() {
         #if os(tvOS)
-        displayPauseIntent = false
+        pendingDisplayPause = false
         if displayHold.updateIntent(paused: false) {
             displayPlayDeferred = true
             emitPause(false)
@@ -440,12 +429,20 @@ final class AetherEngineController: NSObject, PlayerEngine {
     }
     func pause() {
         #if os(tvOS)
-        displayPauseIntent = true
+        pendingDisplayPause = true
         if displayHold.updateIntent(paused: true) { emitPause(true) }
         #endif
         player?.pause()
     }
-    func togglePause() { lastPaused == true ? play() : pause() }
+    func togglePause() {
+        #if os(tvOS)
+        if let paused = displayHold.requestedPause ?? pendingDisplayPause {
+            paused ? play() : pause()
+            return
+        }
+        #endif
+        lastPaused == true ? play() : pause()
+    }
     func seek(to seconds: Double) { seek(to: seconds, exact: false) }
     /// A skip past an intro or credits, or a chapter jump: lands on the boundary itself even on the AV1
     /// software route, where an ordinary seek lands on a nearby keyframe.
@@ -1225,12 +1222,34 @@ private final class AetherSubtitlePublication: @unchecked Sendable {
 
 #if os(tvOS)
 extension AetherEngineController: TVDisplayPlaybackParticipant {
+    private func interceptDisplayTransport(paused: Bool, generation: UInt64) -> Bool {
+        guard displayHold.isHolding else {
+            // A real system pause after playback wins over an older Play.
+            // A repeated observation of the previous paused state does not.
+            if paused == pendingDisplayPause || (paused && lastPaused == false) {
+                pendingDisplayPause = nil
+            }
+            return false
+        }
+        if !paused {
+            // The bridge can publish during its own state change. Pause
+            // after it returns, never re-enter that callback.
+            Task { @MainActor [weak self] in
+                guard let self, ownsMount(generation), terminalMount != generation,
+                      displayHold.isHolding else { return }
+                displayPlayDeferred = true
+                self.player?.pause()
+            }
+        }
+        return true
+    }
+
     func holdForDisplaySwitch(until settled: @escaping @MainActor () -> Bool) {
         let generation = mount
         guard displayOnDemand, ownsMount(generation), terminalMount != generation,
               !displayHold.isHolding else { return }
         displayPlayDeferred = lastPaused == false
-        displayHold.begin(paused: displayPauseIntent || lastPaused == true, until: settled) { [weak self] requestedPause in
+        displayHold.begin(paused: pendingDisplayPause ?? (lastPaused == true), until: settled) { [weak self] requestedPause in
             guard let self, self.ownsMount(generation), self.terminalMount != generation,
                   !requestedPause, self.displayPlayDeferred else { return }
             self.player?.play()

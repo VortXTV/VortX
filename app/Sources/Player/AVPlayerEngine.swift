@@ -7479,21 +7479,22 @@ private final class NativeSubtitleSelectionWitness {
 #if os(tvOS)
 extension AVPlayerEngineController: TVDisplayPlaybackParticipant {
     func holdForDisplaySwitch(until settled: @escaping @MainActor () -> Bool) {
-        // Native preflight and remux master gating already delay initial
-        // attachment. A late match can still begin with a running AVPlayer.
-        guard !lastLoadLive, !displayHold.isHolding, player.timeControlStatus != .paused,
+        // An already-mounted item can be paused or waiting for ready
+        // when the display goes black. Gate any Play during that interval.
+        guard !lastLoadLive, !displayHold.isHolding,
               let item, let owner = activeLoadToken, owns(item, loadToken: owner),
               nativeMediaAdmission?() != false, !fatalErrorEmitted, !terminalLatch.hasEmitted else { return }
         let generation = itemGeneration
         displayHold.begin(paused: !playbackRequested, until: settled) { [weak self, weak item] _ in
             guard let self, let item, self.owns(item, loadToken: owner),
                   self.itemGeneration == generation, self.nativeMediaAdmission?() != false,
-                  self.playbackRequested, !self.fatalErrorEmitted, !self.terminalLatch.hasEmitted else { return }
+                  self.didStart, self.playbackRequested, !self.fatalErrorEmitted,
+                  !self.terminalLatch.hasEmitted else { return }
             // Re-evaluate any outstanding restore or terminal work, and use
             // the most recent explicit Play/Pause and rate.
             self.play()
         }
-        player.pause()
+        if player.timeControlStatus != .paused { player.pause() }
     }
 }
 #endif

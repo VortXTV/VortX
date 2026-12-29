@@ -6,7 +6,8 @@ struct TVDisplayPlaybackHoldTests {
 
     @MainActor static func main() async {
         #if DISPLAY_FIXTURE
-        testRendererAdapters()
+        await testRendererAdapters()
+        await testThirdPartyDisplaySwitch()
         #endif
         // Bedroom, 15:09:04.13. A video frame was ready at 42 ms but HDMI
         // was black through +3.014s and the display settled at +3.328s.
@@ -74,7 +75,48 @@ struct TVDisplayPlaybackHoldTests {
 #if DISPLAY_FIXTURE
 // The runner appends the current engine methods in this file's scope.
 private enum MPVProperty { static let pause = "pause" }
-private enum DiagnosticsLog { static func log(_ tag: String, _ text: String) {} }
+import os
+private enum DiagnosticsLog {
+    static func log(_ tag: String, _ text: String) {}
+    static func logSync(_ tag: String, _ text: String) {}
+}
+private extension Notification.Name {
+    static let AVDisplayManagerModeSwitchStart = Notification.Name("Start")
+    static let AVDisplayManagerModeSwitchEnd = Notification.Name("End")
+}
+@MainActor private final class DisplayManager {
+    var isDisplayModeSwitchInProgress = false
+}
+
+@MainActor private func testThirdPartyDisplaySwitch() async {
+    let aether = AetherEngineController()
+    SwitchFixture.installModeSwitchObservers()
+    let center = NotificationCenter.default
+    precondition(SwitchFixture.criteriaManager == nil && SwitchFixture.nativeDisplaySwitchSettled)
+    center.post(name: .AVDisplayManagerModeSwitchStart, object: nil)
+    precondition(!SwitchFixture.nativeDisplaySwitchSettled, "Aether's first HDMI switch must close the gate")
+    aether.holdForDisplaySwitch { SwitchFixture.nativeDisplaySwitchSettled }
+    center.post(name: .AVDisplayManagerModeSwitchEnd, object: nil)
+    precondition(!SwitchFixture.nativeDisplaySwitchSettled && aether.player?.timeControlStatus == .paused)
+    // A second switch supersedes the first End's pending dwell.
+    center.post(name: .AVDisplayManagerModeSwitchStart, object: nil)
+    try! await Task.sleep(for: .milliseconds(410))
+    precondition(!SwitchFixture.nativeDisplaySwitchSettled && aether.player?.timeControlStatus == .paused)
+    center.post(name: .AVDisplayManagerModeSwitchEnd, object: nil)
+    for _ in 0..<100 where aether.displayHold.isHolding { try! await Task.sleep(for: .milliseconds(20)) }
+    precondition(SwitchFixture.nativeDisplaySwitchSettled && aether.player?.timeControlStatus == .playing)
+
+    // No matching End. A retired Aether mount cannot strand the shared state
+    // for the next HLS master or native preflight.
+    center.post(name: .AVDisplayManagerModeSwitchStart, object: nil)
+    precondition(!SwitchFixture.nativeDisplaySwitchSettled)
+    for _ in 0..<160 where !SwitchFixture.isSwitchSettled { try! await Task.sleep(for: .milliseconds(50)) }
+    precondition(SwitchFixture.nativeDisplaySwitchSettled)
+    center.post(name: .AVDisplayManagerModeSwitchEnd, object: nil)
+    precondition(SwitchFixture.nativeDisplaySwitchSettled, "a late End cannot reopen a settled hold")
+    print("PASS first Aether HDMI Start without criteria, superseded dwell, lost and late End")
+}
+
 @MainActor private final class MPVMetalViewController {
     let displayHold = TVDisplayPlaybackHold()
     var activeLoadToken: Int? = 1
@@ -105,7 +147,7 @@ private enum DiagnosticsLog { static func log(_ tag: String, _ text: String) {} 
 }
 @MainActor private final class AVPlayerEngineController {
     let player = Transport(), displayHold = TVDisplayPlaybackHold()
-    var lastLoadLive = false, playbackRequested = true, fatalErrorEmitted = false
+    var lastLoadLive = false, playbackRequested = true, fatalErrorEmitted = false, didStart = true
     var terminalLatch = (hasEmitted: false, other: false)
     var activeLoadToken: Int? = 1, itemGeneration = 1
     var nativeMediaAdmission: (() -> Bool)?
@@ -116,14 +158,17 @@ private enum DiagnosticsLog { static func log(_ tag: String, _ text: String) {} 
 @MainActor private final class AetherEngineController {
     let displayHold = TVDisplayPlaybackHold()
     var player: Transport? = Transport()
-    var mount = 1, terminalMount: Int?
+    var mount: UInt64 = 1, terminalMount: UInt64?
     var lastPaused: Bool? = false
-    var displayOnDemand = true, displayPlayDeferred = false, displayPauseIntent = false
-    func ownsMount(_ generation: Int) -> Bool { mount == generation }
+    var displayOnDemand = true, displayPlayDeferred = false, pendingDisplayPause: Bool?
+    func ownsMount(_ generation: UInt64) -> Bool { mount == generation }
+    func receiveBridgePause(_ paused: Bool) {
+        if !interceptDisplayTransport(paused: paused, generation: mount) { emitPause(paused) }
+    }
     func emitPause(_ state: Bool) { lastPaused = state }
 }
 
-@MainActor private func testRendererAdapters() {
+@MainActor private func testRendererAdapters() async {
     let mpv = MPVMetalViewController()
     mpv.holdForDisplaySwitch { false }
     precondition(mpv.hardwarePause && !mpv.viewerPause && mpv.events.isEmpty)
@@ -162,12 +207,45 @@ private enum DiagnosticsLog { static func log(_ tag: String, _ text: String) {} 
     av.playbackRequested = false
     av.displayHold.tick(elapsed: 1)
     precondition(av.player.timeControlStatus == .paused)
+    // Already paused when HDMI Starts. Play arrives while the screen is black.
+    av.holdForDisplaySwitch { true }
+    precondition(av.displayHold.isHolding, "mounted paused AVPlayer must also accept a switch")
     av.playbackRequested = true
-    av.play()
+    precondition(av.player.timeControlStatus == .paused)
+    av.displayHold.tick(elapsed: 1)
+    precondition(av.player.timeControlStatus == .playing)
+    av.player.pause()
+    av.didStart = false
+    av.holdForDisplaySwitch { true }
+    av.displayHold.tick(elapsed: 1)
+    precondition(av.player.timeControlStatus == .paused, "only ready may start an unready mount")
+    av.holdForDisplaySwitch { true }
+    av.didStart = true
+    av.displayHold.tick(elapsed: 1)
+    precondition(av.player.timeControlStatus == .playing, "ready while black must play after settlement")
     av.holdForDisplaySwitch { true }
     av.itemGeneration += 1
     av.displayHold.tick(elapsed: 1)
     precondition(av.player.timeControlStatus == .paused)
+
+    let pending = AetherEngineController()
+    pending.lastPaused = true
+    pending.player?.pause()
+    pending.play() // bridge has not yet acknowledged .playing
+    pending.holdForDisplaySwitch { true }
+    precondition(pending.displayHold.requestedPause == false, "pending Play must beat the previous paused receipt")
+    pending.receiveBridgePause(false)
+    for _ in 0..<100 where pending.player?.timeControlStatus == .playing { try! await Task.sleep(for: .milliseconds(5)) }
+    precondition(pending.player?.timeControlStatus == .paused)
+    pending.displayHold.tick(elapsed: 1)
+    precondition(pending.player?.timeControlStatus == .playing)
+    pending.receiveBridgePause(false) // explicit command is now acknowledged
+    precondition(pending.pendingDisplayPause == nil)
+    pending.player?.pause()
+    pending.receiveBridgePause(true) // independent system interruption
+    pending.holdForDisplaySwitch { true }
+    pending.displayHold.tick(elapsed: 1)
+    precondition(pending.player?.timeControlStatus == .paused)
 
     let aether = AetherEngineController()
     aether.holdForDisplaySwitch { true }

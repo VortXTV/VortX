@@ -68,11 +68,10 @@ enum HDRDisplayMode {
     }
     private static let switchState = OSAllocatedUnfairLock(initialState: SwitchState())
 
-    /// False from the instant a Dolby Vision / HDR display-mode switch is requested until the HDMI
-    /// renegotiation ends. The HLS master answer holds until this reads true (bounded, fail-open) so
-    /// AVFoundation parses the master AFTER the pipeline is provably HDR, not mid-switch where it would drop
-    /// the explicit-PQ DV variant for the whole session. Always true on iOS/macOS and whenever no switch was
-    /// requested (Match Dynamic Range OFF, or an SDR request that resets instead of switching).
+    /// False from a display request or a system-reported HDMI switch through
+    /// the post-switch dwell. The bounded wait keeps AVFoundation from
+    /// dropping the explicit-PQ DV variant while the pipeline changes and
+    /// holds the viewer's playback clock. Always true on iOS and macOS.
     static var isSwitchSettled: Bool {
         switchState.withLock { $0.settled }
     }
@@ -112,10 +111,12 @@ enum HDRDisplayMode {
         observersInstalled = true
         let center = NotificationCenter.default
         center.addObserver(forName: .AVDisplayManagerModeSwitchStart, object: nil, queue: .main) { _ in
-            // A real HDMI renegotiation is underway: drop the no-switch timer and keep the gate closed until
-            // ModeSwitchEnd, exactly as before. When the panel is already in the target mode no Start posts,
-            // and the no-switch timer settles the gate instead.
-            cancelNoSwitchTimeout()
+            // Aether can negotiate HDMI without a prior app request or
+            // criteria manager. Every Start closes the gate and supersedes
+            // all older timers atomically. Bound a missing End even if the
+            // requesting player retires during the blackout.
+            let epoch = beginNoSwitchWindow(unsettled: true)
+            armNoSwitchTimer(epoch: epoch, delay: 6, reason: .missingEnd)
             DiagnosticsLog.logSync("hdr", "display mode switch STARTED (system notification)")
         }
         center.addObserver(forName: .AVDisplayManagerModeSwitchEnd, object: nil, queue: .main) { _ in
@@ -125,11 +126,9 @@ enum HDRDisplayMode {
             // latched the range-less lifeboat -> -12927 on ~7/9 DV titles (#148). Hold the gate a short DWELL
             // past ModeSwitchEnd instead, reusing the SAME epoch/timer machinery as the no-switch settle so a
             // newer request() (or reset()) supersedes this pending settle by advancing the epoch.
-            // beginNoSwitchWindow() cancels any lingering no-switch timer and advances the epoch exactly as
-            // the old cancelNoSwitchTimeout() did; the gate stays false (set in request) until the
-            // dwell fires, and the 6s serveMaster fail-open still bounds the total wait.
+            // A late End after reset or timeout leaves an already-settled gate open.
             let epoch = beginNoSwitchWindow()
-            armNoSwitchTimer(epoch: epoch, delay: modeSwitchSettleDwellSeconds, afterSwitchEnd: true)
+            armNoSwitchTimer(epoch: epoch, delay: modeSwitchSettleDwellSeconds, reason: .dwell)
             DiagnosticsLog.logSync("hdr", "display mode switch ENDED (system notification); settling master gate in \(modeSwitchSettleDwellSeconds)s")
         }
     }
@@ -150,7 +149,9 @@ enum HDRDisplayMode {
         return retired.epoch
     }
 
-    private static func armNoSwitchTimer(epoch: UInt64, delay: TimeInterval, afterSwitchEnd: Bool = false) {
+    private enum SwitchTimerReason { case noSwitch, dwell, missingEnd }
+
+    private static func armNoSwitchTimer(epoch: UInt64, delay: TimeInterval, reason: SwitchTimerReason = .noSwitch) {
         // Capture the deadline at the producer event, rather than when the main-actor task first runs.
         // Like DispatchTime's uptime deadline, SuspendingClock does not advance during system sleep.
         let deadline = SuspendingClock.now.advanced(by: .seconds(delay))
@@ -159,10 +160,13 @@ enum HDRDisplayMode {
                 try await Task.sleep(until: deadline, clock: SuspendingClock())
             } catch { return }
             guard !Task.isCancelled else { return }
-            if afterSwitchEnd {
-                settleSwitchEndIfCurrent(epoch: epoch)
-            } else {
-                settleNoSwitchIfCurrent(epoch: epoch)
+            switch reason {
+            case .noSwitch: settleNoSwitchIfCurrent(epoch: epoch)
+            case .dwell: settleSwitchEndIfCurrent(epoch: epoch)
+            case .missingEnd:
+                if settleIfCurrent(epoch: epoch) {
+                    note("display switch End missing after 6s, releasing display gate")
+                }
             }
         }
         let admitted = switchState.withLock { state in
@@ -175,13 +179,13 @@ enum HDRDisplayMode {
 
     /// Cancel and forget any pending timer and advance the epoch. Reset also settles the gate in this same
     /// transaction, so a background HLS reader never observes half of a reset.
-    private static func cancelNoSwitchTimeout(settled: Bool = false) {
+    private static func cancelNoSwitchTimeout(settled: Bool) {
         let retired = switchState.withLock { state in
             let timeout = state.timeout
             state.timeout = nil
             state.pendingTimerEpoch = nil
             state.epoch &+= 1
-            if settled { state.settled = true }
+            state.settled = settled
             return timeout
         }
         retired?.cancel()
