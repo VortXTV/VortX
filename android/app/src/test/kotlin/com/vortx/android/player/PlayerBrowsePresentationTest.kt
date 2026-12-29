@@ -1,6 +1,7 @@
 package com.vortx.android.player
 
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.dp
 import com.vortx.android.catalog.CollectionClient
 import com.vortx.android.catalog.catalogueArtworkUrl
 import com.vortx.android.catalog.tmdbCardBackdrop
@@ -58,18 +59,76 @@ class PlayerBrowsePresentationTest {
         assertEquals(next, rows.move(last, 0, -1, null, mapOf(BrowseRow.COLLECTION to "removed")))
     }
 
-    @Test fun restoredLandscapeIsAppliedOnMountAndDuringTheVisitOnly() {
+    @Test fun restoredPosterStyleIsAppliedOnMountAndDuringTheVisitOnly() {
         val key = PosterStylePreferences.LANDSCAPE_KEY
-        val preferences = LayoutMemoryPreferences(mapOf(key to true))
-        val updates = mutableListOf<Boolean>()
-        val stop = observeBrowseLandscape(preferences) { updates += it }
-        assertEquals(listOf(true), updates)
+        val preferences = LayoutMemoryPreferences(mapOf(key to true, PosterStylePreferences.WIDTH_KEY to "dense"))
+        val updates = mutableListOf<PosterStylePreferences.State>()
+        val stop = observeBrowseStyle(preferences) { updates += it }
+        assertEquals(PosterStylePreferences.State(PosterStylePreferences.WidthPreset.DENSE, landscape = true), updates.single())
         preferences.edit().putBoolean("other", false).apply()
         preferences.edit().remove(key).apply()
         preferences.edit().putBoolean(key, true).apply()
+        preferences.edit().putString(PosterStylePreferences.RADIUS_KEY, "pill").apply()
+        preferences.edit().remove(PosterStylePreferences.WIDTH_KEY).apply()
         stop()
-        preferences.edit().putBoolean(key, false).apply()
-        assertEquals(listOf(true, false, true), updates)
+        preferences.edit().clear().apply()
+        assertEquals(listOf(true, false, true, true, true), updates.map { it.landscape })
+        assertEquals(PosterStylePreferences.State(radius = PosterStylePreferences.RadiusPreset.PILL, landscape = true), updates.last())
+    }
+
+    @Test fun televisionCardsMatchHomeAndHonourProfileCornersAndPosterWidth() {
+        val defaults = PosterStylePreferences.State()
+        val custom = defaults.copy(width = PosterStylePreferences.WidthPreset.LARGE, radius = PosterStylePreferences.RadiusPreset.CLASSIC)
+        fun tv(row: BrowseRow, style: PosterStylePreferences.State) = BrowseCardLayout(1280.dp, tv = true, row, style, reduced = false)
+        assertEquals(390.dp, tv(BrowseRow.EPISODES, defaults).width)
+        for (row in listOf(BrowseRow.SEASONS, BrowseRow.COLLECTION, BrowseRow.RELATED)) {
+            assertEquals(200.dp, tv(row, defaults).width)
+            assertEquals(custom.width.tvWidth, tv(row, custom).width)
+            assertEquals(390.dp, tv(row, custom.copy(landscape = true)).width)
+            assertEquals(26.dp, tv(row, defaults).radius)
+            assertEquals(10.dp, tv(row, custom).radius)
+        }
+    }
+
+    @Test fun openingAnchorStillLeadsAtTheFinalCellAndFocusFitsBothEdges() {
+        val style = PosterStylePreferences.State(landscape = true)
+        for (tv in listOf(true, false)) for (width in listOf(216, 320, 390, 760, 1024, 1920)) {
+            for (row in listOf(BrowseRow.EPISODES, BrowseRow.COLLECTION)) {
+                val card = BrowseCardLayout(width.dp, tv, row, style, reduced = false)
+                assertTrue(card.width > 0.dp)
+                assertEquals(width.dp, card.leading + card.width + card.gutter + card.tail)
+                assertTrue(card.gutter >= card.width * (card.focusScale - 1f) / 2)
+                assertTrue(card.headroom >= card.lift + card.width * (9f / 16) * (card.focusScale - 1f) / 2)
+                assertTrue(card.tail >= card.leading - card.gutter)
+            }
+        }
+    }
+
+    @Test fun touchLayoutFollowsTheDrawerWidthAndReducedMotionNeverMovesArt() {
+        fun touch(viewport: Int, reduced: Boolean = false) =
+            BrowseCardLayout(viewport.dp, false, BrowseRow.EPISODES, PosterStylePreferences.State(), reduced)
+        assertEquals(167.dp, touch(390).width)
+        assertEquals(192.dp, touch(744).width)
+        assertEquals(264.dp, touch(1024).width)
+        assertEquals(1.04f, touch(390).focusScale)
+        assertEquals(3.dp, touch(390).lift)
+        assertEquals(1f, touch(390, reduced = true).focusScale)
+        assertEquals(0.dp, touch(390, reduced = true).lift)
+    }
+
+    @Test fun posterCaptionsRemainVisibleInShortRailsWithoutShrinkingOrdinaryWideCards() {
+        val style = PosterStylePreferences.State()
+        val tv = BrowseCardLayout(960.dp, true, BrowseRow.RELATED, style, false, 372.dp)
+        val wide = BrowseCardLayout(960.dp, true, BrowseRow.EPISODES, style, false, 372.dp)
+        val phone = BrowseCardLayout(760.dp, false, BrowseRow.RELATED, style, false, 236.dp)
+        assertTrue("TV title below viewport", tv.headroom + tv.width * 1.5f + 24.dp + 38.dp + 10.dp <= 372.dp)
+        assertEquals(390.dp, wide.width)
+        val season = BrowseCardLayout(960.dp, true, BrowseRow.SEASONS, style, false, 372.dp)
+        assertEquals(1, season.labelLines)
+        assertEquals(2, tv.labelLines)
+        assertTrue(season.width > tv.width)
+        assertTrue(season.headroom + season.width * 1.5f + 24.dp + 19.dp + 10.dp <= 372.dp)
+        assertTrue("Phone title below viewport", phone.headroom + phone.width * 1.5f + 24.dp + 34.dp + 6.dp <= 236.dp)
     }
 
     @Test fun glassUsesOneQuarterProfileTintAndRetainsTheOpaqueAccessibilityFallback() {
