@@ -177,6 +177,7 @@ final class TrailerVideoProgress<Owner: Equatable> {
     private var last: (time: Double, position: Double, count: UInt64)?
     private var baseline: (time: Double, position: Double)?
     private var picturePosition: Double?
+    private var lastMovingAt: Double?
     private var recovered = false
     private var finished = false
     private var soundSampleAt: Double?
@@ -191,7 +192,28 @@ final class TrailerVideoProgress<Owner: Equatable> {
 
     /// A cache pause breaks the continuity of video observations without spending the recovery budget.
     func interrupted(owner: Owner) {
-        if self.owner == owner { last = nil }
+        if self.owner == owner {
+            last = nil
+            lastMovingAt = nil
+        }
+    }
+
+    /// Only a rendered, advancing picture can extend a visible preview. Use the same
+    /// two-second continuity allowance as observe, even if mpv stops sending events.
+    func previewTimeRemaining(owner: Owner, uptime: Double) -> Double? {
+        guard self.owner == owner, let lastMovingAt else { return nil }
+        return max(0, lastMovingAt + 2 - uptime)
+    }
+
+    /// One sleeping task per revealed preview, independent of full-player recovery.
+    /// Rendering updates the deadline without publishing state or spawning work per frame.
+    func waitForPreviewStall(owner: Owner) async -> Bool {
+        while !Task.isCancelled,
+              let remaining = previewTimeRemaining(owner: owner, uptime: ProcessInfo.processInfo.systemUptime) {
+            if remaining == 0 { return true }
+            do { try await Task.sleep(for: .seconds(remaining)) } catch { return false }
+        }
+        return false
     }
 
     /// Probe late sidecar readiness and audio-session changes without polling on every frame.
@@ -206,6 +228,7 @@ final class TrailerVideoProgress<Owner: Equatable> {
         if self.owner != owner {
             self.owner = owner
             soundSampleAt = nil
+            lastMovingAt = nil
             last = nil
             recovered = false
             finished = false
@@ -225,6 +248,7 @@ final class TrailerVideoProgress<Owner: Equatable> {
         if drawables != last.count {
             self.baseline = (uptime, seconds)
             picturePosition = seconds
+            lastMovingAt = uptime
             return .moving
         }
         guard uptime - baseline.time >= 6, seconds - baseline.position >= 3 else { return .waiting }

@@ -147,6 +147,58 @@ enum TrailerPlaybackPolicyTests {
         var nextPresentation = TrailerRenditionRecovery()
         precondition(nextPresentation.take(current: clip, alternate: master, position: 0)?.position == 0)
         print("A trailer can change rendition once, without restarting a partially watched clip")
+        // A visible preview must relinquish the hero even if the engine emits no next event.
+        let preview = TrailerVideoProgress<Int>()
+        func frame(_ time: Double, _ position: Double, _ count: UInt64,
+                   owner: Int = 1) -> TrailerVideoProgress<Int>.Action {
+            preview.observe(owner: owner, seconds: position, drawables: count, uptime: time, active: true)
+        }
+        precondition(frame(0, 0, 100) == .waiting)
+        precondition(preview.previewTimeRemaining(owner: 1, uptime: 0) == nil)
+        precondition(frame(1, 1, 101) == .moving)
+        precondition(preview.previewTimeRemaining(owner: 1, uptime: 2.5) == 0.5)
+        precondition(frame(2.5, 2.5, 102) == .moving)
+        precondition(preview.previewTimeRemaining(owner: 1, uptime: 3) == 1.5)
+        precondition(frame(3, 3, 102) == .waiting, "audio alone cannot renew the deadline")
+        precondition(frame(3.5, 3, 103) == .waiting, "a redraw of a stalled playhead is insufficient")
+        precondition(preview.previewTimeRemaining(owner: 1, uptime: 4.5) == 0)
+        precondition(preview.previewTimeRemaining(owner: 2, uptime: 4.5) == nil)
+        precondition(frame(7, 3.5, 104) == .waiting, "the first sample after a long gap is a baseline")
+        precondition(frame(7.5, 4, 105) == .moving)
+        preview.interrupted(owner: 2)
+        precondition(preview.previewTimeRemaining(owner: 1, uptime: 8) == 1.5)
+        preview.interrupted(owner: 1)
+        precondition(preview.previewTimeRemaining(owner: 1, uptime: 8) == nil, "cache grace now owns the wait")
+        precondition(frame(8, 4.5, 106) == .waiting)
+        precondition(frame(8.5, 5, 107) == .moving)
+        precondition(frame(9, 0, 1, owner: 2) == .waiting)
+        precondition(preview.previewTimeRemaining(owner: 1, uptime: 9) == nil)
+        precondition(preview.previewTimeRemaining(owner: 2, uptime: 9) == nil)
+        let oldWait = await preview.waitForPreviewStall(owner: 1)
+        precondition(!oldWait)
+        let now = ProcessInfo.processInfo.systemUptime
+        precondition(frame(now - 4, 6, 2, owner: 3) == .waiting)
+        precondition(frame(now - 3, 7, 3, owner: 3) == .moving)
+        let noEvents = await preview.waitForPreviewStall(owner: 3)
+        precondition(noEvents, "complete callback silence must expire without an EOF or a new playhead")
+        precondition(frame(now, 8, 4, owner: 3) == .waiting)
+        precondition(frame(now + 0.25, 8.25, 5, owner: 3) == .moving)
+        let teardown = Task { await preview.waitForPreviewStall(owner: 3) }
+        await Task.yield()
+        teardown.cancel()
+        let cancelled = await teardown.value
+        precondition(!cancelled)
+        print("Ambient trailer deadlines follow real video, recover after silence and yield to refill and teardown")
+
+        // Both the success and failure of asynchronous rebind belong to the stall that requested it.
+        let stalled = TrailerStallRetry(position: 36.5)
+        precondition(stalled.stillNeeded(at: 36.5, active: true, paused: false, seeking: false))
+        precondition(!stalled.stillNeeded(at: 36.5, active: true, paused: true, seeking: false))
+        precondition(!stalled.stillNeeded(at: 36.5, active: true, paused: false, seeking: true))
+        precondition(!stalled.stillNeeded(at: 36.5, active: false, paused: false, seeking: false))
+        precondition(!stalled.stillNeeded(at: 36.52, active: true, paused: false, seeking: false))
+        precondition(!stalled.stillNeeded(at: 8, active: true, paused: false, seeking: false))
+        precondition(!stalled.stillNeeded(at: .nan, active: true, paused: false, seeking: false))
         let probe = TrailerVideoProgress<Int>()
         // Advancing audio alone cannot reveal or unmute a preview.
         func tick(_ time: Double, _ count: UInt64, owner: Int = 1, active: Bool = true,
