@@ -123,6 +123,7 @@ struct SeekPreviewVisit: Equatable {
     let options = SeekPreviewOptions()
 }
 '''
+    + "extension SeekPreviewOptions {\n" + method(player, "    var delayMilliseconds: Int {") + "}\n"
     + cut(player, "struct PlayerVideoVisit: Equatable {", "struct SeekPreviewVisit: Equatable")
     + cut(metadata, "struct PlaybackMeta: Hashable {", "    var usesSeriesLifecycle: Bool")
     + "}\n"
@@ -148,6 +149,13 @@ enum PreviewState { case hidden, loading, ready, unavailable }
     var activeScrubTime: Double?
     var pendingLocalReadToken: Int?
     var showToken = 0
+    private let delayGate = SeekPreviewDebounce()
+    struct EmptyLocalCache {
+        func exactMemoryImage(for key: String, time: Double) -> ScrubImage? { nil }
+        func placeholder(for keys: [String], time: Double, allowed: Range<Int>) -> ScrubImage? { nil }
+    }
+    private static let localFrameCache = EmptyLocalCache()
+    func show(time: Double) { _ = displaySavedPreview(at: time) }
     var hostedTask: Task<Void, Never>?
     var previewWindow: SeekPreviewWindow?
     var previewCurrent: (@MainActor () -> Bool)?
@@ -196,9 +204,14 @@ enum PreviewState { case hidden, loading, ready, unavailable }
         "ProcessInfo.processInfo.systemUptime", "FixtureClock.now")
     + cut(thumbnails, "    func configureCommunity(imdbId ", "    private var showToken =")
     + cut(thumbnails, "    private func accept(_ next:", "    func beginCapture(")
-    + cut(thumbnails, "    func visibleImage(at time:", "    func clear()")
+    + method(thumbnails, "    func requestPreview(at time:")
+    + method(thumbnails, "    private func readableFrameKeys(")
+    + method(thumbnails, "    private func displayReadyPreview(")
+    + method(thumbnails, "    private func resetPosition(")
+    + cut(thumbnails, "    func schedulePreview(time:", "    func clear()")
     + method(thumbnails, "    private func previewStateForRemoteState()")
     + "}\n"
+    + cut(thumbnails, "private enum LocalTrickplayFramePolicy {", "\n}") + "\n}\n"
 )
 
 network = r'''
@@ -250,16 +263,26 @@ actor FakeNet {
                 "vtt":"https://\(v)/r2/vtt/demo.vtt",
                 "tile_w":16, "tile_h":8, "frame_count":2, "cols":2, "interval_s":10
             ]
+            if tag == "episode" {
+                json["frame_count"] = 71
+                json["cols"] = 10
+            }
             if tag == "noIndex" { json.removeValue(forKey: "vtt") }
             return (try! JSONSerialization.data(withJSONObject: json), 200)
         }
         if url.path.hasPrefix("/r2/sprites/") {
             operations.append("sprite")
-            let ctxt = CGContext(data: nil, width: 32, height: 8, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+            let ctxt = CGContext(data: nil, width: tag == "episode" ? 160 : 32, height: tag == "episode" ? 64 : 8, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
             ctxt.setFillColor(red: 1, green: 0, blue: 0, alpha: 1)
             ctxt.fill(.init(x: 0, y: 0, width: 16, height: 8))
             ctxt.setFillColor(red: 0, green: 0, blue: 1, alpha: 1)
             ctxt.fill(.init(x: 16, y: 0, width: 16, height: 8))
+            if tag == "episode" {
+                for i in 0..<71 {
+                    ctxt.setFillColor(red: CGFloat(i) / 70, green: 0.25, blue: 0.5, alpha: 1)
+                    ctxt.fill(.init(x: i % 10 * 16, y: 56 - i / 10 * 8, width: 16, height: 8))
+                }
+            }
             let d = NSMutableData()
             let dest = CGImageDestinationCreateWithData(d, "public.jpeg" as CFString, 1, nil)!
             CGImageDestinationAddImage(dest, ctxt.makeImage()!, nil)
@@ -269,6 +292,10 @@ actor FakeNet {
         if url.path.hasPrefix("/r2/vtt/") {
             operations.append("vtt")
             var text = TrickplayTimeline.makeVTT(captureTimes: [12.0, 82], nominalInterval: 10, cols: 2, tileW: 16, tileH: 8)!
+            if tag == "episode" {
+                let times = (0..<71).map { Double($0) * 41 + 12 }
+                text = TrickplayTimeline.makeVTT(captureTimes: times, nominalInterval: 10, cols: 10, tileW: 16, tileH: 8)!
+            }
             if tag == "malformed" { text = "not a vtt" }
             if tag == "gap" { text = text.replacingOccurrences(of: "00:00:22.000", with: "00:01:10.000") }
             return (Data(text.utf8), 200)
@@ -408,6 +435,31 @@ import Foundation
             var changed = v
             changed.window = .init(duration: seconds, pending: false, protected: [])
             return changed
+        }
+        // Replay a sparse sheet on a 49-minute title through the real debounced
+        // display path. All players share this store. Only the engine ID changes.
+        for engine in 0..<3 {
+            await net.reset("episode")
+            var episode = timed(2959.79)
+            var src = o.source
+            src.engine = engine
+            episode.owner = remount(src).owner
+            let t = Store()
+            t.prime(m, episode)
+            t.run(m, episode)
+            await settle(t)
+            check(t.hasFrames, "71-frame sheet admitted")
+            for i in 0..<71 {
+                let seconds = Double(i) * 41 + 14
+                t.requestPreview(at: seconds, visit: episode, current: { [episode] in episode }) {
+                    fatalError("a warm frame triggered a second lookup")
+                }
+                check(t.visibleImage(at: seconds)?.size.width == 16 && t.previewState == .ready &&
+                      t.visibleImage(at: seconds - 41) == nil, "the selected frame is visible immediately")
+                check(t.shouldSkipCapture(seconds, episode), "the renderer skips already saved positions")
+            }
+            check(!t.shouldSkipCapture(30, episode), "an actual hole still allows local capture")
+            check(await net.count() == 3, "scrubbing never fetches the sheet again")
         }
         for shift in [-2.49, -0.001, 0.001, 2.49] {
             await net.reset("held")
