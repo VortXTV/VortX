@@ -37,25 +37,34 @@ internal class TrailerMedia(
 ) {
     private val refusals = TrailerRefusals()
 
-    suspend fun playable(source: YouTubeDirectResolver.Resolved, title: String, remainingMs: Long): Playable? {
+    sealed interface Selection {
+        class Ready(val playable: Playable) : Selection
+        data object Miss : Selection
+        data object Refused : Selection
+    }
+
+    suspend fun select(source: YouTubeDirectResolver.Resolved, title: String, remainingMs: Long): Selection {
         currentCoroutineContext().ensureActive()
         val ua = source.userAgent
         val master = source.hlsManifestUrl
         if (master != null) {
-            if (!trailerMasterUrl(master) || refusals.denial(master) != null) return null
+            if (!trailerMasterUrl(master)) return Selection.Miss
+            if (refusals.denial(master) != null) return Selection.Refused
             val budget = remainingMs.coerceIn(0L, 2_000L)
             val rendition = withTimeoutOrNull(budget) {
                 withContext(Dispatchers.IO) { selectFromMaster(master, ua, source.hlsHeightCap, budget.toInt()) }
             }
             currentCoroutineContext().ensureActive()
-            if (refusals.denial(master) != null) return null
-            if (rendition != null) return Playable(url = rendition, title = title, isTrailer = true, userAgent = ua)
+            if (refusals.denial(master) != null) return Selection.Refused
+            if (rendition != null) return Selection.Ready(
+                Playable(url = rendition, title = title, isTrailer = true, userAgent = ua),
+            )
         }
         if (source.videoUrl == master || isTrailerPlaylist(source.videoUrl) ||
-            source.audioUrl?.let(::isTrailerPlaylist) == true) return null
+            source.audioUrl?.let(::isTrailerPlaylist) == true) return Selection.Miss
         val video = proxy(source.videoUrl, "video/mp4", ua) ?: source.videoUrl
         val audio = source.audioUrl?.let { proxy(it, "audio/mp4", ua) ?: it }
-        return Playable(url = video, title = title, isTrailer = true, audioUrl = audio, userAgent = ua)
+        return Selection.Ready(Playable(url = video, title = title, isTrailer = true, audioUrl = audio, userAgent = ua))
     }
 
     private suspend fun selectFromMaster(url: String, agent: String, height: Int, timeout: Int): String? {

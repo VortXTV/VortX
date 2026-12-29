@@ -1,5 +1,6 @@
 package com.vortx.android.trailer
 
+import com.vortx.android.model.Playable
 import java.io.ByteArrayInputStream
 import java.net.HttpURLConnection
 import java.net.URL
@@ -26,6 +27,9 @@ class TrailerHlsTest {
         override fun getResponseCode() = code
         override fun getInputStream() = body.also { check(code == 200) }
     }
+
+    private suspend fun TrailerMedia.playable(source: YouTubeDirectResolver.Resolved, title: String, budget: Long) =
+        TrailerCoordinator.selectPlayback(source, title, budget, this) { null }
 
     private fun offer(dub: Boolean = false): JSONObject {
         fun audio(code: String) = JSONObject().put("url", "$track&lang=$code")
@@ -115,6 +119,56 @@ class TrailerHlsTest {
         val media = TrailerMedia(open = { error("no budget for I/O") },
             proxy = { _, _, _ -> error("too large") })
         assertNull(media.playable(source, "Fixture", 0))
+    }
+
+    private fun onlyMaster() = requireNotNull(YouTubeDirectResolver.pick(
+        JSONObject().put("hlsManifestUrl", master), 720, listOf("en"), agent))
+
+    @Test fun coordinatorUsesConfiguredWorkerOnceForAnUnsupportedMaster() = runBlocking {
+        var requests = 0
+        val media = TrailerMedia(open = {
+            requests++
+            Playlist(it, 200, "#EXTM3U\n" + variant(720, "video-only.m3u8", "avc1.4d401f"))
+        }, proxy = { _, _, _ -> error("a playlist is never a file") })
+        val fallback = Playable(url = "https://synthetic.invalid/clip", title = "Fixture", isTrailer = true)
+        var workers = 0
+        val selected = TrailerCoordinator.selectPlayback(onlyMaster(), "Fixture", 2_000L, media) {
+            workers++
+            fallback
+        }
+        assertSame(fallback, selected)
+        assertEquals(1, workers)
+        assertEquals(1, requests)
+    }
+
+    @Test fun coordinatorUsesWorkerForAnExhaustedValidationBudgetWithoutOpeningAConnection() = runBlocking {
+        val media = TrailerMedia(open = { error("outside budget") }, proxy = { _, _, _ -> error("no file") })
+        val fallback = Playable(url = "https://synthetic.invalid/clip", title = "Fixture", isTrailer = true)
+        assertSame(fallback, TrailerCoordinator.selectPlayback(onlyMaster(), "Fixture", 0, media) { fallback })
+    }
+
+    @Test fun coordinatorUsesTheWorkerOnTimeoutButKeepsAUsablePairWhenAvailable() = runBlocking {
+        val media = TrailerMedia(open = { throw java.net.SocketTimeoutException() },
+            proxy = { url, _, _ -> url })
+        val fallback = Playable(url = "https://synthetic.invalid/clip", title = "Fixture", isTrailer = true)
+        assertSame(fallback, TrailerCoordinator.selectPlayback(onlyMaster(), "Fixture", 2_000, media) { fallback })
+        val pair = requireNotNull(YouTubeDirectResolver.pick(offer(), 720, listOf("en"), agent))
+        val selected = TrailerCoordinator.selectPlayback(pair, "Fixture", 2_000, media) { error("file is usable") }
+        assertEquals(track, selected?.url)
+        assertEquals("$track&lang=en", selected?.audioUrl)
+    }
+
+    @Test fun coordinatorDoesNotConsultAnotherSourceAfterAnExplicitDenial() = runBlocking {
+        val refused = onlyMaster()
+        var opens = 0
+        val media = TrailerMedia(open = { opens++; Playlist(it, 403, "") },
+            proxy = { _, _, _ -> error("no file on refusal") })
+        repeat(2) {
+            assertNull(TrailerCoordinator.selectPlayback(refused, "Fixture", 2_000L, media) {
+                error("denial cannot start worker")
+            })
+        }
+        assertEquals(1, opens)
     }
 
     @Test fun onlyProviderOfferedSecureHlsMastersAreEligible() {

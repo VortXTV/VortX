@@ -56,6 +56,7 @@ object YouTubeDirectResolver {
         val availableAudioLanguages: List<String>,
         val hlsManifestUrl: String? = null,
         val hlsHeightCap: Int = 0,
+        internal val deferredCacheKey: String? = null,
     )
 
     /// Resolve [videoId] by walking the client ladder, returning on the first client that yields a usable
@@ -89,6 +90,8 @@ object YouTubeDirectResolver {
                         allLoginRequired = false
                         val resolved = pick(streaming.streaming, maxHeight, prefLangs, client.ua)
                         if (resolved != null) {
+                            // An HLS-only offer is metadata until the player validates its master.
+                            if (resolved.videoUrl == resolved.hlsManifestUrl) return resolved.copy(deferredCacheKey = cacheKey)
                             cacheSet(cacheKey, resolved)
                             return resolved
                         }
@@ -512,6 +515,17 @@ object YouTubeDirectResolver {
             return null
         }
         e.first
+    }
+
+    /** Remember a confirmed offer or its refusal so reconnects don't repeat the provider lookup.
+     * An ordinary miss retires only this exact offer, never a newer simultaneous resolution. */
+    internal fun finishManifest(offer: Resolved, remember: Boolean) {
+        val key = offer.deferredCacheKey ?: return
+        synchronized(cacheLock) {
+            if (!remember) {
+                if (cache[key]?.first === offer) cache.remove(key)
+            } else if (key !in cache) cache[key] = offer to System.currentTimeMillis()
+        }
     }
 
     private fun cacheSet(key: String, value: Resolved) = synchronized(cacheLock) {

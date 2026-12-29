@@ -5,6 +5,8 @@ import com.vortx.android.model.Playable
 import com.vortx.android.model.TrackPreferencesStore
 import com.vortx.android.model.TrailerRequest
 import com.vortx.android.net.VortXEdgeAuth
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.time.TimeSource
 
@@ -75,25 +77,31 @@ object TrailerCoordinator {
             addAll(storedLanguages.filterNot { it.equals(requestedLanguage, ignoreCase = true) })
         }
 
-        if (TrailerFlags.clientResolverEnabled(context)) {
-            val started = TimeSource.Monotonic.markNow()
-            val resolved = withTimeoutOrNull(RESOLVE_BUDGET_MS) {
-                YouTubeDirectResolver.resolve(id, prefLangs)
-            }
-            if (resolved != null) {
-                return media.playable(resolved, title, RESOLVE_BUDGET_MS - started.elapsedNow().inWholeMilliseconds)
-            }
+        val started = TimeSource.Monotonic.markNow()
+        val resolved = if (TrailerFlags.clientResolverEnabled(context)) {
+            withTimeoutOrNull(RESOLVE_BUDGET_MS) { YouTubeDirectResolver.resolve(id, prefLangs) }
+        } else null
+        return selectPlayback(resolved, title, RESOLVE_BUDGET_MS - started.elapsedNow().inWholeMilliseconds) {
+            val request = TrailerRequest(title = title, youTubeID = id, year = year, mediaType = mediaType, imdbID = imdbId)
+            val workerUrl = request.nativeFullTrailerURL(languageCode = prefLangs.firstOrNull()) ?: return@selectPlayback null
+            Playable(url = VortXEdgeAuth.signedUrl(workerUrl), title = title, isTrailer = true)
         }
+    }
 
-        // Worker fallback (flag OFF, or a client miss/timeout). A single remote muxed stream, edge-signed so it
-        // verifies at the gated `trailer.vortx.tv` worker (VortXEdgeAuth.signedUrl fails open on an
-        // unprovisioned build). No audioUrl, no client UA -- it is not a googlevideo URL.
-        val request = TrailerRequest(title = title, youTubeID = id, year = year, mediaType = mediaType, imdbID = imdbId)
-        val workerUrl = request.nativeFullTrailerURL(languageCode = prefLangs.firstOrNull()) ?: return null
-        return Playable(
-            url = VortXEdgeAuth.signedUrl(workerUrl),
-            title = title,
-            isTrailer = true,
-        )
+    internal suspend fun selectPlayback(
+        resolved: YouTubeDirectResolver.Resolved?,
+        title: String,
+        remainingMs: Long,
+        playback: TrailerMedia = media,
+        worker: () -> Playable?,
+    ): Playable? {
+        val selection = resolved?.let { playback.select(it, title, remainingMs) } ?: TrailerMedia.Selection.Miss
+        currentCoroutineContext().ensureActive()
+        if (resolved != null) YouTubeDirectResolver.finishManifest(resolved, remember = selection != TrailerMedia.Selection.Miss)
+        return when (selection) {
+            is TrailerMedia.Selection.Ready -> selection.playable
+            TrailerMedia.Selection.Refused -> null
+            TrailerMedia.Selection.Miss -> worker()
+        }
     }
 }
