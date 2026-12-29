@@ -47,8 +47,8 @@ function slide(node: HTMLElement, offset: string, out = false) {
   if (!motion() || !node.animate) return;
   const edge = { transform: offset, opacity: 0 };
   const rest = { transform: "none", opacity: 1 };
-  return node.animate(out ? [edge] : [edge, rest], {
-    duration: out ? 175 : 270,
+  return node.animate(out ? [rest, edge] : [edge, rest], {
+    duration: out ? 230 : 270,
     easing: out ? "cubic-bezier(.4,0,.8,.5)" : "cubic-bezier(.16,1,.3,1)",
   });
 }
@@ -102,6 +102,7 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
   const sources = host.querySelector<HTMLButtonElement>("#pl-sources");
   let pane: HTMLElement | null = null;
   let closing: HTMLElement | undefined;
+  let entrance: Animation | undefined;
   let context: { root: HTMLElement; close: (restore: boolean) => void } | undefined;
   const focus = (card?: HTMLElement, initial = false) => {
     if (!card) return;
@@ -128,8 +129,20 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
     const shell = pane;
     pane = null;
     returnToMenu = undefined;
-    const effect = restore && shell.classList.contains("pb-titles") && permitted() &&
-      slide(shell.querySelector<HTMLElement>(".pb-panel")!, "translateY(2.5rem)", true);
+    const opening = entrance;
+    entrance = undefined;
+    let effect: Animation | undefined;
+    if (restore && shell.classList.contains("pb-titles") && permitted() && motion()) {
+      // Reverse the same timeline on a quick Back so the panel never jumps to full opacity.
+      if (opening?.playState === "running") {
+        if (opening.currentTime) {
+          opening.reverse();
+          effect = opening;
+        }
+      } else {
+        effect = slide(shell.querySelector<HTMLElement>(".pb-panel")!, "translateY(12%)", true);
+      }
+    }
     if (effect) {
       closing = shell;
       shell.inert = true;
@@ -298,7 +311,7 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
 
     const landscape = playerPosterSetting()?.landscape === true;
     shell.classList.toggle("pb-landscape", landscape);
-    slide(surface, "translateY(3rem)");
+    entrance = slide(surface, "translateY(12%)");
     // Use a real wide image when one exists. Keep a mismatched fallback intact, including its lettering.
     function artwork(box: HTMLElement, item: Pick<MetaItem, "poster" | "posterShape" | "background">,
         stills?: (string | undefined)[], focused = false) {
@@ -585,6 +598,13 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
         const background = landscape && active && catalog.guide && /^tt\d{5,12}$/.test(item.id)
           ? "https://images.metahub.space/background/big/" + item.id + "/img" : item.background;
         artwork(box, { ...item, background });
+        if (!active) {
+          const link = Array.isArray(item.links) && item.links.find(link =>
+            typeof link?.category === "string" && link.category.toLowerCase() === "imdb");
+          const raw = item as MetaItem & { rating?: unknown; vote_average?: unknown };
+          const score = rating(item.imdbRating) || rating(link && link.name) || rating(raw.rating) || rating(raw.vote_average);
+          if (score) box.append(element("span", "pb-score", "★ " + score));
+        }
         const seen = active && catalog.guide?.completed?.has(item.id);
         card.append(box, element("strong", "", (seen ? "✓ " : "") + displayText(item.name)));
         if (active === item.id) card.setAttribute("aria-current", "true");

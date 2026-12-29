@@ -138,6 +138,8 @@ html.tv .pb-overlay button { scroll-margin: 0; }
   padding: .25em .48em;
   border-radius: 5px;
 }
+/* The opposite corner is reserved for the recommendation menu. */
+.pb-pick .pb-score { inset: .45rem auto auto .55rem; }
 .pb-card strong, .pb-caption {
   display: block;
   overflow: hidden;
@@ -374,6 +376,7 @@ html.tv .pb-titles .pb-strip {
   transition: transform 280ms var(--ease-spring), outline-color var(--duration-fast) ease;
 }
 .pb-titles .pb-card, html.tv .pb-titles .pb-card { scroll-margin-block: 2rem 0; }
+html .pb-titles .pb-card:not(.pb-episode) { scroll-margin-block-end: env(safe-area-inset-bottom, 0px); }
 .pb-titles .pb-art {
   box-shadow: var(--glass-rim), var(--glass-lift);
   transition: box-shadow var(--dur-state) var(--ease-spring);
