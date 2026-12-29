@@ -1,4 +1,5 @@
 import AVFoundation
+import AVKit
 import SwiftUI
 import UIKit
 import os
@@ -1589,6 +1590,9 @@ struct TVPlayerView: View {
                offerPostPlay != nil, postPlayAccess == nil {
                 postPlayAccess = PostPlayAccess.optedIn()
             }
+            // Aether can request its own display mode without going
+            // through the app's preferredDisplayCriteria setter.
+            HDRDisplayMode.installModeSwitchObservers()
             refreshAutoSkipSettings()
             firstFrameCover.beginPresentation()
             if downloadedPlayback != nil { downloadProfileID = ProfileStore.shared.activeID }
@@ -1731,6 +1735,12 @@ struct TVPlayerView: View {
             if panelKind == .queue || panelKind == .queueItem || panelKind == .playerSettings {
                 refreshPanelRowsPreservingAccessibilityFocus()
             }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .AVDisplayManagerModeSwitchStart)
+            .receive(on: DispatchQueue.main)) { _ in
+            guard !leftPlayback, !isCurrentLiveStream, !HDRDisplayMode.nativeDisplaySwitchSettled,
+                  let renderer = coordinator.player as? any TVDisplayPlaybackParticipant else { return }
+            renderer.holdForDisplaySwitch { HDRDisplayMode.nativeDisplaySwitchSettled }
         }
         .onReceive(NotificationCenter.default.publisher(for: HDRDisplayMode.userHintNotification)) { note in
             // HDRDisplayMode refused a display-mode switch because Match Dynamic Range is OFF (posted once

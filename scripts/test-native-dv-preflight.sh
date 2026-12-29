@@ -55,7 +55,7 @@ fi
   printf '%s\n' '}'
 } > "$preflight_test_dir/production-methods.swift"
 xcrun swiftc -parse-as-library -strict-concurrency=complete -warnings-as-errors \
-  app/Sources/Player/ApplePlaybackRecoveryPolicy.swift \
+  app/Sources/Player/ApplePlaybackRecoveryPolicy.swift app/Sources/Player/TVDisplayPlaybackHold.swift \
   app/Sources/Player/MPVTrack.swift app/Sources/Player/PlayerStallPolicy.swift app/Sources/Player/AudioLanguagePolicy.swift \
   "$preflight_test_dir/production-methods.swift" app/Tests/NativeDVPreflightMethodTests.swift \
   -o "$preflight_test_dir/preflight"
@@ -77,3 +77,24 @@ xcrun swiftc -parse-as-library -strict-concurrency=complete -warnings-as-errors 
 xcrun swiftc -parse-as-library -strict-concurrency=complete -warnings-as-errors \
   "$preflight_test_dir/display.swift" -o "$preflight_test_dir/display"
 "$preflight_test_dir/display"
+
+# Replay the actual renderer adapters and transport interception against
+# mutable local doubles. No UIKit surface, HDMI display or media is required.
+player=app/Sources/Player
+{
+  cat app/Tests/TVDisplayPlaybackHoldTests.swift
+  for source in "$player/MPVMetalViewController.swift" "$player/AVPlayerEngine.swift" \
+                "$player/AetherEngine/AetherEngineController.swift"; do
+    sed -n '/^extension .*: TVDisplayPlaybackParticipant {/,/^}/p' "$source"
+  done
+  printf '%s\n' 'extension MPVMetalViewController {'
+  sed -n '/^    private func getFlag(_ name: String) -> Bool {/,/^    }/p' "$player/MPVMetalViewController.swift"
+  printf '%s\n' '    @discardableResult'
+  sed -n '/^    private func setFlag(_ name: String, _ flag: Bool) -> Bool {/,/^    }/p' "$player/MPVMetalViewController.swift"
+  printf '%s\n' '}' 'extension AetherEngineController {'
+  sed -n '/^    func play() {$/,/^    func togglePause()/p' "$player/AetherEngine/AetherEngineController.swift"
+  printf '%s\n' '}'
+} | sed 's/#if os(tvOS)/#if DISPLAY_FIXTURE/g' > "$preflight_test_dir/display-playback.swift"
+xcrun swiftc -parse-as-library -swift-version 6 -strict-concurrency=complete -warnings-as-errors -D DISPLAY_FIXTURE \
+  "$player/TVDisplayPlaybackHold.swift" "$preflight_test_dir/display-playback.swift" -o "$preflight_test_dir/display-playback"
+"$preflight_test_dir/display-playback"

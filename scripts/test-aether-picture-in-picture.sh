@@ -104,7 +104,7 @@ source = (out/"Source.swift").read_text().replace("#if os(iOS) || os(tvOS)", "#i
 PY
 flags=(-swift-version 6 -strict-concurrency=complete -warnings-as-errors -parse-as-library -D VORTX_AETHER_ENGINE)
 shared=("$dir/State.swift" "$dir/Mailbox.swift" "$dir/Source.swift")
-sources=("$player/AetherEngine/AetherPictureInPicture.swift" app/SourcesAetherBridge/VortXAetherBridging.swift
+sources=("$player/TVDisplayPlaybackHold.swift" "$player/AetherEngine/AetherPictureInPicture.swift" app/SourcesAetherBridge/VortXAetherBridging.swift
          "$dir/IOSFixtures.swift" "$player/AetherEngine/AetherEngineController.swift"
          "$player/PlaybackMetadataFacts.swift" "$player/PlaybackInfo.swift" "$player/AetherEngine/AetherPlaybackTrace.swift"
          app/Tests/AetherSubtitleControllerFixtures.swift app/SourcesAetherKit/VortXAetherBridgePlayer.swift)

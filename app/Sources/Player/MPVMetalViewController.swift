@@ -1251,6 +1251,11 @@ final class MPVMetalViewController: PlatformViewController {
     /// backend and known to crash it (double free); the app does the HDR signalling itself in
     /// syncDisplayDynamicRange.
     private var appliedDynamicRange: ContentDynamicRange? = nil
+    #if os(tvOS)
+    private let displayHold = TVDisplayPlaybackHold()
+    // libmpv carries the physical pause flag across loadfile on a reused core.
+    private var restoreDisplayPlayOnLoad = false
+    #endif
 
     /// Set by the launch site (via the `PlayerEngine` protocol) from the stream's Dolby Vision flag. When true,
     /// `syncDisplayDynamicRange` drives the Apple TV into Dolby Vision display mode for DV content this lane
@@ -2331,6 +2336,9 @@ final class MPVMetalViewController: PlatformViewController {
     }
 
     func invalidateLoadToken() {
+        #if os(tvOS)
+        if displayHold.invalidate() == false { restoreDisplayPlayOnLoad = true }
+        #endif
         native.retireContributionLoad()
         retireSubtitleAlignment()
         #if os(iOS)
@@ -3159,6 +3167,14 @@ final class MPVMetalViewController: PlatformViewController {
                 url: playURL, start: loadStart))
         }
         if commandResult >= 0 {
+            #if os(tvOS)
+            // Only an accepted load retires the prior timer. A refused
+            // replacement must leave its predecessor and intent intact.
+            let previousDisplayPause = displayHold.invalidate()
+            if previousDisplayPause == false || restoreDisplayPlayOnLoad {
+                setFlag(MPVProperty.pause, false)
+            }
+            #endif
             if !preservingSeekEOFRecovery {
                 seekEOFRecoveryTimeout?.cancel(); seekEOFRecoveryTimeout = nil
                 seekEOFRecovery.reset()
@@ -4470,11 +4486,16 @@ final class MPVMetalViewController: PlatformViewController {
             DiagnosticsLog.log("hdr", "display switch suppressed: muted hero preview never drives the panel mode")
         } else {
             HDRDisplayMode.claimDisplay(for: self)
-            HDRDisplayMode.request(range,
-                                   fps: getDouble("container-fps"),
-                                   width: getInt("video-params/w"),
-                                   height: getInt("video-params/h"),
-                                   in: view.window)
+            let requested = HDRDisplayMode.request(range,
+                fps: getDouble("container-fps"),
+                width: getInt("video-params/w"),
+                height: getInt("video-params/h"),
+                in: view.window)
+            // A decoded frame can precede HDMI Start by several frames. Stop
+            // at the accepted match request, before the output goes black.
+            if requested, !HDRDisplayMode.nativeDisplaySwitchSettled {
+                holdForDisplaySwitch { HDRDisplayMode.nativeDisplaySwitchSettled }
+            }
         }
 #endif
     }
@@ -4959,6 +4980,9 @@ final class MPVMetalViewController: PlatformViewController {
     }
     
     private func getFlag(_ name: String) -> Bool {
+        #if os(tvOS)
+        if name == MPVProperty.pause, let requested = displayHold.requestedPause { return requested }
+        #endif
         guard let handle = mpv else { return false }   // teardown nils mpv; a late togglePause() must not pass NULL to libmpv
         return getFlag(name, handle: handle)
     }
@@ -4972,6 +4996,15 @@ final class MPVMetalViewController: PlatformViewController {
     @discardableResult
     private func setFlag(_ name: String, _ flag: Bool) -> Bool {
         guard let handle = mpv else { return false }
+        #if os(tvOS)
+        if name == MPVProperty.pause {
+            restoreDisplayPlayOnLoad = false
+            if displayHold.updateIntent(paused: flag) {
+                emit(name, flag, loadToken: activeLoadToken)
+                return true
+            }
+        }
+        #endif
         var data: Int32 = flag ? 1 : 0   // MPV_FORMAT_FLAG is a 4-byte C int; write exactly 4 bytes, not 8
         return mpv_set_property(handle, name, MPV_FORMAT_FLAG, &data) >= 0
     }
@@ -7595,6 +7628,12 @@ final class MPVMetalViewController: PlatformViewController {
                   PlayerLoadProvenanceState.accepts(
                     callbackToken: capturedToken, activeToken: self.activeLoadToken
                   ) else { return }
+            #if os(tvOS)
+            // A temporary transport pause must not publish a viewer pause
+            // to the chrome, Watch Party, scrobbling or resume bookkeeping.
+            if name == MPVProperty.pause, let paused = data as? Bool,
+               paused != self.getFlag(MPVProperty.pause) { return }
+            #endif
             // A contained preview can only deliver its error, never stale progress/completion.
             guard name == MPVProperty.endFileError
                 || !self.previewSeekStormHasFailed(owner: capturedToken) else { return }
@@ -8662,3 +8701,22 @@ extension MPVMetalViewController: PlexMultipartDecoder {
         return loadFile(url, headers: nil, live: false, audioSidecar: nil, reusing: nil)
     }
 }
+
+#if os(tvOS)
+extension MPVMetalViewController: TVDisplayPlaybackParticipant {
+    func holdForDisplaySwitch(until settled: @escaping @MainActor () -> Bool) {
+        guard !startMuted, !configuredLiveMode, !displayHold.isHolding,
+              let owner = activeLoadToken, nativeMediaAdmission?() != false,
+              let handle = mpv else { return }
+        let paused = getFlag(MPVProperty.pause)
+        guard paused || setFlag(MPVProperty.pause, true) else { return }
+        DiagnosticsLog.log("hdr", "mpv transport held for display match")
+        displayHold.begin(paused: paused, until: settled) { [weak self] requestedPause in
+            guard let self, self.mpv == handle, self.activeLoadToken == owner,
+                  self.nativeMediaAdmission?() != false else { return }
+            DiagnosticsLog.log("hdr", "mpv display hold ended paused=\(requestedPause)")
+            if !requestedPause { self.setFlag(MPVProperty.pause, false) }
+        }
+    }
+}
+#endif

@@ -542,6 +542,9 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     }
 
     private func replaceContributionPlayerItem(with replacement: AVPlayerItem?) {
+        #if os(tvOS)
+        displayHold.invalidate()
+        #endif
         retireSubtitleContributionLoad()
         player.replaceCurrentItem(with: replacement)
     }
@@ -835,6 +838,9 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     /// User transport intent, independent of AVPlayer's transient status during item failure and replacement.
     /// A recovery item must not turn a deliberate pause into autoplay.
     private var playbackRequested = true
+    #if os(tvOS)
+    private let displayHold = TVDisplayPlaybackHold()
+    #endif
     private var timeObserver: Any?
     /// SECOND periodic observer, delivered OFF the main queue, whose only job is the DV/remux playhead receipt.
     /// The receipt is the single input that lets the local HLS server slide its published window and reclaim
@@ -1424,6 +1430,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         cancelColdLocalRemuxPreparation()
         nativePreflightState.retire()
         #if os(tvOS)
+        displayHold.invalidate()
         nativePreAttachTask?.cancel()
         nativePreAttachTask = nil
         nativePreAttachDeadlineTask?.cancel()
@@ -3145,6 +3152,9 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
             playbackRequested: playbackRequested,
             requestedRate: requestedRate) {
         case .play(let rate):
+            #if os(tvOS)
+            guard !displayHold.isHolding else { return }
+            #endif
             // Explicit play() then pin the rate. Direct mounts keep prompt-start behavior; remux mounts wait
             // only for their explicit bounded startup policy.
             player.play()
@@ -3231,6 +3241,12 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
             emit(MPVProperty.pause, false)
             return
         }
+        #if os(tvOS)
+        if displayHold.isHolding {
+            emit(MPVProperty.pause, false)
+            return
+        }
+        #endif
         player.rate = requestedRate
         logTransport("play")
         // OPTIMISTIC TRANSPORT PUBLISH. The chrome's pause glyph hangs off this property, and its only other
@@ -5936,6 +5952,12 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
                 // Diagnostic: a player stuck at .waitingToPlayAtSpecifiedRate (1) with a buffering wait-reason
                 // is the "mounts but never plays" signature; logging the reason pinpoints it in one test.
                 DiagnosticsLog.log("avplayer", "timeControlStatus=\(player.timeControlStatus.rawValue) waitReason=\(player.reasonForWaitingToPlay?.rawValue ?? "none")")
+                #if os(tvOS)
+                if self.displayHold.isHolding {
+                    if player.timeControlStatus != .paused { player.pause() }
+                    return
+                }
+                #endif
                 // AUTO-RESUME GUARD. The DV / remux lane is served to AVPlayer as a LIVE, indefinite-duration
                 // HLS (a sliding window with no EXT-X-ENDLIST) with automaticallyWaitsToMinimizeStalling on, and
                 // AVFoundation does not honor an indefinite user pause on a live item: after roughly a forward-
@@ -7453,6 +7475,28 @@ private final class NativeSubtitleSelectionWitness {
     /// The item's native subtitle is off.
     var isCleared: Bool { item.currentMediaSelection.selectedMediaOption(in: group) == nil }
 }
+
+#if os(tvOS)
+extension AVPlayerEngineController: TVDisplayPlaybackParticipant {
+    func holdForDisplaySwitch(until settled: @escaping @MainActor () -> Bool) {
+        // Native preflight and remux master gating already delay initial
+        // attachment. A late match can still begin with a running AVPlayer.
+        guard !lastLoadLive, !displayHold.isHolding, player.timeControlStatus != .paused,
+              let item, let owner = activeLoadToken, owns(item, loadToken: owner),
+              nativeMediaAdmission?() != false, !fatalErrorEmitted, !terminalLatch.hasEmitted else { return }
+        let generation = itemGeneration
+        displayHold.begin(paused: !playbackRequested, until: settled) { [weak self, weak item] _ in
+            guard let self, let item, self.owns(item, loadToken: owner),
+                  self.itemGeneration == generation, self.nativeMediaAdmission?() != false,
+                  self.playbackRequested, !self.fatalErrorEmitted, !self.terminalLatch.hasEmitted else { return }
+            // Re-evaluate any outstanding restore or terminal work, and use
+            // the most recent explicit Play/Pause and rate.
+            self.play()
+        }
+        player.pause()
+    }
+}
+#endif
 
 extension AVPlayerEngineController: PlexMultipartDecoder {
     func loadPlexPart(_ url: URL, origin: Double) -> PlayerLoadToken {

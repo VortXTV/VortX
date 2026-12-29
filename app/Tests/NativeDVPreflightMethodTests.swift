@@ -51,6 +51,7 @@ typealias PlayerLoadToken = Int
     var activeLoadToken: PlayerLoadToken? = 1
     var itemGeneration: UInt64 = 1
     var nativePreflightState = AppleAVStartWatchdogPolicy.NativePreflightState()
+    let displayHold = TVDisplayPlaybackHold()
     var nativePreAttachTask: Task<Void, Never>?
     var nativePreAttachDeadlineTask: Task<Void, Never>?
     var replacementReadyDeadlineTask: Task<Void, Never>?

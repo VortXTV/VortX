@@ -107,7 +107,7 @@ enum HDRDisplayMode {
     private static let modeSwitchSettleDwellSeconds: TimeInterval = 0.3
 
     @MainActor
-    private static func installModeSwitchObservers() {
+    static func installModeSwitchObservers() {
         guard !observersInstalled else { return }
         observersInstalled = true
         let center = NotificationCenter.default
