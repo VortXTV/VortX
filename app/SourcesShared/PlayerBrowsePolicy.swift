@@ -20,20 +20,43 @@ struct PlayerBrowsePolicy {
         var opaque = false
 
         var tintOpacity: Double { opaque ? 1 : 0.25 }
-        var enter: Double { reduceMotion ? 0 : 0.32 }
-        var exit: Double { reduceMotion ? 0 : 0.22 }
-        var focus: Double { reduceMotion ? 0 : 0.15 }
-        var scroll: Double { reduceMotion ? 0 : 0.24 }
+        var enter: Double { reduceMotion ? 0 : 0.42 }
+        var exit: Double { reduceMotion ? 0 : 0.26 }
+        var focus: Double { reduceMotion ? 0 : 0.28 }
+        var scroll: Double { reduceMotion ? 0 : 0.35 }
     }
 
     struct Layout {
         let row: Row
         let landscapeCards: Bool
         let remote: Bool
+        let viewport: CGFloat
+        var posterWidth: CGFloat?
+        var customRadius: CGFloat?
 
         var landscape: Bool { row == .episodes || landscapeCards }
-        var width: CGFloat { landscape ? (remote ? 308 : 178) : (remote ? 162 : 108) }
+        private var spacious: Bool { viewport >= 960 }
+        var width: CGFloat {
+            if !landscape { return posterWidth ?? (remote ? 200 : (spacious ? 224 : 168)) }
+            if remote { return 390 } // Match the Home rail.
+            if spacious { return 264 }
+            // Leave both outlines visible on a phone in portrait. Avoid huge cards
+            // when rotated and tiny previews in the narrower docked player.
+            return max(152, min(192, (viewport - 2 * (leading + gutter)) / 2))
+        }
         var height: CGFloat { width * (landscape ? 9.0 / 16 : 1.5) }
+        var cornerRadius: CGFloat { customRadius ?? (remote ? 26 : (spacious ? 19 : 16)) }
+        var leading: CGFloat { remote ? 66 : 18 }
+        var focusScale: CGFloat { remote ? 1.055 : 1.04 }
+        var lift: CGFloat { remote ? 6 : 3 }
+        var gutter: CGFloat { remote ? 21 : (spacious ? 14 : 10) }
+        var headroom: CGFloat { row == .navigator ? 12 : (remote ? 28 : (spacious ? 19 : 15)) }
+
+        // Each scroll target carries its own focus gutter on both sides.
+        // Reserve the rest of the viewport only for a deliberate leading anchor.
+        func trailingInset(alignFirst: Bool) -> CGFloat {
+            max(leading - gutter, alignFirst ? viewport - leading - width - gutter : 0)
+        }
     }
 
     /// The first successful image wins. A failed landscape request must still leave

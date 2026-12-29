@@ -172,18 +172,42 @@ import Foundation
         precondition(Policy.teaser(String(repeating: "猫", count: 100)).count == 57)
         let glass = Policy.Appearance(reduceMotion: false, opaque: false)
         precondition(glass.tintOpacity == 0.25 && glass.enter > glass.exit && glass.exit > 0)
-        precondition(glass.focus > 0 && glass.scroll > glass.focus)
+        precondition(glass.focus >= 0.24 && glass.scroll > glass.focus && glass.enter > glass.scroll)
         let reduced = Policy.Appearance(reduceMotion: true, opaque: true)
         precondition(reduced.tintOpacity == 1 && reduced.enter == 0 && reduced.exit == 0)
         precondition(reduced.focus == 0 && reduced.scroll == 0)
-        for row in [Policy.Row.episodes, .seasons, .collection, .related] {
+        for row in [Policy.Row.episodes, .seasons, .home, .collection, .related] {
             for landscape in [true, false] {
-                let layout = Policy.Layout(row: row, landscapeCards: landscape, remote: false)
+                let layout = Policy.Layout(row: row, landscapeCards: landscape, remote: false, viewport: 390)
                 precondition(layout.landscape == (row == .episodes || landscape))
                 precondition(layout.height == layout.width * (layout.landscape ? 9.0 / 16 : 1.5))
-                precondition(Policy.Layout(row: row, landscapeCards: landscape, remote: true).width > layout.width)
+                let desktop = Policy.Layout(row: row, landscapeCards: landscape, remote: false, viewport: 1200)
+                let tv = Policy.Layout(row: row, landscapeCards: landscape, remote: true, viewport: 1920)
+                precondition(tv.width == (layout.landscape ? 390 : 200))
+                precondition(tv.width > layout.width && desktop.width > layout.width)
+                if layout.landscape {
+                    precondition(desktop.width > 224)
+                    precondition(layout.leading * 2 + layout.width * 2 + layout.gutter * 2 == layout.viewport)
+                }
+                precondition(tv.cornerRadius >= 24 && desktop.cornerRadius >= 16 && layout.cornerRadius >= 14)
+                for size in [layout, desktop, tv] {
+                    // Both scroll views clip at their edges. The scroll target must include
+                    // the lift, outline and enough breathing room for the focused shadow.
+                    let growth = (size.focusScale - 1) / 2
+                    precondition(growth > 0 && size.lift > 0)
+                    precondition(size.gutter >= growth * size.width + 5)
+                    precondition(size.headroom >= growth * size.height + size.lift + 6)
+                    precondition(size.focusScale * size.width < size.width + 2 * size.gutter)
+                    precondition(size.trailingInset(alignFirst: false) == size.leading - size.gutter)
+                }
+                // Even the final episode can lead the row without hiding the focus halo.
+                let tail = tv.trailingInset(alignFirst: true)
+                precondition(tv.leading + tv.width + tv.gutter + tail == tv.viewport)
             }
         }
+        let custom = Policy.Layout(row: .related, landscapeCards: false, remote: true,
+                                   viewport: 1920, posterWidth: 286, customRadius: 28)
+        precondition(custom.width == 286 && custom.height == 429 && custom.cornerRadius == 28)
         let poster = "https://images.invalid/poster"
         let still = "https://images.invalid/still"
         let backdrop = "https://images.invalid/landscape"
