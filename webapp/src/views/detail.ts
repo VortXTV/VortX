@@ -265,6 +265,8 @@ interface DetailState {
   alerts?: ReturnType<typeof seriesAlerts>;
   alertError?: boolean;
   incompleteEpisodes?: boolean;
+  resumeTitleWithheld?: boolean;
+  withheldResumeEpisodes?: Set<string>;
   episodeChoice?: { remaining: Addon[]; current: () => boolean; pending: Addon | null; link: DetailLink | null; confirmedResume?: string;
     grant: ReturnType<typeof captureMetadataScope> };
   ratings: Ratings | null; // MDBList IMDb/RT/TMDB, fetched async when an MDBList key is set
@@ -515,7 +517,7 @@ export async function openDetail(
     focused.installed === installed && metadataCurrent() && focused.current() ? focused : undefined;
   if (offer) openedState.metadata.signal.addEventListener("abort", offer.cancel, { once: true });
   else focused?.cancel();
-  const early = offer && !locks.restricted && !offer.order.backups?.selected.size
+  const early = offer && !offered && !locks.restricted && !offer.order.backups?.selected.size
     ? openedState.loading = findStreams(openedState, type, id, null,
       () => current() && (!!openedState.meta || offer.current()), undefined, false, offer.order) : undefined;
   if (early) offer?.signal.addEventListener("abort", early.cancel, { once: true });
@@ -534,6 +536,11 @@ export async function openDetail(
     host.innerHTML = '<div class="detail"><div class="detail-loading" role="status">This edition could not be verified. Go back to choose another result.</div></div>';
     return;
   }
+  // Capture restrictions before projecting the response. The original title can
+  // also carry a provider refusal on the response envelope, lost on a spread.
+  page.resumeTitleWithheld = !!meta && (type === "movie" || type === "series") && (withheldForResume(meta) ||
+    (type === "movie" && Array.isArray(meta.videos) && meta.videos.some(withheldForResume)));
+  if (offered && page.resumeTitleWithheld) meta = null;
   // A catalogue can serve the title card but no episode list. A deliberate Continue
   // Watching play can ask one more installed metadata provider to verify this episode.
   let confirmed: MetaItem | undefined;
@@ -696,16 +703,20 @@ export async function openDetail(
   if (sourceId === null) render();
 }
 
+function withheldForResume(row: unknown) {
+  return releaseWithheld(row) || !stationAllowed(row);
+}
+
 function emptyResumeListing(meta: MetaItem, entry: ResumeVisit["entry"]) {
   return meta.id === entry.id && entry.type === "series" && continueInventoryAvailable(meta) &&
-    !releaseWithheld(meta) && stationAllowed(meta) && (meta.videos == null || (Array.isArray(meta.videos) && !meta.videos.length)) &&
+    (meta.videos == null || (Array.isArray(meta.videos) && !meta.videos.length)) &&
     episodeAddress(meta.id, entry.resumeId) && /^[1-9]\d*:[1-9]\d*$/.test(entry.resumeId.slice(meta.id.length + 1)) &&
     (entry.nativeAccepted || entry.position / entry.duration < 0.95);
 }
 
 function confirmsResumeEpisode(meta: MetaItem, id: string) {
-  if (!continueInventoryAvailable(meta) || releaseWithheld(meta) || !stationAllowed(meta) || !Array.isArray(meta.videos) ||
-      meta.videos.some(video => releaseWithheld(video) || !stationAllowed(video))) return false;
+  if (!continueInventoryAvailable(meta) || withheldForResume(meta) || !Array.isArray(meta.videos) ||
+      meta.videos.some(withheldForResume)) return false;
   const matches = meta.videos.filter(video => video?.id === id);
   const row = matches[0];
   // The projected list and resumeTarget still veto conflicting numbers, ambiguous aliases and live rows.
@@ -730,7 +741,7 @@ function resumeTarget(owner: DetailState, visit: ResumeVisit) {
     return { position: row.position, episode: null };
   }
   const safe = (video: Video) => !!video.season && !!video.episode && episodeHasAired(video) &&
-    !owner.ambiguousEpisodes?.has(video.id) && !owner.liveEpisodes.has(video) && historyId(video.id) &&
+    !owner.withheldResumeEpisodes?.has(video.id) && !owner.ambiguousEpisodes?.has(video.id) && !owner.liveEpisodes.has(video) && historyId(video.id) &&
     (!video.id.includes(":") || episodeAddress(meta.id, video.id));
   const saved = meta.videos?.find(video => video.id === row.resumeId);
   if (!saved || !safe(saved)) return null;
@@ -754,6 +765,11 @@ function listedEpisodes(owner: DetailState, meta: MetaItem, source: "original" |
   owner.comments?.inventory(locks.restricted ? videos : Array.isArray(meta.videos) ? meta.videos : []);
   owner.ambiguousEpisodes = ambiguousEpisodeIds(owner.id, videos);
   if (Array.isArray(meta.videos)) {
+    // Retain just the vetoed IDs for this visit. An unavailable neighbour must
+    // neither block this episode nor be skipped to jump to a later one.
+    if (source === "original") for (const row of meta.videos) {
+      if (typeof row?.id === "string" && withheldForResume(row)) (owner.withheldResumeEpisodes ??= new Set()).add(row.id);
+    }
     flagEpisodeConflicts(owner.id, meta.videos, videos, owner.ambiguousEpisodes);
     if (owner.chartCurrent) {
       noteEpisodeLengths(meta.videos, videos);
@@ -990,7 +1006,8 @@ function automaticGroups(groups: RankedGroup[]): RankedGroup[] {
 
 function ordinaryResume(owner: DetailState) {
   const episode = owner.openEpisode;
-  return !owner.privatePlayback && !owner.onDemand && !owner.fromQueue && !owner.mix && !owner.link &&
+  return !owner.resumeTitleWithheld && !(episode && owner.withheldResumeEpisodes?.has(episode.id)) &&
+    !owner.privatePlayback && !owner.onDemand && !owner.fromQueue && !owner.mix && !owner.link &&
     (!owner.episodeChoice || (!!episode && owner.episodeChoice.confirmedResume === episode.id && owner.episodeChoice.current())) &&
     !owner.incompleteEpisodes && !!owner.sourcesCurrent?.() && privateAvailable(owner) &&
     (!episode || (!owner.ambiguousEpisodes?.has(episode.id) && episodeHasAired(episode)));

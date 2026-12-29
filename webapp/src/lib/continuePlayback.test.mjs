@@ -98,7 +98,7 @@ async function setup(t, meta, resumeId = meta.type === "movie" ? meta.id : "tt72
   await board.loadBoard(addons, order, visit => {
     f.visits.push(visit);
     location.hash = f.card.getAttribute("href");
-    void detail.openDetail(host, addons, meta.type, meta.id, undefined, undefined, undefined, undefined, visit);
+    void detail.openDetail(host, addons, meta.type, meta.id, undefined, undefined, f.focused, undefined, visit);
   });
   if (split) {
     el("edit-catalogs")?.setAttribute("aria-expanded", "true");
@@ -630,6 +630,74 @@ test("a conflicting native watch context cannot attach the first episode's time 
   await f.click();
   assert.deepEqual(f.requests, []);
   assert.equal(f.plays.length, 0);
+});
+
+const episodeWith = (episode, flags) => ({ ...series,
+  videos: series.videos.map(row => row.episode === episode ? { ...row, ...flags } : row) });
+
+for (const [name, target] of [
+  ["a private movie", { ...movie, private: true }],
+  ["a blocked movie video", { ...movie, videos: [{ id: movie.id, blocked: true }] }],
+  ["a movie denying playback", { ...movie, behaviorHints: { allowPlayback: false } }],
+  ["a withheld series", { ...series, hidden: true }],
+  ["a hidden episode", episodeWith(2, { hidden: true })],
+  ["a region-blocked episode", episodeWith(2, { behaviorHints: { regionBlocked: true } })],
+  ["an episode denying playback", episodeWith(2, { rights: { allowPlayback: false } })],
+]) test("primary metadata veto stops a remembered release before lookup for " + name, async t => {
+  const film = target.type === "movie";
+  const initial = await rememberPlay(t, film ? movie : series, film ? media : paired("old"));
+  const f = await setup(t, target, undefined, true, null, null, initial.local, undefined, [series]);
+  f.streams = [film ? media : paired("renewed")];
+  await f.click();
+  assert.deepEqual(f.requests, ["/meta/" + target.type + "/" + target.id + ".json"]);
+  assert.deepEqual(f.plays, []);
+  assert.equal(f.host.querySelector("[data-cancel-resume]"), null);
+});
+
+for (const hidden of [false, true]) {
+  test("an ordinary title visit requests a saved-file refresh only while allowed, hidden=" + hidden, async t => {
+    const initial = await rememberPlay(t, movie, media);
+    const f = await setup(t, { ...movie, hidden }, undefined, false, null, null, initial.local);
+    location.hash = "#/detail/movie/" + movie.id;
+    await f.detail.openDetail(f.host, f.addons, movie.type, movie.id);
+    await tick();
+    assert.equal(f.cache === "reload", !hidden);
+    assert.deepEqual(f.plays, []);
+  });
+}
+
+test("primary metadata veto checks a focused movie before starting a speculative lookup", async t => {
+  const f = await setup(t, movie);
+  const pending = deferred(), abort = new AbortController();
+  const { addonOrder } = await import("./addonOrder.ts" + f.query);
+  f.focused = { id: movie.id, installed: f.addons, provider: f.addons[0], title: pending.promise,
+    signal: abort.signal, order: addonOrder(f.addons, "stream"), current: () => true, cancel: () => abort.abort() };
+  await f.click();
+  assert.deepEqual(f.requests, []);
+  pending.resolve({ ...movie, private: true });
+  await tick();
+  assert.deepEqual(f.requests, []);
+  assert.deepEqual(f.plays, []);
+});
+
+for (const hidden of [1, 2, 3]) {
+  test("primary metadata veto when advancing a finished episode with E" + hidden + " withheld", async t => {
+    const f = await setup(t, episodeWith(hidden, { hidden: true }), "tt72:1:2", true, null,
+      [{ ...series, resumeId: "tt72:1:2", position: 119, duration: 120, updatedAt: 100 }]);
+    await f.click();
+    assert.deepEqual(f.requests, hidden === 1 ? ["/meta/series/tt72.json", "/stream/series/tt72:1:3.json"] : ["/meta/series/tt72.json"]);
+    assert.deepEqual(f.plays.map(play => play.options.item.resumeId), hidden === 1 ? ["tt72:1:3"] : []);
+  });
+}
+
+test("primary metadata veto on another episode preserves the saved file and its offset", async t => {
+  const before = await rememberPlay(t, series, paired("old"));
+  const f = await setup(t, episodeWith(1, { blocked: true }), undefined, false, null, null, before.local);
+  f.streams = [better, paired("renewed")];
+  await f.click();
+  assert.equal(f.plays.length, 1);
+  assert.equal(f.plays[0].url, f.streams[1].url);
+  assert.equal(f.plays[0].options.startSeconds, 43);
 });
 
 test("a legacy finished episode advances only to an adjacent aired episode", async t => {
