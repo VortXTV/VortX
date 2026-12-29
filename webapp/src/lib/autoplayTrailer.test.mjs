@@ -1239,8 +1239,8 @@ for (const edge of ["vortx:profile-changed", "vortx:addons-changed", "authority"
     });
   }
 }
-async function posterSurface(t, { tv = true, kids = false, prefs = {}, surface = "board" } = {}) {
-  const f = await hero(t, prefs);
+async function posterSurface(t, { tv = true, kids = false, prefs = {}, surface = "board", play } = {}) {
+  const f = await hero(t, prefs, play);
   const previous = globalThis.location;
   globalThis.location = { hash: surface === "board" ? "#/" : "#/discover" };
   t.after(() => { globalThis.location = previous; });
@@ -1385,4 +1385,139 @@ test("a poster preview cannot play after the browser local autoplay switch is of
   assert.equal(f.host.classList.contains("preview-on-poster"), false);
   assert.equal(f.observers.length, 0);
   assert.deepEqual(f.starts, []);
+});
+
+for (const edge of ["visibility", "blur", "cover", "permission"]) {
+  test("a held poster can preview again after " + edge + " without moving the focus", async t => {
+    const observers = new Set();
+    const prior = globalThis.MutationObserver;
+    globalThis.MutationObserver = class {
+      constructor(changed) { this.changed = changed; }
+      observe() { observers.add(this); }
+      disconnect() { observers.delete(this); }
+    };
+    t.after(() => { globalThis.MutationObserver = prior; });
+    const change = () => { for (const observer of [...observers]) observer.changed(); };
+    const f = await posterSurface(t);
+    const cover = document.createElement("section");
+    cover.id = "card-menu";
+    const interrupt = blocked => {
+      if (edge === "visibility") {
+        document.hidden = blocked;
+        document.dispatchEvent(new FakeEvent("visibilitychange"));
+      } else if (edge === "blur") {
+        document.hasFocus = () => !blocked;
+        window.dispatchEvent(new Event(blocked ? "blur" : "focus"));
+      } else if (edge === "cover") {
+        if (blocked) document.body.appendChild(cover);
+        else cover.remove();
+        change();
+      } else {
+        f.settings.updateSettings({ trailerAutoplayAllowed: !blocked });
+      }
+    };
+    f.point(0);
+    await f.dwell();
+    const clip = f.foreground();
+    const stale = f.observers.at(-1);
+    interrupt(true);
+    assert.equal(clip.paused, true);
+    assert.equal(f.foreground(), null);
+    assert.equal(f.host.classList.contains("preview-on-poster"), false);
+    assert.equal(document.body.querySelector(".featured-poster-preview"), null);
+    change();
+    assert.equal(f.starts.length, 2);
+    interrupt(false);
+    window.dispatchEvent(new Event("focus"));
+    document.dispatchEvent(new FakeEvent("visibilitychange"));
+    change();
+    await f.dwell();
+    const replacement = f.foreground();
+    assert.ok(replacement);
+    assert.notEqual(replacement, clip);
+    assert.match(replacement.src, /tt1414141/);
+    assert.equal(replacement.muted, true);
+    assert.equal(f.starts.length, 3);
+    assert.equal(document.activeElement, f.posters[0]);
+    stale(false);
+    clip.dispatchEvent(new FakeEvent("ended"));
+    assert.equal(f.foreground(), replacement);
+    f.board.disposeFeatured();
+    assert.equal(observers.size, 0);
+    window.dispatchEvent(new Event("focus"));
+    assert.equal(f.foreground(), null);
+  });
+}
+
+test("an interrupted title can never restore into another profile, save mode or an inactive window", async t => {
+  const f = await posterSurface(t);
+  f.point(0);
+  await f.dwell();
+  window.dispatchEvent(new Event("blur"));
+  document.hasFocus = () => false;
+  document.dispatchEvent(new FakeEvent("visibilitychange"));
+  assert.equal(document.body.querySelector(".featured-poster-preview"), null);
+  localStorage.setItem("vortx.network-use.v1", "always");
+  document.hasFocus = () => true;
+  window.dispatchEvent(new Event("focus"));
+  assert.equal(document.body.querySelector(".featured-poster-preview"), null);
+  localStorage.removeItem("vortx.network-use.v1");
+  localStorage.setItem("vortx.web.activeProfile.v1", "two");
+  window.dispatchEvent(new Event("focus"));
+  await f.dwell();
+  assert.equal(f.foreground(), null);
+  assert.equal(f.starts.length, 2);
+});
+
+for (const reason of ["ended", "denied"]) {
+  test("returning to a held poster after " + reason + " cannot rearm the same trailer", async t => {
+    const f = await posterSurface(t, { play: clip => {
+      if (reason === "denied" && clip.src.includes("tt1414141")) throw new DOMException("blocked", "NotAllowedError");
+    } });
+    f.point(0);
+    await f.dwell();
+    if (reason === "ended") f.foreground().dispatchEvent(new FakeEvent("ended"));
+    assert.equal(f.foreground(), null);
+    window.dispatchEvent(new Event("blur"));
+    window.dispatchEvent(new Event("focus"));
+    document.dispatchEvent(new FakeEvent("visibilitychange"));
+    f.tickFor(6000); f.tickFor(280);
+    f.point(0);
+    await f.dwell();
+    assert.equal(f.foreground(), null);
+    assert.equal(f.starts.length, 2);
+    f.point(1);
+    await f.dwell();
+    assert.match(f.foreground().src, /tt2525252/);
+  });
+}
+
+test("returning to the same hero waits for visibility and ignores a retired play promise", async t => {
+  const pending = deferred();
+  let first;
+  const f = await hero(t, prefs, clip => {
+    if (!first) { first = clip; return pending.promise; }
+  });
+  await f.open();
+  assert.equal(f.video(), first);
+  window.dispatchEvent(new Event("pagehide"));
+  assert.equal(f.video(), null);
+  document.hidden = true;
+  window.dispatchEvent(new Event("pageshow"));
+  assert.equal(f.observers.length, 1);
+  document.hidden = false;
+  document.dispatchEvent(new FakeEvent("visibilitychange"));
+  assert.equal(f.observers.length, 2);
+  f.tickFor(500);
+  assert.equal(f.video(), null);
+  f.observers.at(-1)(true);
+  f.tickFor(500);
+  await flush();
+  const next = f.video();
+  assert.ok(next && !next.paused);
+  pending.resolve();
+  await flush();
+  assert.ok(first.paused);
+  assert.equal(f.video(), next);
+  assert.equal(f.starts.length, 2);
 });

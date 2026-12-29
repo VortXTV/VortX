@@ -462,7 +462,8 @@ export function mountFeatured(pool: MetaItem[], current: () => boolean = () => t
   let finger: Touch | undefined;
   let retired = false;
   const holdingPreview = () => host.classList.contains("preview-playing") || host.classList.contains("preview-pending") ||
-    host.classList.contains("preview-on-poster") || host.classList.contains("preview-expanded");
+    host.classList.contains("preview-on-poster") || host.classList.contains("preview-settled-on-poster") ||
+    host.classList.contains("preview-expanded");
   const available = (explicit = false) => !retired && !document.hidden && !host.hidden && !host.classList.contains("preview-expanded") &&
     document.getElementById("featured") === host && (explicit || !host.contains?.(document.activeElement)) &&
     !document.getElementById("card-menu") && !document.getElementById("card-trailer-status") &&
