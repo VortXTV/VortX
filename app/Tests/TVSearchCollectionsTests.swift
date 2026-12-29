@@ -26,6 +26,8 @@ final class CoreBridge {
     var searchResults: [CoreMeta] = []
     var searchIsLoading = false
     struct Page { let retry: Bool }
+    var interruptedQuery: String?
+    func needsTitleSearchRetry(for query: String) -> Bool { query == interruptedQuery }
     var failedQuery: String?
     func searchPages(for query: String) -> [Page] { [Page(retry: query == failedQuery)] }
 }
@@ -85,6 +87,9 @@ enum TVSearchCollectionsTests {
         expect(search.matchingCollections.isEmpty && search.sectionSnapshot().isEmpty,
                "an unknown name never invents a collection entity")
         expect(search.emptyText.hasPrefix("No matches"), "settled empty search retains its no-match state")
+        search.core.interruptedQuery = search.query
+        expect(search.emptyText.contains("couldn’t finish"), "interruption never claims there were no matches")
+        search.core.interruptedQuery = nil
         search.core.failedQuery = "previous"
         expect(search.emptyText.hasPrefix("No matches"), "other failures do not leak into this query")
         search.core.failedQuery = search.query

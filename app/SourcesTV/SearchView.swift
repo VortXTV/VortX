@@ -407,6 +407,7 @@ private struct TVSearchContent: View {
     private var emptyText: String {
         if isWaitingForCurrentQuery { return "Searching..." }
         if isTyping && !hasSearchQuery { return "Keep typing to search your add-ons." }
+        if core.needsTitleSearchRetry(for: query) { return "Title search couldn’t finish." }
         if core.searchPages(for: query).contains(where: \.retry) { return "Some catalogs could not load. Retry below." }
         return hasSearchQuery ? "No matches for \"\(query)\"."
             : "Start typing to search across everything your add-ons cover."

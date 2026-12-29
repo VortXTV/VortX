@@ -28,6 +28,7 @@ final class CoreSearchPublicationFence: @unchecked Sendable {
     func accepts(_ token: UUID) -> Bool { lock.withLock { generation == token } }
     func invalidate() { lock.withLock { generation = UUID() } }
     var activeQuery: String? { lock.withLock { query.count >= 2 ? query : nil } }
+    var typed: (String, UUID)? { lock.withLock { query.isEmpty ? nil : (query, generation) } }
 }
 
 /// A queued board snapshot can predate a page request. Only the appended terminal page may
@@ -1998,13 +1999,15 @@ final class CoreBridge: ObservableObject {
         // Check after EACH setter/callout, not just after the pending-M clear.
         continueWatching = []; guard owns() else { return nil }
         stationViewer = nil
+        searchBoardReader = nil
+        searchLibrary = nil
         stationInventory = []
         boardRows = []; guard owns() else { return nil }
         library = nil; guard owns() else { return nil }
         discover = nil; guard owns() else { return nil }
         searchPageOptions = []
         stationSearch = nil
-        instantTitles = nil
+        retireTitleSearch()
         searchResults = []; guard owns() else { return nil }
         searchSuggestions = []; guard owns() else { return nil }
         searchIsLoading = false; guard owns() else { return nil }
@@ -3480,6 +3483,8 @@ final class CoreBridge: ObservableObject {
             self.continueWatching = []; guard owns() else { return }
             self.homeCatalogueIndex = nil; self.homeCatalogueOwner = nil; self.homeCatalogueWindowActive = false
             self.stationViewer = nil
+            self.searchBoardReader = nil
+            self.searchLibrary = nil
             self.stationInventory = []
             self.boardRows = []; guard owns() else { return }
             self.discover = nil; guard owns() else { return }
@@ -3923,9 +3928,13 @@ final class CoreBridge: ObservableObject {
     private var searchLoaded = false
     @MainActor private var searchPageOptions: [VortxNativeCoreFacade.SearchPageOption] = []
     private let searchPublication = CoreSearchPublicationFence()
-    @MainActor private var instantTitles: (token: UUID, viewer: LiveStationAccess, items: [CoreMeta])?
+    @MainActor private var instantTitles: (token: UUID, items: [CoreMeta])?
     @MainActor private var stationSearch: (token: UUID, viewer: LiveStationAccess, items: [CoreMeta], revision: UUID, registry: UUID)?
-    @MainActor private var searchLibrary: (owner: PlaybackMutationTarget, revision: UUID)?
+    @MainActor private var searchLibrary: (owner: NativeAcceptedNavigationTarget, revision: UUID)?
+    @MainActor private var currentSearchLibrary: Bool {
+        if let searchLibrary { return nativeAcceptedNavigationTargetIsCurrent(searchLibrary.owner) }
+        return false
+    }
 
     /// The compact rails collapse repeated IDs. An explicit refinement needs every
     /// accepted catalogue row, still scoped to the original search and viewer.
@@ -3946,7 +3955,7 @@ final class CoreBridge: ObservableObject {
             guard stationSearch.token == token, stationSearch.registry == registry,
                   stationSearch.viewer.isCurrentViewer else { return nil }
         }
-        let saved = library != nil && searchLibrary?.owner.stillOwnsCurrentContext(core: self) == true
+        let saved = library != nil && currentSearchLibrary
         return .init(owner: .init(token: token, registry: registry, settings: installedSearchRevision),
                      page: stationSearch?.revision, library: saved ? searchLibrary?.revision : nil)
     }
@@ -3987,7 +3996,7 @@ final class CoreBridge: ObservableObject {
         searchPageOptions = []
         _ = searchPublication.prepare("")
         stationSearch = nil
-        instantTitles = nil
+        retireTitleSearch()
         searchResults = []
         searchSuggestions = []
         searchIsLoading = false
@@ -4040,6 +4049,83 @@ final class CoreBridge: ObservableObject {
         return allowedRows
     }
 
+    /// A read during an ordinary sync merge may temporarily lack a playback binding.
+    /// Retain the accepted viewer to wait, never to authorize the provider request itself.
+    @MainActor private struct SearchReader {
+        let target: NativeAcceptedNavigationTarget
+        let disabled: Set<String>
+        let revision: UUID
+
+        init?(_ core: CoreBridge) {
+            guard !ProfileStore.shared.needsPicker, let target = core.captureNativeAcceptedNavigationTarget() else { return nil }
+            self.target = target
+            disabled = ProfileStore.activeDisabledAddons()
+            revision = core.installedSearchRevision
+        }
+
+        func isCurrent(in core: CoreBridge) -> Bool {
+            !ProfileStore.shared.needsPicker && revision == core.installedSearchRevision
+                && ProfileStore.activeDisabledAddons() == disabled
+                && core.nativeAcceptedNavigationTargetIsCurrent(target)
+        }
+    }
+
+    @MainActor private var pendingTitleSearch: Task<Void, Never>?
+    @MainActor private var pendingLocalMatches: Task<Void, Never>?
+    @MainActor private var searchReader: SearchReader?
+    @MainActor private var searchBoardReader: NativeAcceptedNavigationTarget?
+    @Published private var titleSearchRetry = false
+
+    @MainActor func needsTitleSearchRetry(for query: String) -> Bool {
+        titleSearchRetry && searchPublication.capture(query: query.trimmingCharacters(in: .whitespacesAndNewlines)) != nil
+    }
+
+    @MainActor
+    private func markInterruptedSearch(_ token: UUID) {
+        guard searchPublication.accepts(token) else { return }
+        searchLoaded = false
+        searchPageOptions = []
+        stationSearch = nil
+        titleSearchRetry = true
+        searchIsLoading = false
+        if searchReader?.isCurrent(in: self) == true {
+            let items = localTitleMatches(searchPublication.activeQuery ?? "")
+            instantTitles = items.isEmpty ? nil : (token, items)
+            searchResults = items
+        } else {
+            instantTitles = nil
+            searchResults = []
+            searchSuggestions = []
+        }
+    }
+
+    /// Home or Library may arrive after the first letter, including after a profile switch.
+    /// Coalesce the publications from one batch and only project this query's current reader.
+    @MainActor private func refreshLocalMatches() {
+        guard pendingLocalMatches == nil, let (query, token) = searchPublication.typed, let reader = searchReader else { return }
+        pendingLocalMatches = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(75))
+            guard !Task.isCancelled, let self else { return }
+            self.pendingLocalMatches = nil
+            guard self.searchPublication.accepts(token), reader.isCurrent(in: self) else { return }
+            let items = self.localTitleMatches(query)
+            guard !items.isEmpty || self.instantTitles != nil else { return }
+            self.instantTitles = items.isEmpty ? nil : (token, items)
+            let providers = self.stationSearch.flatMap { $0.token == token ? $0.items : nil } ?? []
+            self.searchResults = self.displayedTitleMatches(providers, token: token, membership: LiveStationPrivacy.membership)
+        }
+    }
+
+    @MainActor private func retireTitleSearch() {
+        pendingLocalMatches?.cancel()
+        pendingLocalMatches = nil
+        pendingTitleSearch?.cancel()
+        pendingTitleSearch = nil
+        instantTitles = nil
+        searchReader = nil
+        titleSearchRetry = false
+    }
+
     /// Respond before debounce using only already published, viewer-owned rows.
     /// Never broaden a provider's search permissions to populate the first letter.
     @MainActor
@@ -4048,7 +4134,7 @@ final class CoreBridge: ObservableObject {
               !ProfileStore.shared.needsPicker, ProfileStore.shared.active?.isKids == false else { return [] }
         let membership = LiveStationPrivacy.membership
         var matches = LiveTitleMatches(query: query)
-        if stationViewer?.isCurrentViewer == true {
+        if let searchBoardReader, nativeAcceptedNavigationTargetIsCurrent(searchBoardReader) {
             let allowed = searchableHomeRows()
             var remaining = 4096
             for row in boardRows where remaining > 0 {
@@ -4060,7 +4146,7 @@ final class CoreBridge: ObservableObject {
                 }
             }
         }
-        if let library, searchLibrary?.owner.stillOwnsCurrentContext(core: self) == true {
+        if let library, currentSearchLibrary {
             for item in Array(library.catalog.prefix(4096)).excludingUnboundLive(membership, always: true) {
                 matches.includeSaved(item)
             }
@@ -4071,7 +4157,7 @@ final class CoreBridge: ObservableObject {
     @MainActor
     private func displayedTitleMatches(_ items: [CoreMeta], token: UUID, membership: LiveStationMembership) -> [CoreMeta] {
         var cards = items
-        if let instant = instantTitles, instant.token == token, instant.viewer.isCurrentViewer {
+        if let instant = instantTitles, instant.token == token, searchReader?.isCurrent(in: self) == true {
             cards.append(contentsOf: instant.items)
         }
         let visible = cards.visibleSearch(membership)
@@ -4085,12 +4171,16 @@ final class CoreBridge: ObservableObject {
     func prepareSearch(_ query: String) -> @MainActor () -> Bool {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let prepared = searchPublication.prepare(trimmed)
-        let owner = captureNativePlaybackTarget()
+        let reader = trimmed.isEmpty ? nil : SearchReader(self)
         let current: @MainActor () -> Bool = { [weak self] in
-            guard let self, !ProfileStore.shared.needsPicker else { return false }
-            return self.searchPublication.accepts(prepared.token) && self.nativePlaybackTargetIsCurrent(owner)
+            guard let self, self.searchPublication.accepts(prepared.token), !ProfileStore.shared.needsPicker else { return false }
+            if trimmed.isEmpty || reader?.isCurrent(in: self) == true { return true }
+            self.markInterruptedSearch(prepared.token)
+            return false
         }
-        guard prepared.changed else { return current }
+        guard prepared.changed || (!trimmed.isEmpty && searchReader?.isCurrent(in: self) != true) else { return current }
+        retireTitleSearch()
+        searchReader = reader
         searchLoaded = false
         searchPageOptions = []
         dispatch(action: ["action": "Unload"], field: "search")
@@ -4098,7 +4188,7 @@ final class CoreBridge: ObservableObject {
             guard let self, self.searchPublication.accepts(prepared.token) else { return }
             self.stationSearch = nil
             let items = self.localTitleMatches(trimmed)
-            self.instantTitles = items.isEmpty ? nil : (prepared.token, LiveStationAccess(), items)
+            self.instantTitles = items.isEmpty ? nil : (prepared.token, items)
             self.searchResults = items
             self.searchSuggestions = []
             self.searchIsLoading = trimmed.count >= 2
@@ -4115,10 +4205,16 @@ final class CoreBridge: ObservableObject {
     /// results.
     @MainActor
     private func loadSearchRange() {
-        dispatch(action: ["action": "CatalogsWithExtra",
+        guard let query = searchPublication.activeQuery,
+              let token = searchPublication.capture(query: query) else { return }
+        guard searchReader?.isCurrent(in: self) == true,
+              dispatch(action: ["action": "CatalogsWithExtra",
                           "args": ["action": "LoadRange",
-                                   "args": ["start": 0, "end": Self.searchLoadRangeEnd]]],
-                 field: "search")
+                                    "args": ["start": 0, "end": Self.searchLoadRangeEnd]]],
+                       field: "search") else {
+            markInterruptedSearch(token)
+            return
+        }
     }
 
     @MainActor
@@ -4165,12 +4261,42 @@ final class CoreBridge: ObservableObject {
             if trimmed.isEmpty { searchResults = [] }
             return
         }
+        pendingTitleSearch?.cancel()
+        pendingTitleSearch = nil
+        titleSearchRetry = false
+        guard let reader = SearchReader(self) else { markInterruptedSearch(token); return }
+        searchReader = reader
+        if nativeRegistryBinding != nil {
+            startTitleSearch(trimmed, token: token, reader: reader)
+            return
+        }
+
+        pendingTitleSearch = Task { @MainActor [weak self] in
+            for _ in 0..<60 {
+                try? await Task.sleep(for: .milliseconds(100))
+                guard !Task.isCancelled, let self, self.searchPublication.accepts(token) else { return }
+                guard reader.isCurrent(in: self) else { break }
+                if self.nativeRegistryBinding != nil {
+                    self.pendingTitleSearch = nil
+                    self.startTitleSearch(trimmed, token: token, reader: reader)
+                    return
+                }
+            }
+            guard !Task.isCancelled, let self, self.searchPublication.accepts(token) else { return }
+            self.pendingTitleSearch = nil
+            self.markInterruptedSearch(token)
+        }
+    }
+
+    @MainActor
+    private func startTitleSearch(_ trimmed: String, token: UUID, reader: SearchReader) {
+        guard searchPublication.accepts(token), reader.isCurrent(in: self) else { markInterruptedSearch(token); return }
         searchLoaded = dispatch(action: ["action": "Load",
                                          "args": ["model": "CatalogsWithExtra",
                                                   "args": ["type": NSNull(), "extra": [["search", trimmed]]]]],
                                 field: "search")
         if searchLoaded { loadSearchRange() }
-        else { setSearchLoading(false, token: token) }
+        else { markInterruptedSearch(token) }
     }
 
     @MainActor
@@ -4197,7 +4323,7 @@ final class CoreBridge: ObservableObject {
         guard trimmed.count >= 2 else { return }
         // The admitted Library is already in the instant grid. Re-reading and
         // projecting the whole account on every keystroke would duplicate it.
-        if library != nil, searchLibrary?.owner.stillOwnsCurrentContext(core: self) == true { return }
+        if library != nil, currentSearchLibrary { return }
         dispatch(action: ["action": "Search",
                           "args": ["searchQuery": trimmed, "maxResults": 10]],
                  field: "local_search")
@@ -6985,6 +7111,7 @@ final class CoreBridge: ObservableObject {
         let includesContinueWatching: Bool
     }
     private struct NativeLegacySearchSample: Sendable {
+        let interrupted: Bool
         let isLoading: Bool
         let items: [CoreMeta]
     }
@@ -7215,7 +7342,8 @@ final class CoreBridge: ObservableObject {
         if work.fields.contains("search") {
             let board = nativeLegacyDecode(CoreSearchBoard.self, value: values["search"])
             let catalogs = board?.catalogs ?? []
-            let isLoading = board?.selected != nil && catalogs.indices.contains { index in
+            let interrupted = board == nil || values["search"]?["nativeError"] != nil
+            let isLoading = !interrupted && board?.selected != nil && catalogs.indices.contains { index in
                 let wasRequested = index <= searchLoadRangeEnd
                 return catalogs[index].contains { page in
                     guard let content = page.content else { return wasRequested }
@@ -7241,7 +7369,7 @@ final class CoreBridge: ObservableObject {
                 let failed = pages.filter { if case .err? = $0.content { return true }; return false }.count
                 VXProbe.log("search", "planned=\(catalogs.count) ready=\(ready) failed=\(failed) titles=\(items.count) loading=\(isLoading)")
             }
-            search = .init(isLoading: isLoading, items: items)
+            search = .init(interrupted: interrupted, isLoading: isLoading, items: items)
         }
         let local = work.fields.contains("local_search")
             ? nativeLegacyDecode(CoreLocalSearchState.self, value: values["local_search"]) : nil
@@ -7289,6 +7417,7 @@ final class CoreBridge: ObservableObject {
             } else {
                 searchPageOptions = []
             }
+            titleSearchRetry = search.interrupted
             searchIsLoading = search.isLoading
             if nativeLegacyReceiptIsCurrent(receipt, origin: origin, field: "search"),
                searchPublication.accepts(searchToken),
@@ -7332,6 +7461,7 @@ final class CoreBridge: ObservableObject {
         guard owns() else { return }
         managedAddons = managementContext.profile.addons
         guard owns() else { return }
+        refreshLocalMatches()
         addons = typed // no old-context state-write tail follows this synchronous setter
     }
 
@@ -7350,7 +7480,8 @@ final class CoreBridge: ObservableObject {
             if value != nil,
                nativeLegacyReceiptIsCurrent(receipt, origin: origin, field: "library"),
                CredentialScopeRegistry.shared.isCurrent(origin.credential) {
-                searchLibrary = (captureNativePlaybackTarget(), UUID())
+                searchLibrary = captureNativeAcceptedNavigationTarget().map { ($0, UUID()) }
+                refreshLocalMatches()
                 recordAcceptedHistoryReceipt(fields: ["library"],
                     publicationToken: origin.publication, credentialCapture: origin.credential)
             }
@@ -7422,6 +7553,8 @@ final class CoreBridge: ObservableObject {
             self.shelfCatalogBoard = nil
             #endif
             self.stationViewer = LiveStationAccess()
+            self.searchBoardReader = self.captureNativeAcceptedNavigationTarget()
+            self.refreshLocalMatches()
             self.stationInventory = sample.rows
             self.boardRows = sample.rows.excludingUnboundLive(LiveStationPrivacy.membership)
             guard self.nativeLegacyReceiptIsCurrent(receipt, origin: origin, field: "board"),
@@ -7688,6 +7821,8 @@ final class CoreBridge: ObservableObject {
         DispatchQueue.main.async { [weak self] in
             guard let self, self.publicationStillCurrent(publicationToken) else { return }
             self.stationViewer = LiveStationAccess()
+            self.searchBoardReader = self.captureNativeAcceptedNavigationTarget()
+            self.refreshLocalMatches()
             self.stationInventory = rows
             self.boardRows = rows.excludingUnboundLive(LiveStationPrivacy.membership)
             guard self.publicationStillCurrent(publicationToken) else { return }
@@ -7954,10 +8089,13 @@ extension CoreBridge {
         let resultsMixed = interleaved(from: searchResults,     typeAt: \.type, nameAt: \.name)
         // Home remains unchanged. Its cached titles are suggestions only for the
         // current viewer's still-enabled search sources.
+        guard let searchBoardReader, nativeAcceptedNavigationTargetIsCurrent(searchBoardReader),
+              seen.count < 10 else { return Array((watching + engineMixed + resultsMixed).prefix(10)) }
         let allowedRows = searchableHomeRows()
         let board = boardRows.flatMap { row -> [String] in
             guard !LiveGuideChannel.isLinearType(row.type), let choice = allowedRows[row.id] else { return [] }
-            return row.items.compactMap { !LiveGuideChannel.isLinearType($0.type) && choice.allows($0.type) && keep($0.name) ? $0.name : nil }
+            return row.items.compactMap { !$0.indicatesLive && !$0.hiddenFromTitleResults
+                && !LiveGuideChannel.isLinearType($0.type) && choice.allows($0.type) && keep($0.name) ? $0.name : nil }
         }
 
         return Array((watching + engineMixed + resultsMixed + board).prefix(10))

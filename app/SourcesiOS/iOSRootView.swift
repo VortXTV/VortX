@@ -4945,6 +4945,7 @@ struct iOSSearchView: View {
                 searchPresentation.setQuery(query)
                 if !isTyping { core.loadSearchSuggestions() }
                 refreshRecentSearches()
+                if searchDebouncePending { scheduleSearch(query) }
             }
             .onValueChange(of: query) { value in
                 searchPresentation.setQuery(value)
@@ -5153,7 +5154,7 @@ struct iOSSearchView: View {
             ContentUnavailableViewCompat(title: "Search", systemImage: "magnifyingglass",
                 message: isTyping ? "Keep typing to search your add-ons." : "Search across everything your add-ons cover.").frame(minHeight: 360)
         } else if searchPresentation.results.isEmpty && stationMatches != query {
-            let unavailable = core.searchPages(for: query).contains(where: \.retry)
+            let unavailable = core.needsTitleSearchRetry(for: query) || core.searchPages(for: query).contains(where: \.retry)
             ContentUnavailableViewCompat(
                 title: isWaitingForCurrentQuery ? "Searching…" : (unavailable ? "Search incomplete" : "No results"),
                 systemImage: "magnifyingglass",
@@ -5430,6 +5431,7 @@ struct iOSDiscoverView: View {
             .onAppear {
                 searchPresentation.bind(to: core)
                 searchPresentation.setQuery(searchQuery)
+                if mergeDiscoverSearch && searchDebouncePending { scheduleMergedSearch(searchQuery) }
                 if core.discover == nil { core.loadDiscover() }
             }
             // Advanced filter panel. Presented as a sheet (never a `.toolbar` item, which realizes on the
@@ -5586,7 +5588,7 @@ struct iOSDiscoverView: View {
                 message: "Keep typing to search your add-ons.").frame(minHeight: 360)
         } else if searchPresentation.results.isEmpty && stationMatches != term {
             let waiting = searchDebouncePending || searchPresentation.isLoading
-            let unavailable = core.searchPages(for: searchQuery).contains(where: \.retry)
+            let unavailable = core.needsTitleSearchRetry(for: searchQuery) || core.searchPages(for: searchQuery).contains(where: \.retry)
             ContentUnavailableViewCompat(
                 title: waiting ? "Searching…" : (unavailable ? "Search incomplete" : "No results"),
                 systemImage: "magnifyingglass",

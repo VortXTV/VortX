@@ -23,7 +23,7 @@ s=app/SourcesShared
 } > "$out/Models.swift"
 {
     sed '$d' app/Tests/TitleSearchAccessTests.swift
-    sed -n '/^    struct TitleSearchRevision:/,/^    }$/p; /^    @MainActor func titleSearchRevision(for query:/,/^    }$/p' "$s/CoreBridge.swift"
+    sed -n '/^    @MainActor private var currentSearchLibrary:/,/^    }$/p; /^    struct TitleSearchRevision:/,/^    }$/p; /^    @MainActor func titleSearchRevision(for query:/,/^    }$/p' "$s/CoreBridge.swift"
     echo '}'
 } > "$out/Access.swift"
 swiftc -swift-version 6 -warnings-as-errors -strict-concurrency=complete -j 1 "$out/Models.swift" "$out/Access.swift" \

@@ -1230,7 +1230,19 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
                 // Static categories only; provider URLs, headers, request paths and raw errors may
                 // contain private account material and must never enter the diagnostic log.
                 NSLog("[VortXNative] resource=%@ result=failed category=%@", route, category)
-                self.publish([field: .object(["nativeError": .string("native_operation_failed"), "nativeErrorCategory": .string(category)])], field: field, ticket: ticket)
+                var failure: [String: VortxJSON] = ["nativeError": .string("native_operation_failed"), "nativeErrorCategory": .string(category)]
+                if field == "search" {
+                    // Only the failed ticket may identify its query. Keep accepted peer pages
+                    // available when a later catalogue fails outside the per-page error path.
+                    guard let snapshot = self.lock.withLock({ () -> (VortxJSON, VortxJSON)? in
+                        guard self.generations[field] == ticket, !self.closed, let selection = self.selections[field],
+                              self.values[field]?["selected"] == selection else { return nil }
+                        return (selection, self.values[field]?["catalogs"] ?? .array([]))
+                    }) else { return }
+                    failure["selected"] = snapshot.0
+                    failure["catalogs"] = snapshot.1
+                }
+                self.publish([field: .object(failure)], field: field, ticket: ticket)
             }
         }
         lock.lock()

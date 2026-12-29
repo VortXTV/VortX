@@ -196,9 +196,17 @@ private final class DiscoverCoalesceContractTests {
             #""end": Self.searchLoadRangeEnd"#, #"field: "search""#]), "the shared range covers the planned search indexes")
         expect(containsInOrder(search, [
             "guard trimmed.count >= 2 else {", "searchLoaded = false", #""action": "Unload""#, "return",
+            "guard let reader = SearchReader(self)", "startTitleSearch(trimmed, token: token, reader: reader)"
+        ]), "clearing unloads the query and submitting requires a viewer")
+        let start = member(bridge, "private func startTitleSearch(")
+        let retry = member(bridge, "private func markInterruptedSearch(")
+        expect(containsInOrder(start, [
+            "searchPublication.accepts(token)", "reader.isCurrent(in: self)",
             #"searchLoaded = dispatch(action: ["action": "Load","#, #"field: "search")"#,
-            "if searchLoaded { loadSearchRange() }", "else { setSearchLoading(false, token: token) }"
-        ]), "cleared and rejected searches settle and only accepted loads request a range")
+            "if searchLoaded { loadSearchRange() }", "else { markInterruptedSearch(token) }"
+        ]) && range.contains("markInterruptedSearch(token)") && containsInOrder(retry, [
+            "searchPublication.accepts(token)", "searchLoaded = false", "titleSearchRetry = true", "searchIsLoading = false"
+        ]), "a rejected load or range settles with retry and only accepted loads request a range")
         if failures > 0 { print("\(failures) FAILURE(S)"); exit(1) }
         print("ALL PASS")
     }
