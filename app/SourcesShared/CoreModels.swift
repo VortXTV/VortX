@@ -304,7 +304,7 @@ struct CoreSearchCard: Decodable {
     let card: CoreMeta?
     init(from decoder: Decoder) throws {
         let value = try? CoreMeta(from: decoder)
-        card = value.flatMap { $0.name.allSatisfy(\.isWhitespace) ? nil : $0 }
+        card = value.flatMap { $0.hiddenFromTitleResults || $0.name.allSatisfy(\.isWhitespace) ? nil : $0 }
     }
 }
 
@@ -413,6 +413,8 @@ struct CoreMeta: Decodable, Identifiable, Sendable {
     var previewMaturityRating, previewMaturity, previewParentalRating: PreviewFact<String>?
     var previewRestricted, previewIsRestricted, previewBlocked, previewIsReleased: PreviewFact<Bool>?
     var ageRestricted, isAgeRestricted, age_restricted, is_age_restricted: PreviewFact<Bool>?
+    var hiddenFromTitleResults: Bool { liveAllowance.hiddenFromSearch || excludesTitleSearch }
+
     var excludesTitleSearch: Bool {
         if behaviorHints?.excludesTitleSearch == true { return true }
         let flags = [ageRestricted, isAgeRestricted, age_restricted, is_age_restricted, previewSnakeIsScheduled]
@@ -2407,6 +2409,7 @@ struct CoreLink: Decodable, Equatable, Sendable {
 
         private var maximum: UInt16?
         private var used: UInt16 = 0
+        private(set) var hiddenFromSearch = false
         private var playbackDenied = false
         private var recordingDenied = false
         private var multiviewDenied = false
@@ -2476,6 +2479,7 @@ struct CoreLink: Decodable, Equatable, Sendable {
             guard let other else { return }
             if let maximum = other.maximum { restrict(to: Int(maximum)) }
             used = max(used, other.used)
+            hiddenFromSearch = hiddenFromSearch || other.hiddenFromSearch
             playbackDenied = playbackDenied || other.playbackDenied
             recordingDenied = recordingDenied || other.recordingDenied
             multiviewDenied = multiviewDenied || other.multiviewDenied
@@ -2540,6 +2544,19 @@ struct CoreLink: Decodable, Equatable, Sendable {
             for key in fields.allKeys {
                 guard key.stringValue.utf8.count <= 64 else { continue }
                 let name = key.stringValue.lowercased().filter({ $0 != "_" && $0 != "-" })
+                // Fold listing decisions while reading the original nested policy once.
+                // An upcoming title may still be searchable before it is playable.
+                switch name {
+                case "visible", "isvisible", "available", "isavailable", "regionallowed", "regionavailable", "availableinregion":
+                    if (try? fields.decode(Bool.self, forKey: key)) != true { hiddenFromSearch = true }
+                case "hiddenfromsearch", "ishiddenfromsearch", "excludefromsearch", "hidden", "ishidden",
+                     "withdrawn", "iswithdrawn", "removed", "isremoved", "deleted", "private", "isprivate",
+                     "blocked", "isblocked", "restricted", "isrestricted", "geoblocked", "regionblocked",
+                     "sensitive", "issensitive", "adult", "isadult", "nsfw", "isnsfw", "spoiler", "isspoiler",
+                     "unavailable", "isunavailable", "explicit", "isexplicit", "agerestricted", "isagerestricted":
+                    if (try? fields.decode(Bool.self, forKey: key)) != false { hiddenFromSearch = true }
+                default: break
+                }
                 switch name {
                 case "rights", "permissions", "userinfo", "behaviorhints", "behaviourhints", "manifest":
                     if (try? fields.decodeNil(forKey: key)) == true { continue }

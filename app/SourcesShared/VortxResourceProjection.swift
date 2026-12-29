@@ -72,9 +72,10 @@ enum VortxResourceProjection {
     // account dictionary, URLs or arbitrary envelope fields into a result row.
     private struct Restrictions {
         var denied = false
+        private var hiddenFromSearch = false
         private var allowed: Set<String>?
         private var blocked = Set<String>()
-        var empty: Bool { !denied && allowed == nil && blocked.isEmpty }
+        var empty: Bool { !denied && !hiddenFromSearch && allowed == nil && blocked.isEmpty }
 
         mutating func read(_ value: VortxJSON?, onDemand: Bool, depth: Int = 0) {
             guard !denied, let value, value != .null else { return }
@@ -82,6 +83,8 @@ enum VortxResourceProjection {
             for (key, field) in fields where key.utf8.count <= 64 {
                 let name = key.lowercased().filter({ $0 != "_" && $0 != "-" })
                 switch name {
+                case "hiddenfromsearch", "ishiddenfromsearch", "excludefromsearch":
+                    if field != .bool(false) { hiddenFromSearch = true }
                 case "rights", "permissions", "userinfo", "behaviorhints", "behaviourhints":
                     read(field, onDemand: onDemand, depth: depth + 1)
                 case "canplay", "allowplayback", "playbackallowed", "playable", "isplayable", "canstream",
@@ -157,6 +160,9 @@ enum VortxResourceProjection {
             guard !empty, case .object(var row) = item else { return item }
             var merged = self
             merged.read(item, onDemand: onDemand)
+            // Preserve the response veto even when the envelope is stripped.
+            // Search-only omissions must not disable ordinary browsing or playback.
+            if merged.hiddenFromSearch || denied { row["hiddenFromSearch"] = .bool(true) }
             if merged.denied {
                 row["allowPlayback"] = .bool(false)
             } else {

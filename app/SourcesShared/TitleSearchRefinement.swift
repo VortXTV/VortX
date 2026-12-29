@@ -23,7 +23,7 @@ struct LiveTitleMatches {
 
     mutating func include(_ item: CoreMeta) {
         guard item.type == "movie" || item.type == "series",
-              !item.id.isEmpty, !item.indicatesLive, !item.excludesTitleSearch else { return }
+              !item.id.isEmpty, !item.indicatesLive, !item.hiddenFromTitleResults else { return }
         insert(type: item.type, id: item.id, name: item.name) { item }
     }
 
@@ -134,7 +134,7 @@ struct TitleSearchRefinement: Sendable {
             if Task.isCancelled { break }
             guard let key = entry.listingProvider, let provider = providers[key], provider.types.contains(entry.type),
                   let catalog = entry.listingCatalog, !hidden.contains(catalog),
-                  admitted(entry.type, entry.id), !entry.indicatesLive, !entry.excludesTitleSearch else { continue }
+                  admitted(entry.type, entry.id), !entry.indicatesLive, !entry.hiddenFromTitleResults else { continue }
             // A malformed year is unknown. Keep the existing visibility, rating and region checks.
             var card = entry
             if card.previewYear?.value == nil { card.previewYear = nil }

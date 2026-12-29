@@ -187,6 +187,30 @@ enum TitleSearchRefinementTests {
         let firstRows = #"[{"id":"m","type":"movie","name":"Sky","year":2020,"cut":"Festival"},{"id":"m","type":"movie","name":"Sky","year":2020,"cut":"Extended"}]"#
         let laterRows = #"[{"id":"m","type":"movie","name":"Sky","year":2020,"cut":"Extended"},{"id":"m","type":"movie","name":"Sky","year":2022}]"#
         let firstPage = try page(firstRows, at: 0)
+        let lookupTitle = VortxJSON.object(["id":.string("m"), "type":.string("movie"), "name":.string("From")])
+        for (name, denial) in [("hiddenFromSearch", VortxJSON.bool(true)), ("visible", .bool(false)),
+                               ("permissions", .object(["private": .bool(true)]))] {
+            let envelope = VortxResourceGroup(addonId: addon.id, status: .ready,
+                content: .object(["metas": .array([lookupTitle]), name: denial]), error: nil)
+            let response = try VortxResourceProjection.entry(envelope, request: firstPage.request, registry: [addon])
+            let raw = response["content"]!["content"]!
+            let fromHome = try raw.decode([CoreMeta].self)
+            var typing = LiveTitleMatches(query: "F")
+            fromHome.forEach { typing.include($0) }
+            let direct = try raw.decode([CoreSearchCard].self).compactMap(\.card)
+            expect(fromHome.count == 1 && typing.items.isEmpty && direct.isEmpty, "provider envelope preserves \(name) in both search paths")
+            if name == "hiddenFromSearch" {
+                expect(fromHome[0].liveAllowance.permitsSinglePlayback, "search-only refusal leaves playback alone")
+            }
+        }
+        for flags: [String: Any] in [["permissions": ["visible": false]], ["hidden_from_search": true],
+                                    ["withdrawn": true], ["behaviorHints": ["private": true]]] {
+            let item = try card("deny", "From", flags)
+            var typing = LiveTitleMatches(query: "F")
+            typing.include(item)
+            expect(typing.items.isEmpty, "local result honors explicit provider denial")
+        }
+
         let fast = try VortxResourceProjection.entry(firstPage.groups[0], request: firstPage.request, registry: [addon])
         expect(fast["content"]?["content"]?.array?.count == 2, "first incremental response keeps separate cuts")
         let board = try VortxResourceProjection.board(pages: [firstPage, page(laterRows, at: 2), page(laterRows, at: 4)], registry: [addon])
