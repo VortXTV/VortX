@@ -64,7 +64,7 @@ export class PreparedEpisodeVideo {
     const request = {};
     try {
       if (!hasHeadroom(source) || !allowed() || networkOffline()) return;
-      this.offNetwork = watchOffline(() => this.cancel());
+      this.offNetwork = watchOffline(() => this.rearm());
       if (this.renewal === "due") this.renewal = "used";
       else {
         this.retried = this.asked;
@@ -85,6 +85,9 @@ export class PreparedEpisodeVideo {
       video.autoplay = false;
       video.preload = "auto";
       const reject = () => retire(false);
+      const interrupted = () => {
+        if (this.staged?.video === video) this.rearm();
+      };
       const scopeEvents = ["vortx:addons-changed", "vortx:profile-changed", "vortx:account-sync-changed", "storage"];
       const changed = () => {
         if (this.staged?.video !== video) return;
@@ -99,7 +102,7 @@ export class PreparedEpisodeVideo {
         this.offNetwork = undefined;
         window.clearTimeout(timer);
         for (const event of events) video.removeEventListener(event, reject);
-        source.removeEventListener("waiting", reject);
+        source.removeEventListener("waiting", interrupted);
         document.removeEventListener("visibilitychange", changed);
         for (const event of scopeEvents) window.removeEventListener(event, changed);
         if (!adopted) {
@@ -109,12 +112,10 @@ export class PreparedEpisodeVideo {
         }
       };
       const events = ["encrypted", "waitingforkey", "webkitneedkey", "error", "playing"];
-      const timer = window.setTimeout(() => {
-        if (this.staged?.video === video) this.rearm();
-      }, 15 * 60_000);
+      const timer = window.setTimeout(interrupted, 15 * 60_000);
       this.staged = { offer, video, retire };
       for (const event of events) video.addEventListener(event, reject);
-      source.addEventListener("waiting", reject);
+      source.addEventListener("waiting", interrupted);
       document.addEventListener("visibilitychange", changed);
       for (const event of scopeEvents) window.addEventListener(event, changed);
       video.src = offer.url;

@@ -1997,6 +1997,37 @@ for (const signal of ["resize", "timeupdate"]) {
   });
 }
 
+for (const interruption of ["offline", "waiting"]) {
+  test("the prepared episode can recover once after a brief " + interruption + " during credits", async () => {
+    let reads = 0;
+    const v = await warmPlay(async () => {
+      if (++reads === 1) return null;
+      return { url: warmURL, episodeId: "two", row: {}, retained: () => true, current: () => true };
+    });
+    clockTick(v, 1140);
+    await waitOffer();
+    clockTick(v, 1400);
+    await waitOffer();
+    const first = warmed();
+    assert.ok(first);
+    const interrupt = () => {
+      if (interruption === "waiting") v.dispatchEvent(new FakeEvent("waiting"));
+      else window.dispatchEvent(new Event("offline"));
+    };
+    interrupt();
+    assert.equal(first.src, undefined);
+    clockTick(v, 1401);
+    await waitOffer();
+    assert.equal(reads, 3);
+    assert.ok(warmed());
+    assert.notEqual(warmed(), first);
+    interrupt();
+    for (let i = 0; i < 5; i++) clockTick(v, 1402 + i);
+    await waitOffer();
+    assert.equal(reads, 3, "do not retry indefinitely");
+  });
+}
+
 test("the detached video can be renewed once after a long pause, even inside the credits", async () => {
   let reads = 0;
   const row = {};
