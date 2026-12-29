@@ -48,11 +48,49 @@ class BingeQualityAdmissionTest {
                         isLive: Boolean = false, isTrailer: Boolean = false) =
         BingeQualityAdmission.rejects(width, height, floor, automatic, isLive, isTrailer)
 
+    @Test fun aLateResumeCannotSpendBothPreparationAttemptsBeforeTheNewEnginePresents() {
+        val tick = source("player/PlayerScreen.kt").substringAfter("progressTimeline.local(")
+            .substringBefore("val prepared = currentOnWarmNext(")
+        assertTrue("gate the warm callback itself, not just optional video reads",
+            tick.contains("if (!s.hasPlaybackReceipt()) continue"))
+        val target = NextEpisodePreloadPolicy.Target("series:1:2", 1)
+        val policy = NextEpisodePreloadPolicy()
+        fun attempt(state: PlayerState, now: Long) = if (!state.hasPlaybackReceipt()) null else
+            policy.evaluate(target, state.positionMs, state.durationMs, now)
+        val resume = PlayerState(positionMs = 1_720_000, durationMs = 1_800_000,
+            isBuffering = true, startupEvidence = PlaybackStartupEvidence.AWAITING)
+        assertNull(attempt(resume, 5_000))
+        assertNull(attempt(resume.copy(isBuffering = false), 10_000))
+        val playing = resume.copy(isBuffering = false, startupEvidence = PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME)
+        assertNull(attempt(playing.copy(seekPending = true), 15_000))
+        val first = requireNotNull(attempt(playing, 20_000))
+        assertEquals(NextEpisodePreloadPolicy.AttemptKind.REGULAR, first.kind)
+        assertEquals(NextEpisodePreloadPolicy.Completion.READY, policy.complete(first, true, 20_100))
+        assertNull(attempt(playing.copy(startupEvidence = PlaybackStartupEvidence.MPV_CONFIGURED_SETTLED_CLOCK), 25_000))
+        assertTrue(policy.isReady(target))
+    }
+
+    @Test fun smallCropOnSameDecoded4kTierDoesNotRejectTheNextEpisode() {
+        fun rejected(height: Int, width: Int = 3840, floor: Int? = 2160) =
+            BingeQualityAdmission.rejects(width, height, floor, true, false, false, measuredHeight = 1744)
+        assertFalse(rejected(1740))
+        assertFalse(rejected(1740, floor = 4000))
+        assertFalse(rejected(1728))
+        assertTrue("16 lines maximum", rejected(1727))
+        assertTrue("width no longer proves 4K", rejected(1740, width = 3199))
+        assertTrue("missing prior tier", rejected(1740, floor = null))
+        assertTrue("unrelated floor", rejected(1740, floor = 1080))
+        assertTrue("label cannot replace decoded lines",
+            BingeQualityAdmission.rejects(3840, 1078, 2160, true, false, false, measuredHeight = 1080))
+    }
+
     @Test fun decodedClassAndActualHeightSurviveEveryAutomaticReplacement() {
-        for ((width, height, narrower) in listOf(Triple(1920, 800, 1280), Triple(3840, 1600, 2560))) {
+        for ((width, height, narrower) in listOf(Triple(1280, 534, 960), Triple(1920, 800, 1280), Triple(3840, 1600, 2560))) {
             val floor = BingeQualityAdmission.decodedResolutionClass(width, height)
             assertTrue(BingeQualityAdmission.rejects(narrower, height, floor, true, false, false, height))
-            assertTrue(BingeQualityAdmission.rejects(width, height - 1, floor, true, false, false, height))
+            val padding = height / 100
+            assertFalse(BingeQualityAdmission.rejects(width, height - padding, floor, true, false, false, height))
+            assertTrue(BingeQualityAdmission.rejects(width, height - padding - 1, floor, true, false, false, height))
             assertFalse(BingeQualityAdmission.rejects(width, height, floor, true, false, false, height))
             assertFalse(BingeQualityAdmission.rejects(narrower, height, floor, false, false, false, height))
         }
@@ -287,6 +325,9 @@ class BingeQualityAdmissionTest {
         assertTrue("Watch Now is a fresh start", vm.substringAfter("private fun playBest(").substringBefore("private suspend fun resolveBestViaFailover(")
             .contains("explicit = false, continuation = false)"))
         val dims = vm.substringAfter("fun recordBingeDimensions(").substringBefore("/** Capture the transport")
+        assertTrue("an automatic replacement inherits the original measurement",
+            vm.contains("playable.bingeMeasuredHeight ?: 0, playable.bingeQualityFloor ?: 0"))
+        assertTrue("a crop allowance cannot ratchet the next episode down", dims.contains("it.height = maxOf(it.height, height)"))
         assertTrue("only the anchored picture can move the floor", dims.contains("playable.url != anchor.url"))
         assertTrue("an automatic picture never lifts the floor above the anchored label", dims.contains(
             "SeriesSourceSticky.decodedFloor(anchor.choice.resolution, tier, anchor.label, anchor.explicit, anchor.reanchored)"))

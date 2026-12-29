@@ -32,12 +32,22 @@ internal object BingeQualityAdmission {
         measuredHeight: Int? = null,
     ): Boolean {
         if (!automatic || isLive || isTrailer) return false
-        if (measuredHeight != null && (measuredHeight <= 0 || width <= 0 || height < measuredHeight)) return true
-        if (floor == null || floor <= 0) return false
+        val classFloor = if (floor == 4000) 2160 else floor
+        if (measuredHeight != null) {
+            if (measuredHeight <= 0 || width <= 0 || height <= 0) return true
+            if (height < measuredHeight) {
+                // Already cropped releases can differ by a few padding lines between episodes.
+                // Require a matching decoded width rung, never just a label or the class grace below.
+                val rung = widthRung(width)
+                if (rung != classFloor || measuredHeight >= rung || height < rung * 2 / 3 ||
+                    measuredHeight - height > minOf(16, measuredHeight / 100)) return true
+            }
+        }
+        if (classFloor == null || classFloor <= 0) return false
         if (width <= 0 || height <= 0) return true
         val lines = decodedResolutionClass(width, height)
         // A few percent of crop (1916x796, 1276x534) still reaches its full rung.
-        return lines.toLong() * 105 / 100 < (if (floor == 4000) 2160 else floor)
+        return lines.toLong() * 105 / 100 < classFloor
     }
 
     /**

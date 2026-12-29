@@ -3564,6 +3564,9 @@ fun PlayerScreen(
                     if (currentPlayable.serverAccessEnded()) continue
                     if (s.seekPending) continue
                     progressTimeline.local(s.positionMs, s.durationMs, buffering = s.isBuffering)
+                    // A resumed engine can report a position in the credits before its first frame.
+                    // Don't spend both preparation attempts while this mount still lacks playback evidence.
+                    if (!s.hasPlaybackReceipt()) continue
                     // PLR-8: drive the host's next-episode preload with the live position/duration. The host
                     // decides (via its policy) when to warm; a movie / trailer / no-successor host no-ops.
                     // A LOCAL session never drives it: warming resolves through the host's detail ViewModel,
