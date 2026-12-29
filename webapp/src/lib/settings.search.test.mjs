@@ -1239,6 +1239,8 @@ test("a protected sibling does not mask the selected adult's watch clock warning
 
 test("Playback saves independent browser-only trailer sound, order and teaser choices", () => {
   const sound = "toggle-trailer-sound", teasers = "toggle-trailer-teasers";
+  updateSettings({ trailerAutoplayAllowed: false, trailerAutoplaySound: false });
+  renderSettings(host);
   assert.equal(action("toggle-autoplay").getAttribute("aria-checked"), "false");
   action("toggle-autoplay").click();
   assert.equal(getSettings().autoplayTrailers, true);

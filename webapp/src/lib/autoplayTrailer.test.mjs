@@ -15,6 +15,7 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
 
 test("old and corrupt preferences never opt into audio or an unrecognised selection", async () => {
   globalThis.localStorage = new Storage();
+  localStorage.setItem("vortx.web.settings.v1", "{}");
   const { getSettings, canonicalizeSettings } = await import("./settings.ts");
   const { hostSettingField } = await import("./nativeHostEdits.ts");
   const { mergeWebappSettingsIntoProfile } = await import("./syncSettings.ts");
@@ -148,8 +149,44 @@ async function hero(t, config, play = async () => {}, readOnlyVolume = false) {
     scheduled: duration => [...timers.values()].filter(job => job.ms === duration).map(job => job.fn) };
 }
 
-test("fresh installs and disabled autoplay create no media and make no preview requests", async t => {
+test("a clean browser starts muted and permits sound only on the advancing idle picture", async t => {
   const f = await hero(t, {});
+  assert.equal(f.settings.getSettings().onlineSkipSuggestions, false);
+  assert.equal(f.settings.getSettings().trailerAutoplayAllowed, true);
+  assert.equal(f.settings.getSettings().trailerAutoplaySound, true);
+  await f.open();
+  assert.deepEqual(f.starts, [true]);
+  const clip = f.video();
+  clip.currentTime = 5;
+  f.tickFor(5000);
+  assert.equal(clip.muted, false);
+  document.dispatchEvent(new FakeEvent("pointermove"));
+  assert.equal(clip.muted, true);
+  f.settings.updateSettings({ trailerAutoplaySound: false });
+  f.settings.applySettingsSnapshot({ trailerAutoplaySound: true });
+  assert.equal(f.settings.getSettings().trailerAutoplaySound, false);
+});
+
+test("idle sound never derives from a damaged or pre-preview settings record", async () => {
+  globalThis.window = new EventTarget();
+  for (const raw of ["", "bad", "null", "{}", "[]", '{"autoplayTrailers":true}', '{"trailerAutoplayAllowed":"true","trailerAutoplaySound":1}']) {
+    globalThis.window = new EventTarget();
+    globalThis.localStorage = new Storage();
+    localStorage.setItem("vortx.web.settings.v1", raw);
+    const { getSettings } = await import("./settings.ts?auth-fixture=damaged" + ++realm);
+    assert.equal(getSettings("permissions").trailerAutoplayAllowed, false);
+    assert.equal(getSettings("permissions").trailerAutoplaySound, false);
+  }
+  globalThis.localStorage = new Storage();
+  const { getSettings } = await import("./settings.ts?auth-fixture=denied" + ++realm);
+  assert.equal(getSettings().trailerAutoplaySound, true);
+  localStorage.fault = () => { throw new Error("Storage unavailable"); };
+  assert.equal(getSettings("permissions").trailerAutoplayAllowed, false);
+  assert.equal(getSettings("permissions").trailerAutoplaySound, false);
+});
+
+test("disabled browser or account autoplay create no media and make no preview requests", async t => {
+  const f = await hero(t, { trailerAutoplayAllowed: false });
   const calls = [];
   globalThis.fetch = async url => { calls.push(url); return Response.json({}); };
   await f.open();
@@ -623,7 +660,7 @@ test("a controller press with no focus movement wakes the catalogue and silences
 });
 
 test("preview presentation is device-only, defaults to the existing timing and rejects malformed preferences", async t => {
-  const { settings } = await hero(t, {});
+  const { settings } = await hero(t, { trailerAutoplayAllowed: false, trailerAutoplaySound: false });
   const defaults = { lightweightBrowsing: false, ambientEffects: "system", trailerDelay: 0, trailerFraming: "fill", trailerFocus: "center" };
   const chosen = { lightweightBrowsing: true, ambientEffects: "off", trailerDelay: 10, trailerFraming: "fit", trailerFocus: "left" };
   const { hostSettingField } = await import("./nativeHostEdits.ts");
@@ -884,7 +921,7 @@ test("a failed expanded trailer returns focus with a clear message and no automa
 });
 
 test("on battery and with ambient effects off, artwork changes without a blank fade", async t => {
-  const f = await hero(t, { ambientEffects: "off" });
+  const f = await hero(t, { autoplayTrailers: false, ambientEffects: "off" });
   const items = [movie, { ...movie, id: "tt7654321", name: "Second" }];
   const check = async () => {
     await f.open(items);
@@ -904,7 +941,7 @@ test("on battery and with ambient effects off, artwork changes without a blank f
 });
 
 test("lightweight TV browsing keeps an explicit spotlight step with the same remote seat", async t => {
-  const f = await hero(t, { lightweightBrowsing: true });
+  const f = await hero(t, { autoplayTrailers: false, lightweightBrowsing: true });
   document.documentElement.classList.add("tv");
   await f.open([movie, { ...movie, id: "tt7654321", name: "Second" }]);
   const next = () => f.host.querySelector('[data-feature-step="1"]');
