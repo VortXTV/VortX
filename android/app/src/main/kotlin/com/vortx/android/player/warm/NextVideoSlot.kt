@@ -9,7 +9,15 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import kotlin.coroutines.resume
+
+/** Owned by one mounted video. A second preparation cannot erase evidence from its first lookup. */
+internal class EpisodeRedirectConflicts {
+    private val rejected = mutableSetOf<String>()
+    @Synchronized fun reject(episode: String) { rejected.add(episode) }
+    @Synchronized fun permits(episode: String) = episode !in rejected
+}
 
 /** One candidate, owned by the prepared episode. Claim never waits for network I/O. */
 internal class NextVideoSlot(
@@ -23,6 +31,7 @@ internal class NextVideoSlot(
     },
 ) : AutoCloseable {
     private var retired = false
+    private var conflicts = EpisodeRedirectConflicts()
     private var attempts = 0
     private var startedAt = 0L
     private var startedWall = 0L
@@ -36,8 +45,12 @@ internal class NextVideoSlot(
     @Synchronized
     fun start(
         scope: CoroutineScope, playing: Playable, positionMs: Long, durationMs: Long,
-        userAgent: String?, enabled: Boolean, canRequest: () -> Boolean = { true }, current: () -> Boolean,
+        userAgent: String?, enabled: Boolean, canRequest: () -> Boolean = { true },
+        redirects: EpisodeRedirectConflicts = conflicts, current: () -> Boolean,
     ): Job? {
+        // Even if this replacement never starts a read, its later adoption must fail too.
+        if (!redirects.permits(episode)) conflicts.reject(episode)
+        if (!conflicts.permits(episode)) return null
         if (retired || !enabled || !scope.isActive || userAgent.isNullOrBlank() ||
             !NextEpisodePreloadPolicy.isTransportRewarmEligible(positionMs, durationMs) ||
             playing.mountIdentity == null || playing.watchPartyVideoId.isNullOrBlank() ||
@@ -53,6 +66,7 @@ internal class NextVideoSlot(
             ready = null
         } else if (attempts > 0) return null
         if (attempts >= 2) return null
+        conflicts = redirects
         attempts++
         startedAt = nowMs()
         startedWall = wallMs()
@@ -73,7 +87,8 @@ internal class NextVideoSlot(
                         reads.checkCurrent()
                     }
                     val video = NextVideoBuffer.load(reads, selected.url, expectedSize,
-                        context = selected.playbackContext?.takeIf { it.videoId == episode })
+                        context = selected.playbackContext?.takeIf { it.videoId == episode },
+                        onEpisodeConflict = { redirects.reject(episode) })
                     reads.checkCurrent()
                     if (!canRequest() || held?.confirms(video) == false) throw java.io.IOException("Preparation expired")
                     reads.pendingAccess = null
@@ -87,7 +102,7 @@ internal class NextVideoSlot(
                         }
                     }
                 } catch (_: Exception) {
-                    // A declined, cancelled or stale read never invalidates the original playable.
+                    // Ordinary read failures keep the original playable. An explicit conflict vetoes it above.
                 } finally {
                     candidate?.close()
                 }
@@ -118,7 +133,14 @@ internal class NextVideoSlot(
             PreparedTransportPolicy.isFresh(startedWall, wallMs()) && video.usable()
 
     @Synchronized
-    fun adopt(incoming: Playable, enabled: Boolean): Playable {
+    fun adopt(incoming: Playable, enabled: Boolean): Playable? {
+        if (episode == incoming.watchPartyVideoId && selected.url == incoming.url &&
+            incoming.transportUrl?.toHttpUrlOrNull()?.episodeLinkAgrees(selected.playbackContext) == false)
+            conflicts.reject(episode)
+        if (!conflicts.permits(episode)) {
+            close()
+            return null
+        }
         if (!retired && enabled && episode == incoming.watchPartyVideoId && selected.url == incoming.url &&
             incoming.transportUrl == null && incoming.playbackLease == null) {
             val video = ready

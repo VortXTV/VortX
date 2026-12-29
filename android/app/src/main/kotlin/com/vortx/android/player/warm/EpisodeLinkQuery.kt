@@ -1,5 +1,7 @@
 package com.vortx.android.player.warm
 
+import com.vortx.android.debrid.DebridFileSelection
+import com.vortx.android.debrid.DebridResolver
 import com.vortx.android.model.PlaybackContext
 import okhttp3.HttpUrl
 
@@ -29,10 +31,13 @@ internal sealed interface EpisodeLinkQuery {
     }
 }
 
+private val opaqueSelector = Regex("""[A-Za-z0-9._~@+/-]+={0,2}""")
+
 internal fun HttpUrl.episodeQuery(): EpisodeLinkQuery {
     var season: Int? = null
     var episode: Int? = null
     var seenE = false
+    var opaqueS = false
     for (i in 0 until querySize) {
         val key = queryParameterName(i).lowercase()
         if (!EpisodeLinkQuery.isCoordinate(key)) continue
@@ -41,6 +46,13 @@ internal fun HttpUrl.episodeQuery(): EpisodeLinkQuery {
             if (seenE) return EpisodeLinkQuery.Invalid
             seenE = true
             if (EpisodeLinkQuery.isEpoch(value)) continue
+        }
+        // Some providers use s for an opaque file identity. It is never a credential or an
+        // episode number, and cannot coexist with any other coordinate except a timestamp e.
+        if (key == "s" && value.any { it.isLetter() } && opaqueSelector.matches(value)) {
+            if (opaqueS) return EpisodeLinkQuery.Invalid
+            opaqueS = true
+            continue
         }
         if (value.length !in 1..9 || !value.all { it in '0'..'9' }) return EpisodeLinkQuery.Invalid
         val number = value.toInt()
@@ -53,6 +65,32 @@ internal fun HttpUrl.episodeQuery(): EpisodeLinkQuery {
         }
     }
     if (season == null && episode == null) return EpisodeLinkQuery.Absent
-    if (season == null || episode == null) return EpisodeLinkQuery.Invalid
+    if (opaqueS || season == null || episode == null) return EpisodeLinkQuery.Invalid
     return EpisodeLinkQuery.Numbered(season, episode)
 }
+
+private val numberedFile = Regex("""(?i)(?<![0-9])s(?:eason)?[ ._/\\-]*([0-9]+)[ ._/\\-]*e(?:p(?:isode)?)?[ ._/\\-]*([0-9]+)""")
+internal val namedFileFields = setOf("filename", "file", "path", "name")
+
+internal fun episodeLabelAgrees(name: String, season: Int?, episode: Int?): Boolean =
+    DebridFileSelection.episodeClaim(numberedFile.replace(name, "S$1E$2"),
+        DebridResolver.Episode(season ?: -1, episode ?: -1)) != false
+
+/** Only fields naming a file can contradict the selected episode. A token or directory is opaque. */
+internal fun HttpUrl.episodeLinkAgrees(season: Int?, episode: Int?): Boolean {
+    if (!episodeQuery().agreesWith(season, episode)) return false
+    val leaf = pathSegments.last().substringAfterLast('/').substringAfterLast('\\')
+    if (leaf.substringAfterLast('.', "").lowercase() in mediaExtensions &&
+        !episodeLabelAgrees(leaf, season, episode)) return false
+    return (0 until querySize).all { i ->
+        queryParameterName(i).lowercase() !in namedFileFields ||
+            episodeLabelAgrees(queryParameterValue(i).orEmpty(), season, episode)
+    }
+}
+
+internal fun HttpUrl.episodeLinkAgrees(context: PlaybackContext?): Boolean {
+    val episode = context?.takeIf { it.isSeriesEpisode && it.hasExplicitSeason && it.hasExplicitEpisode }
+    return episodeLinkAgrees(episode?.season, episode?.episode)
+}
+
+internal val mediaExtensions = setOf("mkv", "mp4", "m4v", "webm", "mov", "avi", "ts", "m2ts", "m3u8", "mpd")

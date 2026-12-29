@@ -290,6 +290,9 @@ class NextVideoBufferTest {
             return NextVideoBuffer.load(origin.connection(), source, origin.data.size.toLong(), 32, 12, context)
         }
         assertTrue(buffered("s=1&e=2").canContinue(now))
+        assertTrue(buffered("s=abcXYZ", context = null).canContinue(now))
+        assertTrue(buffered("s=abcXYZ&e=4102444800", context = null).canContinue(now))
+        assertFalse(buffered("s=abcXYZ&e=1750000120", context = null).canContinue(now))
         assertTrue(buffered("season=01&episode=02&e=1750000121", EpisodeOrigin.link + "&s=1&e=2").canContinue(now))
         assertFalse(buffered("s=1&e=2&expires=1750000120").canContinue(now))
         assertFalse(buffered("s=1&e=2&X-Amz-Expires=120").canContinue(now))
@@ -297,7 +300,9 @@ class NextVideoBufferTest {
         val denied = EpisodeOrigin()
         assertThrows(IOException::class.java) { buffered("token=opaque", EpisodeOrigin.link + "&s=1&e=3", origin = denied) }
         assertTrue(denied.requests.isEmpty())
-        for (conflict in listOf("s=1&e=3", "season=1&episode=3", "s=1&e=2&episode=2", "s=1", "s=1&e=two")) {
+        for (conflict in listOf("s=1&e=3", "season=1&episode=3", "s=1&e=2&episode=2", "s=1", "s=1&e=two",
+            "s=abcXYZ&episode=2", "s=abcXYZ&s=1&e=2", "s=abcXYZ&season=1&episode=2", "s=abcXYZ&s=abcXYZ",
+            "s=1&e=2&filename=Show.S01E03.mp4")) {
             val origin = EpisodeOrigin()
             assertThrows(IOException::class.java) { buffered(conflict, origin = origin) }
             assertEquals(1, origin.requests.size)

@@ -20,7 +20,9 @@ import com.vortx.android.player.matchesDecodedAudio
 import com.vortx.android.player.warm.NextVideoBuffer
 import com.vortx.android.player.warm.SourceWarmer
 import com.vortx.android.player.warm.EpisodeLinkQuery
+import com.vortx.android.player.warm.episodeLinkAgrees
 import com.vortx.android.player.warm.episodeQuery
+import com.vortx.android.player.warm.mediaExtensions
 import com.vortx.android.sources.SourcePrefsSnapshot
 import com.vortx.android.usenet.UsenetReleaseMemory
 import java.util.Locale
@@ -177,12 +179,18 @@ internal class WatchedRelease private constructor(
     fun permits(playable: Playable): Boolean = !playable.isLive && !playable.isTrailer &&
         playable.url.isNotBlank() && playable.providerIsCurrent() && playable.isTorrent == (tier == Tier.PEER) &&
         (tier != Tier.OWNED || playable.providerRenewal === renewal) &&
-        (tier != Tier.DIRECT || playable.url.currentDelivery(playable.playbackContext) &&
+        (tier != Tier.DIRECT || playable.url.currentDelivery(playable.playbackContext,
+            sameFile = playable.playbackContext?.videoId == target) &&
             playable.transportUrl?.currentDelivery(playable.playbackContext) != false)
 
-    private fun String.currentDelivery(context: PlaybackContext?): Boolean {
+    private fun HttpUrl.opaqueSelector(): String? =
+        if (episodeQuery() != EpisodeLinkQuery.Absent) null else
+            (0 until querySize).firstOrNull { queryParameterName(it).equals("s", true) }?.let(::queryParameterValue)
+
+    private fun String.currentDelivery(context: PlaybackContext?, sameFile: Boolean = false): Boolean {
         val link = toHttpUrlOrNull() ?: return false
-        return link.episodeQuery().agreesWith(context) &&
+        if (sameFile && link.opaqueSelector() != playedUrl.toHttpUrlOrNull()?.opaqueSelector()) return false
+        return link.episodeLinkAgrees(context) &&
             NextVideoBuffer.expiresAt(link)?.let { it <= System.currentTimeMillis() } != true
     }
 
@@ -195,8 +203,8 @@ internal class WatchedRelease private constructor(
         failed: (StreamSource) -> Boolean,
     ): List<StreamGroup> {
         if (observedOnly) return emptyList()
-        if (tier == Tier.DIRECT && (playedUrl.toHttpUrlOrNull()?.episodeQuery()?.agreesWith(playedContext) != true ||
-                playedUrl != source.url && source.url?.toHttpUrlOrNull()?.episodeQuery()?.agreesWith(playedContext) != true))
+        if (tier == Tier.DIRECT && (playedUrl.toHttpUrlOrNull()?.episodeLinkAgrees(playedContext) != true ||
+                playedUrl != source.url && source.url?.toHttpUrlOrNull()?.episodeLinkAgrees(playedContext) != true))
             return emptyList()
         val group = groups.singleOrNull { g -> g.streams.any { it.sourceInstallation === source.sourceInstallation } }
             ?.takeIf { it.base.isNotBlank() } ?: return emptyList()
@@ -223,7 +231,8 @@ internal class WatchedRelease private constructor(
             }?.takeIf { directFileAgrees(it, expected) }
         } ?: return emptyList()
         // A conflicting or expired query may veto a unique file, never break a tie.
-        if (tier == Tier.DIRECT && expected == null && candidate.url?.currentDelivery(playedContext) != true) return emptyList()
+        if (tier == Tier.DIRECT && expected == null && candidate.url?.currentDelivery(playedContext, sameFile = true) != true)
+            return emptyList()
         return listOf(group.copy(streams = listOf(candidate)))
     }
 
@@ -319,10 +328,11 @@ internal class WatchedRelease private constructor(
         } else if (!opaqueId.matches(leaf) || file.height != null || file.grade != null ||
             SourceTitleMatch.year(leaf) != null && !leaf.all(Char::isDigit)) return false
         // Beyond the exact pair checked above, only opaque delivery credentials and expiry fields are valid.
+        val numbered = episodeQuery() is EpisodeLinkQuery.Numbered
         val seen = hashSetOf<String>()
         return (0 until querySize).all { index ->
             val key = queryParameterName(index).lowercase()
-            seen.add(key) && (deliveryField.matches(key) || EpisodeLinkQuery.isCoordinate(key)) &&
+            seen.add(key) && (deliveryField.matches(key) || numbered && EpisodeLinkQuery.isCoordinate(key)) &&
                 opaqueValue.matches(queryParameterValue(index).orEmpty())
         }
     }
@@ -363,7 +373,7 @@ internal class WatchedRelease private constructor(
     private fun directFileAgrees(row: StreamSource, expected: DebridResolver.Episode): Boolean {
         if (tier != Tier.DIRECT) return true
         val link = row.url?.toHttpUrlOrNull() ?: return false
-        if (!link.episodeQuery().agreesWith(expected.season, expected.episode) ||
+        if (!link.episodeLinkAgrees(expected.season, expected.episode) ||
             NextVideoBuffer.expiresAt(link)?.let { it <= System.currentTimeMillis() } == true) return false
         val leaf = link.pathSegments.lastOrNull()
             ?.substringAfterLast('/')?.substringAfterLast('\\')
@@ -489,7 +499,6 @@ internal class WatchedRelease private constructor(
         }
 
         private val packTitle = Regex("""(?i)[^/%\\]*\bs[0-9]{1,4}e[0-9]{1,4}[ ._]*\p{Pd}[ ._]*e[0-9]{1,4}\s*""")
-        private val mediaExtensions = setOf("mkv", "mp4", "m4v", "webm", "mov", "avi", "ts", "m2ts", "m3u8", "mpd")
         private val absoluteEpisode = Regex("""(?i)(?:^|\s+\p{Pd}\s+)[0-9]{1,4}(?:v[0-9]+)?(?=[ ._\[]|$)""")
         private fun quality(value: Int) = if (value == 4000) 2160 else value
         private fun accessTier(row: StreamSource, cacheRevision: Long): Tier? = when {

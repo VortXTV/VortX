@@ -106,6 +106,7 @@ import com.vortx.android.player.PlayerSourceMenu
 import com.vortx.android.player.PlayerSourceSwitchCommitGate
 import com.vortx.android.player.PlaybackAudioIntent
 import com.vortx.android.player.PlayerSourceSwitchResolution
+import com.vortx.android.player.warm.EpisodeRedirectConflicts
 import com.vortx.android.player.warm.NextVideoPlayback
 import com.vortx.android.player.warm.PreparedTransportPolicy
 import com.vortx.android.player.warm.SourceWarmer
@@ -1510,7 +1511,9 @@ class DetailViewModel(
         var height: Int = 0,
         var decodedClass: Int = 0,
         var confirmedEnglish: ((Playable) -> Boolean)? = null,
-    )
+    ) {
+        val redirects = EpisodeRedirectConflicts()
+    }
     private var acceptedMount: AcceptedMount? = null
     private var sourcePresentation: SourcePresentation? = null
     private var pendingMount: AcceptedMount? = null
@@ -1601,6 +1604,7 @@ class DetailViewModel(
                     ProfileStore.sharedOrNull()?.active?.isKids != false)) return false
             val selected = _selectedEpisodeId.value ?: id
             if (sameEpisode) return selected == target
+            if (!mount.redirects.permits(target)) return false
             if (selected != proof.target && selected != target) return false
             val videos = (_meta.value as? UiState.Success)?.data?.videos ?: return false
             if (advancePlan != null) return episodeAdvance === advancePlan &&
@@ -4155,7 +4159,11 @@ class DetailViewModel(
                 isLive = isLivePlayback(), episodeTitle = target.title.takeIf { it.isNotBlank() },
                 bingeQualityFloor = selection?.qualityFloor(preference?.resolution), transportUrl = adoptedTransport,
                 transportResolvedAtMs = claimed.transport?.resolvedAtMs?.takeIf { adoptedTransport != null })
-        val incoming = prepared.nextVideo.adopt(original, finalTransportEnabled())
+        val incoming = prepared.nextVideo.adopt(original, finalTransportEnabled()) ?: run {
+            acceptedMount?.redirects?.reject(target.id)
+            prepared.close()
+            return Result.failure(IllegalStateException("Choose a source to continue this episode."))
+        }
         val buffered = incoming.playbackLease as? NextVideoPlayback
         val route = if (buffered != null) "buffer" else if (adoptedTransport != null) "final" else "addon"
         DiagnosticsLog.log("binge", "next prepare transport target=${DiagnosticRedaction.identityToken(target.id)} " +
@@ -5247,6 +5255,7 @@ class DetailViewModel(
         val receipt = if (prepared.completePublication == null) null else acceptedMount?.confirmedEnglish ?: return
         val job = prepared.nextVideo.start(viewModelScope, playing, positionMs, durationMs,
             com.vortx.android.player.MpvEngineFactory.transportUserAgent, finalTransportEnabled(),
+            redirects = acceptedMount?.redirects ?: return,
             canRequest = {
                 finalTransportEnabled() && access.acceptsOnline(automaticAccess(), playbackOnline()) &&
                     prepared.preparation.isCurrent() && receipt?.invoke(playing) != false

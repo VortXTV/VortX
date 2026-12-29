@@ -185,7 +185,7 @@ class ColdEpisodeAdvanceTest {
         assertEquals(listOf(row), fresh(row, source = watched.copy(url = watched.url + signed)))
         for (suffix in listOf("?episode=3&audio=fr", "?season=2", "?episode=2", "?audio=und", "?lang=fr",
             "?%65pisode=3", "?token=test&SeAsOn=2", "?redirect=https%3A%2F%2Fmedia.invalid%2Fother",
-            "?src=other", "?stream=3", "?file=video", "?path=other", "?url=other", "?source=other",
+            "?src=other", "?stream=3", "?s=abcXYZ&e=4102444800", "?s=abcXYZ", "?file=video", "?path=other", "?url=other", "?source=other",
             "?token=proof&Token=second", "?token=proof%26audio%3Dfr", "?token=https%3A%2F%2Fmedia.invalid",
             "?token=proof%253Fepisode%253D3", "?other=unexpected", "?token=", "%3Fepisode%3D3")) {
             assertTrue(suffix, fresh(candidate.copy(url = candidate.url + suffix)).isEmpty())

@@ -473,7 +473,7 @@ internal class LastStreamStore(
                 }
                 episode + (0 until it.querySize).filterNot { i ->
                     val key = it.queryParameterName(i).lowercase()
-                    delivery.matches(key) || !legacySelectors && EpisodeLinkQuery.isCoordinate(key)
+                    delivery.matches(key) || episode.isNotEmpty() && EpisodeLinkQuery.isCoordinate(key)
                 }.joinToString("") { i -> digest(it.queryParameterName(i), it.queryParameterValue(i)) }
             }
             return digest(file, row.addon, row.title, row.description, row.quality, row.bingeGroup, row.filename,

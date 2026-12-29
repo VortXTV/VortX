@@ -192,6 +192,12 @@ class LastStreamStoreAccountOwnerTest {
         val movie = Playable(url, "Film", watchPartyVideoId = "title")
         fun hint(row: StreamSource) = store().directRetryHint("title", MediaType.MOVIE, movie, row, groups(row), profile)
         val saved = requireNotNull(hint(old))
+        val opaque = old.copy(url = "$url&s=abcXYZ&e=4102444800")
+        val chosen = requireNotNull(store().directRetryHint("title", MediaType.MOVIE,
+            movie.copy(url = requireNotNull(opaque.url)), opaque, groups(opaque), profile))
+        assertTrue(chosen.sameFile(opaque.copy(url = "$url&s=abcXYZ&e=4202444800")))
+        assertFalse(chosen.sameFile(opaque.copy(url = "$url&s=other&e=4202444800")))
+        assertFalse(chosen.sameFile(old))
         assertNull(store().load("title", MediaType.MOVIE))
         assertFalse(saved.toString().contains("fixture-"))
         assertNull(hint(old.copy(isTorrent = true)))

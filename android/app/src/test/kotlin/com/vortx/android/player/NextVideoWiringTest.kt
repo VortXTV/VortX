@@ -40,7 +40,10 @@ class NextVideoWiringTest {
             assertTrue(item, function.contains(item))
         }
         val mount = vm.substringAfter("private fun preparedEpisodeResolution(").substringBefore("return Result.success(preparedEpisodeHandoff")
-        assertTrue(mount.contains("prepared.nextVideo.adopt("))
+        assertTrue(mount.contains("prepared.nextVideo.adopt(original, finalTransportEnabled()) ?: run"))
+        assertTrue(function.contains("redirects = acceptedMount?.redirects ?: return"))
+        val advance = vm.substringAfter("private inner class AutomaticChoice(").substringBefore("fun eligible(")
+        assertTrue(advance.contains("if (!mount.redirects.permits(target)) return false"))
         assertTrue(mount.indexOf("admitsPreparedEpisode(") in 0 until mount.indexOf("prepared.nextVideo.adopt("))
         val close = root.resolve("ui/viewmodel/PreparedEpisodeSlot.kt").readText()
             .substringAfter("class PreparedEpisode(").substringBefore("internal fun preparedEpisodeHandoff")

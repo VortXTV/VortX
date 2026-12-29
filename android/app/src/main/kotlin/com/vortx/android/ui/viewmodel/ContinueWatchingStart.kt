@@ -1,7 +1,5 @@
 package com.vortx.android.ui.viewmodel
 
-import com.vortx.android.debrid.DebridFileSelection
-import com.vortx.android.debrid.DebridResolver
 import com.vortx.android.engine.StreamRanking
 import com.vortx.android.engine.automaticSuccessor
 import com.vortx.android.engine.automaticEpisode
@@ -12,7 +10,9 @@ import com.vortx.android.model.MetaItem
 import com.vortx.android.model.StreamSource
 import com.vortx.android.model.Playable
 import com.vortx.android.player.warm.NextVideoBuffer
+import com.vortx.android.player.warm.episodeLabelAgrees
 import com.vortx.android.player.warm.episodeQuery
+import com.vortx.android.player.warm.namedFileFields
 import com.vortx.android.sources.CanonicalContentIdentity
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import kotlin.math.roundToLong
@@ -93,19 +93,15 @@ internal fun continueSourceTarget(
 /** The file/edition resolver owns its position. A title clock alone cannot authorize a different cut. */
 internal fun continueWatchingPositionMatches(expected: Long, resolved: Long): Boolean = expected >= 0 && expected == resolved
 
-private val numberedFile = Regex("""(?i)(?<![0-9])s(?:eason)?[ ._/\\-]*([0-9]+)[ ._/\\-]*e(?:p(?:isode)?)?[ ._/\\-]*([0-9]+)""")
 private val extraFile = Regex("""(?i)(?<![\p{L}\p{N}])(?:samples?|trailers?|previews?|featurettes?)\d*(?![\p{L}\p{N}])""")
 
 private val archiveFile = Regex("""(?i)[.](?:zip|rar|7z|r[0-9]{2}|tar|gz|bz2|xz|tgz|iso)(?:[.][0-9]+)?(?:$|[/\\])""")
-private val namedFileFields = setOf("filename", "file", "path", "name")
 
 /** Unmarked files use the repository's exact request. Never let an explicit contradiction override it. */
 private fun Episode?.acceptsLabel(name: String?, floor: Int? = null): Boolean {
     if (name.isNullOrBlank()) return true
     if (extraFile.containsMatchIn(name) || archiveFile.containsMatchIn(name.trim())) return false
-    val normalized = numberedFile.replace(name, "S$1E$2")
-    val claim = DebridFileSelection.episodeClaim(normalized, DebridResolver.Episode(this?.season ?: -1, this?.episode ?: -1))
-    if (claim == false) return false
+    if (!episodeLabelAgrees(name, this?.season, this?.episode)) return false
     if (floor == null) return true
     val height = StreamRanking.mediaFileTags(name).height ?: return true
     // Ranking records 4K as 4000, file tags use the actual pixel height.

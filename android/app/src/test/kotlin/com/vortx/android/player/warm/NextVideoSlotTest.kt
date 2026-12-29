@@ -1,6 +1,7 @@
 package com.vortx.android.player.warm
 
 import com.vortx.android.model.Playable
+import com.vortx.android.model.PlaybackContext
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
@@ -37,7 +38,7 @@ class NextVideoSlotTest {
         assertNull(slot.start(this, pos = 200_000))
         assertEquals(2, origin.requests.size)
         slot.pauseLoading() // A completed buffer is already local.
-        val adopted = slot.adopt(incoming, true)
+        val adopted = requireNotNull(slot.adopt(incoming, true))
         val relay = adopted.playbackLease as NextVideoPlayback
         try {
             assertTrue(relay.matches(adopted))
@@ -120,6 +121,69 @@ class NextVideoSlotTest {
         assertEquals(2, origin.requests.size)
     }
 
+    @Test fun aContradictoryRedirectBlocksTheOriginalDecoderRouteToo() = runBlocking {
+        val context = PlaybackContext(PlaybackContext.Owner("viewer", true), "show", "e2", "series", 1, 2,
+            "Show", null, PlaybackContext.Provenance(null, null, false, null, null))
+        val target = incoming.copy(url = "https://addon.example/Show.S01E02.mp4?s=1&e=2", playbackContext = context)
+        for (destination in listOf("file?s=1&e=3", "file?s=1&e=2&filename=Show.S01E03.mp4",
+            "file?file=Show.S01E02.mp4&FILE=Show.S01E03.mp4", "file?path=Show%20Season%201%20Episode%203.mp4",
+            "Show.S01E03.mp4", "file?episode=3")) {
+            origin.requests.clear()
+            origin.redirect = "https://media.example/$destination"
+            val pending = slot(target)
+            val redirects = EpisodeRedirectConflicts()
+            requireNotNull(pending.start(this, nowPlaying, 180_000, 540_000, "VortX", true,
+                redirects = redirects) { current }).join()
+            assertFalse(destination, redirects.permits("e2"))
+            assertTrue(redirects.permits("e3"))
+            val retry = slot(target)
+            assertNull(retry.start(this, nowPlaying, 180_000, 540_000, "VortX", true,
+                redirects = redirects) { current })
+            assertNull(destination, retry.adopt(target, true))
+            assertNull(destination, pending.adopt(target, true))
+            assertNull(destination, pending.adopt(target, false))
+            assertEquals(destination, 1, origin.requests.size)
+        }
+        assertNull(slot(target).adopt(target.copy(transportUrl = "https://media.example/file?s=1&e=3"), true))
+        origin.redirect = "https://media.example/file?s=1&e=2&filename=Show.S01E02.mp4"
+        origin.edit = { code(503) }
+        val miss = slot(target)
+        requireNotNull(miss.start(this)).join()
+        assertSame(target, miss.adopt(target, true))
+    }
+
+    @Test fun anAdvanceCannotRaceTheClosureOfAKnownContradictoryRedirect() = runBlocking {
+        val closing = CountDownLatch(1)
+        val finished = CountDownLatch(1)
+        val context = PlaybackContext(PlaybackContext.Owner("viewer", true), "show", "e2", "series", 1, 2,
+            "Show", null, PlaybackContext.Provenance(null, null, false, null, null))
+        val target = incoming.copy(playbackContext = context)
+        origin.redirect = "https://media.example/file?s=1&e=3"
+        val client = okhttp3.OkHttpClient.Builder().addInterceptor { chain ->
+            val response = origin.client.interceptors.single().intercept(chain)
+            val body = response.body
+            response.newBuilder().body(object : okhttp3.ResponseBody() {
+                override fun contentType() = body.contentType()
+                override fun contentLength() = body.contentLength()
+                override fun source() = body.source()
+                override fun close() {
+                    closing.countDown()
+                    finished.await(5, TimeUnit.SECONDS)
+                    body.close()
+                }
+            }).build()
+        }.build()
+        val pending = NextVideoSlot("e2", target, 128, connection = { _, valid ->
+            NextVideoRequests("test", client, valid)
+        })
+        val job = requireNotNull(pending.start(this))
+        try {
+            assertTrue(closing.await(3, TimeUnit.SECONDS))
+            pending.pauseLoading()
+            assertNull(pending.adopt(target, true))
+        } finally { finished.countDown(); job.join() }
+    }
+
     @Test fun childCancellationAbortsThePendingResolverAndNeverFollowsItsRedirect() = cancelRead(false)
     @Test fun goingOfflineStopsAnUnclaimedRead() = cancelRead(true)
 
@@ -174,7 +238,7 @@ class NextVideoSlotTest {
             requireNotNull(slot.start(this, pos = 520_000)).join()
             clock += 20_000
             wall += 20_000
-            val mounted = slot.adopt(incoming, true)
+            val mounted = requireNotNull(slot.adopt(incoming, true))
             assertTrue(mounted.playbackLease is NextVideoPlayback)
             mounted.playbackLease?.close()
             assertEquals(2, large.requests.count { it.url.host == "addon.example" })
@@ -206,7 +270,7 @@ class NextVideoSlotTest {
         pending = true
         val next = slot()
         requireNotNull(next.start(this, nowPlaying, 180_000, 540_000, "VortX", true, { pending }) { current }).join()
-        val player = next.adopt(incoming, true)
+        val player = requireNotNull(next.adopt(incoming, true))
         pending = false
         val lease = player.playbackLease as NextVideoPlayback
         try {
@@ -237,7 +301,7 @@ class NextVideoSlotTest {
         }
         clock += 6_000L
         wall += 6_000L
-        val accepted = slot.adopt(incoming, true)
+        val accepted = requireNotNull(slot.adopt(incoming, true))
         try {
             assertSame(incoming, accepted)
             assertNull(accepted.transportUrl)
@@ -262,7 +326,7 @@ class NextVideoSlotTest {
             }
             large.redirect = "https://media.example/file?expires=${wall + 180_000L}"
             requireNotNull(slot.start(this, pos = 520_000)).join()
-            val next = slot.adopt(incoming, true)
+            val next = requireNotNull(slot.adopt(incoming, true))
             try {
                 assertSame(incoming, next)
                 assertNull(next.transportUrl)
