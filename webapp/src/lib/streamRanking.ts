@@ -1087,7 +1087,7 @@ function conflictingEpisode(text: string, episode: Video): boolean {
  * Check every declared deadline so a later one cannot conceal an earlier one. */
 export function sourceExpired(url: URL, now = Date.now()): boolean {
   for (const [name, value] of url.searchParams) {
-    if (/^(?:expires?|expiry|exp)$/i.test(name) && /^\d+$/.test(value)) {
+    if (/^(?:e|expires?|expiry|exp)$/i.test(name) && /^\d+$/.test(value)) {
       const expires = Number(value);
       if ((expires < 1e12 ? expires * 1000 : expires) <= now) return true;
     } else if (/^x-(?:amz|goog)-expires$/i.test(name)) {

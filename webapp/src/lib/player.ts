@@ -138,6 +138,8 @@ export interface PlayOptions {
   upNext?: UpNext;
   /** Told how each source in the chain turned out (see SourceOutcome), e.g. to remember a dead link. */
   onSourceOutcome?: (url: string, outcome: SourceOutcome) => void;
+  /** Only the file that delivered an accepted picture can accompany its own progress. */
+  continueSource?: (url: string) => string | undefined;
   /** Only the currently playing file can report its duration and in-band language codes. */
   onSourceMedia?: (url: string, media: SourceMedia) => void;
   /** Separate from the inventory. The same enabled main track must still own this direct file at EOF. */
@@ -1122,6 +1124,7 @@ async function mountAndLoad(
     vid.textTracks?.addEventListener?.("removetrack", updateTiming);
     vid.textTracks?.addEventListener?.("change", updateTiming);
   }
+  let playedSource: string | undefined;
   // A sliding live window can have a finite duration. It is never a VOD
   // playhead or completion, even when the listing uses a movie or series ID.
   if (opts.item) {
@@ -1131,7 +1134,7 @@ async function mountAndLoad(
       () => {
         refreshTiming?.(true);
         return vid.currentTime < protectedUntil;
-      }, sessionProgressAdmission.movieEnd ?? null);
+      }, sessionProgressAdmission.movieEnd ?? null, () => playedSource);
   }
   wireKeyboard(host, vid, selectSubtitle, ownsPlay, nextEpisode);
   wireMobileAudio(vid, ownsPlay);
@@ -1160,6 +1163,9 @@ async function mountAndLoad(
     outcomeReported = true;
     try {
       opts.onSourceOutcome?.(url, outcome);
+      if (outcome.kind === "played" && outcome.width && outcome.height && opts.continueSource &&
+          !channel && !opts.privatePlayback && !opts.providerBound && !protectedPlay && ownsPlay() &&
+          !vid.error && vid.currentSrc === new URL(url).href) playedSource = opts.continueSource(url);
       if (outcome.kind === "played" && opts.advisory && item && !channel && !protectedPlay && !opts.privatePlayback &&
           ownsPlay() && !vid.paused && !vid.ended && !vid.error && vid.readyState >= 2 && vid.videoHeight > 0 && vid.videoWidth > 0) {
         dismissAdvisory = opts.advisory(host, ownsPlay, item);
@@ -2113,7 +2119,8 @@ function wireResume(video: HTMLVideoElement, item: CWItem | undefined, admitted:
 /** Save at most every 5s. A credits sample can finish on Back or confirmed end, never on truncation. */
 function wireProgress(video: HTMLVideoElement, item: CWItem, admitted: () => boolean,
   canRecord: () => boolean = () => true, storyAhead: () => boolean = () => false,
-  movieEnd: (() => void) | null = captureProgressAdmission(item).movieEnd ?? null): () => void {
+  movieEnd: (() => void) | null = captureProgressAdmission(item).movieEnd ?? null,
+  source?: () => string | undefined): () => void {
   let last = 0;
   let offered = false;
   let completed = false;
@@ -2131,7 +2138,7 @@ function wireProgress(video: HTMLVideoElement, item: CWItem, admitted: () => boo
     // Replay on the very same element starts a new resume point, without reopening the Next prompt.
     completed = false;
     last = now;
-    recordProgress(item, video.currentTime, video.duration, admitted);
+    recordProgress(item, video.currentTime, video.duration, admitted, source?.());
   });
   video.addEventListener("ended", () => {
     // A truncated stream can end early even without chapter markers.

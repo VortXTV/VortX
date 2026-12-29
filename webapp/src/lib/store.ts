@@ -1202,6 +1202,53 @@ function writeCWTombstone(key: string, keys: Set<string>, removedAt: number): vo
   }
 }
 
+// Keep file choices outside the progress document, account journal and portable backup.
+// One digest per exact local position. A dismissal, finish or eviction retires that choice.
+function sourceMemory(key: string, create = false) {
+  const { session, revision } = sessionOwner();
+  const viewer = sourcePreferenceProfile(session?.account.id);
+  if (!viewer || !canDisplaySavedPosters(revision) || (session && session.dataKey?.length !== 32)) return;
+  const slot = profileStore.movieCountSlot(viewer.id);
+  if (slot === null) return;
+  const owner = canonicalJSONHashSync([key, viewer.id, viewer.binding ?? null, slot, session?.account.id ?? null,
+    session ? Array.from(session.dataKey) : null], "continue-source-viewer-v1");
+  const name = "vortx.web.continue-source.v1." + owner;
+  const raw = localStorage.getItem(name);
+  if ((!raw && !create) || (raw && raw.length > 8192)) return;
+  const files: Record<string, string> = JSON.parse(raw ?? "{}");
+  const digest = /^[0-9a-f]{64}$/;
+  if (!files || typeof files !== "object" || Array.isArray(files) ||
+    Object.entries(files).some(([id, value]) => !digest.test(id) || typeof value !== "string" || !digest.test(value))) return;
+  const stamp = (row: CWEntry) => canonicalJSONHashSync([row.type, row.id, row.resumeId, row.updatedAt,
+    row.position, row.duration], "continue-source-position-v1");
+  return {
+    read: (entry: CWEntry) => files[stamp(entry)],
+    update(rows: CWEntry[], source?: string) {
+      if (!raw && !source) return;
+      const next: Record<string, string> = {};
+      for (const row of rows) {
+        const id = stamp(row);
+        if (files[id]) next[id] = files[id];
+      }
+      if (rows.length && source && digest.test(source)) next[stamp(rows[0])] = source;
+      if (!canDisplaySavedPosters(revision) || localStorage.getItem(name) !== raw) return;
+      if (Object.keys(next).length) localStorage.setItem(name, JSON.stringify(next));
+      else localStorage.removeItem(name);
+    },
+  };
+}
+
+export function cwSource(type: string, id: string, resumeId: string): string | undefined {
+  try {
+    const target = mediaTarget();
+    if (!target || target.kids || hasWatchClockWarning()) return;
+    const files = sourceMemory(target.key(CW_KEY));
+    if (!files) return;
+    const row = continueWatching().find(entry => entry.type === type && entry.id === id && entry.resumeId === resumeId);
+    return row && row.position > 0 && row.duration > 0 && row.position < row.duration * 0.95 ? files.read(row) : undefined;
+  } catch { return; }
+}
+
 /** Record playback progress for `item` (its `resumeId` is the played id, defaulting to the display id);
  *  drops that played id once past 95% (finished). */
 export function recordProgress(
@@ -1209,6 +1256,7 @@ export function recordProgress(
   position: number,
   duration: number,
   admitted: () => boolean = () => true,
+  source?: string,
 ): void {
   if (!isFinite(position) || !isFinite(duration) || duration <= 0) return;
   const target = mediaTarget();
@@ -1260,7 +1308,7 @@ export function recordProgress(
     duration,
     updatedAt: Date.now(),
   };
-  persistCW(key(CW_KEY), [entry, ...others].slice(0, 40), target.profile || target.kids ? undefined : entry);
+  persistCW(key(CW_KEY), [entry, ...others].slice(0, 40), target.profile || target.kids ? undefined : entry, source);
   cwSyncPusher?.({ scope, binding, entry }); // capture this edit and its scope before a later profile switch
 }
 
@@ -1305,10 +1353,12 @@ export function clearProgress(id: string, type?: string): void {
   if (typeof window !== "undefined") window.dispatchEvent?.(new Event("vortx:progress-removed"));
 }
 
-function persistCW(key: string, entries: CWEntry[], played?: CWEntry): void {
+function persistCW(key: string, entries: CWEntry[], played?: CWEntry, source?: string): void {
   try {
-    localStorage.setItem(key, JSON.stringify(entries.filter(row => !row.nativeAccepted)));
+    const local = entries.filter(row => !row.nativeAccepted);
+    localStorage.setItem(key, JSON.stringify(local));
     if (played) rememberHomeProgress(key, [played]);
+    sourceMemory(key, !!source)?.update(local, source);
   } catch {
     /* storage disabled or full: best-effort */
   }

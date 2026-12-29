@@ -10,6 +10,7 @@ import { onDemandVisit } from "../lib/onDemandVisit";
 import { releaseWithheld, stationAllowed } from "../lib/liveMultiviewPolicy";
 import type { LiveStationPanel } from "../lib/liveStation";
 import type { ResumeVisit } from "./homeWatch";
+import { cwSource, playedFile, preferredFile } from "../lib/continueSource";
 import { continueInventoryAvailable, rememberContinueEpisodes } from "../lib/continueView";
 import type { MixVisit } from "./seriesMixes";
 import type { FocusedMovie } from "../lib/focusLookup";
@@ -615,7 +616,8 @@ export async function openDetail(
     if (target) {
       const stillHere = () => !!page.resuming && !document.hidden && routeHere() && metadataCurrent() &&
         (!offered?.chooseSource || offered.current());
-      const loaded = await loadStreams(type, sourceId, stillHere, undefined, false, initial);
+      const refresh = !offered?.chooseSource && !!resumeFile(page);
+      const loaded = await loadStreams(type, sourceId, stillHere, undefined, refresh, refresh ? undefined : initial);
       if (state !== page || !page.resuming || !routeHere()) return;
       page.resuming = false;
       if (!metadataCurrent()) {
@@ -632,7 +634,7 @@ export async function openDetail(
         const snapshot = releases();
         const eligible = playableGroups(filteredGroups(), snapshot).map(group => ({ ...group,
           streams: group.streams.filter(row => resumeSource(row, target.episode, snapshot)) }));
-        const top = watchPick(eligible, snapshot);
+        const top = watchPick(eligible, snapshot, true);
         const groups = page.groups;
         const current = () => metadataCurrent() && resumeCurrent() && !!page.listingCurrent?.() &&
           page.groups === groups && page.openEpisode === target.episode && !page.streamsLoading;
@@ -939,9 +941,29 @@ function automaticGroups(groups: RankedGroup[]): RankedGroup[] {
     : groups;
 }
 
-function watchPick(groups: RankedGroup[], snapshot: ReleaseSnapshot): Stream | undefined {
+function ordinaryResume(owner: DetailState) {
+  const episode = owner.openEpisode;
+  return !owner.privatePlayback && !owner.onDemand && !owner.fromQueue && !owner.mix && !owner.link &&
+    !owner.episodeChoice && !owner.incompleteEpisodes && !!owner.sourcesCurrent?.() && privateAvailable(owner) &&
+    (!episode || (!owner.ambiguousEpisodes?.has(episode.id) && episodeHasAired(episode)));
+}
+
+function resumeFile(owner: DetailState) {
+  return ordinaryResume(owner) && cwSource(owner.type, owner.id, owner.openEpisode?.id ?? owner.id);
+}
+
+function watchPick(groups: RankedGroup[], snapshot: ReleaseSnapshot, resume = false): Stream | undefined {
   const { preferredQuality, sourceOrder, preferKeywords } = getSettings();
   const eligible = automaticGroups(groups);
+  const owner = state;
+  if (resume && owner && !owner.streamsLoading && owner.listingCurrent?.() && allowAutomaticPlayback()) {
+    const key = resumeFile(owner);
+    if (key) {
+      const matched = preferredFile(owner.groups, key, row => eligible.some(group => group.streams.includes(row)) &&
+        (!preferredQuality || (resolutionOf(row) ?? 0) <= preferredQuality) && resumeSource(row, owner.openEpisode, snapshot));
+      if (matched) return matched;
+    }
+  }
   const pick = (choices: RankedGroup[]) => {
     const top = pickPreferred(choices, preferredQuality, sourceOrder, snapshot, preferKeywords, state?.shortlists);
     if (!top || (!state?.streamsLoading && !state?.previewBase) || !declaresProtection(top)) return top;
@@ -1242,6 +1264,10 @@ async function loadStreams(type: string, id: string, current: () => boolean = ()
   if (!state || (isSeries(type) && !state.openEpisode) || (state.episodeChoice && !state.episodeChoice.current())) return false;
   const owner = state;
   const token = ++streamReqToken;
+  if (!watched && !owner.resuming && !owner.sourceListMode && resumeFile(owner)) {
+    refind = true;
+    early = undefined;
+  }
   if (owner.loading !== early) owner.loading?.cancel();
   owner.shortlist?.retire();
   owner.shortlist = owner.measured = undefined;
@@ -2711,7 +2737,7 @@ function heroActions(groups: RankedGroup[], extraActions: string): string {
       ? "Checking backups…" : retry ? "No extra sources · Retry backups" : "Show all · Check backups"}</button>${extraActions}`;
   }
   const shownCount = streamCount(groups);
-  const top = state.watchSource = watchPick(groups, shownReleases());
+  const top = state.watchSource = watchPick(groups, shownReleases(), true);
   if (!top && shownCount) {
     return `<div class="hero-actions">
       <button class="btn-primary" data-action="toggle-sources">${icon("sources")}<span>${
@@ -2763,7 +2789,7 @@ function refreshPrimaryWords(): void {
   const button = hostEl?.querySelector<HTMLElement>('[data-action="play-best"]');
   const label = button?.querySelector<HTMLElement>("span");
   if (!button || !label) return;
-  const top = watchPick(playableGroups(filteredGroups()), shownReleases());
+  const top = watchPick(playableGroups(filteredGroups()), shownReleases(), true);
   if (!top) return;
   const words = primaryWords(top);
   label.textContent = words.text;
@@ -4716,6 +4742,13 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
           !owner.listingCurrent?.() || owner.groups.filter(group => group.streams.includes(row)).length !== 1) return;
       (owner.measured ??= sourceMeasurements()).record(row, media);
     } : undefined,
+    continueSource: owner && meta && !privatePlayback && !liveProgramme && !scheduledSource && groupsAtPlay ? url => {
+      const row = byUrl.get(url);
+      if (!row || row.url !== url || !current() || token !== currentPlayToken() || owner.meta !== meta ||
+          owner.groups !== groupsAtPlay || !owner.listingCurrent?.() || !ordinaryResume(owner) ||
+          !resumeSource(row, episode ?? null, releases())) return;
+      return playedFile(groupsAtPlay, row);
+    } : undefined,
     onSourceOutcome: privatePlayback ? undefined : (url, outcome) => {
       if (!current() || token !== currentPlayToken()) return;
       const played = byUrl.get(url);
@@ -5144,7 +5177,7 @@ async function playEpisodeById(episode: Video | "choose", owner: DetailState, to
 function bestNow() {
   // Keep the release order at the press, then recheck live verdicts when picking.
   const snapshot = releases();
-  return watchPick(playableGroups(filteredGroups(), snapshot), releases());
+  return watchPick(playableGroups(filteredGroups(), snapshot), releases(), true);
 }
 
 function offerCinemaIntro(owner: DetailState, stream: Stream): boolean {

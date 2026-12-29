@@ -331,6 +331,26 @@ test("late add-on subtitles preserve the active source's manual CC choice and ne
   player.close();
 });
 
+test("only the fallback that delivered a current picture can supply a Continue Watching file", async () => {
+  const first = "https://media.test/missing.mp4", second = "https://media.test/works.mp4";
+  state.recorded = [];
+  const confirmed = [];
+  await player.play(first, "Film", { item: { type: "movie", id: "tt71", name: "Film" }, fallbacks: [first, second],
+    continueSource: url => { confirmed.push(url); return "a".repeat(64); } });
+  const missing = state.controls.at(-1).video;
+  missing.error = { code: 2 };
+  missing.dispatchEvent(new Event("error"));
+  missing.dispatchEvent(new Event("playing"));
+  assert.deepEqual(confirmed, []);
+  const works = state.controls.at(-1).video;
+  Object.assign(works, { videoWidth: 1280, videoHeight: 720, currentSrc: second, currentTime: 12 });
+  works.dispatchEvent(new Event("playing"));
+  works.dispatchEvent(new Event("timeupdate"));
+  assert.deepEqual(confirmed, [second]);
+  assert.equal(state.recorded.at(-1)[4], "a".repeat(64));
+  player.close();
+});
+
 test("each source reports whether it failed before playing or started, and only while it is current", async () => {
   const outcomes = [];
   await player.play("https://media.test/missing.mp4", "Outcomes", {

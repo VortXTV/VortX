@@ -38,7 +38,8 @@ const series = { id: "tt72", type: "series", name: "Seaside", videos: [1, 2, 3].
   ({ id: "tt72:1:" + episode, episode, season: 1, title: "Episode " + episode })) };
 const media = { name: "1080p WEB-DL", url: "https://media.invalid/film.mp4" };
 let realm = 0;
-async function setup(t, meta, resumeId = meta.type === "movie" ? meta.id : "tt72:1:2", split = false, native, localRows) {
+async function setup(t, meta, resumeId = meta.type === "movie" ? meta.id : "tt72:1:2", split = false, native, localRows, restored,
+                     transportUrl = "https://fixture.invalid/manifest.json") {
   const query = "?auth-fixture=continue" + ++realm;
   globalThis.HTMLElement = class extends EventTarget {};
   globalThis.document = createFakeDom({ Base: HTMLElement }).document;
@@ -48,18 +49,21 @@ async function setup(t, meta, resumeId = meta.type === "movie" ? meta.id : "tt72
   globalThis.window = Object.assign(new EventTarget(), { matchMedia: () => ({ matches: false }), setTimeout, clearTimeout });
   setMaxListeners(30, window);
   globalThis.sessionStorage = new Storage();
-  const local = globalThis.localStorage = new Storage();
+  const local = globalThis.localStorage = restored ?? new Storage();
   local.setItem("vortx.web.profiles.v1", JSON.stringify([{ id: "owner", name: "Owner" }, { id: "other", name: "Other" }]));
   local.setItem("vortx.web.activeProfile.v1", "owner");
-  const addons = [{ transportUrl: "https://fixture.invalid/manifest.json", manifest: {
+  const addons = [{ transportUrl, manifest: {
     id: "demo", name: "Example", resources: ["meta", "stream"], types: ["movie", "series"] } }];
   local.setItem("vortx.web.addons.v1", JSON.stringify(addons.map(addon => addon.transportUrl)));
   const f = { meta, streams: [media], requests: [], visits: [], plays: globalThis.plays = [], local };
-  globalThis.fetch = async url => {
+  globalThis.fetch = async (url, options) => {
     const { pathname } = new URL(url);
     f.requests.push(pathname);
     if (pathname.includes("/meta/")) return Response.json({ meta: await f.meta });
-    if (pathname.includes("/stream/")) return Response.json({ streams: await f.streams });
+    if (pathname.includes("/stream/")) {
+      f.cache = options?.cache;
+      return Response.json({ streams: await f.streams });
+    }
     throw Error("Unexpected transport");
   };
   const vault = await import("./vault.ts" + query);
@@ -87,7 +91,7 @@ async function setup(t, meta, resumeId = meta.type === "movie" ? meta.id : "tt72
     setNativeProfiles(view.scope, view.profiles.map(p => ({ ...p, look: {}, restricted: false })));
     store.setNativeAccountProjection(view);
   } else if (localRows) local.setItem("vortx.web.cw.v1", JSON.stringify(localRows));
-  else store.recordProgress({ ...meta, resumeId }, 31.25, 120);
+  else if (!restored) store.recordProgress({ ...meta, resumeId }, 31.25, 120);
   const order = board.renderBoardShell(el("main"), addons);
   await board.loadBoard(addons, order, visit => {
     f.visits.push(visit);
@@ -98,7 +102,8 @@ async function setup(t, meta, resumeId = meta.type === "movie" ? meta.id : "tt72
     el("edit-catalogs")?.setAttribute("aria-expanded", "true");
     el("home-cw-split")?.click();
   }
-  const card = el("home-viewing").querySelector("a.poster");
+  const card = restored ? [...el("home-viewing").querySelectorAll("a.poster")].find(node =>
+    node.getAttribute("href") === "#/detail/" + meta.type + "/" + meta.id) : el("home-viewing").querySelector("a.poster");
   assert.ok(card);
   t.after(() => { board.disposeFeatured(); detail.closeDetail(); });
   return Object.assign(f, { card, host, detail, store, addons, query, click: async init => {
@@ -108,6 +113,120 @@ async function setup(t, meta, resumeId = meta.type === "movie" ? meta.id : "tt72
     return event;
   } });
 }
+
+const paired = (signature, route = "first") => ({
+  name: "720p WEB-DL", url: "https://media.invalid/" + route + "/Seaside.S01E02.720p.mp4?sig=" + signature,
+  behaviorHints: { filename: "Seaside.S01E02.720p.mp4", videoSize: 876543210, bingeGroup: "same-pack" },
+});
+const better = { ...media, url: "https://media.invalid/Seaside.S01E02.1080p.mp4" };
+
+async function rememberPlay(t, meta, row) {
+  const f = await setup(t, meta);
+  f.streams = [row];
+  await f.click();
+  assert.equal(f.plays.length, 1);
+  const { url, options } = f.plays[0];
+  options.continuity.measured(1280, 720);
+  options.onSourceOutcome(url, { kind: "played", width: 1280, height: 720 });
+  const source = options.continueSource(url);
+  assert.match(source, /^[0-9a-f]{64}$/);
+  f.store.recordProgress(options.item, 43, 120, options.continuity.current, source);
+  assert.equal(f.store.cwSource(meta.type, meta.id, options.item.resumeId), source);
+  return f;
+}
+
+test("a proven episode wins after another title, restart, changed listing order and a renewed route", async t => {
+  const before = await rememberPlay(t, series, paired("oldSecret"));
+  before.store.recordProgress(movie, 25, 100, () => true, "b".repeat(64));
+  const device = [...before.local.values].filter(([name]) => name.startsWith("vortx.web.continue-source."));
+  assert.equal(device.length, 1);
+  assert.doesNotMatch(JSON.stringify(device), /oldSecret|media\.invalid|fixture\.invalid|Seaside|same-pack|tt72/);
+  assert.doesNotMatch(before.store.exportBackup(), /continue-source|oldSecret/);
+  assert.doesNotMatch(JSON.stringify(before.store.webProgressEntries()), /continue-source|oldSecret|[a-f0-9]{64}/);
+  const f = await setup(t, series, undefined, false, null, null, before.local);
+  f.streams = [better, paired("freshSecret", "second")];
+  await f.click();
+  assert.equal(f.cache, "reload");
+  assert.equal(f.plays[0].url, f.streams[1].url);
+  assert.equal(f.plays[0].options.startSeconds, 43);
+  await f.detail.handleDetailClick(f.host.querySelector('[data-action="play-best"]'));
+  assert.equal(f.plays.at(-1).url, f.streams[1].url);
+});
+
+test("a movie without add-on hints can renew the signature of its exact file", async t => {
+  const row = { name: "720p WEB-DL", url: "https://media.invalid/River.mp4?token=first" };
+  const before = await rememberPlay(t, movie, row);
+  const f = await setup(t, movie, undefined, false, null, null, before.local);
+  f.streams = [media, { ...row, url: "https://media.invalid/River.mp4?token=renewed" }];
+  await f.click();
+  assert.equal(f.plays[0].url, f.streams[1].url);
+  f.store.clearProgress(movie.id, movie.type);
+  assert.equal(f.store.cwSource(movie.type, movie.id, movie.id), undefined);
+  assert.equal([...f.local.values.keys()].some(name => name.startsWith("vortx.web.continue-source.")), false);
+});
+
+for (const change of ["ambiguous", "different file", "different add-on", "expired", "another viewer", "finished"]) {
+  test("a saved position grants no source preference after " + change, async t => {
+    const before = await rememberPlay(t, series, paired("oldSecret"));
+    const item = { ...series, resumeId: "tt72:1:2" };
+    if (change === "finished") {
+      before.store.recordProgress(item, 120, 120);
+      assert.equal(before.store.cwSource("series", series.id, item.resumeId), undefined);
+      return;
+    }
+    if (change === "another viewer") {
+      before.local.setItem("vortx.web.activeProfile.v1", "other");
+      before.local.setItem("vortx.web.cw.v1.other", before.local.getItem("vortx.web.cw.v1"));
+      assert.equal(before.store.cwSource("series", series.id, item.resumeId), undefined);
+      return;
+    }
+    // The card must be installed under the new provider. Changing providers after
+    // the board captured the tap correctly invalidates the whole launch.
+    const f = await setup(t, series, undefined, false, null, null, before.local,
+      change === "different add-on" ? "https://replacement.invalid/manifest.json" : undefined);
+    const renewed = paired("fresh", "second");
+    f.streams = [better, renewed];
+    if (change === "ambiguous") f.streams.push(paired("extra", "third"));
+    if (change === "different file") renewed.behaviorHints.videoSize++;
+    if (change === "expired") renewed.url += "&e=1099999999";
+    await f.click();
+    assert.equal(f.plays[0].url, better.url);
+  });
+}
+
+test("an expired copy cannot hide the one fresh link to the played episode", async t => {
+  const before = await rememberPlay(t, series, paired("oldSecret"));
+  const f = await setup(t, series, undefined, false, null, null, before.local);
+  const expired = paired("stale", "old");
+  expired.url += "&expires=1099999999";
+  const renewed = paired("fresh", "new");
+  f.streams = [better, expired, renewed];
+  await f.click();
+  assert.equal(f.plays.length, 1);
+  assert.equal(f.plays[0].url, renewed.url);
+  assert.equal(f.plays[0].options.startSeconds, 43);
+  assert.equal(f.plays[0].options.continueSource(renewed.url), before.store.cwSource("series", series.id, "tt72:1:2"));
+});
+
+test("an explicit source choice wins over the saved release", async t => {
+  const before = await rememberPlay(t, series, paired("oldSecret"));
+  const f = await setup(t, series, undefined, false, null, null, before.local);
+  f.streams = [better, paired("fresh", "new")];
+  cwControl("options").click();
+  cwControl("sources").click();
+  f.card = cwCard();
+  f.card.dispatchEvent(new FakeEvent("click", { bubbles: true, pointerType: "touch", button: 0 }));
+  await tick();
+  assert.deepEqual(f.plays, []);
+  const row = [...f.host.querySelectorAll('[data-action="play-stream"]')]
+    .find(button => button.getAttribute("data-index") === "0");
+  assert.ok(row);
+  await f.detail.handleDetailClick(row);
+  await tick();
+  assert.equal(f.plays.length, 1);
+  assert.equal(f.plays[0].url, better.url);
+  assert.equal(f.plays[0].options.viewerSelectedSource, true);
+});
 
 test("one movie press starts the saved place through Watch and keeps a plain shareable Details link", async t => {
   const f = await setup(t, movie);
@@ -315,6 +434,7 @@ test("desktop uses the same one-press direct link and never falls through to a r
 
 for (const [reason, patch] of [
   ["expired", { url: "https://media.invalid/movie.mp4?expires=1" }],
+  ["elapsed e deadline", { url: "https://media.invalid/movie.mp4?e=1099999999" }],
   ["wrong season", { name: "Season 2 Episode 2 2160p" }],
   ["wrong season folder", { url: "https://media.invalid/Season%202/Episode%202.mp4" }],
   ["another episode in filename", { url: "https://media.invalid/stream?filename=Seaside.S01E03.mp4" }],
