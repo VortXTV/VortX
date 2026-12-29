@@ -1109,3 +1109,135 @@ for (const edge of ["vortx:profile-changed", "vortx:addons-changed", "authority"
     });
   }
 }
+async function posterSurface(t, { tv = true, kids = false, prefs = {}, surface = "board" } = {}) {
+  const f = await hero(t, prefs);
+  const previous = globalThis.location;
+  globalThis.location = { hash: surface === "board" ? "#/" : "#/discover" };
+  t.after(() => { globalThis.location = previous; });
+  localStorage.setItem("vortx.web.profiles.v1", JSON.stringify([{ id: "one", name: "One", kids }, { id: "two", name: "Two" }]));
+  localStorage.setItem("vortx.web.activeProfile.v1", "one");
+  document.documentElement.classList.toggle("tv", tv);
+  const home = document.createElement("main");
+  home.className = surface;
+  document.body.appendChild(home);
+  home.appendChild(f.host);
+  const row = document.createElement("div");
+  row.innerHTML = [{ id: "tt1414141", type: "series", name: "First" }, { ...movie, id: "tt2525252" },
+    { ...movie, id: "unshareable" }].map(item => f.board.posterCard(item)).join("");
+  home.appendChild(row);
+  const posters = row.querySelectorAll("a.poster");
+  const point = (index, event = "focusin", pointerType = "mouse") => {
+    if (event === "focusin") posters[index].focus();
+    posters[index].dispatchEvent(new FakeEvent(event, { bubbles: true, pointerType }));
+  };
+  const dwell = async () => {
+    f.observers.at(-1)(true);
+    f.tickFor(900);
+    await flush();
+  };
+  await f.open([movie, { ...movie, id: "tt9999999" }]);
+  return { ...f, posters, point, dwell, foreground: () => document.body.querySelector(".featured-poster-preview video") };
+}
+
+test("the focused TV poster owns the backdrop even when the featured title is different", async t => {
+  const f = await posterSurface(t);
+  const initial = f.video();
+  f.point(0);
+  assert.equal(initial.paused, true);
+  assert.equal(f.video(), null);
+  await f.dwell();
+  const clip = f.foreground();
+  assert.match(clip.src, /\/yt\/lang\/tt1414141.*type=tv/);
+  assert.equal(clip.muted, true);
+  clip.currentTime = 5;
+  f.tickFor(5000);
+  assert.equal(clip.muted, false);
+  assert.equal(document.activeElement, f.posters[0]);
+  f.tickFor(6000); f.tickFor(280);
+  assert.equal(f.foreground(), clip, "the carousel cannot replace a poster preview");
+  const key = new FakeEvent("keydown", { key: "ArrowRight", bubbles: true });
+  f.posters[0].dispatchEvent(key);
+  assert.equal(key.defaultPrevented, false);
+  assert.equal(clip.muted, true);
+  f.point(1);
+  assert.equal(clip.paused, true);
+  await f.dwell();
+  const replacement = f.foreground();
+  assert.match(replacement.src, /\/yt\/lang\/tt2525252/);
+  f.board.disposeFeatured();
+  assert.equal(replacement.paused, true);
+  assert.equal(f.foreground(), null);
+  assert.equal(document.body.querySelector(".featured-poster-preview"), null);
+});
+
+test("rapid focus, stale viewer, unshareable IDs and menus never start an incidental lookup", async t => {
+  const f = await posterSurface(t, { surface: "discover" });
+  f.point(0);
+  f.observers.at(-1)(true);
+  const old = f.scheduled(900)[0];
+  assert.ok(old);
+  f.point(2);
+  old();
+  await f.dwell();
+  assert.equal(f.foreground(), null);
+  assert.equal(f.video(), null);
+  f.point(1);
+  const status = document.createElement("nav");
+  status.id = "card-menu";
+  document.body.appendChild(status);
+  await f.dwell();
+  status.remove();
+  f.point(0);
+  localStorage.setItem("vortx.web.activeProfile.v1", "two");
+  await f.dwell();
+  assert.deepEqual(f.starts, [true]);
+});
+
+test("a Kids poster cannot make an outside trailer request on focus", async t => {
+  const f = await posterSurface(t, { kids: true });
+  f.point(0);
+  await f.dwell();
+  assert.equal(f.foreground(), null);
+  assert.equal(f.video(), null);
+});
+
+test("a mouse can linger on a poster, while touch and ordinary keyboard focus remain browsing gestures", async t => {
+  const f = await posterSurface(t, { tv: false });
+  f.point(0, "pointerover", "touch");
+  f.point(0);
+  await f.dwell();
+  assert.equal(f.foreground(), null);
+  f.posters[0].blur();
+  f.point(1, "pointerover");
+  await f.dwell();
+  const clip = f.foreground();
+  assert.match(clip.src, /\/yt\/lang\/tt2525252/);
+  f.point(1, "pointerout");
+  assert.equal(clip.paused, true);
+  assert.equal(f.foreground(), null);
+});
+
+
+test("a repainted carousel keeps focus with the visible title and stops on a changed profile", async t => {
+  const f = await posterSurface(t);
+  f.point(0);
+  await f.dwell();
+  const old = f.foreground();
+  f.board.mountFeatured([{ ...movie, id: "tt9876543" }]);
+  assert.equal(old.paused, true);
+  await f.dwell();
+  const next = f.foreground();
+  assert.match(next.src, /\/yt\/lang\/tt1414141/);
+  assert.equal(f.video(), null);
+  localStorage.setItem("vortx.web.activeProfile.v1", "two");
+  window.dispatchEvent(Object.assign(new Event("storage"), { key: "vortx.web.activeProfile.v1" }));
+  assert.equal(next.paused, true);
+  assert.equal(f.foreground(), null);
+});
+
+test("a poster preview cannot play after the browser local autoplay switch is off", async t => {
+  const f = await posterSurface(t, { prefs: { trailerAutoplayAllowed: false } });
+  f.point(0);
+  assert.equal(f.observers.length, 0);
+  assert.deepEqual(f.starts, []);
+});

@@ -2298,6 +2298,18 @@ html.tv .source-guidance, html.tv .source-start { font-size: 1rem; }
   opacity: 0;
   transition: opacity var(--dur-state) var(--ease);
 }
+/* The held poster stays in its row. Its trailer fills the unused backdrop until idle. */
+.featured.featured-poster-preview {
+  position: fixed;
+  inset: 0;
+  height: auto;
+  margin: 0;
+  pointer-events: none;
+  z-index: -1;
+  opacity: 0.24;
+  transition: opacity var(--dur-state) var(--ease);
+}
+.featured-poster-preview.preview-idle { opacity: 1; }
 /* Keep the original hero's layout and scroll position. The same video covers the
    catalogue while idle, below the full player, menus and announcements. */
 .featured.preview-expanded,
@@ -2310,6 +2322,7 @@ html.tv .source-guidance, html.tv .source-start { font-size: 1rem; }
   pointer-events: auto;
   cursor: none;
 }
+.featured-poster-preview.preview-idle .featured-trailer.playing { pointer-events: none; }
 .featured.preview-idle .featured-trailer.playing,
 #featured-expanded .featured-trailer {
   object-position: center !important;

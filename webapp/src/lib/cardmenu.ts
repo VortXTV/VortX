@@ -78,6 +78,12 @@ function canPlayTrailer(card: CardRef): boolean {
     !!sourcePreferenceProfile(sessionOwner().session?.account.id) && card.current();
 }
 
+/** Dwell and the long-press action share the exact same title and viewer restrictions. */
+export function captureTrailerCard(poster: HTMLElement) {
+  const card = readCard(poster);
+  if (card && canPlayTrailer(card)) return { item: card.item, current: () => canPlayTrailer(card) };
+}
+
 async function playTrailer(card: CardRef): Promise<void> {
   if (!canPlayTrailer(card)) return;
   const request = new AbortController();

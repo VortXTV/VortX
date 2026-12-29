@@ -1,11 +1,12 @@
 import { networkUse, watchNetworkUse } from "../lib/networkUse";
+import { captureTrailerCard } from "../lib/cardmenu";
 import { expandTrailer } from "./expandedTrailer";
 import { autoplayTrailerUrl } from "../lib/autoplayTrailer";
 import { nativePlaybackOwned } from "../lib/desktop";
 import { readPlayerVolume, remoteSound, VOL_KEY } from "../lib/playerVolume";
 import { soundSession, soundLimit } from "../lib/nightSound";
 import { viewerLocal } from "../lib/viewerLocal";
-import { getSettings, onBrowserPermissionsChange, onSettingsChange, updateSettings } from "../lib/settings";
+import { type Settings, getSettings, onBrowserPermissionsChange, onSettingsChange, updateSettings } from "../lib/settings";
 import type { MetaItem } from "../lib/types";
 import { onSessionAuthority } from "../lib/vault";
 
@@ -35,22 +36,84 @@ function framePreview(clip: HTMLVideoElement) {
   clip.style.transformOrigin = position;
 }
 
-/** Each painted hero owns one inline preview. It never opens the full player or writes watch progress. */
+const remoteFocus = () => document.documentElement.classList.contains("tv") ||
+  document.documentElement.classList.contains("controller-focus");
+
+/** The painted hero and the focused poster share one preview. Neither records watch progress. */
 export function previewFeatured(host: HTMLElement, item: MetaItem, current: () => boolean): () => void {
+  const surface = host.closest<HTMLElement>(".board, .discover");
   let saving = networkUse().saving;
-  let stop = saving ? undefined : mountPreview(host, item, current);
-  const restore = () => {
-    if (!saving && !stop && host.isConnected && !document.hidden && current()) {
-      stop = mountPreview(host, item, current);
-    }
+  let stop: (() => void) | undefined;
+  const target = (node: EventTarget | null) => (node as HTMLElement | null)?.closest?.<HTMLElement>("a.poster");
+  const focused = remoteFocus() && surface?.contains(document.activeElement) ? target(document.activeElement) : null;
+  let poster = focused ?? undefined;
+  let backdrop: HTMLElement | undefined;
+  let pointing = false;
+  const release = () => {
+    stop?.();
+    stop = undefined;
+    backdrop?.remove();
+    backdrop = undefined;
   };
+  const restore = () => {
+    if (saving || stop || !host.isConnected || document.hidden || !current()) return;
+    const prefs = getSettings("permissions");
+    if (prefs.autoplayTrailers !== true || prefs.trailerAutoplayAllowed !== true ||
+        prefs.performance === "reduced" || typeof IntersectionObserver === "undefined") return;
+    if (!poster) {
+      stop = mountPreview(host, item, current, prefs);
+      return;
+    }
+    const card = captureTrailerCard(poster);
+    if (!card || !surface?.contains(poster)) return;
+    const anchor = poster;
+    const owns = () => poster === anchor && (pointing ? document.activeElement === document.body : document.activeElement === anchor) &&
+      host.isConnected && surface.contains(anchor) && current() && card.current();
+    // The carousel may be scrolled completely offscreen. Keep the same poster and its
+    // focus ring in place while the actual visible card owns a single decorative layer.
+    backdrop = document.createElement("div");
+    backdrop.className = "featured featured-poster-preview";
+    backdrop.setAttribute("aria-hidden", "true");
+    document.body.appendChild(backdrop);
+    stop = mountPreview(backdrop, card.item, owns, prefs, anchor);
+  };
+  const select = (anchor?: HTMLElement, mouse = false) => {
+    if (poster === anchor && (!anchor || pointing === mouse)) return;
+    release();
+    poster = anchor;
+    pointing = mouse;
+    host.classList.toggle("preview-on-poster", !!poster);
+    restore();
+  };
+  const focus = (event: FocusEvent) => {
+    select(remoteFocus() ? target(event.target) ?? undefined : undefined);
+  };
+  const blur = (event: FocusEvent) => {
+    if (pointing || !poster || poster !== target(event.target)) return;
+    const next = target(event.relatedTarget);
+    // The following focusin seats the new card. Do not remount the hero between arrow presses.
+    if (!next || !surface?.contains(next)) select();
+  };
+  const pointer = (event: PointerEvent) => {
+    if (event.pointerType !== "mouse" || event.buttons || document.activeElement !== document.body) return;
+    const card = target(event.target);
+    if (card && card !== target(event.relatedTarget)) select(card, true);
+  };
+  const leave = (event: PointerEvent) => {
+    if (pointing && poster && poster === target(event.target) && poster !== target(event.relatedTarget)) select();
+  };
+  if (poster) host.classList.add("preview-on-poster");
+  surface?.addEventListener("focusin", focus);
+  surface?.addEventListener("focusout", blur);
+  surface?.addEventListener("pointerover", pointer);
+  surface?.addEventListener("pointerout", leave);
+  restore();
   const off = watchNetworkUse(next => {
     if (saving === next.saving) return;
     saving = next.saving;
     // An explicitly expanded trailer belongs to the viewer until they go back.
     if (saving && !host.classList.contains("preview-expanded")) {
-      stop?.();
-      stop = undefined;
+      release();
     } else restore();
   });
   // Keep the owner until disposal even when a constrained host has no mounted preview.
@@ -64,15 +127,18 @@ export function previewFeatured(host: HTMLElement, item: MetaItem, current: () =
     document.removeEventListener("visibilitychange", restore);
     window.removeEventListener("vortx:profile-changed", dispose);
     window.removeEventListener("vortx:addons-changed", dispose);
-    stop?.();
+    surface?.removeEventListener("focusin", focus);
+    surface?.removeEventListener("focusout", blur);
+    surface?.removeEventListener("pointerover", pointer);
+    surface?.removeEventListener("pointerout", leave);
+    host.classList.remove("preview-on-poster");
+    release();
   }
   return dispose;
 }
 
-function mountPreview(host: HTMLElement, item: MetaItem, current: () => boolean): () => void {
-  const prefs = getSettings("permissions");
-  if (prefs.autoplayTrailers !== true || prefs.trailerAutoplayAllowed !== true ||
-      prefs.performance === "reduced" || typeof IntersectionObserver === "undefined" || !current()) return () => {};
+function mountPreview(host: HTMLElement, item: MetaItem, current: () => boolean, prefs: Settings, anchor = host): () => void {
+  if (!current()) return () => {};
   const motion = window.matchMedia("(prefers-reduced-motion: reduce)");
   if (motion.matches) return () => {};
 
@@ -82,7 +148,7 @@ function mountPreview(host: HTMLElement, item: MetaItem, current: () => boolean)
   const detail = document.getElementById("detail-host");
   const choosing = () => !!(document.getElementById("card-menu") || document.getElementById("card-trailer-status"));
   const visible = () => getSettings("permissions").trailerAutoplayAllowed === true && !request.signal.aborted &&
-    host.isConnected && !host.closest('[hidden], [inert], [aria-hidden="true"]') && !document.hidden &&
+    host.isConnected && !anchor.closest('[hidden], [inert], [aria-hidden="true"]') && !document.hidden &&
     document.hasFocus?.() !== false && !detail?.classList.contains("active") && !choosing() &&
     !motion.matches && !document.pictureInPictureElement && !nativePlaybackOwned() &&
     player?.getAttribute("aria-hidden") !== "false" && !document.getElementById("discover-preview") && current();
@@ -105,7 +171,7 @@ function mountPreview(host: HTMLElement, item: MetaItem, current: () => boolean)
         if (timer !== undefined) stop();
       } else if (timer === undefined && visible()) {
         host.classList.add("preview-pending");
-        timer = window.setTimeout(() => void start(), prefs.trailerDelay * 1000 || 500);
+        timer = window.setTimeout(() => void start(), prefs.trailerDelay * 1000 || (anchor === host ? 500 : 900));
       }
     }
   }, { threshold: [0.25, 0.5] });
@@ -115,7 +181,7 @@ function mountPreview(host: HTMLElement, item: MetaItem, current: () => boolean)
   if (slot) overlay?.observe(slot, { childList: true });
   if (detail) overlay?.observe(detail, { attributes: true, attributeFilter: ["class"] });
   overlay?.observe(document.body, { childList: true });
-  overlay?.observe(host, { attributes: true, attributeFilter: ["hidden", "aria-hidden", "inert"] });
+  overlay?.observe(anchor, { attributes: true, attributeFilter: ["hidden", "aria-hidden", "inert", "href"] });
   const offSettings = onSettingsChange(next => {
     if (video) framePreview(video);
     if (next.performance === "reduced" || next.trailerDelay !== prefs.trailerDelay ||
@@ -150,9 +216,7 @@ function mountPreview(host: HTMLElement, item: MetaItem, current: () => boolean)
       const active = document.activeElement;
       // TV navigation automatically seats focus on Play. Ordinary keyboard and accessibility
       // focus must stay visible, including while editing a field on Discover.
-      const remote = document.documentElement.classList.contains("tv") ||
-        document.documentElement.classList.contains("controller-focus");
-      return (!active || active === document.body || (remote && active.matches("a.poster, .featured-actions a"))) &&
+      return (!active || active === document.body || (remoteFocus() && active.matches("a.poster, .featured-actions a"))) &&
         !contrast.matches && mostlyVisible && !choosing() && document.hasFocus?.() !== false &&
         !host.classList.contains("is-swapping");
     };
@@ -261,7 +325,7 @@ function mountPreview(host: HTMLElement, item: MetaItem, current: () => boolean)
   window.addEventListener("blur", stop);
   window.addEventListener("storage", storageChanged);
   motion.addEventListener?.("change", check);
-  observer.observe(host);
+  observer.observe(anchor);
 
   function stop() {
     if (request.signal.aborted) return;
@@ -375,6 +439,7 @@ function mountPreview(host: HTMLElement, item: MetaItem, current: () => boolean)
       host.classList.remove("preview-pending");
       clip.classList.add("playing");
       releaseOverlay = followPreview(clip);
+      if (anchor !== host) return; // The poster already has Play Trailer in its title menu.
       if (soundAllowed && hasAudio(clip) && clip.volume > 0) {
         mute = document.createElement("button");
         mute.type = "button";
