@@ -57,7 +57,7 @@ export function scrubFrames(video: HTMLVideoElement, frame: HTMLCanvasElement, s
   let captures = 0, spent = 0;
   let blocked = false, displayed: number | undefined;
   let hosted: ReturnType<typeof hostedFrames>;
-  let attempted = false, revision = 0;
+  let attempted = false, reopen = false, revision = 0;
   let active: number | undefined, timer: number | undefined;
   let showingHosted: { x: number; y: number } | undefined;
   let address: string, key: string | undefined;
@@ -86,6 +86,9 @@ export function scrubFrames(video: HTMLVideoElement, frame: HTMLCanvasElement, s
   }
   function clear() {
     hide();
+    // Release decoded pixels when the output or tab changes. A later scrub may
+    // re-decode the verified sheet, without renewing this mount's network budget.
+    if (hosted?.ready() && key) reopen = true;
     hosted?.dispose();
     hosted = undefined;
     originalDuration = undefined;
@@ -190,14 +193,15 @@ export function scrubFrames(video: HTMLVideoElement, frame: HTMLCanvasElement, s
     // Coalesce pointer events before the first request. The whole sheet follows
     // the current position through subsequent movement until the tip is hidden.
     queueMicrotask(() => {
-      if (token !== revision || attempted || !source.preview) return;
+      if (token !== revision || (attempted && !reopen) || !source.preview) return;
       try {
         const current = () => matchesPreviewDuration(duration, video.duration) && !video.seeking && local() && source.current();
         if (!current() || !allow(time, time + 0.001, true)) return;
+        reopen = false;
         hosted = hostedFrames(source.preview, duration, current,
           () => { if (active !== undefined && timer === undefined) paint(active); },
-          () => { if (showingHosted) conceal(); }, () => active, (start, end) => allow(start, end, true), key, () => video.duration);
-        attempted = !!hosted;
+          () => { if (showingHosted) conceal(); }, () => active, (start, end) => allow(start, end, true), key, () => video.duration, attempted);
+        attempted ||= !!hosted;
       } catch { hosted?.dispose(); }
     });
   }
@@ -210,7 +214,7 @@ export function scrubFrames(video: HTMLVideoElement, frame: HTMLCanvasElement, s
       originalDuration ??= video.duration;
       if (source.preview && allow(time, time + 0.001, true)) {
         try {
-          if (!attempted) request(time);
+          if (!attempted || reopen) request(time);
           const tile = hosted?.tile(time);
           if (tile) {
             if (showingHosted?.x === tile.x && showingHosted.y === tile.y) return;

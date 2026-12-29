@@ -225,7 +225,7 @@ const connection = () => (navigator as Navigator & { connection?: Link }).connec
  *  Network, decoder or policy failures never affect playback or local captures. */
 export function hostedFrames(target: PreviewTarget, duration: number, current: () => boolean,
   repaint: () => void, hide: () => void, position: () => number | undefined, allowedTile: (start: number, end: number) => boolean,
-  key: string | undefined, mountedDuration: () => number) {
+  key: string | undefined, mountedDuration: () => number, cacheOnly = false) {
   const allowed = permission();
   if (!allowed || !target.current() || !Number.isFinite(duration) || duration < 1 ||
       duration > 86400 || !globalThis.crypto?.subtle) return;
@@ -233,7 +233,7 @@ export function hostedFrames(target: PreviewTarget, duration: number, current: (
     ? allowed.sheet : undefined;
   const link = connection();
   const online = () => navigator.onLine !== false && link?.type !== "none";
-  if (!saved && !online()) return;
+  if (!saved && (cacheOnly || !online())) return;
   const controller = new AbortController(), signal = controller.signal;
   let image: Awaited<ReturnType<typeof decode>> | undefined;
   let index: ReturnType<typeof parseIndex>;

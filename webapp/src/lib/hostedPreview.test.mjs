@@ -304,13 +304,45 @@ test("a CORS denial settles once and preserves the local picture on subsequent s
   } finally { f.frames.dispose(); }
 });
 
+test("returning to a tab reopens a verified sheet offline on the next scrub only", async () => {
+  const f = fixture({ captureLocal: false, decode: bitmap => ({ ...bitmap }) });
+  try {
+    f.frames.show(12);
+    await until(() => !f.canvas.hidden);
+    const original = f.draws.at(-1)[0];
+    document.dispatchEvent(new FakeEvent("visibilitychange"));
+    assert.equal(original.closed, true);
+    assert.equal(f.canvas.hidden, true);
+    navigator.onLine = false;
+    document.dispatchEvent(new FakeEvent("visibilitychange"));
+    await tick();
+    assert.equal(f.decoded.length, 1);
+    f.frames.show(4);
+    await until(() => !f.canvas.hidden);
+    assert.equal(f.decoded.length, 2);
+    assert.notEqual(f.draws.at(-1)[0], original);
+    assert.equal(f.calls.length, 2);
+    // Dropping the viewer grant must still prevent any re-decode.
+    f.frames.clear();
+    f.revoke();
+    navigator.onLine = true;
+    f.frames.show(12);
+    await tick();
+    assert.equal(f.decoded.length, 2);
+    assert.equal(f.calls.length, 2);
+    assert.equal(f.canvas.hidden, true);
+  } finally { navigator.onLine = true; f.frames.dispose(); }
+});
+
 for (const outcome of ["hit", "denied", "cancelled"]) {
   test("one hosted attempt per mounted source survives output and visibility resets after " + outcome, async () => {
     const reply = outcome === "denied" ? () => { throw new TypeError("denied"); } :
       outcome === "cancelled" ? (_url, { signal }) => new Promise((_resolve, reject) => {
         signal.addEventListener("abort", () => reject(new Error("cancelled")), { once: true });
       }) : undefined;
-    const f = fixture({ reply });
+    // Every createImageBitmap call produces a new closeable image. Reopening
+    // the byte cache must never draw the original closed object.
+    const f = fixture({ reply, decode: image => image.closed ? { ...image, closed: false } : image });
     try {
       f.frames.show(13);
       const count = outcome === "hit" ? 2 : 1;
@@ -324,6 +356,8 @@ for (const outcome of ["hit", "denied", "cancelled"]) {
         assert.equal(f.canvas.hidden, false, "the mounted file still supplies new local frames");
         assert.notEqual(f.draws.at(-1)[0], f.bitmap);
         for (let i = 0; i < 10; i++) await tick();
+        assert.notEqual(f.draws.at(-1)[0].closed, true);
+        if (outcome === "hit") assert.equal(f.draws.at(-1)[0].closed, false);
       }
       assert.equal(f.calls.length, count);
       assert.equal(f.calls[0][1].signal.aborted, true);
