@@ -1090,13 +1090,26 @@ const signedDeadline = /^[1-9](?:\d{9}|\d{12})$/;
 // on partial pairs, repeated aliases and an E used as both an index and a deadline.
 export function matchesFileQuery(url: URL, episode: Video | null | undefined, policy: "ordinary" | "signed" = "ordinary"): boolean {
   if (!url.search) return true;
-  let seenSeason = false, seenEpisode = false, seenE = false;
+  let seenSeason = false, seenEpisode = false, seenE = false, opaqueS = false;
   const fields = policy === "signed" ? new Set<string>() : undefined;
   for (const [name, value] of url.searchParams) {
     const key = name.toLowerCase();
     if (key === "e") {
       if (seenE || (!shortEpisode(key, value) && !signedDeadline.test(value))) return false;
       seenE = true;
+    }
+    // An opaque signature named s is not a season when there are no coordinates.
+    // Keep it in the URL. Never accept it for signed-only file renewal.
+    if (!fields && key === "s" && /[a-z]/i.test(value) && /^[a-z0-9_-]{1,2048}={0,2}$/i.test(value)) {
+      if (opaqueS) return false;
+      opaqueS = true;
+      continue;
+    }
+    if (episode && /^(?:file(?:name)?|name|path)$/.test(key)) {
+      if (conflictingEpisode(value, episode)) return false;
+      for (const match of value.matchAll(/(?<![a-z0-9])(?:season|s)[ ._-]*(\d+)(?![a-z0-9])/gi)) {
+        if (+match[1] !== episode.season) return false;
+      }
     }
     if (key === "s" || key === "season") {
       if (seenSeason || !/^\d{1,4}$/.test(value) || +value !== episode?.season) return false;
@@ -1112,7 +1125,7 @@ export function matchesFileQuery(url: URL, episode: Video | null | undefined, po
       fields.add(field);
     }
   }
-  return seenSeason === seenEpisode;
+  return seenSeason === seenEpisode && !(opaqueS && seenSeason);
 }
 
 /** A signed source may expire during a long pause or the optional cinema intro.
