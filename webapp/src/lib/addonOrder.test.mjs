@@ -880,6 +880,147 @@ test("Live title search replaces a provisional poster with the current provider'
   assert.match(grid.innerHTML, /current\.jpg/);
 });
 
+function liveSearchFixture(t) {
+  const restore = restoreSearchStorage(), original = globalThis.fetch;
+  t.after(() => { globalThis.fetch = original; restore(); });
+  const page = deferredSearch(t);
+  const grid = find("#search-grid");
+  // The suite's simple append shim reserializes all existing nodes. Real beforeend
+  // insertion leaves the remote's focused anchor mounted.
+  grid.insertAdjacentHTML = (position, html) => {
+    assert.equal(position, "beforeend");
+    const row = document.createElement("div");
+    row.innerHTML = html;
+    for (const child of [...row.childNodes]) grid.appendChild(child);
+  };
+  return { ...page, grid };
+}
+
+test("Live title search keeps a focused hit when a second provider arrives after focus moved", async t => {
+  const { input, invoke, grid } = liveSearchFixture(t);
+  const late = Promise.withResolvers();
+  t.after(() => late.resolve());
+  assert.ok(store.toggleLibrary({type:"series", id:"from", name:"From (2022)"}));
+  globalThis.fetch = async url => {
+    if (url.includes("/movie/")) {
+      await late.promise;
+      return Response.json({ metas:[{ type:"movie", id:"film", name:"From Above" }] });
+    }
+    return Response.json({ metas:url.includes("/series/") ?
+      [{ type:"series", id:"from", name:"From", poster:"https://art.invalid/new.jpg" }] : [] });
+  };
+  typeTitle(input, "From");
+  invoke(220);
+  const card = grid.querySelector("a.poster");
+  card.focus();
+  await tick();
+  const label = card.getAttribute("title"), art = card.innerHTML;
+  assert.equal(document.activeElement, card);
+  find("#search-form button").focus();
+  late.resolve();
+  await tick();
+  assert.deepEqual(grid.querySelectorAll(".poster-name").map(node => node.textContent), ["From", "From Above"]);
+  assert.equal(grid.querySelector("a.poster"), card);
+  assert.equal(label, "From");
+  assert.match(art, /new\.jpg/);
+  assert.equal(card.hasAttribute("data-quick-hit"), false);
+});
+
+test("Live title search still dispatches after Down to an instant poster during the typing delay without reopening suggestions", async t => {
+  const { input, invoke, grid } = liveSearchFixture(t);
+  assert.ok(store.toggleLibrary({type:"movie", id:"ff", name:"From Above"}));
+  typeTitle(input, "From");
+  const card = grid.querySelector("a.poster");
+  input.dispatchEvent(new FakeEvent("blur", { relatedTarget:card }));
+  card.focus();
+  invoke(150);
+  invoke(220);
+  await tick();
+  assert.equal(requests.length, 3);
+  assert.ok(requests.every(([, path]) => path.endsWith("/search=From.json")));
+  assert.equal(document.activeElement, card);
+  assert.ok(card.isConnected);
+  assert.match(grid.textContent, /bravo/);
+  assert.equal(find("#search-suggest").hidden, true);
+});
+
+test("Live title search drops a stale prefix after empty success and lets Load more own the current result", async t => {
+  const { input, invoke, grid } = liveSearchFixture(t);
+  const prior = { type:"series", id:"from", name:"From before" };
+  globalThis.fetch = async url => {
+    if (url.includes("/series/") && url.endsWith("search=F.json")) return Response.json({ metas:[prior] });
+    if (url.includes("/movie/") && url.endsWith("search=From.json"))
+      return Response.json({ metas:[{ type:"movie", id:"film", name:"From Inside" }] });
+    if (url.includes("/movie/") && url.includes("skip=1"))
+      return Response.json({ metas:[{ ...prior, name:"From now", poster:"https://art.invalid/current.jpg" }] });
+    return Response.json({ metas:[] });
+  };
+  typeTitle(input, "F");
+  invoke(220);
+  await tick();
+  assert.deepEqual(typeTitle(input, "From"), ["From before"]);
+  invoke(220);
+  await tick();
+  const firstPage = grid.textContent;
+  await loadMoreSearch();
+  assert.doesNotMatch(firstPage, /From before/);
+  assert.deepEqual(grid.querySelectorAll(".poster-name").map(node => node.textContent), ["From Inside", "From now"]);
+  assert.match(grid.innerHTML, /current\.jpg/);
+});
+
+test("Live title search never carries private rows, withdrawn repeats or a withheld response into a narrower query", async t => {
+  const { input, invoke } = liveSearchFixture(t);
+  globalThis.fetch = async url => {
+    if (url.includes("/series/")) return Response.json({ private:true, metas:[{type:"series", id:"from", name:"From"}] });
+    if (url.includes("/movie/")) return Response.json({metas:[
+      {type:"movie", id:"private", name:"From private", isPrivate:true},
+      {type:"movie", id:"old", name:"From old"},
+      {type:"movie", id:"old", name:"From old", hidden:true},
+      {type:"movie", id:"public", name:"From public"},
+    ]});
+    return Response.json({metas:[]});
+  };
+  typeTitle(input, "F");
+  invoke(220);
+  await tick();
+  assert.deepEqual(typeTitle(input, "From"), ["From public"]);
+  disposeSearch();
+  assert.doesNotMatch(find("#search-grid").textContent, /From public/);
+});
+
+test("Live title search keeps the viewer's own alias after an empty reply, then upgrades it on Load more", async t => {
+  const { input, invoke, grid } = liveSearchFixture(t);
+  assert.ok(store.toggleLibrary({ type:"series", id:"from", name:"From (2022)" }));
+  globalThis.fetch = async url => {
+    const from = { type:"series", id:"from", name:"From" };
+    if (url.includes("/series/") && url.endsWith("search=F.json")) return Response.json({ metas:[from] });
+    if (url.includes("/movie/") && url.endsWith("search=From.json"))
+      return Response.json({ metas:[{ type:"movie", id:"other", name:"From Above" }] });
+    if (url.includes("/movie/") && url.includes("skip=1")) return Response.json({ metas:[from] });
+    return Response.json({ metas:[] });
+  };
+  typeTitle(input, "F");
+  invoke(220);
+  await tick();
+  typeTitle(input, "From");
+  invoke(220);
+  await tick();
+  assert.match(grid.textContent, /From \(2022\)/);
+  await loadMoreSearch();
+  const labels = grid.querySelectorAll(".poster-name").map(card => card.textContent);
+  assert.deepEqual(labels.sort(), ["From", "From Above"]);
+});
+
+test("Live title search ignores a retired field's late blur while the next form is awaiting replies", async t => {
+  const { input, mount, invoke } = liveSearchFixture(t);
+  const next = mount();
+  typeTitle(next, "F");
+  invoke(220);
+  input.dispatchEvent(new FakeEvent("blur"));
+  await tick();
+  assert.match(find("#search-suggest").textContent, /alpha/);
+});
+
 test("Search choices are per installation and type, keep order, and cover suggestions, paging and reload", async () => {
   const first = make("First"), second = make("Second");
   first.manifest.name = second.manifest.name = "Same";
@@ -4268,6 +4409,7 @@ function deferredSearch(t) {
   const mount = () => {
     renderSearchShell(host, "");
     bindSearchForm(() => installed, q => submitted.push(q));
+    find("#search-input").focus();
     return find("#search-input");
   };
   const input = mount();
@@ -4276,7 +4418,7 @@ function deferredSearch(t) {
   return {input, writes, submitted, mount, replace:()=>{ installed = [C]; }, invoke:delay=>timers.get(delay)()};
 }
 
-for (const retire of ["remount", "profile", "installations", "route", "escape", "blur"]) {
+for (const retire of ["remount", "profile", "installations", "route", "escape", "navigation after blur", "submit"]) {
   test("a held search debounce cannot publish after " + retire, async t => {
     const page = deferredSearch(t);
     switch (retire) {
@@ -4285,7 +4427,10 @@ for (const retire of ["remount", "profile", "installations", "route", "escape", 
       case "installations": page.replace(); break;
       case "route": location.hash = "#/settings"; break;
       case "escape": page.input.dispatchEvent(keydown("Escape")); break;
-      case "blur": page.input.dispatchEvent(new FakeEvent("blur")); page.invoke(150); break;
+      case "navigation after blur":
+        page.input.dispatchEvent(new FakeEvent("blur"));
+        location.hash = "#/settings"; page.invoke(150); break;
+      case "submit": find("#search-form").dispatchEvent(new FakeEvent("submit")); break;
     }
     page.invoke(220);
     await tick();
