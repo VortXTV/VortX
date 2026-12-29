@@ -132,7 +132,8 @@ internal object EngineState {
                         !discover && live -> null
                         else -> GroupPreview.from(raw).withinCatalogue(limits)
                     }
-                    val item = parseMetaPreview(raw, evidence, discover, source)
+                    val item = parseMetaPreview(raw, evidence, discover, source,
+                        searchDenied = homeLimits != null && (displayDenied || !SearchTitleFacts.visible(raw)))
                     if (search) {
                         if (SearchTitleFacts.visible(raw)) {
                             items += item.copy(searchFacts = SearchTitleFacts.read(raw, source, titleMap[rowId]))
@@ -983,8 +984,10 @@ internal object EngineState {
     /// preview -- category "imdb" carries the rating in its name, category "Genres" carries each genre).
     private fun parseMetaPreview(
         obj: JSONObject, groupPreview: GroupPreview? = null, discover: Boolean = false, source: String? = null,
+        searchDenied: Boolean = false,
     ): MetaItem = MetaItem(
         groupPreview = groupPreview,
+        searchDenied = searchDenied,
         liveSource = source,
         liveAliases = obj.liveAliases(),
         liveEvidence = obj.liveEvidence(),

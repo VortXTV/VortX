@@ -17,6 +17,10 @@ class SearchRailsContractTest {
         assertTrue(touch.contains("SearchSuggestionsRow(suggestions, controls::pick)"))
         assertEquals(2, Regex("SearchSuggestionsRow\\(suggestions, controls::pick\\)").findAll(merged).count())
         assertEquals(2, Regex("SearchSuggestionsRow\\(").findAll(merged).count())
+        assertTrue(touch.contains("items = searchState.items,"))
+        assertTrue(merged.contains("items = searchState.items,"))
+        assertTrue(merged.contains("searchState.items.isNotEmpty() || isSearchQueryEligible(query)"))
+        assertTrue(rails.indexOf("else SearchPosterResultRail(") < rails.indexOf("if (people.isNotEmpty())"))
         assertTrue(rails.contains("PosterRail(")); assertTrue(rails.contains("SearchCollectionsRail("))
         val poster = source("components/Poster.kt").substringAfter("fun PosterRail(").substringBefore("fun LoadingRail(")
         assertTrue(poster.contains("LazyRow("))
@@ -30,6 +34,8 @@ class SearchRailsContractTest {
     @Test fun `TV retains quick actions query input and focusable cards in horizontal groups`() {
         val screen = source("tv/TvSearchScreen.kt")
         val rails = source("tv/TvSearchResultRails.kt")
+        assertTrue(screen.contains("items = searchState.items,"))
+        assertTrue(rails.indexOf("else TvSearchPosterResultRail(") < rails.indexOf("if (people.isNotEmpty())"))
         assertTrue(screen.contains("TvSearchQuickActions("))
         assertTrue(screen.contains("onValueChange = controls::type"))
         assertTrue(screen.contains("imeAction = ImeAction.Search"))
@@ -44,6 +50,7 @@ class SearchRailsContractTest {
     @Test fun visibleSearchOwnsTheSameLocalEditorAndGuardedCorrectionOnBothLayouts() {
         for (file in listOf("screens/SearchResultRails.kt", "tv/TvSearchResultRails.kt")) {
             val rails = source(file)
+            assertTrue(rails.contains("searchResultSections(items).exactTitleFirst(query)"))
             assertTrue(rails.contains("rememberSearchTitleRefinement("))
             assertTrue(rails.contains("SearchRefinementBar("))
             assertTrue(rails.contains("RefinedTitleRail("))

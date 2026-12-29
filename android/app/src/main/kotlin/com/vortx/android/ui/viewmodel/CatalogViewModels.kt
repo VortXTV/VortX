@@ -98,6 +98,8 @@ import com.vortx.android.ui.randompick.RandomLibraryFilter
 import com.vortx.android.ui.randompick.RandomLibraryPickModel
 import com.vortx.android.ui.randompick.RandomLibraryPickProfile
 import com.vortx.android.ui.randompick.RandomPickPolicy
+import com.vortx.android.ui.search.SearchHomeIndex
+import com.vortx.android.ui.search.SearchHomeMatches
 import com.vortx.android.ui.search.isSearchQueryEligible
 import com.vortx.android.ui.search.searchSuggestionTitles
 import kotlinx.coroutines.CancellationException
@@ -1808,11 +1810,7 @@ internal suspend fun loadLibraryLanding(repo: CatalogRepository): Result<Library
     )
 }
 
-/// Search: debounced full-text query across every installed add-on. A query below two trimmed
-/// characters is a calm idle
-/// state, never an error. [history] surfaces recent searches (DESIGN-SYSTEM.md §4 "Discover / Search":
-/// "Recent searches as chips when empty"), ported from Apple `SearchHistoryStore` -- see
-/// [SearchHistoryStore]'s doc for the plain-prefs rationale.
+/// The current query can have local cards while its debounced add-on search loads or fails.
 internal data class SearchScreenState(
     val query: String,
     val content: UiState<List<MetaItem>>,
@@ -1820,7 +1818,10 @@ internal data class SearchScreenState(
     val pageActions: List<SearchPageAction> = emptyList(),
     val viewerGeneration: Long = 0,
     val peopleAllowed: Boolean = false,
-)
+    val local: SearchHomeMatches = SearchHomeMatches(),
+) {
+    val items: List<MetaItem> = local.merge((content as? UiState.Success)?.data.orEmpty())
+}
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class SearchViewModel(
@@ -1832,7 +1833,7 @@ class SearchViewModel(
     /// 350ms settle); an IME "Search" submit re-issues the SAME text with `debounce = false` so the search
     /// runs immediately (mirrors Apple's `.onSubmit` skipping the debounce `Task.sleep`). The `debounce`
     /// flag differs, so the flatMapLatest below cancels the pending debounced run and dispatches at once.
-    private data class SearchRequest(val text: String, val debounce: Boolean, val viewer: SearchViewer?)
+    private data class SearchRequest(val text: String, val debounce: Boolean, val viewer: SearchViewer?, val generation: Long = 0)
     private val _request = MutableStateFlow(SearchRequest("", true, historyStore.viewer()))
     private val idle = SearchScreenState("", UiState.Success(emptyList()))
     // Only the shared search keeps a short window for Back. Derived collectors must release it
@@ -1856,7 +1857,7 @@ class SearchViewModel(
             viewerGeneration++
             dispatched = null
             pageRequests.tryReceive()
-            _request.value = SearchRequest("", true, historyStore.viewer())
+            _request.value = SearchRequest("", true, historyStore.viewer(), viewerGeneration)
         }
         // The same profile ID can exist under two accounts. Retire old queries even when the
         // activity still owns this ViewModel and no Search screen is currently collecting it.
@@ -1866,7 +1867,7 @@ class SearchViewModel(
                     viewerGeneration++
                     liveStations.publishSearch(null)
                     dispatched = null
-                    _request.value = SearchRequest("", true, viewer)
+                    _request.value = SearchRequest("", true, viewer, viewerGeneration)
                     pageRequests.tryReceive() // Only one click can be buffered.
                 }
                 _history.value = historyStore.load(viewer)
@@ -1878,10 +1879,10 @@ class SearchViewModel(
     private fun current(request: SearchRequest) =
         request.viewer != null && request == _request.value && request.viewer == historyStore.viewer()
 
-    internal val screenState: StateFlow<SearchScreenState> = _request
+    private val catalogState: StateFlow<SearchScreenState> = _request
         .flatMapLatest { request ->
             val rawQuery = request.text
-            val generation = viewerGeneration
+            val generation = request.generation
             dispatched = null
             flow {
                 val q = rawQuery.trim()
@@ -1917,7 +1918,7 @@ class SearchViewModel(
                                 UiState.Success(titles)
                             }
                             SearchScreenState(rawQuery, content, isLoading, actions,
-                                peopleAllowed = peopleAllowed && request.viewer?.kids == false)
+                                peopleAllowed = peopleAllowed && isSearchQueryEligible(q) && request.viewer?.kids == false)
                         }
                         .catch { error ->
                             if (!current(request)) return@catch emit(idle)
@@ -1933,8 +1934,48 @@ class SearchViewModel(
         }
         .stateIn(stateScope, SharingStarted.WhileSubscribed(5_000, replayExpirationMillis = 0), idle)
 
+    // One Home subscription for cards, completions and live stations. Keep it out of the
+    // five-second Back window and normalize the native board off the UI thread once per update.
+    private val searchHome = _request.map { it.generation to it.viewer }.distinctUntilChanged()
+        .flatMapLatest { (generation, viewer) ->
+            flow<HomeUpdate?> {
+                emit(null)
+                if (viewer != null && viewer == historyStore.viewer()) {
+                    if (repo is NativeCatalogRepository) {
+                        emitAll(repo.searchHomeUpdates { mount, profile -> historyStore.admits(viewer, mount, profile) })
+                    } else emitAll(repo.homeUpdates())
+                }
+            }.catch { emit(null) }.map { home ->
+                val admitted = home?.takeIf { viewer != null && (viewer.account == null || it.profileId.equals(viewer.profile, ignoreCase = true)) }
+                if (generation == viewerGeneration && viewer == historyStore.viewer()) {
+                    liveStations.publishSearch(admitted?.takeIf { viewer?.kids == false && it.profileId == viewer.profile })
+                }
+                fun index() = SearchHomeIndex(admitted?.rows.orEmpty(), viewer?.hidden)
+                generation to if (admitted != null && repo is NativeCatalogRepository) {
+                    withContext(Dispatchers.Default) { index() }
+                } else index()
+            }
+        }
+
+    // Typing must not wait for an older provider to finish cancelling. Reuse this projection
+    // through the incremental catalog updates instead of rescanning Home on each response.
+    private val localTitles = combine(_request, searchHome) { request, (generation, index) ->
+        request to if (generation == request.generation) index.matches(request.text) else SearchHomeMatches()
+    }
+
+    internal val screenState: StateFlow<SearchScreenState> = combine(catalogState, localTitles) { screen, (request, local) ->
+        val latest = _request.value
+        if (!current(latest)) return@combine idle.copy(viewerGeneration = viewerGeneration)
+        val active = if (screen.viewerGeneration == viewerGeneration && screen.query == latest.text) screen else {
+            val loading = isSearchQueryEligible(latest.text)
+            SearchScreenState(latest.text, if (loading) UiState.Loading else UiState.Success(emptyList()),
+                isLoading = loading, viewerGeneration = viewerGeneration)
+        }
+        if (request == latest) active.copy(local = local) else active
+    }.stateIn(stateScope, whileVisible, idle)
+
     val state: StateFlow<UiState<List<MetaItem>>> = screenState
-        .map { it.content }
+        .map { if (it.items.isEmpty()) it.content else UiState.Success(it.items) }
         .stateIn(stateScope, whileVisible, UiState.Success(emptyList()))
 
     // Suggestions use the same viewer and typed text, so submitting during debounce does not
@@ -1949,49 +1990,16 @@ class SearchViewModel(
             }.catch { emit(emptyList()) }.map { (viewer to text) to it }
         }
 
-    /// As-you-type search suggestions (SD-4). Interleaves the Home board's Continue Watching, the engine's
-    /// own local-search index, the current settled results, and the Home catalog titles, matched
-    /// diacritic-insensitively in Apple's priority order ([searchSuggestionTitles]). Every source is read
-    /// fail-soft: a slow, failed, or absent board / engine index yields no suggestions rather than blocking
-    /// the field. Unlike the engine DISPATCH (gated at two characters), the suggestion SURFACE opens from a
-    /// SINGLE character (Apple `searchSuggestionTitles` guards only on non-empty), so client-side
-    /// completions from Continue Watching / the board appear before the first engine round-trip.
-    val suggestions: StateFlow<List<String>> = combine(
-        screenState,
-        _request.map { it.viewer }.distinctUntilChanged().flatMapLatest { viewer ->
-            flow<HomeUpdate?> {
-                emit(null)
-                if (viewer != null && viewer == historyStore.viewer()) {
-                    if (repo is com.vortx.android.engine.NativeCatalogRepository) {
-                        emitAll(repo.searchHomeUpdates { mount, profile -> historyStore.admits(viewer, mount, profile) })
-                    } else emitAll(repo.homeUpdates())
-                }
-            }.catch { emit(null) }.map { home ->
-                if (_request.value.viewer == viewer && historyStore.viewer() == viewer) {
-                    liveStations.publishSearch(home?.takeIf { viewer != null && !viewer.kids && it.profileId == viewer.profile })
-                }
-                viewer to home
-            }
-        },
-        engineSuggestions,
-    ) { screen, (viewer, home), (engineQuery, engine) ->
+    val suggestions: StateFlow<List<String>> = combine(screenState, engineSuggestions) { screen, (engineQuery, engine) ->
         val request = _request.value
-        if (!current(request) || viewer != request.viewer || screen.query != request.text ||
-            engineQuery != (viewer to screen.query)) return@combine emptyList()
-        val rows = home?.rows.orEmpty().filterNot {
-            it.type?.let(LiveTypes::contains) == true || it.id in viewer?.hidden.orEmpty()
-        }
-        val continueWatching = rows.firstOrNull { it.id == CONTINUE_WATCHING_ROW_ID }?.items.orEmpty()
-            .filterNot { LiveTypes.contains(it.type.id) }
-        val board = rows.filterNot { it.id == CONTINUE_WATCHING_ROW_ID }.flatMap { it.items }
-            .filterNot { LiveTypes.contains(it.type.id) }
-        val results = (screen.content as? UiState.Success)?.data.orEmpty()
+        if (!current(request) || screen.viewerGeneration != viewerGeneration || screen.query != request.text ||
+            engineQuery != (request.viewer to screen.query)) return@combine emptyList()
         searchSuggestionTitles(
             query = screen.query,
-            continueWatching = continueWatching,
+            continueWatching = screen.local.watching,
             engineSuggestions = engine.filterNot { LiveTypes.contains(it.type) },
-            currentResults = results,
-            homeBoard = board,
+            currentResults = (screen.content as? UiState.Success)?.data.orEmpty(),
+            homeBoard = screen.local.titles,
         )
     }.stateIn(stateScope, whileVisible, emptyList())
 
@@ -2048,10 +2056,10 @@ class SearchViewModel(
             if (saved != null && saved.items.any { it === item }) return saved.current()
             val latest = screenState.value
             return latest.query == displayed.query && latest.viewerGeneration == viewerGeneration &&
-                item in (latest.content as? UiState.Success)?.data.orEmpty()
+                item in latest.items
         }
         fun unfilteredTitles(saved: SearchSavedTitles?): List<MetaItem> =
-            (screenState.value.content as? UiState.Success)?.data.orEmpty() +
+            screenState.value.items +
                 saved?.takeIf { it.current() }?.items.orEmpty()
         fun savedTitles(): Flow<SearchSavedTitles> {
             val viewer = _request.value.viewer
@@ -2076,9 +2084,5 @@ class SearchViewModel(
 
     private companion object {
         const val SEARCH_DEBOUNCE_MS = 350L
-
-        /// The engine's stable Continue Watching row id (see the engine repository's Home builder), used to
-        /// split the Home board into the Continue-Watching leg and the catalog leg for suggestion priority.
-        const val CONTINUE_WATCHING_ROW_ID = "continue"
     }
 }

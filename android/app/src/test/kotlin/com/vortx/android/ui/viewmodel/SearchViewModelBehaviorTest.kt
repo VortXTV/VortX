@@ -15,6 +15,7 @@ import com.vortx.android.engine.VortxAccountScope
 import com.vortx.android.engine.VortxNativeSession
 import com.vortx.android.engine.VortxResourceCancellation
 import com.vortx.android.engine.VortxResourceTransport
+import com.vortx.android.model.Catalog
 import com.vortx.android.model.CoreSearchSuggestion
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaItem
@@ -655,6 +656,113 @@ class SearchViewModelBehaviorTest {
                 assertEquals(listOf("bird"), repo.queries)
                 assertTrue(model.query.value.isEmpty())
             } finally { scope.cancel() }
+        }
+    }
+
+    @Test fun prefixCardsNarrowImmediatelyAndStayTappableUntilAnAuthoritativeReplacement() = runTest {
+        val main = StandardTestDispatcher(testScheduler)
+        Dispatchers.setMain(main)
+        val scope = CoroutineScope(SupervisorJob() + main)
+        try {
+            val movie = MetaItem("movie", MediaType.MOVIE, "Frozen")
+            val show = MetaItem("show", MediaType.SERIES, "FROM")
+            val updates = MutableStateFlow(HomeUpdate(listOf(Catalog("top", "Top", listOf(movie, show)))))
+            val queries = mutableListOf<String>()
+            val pages = MutableSharedFlow<SearchPageSnapshot>(extraBufferCapacity = 2)
+            val repo = object : CatalogRepository by PreviewCatalogRepository(0), PagedCatalogSearch {
+                override fun homeUpdates() = updates
+                override fun searchPages(query: String, requests: Flow<SearchPageAction>, admits: SearchAdmission?) = flow {
+                    if (query.length < 2) return@flow
+                    queries += query
+                    emitAll(pages)
+                }
+            }
+            val model = SearchViewModel(repo, SearchHistoryStore(SearchTestContext()) { "local" }, scope)
+            backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { model.screenState.collect() }
+            backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { model.suggestions.collect() }
+            runCurrent()
+            for (term in listOf("F", "Fr", "Fro", "From")) {
+                model.onQueryChange(term)
+                runCurrent()
+                val expected = if (term == "From") listOf(show) else listOf(movie, show)
+                assertEquals(expected, model.screenState.value.items)
+                assertEquals(expected.map { it.name }, model.suggestions.value)
+                assertTrue(queries.isEmpty())
+            }
+            val current = model.controls(model.screenState.value)
+            assertTrue(current.acceptsTitle(show, null))
+            advanceTimeBy(350)
+            runCurrent()
+            assertEquals(listOf("From"), queries)
+            pages.emit(SearchPageSnapshot(emptyList(), false))
+            runCurrent()
+            assertEquals(listOf(show), model.screenState.value.items)
+            assertTrue(model.controls(model.screenState.value).acceptsPeople())
+            val updated = show.copy(poster = "new")
+            pages.emit(SearchPageSnapshot(listOf(updated), false))
+            runCurrent()
+            assertEquals(listOf(updated), model.screenState.value.items)
+            assertTrue(!current.acceptsTitle(show, null))
+            assertTrue(current.acceptsTitle(updated, null))
+            model.onQueryChange("F")
+            runCurrent()
+            assertTrue(!current.acceptsTitle(updated, null))
+            assertEquals(listOf(movie, show), model.screenState.value.items)
+            updates.value = HomeUpdate(emptyList())
+            runCurrent()
+            assertTrue(model.screenState.value.items.isEmpty())
+            model.onQueryChange(" ")
+            runCurrent()
+            assertTrue(model.suggestions.value.isEmpty())
+        } finally {
+            scope.cancel()
+            runCurrent()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test fun newInputDoesNotWaitForRetiredTransportAndCannotBorrowThePreviousViewer() = runTest {
+        val main = StandardTestDispatcher(testScheduler)
+        Dispatchers.setMain(main)
+        val scope = CoroutineScope(SupervisorJob() + main)
+        val release = CompletableDeferred<Unit>()
+        try {
+            val accounts = SearchAccounts()
+            val show = MetaItem("show", MediaType.SERIES, "FROM")
+            val repo = object : CatalogRepository by PreviewCatalogRepository(0), PagedCatalogSearch {
+                override fun homeUpdates() = flowOf(HomeUpdate(listOf(Catalog("top", "Top", listOf(show))),
+                    profileId = accounts.first.id.uppercase()))
+                override fun searchPages(query: String, requests: Flow<SearchPageAction>, admits: SearchAdmission?) = flow {
+                    if (query != "old") return@flow
+                    emit(SearchPageSnapshot(listOf(show.copy(id = "old")), true))
+                    try { awaitCancellation() }
+                    finally { kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { release.await() } }
+                }
+            }
+            val model = SearchViewModel(repo, accounts.store, scope)
+            backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { model.screenState.collect() }
+            model.onQueryChange("old")
+            advanceUntilIdle()
+            assertEquals("old", model.screenState.value.items.single().id)
+            model.onQueryChange("F")
+            runCurrent()
+            assertEquals(listOf(show), model.screenState.value.items)
+            val controls = model.controls(model.screenState.value)
+            accounts.select("A", accounts.second)
+            runCurrent()
+            assertTrue(!controls.acceptsTitle(show, null))
+            assertTrue(model.screenState.value.items.isEmpty())
+            model.onQueryChange("F")
+            runCurrent()
+            assertTrue(model.screenState.value.items.isEmpty())
+            release.complete(Unit)
+            advanceUntilIdle()
+            assertTrue(model.screenState.value.items.isEmpty())
+        } finally {
+            release.complete(Unit)
+            scope.cancel()
+            runCurrent()
+            Dispatchers.resetMain()
         }
     }
 

@@ -39,6 +39,20 @@ internal fun searchResultSections(items: List<MetaItem>): List<SearchResultSecti
     ).filter { it.items.isNotEmpty() }
 }
 
+/** An exact series hit should lead a movie rail of partial matches (and vice versa). */
+internal fun List<SearchResultSection>.exactTitleFirst(query: String): List<SearchResultSection> {
+    val term = query.trim()
+    if (term.isEmpty()) return this
+    fun MetaItem.exact() = name.trim().equals(term, ignoreCase = true)
+    return map { section ->
+        val first = section.items.indexOfFirst { it.exact() }
+        if (first <= 0) section else {
+            val (exact, others) = section.items.partition { it.exact() }
+            section.copy(items = exact + others)
+        }
+    }.sortedByDescending { it.items.firstOrNull()?.exact() == true }
+}
+
 internal fun searchEmptyMessage(query: String, state: UiState<List<MetaItem>>): SearchEmptyMessage? {
     val items = (state as? UiState.Success)?.data ?: return null
     if (items.isNotEmpty()) return null

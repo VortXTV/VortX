@@ -81,5 +81,15 @@ class SearchPresentationTest {
         assertEquals(R.string.search_no_matches, SearchEmptyMessage.NO_MATCHES.textResourceId)
     }
 
+    @Test
+    fun exactSeriesPrecedesPartialMovieHitsWithoutLosingProviderEditions() {
+        val items = listOf(MetaItem("1", MediaType.MOVIE, "Far From Home"),
+            MetaItem("2", MediaType.SERIES, "From the Earth"), MetaItem("3", MediaType.SERIES, "FROM"),
+            MetaItem("4", MediaType.SERIES, "From"))
+        val sections = searchResultSections(items).exactTitleFirst(" from ")
+        assertEquals(listOf("3", "4", "2", "1"), sections.flatMap { it.items }.map { it.id })
+        assertEquals(items, searchResultSections(items).exactTitleFirst("fr").flatMap { it.items })
+    }
+
     private fun item(id: String, type: MediaType) = MetaItem(id = id, type = type, name = id)
 }

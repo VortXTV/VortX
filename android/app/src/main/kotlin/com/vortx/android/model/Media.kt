@@ -221,6 +221,8 @@ data class MetaItem(
     @Transient internal val groupPreview: com.vortx.android.home.GroupPreview? = null,
     @Transient internal val discoverFacts: DiscoverFacts? = null,
     @Transient internal val searchFacts: SearchTitleFacts? = null,
+    /** A provider can allow a Home card while withholding it from typeahead search. */
+    @Transient internal val searchDenied: Boolean = false,
     @Transient internal val continueTiming: ContinueTiming? = null,
     @Transient internal val liveEvidence: Boolean = LiveTypes.contains(type.id),
     @Transient internal val liveAliases: Set<String> = emptySet(),

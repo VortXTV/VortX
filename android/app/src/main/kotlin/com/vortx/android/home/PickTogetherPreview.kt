@@ -240,8 +240,9 @@ internal fun MetaItem.withGroupEvidence(other: MetaItem): MetaItem {
         GroupPreview(null, null, sensitive = true)
     } else null
     val aliases = if (other.liveAliases.isEmpty()) liveAliases else liveAliases + other.liveAliases
-    return if (groupPreview == combined && liveEvidence == live && liveAliases == aliases) this
-        else copy(groupPreview = combined, liveEvidence = live, liveAliases = aliases)
+    val denySearch = searchDenied || other.searchDenied
+    return if (groupPreview == combined && liveEvidence == live && liveAliases == aliases && searchDenied == denySearch) this
+        else copy(groupPreview = combined, liveEvidence = live, liveAliases = aliases, searchDenied = denySearch)
 }
 
 internal fun mergeHomePreviews(
