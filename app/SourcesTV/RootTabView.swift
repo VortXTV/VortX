@@ -94,13 +94,13 @@ struct PlaybackRequest: Identifiable {
 
 /// Holds the active playback request. Set it to present the player; clear it to dismiss.
 final class PlayerPresenter: ObservableObject {
-    /// One close-scoped first-frame receipt. It is published only when its exact request closes and is cleared
-    /// when a newer request begins, so trailers, profile changes and later visits cannot reuse stale identity.
-    @Published private(set) var playbackCloseReceipt: PlaybackMeta?
+    /// The request is the single change observed by the shell and mounted detail pages. Stage both
+    /// receipts before closing it so they do not independently invalidate those views on open and exit.
+    private(set) var playbackCloseReceipt: PlaybackMeta?
     /// The closing request's intended target, retained separately from the first-frame receipt. It is used only
     /// to keep a failed-before-first-frame return on the episode the user tried to play; it is never persisted as
     /// watched/progress/scrobble state and is cleared when a newer request begins.
-    @Published private(set) var playbackCloseAttempt: PlaybackMeta?
+    private(set) var playbackCloseAttempt: PlaybackMeta?
     private var receiptState = EpisodeReturnReceiptState<UUID, PlaybackMeta>()
 
     // A private close has no episode receipt. Avoid jumping to an older ordinary resume point.
@@ -130,10 +130,6 @@ final class PlayerPresenter: ObservableObject {
         _ = receiptState.record(meta, requestID: requestID)
     }
 
-    /// Publish the exact committed first-frame identity before observers can see `request == nil`. Assigning nil
-    /// directly publishes the request edge before didSet finishes, so mounted detail pages could read a nil
-    /// receipt and fall back to engine history several episodes behind. Direct nil assignment remains supported
-    /// by didSet as a defensive fallback; the player exit path uses this deterministic close operation.
     @MainActor func presentDownloaded(
         _ candidate: AppleDownloadedPlayback, core: CoreBridge,
         replacing expectedRequestID: UUID? = nil,
@@ -172,6 +168,8 @@ final class PlayerPresenter: ObservableObject {
         }
     }
 
+    /// Observers of a nil request run before didSet. Record the exact first-frame and attempted
+    /// identities here so neither detail page falls back to stale history on a normal player exit.
     @discardableResult
     func close(requestID: UUID) -> Bool {
         guard let closing = request, closing.id == requestID else { return false }
