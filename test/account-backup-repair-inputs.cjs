@@ -273,6 +273,11 @@ const recipe = {
         {
           "source": "app/SourcesShared/VortxNativeSession.swift",
           "kind": "body",
+          "header": "    nonisolated static func unixSeconds(_ seconds: TimeInterval = Date().timeIntervalSince1970) -> UInt64 {"
+        },
+        {
+          "source": "app/SourcesShared/VortxNativeSession.swift",
+          "kind": "body",
           "header": "    @discardableResult private static func apply(_ runtime: VortxNativeRuntime, action: String) throws -> VortxJSON {"
         },
         {

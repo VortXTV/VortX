@@ -22,7 +22,11 @@ jobs:
       (!contains(github.event.workflow_run.head_branch, '-candidate.') ||
        (github.event.workflow_run.head_branch == 'v0.5.8-beta.3-candidate.1' &&
         github.event.workflow_run.path == '.github/workflows/release-tvos.yml' &&
-        github.event.workflow_run.display_title == 'VortX prerelease 487223362')) &&
+        github.event.workflow_run.display_title == 'VortX prerelease 487223362') ||
+       (github.event.workflow_run.head_branch == 'v0.5.8-beta.4-candidate.1' &&
+        github.event.workflow_run.path == '.github/workflows/release-tvos.yml' &&
+        github.event.workflow_run.display_title == 'VortX prerelease 501621267' &&
+        github.event.workflow_run.actor.id == 50227842)) &&
       (github.event.workflow_run.path == '.github/workflows/release-tvos.yml' ||
        github.event.workflow_run.path == '.github/workflows/android-release.yml')
     runs-on: ${{ github.event.workflow_run.path == '.github/workflows/release-tvos.yml' && 'macos-26' || 'ubuntu-24.04' }}
@@ -93,7 +97,13 @@ jobs:
                       plan.get("release_id") == 487223362 and plan.get("build") == "307" and
                       plan.get("source") == os.environ["RUN_SHA"] and plan.get("recovery") == expected):
                   raise SystemExit("Missing or inconsistent Apple recovery outputs")
-          elif not tag or tag != ref or plan.get("tag") != tag or "recovery" in plan:
+          elif ref == "v0.5.8-beta.4-candidate.1":
+              if not (tag == plan.get("tag") == "v0.5.8-beta.4" and plan.get("lane") == "apple" and
+                      plan.get("release_id") == 501621267 and plan.get("build") == "313" and
+                      plan.get("source") == "8fec36174af2c0133f30f8406bd576f5f1dd600f" and
+                      plan.get("workflow_source") == os.environ["RUN_SHA"] and "recovery" not in plan):
+                  raise SystemExit("Missing or inconsistent Apple 313 outputs")
+          elif not tag or tag != ref or plan.get("tag") != tag or "recovery" in plan or "workflow_source" in plan:
               raise SystemExit("Missing or inconsistent verified prerelease outputs")
           PYTHON
 
@@ -117,7 +127,7 @@ jobs:
           set -euo pipefail
           gh api -H 'Accept: application/vnd.github.raw+json' \
             "repos/VortXTV/VortX/contents/scripts/prerelease_assets.py?ref=$GITHUB_SHA" > "$RUNNER_TEMP/writer.py"
-          echo "d135e78ee15dba50c7a6770a40e71ce8eb6cb01ef7b31bb39bdb8bf655358508  $RUNNER_TEMP/writer.py" | sha256sum --check
+          echo "813993f52202402aafae40e77bd88320392194bb9b8126081e78ef0fe307d76e  $RUNNER_TEMP/writer.py" | sha256sum --check
       - name: Add missing assets and verify their bytes
         env:
           GH_TOKEN: ${{ github.token }}

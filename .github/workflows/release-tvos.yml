@@ -216,7 +216,7 @@ jobs:
       # Non-dispatch events have no dispatch inputs. The dispatch input is kept for compatibility with the
       # release tooling; an explicit false is rejected before anything is fetched or built.
       VORTX_NATIVE_ONLY: ${{ github.event_name != 'workflow_dispatch' || inputs.native_only }}
-      BUILD_SOURCE_SHA: ${{ inputs.recovery_source_commit || github.sha }}
+      BUILD_SOURCE_SHA: ${{ github.ref == 'refs/tags/v0.5.8-beta.4-candidate.1' && '8fec36174af2c0133f30f8406bd576f5f1dd600f' || inputs.recovery_source_commit || github.sha }}
       # Normal new app sources advance independently of admitted historical recovery cuts.
       NORMAL_NATIVE_REVISION: a3664c3cbea4d76655b3a3524178fcad5f6e7cdb
     # GitHub-owned actions are SHA-pinned too (a mutable tag -- even on an actions/* repo -- can be
@@ -226,6 +226,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: ${{ github.ref == 'refs/tags/v0.5.8-beta.4-candidate.1' && 3 || 1 }}
 
       # First, before any step that runs swiftc or xcodebuild (the legacy archive recovery check below
       # compiles Swift): the one reviewed Xcode, from this workflow revision's script, shared with Apple
@@ -237,7 +238,7 @@ jobs:
         run: bash scripts/select-release-xcode.sh
 
       - name: Bind the incremental prerelease to this exact dispatch
-        if: inputs.prerelease_id != ''
+        if: inputs.prerelease_id != '' || github.ref == 'refs/tags/v0.5.8-beta.4-candidate.1'
         env:
           GH_TOKEN: ${{ github.token }}
           DISPATCH_INPUTS_JSON: ${{ toJSON(inputs) }}
@@ -334,6 +335,18 @@ jobs:
           [ "$PLAYER_PINS" = 'EXPECTED="737073f587b4d78c0436d3dc08c40bfab72b26e3d3a3ac3eab11a7a3a1c288d1"
           URL="https://github.com/VortXTV/VortX/releases/download/vendor-mpvkit-dvfel-3/mpvkit-dvfel-artifacts-http-seek-20261009.zip"' ] || exit 1
 
+      - name: Check out the original Apple 313 source for the reviewed test rerun
+        if: github.ref == 'refs/tags/v0.5.8-beta.4-candidate.1'
+        run: |
+          set -euo pipefail
+          test "$APPLE_313_WORKFLOW" = "$GITHUB_SHA"
+          test "$BUILD_SOURCE_SHA" = 8fec36174af2c0133f30f8406bd576f5f1dd600f
+          test "$(git -C "$GITHUB_WORKSPACE" rev-parse "$GITHUB_SHA^^")" = "$BUILD_SOURCE_SHA"
+          git -C "$GITHUB_WORKSPACE" switch --detach "$BUILD_SOURCE_SHA"
+          test "$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)" = "$BUILD_SOURCE_SHA"
+          test -z "$(git -C "$GITHUB_WORKSPACE" status --porcelain)"
+          echo "Reviewed Apple test rerun $GITHUB_SHA on $BUILD_SOURCE_SHA"
+
       - name: Select the authenticated native source revision
         id: native_source
         env:
@@ -345,7 +358,17 @@ jobs:
           set -euo pipefail
           [ "$(git rev-parse HEAD)" = "$BUILD_SOURCE_SHA" ] && [ -z "$(git status --porcelain)" ] || exit 1
           if [ -z "$RECOVERY_SOURCE" ]; then
-            [ "$BUILD_SOURCE_SHA" = "$GITHUB_SHA" ] && [ "$RECOVERY_OUTCOME" = skipped ] && [ -z "$ADMITTED_SOURCE$ADMITTED_NATIVE_REVISION" ] || exit 1
+            [ "$RECOVERY_OUTCOME" = skipped ] && [ -z "$ADMITTED_SOURCE$ADMITTED_NATIVE_REVISION" ] || exit 1
+            if [ "${GITHUB_REF:-}" = refs/tags/v0.5.8-beta.4-candidate.1 ]; then
+              test "$APPLE_313_WORKFLOW" = "$GITHUB_SHA"
+              test "$BUILD_SOURCE_SHA" = 8fec36174af2c0133f30f8406bd576f5f1dd600f
+              # Keep the signed product root relative to the verifier and leave tracked sources clean.
+              mkdir .release-tools
+              git -C "$GITHUB_WORKSPACE" show "$GITHUB_SHA:scripts/verify-protected-apple-aether.py" > .release-tools/verify-protected-apple-aether.py
+              echo 'AETHER_313_VERIFIER=.release-tools/verify-protected-apple-aether.py' >> "$GITHUB_ENV"
+            else
+              test "$BUILD_SOURCE_SHA" = "$GITHUB_SHA"
+            fi
             [ "$NORMAL_NATIVE_REVISION" = a3664c3cbea4d76655b3a3524178fcad5f6e7cdb ] || exit 1
             NATIVE_REVISION="$NORMAL_NATIVE_REVISION"
           else
@@ -954,8 +977,35 @@ jobs:
           if not required:
               print('Account backup gates: admitted historical source contains none of the feature files')
               raise SystemExit(0)
-          # Missing scripts are failures; no optional invocation or fallback is allowed.
-          code = subprocess.run(['python3', 'scripts/run-protected-account-backup-abi.py']).returncode
+          # Only the reviewed 313 test recipe changes during these three probes.
+          # Run the original coordinator and restore the tagged input before building any app.
+          command = ['python3', 'scripts/run-protected-account-backup-abi.py']
+          if os.environ.get('GITHUB_REF') == 'refs/tags/v0.5.8-beta.4-candidate.1':
+              import hashlib
+              workflow = os.environ['APPLE_313_WORKFLOW']
+              if workflow != os.environ['GITHUB_SHA'] or source != '8fec36174af2c0133f30f8406bd576f5f1dd600f':
+                  raise ValueError('Unapproved 313 workflow or checkout')
+              recipe = 'test/account-backup-repair-inputs.cjs'
+              path = root / recipe
+              original = path.read_bytes()
+              fixed = subprocess.check_output(['git', 'show', workflow + ':' + recipe])
+              digest = '6c42219c291012f5cdfc24ea07d811fbdbf5237f6a26da71e7b2aa64c2eaace8'
+              if path.is_symlink() or hashlib.sha256(fixed).hexdigest() != digest:
+                  raise ValueError('Unreviewed 313 backup fixture')
+              subprocess.run(['git', 'diff', '--quiet', 'HEAD', '--'], check=True)
+              try:
+                  path.write_bytes(fixed)
+                  code = subprocess.run(command).returncode
+              finally:
+                  path.write_bytes(original)
+                  subprocess.run(['git', 'diff', '--quiet', 'HEAD', '--'], check=True)
+              if not code:
+                  for label in ('converter', 'service', 'restore'):
+                      fixture = json.loads((evidence / (label + '.json')).read_bytes())
+                      if fixture['sourceHashes'][recipe] != digest:
+                          raise ValueError('Wrong 313 backup test recipe in evidence')
+          else:
+              code = subprocess.run(command).returncode
           if code != 0:
               raise SystemExit(code)
           # A historical checked-out coordinator may only know the first two tests.
@@ -1054,7 +1104,7 @@ jobs:
           RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
           set -euo pipefail
-          MODE="$(python3 -B -c "import runpy; print(runpy.run_path('scripts/verify-protected-apple-aether.py')['release_build_mode']())")"
+          MODE="$(python3 -B -c "import os, runpy; print(runpy.run_path(os.getenv('AETHER_313_VERIFIER', 'scripts/verify-protected-apple-aether.py'))['release_build_mode']())")"
           case "$MODE" in
             protected) ;;
             unprotected)
@@ -1072,14 +1122,20 @@ jobs:
               resume_handoff:"", mpvkit_artifacts_url:"", mpvkit_artifacts_sha256:"", release_id:"", altstore_note:""
             })' out/native-ci-dispatch.json >/dev/null
           fi
-          test "$BUILD_SOURCE_SHA" = "$GITHUB_SHA"
+          if [ "$GITHUB_REF" = refs/tags/v0.5.8-beta.4-candidate.1 ]; then
+            test "$BUILD_SOURCE_SHA" = 8fec36174af2c0133f30f8406bd576f5f1dd600f
+            test "$APPLE_313_WORKFLOW" = "$GITHUB_SHA"
+            test "$AETHER_313_VERIFIER" = .release-tools/verify-protected-apple-aether.py
+          else
+            test "$BUILD_SOURCE_SHA" = "$GITHUB_SHA"
+          fi
           PACKAGES="$(mktemp -d "$RUNNER_TEMP/aether-protected-packages.XXXXXXXX")"
           EVIDENCE="$(mktemp -d "$RUNNER_TEMP/aether-protected-evidence.XXXXXXXX")"
           MAC_SIGNING_PROOF="$(mktemp -d "$RUNNER_TEMP/aether-macos-signing.XXXXXXXX")/receipt.json"
           LOCK=app/VortX.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
           xcodebuild -resolvePackageDependencies -project app/VortX.xcodeproj -scheme VortXTV \
             -clonedSourcePackagesDirPath "$PACKAGES"
-          python3 scripts/verify-protected-apple-aether.py --packages "$PACKAGES" --lock "$LOCK" \
+          python3 "${AETHER_313_VERIFIER:-scripts/verify-protected-apple-aether.py}" --packages "$PACKAGES" --lock "$LOCK" \
             --output "$EVIDENCE/aether-resolved.json"
           {
             printf 'AETHER_RELEASE_PACKAGES=%s\n' "$PACKAGES"
@@ -1300,7 +1356,7 @@ jobs:
             --receipt out/native-tvos-simulator.json
 
           if [ -n "${AETHER_RELEASE_PACKAGES:-}" ]; then
-            python3 scripts/verify-protected-apple-aether.py --packages "$AETHER_RELEASE_PACKAGES" \
+            python3 "${AETHER_313_VERIFIER:-scripts/verify-protected-apple-aether.py}" --packages "$AETHER_RELEASE_PACKAGES" \
               --lock "$AETHER_RELEASE_LOCK" --resolution-receipt "$AETHER_RELEASE_EVIDENCE/aether-resolved.json" \
               --key tvos-simulator --app "$SIM_APP" --derived "$SMOKE_DERIVED" \
               --native-receipt out/native-tvos-simulator.json --output "$AETHER_RELEASE_EVIDENCE/aether-tvos-simulator.json"
@@ -1456,7 +1512,7 @@ jobs:
             --link-map app/build/ci-ios-sim/Build/Intermediates.noindex/VortX.build/Release-iphonesimulator/VortXiOSNative.build/VortXiOSNative-arm64.map \
             --receipt out/native-ios-simulator.json
           if [ -n "${AETHER_RELEASE_PACKAGES:-}" ]; then
-            python3 scripts/verify-protected-apple-aether.py --packages "$AETHER_RELEASE_PACKAGES" \
+            python3 "${AETHER_313_VERIFIER:-scripts/verify-protected-apple-aether.py}" --packages "$AETHER_RELEASE_PACKAGES" \
               --lock "$AETHER_RELEASE_LOCK" --resolution-receipt "$AETHER_RELEASE_EVIDENCE/aether-resolved.json" \
               --key ios-simulator --app app/build/ci-ios-sim/Build/Products/Release-iphonesimulator/VortXiOSNative.app \
               --derived app/build/ci-ios-sim --native-receipt out/native-ios-simulator.json \
@@ -1500,7 +1556,7 @@ jobs:
           # The accepted receipt must describe this final app; no later step may re-sign it.
           MAC_APP="app/build/ci-mac/Build/Products/Release/VortX.app"
           if [ "${GITHUB_EVENT_NAME:-}" = workflow_dispatch ] && [ "${AETHER_RELEASE_MODE:-}" = protected ]; then
-            python3 scripts/verify-protected-apple-aether.py --sign-macos --key macos \
+            python3 "${AETHER_313_VERIFIER:-scripts/verify-protected-apple-aether.py}" --sign-macos --key macos \
               --packages "$AETHER_RELEASE_PACKAGES" --lock "$AETHER_RELEASE_LOCK" \
               --resolution-receipt "$AETHER_RELEASE_EVIDENCE/aether-resolved.json" \
               --app "$MAC_APP" --derived app/build/ci-mac --output "$AETHER_MACOS_SIGNING_PROOF"
@@ -1510,7 +1566,7 @@ jobs:
             # release ref with no reviewed package map. A recovery cut skips the resolve step by design; its
             # historical checkout predates AetherEngine.
             if [ "${GITHUB_EVENT_NAME:-}" = workflow_dispatch ] && [ -z "${RECOVERY_SOURCE:-}" ]; then
-              MODE="$(python3 -B -c "import runpy; print(runpy.run_path('scripts/verify-protected-apple-aether.py')['release_build_mode']())")"
+              MODE="$(python3 -B -c "import os, runpy; print(runpy.run_path(os.getenv('AETHER_313_VERIFIER', 'scripts/verify-protected-apple-aether.py'))['release_build_mode']())")"
               case "$MODE" in
                 unprotected) ;;
                 protected)
@@ -1554,7 +1610,7 @@ jobs:
           check_app() {
             local key="$1" derived="$2" app="$3"
             shift 3
-            python3 scripts/verify-protected-apple-aether.py --packages "$AETHER_RELEASE_PACKAGES" \
+            python3 "${AETHER_313_VERIFIER:-scripts/verify-protected-apple-aether.py}" --packages "$AETHER_RELEASE_PACKAGES" \
               --lock "$AETHER_RELEASE_LOCK" --resolution-receipt "$AETHER_RELEASE_EVIDENCE/aether-resolved.json" \
               --key "$key" --app "$derived/Build/Products/$app" --derived "$derived" \
               --native-receipt "out/native-$key.json" --output "$AETHER_RELEASE_EVIDENCE/aether-$key.json" "$@"

@@ -43,6 +43,7 @@ BETA2_782 = ("refs/tags/v0.5.8-beta.2-candidate.2",
 BETA3 = "refs/tags/v0.5.8-beta.3"
 BETA3_RECOVERY = BETA3 + "-candidate.1"
 BETA4 = "refs/tags/v0.5.8-beta.4"
+BETA4_RECOVERY = BETA4 + "-candidate.1"
 REFS_782 = (*BETA2_782, BETA3, BETA3_RECOVERY)
 # Earlier candidates retain their own maps even when the hosted checker moves to a new build.
 BETA1_PRIOR = ("refs/tags/v0.5.8-beta.1-candidate.1", "refs/tags/v0.5.8-beta.1-candidate.2")
@@ -51,11 +52,11 @@ PRIOR = (*BETA1_PRIOR, BETA2_PRIOR)
 # Unreviewed refs that must fail closed in every gate.
 UNREVIEWED = ("refs/tags/v0.5.8-beta.1-candidate.4", "refs/tags/v0.5.8-beta.2-candidate.7",
               "refs/tags/v0.5.8-beta.2", "refs/tags/v0.5.8-beta.3-candidate.2",
-              "refs/tags/v0.5.8-beta.03", "refs/tags/v0.5.8-beta.30", BETA4 + "-candidate.1", "refs/tags/v0.5.8-beta.5")
+              "refs/tags/v0.5.8-beta.03", "refs/tags/v0.5.8-beta.30", BETA4 + "-candidate.2", "refs/tags/v0.5.8-beta.5")
 HISTORICAL = ("refs/tags/v0.5.6-beta.12-candidate.3", "refs/tags/v0.5.6-beta.13-candidate.1",
               "refs/tags/v0.5.6-beta.14-candidate.2", "refs/tags/v0.5.6-beta.15-candidate.6",
               "refs/tags/v0.5.7")
-PROTECTED_REFS = (*HISTORICAL, *PRIOR, CANDIDATE, *REFS_782, BETA4)
+PROTECTED_REFS = (*HISTORICAL, *PRIOR, CANDIDATE, *REFS_782, BETA4, BETA4_RECOVERY)
 UPSTREAM = "https://github.com/superuser404notfound/"
 # The two pins the published refs, 0.5.6 Beta 12 through 0.5.7, check in the release build.
 REVIEWED_PINS = {
@@ -509,7 +510,7 @@ class TraitGatedPackages(ResolutionCase):
             for key, (name, location, version, revision) in packages.items():
                 with self.subTest(ref=ref, package=name):
                     if key in VERIFIER.TRAIT_GATED:
-                        if ref in (*REFS_782, BETA4):
+                        if ref in (*REFS_782, BETA4, BETA4_RECOVERY):
                             self.assertEqual((name, location, version, revision), PINS_782[key])
                         else:
                             self.assertEqual((version, revision), (None, None))
@@ -594,6 +595,22 @@ class FailClosedReleaseRefs(unittest.TestCase):
     def mode(self, ref, release_tag=""):
         with mock.patch.dict(os.environ, environment(ref, release_tag), clear=True):
             return VERIFIER.release_build_mode()
+
+    def test_313_recovery_checks_both_revisions_and_the_executed_verifier(self):
+        app = "8fec36174af2c0133f30f8406bd576f5f1dd600f"
+        fixture = "673dd25e6150bdd868d309d2d33812f2698a4176"
+        env = dict(environment(BETA4_RECOVERY), BUILD_SOURCE_SHA=app, APPLE_313_WORKFLOW=SOURCE)
+        for changes, output in [({}, [fixture, "kit", "kit", app]), (dict(RELEASE_TAG="v0.5.8-beta.4"), []),
+                                (dict(APPLE_313_WORKFLOW=""), []), (dict(BUILD_SOURCE_SHA=SOURCE), []),
+                                ({}, [app]), ({}, [fixture, "kit", "wrong"]), ({}, [fixture, "kit", "kit", SOURCE])]:
+            with self.subTest(changes=changes, output=output), mock.patch.dict(os.environ, {**env, **changes}, clear=True), \
+                    mock.patch.object(VERIFIER, "run", side_effect=output):
+                if not changes and output == [fixture, "kit", "kit", app]:
+                    record = VERIFIER.identity()
+                    self.assertEqual((record["sourceCommit"], record["workflowCommit"]), (app, SOURCE))
+                else:
+                    with self.assertRaises(ValueError):
+                        VERIFIER.identity()
 
     def test_every_listed_ref_is_protected(self):
         for ref in PROTECTED_REFS:
@@ -954,7 +971,7 @@ class SourceTreeContracts(unittest.TestCase):
         self.assertEqual(VERIFIER.CURRENT_PACKAGES, SELECTED_PINS)
         self.assertIs(VERIFIER.CURRENT_PACKAGES, VERIFIER.AETHER_7_85)
         self.assertEqual(VERIFIER.AETHER_7_82, PINS_782)
-        self.assertEqual([ref for ref, pins in VERIFIER.PACKAGES_BY_REF.items() if pins == SELECTED_PINS], [BETA4])
+        self.assertEqual([ref for ref, pins in VERIFIER.PACKAGES_BY_REF.items() if pins == SELECTED_PINS], [BETA4, BETA4_RECOVERY])
         for ref, packages in VERIFIER.PACKAGES_BY_REF.items():
             with self.subTest(ref=ref):
                 self.assertEqual(packages is VERIFIER.AETHER_7_82, ref in REFS_782)
