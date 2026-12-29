@@ -431,8 +431,13 @@ export function admitsCatalogType({ manifest }: Addon, type: string): boolean {
 }
 
 export function acceptsSearch({ addon, def }: CatalogRef, query?: string): boolean {
-  return catalogText(def.type) && catalogText(def.id) && admitsCatalogType(addon, def.type) &&
-    acceptsCatalog(def, "search", query);
+  if (!catalogText(def.type) || !catalogText(def.id) || !acceptsCatalog(def, "search", query)) return false;
+  const { resources, types, catalogs } = addon.manifest;
+  if (resources?.length) return admitsCatalogType(addon, def.type);
+  // Some clients normalize missing global lists to []. The installed catalogue's own
+  // search extra is enough for that exact public title route, never another resource.
+  return (def.type === "movie" || def.type === "series") && !!catalogs?.includes(def) &&
+    (!types?.length || types.includes(def.type)) && admitsPublicCatalog(addon);
 }
 
 /** With no value, check whether the installed catalogue admits a genre selection. */
@@ -457,7 +462,8 @@ export function catalogRefs(addons: Addon[], purpose: "browse" | "search" | "hom
   const locks = liveLocks();
   const withhold = purpose !== "live" && locks.restricted;
   for (const addon of addons) {
-    if (!resourceNames(addon.manifest).includes("catalog") || (withhold && !locks.forSource(addon)({}))) continue;
+    if (purpose !== "search" && !resourceNames(addon.manifest).includes("catalog")) continue;
+    if (withhold && !locks.forSource(addon)({})) continue;
     for (const def of addon.manifest.catalogs ?? []) {
       if (withhold && isLiveType(def.type)) continue;
       const ref = { addon, def };

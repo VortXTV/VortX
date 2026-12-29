@@ -705,6 +705,181 @@ for (const selector of [".recent-chip", ".suggest-recent", ".suggest-row:not(.su
   });
 }
 
+function typeTitle(input, text) {
+  input.value = text;
+  input.dispatchEvent(new FakeEvent("input"));
+  return find("#search-grid").querySelectorAll("a.poster").map(card => card.querySelector(".poster-name").textContent);
+}
+
+test("Live title search narrows visible saved and in-progress cards from the first letter, without waiting for a provider", async t => {
+  t.after(restoreSearchStorage());
+  assert.ok(store.toggleLibrary({ type:"movie", id:"ff", name:"Faces" }));
+  assert.ok(store.toggleLibrary({ type:"movie", id:"é", name:"Été" }));
+  assert.ok(store.toggleLibrary({ type:"movie", id:"other", name:"Love from Paris" }));
+  assert.ok(store.toggleLibrary({ type:"series", id:"hi", name:"कहानी" }));
+  store.recordProgress({ type:"series", id:"tt9813792", name:"From", resumeId:"tt9813792:1:1" }, 157, 2600);
+  const { input, invoke, writes } = deferredSearch(t);
+  assert.deepEqual(typeTitle(input, "F").sort(), ["Faces", "From"]);
+  for (const next of ["Fr", "Fro", "From"]) assert.deepEqual(typeTitle(input, next), ["From"]);
+  assert.deepEqual(requests, []);
+  assert.deepEqual(writes, []);
+  invoke(220);
+  await tick();
+  assert.deepEqual(writes, ["#/search/From"]);
+  assert.equal(requests.length, 3);
+  assert.ok(requests.every(([, path]) => path.endsWith("/search=From.json")));
+  assert.match(find("#search-grid").textContent, /From/);
+  assert.deepEqual(typeTitle(input, "e"), ["Été"]);
+  assert.deepEqual(typeTitle(input, "क"), ["कहानी"]);
+  assert.deepEqual(typeTitle(input, "कि"), []);
+  assert.deepEqual(typeTitle(input, "  "), []);
+  assert.equal(find("#search-suggest").hidden, true);
+});
+
+test("Live title search keeps exact and prefix matches ahead of loose ones when From arrives from a later page", async t => {
+  const original = globalThis.fetch;
+  t.after(restoreSearchStorage());
+  t.after(() => { globalThis.fetch = original; });
+  const series = Promise.withResolvers();
+  globalThis.fetch = async url => {
+    const { hostname, pathname } = new URL(url);
+    requests.push([hostname, pathname]);
+    if (hostname === "bravo.invalid") {
+      await series.promise;
+      return Response.json({ metas:[{ type:"series", id:"from", name:"From" }] });
+    }
+    return Response.json({ metas:Array.from({length: 7}, (_, i) => ({
+      type:"movie", id:"film" + i, name:i ? "Letter " + i + " from Albania" : "From China with Love",
+    })) });
+  };
+  const { input, invoke } = deferredSearch(t);
+  typeTitle(input, "From");
+  invoke(220);
+  await tick();
+  assert.match(find("#search-grid").textContent, /From China/);
+  series.resolve();
+  await tick();
+  assert.equal(find("#search-grid").querySelector(".poster-name").textContent, "From");
+  assert.equal(find("#search-suggest").querySelector(".suggest-name").textContent, "From");
+  assert.equal(requests.length, 3);
+});
+
+test("Live title search reveals a series behind a stalled movie lookup, refines it through typing and retires it on a viewer change", async t => {
+  const original = globalThis.fetch;
+  const release = Promise.withResolvers();
+  t.after(restoreSearchStorage());
+  t.after(() => { release.resolve(); globalThis.fetch = original; });
+  globalThis.fetch = async url => {
+    const { hostname, pathname } = new URL(url);
+    requests.push([hostname, pathname]);
+    if (hostname === "alpha.invalid") await release.promise;
+    return Response.json({ metas:hostname === "bravo.invalid" ? [
+      { type:"series", id:"faces", name:"Faces" }, { type:"series", id:"from", name:"From" },
+    ] : [] });
+  };
+  const { input, invoke } = deferredSearch(t);
+  typeTitle(input, "F");
+  invoke(220);
+  await tick();
+  assert.match(find("#search-suggest").textContent, /From/);
+  assert.deepEqual(typeTitle(input, "Fr"), ["From"]);
+  assert.deepEqual(typeTitle(input, "Fro"), ["From"]);
+  assert.equal(find("#search-suggest").hidden, true, "a suggestion for F cannot survive a narrower query");
+  assert.deepEqual(typeTitle(input, "From"), ["From"]);
+  saved.set(selected, "two");
+  window.dispatchEvent(new Event("vortx:profile-changed"));
+  invoke(220);
+  const fresh = document.getElementById("search-input");
+  renderSearchShell(host, "");
+  bindSearchForm(() => base, () => assert.fail("unexpected submit"));
+  assert.notEqual(find("#search-input"), fresh);
+  assert.deepEqual(typeTitle(find("#search-input"), "Fr"), []);
+  release.resolve();
+  await tick();
+  assert.doesNotMatch(find("#search-grid").textContent, /Faces|From/);
+  assert.equal(requests.length, 3);
+});
+
+test("Live title search accepts omitted or normalized empty global grants only for installed, public title searches", async t => {
+  const { acceptsSearch, catalogRefs, loadAddon } = await import("./addon.ts");
+  const original = globalThis.fetch, seen = [];
+  t.after(restoreSearchStorage());
+  t.after(() => { globalThis.fetch = original; });
+  const def = { id:"series-only", name:"Shows", type:"series", extra:[{name:"search", isRequired:true}] };
+  const manifest = { id:"s", name:"Shows", catalogs:[def] };
+  globalThis.fetch = async url => {
+    const path = new URL(url).pathname;
+    if (path.endsWith("/manifest.json")) return Response.json(manifest);
+    seen.push(path);
+    return Response.json({ metas:[{ id:"show", name:"From", type:"series" }] });
+  };
+  for (const declaration of [{}, { resources:[], types:[] }, { resources:[], types:["series"] }]) {
+    Object.assign(manifest, declaration);
+    const list = [await loadAddon(B.transportUrl)];
+    allow(list);
+    const [ref] = catalogRefs(list, "search");
+    assert.ok(ref && acceptsSearch(ref, "From"));
+    assert.deepEqual(catalogRefs(list, "browse"), []);
+    assert.equal(acceptsSearch({ ...ref, def:{ ...def, id:"other" } }, "From"), false);
+    renderSearchShell(host, "From");
+    await loadSearch(list, "From", false);
+    assert.equal(find("#search-grid").querySelector(".poster-name").textContent, "From");
+  }
+  assert.equal(seen.length, 3);
+  assert.ok(seen.every(path => path.endsWith("/catalog/series/series-only/search=From.json")));
+  for (const declaration of [{resources:["stream"]}, {types:["movie"]},
+    {resources:[{name:"catalog", types:[]}]}, {catalogs:[{...def, type:"tv"}]}, {catalogs:[{...def, extra:[]}]},
+    {catalogs:[{...def, extraRequired:["search","genre"]}]}]) {
+    const addon = {transportUrl:B.transportUrl, manifest:{...manifest, ...declaration}};
+    assert.deepEqual(catalogRefs([addon], "search"), []);
+  }
+  const privateAddon = {transportUrl:"https://bingecat.com/custom/manifest.json", manifest};
+  assert.deepEqual(catalogRefs([privateAddon], "search"), []);
+});
+
+test("Live title search remembers both kinds from one installation and respects a disabled type", async t => {
+  const original = globalThis.fetch;
+  t.after(restoreSearchStorage());
+  t.after(() => { globalThis.fetch = original; });
+  const previous = window.setTimeout;
+  window.setTimeout = () => 1;
+  t.after(() => { window.setTimeout = previous; });
+  const addon = make("Both");
+  addon.manifest.catalogs.push({ ...B.manifest.catalogs[0] });
+  const list = [addon];
+  allow(list);
+  globalThis.fetch = async url => Response.json({metas: url.includes("/movie/") ?
+    [{type:"movie",id:"ff",name:"Free Fall"}] : [{type:"series",id:"from",name:"From"}]});
+  const search = async () => {
+    renderSearchShell(host, "F");
+    bindSearchForm(() => list, () => assert.fail("unexpected submit"));
+    await loadSearch(list, "F", false);
+    return typeTitle(find("#search-input"), "Fr").sort();
+  };
+  assert.deepEqual(await search(), ["Free Fall", "From"]);
+  disposeSearch();
+  setOff(list, 0, "series");
+  assert.ok(store.toggleLibrary({type:"series",id:"from",name:"From"}));
+  assert.deepEqual(await search(), ["Free Fall"]);
+});
+
+test("Live title search replaces a provisional poster with the current provider's title and keeps one card per identity", async t => {
+  t.after(restoreSearchStorage());
+  const original = globalThis.fetch;
+  t.after(() => { globalThis.fetch = original; });
+  assert.ok(store.toggleLibrary({ type:"series", id:"from", name:"From (2022)" }));
+  const { input, invoke } = deferredSearch(t);
+  globalThis.fetch = async url => Response.json({ metas:url.includes("/series/") ?
+    [{ type:"series", id:"from", name:"From", poster:"https://art.invalid/current.jpg" }] : [] });
+  assert.deepEqual(typeTitle(input, "From"), ["From (2022)"]);
+  invoke(220);
+  await tick();
+  const grid = find("#search-grid");
+  assert.equal(grid.querySelectorAll("a.poster").length, 1);
+  assert.equal(grid.querySelector(".poster-name").textContent, "From");
+  assert.match(grid.innerHTML, /current\.jpg/);
+});
+
 test("Search choices are per installation and type, keep order, and cover suggestions, paging and reload", async () => {
   const first = make("First"), second = make("Second");
   first.manifest.name = second.manifest.name = "Same";
