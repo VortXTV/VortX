@@ -1,6 +1,8 @@
 package com.vortx.android.engine
 
+import com.vortx.android.data.ContinueWatchingOwner
 import com.vortx.android.model.Episode
+import com.vortx.android.model.PlaybackContext
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaDetail
 import com.vortx.android.model.Playable
@@ -47,6 +49,28 @@ class ColdEpisodeAdvanceTest {
             meta, selected, reading, current, releases, failed)
         return StreamRanking.rankedCandidates(allowed, StreamRanking.signature(source), source.bingeGroup,
             prefs = reading, automaticBinge = true)
+    }
+
+    @Test fun directResolutionMustStillMatchTheEpisodeFileAndOwner() {
+        val owner = ContinueWatchingOwner("p", "slot", "account", true, 8L)
+        val context = PlaybackContext(PlaybackContext.Owner("p", true), detail.id, next.id, detail.type.id, 1, 2,
+            "Series", null, PlaybackContext.Provenance(null, null, false, null, null), owner.revision)
+        val resolved = Playable(requireNotNull(candidate.url), "Second", playbackContext = context)
+        fun accepts(media: Playable) = media.matchesDirectEpisode(candidate, next, detail, owner)
+        assertTrue(accepts(resolved))
+        for (other in listOf(context.copy(videoId = first.id), context.copy(episode = 1), context.copy(season = 2),
+            context.copy(contentId = "other"), context.copy(type = "movie"), context.copy(nativeSessionRevision = 9L),
+            context.copy(owner = context.owner.copy(profileId = "other")),
+            context.copy(owner = context.owner.copy(usesEngineHistory = false)))) {
+            assertFalse(accepts(resolved.copy(playbackContext = other)))
+        }
+        assertFalse(accepts(resolved.copy(playbackContext = null)))
+        assertFalse(accepts(resolved.copy(url = video.url)))
+        assertFalse(accepts(resolved.copy(transportUrl = video.url)))
+        assertFalse(accepts(resolved.copy(viaStreamingServer = true)))
+        assertFalse(accepts(resolved.copy(audioUrl = video.url)))
+        assertFalse(accepts(resolved.copy(isLive = true)))
+        assertFalse(accepts(resolved.copy(isTorrent = true)))
     }
 
     @Test fun unlabelledWatchedAndNextCanContinueOnlyAfterConfirmedPlaybackAndRefind() = runBlocking {
@@ -253,6 +277,38 @@ class ColdEpisodeAdvanceTest {
         assertEquals(listOf(mixed), fresh(mixed))
         for (tag in listOf("English Subs + French", "French audio / English subtitles", "French only + English", "Dual Audio"))
             assertTrue(tag, fresh(candidate.copy(title = candidate.title + "\n" + tag)).isEmpty())
+    }
+
+    @Test fun livePresentationCanPrepareButCannotTransferToAnotherDecoderOrTrack() {
+        val track = PlayerTrack(1, "Main", "eng", selected = true, channels = 2, fileAudio = true)
+        val frame = PlayerState(startupEvidence = PlaybackStartupEvidence.MPV_CONFIGURED_SETTLED_CLOCK,
+            metadata = PlaybackMetadata(audioSelected = true, audioTrackId = 1, audioLanguage = "en",
+                audioCodec = "audio/aac", audioChannels = 2), audioTracks = listOf(track), seekLoad = 2L)
+        var state: PlayerState? = frame
+        val receipt = EpisodeAudioReceipt(video)
+        val live = receipt::acceptsCurrent
+        receipt.attach { state }
+        assertFalse(live(video))
+        receipt.observe(frame)
+        assertTrue(live(video))
+        assertFalse(live(video.copy(mountIdentity = Any())))
+        val proof = requireNotNull(WatchedRelease.capture(watched, video, 2160, "en", 2L, observedEnglish = live(video)))
+        assertTrue(proof.observedOnly)
+        assertTrue(proof.eligible(listOf(group(candidate)), next, 2L, releases) { false }.isEmpty())
+        fun staged(vararg rows: StreamSource) = proof.freshEpisode(listOf(group(*rows)), listOf(group(candidate)),
+            detail, next, prefs, live(video), releases) { false }.flatMap { it.streams }
+        assertEquals(listOf(candidate), staged(candidate))
+        assertTrue(staged(candidate, candidate.copy(nativePlaybackToken = "other")).isEmpty())
+        state = frame.copy(audioTracks = listOf(track.copy(lang = "fra")))
+        assertTrue(staged(candidate).isEmpty())
+        state = frame.copy(seekLoad = 3L)
+        assertTrue(staged(candidate).isEmpty())
+        state = null
+        assertTrue(staged(candidate).isEmpty())
+        state = frame
+        assertTrue(live(video))
+        receipt.detach()
+        assertTrue(staged(candidate).isEmpty())
     }
 
     @Test fun decoderEvidenceIsBoundToTheExactPlayedMount() {

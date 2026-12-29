@@ -25,7 +25,7 @@ class NextEpisodePreloadHostTest {
         }
         val gate = vm.substringAfter("fun canPrepareNextEpisode(").substringBefore("fun preloadNextVideo(")
         assertTrue("partyAcceptedSource(playing)" in gate)
-        assertTrue("automaticChoiceForAdvance(episodeId)" in gate)
+        assertTrue("preparationChoice(episodeId)" in gate)
     }
 
     @Test fun readinessSignalsPassTheSameLiveOwnershipChecksWithoutWritingHistory() {
@@ -58,6 +58,27 @@ class NextEpisodePreloadHostTest {
         assertTrue("canRequest" in warm && "playbackOnline()" in warm.substringAfter("canRequest").substringBefore("})"))
         assertTrue("playbackOnline()" in warm.substringAfter("suspend fun warmNextEpisode(")
             .substringBefore("repo.openSourcePreparation("))
+    }
+
+    @Test fun decoderEvidenceCanStageAnUnlabelledDirectFileWithoutBecomingAStandingPermission() {
+        val player = base.resolve("player/PlayerScreen.kt").readText()
+        assertTrue("presented decoder receipt", "episodeAudio?.let { it::acceptsCurrent }" in player)
+        assertTrue("dispose the engine reference", "episodeAudio?.detach()" in player)
+        for (path in listOf("ui/VortXApp.kt", "ui/tv/TvApp.kt")) {
+            assertTrue(path, "confirmPresentedSource(video, progressOwner, confirmedEnglish)" in base.resolve(path).readText())
+        }
+        val gate = vm.substringAfter("fun preparationChoice(").substringBefore("fun canPrepareNextEpisode(")
+        for (guard in listOf("automaticChoiceForAdvance(", "confirmedEnglish", "episodeAdvance", "progressOwner", "isKids"))
+            assertTrue(guard, guard in gate)
+        val warm = vm.substringAfter("suspend fun warmNextEpisode(").substringBefore("private fun recordPreparedPick(")
+        assertTrue("exact successor", "preparationChoice(target.id)" in warm)
+        assertTrue("complete publication", "requireComplete = selection.proof.observedOnly" in warm)
+        assertTrue("never persist an inferred audio choice", "if (!selection.proof.observedOnly) recordPreparedPick(" in warm)
+        val claim = vm.substringAfter("private fun preparedEpisodeResolution(").substringBefore("install = {")
+        assertTrue("handoff must recheck admission", "selection?.acceptsPrepared(prepared)" in claim)
+        val media = vm.substringAfter("fun preloadNextVideo(").substringBefore("fun hasPreparedNextEpisode(")
+        assertTrue("speculative reads need a live decoder", "receipt?.invoke(playing) != false" in media)
+        assertTrue("native owner must match the decoder", "preparation.owner != selection.mount.owner" in warm)
     }
 
     @Test fun selectionValidityIncludesDeepSleep() {

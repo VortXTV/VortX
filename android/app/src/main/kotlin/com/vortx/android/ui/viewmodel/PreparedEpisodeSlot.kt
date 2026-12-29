@@ -77,6 +77,7 @@ internal class PreparedEpisode(
     playable: Playable,
     val preparation: SourcePreparation,
     private val remaining: ReceiveChannel<StreamLoadUpdate>? = null,
+    val completePublication: String? = null,
 ) : AutoCloseable {
     val hasPendingSources get() = remaining != null
     fun stopBackgroundSources() { remaining?.cancel() }
@@ -324,6 +325,7 @@ internal class PreparedEpisodeSlot<C : Any>(
         admitResolved: (Playable) -> Boolean = { true },
         alternates: (List<StreamGroup>) -> List<StreamSource> = { emptyList() },
         advance: Advance? = null,
+        requireComplete: Boolean = false,
     ): Boolean {
         var remaining: ReceiveChannel<StreamLoadUpdate>? = null
         var produced: PreparedEpisode? = null
@@ -333,7 +335,15 @@ internal class PreparedEpisodeSlot<C : Any>(
                 if (!accepts(ticket) || !preparation.isCurrent()) return@withTimeoutOrNull false
                 val selected = withTimeoutOrNull(selectionTimeoutMs.coerceIn(0L, timeoutMs)) {
                     val updates = preparation.updates()
-                    if (advance == null) updates.firstOrNull { it.selectionReady }
+                    if (requireComplete) {
+                        // Decoder evidence cannot disambiguate two candidate files. Do not let
+                        // an early provider row win before every source has settled.
+                        updates.firstOrNull { it.terminal }?.takeIf {
+                            it.selectionReady && !it.selectionOnly && !it.timedOut && it.loaded == it.total &&
+                                it.sourcePublicationId != null && it.sourcePublicationId == preparation.sourcePublicationId &&
+                                it.groups == preparation.groups
+                        }
+                    } else if (advance == null) updates.firstOrNull { it.selectionReady }
                     else {
                         // Each receipt is a complete snapshot. Keep only the latest during host handoff.
                         val replies = updates.buffer(Channel.CONFLATED).produceIn(advance.scope)
@@ -355,7 +365,8 @@ internal class PreparedEpisodeSlot<C : Any>(
                     else preparation.resolve(candidate)
                 } ?: return@withTimeoutOrNull false
                 val playable = resolved.getOrNull() ?: return@withTimeoutOrNull false
-                val value = PreparedEpisode(episodeId, source, playable, preparation, remaining).also { produced = it }
+                val value = PreparedEpisode(episodeId, source, playable, preparation, remaining,
+                    selected.sourcePublicationId.takeIf { requireComplete }).also { produced = it }
                 currentCoroutineContext().ensureActive()
                 if (!accepts(ticket) || !preparation.isCurrent() || !admitResolved(playable)) return@withTimeoutOrNull false
                 if (playable.isTorrent && !warmTorrent(playable)) return@withTimeoutOrNull false

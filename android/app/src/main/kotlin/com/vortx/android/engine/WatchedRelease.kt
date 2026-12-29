@@ -1,5 +1,6 @@
 package com.vortx.android.engine
 
+import com.vortx.android.data.ContinueWatchingOwner
 import com.vortx.android.debrid.DebridFileSelection
 import com.vortx.android.debrid.DebridResolver
 import com.vortx.android.debrid.ProviderRenewal
@@ -56,6 +57,18 @@ internal fun automaticSuccessor(videos: List<Episode>, from: String, nowMs: Long
     }
 }
 
+/** An inferred release has no authority to substitute a different file, episode or viewer at resolution. */
+internal fun Playable.matchesDirectEpisode(source: StreamSource, next: Episode, detail: MetaDetail,
+                                          owner: ContinueWatchingOwner): Boolean {
+    val context = playbackContext ?: return false
+    return !isTrailer && !isLive && !isTorrent && privateSession == null && providerIsCurrent() &&
+        url == source.url && transportUrl == null && !viaStreamingServer &&
+        providerRenewal == null && audioUrl == null && context.videoId == next.id && context.contentId == detail.id &&
+        context.type == detail.type.id && context.season == next.season && context.episode == next.episode &&
+        context.owner.profileId == owner.profileId && context.owner.usesEngineHistory == owner.usesEngineHistory &&
+        context.nativeSessionRevision == owner.revision
+}
+
 internal data class AutomaticAccess(
     val profile: Any,
     val audioRevision: Long,
@@ -106,7 +119,14 @@ private val englishTag = Regex("""(?i)eng?(?:[-_][a-z]{2}|[-_][0-9]{3})?""")
 /** One outgoing engine load. At natural EOF a decoder may clear its metadata before
  * announcing the end. An empty terminal snapshot alone can never establish a language. */
 internal class EpisodeAudioReceipt(private val video: Playable) {
-    private var confirmed: Pair<Long, Int>? = null
+    @Volatile private var confirmed: Pair<Long, Int>? = null
+    @Volatile private var current: (() -> PlayerState?)? = null
+
+    // A preparation can outlive the progress tick. It receives this live check, not a
+    // snapshot of a track, and loses access as soon as its decoder leaves composition.
+    fun attach(read: () -> PlayerState?) { current = read }
+    fun detach() { current = null; clear() }
+    fun acceptsCurrent(mounted: Playable) = current?.invoke()?.let { accepts(mounted, it) } == true
 
     private fun PlayerState.retainsTrack(id: Int): Boolean {
         if (audioTracks.isEmpty()) return true
@@ -145,7 +165,7 @@ internal class WatchedRelease private constructor(
     private val renewal: ProviderRenewal?,
     private val floor: Int,
     private val watchedFile: StreamRanking.EpisodeFile,
-    private val observedOnly: Boolean,
+    val observedOnly: Boolean,
     private val playedUrl: String,
 ) {
     private enum class Tier { DIRECT, CACHED, PEER, OWNED }

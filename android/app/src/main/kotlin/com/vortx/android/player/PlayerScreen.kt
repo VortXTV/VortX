@@ -296,7 +296,7 @@ fun PlayerScreen(
     episodeEnd: EpisodeEndSession? = null,
     onEpisodeHandoffQueued: (sequence: Long) -> Unit = {},
     onAudioIntentChanged: (PlaybackAudioIntent) -> Unit = {},
-    onSourcePresented: (Playable, String) -> Unit = { _, _ -> },
+    onSourcePresented: (Playable, String, ((Playable) -> Boolean)?) -> Unit = { _, _, _ -> },
     onBingeDimensions: (Playable, Int, Int) -> Unit = { _, _, _ -> },
     automaticSwitches: (List<StreamSource>) -> List<StreamSource> = { emptyList() },
     onEpisodeSources: (String) -> Unit = {},
@@ -3804,6 +3804,17 @@ fun PlayerScreen(
         return true
     }
 
+    DisposableEffect(episodeAudio) {
+        episodeAudio?.attach {
+            if (playerExitRequested || partyFollower() || engineHolder.get() !== engine ||
+                sourceSwitchState.playable !== currentPlayable || originalPlaybackOwner?.isActive != true ||
+                !sourceSwitchCoordinator.ownsOuterSession(outerPlaybackSessionId) ||
+                castManager.state.value.let { it.isConnected && it.owner == castOwner }) null
+            else engine.state.value
+        }
+        onDispose { episodeAudio?.detach() }
+    }
+
     if (currentPlayable.privateSession == null && !isLocalSession && !currentPlayable.isTrailer && !currentPlayable.isLive &&
         currentPlayable.mountIdentity != null &&
         !awaitingQuality && !partyFollower() && playerState.hasPlaybackReceipt() && evidenceActive() &&
@@ -3820,7 +3831,7 @@ fun PlayerScreen(
                     !admission.canRemember(engine, state.audioTracks, trackSelectionPhases.audio)
                 ) return@withCurrentSubtitleOwnerState false
                 episodeAudio?.observe(state)
-                currentOnSourcePresented(currentPlayable, castOwner)
+                currentOnSourcePresented(currentPlayable, castOwner, episodeAudio?.let { it::acceptsCurrent })
                 true
             }
         }

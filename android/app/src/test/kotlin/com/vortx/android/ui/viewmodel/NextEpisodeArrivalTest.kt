@@ -48,6 +48,33 @@ class NextEpisodeArrivalTest {
 
     private fun exact(update: StreamLoadUpdate) = update.readyForAdvance(target, installation, ::choose)
 
+    @Test fun decodedLanguageOnlyAllowsOneCompleteOwnPublication() = runTest {
+        val final = partial.copy(terminal = true, loaded = 4, selectionReady = true)
+        for (reply in listOf(final, final.copy(loaded = 3), final.copy(timedOut = true), final.copy(selectionReady = false),
+            final.copy(sourcePublicationId = null), final.copy(sourcePublicationId = "foreign"),
+            final.copy(groups = emptyList()), final.copy(selectionOnly = true))) {
+            val preparation = Preparation {
+                emit(partial.copy(selectionReady = true))
+                delay(120)
+                emit(reply)
+            }
+            val slot = PreparedEpisodeSlot<Int>({ it == 1 })
+            val preparing = async {
+                slot.prepare(slot.begin(1), target.id, preparation, ::choose,
+                    advance = PreparedEpisodeSlot.Advance(this@runTest, ::exact), requireComplete = true)
+            }
+            advanceTimeBy(119)
+            assertEquals(0, preparation.resolves)
+            assertFalse(preparing.isCompleted)
+            val accepted = reply == final
+            assertEquals(accepted, preparing.await())
+            assertEquals(if (accepted) 1 else 0, preparation.resolves)
+            assertEquals(if (accepted) "batch" else null, slot.peek(target.id)?.completePublication)
+            slot.invalidate()
+            assertEquals(1, preparation.closes)
+        }
+    }
+
     @Test fun coldNextDoesNotBlockBehindAnotherInstallation() = runTest {
         val token = SourceRequestFence("viewer").begin("viewer", target.id)
         val state = MutableStateFlow(EpisodeSourceSettlement(token))
