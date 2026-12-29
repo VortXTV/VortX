@@ -453,22 +453,15 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   const tip = $("pl-tip")!;
   const tipLabel = $("pl-tip-label")!;
   const frameOwner = !ctx.privatePlayback && (ctx.canPreviewFrame || ctx.canSaveFrame) ? viewerLocal("saved-moments") : null;
-  const previewAllowed = (start: number, end: number, hosted: boolean) => {
-    if (ctx.canPreviewRange?.(start, end) === false || (ctx.scene && !scenes?.mayPreview(start, end)) ||
-        skipSegments.some(s => (s.kind === "credits" || s.kind === "preview") && s.start < end && start < s.end)) return false;
-    if (!hosted || !getSettings("episode-preview").spoilerSafe) return true;
-    // A hosted tile can depict any frame in its interval. In spoiler-safe mode
-    // only the mounted video's own played ranges can establish that it was seen.
-    for (let i = 0; i < (video.played?.length ?? 0); i++) {
-      if (video.played.start(i) <= start && video.played.end(i) >= end) return true;
-    }
-    return false;
-  };
+  // Deliberate seeking may preview unseen time. Chapter and personal scene protections still cover the entire tile.
+  const previewAllowed = (start: number, end: number) => ctx.canPreviewRange?.(start, end) !== false &&
+    (!ctx.scene || !!scenes?.mayPreview(start, end)) &&
+    !skipSegments.some(s => (s.kind === "credits" || s.kind === "preview") && s.start < end && start < s.end);
   const frames = preferences && frameOwner && ctx.momentSource && ctx.canPreviewFrame && !ctx.live
     ? scrubFrames(video, $<HTMLCanvasElement>("pl-frame")!, {
       ...ctx.momentSource, current: () => frameOwner.current() && preferences.current() &&
         !!ctx.momentSource?.current() && !!ctx.canPreviewFrame?.(),
-    }, !choices?.has("frames"), { ...preferences.previews, allow: previewAllowed,
+    }, !choices?.has("frames"), { ...preferences.previews, viewer: frameOwner, allow: previewAllowed,
       delay: document.documentElement.classList.contains("tv") && preferences.previews.delay > 500 ? 500 : preferences.previews.delay })
     : undefined;
   const seekStatus = $("pl-seek-status")!;

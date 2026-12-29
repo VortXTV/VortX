@@ -2429,7 +2429,7 @@ test("nearby capture buckets cannot spend two draws across one split second", ()
   });
 });
 
-test("spoiler-safe server previews require played time and a changed disclosure cancels the read", async () => {
+test("a deliberate seek requests unseen thumbnails even with episode spoilers hidden, and respects withdrawal", async () => {
   const { previewEditor, previewTarget } = await import("./hostedPreview.ts");
   const src = "https://media.invalid/film.mp4";
   const target = previewTarget({ id: "tt1234567", type: "movie" }, undefined,
@@ -2451,9 +2451,6 @@ test("spoiler-safe server previews require played time and a changed disclosure 
     const seek = ui.host.querySelector("#pl-seek");
     seek.getBoundingClientRect = () => ({ left: 0, width: 3000 });
     ui.pointer("pointermove", { target: seek, clientX: 600 });
-    for (let i = 0; i < 8; i++) await turn();
-    assert.equal(calls.length, 0, "unseen time is never requested");
-    ui.pointer("pointermove", { target: seek, clientX: 150 });
     const deadline = performance.now() + 1000;
     while (!calls.length && performance.now() < deadline) await turn();
     assert.equal(calls.length, 1);
