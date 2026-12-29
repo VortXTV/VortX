@@ -32,6 +32,7 @@ globalThis.__TAURI__ = {
 globalThis.location = { origin: "https://web.vortx.tv" };
 const desktop = await import("./desktop.ts");
 const { hasArchive } = await import("./archiveSource.ts");
+const { isUsenetDirect } = await import("./usenetReleaseMemory.ts");
 const HASH = "0123456789abcdef0123456789abcdef01234567";
 
 function deferred(value = undefined) {
@@ -91,6 +92,7 @@ function httpSourcePlayer(played) {
     titleTracks: () => undefined,
     liveLocks: () => ({ restricted: false }),
     hasArchive,
+    isUsenetDirect,
     isPlayerOpen: () => false,
     playNative: (...args) => played.push(args),
     detailActionToken: 0,
