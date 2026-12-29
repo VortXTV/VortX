@@ -66,6 +66,7 @@ CURRENT_PACKAGES = AETHER_7_85
 BETA3_REF = "refs/tags/v0.5.8-beta.3"
 BETA4_REF = "refs/tags/v0.5.8-beta.4"
 BETA3_RECOVERY = BETA3_REF + "-candidate.1"
+BETA4_RECOVERY = BETA4_REF + "-candidate.1"
 PACKAGES_BY_REF = {
     "refs/tags/v0.5.6-beta.12-candidate.3": AETHER_7_53,
     "refs/tags/v0.5.6-beta.13-candidate.1": AETHER_7_53,
@@ -85,6 +86,7 @@ PACKAGES_BY_REF = {
     "refs/tags/v0.5.8-beta.2-candidate.6": AETHER_7_82,
     BETA3_REF: AETHER_7_82,
     BETA4_REF: AETHER_7_85,
+    BETA4_RECOVERY: AETHER_7_85,
     BETA3_RECOVERY: AETHER_7_82,
 }
 # A release, beta or candidate tag. Operational tags (v0.5.7-ops-*, v0.5.5-publication.1) do not match.
@@ -157,7 +159,8 @@ def checked_release_tag(ref):
     # Each incremental beta builds from its own tag. Later verification steps may omit the dispatch input.
     tag = os.environ.get("RELEASE_TAG", "")
     supplied = "refs/tags/" + tag
-    require(not tag or BETA3_RECOVERY not in (ref, supplied), "Apple recovery is artifact-only")
+    require(not tag or not {BETA3_RECOVERY, BETA4_RECOVERY}.intersection((ref, supplied)),
+            "Apple recovery is artifact-only")
     if tag and BETA4_REF in (ref, supplied):
         require(ref == supplied, "Beta 4 release tag does not match the build ref")
     if tag and BETA3_REF in (ref, supplied):
@@ -172,10 +175,18 @@ def identity():
     checked_release_tag(ref)
     run_id = os.environ["GITHUB_RUN_ID"]
     attempt = os.environ["GITHUB_RUN_ATTEMPT"]
+    if ref == BETA4_RECOVERY:
+        require(source == "8fec36174af2c0133f30f8406bd576f5f1dd600f" and
+                re.fullmatch(r"[0-9a-f]{40}", workflow) and workflow == os.environ.get("APPLE_313_WORKFLOW") and
+                run("git", "rev-parse", workflow + "^") == "673dd25e6150bdd868d309d2d33812f2698a4176" and
+                run("git", "rev-parse", workflow + ":scripts/verify-protected-apple-aether.py") ==
+                run("git", "hash-object", Path(__file__).resolve()), "unapproved Apple 313 recovery verifier")
+    else:
+        require(source == workflow, "Aether evidence requires the exact candidate workflow and checkout")
     require(os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch" and
             os.environ["GITHUB_REPOSITORY"] == "VortXTV/VortX" and
             ref in PACKAGES_BY_REF and
-            re.fullmatch(r"[0-9a-f]{40}", source) and source == workflow == run("git", "rev-parse", "HEAD") and
+            re.fullmatch(r"[0-9a-f]{40}", source) and source == run("git", "rev-parse", "HEAD") and
             all(re.fullmatch(r"[1-9][0-9]*", value) for value in (run_id, attempt)),
             "Aether evidence requires the exact candidate workflow and checkout")
     return {"schemaVersion": 1, "sourceCommit": source, "workflowCommit": workflow,

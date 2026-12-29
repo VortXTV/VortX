@@ -895,9 +895,14 @@ def protected_gate_zip(name, names, run_id, repo_id, tag, source, step, log, wor
     return contents, {"artifactId": artifact_id, "artifactSha256": artifact["digest"][7:]}
 
 
-def protected_apple_gate(contents, pointer, tag, source):
+def protected_apple_gate(contents, pointer, tag, source, *, workflow=None):
+    if workflow is not None:
+        require(tag == NATIVE_058_BETA4_TAG and source == "8fec36174af2c0133f30f8406bd576f5f1dd600f" and
+                sha(workflow, 40) != source and
+                (Path(__file__).with_name("apple-313-recovery.commit")).read_bytes() == (workflow + "\n").encode(),
+                "wrong protected Apple 313 workflow pin")
     gate, outcome, eligibility = (json.loads(contents[name]) for name in ("gate.json", "workflow-step.json", "eligibility.json"))
-    identity = {"schemaVersion": 1, "sourceCommit": source, "workflowCommit": source,
+    identity = {"schemaVersion": 1, "sourceCommit": source, "workflowCommit": workflow or source,
                 "runID": str(pointer["runId"]), "attempt": str(pointer["attempt"])}
     require(canonical(outcome) == canonical({**identity, "stepOutcome": "success"}), "Apple protected gate outcome differs")
     require(all(gate.get(key) == value for key, value in identity.items()) and

@@ -448,6 +448,84 @@ class AppleRecovery(unittest.TestCase):
                     verify.recovery_source(sha)
 
 
+def apple_313():
+    return {**plan(), "tag": LATEST, "build": "313", "release_id": assets.APPLE_313_ID,
+            "source": assets.APPLE_313_SOURCE, "workflow_source": SOURCE, "workflow_id": 293211344}
+
+
+class Apple313(unittest.TestCase):
+    def test_only_the_approved_workflow_building_the_original_source(self):
+        p = apple_313()
+        repo = dict(REPO, id=1261501126)
+        hosted = run("apple", head_branch=assets.APPLE_313_TAG, actor={"id": 50227842},
+                     display_title=f"VortX prerelease {p['release_id']}", repository=repo,
+                     head_repository=repo, workflow_id=p["workflow_id"])
+        assets.validate_plan(p)
+        with self.assertRaises(ValueError):
+            assets.validate_run(hosted, p)
+        original = dict(hosted)
+        hosted["triggering_actor"] = {"id": 50227842}
+        with patch.object(assets, "api", return_value=hosted):
+            assets.validate_run(original, p, event=True)
+        with patch.object(assets, "api", return_value=dict(hosted, run_attempt=6)), self.assertRaises(ValueError):
+            assets.validate_run(original, p, event=True)
+        assets.validate_run(hosted, p)
+        self.assertEqual(assets.release_source(p), assets.APPLE_313_SOURCE)
+        self.assertEqual(verify.direct.build_tag(assets.build_tag(p), "apple"), hosted["head_branch"])
+        for changes in (dict(tag=TAG), dict(release_id=RID), dict(lane="android"), dict(source=SOURCE),
+                        dict(workflow_source=p["source"]), dict(build="307"), dict(workflow_id=13),
+                        dict(recovery=assets.RECOVERY)):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                assets.validate_plan({**p, **changes})
+        for changes in (dict(head_branch=LATEST), dict(head_sha=p["source"]), dict(run_attempt=5),
+                        dict(actor={"id": 1}), dict(triggering_actor={"id": 2}), dict(conclusion="failure")):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                assets.validate_run({**hosted, **changes}, p)
+        job = {"run_id": p["run"], "run_attempt": p["attempt"], "head_sha": SOURCE, "status": "completed",
+               "name": verify.direct.LANES["apple"][1], "conclusion": "success", "steps": hosted_steps("apple")}
+        with self.assertRaises(ValueError):
+            verify.job_steps([job], p)
+        job["steps"].append(dict(job["steps"][0], name=verify.CHECKOUT_313))
+        verify.job_steps([job], p)
+        with self.assertRaises(ValueError):
+            verify.job_steps([dict(job, head_sha=p["source"])], p)
+
+    def test_pin_original_android_inventory_and_visible_disclosure_are_required(self):
+        p = apple_313()
+        android = sorted([*assets.packages(LATEST, "android").values(), *assets.metadata("android")])
+        inventory = [[name, i, 5, "sha256:" + "b"*64] for i, name in enumerate(android, 10)]
+        digest = hashlib.sha256(json.dumps(inventory, separators=(",", ":")).encode()).hexdigest()
+        items = [dict(name=k, id=i, size=n, digest=h, state="uploaded") for k, i, n, h in inventory]
+        note = "\n".join((assets.MARKER, "<!-- vortx-build: 313 -->", assets.APPLE_313_TAG,
+                          SOURCE, assets.APPLE_313_FIXTURE))
+        row = release(id=p["release_id"], target_commitish=p["source"], tag_name=LATEST, draft=True,
+                      published_at=None, assets=items, body=note)
+        ref = "git/ref/tags/" + assets.APPLE_313_TAG
+        pin = "contents/" + assets.APPLE_313_PIN + "?ref=main"
+        data = {"git/ref/tags/" + LATEST: {"object": {"type": "commit", "sha": p["source"]}},
+                ref: {"object": {"type": "commit", "sha": SOURCE}},
+                pin: {"content": verify.base64.b64encode((SOURCE + "\n").encode())},
+                "releases/" + str(p["release_id"]): row}
+        with patch.object(assets, "api", side_effect=data.__getitem__), patch.object(assets, "ANDROID_313_INVENTORY", digest):
+            assets.checked_release(p)
+            for obj, change in [(row, dict(body=note.replace(SOURCE, ""))), (items[0], dict(id=7)),
+                                (items[1], dict(digest="sha256:" + "c"*64)), (row, dict(assets=items[1:])),
+                                (data[ref]["object"], dict(sha=p["source"])), (data[pin], dict(content=""))]:
+                with self.subTest(change=change), patch.dict(obj, change), self.assertRaises(ValueError):
+                    assets.checked_release(p)
+
+    def test_completion_rejects_missing_or_swapped_provenance(self):
+        text = (ROOT / ".github/workflows/prerelease-assets.yml").read_text()
+        validator = text.split("\n  validate-output:\n")[1].split("\n  attach:\n")[0]
+        command = textwrap.dedent(validator.split("        run: |\n")[1])
+        p = apple_313()
+        env = dict(os.environ, TAG=LATEST, RUN_TAG=assets.APPLE_313_TAG, RUN_SHA=SOURCE, PLAN=json.dumps(p))
+        for changes in ({}, dict(RUN_TAG=LATEST), dict(RUN_SHA=p["source"]), dict(PLAN=""),
+                        dict(PLAN=json.dumps(dict(p, source=SOURCE))), dict(PLAN=json.dumps(dict(p, lane="android")))):
+            result = subprocess.run(["bash", "-euc", command], capture_output=True, env={**env, **changes})
+            self.assertEqual(result.returncode == 0, not changes, result.stderr)
+
+
 class Workflow(unittest.TestCase):
     def test_completion_does_not_run_untrusted_code_or_modify_release_state(self):
         text = (ROOT / ".github/workflows/prerelease-assets.yml").read_text()
@@ -547,7 +625,7 @@ class Workflow(unittest.TestCase):
 
         record = script("Record artifact-only dispatch inputs for hosted beta verification")
         admit = script("Resolve pinned Apple Aether release packages")
-        admit = admit[admit.index('if [ "$GITHUB_REF" != refs/tags/v0.5.7 ];'):admit.index('test "$BUILD_SOURCE_SHA"')]
+        admit = admit[admit.index('if [ "$GITHUB_REF" != refs/tags/v0.5.7 ];'):admit.index('PACKAGES="$(mktemp')]
         with tempfile.TemporaryDirectory() as temp:
             directory = Path(temp)
             (directory / "out").mkdir()
@@ -599,6 +677,31 @@ class Attach(unittest.TestCase):
              patch.object(assets, "upload", side_effect=options.get("upload", self.upload)), \
              patch.object(assets, "readback", side_effect=options.get("readback", self.readback)):
             assets.attach(payload, directory)
+
+    def test_313_public_proof_describes_the_checkout_and_retains_the_real_run(self):
+        p = apple_313()
+        _, directory = self.stage("apple")
+
+        def state(payload):
+            self.assertEqual(payload, p)
+            return {**self.state(payload), "id": p["release_id"], "target_commitish": p["source"],
+                    "tag_name": LATEST, "published_at": None, "draft": True,
+                    "body": assets.MARKER + "\n<!-- vortx-build: 313 -->"}
+
+        def upload(rid, file):
+            self.assertEqual(rid, p["release_id"])
+            self.assertNotIn(file.name, self.remote)
+            self.remote[file.name] = file.read_bytes()
+
+        with patch.object(assets, "draft_readback", side_effect=lambda a, f: self.assertEqual(
+                self.remote[a["name"]], f.read_bytes())):
+            self.attach(p, directory, current=state, upload=upload)
+        published = json.loads(self.remote[assets.metadata("apple")[1]])
+        assets.validate_plan(published)
+        self.assertEqual(set(published), set(plan()))
+        self.assertEqual({**published, "workflow_source": SOURCE}, p)
+        self.assertEqual(published["source"], assets.APPLE_313_SOURCE)
+        self.assertEqual(len(self.remote), 6)
 
     def test_draft_requires_authenticated_reads_before_publication_and_cannot_be_replaced(self):
         def staged(payload):

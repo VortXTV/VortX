@@ -5,6 +5,7 @@ and verifies its digest. Never import code from a build or extract a whole ZIP.
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -29,6 +30,16 @@ RECOVERY = {"build_tag": "v0.5.8-beta.3-candidate.1",
             "release_source": "c550fdd7d50e34af0a321f8a19836a587ea590f2",
             "test_source": "680eb6904eb9395dddc0b795211d02d250b54a28"}
 ANDROID_INVENTORY = "5c2b7c54990ea20cb0645976ede79860863eacafd7b7a5dd53450bbf9eb3eadd"
+
+
+# This recovery uses the immutable release checkout. The separate Actions revision
+# supplies the reviewed backup test recipe and its verification tooling only.
+APPLE_313_TAG = STAGED_TAG + "-candidate.1"
+APPLE_313_ID = 501621267
+APPLE_313_SOURCE = "8fec36174af2c0133f30f8406bd576f5f1dd600f"
+APPLE_313_FIXTURE = "6c42219c291012f5cdfc24ea07d811fbdbf5237f6a26da71e7b2aa64c2eaace8"
+APPLE_313_PIN = "scripts/apple-313-recovery.commit"
+ANDROID_313_INVENTORY = "7d43543181891f05f026829d21b0e94ec13b95fda1cab93a21e6eb09c1f37ebf"
 
 
 def require(condition, reason):
@@ -96,7 +107,28 @@ def validate_release(row, rid, tag, source, *, staging=False):
             "unexpected, duplicate or unfinished asset on prerelease")
 
 
+def workflow_source(plan):
+    if "workflow_source" not in plan:
+        return plan["source"]
+    require(plan["tag"] == STAGED_TAG and plan["source"] == APPLE_313_SOURCE and
+            plan["release_id"] == APPLE_313_ID and plan["lane"] == "apple" and "recovery" not in plan and
+            re.fullmatch("[0-9a-f]{40}", plan["workflow_source"]) and plan["workflow_source"] != plan["source"],
+            "unexpected Apple 313 recovery identity")
+    return plan["workflow_source"]
+
+
+def check_313_workflow(plan):
+    workflow = workflow_source(plan)
+    ref = api("git/ref/tags/" + APPLE_313_TAG)["object"]
+    pin = base64.b64decode(api(f"contents/{APPLE_313_PIN}?ref=main")["content"])
+    require(ref["type"] == "commit" and ref["sha"] == workflow and pin == (workflow + "\n").encode(),
+            "Apple 313 workflow differs from the approved tag or pin")
+
+
 def build_tag(plan):
+    if "workflow_source" in plan:
+        workflow_source(plan)
+        return APPLE_313_TAG
     if "recovery" not in plan:
         return plan["tag"]
     require(plan["recovery"] == RECOVERY and plan["tag"] == RECOVERY_RELEASE and
@@ -112,6 +144,14 @@ def release_source(plan):
 
 def checked_release(plan):
     row = release(plan["release_id"], plan["tag"], release_source(plan), staging=plan["tag"] == STAGED_TAG)
+    if "workflow_source" in plan:
+        check_313_workflow(plan)
+        android = {*packages(STAGED_TAG, "android").values(), *metadata("android")}
+        items = sorted([a["name"], a["id"], a["size"], a["digest"]] for a in row["assets"] if a["name"] in android)
+        require(hashlib.sha256(json.dumps(items, separators=(",", ":")).encode()).hexdigest() == ANDROID_313_INVENTORY,
+                "original signed Android 313 inventory changed")
+        require(plan["build"] == "313" and all(value in row["body"] for value in
+                (APPLE_313_TAG, workflow_source(plan), APPLE_313_FIXTURE)), "missing Apple 313 recovery disclosure")
     if "recovery" in plan:
         ref = api("git/ref/tags/" + build_tag(plan))["object"]
         require(ref["type"] == "commit" and ref["sha"] == plan["source"], "Apple recovery tag moved")
@@ -124,15 +164,24 @@ def checked_release(plan):
     return row
 
 
-def validate_run(run, plan):
+def validate_run(run, plan, *, event=False):
     repo, head = run["repository"], run["head_repository"]
+    if "workflow_source" in plan:
+        # The webhook may omit the rerun actor. Require an authenticated live
+        # record for the same attempt, never infer it from the initial actor.
+        if event and "triggering_actor" not in run:
+            validate_run(api(f"actions/runs/{positive(plan['run'])}"), plan)
+        else:
+            require((run.get("triggering_actor") or {}).get("id") == 50227842, "unexpected Apple 313 rerun actor")
+        require(repo["id"] == 1261501126 and plan["workflow_id"] == 293211344 and run["actor"]["id"] == 50227842,
+                "unexpected Apple 313 repository, workflow or actor")
     if "recovery" in plan:
         require(repo["id"] == 1261501126 and plan["workflow_id"] == 293211344,
                 "unexpected recovery repository or workflow")
     require(repo["full_name"] == head["full_name"] == REPO and positive(repo["id"]) == positive(head["id"]) and
             run["id"] == plan["run"] and run["run_attempt"] == plan["attempt"] and
             run["workflow_id"] == plan["workflow_id"] and run["path"] == WORKFLOWS[plan["lane"]] and
-            run["head_branch"] == build_tag(plan) and run["head_sha"] == plan["source"] and
+            run["head_branch"] == build_tag(plan) and run["head_sha"] == workflow_source(plan) and
             run["display_title"] == f"VortX prerelease {plan['release_id']}" and
             run["event"] == "workflow_dispatch" and run["status"] == "completed" and run["conclusion"] == "success",
             "expected the same successful, opted-in hosted workflow dispatch and attempt")
@@ -141,6 +190,10 @@ def validate_run(run, plan):
 def validate_plan(plan):
     keys = {"tag", "source", "release_id", "lane", "build", "run", "attempt", "workflow_id",
             "artifact", "archive_sha256", "archive_size", "files"}
+    if "workflow_source" in plan:
+        workflow_source(plan)
+        require(plan["build"] == "313" and plan["workflow_id"] == 293211344, "wrong Apple 313 plan")
+        keys.add("workflow_source")
     if "recovery" in plan:
         build_tag(plan)
         require(plan["build"] == "307" and plan["workflow_id"] == 293211344, "unexpected recovery build or workflow")
@@ -286,7 +339,12 @@ def attach(plan, directory):
     files[checksums] = directory / checksums
     files[checksums].write_text("".join(f"{plan['files'][key]['sha256']}  {roster[key]}\n" for key in sorted(roster)))
     files[proof] = directory / proof
-    files[proof].write_text(json.dumps(plan, sort_keys=True, indent=2) + "\n")
+    # The tagged publication verifier expects the original build-input schema.
+    # source is the actual checkout, run/attempt identify the hosted workflow.
+    # Keep the additional workflow pin in the approval and the release notes.
+    public_plan = {key: value for key, value in plan.items() if key != "workflow_source"}
+    validate_plan(public_plan)
+    files[proof].write_text(json.dumps(public_plan, sort_keys=True, indent=2) + "\n")
     expected = {name: (file.stat().st_size, "sha256:" + digest(file)) for name, file in files.items()}
 
     def inventory():
@@ -322,7 +380,7 @@ if __name__ == "__main__":
     validate_plan(plan)
     require(os.environ["GITHUB_REPOSITORY"] == REPO and os.environ["GITHUB_EVENT_NAME"] == "workflow_run" and
             os.environ["GITHUB_REF"] == "refs/heads/main", "release writer requires the default branch")
-    validate_run(json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes())["workflow_run"], plan)
+    validate_run(json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes())["workflow_run"], plan, event=True)
     current(plan)
     with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as work:
         extract(plan, Path(work))

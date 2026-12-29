@@ -127,13 +127,55 @@ def recovery_source(source):
     require(pin == (source + "\n").encode(), "unregistered Apple recovery commit")
 
 
+CLOCK_COMMIT = "673dd25e6150bdd868d309d2d33812f2698a4176"
+CLOCK_RECIPE = "test/account-backup-repair-inputs.cjs"
+CHECKOUT_313 = "Check out the original Apple 313 source for the reviewed test rerun"
+CONTROLS_313 = {
+    ".github/workflows/release-tvos.yml", ".github/workflows/prerelease-assets.yml",
+    ".github/workflows/attach-apple-307.yml", "scripts/prerelease_assets.py",
+    "scripts/verify_prerelease_build.py", "scripts/verify-protected-apple-aether.py",
+    "scripts/verify-ci-direct-beta.py", "scripts/tests/test_protected_apple_aether.py",
+    "scripts/tests/test_prerelease_assets.py",
+}
+
+
+def control_313(plan):
+    # The tag workflow fetches exactly three generations. Verify both single-parent
+    # commits, including the entire diff, before using any of its build controls.
+    workflow, source = assets.workflow_source(plan), plan["source"]
+    assets.check_313_workflow(plan)
+    require(aether.PACKAGES_BY_REF.get("refs/tags/" + assets.APPLE_313_TAG) == aether.AETHER_7_85,
+            "unreviewed Apple 313 workflow package map")
+    for parent, child, paths in ((source, CLOCK_COMMIT, {CLOCK_RECIPE}), (CLOCK_COMMIT, workflow, CONTROLS_313)):
+        require(git("rev-list", "-1", "--parents", child).split() == [child.encode(), parent.encode()] and
+                set(git("diff", "--name-only", "--no-renames", "-z", parent, child).decode().split("\0")) == paths | {""},
+                "unexpected Apple 313 test or workflow diff")
+        entries = git("ls-tree", "-r", "-z", child, "--", *sorted(paths)).split(b"\0")[:-1]
+        require(len(entries) == len(paths) and all(row.startswith(b"100644 blob ") for row in entries),
+                "unexpected Apple 313 control mode")
+    require(hashlib.sha256(git("show", workflow + ":" + CLOCK_RECIPE)).hexdigest() == assets.APPLE_313_FIXTURE,
+            "wrong Apple 313 backup fixture")
+    if os.environ["GITHUB_EVENT_NAME"] == "workflow_run":
+        require((ROOT / assets.APPLE_313_PIN).read_text() == workflow + "\n", "wrong trusted Apple 313 workflow")
+    else:
+        require(os.environ["BUILD_SOURCE_SHA"] == source and os.environ["GITHUB_ACTOR_ID"] == "50227842" and
+                os.environ["GITHUB_TRIGGERING_ACTOR"] == "mamaclapper", "wrong Apple 313 dispatch or rerun")
+
+
 def bind_recovery(plan):
-    if plan["tag"] == assets.RECOVERY["build_tag"]:
+    if plan["tag"] == assets.APPLE_313_TAG:
+        plan.update(tag=assets.STAGED_TAG, workflow_source=plan["source"], source=assets.APPLE_313_SOURCE)
+        control_313(plan)
+    elif plan["tag"] == assets.RECOVERY["build_tag"]:
         plan.update(tag=assets.RECOVERY_RELEASE, recovery=assets.RECOVERY)
         assets.build_tag(plan)  # Also binds lane, release ID and attempt.
 
 
-def source_contract(tag, source, *, recovery=False):
+def source_contract(tag, source, *, recovery=False, workflow=None):
+    control = workflow or source
+    if workflow is not None:
+        require(not recovery and tag == CURRENT and source == assets.APPLE_313_SOURCE and
+                direct.sha(workflow, 40) != source, "wrong Apple 313 source and workflow")
     reviewed_tag(tag)
     require(tag == CURRENT == assets.STAGED_TAG or (recovery and tag == assets.RECOVERY_RELEASE),
             "only the reviewed current beta or the pinned earlier recovery may run")
@@ -147,7 +189,7 @@ def source_contract(tag, source, *, recovery=False):
     if os.environ["GITHUB_EVENT_NAME"] == "workflow_run":
         # Only execute trusted default-branch code. Read the earlier tag as data, never a checkout.
         require(os.environ["GITHUB_REF"] == "refs/heads/main", "completion requires main")
-        git("merge-base", "--is-ancestor", source, os.environ["GITHUB_SHA"])
+        git("merge-base", "--is-ancestor", control, os.environ["GITHUB_SHA"])
         for path in (*assets.WORKFLOWS.values(), *resolver, ".github/workflows/prerelease-assets.yml",
                      "scripts/prerelease_assets.py", "scripts/verify_prerelease_build.py",
                      "scripts/verify-ci-direct-beta.py", "scripts/verify-protected-apple-aether.py",
@@ -157,11 +199,13 @@ def source_contract(tag, source, *, recovery=False):
                      "scripts/test-native-android-artifact-content.py", "scripts/test-android-native-sync-host.sh",
                      "android/native-sync-hosted.init.gradle", "android/owner-history-hosted.init.gradle",
                      "scripts/verify-android-release-signing.sh", "scripts/verify-android-release-version.sh"):
-            require(git("show", f"{source}:{path}") == (ROOT / path).read_bytes(),
+            require(git("show", f"{control}:{path}") == (ROOT / path).read_bytes(),
                     f"tag differs from trusted release tooling at {path}")
     else:
         ref = assets.RECOVERY["build_tag"] if recovery else tag
-        require(os.environ["GITHUB_REF"] == "refs/tags/" + ref and source == os.environ["GITHUB_SHA"],
+        if workflow is not None:
+            ref = assets.APPLE_313_TAG
+        require(os.environ["GITHUB_REF"] == "refs/tags/" + ref and control == os.environ["GITHUB_SHA"],
                 "expected the exact reviewed build tag and checkout")
     apple, android = [(ROOT / path).read_text() for path in assets.WORKFLOWS.values()]
     require(bool(resolver) == (COMPOSE_SETUP in android) == ("bash scripts/prepare-android-compose-ci.sh" in android),
@@ -190,8 +234,15 @@ def admit(lane):
     plan = {"tag": tag, "source": source, "lane": lane, "release_id": rid,
             "run": positive(int(env["GITHUB_RUN_ID"])), "attempt": positive(int(env["GITHUB_RUN_ATTEMPT"]))}
     bind_recovery(plan)
-    plan["build"] = source_contract(plan["tag"], source, recovery="recovery" in plan)
+    plan["build"] = source_contract(plan["tag"], plan["source"], recovery="recovery" in plan,
+                                    workflow=plan.get("workflow_source"))
     assets.checked_release(plan)
+    if "workflow_source" in plan:
+        with Path(env["GITHUB_ENV"]).open("a") as output:
+            print("APPLE_313_WORKFLOW=" + plan["workflow_source"], file=output)
+        with Path(env["GITHUB_STEP_SUMMARY"]).open("a") as summary:
+            print(f"Apple app source `{plan['source']}`  \nWorkflow `{plan['workflow_source']}`  "
+                  f"\nAccount test recipe SHA-256 `{assets.APPLE_313_FIXTURE}`", file=summary)
     print(admission_marker(plan))
 
 
@@ -203,11 +254,13 @@ def required_steps(lane):
 
 def job_steps(jobs, plan):
     required, skipped = required_steps(plan["lane"])
+    if "workflow_source" in plan:
+        required = (*required, CHECKOUT_313)
     selected = [job for job in jobs if job["name"] == direct.LANES[plan["lane"]][1]]
     require(len(selected) == 1 and all(job is selected[0] or job["conclusion"] == "skipped" for job in jobs),
             "unexpected platform job or coordinator ran")
     job = selected[0]
-    require(job["status"] == "completed" and job["conclusion"] == "success" and job["head_sha"] == plan["source"] and
+    require(job["status"] == "completed" and job["conclusion"] == "success" and job["head_sha"] == assets.workflow_source(plan) and
             job["run_id"] == plan["run"] and job["run_attempt"] == plan["attempt"], "wrong platform job attempt")
     steps = {}
     for name in (*required, *skipped):
@@ -220,7 +273,7 @@ def job_steps(jobs, plan):
 
 
 def authenticate(run, plan, work):
-    lane, source, tag = plan["lane"], plan["source"], plan["tag"]
+    lane, source, tag = plan["lane"], assets.workflow_source(plan), plan["tag"]
     workflow, _, artifact_name, _, upload = direct.LANES[lane]
     meta = assets.api(f"actions/workflows/{workflow}")
     require(meta["path"] == assets.WORKFLOWS[lane] and meta["id"] == plan["workflow_id"], "workflow identity changed")
@@ -240,6 +293,9 @@ def authenticate(run, plan, work):
     log = work / "job.log"
     direct.api_download(f"actions/jobs/{positive(job['id'])}/logs", log, 512 * 1024**2)
     direct.unique_step_marker(log, steps[ADMIT], "Verified incremental beta ", re.escape(admission_marker(plan)))
+    if "workflow_source" in plan:
+        direct.unique_step_marker(log, steps[CHECKOUT_313], "Reviewed Apple test rerun ",
+                                  re.escape(f"Reviewed Apple test rerun {source} on {plan['source']}"))
     with log.open() as stream:
         direct.upload_proof(artifact, steps[upload], stream)
     archive = work / "handoff.zip"
@@ -370,7 +426,7 @@ def verify_apple(plan, files, directory, gate, steps, log):
     helper = load_tool("verify-apple-direct-test-release")
     pointer = {"runId": plan["run"], "attempt": plan["attempt"]}
     source, tag = plan["source"], plan["tag"]
-    identity = {"schemaVersion": 1, "sourceCommit": source, "workflowCommit": source, **pointer}
+    identity = {"schemaVersion": 1, "sourceCommit": source, "workflowCommit": assets.workflow_source(plan), **pointer}
     build_ref = "refs/tags/" + assets.build_tag(plan)
     dispatch = {**identity, "event": "workflow_dispatch", "ref": build_ref,
                 "inputs": expected_inputs("apple", tag, plan["release_id"])}
@@ -382,7 +438,10 @@ def verify_apple(plan, files, directory, gate, steps, log):
     abi = gate(f"VortX-account-backup-abi-evidence-{plan['run']}-{plan['attempt']}",
                {"gate.json", "eligibility.json", "workflow-step.json", "converter.json", "service.json", "restore.json"},
                direct.BETA12_APPLE_EVIDENCE)
-    proof = direct.protected_apple_gate(abi, pointer, tag, source)
+    proof = direct.protected_apple_gate(abi, pointer, tag, source, workflow=plan.get("workflow_source"))
+    if "workflow_source" in plan:
+        require(all(json.loads(abi[label + ".json"])["sourceHashes"][CLOCK_RECIPE] == assets.APPLE_313_FIXTURE
+                    for label in ("converter", "service", "restore")), "unreviewed Apple 313 test input")
     inputs = direct.read_json(directory / "native-build-inputs.json")
     index = {(row["kind"], row.get("slice"), row.get("target")): direct.sha(row["sha256"]) for row in inputs["inputs"]}
     required = {(kind, arch, None) for kind in ("header", "engine") for arch in helper.NATIVE.ENGINE_SLICES.values()}
@@ -448,7 +507,7 @@ def distribution(row, source, plans):
     for lane, plan in plans.items():
         assets.validate_plan(plan)
         require(plan["lane"] == lane and plan["source"] == source and plan["release_id"] == rid and
-                plan["tag"] == tag and plan["build"] == "313" and "recovery" not in plan,
+                plan["tag"] == tag and plan["build"] == "313" and "recovery" not in plan and "workflow_source" not in plan,
                 "approval belongs to another release")
         roster = assets.packages(tag, lane)
         sums, proof = assets.metadata(lane)
@@ -491,6 +550,8 @@ def check_handoff(plan):
     if plan["tag"] == assets.STAGED_TAG:
         assets.validate_run(assets.api(f"actions/runs/{plan['run']}"), plan)
         assets.check_tag(plan["tag"], plan["source"])
+        if "workflow_source" in plan:
+            assets.check_313_workflow(plan)
     else:
         assets.current(plan)
 
@@ -505,8 +566,9 @@ def verify(event):
             "lane": next(key for key, value in assets.WORKFLOWS.items() if run["path"] == value),
             "run": positive(run["id"]), "attempt": positive(run["run_attempt"]), "workflow_id": positive(run["workflow_id"])}
     bind_recovery(plan)
-    assets.validate_run(run, plan)
-    plan["build"] = source_contract(plan["tag"], plan["source"], recovery="recovery" in plan)
+    assets.validate_run(run, plan, event=True)
+    plan["build"] = source_contract(plan["tag"], plan["source"], recovery="recovery" in plan,
+                                    workflow=plan.get("workflow_source"))
     check_handoff(plan)
     with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as directory:
         work = Path(directory)
@@ -514,7 +576,7 @@ def verify(event):
 
         def gate(name, roster, step):
             return direct.protected_gate_zip(name, roster, plan["run"], run["repository"]["id"], assets.build_tag(plan),
-                                             plan["source"], steps[step], log, work, plan["lane"])[0]
+                                             assets.workflow_source(plan), steps[step], log, work, plan["lane"])[0]
 
         lane = plan["lane"]
         files = {name: work / lane / name for name in assets.packages(plan["tag"], lane)}

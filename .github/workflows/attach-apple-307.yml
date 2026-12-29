@@ -71,7 +71,7 @@ jobs:
           done
           sha256sum --check <<'PINS'
           ac4c05db67e43d06e437a7052195f11ca363f7294840dfef1c654a76826549cb  attach_apple_307.py
-          d135e78ee15dba50c7a6770a40e71ce8eb6cb01ef7b31bb39bdb8bf655358508  prerelease_assets.py
+          813993f52202402aafae40e77bd88320392194bb9b8126081e78ef0fe307d76e  prerelease_assets.py
           PINS
       - name: Add only missing Apple files and check the public downloads
         env:
