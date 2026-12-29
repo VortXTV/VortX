@@ -4813,7 +4813,7 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
       const address = new URL(url);
       const retained = () => state === owner && token === currentPlayToken() && !audioChanged && exact() &&
         owner.sourcesCurrent !== undefined && (!owner.labels || owner.labels.current()) &&
-        preparedFresh(ready.at, Date.now()) && !sourceExpired(address) && !!listed() && watched?.height === height &&
+        preparedFresh(ready.at, Date.now()) && !sourceExpired(address, Date.now(), next) && !!listed() && watched?.height === height &&
         watched.floor === floor && allowAutomaticPlayback();
       const listed = () => {
         if (owner.openEpisode === next) return owner.groups;
@@ -4958,7 +4958,7 @@ function prepareNextEpisode(owner: DetailState, next: Video, current: () => bool
     // Renew only when this installation's matching release expired and no
     // equally suitable row remains. Other providers cannot trigger a lookup.
     if (!prior || !ready.groups.some(group => prior.installedAt(group.transportUrl) &&
-        group.streams.some(row => row.behaviorHints?.bingeGroup === prior.release && expiredEpisodeLink(row))) ||
+        group.streams.some(row => row.behaviorHints?.bingeGroup === prior.release && expiredEpisodeLink(row, next))) ||
         nextStream(ready.groups, prior, next)) return;
     owner.prepared = null;
     refind = true;

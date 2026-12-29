@@ -359,6 +359,7 @@ test("episode query coordinates gate both the watched file and the next preload"
       start.onPrepareNextEpisode(); await flush();
       const offer = await start.onPreloadNextEpisode();
       if (offer?.url !== (ok ? next.url : undefined)) failures.push(["preload", outgoing, incoming]);
+      if (ok && (!offer?.current() || !offer.retained())) failures.push(["retention", outgoing, incoming]);
       start.onNextEpisode(); await flush();
       if (f.played[1]?.url !== (ok ? next.url : undefined)) failures.push(["play", outgoing, incoming]);
       if (ok) assert.equal(f.calls("tt7:1:2"), 1);
