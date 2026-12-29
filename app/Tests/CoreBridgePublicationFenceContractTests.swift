@@ -667,11 +667,17 @@ let searchPublication = guardedMetadata ? event
     : section(event, from: "if fields.contains(\"search\")", until: "if fields.contains(\"local_search\")")
 if guardedMetadata {
     let worker = member(bridge, "private static func prepareNativeLegacySample(")
+    let accepts = member(bridge, "private func acceptsTitleSample(")
+    let sink = section(searchPublication, from: "if let search = sample.search, let searchToken,",
+                       until: "if work.fields.contains(\"local_search\")")
     check(worker.contains("value: values[\"search\"]")
         && searchPublication.contains("searchPublication.capture(query: Self.nativeLegacySearchQuery(receipt))")
-        && searchPublication.contains("nativeLegacyReceiptIsCurrent(receipt, origin: origin, field: \"search\")")
-        && searchPublication.contains("searchPublication.accepts(searchToken)"),
-        "search decodes original immutable receipt and keeps actor query generation at final sink")
+        && accepts.contains("guard searchLoaded, searchPublication.accepts(token) else { return false }")
+        && accepts.contains("guard searchReader?.isCurrent(in: self) == true")
+        && sink.components(separatedBy: "nativeLegacyReceiptIsCurrent(receipt, origin: origin, field: \"search\")").count == 3
+        && sink.components(separatedBy: "acceptsTitleSample(searchToken)").count == 3
+        && appearsBefore("acceptsTitleSample(searchToken),", "searchResults = displayedTitleMatches(", in: sink),
+        "search rechecks receipt, active load, viewer and actor query generation at final sink")
 } else {
 check(searchPublication.contains("let data = stateData(\"search\")")
         && searchPublication.contains("searchPublication.capture(query: query)")

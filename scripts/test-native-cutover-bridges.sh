@@ -1,25 +1,18 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-source scripts/native-watched-swift-inputs.sh
+engine=app/Vendor/VortxEngine.xcframework/macos-arm64
 mkdir -p app/build
 native_test_dir=$(mktemp -d app/build/native-cutover.XXXXXX)
-sed -n '1,/^\/\/\/ The profile roster and the active selection\./{ /^\/\/\/ The profile roster and the active selection\./!p; }' app/SourcesShared/Profiles.swift > "$native_test_dir/UserProfile.swift"
-{
-    printf '%s\n' 'import Foundation'
-    sed -n '/^struct ProfileDiscoveryPreferences: /,/^}$/p' app/SourcesShared/ProfileDiscoveryPreferences.swift
-} > "$native_test_dir/Discovery.swift"
-xcrun swiftc -parse-as-library -strict-concurrency=complete -warnings-as-errors \
+xcrun swiftc -I "$engine/Headers/vortx" -parse-as-library -strict-concurrency=complete -warnings-as-errors \
   app/SourcesShared/VortxNativeRuntime.swift app/SourcesShared/VortxResourceBridge.swift \
   app/SourcesShared/VortxResourceProjection.swift app/Tests/VortxNativeBridgeTests.swift \
+  "$engine/libvortx_ffi.a" -framework Security -framework SystemConfiguration \
   -o "$native_test_dir/native-bridges"
 "$native_test_dir/native-bridges" test/fixtures/native-resource-contract.json
-xcrun swiftc -parse-as-library -strict-concurrency=complete -warnings-as-errors \
-  app/SourcesShared/VortxNativeRuntime.swift app/SourcesShared/VortxResourceBridge.swift \
-  app/SourcesShared/VortxResourceProjection.swift app/SourcesShared/VortxNativeBootstrapArchive.swift app/SourcesShared/VortxNativeHostPreferences.swift "${native_watched_swift_inputs[@]}" app/SourcesShared/VortxNativeSession.swift app/SourcesShared/VortxNativeCoreFacade.swift app/SourcesShared/VortxNativePreviouslyWatched.swift app/SourcesShared/VortxProfileOverlayWitness.swift \
-  "$native_test_dir/UserProfile.swift" "$native_test_dir/Discovery.swift" app/SourcesShared/ProfileAddonPreferences.swift app/SourcesShared/VortxNativeProviderCredentials.swift app/SourcesShared/VortxNativeProfileEditHost.swift \
-  app/Tests/VortxNativeSessionTests.swift -o "$native_test_dir/native-session"
-"$native_test_dir/native-session" "$native_test_dir"
+# With no filter the metadata runner exercises the entire native session fixture,
+# including profile changes and Search, using the shared owner history inputs.
+bash scripts/test-native-metadata-admission.sh
 {
     printf '%s\n' 'import Foundation'
     sed -n '/^final class CoreSearchPublicationFence:/,/^}$/p' app/SourcesShared/CoreBridge.swift
