@@ -53,6 +53,50 @@ enum AppleCWSelectionTests {
         check(SourceOrigin.current(for: fresh, clicked: match?.origin, groups: duplicate)?.id == primary,
               "the selected origin survives playback revalidation")
 
+        // While a movie or episode is already mounted, an unchanged link is a failed link.
+        func refresh(_ played: CoreStream, id: String = "tt100:1:2") -> AppleDirectSourceRefresh? {
+            AppleDirectSourceRefresh(type: "series", libraryID: "tt100", videoID: id, season: 1, episode: 2,
+                                     profile: viewer, installation: token, stream: played, failedURL: URL(string: played.url!)!)
+        }
+        let request = refresh(fresh)!
+        func replacement(_ rows: [CoreStream], base: String = primary, excluding: Set<URL> = []) -> CoreStream? {
+            guard let allowed = request.candidates(in: group(base, rows), excluding: excluding) else { return nil }
+            return request.select(in: allowed, pin: nil)
+        }
+        check(replacement([better, fresh, rotated]) == rotated, "rotate one failed link without hopping to the top result")
+        check(replacement([rotated, fresh]) == rotated, "fresh response order is immaterial")
+        check(replacement([expired, better, fresh]) == nil, "failed, expired and unrelated links cannot restart playback")
+        check(replacement([rotated, link("sig=other")]) == nil, "ambiguous replacements fail closed")
+        check(replacement([rotated], base: other) == nil, "wrong add-on cannot replace a failed link")
+        check(replacement([rotated], excluding: [URL(string: rotated.url!)!]) == nil, "do not revisit an exhausted source")
+        check(replacement([link("file=Example.S01E03.mkv")]) == nil, "replacement filename cannot contradict the episode")
+        check(refresh(fresh, id: "tt101:1:2") == nil && refresh(fresh, id: "tt100:1:3") == nil,
+              "reject cross-title and cross-episode identity")
+        check(refresh(stream(["url": "https://cdn.invalid/file.mp4"])) == nil, "no release witness for an address alone")
+        check(refresh(stream(["url": "https://cdn.invalid/Example.S01E02.1080p.mkv", "requiresAuth": true])) == nil,
+              "do not renew protected media")
+        let movie = link("v=1", file: "Example.2025.1080p.mkv")
+        let nextMovie = link("v=2", file: "Example.2025.1080p.mkv")
+        let movieRefresh = AppleDirectSourceRefresh(type: "movie", libraryID: "tt100", videoID: "tt100", season: nil,
+            episode: nil, profile: viewer, installation: token, stream: movie, failedURL: URL(string: movie.url!)!)!
+        let movieMatches = movieRefresh.candidates(in: group(primary, [movie, rotated, nextMovie]), excluding: [])
+        check(movieMatches.flatMap { movieRefresh.select(in: $0, pin: nil) } == nextMovie, "movie-specific replacement")
+        check(["HTTP 403 Forbidden", "HTTP 401", "permission denied", "NSURLErrorDomain -1013"].allSatisfy(AppleDirectSourceRefresh.denied)
+              && !AppleDirectSourceRefresh.denied("loading failed code=-13"), "distinguish denied access from a broken link")
+        var budget = AppleDirectSourceRefresh.Budget()
+        let originalLoad = PlayerLoadToken(), replacementLoad = PlayerLoadToken()
+        check(budget.begin(episode: 1, load: originalLoad) == .start &&
+              budget.begin(episode: 1, load: originalLoad) == .joined, "duplicate callbacks share one lookup")
+        budget.finish(originalLoad)
+        check(budget.begin(episode: 1, load: replacementLoad) == .spent, "replacement cannot start another lookup")
+        check(budget.begin(episode: 2, load: replacementLoad) == .start, "new episode gets a fresh budget")
+        budget.finish(originalLoad)
+        check(budget.begin(episode: 2, load: replacementLoad) == .joined, "retired load cannot finish another lookup")
+        budget = .init() // manual source switch
+        check(budget.begin(episode: 2, load: PlayerLoadToken()) == .start, "new manual source gets a fresh budget")
+        check(AppleDirectSourceRefresh.transportFailure("HTTP 410") && !AppleDirectSourceRefresh.transportFailure("unsupported codec"),
+              "decoder errors keep their engine fallback")
+
         let saved = CWPlayedRelease(stream: fresh, installation: token)!
         check(saved.origin(in: duplicate, profile: viewer)?.id == primary, "recover the original installation")
         check(saved.confirms(CWPlayedRelease(stream: rotated, installation: token)!), "same release after rotation")
@@ -63,6 +107,14 @@ enum AppleCWSelectionTests {
         var entry = LastStreamStore.Entry(videoId: episode.id, url: fresh.url!, title: "Example", season: 1,
             episode: 2, name: "Example", poster: nil, type: "series", qualityText: "1080p",
             savedAt: Date(), playedRelease: saved)
+        func fromRemembered(_ url: String, id: String = episode.id) -> AppleDirectSourceRefresh? {
+            AppleDirectSourceRefresh(type: "series", libraryID: "tt100", videoID: id, season: 1, episode: 2,
+                profile: viewer, installation: token, stream: stream(["url": url]),
+                failedURL: URL(string: url)!, remembered: entry)
+        }
+        check(fromRemembered(fresh.url!)?.release == saved, "bare CW launch keeps its original proven release")
+        check(fromRemembered(rotated.url!) == nil && fromRemembered(fresh.url!, id: "other-id") == nil,
+              "bare launch cannot borrow another address or episode's evidence")
         let resume = AppleCWCard(id: "fixture", type: "series", videoID: episode.id, seconds: 30, upNext: false)
         let next = AppleCWCard(id: "fixture", type: "series", videoID: episode.id, seconds: 0, upNext: true)
         let sameEpisode = AppleCWCard.Target(id: episode.id, seconds: 30, episode: episode)

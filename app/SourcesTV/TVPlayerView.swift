@@ -1103,6 +1103,7 @@ struct TVPlayerView: View {
     @State private var sourceSwitchGeneration = 0
     @State private var sourceResolutionTask: Task<Void, Never>?
     @State private var resumeRetryGeneration = 0
+    @State private var directSourceRefresh = AppleDirectSourceRefresh.Budget()
     @State private var episodeSwitchGeneration = 0
     /// Retains only the newest manual Next/Previous request while direct-resume metadata is still becoming
     /// an accepted episode inventory. The pure policy fences it to this exact playback before consuming it.
@@ -3645,6 +3646,7 @@ struct TVPlayerView: View {
                 // A viewer-selected source and a saved Continue-Watching source retain their established
                 // in-place / one-time re-resolution policy. Automatic playback otherwise hops immediately:
                 // the AV and MPV attempts already consumed this source's one bounded opportunity.
+                if refreshMountedSource((data as? String) ?? "no frame") { return }
                 if recoverCurrentNativeDebridLink(reason: "fallback MPV produced no frame") {
                     return
                 }
@@ -3665,6 +3667,10 @@ struct TVPlayerView: View {
                 retryLoad(resetAutoRetries: false)
                 return
             }
+            if let reason = data as? String, loadToken == coordinator.player?.activeLoadToken,
+               AppleDirectSourceRefresh.denied(reason) ||
+                ((isAVPlayerActive || isAetherEngineActive) && AppleDirectSourceRefresh.transportFailure(reason)),
+               refreshMountedSource(reason) { return }
             loadTimeout?.cancel()
             if !hasStartedPlaying {
                 let failureMessage = (data as? String) ?? ""
@@ -7198,6 +7204,7 @@ struct TVPlayerView: View {
         sourceHops = 0; exhaustedURLs = []
         nativeDebridFreshLinkRecovery.reset()
         if userInitiated {
+            directSourceRefresh = .init()
             qualityFloorHopUsed = false
             failedEpisodeResolutionTarget = nil
             // The mounted controller already accepted this load. Keep its engine; only an
@@ -9618,6 +9625,7 @@ struct TVPlayerView: View {
                 return
             case .terminal(let proof):
                 DiagnosticsLog.log("player", "AVPlayer stall terminal proof=\(String(describing: proof))")
+                if refreshMountedSource("AVPlayer terminal stall") { return }
                 if !hopToNextSource(reason: "AVPlayer terminal stall") {
                     loadErrorMsg = "Playback stopped on this source."
                     presentTerminalLoadFailure()
@@ -10111,6 +10119,7 @@ struct TVPlayerView: View {
             // established explicit-pick and Continue Watching recovery contracts before an
             // automatic route spends the source-hop budget. In particular, Continue Watching
             // gets its one same-source re-resolution through `handleLoadFailure`.
+            if refreshMountedSource("no frame") { return }
             if recoverCurrentNativeDebridLink(reason: "direct AVPlayer and libmpv produced no frame") {
                 return
             }
@@ -10164,6 +10173,7 @@ struct TVPlayerView: View {
         }
         if retryBufferedInputIfNeeded(owner: coordinator.player?.activeLoadToken) { return }
         // AetherEngine never started this source: give the same source to libmpv before any retry or hop.
+        if refreshMountedSource("start timeout") { return }
         if demoteAetherToMPV(reason: "start timeout") { return }
         // Honor an explicit user pick: retry the SAME source in place instead of hopping to a different,
         // possibly lower-quality, source. Once the grace is spent, surface a clear error, not a silent drop.
@@ -11759,6 +11769,108 @@ struct TVPlayerView: View {
         return true
     }
 
+    private var mayRefreshMountedSource: Bool {
+        guard !leftPlayback, !isCurrentLiveStream, !refinding, sourceResolutionTask == nil,
+              watchPartyModel == nil, watchPartyOwner.binding == nil else { return false }
+        return !loadFailed && !isTrailer && privatePlayback == nil && downloadedPlayback == nil
+            && liveNavigation == nil && playbackQueueToken == nil && !showWatchParty && !watchPartySleepHold
+            && !partyLobby.connected && !curIsTorrent && curDebridRef == nil && audioSidecarURL == nil
+            && curHeaders?.isEmpty != false && !switchingEpisode && pendingAdvance == nil && supersededAdvance == nil
+            && !hasUncommittedIssuedMedia && !persistenceBlockedForExit && watchPartyScenePhase == .active
+            && !ProfileStore.shared.needsPicker && ProfileStore.shared.pickerPresentation().pinChallenge == nil
+            && playbackMutationTarget.stillOwnsCurrentContext(core: core)
+    }
+
+    /// Reopen the same release on the current player. No engine selection, source hop or Details reload.
+    private func refreshMountedSource(_ reason: String) -> Bool {
+        guard mayRefreshMountedSource, let load = coordinator.player?.activeLoadToken,
+              let meta = curMeta, let failed = curURL, let stream = curSourceStream,
+              stream.url == failed.absoluteString else { return false }
+        if AppleDirectSourceRefresh.denied(reason) {
+            loadErrorMsg = "This source denied access. Choose another source."
+            presentTerminalLoadFailure()
+            return true
+        }
+        guard BadSourceAutoRetrySetting.isEnabled(), let profile = ProfileStore.shared.activeID?.uuidString,
+              let installation = mountedInstallation ?? WatchedRelease.mountedOrigin(
+                stream: stream, url: failed, resolvedHash: nil, groups: mountedSourceEvidence, profile: profile
+              )?.installation,
+              let request = AppleDirectSourceRefresh(
+                type: meta.type, libraryID: meta.libraryId, videoID: meta.videoId, season: meta.season,
+                episode: meta.episode, profile: profile, installation: installation, stream: stream, failedURL: failed,
+                remembered: currentPlaybackIsResume
+                    ? LastStreamStore.entry(for: meta.libraryId, profileID: ProfileStore.shared.activeID) : nil
+              ) else { return false }
+        let episode = episodeSwitchGeneration, source = sourceSwitchGeneration
+        switch directSourceRefresh.begin(episode: episode, load: load) {
+        case .joined: return true
+        case .spent:
+            loadErrorMsg = "This source couldn't resume. Choose another source."
+            presentTerminalLoadFailure()
+            return true
+        case .start: break
+        }
+        let owner = EpisodeSourceOwner(core: core, legacySources: [], legacyIsCurrent: { true })
+        let pin = sourcePin, originalInstallation = mountedInstallation
+        let position = recoveryResumeTarget()
+        resumeSeconds = position
+        resumeIsMidPlayRecovery = position > 0
+        pendingAudioReapply = pendingAudioReapply ?? captureSelectedAudioChoice()
+        if userPickedSubtitle { pendingSubtitleReapply = pendingSubtitleReapply ?? captureSubtitleChoice() }
+        resumeRetryGeneration &+= 1
+        let generation = resumeRetryGeneration
+        loadTimeout?.cancel()
+        avStartWatchdog?.cancel()
+        avPostReplacementFirstFrameDeadline?.cancel()
+        directAVNoFrameRecovery = nil
+        hasStartedPlaying = false; buffering = true; reconnecting = true
+        autoRetryTask?.cancel()
+        DiagnosticsLog.log("player", "looking up a fresh link for the mounted release")
+        autoRetryTask = Task { @MainActor in
+            defer { directSourceRefresh.finish(load) }
+            func ownsFailedLoad() -> Bool {
+                !Task.isCancelled && !hasStartedPlaying && !loadFailed
+                    && generation == resumeRetryGeneration && episode == episodeSwitchGeneration
+                    && source == sourceSwitchGeneration && coordinator.player?.activeLoadToken == load
+                    && curMeta == meta && curURL == failed && curSourceStream == stream
+                    && mountedInstallation == originalInstallation
+                    && playbackMutationTarget.stillOwnsCurrentContext(core: core)
+            }
+            guard ownsFailedLoad() else { return }
+            let fresh = mayRefreshMountedSource
+                ? await request.resolve(owner: owner, pin: pin, excluding: exhaustedURLs) : nil
+            guard ownsFailedLoad() else { return }
+            autoRetryTask = nil
+            guard mayRefreshMountedSource, owner.isCurrent, pin == sourcePin,
+                  let fresh, !exhaustedURLs.contains(fresh.url) else {
+                loadErrorMsg = "This source couldn't resume. Choose another source."
+                presentTerminalLoadFailure()
+                return
+            }
+            queueIncomingTransportIntent(paused: playbackDeadlineClock.isPaused)
+            guard loadIntoPlayer(fresh.url, headers: nil, live: false, resumeOrigin: position,
+                                 preservingAbandonedResume: true, recoveryOwner: load, audioRecoveryOwner: load) != nil else {
+                presentTerminalLoadFailure()
+                return
+            }
+            appliedResume = false; appliedVolume = false; pendingLibmpvResumeSeek = nil
+            curURL = fresh.url
+            curSourceStream = fresh.stream
+            mountedInstallation = installation
+            exhaustedURLs.insert(failed)
+            // A movie keeps its existing binding. Its replacement URL isn't in the Details snapshot.
+            if meta.usesSeriesLifecycle { enginePlayerVideoId = fresh.bindEpisode(core, to: meta) }
+            invalidateSubtitlePresentationForReplacement()
+            subtitleLoadingURL = nil
+            appliedAutoTracks = false; appliedSize = false; firstFrameRenderedAt = nil
+            bufferedTime = 0; bufferGraceUsed = 0; lastBufferedAtWatchdog = -1
+            loadErrorMsg = ""; reconnecting = false
+            DiagnosticsLog.log("player", "reopened the mounted release with a fresh link")
+            startLoadTimeout()
+        }
+        return true
+    }
+
     /// Preserve the actual play head, reopen the existing bounded recovery ladder, and spend its separate
     /// mid-play budget. First-frame success resets the startup budget, so that alone cannot bound repeated
     /// frame-then-die failures. Exhaustion hops sources for the same episode, then ends on the error overlay.
@@ -11824,6 +11936,7 @@ struct TVPlayerView: View {
             presentTerminalLoadFailure()
             return
         }
+        if refreshMountedSource(msg) { return }
         guard autoRetryCount < maxAutoRetries, BadSourceAutoRetrySetting.isEnabled() else {
             reconnecting = false
             // Honor an explicit user pick: a hard failure after the in-place retries surfaces a clear

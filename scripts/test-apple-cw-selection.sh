@@ -39,6 +39,7 @@ src=app/SourcesShared
     sed -n '/^    struct Entry: Codable, Equatable {/,/^    }$/p' "$src/LastStreamStore.swift"
     echo '}'
     sed -n '/^extension CWPlayedRelease {/,/^}$/p; /^extension LastStreamStore.Entry {/,/^}$/p' "$src/AppleCWSourceResolver.swift"
+    sed -n '/^struct AppleDirectSourceRefresh:/,/^}$/p' "$src/AppleDirectSourceRefresh.swift"
 } > "$out/Selection.swift"
 nice -n 15 swiftc -swift-version 6 -strict-concurrency=complete -warnings-as-errors -parse-as-library \
     -j 1 -num-threads 1 -whole-module-optimization -module-cache-path "$root/cw-selection-cache" \

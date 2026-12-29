@@ -930,6 +930,19 @@ final class EpisodeFixtureProtocol: URLProtocol, @unchecked Sendable {
         precondition(URLProtocol.registerClass(EpisodeFixtureProtocol.self))
         defer { URLProtocol.unregisterClass(EpisodeFixtureProtocol.self) }
         let fixture = EpisodeFixtureProtocol.state
+        let renewal = StreamSource(base: "https://episode.fixture/installed", name: "Test")
+        for (type, id) in [("series", "tt123:1:8"), ("movie", "tt123")] {
+            let path = "/installed/stream/\(type)/\(id).json"
+            fixture.configure([path: #"{"streams":[{"url":"https://media.fixture/rotated.mp4"}]}"#])
+            let result = await EpisodeSourceCollection.fetchStreams(
+                renewal, episodeID: id, timeout: 8, refind: true, mediaType: type)
+            let requests = fixture.snapshot.requests
+            check(requests.count == 1 && requests[0].url?.path == path &&
+                  requests[0].cachePolicy == .reloadIgnoringLocalCacheData &&
+                  requests[0].value(forHTTPHeaderField: "Cache-Control") == "no-cache" &&
+                  result.group?.id == renewal.base && result.group?.streams.first?.url == "https://media.fixture/rotated.mp4",
+                  "one uncached stream request for the exact mounted \(type) resource")
+        }
         let registry = #"[{"transportUrl":"https://episode.fixture/config/meta/manifest.json?key=fixture","manifest":{"id":"meta","name":"meta-only","types":["series"],"idPrefixes":["TITLE"],"resources":["meta"]}},{"transportUrl":"https://episode.fixture/mixed/manifest.json","manifest":{"id":"mixed","name":"mixed","types":["movie"],"resources":[{"name":"meta","types":["series"],"idPrefixes":["TITLE"]},{"name":"stream","types":["series"],"idPrefixes":["E"]}]}},{"transportUrl":"https://episode.fixture/stream/manifest.json","manifest":{"id":"stream","name":"stream-only","types":["series"],"resources":["stream"]}},{"transportUrl":"https://episode.fixture/wrong/manifest.json","manifest":{"id":"wrong","name":"wrong-video","types":["series"],"resources":["meta"]}},{"transportUrl":"https://episode.fixture/malformed/manifest.json","manifest":{"id":"malformed","name":"malformed","types":["series"],"resources":["meta"]}},{"transportUrl":"https://episode.fixture/foreign/manifest.json","manifest":{"id":"foreign","name":"foreign-title","types":["series"],"resources":["meta"]}}]"#
         let data = Data(registry.utf8), inventory = try! JSONDecoder().decode(EpisodeSourceInventory.self, from: data)
         // Legacy descriptors use the exact same manifest capabilities, not a widened StreamSource list.

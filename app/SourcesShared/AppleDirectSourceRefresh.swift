@@ -1,0 +1,154 @@
+import Foundation
+
+/// One request per mounted source, independent of engine handoffs and replacement load tokens.
+struct AppleDirectSourceRefresh: Sendable {
+    struct Budget {
+        enum Action { case start, joined, spent }
+        private var episodeGeneration: Int?
+        private var pending: PlayerLoadToken?
+
+        mutating func begin(episode: Int, load: PlayerLoadToken) -> Action {
+            if episodeGeneration == episode {
+                return pending == load ? .joined : .spent
+            }
+            episodeGeneration = episode
+            pending = load
+            return .start
+        }
+
+        mutating func finish(_ load: PlayerLoadToken) {
+            if pending == load { pending = nil }
+        }
+    }
+
+    let mediaType: String
+    let videoID: String
+    let episode: AppleCWSeriesEpisode?
+    let profile: String
+    let failedURL: URL
+    let release: CWPlayedRelease
+    private let directHash: String?
+
+    static func denied(_ reason: String) -> Bool {
+        reason.prefix(1024).range(
+            of: #"(?i)(?<![0-9])(?:401|403|407|-1013)(?![0-9])|unauthori[sz]ed|forbidden|(?:access|permission) denied|authentication required"#,
+            options: .regularExpression) != nil
+    }
+
+    static func transportFailure(_ reason: String) -> Bool {
+        reason.prefix(1024).range(
+            of: #"(?i)(?<![0-9])(?:404|408|410|5[0-9]{2}|-1001|-1005|-1008|-1100)(?![0-9])|timed? out|network connection|link expired|HTTP error"#,
+            options: .regularExpression) != nil
+    }
+
+    private static func direct(_ row: CoreStream, url: URL) -> Bool {
+        guard row.url == url.absoluteString, url.scheme?.lowercased() == "https",
+              url.user == nil, url.password == nil, url.fragment == nil,
+              let host = url.host?.lowercased(), host.contains("."), host.last?.isLetter == true,
+              ![".local", ".localhost", ".internal", ".lan", ".home.arpa"].contains(where: host.hasSuffix),
+              !row.blocksOfflineCopy, row.requestHeaders == nil, !row.isTorrent, row.ytId == nil,
+              row.externalUrl == nil, !row.isUsenet, row.nzbUrl == nil, row.nzbUrls == nil,
+              row.installedServiceID == nil else { return false }
+        return true
+    }
+
+    init?(type: String, libraryID: String, videoID: String, season: Int?, episode: Int?,
+          profile: String, installation: String, stream: CoreStream, failedURL: URL,
+          remembered: LastStreamStore.Entry? = nil) {
+        let card = AppleCWCard(id: libraryID, type: type, videoID: videoID, seconds: 0, upNext: false)
+        guard card.matches(type: type, videoID: videoID, season: season, episode: episode),
+              Self.direct(stream, url: failedURL),
+              let mounted = CWPlayedRelease(stream: stream, installation: installation) else { return nil }
+        // A direct CW launch may only have the URL until its original group has hydrated.
+        if let remembered, let played = remembered.playedRelease,
+           card.matches(type: remembered.type, videoID: remembered.videoId,
+                        season: remembered.season, episode: remembered.episode),
+           played.canMatchNewDirectAddress, played.confirms(mounted) {
+            release = played
+        } else {
+            guard mounted.canMatchNewDirectAddress else { return nil }
+            release = mounted
+        }
+        directHash = stream.infoHash?.lowercased()
+        self.mediaType = type
+        self.videoID = videoID
+        if let season, let episode {
+            self.episode = AppleCWSeriesEpisode(id: videoID, season: season, episode: episode)
+        } else {
+            self.episode = nil
+        }
+        self.profile = profile
+        self.failedURL = failedURL
+    }
+
+    // Do the unbounded candidate scan off the player actor. An unchanged address otherwise
+    // outranks a genuine rotated link in normal Continue Watching selection.
+    func candidates(in group: CoreStreamSourceGroup, excluding exhausted: Set<URL>) -> CoreStreamSourceGroup? {
+        let token = release.installation.base64EncodedString()
+        guard PlaybackInstallation.token(for: group.id, profile: profile) == token else { return nil }
+        var matches: [CoreStream] = []
+        for stream in group.streams {
+            guard !Task.isCancelled else { return nil }
+            guard let value = stream.url, let url = URL(string: value),
+                  url != failedURL, !exhausted.contains(url), Self.direct(stream, url: url),
+                  directHash == nil || stream.infoHash?.lowercased() == directHash,
+                  AppleCWCard.permitsPlaybackURL(url),
+                  let candidate = CWPlayedRelease(stream: stream, installation: token),
+                  release.confirms(candidate) else { continue }
+            matches.append(stream)
+        }
+        return matches.isEmpty ? nil : CoreStreamSourceGroup(id: group.id, addon: group.addon, streams: matches)
+    }
+
+    @MainActor
+    func select(in group: CoreStreamSourceGroup, pin: ResolvedPin?) -> CoreStream? {
+        release.preferred(in: [group], profile: profile, pin: pin, episode: episode, cached: [])?.stream
+    }
+}
+
+extension AppleDirectSourceRefresh {
+    struct Replacement {
+        let stream: CoreStream
+        let url: URL
+        let base: String
+
+        @MainActor
+        func bindEpisode(_ core: CoreBridge, to meta: PlaybackMeta) -> String? {
+            let success = core.loadEnginePlayer(for: stream, videoId: meta.videoId, libraryId: meta.libraryId,
+                                                base: base, resolvedURL: nil)
+            return EpisodePlaybackIdentity.boundVideoID(requestedVideoID: meta.videoId, bindingSucceeded: success)
+        }
+    }
+
+    /// Only the still-installed stream resource gets queried. Never replace the visible
+    /// Details selection or launch the general ranking / provider-creation path here.
+    @MainActor
+    func resolve(owner: EpisodeSourceOwner, pin: ResolvedPin?, excluding exhausted: Set<URL>) async
+        -> Replacement? {
+        let token = release.installation.base64EncodedString()
+        let sources = owner.providers(seriesID: nil, videoID: videoID, mediaType: mediaType).filter {
+            $0.streamID == videoID && PlaybackInstallation.token(for: $0.source.base, profile: profile) == token
+        }
+        guard sources.count == 1, let source = sources.first?.source else { return nil }
+        func permitted() -> Bool {
+            owner.isCurrent && !ProfileStore.activeIsKids()
+                && !ProfileStore.activeDisabledAddons().contains(source.base)
+                && !VortXSyncManager.shared.accountReconnectRequired
+                && !ConnectivityMonitor.shared.hasConfirmedOfflinePath
+                && BadSourceAutoRetrySetting.isEnabled()
+        }
+        guard permitted() else { return nil }
+        let query = Task.detached(priority: .userInitiated) {
+            guard !Task.isCancelled,
+                  let group = await EpisodeSourceCollection.fetchStreams(
+                    source, episodeID: videoID, timeout: 8, refind: true, mediaType: mediaType
+                  ).group else { return nil as CoreStreamSourceGroup? }
+            return candidates(in: group, excluding: exhausted)
+        }
+        let result = await withTaskCancellationHandler { await query.value } onCancel: { query.cancel() }
+        guard permitted(), let result, let stream = select(in: result, pin: pin),
+              let raw = stream.url, let url = URL(string: raw),
+              stream.playableURL(isEpisode: episode != nil) == url else { return nil }
+        return Replacement(stream: stream, url: url, base: source.base)
+    }
+}

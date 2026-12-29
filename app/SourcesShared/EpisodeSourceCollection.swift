@@ -29,8 +29,8 @@ struct EpisodeSourceOwner {
         authority = { captured?.isCurrent() == true }
     }
 
-    func providers(seriesID: String?, videoID: String) -> [EpisodeSourceProvider] {
-        if let inventory { return inventory.providers(seriesID: seriesID, videoID: videoID) }
+    func providers(seriesID: String?, videoID: String, mediaType: String = "series") -> [EpisodeSourceProvider] {
+        if let inventory { return inventory.providers(seriesID: seriesID, videoID: videoID, mediaType: mediaType) }
         return []
     }
 
@@ -666,9 +666,11 @@ enum EpisodeSourceCollection {
         return url.url
     }
 
-    private static func fetchStreams(_ source: StreamSource, episodeID: String, timeout: TimeInterval, refind: Bool) async -> Reply {
+    static func fetchStreams(_ source: StreamSource, episodeID: String, timeout: TimeInterval,
+                             refind: Bool, mediaType: String = "series") async -> Reply {
         struct Response: Decodable { let streams: [CoreStream]? }
-        let fetched = await fetchResource(source, resource: "stream", id: episodeID, timeout: timeout, refind: refind)
+        let fetched = await fetchResource(source, resource: "stream", id: episodeID, timeout: timeout,
+                                          refind: refind, mediaType: mediaType)
         guard case .answered(let statusCode, let data?) = fetched else { return fetched.reply }
         guard let decoded = try? JSONDecoder().decode(Response.self, from: data),
               let streams = decoded.streams, !streams.isEmpty else { return .answered(statusCode: statusCode, group: nil) }
@@ -715,8 +717,9 @@ enum EpisodeSourceCollection {
         }
     }
 
-    private static func fetchResource(_ source: StreamSource, resource: String, id: String, timeout: TimeInterval, refind: Bool) async -> ResourceFetch {
-        guard let url = resourceURL(base: source.base, resource: resource, id: id) else { return .failed }
+    private static func fetchResource(_ source: StreamSource, resource: String, id: String, timeout: TimeInterval,
+                                      refind: Bool, mediaType: String = "series") async -> ResourceFetch {
+        guard let url = resourceURL(base: source.base, resource: resource, id: id, mediaType: mediaType) else { return .failed }
         var request = URLRequest(url: url)
         if refind {
             // A retry must reach the provider, including after a long pause. Do not alter signed URLs.

@@ -3332,6 +3332,7 @@ struct PlayerScreen: View {
     @State private var curDebridRef: DebridPlaybackRef? = nil
     @State private var switchingEpisode = false       // a Next/Prev/list switch is resolving its stream
     @State private var resumeRetryGeneration = 0
+    @State private var directSourceRefresh = AppleDirectSourceRefresh.Budget()
     @State private var episodeSwitchGeneration = 0
     @State private var episodeResolveGeneration: Int?
     @State private var episodeResolutionTask: Task<Void, Never>?
@@ -6319,6 +6320,10 @@ struct PlayerScreen: View {
             }
             if let exhaustion = data as? SeekEOFRecoveryExhaustion,
                handleExhaustedSeekEOFRecovery(exhaustion, loadToken: loadToken) { return }
+            if let reason = data as? String, loadToken == coordinator.player?.activeLoadToken,
+               AppleDirectSourceRefresh.denied(reason) ||
+                ((isAVPlayerActive || isAetherEngineActive) && AppleDirectSourceRefresh.transportFailure(reason)),
+               refreshMountedSource(reason) { return }
             #if os(iOS) || os(macOS)
             // ANY AVPlayer failure, pre-start (a Profile 7 / TrueHD-only DV remux, a container AVPlayer
             // can't open) or MID-PLAY, demotes to libmpv IN PLACE: flipping avEngineFailed swaps
@@ -6390,6 +6395,7 @@ struct PlayerScreen: View {
                 loadTimeout?.cancel()
                 directAVNoFrameRecovery = nil
                 DiagnosticsLog.log("playback", "fallback attempt=\(recovery.attemptID) stage=mpv-terminal outcome=no-first-frame")
+                if refreshMountedSource((data as? String) ?? "no frame") { return }
                 if recoverCurrentNativeDebridLink(reason: "post-AV MPV no-frame") { return }
                 if currentPickWasExplicit {
                     loadErrorMsg = "This source didn't produce playable media. Choose another source."
@@ -7795,6 +7801,111 @@ struct PlayerScreen: View {
         return true
     }
 
+    private var mayRefreshMountedSource: Bool {
+        #if os(iOS) && !CINEMA_UI_SMOKE_RENDERER
+        guard !googleCast.state.owned, !googleCast.state.connecting, !googleCast.state.suspended else { return false }
+        #endif
+        guard !playbackExited, !effectivelyLive, !startingAirPlayVideo, !skipDBPreviewing,
+              watchPartyPanelModel == nil, !returningFromWatchParty else { return false }
+        return !loadFailed && !isTrailer && privatePlayback == nil && downloadedPlayback == nil
+            && liveNavigation == nil && playbackQueueToken == nil && !showWatchParty && !watchPartySleepHold
+            && !partyLobby.connected && !curIsTorrent && curDebridRef == nil && audioSidecarURL == nil
+            && curHeaders?.isEmpty != false && !switchingEpisode && pendingAdvance == nil && supersededAdvance == nil
+            && !hasUncommittedIssuedMedia && !persistenceBlockedForExit && watchPartyScenePhase == .active
+            && !ProfileStore.shared.needsPicker && ProfileStore.shared.pickerPresentation().pinChallenge == nil
+            && playbackMutationTarget.stillOwnsCurrentContext(core: core)
+    }
+
+    /// Reopen the same release on the current player. No engine selection, source hop or Details reload.
+    private func refreshMountedSource(_ reason: String) -> Bool {
+        guard mayRefreshMountedSource, let load = coordinator.player?.activeLoadToken,
+              let meta = curMeta, let failed = curURL, let stream = curSourceStream,
+              stream.url == failed.absoluteString else { return false }
+        if AppleDirectSourceRefresh.denied(reason) {
+            loadErrorMsg = "This source denied access. Choose another source."
+            presentTerminalLoadFailure()
+            return true
+        }
+        guard BadSourceAutoRetrySetting.isEnabled(), let profile = ProfileStore.shared.activeID?.uuidString,
+              let installation = mountedInstallation ?? WatchedRelease.mountedOrigin(
+                stream: stream, url: failed, resolvedHash: nil, groups: mountedSourceEvidence, profile: profile
+              )?.installation,
+              let request = AppleDirectSourceRefresh(
+                type: meta.type, libraryID: meta.libraryId, videoID: meta.videoId, season: meta.season,
+                episode: meta.episode, profile: profile, installation: installation, stream: stream, failedURL: failed,
+                remembered: currentPlaybackIsResume
+                    ? LastStreamStore.entry(for: meta.libraryId, profileID: ProfileStore.shared.activeID) : nil
+              ) else { return false }
+        let episode = episodeSwitchGeneration, source = sourceSwitchGeneration
+        switch directSourceRefresh.begin(episode: episode, load: load) {
+        case .joined: return true
+        case .spent:
+            loadErrorMsg = "This source couldn't resume. Choose another source."
+            presentTerminalLoadFailure()
+            return true
+        case .start: break
+        }
+        let owner = EpisodeSourceOwner(core: core, legacySources: [], legacyIsCurrent: { true })
+        let pin = sourcePin, originalInstallation = mountedInstallation
+        let position = retryResumeTarget()
+        midPlayFailureResume = position
+        pendingAudioReapply = pendingAudioReapply ?? captureSelectedAudioChoice()
+        if userPickedSubtitle { pendingSubtitleReapply = pendingSubtitleReapply ?? captureSubtitleChoice() }
+        reconnectMsg = "Reloading your source…"
+        resumeRetryGeneration &+= 1
+        let generation = resumeRetryGeneration
+        loadTimeout?.cancel()
+        #if os(iOS) || os(macOS)
+        avStartWatchdog?.cancel()
+        #endif
+        directAVNoFrameRecovery = nil
+        hasStartedPlaying = false; buffering = true; reconnecting = true
+        autoRetryTask?.cancel()
+        DiagnosticsLog.log("player", "looking up a fresh link for the mounted release")
+        autoRetryTask = Task { @MainActor in
+            defer { directSourceRefresh.finish(load) }
+            func ownsFailedLoad() -> Bool {
+                !Task.isCancelled && !hasStartedPlaying && !loadFailed
+                    && generation == resumeRetryGeneration && episode == episodeSwitchGeneration
+                    && source == sourceSwitchGeneration && coordinator.player?.activeLoadToken == load
+                    && curMeta == meta && curURL == failed && curSourceStream == stream
+                    && mountedInstallation == originalInstallation
+                    && playbackMutationTarget.stillOwnsCurrentContext(core: core)
+            }
+            guard ownsFailedLoad() else { return }
+            let fresh = mayRefreshMountedSource
+                ? await request.resolve(owner: owner, pin: pin, excluding: exhaustedURLs) : nil
+            guard ownsFailedLoad() else { return }
+            autoRetryTask = nil
+            guard mayRefreshMountedSource, owner.isCurrent, pin == sourcePin,
+                  let fresh, !exhaustedURLs.contains(fresh.url) else {
+                loadErrorMsg = "This source couldn't resume. Choose another source."
+                presentTerminalLoadFailure()
+                return
+            }
+            guard loadRetryIntoPlayer(fresh.url, headers: nil, live: false, resumeTarget: position,
+                                      recoveryOwner: load, audioRecoveryOwner: load) != nil else {
+                presentTerminalLoadFailure()
+                return
+            }
+            isSeekable = true
+            curURL = fresh.url
+            curSourceStream = fresh.stream
+            mountedInstallation = installation
+            exhaustedURLs.insert(failed)
+            // A movie keeps its existing binding. Its replacement URL isn't in the Details snapshot.
+            if meta.usesSeriesLifecycle { enginePlayerVideoId = fresh.bindEpisode(core, to: meta) }
+            invalidateSubtitlePresentationForReplacement()
+            subtitleLoadingURL = nil
+            appliedAutoTracks = false; appliedSize = false; firstFrameRenderedAt = nil
+            bufferedTime = 0; bufferGraceUsed = 0; lastBufferedAtWatchdog = -1
+            loadErrorMsg = ""; reconnecting = false
+            DiagnosticsLog.log("player", "reopened the mounted release with a fresh link")
+            startLoadTimeout()
+        }
+        return true
+    }
+
     /// Preserve the actual play head, reopen the existing bounded recovery ladder, and spend its separate
     /// mid-play budget. First-frame success resets the startup budget, so that alone cannot bound repeated
     /// frame-then-die failures. Exhaustion hops sources for the same episode, then ends on the error overlay.
@@ -7863,6 +7974,7 @@ struct PlayerScreen: View {
             scheduleReconnect(reason: "live load failure", message: "Reconnecting live stream…", backoff: 0.5)
             return
         }
+        if refreshMountedSource(msg) { return }
         guard autoRetryCount < maxAutoRetries, BadSourceAutoRetrySetting.isEnabled() else {
             reconnecting = false
             // A native-debrid transport can expire during an ordinary startup or a mid-play recovery. Once the
@@ -8418,6 +8530,7 @@ struct PlayerScreen: View {
             }
             directAVNoFrameRecovery = nil
             DiagnosticsLog.log("playback", "source attempt route=libmpv-after-avplayer attempt=\(recovery.attemptID) outcome=no-first-frame")
+            if refreshMountedSource("no frame") { return }
             if recoverCurrentNativeDebridLink(reason: "post-AV MPV start timeout") { return }
             if currentPickWasExplicit {
                 loadErrorMsg = "This source didn't produce playable media. Choose another source."
@@ -8461,6 +8574,7 @@ struct PlayerScreen: View {
         if retryBufferedInputIfNeeded(owner: coordinator.player?.activeLoadToken) { return }
         if recoverCurrentNativeDebridLink(reason: "start timeout") { return }
         // AetherEngine never started this source: give the same source to libmpv before any retry or hop.
+        if refreshMountedSource("start timeout") { return }
         if demoteAetherToMPV(reason: "start timeout") { return }
         // Honor an explicit user pick: retry the SAME source in place (a longer grace) instead of hopping
         // to a different, possibly lower-quality, source. Once the grace is spent, surface a clear error
@@ -9423,6 +9537,7 @@ struct PlayerScreen: View {
                 return
             case .terminal(let proof):
                 DiagnosticsLog.log("player", "AVPlayer stall terminal proof=\(String(describing: proof))")
+                if refreshMountedSource("AVPlayer terminal stall") { return }
                 if !hopToNextSource(reason: "AVPlayer terminal stall", resumeOverride: currentTime) {
                     loadErrorMsg = "Playback stopped on this source."
                     presentTerminalLoadFailure()
@@ -10801,6 +10916,7 @@ struct PlayerScreen: View {
         stallStableProgressTicks = 0
         localNNTPStallRecovery = .init()
         if userInitiated {
+            directSourceRefresh = .init()
             qualityFloorHopUsed = false
             sourceHops = 0; exhaustedURLs = []
             recoveryDeadline?.cancel(); recoveryDeadline = nil

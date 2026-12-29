@@ -54,6 +54,10 @@ struct CWPlayedRelease: Codable, Equatable, Sendable {
     }
 
     /// A reconstructed URL-only row on a hot resume adds no new evidence.
+    var canMatchNewDirectAddress: Bool {
+        kind == .direct && (content != nil || member != nil || (release != nil && size != nil))
+    }
+
     func confirms(_ other: Self) -> Bool { score(other) > 0 }
 
     /// Ties have no proven winner. Never resolve them by response order.
