@@ -9,6 +9,7 @@ static const NSTimeInterval VXTrailerWindowRetryBaseDelay = 0.3;
 static const NSTimeInterval VXTrailerWindowTimeout = 8.0;
 static const NSTimeInterval VXTrailerTrackLifetime = 15 * 60;
 static const NSUInteger VXTrailerOutputSize = 256 * 1024;
+static const NSUInteger VXTrailerAudioOutputSize = 16 * 1024;
 static const NSTimeInterval VXTrailerHeaderDeadline = 15.0;
 
 static NSData *VXDataFromDispatchData(dispatch_data_t content);
@@ -90,6 +91,7 @@ typedef BOOL (^VXTrailerOutput)(NSData *data);
 
 @interface VXTrailerWindowReceiver : NSObject <NSURLSessionDataDelegate>
 @property(nonatomic, copy) VXTrailerOutput output;
+@property(nonatomic) NSUInteger outputSize;
 - (instancetype)initWithStart:(NSUInteger)start stop:(NSUInteger)stop fileLength:(NSUInteger)fileLength
                    completion:(VXTrailerWindowCompletion)completion;
 @end
@@ -109,6 +111,7 @@ typedef BOOL (^VXTrailerOutput)(NSData *data);
         _start = start;
         _stop = stop;
         _fileLength = fileLength;
+        _outputSize = VXTrailerWindowSize;
         _completion = [completion copy];
     }
     return self;
@@ -146,7 +149,7 @@ typedef BOOL (^VXTrailerOutput)(NSData *data);
         completionHandler(NSURLSessionResponseCancel);
         return;
     }
-    _payload = [NSMutableData dataWithCapacity:MIN(_expected, self.output ? VXTrailerOutputSize : VXTrailerWindowSize)];
+    _payload = [NSMutableData dataWithCapacity:MIN(_expected, self.outputSize)];
     completionHandler(NSURLSessionResponseAllow);
 }
 
@@ -160,7 +163,7 @@ typedef BOOL (^VXTrailerOutput)(NSData *data);
         return;
     }
     NSUInteger offset = 0;
-    const NSUInteger chunkSize = self.output ? VXTrailerOutputSize : VXTrailerWindowSize;
+    const NSUInteger chunkSize = self.outputSize;
     while (offset < data.length) {
         NSUInteger length = MIN(data.length - offset, chunkSize - _payload.length);
         [_payload appendBytes:(const uint8_t *)data.bytes + offset length:length];
@@ -855,10 +858,12 @@ typedef BOOL (^VXTrailerOutput)(NSData *data);
         [self cancelConnection:state];
         return;
     }
-    if (!state.windowBytes) { state.windowBytes = VXTrailerWindowSize; }
-    // A normal sequential play needs one transfer per track. A seek or a
-    // small probe continues to use a bounded window.
-    if (position == 0 && state.rangeEnd + 1 == state.fileLength && state.fileLength > VXTrailerWindowSize) {
+    BOOL audio = [state.mime isEqualToString:@"audio/mp4"];
+    if (!state.windowBytes) { state.windowBytes = audio ? 64 * 1024 : VXTrailerWindowSize; }
+    // Even a sub-MiB audio track can span a whole trailer. Stream full tracks
+    // immediately and keep seeks and small probes on the bounded window path.
+    NSUInteger threshold = audio ? VXTrailerAudioOutputSize : VXTrailerWindowSize;
+    if (position == 0 && state.rangeEnd + 1 == state.fileLength && state.fileLength > threshold) {
         state.streamingTrack = YES;
     }
     NSUInteger stop = state.streamingTrack ? state.rangeEnd : position + MIN(state.windowBytes - 1, state.rangeEnd - position);
@@ -937,6 +942,9 @@ typedef BOOL (^VXTrailerOutput)(NSData *data);
             state.trackSession = [NSURLSession sessionWithConfiguration:config];
         }
         session = state.trackSession;
+        // 256 KiB represents roughly 16 seconds at 128 kbps. Deliver audio
+        // sooner without opening another upstream request per chunk.
+        receiver.outputSize = [state.mime isEqualToString:@"audio/mp4"] ? VXTrailerAudioOutputSize : VXTrailerOutputSize;
         __weak VXTrailerWindowReceiver *weakReceiver = receiver;
         receiver.output = ^BOOL(NSData *chunk) {
             VXTrailerNetworkOwner *owner = weakSelf;

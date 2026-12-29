@@ -10,6 +10,8 @@ static dispatch_semaphore_t fixtureBegan;
 
 static NSUInteger VXFixtureLength(NSString *name) {
     if ([name isEqualToString:@"track-audio"]) return 2817735;
+    if ([name isEqualToString:@"track-audio-short"]) return 719737;
+    if ([name isEqualToString:@"track-audio-cut"]) return 1267233;
     if ([name isEqualToString:@"track-video"] || [name isEqualToString:@"track-cut"]) return 35823579;
     return 2097189;
 }
@@ -36,31 +38,32 @@ static NSUInteger VXFixtureLength(NSString *name) {
             [self.client URLProtocol:self wasRedirectedToRequest:[NSURLRequest requestWithURL:other] redirectResponse:redirect];
             return;
         }
-        BOOL audio = [name isEqualToString:@"track-audio"];
-        BOOL cut = [name isEqualToString:@"track-cut"];
+        BOOL audio = [name hasPrefix:@"track-audio"];
+        BOOL cut = [name isEqualToString:@"track-cut"] || [name isEqualToString:@"track-audio-cut"];
         BOOL refused = [name isEqualToString:@"track-denied"];
         BOOL overrun = [name isEqualToString:@"track-overrun"];
         BOOL mistargeted = [name isEqualToString:@"track-wrong"];
         BOOL clipped = [name isEqualToString:@"track-clipped"];
         BOOL tiny = [name isEqualToString:@"track-tiny"];
         NSUInteger size = VXFixtureLength(name);
-        NSUInteger first = clipped ? (attempt - 1) * 65536 : (cut && attempt == 2 ? 1048576 : 0);
+        NSUInteger interrupted = audio ? 3 * 16384 : 1048576;
+        NSUInteger first = clipped ? (attempt - 1) * 65536 : (cut && attempt == 2 ? interrupted : 0);
         NSUInteger limit = clipped ? MIN(first + 65536, size) : tiny ? 1 : size;
         NSString *range = [NSString stringWithFormat:@"bytes=%lu-%lu", (unsigned long)first, (unsigned long)size-1];
         assert([[self.request valueForHTTPHeaderField:@"Range"] isEqualToString:range]);
         NSMutableDictionary *fields = [@{@"Content-Type": audio ? @"audio/mp4" : @"video/mp4",
                                            @"Content-Length": @(limit-first).stringValue} mutableCopy];
-        if (!audio) {
+        if (!audio || first) {
             fields[@"Content-Range"] = [NSString stringWithFormat:@"bytes %lu-%lu/%lu",
                                          (unsigned long)(mistargeted ? 33 : first),
                                          (unsigned long)limit-1, (unsigned long)size];
         }
         NSHTTPURLResponse *head = [[NSHTTPURLResponse alloc] initWithURL:self.request.URL
-            statusCode:refused ? 403 : (audio ? 200 : 206) HTTPVersion:@"HTTP/1.1" headerFields:fields];
+            statusCode:refused ? 403 : (audio && !first ? 200 : 206) HTTPVersion:@"HTTP/1.1" headerFields:fields];
         [self.client URLProtocol:self didReceiveResponse:head cacheStoragePolicy:NSURLCacheStorageNotAllowed];
         if (refused || mistargeted) return;
         if ([name isEqualToString:@"track-cancel"]) { dispatch_semaphore_signal(fixtureBegan); return; }
-        NSUInteger end = cut && attempt == 1 ? 1048576 + 413 : limit;
+        NSUInteger end = cut && attempt == 1 ? interrupted + 413 : limit;
         for (NSUInteger i = first; i < end;) {
             @autoreleasepool {
                 NSUInteger count = MIN(end - i, 98317);
@@ -78,20 +81,22 @@ static NSUInteger VXFixtureLength(NSString *name) {
         [self.client URLProtocolDidFinishLoading:self];
         return;
     }
-    if ([name isEqualToString:@"slow"]) {
-        if (attempt == 1) {
+    BOOL audioSeek = [name isEqualToString:@"audio-seek"];
+    if (audioSeek || [name isEqualToString:@"slow"]) {
+        if (!audioSeek && attempt == 1) {
             assert([self.request.URL.query isEqualToString:@"range=64-1048639"]);
             [self.client URLProtocol:self didFailWithError:[NSError errorWithDomain:NSURLErrorDomain
                 code:NSURLErrorTimedOut userInfo:nil]];
             return;
         }
-        // A slow leg halves a one MiB request and holds that size for subsequent windows.
-        NSUInteger bytes = 512 * 1024;
-        NSUInteger first = 64 + (attempt - 2) * bytes;
+        // Audio seeks use small probes from the outset. A timed-out video leg
+        // halves a one MiB request and holds that size for subsequent windows.
+        NSUInteger bytes = (audioSeek ? 64 : 512) * 1024;
+        NSUInteger first = 64 + (attempt - (audioSeek ? 1 : 2)) * bytes;
         NSString *range = [NSString stringWithFormat:@"range=%lu-%lu", (unsigned long)first, (unsigned long)(first + bytes - 1)];
         assert([self.request.URL.query isEqualToString:range]);
         NSHTTPURLResponse *part = [[NSHTTPURLResponse alloc] initWithURL:self.request.URL statusCode:200
-            HTTPVersion:@"HTTP/1.1" headerFields:@{@"Content-Type": @"video/mp4"}];
+            HTTPVersion:@"HTTP/1.1" headerFields:@{@"Content-Type": audioSeek ? @"audio/mp4" : @"video/mp4"}];
         [self.client URLProtocol:self didReceiveResponse:part cacheStoragePolicy:NSURLCacheStorageNotAllowed];
         NSMutableData *payload = [NSMutableData dataWithLength:bytes];
         for (NSUInteger i = 0; i < bytes; i++) {
@@ -184,7 +189,8 @@ static NSUInteger VXFixtureLength(NSString *name) {
 }
 - (void)sendData:(NSData *)data connection:(VXTrailerConnectionState *)state
       completion:(void (^)(BOOL))completion {
-    if ([state.upstreamURL.lastPathComponent isEqualToString:@"slow"] ||
+    if ([state.upstreamURL.lastPathComponent isEqualToString:@"audio-seek"] ||
+        [state.upstreamURL.lastPathComponent isEqualToString:@"slow"] ||
         [state.upstreamURL.lastPathComponent isEqualToString:@"cut-middle"]) {
         const uint8_t *received = data.bytes;
         for (NSUInteger i = 0; i < data.length; i++) {
@@ -192,7 +198,9 @@ static NSUInteger VXFixtureLength(NSString *name) {
         }
     }
     if ([state.upstreamURL.lastPathComponent hasPrefix:@"track-"]) {
-        assert(data.length > 0 && data.length <= 256 * 1024);
+        // Sending the first quarter MiB as one block held back 16 seconds of 128 kbps audio.
+        BOOL audio = [state.mime isEqualToString:@"audio/mp4"];
+        assert(data.length > 0 && data.length <= (audio ? 16 : 256) * 1024);
         const uint8_t *bytes = data.bytes;
         for (NSUInteger i = 0; i < data.length; i++) assert(bytes[i] == (self.delivered + i) % 251);
     }
@@ -234,7 +242,8 @@ static void VXCheckFixture(NSString *name, NSUInteger delivered, unsigned expect
     state.fileLength = 200;
     state.rangeEnd = 127;
     state.promisedLength = 64;
-    if ([name isEqualToString:@"slow"] || [name isEqualToString:@"cut-middle"]) {
+    if ([name isEqualToString:@"audio-seek"] || [name isEqualToString:@"slow"] || [name isEqualToString:@"cut-middle"]) {
+        if ([name isEqualToString:@"audio-seek"]) state.mime = @"audio/mp4";
         state.fileLength = delivered + 64;
         state.rangeEnd = state.fileLength - 1;
         state.promisedLength = delivered;
@@ -245,7 +254,7 @@ static void VXCheckFixture(NSString *name, NSUInteger delivered, unsigned expect
         state.fileLength = VXFixtureLength(name);
         state.rangeEnd = state.fileLength - 1;
         state.promisedLength = state.fileLength;
-        state.mime = [name isEqualToString:@"track-audio"] ? @"audio/mp4" : @"video/mp4";
+        state.mime = [name hasPrefix:@"track-audio"] ? @"audio/mp4" : @"video/mp4";
     }
     dispatch_sync(owner.queue, ^{
         VXTrailerLeaseState *lease = [[VXTrailerLeaseState alloc] init];
@@ -337,6 +346,9 @@ int main(void) {
         VXCheckFixture(@"track-pause", 2097189, 1);
         VXCheckFixture(@"track-video", 35823579, 1);
         VXCheckFixture(@"track-audio", 2817735, 1);
+        VXCheckFixture(@"track-audio-short", 719737, 1);
+        VXCheckFixture(@"audio-seek", 3 * 64 * 1024, 3);
+        VXCheckFixture(@"track-audio-cut", 1267233, 2);
         VXCheckFixture(@"track-cut", 35823579, 2);
         VXCheckFixture(@"track-wrong", 0, 1);
         VXCheckFixture(@"track-denied", 0, 1);
