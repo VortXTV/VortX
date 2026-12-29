@@ -43,11 +43,10 @@ import kotlin.coroutines.coroutineContext
 /// CLIENTS table. YouTube rotates these; when trailers stop resolving, refresh them here (and in the worker).
 object YouTubeDirectResolver {
 
-    /// A successful resolve. [videoUrl] is either a muxed (audio included) progressive mp4 OR a video-only
-    /// adaptive stream; [audioUrl] is non-null ONLY in the adaptive case (mount it as the audio leg). [userAgent]
-    /// is the UA googlevideo bound these URLs to (the minting client's UA) and MUST be replayed on both legs.
+    /// One provider response. A supplied HLS master is inspected only at playback time.
+    /// [audioUrl] is non-null only for an adaptive pair. All playback paths retain [userAgent].
     data class Resolved(
-        val videoUrl: String,   // muxed (audio included) OR video-only adaptive
+        val videoUrl: String,   // file candidate, or the master itself for HLS-only responses
         val audioUrl: String?,  // non-null ONLY when videoUrl is video-only
         val height: Int,
         val isMuxed: Boolean,
@@ -55,6 +54,8 @@ object YouTubeDirectResolver {
         // WHY audit 04.2: retain the trailer's complete dub inventory so detail can offer every OTHER dub.
         val selectedAudioLanguage: String?,
         val availableAudioLanguages: List<String>,
+        val hlsManifestUrl: String? = null,
+        val hlsHeightCap: Int = 0,
     )
 
     /// Resolve [videoId] by walking the client ladder, returning on the first client that yields a usable
@@ -334,6 +335,8 @@ object YouTubeDirectResolver {
     private fun plainUrl(f: JSONObject): String? {
         if (f.has("signatureCipher") || f.has("cipher")) return null
         val raw = f.optString("url").takeIf { it.isNotEmpty() } ?: return null
+        val mime = f.optString("mimeType").substringBefore(';').lowercase()
+        if (isTrailerPlaylist(raw) || "mpegurl" in mime || mime == "application/dash+xml") return null
         val host = runCatching { URL(raw).host }.getOrNull() ?: return null
         return if (host.contains("googlevideo")) raw else null
     }
@@ -345,59 +348,40 @@ object YouTubeDirectResolver {
         return query.split('&').any { it == "n" || it.startsWith("n=") }
     }
 
-    /// Apply the resolution policy to one client's streamingData honoring [preferredLanguages]. Muxed-first
-    /// (itag 22 then 18) UNLESS a genuine multi-language trailer offers the preferred language adaptively, in
-    /// which case the adaptive video+audio pair (which lets us pick that exact language) wins over the muxed
-    /// default. Mirrors Apple `pick`. Returns null when nothing usable exists.
-    private fun pick(
+    /** Keep a matched multi-language pair intact. Otherwise the supplied master can replace
+     * the file candidate once a self-contained video and audio rendition is verified. */
+    internal fun pick(
         streaming: JSONObject,
         maxHeight: Int,
         preferredLanguages: List<String>,
         userAgent: String,
     ): Resolved? {
         val adaptive = streaming.optJSONArray("adaptiveFormats").toList()
-        val muxedFormats = streaming.optJSONArray("formats").toList()
-        val audioChoice = pickAudio(adaptive, preferredLanguages)
-        val audioLangs = distinctAudioLanguages(adaptive)
-
-        val preferAdaptiveForLanguage = (audioChoice?.matchedPreferred == true) && audioLangs.size > 1
-
-        if (!preferAdaptiveForLanguage) {
-            pickMuxed(muxedFormats)?.let { muxed ->
-                return Resolved(
-                    muxed.first, null, muxed.second, isMuxed = true, userAgent = userAgent,
-                    selectedAudioLanguage = audioChoice?.language,
-                    availableAudioLanguages = audioLangs,
-                )
-            }
+        val audio = pickAudio(adaptive, preferredLanguages)
+        val languages = distinctAudioLanguages(adaptive)
+        val matchedDub = audio?.matchedPreferred == true && languages.size > 1
+        val muxed = pickMuxed(streaming.optJSONArray("formats").toList(), maxHeight)
+        val pair = if ((matchedDub || muxed == null) && audio != null) pickAdaptiveVideo(adaptive, maxHeight) else null
+        val master = (streaming.opt("hlsManifestUrl") as? String)?.takeIf {
+            !matchedDub && maxHeight > 0 && trailerMasterUrl(it)
         }
-
-        val videoLeg = pickAdaptiveVideo(adaptive, maxHeight)
-        if (videoLeg != null && audioChoice != null) {
-            return Resolved(
-                videoLeg.first, audioChoice.url, videoLeg.second, isMuxed = false, userAgent = userAgent,
-                selectedAudioLanguage = audioChoice.language,
-                availableAudioLanguages = audioLangs,
-            )
-        }
-
-        // Fallback: a muxed default we skipped above for a language override that then had no adaptive leg.
-        pickMuxed(muxedFormats)?.let { muxed ->
-            return Resolved(
-                muxed.first, null, muxed.second, isMuxed = true, userAgent = userAgent,
-                selectedAudioLanguage = audioChoice?.language,
-                availableAudioLanguages = audioLangs,
-            )
-        }
-        return null
+        val video = pair ?: muxed ?: master?.let { it to 0 } ?: return null
+        return Resolved(
+            videoUrl = video.first, audioUrl = if (pair != null) audio?.url else null, height = video.second,
+            isMuxed = pair == null && muxed != null, userAgent = userAgent,
+            selectedAudioLanguage = audio?.language, availableAudioLanguages = languages,
+            hlsManifestUrl = master,
+            hlsHeightCap = if (master == null) 0 else minOf(maxHeight, DeviceDecoders.caps().avcMaxHeight),
+        )
     }
 
     /// Best muxed progressive format: itag 22 (720p) then 18 (360p), plain url only. Mirrors Apple `pickMuxed`.
-    private fun pickMuxed(formats: List<JSONObject>): Pair<String, Int>? {
+    private fun pickMuxed(formats: List<JSONObject>, maxHeight: Int): Pair<String, Int>? {
         for (itag in intArrayOf(22, 18)) {
             val f = formats.firstOrNull { it.optInt("itag", -1) == itag } ?: continue
             val url = plainUrl(f) ?: continue
-            return url to f.optInt("height", if (itag == 22) 720 else 360)
+            val height = f.optInt("height", if (itag == 22) 720 else 360)
+            if (height in 1..maxHeight) return url to height
         }
         return null
     }

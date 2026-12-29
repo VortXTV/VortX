@@ -64,6 +64,7 @@ object VXTrailerProxy {
     /// [userAgent] is the minting client's UA the proxy replays upstream (UA/URL lockstep). Returns null (caller
     /// falls back to the raw URL) when the host is not googlevideo (SSRF gate) or the listener cannot start.
     fun proxied(upstream: String, mime: String, userAgent: String): String? {
+        if (isTrailerPlaylist(upstream)) return null
         val host = runCatching { URL(upstream).host }.getOrNull() ?: return null
         if (!host.contains("googlevideo")) return null
         val boundPort = ensureListening() ?: return null
@@ -150,7 +151,7 @@ object VXTrailerProxy {
         val upstream = query["u"]?.let { base64UrlDecode(it) } ?: run { close(client, "400 Bad Request"); return }
         val upstreamHost = runCatching { URL(upstream).host }.getOrNull()
         // SSRF gate: refuse anything that is not a googlevideo URL.
-        if (upstreamHost == null || !upstreamHost.contains("googlevideo")) { close(client, "400 Bad Request"); return }
+        if (upstreamHost == null || !upstreamHost.contains("googlevideo") || isTrailerPlaylist(upstream)) { close(client, "400 Bad Request"); return }
         val userAgent = query["ua"]?.let { base64UrlDecode(it) }?.let { sanitizeUa(it) }.orEmpty()
 
         // `clen` (total content length) is always present on a googlevideo URL.
