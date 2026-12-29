@@ -92,6 +92,17 @@ struct AppleSearchResultProjection {
     let count: Int
     var isEmpty: Bool { count == 0 }
 
+    /// Exact series matches lead even when a movie contains the same words.
+    func ordered(for query: String) -> [Section] {
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let match = sections.firstIndex(where: { section in
+            section.items.first?.name.compare(term, options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive]) == .orderedSame
+        }), match > 0 else { return sections }
+        var result = sections
+        result.insert(result.remove(at: match), at: 0)
+        return result
+    }
+
     init(_ results: [CoreMeta]) {
         var grouped: [Group: [RailItem]] = [:]
         for item in results {

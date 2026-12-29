@@ -2004,6 +2004,7 @@ final class CoreBridge: ObservableObject {
         discover = nil; guard owns() else { return nil }
         searchPageOptions = []
         stationSearch = nil
+        instantTitles = nil
         searchResults = []; guard owns() else { return nil }
         searchSuggestions = []; guard owns() else { return nil }
         searchIsLoading = false; guard owns() else { return nil }
@@ -3922,6 +3923,7 @@ final class CoreBridge: ObservableObject {
     private var searchLoaded = false
     @MainActor private var searchPageOptions: [VortxNativeCoreFacade.SearchPageOption] = []
     private let searchPublication = CoreSearchPublicationFence()
+    @MainActor private var instantTitles: (token: UUID, viewer: LiveStationAccess, items: [CoreMeta])?
     @MainActor private var stationSearch: (token: UUID, viewer: LiveStationAccess, items: [CoreMeta], revision: UUID, registry: UUID)?
     @MainActor private var searchLibrary: (owner: PlaybackMutationTarget, revision: UUID)?
 
@@ -3985,6 +3987,7 @@ final class CoreBridge: ObservableObject {
         searchPageOptions = []
         _ = searchPublication.prepare("")
         stationSearch = nil
+        instantTitles = nil
         searchResults = []
         searchSuggestions = []
         searchIsLoading = false
@@ -4018,6 +4021,64 @@ final class CoreBridge: ObservableObject {
         }
     }
 
+    @MainActor
+    private func searchableHomeRows() -> [String: VortxNativeCoreFacade.SearchChoice] {
+        let hiddenCatalogs = CatalogPrefsStore.hidden()
+        var allowedRows: [String: VortxNativeCoreFacade.SearchChoice] = [:]
+        if let nativeFacade, !ProfileStore.shared.needsPicker, let viewer = ProfileStore.shared.active {
+            let hidden = Set(ProfileStore.shared.effectiveDisabledAddons(for: viewer))
+            for addon in addons {
+                guard !hidden.contains(ProfileAddonPreferencesPolicy.identity(addon.transportUrl)),
+                      let choice = nativeFacade.installedSearchChoice(for: addon.transportUrl),
+                      !choice.explicitOnly else { continue }
+                for catalog in addon.manifest.catalogs where choice.allows(catalog.type) {
+                    let key = Self.catalogKey(base: addon.transportUrl, type: catalog.type, id: catalog.id)
+                    if !hiddenCatalogs.contains(key) { allowedRows[key] = choice }
+                }
+            }
+        }
+        return allowedRows
+    }
+
+    /// Respond before debounce using only already published, viewer-owned rows.
+    /// Never broaden a provider's search permissions to populate the first letter.
+    @MainActor
+    private func localTitleMatches(_ query: String) -> [CoreMeta] {
+        guard !query.isEmpty, !enginePublicationBlocked,
+              !ProfileStore.shared.needsPicker, ProfileStore.shared.active?.isKids == false else { return [] }
+        let membership = LiveStationPrivacy.membership
+        var matches = LiveTitleMatches(query: query)
+        if stationViewer?.isCurrentViewer == true {
+            let allowed = searchableHomeRows()
+            var remaining = 4096
+            for row in boardRows where remaining > 0 {
+                guard let choice = allowed[row.id] else { continue }
+                let cards = row.items.prefix(remaining)
+                remaining -= cards.count
+                for item in cards where choice.allows(item.type) {
+                    matches.include(item)
+                }
+            }
+        }
+        if let library, searchLibrary?.owner.stillOwnsCurrentContext(core: self) == true {
+            for item in Array(library.catalog.prefix(4096)).excludingUnboundLive(membership, always: true) {
+                matches.includeSaved(item)
+            }
+        }
+        return matches.items.visibleSearch(membership)
+    }
+
+    @MainActor
+    private func displayedTitleMatches(_ items: [CoreMeta], token: UUID, membership: LiveStationMembership) -> [CoreMeta] {
+        var cards = items
+        if let instant = instantTitles, instant.token == token, instant.viewer.isCurrentViewer {
+            cards.append(contentsOf: instant.items)
+        }
+        let visible = cards.visibleSearch(membership)
+        guard let query = searchPublication.activeQuery else { return visible }
+        return LiveTitleMatches.ranked(visible, for: query)
+    }
+
     /// Call synchronously when the text changes, before starting a debounce. This retires the old
     /// query immediately; search(_:) still calls it for direct submissions and existing callers.
     @MainActor @discardableResult
@@ -4036,7 +4097,10 @@ final class CoreBridge: ObservableObject {
         let clear: @MainActor @Sendable () -> Void = { [weak self] in
             guard let self, self.searchPublication.accepts(prepared.token) else { return }
             self.stationSearch = nil
-            self.searchResults = []; self.searchSuggestions = []
+            let items = self.localTitleMatches(trimmed)
+            self.instantTitles = items.isEmpty ? nil : (prepared.token, LiveStationAccess(), items)
+            self.searchResults = items
+            self.searchSuggestions = []
             self.searchIsLoading = trimmed.count >= 2
         }
         if Thread.isMainThread { clear() } else { DispatchQueue.main.async(execute: clear) }
@@ -4097,11 +4161,8 @@ final class CoreBridge: ObservableObject {
             // drops both the selection and the pages engine-side, so the re-announce carries nothing.
             // Mirrors `unloadMeta` / `unloadEnginePlayer`; the `field` scopes it to this model alone.
             dispatch(action: ["action": "Unload"], field: "search")
-            DispatchQueue.main.async { [weak self] in
-                guard let self, self.searchPublication.accepts(token) else { return }
-                self.stationSearch = nil
-                self.searchResults = []
-            }
+            // The first letter has no remote query. Keep the viewer's instant results.
+            if trimmed.isEmpty { searchResults = [] }
             return
         }
         searchLoaded = dispatch(action: ["action": "Load",
@@ -4133,8 +4194,10 @@ final class CoreBridge: ObservableObject {
     @MainActor
     func suggestSearch(_ query: String) {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        DispatchQueue.main.async { [weak self] in self?.searchSuggestions = [] }
         guard trimmed.count >= 2 else { return }
+        // The admitted Library is already in the instant grid. Re-reading and
+        // projecting the whole account on every keystroke would duplicate it.
+        if library != nil, searchLibrary?.owner.stillOwnsCurrentContext(core: self) == true { return }
         dispatch(action: ["action": "Search",
                           "args": ["searchQuery": trimmed, "maxResults": 10]],
                  field: "local_search")
@@ -7009,6 +7072,14 @@ final class CoreBridge: ObservableObject {
               receipt.sourceID == event.sourceID else { return }
         admitNativeLegacyChange(legacyFields: legacyFields, receipt: receipt,
             origin: origin, recordsCoarseEvent: true)
+        // A repeated LoadRange can advance the field's sequence with identical bytes.
+        // Its previous in-flight decode is now stale. Admit the surviving receipt for
+        // the active query, without manufacturing another coarse change event.
+        if !legacyFields.contains("search"), receipt.fields.contains("search"),
+           searchPublication.capture(query: Self.nativeLegacySearchQuery(receipt)) != nil {
+            admitNativeLegacyChange(legacyFields: ["search"], receipt: receipt,
+                origin: origin, recordsCoarseEvent: false)
+        }
         // History can change without changing a filtered Library or the resume queue.
         // Wake the optional Home reader without widening the public presentation packet.
         guard receipt.fields.contains("native_history") || receipt.fields.contains("native_playback"),
@@ -7142,7 +7213,7 @@ final class CoreBridge: ObservableObject {
             ? nativeLegacyDecode(CoreLibrary.self, value: values["library"]) : nil
         var search: NativeLegacySearchSample?
         if work.fields.contains("search") {
-            let board = nativeLegacyDecode(CoreBoardState.self, value: values["search"])
+            let board = nativeLegacyDecode(CoreSearchBoard.self, value: values["search"])
             let catalogs = board?.catalogs ?? []
             let isLoading = board?.selected != nil && catalogs.indices.contains { index in
                 let wasRequested = index <= searchLoadRangeEnd
@@ -7157,11 +7228,18 @@ final class CoreBridge: ObservableObject {
                 let provider = LiveGuideChannel.digest(page.request.base)
                 let catalog = LiveGuideChannel.digest(CatalogLayoutKey.make(base: page.request.base,
                     type: page.request.path.type, id: page.request.path.id))
-                for var item in ready {
+                for row in ready {
+                    guard var item = row.card else { continue }
                     item.listingProvider = provider
                     item.listingCatalog = catalog
                     items.append(item)
                 }
+            }
+            if board?.selected != nil {
+                let pages = catalogs.joined()
+                let ready = pages.filter { $0.content?.ready != nil }.count
+                let failed = pages.filter { if case .err? = $0.content { return true }; return false }.count
+                VXProbe.log("search", "planned=\(catalogs.count) ready=\(ready) failed=\(failed) titles=\(items.count) loading=\(isLoading)")
             }
             search = .init(isLoading: isLoading, items: items)
         }
@@ -7216,7 +7294,7 @@ final class CoreBridge: ObservableObject {
                searchPublication.accepts(searchToken),
                !search.isLoading || !search.items.isEmpty {
                 stationSearch = (searchToken, LiveStationAccess(), search.items, UUID(), receipt.registryGeneration)
-                searchResults = search.items.visibleSearch(LiveStationPrivacy.membership)
+                searchResults = displayedTitleMatches(search.items, token: searchToken, membership: LiveStationPrivacy.membership)
             }
         }
         if work.fields.contains("local_search"),
@@ -7653,7 +7731,7 @@ final class CoreBridge: ObservableObject {
         }
         #endif
         if let stationSearch, stationSearch.viewer.isCurrentViewer, searchPublication.accepts(stationSearch.token) {
-            searchResults = stationSearch.items.visibleSearch(membership)
+            searchResults = displayedTitleMatches(stationSearch.items, token: stationSearch.token, membership: membership)
         } else if membership.restricted {
             searchResults = searchResults.excludingUnboundLive(membership)
         }
@@ -7876,18 +7954,7 @@ extension CoreBridge {
         let resultsMixed = interleaved(from: searchResults,     typeAt: \.type, nameAt: \.name)
         // Home remains unchanged. Its cached titles are suggestions only for the
         // current viewer's still-enabled search sources.
-        var allowedRows: [String: VortxNativeCoreFacade.SearchChoice] = [:]
-        if let nativeFacade, !ProfileStore.shared.needsPicker, let viewer = ProfileStore.shared.active {
-            let hidden = Set(ProfileStore.shared.effectiveDisabledAddons(for: viewer))
-            for addon in addons {
-                guard !hidden.contains(ProfileAddonPreferencesPolicy.identity(addon.transportUrl)),
-                      let choice = nativeFacade.installedSearchChoice(for: addon.transportUrl),
-                      !choice.explicitOnly else { continue }
-                for catalog in addon.manifest.catalogs where choice.allows(catalog.type) {
-                    allowedRows[Self.catalogKey(base: addon.transportUrl, type: catalog.type, id: catalog.id)] = choice
-                }
-            }
-        }
+        let allowedRows = searchableHomeRows()
         let board = boardRows.flatMap { row -> [String] in
             guard !LiveGuideChannel.isLinearType(row.type), let choice = allowedRows[row.id] else { return [] }
             return row.items.compactMap { !LiveGuideChannel.isLinearType($0.type) && choice.allows($0.type) && keep($0.name) ? $0.name : nil }

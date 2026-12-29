@@ -29,6 +29,34 @@ enum TitleSearchRefinementTests {
             guard ok() else { print("FAIL  " + message); exit(1) }
             checks += 1
         }
+
+        let beginning = try card("a", "Ferry")
+        let coming = try card("s", "From", type: "series")
+        let related = try card("m", "Spider-Man: Far From Home")
+        let fixtureExact = try card("m", "Spider-Man: Far From Home", provider: "new")
+        let excluded = try card("ad", "Forbidden", ["ageRestricted": true])
+        let savedMovie = try saved("u", "Fólk")
+        let removed = try saved("x", "Forbidden", ["removed": true])
+        var fixtureFirst = LiveTitleMatches(query: " f ")
+        for item in [related, beginning, beginning, coming, excluded] { fixtureFirst.include(item) }
+        for item in [savedMovie, removed] { fixtureFirst.includeSaved(item) }
+        expect(fixtureFirst.items.map(\.id) == ["a", "s", "u"], "one letter shows distinct visible prefixes, including saved")
+        var continued = LiveTitleMatches(query: "from")
+        for item in [related, coming, beginning] { continued.include(item) }
+        expect(continued.items.map(\.id) == ["s", "m"], "exact series wins over a partial movie")
+        var fixtureSingle = LiveTitleMatches(query: "fol")
+        fixtureSingle.includeSaved(savedMovie)
+        expect(fixtureSingle.items.first?.name == "Fólk", "diacritic-insensitive local card")
+        var blank = LiveTitleMatches(query: " ")
+        blank.include(beginning)
+        expect(blank.items.isEmpty, "clearing never shows old titles")
+        let ordered = LiveTitleMatches.ranked([beginning, related, coming], for: "FROM")
+        expect(ordered.map(\.id) == ["s", "m", "a"], "server fuzzy hits retained after direct matches")
+        expect(LiveTitleMatches.ranked([beginning, fixtureExact], for: "Spider-Man: Far From Home").first?.listingProvider == "new",
+               "provider result remains authoritative")
+        let mixedJSON = #"[{"type":"movie","id":"a","name":"Ferry"},{"id":"missing-name","type":"movie"},false,{"type":"series","id":"s","name":"From"}]"#
+        let decoded = try JSONDecoder().decode([CoreSearchCard].self, from: Data(mixedJSON.utf8))
+        expect(decoded.compactMap(\.card).map(\.id) == ["a","s"], "one malformed result cannot blank a provider")
         let movie = try card("same", "Lumière", ["year": 1986, "country": "FR", "edition": "Festival cut",
             "aliases": ["Light", "Night sky", "https://invalid.invalid"], "original_title": "Soleil",
             "cast": ["Mira Star", "Other Artist"]])

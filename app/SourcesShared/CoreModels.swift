@@ -298,6 +298,25 @@ struct CoreSearchSelected: Decodable {
     init(from _: Decoder) throws {}
 }
 
+/// A bad row in one provider's title list must not turn a whole page into an error.
+/// This tolerance belongs to search results only. Other models keep their strict decoding.
+struct CoreSearchCard: Decodable {
+    let card: CoreMeta?
+    init(from decoder: Decoder) throws {
+        let value = try? CoreMeta(from: decoder)
+        card = value.flatMap { $0.name.allSatisfy(\.isWhitespace) ? nil : $0 }
+    }
+}
+
+struct CoreSearchBoard: Decodable {
+    struct Page: Decodable {
+        let request: CoreResourceRequest
+        let content: CoreLoadable<[CoreSearchCard]>?
+    }
+    let selected: CoreSearchSelected?
+    let catalogs: [[Page]]
+}
+
 struct CoreCatalogPage: Decodable {
     let pageGeneration: String?
     let request: CoreResourceRequest

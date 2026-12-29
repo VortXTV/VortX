@@ -72,7 +72,13 @@ enum TVSearchCollectionsTests {
         search.query = "n"
         expect(!search.hasSearchQuery && search.matchingCollections.isEmpty,
                "one character never publishes a collection match")
-        expect(search.emptyText.hasPrefix("Start typing"), "one character does not claim no matches")
+        expect(search.emptyText.hasPrefix("Keep typing"), "one character without a local card prompts for more")
+        search.core.searchResults = [try meta(id: "Nosferatu", type: "movie")]
+        expect(search.sectionSnapshot().first?.1.first?.id == "Nosferatu", "one-letter results keep an admitted local title")
+        search.query = "from"
+        search.core.searchResults = try [meta(id: "From", type: "series"), meta(id: "Far From Home", type: "movie")]
+        expect(search.sectionSnapshot().map { $0.0 } == ["Series", "Movies"], "exact series appears before substring movies")
+        search.core.searchResults = []
         search.query = " \n "
         expect(!search.isTyping && search.matchingCollections.isEmpty, "whitespace clears the collection rail")
         search.query = "zz-no-such-inventory"

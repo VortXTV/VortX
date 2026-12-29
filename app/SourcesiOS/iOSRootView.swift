@@ -4943,7 +4943,7 @@ struct iOSSearchView: View {
             .onAppear {
                 searchPresentation.bind(to: core)
                 searchPresentation.setQuery(query)
-                core.loadSearchSuggestions()
+                if !isTyping { core.loadSearchSuggestions() }
                 refreshRecentSearches()
             }
             .onValueChange(of: query) { value in
@@ -5137,9 +5137,7 @@ struct iOSSearchView: View {
         .fixedSize(horizontal: true, vertical: false)
     }
 
-    /// Below ≥2 chars the engine never searches, so the page reads as "start typing"; once the query
-    /// is long enough it groups the results into rail sections, falling back to a loading / no-results
-    /// line. Gating at ≥2 chars stops a single-char query showing a misleading "No results".
+    /// Local prefix matches appear immediately. Add-ons and People start at two characters.
     @ViewBuilder private var results: some View {
         let owner = recentSearches.viewer, term = query
         if hasSearchQuery && !searchDebouncePending {
@@ -5151,15 +5149,9 @@ struct iOSSearchView: View {
             .id(term)
         }
         if hasSearchQuery { CinemaSearchCollections(query: query) { path.append($0) } }
-        if hasSearchQuery {
-            CinemaPeopleResults(query: query) { person in
-                recentSearches.add(term, for: owner)
-                path.append(person)
-            }
-        }
-        if !hasSearchQuery {
+        if !isTyping || (!hasSearchQuery && searchPresentation.results.isEmpty) {
             ContentUnavailableViewCompat(title: "Search", systemImage: "magnifyingglass",
-                message: "Search across everything your add-ons cover.").frame(minHeight: 360)
+                message: isTyping ? "Keep typing to search your add-ons." : "Search across everything your add-ons cover.").frame(minHeight: 360)
         } else if searchPresentation.results.isEmpty && stationMatches != query {
             let unavailable = core.searchPages(for: query).contains(where: \.retry)
             ContentUnavailableViewCompat(
@@ -5182,12 +5174,18 @@ struct iOSSearchView: View {
                 }
             }
         }
+        if hasSearchQuery {
+            CinemaPeopleResults(query: query) { person in
+                recentSearches.add(term, for: owner)
+                path.append(person)
+            }
+        }
         if hasSearchQuery && !searchDebouncePending { SearchCatalogActions(query: query) }
     }
 
     /// Group results into Movies / Series / Other, dropping empty sections, the tvOS `resultSections`.
     private var resultSections: [(title: String, items: [RailItem])] {
-        searchPresentation.results.sections.map { section in
+        searchPresentation.results.ordered(for: query).map { section in
             let title: String
             switch section.id {
             case .movies: title = String(localized: "Movies")
@@ -5530,10 +5528,9 @@ struct iOSDiscoverView: View {
 
     // MARK: Merged Discover + Search (opt-in)
 
-    /// True once the merged-mode query is long enough for the engine to search (≥2 chars, matching the
-    /// engine's hard gate). Below this the normal Discover browse shows beneath the field.
+    /// Match the dedicated tab, including local titles from the first letter.
     private var hasSearchQuery: Bool {
-        searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).count >= 2
+        !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     /// Inline search field shown at the top of Discover in merged mode. Mirrors the macOS search field in
@@ -5574,7 +5571,8 @@ struct iOSDiscoverView: View {
     /// rail layout as iOSSearchView so behavior is identical whether search lives in its own tab or here.
     @ViewBuilder private var mergedSearchResults: some View {
         let term = searchQuery
-        if !searchDebouncePending {
+        let remote = term.trimmingCharacters(in: .whitespacesAndNewlines).count >= 2
+        if remote && !searchDebouncePending {
             TitleSearchRefinementLink(query: term)
                 .padding(.horizontal, Theme.Space.md)
             LiveStationShelf(source: .search(term), active: isActive, matched: { stationMatches = $0 ? term : nil }) {
@@ -5582,8 +5580,11 @@ struct iOSDiscoverView: View {
             }
             .id(term)
         }
-        CinemaSearchCollections(query: searchQuery) { path.append($0) }
-        if searchPresentation.results.isEmpty && stationMatches != term {
+        if remote { CinemaSearchCollections(query: searchQuery) { path.append($0) } }
+        if !remote && searchPresentation.results.isEmpty {
+            ContentUnavailableViewCompat(title: "Search", systemImage: "magnifyingglass",
+                message: "Keep typing to search your add-ons.").frame(minHeight: 360)
+        } else if searchPresentation.results.isEmpty && stationMatches != term {
             let waiting = searchDebouncePending || searchPresentation.isLoading
             let unavailable = core.searchPages(for: searchQuery).contains(where: \.retry)
             ContentUnavailableViewCompat(
@@ -5592,7 +5593,7 @@ struct iOSDiscoverView: View {
                 message: waiting ? "" : (unavailable ? "Some catalogs could not load. Retry below." : "Nothing matched what you typed."))
                 .frame(minHeight: 360)
         } else {
-            let sections = searchPresentation.results.sections.map { section -> (String, [RailItem]) in
+            let sections = searchPresentation.results.ordered(for: term).map { section -> (String, [RailItem]) in
                 let title: String
                 switch section.id {
                 case .movies: title = String(localized: "Movies")
@@ -5612,7 +5613,7 @@ struct iOSDiscoverView: View {
                 }
             }
         }
-        if !searchDebouncePending { SearchCatalogActions(query: searchQuery) }
+        if remote && !searchDebouncePending { SearchCatalogActions(query: searchQuery) }
     }
 
     /// Submit the merged query immediately, matching iOSSearchView.submitTouchSearch.

@@ -191,7 +191,7 @@ private struct TVSearchContent: View {
         }
         .onAppear {
             collectionsHub.load()
-            core.loadSearchSuggestions()
+            if !isTyping { core.loadSearchSuggestions() }
             refreshRecentSearches()
             // Leaving before the debounce expired cancelled the task. Resume only that
             // unfinished query after the viewer check, keeping settled results in place.
@@ -202,7 +202,8 @@ private struct TVSearchContent: View {
         .task(id: query.trimmingCharacters(in: .whitespacesAndNewlines)) {
             let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
             personHint = nil
-            guard trimmed.count >= 2 else { people = []; return }
+            people = []
+            guard trimmed.count >= 2 else { return }
             try? await Task.sleep(for: .milliseconds(350))
             guard !Task.isCancelled else { return }
             var hint = TitleSearchPersonHint(query: trimmed)
@@ -258,7 +259,7 @@ private struct TVSearchContent: View {
             let cards = section.items.filter { !LiveGuideChannel.isLinearType($0.type) }
             return cards.isEmpty ? nil : (section.group, cards)
         }
-        if !hasSearchQuery || (sections.isEmpty && people.isEmpty) {
+        if !isTyping || (sections.isEmpty && people.isEmpty) {
             if stationMatches != query || !hasSearchQuery { emptyState }
         } else {
             VStack(alignment: .leading, spacing: Theme.Space.xl) {
@@ -350,7 +351,14 @@ private struct TVSearchContent: View {
 
     private func resultSections(collections: [HubTarget]) -> [(group: TVSearchResultGroup, items: [CoreMeta])] {
         let grouped = Dictionary(grouping: core.searchResults, by: { TVSearchResultGroup(type: $0.type) })
-        return TVSearchResultGroup.allCases.compactMap { group in
+        var order = TVSearchResultGroup.allCases
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let first = core.searchResults.first, first.type == "series",
+           first.name.compare(term, options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive]) == .orderedSame {
+            order.removeAll { $0 == .series }
+            order.insert(.series, at: 0)
+        }
+        return order.compactMap { group in
             let items = grouped[group] ?? []
             guard !items.isEmpty || (group == .collections && !collections.isEmpty) else { return nil }
             return (group: group, items: items)
@@ -398,6 +406,7 @@ private struct TVSearchContent: View {
 
     private var emptyText: String {
         if isWaitingForCurrentQuery { return "Searching..." }
+        if isTyping && !hasSearchQuery { return "Keep typing to search your add-ons." }
         if core.searchPages(for: query).contains(where: \.retry) { return "Some catalogs could not load. Retry below." }
         return hasSearchQuery ? "No matches for \"\(query)\"."
             : "Start typing to search across everything your add-ons cover."
@@ -426,7 +435,6 @@ private struct TVSearchContent: View {
             try? await Task.sleep(for: .milliseconds(350))
             guard !Task.isCancelled else { return }
             guard current() else { searchDebouncePending = false; return }
-            core.suggestSearch(value)
             searchNow(value)
             searchDebouncePending = false
         }
