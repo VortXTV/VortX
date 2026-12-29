@@ -941,7 +941,7 @@ test("scrub thumbnails stay off for unavailable, encrypted, external, live or un
   }
 });
 
-test("no frame extraction when the browser requests reduced data, and no thumbnail can trigger a network request", () => {
+test("local thumbnails use existing pictures regardless of browser data preference, with no network request", () => {
   const original = Object.getOwnPropertyDescriptor(navigator, "connection");
   const fetch = globalThis.fetch;
   const requests = [];
@@ -951,7 +951,7 @@ test("no frame extraction when the browser requests reduced data, and no thumbna
     withScrubFrames(({ draws, sample, scrub }) => {
       sample(600);
       scrub("pointermove", 608);
-      assert.equal(draws.length, 0);
+      assert.equal(draws.length, 2);
       navigator.connection.saveData = false;
       sample(600);
       scrub("pointermove", 608);

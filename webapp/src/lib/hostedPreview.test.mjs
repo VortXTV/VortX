@@ -160,13 +160,12 @@ test("only a scrub downloads the verified sheet, then draws the latest tile and 
   } finally { f.frames.dispose(); }
 });
 
-test("no request on a missing grant, withdrawn owner, offline, system data saver or protected video", async () => {
-  for (const block of ["ungranted", "owner", "offline", "none", "saveData", "encrypted"]) {
+test("no request on a missing grant, withdrawn owner, offline or protected video", async () => {
+  for (const block of ["ungranted", "owner", "offline", "none", "encrypted"]) {
     const f = fixture({ allow: block !== "ungranted" });
     if (block === "owner") f.revoke();
     if (block === "offline") navigator.onLine = false;
     if (block === "none") connection.type = "none";
-    if (block === "saveData") connection.saveData = true;
     if (block === "encrypted") f.video.dispatchEvent(new Event("encrypted"));
     f.frames.show(15);
     await tick();
@@ -181,16 +180,17 @@ test("no request on a missing grant, withdrawn owner, offline, system data saver
 });
 
 test("profile, permission, connection and playback changes cancel the in-flight request", async () => {
-  for (const change of ["profile", "permission", "network", "offline", "source", "dispose"]) {
+  for (const change of ["profile", "permission", "network", "offline", "source", "hide", "dispose"]) {
     let resolve;
     const f = fixture({ reply: (url, _options, response) => new Promise(done => { resolve = () => done(response(url, index())); }) });
     f.frames.show(12);
     await until(() => f.calls.length > 0);
     if (change === "profile") window.dispatchEvent(new Event("vortx:profile-changed"));
     if (change === "permission") previewEditor("viewer").stop();
-    if (change === "network") { connection.saveData = true; connection.dispatchEvent(new Event("change")); }
+    if (change === "network") { connection.type = "none"; connection.dispatchEvent(new Event("change")); }
     if (change === "offline") window.dispatchEvent(new Event("offline"));
     if (change === "source") f.video.dispatchEvent(new Event("emptied"));
+    if (change === "hide") f.frames.hide();
     if (change === "dispose") f.frames.dispose();
     assert.ok(f.calls[0][1].signal.aborted, change);
     resolve();
@@ -200,7 +200,7 @@ test("profile, permission, connection and playback changes cancel the in-flight 
     assert.equal(f.canvas.hidden, true);
     if (change !== "dispose") f.frames.dispose();
     window.dispatchEvent(new Event("pagehide"));
-    delete connection.saveData;
+    delete connection.type;
   }
 });
 
@@ -331,21 +331,71 @@ for (const outcome of ["hit", "denied", "cancelled"]) {
   });
 }
 
-test("a seek target change cancels a pending hosted read without retrying, even if the response arrives", async () => {
-  let finish;
-  const f = fixture({ reply: (url, _options, response) =>
-    new Promise(resolve => { finish = () => resolve(response(url, index())); }) });
+for (const phase of ["index", "jpeg", "decode"]) {
+  test("a cold drag keeps one sheet and checks the latest cue through " + phase, async () => {
+    for (const forbidden of [false, true]) {
+      let release;
+      const waitForDrag = value => new Promise(resolve => { release = () => resolve(value); });
+      const f = fixture({
+        options: { allow: (a, b) => !forbidden || !(a < 18 && b > 17) },
+        reply(url, _options, response) {
+          const vtt = url.endsWith(".vtt"), result = response(url, vtt ? index() : jpeg);
+          return (vtt ? "index" : "jpeg") === phase ? waitForDrag(result) : result;
+        },
+        decode: phase === "decode" ? waitForDrag : undefined,
+      });
+      try {
+        f.frames.show(2);
+        await until(() => !!release);
+        for (const time of [3, 7, 11, 13]) { f.frames.show(time); await tick(); }
+        if (!forbidden) assert.equal(f.calls[0][1].signal.aborted, false, "one read survives continuous movement");
+        release();
+        await until(() => f.calls[0][1].signal.aborted || !f.canvas.hidden);
+        assert.equal(f.calls.length, phase === "index" && forbidden ? 1 : 2);
+        assert.equal(f.decoded.length, forbidden && phase !== "decode" ? 0 : 1);
+        assert.equal(f.canvas.hidden, forbidden);
+        if (!forbidden) {
+          assert.equal(f.draws.length, 1, "no stale paint");
+          assert.equal(f.draws[0][1], 160, "the final tile follows the pointer");
+        } else {
+          assert.equal(f.draws.length, 0, "the final cue crosses a protected scene");
+          if (phase === "decode") assert.ok(f.bitmap.closed);
+        }
+      } finally { f.frames.dispose(); window.dispatchEvent(new Event("pagehide")); }
+    }
+  });
+}
+
+test("a permitted network request ignores cost hints while cached images need no connection", async () => {
+  const before = window.matchMedia;
+  window.matchMedia = () => ({ matches: true });
+  connection.saveData = true;
+  connection.type = "cellular";
+  const f = fixture();
   try {
+    f.sample();
     f.frames.show(12);
-    await until(() => f.calls.length === 1);
-    f.frames.show(6);
-    assert.equal(f.calls[0][1].signal.aborted, true);
-    finish();
-    await tick();
-    assert.equal(f.calls.length, 1);
-    assert.deepEqual(f.decoded, []);
-    assert.ok(f.canvas.hidden);
-  } finally { f.frames.dispose(); }
+    await until(() => !f.canvas.hidden);
+    assert.equal(f.calls.length, 2);
+    navigator.onLine = false;
+    connection.type = "none";
+    window.dispatchEvent(new Event("offline"));
+    f.frames.show(5);
+    assert.equal(f.draws.at(-1)[0], f.bitmap);
+    assert.equal(f.draws.at(-1)[1], 0);
+    f.frames.dispose();
+    const offline = fixture();
+    try {
+      offline.frames.show(4);
+      assert.equal(offline.canvas.hidden, false, "the local sample appears immediately");
+      offline.frames.show(14);
+      await until(() => offline.draws.at(-1)?.[0] === offline.bitmap);
+      assert.equal(offline.draws.at(-1)[1], 160);
+      assert.deepEqual(offline.calls, []);
+      previewEditor("viewer").stop();
+      assert.ok(offline.canvas.hidden);
+    } finally { offline.frames.dispose(); }
+  } finally { f.frames.dispose(); window.matchMedia = before; }
 });
 
 test("a hosted sheet must match the original rounded duration within two seconds and keep its actual cue boundaries", async () => {

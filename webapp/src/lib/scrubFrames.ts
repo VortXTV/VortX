@@ -78,7 +78,7 @@ export function scrubFrames(video: HTMLVideoElement, frame: HTMLCanvasElement, s
     if (timer !== undefined) window.clearTimeout(timer);
     timer = undefined;
     active = undefined;
-    if (hosted && !hosted.ready() && !(moving && hosted.cached)) hosted.dispose();
+    if (!moving && hosted && !hosted.ready()) hosted.dispose();
   }
   function hide() {
     cancel();
@@ -95,8 +95,7 @@ export function scrubFrames(video: HTMLVideoElement, frame: HTMLCanvasElement, s
   }
   function retire() { blocked = true; clear(); }
   function local(ending = false) {
-    const link = (navigator as Navigator & { connection?: { saveData?: boolean } }).connection;
-    return !link?.saveData && !blocked && video.isConnected && !document.hidden && !video.error && (ending || !video.ended) &&
+    return !blocked && video.isConnected && !document.hidden && !video.error && (ending || !video.ended) &&
       video.src === address && video.currentSrc === address && !video.srcObject && (!source.preview || source.preview.current()) &&
       output.local() && document.pictureInPictureElement !== video &&
       Number.isFinite(video.duration) && video.duration > 0 && video.videoWidth > 0 && video.videoHeight > 0;
@@ -188,8 +187,8 @@ export function scrubFrames(video: HTMLVideoElement, frame: HTMLCanvasElement, s
   }
   function request(time: number) {
     const token = revision, duration = video.duration;
-    // Coalesce multiple pointer events in one turn before spending the only
-    // hosted attempt. A change during a read aborts it, without a second try.
+    // Coalesce pointer events before the first request. The whole sheet follows
+    // the current position through subsequent movement until the tip is hidden.
     queueMicrotask(() => {
       if (token !== revision || attempted || !source.preview) return;
       try {
@@ -197,7 +196,7 @@ export function scrubFrames(video: HTMLVideoElement, frame: HTMLCanvasElement, s
         if (!current() || !allow(time, time + 0.001, true)) return;
         hosted = hostedFrames(source.preview, duration, current,
           () => { if (active !== undefined && timer === undefined) paint(active); },
-          () => { if (showingHosted) conceal(); }, time, (start, end) => allow(start, end, true), key, () => video.duration);
+          () => { if (showingHosted) conceal(); }, () => active, (start, end) => allow(start, end, true), key, () => video.duration);
         attempted = !!hosted;
       } catch { hosted?.dispose(); }
     });

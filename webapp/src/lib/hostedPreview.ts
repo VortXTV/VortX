@@ -218,44 +218,43 @@ async function decode(bytes: Uint8Array, signal: AbortSignal) {
   }
 }
 
-type Link = EventTarget & { saveData?: boolean; type?: string };
+type Link = EventTarget & { type?: string };
 const connection = () => (navigator as Navigator & { connection?: Link }).connection;
 
 /** Created on hover or scrub, at most once per mounted file. A miss stays local.
  *  Network, decoder or policy failures never affect playback or local captures. */
 export function hostedFrames(target: PreviewTarget, duration: number, current: () => boolean,
-  repaint: () => void, hide: () => void, position: number, allowedTile: (start: number, end: number) => boolean,
+  repaint: () => void, hide: () => void, position: () => number | undefined, allowedTile: (start: number, end: number) => boolean,
   key: string | undefined, mountedDuration: () => number) {
   const allowed = permission();
   if (!allowed || !target.current() || !Number.isFinite(duration) || duration < 1 ||
       duration > 86400 || !globalThis.crypto?.subtle) return;
-  const link = connection(), reduced = window.matchMedia?.("(prefers-reduced-data: reduce)");
-  const online = () => navigator.onLine !== false && link?.type !== "none" && !link?.saveData && !reduced?.matches;
-  if (!online()) return;
+  const saved = key && allowed.sheet?.key === key && matchesPreviewDuration(allowed.sheet.index.duration, duration)
+    ? allowed.sheet : undefined;
+  const link = connection();
+  const online = () => navigator.onLine !== false && link?.type !== "none";
+  if (!saved && !online()) return;
   const controller = new AbortController(), signal = controller.signal;
   let image: Awaited<ReturnType<typeof decode>> | undefined;
   let index: ReturnType<typeof parseIndex>;
-  const saved = key && allowed.sheet?.key === key && matchesPreviewDuration(allowed.sheet.index.duration, duration)
-    ? allowed.sheet : undefined;
   const valid = () => !signal.aborted && (!index || matchesPreviewDuration(index.duration, mountedDuration())) &&
-    allowed === permission() && online() && current() && target.current();
+    allowed === permission() && current() && target.current();
+  function changed() { if (!online()) dispose(); }
+  function stopWatchingNetwork() {
+    window.removeEventListener("offline", dispose);
+    link?.removeEventListener?.("change", changed);
+  }
   function dispose() {
     if (signal.aborted) return;
     clearTimeout(timer);
     controller.abort();
     allowed?.cancel.signal.removeEventListener("abort", dispose);
-    window.removeEventListener("offline", dispose);
+    stopWatchingNetwork();
     window.removeEventListener("vortx:addons-changed", dispose);
-    link?.removeEventListener?.("change", changed);
-    reduced?.removeEventListener?.("change", changed);
     if (image) { image.close(); image = undefined; hide(); }
   }
-  function changed() { if (!online()) dispose(); }
   allowed.cancel.signal.addEventListener("abort", dispose);
-  window.addEventListener("offline", dispose);
   window.addEventListener("vortx:addons-changed", dispose);
-  link?.addEventListener?.("change", changed);
-  reduced?.addEventListener?.("change", changed);
   const timer = setTimeout(dispose, 6000);
   const base = allowed.origin + target.path;
   function cueAt(time: number) {
@@ -263,25 +262,34 @@ export function hostedFrames(target: PreviewTarget, duration: number, current: (
     const cue = index.cues.find(tile => time * 1000 >= tile.start && time * 1000 < tile.end);
     if (cue && allowedTile(cue.start / 1000, cue.end / 1000)) return cue;
   }
+  // Every asynchronous stage belongs to the current hover or drag, not its first timestamp.
+  function needed() {
+    const time = position();
+    return time !== undefined && time >= 0 && time < mountedDuration() && valid() &&
+      (index ? !!cueAt(time) : allowedTile(time, time + 0.001));
+  }
   async function download() {
+    window.addEventListener("offline", dispose);
+    link?.addEventListener?.("change", changed);
     const edition = await digest(new TextEncoder().encode(target.edition));
-    if (!valid()) return;
+    if (!online() || !needed()) return;
     const text = await read(base + ".vtt", "text/vtt", 256 * 1024, signal);
-    if (!text || !valid()) return;
+    if (!text || !online() || !needed()) return;
     index = parseIndex(text, target.path.split("/").pop()!, edition, duration);
-    if (!index || !valid() || !cueAt(position)) return;
+    if (!index || !needed()) return;
     const bytes = await read(base + ".jpg", "image/jpeg", 3 * 1024 * 1024, signal);
-    if (!bytes || !valid() || !jpegMatches(bytes, index.pixelsWide, index.pixelsHigh) ||
-        await digest(bytes) !== index.sha || !valid()) return;
+    stopWatchingNetwork();
+    if (!bytes || !needed() || !jpegMatches(bytes, index.pixelsWide, index.pixelsHigh) ||
+        await digest(bytes) !== index.sha || !needed()) return;
     return { index, bytes };
   }
   async function load() {
     const verified = saved ?? await download();
     if (!verified) return;
     index = verified.index;
-    if (!valid() || !cueAt(position)) return;
+    if (!needed()) return;
     const bitmap = await decode(verified.bytes, signal);
-    if (!valid() || !cueAt(position) || bitmap.width !== index.pixelsWide || bitmap.height !== index.pixelsHigh) {
+    if (!needed() || bitmap.width !== index.pixelsWide || bitmap.height !== index.pixelsHigh) {
       bitmap.close();
       return;
     }
@@ -291,11 +299,10 @@ export function hostedFrames(target: PreviewTarget, duration: number, current: (
   }
   void load().catch(() => undefined).finally(() => { clearTimeout(timer); if (!image) dispose(); });
   return {
-    cached: !!saved,
     ready: () => !!image,
     tile(time: number) {
-      if (!valid()) { dispose(); return; }
       if (!index || !image) return;
+      if (!valid()) { dispose(); return; }
       const cue = cueAt(time);
       if (cue) return { image: image.image, x: cue.x, y: cue.y, width: index.width, height: index.height };
     },
