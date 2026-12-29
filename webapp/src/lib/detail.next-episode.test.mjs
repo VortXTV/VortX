@@ -2074,6 +2074,9 @@ test("after credits uses only already admitted Detail picks and opens a title un
     await action("play-best");
     return [f, f.played[0]?.options.browse];
   };
+  const initial = (await import("./postPlay.ts")).postPlaySetting(owner.id);
+  assert.ok(initial.enabled);
+  assert.ok(initial.toggle());
   const [, off] = await start();
   assert.equal(off.postPlay, undefined);
   assert.ok((await import("./postPlay.ts")).postPlaySetting(owner.id).toggle());
@@ -2101,8 +2104,8 @@ test("after credits validates the original complete episode inventory, exact pri
   const { postPlaySetting } = await import("./postPlay.ts");
   const { id } = activeProfile();
   const host = newHost();
-  assert.ok(postPlaySetting(id).toggle());
-  t.after(() => { closeDetail(); host.remove(); postPlaySetting(id)?.toggle(); });
+  assert.ok(postPlaySetting(id).permitted());
+  t.after(() => { closeDetail(); host.remove(); });
   const locks = Object.getOwnPropertyDescriptor(navigator, "locks");
   Object.defineProperty(navigator, "locks", { value: { request: async (_, __, fn) => fn() }, configurable: true });
   const history = (await import("./store.ts")).openWatchHistory(id);

@@ -82,21 +82,28 @@ test("only the aired, unambiguous end of a completed series with positive eviden
   }
 });
 
-test("a denied write or an altered local choice cannot grant consent", async () => {
+test("end suggestions default on, preserve Off and reject stale or altered local choices", async () => {
   f.local.setItem("vortx.web.profiles.v1", JSON.stringify([{ id: "owner", name: "Owner" }]));
   f.local.setItem("vortx.web.activeProfile.v1", "owner");
   const { viewerLocal } = await import("./viewerLocal.ts" + f.query);
   const key = viewerLocal("post-play").key;
   const first = postPlaySetting("owner");
-  assert.equal(first.enabled, false);
+  assert.equal(first.enabled, true);
+  assert.equal(first.permitted(), true);
+  assert.equal(f.local.getItem(key), null, "reading the default never writes a choice");
   assert.equal(postPlaySetting("foreign"), null);
   f.local.fault = (op, name) => { if (op === "before-set" && name === key) throw Error("denied"); };
   assert.equal(first.toggle(), false);
+  assert.equal(first.permitted(), true);
   f.local.fault = undefined;
   f.local.setItem(key, "1");
   assert.equal(first.toggle(), false);
   assert.equal(postPlaySetting("owner").enabled, false);
   f.local.removeItem(key);
+  assert.equal(postPlaySetting("owner").toggle(), true);
+  assert.equal(postPlaySetting("owner").enabled, false);
+  assert.equal(postPlaySetting("owner").permitted(), false);
+  assert.ok(f.local.getItem(key), "Off is durable even though a missing setting now means On");
   assert.equal(postPlaySetting("owner").toggle(), true);
   const active = postPlaySetting("owner");
   assert.ok(active.permitted());
@@ -117,6 +124,9 @@ test("a new vault generation cannot inherit consent for reused profile and accou
   }
   const first = await load(session());
   assert.equal(first.setting.toggle(), true);
-  assert.equal((await load(session(), first.local.values)).setting.enabled, true);
-  assert.equal((await load(session("synthetic-a", 9), first.local.values)).setting.enabled, false);
+  const disabled = await load(session(), first.local.values);
+  assert.equal(disabled.setting.enabled, false);
+  assert.equal(disabled.setting.toggle(), true);
+  assert.equal((await load(session(), disabled.local.values)).setting.enabled, true);
+  assert.equal((await load(session("synthetic-a", 9), disabled.local.values)).setting.enabled, false);
 });

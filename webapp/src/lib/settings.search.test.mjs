@@ -531,11 +531,13 @@ test("Up next switches save independently for this viewer, retain keyboard focus
   }
 });
 
-test("after credits suggestions are an explicit profile choice and a stale switch cannot opt a viewer in", async () => {
+test("after credits suggestions default on and a stale switch cannot change another viewer", async () => {
   const button = () => action("toggle-post-play");
   const owner = profiles.activeProfileId();
   const before = JSON.stringify(getSettings());
-  assert.equal(button()?.getAttribute("aria-checked"), "false");
+  assert.equal(button()?.getAttribute("aria-checked"), "true");
+  button().click();
+  assert.equal(button().getAttribute("aria-checked"), "false");
   assert.equal(scope('[data-action="toggle-post-play"]'), "This profile on this browser");
   apply("after credits");
   assert.deepEqual(visible(), ["Playback"]);
@@ -551,11 +553,11 @@ test("after credits suggestions are an explicit profile choice and a stale switc
   const second = profiles.addProfile("Other credits viewer", "moon").id;
   try {
     renderSettings(host);
-    assert.equal(button().getAttribute("aria-checked"), "false");
-    handleSettingsClick(stale);
-    assert.equal(button().getAttribute("aria-checked"), "false");
-    button().click();
     assert.equal(button().getAttribute("aria-checked"), "true");
+    handleSettingsClick(stale);
+    assert.equal(button().getAttribute("aria-checked"), "true");
+    button().click();
+    assert.equal(button().getAttribute("aria-checked"), "false");
     const otherKey = (await import("./viewerLocal.ts")).viewerLocal("post-play").key;
     profiles.setActiveProfile(owner);
     profiles.deleteProfile(second);

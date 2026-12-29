@@ -2924,6 +2924,9 @@ async function desktopRewind(t, { tracks = true, position = true } = {}) {
   const enable = async () => {
     await open();
     assert.ok(toggle() && !toggle().closest("[hidden]"), "embedded subtitle controls and exact position are available");
+    assert.equal(toggle().getAttribute("aria-checked"), "true", "enabled on a new profile");
+    toggle().click();
+    await flush();
     assert.equal(toggle().getAttribute("aria-checked"), "false");
     toggle().click();
     await flush();
@@ -3027,9 +3030,16 @@ test("desktop rewind captions recover even when the shell applies a pick without
 test("desktop rewind captions borrow after the actual move, keep the last track and release at media time", async t => {
   const ui = await desktopRewind(t);
   const { state } = ui;
+  await ui.open();
+  assert.equal(ui.toggle().getAttribute("aria-checked"), "true");
+  ui.toggle().click();
+  await flush();
   await ui.seek();
-  assert.deepEqual(state.picks, []);
-  await ui.enable();
+  assert.deepEqual(state.picks, [], "an explicit opt-out survives a rewind");
+  await ui.open();
+  assert.equal(ui.toggle().getAttribute("aria-checked"), "false");
+  ui.toggle().click();
+  await flush();
   await ui.select(6); await ui.select(0);
   state.landed = false;
   await ui.seek();

@@ -23,7 +23,8 @@ export function postPlaySetting(id: string, binding?: string) {
     const owner = canonicalJSONHashSync([viewer.key, slot, session ? Array.from(session.dataKey) : null], "post-play-viewer-v1");
     const raw = localStorage.getItem(viewer.key);
     if (!viewer.current()) return null;
-    const enabled = raw === owner;
+    // A missing preference uses the default. Persist an explicit opt-out for this viewer.
+    const enabled = raw === null || raw === owner;
     const current = () => viewer.current() && localStorage.getItem(viewer.key) === raw && viewer.current();
     return {
       enabled,
@@ -33,9 +34,9 @@ export function postPlaySetting(id: string, binding?: string) {
       toggle() {
         try {
           if (!current()) return false;
-          if (enabled) localStorage.removeItem(viewer.key);
-          else localStorage.setItem(viewer.key, owner);
-          return viewer.current() && localStorage.getItem(viewer.key) === (enabled ? null : owner) && viewer.current();
+          const next = enabled ? "off." + owner : owner;
+          localStorage.setItem(viewer.key, next);
+          return viewer.current() && localStorage.getItem(viewer.key) === next && viewer.current();
         } catch { return false; }
       },
     };

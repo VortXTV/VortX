@@ -50,7 +50,7 @@ export function trackEditor(viewer: { key: string; current(): boolean } | null) 
       values, current: viewer.current,
       rewind() {
         try {
-          if (localStorage.getItem(viewer.key) === raw && viewer.current()) return values.rewindCaptions === "on";
+          if (localStorage.getItem(viewer.key) === raw && viewer.current()) return values.rewindCaptions !== "off";
         } catch { /* Do not carry an unreadable preference into playback. */ }
       },
       save(field: keyof TrackPreferences, value: string) {

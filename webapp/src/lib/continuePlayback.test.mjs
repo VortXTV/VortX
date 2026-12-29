@@ -243,8 +243,9 @@ for (const reason of ["episode", "duplicate", "different size", "query", "same a
   });
 }
 
-for (const change of ["viewer", "close", "opt-out", "data saver", "audio", "cancel"]) {
-  test("direct renewal cannot outlive a change to " + change, async t => {
+for (const change of ["viewer", "close", "opt-out", "data saver", "offline", "audio", "cancel"]) {
+  test(change === "data saver" ? "direct renewal survives a change to data saver" :
+    "direct renewal cannot outlive a change to " + change, async t => {
     const f = await rememberPlay(t, series, paired("current"));
     const { options } = f.plays[0], reply = deferred(), abort = new AbortController();
     const count = f.requests.length;
@@ -260,11 +261,16 @@ for (const change of ["viewer", "close", "opt-out", "data saver", "audio", "canc
       assert.equal(badSourceAutoRetrySetting("owner").toggle(), true);
     }
     if (change === "data saver") f.local.setItem("vortx.network-use.v1", "always");
+    if (change === "offline") {
+      Object.defineProperty(navigator, "connection", { value: { type: "none" }, configurable: true });
+      t.after(() => { delete navigator.connection; });
+    }
     if (change === "audio") options.continuity.audioChanged();
     if (change === "cancel") abort.abort();
-    reply.resolve([paired("fresh", "new")]);
-    assert.equal(await result, null);
-    assert.equal(options.sourceFacts.size, 1);
+    const fresh = paired("fresh", "new");
+    reply.resolve([fresh]);
+    assert.equal(await result, change === "data saver" ? fresh.url : null);
+    assert.equal(options.sourceFacts.size, change === "data saver" ? 2 : 1);
     assert.equal(f.requests.length, count + 1);
   });
 }
@@ -400,7 +406,7 @@ test("resuming a movie keeps its optional end screen without waiting for recomme
   const first = guides[0].films.find(row => row.story === 1);
   const f = await setup(t, { ...movie, id: first.imdb, name: first.title });
   const { postPlaySetting } = await import("./postPlay.ts" + f.query);
-  assert.equal(postPlaySetting("owner").toggle(), true);
+  assert.equal(postPlaySetting("owner").enabled, true);
   await f.click();
   assert.equal(f.plays.length, 1);
   const { browse } = f.plays[0].options;
