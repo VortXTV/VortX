@@ -42,7 +42,7 @@ swiftc -parse-as-library -strict-concurrency=complete -warnings-as-errors \
 "$work/check"
 
 for player in app/Sources/PlayerScreen.swift app/SourcesTV/TVPlayerView.swift; do
-    for action in 'updateNextVideo(position: d' 'nextVideo.update(' 'nextVideo.take(' 'nextVideo.open(' \
+    for action in 'updateNextVideo(position: position, accepted: accepted)' 'updateNextVideo(position: currentTime, accepted: true)' 'nextVideo.update(' 'nextVideo.take(' 'nextVideo.open(' \
                   'nextVideo.didLoad(' 'nextVideo.invalidate()' 'nextVideo.stop()'; do
         grep -Fq "$action" "$player" || { echo "FAIL missing $action in $player"; exit 1; }
     done

@@ -6101,7 +6101,6 @@ struct PlayerScreen: View {
                         WatchSignalClient.pingResolvingTMDB(contentId: m.libraryId, type: m.type, seriesHint: m.season != nil)
                     }
                     serviceEpisodePreparation(position: d, accepted: assetSanityAccepted)
-                    updateNextVideo(position: d, accepted: assetSanityAccepted)
                     // In the last 150 s, once the next episode's URL has settled, let mpv open it while this
                     // one ends, so the auto-advance adopts that open (BingePrefetchHandoff.swift).
                     if assetSanityAccepted, !effectivelyLive { armBingePrefetchIfEligible(position: d) }
@@ -7864,7 +7863,7 @@ struct PlayerScreen: View {
         DiagnosticsLog.log("player", "looking up a fresh link for the mounted release")
         autoRetryTask = Task { @MainActor in
             defer { directSourceRefresh.finish(load) }
-            func ownsFailedLoad() -> Bool {
+            @MainActor func ownsFailedLoad() -> Bool {
                 !Task.isCancelled && !hasStartedPlaying && !loadFailed
                     && generation == resumeRetryGeneration && episode == episodeSwitchGeneration
                     && source == sourceSwitchGeneration && coordinator.player?.activeLoadToken == load
@@ -11995,7 +11994,29 @@ struct PlayerScreen: View {
     /// succeeds, and a definite HTTP error on that re-warm drops it so the advance resolves cold.
     /// A second, independent clock covers a missed engine tick after seeking or changing players.
     /// Both callers re-read the current playhead and use the same in-flight job and retry budget.
+    // The accepted file can publish its tracks before the decoder knows its frame size.
+    // Reconcile just the missing evidence. Never replay history, manual picks or track selection.
+    private func refreshIncompleteWatchedClass() {
+        guard let owner = coordinator.player?.activeLoadToken, committedLoadToken == owner,
+              assetSanityAttempt.isAccepted(owner: owner), assetSanityStartEffectsToken == owner,
+              automaticHistoryDuration(owner: owner) != nil, hasStartedPlaying, !isPaused, !buffering,
+              playbackMutationTarget.stillOwnsCurrentContext(core: core), let key = seriesStickyKey,
+              !seriesItemAnchored || (SeriesSourceSticky.currentSnapshot(for: key).measuredResolution ?? 0) <= 0,
+              currentStream?.behaviorHints?.bingeGroup?.isEmpty == false, mountedOrigin != nil,
+              let summary = coordinator.player?.mediaSummary(),
+              EpisodicAssetSanityPolicy.decodedFloor(width: summary.width, height: summary.height) != nil else { return }
+        rememberWatchedSourceClass(seriesKey: key)
+    }
+
+    private func primePreparedOpeningIfCurrent() {
+        guard !Task.isCancelled, let owner = coordinator.player?.activeLoadToken,
+              committedLoadToken == owner, assetSanityAttempt.isAccepted(owner: owner) else { return }
+        updateNextVideo(position: currentTime, accepted: true)
+    }
+
     private func serviceEpisodePreparation(position: Double, accepted: Bool) {
+        // Discovery is throttled. Revocation, window entry and revalidation are independent.
+        defer { updateNextVideo(position: position, accepted: accepted) }
         guard accepted, !Task.isCancelled, !isTrailer, !playbackExited, !loadFailed,
               !scrubbing, pendingAdvance == nil, !effectivelyLive, !skipEditActive, !castOwnsPlayback, (duration <= 0 || duration > 60),
               curMeta?.type == "series", privatePlayback == nil, downloadedPlayback == nil,
@@ -12055,7 +12076,11 @@ struct PlayerScreen: View {
         guard attempt != nil || evaluated != nextEpisodeAttemptPolicy else { return }
         guard !playbackExited, playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return }
         let choice = seriesStickyKey.map { SeriesSourceSticky.currentSnapshot(for: $0) }
-        guard ownsWatchedRelease else { reportPreparationHold(.release); return }
+        guard ownsWatchedRelease else {
+            reportPreparationHold(.release)
+            refreshIncompleteWatchedClass()
+            return // A changed record invalidates this generation. Re-evaluate on the next tick.
+        }
         guard WatchedRelease.isSuccessor(
             nextID, after: curMeta?.videoId, route: automaticEpisodeRoute,
             releaseDate: automaticReleaseDate(nextID)
@@ -12252,6 +12277,7 @@ struct PlayerScreen: View {
             persistPreparedPick(result, originVideoID: originID, choice: choice, kidsAtRank: kidsAtRank)
             preparedEpisodeSourceOwner = sourceOwner
             preparedEpisodeChoice = choice
+            primePreparedOpeningIfCurrent()
             DiagnosticsLog.log("binge", "next prepare ready target=\(VXProbeRedaction.identityToken(nextID)) host=\(result.url.host ?? "-") generation=\(generation)")
             DiagnosticsLog.log("binge", "next prepare pick " + BingePickDiagnostics.describe(
                 result.stream, resolvedURL: result.url, season: result.meta.season, episode: result.meta.episode,

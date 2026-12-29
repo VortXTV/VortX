@@ -3481,7 +3481,6 @@ struct TVPlayerView: View {
                 // triggers alone never fired for them and the next episode never prewarmed - the "next episode
                 // used to prefetch/prewarm, now it cold-starts" regression. preload/warm are idempotent per ep.
                 serviceEpisodePreparation(position: d, accepted: assetSanityAccepted)
-                updateNextVideo(position: d, accepted: assetSanityAccepted)
                 // Wake the provider (ranged read of the preloaded source) only in the final six minutes.
                 if assetSanityAccepted,
                    NextEpisodePreloadPolicy.isTransportWarmEligible(
@@ -11828,7 +11827,7 @@ struct TVPlayerView: View {
         DiagnosticsLog.log("player", "looking up a fresh link for the mounted release")
         autoRetryTask = Task { @MainActor in
             defer { directSourceRefresh.finish(load) }
-            func ownsFailedLoad() -> Bool {
+            @MainActor func ownsFailedLoad() -> Bool {
                 !Task.isCancelled && !hasStartedPlaying && !loadFailed
                     && generation == resumeRetryGeneration && episode == episodeSwitchGeneration
                     && source == sourceSwitchGeneration && coordinator.player?.activeLoadToken == load
@@ -16404,7 +16403,29 @@ struct TVPlayerView: View {
     /// ordinary attempts plus one last credits attempt, so failure never becomes a fetch storm.
     /// A second, independent clock covers a missed engine tick after seeking or changing players.
     /// Both callers re-read the current playhead and use the same in-flight job and retry budget.
+    // The accepted file can publish its tracks before the decoder knows its frame size.
+    // Reconcile just the missing evidence. Never replay history, manual picks or track selection.
+    private func refreshIncompleteWatchedClass() {
+        guard let owner = coordinator.player?.activeLoadToken, committedLoadToken == owner,
+              assetSanityAttempt.isAccepted(owner: owner), assetSanityStartEffectsToken == owner,
+              automaticHistoryDuration(owner: owner) != nil, hasStartedPlaying, !isPaused, !buffering,
+              playbackMutationTarget.stillOwnsCurrentContext(core: core), let key = seriesStickyKey,
+              !seriesItemAnchored || (SeriesSourceSticky.currentSnapshot(for: key).measuredResolution ?? 0) <= 0,
+              currentStream?.behaviorHints?.bingeGroup?.isEmpty == false, mountedOrigin != nil,
+              let summary = coordinator.player?.mediaSummary(),
+              EpisodicAssetSanityPolicy.decodedFloor(width: summary.width, height: summary.height) != nil else { return }
+        rememberWatchedSourceClass(seriesKey: key)
+    }
+
+    private func primePreparedOpeningIfCurrent() {
+        guard !Task.isCancelled, let owner = coordinator.player?.activeLoadToken,
+              committedLoadToken == owner, assetSanityAttempt.isAccepted(owner: owner) else { return }
+        updateNextVideo(position: currentTime, accepted: true)
+    }
+
     private func serviceEpisodePreparation(position: Double, accepted: Bool) {
+        // Discovery is throttled. Revocation, window entry and revalidation are independent.
+        defer { updateNextVideo(position: position, accepted: accepted) }
         guard accepted, !Task.isCancelled, !isTrailer, !leftPlayback, !loadFailed,
               !scrubbing, pendingAdvance == nil, !switchingEpisode, !isCurrentLiveStream,
               curMeta?.type == "series", privatePlayback == nil, downloadedPlayback == nil,
@@ -16461,7 +16482,11 @@ struct TVPlayerView: View {
         }
         let sourceOwner = EpisodeSourceOwner(core: core, account: account)
         guard sourceOwner.isCurrent else { reportPreparationHold(.registry); return }
-        guard ownsWatchedRelease else { reportPreparationHold(.release); return }
+        guard ownsWatchedRelease else {
+            reportPreparationHold(.release)
+            refreshIncompleteWatchedClass()
+            return // A changed record invalidates this generation. Re-evaluate on the next tick.
+        }
         guard WatchedRelease.isSuccessor(
             next.id, after: curMeta?.videoId, route: automaticEpisodeRoute,
             releaseDate: automaticReleaseDate(next.id)
@@ -16608,6 +16633,7 @@ struct TVPlayerView: View {
                     preparedAt: Date()
                 )
                 preloadedSourceOwner = sourceOwner
+                primePreparedOpeningIfCurrent()
                 if let ready = preloaded {
                     persistPreparedPick(ready, meta: preparedMeta, originVideoID: currentMeta?.videoId,
                                         title: nextTitle, kidsAtRank: kidsAtRank)

@@ -190,15 +190,6 @@ enum TrailerPlaybackPolicyTests {
         precondition(!cancelled)
         print("Ambient trailer deadlines follow real video, recover after silence and yield to refill and teardown")
 
-        // Both the success and failure of asynchronous rebind belong to the stall that requested it.
-        let stalled = TrailerStallRetry(position: 36.5)
-        precondition(stalled.stillNeeded(at: 36.5, active: true, paused: false, seeking: false))
-        precondition(!stalled.stillNeeded(at: 36.5, active: true, paused: true, seeking: false))
-        precondition(!stalled.stillNeeded(at: 36.5, active: true, paused: false, seeking: true))
-        precondition(!stalled.stillNeeded(at: 36.5, active: false, paused: false, seeking: false))
-        precondition(!stalled.stillNeeded(at: 36.52, active: true, paused: false, seeking: false))
-        precondition(!stalled.stillNeeded(at: 8, active: true, paused: false, seeking: false))
-        precondition(!stalled.stillNeeded(at: .nan, active: true, paused: false, seeking: false))
         let probe = TrailerVideoProgress<Int>()
         // Advancing audio alone cannot reveal or unmute a preview.
         func tick(_ time: Double, _ count: UInt64, owner: Int = 1, active: Bool = true,
@@ -238,6 +229,12 @@ enum TrailerPlaybackPolicyTests {
             if time == 60 { precondition(action == .recover) }
         }
         precondition(picture.resumePosition(owner: 1, at: 60) == 54)
+        var stalled = TrailerRenditionRecovery()
+        let frozen = picture.resumePosition(owner: 1, at: 60)
+        precondition(stalled.take(current: clip, alternate: master, position: frozen)
+                     == .init(url: master, position: 54))
+        // The clip stalls at the same spot again. Never go around the loop in reverse.
+        precondition(stalled.take(current: master, alternate: clip, position: frozen) == nil)
         precondition(picture.resumePosition(owner: 2, at: 60) == 60)
         precondition(picture.resumePosition(owner: 1, at: 20) == 20)
         _ = picture.observe(owner: 1, seconds: 60, drawables: 54, uptime: 61, active: false)

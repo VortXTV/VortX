@@ -87,6 +87,30 @@ struct NextEpisodePreloadPolicyTests {
                    "the independent poll can recover a missed preload tick only for an accepted owner")
             expect(source.contains("serviceEpisodePreparation(position: d, accepted: assetSanityAccepted)"),
                    "a real playing sample can still prepare immediately")
+            let service = source.components(separatedBy: "private func serviceEpisodePreparation(").last?
+                .components(separatedBy: "\n    }").first ?? ""
+            expect(service.contains("updateNextVideo(position: position, accepted: accepted)"),
+                   "the poll and player samples service the same authorized media buffer")
+            let ready = source.components(separatedBy: path.contains("SourcesTV")
+                ? "preloadedSourceOwner = sourceOwner" : "preparedEpisodeChoice = choice").last?
+                .components(separatedBy: "\n    }").first ?? ""
+            expect(ready.contains("primePreparedOpeningIfCurrent()"),
+                   "a late ready selection in the media window does not wait for another player tick")
+            let prime = source.components(separatedBy: "private func primePreparedOpeningIfCurrent()").last?
+                .components(separatedBy: "\n    }").first ?? ""
+            expect(prime.contains("committedLoadToken == owner") && prime.contains("assetSanityAttempt.isAccepted(owner: owner)")
+                   && prime.contains("updateNextVideo(position: currentTime, accepted: true)"),
+                   "a completion after a switch cannot borrow the previous playhead")
+            let reconcile = source.components(separatedBy: "private func refreshIncompleteWatchedClass()").last?
+                .components(separatedBy: "\n    }").first ?? ""
+            expect(reconcile.contains("assetSanityStartEffectsToken == owner")
+                   && reconcile.contains("automaticHistoryDuration(owner: owner) != nil")
+                   && reconcile.contains("mountedOrigin != nil") && reconcile.contains("decodedFloor(width:")
+                   && reconcile.contains("rememberWatchedSourceClass(seriesKey: key)")
+                   && !reconcile.contains("incomingEpisodeChoice") && !reconcile.contains("observedAudioLanguage"),
+                   "a late picture rechecks the current release independently of already known audio")
+            expect(source.contains("reportPreparationHold(.release)\n            refreshIncompleteWatchedClass()"),
+                   "retry missing evidence without spending an add-on attempt")
         }
     }
 
