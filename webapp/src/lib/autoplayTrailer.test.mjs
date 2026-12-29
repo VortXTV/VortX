@@ -1142,6 +1142,21 @@ test("an audible preview observes this viewer’s ceiling and never raises its o
   }
 });
 
+test("a fresh browser allows mobile trailers and pauses them offline without changing Save data", async t => {
+  const link = Object.assign(new EventTarget(), { type: "cellular", metered: true });
+  Object.defineProperty(navigator, "connection", { configurable: true, value: link });
+  t.after(() => delete navigator.connection);
+  const f = await hero(t, {});
+  await f.open();
+  const clip = f.video();
+  assert.ok(clip);
+  link.type = "none";
+  link.dispatchEvent(new Event("change"));
+  assert.equal(clip.paused, true);
+  assert.equal(f.video(), null);
+  assert.equal(localStorage.getItem("vortx.network-use.v1"), null);
+});
+
 test("data saving retires a mounted preview and restores it only on the current hero", async t => {
   const link = Object.assign(new EventTarget(), { type: "wifi" });
   Object.defineProperty(navigator, "connection", { configurable: true, value: link });

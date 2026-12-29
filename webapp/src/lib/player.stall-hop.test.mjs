@@ -36,7 +36,7 @@ const mocks = {
 };
 registerHooks({ resolve(specifier, context, next) {
   if (mocks[specifier] && /\/player\.ts$/.test(context.parentURL ?? "")) return { url: "data:text/javascript," + encodeURIComponent(mocks[specifier]), shortCircuit: true };
-  if (/^\.\/[\w-]+$/.test(specifier) && /\/(player|liveLocks|trackPreferences|subtitleLanguageFilter|preparedEpisodeVideo|usenetReleaseMemory|subtitleCues|subtitleFile|subtitleTiming|seriesSubtitles|streamSubtitles|addon|detailCredits|castMatches|liveGuide|nativeProfileEvents|watchHistoryDevice|familyPicker|filmOrder|series|libraryTime|skip|store|profiles|settings|themeFile)\.ts$/.test(context.parentURL ?? "")) {
+  if (/^\.\/[\w-]+$/.test(specifier) && /\/(player|trailerPlayback|liveLocks|trackPreferences|subtitleLanguageFilter|preparedEpisodeVideo|usenetReleaseMemory|subtitleCues|subtitleFile|subtitleTiming|seriesSubtitles|streamSubtitles|addon|detailCredits|castMatches|liveGuide|nativeProfileEvents|watchHistoryDevice|familyPicker|filmOrder|series|libraryTime|skip|store|profiles|settings|themeFile)\.ts$/.test(context.parentURL ?? "")) {
     return { url: new URL(specifier + ".ts", context.parentURL).href, shortCircuit: true };
   }
   if (/^\.\/[\w-]+$/.test(specifier) && /\/(seasonSubtitles|seasonSubtitleStore|series|viewerLocal|titleSkip)\.ts$/.test(context.parentURL ?? "")) {
@@ -402,6 +402,29 @@ test("without facts about its sources a play is never moved by a stall", withClo
   stallFor(600);
   await settle();
   assert.equal(current(), first);
+}));
+
+test("offline waits without spending the preparation request, then mobile can prepare with Save data on", withClock(async () => {
+  const prior = globalThis.localStorage;
+  globalThis.localStorage = { getItem: key => key === "vortx.network-use.v1" ? "always" : null };
+  try {
+    let calls = 0;
+    await player.play(CHAIN[0], "Episode", { onPrepareNextEpisode: () => { calls++; } });
+    const video = current();
+    video.duration = 1000;
+    video.currentTime = 500;
+    navigator.onLine = false;
+    video.dispatchEvent(new Event("timeupdate"));
+    assert.equal(calls, 0);
+    navigator.onLine = true;
+    navigator.connection = { type: "cellular", metered: true };
+    video.dispatchEvent(new Event("timeupdate"));
+    assert.equal(calls, 1);
+  } finally {
+    delete navigator.connection;
+    navigator.onLine = true;
+    globalThis.localStorage = prior;
+  }
 }));
 
 test("the next episode is asked for once at forty percent and once more near the credits", withClock(async () => {

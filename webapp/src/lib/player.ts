@@ -65,7 +65,7 @@ import { loadTiming, saveTiming, timingKey } from "./subtitleTimingStore";
 import { readSubtitleFile, type OwnSubtitleFile, type SubtitleFileInput, type SubtitleFileResult } from "./subtitleFile";
 import { END_HOLD_SECONDS, LOAD_GRACE_SECONDS, STALL_POLL_MS, decodedFloor, hopTargetIndex, observeStall, playingFloor, repeatedStalls, persistentBuffering, startStallClock, type HopFacts } from "./sourceStall";
 import { nearCredits, preparationDue } from "./nextEpisodeTiming";
-import { networkUse } from "./networkUse";
+import { networkOffline } from "./networkUse";
 import { PreparedEpisodeVideo, type EpisodeVideoOffer } from "./preparedEpisodeVideo";
 import { browserOnline } from "./usenetReleaseMemory";
 import type { UsenetRecovery as FileRecovery } from "./usenetRecovery";
@@ -1916,7 +1916,7 @@ function wireNextEpisodePreparation(vid: HTMLVideoElement, opts: PlayOptions, ad
     const duration = vid.duration;
     const credits = nearCredits(position, duration);
     if (!credits && (sessionPrepareAsked || !preparationDue(position, duration))) return;
-    if (!admitted() || networkUse().saving) return;
+    if (!admitted() || networkOffline()) return;
     sessionCreditsAsked = credits;
     sessionPrepareAsked = true;
     try {

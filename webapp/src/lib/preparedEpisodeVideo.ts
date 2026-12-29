@@ -1,4 +1,4 @@
-import { networkUse, watchNetworkUse } from "./networkUse";
+import { networkOffline, watchOffline } from "./networkUse";
 import { preloadDue } from "./nextEpisodeTiming";
 
 /** Episode and source identity are private to one play. Never persist a resolved media address. */
@@ -55,13 +55,13 @@ export class PreparedEpisodeVideo {
         (this.asked && source.duration - source.currentTime > 100)) return;
     const request = {};
     try {
-      if (!hasHeadroom(source) || !allowed() || networkUse().saving) return;
-      this.offNetwork = watchNetworkUse(use => { if (use.saving) this.cancel(); });
+      if (!hasHeadroom(source) || !allowed() || networkOffline()) return;
+      this.offNetwork = watchOffline(() => this.cancel());
       this.retried = this.asked;
       this.asked = true;
       this.pending = request;
       const offer = await read();
-      if (!offer || this.pending !== request || !hasHeadroom(source) || networkUse().saving || !allowed() || !offer.current()) return;
+      if (!offer || this.pending !== request || !hasHeadroom(source) || networkOffline() || !allowed() || !offer.current()) return;
       const address = new URL(offer.url);
       if (address.protocol !== "https:" || address.username || address.password ||
           /\.(?:m3u8?|mpd|torrent)(?:$|\/)/i.test(address.pathname)) return;
@@ -86,9 +86,7 @@ export class PreparedEpisodeVideo {
         for (const event of events) video.removeEventListener(event, reject);
         source.removeEventListener("waiting", reject);
         document.removeEventListener("visibilitychange", changed);
-        window.removeEventListener("offline", reject);
         for (const event of scopeEvents) window.removeEventListener(event, changed);
-        connection?.removeEventListener?.("change", changed);
         if (!adopted) {
           video.pause();
           video.removeAttribute("src");
@@ -96,15 +94,12 @@ export class PreparedEpisodeVideo {
         }
       };
       const events = ["encrypted", "waitingforkey", "webkitneedkey", "error", "playing"];
-      const connection = typeof navigator === "undefined" ? undefined : (navigator as Navigator & { connection?: EventTarget }).connection;
       const timer = window.setTimeout(reject, 15 * 60_000);
       this.staged = { offer, video, retire };
       for (const event of events) video.addEventListener(event, reject);
       source.addEventListener("waiting", reject);
       document.addEventListener("visibilitychange", changed);
-      window.addEventListener("offline", reject);
       for (const event of scopeEvents) window.addEventListener(event, changed);
-      connection?.addEventListener?.("change", changed);
       video.src = offer.url;
     } catch {
       // Declined or failed speculation cannot fail the current session or the next ordinary play.
@@ -122,7 +117,7 @@ export class PreparedEpisodeVideo {
     if (!entry) return;
     const { offer, video } = entry;
     try {
-      if (offer.row !== row || offer.episodeId !== episodeId || offer.url !== url ||
+      if (networkOffline() || offer.row !== row || offer.episodeId !== episodeId || offer.url !== url ||
           video.getAttribute("src") !== url || video.error || video.mediaKeys || !video.paused ||
           video.ended || video.seeking || video.currentTime !== 0 || !offer.current()) return;
       entry.retire(true);

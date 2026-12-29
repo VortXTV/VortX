@@ -1,9 +1,7 @@
-import { networkUse, watchNetworkUse } from "./networkUse";
 import { posterCurrent } from "./posterOwner";
 import { CINEMETA_URL, fetchMeta, supportsResource } from "./addon";
 import { addonOrder, captureMetadataScope } from "./addonOrder";
 import { getSettings, onSettingsChange } from "./settings";
-import { isMobileBrowser } from "./streamRanking";
 import { captureSourceChecks, sourcePreferences } from "./sourcePreferences";
 import { allowsFocusMetadata, captureProgressAdmission } from "./store";
 import { onSessionAuthority } from "./vault";
@@ -12,9 +10,9 @@ import type { Addon, MetaItem } from "./types";
 
 const DWELL = 800;
 const LIFETIME = 15_000;
-type Connection = EventTarget & { type?: string; effectiveType?: string; saveData?: boolean; metered?: boolean };
+type Connection = EventTarget & { type?: string; saveData?: boolean };
 type Battery = EventTarget & { charging: boolean; level: number };
-type Device = Navigator & { connection?: Connection; getBattery?: () => Promise<Battery>; userAgentData?: { mobile?: boolean } };
+type Device = Navigator & { connection?: Connection; getBattery?: () => Promise<Battery> };
 
 export interface FocusedMovie {
   id: string;
@@ -30,12 +28,8 @@ export interface FocusedMovie {
 function available() {
   const device = navigator as Device;
   const link = device.connection;
-  if (networkUse().saving || device.onLine === false || link?.saveData || link?.metered || link?.type === "cellular" || link?.type === "none" ||
-      ["slow-2g", "2g", "3g"].includes(link?.effectiveType ?? "") ||
+  if (device.onLine === false || link?.saveData || link?.type === "none" ||
       window.matchMedia?.("(prefers-reduced-data: reduce)").matches || getSettings().performance === "reduced") return false;
-  // Tablet browsers can report a desktop identity and mobile=false, even in TV layout.
-  const mobile = isMobileBrowser() || device.userAgentData?.mobile || /Mobile/i.test(device.userAgent);
-  if (mobile && link?.type !== "wifi" && link?.type !== "ethernet") return false;
   return !document.hidden && document.hasFocus() &&
     document.getElementById("player")?.getAttribute("aria-hidden") !== "false";
 }
@@ -171,8 +165,7 @@ export function bindFocusLookup(installed: () => Addon[]) {
     let timer = schedule();
   }
 
-  const release = [onSessionAuthority(retireSurface), onSettingsChange(invalidate),
-    watchNetworkUse(use => { if (use.saving) retire(); })];
+  const release = [onSessionAuthority(retireSurface), onSettingsChange(invalidate)];
   function listen(node: EventTarget | undefined, name: string, run: (event: Event) => void) {
     node?.addEventListener?.(name, run, { capture: true, passive: true });
     release.push(() => node?.removeEventListener?.(name, run, { capture: true }));
@@ -232,7 +225,9 @@ export function bindFocusLookup(installed: () => Addon[]) {
     const { key } = event as StorageEvent;
     if (!key || key.startsWith("vortx.web.") || key.startsWith("vortx.source-checks.") || key === "vortx.session.v1") invalidate();
   });
-  listen((navigator as Device).connection, "change", retire);
+  const checkNetwork = () => { if (!available()) retire(); };
+  listen((navigator as Device).connection, "change", checkNetwork);
+  listen(window.matchMedia?.("(prefers-reduced-data: reduce)"), "change", checkNetwork);
   return {
     take(route: Route) {
       mounted = true;

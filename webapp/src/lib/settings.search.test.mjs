@@ -1923,7 +1923,9 @@ test("network controls keep TV focus, show live cost and stay out of account pre
     assert.equal(document.activeElement, option);
     const status = get("[data-network-status]");
     assert.match(status.textContent, /metered/i);
-    assert.match(status.textContent, /paused/i);
+    assert.match(status.textContent, /automatic trailers paused/i);
+    assert.doesNotMatch(status.textContent, /preload|preview/i);
+    assert.doesNotMatch(host.textContent, /pause automatic previews and next episode preloading/i);
     link.type = "wifi";
     link.dispatchEvent(new Event("change"));
     assert.doesNotMatch(status.textContent, /paused/i);

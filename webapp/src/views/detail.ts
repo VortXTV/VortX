@@ -127,7 +127,7 @@ import { detailLinkOf, linkLanding, playFromWords, type DetailLink } from "./det
 import { admittedGroups, allowAutomaticPlayback, bingePick, coldPick, coldSource, reanchor, sourceAnchor,
   type ColdSource, type WatchedSource } from "../lib/bingePick";
 import { upNextCard, upNextSettings, type UpNext } from "../lib/upNext";
-import { networkUse, watchNetworkUse } from "../lib/networkUse";
+import { watchOffline } from "../lib/networkUse";
 import { preparedFresh } from "../lib/nextEpisodeTiming";
 import type { HopFacts } from "../lib/sourceStall";
 
@@ -4919,7 +4919,7 @@ function sourceFactsOf(chain: readonly string[], byUrl: ReadonlyMap<string, Stre
  *  or anything added to a debrid account. Skipped while a fresh result or a lookup for it is in hand; a lookup that
  *  finds nothing is kept for no one, so the next ask tries again. Nothing on screen changes. */
 function prepareNextEpisode(owner: DetailState, next: Video, current: () => boolean, watched: () => WatchedSource | null): void {
-  if (networkUse().saving) return;
+  if (!allowAutomaticPlayback()) return;
   if (state !== owner || !owner.openEpisode || nextEpisode(owner.openEpisode) !== next) return;
   const ready = owner.prepared;
   if (ready?.episodeId === next.id && preparedFresh(ready.at, Date.now()) && ready.request.current()) return;
@@ -4931,9 +4931,9 @@ function prepareNextEpisode(owner: DetailState, next: Video, current: () => bool
     (owner.openEpisode === from || owner.openEpisode === next);
   owner.preparing?.request.cancel();
   const request = findStreams(owner, owner.type, next.id, next, active, watched);
-  const offNetwork = watchNetworkUse(use => {
+  const offNetwork = watchOffline(() => {
     // An explicit Next may already have taken over this same lookup.
-    if (use.saving && owner.openEpisode === from && owner.preparing?.request === request) {
+    if (owner.openEpisode === from && owner.preparing?.request === request) {
       owner.preparing = null;
       offNetwork();
       request.cancel();

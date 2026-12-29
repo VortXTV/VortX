@@ -1,4 +1,4 @@
-/** Local to this browser. This only gates optional work, never a playback decision. */
+/** The local Save data preference applies only to automatic trailers. */
 // Keep this outside the profile namespace. A change in a different tab must not retire an explicit title lookup.
 const key = "vortx.network-use.v1";
 const changed = "vortx:network-use";
@@ -14,9 +14,25 @@ function reducedData() {
   return globalThis.window?.matchMedia?.("(prefers-reduced-data: reduce)");
 }
 
+// A cost estimate or a change in connection type does not mean playback lost its connection.
+export function networkOffline(): boolean {
+  return globalThis.navigator?.onLine === false || connection()?.type === "none";
+}
+
+export function watchOffline(stop: () => void) {
+  const link = connection();
+  const check = () => { if (networkOffline()) stop(); };
+  globalThis.window?.addEventListener?.("offline", stop);
+  link?.addEventListener?.("change", check);
+  return () => {
+    globalThis.window?.removeEventListener?.("offline", stop);
+    link?.removeEventListener?.("change", check);
+  };
+}
+
 function networkCost(): Cost {
   const link = connection();
-  if (globalThis.navigator?.onLine === false || link?.type === "none") return "offline";
+  if (networkOffline()) return "offline";
   if (link?.saveData || reducedData()?.matches || ["slow-2g", "2g", "3g"].includes(link?.effectiveType ?? "")) return "limited";
   if (link?.metered || link?.type === "cellular") return "metered";
   // An effective speed such as "4g" alone tells us nothing about billing.
@@ -34,7 +50,8 @@ function readMode(): Mode {
 
 export function networkUse() {
   const mode = readMode(), cost = networkCost();
-  return { mode, cost, saving: mode === "always" || (mode === "metered" && cost !== "unmetered") };
+  const saving = mode === "always" || (mode === "metered" && cost !== "unmetered");
+  return { mode, cost, saving, pauseTrailers: saving || cost === "offline" };
 }
 
 export function setNetworkMode(mode?: string): boolean {

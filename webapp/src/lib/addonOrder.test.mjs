@@ -255,14 +255,14 @@ test("focus lookup is idle when disabled and a normal open retains its request s
   assert.ok(find('[data-action="play-best"]'));
 });
 
-for (const why of ["move", "hidden", "metered", "lost viewer", "scroll", "settings", "disabled", "provider", "expired"]) {
+for (const why of ["move", "hidden", "browser data saver", "lost viewer", "scroll", "settings", "disabled", "provider", "expired"]) {
   test("focus lookup retires a held read on " + why, async t => {
     const f = await focusedMovie(t);
     f.point(); await f.pass(800);
     assert.equal(f.calls.length, 1);
     if (why === "move") f.point(1);
     if (why === "hidden") { document.hidden = true; document.dispatchEvent(new FakeEvent("visibilitychange")); }
-    if (why === "metered") { f.link.saveData = true; f.link.dispatchEvent(new Event("change")); }
+    if (why === "browser data saver") { f.link.saveData = true; f.link.dispatchEvent(new Event("change")); }
     if (why === "lost viewer") {
       saved.set(selected,"two"); window.dispatchEvent(new Event("vortx:profile-changed")); saved.set(selected,"one");
     }
@@ -283,11 +283,11 @@ for (const why of ["move", "hidden", "metered", "lost viewer", "scroll", "settin
   });
 }
 
-for (const why of ["fast moves", "series", "ambiguous", "touch swipe", "cellular", "save data", "battery",
+for (const why of ["fast moves", "series", "ambiguous", "touch swipe", "offline", "save data", "battery",
   "private", "disabled stream", "kids", "different poster", "obscured", "stale grant", "scroll", "unfocused"]) {
   test("focus lookup skips " + why, async t => {
     const f = await focusedMovie(t);
-    if (why === "cellular") f.link.type = "cellular";
+    if (why === "offline") f.link.type = "none";
     if (why === "save data") f.link.saveData = true;
     if (why === "battery") navigator.getBattery = async () => ({ charging:false, level:0.05 });
     if (why === "private") f.first.transportUrl = A.transportUrl;
@@ -552,14 +552,16 @@ test("focus lookup skips scheduled cards, a retired surface and a blocked public
 });
 
 for (const [name, userAgent, touch, connection, allowed] of [
-  ["Android tablet", "Mozilla/5.0 (Linux; Android 13; Tablet)", 5, undefined, false],
-  ["iPad desktop mode", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15)", 5, undefined, false],
-  ["tablet in TV layout", "Mozilla/5.0 (Linux; Android 13; Tablet)", 5, "unknown", false],
+  ["Android tablet", "Mozilla/5.0 (Linux; Android 13; Tablet)", 5, undefined, true],
+  ["iPad desktop mode", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15)", 5, undefined, true],
+  ["tablet in TV layout", "Mozilla/5.0 (Linux; Android 13; Tablet)", 5, "unknown", true],
   ["Android tablet on Wi-Fi", "Mozilla/5.0 (Linux; Android 13; Tablet)", 5, "wifi", true],
   ["iPad on Ethernet", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15)", 5, "ethernet", true],
   ["Mac desktop", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15)", 0, undefined, true],
   ["Tizen TV", "Mozilla/5.0 (SMART-TV; Linux; Tizen 7.0)", 0, undefined, true],
   ["webOS TV", "Mozilla/5.0 (Web0S; Linux/SmartTV)", 0, undefined, true],
+  ["tablet on mobile data", "Mozilla/5.0 (Linux; Android 13; Tablet)", 5, "cellular", true],
+  ["offline TV", "Mozilla/5.0 (SMART-TV; Linux; Tizen 7.0)", 0, "none", false],
 ]) test("focus lookup checks the available network on " + name, async t => {
   const f = await focusedMovie(t, { tv:name.includes("TV") });
   for (const [key, value] of Object.entries({ userAgent, maxTouchPoints:touch, userAgentData:{ mobile:false } })) {
@@ -6591,7 +6593,7 @@ test("sign-out retires a pending provider retry and prevents a press on the old 
   assert.equal(episodePlays.length, 0);
 });
 
-test("data saving retires speculative focus metadata on an unmetered connection", async t => {
+test("Save data and mobile allow only the authorised focus metadata request", async t => {
   const f = await focusedMovie(t);
   try {
     f.point();
@@ -6599,10 +6601,15 @@ test("data saving retires speculative focus metadata on an unmetered connection"
     assert.equal(f.calls.length, 1);
     localStorage.setItem("vortx.network-use.v1", "always");
     window.dispatchEvent(new Event("vortx:network-use"));
-    assert.equal(f.calls[0].options.signal.aborted, true);
+    f.link.type = "cellular";
+    f.link.metered = true;
+    f.link.dispatchEvent(new Event("change"));
+    assert.equal(f.calls[0].options.signal.aborted, false);
+    await f.pass(2100);
     f.point(1);
     await f.pass(800);
-    assert.equal(f.calls.length, 1);
+    assert.equal(f.calls.length, 2);
+    assert.ok(f.calls.every(call => call.pathname.startsWith("/meta/movie/")));
   } finally { localStorage.removeItem("vortx.network-use.v1"); f.ready(); }
 });
 

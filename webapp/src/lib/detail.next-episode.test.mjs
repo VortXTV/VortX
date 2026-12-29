@@ -907,7 +907,7 @@ test("a late browser ending cannot replace an episode the viewer has reopened", 
   closeDetail();
 });
 
-for (const change of ["account", "audio", "metered"]) {
+for (const change of ["account", "audio", "offline"]) {
   test("a pending episode lookup rechecks " + change + " before dispatch", async () => {
     const pending = deferred();
     const f = fixture(id => id.endsWith(":1") ? [addon("a", proved(id))] : pending.promise);
@@ -920,7 +920,7 @@ for (const change of ["account", "audio", "metered"]) {
       play.onNextEpisode();
       if (change === "account") f.account++;
       if (change === "audio") globalThis.detailSettings = { audioLang: "hi" };
-      if (change === "metered") Object.defineProperty(navigator, "connection", { value: { saveData: true }, configurable: true });
+      if (change === "offline") Object.defineProperty(navigator, "connection", { value: { type: "none" }, configurable: true });
       pending.resolve([addon("a", proved("next"))]);
       await flush();
       assert.equal(f.played.length, 1);
@@ -2317,7 +2317,7 @@ test("Up next honours an autoplay withdrawal during a lookup without disabling a
   }
 });
 
-test("saving data skips the speculative listing without disabling explicit Next", async () => {
+test("saving data still prepares the next episode and reuses its listing", async () => {
   const f = fixture(id => [addon("a", row(id, "A 1080p WEB-DL"))]);
   try {
     await watchEpisode(newHost(), 1);
@@ -2325,7 +2325,7 @@ test("saving data skips the speculative listing without disabling explicit Next"
     localStorage.setItem("vortx.network-use.v1", "always");
     f.played[0].options.onPrepareNextEpisode();
     await flush();
-    assert.equal(f.calls("tt7:1:2"), 0);
+    assert.equal(f.calls("tt7:1:2"), 1);
     f.played[0].options.onNextEpisode();
     await flush();
     assert.equal(f.played[1]?.url, row("tt7:1:2", "A 1080p WEB-DL").url);
@@ -2333,35 +2333,37 @@ test("saving data skips the speculative listing without disabling explicit Next"
   } finally { localStorage.removeItem("vortx.network-use.v1"); closeDetail(); }
 });
 
-for (const joined of [false, true]) test("a data limit during a pending episode lookup respects Next ownership " + joined, async () => {
-  const pending = deferred();
-  let nextRequests = 0;
-  const f = fixture(id => id === "tt7:1:2" && ++nextRequests === 1
-    ? pending.promise : [addon("a", row(id, "A 1080p WEB-DL"))]);
-  const previous = globalThis.window;
-  try {
-    await watchEpisode(newHost(), 1);
-    firstFrame(f, 0, 1920, 1080);
-    if (!previous) globalThis.window = new EventTarget();
-    const player = f.played[0].options;
-    player.onPrepareNextEpisode();
-    if (joined) player.onNextEpisode();
-    localStorage.setItem("vortx.network-use.v1", "always");
-    window.dispatchEvent(new Event("vortx:network-use"));
-    if (!joined) player.onNextEpisode();
-    await flush();
-    assert.equal(nextRequests, joined ? 1 : 2);
-    pending.resolve([addon("a", row("tt7:1:2", "A 1080p WEB-DL"))]);
-    await flush();
-    await flush();
-    assert.equal(f.played.length, 2);
-  } finally {
-    pending.resolve([]);
-    localStorage.removeItem("vortx.network-use.v1");
-    if (!previous) delete globalThis.window;
-    closeDetail();
-  }
-});
+for (const [event, joined] of [["vortx:network-use", false], ["vortx:network-use", true], ["offline", false], ["offline", true]]) {
+  test(event + " during preparation respects the owner of Next, joined " + joined, async () => {
+    const pending = deferred();
+    let nextRequests = 0;
+    const f = fixture(id => id === "tt7:1:2" && ++nextRequests === 1
+      ? pending.promise : [addon("a", row(id, "A 1080p WEB-DL"))]);
+    const previous = globalThis.window;
+    try {
+      await watchEpisode(newHost(), 1);
+      firstFrame(f, 0, 1920, 1080);
+      if (!previous) globalThis.window = new EventTarget();
+      const player = f.played[0].options;
+      player.onPrepareNextEpisode();
+      if (joined) player.onNextEpisode();
+      localStorage.setItem("vortx.network-use.v1", "always");
+      window.dispatchEvent(new Event(event));
+      if (!joined) player.onNextEpisode();
+      await flush();
+      assert.equal(nextRequests, event === "offline" && !joined ? 2 : 1);
+      pending.resolve([addon("a", row("tt7:1:2", "A 1080p WEB-DL"))]);
+      await flush();
+      await flush();
+      assert.equal(f.played.length, 2);
+    } finally {
+      pending.resolve([]);
+      localStorage.removeItem("vortx.network-use.v1");
+      if (!previous) delete globalThis.window;
+      closeDetail();
+    }
+  });
+}
 
 function episodeLink(number, hash, leaf, language = "", cut = "2160p x264 10bit Joy") {
   const filename = `Harbour S01E0${number} ${number === 1 ? "Pilot" : "The Crossing"} (${cut}).mp4`;

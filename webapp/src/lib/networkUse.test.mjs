@@ -38,8 +38,13 @@ test("cost evidence distinguishes offline, limited and unknown, with no default 
   const seen = [];
   const off = watchNetworkUse(use => seen.push(use.saving));
   const change = patch => { Object.assign(link, patch); link.dispatchEvent(new Event("change")); };
+  assert.equal(networkUse().mode, "usual");
+  assert.equal(networkUse().saving, false);
   change({ type: "cellular" });
   assert.equal(networkUse().saving, false);
+  change({ metered: true, saveData: true });
+  assert.equal(networkUse().saving, false, "a cost report cannot silently opt in");
+  change({ metered: false, saveData: false });
   assert.equal(setNetworkMode("metered"), true);
   assert.equal(networkUse().saving, true);
   change({ type: "wifi", metered: true });
@@ -68,38 +73,55 @@ test("cost evidence distinguishes offline, limited and unknown, with no default 
   assert.equal(seen.length, count);
 });
 
-test("metered transitions retire only detached video, never the playing element or a claimed handoff", async t => {
+test("metered and mobile transitions preserve the prepared video and its exact handoff", async t => {
   const { videos, source, link, slot, tick, offer } = fixture(t);
   localStorage.setItem("vortx.network-use.v1", "metered");
   link.type = "cellular";
   let reads = 0;
   await tick(async () => { reads++; return offer; });
-  assert.equal(reads, 0);
+  assert.equal(reads, 1);
   link.type = "wifi";
   await tick();
   assert.equal(videos.length, 1);
   link.metered = true;
   link.dispatchEvent(new Event("change"));
-  assert.equal(videos[0].stopped, true);
+  assert.equal(videos[0].stopped, undefined);
   assert.equal(source.paused, false);
-  assert.equal(slot.take(offer.row, offer.episodeId, offer.url), undefined);
   link.metered = false;
   source.currentTime = 940;
   await tick();
   const adopted = slot.take(offer.row, offer.episodeId, offer.url);
-  assert.ok(adopted);
+  assert.equal(adopted, videos[0]);
   link.metered = true;
   link.dispatchEvent(new Event("change"));
   assert.equal(adopted.src, offer.url);
 });
 
-test("a late listing cannot start a media read after a brief network constraint", async t => {
+test("a pending video survives changes to Save data, but an offline report releases it", async t => {
+  const { tick, offer, link, videos, source } = fixture(t);
+  const { setNetworkMode } = await import("./networkUse.ts");
+  const pending = deferred();
+  const waiting = tick(() => pending.promise);
+  setNetworkMode("always");
+  link.type = "cellular";
+  link.metered = true;
+  link.dispatchEvent(new Event("change"));
+  pending.resolve(offer);
+  await waiting;
+  assert.equal(videos.length, 1);
+  link.type = "none";
+  link.dispatchEvent(new Event("change"));
+  assert.equal(videos[0].stopped, true);
+  assert.equal(source.paused, false);
+});
+
+test("a late listing cannot start a media read after a brief offline period", async t => {
   const { tick, offer, link, videos } = fixture(t);
   localStorage.setItem("vortx.network-use.v1", "metered");
   const pending = deferred();
   const waiting = tick(() => pending.promise);
-  for (const metered of [true, false]) {
-    link.metered = metered;
+  for (const type of ["none", "wifi"]) {
+    link.type = type;
     link.dispatchEvent(new Event("change"));
   }
   pending.resolve(offer);

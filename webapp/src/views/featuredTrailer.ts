@@ -44,7 +44,7 @@ const remoteFocus = () => document.documentElement.classList.contains("tv") ||
 export function previewFeatured(host: HTMLElement, item: MetaItem, current: () => boolean): () => void {
   if (typeof IntersectionObserver === "undefined") return () => {};
   const surface = host.closest<HTMLElement>(".board, .discover");
-  let saving = networkUse().saving;
+  let paused = networkUse().pauseTrailers;
   let stop: (() => void) | undefined;
   const target = (node: EventTarget | null) => (node as HTMLElement | null)?.closest?.<HTMLElement>("a.poster");
   const focused = remoteFocus() && surface?.contains(document.activeElement) ? target(document.activeElement) : null;
@@ -59,7 +59,7 @@ export function previewFeatured(host: HTMLElement, item: MetaItem, current: () =
     backdrop = undefined;
   };
   const restore = () => {
-    if (saving || stop || !host.isConnected || document.hidden || !current()) return;
+    if (paused || stop || !host.isConnected || document.hidden || !current()) return;
     const prefs = getSettings("permissions");
     if (prefs.autoplayTrailers !== true || prefs.trailerAutoplayAllowed !== true ||
         prefs.performance === "reduced") return;
@@ -111,10 +111,10 @@ export function previewFeatured(host: HTMLElement, item: MetaItem, current: () =
   surface?.addEventListener("pointerout", leave);
   restore();
   const off = watchNetworkUse(next => {
-    if (saving === next.saving) return;
-    saving = next.saving;
+    if (paused === next.pauseTrailers) return;
+    paused = next.pauseTrailers;
     // An explicitly expanded trailer belongs to the viewer until they go back.
-    if (saving && !host.classList.contains("preview-expanded")) {
+    if (paused && !host.classList.contains("preview-expanded")) {
       release();
     } else restore();
   });
@@ -391,7 +391,7 @@ function mountPreview(host: HTMLElement, item: MetaItem, current: () => boolean,
     button.setAttribute("aria-haspopup", "dialog");
     const back = () => {
       if (!expanded) return;
-      if (networkUse().saving || !sameSource() || clip.paused) return stop();
+      if (networkUse().pauseTrailers || !sameSource() || clip.paused) return stop();
       expanded.dispose();
       expanded = undefined;
       host.classList.remove("preview-expanded");
@@ -412,11 +412,11 @@ function mountPreview(host: HTMLElement, item: MetaItem, current: () => boolean,
   }
 
   async function start() {
-    if (networkUse().saving || !visible()) return stop();
+    if (networkUse().pauseTrailers || !visible()) return stop();
     timer = window.setTimeout(stop, 10000);
     try {
       const url = await autoplayTrailerUrl(item, prefs, request.signal, visible);
-      if (!url || networkUse().saving || !visible()) return stop();
+      if (!url || networkUse().pauseTrailers || !visible()) return stop();
       const clip = video = document.createElement("video");
       clip.className = "featured-trailer";
       framePreview(clip);

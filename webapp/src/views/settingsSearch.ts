@@ -34,7 +34,7 @@ const aliases: Record<string, string> = {
   "view-margin": "safe corners inset overscan edge",
   "toggle-lightweight": "low impact performance smart TV low memory reduce blur posters",
   "set-ambient": "battery power saving dim backdrop motion animation",
-  "set-network-use": "mobile cellular metered limited offline wifi save data network usage previews",
+  "set-network-use": "mobile cellular metered limited offline wifi save data network usage automatic trailer autoplay",
   "set-trailer-delay": "preview autoplay seconds wait",
   "set-trailer-framing": "preview fit fill zoom crop",
   "set-trailer-focus": "preview position alignment centre center top bottom left right",

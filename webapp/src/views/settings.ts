@@ -673,8 +673,8 @@ function networkRow(): string {
     { value: "always", label: "Always", on: mode === "always" },
   ], "set-network-use", "network", "Save data");
   return row("Save data", choices + '<div class="settings-footer" role="status" data-network-status></div>',
-    "Pause automatic previews and next episode preloading. Metered includes mobile, limited, offline and unknown connections.",
-    "Your playback quality, downloads and manual choices stay the same.");
+    "Pause automatic trailers only. Metered includes mobile, limited and unknown connections.",
+    "Continue Watching, next episode preloading and trailers you start still work on Wi-Fi and mobile data.");
 }
 
 function updateNetworkRow(target: HTMLElement) {
@@ -684,7 +684,7 @@ function updateNetworkRow(target: HTMLElement) {
     metered: "Metered or mobile connection", unmetered: "No data limit reported",
   }[cost];
   const status = target.querySelector<HTMLElement>("[data-network-status]");
-  if (status) status.textContent = label + (saving ? ". Automatic previews and preloading paused." : ". Usual settings apply.");
+  if (status) status.textContent = label + (saving ? ". Automatic trailers paused." : ". Usual settings apply.");
   for (const option of target.querySelectorAll<HTMLElement>('[data-action="set-network-use"]')) {
     const selected = option.dataset.network === mode;
     option.classList.toggle("selected", selected);

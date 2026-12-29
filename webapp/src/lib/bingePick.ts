@@ -1,4 +1,5 @@
 import type { Stream, Video } from "./types";
+import { networkOffline } from "./networkUse";
 import type { StreamGroup } from "./addon";
 import { automaticQualityAllowed, continuityFacts, englishDirectEvidence, linkAvailability, matchesDirectFile,
   pickPreferred, releaseClassScore, resolutionOf, score, type RankedGroup } from "./streamRanking";
@@ -93,11 +94,9 @@ export function bingePick(
   return pickPreferred(pool, cap, sourceOrder, releases, preferKeywords);
 }
 
-/** A metered transition stops both early media loading and automatic playback. */
+/** A mobile connection still supports direct resume and automatic episode handoff. */
 export function allowAutomaticPlayback(): boolean {
-  if (typeof navigator === "undefined") return true;
-  const link = (navigator as Navigator & { connection?: { saveData?: boolean; type?: string } }).connection;
-  return navigator.onLine !== false && !link?.saveData && link?.type !== "cellular";
+  return !networkOffline();
 }
 
 const fileGroup = /^torrentio\|[a-fA-F0-9]{40}$/;

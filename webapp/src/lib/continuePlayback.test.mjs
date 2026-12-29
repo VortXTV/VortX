@@ -740,9 +740,18 @@ test("the viewer's automatic quality protection still applies to a Home press", 
   assert.ok(f.host.querySelector('[data-action="toggle-sources"]'));
 });
 
-test("no automatic playback on a metered connection", async t => {
+test("Continue Watching still plays directly on mobile while VortX Save data is on", async t => {
   const f = await setup(t, movie);
-  Object.defineProperty(navigator, "connection", { value: { saveData: true }, configurable: true });
+  localStorage.setItem("vortx.network-use.v1", "always");
+  Object.defineProperty(navigator, "connection", { value: { type: "cellular", metered: true, saveData: true }, configurable: true });
+  t.after(() => { delete navigator.connection; localStorage.removeItem("vortx.network-use.v1"); });
+  await f.click();
+  assert.equal(f.plays.length, 1);
+});
+
+test("no automatic playback while the browser reports offline", async t => {
+  const f = await setup(t, movie);
+  Object.defineProperty(navigator, "connection", { value: { type: "none" }, configurable: true });
   t.after(() => { delete navigator.connection; });
   await f.click();
   assert.equal(f.plays.length, 0);
