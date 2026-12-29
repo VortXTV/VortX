@@ -1518,25 +1518,71 @@ struct CoreMetaDetails: Decodable, Sendable {
         }
     }
 
+    enum CWPlayIntent {
+        case current
+        case resume
+        case advance(watched: Set<String>)
+    }
+
+    /// An unnumbered extra cannot invalidate a positive offset for one unique episode.
+    /// Return only that row, never a filtered list that could falsely establish a successor.
+    private static func resumeListing(_ rows: [CoreVideo], anchor: String) -> [CoreVideo] {
+        guard rows.contains(where: { $0.season == nil || $0.episode == nil }) else { return rows }
+        guard let match = rows.first(where: { $0.id.utf8.elementsEqual(anchor.utf8) }),
+              let season = match.season, season >= 0, let episode = match.episode, episode > 0,
+              rows.filter({ $0.id == anchor || ($0.season == season && $0.episode == episode) }).count == 1
+        else { return [] }
+        return [match]
+    }
+
+    /// A same-season step is conclusive. A missing step or a rollover could be a
+    /// partial provider response, including after a run of already watched episodes.
+    private static func needsNextListing(_ rows: [CoreVideo], anchor: String, watched: Set<String>) -> Bool {
+        let ordered = rows.orderedBySeasonEpisode
+        guard let index = ordered.firstIndex(where: { $0.id.utf8.elementsEqual(anchor.utf8) }) else { return true }
+        var previous = ordered[index]
+        for next in ordered.dropFirst(index + 1) {
+            guard next.season == previous.season, let number = next.episode, number > 0,
+                  previous.episode == number - 1 else { return true }
+            if !watched.contains(next.id) { return false }
+            previous = next
+        }
+        return true
+    }
+
     /// A press can use the current preferred listing before unrelated lower-ranked
     /// metadata settles. This is a navigation decision only, never a completion proof.
-    func appleCWPlayEpisodes(for requestedID: String, anchor: String) -> [CoreVideo] {
+    func appleCWPlayEpisodes(for requestedID: String, anchor: String, intent: CWPlayIntent = .current) -> [CoreVideo] {
         guard !anchor.isEmpty, let preferred = advisoryMetadata, preferred.type == "series", preferred.permitsRelease,
               preferred.id.utf8.elementsEqual(requestedID.utf8), let path = selected?.metaPath else { return [] }
         let primary = preferred.videos ?? []
+        if case .resume = intent, appleCWResumeMeta(for: requestedID) != nil,
+           primary.contains(where: { $0.id.utf8.elementsEqual(anchor.utf8) }) {
+            return Self.resumeListing(primary, anchor: anchor)
+        }
+        let needsListing: Bool
+        if case let .advance(watched) = intent {
+            needsListing = Self.needsNextListing(primary, anchor: anchor, watched: watched)
+        } else {
+            needsListing = primary.isEmpty
+        }
+        func agrees(_ a: CoreVideo, _ b: CoreVideo) -> Bool {
+            a.id.utf8.elementsEqual(b.id.utf8) && a.season == b.season && a.episode == b.episode
+                && a.released == b.released && a.permitsCWPlayback(in: requestedID) == b.permitsCWPlayback(in: requestedID)
+        }
         let disabled = ProfileStore.activeDisabledAddons()
         let order = ProfileStore.activeAddonOrder(accountOrder: VortXSyncManager.appliedAddonOrder)
         let ranked = ProfileAddonPreferencesPolicy.sorted(metaItems, order: order, key: { $0.request.base })
         var reachedPreferred = false
         var supplemental: [CoreVideo]?
         for entry in ranked {
-            guard entry.request.path == path else { return [] }
+            guard entry.request.path == path, entry.request.path.id.utf8.elementsEqual(requestedID.utf8) else { return [] }
             let base = entry.request.base
             if !disabled.isEmpty && disabled.contains(ProfileAddonPreferencesPolicy.identity(base)) { continue }
             guard case let .ready(item)? = entry.content else {
                 if case .err? = entry.content { continue }
                 // A pending higher-ranked response can still change the selected title.
-                guard reachedPreferred, !primary.isEmpty,
+                guard reachedPreferred, !needsListing,
                       metaStreams?.contains(where: { $0.request.base == base }) != true else { return [] }
                 continue
             }
@@ -1548,25 +1594,33 @@ struct CoreMetaDetails: Decodable, Sendable {
                 reachedPreferred = true
                 continue
             }
-            // Only an empty shell may borrow an exact, independently consistent
-            // inventory. Do not inherit title artwork, embedded streams or text.
-            guard primary.isEmpty, let rows = item.videos, !rows.isEmpty else { continue }
+            // A donor must provide a whole listing, never a union of partial timelines.
+            guard needsListing, let rows = item.videos, !rows.isEmpty else { continue }
             guard item.permitsRelease, Self.agreeOnYear(preferred.releaseInfo, item.releaseInfo),
                   Self.consistentEpisodes(rows, title: requestedID, preferred: preferred, donor: item),
                   !rows.contains(where: \.indicatesLive) else { return [] }
-            // Keep the full order, including specials and future rows. Their individual
-            // vetoes apply when walking from the anchor, never as a reason to skip a gap.
-            let candidates = rows.orderedBySeasonEpisode.map {
+            // Keep specials, future rows and all vetoes in order. Never copy donor artwork or text.
+            var candidates = rows.orderedBySeasonEpisode.map {
                 $0.preview(showTitle: false, showOverview: false, showArtwork: false)
             }
-            if let supplemental, !supplemental.elementsEqual(candidates, by: {
-                $0.id == $1.id && $0.season == $1.season && $0.episode == $1.episode && $0.released == $1.released
-                    && $0.permitsCWPlayback(in: requestedID) == $1.permitsCWPlayback(in: requestedID)
-            }) { return [] }
+            if !primary.isEmpty {
+                guard primary.contains(where: { $0.id.utf8.elementsEqual(anchor.utf8) }),
+                      Self.consistentEpisodes(primary, title: requestedID, preferred: preferred, donor: item)
+                else { return [] }
+                let positions = Dictionary(uniqueKeysWithValues: candidates.indices.map { (candidates[$0].id, $0) })
+                for original in primary {
+                    guard let index = positions[original.id], agrees(original, candidates[index]) else { return [] }
+                    candidates[index] = original
+                }
+                if primary.count == rows.count { continue }
+            }
+            if let supplemental, !supplemental.elementsEqual(candidates, by: agrees) { return [] }
             supplemental = candidates
         }
-        let episodes = primary.isEmpty ? supplemental ?? [] : primary
-        return reachedPreferred && episodes.contains(where: { $0.id.utf8.elementsEqual(anchor.utf8) }) ? episodes : []
+        let episodes = supplemental ?? primary
+        guard reachedPreferred, episodes.contains(where: { $0.id.utf8.elementsEqual(anchor.utf8) }) else { return [] }
+        if case .resume = intent { return Self.resumeListing(episodes, anchor: anchor) }
+        return episodes
     }
 
     /// A terminal exact-title meta response for Apple refreshes. General `metaResolution` is intentionally

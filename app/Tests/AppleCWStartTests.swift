@@ -32,6 +32,15 @@ enum AppleCWStartTests {
         func card(_ video: String? = nil, offset: Double = 65.75, upNext: Bool = false, movie: Bool = false) -> AppleCWCard {
             AppleCWCard(id: series, type: movie ? "movie" : "series", videoID: video, seconds: offset, upNext: upNext)
         }
+        let pressID = UUID(), owner = UUID()
+        let pending = AppleCWPendingPlay(requestID: pressID, card: card(one.id), owner: owner)
+        precondition(pending.matches(pressID, card: card(one.id), owner: owner))
+        precondition(!pending.matches(nil, card: card(one.id), owner: owner))
+        precondition(!pending.matches(UUID(), card: card(one.id), owner: owner))
+        precondition(!pending.matches(pressID, card: card(one.id), owner: UUID()))
+        precondition(!pending.matches(pressID, card: card(two.id), owner: owner))
+        precondition(!pending.matches(pressID, card: card(one.id, offset: 66), owner: owner))
+        precondition(!pending.matches(pressID, card: card(one.id, upNext: true), owner: owner))
         let now = Date(timeIntervalSince1970: 10_000)
         let floor = AppleCWCard.minimumHeight(savedRank: 1080, chosenRank: 4000, measuredHeight: 2160)
         precondition(floor == 2160 && 1080 < floor, "a remembered 4K label admits 2160 lines and rejects 1080")

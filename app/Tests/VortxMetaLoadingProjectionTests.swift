@@ -88,9 +88,10 @@ enum VortxMetaLoadingProjectionTests {
                    "retain exact preferred title, request and settlement fences when resuming")
         }
         // The foreground queue press needs a verified episode, never a full-series completion proof.
-        func press(_ rows: [VortxJSON], anchor: String = "episode-two") -> [CoreVideo] {
+        func press(_ rows: [VortxJSON], anchor: String = "episode-two",
+                   intent: CoreMetaDetails.CWPlayIntent = .current) -> [CoreVideo] {
             let frame = try! projection(rows, episode: "episode-two").decode(CoreMetaDetails.self)
-            return frame.appleCWPlayEpisodes(for: "title", anchor: anchor)
+            return frame.appleCWPlayEpisodes(for: "title", anchor: anchor, intent: intent)
         }
         let shell = replacing(ready, "content", replacing(metadata, "videos", .array([])))
         func episode(_ id: String, _ season: Int64, _ number: Int64) -> VortxJSON {
@@ -115,6 +116,60 @@ enum VortxMetaLoadingProjectionTests {
         }
         expect(successor(series) == "episode-two" && successor(series, watched: ["episode-two"]) == nil,
                "only the exact available successor may play automatically")
+        func listing(_ episodes: [VortxJSON]) -> VortxJSON {
+            replacing(ready, "content", replacing(metadata, "videos", .array(episodes)))
+        }
+        let extra: VortxJSON = .object(["id": .string("unnumbered-bonus")])
+        let withBonus = row("addon-a", listing([first, extra, second]))
+        let resumeRows = press([withBonus, row("addon-b", loading)], intent: .resume)
+        expect(resumeRows.map(\.id) == ["episode-two"] && resumeRows[0].permitsCWPlayback(in: "title"),
+               "a positive offset resumes only its exact verified row despite an unrelated unnumbered extra")
+        expect(press([withBonus], intent: .resume).map(\.id) == ["episode-two"] &&
+               successor(press([withBonus], anchor: "episode-one", intent: .advance(watched: []))) == nil,
+               "a settled positive resume cannot turn an incomplete listing into a successor proof")
+        for invalid in [[extra, first], [extra, second, second], [extra, second, episode("alternate", 1, 2)],
+                        [second, replacing(extra, "id", .string("episode-two"))]] {
+            expect(press([row("addon-a", listing(invalid))], intent: .resume).isEmpty,
+                   "an absent or ambiguous resume identity is never guessed")
+        }
+        let deniedResume = press([row("addon-a", listing([extra, replacing(second, "hidden", .bool(true))]))],
+                                 intent: .resume)
+        expect(deniedResume.first?.permitsCWPlayback(in: "title") == false,
+               "isolating the saved episode cannot lift its provider restriction")
+
+        let nextSeason = episode("next-season", 2, 1)
+        func advance(_ primary: [VortxJSON], _ donor: VortxJSON, watched: Set<String> = []) -> [CoreVideo] {
+            press([row("addon-a", listing(primary)), row("addon-b", donor)],
+                  anchor: "episode-one", intent: .advance(watched: watched))
+        }
+        let complete = listing([first, second, nextSeason])
+        expect(advance([first], loading).isEmpty && advance([first, nextSeason], loading).isEmpty
+            && advance([first, second, nextSeason], loading, watched: ["episode-two"]).isEmpty,
+            "wait for a donor at the end, at rollover or after contiguous watched episodes")
+        expect(successor(advance([first, second], loading)) == "episode-two",
+               "a confirmed same-season successor starts without waiting for an unrelated reply")
+        expect(successor(advance([first], complete)) == "episode-two"
+            && successor(advance([first, nextSeason], complete)) == "episode-two"
+            && successor(advance([first, nextSeason], error)) == "next-season",
+            "a verified whole listing fills the gap before crossing seasons")
+        let titled = advance([replacing(first, "title", .string("Original"))],
+                             listing([first, replacing(second, "title", .string("Spoiler"))]))
+        expect(titled.map(\.title) == ["Original", nil], "keep preferred details and suppress borrowed descriptions")
+        expect(successor(advance([first, nextSeason], listing([first, future, nextSeason]))) == nil &&
+               successor(advance([first, nextSeason],
+                                 listing([first, replacing(second, "isReleased", .bool(false)), nextSeason]))) == nil,
+               "never skip an unreleased row or a missing number")
+        for conflicting in [[first, second], [first, second, episode("other", 2, 1)],
+                            [episode("episode-one", 1, 3), second, nextSeason],
+                            [first, second, second, nextSeason],
+                            [replacing(first, "hidden", .bool(true)), second, nextSeason]] {
+            expect(advance([first, nextSeason], listing(conflicting)).isEmpty,
+                   "a partial, contradictory or veto-changing donor cannot replace the preferred timeline")
+        }
+        expect(press([row("addon-a", listing([first])), row("addon-b", complete),
+                      row("addon-c", listing([first, episode("other-two", 1, 2), nextSeason]))],
+                     anchor: "episode-one", intent: .advance(watched: [])).isEmpty,
+               "two competing extensions cannot choose a successor")
         for key in ["hidden", "blocked", "isPrivate", "withdrawn", "isSpecial"] {
             expect(successor(mixed(replacing(second, key, .bool(true)), shell: shell)) == nil,
                    "the selected episode retains its provider veto")

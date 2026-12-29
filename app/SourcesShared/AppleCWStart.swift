@@ -145,3 +145,15 @@ struct AppleCWCard: Hashable {
         return nil
     }
 }
+
+/// Coalesce a repeated Play press only while that same owner and row still own
+/// the live request. A cancelled request or a newer progress value can retry.
+struct AppleCWPendingPlay<Owner: Equatable> {
+    let requestID: UUID
+    let card: AppleCWCard
+    let owner: Owner
+
+    func matches(_ active: UUID?, card: AppleCWCard, owner: Owner) -> Bool {
+        active == requestID && self.card == card && self.owner == owner
+    }
+}

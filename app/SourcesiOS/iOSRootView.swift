@@ -1471,6 +1471,7 @@ struct iOSHomeView: View {
     }
     @State private var continueWatchingRequestID: UUID?
     @State private var resumeTask: Task<Void, Never>?
+    @State private var pendingPlay: AppleCWPendingPlay<HomeContinueWatchingSelection.Intent>?
     /// Owns the post-playback source contribution started by a direct resume.
     /// Cancellation must follow Home teardown instead of escaping in a detached task.
     @State private var resumeHoardTask: Task<Void, Never>?
@@ -2169,7 +2170,7 @@ struct iOSHomeView: View {
                 resumeTask?.cancel()
             })
             .onValueChange(of: continueWatchingRequestID) { id in
-                if id == nil { resumeTask?.cancel(); resumeTask = nil }
+                if id == nil { resumeTask?.cancel(); resumeTask = nil; pendingPlay = nil }
             }
             .iOSPlayerCover(playerBinding, account: account, core: core)
         }
@@ -3026,9 +3027,9 @@ struct iOSHomeView: View {
         guard isActive, path.isEmpty, player == nil, !playbackGate.playerActive, !profiles.needsPicker,
               profiles.pickerPresentation().pinChallenge == nil, !showSignIn, !showCustomizeHome,
               homeSurpriseRoute == nil, interestsPresentation == nil else { return }
-        resumeTask?.cancel()
-        continueWatchingRequestID = nil
         if let reason = provenance.intent.unavailableReason(id: item.id, type: item.type, videoID: item.cwVideoId) {
+            resumeTask?.cancel()
+            continueWatchingRequestID = nil
             unavailableContinueWatching = reason
             return
         }
@@ -3036,6 +3037,10 @@ struct iOSHomeView: View {
             knownType: item.type == "movie" || item.type == "series",
             permitted: permitsDisplayedCard(item, provenance: provenance))
         else { return }
+        if case .play = action, provenance.source == .local,
+           pendingPlay?.matches(continueWatchingRequestID, card: item.resumeCard, owner: provenance.intent) == true { return }
+        resumeTask?.cancel()
+        continueWatchingRequestID = nil
         switch action {
         case .details:
             if let target = cwDetailTarget(for: item, provenance: provenance) { path.append(target) }
@@ -3055,6 +3060,7 @@ struct iOSHomeView: View {
         // its exact sources when automatic selection cannot resume it.
         let requestID = UUID()
         continueWatchingRequestID = requestID
+        pendingPlay = .init(requestID: requestID, card: item.resumeCard, owner: provenance.intent)
         let start = iOSContinueWatchingStart(for: item, profiles: profiles)
         let stillCurrent: @MainActor () -> Bool = {
             !Task.isCancelled && continueWatchingRequestID == requestID
@@ -3331,6 +3337,7 @@ struct iOSLibraryView: View {
     }
     @State private var continueWatchingRequestID: UUID?
     @State private var resumeTask: Task<Void, Never>?
+    @State private var pendingPlay: AppleCWPendingPlay<PlaybackMutationTarget>?
     /// Active client-side type segment (Movies / TV / Anime); `.all` keeps the flat, mixed grid.
     @State private var segment: LibrarySegment = .all
     @State private var showAccountRecovery = false
@@ -3669,7 +3676,7 @@ struct iOSLibraryView: View {
                 resumeTask?.cancel()
             })
             .onValueChange(of: continueWatchingRequestID) { id in
-                if id == nil { resumeTask?.cancel(); resumeTask = nil }
+                if id == nil { resumeTask?.cancel(); resumeTask = nil; pendingPlay = nil }
             }
             .iOSPlayerCover(downloadPlayerBinding, account: account, core: core)
             #endif
@@ -3945,6 +3952,8 @@ struct iOSLibraryView: View {
                 knownType: item.type == "movie" || item.type == "series",
                 permitted: item.resumeCard.isLocalHistoryCurrent(core: core, profiles: profiles)) else { return }
         hero.noteInteraction()
+        if case .play = action,
+           pendingPlay?.matches(continueWatchingRequestID, card: item.resumeCard, owner: owner) == true { return }
         resumeTask?.cancel()
         continueWatchingRequestID = nil
         switch action {
@@ -3962,6 +3971,7 @@ struct iOSLibraryView: View {
         let profileID = profiles.activeID
         let accountBoundary = account.credentialBoundaryGeneration
         continueWatchingRequestID = requestID
+        pendingPlay = .init(requestID: requestID, card: item.resumeCard, owner: owner)
         let start = iOSContinueWatchingStart(for: item, profiles: profiles)
         let stillCurrent: @MainActor () -> Bool = {
             !Task.isCancelled && continueWatchingRequestID == requestID

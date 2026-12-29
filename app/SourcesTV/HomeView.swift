@@ -1264,6 +1264,7 @@ struct CoreContinueWatchingRow: View {
     private var core: CoreBridge { CoreBridge.shared }   // actions only; not observed, so engine events do not re-render it
     @State private var unavailableContinueWatching: String?
     @State private var resumeTask: Task<Void, Never>?
+    @State private var pendingPlay: AppleCWPendingPlay<HomeContinueWatchingSelection.Intent>?
 
     var body: some View {
         // Both rails share one request, detail destination and cancellation lifetime.
@@ -1284,7 +1285,7 @@ struct CoreContinueWatchingRow: View {
             resumeHoardTask?.cancel()
         })
         .onChange(of: continueWatchingRequestID) { _, request in
-            if request == nil { resumeTask?.cancel(); resumeTask = nil }
+            if request == nil { resumeTask?.cancel(); resumeTask = nil; pendingPlay = nil }
         }
         .alert("Playback unavailable", isPresented: Binding(get: { unavailableContinueWatching != nil }, set: { if !$0 { unavailableContinueWatching = nil } })) {
             Button("OK", role: .cancel) { unavailableContinueWatching = nil }
@@ -1421,8 +1422,9 @@ struct CoreContinueWatchingRow: View {
         guard intent?.source == .local, traktSessionID == nil else { return rememberedDirectResume(item) }
         return {
             guard isActive, detailTarget == nil, presenter.request == nil, !profiles.needsPicker,
-                  intent?.isCurrent(core: core, profiles: profiles) == true,
+                  let intent, intent.isCurrent(core: core, profiles: profiles),
                   AppleCWCard(item).isLocalHistoryCurrent(core: core, profiles: profiles) else { return }
+            if pendingPlay?.matches(continueWatchingRequestID, card: AppleCWCard(item), owner: intent) == true { return }
             resumeTask?.cancel()
             let profileID = profiles.activeID
             let remembered = LastStreamStore.entry(for: item.id, profileID: profileID)
@@ -1454,6 +1456,7 @@ struct CoreContinueWatchingRow: View {
                 && LastStreamStore.entry(for: item.id, profileID: lock.profileID) == remembered
         }
         continueWatchingRequestID = request
+        pendingPlay = intent.map { .init(requestID: request, card: card, owner: $0) }
         resumeHoardTask?.cancel()
         resumeHoardTask = nil
         resumeTask?.cancel()
@@ -1664,6 +1667,7 @@ struct CoreContinueWatchingRow: View {
         let requestID = UUID()
         let presentation = presenter.requestGeneration
         continueWatchingRequestID = requestID
+        pendingPlay = intent.map { .init(requestID: requestID, card: AppleCWCard(item), owner: $0) }
         resumeHoardTask?.cancel()
         resumeHoardTask = nil
         guard traktSessionID == nil

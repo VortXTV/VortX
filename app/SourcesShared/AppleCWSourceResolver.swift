@@ -205,15 +205,27 @@ extension AppleCWCard {
     }
 
     @MainActor
-    func playbackContext(in details: CoreMetaDetails) -> (meta: CoreMetaItem, videos: [CoreVideo])? {
+    private func watchedEpisodes(in details: CoreMetaDetails, core: CoreBridge, videos: [CoreVideo]) -> Set<String> {
+        let profiles = ProfileStore.shared
+        let local = core.usesNativeProfileState ? details.watchedIds :
+            (profiles.activeUsesEngineHistory ? core.effectiveWatchedVideoIDs(for: details) : profiles.watchedVideoIds(forMeta: id))
+        return local.union(TraktEpisodeShadow.watchedVideoIDs(showIdentity: id, videos: videos))
+    }
+
+    @MainActor
+    func playbackContext(in details: CoreMetaDetails, core: CoreBridge = .shared) -> (meta: CoreMetaItem, videos: [CoreVideo])? {
         if type == "series" {
-            guard let anchor = videoID, !anchor.isEmpty else { return nil }
-            if !upNext, let seconds, seconds > 0, let meta = details.appleCWResumeMeta(for: id),
-               let videos = meta.videos, videos.contains(where: { $0.id.utf8.elementsEqual(anchor.utf8) }) {
-                return (meta, videos)
+            guard let anchor = videoID, !anchor.isEmpty, let meta = details.advisoryMetadata,
+                  meta.type == type, meta.id.utf8.elementsEqual(id.utf8), meta.permitsRelease else { return nil }
+            let intent: CoreMetaDetails.CWPlayIntent
+            if !upNext, let seconds, seconds.isFinite, seconds > 0 {
+                intent = .resume
+            } else {
+                let watched = watchedEpisodes(in: details, core: core, videos: meta.videos ?? [])
+                intent = upNext || (seconds == 0 && watched.contains(anchor)) ? .advance(watched: watched) : .current
             }
-            let videos = details.appleCWPlayEpisodes(for: id, anchor: anchor)
-            guard !videos.isEmpty, let meta = details.advisoryMetadata else { return nil }
+            let videos = details.appleCWPlayEpisodes(for: id, anchor: anchor, intent: intent)
+            guard !videos.isEmpty else { return nil }
             return (meta, videos)
         }
         guard details.appleCWTerminalFullMeta(for: id) != nil,
@@ -223,7 +235,7 @@ extension AppleCWCard {
 
     @MainActor
     func target(in details: CoreMetaDetails, core: CoreBridge) -> Target? {
-        guard let (meta, videos) = playbackContext(in: details) else { return nil }
+        guard let (meta, videos) = playbackContext(in: details, core: core) else { return nil }
         guard type == "series" else {
             let videos = meta.videos ?? []
             guard videos.count <= 1, videos.allSatisfy({
@@ -235,10 +247,7 @@ extension AppleCWCard {
         let unavailable = Set(videos.lazy.filter {
             !$0.permitsCWPlayback(in: id) || !ReleaseAgenda.episodeHasAired($0.released)
         }.map(\.id))
-        let profiles = ProfileStore.shared
-        let local = core.usesNativeProfileState ? details.watchedIds :
-            (profiles.activeUsesEngineHistory ? core.effectiveWatchedVideoIDs(for: details) : profiles.watchedVideoIds(forMeta: id))
-        let watched = local.union(TraktEpisodeShadow.watchedVideoIDs(showIdentity: id, videos: videos))
+        let watched = watchedEpisodes(in: details, core: core, videos: videos)
         return target(in: inventory.ordered, unavailable: unavailable, watched: watched)
     }
 }
@@ -301,10 +310,11 @@ enum AppleCWSourceResolver {
                   await core.awaitCWPublication(deadline: deadline, isCurrent: { preview() && stillCurrent() && admitted() },
                       ready: {
                           guard let frame = core.metaDetails, frame.selected?.streamPath == nil else { return false }
-                          return card.playbackContext(in: frame) != nil ||
+                          return card.playbackContext(in: frame, core: core) != nil ||
                               frame.appleCWLookupSettled(type: card.type, id: card.id, videoID: nil)
                       }),
-                  preview(), let details = core.metaDetails, details.selected?.streamPath == nil,
+                  preview(), stillCurrent(), admitted() else { return nil }
+            guard let details = core.metaDetails, details.selected?.streamPath == nil,
                   let exact = card.target(in: details, core: core) else {
                 VXProbe.log("cw-resume", "series metadata did not confirm episode")
                 return nil
@@ -327,10 +337,12 @@ enum AppleCWSourceResolver {
                   isCurrent: { owns() && stillCurrent() && admitted() },
                   ready: {
                       guard let frame = core.metaDetails, frame.selected?.streamPath?.id == target.id else { return false }
-                      return card.playbackContext(in: frame) != nil ||
+                      return card.playbackContext(in: frame, core: core) != nil ||
                           frame.appleCWLookupSettled(type: card.type, id: card.id, videoID: target.id)
                   }),
-              owns(), exactFrame(), let details = core.metaDetails, let (title, videos) = card.playbackContext(in: details) else {
+              owns(), stillCurrent(), admitted() else { return nil }
+        guard exactFrame(), let details = core.metaDetails,
+              let (title, videos) = card.playbackContext(in: details, core: core) else {
             VXProbe.log("cw-resume", "source lookup lost exact metadata")
             return nil
         }
