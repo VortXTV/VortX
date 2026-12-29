@@ -242,7 +242,8 @@ struct PlayerBrowsePolicy {
             guard item.type == "movie", item.poster == nil,
                   let poster = posters[comparisonID(item.id, type: "movie")] else { return item }
             return MetaPreview(id: item.id, type: item.type, name: item.name, poster: poster,
-                               posterShape: item.posterShape, popularity: item.popularity)
+                               posterShape: item.posterShape, popularity: item.popularity,
+                               imdbRating: item.imdbRating)
         }
     }
 

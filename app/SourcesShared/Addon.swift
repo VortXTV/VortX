@@ -10,7 +10,16 @@ struct MetaPreview: Identifiable, Decodable, Hashable, Sendable {
     let poster: String?
     let posterShape: String?
     let popularity: Double?
+    /// IMDb's title score when the catalogue already supplied it. Player browsing uses this
+    /// resident value for a non-blocking badge; it must never fetch a score per related card.
+    var imdbRating: String? = nil
     var adult: AdultFlag?
+
+    var imdbScore: Double? {
+        guard let imdbRating, let score = Double(imdbRating.trimmingCharacters(in: .whitespacesAndNewlines)),
+              score.isFinite, score > 0, score <= 10 else { return nil }
+        return score
+    }
 
     // Some catalogues use numbers or strings. An unexpected flag must not break the rest of the page.
     struct AdultFlag: Decodable, Hashable, Sendable {
@@ -221,7 +230,7 @@ struct AddonClient {
                   m.id == id, m.type == type, m.adult?.isAdult != true, !m.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             else { return nil }
             return MetaPreview(id: id, type: type, name: m.name, poster: m.poster,
-                               posterShape: nil, popularity: nil)
+                               posterShape: nil, popularity: nil, imdbRating: m.imdbRating)
         }
     }
 

@@ -25,9 +25,9 @@ struct PlayerBrowserView: View {
     static func transition(reduceMotion: Bool) -> AnyTransition {
         guard !reduceMotion else { return .identity }
         #if os(tvOS)
-        let travel: CGFloat = 136
+        let travel: CGFloat = 104
         #else
-        let travel: CGFloat = 76
+        let travel: CGFloat = 60
         #endif
         return .asymmetric(insertion: .offset(y: travel).combined(with: .opacity),
                            removal: .offset(y: travel * 0.65).combined(with: .opacity))
@@ -36,8 +36,10 @@ struct PlayerBrowserView: View {
     static func animation(opening: Bool, reduceMotion: Bool) -> Animation? {
         let motion = PlayerBrowsePolicy.Appearance(reduceMotion: reduceMotion)
         guard !reduceMotion else { return nil }
-        return opening ? .timingCurve(0.18, 0.82, 0.22, 1, duration: motion.enter)
-                       : .timingCurve(0.4, 0, 0.65, 1, duration: motion.exit)
+        // Keep the panel responsive while its lazy rails are mounting. The host still supplies
+        // the same eased slide; a shorter transaction avoids animating every card placeholder.
+        return opening ? .timingCurve(0.18, 0.82, 0.22, 1, duration: min(motion.enter, 0.32))
+                       : .timingCurve(0.4, 0, 0.65, 1, duration: min(motion.exit, 0.20))
     }
 
     private var appearance: PlayerBrowsePolicy.Appearance {
@@ -70,12 +72,16 @@ struct PlayerBrowserView: View {
                     MiniPlayerControls(snapshot: snapshot, paused: paused, frame: layout.controls,
                                        valid: validMini, activate: activate)
                     drawer(snapshot, width: layout.browser.width)
+                        // The host animates the panel itself. Do not pass that transaction down
+                        // into every lazy card/artwork task during insertion or removal.
+                        .transaction { $0.animation = nil }
                         .frame(width: layout.browser.width, height: layout.browser.height)
                         .background(PlayerBrowseGlass(appearance: appearance, tier: glassTier, remote: snapshot.remote))
                         .clipped()
                         .position(x: layout.browser.midX, y: layout.browser.midY)
                 } else {
                     drawer(snapshot, width: frame.size.width)
+                        .transaction { $0.animation = nil }
                         .frame(maxWidth: .infinity, maxHeight: min(frame.size.height, max(286, frame.size.height * 0.72)))
                         .background {
                             PlayerBrowseGlass(appearance: appearance, tier: glassTier, remote: snapshot.remote)

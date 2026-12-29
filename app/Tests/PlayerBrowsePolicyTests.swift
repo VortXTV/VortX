@@ -146,6 +146,12 @@ import Foundation
         precondition(Policy.related(mixed, excluding: ["tmdb:1"], type: "series") == [typedFilm, pool[1]])
         precondition(Policy.related([shortFilm, typedShow, pool[1]], excluding: [typedFilm.id], type: "movie")
             == [typedShow, pool[1]])
+        let rated = MetaPreview(id: "tt1234567", type: "movie", name: "Rated", poster: nil,
+                                posterShape: nil, popularity: nil, imdbRating: "8.4")
+        precondition(rated.imdbScore == 8.4)
+        let malformed = MetaPreview(id: "tt1234568", type: "movie", name: "Unrated", poster: nil,
+                                    posterShape: nil, popularity: nil, imdbRating: "not-a-score")
+        precondition(malformed.imdbScore == nil)
         func art(_ item: MetaPreview, _ filename: String) -> MetaPreview {
             .init(id: item.id, type: item.type, name: "Different title", poster: "https://images.invalid/" + filename,
                   posterShape: nil, popularity: nil)
