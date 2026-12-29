@@ -2621,11 +2621,14 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
     private func offersSearch(_ catalog: VortxJSON, addon: VortxResourceAddon) -> Bool {
         guard let type = string(catalog["type"]), !type.isEmpty, string(catalog["id"])?.isEmpty == false else { return false }
         func includesType(_ types: VortxJSON?) -> Bool {
+            // A persisted catalogue can encode omitted type and resource lists as [].
+            // Still require the exact catalogue's Search extra and respect nonempty limits.
             guard let types else { return true }
-            return types.array?.allSatisfy { $0.stringValue != nil } == true && types.array?.contains(.string(type)) == true
+            guard let entries = types.array else { return false }
+            return entries.isEmpty || (entries.allSatisfy { $0.stringValue != nil } && entries.contains(.string(type)))
         }
         if let types = addon.manifest?["types"], types != .null, !includesType(types) { return false }
-        if let resources = addon.manifest?["resources"], resources != .null {
+        if let resources = addon.manifest?["resources"], resources != .null, resources.array?.isEmpty != true {
             guard resources.array?.contains(where: {
                 $0 == .string("catalog") || ($0["name"] == .string("catalog") && includesType($0["types"]))
             }) == true else { return false }

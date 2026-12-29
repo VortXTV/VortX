@@ -3994,7 +3994,7 @@ final class CoreBridge: ObservableObject {
         guard let permitted = captureInstalledSearch(for: base),
               let addon = addons.first(where: { $0.transportUrl == base }),
               addon.manifest.id == "com.linvo.cinemeta" else { return nil }
-        let catalogs = addon.manifest.catalogs.filter { $0.id == "top" && $0.permitsSearch && addon.manifest.offers($0) }
+        let catalogs = addon.manifest.catalogs.filter { $0.id == "top" && $0.permitsSearch && addon.manifest.offers($0, forSearch: true) }
         return { type, query in
             permitted(type) && catalogs.contains { $0.type == type && $0.accepts(query: query, skip: nil) }
         }

@@ -221,6 +221,30 @@ private final class DiscoverRecoveryTransport: VortxResourceTransport, @unchecke
             "id": .string("top"), "type": .string("movie"),
             "extra": .array([.object(["name": .string("search"), "options": .integer(7)])])
         ])])])
+        // Installed manifests can encode omitted global or per-resource types as [].
+        // A genuine Search extra still owns that exact catalogue after a restart.
+        let normalized = restricted("normalized", ["resources": .array([]), "types": .array([])])
+        let typed = restricted("typed", ["resources": .array([.object([
+            "name": .string("catalog"), "types": .array([])])]), "types": .array([.string("series")])])
+        let noSearch = restricted("home", ["resources": .array([]), "types": .array([]),
+            "catalogs": .array([.object(["id": .string("popular"), "type": .string("movie")])])])
+        let invalid = restricted("invalid", ["types": .array([.bool(false)])])
+        let normalizedTransport = DiscoverRecoveryTransport()
+        let normal = try await make(normalizedTransport, registry: [normalized, typed, noSearch, invalid])
+        for query in ["From", "Spider-Man: Far From Home"] {
+            for _ in 0..<3 { normalizedTransport.queue(.titles([(query, "series")])) }
+            let body = Data(#"{"action":"Load","args":{"model":"CatalogsWithExtra","args":{"type":null,"extra":[["search","\#(query)"]]}}}"#.utf8)
+            check(normal.dispatch(data: body, field: "search") && normal.dispatch(data: all, field: "search"),
+                  "full title dispatched")
+            await normal.settled()
+            check(normalizedTransport.leaves.suffix(3).sorted() == ["normalized/movie", "normalized/series", "typed/series"],
+                  "normalized manifests preserve title search without adding browse-only or invalid providers")
+            let page = try JSONDecoder().decode(CoreBoardState.self, from: normal.stateData("search")!)
+            check(page.catalogs.flatMap { $0 }.flatMap { $0.content?.ready ?? [] }.contains { $0.id == query },
+                  "the current movie or series title reaches the search board")
+        }
+        await normal.shutdown()
+
         let proposals = DiscoverRecoveryTransport()
         for _ in 0..<7 { proposals.queue(.empty) }
         let scopedFacade = try await make(proposals, registry: [scoped, limited, streams, bad], account: account)

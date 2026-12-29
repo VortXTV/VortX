@@ -23,7 +23,7 @@ const fixtures = read('app/Tests/VortxNativeSessionTests.swift');
 const template = read('app/Tests/NativeDiscoverRecoveryTests.swift');
 const selected = ['struct CoreDiscover:', 'struct CoreDiscoverSelectable:', 'struct CoreSelectablePage:',
   'struct CoreSelectableType:', 'struct CoreSelectableCatalog:', 'struct CoreSelectableExtra:', 'struct CoreSelectableExtraOption:',
-  'struct CoreCatalogPage:', 'struct CoreResourceRequest:', 'struct CoreResourcePath:', 'enum CoreLoadable<',
+  'struct CoreSearchSelected:', 'struct CoreBoardState:', 'struct CoreCatalogPage:', 'struct CoreResourceRequest:', 'struct CoreResourcePath:', 'enum CoreLoadable<',
   'struct CoreRequest:', 'struct CoreRequestPath:'].map(marker => declaration(models, marker)).join('\n');
 fs.writeFileSync(`${out}/Combined.swift`, template
   .replace('// SESSION_FIXTURES', ['private final class SessionABI:', 'private final class SessionStore:'].map(marker => declaration(fixtures, marker)).join('\n'))

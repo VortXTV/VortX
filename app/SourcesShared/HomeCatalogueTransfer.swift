@@ -170,15 +170,21 @@ struct HomeCatalogueImport: Equatable {
 extension CoreManifest {
     var searchControlTypes: [String] {
         ["movie", "series"].filter { type in
-            catalogs.contains { $0.type.lowercased() == type && $0.permitsSearch && offers($0) }
+            catalogs.contains { $0.type.lowercased() == type && $0.permitsSearch && offers($0, forSearch: true) }
         }
     }
 
-    func offers(_ catalog: CoreManifestCatalog) -> Bool {
+    func offers(_ catalog: CoreManifestCatalog, forSearch: Bool = false) -> Bool {
         func matches(_ value: String) -> Bool { value.utf8.elementsEqual(catalog.type.utf8) }
-        guard types?.contains(where: matches) != false else { return false }
+        // Native installation writes an omitted global list as an empty array. Keep
+        // the exact Search catalogue usable without changing Home or export grants.
+        func permits(_ types: [String]?) -> Bool {
+            types?.contains(where: matches) != false || (forSearch && catalog.permitsSearch && types?.isEmpty == true)
+        }
+        guard permits(types) else { return false }
+        if forSearch && catalog.permitsSearch && resources?.isEmpty == true { return true }
         return resources?.contains {
-            $0.name == "catalog" && !$0.invalidTypes && ($0.types?.contains(where: matches) ?? true)
+            $0.name == "catalog" && !$0.invalidTypes && permits($0.types)
         } ?? true
     }
 }

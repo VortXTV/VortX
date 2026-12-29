@@ -50,6 +50,12 @@ enum HomeCatalogueTransferTests {
         let first = try addon(base)
         let mixedType = Data(#"{"id":"fixture","name":"Fixture","resources":[{"name":"catalog","types":["Movie"]}],"catalogs":[{"id":"top","type":"Movie","extraSupported":["search"]}]}"#.utf8)
         let mixedManifest = try JSONDecoder().decode(CoreManifest.self, from: mixedType)
+        for resources in ["[]", #"[{"name":"catalog","types":[]}]"#] {
+            let data = Data(#"{"name":"Fixture","types":[],"resources":\#(resources),"catalogs":[{"id":"top","type":"series","extraSupported":["search"]},{"id":"popular","type":"movie"}]}"#.utf8)
+            let normalized = try JSONDecoder().decode(CoreManifest.self, from: data)
+            precondition(normalized.searchControlTypes == ["series"] && !normalized.offers(normalized.catalogs[0]),
+                         "the declared Search extra survives installation without widening Home or export")
+        }
         precondition(mixedManifest.searchControlTypes == ["movie"] && first.manifest.searchControlTypes == ["movie"],
                      "search controls fold case after validating original resource types")
         let second = try addon(other)
