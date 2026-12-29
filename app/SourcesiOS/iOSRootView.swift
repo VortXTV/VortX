@@ -6583,6 +6583,8 @@ private func iOSDirectResume(for item: RailItem, core: CoreBridge,
                   item.resumeCard.acceptsPrepared(exact, target: next),
                   (exact.streams.first?.requestHeaders ?? [:]) == (entry.headers ?? [:]) else { return await resolveFresh() }
             groups = [exact]
+        } else {
+            groups = entry.resumeGroups(groups, profileID: pid)
         }
         let flattened = groups.flatMap(\.streams)
         let source: CoreStream? = {
@@ -6625,7 +6627,7 @@ private func iOSDirectResume(for item: RailItem, core: CoreBridge,
                            qualityText: entry.qualityText, bingeGroup: entry.bingeGroup,
                            isTorrent: refreshed ? false : (entry.torrent ?? false),
                            debridRef: explicitDebridRef, sourceStream: launchSource,
-                           sourceInstallation: preparedChoice?.installation,
+                           sourceInstallation: preparedChoice?.installation ?? entry.releaseInstallation,
                            enginePlayerVideoId: enginePlayerVideoId,
                            wasExplicitPick: !startsPreparedUpNext && wasExplicitPick,
                            wasResume: !startsPreparedUpNext, preparedUpNext: startsPreparedUpNext,

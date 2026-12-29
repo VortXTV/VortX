@@ -2509,7 +2509,8 @@ struct TVPlayerView: View {
                 debridFileId: ref?.fileId, debridTorrentId: ref?.torrentId,
                 fileIdx: curIsTorrent ? rawTorrent?.fileIdx : ref?.fileIdx,
                 linkSavedAt: ref != nil ? Date() : nil),
-                profileID: ProfileStore.shared.activeID, source: curSourceStream)
+                profileID: ProfileStore.shared.activeID, source: curSourceStream,
+                installation: mountedInstallation, resuming: currentPlaybackIsResume, groups: mountedSourceEvidence)
             if let played = curSourceStream, played.isUsenet {
                 if UsenetReleaseMemory.shared.releaseOutcomes {
                     if let player = coordinator.player as? AVPlayerEngineController, player.activeLoadToken == loadToken,
@@ -9670,6 +9671,13 @@ struct TVPlayerView: View {
               pendingAdvance == nil, supersededAdvance == nil else {
             watchedDwell.reset()
             return
+        }
+        if let u = curURL, assetSanityAttempt.isAccepted(owner: event.loadToken), event.positionSettled,
+           hasStartedPlaying, !isPaused, !buffering, !scrubbing, !isCurrentLiveStream && !leftPlayback {
+            LastStreamStore.notePlayback(libraryId: m.libraryId, videoId: m.videoId, url: u,
+                                         profileID: ProfileStore.shared.activeID) {
+                playbackMutationTarget.stillOwnsCurrentContext(core: core)
+            }
         }
         observeMovieWatch(m, event: event, duration: historyDuration)
         let watched = watchedDwell.observe(

@@ -54,7 +54,11 @@ assert 'var meta: PlaybackMeta? = nil' in host and 'isTrailer: req.isTrailer' in
 assert 'TrailerRequest.from(meta: m, explicit: true)' in block(phone, 'private func playTrailer(')
 assert 'startTrailerAction(m, external: false)' in block(tv, 'private func trailerChip(')
 assert 'startTrailerAction(m, external: true)' in block(tv, 'private func trailerChip(')
-assert re.search(r'\.onDisappear\s*\{[^{}]*\n\s*retireTrailerAction\(\)', block(tv, 'var body: some View {'))
+assert 'TVDetailLayer { admittedDetail }' in tv
+assert re.search(r'\.onDisappear\s*\{[^{}]*\n\s*retireTrailerAction\(\)', block(tv, 'private var admittedDetail: some View {'))
+assert 'LiveStationPrivacy.permitsTrailer(m)' in block(tv, 'private func heroTrailerTarget(')
+assert 'LiveStationPrivacy.permitsTrailer(m)' in block(tv, 'private func hasFullTrailer(')
+assert 'LiveStationPrivacy.permitsTrailer(m)' in block(phone, 'private var hasTrailer:')
 retire = block(tv, 'private func retireTrailerAction()')
 assert 'trailerActionID = UUID()' in retire and 'trailerActionTask?.cancel()' in retire and 'trailerActionTask = nil' in retire
 assert 'guard !opened, ownsTrailerAction(action)' in block(tv, 'private func openTrailerInYouTubeApp(')

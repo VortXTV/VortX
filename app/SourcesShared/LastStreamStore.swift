@@ -1,4 +1,78 @@
+import CryptoKit
 import Foundation
+
+/// A device-local preference, never playback authority. Compare only fresh,
+/// eligible rows from the same installation and the exact requested video.
+struct CWPlayedRelease: Codable, Equatable, Sendable {
+    enum Kind: String, Codable { case direct, torrent, usenet }
+
+    let installation: Data
+    private let kind: Kind
+    private let address: Data?
+    private let content: Data?
+    private let member: Data?
+    private let fileIndex: Int?
+    private let selector: Data?
+    private let release: Data?
+    private let size: Int64?
+
+    init?(installation token: String?, kind: Kind, address: String?, content: String?,
+          fileIndex: Int?, filename: String?, group: String?, size: Int64?, selector: String? = nil) {
+        guard let token, let installation = Data(base64Encoded: token), installation.count == 32 else { return nil }
+        self.installation = installation
+        self.kind = kind
+        self.size = size.flatMap { $0 > 0 ? $0 : nil }
+        func digest(_ value: String?) -> Data? {
+            guard let value, !value.isEmpty, value.utf8.count <= 16_384 else { return nil }
+            return Data(SHA256.hash(data: installation + Data(value.utf8)))
+        }
+        self.address = digest(address)
+        self.fileIndex = fileIndex
+        self.selector = digest(selector)
+        if let selector, !selector.isEmpty, self.selector == nil { return nil }
+        self.content = digest(content?.lowercased())
+        let name = filename?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        // A generic endpoint such as /stream/video.mp4 is not file identity.
+        self.member = (name?.count ?? 0) >= 12 ? digest(name) : nil
+        self.release = digest(group?.trimmingCharacters(in: .whitespacesAndNewlines))
+        guard self.address != nil || self.content != nil || member != nil ||
+              (release != nil && self.size != nil) else { return nil }
+    }
+
+    private func score(_ other: Self) -> Int {
+        guard installation == other.installation, kind == other.kind,
+              fileIndex == other.fileIndex, selector == other.selector else { return 0 }
+        if let size, let bytes = other.size, bytes != size { return 0 }
+        if let content, let id = other.content, id != content { return 0 }
+        if let member, let file = other.member, file != member { return 0 }
+        if let release, let group = other.release, group != release { return 0 }
+        if let address, address == other.address { return 4 }
+        if let content, content == other.content { return 3 }
+        if let member, member == other.member { return 2 }
+        if let release, release == other.release, let size, size == other.size { return 1 }
+        return 0
+    }
+
+    /// A reconstructed URL-only row on a hot resume adds no new evidence.
+    func confirms(_ other: Self) -> Bool { score(other) > 0 }
+
+    /// Ties have no proven winner. Never resolve them by response order.
+    func uniqueMatch<Row>(in rows: [Row], identity: (Row) -> Self?) -> Row? {
+        var best = 0
+        var selected: Row?
+        for row in rows {
+            guard let candidate = identity(row) else { continue }
+            let rank = score(candidate)
+            if rank > best {
+                best = rank
+                selected = row
+            } else if rank == best {
+                selected = nil
+            }
+        }
+        return selected
+    }
+}
 
 /// Per-profile release hints and a short, process-only window for exact continuation.
 /// Playback offsets belong to watch history and survive a lost or expired request.
@@ -32,6 +106,9 @@ enum LastStreamStore {
         /// True is verified direct media. A present, rejected row records false in memory.
         /// A missing row (nil) can only retain an exact approval at presentation time.
         var approvedPublicFile: Bool? = nil
+        var playedRelease: CWPlayedRelease? = nil
+
+        var releaseInstallation: String? { playedRelease?.installation.base64EncodedString() }
 
         var canRenew: Bool { debridService?.isEmpty == false && infoHash?.isEmpty == false }
     }
@@ -106,7 +183,11 @@ enum LastStreamStore {
     /// Watching cards' render path, and decoding the JSON dict per card per render
     /// was measurable jank on device.
     private static var cache: [UUID: [String: Entry]] = [:]
-    private static var currentRequests: [UUID: [String: @MainActor () -> Bool]] = [:]
+    private struct CurrentRequest {
+        var lastPlayed: Date
+        let isCurrent: @MainActor () -> Bool
+    }
+    private static var currentRequests: [UUID: [String: CurrentRequest]] = [:]
 
     private static func persist(_ entries: [String: Entry], profileID: UUID) {
         let encoder = JSONEncoder()
@@ -144,11 +225,11 @@ enum LastStreamStore {
         return dict
     }
 
-    static func entry(for libraryId: String, profileID: UUID?) -> Entry? {
+    static func entry(for libraryId: String, profileID: UUID?, at now: Date = Date()) -> Entry? {
         guard let profileID, let entry = load(profileID)[libraryId] else { return nil }
-        guard let isCurrent = currentRequests[profileID]?[libraryId] else { return entry }
-        let age = Date().timeIntervalSince(entry.linkSavedAt ?? entry.savedAt)
-        if age < 0 || age >= 20 * 60 || !isCurrent() {
+        guard let request = currentRequests[profileID]?[libraryId] else { return entry }
+        let age = now.timeIntervalSince(request.lastPlayed)
+        if age < 0 || age >= 20 * 60 || !request.isCurrent() {
             currentRequests[profileID]?[libraryId] = nil
             let checked = durable(entry)
             cache[profileID]?[libraryId] = checked
@@ -157,7 +238,21 @@ enum LastStreamStore {
         return entry
     }
 
+    /// A long episode can outlast the short resume window. Update only the live,
+    /// still-authorized request during settled playback, at most once per minute.
+    /// Never change its issue time, persist the address, or revive a discarded request.
+    static func notePlayback(libraryId: String, videoId: String, url: URL, profileID: UUID?,
+                             at now: Date = Date(), ownsPlayback: () -> Bool) {
+        guard let profileID, let request = currentRequests[profileID]?[libraryId],
+              now.timeIntervalSince(request.lastPlayed) >= 60,
+              let row = cache[profileID]?[libraryId], !row.canRenew, !row.url.isEmpty,
+              row.videoId == videoId, row.url == url.absoluteString, ownsPlayback(),
+              entry(for: libraryId, profileID: profileID, at: now) == row else { return }
+        currentRequests[profileID]?[libraryId]?.lastPlayed = now
+    }
+
     static func record(libraryId: String, entry: Entry, profileID: UUID?,
+                       resumingInstallation: String? = nil,
                        isCurrent: @escaping @MainActor () -> Bool = { true }) {
         guard let profileID, hint(libraryId) != nil, hint(entry.videoId) != nil else { return }
         var dict = load(profileID)
@@ -172,13 +267,42 @@ enum LastStreamStore {
             candidate.approvedPublicFile = true
             entry.approvedPublicFile = durable(candidate).approvedPublicFile
         }
-        dict[libraryId] = entry
-        if dict.count > 60 {   // cap per profile, oldest out
-            dict = Dictionary(uniqueKeysWithValues:
-                dict.sorted { $0.value.savedAt > $1.value.savedAt }.prefix(50).map { ($0.key, $0.value) })
+        // A link-only resume can reach first frame before its source list reloads.
+        // Preserve the last verified identity only for that exact file and episode.
+        if let resumingInstallation, let prior = dict[libraryId], let previous = prior.playedRelease,
+           prior.releaseInstallation == resumingInstallation,
+           entry.videoId == prior.videoId, entry.type == prior.type, entry.season == prior.season,
+           entry.episode == prior.episode, entry.savedAt >= prior.savedAt {
+            let sameLink = !entry.url.isEmpty && entry.url == prior.url &&
+                (entry.playedRelease.map(previous.confirms) ?? true)
+            let sameRenewal = entry.canRenew && entry.infoHash == prior.infoHash && entry.fileIdx == prior.fileIdx
+                && entry.debridService == prior.debridService && entry.debridOrigin == prior.debridOrigin
+                && entry.debridFileId != nil && entry.debridFileId == prior.debridFileId
+            if sameLink || sameRenewal { entry.playedRelease = previous }
         }
-        currentRequests[profileID, default: [:]][libraryId] = isCurrent
-        currentRequests[profileID] = currentRequests[profileID]?.filter { dict[$0.key] != nil }
+        dict[libraryId] = entry
+        currentRequests[profileID, default: [:]][libraryId] = CurrentRequest(
+            lastPlayed: entry.linkSavedAt ?? entry.savedAt, isCurrent: isCurrent)
+        // Bound live requests, never evict the release of an older CW title.
+        if let requests = currentRequests[profileID], requests.count > 60 {
+            for (id, _) in requests.sorted(by: { $0.value.lastPlayed > $1.value.lastPlayed }).dropFirst(50) {
+                currentRequests[profileID]?[id] = nil
+                if let old = dict[id] { dict[id] = durable(old) }
+            }
+        }
+        cache[profileID] = dict
+        persist(dict.mapValues(durable), profileID: profileID)
+    }
+
+    static func forget(_ ids: [String], profileID: UUID?) {
+        guard let profileID, !ids.isEmpty else { return }
+        var dict = load(profileID)
+        let prior = dict.count
+        for id in ids {
+            currentRequests[profileID]?[id] = nil
+            dict[id] = nil
+        }
+        guard dict.count != prior else { return }
         cache[profileID] = dict
         persist(dict.mapValues(durable), profileID: profileID)
     }

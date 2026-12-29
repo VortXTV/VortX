@@ -4,6 +4,17 @@ import Combine
 import AppKit
 #endif
 
+private struct PlayerCoverBottomSafeAreaKey: EnvironmentKey {
+    static let defaultValue: CGFloat = 0
+}
+
+extension EnvironmentValues {
+    var playerCoverBottomSafeArea: CGFloat {
+        get { self[PlayerCoverBottomSafeAreaKey.self] }
+        set { self[PlayerCoverBottomSafeAreaKey.self] = newValue }
+    }
+}
+
 /// Cross-platform shims for iOS-only SwiftUI modifiers, so the shared SourcesiOS views compile on
 /// macOS too (where these modifiers do not exist). On iOS they apply exactly as before; on macOS
 /// they are no-ops or the nearest macOS equivalent.
@@ -58,7 +69,13 @@ extension View {
         @ViewBuilder content: @escaping (Item) -> C) -> some View {
         #if os(iOS)
         // The player and anything it presents are on screen: never inherit the covered shell's closed gate.
-        self.fullScreenCover(item: item, onDismiss: onDismiss) { content($0).environment(\.engineObservationActive, true) }
+        self.fullScreenCover(item: item, onDismiss: onDismiss) { item in
+            GeometryReader { viewport in
+                content(item)
+                    .environment(\.playerCoverBottomSafeArea, viewport.safeAreaInsets.bottom)
+                    .environment(\.engineObservationActive, true)
+            }
+        }
         #else
         // macOS has no fullScreenCover, and a .sheet renders as a separate, mis-positioned window that
         // floats OUTSIDE the app (titlebar + nav chrome leak above the video, controls under the Dock).

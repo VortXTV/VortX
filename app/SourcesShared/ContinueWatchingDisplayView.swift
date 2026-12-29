@@ -312,10 +312,19 @@ struct CWStatusBadge: View {
     let decoration: CWDisplayDecoration?
     var body: some View {
         if let decoration, decoration.options.badges, let text = decoration.status {
-            Text(text).font(.caption.weight(.semibold)).monospacedDigit()
-                .foregroundStyle(.white).lineLimit(2)
+            Text(text)
+                #if os(tvOS)
+                // Match the resume timecode rather than the much larger tvOS caption style.
+                .font(.system(size: 15, weight: .semibold).monospacedDigit())
+                .lineLimit(1).minimumScaleFactor(0.85)
+                .padding(.horizontal, 8).padding(.vertical, 3)
+                .vortxGlass(in: Capsule(), fillAlpha: VortXGlass.badgeFillAlpha, shadow: .flat, role: .badge)
+                #else
+                .font(.caption.weight(.semibold)).monospacedDigit().lineLimit(2)
                 .padding(.horizontal, 8).padding(.vertical, 4)
                 .background(.black.opacity(0.82), in: Capsule())
+                #endif
+                .foregroundStyle(.white)
                 .padding(Theme.Space.xs)
                 .allowsHitTesting(false)
         }

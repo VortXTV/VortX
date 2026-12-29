@@ -95,6 +95,7 @@ import SwiftUI
         cancel()
         pending = card
         let endpoints = Self.sources(title)
+        VXProbe.log("trailer", "poster lookup providers=\(endpoints.count)")
         let current: @MainActor @Sendable () -> Bool = { [weak self] in
             permitted() && self?.pending == card && Self.sources(title) == endpoints
         }
@@ -103,7 +104,12 @@ import SwiftUI
             guard let self, !Task.isCancelled, self.pending == card else { return }
             defer { self.work = nil; self.pending = nil }
             guard current() else { return }
-            guard let playback else { self.unavailable = true; return }
+            guard let playback else {
+                VXProbe.log("trailer", "poster lookup unavailable")
+                self.unavailable = true
+                return
+            }
+            VXProbe.log("trailer", "poster playback requested")
             #if os(tvOS)
             presenter.request = PlaybackRequest(url: playback.url, title: playback.title, isTrailer: true,
                                                 trailerYouTubeID: playback.youTubeID, audioSidecarURL: playback.audio)

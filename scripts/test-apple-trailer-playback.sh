@@ -24,6 +24,12 @@ for path in ["SourcesTV/TVInHeroTrailerView.swift", "SourcesiOS/InHeroTrailerVie
     assert "trailerVideoProgress.observe(" in preview
     moving = preview.split("case .moving:", 1)[1].split("case .recover:", 1)[0]
     assert "trailerSoundEnabled" in moving, "audio readiness can change after first output"
+    if path.startswith("SourcesiOS/"):
+        refill = preview.split("case MPVProperty.pausedForCache:", 1)[1].split("case MPVProperty.endFileError:", 1)[0]
+        assert refill.index("bufferingGrace.cachePauseChanged(") < refill.index("if paused && soundRequested { mutePreview() }")
+        assert "setMuted(false)" not in refill and "hidePreview(" not in refill
+        assert moving.index("bufferingGrace.rendered(owner: owner)") < moving.index("mpv.setMuted(false)")
+        assert preview.count("setMuted(false)") == 1, "refill or timer alone must not restore sound"
 surface = (root / "Sources/Player/MPVMetalPlayerView.swift").read_text()
 assert surface.count("coordinator.onPropertyChange = nil") >= 2, "preview teardown releases the old callback"
 tv = (root / "SourcesTV/TVPlayerView.swift").read_text()

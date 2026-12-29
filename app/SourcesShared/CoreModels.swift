@@ -169,43 +169,6 @@ struct CoreLibState: Decodable, Sendable {
 
 // MARK: Continue-Watching exact-source resume
 
-extension LastStreamStore {
-    /// The actual presented row supplies provenance. A public-looking server or plugin address
-    /// is never replay authority. Keep its episode and release visible for a fresh selection.
-    static func recordPresented(libraryId: String, entry: Entry, profileID: UUID?, source: CoreStream?) {
-        var played = entry
-        // A present but ineligible row must veto any earlier approval for the same URL.
-        played.approvedPublicFile = source == nil ? nil : false
-        if let source, source.vortxProvider != nil || source.mediaServerPlaybackURL != nil ||
-            source.mediaServerSelectionID != nil || source.mediaServerLinkedFile == true ||
-            source.communityPlaybackGrant != nil {
-            played.url = ""
-            played.headers = nil
-            played.linkSavedAt = nil
-            played.debridService = nil
-            played.debridOrigin = nil
-            played.debridFileId = nil
-            played.debridTorrentId = nil
-            played.infoHash = nil
-        } else if let source, let file = WatchPartyCatalog.directMedia(source, episode: entry.episode != nil),
-                  file.absoluteString == entry.url {
-            played.approvedPublicFile = true
-        }
-        // Even a short pause can cross a sign-out, key replacement or add-on removal.
-        // Keep identifiers only, never capture the source row, route or credential snapshot.
-        let owner = CredentialScopeRegistry.shared.capture()
-        let revision = DebridKeys.shared.revision
-        let installation = source?.installedServiceID
-        record(libraryId: libraryId, entry: played, profileID: profileID) {
-            guard CredentialScopeRegistry.shared.isCurrent(owner), DebridKeys.shared.revision == revision else {
-                return false
-            }
-            if let installation { return InstalledDebridAccess.shared.selection(installation) != nil }
-            return true
-        }
-    }
-}
-
 extension LastStreamStore.Entry {
     @MainActor var installedServiceID: UUID? {
         guard let service = debridService.flatMap(DebridService.init(rawValue:)) else { return nil }
@@ -1510,6 +1473,30 @@ struct CoreMetaDetails: Decodable, Sendable {
         return candidate
     }
 
+    /// Only a resume of an already identified episode can ignore a secondary
+    /// provider's title alias. Wait for settlement, use the exact preferred row,
+    /// and never take embedded streams from a conflicting response. Up Next and
+    /// completion decisions still require the stricter all-provider proof below.
+    func appleCWResumeMeta(for requestedID: String) -> CoreMetaItem? {
+        guard let item = advisoryMetadata, item.type == "series",
+              item.id.utf8.elementsEqual(requestedID.utf8) else { return nil }
+        for entry in metaItems {
+            let path = entry.request.path
+            guard path.resource == "meta", path.type == "series",
+                  path.id.utf8.elementsEqual(requestedID.utf8) else { return nil }
+            switch entry.content {
+            case .ready(let other)?:
+                if other.type != "series" || !other.id.utf8.elementsEqual(requestedID.utf8) {
+                    guard metaStreams?.contains(where: { $0.request.base == entry.request.base }) != true
+                    else { return nil }
+                }
+            case .err?: continue
+            case .loading?, .none: return nil
+            }
+        }
+        return item
+    }
+
     /// A terminal exact-title meta response for Apple refreshes. General `metaResolution` is intentionally
     /// broader: it becomes `.ready` when ANY provider is ready. This seam waits for every provider entry to
     /// be terminal (`Ready` or `Err`), requires at least one ready item for the exact selected title, rejects
@@ -1743,11 +1730,7 @@ struct CoreMetaItem: Decodable, Sendable {
         init(from decoder: Decoder) { value = try? decoder.singleValueContainer().decode(Bool.self) }
     }
     private let hasScheduledVideos, live, isLive, is_live, scheduled, isScheduled, is_scheduled, has_scheduled_videos: ScheduleFlag?
-    var indicatesLive: Bool {
-        [hasScheduledVideos, live, isLive, is_live, scheduled, isScheduled, is_scheduled, has_scheduled_videos]
-            .contains { $0?.value == true } || behaviorHints?.indicatesLive == true ||
-            videos?.contains(where: \.indicatesLive) == true
-    }
+    let indicatesLive: Bool
     var scheduleDisabled: Bool { hasScheduledVideos?.value == false || behaviorHints?.hasScheduledVideos == false }
     private let castRows, actors, actor, director, directorRows, writer, writerRows: CreditRows?
     let showDetailCredits: Bool
@@ -1856,6 +1839,9 @@ struct CoreMetaItem: Decodable, Sendable {
             for i in indices { inventory?[i].withholdPreview() }
         }
         videos = inventory
+        indicatesLive = [hasScheduledVideos, live, isLive, is_live, scheduled, isScheduled, is_scheduled, has_scheduled_videos]
+            .contains { $0?.value == true } || behaviorHints?.marksLiveTitle(type: type, id: id, videos: inventory) == true ||
+            inventory?.contains(where: \.indicatesLive) == true
         castRows = try row.decodeIfPresent(CreditRows.self, forKey: .castRows)
         actors = try row.decodeIfPresent(CreditRows.self, forKey: .actors)
         actor = try row.decodeIfPresent(CreditRows.self, forKey: .actor)
@@ -2159,8 +2145,7 @@ struct CoreMetaItem: Decodable, Sendable {
 }
 
 /// Meta-level `behaviorHints` (NOT the per-stream `CoreStreamBehaviorHints`). All fields optional so
-/// sparse add-ons decode. `hasScheduledVideos` marks a live channel whose `videos[]` is a now/next
-/// EPG schedule; `featuredVideoId` (when present) names the currently-airing program directly.
+/// sparse add-ons decode. A schedule can describe a channel guide or a series' episode calendar.
 struct CoreMetaBehaviorHints: Decodable, Equatable, Sendable {
     let hasScheduledVideos: Bool?
     let featuredVideoId: String?
@@ -2170,14 +2155,30 @@ struct CoreMetaBehaviorHints: Decodable, Equatable, Sendable {
     /// passing the raw tmdb id instead silently drops every imdb add-on from the plan.
     let defaultVideoId: String?
 
-    let indicatesLive: Bool
+    private let explicitLive: Bool
+    var indicatesLive: Bool { explicitLive || hasScheduledVideos == true }
+
+    /// Cinemeta sets this hint even on completed series. Only treat it as an
+    /// episode calendar when every entry identifies an episode of this series.
+    func marksLiveTitle(type: String, id: String, videos: [CoreVideo]?) -> Bool {
+        guard hasScheduledVideos == true, !explicitLive else { return explicitLive }
+        guard type == "series", featuredVideoId == nil, defaultVideoId == nil,
+              id.hasPrefix("tt"), (8...12).contains(id.utf8.count),
+              id.utf8.dropFirst(2).allSatisfy({ (48...57).contains($0) }),
+              let videos, !videos.isEmpty else { return true }
+        return !videos.allSatisfy { video in
+            guard let season = video.season, season >= 0, let episode = video.episode, episode > 0,
+                  video.advisoryScope.allows(id) || video.releaseScope.allows(id) else { return false }
+            return video.id == "\(id):\(season):\(episode)"
+        }
+    }
 
     private enum CodingKeys: String, CodingKey {
         case hasScheduledVideos, featuredVideoId, defaultVideoId, live, isLive, is_live, scheduled, isScheduled, is_scheduled, has_scheduled_videos
     }
     init(from decoder: Decoder) {
         let hints = try? decoder.container(keyedBy: CodingKeys.self)
-        indicatesLive = [CodingKeys.hasScheduledVideos, .live, .isLive, .is_live, .scheduled, .isScheduled, .is_scheduled, .has_scheduled_videos]
+        explicitLive = [CodingKeys.live, .isLive, .is_live, .scheduled, .isScheduled, .is_scheduled, .has_scheduled_videos]
             .contains { (try? hints?.decode(Bool.self, forKey: $0)) == true }
         hasScheduledVideos = try? hints?.decode(Bool.self, forKey: .hasScheduledVideos)
         featuredVideoId = try? hints?.decode(String.self, forKey: .featuredVideoId)

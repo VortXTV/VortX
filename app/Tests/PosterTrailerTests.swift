@@ -106,6 +106,54 @@ import Foundation
                 exit(1)
             }
         }
+        // Ordinary series use the scheduling hint for an episode calendar. Do not
+        // confuse a complete numbered inventory with a station's programme guide.
+        let series = PosterTrailer(type: "series", id: "tt1234567", title: "Example")!
+        let endpoint = URL(string: "https://first.invalid/meta/series/tt1234567.json")!
+        let episodes: [[String: Any]] = [
+            ["id": "tt1234567:0:1", "season": 0, "episode": 1],
+            ["id": "tt1234567:1:2", "season": 1, "episode": 2]
+        ]
+        let hints: [String: Any] = ["hasScheduledVideos": true, "defaultVideoId": NSNull()]
+        let calendar: [String: Any] = ["type": "series", "behaviorHints": hints,
+                                       "videos": episodes, "trailerStreams": [["ytId": yt]]]
+        func preview(_ changes: [String: Any]) async throws -> PosterTrailer.Playback? {
+            AddonURLGuard.seen = []
+            YouTubeDirectResolver.seen = []
+            AddonURLGuard.payloads = [endpoint: try payload(calendar.merging(changes) { _, v in v })]
+            return await series.resolve(sources: [endpoint], current: { true })
+        }
+        let episodeResult = try await preview([:])
+        guard episodeResult?.youTubeID == yt, YouTubeDirectResolver.seen == [yt] else {
+            print("FAIL numbered on-demand series with an episode calendar lost its trailer")
+            exit(1)
+        }
+        let future = try await preview(["videos": episodes + [
+            ["id": "tt1234567:2:1", "season": 2, "episode": 1, "isReleased": false]
+        ]])
+        precondition(future?.youTubeID == yt)
+        let invalid: [[String: Any]] = [
+            ["videos": episodes + [["id": "tt1234567:2:1", "season": 2, "episode": 1,
+                                    "isReleased": false, "isLive": true]]],
+            ["videos": []], ["videos": [["id": "live-programme"]]],
+            ["videos": episodes + [["id": "other:1:3", "season": 1, "episode": 3]]],
+            ["videos": episodes + [["id": "tt1234567:1:3", "season": 2, "episode": 3]]],
+            ["videos": episodes + [["id": "tt1234567:1:3", "season": 1, "episode": 3, "type": "tv"]]],
+            ["videos": episodes + [["id": "tt1234567:1:3", "season": 1, "episode": 3, "live": true]]],
+            ["isLive": true], ["hasScheduledVideos": true], ["scheduled": true],
+            ["behaviorHints": ["hasScheduledVideos": true, "isLive": true]],
+            ["behaviorHints": ["hasScheduledVideos": true, "featuredVideoId": "now"]],
+            ["behaviorHints": ["hasScheduledVideos": true, "scheduled": true]],
+            ["trailerStreams": [["ytId": yt, "type": "live"]]]
+        ]
+        for (index, change) in invalid.enumerated() {
+            let blocked = try await preview(change)
+            guard blocked == nil, YouTubeDirectResolver.seen.isEmpty else {
+                print("FAIL mixed or live episode calendar reached the player \(index)")
+                exit(1)
+            }
+        }
+        print("PASS numbered series trailers and \(invalid.count) conflicting schedule cases")
         print("PASS live, typed and scheduled trailers stay out of poster playback")
         for fields: [String: Any] in [[:], ["trailerStreams": [["url": "http://private.invalid/a.mp4"]]],
                                       ["trailerStreams": [["url": film, "externalUrl": film]]],

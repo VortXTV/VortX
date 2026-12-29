@@ -22,6 +22,18 @@ private struct DetailMoveCommandHandler: ViewModifier {
     }
 }
 
+/// As in the TV player, build each large subtree in its own SwiftUI body. Otherwise
+/// navigating to a series constructs the whole page and its modifiers on one stack.
+struct TVDetailLayer: View {
+    private let render: @MainActor () -> AnyView
+
+    init<Content: View>(@ViewBuilder _ content: @escaping @MainActor () -> Content) {
+        render = { AnyView(content()) }
+    }
+
+    var body: some View { render() }
+}
+
 /// Meta detail, driven by the **stremio-core** engine (CoreBridge): a cinematic hero + overview, then
 /// streams (movie) or a season selector with episode thumbnails (series). Streams come from the
 /// engine's `meta_details`, the same complete, per-addon list the official app shows.
@@ -214,13 +226,13 @@ struct DetailView: View {
     var body: some View {
         if LiveStationPrivacy.permitsDetail(type: type, id: id, page: liveChannelPage,
             metadata: fencedMeta, from: core.metaDetails?.selectedEpisodeProvider) {
-            admittedDetail
+            TVDetailLayer { admittedDetail }
         } else {
             Text("The channel list has changed. Open Live TV to choose a channel.")
         }
     }
 
-    @ViewBuilder private var admittedDetail: some View {
+    @ViewBuilder private var detailContent: some View {
         let meta = fencedMeta
         let needsEpisodeFallback = effectiveType == "series" && meta?.videos?.isEmpty != false
         let offlineCopies = !LiveTypes.contains(type) && (meta == nil || needsEpisodeFallback)
@@ -270,7 +282,10 @@ struct DetailView: View {
                 .tvDetailEntryFocus($loadingFocused, true, slot: .loading)
             }
         }
+    }
 
+    private var detailInteractions: some View {
+        TVDetailLayer { detailContent }
         .environment(\.tvDetailEntry, entryFocus)
         .cinemaIntroCover($cinemaIntro, routeID: metaRequestID)
         .recommendationNotice($recommendationNotice)
@@ -349,6 +364,10 @@ struct DetailView: View {
             if randomSeriesPlayRoute == nil { randomPlayIntent?.revoke() }
         }
         // END TV RANDOM PLAY DETAIL LIFECYCLE
+    }
+
+    private var admittedDetail: some View {
+        TVDetailLayer { detailInteractions }
         // Dynamic dominant-color backdrop: canvas stays the base, with the art's average color washed in
         // BELOW the hero. Extracted to helpers (dominantColorBackground / tintArtURL / recomputeTint) so
         // the addition costs this large body's type-checker almost nothing (the b183 gate finding on iOS).
@@ -366,6 +385,7 @@ struct DetailView: View {
         // on TVs that crop (field report). The backdrops self-bleed (FullBleedBackdrop ignores
         // the safe area itself), so only text and controls moved back inside the safe zone.
         .onAppear {
+            if initialContinueWatchingIntent != nil { VXProbe.log("cw-resume", "details appeared") }
             // A pre-existing shared metadata slot may belong to an earlier viewer. Only a
             // new delivery during this presentation can feed the browse cache.
             heroAccess = TVArtworkAccess()
@@ -2052,7 +2072,7 @@ struct DetailView: View {
 
     private func heroTrailerTarget(_ m: CoreMetaItem) -> HeroTrailerTarget? {
         guard autoplayTrailers, !reduceMotion, !LiveTypes.contains(type), presenter.request == nil,
-              m.behaviorHints?.hasScheduledVideos != true else { return nil }
+              LiveStationPrivacy.permitsTrailer(m) else { return nil }
         let trailer = TrailerRequest.from(meta: m)
         return HeroTrailerTarget(fallbackURL: trailer?.playableURL,
                                  youTubeID: trailer?.directURL == nil ? trailer?.youTubeID : nil,
@@ -2065,7 +2085,7 @@ struct DetailView: View {
     }
 
     private func hasFullTrailer(_ m: CoreMetaItem, explicit: Bool = false) -> Bool {
-        !LiveTypes.contains(type) && !LiveTypes.contains(m.type) && m.behaviorHints?.hasScheduledVideos != true
+        !LiveTypes.contains(type) && LiveStationPrivacy.permitsTrailer(m)
             && TrailerRequest.from(meta: m, explicit: explicit) != nil
     }
 

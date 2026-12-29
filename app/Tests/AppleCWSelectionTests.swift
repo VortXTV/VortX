@@ -1,0 +1,130 @@
+import Foundation
+
+// Run with bash scripts/test-apple-cw-selection.sh. All provider responses are local fixtures.
+@main
+enum AppleCWSelectionTests {
+    @MainActor static func main() {
+        UserDefaults.standard.register(defaults: ["vortx.devicePlaybackMemory.owner": "cw-fixture"])
+        let profileID = UUID()
+        let viewer = profileID.uuidString, primary = "https://addon.invalid/a", other = "https://addon.invalid/b"
+        let token = PlaybackInstallation.token(for: primary, profile: viewer)!
+        let episode = AppleCWSeriesEpisode(id: "episode-two", season: 1, episode: 2)
+        func stream(_ fields: [String: Any]) -> CoreStream {
+            try! JSONDecoder().decode(CoreStream.self, from: JSONSerialization.data(withJSONObject: fields))
+        }
+        func link(_ query: String, name: String = "1080p", file: String = "Example.S01E02.1080p.English.mkv") -> CoreStream {
+            stream(["url": "https://cdn.invalid/video.mkv?" + query, "name": name,
+                    "behaviorHints": ["filename": file, "bingeGroup": "fixture", "videoSize": 123456789]])
+        }
+        func group(_ base: String, _ rows: [CoreStream]) -> CoreStreamSourceGroup {
+            CoreStreamSourceGroup(id: base, addon: "Same name", streams: rows)
+        }
+        func pick(_ played: CoreStream, _ groups: [CoreStreamSourceGroup], pin: ResolvedPin? = nil,
+                  profile: String? = nil) -> (stream: CoreStream, origin: SourceOrigin)? {
+            CWPlayedRelease(stream: played, installation: token)?.preferred(
+                in: groups, profile: profile ?? viewer, pin: pin, episode: episode, cached: [])
+        }
+        var checks = 0, failures = 0
+        func check(_ condition: Bool, _ message: String) {
+            checks += 1
+            if !condition { failures += 1; print("FAIL  " + message) }
+        }
+
+        let expired = link("exp=1"), fresh = link("sig=new&exp=4102444800"), rotated = link("sig=next&exp=4102444800")
+        let better = link("quality=high", name: "2160p", file: "Example.S01E02.2160p.English.mkv")
+        let groups = [group(other, [better]), group(primary, [expired, fresh])]
+        check(StreamRanking.best(groups, continuity: nil) == better, "fixture has a higher-ranked alternative")
+        check(pick(expired, groups)?.stream == fresh, "expired exact address cannot hide a valid rotation")
+        check(pick(expired, [group(primary, [fresh, expired])])?.stream == fresh, "response order is immaterial")
+        check(pick(expired, [group(primary, [expired])]) == nil, "expired link alone")
+        check(pick(link("e=1"), [group(primary, [link("e=1"), fresh])])?.stream == fresh, "short expiry key")
+        check(pick(fresh, [group(primary, [rotated, fresh])])?.stream == fresh, "prefer a valid exact address")
+        check(pick(expired, [group(primary, [fresh, rotated])]) == nil, "ambiguous rotated addresses")
+        check(pick(fresh, [group(primary, [better])]) == nil, "different member in the same release")
+        check(pick(fresh, [group(primary, [link("episode=2&file=Example.S01E03.mkv")])]) == nil,
+              "contradictory episode in URL metadata")
+        check(pick(fresh, [group(other, [fresh])]) == nil, "same display name on another installation")
+        check(pick(fresh, groups, profile: "someone-else") == nil, "other viewer")
+        check(pick(fresh, [group(primary, [fresh]), group(primary + "/manifest.json", [fresh])]) == nil,
+              "two groups claim the same installation")
+        let duplicate = [group(other, [fresh]), group(primary, [fresh])]
+        let match = pick(fresh, duplicate)
+        check(match?.origin.id == primary && match?.stream == fresh, "preserve exact origin across equal streams")
+        check(SourceOrigin.current(for: fresh, clicked: match?.origin, groups: duplicate)?.id == primary,
+              "the selected origin survives playback revalidation")
+
+        let saved = CWPlayedRelease(stream: fresh, installation: token)!
+        check(saved.origin(in: duplicate, profile: viewer)?.id == primary, "recover the original installation")
+        check(saved.confirms(CWPlayedRelease(stream: rotated, installation: token)!), "same release after rotation")
+        check(saved.confirms(CWPlayedRelease(stream: stream(["url": fresh.url!]), installation: token)!),
+              "same link before the provider list arrives")
+        let changed = link("sig=new&exp=4102444800", file: "Example.S01E02.1080p.Other.mkv")
+        check(!saved.confirms(CWPlayedRelease(stream: changed, installation: token)!), "same URL with a conflicting member")
+        var entry = LastStreamStore.Entry(videoId: episode.id, url: fresh.url!, title: "Example", season: 1,
+            episode: 2, name: "Example", poster: nil, type: "series", qualityText: "1080p",
+            savedAt: Date(), playedRelease: saved)
+        let resume = AppleCWCard(id: "fixture", type: "series", videoID: episode.id, seconds: 30, upNext: false)
+        let next = AppleCWCard(id: "fixture", type: "series", videoID: episode.id, seconds: 0, upNext: true)
+        let sameEpisode = AppleCWCard.Target(id: episode.id, seconds: 30, episode: episode)
+        let noOffset = AppleCWCard.Target(id: episode.id, seconds: nil, episode: episode)
+        let received = link("sig=renewed&exp=4102444800", name: "WEB", file: "Example.S01E02.Collection.mkv")
+        let firstPlay = link("sig=old&exp=1", name: "English 1080p WEB", file: "Example.S01E02.Collection.mkv")
+        var known = entry
+        known.playedRelease = CWPlayedRelease(stream: firstPlay, installation: token)
+        let replies = [group(other, [better]), group(primary, [firstPlay, received])]
+        func resumeSource(_ card: AppleCWCard, _ target: AppleCWCard.Target) -> CoreStream? {
+            known.resumeMatch(for: card, target: target, in: replies, profile: viewer, pin: nil, cached: [])?.stream
+        }
+        check(resumeSource(resume, sameEpisode) == received, "exact episode after advertised language and resolution disappear")
+        check(AppleCWCard.meetsHistoryFloor(received, floor: 1080, remembered: true), "missing tags on the same file")
+        check(!AppleCWCard.meetsHistoryFloor(received, floor: 1080, remembered: false), "no proof for an unlabelled alternative")
+        check(!AppleCWCard.meetsHistoryFloor(fresh, floor: 2160, remembered: true), "explicit resolution downgrade")
+        check(AppleCWCard.meetsHistoryFloor(better, floor: 2160, remembered: false), "an eligible labelled alternative")
+        check(resumeSource(next, sameEpisode) == nil && resumeSource(resume, noOffset) == nil, "Up Next cannot reuse the old file")
+        known.episode = 3
+        check(resumeSource(resume, sameEpisode) == nil, "different episode with the same opaque id")
+        let hot = [group(other, [fresh]), group(primary, [better, rotated])]
+        check(entry.resumeGroups(hot, profileID: profileID) == [group(primary, [rotated])], "scope hot attribution")
+        check(entry.resumeGroups(hot, profileID: nil).isEmpty, "no owner")
+        check(entry.resumeGroups(hot, profileID: UUID()).isEmpty, "changed owner")
+        check(entry.resumeGroups([group(other, [fresh])], profileID: profileID).isEmpty, "removed installation")
+        check(entry.resumeGroups([group(primary, [rotated, rotated])], profileID: profileID).isEmpty, "ambiguous member")
+        entry.playedRelease = nil
+        check(entry.resumeGroups(hot, profileID: profileID) == hot, "legacy entries keep their existing path")
+
+        func pin(_ base: String, release: String = "fixture") -> ResolvedPin {
+            let pin = SourcePin(installation: PlaybackInstallation.pinToken(for: base, profile: viewer),
+                                addon: "Same name", quality: "1080p", flavor: "", bingeGroup: release)
+            return ResolvedPin(pin: pin, scope: .entry, profile: viewer)
+        }
+        check(pick(expired, groups, pin: pin(primary))?.stream == fresh, "matching pin")
+        check(pick(expired, groups, pin: pin(other)) == nil, "pin for another installation")
+        check(pick(expired, groups, pin: pin(primary, release: "different")) == nil, "different pinned release")
+        var filters = StubPrefs()
+        filters.noFiltersActive = false
+        filters.excludeTerms = ["forbidden"]
+        SourcePreferences.$stub.withValue(filters) {
+            let hidden = link("sig=old&exp=4102444800", name: "Forbidden 1080p")
+            check(pick(hidden, [group(primary, [hidden])]) == nil, "excluded exact row")
+            check(pick(hidden, [group(primary, [hidden, fresh])])?.stream == fresh, "filter before comparing links")
+        }
+
+        func nzb(_ index: Int, _ pattern: String) -> CoreStream {
+            stream(["nzbUrl": "https://usenet.invalid/pack.nzb", "fileIdx": index, "fileMustInclude": pattern])
+        }
+        let pack = nzb(2, "E02")
+        check(pick(pack, [group(primary, [pack])])?.stream == pack, "same NZB and selectors")
+        check(pick(pack, [group(primary, [nzb(3, "E02")])]) == nil, "different NZB file index")
+        check(pick(pack, [group(primary, [nzb(2, "E03")])]) == nil, "different NZB member pattern")
+        let missing = stream(["nzbUrl": "https://usenet.invalid/pack.nzb", "fileIdx": 2])
+        check(pick(pack, [group(primary, [missing])]) == nil, "missing NZB selector")
+        let hash = String(repeating: "a", count: 40)
+        let member = stream(["infoHash": hash, "fileIdx": 2])
+        check(pick(member, [group(primary, [member])])?.stream == member, "same torrent member")
+        check(pick(member, [group(primary, [stream(["infoHash": hash, "fileIdx": 3])])]) == nil,
+              "different member of the same torrent")
+        check(CWPlayedRelease(stream: stream(["infoHash": hash]), installation: token) == nil, "unnumbered torrent")
+        guard failures == 0 else { exit(1) }
+        print("PASS  \(checks) Continue Watching release selection checks")
+    }
+}

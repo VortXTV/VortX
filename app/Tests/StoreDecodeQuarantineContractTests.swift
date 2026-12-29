@@ -135,6 +135,105 @@ func lastStreamPrivacy() {
     expect(LastStreamStore.entry(for: "tt0001", profileID: profile) == cold,
            "A later relink cannot revive a discarded request")
 
+    // A 27-minute viewing session followed by four minutes on Home should
+    // resume the exact stream, even though the first frame is over 20 minutes old.
+    let began = Date()
+    var playing = live
+    playing.savedAt = began
+    playing.linkSavedAt = nil
+    playing.debridService = nil
+    playing.infoHash = nil
+    let address = URL(string: playing.url)!
+    func active(_ minute: Int, _ video: String? = nil, _ request: URL? = nil, owner: Bool = true) {
+        LastStreamStore.notePlayback(libraryId: "tt0001", videoId: video ?? playing.videoId,
+                                     url: request ?? address, profileID: profile,
+                                     at: began.addingTimeInterval(Double(minute * 60))) { owner }
+    }
+    func state(_ minute: Int) -> LastStreamStore.Entry? {
+        LastStreamStore.entry(for: "tt0001", profileID: profile, at: began.addingTimeInterval(Double(minute * 60)))
+    }
+    LastStreamStore.record(libraryId: "tt0001", entry: playing, profileID: profile)
+    active(14)
+    active(27)
+    expect(state(31) == playing, "Playing a long episode keeps this exact request available in memory")
+    expect(!bytes(key).contains("fixture-"), "Progress never writes the live address or its headers")
+    active(40, "tt0001:2:4")
+    active(42, nil, URL(string: "https://other.example.invalid/episode.mkv"))
+    active(45, owner: false)
+    expect(state(47)?.url == "", "Another episode, source or retired viewer cannot extend the request")
+    active(48)
+    expect(state(49)?.url == "", "A late playback callback cannot resurrect a stale request")
+    LastStreamStore.record(libraryId: "tt0001", entry: playing, profileID: profile)
+    active(23)
+    expect(state(24)?.url == "", "A pause that outlasts the window needs fresh authority")
+    LastStreamStore.record(libraryId: "tt0001", entry: playing, profileID: profile) { provider.current }
+    provider.current = false
+    active(10)
+    provider.current = true
+    expect(state(11)?.url == "", "A changed installation retires the request even during playback")
+    LastStreamStore.record(libraryId: "tt0001", entry: live, profileID: profile)
+    active(15)
+    expect(state(22)?.url == "" && state(22)?.canRenew == true, "Native renewal still uses the original link age")
+
+    let install = Data(repeating: 1, count: 32).base64EncodedString()
+    let different = Data(repeating: 2, count: 32).base64EncodedString()
+    func evidence(_ locator: String, installID: String = install, file: String = "Example.S02E03.2160p-Team.mkv",
+                  group: String = "fixture-release", size: Int64 = 456_789_123) -> CWPlayedRelease {
+        CWPlayedRelease(installation: installID, kind: .direct, address: locator, content: nil,
+                        fileIndex: nil, filename: file, group: group, size: size)!
+    }
+    let original = evidence(signed)
+    let replacement = evidence("https://new.invalid/changed?token=fixture-rotated")
+    let alternate = evidence("https://new.invalid/different", file: "Example.S02E03.2160p-Other.mkv")
+    let blocked = [alternate, evidence(signed, installID: different), evidence(signed, size: 123),
+                   evidence(signed, group: "different")]
+    expect(original.uniqueMatch(in: blocked) { $0 } == nil, "Different provider, release, member and size never match")
+    expect(original.uniqueMatch(in: blocked + [replacement]) { $0 } == replacement,
+           "A newly signed link from the same release wins even when another source ranks first")
+    expect(original.uniqueMatch(in: [replacement, original]) { $0 } == original, "Prefer the original link if still offered")
+    expect(original.uniqueMatch(in: [replacement, replacement]) { $0 } == nil, "No arbitrary choice on duplicate evidence")
+    func nzb(_ index: Int?, _ selector: String?) -> CWPlayedRelease {
+        CWPlayedRelease(installation: install, kind: .usenet, address: signed, content: nil,
+                        fileIndex: index, filename: nil, group: nil, size: nil, selector: selector)!
+    }
+    let firstNZB = nzb(1, "season-A")
+    expect(firstNZB.confirms(nzb(1, "season-A")), "Same NZB and selector can be replayed")
+    expect(!firstNZB.confirms(nzb(2, "season-A")) && !firstNZB.confirms(nzb(nil, "season-A"))
+           && !firstNZB.confirms(nzb(1, "season-B")) && !firstNZB.confirms(nzb(1, nil)),
+           "An NZB link alone never proves a different member, missing index or changed selector")
+    var stored = playing
+    stored.playedRelease = original
+    LastStreamStore.record(libraryId: "tt0001", entry: stored, profileID: profile)
+    var linkOnly = stored
+    linkOnly.playedRelease = CWPlayedRelease(installation: install, kind: .direct, address: signed,
+                                             content: nil, fileIndex: nil, filename: nil, group: nil, size: nil)
+    LastStreamStore.record(libraryId: "tt0001", entry: linkOnly, profileID: profile, resumingInstallation: install)
+    expect(state(1)?.playedRelease == original, "A resumed link keeps its stronger original file evidence")
+    linkOnly.playedRelease = nil
+    LastStreamStore.record(libraryId: "tt0001", entry: linkOnly, profileID: profile, resumingInstallation: different)
+    expect(state(1)?.playedRelease == nil, "An identical URL on a different installation cannot inherit evidence")
+    LastStreamStore.record(libraryId: "tt0001", entry: stored, profileID: profile)
+    LastStreamStore.record(libraryId: "tt0001", entry: linkOnly, profileID: profile)
+    expect(state(1)?.playedRelease == nil, "An unrelated first frame cannot borrow a previous selection")
+    LastStreamStore.record(libraryId: "tt0001", entry: stored, profileID: profile)
+    var otherPlay = stored
+    otherPlay.playedRelease = nil
+    let extras = (0..<65).map { "fixture-id-\($0)" }
+    for id in extras {
+        otherPlay.videoId = id
+        otherPlay.savedAt = began.addingTimeInterval(1)
+        LastStreamStore.record(libraryId: id, entry: otherPlay, profileID: profile)
+    }
+    let remembered = coldRead()
+    expect(remembered?.playedRelease == original && remembered?.url.isEmpty == true,
+           "Release survives a restart and more than sixty other titles without saving a private link")
+    expect(!bytes(key).contains("fixture-secret") && !bytes(key).contains("fixture-release")
+           && !bytes(key).contains("2160p-Team"), "Private URL, source label and release name are not in the comparison record")
+    LastStreamStore.forget(extras, profileID: profile)
+    expect(state(80)?.playedRelease == original, "Clearing unrelated titles does not forget this release")
+    LastStreamStore.forget(["tt0001"], profileID: profile)
+    expect(coldRead() == nil, "Removing the CW title retires its release preference too")
+
     var direct = LastStreamStore.Entry(videoId: "tt0002", url: "https://cdn.example.com/movie.mp4",
         title: "Movie", season: nil, episode: nil, name: "Movie", poster: nil, type: "movie",
         qualityText: "720p", savedAt: Date())

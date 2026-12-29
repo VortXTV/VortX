@@ -1643,6 +1643,13 @@ enum VortXRemuxForwardBufferPolicy {
         mount != .direct
     }
 
+    /// Keep direct startup immediate, then allow AVPlayer to refill and continue
+    /// streaming video on an underflow without issuing a synthetic play command.
+    static func enableWaitingAfterFirstFrame(mount: Mount, live: Bool, url: URL?) -> Bool {
+        guard mount == .direct, !live, let scheme = url?.scheme?.lowercased() else { return false }
+        return scheme == "http" || scheme == "https"
+    }
+
     /// A memory warning may replace AVPlayer's system-selected zero value or lower an oversized explicit
     /// duration, but it must never increase an already-smaller positive buffer. Normal remote startup remains
     /// adaptive at zero; under memory pressure only, use the finite local startup floor until first frame.

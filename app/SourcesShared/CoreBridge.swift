@@ -765,10 +765,13 @@ final class CoreBridge: ObservableObject {
                                                           expectedAccountGeneration: epoch, season: season)
         }
     }
-    private func nativeDismissContinueWatching(id: String, target: PlaybackMutationTarget? = nil) {
+    @MainActor private func nativeDismissContinueWatching(id: String, target: PlaybackMutationTarget? = nil) {
         let target = target ?? .capture(core: self)
         guard let (facade, profile) = nativePlaybackBinding(target), case .native(let binding?) = target, let epoch = binding.accountGeneration else { return }
-        _ = facade.dispatchForProfile(.object(["type": .string("remove_from_continue_watching"), "metaId": .string(id)]), profileID: profile.uuidString, expectedAccountGeneration: epoch)
+        if facade.dispatchForProfile(.object(["type": .string("remove_from_continue_watching"), "metaId": .string(id)]),
+                                     profileID: profile.uuidString, expectedAccountGeneration: epoch) {
+            LastStreamStore.forget([id], profileID: profile)
+        }
     }
 
     /// A settled, unlocked adult on the current account. Read the acknowledged record in
@@ -5079,6 +5082,8 @@ final class CoreBridge: ObservableObject {
             DiagnosticsLog.log("library", "action=dismiss_continue_watching surface=menu")
             nativeDismissContinueWatching(id: id); return
         }
+        guard !logoutAccountMutationPending else { return }
+        LastStreamStore.forget([id], profileID: ProfileStore.shared.activeID)
         removeFromLibrary(id: id)
     }
 
@@ -5098,6 +5103,7 @@ final class CoreBridge: ObservableObject {
         }
         guard ProfileStore.shared.activeUsesEngineHistory else {
             // Overlay profile: CW renders from the profile's private overlay; clear those entries only.
+            LastStreamStore.forget(ProfileStore.shared.cwItems.map(\.id), profileID: ProfileStore.shared.activeID)
             for item in ProfileStore.shared.cwItems {
                 ProfileStore.shared.removeWatchEntry(metaId: item.id)
             }
@@ -5106,6 +5112,7 @@ final class CoreBridge: ObservableObject {
         guard !logoutAccountMutationPending else { return }
         let ids = continueWatching.map(\.id)
         guard !ids.isEmpty else { return }
+        LastStreamStore.forget(ids, profileID: ProfileStore.shared.activeID)
         for id in ids {
             LibraryTombstones.tombstone(id)
             OwnerResumeStore.evict(libraryIDs: [LibraryTombstones.normalize(id)])

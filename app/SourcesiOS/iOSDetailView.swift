@@ -1516,8 +1516,7 @@ struct iOSDetailView: View {
     /// Any trailer source resolves: the engine meta's own trailer OR the Cinemeta/TMDB fallback id
     /// (resolvedTrailerID), so a title whose engine meta carries no trailer still gets one.
     private var hasTrailer: Bool {
-        guard let m = meta, !LiveTypes.contains(type), !LiveTypes.contains(m.type),
-              m.behaviorHints?.hasScheduledVideos != true else { return false }
+        guard let m = meta, !LiveTypes.contains(type), LiveStationPrivacy.permitsTrailer(m) else { return false }
         return TrailerRequest.from(meta: m, explicit: true) != nil || TrailerRequest.videoID(resolvedTrailerID) != nil
     }
 
@@ -2119,7 +2118,9 @@ struct iOSDetailView: View {
         if playbackGate.playerActive || presentation != nil { return "playback_active" }
         if !autoplayTrailers { return "autoplay_off" }
         if reduceMotion { return "reduce_motion" }
-        return LiveTypes.contains(type) ? "live" : nil
+        if LiveTypes.contains(type) { return "live" }
+        guard let meta else { return "metadata_pending" }
+        return LiveStationPrivacy.permitsTrailer(meta) ? nil : "live"
     }
 
     /// Log trailer eligibility without claiming that a decoder started. No title identity is logged.
@@ -2130,7 +2131,7 @@ struct iOSDetailView: View {
     }
 
     @ViewBuilder private func heroTrailerClip(height: CGFloat) -> some View {
-        if detailTrailerBlockReason == nil, let m = meta, m.behaviorHints?.hasScheduledVideos != true {
+        if detailTrailerBlockReason == nil, let m = meta {
             TrailerAutoplayView(metaID: m.id, type: m.type, defaultURL: detailNativeTrailerURL ?? detailTrailerClipURL,
                                 defaultYouTubeID: detailAmbientYouTubeID, height: height)
         }

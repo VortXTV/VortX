@@ -70,6 +70,23 @@ struct HomeView: View {
     @State private var liveStation: LiveStationChoice?
     @State private var continueWatchingRequestID: UUID?
     @State private var resumeHoardTask: Task<Void, Never>?
+    // Keep the destination alive when a metadata update replaces or recycles the lazy rail.
+    @State private var manualSource: CWManualSourceRequest?
+    @State private var detailTarget: CWDetailTarget? {
+        didSet { if detailTarget != oldValue { continueWatchingRequestID = nil } }
+    }
+    private var detailTargetBinding: Binding<CWDetailTarget?> {
+        Binding(get: { detailTarget }, set: { detailTarget = $0 })
+    }
+
+    private func clearWatchingRoutes() {
+        continueWatchingRequestID = nil
+        resumeHoardTask?.cancel()
+        resumeHoardTask = nil
+        manualSource = nil
+        detailTarget = nil
+    }
+
     @Environment(\.browseRendering) private var rendering
     @AppStorage("stremiox.autoplayTrailers") private var autoplayTrailers = true
     @ObservedObject private var catalogPrefs = CatalogPreferences.shared   // #105: rails vs poster-wall Home layout
@@ -208,6 +225,8 @@ struct HomeView: View {
                                 split: homeLayout.layout.watching.split,
                                 continueWatchingRequestID: $continueWatchingRequestID,
                                 resumeHoardTask: $resumeHoardTask,
+                                manualSource: $manualSource,
+                                detailTarget: $detailTarget,
                                 // Private remote rows never seed generic hero enrichment, trailer, or
                                 // artwork caches. The rail remains actionable and visibly sourced.
                                 focusModel: renderedContinueWatching.selection.source.isPrivate ? nil : focusModel,
@@ -307,8 +326,13 @@ struct HomeView: View {
                    !route.access.matchesPublishedNavigationProfiles(incoming, pickedThisLaunch: profiles.pickedThisLaunch) { homeSurpriseRoute = nil }
             }
             .onReceive(profiles.$pickedThisLaunch) { picked in
-                if !picked, profiles.profiles.count > 1 { homeSurpriseRoute = nil }
+                if !picked, profiles.profiles.count > 1 {
+                    homeSurpriseRoute = nil
+                    clearWatchingRoutes()
+                }
             }
+            .onChange(of: profiles.activeID) { clearWatchingRoutes() }
+            .onChange(of: account.credentialBoundaryGeneration) { clearWatchingRoutes() }
             .onReceive(core.$revision) { _ in
                 if let route = homeSurpriseRoute, !route.access.isNavigationCurrent(profiles: profiles, core: core) { homeSurpriseRoute = nil }
             }
@@ -319,6 +343,22 @@ struct HomeView: View {
             }
             .navigationDestination(item: $homeSurpriseRoute) { route in
                 HomeSurpriseDestination(route: route)
+            }
+            .navigationDestination(item: $manualSource) { CWManualSourcePage(request: $0) }
+            .navigationDestination(item: detailTargetBinding) { target in
+                TVDetailLayer {
+                    if target.intent?.permitsDetails(id: target.id, type: target.type, videoID: target.videoID) != false,
+                       target.traktSessionID == nil || TraktAuth.storedSessionID == target.traktSessionID {
+                        DetailView(
+                            type: target.type,
+                            id: target.id,
+                            initialResumeSeconds: target.resumeSeconds,
+                            initialVideoID: target.videoID,
+                            initialTraktSessionID: target.traktSessionID,
+                            initialContinueWatchingIntent: target.intent
+                        )
+                    }
+                }
             }
             .navigationDestination(item: $traktNextEpisodeTarget) { target in
                 TraktNextEpisodeHomeDestination(offer: target.offer)
@@ -1196,6 +1236,8 @@ struct CoreContinueWatchingRow: View {
     let split: Bool
     @Binding var continueWatchingRequestID: UUID?
     @Binding var resumeHoardTask: Task<Void, Never>?
+    @Binding var manualSource: CWManualSourceRequest?
+    @Binding var detailTarget: CWDetailTarget?
     var focusModel: FocusedItemModel? = nil
     var menu: PosterMenu = .continueWatching   // .none on overlay-profile rails (engine menu doesn't apply)
     var traktSessionID: TraktSessionID?
@@ -1206,17 +1248,10 @@ struct CoreContinueWatchingRow: View {
     var captions: [String: String] = [:]
     let calendar: ReleaseCalendarModel
     @ObservedObject private var watchingLayout = HomeCatalogueStore.shared
-    @State private var manualSource: CWManualSourceRequest?
     @EnvironmentObject private var theme: ThemeManager   // observe so the rail's cards repaint on a theme change
     @EnvironmentObject private var presenter: PlayerPresenter
     @EnvironmentObject private var profiles: ProfileStore
     private var core: CoreBridge { CoreBridge.shared }   // actions only; not observed, so engine events do not re-render it
-    @State private var detailTarget: CWDetailTarget? {
-        didSet { if detailTarget != oldValue { continueWatchingRequestID = nil } }
-    }
-    private var detailTargetBinding: Binding<CWDetailTarget?> {
-        Binding(get: { detailTarget }, set: { detailTarget = $0 })
-    }
     @State private var unavailableContinueWatching: String?
     @State private var resumeTask: Task<Void, Never>?
 
@@ -1244,20 +1279,6 @@ struct CoreContinueWatchingRow: View {
         .alert("Playback unavailable", isPresented: Binding(get: { unavailableContinueWatching != nil }, set: { if !$0 { unavailableContinueWatching = nil } })) {
             Button("OK", role: .cancel) { unavailableContinueWatching = nil }
         } message: { Text(unavailableContinueWatching ?? "") }
-        .navigationDestination(item: $manualSource) { CWManualSourcePage(request: $0) }
-        .navigationDestination(item: detailTargetBinding) {
-            if $0.intent?.permitsDetails(id: $0.id, type: $0.type, videoID: $0.videoID) != false,
-               $0.traktSessionID == nil || TraktAuth.storedSessionID == $0.traktSessionID {
-                DetailView(
-                    type: $0.type,
-                    id: $0.id,
-                    initialResumeSeconds: $0.resumeSeconds,
-                    initialVideoID: $0.videoID,
-                    initialTraktSessionID: $0.traktSessionID,
-                    initialContinueWatchingIntent: $0.intent
-                )
-            }
-        }
         .onChange(of: isActive) { _, active in
             if !active { continueWatchingRequestID = nil }
         }
@@ -1429,11 +1450,16 @@ struct CoreContinueWatchingRow: View {
         resumeTask = Task { @MainActor in
             defer { if continueWatchingRequestID == request { continueWatchingRequestID = nil } }
             guard current() else { return }
+            VXProbe.log("cw-resume", "finding sources")
             guard let launch = await AppleCWSourceResolver.resolve(card, core: core, stillCurrent: current) else {
-                if current() { openDetails(item) }
+                if current() {
+                    VXProbe.log("cw-resume", "no current source, opening details")
+                    openDetails(item)
+                }
                 return
             }
             guard current(), launch.isCurrent() else { launch.ref?.nativeUsenetLease?.close(); return }
+            VXProbe.log("cw-resume", "starting selected source")
             let meta = launch.meta
             let stream = ServerEditionPlayback.shared.launch(launch.stream, meta: meta)
             let engineID = launch.bind(core)
@@ -1738,7 +1764,7 @@ struct CoreContinueWatchingRow: View {
                                 streamType: requestType, streamId: entry.videoId)
                 guard let eps = await launchEpisodes(requirePreparedRow: false),
                       launchIsCurrent(), ownsRememberedRequest() else { return }
-                let groups = bridge.streamGroups(forStreamId: entry.videoId)
+                let groups = entry.resumeGroups(bridge.streamGroups(forStreamId: entry.videoId), profileID: pid)
                 let source = resumeSource(entry: entry, url: resolvedURL, groups: groups,
                                           forceDirect: true)
                 let engineVideoID = source.flatMap {
@@ -1754,6 +1780,7 @@ struct CoreContinueWatchingRow: View {
                     sourceHint: entry.qualityText, torrent: false,
                     bingeGroup: entry.bingeGroup, headers: nil,
                     debridRef: ref, sourceStream: source,
+                    sourceInstallation: preparedChoice?.installation ?? entry.releaseInstallation,
                     enginePlayerVideoId: engineVideoID,
                     // A prepared Up next episode continues the binge's own choice; it is not a manual pick.
                     wasExplicitPick: !startsUpNext, wasResume: !startsUpNext, preparedUpNext: startsUpNext,
@@ -1794,6 +1821,8 @@ struct CoreContinueWatchingRow: View {
                     return
                 }
                 groups = [exact]
+            } else {
+                groups = entry.resumeGroups(groups, profileID: pid)
             }
             let source = resumeSource(entry: entry, url: resolvedURL, groups: groups)
             let engineVideoID = source.flatMap {
@@ -1806,7 +1835,7 @@ struct CoreContinueWatchingRow: View {
                 url: resolvedURL, title: entry.title, meta: meta,
                 episodes: eps, sourceHint: entry.qualityText, torrent: entry.torrent ?? false,
                 headers: entry.debridService == nil ? entry.headers : nil,
-                sourceStream: source, sourceInstallation: preparedChoice?.installation,
+                sourceStream: source, sourceInstallation: preparedChoice?.installation ?? entry.releaseInstallation,
                 enginePlayerVideoId: engineVideoID, wasResume: !startsUpNext, preparedUpNext: startsUpNext,
                 preparedChoice: preparedChoice,
                 startAtSeconds: startAt)
@@ -1872,7 +1901,7 @@ struct CoreContinueWatchingRow: View {
                                   hasEpisodicPhysicalIdentity: Bool,
                                   groups: [CoreStreamSourceGroup], resolvedURL: URL?) -> String? {
         guard hasEpisodicPhysicalIdentity else {
-            bridge.loadEnginePlayer(for: source)
+            bridge.loadEnginePlayer(for: source, sourceGroupID: groups.first(where: { $0.streams.contains(source) })?.id)
             return nil
         }
         let rawBase = groups.first(where: { $0.streams.contains(source) })?.id

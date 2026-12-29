@@ -1,5 +1,9 @@
 import SwiftUI
 
+enum VXProbe {
+    static func log(_ category: StaticString, _ message: @autoclosure () -> String) {}
+}
+
 // Synthetic shell and metadata resolver. Exercise the actual menu coordinator, including
 // callbacks delivered after a change to a profile, card, source, or player.
 @MainActor final class ProfileStore: ObservableObject {

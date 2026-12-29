@@ -27,7 +27,8 @@ private struct LastStreamStore {
         let savedAt: Date, headers: [String: String]?, debridService: String?, debridOrigin: Int?
         let infoHash: String?, debridFileId: Int?, debridTorrentId: Int?, fileIdx: Int?, linkSavedAt: Date?
     }
-    @MainActor static func recordPresented(libraryId: String, entry: Entry, profileID: UUID, source: Stream?) {
+    @MainActor static func recordPresented(libraryId: String, entry: Entry, profileID: UUID, source: Stream?,
+                                           installation: String?, resuming: Bool, groups: @autoclosure () -> [Int]) {
         writes.append("last source")
     }
 }
@@ -159,6 +160,8 @@ private enum DiagnosticsLog { static func log(_ topic: String, _ message: String
     var historyStartEffectsToken: Int?, curDebridRef: Reference?
     var effectivelyLive = false, curIsTorrent = false, curTitle = "Fixture"
     var curHint: String?, recordQualityText: String?, curBingeState: String?, recordBingeGroup: String?, curBinge: String?
+    let mountedInstallation: String? = nil, mountedSourceEvidence: [Int] = []
+    let currentPlaybackIsResume = false
     var currentStream: Stream? { curSourceStream }
     var curHeaders: [String: String]?
     func audioAllowsEffects(_ load: Int) -> Bool { true }

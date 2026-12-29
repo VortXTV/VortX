@@ -581,8 +581,20 @@ enum LiveGuideRenderingTests {
         let rules = visible.membership
         let endpoint = URL(string: "https://first.invalid/meta/movie/film.json")!
         check(!LiveStationPrivacy.permitsPreview(trailer, endpoint: endpoint), "a marked trailer cannot start a preview")
+        let inventory = #"{"meta":{"id":"tt1234567","name":"Series","type":"series","behaviorHints":{"hasScheduledVideos":true},"videos":[{"id":"tt1234567:1:1","season":1,"episode":1}],"trailerStreams":[{"ytId":"abcdefghijk"}]}}"#
+        let series = try! JSONDecoder().decode([String: CoreMetaItem].self, from: Data(inventory.utf8))["meta"]!
+        let restricted = LiveStationMembership(policy: LiveStationProtection(playlists: [playlist: .init(channels: [
+            LiveGuideChannel.lockKey(base: base, id: "tt1234567:1:1")
+        ])]))
+        check(LiveStationPrivacy.permitsTrailer(series) && LivePreviewEvidence.decode(Data(inventory.utf8))?.marked == false,
+              "episode calendars keep their trailer and artwork")
+        check(!restricted.permitsMetadata(series, from: base) && restricted.permitsMetadata(series, from: other),
+              "a locked episode alias still withholds the matching provider's series")
         let art = [
-            #"{"meta":{"isLive":true}}"#, #"{"meta":{"videos":[{"id":"open","isLive":true}]}}"#,
+            #"{"meta":{"isLive":true}}"#,
+            inventory.replacingOccurrences(of: #""episode":1"#, with: #""episode":1,"isLive":true"#),
+            inventory.replacingOccurrences(of: #""ytId":"#, with: #""type":"channel","ytId":"#),
+            inventory.replacingOccurrences(of: #""hasScheduledVideos":true"#, with: #""hasScheduledVideos":true,"live":true"#), #"{"meta":{"videos":[{"id":"open","isLive":true}]}}"#,
             #"{"meta":{"trailerStreams":[{"ytId":"abcdefghijk","isLive":true}]}}"#,
             #"{"meta":{"trailerStreams":[{"type":"tv"}]}}"#
         ]

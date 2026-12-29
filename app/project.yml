@@ -301,6 +301,7 @@ targets:
           - "$(TARGET_BUILD_DIR)/$(FRAMEWORKS_FOLDER_PATH)/AetherLibswscale.framework"
           - "$(TARGET_BUILD_DIR)/$(FRAMEWORKS_FOLDER_PATH)/AetherLibzimg.framework"
           - "$(TARGET_BUILD_DIR)/$(FRAMEWORKS_FOLDER_PATH)/AetherLibzvbi.framework"
+          - "$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/AetherEngine_AetherEngine.bundle"
     settings:
       base:
         GCC_PREPROCESSOR_DEFINITIONS: "$(inherited) CONFIG_VERSION=\\\"2026-06-04\\\""
@@ -471,6 +472,7 @@ targets:
           - "$(TARGET_BUILD_DIR)/$(FRAMEWORKS_FOLDER_PATH)/AetherLibswscale.framework"
           - "$(TARGET_BUILD_DIR)/$(FRAMEWORKS_FOLDER_PATH)/AetherLibzimg.framework"
           - "$(TARGET_BUILD_DIR)/$(FRAMEWORKS_FOLDER_PATH)/AetherLibzvbi.framework"
+          - "$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/AetherEngine_AetherEngine.bundle"
     settings:
       base:
         GCC_PREPROCESSOR_DEFINITIONS: "$(inherited) CONFIG_VERSION=\\\"2026-06-04\\\""
@@ -613,6 +615,7 @@ targets:
           - "$(TARGET_BUILD_DIR)/$(FRAMEWORKS_FOLDER_PATH)/AetherLibswscale.framework"
           - "$(TARGET_BUILD_DIR)/$(FRAMEWORKS_FOLDER_PATH)/AetherLibzimg.framework"
           - "$(TARGET_BUILD_DIR)/$(FRAMEWORKS_FOLDER_PATH)/AetherLibzvbi.framework"
+          - "$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/AetherEngine_AetherEngine.bundle"
     settings:
       base:
         GCC_PREPROCESSOR_DEFINITIONS: "$(inherited) CONFIG_VERSION=\\\"2026-06-04\\\""
@@ -815,6 +818,7 @@ targets:
           - "$(TARGET_BUILD_DIR)/$(FRAMEWORKS_FOLDER_PATH)/AetherLibswscale.framework"
           - "$(TARGET_BUILD_DIR)/$(FRAMEWORKS_FOLDER_PATH)/AetherLibzimg.framework"
           - "$(TARGET_BUILD_DIR)/$(FRAMEWORKS_FOLDER_PATH)/AetherLibzvbi.framework"
+          - "$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/AetherEngine_AetherEngine.bundle"
     settings:
       base:
         GCC_PREPROCESSOR_DEFINITIONS: "$(inherited) CONFIG_VERSION=\\\"2026-06-04\\\""

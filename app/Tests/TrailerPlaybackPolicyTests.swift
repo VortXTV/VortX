@@ -98,6 +98,40 @@ enum TrailerPlaybackPolicyTests {
         precondition(!pinned.takeSidecarRetry(hasTrack: false))
         print("Trailer visual signal, idle sound gate, route rate, output evidence and bounded session repair passed")
 
+        // A brief refill holds the visible title without restarting or taking audio ownership.
+        let opened = ContinuousClock.now
+        var grace = TrailerBufferingGrace<Int>()
+        grace.cachePauseChanged(true, owner: 1, revealed: false, audible: false, now: opened)
+        precondition(grace.ticket == nil && grace.isCachePaused(1))
+        grace.cachePauseChanged(false, owner: 1, revealed: false, audible: false, now: opened)
+        grace.cachePauseChanged(true, owner: 1, revealed: true, audible: true, now: opened)
+        let refill = grace.ticket!
+        precondition(refill.holdsRotation && grace.isCachePaused(1))
+        grace.rendered(owner: 1)
+        precondition(grace.ticket == refill, "a drawable received during the wait cannot retire it")
+        grace.cachePauseChanged(false, owner: 1, revealed: true, audible: true, now: opened + .seconds(2))
+        precondition(grace.ticket == refill)
+        grace.cachePauseChanged(true, owner: 1, revealed: true, audible: true, now: opened + .seconds(3))
+        precondition(grace.ticket == refill)
+        precondition(!grace.expire(refill, owner: 1, now: opened + .seconds(5)))
+        precondition(!grace.expire(refill, owner: 2, now: opened + .seconds(10)))
+        grace.cachePauseChanged(false, owner: 1, revealed: true, audible: true, now: opened + .seconds(5))
+        grace.rendered(owner: 1)
+        precondition(grace.ticket == nil && !grace.expire(refill, owner: 1, now: opened + .seconds(6)))
+
+        grace.cachePauseChanged(true, owner: 2, revealed: true, audible: false, now: opened)
+        let silent = grace.ticket!
+        precondition(!silent.holdsRotation)
+        precondition(grace.expire(silent, owner: 2, now: opened + .seconds(6)) && grace.isCachePaused(2))
+        grace.cachePauseChanged(false, owner: 2, revealed: false, audible: false)
+        precondition(!grace.isCachePaused(2) && grace.ticket == nil)
+        grace.cachePauseChanged(true, owner: 3, revealed: true, audible: true, now: opened)
+        let retiring = grace.ticket!
+        grace.cachePauseChanged(true, owner: 4, revealed: false, audible: false, now: opened)
+        precondition(grace.ticket == nil && grace.isCachePaused(4))
+        precondition(!grace.expire(retiring, owner: 4, now: opened + .seconds(6)))
+        print("Trailer cache grace preserves the audible title through a short refill and expires once for its owner")
+
         // Both the success and failure of asynchronous rebind belong to the stall that requested it.
         let stalled = TrailerStallRetry(position: 36.5)
         precondition(stalled.stillNeeded(at: 36.5, active: true, paused: false, seeking: false))

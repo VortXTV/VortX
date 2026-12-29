@@ -2687,6 +2687,7 @@ struct PlayerScreen: View {
     // Compact width (iPhone portrait/landscape) shrinks the inline volume slider so the top-bar icon cluster
     // does not crowd. Regular width (iPad, Mac) keeps the full slider. macOS reports `.regular`.
     @Environment(\.horizontalSizeClass) private var hSizeClass
+    @Environment(\.playerCoverBottomSafeArea) private var playerCoverBottomSafeArea
 
     /// Whether the CURRENTLY playing stream is a Live stream (tv / channel / events): live engages
     /// libmpv's live-tuned read-ahead/reconnect, shows a "LIVE" indicator in place of the scrubber, and
@@ -7086,7 +7087,8 @@ struct PlayerScreen: View {
             debridFileId: ref?.fileId, debridTorrentId: ref?.torrentId,
             fileIdx: curIsTorrent ? rawTorrent?.fileIdx : ref?.fileIdx,
             linkSavedAt: ref != nil ? Date() : nil),
-            profileID: ProfileStore.shared.activeID, source: currentStream)
+            profileID: ProfileStore.shared.activeID, source: currentStream,
+            installation: mountedInstallation, resuming: currentPlaybackIsResume, groups: mountedSourceEvidence)
         if let played = currentStream, played.isUsenet {
             if UsenetReleaseMemory.shared.releaseOutcomes {
                 if let player = coordinator.player as? AVPlayerEngineController, player.activeLoadToken == loadToken,
@@ -7393,6 +7395,13 @@ struct PlayerScreen: View {
               let historyDuration = automaticHistoryDuration(owner: event.loadToken) else {
             watchedDwell.reset()
             return
+        }
+        if assetSanityAttempt.isAccepted(owner: event.loadToken), event.positionSettled,
+           hasStartedPlaying, !isPaused, !buffering, !scrubbing, privatePlayback == nil && !effectivelyLive && !playbackExited {
+            LastStreamStore.notePlayback(libraryId: m.libraryId, videoId: m.videoId, url: curURL ?? url,
+                                         profileID: ProfileStore.shared.activeID) {
+                playbackMutationTarget.stillOwnsCurrentContext(core: core)
+            }
         }
         observeMovieWatch(m, event: event, duration: historyDuration)
         let watched = watchedDwell.observe(
@@ -12977,6 +12986,17 @@ struct PlayerScreen: View {
     // MARK: - Controls
 
     private var controls: some View {
+        #if os(iOS)
+        GeometryReader { viewport in
+            controls(bottomInset: PlayerBrowseBottomInsetPolicy.additionalInset(
+                cover: playerCoverBottomSafeArea, controls: viewport.safeAreaInsets.bottom))
+        }
+        #else
+        controls(bottomInset: 0)
+        #endif
+    }
+
+    private func controls(bottomInset: CGFloat) -> some View {
         ZStack {
             #if os(macOS)
             VortXPlayerBackdrop(platform: .desktop)
@@ -13035,6 +13055,9 @@ struct PlayerScreen: View {
                             .buttonStyle(.plain)
                             .accessibilityLabel(isEpisodePlaybackContext ? "Browse episodes and similar titles" : "Browse related movies")
                         }
+                        #if os(iOS)
+                        .padding(.bottom, bottomInset)
+                        #endif
                     }
                 }
                     .background {

@@ -69,6 +69,7 @@ private struct TrailerIdleScope: ViewModifier {
     @State private var moving = false
     @State private var audible = false
     @State private var expanded = false
+    @State private var bufferingHold = false
     @State private var receded = false
     @State private var clock = TrailerIdleClock()
 
@@ -96,13 +97,17 @@ private struct TrailerIdleScope: ViewModifier {
             .onPreferenceChange(TrailerExpandedKey.self) { [binding = $expanded] in
                 binding.wrappedValue = $0
             }
-            // A silent expanded preview must hold Home rotation too.
-            .onValueChange(of: audible || expanded) { playing in onPlaying(playing) }
+            .onPreferenceChange(TrailerBackdropBufferingHoldKey.self) { [binding = $bufferingHold] in
+                binding.wrappedValue = $0
+            }
+            // Expansion and a brief owned refill can retain Home's current title without sound.
+            .onValueChange(of: audible || expanded || bufferingHold) { playing in onPlaying(playing) }
             .onDisappear {
                 onPlaying(false)
                 moving = false
                 audible = false
                 expanded = false
+                bufferingHold = false
                 wake()
             }
             #if os(iOS)

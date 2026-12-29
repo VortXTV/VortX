@@ -49,12 +49,15 @@ import SwiftUI
             .init(policy: policy, installed: CoreBridge.shared.addons, previous: shared.previous)
     }
 
-    /// A provider can change a movie into a live listing through any video or
-    /// trailer. Check the exact manifest that produced this metadata endpoint.
+    /// A provider can mark the title, an episode or a trailer as a live listing.
+    static func permitsTrailer(_ item: CoreMetaItem) -> Bool {
+        !item.indicatesLive && !LiveTypes.contains(item.type) &&
+            item.trailerStreams?.contains(where: { $0.indicatesLive || LiveTypes.contains($0.declaredType ?? "") }) != true
+    }
+
+    /// Also check the exact manifest that produced this metadata endpoint.
     static func permitsPreview(_ item: CoreMetaItem, endpoint: URL) -> Bool {
-        guard !item.indicatesLive, !LiveTypes.contains(item.type),
-              item.trailerStreams?.contains(where: { $0.indicatesLive || LiveTypes.contains($0.declaredType ?? "") }) != true
-        else { return false }
+        guard permitsTrailer(item) else { return false }
         let rules = membership
         return rules.permitsPreview(id: item.id, type: item.type, endpoint: endpoint) { base in
             rules.permitsMetadata(item, from: base)
@@ -503,8 +506,14 @@ struct LivePreviewEvidence: Decodable, Sendable {
         let trailers = try c.decodeIfPresent([Entry].self, forKey: .trailerStreams) ?? []
         let entries = [title] + videos + trailers
         aliases = entries.flatMap { [$0.id, $0.behaviorHints?.defaultVideoId, $0.behaviorHints?.featuredVideoId].compactMap { $0 } }
-        marked = entries.contains { $0.flags.marked || $0.behaviorHints?.indicatesLive == true ||
-            LiveTypes.contains($0.type ?? "") }
+        // Sparse responses cannot prove an episode calendar. Reuse the detail
+        // decoder only when a series would otherwise fail on its schedule hint.
+        let calendar = title.type == "series" && title.behaviorHints?.hasScheduledVideos == true &&
+            (try? CoreMetaItem(from: decoder))?.indicatesLive == false
+        marked = title.flags.marked || LiveTypes.contains(title.type ?? "") ||
+            (title.behaviorHints?.indicatesLive == true && !calendar) ||
+            entries.dropFirst().contains { $0.flags.marked || $0.behaviorHints?.indicatesLive == true ||
+                LiveTypes.contains($0.type ?? "") }
     }
 
     static func decode(_ data: Data) -> LivePreviewEvidence? {

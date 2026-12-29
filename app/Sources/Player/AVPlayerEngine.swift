@@ -771,6 +771,11 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         if videoFrameEverProduced { return true }
         guard hasProducedPicture(atClock: seconds) else { return false }
         videoFrameEverProduced = true
+        if let item, player.currentItem === item,
+           VortXRemuxForwardBufferPolicy.enableWaitingAfterFirstFrame(
+               mount: forwardBufferMount, live: lastLoadLive, url: lastLoadURL) {
+            player.automaticallyWaitsToMinimizeStalling = true
+        }
         mountDVPictureProof.notePicture(
             mountIdentity: playbackMountIdentity,
             itemGeneration: itemGeneration,

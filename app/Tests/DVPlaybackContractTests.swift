@@ -174,7 +174,7 @@ private struct StartupWiringRule {
         StartupWiringRule(
             name: "initial item forward-buffer assignment", usesServer: false,
             start: "let newItem = AVPlayerItem(asset: newAsset)",
-            end: "// Attach a pull-model frame tap",
+            end: "let output = preparePreviewOutput(for: newItem)",
             exactSection: """
             if isRemuxMounted {
                 newItem.preferredForwardBufferDuration =
@@ -194,6 +194,11 @@ private struct StartupWiringRule {
             end: "if let server = remuxHLSServer {",
             exactSection: """
             videoFrameEverProduced = true
+            if let item, player.currentItem === item,
+               VortXRemuxForwardBufferPolicy.enableWaitingAfterFirstFrame(
+                   mount: forwardBufferMount, live: lastLoadLive, url: lastLoadURL) {
+                player.automaticallyWaitsToMinimizeStalling = true
+            }
             mountDVPictureProof.notePicture(
                 mountIdentity: playbackMountIdentity,
                 itemGeneration: itemGeneration,
@@ -264,6 +269,23 @@ private struct StartupWiringRule {
             """,
             mutationTarget: "item.preferredForwardBufferDuration = replacement",
             mutationReplacement: "item.preferredForwardBufferDuration = max(replacement, 30)"),
+        StartupWiringRule(
+            name: "direct streaming defers automatic waiting until picture proof", usesServer: false,
+            start: "private func latchPlayableVideoFrame(atClock seconds: Double) -> Bool {",
+            end: "mountDVPictureProof.notePicture(",
+            exactSection: """
+            private func latchPlayableVideoFrame(atClock seconds: Double) -> Bool {
+                if videoFrameEverProduced { return true }
+                guard hasProducedPicture(atClock: seconds) else { return false }
+                videoFrameEverProduced = true
+                if let item, player.currentItem === item,
+                   VortXRemuxForwardBufferPolicy.enableWaitingAfterFirstFrame(
+                       mount: forwardBufferMount, live: lastLoadLive, url: lastLoadURL) {
+                    player.automaticallyWaitsToMinimizeStalling = true
+                }
+            """,
+            mutationTarget: "player.automaticallyWaitsToMinimizeStalling = true",
+            mutationReplacement: "player.automaticallyWaitsToMinimizeStalling = false"),
         StartupWiringRule(
             name: "remux-only automatic stall waiting", usesServer: false,
             start: "player.automaticallyWaitsToMinimizeStalling =\n            VortXRemuxForwardBufferPolicy",
@@ -947,6 +969,18 @@ check("startup waiting: only local and remote remux mounts minimize stalling aut
               mount: .remoteRemux)
           && !VortXRemuxForwardBufferPolicy.automaticallyWaitsToMinimizeStalling(
               mount: .direct))
+let remoteFile = URL(string: "https://media.example.invalid/direct.mp4")
+check("direct VOD enables automatic refill once a picture is proven",
+      VortXRemuxForwardBufferPolicy.enableWaitingAfterFirstFrame(mount: .direct, live: false, url: remoteFile)
+        && VortXRemuxForwardBufferPolicy.enableWaitingAfterFirstFrame(
+            mount: .direct, live: false, url: URL(string: "http://media.example.invalid/movie.mov")))
+check("live, local and remux playback retain their existing buffering policy",
+      !VortXRemuxForwardBufferPolicy.enableWaitingAfterFirstFrame(mount: .direct, live: true, url: remoteFile)
+        && !VortXRemuxForwardBufferPolicy.enableWaitingAfterFirstFrame(mount: .direct, live: false, url: nil)
+        && !VortXRemuxForwardBufferPolicy.enableWaitingAfterFirstFrame(
+            mount: .direct, live: false, url: URL(fileURLWithPath: "/movie.mp4"))
+        && !VortXRemuxForwardBufferPolicy.enableWaitingAfterFirstFrame(mount: .localRemux, live: false, url: remoteFile)
+        && !VortXRemuxForwardBufferPolicy.enableWaitingAfterFirstFrame(mount: .remoteRemux, live: false, url: remoteFile))
 check("startup forward buffer: a memory warning never increases a positive duration",
       VortXRemuxForwardBufferPolicy.memoryWarningReplacementDuration(
           currentDuration: 4,

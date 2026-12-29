@@ -240,7 +240,7 @@ enum WatchPartySourceMatch {
     }
 
     // Require a title before a release marker. Preserve the original name byte for byte in the digest.
-    private static func releaseName(_ name: String) -> Bool {
+    static func releaseName(_ name: String) -> Bool {
         guard name.utf8.count <= 255, name.utf8.allSatisfy({ $0 < 128 }), !name.contains("..") else { return false }
         let lower = name.lowercased()
         guard lower.range(of: #"\A[a-z0-9\[(][a-z0-9 ._'()\[\]-]*\.(mkv|mp4|m4v|avi|webm|mov|ts|m2ts|mpg|mpeg)\z"#,

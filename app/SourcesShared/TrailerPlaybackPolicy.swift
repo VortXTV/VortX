@@ -10,6 +10,15 @@ struct TrailerBackdropMovingKey: PreferenceKey {
     }
 }
 
+/// A brief decoder wait can retain the title without claiming that audio is playing.
+struct TrailerBackdropBufferingHoldKey: PreferenceKey {
+    static let defaultValue = false
+    static func reduce(value: inout Bool, nextValue: () -> Bool) {
+        let child = nextValue()
+        value = value || child
+    }
+}
+
 struct TrailerExpandedKey: PreferenceKey {
     static let defaultValue = false
     static func reduce(value: inout Bool, nextValue: () -> Bool) {
@@ -102,6 +111,46 @@ struct TrailerPreviewAudio {
     }
 }
 
+/// Only an already-revealed trailer may keep its presentation while it refills.
+/// A cache-ready notification alone does not establish that a picture has returned.
+struct TrailerBufferingGrace<Owner: Equatable> {
+    struct Ticket: Equatable {
+        let owner: Owner
+        let expires: ContinuousClock.Instant
+        let holdsRotation: Bool
+    }
+
+    private(set) var ticket: Ticket?
+    private var cachePausedOwner: Owner?
+
+    func isCachePaused(_ owner: Owner) -> Bool { cachePausedOwner == owner }
+
+    mutating func cachePauseChanged(_ paused: Bool, owner: Owner, revealed: Bool, audible: Bool,
+                                    now: ContinuousClock.Instant = .now) {
+        if paused {
+            if let ticket, ticket.owner != owner { self.ticket = nil }
+            guard cachePausedOwner != owner else { return }
+            cachePausedOwner = owner
+            // Repeated buffer cycles without a rendered frame cannot extend the original wait.
+            if revealed, ticket?.owner != owner {
+                ticket = Ticket(owner: owner, expires: now + .seconds(6), holdsRotation: audible)
+            }
+        } else if cachePausedOwner == owner {
+            cachePausedOwner = nil
+        }
+    }
+
+    mutating func rendered(owner: Owner) {
+        if ticket?.owner == owner, !isCachePaused(owner) { ticket = nil }
+    }
+
+    mutating func expire(_ expected: Ticket, owner: Owner, now: ContinuousClock.Instant = .now) -> Bool {
+        guard expected.owner == owner, ticket == expected, now >= expected.expires else { return false }
+        ticket = nil
+        return true
+    }
+}
+
 /// Scoped to a single pending rebind. A pause, seek, foreground change or any
 /// new media time invalidates both the deferred reload and its error fallback.
 struct TrailerStallRetry {
@@ -132,6 +181,11 @@ final class TrailerVideoProgress<Owner: Equatable> {
         guard self.owner == owner, last?.position == seconds, let picturePosition,
               seconds - picturePosition >= 1 else { return seconds }
         return picturePosition
+    }
+
+    /// A cache pause breaks the continuity of video observations without spending the recovery budget.
+    func interrupted(owner: Owner) {
+        if self.owner == owner { last = nil }
     }
 
     /// Probe late sidecar readiness and audio-session changes without polling on every frame.

@@ -66,6 +66,27 @@ enum VortxMetaLoadingProjectionTests {
         let streamsFirst = try! carry(partial).decode(CoreMetaDetails.self)
         expect(streamsFirst.appleCWTerminalFullMeta(for: "title", streamID: "episode-two") == nil,
             "fresh stream response cannot promote retained display metadata to terminal")
+        let alias = replacing(ready, "content", replacing(metadata, "id", .string("provider-alias")))
+        let secondaryAlias = projection([row("addon-a", ready), row("addon-b", alias), row("addon-c", error)],
+                                        episode: "episode-two")
+        let resume = try! secondaryAlias.decode(CoreMetaDetails.self)
+        expect(resume.appleCWResumeMeta(for: "title")?.id == "title"
+            && resume.appleCWTerminalFullMeta(for: "title") == nil,
+            "secondary title alias cannot veto the exact episode or certify title completion")
+        let inline = row("addon-b", .object(["type": .string("Ready"), "content": .array([.object([:])])]),
+                         path: newStreamPath)
+        let conflict = replacing(secondaryAlias, "metaStreams", .array([inline]))
+        expect(try! conflict.decode(CoreMetaDetails.self).appleCWResumeMeta(for: "title") == nil,
+               "a mismatched title cannot introduce embedded streams")
+        for denied in [
+            carried, projection([row("addon-a", alias), row("addon-b", ready)], episode: "episode-two"),
+            projection([row("addon-a", ready), row("addon-b", loading)], episode: "episode-two"),
+            projection([row("addon-a", ready), row("addon-b", .null)], episode: "episode-two"),
+            projection([row("addon-a", ready), row("addon-b", alias, path: newStreamPath)], episode: "episode-two")
+        ] {
+            expect(try! denied.decode(CoreMetaDetails.self).appleCWResumeMeta(for: "title") == nil,
+                   "retain exact preferred title, request and settlement fences when resuming")
+        }
         let freshProjection = replacing(initial, "metaItems", .array([row("addon-a", fresh), row("addon-b", error)]))
         let refreshed = try! carry(freshProjection).decode(CoreMetaDetails.self)
         expect(refreshed.meta?.name == "Changed title" && refreshed.appleCWTerminalFullMeta(for: "title")?.name == "Changed title"

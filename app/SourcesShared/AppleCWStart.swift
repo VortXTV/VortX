@@ -14,13 +14,19 @@ struct AppleCWCard: Hashable {
         let episode: AppleCWSeriesEpisode?
     }
 
+    /// Both remembered labels use the ranking scale. A measured height is already in lines.
+    static func minimumHeight(savedRank: Int?, chosenRank: Int?, measuredHeight: Int?) -> Int {
+        func lines(_ rank: Int?) -> Int { rank == 4000 ? 2160 : (rank ?? 0) }
+        return max(lines(savedRank), lines(chosenRank), measuredHeight ?? 0)
+    }
+
     /// Check a known expiry again at presentation. A provider may issue a short-lived
     /// link even while the local request is still in its retention window.
     static func permitsPlaybackURL(_ url: URL, now: Date = Date()) -> Bool {
         guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
               ["http", "https"].contains(parts.scheme?.lowercased() ?? ""), parts.host?.isEmpty == false,
               parts.user == nil, parts.password == nil else { return false }
-        for key in parts.queryItems ?? [] where ["expires", "expiry", "exp"].contains(key.name.lowercased()) {
+        for key in parts.queryItems ?? [] where ["expires", "expiry", "exp", "e"].contains(key.name.lowercased()) {
             guard let value = key.value, let raw = Int64(value),
                   TimeInterval(raw > 10_000_000_000 ? raw / 1000 : raw) > now.timeIntervalSince1970 else { return false }
         }

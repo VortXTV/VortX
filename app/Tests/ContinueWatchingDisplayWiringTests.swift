@@ -31,6 +31,39 @@ import Foundation
         precondition(ios.contains("progress: item.progress") && tv.contains("displayProgress[item.id] ?? item.progress"))
         precondition(tv.contains("directResume(item)") && ios.contains("await iOSDirectResume("))
         precondition(tvPoster.contains("CWStatusBadge(") && tvPoster.contains("ProgressStripe(value: progress)"))
+        let rail = tv.components(separatedBy: "struct CoreContinueWatchingRow: View")
+        guard rail.count == 2,
+              let start = rail[0].range(of: ".background(TVTabStackAnchor(tab: 0))"),
+              let end = rail[0].range(of: ".onChange(of: TopShelfSnapshotWriter"),
+              start.upperBound < end.lowerBound else { fatalError("Home navigation shell") }
+        let shell = rail[0][start.upperBound..<end.lowerBound]
+        let row = rail[1].components(separatedBy: "struct CoreCatalogRowView: View")[0]
+        guard shell.contains(".navigationDestination(item: $manualSource)"),
+              let route = shell.range(of: ".navigationDestination(item: detailTargetBinding) { target in"),
+              let layer = shell[route.upperBound...].range(of: "TVDetailLayer {"),
+              let check = shell[layer.upperBound...].range(of: "target.intent?.permitsDetails(id: target.id"),
+              let session = shell[check.upperBound...].range(of: "TraktAuth.storedSessionID == target.traktSessionID"),
+              shell[session.upperBound...].contains("DetailView("),
+              !row.contains(".navigationDestination("),
+              rail[1].contains("@Binding var detailTarget: CWDetailTarget?"),
+              rail[1].contains("@Binding var manualSource: CWManualSourceRequest?") else {
+            print("FAIL Continue Watching destinations must outlive recycled cards and rows")
+            exit(1)
+        }
+        precondition(tDetail.contains("TVDetailLayer { detailContent }"))
+        precondition(tDetail.contains("TVDetailLayer { detailInteractions }"))
+        precondition(shell.contains(".onChange(of: profiles.activeID) { clearWatchingRoutes() }"))
+        precondition(shell.contains(".onChange(of: account.credentialBoundaryGeneration) { clearWatchingRoutes() }"))
+        guard let reset = tv.components(separatedBy: "private func clearWatchingRoutes() {").dropFirst().first?
+                .components(separatedBy: "\n    }").first else { fatalError("owner change must retire pending work") }
+        for change in ["resumeHoardTask?.cancel()", "continueWatchingRequestID = nil", "manualSource = nil", "detailTarget = nil"] {
+            precondition(reset.contains(change))
+        }
+        guard let badge = shared.components(separatedBy: "struct CWStatusBadge: View").dropFirst().first?
+                .components(separatedBy: "#if os(tvOS)").dropFirst().first?.components(separatedBy: "#else").first
+        else { fatalError("tvOS-specific status badge") }
+        precondition(badge.contains(".system(size: 15, weight: .semibold)") && badge.contains(".lineLimit(1)"))
+        precondition(badge.contains("fillAlpha: VortXGlass.badgeFillAlpha") && !badge.contains(".caption"))
         precondition(iDetail.contains("proxy.scrollTo(Self.sourcesAnchor") && iDetail.contains("manualMovieSources"))
         precondition(tDetail.contains("manualMovieSources") && tDetail.contains("showAllSources = true"))
         precondition(settings.contains("CWDisplaySettings("))
