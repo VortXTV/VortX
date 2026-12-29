@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.view.WindowManager
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
@@ -93,8 +94,12 @@ import com.vortx.android.playlists.SavedMovieList
 import com.vortx.android.playlists.SavedPlaylistDetail
 import com.vortx.android.playlists.SavedPlaylistHandle
 import com.vortx.android.profile.ProfileStore
+import com.vortx.android.ratings.CardRatingStore
 import com.vortx.android.ratings.EpisodeScores
+import com.vortx.android.ratings.MdbListRatings
+import com.vortx.android.ratings.RatingPresentation
 import com.vortx.android.ratings.VortXRatingsClient
+import com.vortx.android.ui.components.RatingScoresPlate
 import com.vortx.android.ui.PosterViewportGeometryPolicy
 import com.vortx.android.ui.UiState
 import com.vortx.android.ui.prefs.HomeDiscoverPreferences
@@ -108,6 +113,7 @@ import com.vortx.android.ui.theme.vortxGlass
 import com.vortx.android.ui.viewmodel.DetailViewModel
 import com.vortx.android.ui.viewmodel.resolveRelatedDetailTitle
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -134,12 +140,25 @@ internal data class PlayerBrowseTitles(
     val related: List<MetaItem> = emptyList(),
     val loading: Boolean = true,
     val resolvedIds: Set<String> = emptySet(),
+    val relatedTmdb: Map<String, Int> = emptyMap(),
 ) {
     fun playingAliases(detailId: String, routeId: String): Set<String> =
         resolvedIds + setOfNotNull(detailId, routeId, collection?.currentPartId)
 
     val collectionHeading: String
         get() = collection?.name.orEmpty().ifBlank { CollectionClient.collectionRowTitle("") }
+}
+
+/** Only use the admitted recommendation and fresh, public scores already on this device. */
+internal fun browseRelatedRatings(item: MetaItem, tmdb: Int?): MdbListRatings? {
+    if (item.serverTitleOnly || item.inferredEditorialType || item.liveEvidence) return null
+    val id = PlayerBrowseText.catalog(item.id, item.type) ?: return null
+    val imdb = item.imdbRating?.trim()?.toDoubleOrNull()?.takeIf { it > 0.0 && it <= 10.0 }
+    val percent = tmdb?.takeIf { id.startsWith("tmdb:") && it in 1..100 }
+    return RatingPresentation.merged(
+        CardRatingStore.cached(id, item.type.id),
+        MdbListRatings(imdb = imdb, tmdb = percent),
+    )
 }
 
 /** Compare canonical public keys only. Cards and navigation retain the original saved IDs. */
@@ -225,8 +244,11 @@ private suspend fun titles(
     val imdb = guide?.current?.imdb ?: optional { TMDBPersonClient.imdbId(key, type) }?.takeIf { it.matches(Regex("tt[0-9]{5,12}")) }
     ensureActive()
     if (!current()) return@coroutineScope
+    val tmdbScores = mutableMapOf<String, Int>()
     val recommendations = async {
-        if (imdb == null) emptyList() else optional { SimilarClient.similar(imdb, type) }.orEmpty()
+        if (imdb == null) emptyList() else optional {
+            SimilarClient.similar(imdb, type) { card, score -> tmdbScores[card] = score }
+        }.orEmpty()
     }
     val genre = async {
         if (genres.isEmpty()) emptyList()
@@ -239,7 +261,7 @@ private suspend fun titles(
     } else null
     val excluded = setOfNotNull(key, imdb, id, routeId, PlayerBrowseText.catalog(routeId, type)) +
         guide?.current?.aliases.orEmpty()
-    publishPlayerBrowseTitles(collection, excluded, current, publish) {
+    publishPlayerBrowseTitles(collection, excluded, current, publish, tmdbScores) {
         val aliases = guide?.aliases.orEmpty()
         (recommendations.await() + genre.await()).filterNot { it.type == MediaType.MOVIE && it.id in aliases }
     }
@@ -250,6 +272,7 @@ internal suspend fun publishPlayerBrowseTitles(
     excluded: Set<String>,
     current: () -> Boolean,
     publish: (PlayerBrowseTitles) -> Unit,
+    tmdbScores: Map<String, Int> = emptyMap(),
     related: suspend () -> List<MetaItem>,
 ) {
     currentCoroutineContext().ensureActive()
@@ -259,7 +282,10 @@ internal suspend fun publishPlayerBrowseTitles(
     val hidden = excluded + collection?.parts.orEmpty().map { it.id }
     val items = PlayerBrowseText.related(related(), hidden)
     currentCoroutineContext().ensureActive()
-    if (current()) publish(PlayerBrowseTitles(collection, items, false, excluded))
+    if (!current()) return
+    // Read scores only after awaiting the same response and keep only the cards admitted to the row.
+    val scores = items.mapNotNull { item -> tmdbScores[item.id]?.let { item.id to it } }.toMap()
+    publish(PlayerBrowseTitles(collection, items, false, excluded, scores))
 }
 
 private fun SharedPreferences.browseStyle() = PosterStylePreferences.State(
@@ -387,6 +413,15 @@ internal fun PlayerBrowserSheet(
 internal fun browsePanelColor(opaque: Boolean, tint: Color, surface: Color): Color =
     VortXGlass.control(opaque, surface, tint, alpha = 0.25f)
 
+private val browseEnter = CubicBezierEasing(.26f, .1f, .18f, 1f)
+private val browseExit = CubicBezierEasing(.32f, 0f, .54f, 1f)
+
+internal fun browseSlideDuration(opening: Boolean, current: Float, reduced: Boolean): Int = when {
+    reduced -> 0
+    opening -> (460 * (1f - current)).toInt()
+    else -> (300 * current).toInt()
+}
+
 private suspend fun LazyListState.reveal(index: Int, reduced: Boolean, alignStart: Boolean = false) {
     if (index < 0) return
     val view = layoutInfo
@@ -441,6 +476,7 @@ internal fun PlayerBrowseDrawer(
     val panel = browsePanelColor(rememberGlassOpaque(), accent, VortXTheme.colors.surface1)
     val progress = remember { Animatable(if (reduced) 1f else 0f) }
     var afterExit by remember { mutableStateOf<(() -> Unit)?>(null) }
+    val entered = remember { CompletableDeferred<Unit>() }
     val path = remember(detail.id, index.current) { Any() }
     val ratings = remember(key) { mutableStateMapOf<Int, Map<Int, EpisodeScores>>() }
     var ordering by remember(path) { mutableStateOf<Pair<Int, EpisodeOrder>?>(null) }
@@ -463,8 +499,9 @@ internal fun PlayerBrowseDrawer(
     val season = index.byId[activeId]?.season
     val visit = rememberEpisodeVisit(path, detail.id, season ?: -1)
     var findIn by remember(visit) { mutableStateOf<Int?>(null) }
-    LaunchedEffect(key, season) {
-        if (key != null && season != null && season !in ratings) {
+    LaunchedEffect(key, season, afterExit) {
+        if (afterExit == null && key != null && season != null && season !in ratings) {
+            entered.await()
             kotlinx.coroutines.delay(160)
             if (!active()) return@LaunchedEffect
             val result = optional { VortXRatingsClient.episodes(key, season) }.orEmpty()
@@ -618,10 +655,12 @@ internal fun PlayerBrowseDrawer(
         }
         LaunchedEffect(afterExit, reduced) {
             val finish = afterExit
-            val target = if (finish == null) 1f else 0f
-            if (reduced) progress.snapTo(target)
-            else progress.animateTo(target, tween(if (finish == null) 420 else 260, easing = VortXMotion.easing))
-            finish?.invoke()
+            val opening = finish == null
+            val target = if (opening) 1f else 0f
+            val duration = browseSlideDuration(opening, progress.value, reduced)
+            if (duration == 0) progress.snapTo(target)
+            else progress.animateTo(target, tween(duration, easing = if (opening) browseEnter else browseExit))
+            if (finish == null) entered.complete(Unit) else finish()
         }
         RecommendationUndo(recommendations)
         val finderSeason = findIn
@@ -767,8 +806,9 @@ internal fun PlayerBrowseDrawer(
             Column(
                 panelBounds
                     .graphicsLayer {
-                        alpha = progress.value
-                        translationY = size.height * .16f * (1f - progress.value)
+                        // Slide from the actual edge. Fading this entire glass layer also required
+                        // an offscreen buffer the size of the drawer on every frame over the video.
+                        translationY = size.height * (1f - progress.value)
                     }
                     .vortxGlass(RoundedCornerShape(topStart = radius, topEnd = radius),
                         fill = panel, shadow = VortXGlass.Shadow.flat)
@@ -863,6 +903,10 @@ internal fun PlayerBrowseDrawer(
                                         index.artwork(cell, detail, item, poster, landscape, protect, hidden)
                                     }
                                     val caption = if (ep == null || hidden) "" else PlayerBrowseText.teaser(ep.overview).displayLabel()
+                                    val relatedScores = if (row == BrowseRow.RELATED && item != null) {
+                                        val percent = extras.relatedTmdb[id]
+                                        remember(item, percent) { browseRelatedRatings(item, percent) }
+                                    } else null
                                     val editable = item?.takeIf { row == BrowseRow.RELATED && it in editableTitles }
                                     Box(Modifier.padding(horizontal = layout.gutter)) {
                                         BrowserCard(
@@ -873,6 +917,7 @@ internal fun PlayerBrowseDrawer(
                                                 item?.watched == true -> "✓ " + item.name.displayLabel()
                                                 else -> item?.name.orEmpty().displayLabel()
                                             }, art = art, tv = tv, episode = ep != null, caption = caption, score = score,
+                                            relatedScores = relatedScores,
                                             active = (ep != null && id == index.current) ||
                                                 (row == BrowseRow.COLLECTION && id == extras.collection?.currentPartId),
                                             selectedSeason = row == BrowseRow.SEASONS && id == season?.toString(),
@@ -1006,6 +1051,7 @@ private fun BrowserCard(
     episode: Boolean,
     caption: String,
     score: Double?,
+    relatedScores: MdbListRatings?,
     active: Boolean,
     selectedSeason: Boolean,
     accent: Color,
@@ -1079,6 +1125,10 @@ private fun BrowserCard(
                 Icon(Icons.Default.VisibilityOff, stringResource(R.string.episode_find_hidden),
                     Modifier.align(Alignment.Center).size(21.dp), tint = Color.White)
             }
+            if (!hidden && relatedScores != null) RatingScoresPlate(
+                ratings = relatedScores, textSize = if (tv) 13 else 10,
+                modifier = Modifier.align(Alignment.TopStart).padding(if (tv) 10.dp else 6.dp),
+            )
             if (score != null) Text(
                 "★ " + String.format(Locale.getDefault(), "%.1f", score),
                 Modifier.align(Alignment.TopEnd).padding(6.dp).background(Color.Black.copy(alpha = 0.86f), shape)

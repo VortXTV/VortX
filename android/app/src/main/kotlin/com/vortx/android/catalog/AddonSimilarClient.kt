@@ -130,6 +130,10 @@ object AddonSimilarClient {
                             type = resolvedType,
                             name = name,
                             poster = meta.optStringOrNull("poster"),
+                            imdbRating = meta.optStringOrNull("imdbRating")?.takeIf {
+                                val rating = it.toDoubleOrNull()
+                                rating != null && rating > 0 && rating <= 10
+                            },
                             background = meta.optStringOrNull("background").catalogueArtworkUrl(),
                             year = meta.optStringOrNull("releaseInfo")?.take(4)?.takeIf { it.length == 4 },
                         ),

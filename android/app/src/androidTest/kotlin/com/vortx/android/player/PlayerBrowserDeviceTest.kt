@@ -405,6 +405,22 @@ class PlayerBrowserDeviceTest {
         compose.runOnIdle { assertTrue(closing) }
     }
 
+    @Test fun relatedMovieShowsItsTmdbScoreOnTelevision() {
+        val movie = similar.copy(id = "tmdb:123")
+        mount(tv = true, movie = true, landscape = true,
+            extras = titles.copy(related = listOf(movie), relatedTmdb = mapOf(movie.id to 81)))
+        compose.onNodeWithContentDescription("Ratings: TMDB 81%", useUnmergedTree = true).assertIsDisplayed()
+        press(Key.DirectionUp)
+        compose.runOnIdle { assertTrue(closing); assertNull(opened) }
+    }
+
+    @Test fun relatedMovieShowsItsImdbScoreOnTouch() {
+        mount(movie = true, extras = titles.copy(related = listOf(similar.copy(imdbRating = "8.3"))))
+        compose.onNodeWithContentDescription("Ratings: IMDb 8.3", useUnmergedTree = true).assertIsDisplayed()
+        compose.onNodeWithText(similar.name).performClick()
+        compose.runOnIdle { assertEquals(similar.id, opened) }
+    }
+
     @Test fun standaloneFilmHasOnlySimilarTitles() {
         mount(movie = true)
         compose.onNodeWithText("Episodes").assertDoesNotExist()

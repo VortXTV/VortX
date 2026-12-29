@@ -5,12 +5,16 @@ import androidx.compose.ui.unit.dp
 import com.vortx.android.catalog.CollectionClient
 import com.vortx.android.catalog.catalogueArtworkUrl
 import com.vortx.android.catalog.tmdbCardBackdrop
+import com.vortx.android.catalog.tmdbRecommendationPercent
 import com.vortx.android.model.Episode
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaDetail
 import com.vortx.android.model.MetaItem
 import com.vortx.android.profile.LayoutMemoryPreferences
+import com.vortx.android.ratings.CardRatingCache
+import com.vortx.android.ratings.MdbListRatings
 import com.vortx.android.ui.prefs.PosterStylePreferences
+import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
@@ -22,6 +26,62 @@ class PlayerBrowsePresentationTest {
     private val empty = PlayerBrowseIndex(emptyList(), null, 0)
     private val group = CollectionClient.MovieCollection(1, "Films", movies.take(5), movies[2].id)
     private val rows = PlayerBrowseRows(empty, group.parts, movies.drop(5), group.currentPartId)
+
+    @Test fun relatedScoresRetainTheirProviderAndSkipUnratedOrRestrictedTitles() {
+        val json = JSONObject().put("vote_average", 8.26).put("vote_count", 17)
+        val item = movies.first()
+        assertEquals(MdbListRatings(tmdb = 83), browseRelatedRatings(item, json.tmdbRecommendationPercent()))
+        assertNull(json.put("vote_count", 0).tmdbRecommendationPercent())
+        for (average in listOf(0, -1, 10.1, "invalid")) {
+            assertNull(json.put("vote_count", 1).put("vote_average", average).tmdbRecommendationPercent())
+        }
+        val imdb = item.copy(id = "tt123456", imdbRating = " 7.8 ")
+        assertEquals(MdbListRatings(imdb = 7.8), browseRelatedRatings(imdb, null))
+        for (score in listOf(null, "0", "NaN", "11", "unrated")) {
+            assertNull(browseRelatedRatings(imdb.copy(imdbRating = score), null))
+        }
+        assertNull(browseRelatedRatings(imdb.copy(serverTitleOnly = true), null))
+        assertNull(browseRelatedRatings(imdb.copy(id = "private"), null))
+        assertNull(browseRelatedRatings(imdb.copy(liveEvidence = true), null))
+    }
+
+    @Test fun scoresArriveWithTheMatchingAdmittedCardsOnly() = runBlocking {
+        val scores = mutableMapOf<String, Int>()
+        val updates = mutableListOf<PlayerBrowseTitles>()
+        publishPlayerBrowseTitles(group, setOf(movies[7].id), { true }, { updates += it }, scores) {
+            movies.forEachIndexed { index, movie -> scores[movie.id] = 80 + index }
+            movies
+        }
+        assertTrue(updates.first().relatedTmdb.isEmpty())
+        assertEquals(movies.slice(5..6), updates.last().related)
+        assertEquals(mapOf(movies[5].id to 85, movies[6].id to 86), updates.last().relatedTmdb)
+        scores.clear()
+        assertEquals(2, updates.last().relatedTmdb.size)
+    }
+
+    @Test fun peekingAtRelatedRatingsNeverFetchesOrReusesAnExpiredOrWrongKindOfScore() = runBlocking {
+        var now = 0L
+        var reads = 0
+        val score = MdbListRatings(rottenTomatoes = 78)
+        val cache = CardRatingCache(clock = { now }) { _, _ -> reads++; score }
+        assertNull(cache.cached("tt123456", "movie"))
+        assertEquals(0, reads)
+        cache.ratings("tt123456", "movie")
+        assertEquals(score, cache.cached("tt123456", "movie"))
+        assertNull(cache.cached("tt123456", "series"))
+        now = 31 * 60_000L
+        assertNull(cache.cached("tt123456", "movie"))
+        assertEquals(1, reads)
+    }
+
+    @Test fun interruptedDrawerTravelsOnlyTheRemainingDistanceAndReducedMotionSnaps() {
+        val full = browseSlideDuration(opening = false, current = 1f, reduced = false)
+        assertTrue(full in 200..380)
+        assertEquals(full / 2, browseSlideDuration(false, .5f, false))
+        assertEquals(0, browseSlideDuration(false, 0f, false))
+        assertEquals(0, browseSlideDuration(true, 1f, false))
+        for (opening in listOf(true, false)) assertEquals(0, browseSlideDuration(opening, .5f, true))
+    }
 
     @Test fun mirroredRowsMoveByScreenDirectionWithoutChangingVerticalNavigationOrIds() {
         val next = rows.initial()!!
