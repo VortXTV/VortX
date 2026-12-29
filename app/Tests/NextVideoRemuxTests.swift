@@ -15,7 +15,21 @@ enum StreamRanking {
 }
 @MainActor enum PlayerEngineRouter {
     static var enabled = true
+    static var dvEnabled = true
+    static func shouldDVRemux(url: URL) -> Bool { dvEnabled }
     static func shouldPlainRemux(url: URL) -> Bool { enabled && url.pathExtension.lowercased() == "mkv" }
+}
+enum PreparedTransportPolicy {
+    static let remoteConfigKey = "bingeFinalTransport"
+    static let bakedDefault = true
+}
+@MainActor struct RemoteConfig {
+    static var snapshot = RemoteConfig()
+    var enabled = true
+    func isFeatureOn(_ key: String, default fallback: Bool) -> Bool {
+        precondition(key == PreparedTransportPolicy.remoteConfigKey)
+        return enabled
+    }
 }
 @MainActor enum DirectMovieOutput { static var airPlayActive = false }
 @MainActor final class Controller {
@@ -131,14 +145,30 @@ final class RetryHost {
         let source = URL(string: "https://addon.example/s02e04.mkv")!
         let ordinary = CoreStream()
         precondition(av.acceptsBufferedVideo(source, stream: ordinary))
-        precondition(!av.acceptsBufferedVideo(source, stream: CoreStream(dv: true)))
+        let dv = CoreStream(dv: true)
+        precondition(av.acceptsBufferedVideo(source, stream: dv))
+        precondition(av.acceptsBufferedVideo(URL(string: "https://addon.example/episode.MKV?edition=2")!, stream: dv))
+        precondition(!av.acceptsBufferedVideo(source.deletingPathExtension(), stream: dv))
+        precondition(!av.acceptsBufferedVideo(URL(string: "http://addon.example/video.mkv")!, stream: dv))
+        PlayerEngineRouter.dvEnabled = false
+        precondition(!av.acceptsBufferedVideo(source, stream: dv))
+        precondition(av.acceptsBufferedVideo(source, stream: ordinary))
+        PlayerEngineRouter.dvEnabled = true
+        RemoteConfig.snapshot.enabled = false
+        precondition(!av.acceptsBufferedVideo(source, stream: dv))
+        RemoteConfig.snapshot.enabled = true
+        DirectMovieOutput.airPlayActive = true
+        precondition(!av.acceptsBufferedVideo(source, stream: dv))
+        DirectMovieOutput.airPlayActive = false
         let movie = source.deletingPathExtension().appendingPathExtension("MP4")
         precondition(av.acceptsBufferedVideo(movie, stream: ordinary), "plain MP4 must reach the six-minute opening")
-        precondition(!av.acceptsBufferedVideo(movie, stream: CoreStream(dv: true)))
-        for other in ["m3u8", "mpd", "m4v", "mov", "mp3", "jpg"] {
+        precondition(!av.acceptsBufferedVideo(movie, stream: dv))
+        for other in ["m3u8", "mpd", "m4v", "mov", "mp3", "jpg", "webm"] {
+            precondition(!av.acceptsBufferedVideo(source.deletingPathExtension().appendingPathExtension(other), stream: dv))
             precondition(!av.acceptsBufferedVideo(source.deletingPathExtension().appendingPathExtension(other), stream: ordinary))
         }
         VortXRemuxHLSServer.deliveryEnabled = false
+        precondition(!av.acceptsBufferedVideo(source, stream: dv))
         precondition(!av.acceptsBufferedVideo(source, stream: ordinary))
         precondition(!av.acceptsBufferedVideo(movie, stream: ordinary))
         VortXRemuxHLSServer.deliveryEnabled = true
@@ -146,10 +176,12 @@ final class RetryHost {
         precondition(!av.acceptsBufferedVideo(source, stream: ordinary))
         PlayerEngineRouter.enabled = true
         VortXExternalEngine.shared.mountPlan = .external
+        precondition(!av.acceptsBufferedVideo(source, stream: dv))
         precondition(!av.acceptsBufferedVideo(source, stream: ordinary))
         precondition(!av.acceptsBufferedVideo(movie, stream: ordinary))
         VortXExternalEngine.shared.mountPlan = .onDevice
         av.player.isExternalPlaybackActive = true
+        precondition(!av.acceptsBufferedVideo(source, stream: dv))
         precondition(!av.acceptsBufferedVideo(source, stream: ordinary))
         precondition(!av.acceptsBufferedVideo(movie, stream: ordinary))
         av.player.isExternalPlaybackActive = false

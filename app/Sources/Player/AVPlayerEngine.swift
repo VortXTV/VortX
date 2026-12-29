@@ -1062,8 +1062,19 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     }
 
     func acceptsBufferedVideo(_ source: URL, stream: CoreStream) -> Bool {
-        guard !StreamRanking.isDolbyVision(StreamRanking.signature(stream)) else { return false }
+        if StreamRanking.isDolbyVision(StreamRanking.signature(stream)) {
+            return canMountBufferedDVRemux(source)
+        }
         return PlayerEngineRouter.shouldPlainRemux(url: source) ? canMountBufferedVideo : canMountDirectMovie(source)
+    }
+
+    // The normal remuxer may probe extensionless links. Speculative reads are limited to explicit MKVs.
+    private func canMountBufferedDVRemux(_ source: URL) -> Bool {
+        source.scheme?.lowercased() == "https" && source.pathExtension.lowercased() == "mkv"
+            && canMountBufferedVideo && !DirectMovieOutput.airPlayActive
+            && PlayerEngineRouter.shouldDVRemux(url: source)
+            && RemoteConfig.snapshot.isFeatureOn(PreparedTransportPolicy.remoteConfigKey,
+                                                  default: PreparedTransportPolicy.bakedDefault)
     }
 
     private func canMountDirectMovie(_ source: URL) -> Bool {
@@ -1892,7 +1903,10 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
             // URL for playback identity, retries, seek recovery and audio changes.
             let bufferedInput = buffered?.take(
                 source: url, headers: headers, live: live, audioSidecar: audioSidecar,
-                plainRemux: wantsPlainRemux, localMount: canMountBufferedVideo)
+                remux: wantsPlainRemux ? .plain : .dolbyVision,
+                localMount: wantsPlainRemux ? canMountBufferedVideo :
+                    (wantsDVRemux && contentIsDolbyVision && !sameLogicalRequest
+                        && preparedCandidate == nil && canMountBufferedDVRemux(url)))
             if bufferedInput != nil { mountedNextVideo = buffered }
             beginColdLocalRemuxMount(
                 url: url, headers: headers, bufferedInput: bufferedInput,

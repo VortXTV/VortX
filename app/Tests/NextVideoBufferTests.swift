@@ -293,15 +293,14 @@ private enum NextVideoBufferTests {
         check(slot.openingInput(matching: nil) == nil, "a normal retry does not consume the opening")
         let input = slot.openingInput(matching: local)!
         func consume(_ url: URL, headers: [String: String]? = nil, live: Bool = false,
-                     sidecar: URL? = nil, plain: Bool = true, localMount: Bool = true) -> URL? {
+                     sidecar: URL? = nil, localMount: Bool = true) -> URL? {
             input.take(source: url, headers: headers, live: live, audioSidecar: sidecar,
-                       plainRemux: plain, localMount: localMount)
+                       remux: .plain, localMount: localMount)
         }
         check(consume(target) == nil, "wrong add-on")
         check(consume(key.source, headers: ["X-Test": "denied"]) == nil, "no request headers on loopback")
         check(consume(key.source, live: true) == nil, "no live remux")
         check(consume(key.source, sidecar: target) == nil, "no secondary audio")
-        check(consume(key.source, plain: false) == nil, "no Dolby Vision remux")
         check(consume(key.source, localMount: false) == nil, "no external receiver")
         check(!input.adopted, "rejected routes do not retain the opening")
         check(consume(key.source) == local && input.adopted, "the plain remuxer gets exactly the mounted file")
@@ -344,11 +343,37 @@ private enum NextVideoBufferTests {
         let remount = slot.open(try await renewedReceipt(), episode: key.episode, source: key.source)!
         let attached = slot.openingInput(matching: remount)!
         check(attached.take(source: key.source, headers: nil, live: false, audioSidecar: nil,
-                            plainRemux: true, localMount: true) == remount, "local input adopted")
+                            remux: .plain, localMount: true) == remount, "local input adopted")
         slot.didLoad(remount)
         check(try await get(remount, "0-1").1 == 206, "mounted HLS can keep reading the input")
         attached.retire()
         check(try await get(remount, "0-1").1 == 404, "internal audio or seek remount releases its input")
+        let dv = slot.open(try await renewedReceipt(), episode: key.episode, source: key.source)!
+        let dvInput = slot.openingInput(matching: dv)!
+        func takeDV(_ url: URL = source, headers: [String: String]? = nil, live: Bool = false,
+                    sidecar: URL? = nil, local: Bool = true) -> URL? {
+            dvInput.take(source: url, headers: headers, live: live, audioSidecar: sidecar,
+                         remux: .dolbyVision, localMount: local)
+        }
+        check(takeDV(target) == nil && takeDV(headers: ["X-Session": "test"]) == nil &&
+              takeDV(live: true) == nil && takeDV(sidecar: target) == nil && takeDV(local: false) == nil,
+              "DV cannot change source, carry headers or target a live, sidecar or external route")
+        let beforeDV = await origin.calls.count
+        check(!dvInput.adopted && takeDV() == dv && dvInput.adopted && takeDV() == nil,
+              "one local DV opening for the exact MKV")
+        slot.didLoad(dv)
+        check(try await get(dv, "0-63").0 == content.prefix(headBytes), "local DV remux reads original prefix")
+        check(try await get(dv, "-16").0 == content.suffix(tailBytes), "local DV remux reads original tail")
+        check(await origin.calls.count == beforeDV, "DV opening and tail need no second origin request")
+        dvInput.retire()
+        check(try await get(dv, "0-1").1 == 404, "retiring DV releases the local file")
+        let oldDV = slot.open(try await renewedReceipt(), episode: key.episode, source: key.source)!
+        let oldDVInput = slot.openingInput(matching: oldDV)!
+        viewer.valid = false
+        check(oldDVInput.take(source: source, headers: nil, live: false, audioSidecar: nil,
+                              remux: .dolbyVision, localMount: true) == nil, "DV owner must survive until claim")
+        slot.discardOpening()
+        viewer.valid = true
         let accepted = try await renewedReceipt()
         let reads = await origin.calls.count
         let aether = slot.open(accepted, episode: key.episode, source: key.source)!
@@ -365,7 +390,7 @@ private enum NextVideoBufferTests {
         check(!direct.adopted && consumeDirect(key.source) == aether, "Aether gets the retained opening once")
         check(consumeDirect(key.source) == nil && direct.adopted, "no direct replay")
         check(direct.take(source: key.source, headers: nil, live: false, audioSidecar: nil,
-                          plainRemux: true, localMount: true) == nil, "no remux reuse after direct playback")
+                          remux: .plain, localMount: true) == nil, "no remux reuse after direct playback")
         slot.didLoad(aether)
         check(try await get(aether, "0-1").1 == 206, "Aether input survives the handoff")
         check(await origin.calls.count == reads, "reading the prepared Aether prefix opens no second origin request")
@@ -493,7 +518,6 @@ private enum NextVideoBufferTests {
 
     @MainActor private static func directMovies() async throws {
         let movie = URL(string: "https://addon.example/next.MP4")!
-        let key = NextVideoPreloader.Key(episode: "episode-2", generation: 7, source: movie)
         let brand = Data([0,0,0,16]) + Data("ftypisom".utf8) + Data(count: 4)
         let media = Data([0,0,0,16]) + Data("mdat".utf8) + Data(count: 8)
         let index = Data([0,0,0,20]) + Data("moov".utf8) + Data(count: 12)
@@ -508,7 +532,10 @@ private enum NextVideoBufferTests {
             (video + index, "video/mp4", false), (video + fragment, "video/mp4", false),
             (video + Data([0,0,0,255]), "video/mp4", false)
         ]
-        for (bytes, type, valid) in cases {
+        var inputs = cases.map { (movie, $0.0, $0.1, $0.2) }
+        inputs.append((source, video, "video/x-matroska", false)) // MP4 bytes under a .mkv URL
+        for (movie, bytes, type, valid) in inputs {
+            let key = NextVideoPreloader.Key(episode: "episode-2", generation: 7, source: movie)
             let viewer = Viewer()
             let slot = NextVideoPreloader(prepare: { url, size, current in
                 try await NextVideoBuffer.load(source: url, expectedSize: size, stream: { request, head, body in
@@ -530,6 +557,8 @@ private enum NextVideoBufferTests {
                       sidecar: URL? = nil, device: Bool = true) -> URL? {
                 input.takeForDirectMovie(source: url, headers: headers, live: live, audioSidecar: sidecar, localMount: device)
             }
+            check(input.take(source: movie, headers: nil, live: false, audioSidecar: nil,
+                             remux: .dolbyVision, localMount: true) == nil, "a direct movie cannot claim a DV remux")
             check(!input.ownsDirectMovie(source: movie, transport: local), "an offer alone cannot enable PiP")
             check(take(target) == nil && take(headers: ["X-User": "test"]) == nil && take(live: true) == nil &&
                   take(sidecar: target) == nil && take(device: false) == nil, "direct movie metadata must match")

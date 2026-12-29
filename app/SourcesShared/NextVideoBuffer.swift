@@ -8,23 +8,32 @@ final class NextVideoInput {
     private let source: URL
     fileprivate let url: URL
     private let directMP4: Bool
+    private let hasEBMLHeader: Bool
     private(set) var adopted = false
     private var directMount = false
     private var current: (@MainActor () -> Bool)?
     private var mayClaim: (@MainActor (NextVideoInput) -> Bool)?
 
-    fileprivate init(source: URL, url: URL, directMP4: Bool, current: @escaping @MainActor () -> Bool,
+    fileprivate init(source: URL, url: URL, directMP4: Bool, hasEBMLHeader: Bool,
+                     current: @escaping @MainActor () -> Bool,
                      mayClaim: @escaping @MainActor (NextVideoInput) -> Bool) {
         self.source = source
         self.url = url
         self.directMP4 = directMP4
+        self.hasEBMLHeader = hasEBMLHeader
         self.current = current
         self.mayClaim = mayClaim
     }
 
+    enum Remux { case plain, dolbyVision }
+
     func take(source: URL, headers: [String: String]?, live: Bool, audioSidecar: URL?,
-              plainRemux: Bool, localMount: Bool) -> URL? {
-        guard plainRemux, localMount else { return nil }
+              remux: Remux, localMount: Bool) -> URL? {
+        guard localMount else { return nil }
+        // A mislabeled MP4 must go through the original route. The remuxer still probes the DV tracks.
+        if remux == .dolbyVision {
+            guard source.pathExtension.lowercased() == "mkv", hasEBMLHeader else { return nil }
+        }
         return claim(source: source, headers: headers, live: live, audioSidecar: audioSidecar)
     }
 
@@ -246,6 +255,8 @@ final class NextVideoBuffer: Sendable {
     private let start: Data
     private let end: Data
     fileprivate let directMP4: Bool
+    private static let ebmlHeader: [UInt8] = [0x1a, 0x45, 0xdf, 0xa3]
+    fileprivate var hasEBMLHeader: Bool { start.starts(with: Self.ebmlHeader) }
     private let stream: Stream?
     private let available = OSAllocatedUnfairLock(initialState: true)
     var byteCount: Int { start.count + end.count }
@@ -425,7 +436,7 @@ final class NextVideoBuffer: Sendable {
             // Never hand a playlist, an add-on error page or a JSON reply to a
             // demuxer on the loopback origin.
             guard start.count >= 12,
-                  start.starts(with: [0x1a, 0x45, 0xdf, 0xa3]) || start[4..<8].elementsEqual("ftyp".utf8)
+                  start.starts(with: ebmlHeader) || start[4..<8].elementsEqual("ftyp".utf8)
             else { throw Refusal.invalid }
             let tailOffset = max(start.count, file.length - tailBytes)
             var end = Data()
@@ -721,7 +732,8 @@ final class NextVideoPreloader {
         discardOpening()
         let current = ready.current
         guard let url = try? ready.video.mount(on: .shared, current: { await current() }) else { return nil }
-        opening = NextVideoInput(source: source, url: url, directMP4: ready.video.directMP4, current: { [weak self] in
+        opening = NextVideoInput(source: source, url: url, directMP4: ready.video.directMP4,
+                                 hasEBMLHeader: ready.video.hasEBMLHeader, current: { [weak self] in
             guard let self, opening?.url == url || active == url else { return false }
             return current()
         }) { [weak self] candidate in
