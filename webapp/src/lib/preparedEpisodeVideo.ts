@@ -34,6 +34,14 @@ export class PreparedEpisodeVideo {
   private offNetwork?: () => void;
   private asked = false;
   private retried = false;
+  // A pause can interrupt the lookup or outlive a loaded opening. Permit one
+  // renewal independently of the original request and its final credits retry.
+  private renewal?: "due" | "used";
+
+  private rearm(): void {
+    this.renewal ??= "due";
+    this.cancel();
+  }
 
   cancel(): void {
     this.pending = undefined;
@@ -48,20 +56,27 @@ export class PreparedEpisodeVideo {
       return;
     }
     if (this.staged) {
-      if (!this.staged.offer.retained()) this.cancel();
+      if (!this.staged.offer.retained()) this.rearm();
       return;
     }
-    if (this.pending || this.retried ||
-        (this.asked && source.duration - source.currentTime > 100)) return;
+    if (this.pending || (this.renewal !== "due" && (this.retried ||
+        this.asked && source.duration - source.currentTime > 100))) return;
     const request = {};
     try {
       if (!hasHeadroom(source) || !allowed() || networkOffline()) return;
       this.offNetwork = watchOffline(() => this.cancel());
-      this.retried = this.asked;
-      this.asked = true;
+      if (this.renewal === "due") this.renewal = "used";
+      else {
+        this.retried = this.asked;
+        this.asked = true;
+      }
       this.pending = request;
       const offer = await read();
-      if (!offer || this.pending !== request || !hasHeadroom(source) || networkOffline() || !allowed() || !offer.current()) return;
+      if (!offer || this.pending !== request || networkOffline() || !allowed() || !offer.current()) return;
+      if (!hasHeadroom(source)) {
+        this.rearm();
+        return;
+      }
       const address = new URL(offer.url);
       if (address.protocol !== "https:" || address.username || address.password ||
           /\.(?:m3u8?|mpd|torrent)(?:$|\/)/i.test(address.pathname)) return;
@@ -94,7 +109,9 @@ export class PreparedEpisodeVideo {
         }
       };
       const events = ["encrypted", "waitingforkey", "webkitneedkey", "error", "playing"];
-      const timer = window.setTimeout(reject, 15 * 60_000);
+      const timer = window.setTimeout(() => {
+        if (this.staged?.video === video) this.rearm();
+      }, 15 * 60_000);
       this.staged = { offer, video, retire };
       for (const event of events) video.addEventListener(event, reject);
       source.addEventListener("waiting", reject);

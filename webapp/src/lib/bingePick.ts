@@ -2,7 +2,7 @@ import type { Stream, Video } from "./types";
 import { networkOffline } from "./networkUse";
 import type { StreamGroup } from "./addon";
 import { automaticQualityAllowed, continuityFacts, englishDirectEvidence, linkAvailability, matchesDirectFile,
-  pickPreferred, releaseClassScore, resolutionOf, score, type RankedGroup } from "./streamRanking";
+  pickPreferred, releaseClassScore, resolutionOf, score, sourceExpired, type RankedGroup } from "./streamRanking";
 import { directPath } from "./sourceShortlist";
 import { isUsenetDirect, type ReleaseSnapshot } from "./usenetReleaseMemory";
 import { decodedFloor, lines } from "./sourceStall";
@@ -61,6 +61,12 @@ function sameFile(selected: Stream, candidate: Stream): boolean {
     selected.fileIdx! >= 0 && selected.fileIdx === candidate.fileIdx;
 }
 
+/** A listing can outlive its signed links, including during a short pause. */
+export function expiredEpisodeLink(row: Stream): boolean {
+  if (typeof row.url !== "string" || !row.url.includes("?")) return false;
+  try { return sourceExpired(new URL(row.url)); } catch { return true; }
+}
+
 /** Check every row before ranking or deduplicating URLs. Only a same-episode
  *  retry requires the identical file. An episode transition uses the next listing. */
 export function admittedGroups(groups: readonly RankedGroup[], watched: WatchedSource | null,
@@ -70,7 +76,7 @@ export function admittedGroups(groups: readonly RankedGroup[], watched: WatchedS
   if (installed.length !== 1) return [];
   const group = installed[0];
   const streams = group.streams.filter(stream => {
-    if (stream.behaviorHints?.bingeGroup !== watched.release || releases.verdict(stream) === "dead") return false;
+    if (stream.behaviorHints?.bingeGroup !== watched.release || expiredEpisodeLink(stream) || releases.verdict(stream) === "dead") return false;
     if (retry ? !sameFile(retry, stream) : watched.sameMedia(stream)) return false;
     const facts = continuityFacts(stream, episode);
     return facts?.language === watched.language && facts.tier === watched.tier &&

@@ -17,7 +17,7 @@ const mocks = {
       if (f.similar) request.admitted?.({ current:()=>globalThis.detailFixture===f && !f.similarExpired, aliases:id=>[id] });
       return f.similar??[];
     }; export const fetchSubtitles=async(...args)=>globalThis.detailFixture.subtitles?.(...args)??[];`,
-  "../lib/player": `export const play=async(url,title,options)=>{const f=globalThis.detailFixture;f.token++;f.open=true;f.played.push({url,title,options});f.onPlay?.();};
+  "../lib/player": `export const play=async(url,title,options)=>{const f=globalThis.detailFixture;f.beforePlay?.();f.token++;f.open=true;f.played.push({url,title,options});f.onPlay?.();};
     export const currentPlayToken=()=>globalThis.detailFixture.token; export const setSkipSegments=()=>{globalThis.detailFixture.skipDeliveries++;};
     export const close=()=>{const f=globalThis.detailFixture;f.token++;f.closed+=1;f.open=false;}; export const isPlayerOpen=()=>!!globalThis.detailFixture?.open;`,
   "../lib/desktop": `export const isDesktop=()=>false; export const nativePlaybackOwned=()=>false;`,
@@ -1017,6 +1017,24 @@ test("the next listing cannot replay the completed URL as a new episode", async 
   closeDetail();
 });
 
+test("several small episode crops cannot ratchet down the original picture", async () => {
+  const f = fixture(id => [addon("a", proved(id, "2160p English WEB-DL"))]);
+  try {
+    await watchEpisode(newHost(), 1);
+    firstFrame(f, 0, 3840, 1744);
+    f.played[0].options.onNextEpisode();
+    await flush();
+    const second = f.played[1].options;
+    assert.equal(second.continuity.minimumHeight, 1744);
+    second.continuity.measured(3840, 1740);
+    firstFrame(f, 1, 3840, 1740);
+    second.onNextEpisode();
+    await flush();
+    assert.equal(f.played[2].options.continuity.minimumHeight, 1744);
+    assert.equal(f.played[2].options.continuity.minimumFloor, 2160);
+  } finally { closeDetail(); }
+});
+
 test("a width-only rise carries the decoded class and cropped height into the next play", async () => {
   const f = fixture(id => [addon("a", proved(id, "2160p English WEB-DL"))]);
   await watchEpisode(newHost(), 1);
@@ -1445,6 +1463,73 @@ test("partial episode coordinates cannot borrow a film or a neighbouring episode
   closeDetail();
 });
 
+test("a short-lived signed opening is refreshed before EOF even when the listing is still fresh", async t => {
+  const next = "tt7:1:2";
+  const now = Date.now();
+  const f = fixture(id => [addon("a", row(id, "A 1080p WEB-DL", id === next
+    ? { url: "https://media.invalid/episode.mp4?exp=" + (now + (f.refreshes.length ? 60_000 : 1_000)) } : {}))]);
+  try {
+    t.mock.method(Date, "now", () => now);
+    await watchEpisode(newHost(), 1);
+    firstFrame(f, 0, 1920, 1080);
+    const start = f.played[0].options;
+    const old = await start.onPreloadNextEpisode();
+    assert.ok(old?.retained());
+    Date.now.mock.mockImplementation(() => now + 1_001);
+    assert.equal(old.current(), false, "expired media is never adopted");
+    assert.equal(old.retained(), false);
+    const fresh = await start.onPreloadNextEpisode();
+    assert.ok(fresh?.current());
+    assert.notEqual(fresh.url, old.url);
+    assert.deepEqual(f.refreshes, [next]);
+    start.onNextEpisode();
+    assert.equal(f.played[1].options.preloadedRow, fresh.row);
+    assert.equal(f.calls(next), 2);
+  } finally { closeDetail(); }
+});
+
+test("an unrelated expired link or a live matching alternative never causes an extra provider request", async () => {
+  for (const mode of ["other installation", "other release", "live alternative"]) {
+    const next = "tt7:1:2";
+    const stale = row(next, "A 1080p WEB-DL", { url: "https://media.invalid/stale.mp4?exp=1" });
+    if (mode === "other release") stale.behaviorHints.bingeGroup = "other";
+    const live = row(next, "A 1080p WEB-DL");
+    const f = fixture(id => id !== next ? [addon("a", row(id, "A 1080p WEB-DL"))] :
+      [mode === "live alternative" ? addon("a", stale, live) : addon(mode === "other installation" ? "b" : "a", stale)]);
+    try {
+      await watchEpisode(newHost(), 1);
+      firstFrame(f, 0, 1920, 1080);
+      const start = f.played[0].options;
+      start.onPrepareNextEpisode();
+      await flush();
+      const offer = await start.onPreloadNextEpisode();
+      assert.equal(offer?.url, mode === "live alternative" ? live.url : undefined, mode);
+      assert.equal(f.calls(next), 1, mode);
+    } finally { closeDetail(); }
+  }
+});
+
+test("a long pause retires the old video offer as soon as its source lookup expires", async t => {
+  const f = fixture(id => [addon("a", row(id, "A 1080p WEB-DL"))]);
+  const now = Date.now();
+  try {
+    t.mock.method(Date, "now", () => now);
+    await watchEpisode(newHost(), 1);
+    firstFrame(f, 0, 1920, 1080);
+    const start = f.played[0].options;
+    const old = await start.onPreloadNextEpisode();
+    assert.ok(old?.retained());
+    Date.now.mock.mockImplementation(() => now + 30 * 60_000);
+    assert.equal(old.retained(), false);
+    const fresh = await start.onPreloadNextEpisode();
+    assert.ok(fresh?.current());
+    assert.equal(f.calls("tt7:1:2"), 2);
+    assert.equal(old.current(), false);
+    start.onNextEpisode();
+    assert.equal(f.played[1].options.preloadedRow, fresh.row);
+  } finally { closeDetail(); }
+});
+
 test("the six-minute request returns the very same trusted next source that play adopts", async () => {
   const f = fixture(id => [addon("a", row(id, "A 1080p WEB-DL"))]);
   await watchEpisode(newHost(), 1);
@@ -1458,7 +1543,10 @@ test("the six-minute request returns the very same trusted next source that play
   assert.equal(candidate.current(), true);
   assert.equal(f.calls("tt7:1:2"), 1);
   assert.equal(f.played.length, 1);
+  let takeable = false;
+  f.beforePlay = () => { takeable = candidate.current() && candidate.retained(); };
   start.onNextEpisode();
+  assert.equal(takeable, true, "the player takes the opening just before the outgoing play token changes");
   assert.equal(f.played[1].url, candidate.url);
   assert.equal(f.played[1].options.preloadedRow, candidate.row);
   assert.equal(candidate.current(), false, "the old play no longer owns a lookup");

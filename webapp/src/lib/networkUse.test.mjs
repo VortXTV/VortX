@@ -128,3 +128,26 @@ test("a late listing cannot start a media read after a brief offline period", as
   await waiting;
   assert.equal(videos.length, 0);
 });
+
+test("a pause during a listing does not waste the opening before the credits", async t => {
+  const { tick, offer, videos, source } = fixture(t);
+  const pending = deferred();
+  const first = tick(() => pending.promise);
+  source.paused = true;
+  pending.resolve(offer);
+  await first;
+  assert.equal(videos.length, 0, "never start a new media read while paused");
+  source.paused = false;
+  await tick();
+  assert.equal(videos.length, 1);
+});
+
+test("an expired offer is retired and replaced while there is still headroom", async t => {
+  const { tick, offer, videos, source } = fixture(t);
+  await tick(async () => ({ ...offer, retained: () => false }));
+  source.currentTime = 803;
+  await tick();
+  assert.equal(videos[0].stopped, true);
+  await tick();
+  assert.equal(videos.length, 2, "renewal does not wait for the credits");
+});

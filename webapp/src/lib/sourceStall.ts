@@ -37,7 +37,7 @@ export function lines(resolution: number | null | undefined): number {
 
 /** The decoded picture's width class: 3200 and wider is 2160, 1800 and wider 1080, 1200 and wider 720. There is no
  *  1440 width bucket, so an ultrawide 2560x1080 file stays 1080. */
-function widthClass(width: number): number {
+export function widthClass(width: number): number {
   if (width >= 3200) return 2160;
   if (width >= 1800) return 1080;
   if (width >= 1200) return 720;

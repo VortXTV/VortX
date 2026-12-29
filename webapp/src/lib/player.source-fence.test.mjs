@@ -756,6 +756,66 @@ test("a guarded HLS play retains the highest measured height despite a lower sta
   player.close();
 });
 
+test("a same-episode fallback cannot spend the episode crop allowance twice", async () => {
+  const first = "https://media.invalid/two.mp4", mirror = "https://media.invalid/other.mp4";
+  let choices = 0;
+  window.setInterval = setInterval;
+  window.clearInterval = clearInterval;
+  try {
+    await player.play(first, "Second", {
+      item: { id: "fixture", name: "Fixture", type: "series", resumeId: "two" },
+      fallbacks: [first, mirror],
+      sourceFacts: new Map([first, mirror].map(url => [url, { resolution: 2160, p2p: false }])),
+      continuity: {
+        minimumHeight: 1744, minimumFloor: 2160,
+        automatic: () => true, current: () => true, measured: () => {},
+        choose() { choices++; player.close(); },
+      },
+    });
+    const v = state.controls.at(-1).video;
+    Object.assign(v, { videoWidth: 3840, videoHeight: 1740 });
+    v.dispatchEvent(new Event("playing"));
+    assert.equal(choices, 0);
+    v.dispatchEvent(new Event("error"));
+    const backup = state.controls.at(-1).video;
+    assert.equal(backup.src, mirror);
+    Object.assign(backup, { videoWidth: 3840, videoHeight: 1724 });
+    backup.dispatchEvent(new Event("loadedmetadata"));
+    assert.equal(choices, 1);
+  } finally {
+    player.close();
+    delete window.setInterval;
+    delete window.clearInterval;
+  }
+});
+
+test("automatic episodes allow a small same-rung crop, never a lower class or a full-frame loss", async () => {
+  for (const [width, height, previous, floor, accepted] of [
+    [3840, 1740, 1744, 2160, true], [3836, 1728, 1744, 2160, true], [1920, 800, 804, 1080, true],
+    [3840, 1727, 1744, 2160, false], [1910, 1740, 1744, 2160, false], [1920, 792, 804, 1080, false],
+    [3840, 2159, 2160, 2160, false], [3840, 1740, 1744, 0, false], [1920, 1080, 1744, 2160, false],
+  ]) {
+    const measurements = [];
+    let choices = 0;
+    try {
+      await player.play("https://media.invalid/two.mp4", "Second", {
+        item: { type: "series", id: "show", resumeId: "two" },
+        continuity: {
+          minimumHeight: previous, minimumFloor: floor,
+          measured: (w, h) => measurements.push([w, h]), current: () => true, automatic: () => true,
+          choose() { choices++; player.close(); },
+        },
+      });
+      const v = state.controls.at(-1).video;
+      Object.assign(v, { videoWidth: width, videoHeight: height });
+      v.dispatchEvent(new Event("loadedmetadata"));
+      v.dispatchEvent(new Event("playing"));
+      assert.equal(choices, accepted ? 0 : 1, [width, height, previous, floor].join("/"));
+      assert.deepEqual(measurements, accepted ? [[width, height]] : []);
+    } finally { player.close(); }
+  }
+});
+
 for (const [width, height, floor, narrower] of [[1920, 800, 1080, 1280], [3840, 1600, 2160, 1920]]) {
   for (const path of ["next", "retry", "resize"]) {
     test(path + " rejects a lower decoded class at the same cropped height " + height, async () => {

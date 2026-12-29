@@ -124,10 +124,10 @@ import { fetchRatings, ratingsText, type Ratings } from "../lib/mdblist";
 import { resolveBackendTrailer, userTrailerLang } from "../lib/trailer";
 import { hashFor, navigate, parseRoute, replaceRoute, type Route } from "../lib/router";
 import { detailLinkOf, linkLanding, playFromWords, type DetailLink } from "./detailLink";
-import { admittedGroups, allowAutomaticPlayback, bingePick, coldPick, coldSource, reanchor, sourceAnchor,
+import { admittedGroups, allowAutomaticPlayback, bingePick, coldPick, coldSource, expiredEpisodeLink, reanchor, sourceAnchor,
   type ColdSource, type WatchedSource } from "../lib/bingePick";
 import { upNextCard, upNextSettings, type UpNext } from "../lib/upNext";
-import { watchOffline } from "../lib/networkUse";
+import { networkOffline, watchOffline } from "../lib/networkUse";
 import { preparedFresh } from "../lib/nextEpisodeTiming";
 import type { HopFacts } from "../lib/sourceStall";
 
@@ -4470,7 +4470,7 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
       selected: stream, groups: groupsAtPlay,
       current: () => current() && token === currentPlayToken() && owner.meta === meta && !!sameListing() &&
         ordinaryResume(owner) && releaseContext() === originalContext && automatic() && retry.permitsRetry() &&
-        !document.hidden && !networkUse().saving,
+        !document.hidden && !networkOffline(),
       refresh: async (base, signal, valid) => {
         const providers = addons.filter(addon => addon.transportUrl === base);
         if (providers.length !== 1 || !valid()) return [];
@@ -4702,7 +4702,8 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
       measured: (width, height) => {
         if (current() && token === currentPlayToken()) {
           startingResume = undefined;
-          watched = reanchor(identity, width, height, watched);
+          // Preserve the highest accepted baseline across small crops in a run.
+          watched = reanchor(identity, width, height, watched ?? minimum);
           if (english) english = { ...english, width: Math.max(english.width, width), height: Math.max(english.height, height) };
         }
       },
@@ -4783,9 +4784,11 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
       // Use the same row object before and after Detail transfers the prepared listing. A new
       // listing (even one with the same URL), profile, episode, audio or picture invalidates it.
       const { height, floor } = watched;
+      const address = new URL(url);
       const retained = () => state === owner && token === currentPlayToken() && !audioChanged && exact() &&
         owner.sourcesCurrent !== undefined && (!owner.labels || owner.labels.current()) &&
-        watched?.height === height && watched.floor === floor && allowAutomaticPlayback();
+        preparedFresh(ready.at, Date.now()) && !sourceExpired(address) && !!listed() && watched?.height === height &&
+        watched.floor === floor && allowAutomaticPlayback();
       const listed = () => {
         if (owner.openEpisode === next) return owner.groups;
         if (owner.openEpisode !== episode) return undefined;
@@ -4842,7 +4845,7 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
       if (outcome.kind === "failed") {
         english = undefined;
         if (!recovery) watched = null;
-      } else if (played && outcome.width && outcome.height) watched = reanchor(identity, outcome.width, outcome.height, watched);
+      } else if (played && outcome.width && outcome.height) watched = reanchor(identity, outcome.width, outcome.height, watched ?? minimum);
       if (owner && !kids && !liveProgramme && played && played.url === url && owner.groups === groupsAtPlay) {
         const result = outcome.kind === "played" ? "started" : outcome.code === 2 ? "network" :
           outcome.code === 3 ? "decode" : outcome.code === 4 ? "load" : null;
@@ -4921,16 +4924,26 @@ function sourceFactsOf(chain: readonly string[], byUrl: ReadonlyMap<string, Stre
 function prepareNextEpisode(owner: DetailState, next: Video, current: () => boolean, watched: () => WatchedSource | null): void {
   if (!allowAutomaticPlayback()) return;
   if (state !== owner || !owner.openEpisode || nextEpisode(owner.openEpisode) !== next) return;
-  const ready = owner.prepared;
-  if (ready?.episodeId === next.id && preparedFresh(ready.at, Date.now()) && ready.request.current()) return;
   if (owner.preparing?.episodeId === next.id && owner.preparing.request.current()) return;
+  const ready = owner.prepared;
+  let refind = false;
+  if (ready?.episodeId === next.id && preparedFresh(ready.at, Date.now()) && ready.request.current()) {
+    const prior = watched();
+    // Renew only when this installation's matching release expired and no
+    // equally suitable row remains. Other providers cannot trigger a lookup.
+    if (!prior || !ready.groups.some(group => prior.installedAt(group.transportUrl) &&
+        group.streams.some(row => row.behaviorHints?.bingeGroup === prior.release && expiredEpisodeLink(row))) ||
+        nextStream(ready.groups, prior, next)) return;
+    owner.prepared = null;
+    refind = true;
+  }
   const from = owner.openEpisode;
   let lookup: Promise<StreamGroup[] | null> | undefined;
   const active = (): boolean => state === owner && (!lookup || owner.preparing?.promise === lookup) && current() &&
     !!owner.sourcesCurrent?.() && (!owner.labels || owner.labels.current()) &&
     (owner.openEpisode === from || owner.openEpisode === next);
   owner.preparing?.request.cancel();
-  const request = findStreams(owner, owner.type, next.id, next, active, watched);
+  const request = findStreams(owner, owner.type, next.id, next, active, watched, refind);
   const offNetwork = watchOffline(() => {
     // An explicit Next may already have taken over this same lookup.
     if (owner.openEpisode === from && owner.preparing?.request === request) {

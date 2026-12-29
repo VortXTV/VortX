@@ -63,7 +63,7 @@ import {
 } from "./subtitleTiming";
 import { loadTiming, saveTiming, timingKey } from "./subtitleTimingStore";
 import { readSubtitleFile, type OwnSubtitleFile, type SubtitleFileInput, type SubtitleFileResult } from "./subtitleFile";
-import { END_HOLD_SECONDS, LOAD_GRACE_SECONDS, STALL_POLL_MS, decodedFloor, hopTargetIndex, observeStall, playingFloor, repeatedStalls, persistentBuffering, startStallClock, type HopFacts } from "./sourceStall";
+import { END_HOLD_SECONDS, LOAD_GRACE_SECONDS, STALL_POLL_MS, decodedFloor, hopTargetIndex, observeStall, playingFloor, repeatedStalls, persistentBuffering, startStallClock, widthClass, type HopFacts } from "./sourceStall";
 import { nearCredits, preparationDue } from "./nextEpisodeTiming";
 import { networkOffline } from "./networkUse";
 import { PreparedEpisodeVideo, type EpisodeVideoOffer } from "./preparedEpisodeVideo";
@@ -567,7 +567,12 @@ async function mountAndLoad(
       }
       guard.audioChanged(); // a manual play stays on the viewer's chosen track
     }
-    if (requiredHeight !== null && ((measured ? height < requiredHeight || floor < requiredFloor : playing) ||
+    // Allow small encoding crops across episodes in one proven width class. A
+    // full-frame source, a lower class or a same-file recovery gets no allowance.
+    const crop = !automaticRetry && requiredHeight !== null && guard.minimumHeight != null && start === undefined &&
+      opts.item?.type === "series" && requiredHeight < requiredFloor && widthClass(vid.videoWidth) === requiredFloor &&
+      height >= Math.floor(requiredFloor * 2 / 3) ? Math.min(16, Math.floor(requiredHeight / 100)) : 0;
+    if (requiredHeight !== null && ((measured ? height < requiredHeight - crop || floor < requiredFloor : playing) ||
       (playedHeight === null && !guard.automatic()))) {
       if (recoveredPosition !== undefined) refuseSwitch();
       else guard.choose();
@@ -1163,9 +1168,16 @@ async function mountAndLoad(
     let presented = false;
     vid.addEventListener("playing", () => { presented = true; }, { once: true });
     const allowed = () => !host.classList.contains("pl-mini") && episodeVideo === pending && episodeAdvance === "ready" && credited() && ownsPlay();
-    vid.addEventListener("timeupdate", () => {
-      if (presented && episodeVideo === pending && episodeAdvance === "ready") void pending.tick(vid, allowed, readNext);
-    });
+    const prepareVideo = () => {
+      if (!presented || episodeVideo !== pending || episodeAdvance !== "ready") return;
+      // Some browsers announce playback before they know the picture size. Only
+      // fill that missing evidence, without reporting a second source start.
+      if (guard && playedHeight === null && (vid.paused || vid.ended || vid.seeking || vid.error ||
+          !vid.videoWidth || !vid.videoHeight || !allowed() || !acceptPicture(true) || playedHeight === null)) return;
+      void pending.tick(vid, allowed, readNext);
+    };
+    vid.addEventListener("resize", prepareVideo);
+    vid.addEventListener("timeupdate", prepareVideo);
   }
   if (!protectedPlay) wireStallHop(host, vid, opts, ownsPlay, recovery);
   const trailer = opts.trailer && !opts.item && !opts.live && !protectedPlay;

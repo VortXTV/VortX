@@ -31,6 +31,15 @@ const watched = (width = 1920, height = 1080) => reanchor(proof(row("1080p")), w
 const pick = (groups, w = watched(), maxRes = 0, releases = EMPTY_RELEASES) =>
   bingePick(groups, w, maxRes, undefined, releases, "")?.name;
 
+test("an expired signed link cannot outrank an available matching episode", () => {
+  const fresh = row("A 1080p WEB-DL");
+  for (const suffix of ["?e=1", "?expires=1&exp=2160000000", "?X-Amz-Date=20190524T000000Z&X-Amz-Expires=30"]) {
+    const expired = row("A 2160p WEB-DL", { url: "https://media.invalid/second.mp4" + suffix });
+    assert.equal(pick([group("a", expired)]), undefined);
+    assert.equal(pick([group("a", expired, fresh)]), fresh.name);
+  }
+});
+
 test("the watched installation and release are checked before the highest score", () => {
   const groups = [
     group("b", row("B 2160p REMUX")),

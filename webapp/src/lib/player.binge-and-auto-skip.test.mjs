@@ -1958,6 +1958,76 @@ function clockTick(v, position) {
   v.dispatchEvent(new FakeEvent("timeupdate"));
 }
 
+for (const signal of ["resize", "timeupdate"]) {
+  test("a late " + signal + " arms the next video after the first playing callback has no dimensions", async () => {
+    const row = {};
+    createdVideos.length = 0;
+    const measured = [];
+    let asks = 0, starts = 0;
+    await player.play("https://media.test/one.mp4", "First", {
+      item: { ...secondItem, resumeId: "one" }, onNextEpisode: () => {},
+      continuity: {
+        current: () => true, automatic: () => true, minimumHeight: null, minimumFloor: null,
+        measured: (w, h) => measured.push([w, h]), choose: () => assert.fail("manual source lost"),
+      },
+      onSourceOutcome: () => starts++,
+      onPreloadNextEpisode: async () => {
+        asks++;
+        return measured.length ? { url: warmURL, row, episodeId: "two", retained: () => true, current: () => true } : null;
+      },
+    });
+    const v = video();
+    Object.assign(v, { videoWidth: 0, videoHeight: 0, buffered: { length: 1, start: () => 0, end: () => 1500 } });
+    v.dispatchEvent(new FakeEvent("playing"));
+    clockTick(v, 1140);
+    await waitOffer();
+    assert.equal(warmed(), undefined);
+    Object.assign(v, { videoWidth: 3840, videoHeight: 1744 });
+    v.dispatchEvent(new FakeEvent(signal));
+    await waitOffer();
+    assert.deepEqual(measured, [[3840, 1744]]);
+    assert.equal(asks, 1, "missing dimensions did not spend the media request");
+    const warm = warmed();
+    assert.ok(warm);
+    clockTick(v, 1141);
+    assert.equal(starts, 1, "one source start per play");
+    await player.play(warmURL, "Second", { item: secondItem, preloadedRow: row });
+    assert.equal(video(), warm);
+    assert.equal(warm.srcAssignments, 1);
+  });
+}
+
+test("the detached video can be renewed once after a long pause, even inside the credits", async () => {
+  let reads = 0;
+  const row = {};
+  const v = await warmPlay(async () => {
+    reads++;
+    if (reads === 1) return null;
+    return { url: warmURL, episodeId: "two", row, retained: () => true, current: () => true };
+  });
+  clockTick(v, 1140);
+  await waitOffer();
+  clockTick(v, 1400);
+  await waitOffer();
+  const original = warmed();
+  assert.ok(original);
+  v.pause();
+  fire(15 * 60_000);
+  assert.equal(original.src, undefined);
+  clockTick(v, 1401);
+  assert.equal(reads, 2, "a pause never opens a new file");
+  v.paused = false;
+  clockTick(v, 1402);
+  await waitOffer();
+  assert.equal(reads, 3);
+  assert.ok(warmed());
+  assert.notEqual(warmed(), original);
+  fire(15 * 60_000);
+  for (let i = 0; i < 10; i++) clockTick(v, 1403 + i);
+  await waitOffer();
+  assert.equal(reads, 3, "one renewal, not a loop");
+});
+
 test("the player opens one silent detached video and adopts that element without another src assignment", async () => {
   const row = {};
   let asks = 0;
