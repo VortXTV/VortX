@@ -2,29 +2,21 @@ import type { StreamGroup } from "./addon";
 import { canonicalJSONHashSync } from "./nativeProfileEvents";
 import { directPath } from "./sourceShortlist";
 import { cwSource } from "./store";
-import { linkAvailability, resolutionOf, sourceExpired, statedAudio } from "./streamRanking";
-import type { Stream } from "./types";
+import { linkAvailability, matchesFileQuery, resolutionOf, sourceExpired, statedAudio } from "./streamRanking";
+import type { Stream, Video } from "./types";
 
 // Compare freshly returned rows. Neither a configured add-on address nor a signed
 // playback URL is a reusable credential in Continue Watching.
 export { cwSource };
 
-function fileKey(base: string, row: Stream, at = Date.now()): string | undefined {
+function fileKey(base: string, row: Stream, episode: Video | null, at = Date.now()): string | undefined {
   if (row.infoHash !== undefined && (typeof row.infoHash !== "string" || /^0+$/.test(row.infoHash))) return;
   const path = directPath(row);
   if (!path || !row.url?.startsWith("https://") || row.url.includes("#") || /[\\\p{Cc}]/u.test(path)) return;
   const link = new URL(row.url);
   // An expired signature is no longer a second way to open this file.
-  if (sourceExpired(link, at)) return;
+  if (!matchesFileQuery(link, episode, "signed") || sourceExpired(link, at, episode)) return;
   if (/%(?:25|2f|5c|23|3f)/i.test(link.pathname) || /(?:^|\/)(?:redirect|resolve|proxy)(?:[./]|$)/i.test(path)) return;
-  const seen = new Set<string>();
-  for (const [key, value] of link.searchParams) {
-    const expiry = /^(?:e|expires?|exp|expiry)$/i.test(key);
-    const field = expiry ? "expiry" : key.toLowerCase();
-    if (seen.has(field) || (expiry ? !/^[1-9](?:\d{9}|\d{12})$/.test(value)
-      : !/^(?:sig|signature|token)$/i.test(key) || !/^[a-z0-9_-]{1,2048}={0,2}$/i.test(value))) return;
-    seen.add(field);
-  }
   const { filename, videoHash, videoSize, bingeGroup } = row.behaviorHints ?? {};
   if (videoSize !== undefined && (!Number.isSafeInteger(videoSize) || videoSize <= 0)) return;
   if (videoHash !== undefined && (typeof videoHash !== "string" || !/^(?!0+$)[a-f0-9]{16}$/i.test(videoHash))) return;
@@ -44,21 +36,21 @@ function fileKey(base: string, row: Stream, at = Date.now()): string | undefined
 }
 
 // Count against the original reply before a filter or a ranking choice hides a duplicate.
-export function playedFile(groups: StreamGroup[], row: Stream, at = Date.now()): string | undefined {
+export function playedFile(groups: StreamGroup[], row: Stream, episode: Video | null, at = Date.now()): string | undefined {
   const owners = groups.filter(group => group.streams.includes(row));
   if (owners.length !== 1 || owners[0].incompleteIdentity) return;
   const { transportUrl, streams } = owners[0];
-  const key = fileKey(transportUrl, row, at);
+  const key = fileKey(transportUrl, row, episode, at);
   if (!key || groups.filter(group => group.transportUrl === transportUrl).length !== 1 ||
       groups.flatMap(group => group.streams).filter(other => other.url === row.url).length !== 1 ||
-      streams.some(other => other !== row && fileKey(transportUrl, other, at) === key)) return;
+      streams.some(other => other !== row && fileKey(transportUrl, other, episode, at) === key)) return;
   return key;
 }
 
-export function preferredFile(groups: StreamGroup[], key: string, allowed: (row: Stream) => boolean) {
-  const matches = groups.flatMap(group => group.streams.filter(row => fileKey(group.transportUrl, row) === key));
+export function preferredFile(groups: StreamGroup[], key: string, episode: Video | null, allowed: (row: Stream) => boolean) {
+  const matches = groups.flatMap(group => group.streams.filter(row => fileKey(group.transportUrl, row, episode) === key));
   const row = matches[0];
-  return matches.length === 1 && allowed(row) && playedFile(groups, row) === key ? row : undefined;
+  return matches.length === 1 && allowed(row) && playedFile(groups, row, episode) === key ? row : undefined;
 }
 
 function canonicalAddress(address: string) {
@@ -73,18 +65,19 @@ function canonicalAddress(address: string) {
  *  failed URL and its replacement. Inspect the whole reply before applying filters. */
 export function directFileRecovery(input: {
   selected: Stream;
+  episode: Video | null;
   groups: StreamGroup[];
   current: () => boolean;
   refresh: (base: string, signal: AbortSignal, current: () => boolean) => Promise<StreamGroup[]>;
   allowed: (groups: StreamGroup[], row: Stream) => boolean;
   accept: (row: Stream, url: string) => void;
 }) {
-  const { selected, groups } = input;
+  const { selected, groups, episode } = input;
   const owner = groups.find(group => group.streams.includes(selected));
   if (!owner?.transportUrl || !selected.url || !resolutionOf(selected)) return;
   const base = owner.transportUrl;
   const started = Date.now();
-  const key = fileKey(base, selected, started);
+  const key = fileKey(base, selected, episode, started);
   if (!key) return;
   const original = new URL(selected.url);
   const address = canonicalAddress(selected.url);
@@ -96,19 +89,19 @@ export function directFileRecovery(input: {
     (!replacement || JSON.stringify(replacement.row) === replacement.receipt);
   return {
     current,
-    expired: () => sourceExpired(original),
+    expired: () => sourceExpired(original, Date.now(), episode),
     confirmed: (row: Stream) => replacement?.row === row && current() ? key : undefined,
     async next(floor: number, signal: AbortSignal, mounted: () => boolean) {
       const active = () => !signal.aborted && mounted() && current();
       if (requested || !active()) return null;
       requested = true;
       // Check uniqueness at the original press. The signed URL may since have expired.
-      if ((resolutionOf(selected) ?? 0) < floor || playedFile(groups, selected, started) !== key) return null;
+      if ((resolutionOf(selected) ?? 0) < floor || playedFile(groups, selected, episode, started) !== key) return null;
       const reply = await input.refresh(base, signal, active);
       if (!active() || reply.length !== 1 || reply[0].transportUrl !== base) return null;
       const fresh = [{ ...reply[0], streams: reply[0].streams.filter(row => row.url &&
         canonicalAddress(row.url) !== address) }];
-      const row = preferredFile(fresh, key, candidate => input.allowed(fresh, candidate));
+      const row = preferredFile(fresh, key, episode, candidate => input.allowed(fresh, candidate));
       if (!row?.url || !active()) return null;
       // A re-ordered signature must not disguise an address already attributed to a different file.
       const target = canonicalAddress(row.url);

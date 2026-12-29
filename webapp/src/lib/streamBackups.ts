@@ -46,14 +46,14 @@ function enough(groups: StreamGroup[], needed: number, episode: Video | null, wa
     const filtered = applyStreamFilters(groups, settings, sourcePreferences());
     const rows = filtered.map(({ transportUrl, addonName, streams }) => ({ base: transportUrl, addon: addonName, streams }));
     // A different installation, release, language or quality cannot stand in for the watched source.
-    const candidates = watched ? admittedGroups(rows, watched(), memory) : rows;
+    const candidates = watched ? admittedGroups(rows, watched(), memory, undefined, episode) : rows;
     const allowed = new Set(candidates.flatMap(group => group.streams));
     const paths = new Map<string, string | null>();
     for (const group of groups) for (const row of group.streams) {
       if (hasArchive(row) || !row.url) continue;
       const url = new URL(row.url);
       const path = decodeURIComponent(url.pathname), key = url.origin + path;
-      const height = resolutionOf(row), facts = continuityFacts(row);
+      const height = resolutionOf(row), facts = continuityFacts(row, episode, "incoming");
       const eligible = allowed.has(row) && height && height >= 720 &&
         (!settings.preferredQuality || height <= settings.preferredQuality) &&
         qualityLabel(row) !== "Other" && automaticQualityAllowed(row) && isWebReady(row) &&

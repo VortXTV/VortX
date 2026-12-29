@@ -336,6 +336,37 @@ test("the last episode has no next one to prepare", async () => {
   closeDetail();
 });
 
+test("episode query coordinates gate both the watched file and the next preload", async () => {
+  const failures = [];
+  for (const [outgoing, incoming, ok] of [
+    ["s=1&e=1", "season=1&e=2&expires=9999999999", true],
+    ["s=1&episode=1&e=1099999999", "s=1&episode=2&e=9999999999", true],
+    ["s=1&e=2", "season=1&episode=2", false],
+    ["season=1&episode=1", "season=1&episode=3", false],
+    ["s=1&e=1", "s=2&e=2", false],
+    ["s=1&e=1", "s=1&e=2&episode=2", false],
+    ["s=1&e=1", "s=1&e=2&expires=1099999999", false],
+    ["s=1&e=1", "s=1&episode=2&e=1099999999", false],
+  ]) {
+    const from = row("tt7:1:1", "A 1080p WEB-DL"), next = row("tt7:1:2", "A 1080p WEB-DL");
+    from.url += "?" + outgoing;
+    next.url += "?" + incoming;
+    const f = fixture(id => [addon("a", id.endsWith(":1") ? from : next)]);
+    try {
+      await watchEpisode(newHost(), 1);
+      firstFrame(f, 0, 1920, 1080);
+      const start = f.played[0].options;
+      start.onPrepareNextEpisode(); await flush();
+      const offer = await start.onPreloadNextEpisode();
+      if (offer?.url !== (ok ? next.url : undefined)) failures.push(["preload", outgoing, incoming]);
+      start.onNextEpisode(); await flush();
+      if (f.played[1]?.url !== (ok ? next.url : undefined)) failures.push(["play", outgoing, incoming]);
+      if (ok) assert.equal(f.calls("tt7:1:2"), 1);
+    } finally { closeDetail(); }
+  }
+  assert.deepEqual(failures, []);
+});
+
 test("moving on to a prepared episode plays it at once, with no second lookup", async () => {
   const f = fixture((id) => [addon("a", row(id, "A 1080p WEB-DL"))]);
   const host = newHost();
@@ -2664,7 +2695,14 @@ test("the cold episode matches only one signed file and one provider on each sid
 
 test("the EOF match uses the played identity after its deadline but never reuses or opens an expired link", async () => {
   const failures = [];
-  for (const [outgoing, incoming, ok] of [
+  for (const [outgoing, incoming, ok, invalidAnchor = false] of [
+    ["?s=1&e=1&expires=1099999999", "?s=1&e=2&exp=9999999999", true],
+    ["?season=01&episode=01", "?season=1&episode=2&e=9999999999", true],
+    ["?s=1&e=2", "?s=1&e=2", false, true],
+    ["?s=1&e=1", "?s=1&episode=3", false],
+    ["?season=1&episode=1", "?s=1&e=2&episode=2", false],
+    ["?s=1&e=1", "?s=1&e=2&exp=1099999999", false],
+    ["?s=1&e=1", "?s=1&e=2&location=wrong", false],
     ["?e=1099999999", "", true],
     ["?exp=1099999999&sig=old", "?expires=9999999999&sig=new", true],
     ["?expire=1099999999000", "?e=9999999999000", true],
@@ -2672,8 +2710,9 @@ test("the EOF match uses the played identity after its deadline but never reuses
     ["?expires=1099999999", "?exp=1099999999", false],
     ["?e=1099999999&exp=9999999999", "", false],
     ["?e=1099999999&location=wrong", "", false],
-    ["?e=0000000000", "", false],
-    ["?e=invalid", "", false],
+    // An invalid watched query now rules out both an anchor and an automatic refresh.
+    ["?e=0000000000", "", false, true],
+    ["?e=invalid", "", false, true],
   ]) {
     const from = episodeLink(1, "a", "first", "English"), next = episodeLink(2, "b", "second");
     from.url += outgoing;
@@ -2685,7 +2724,7 @@ test("the EOF match uses the played identity after its deadline but never reuses
       firstFrame(f, 0, 3840, 2160);
       start.onMainEnglish(from.url, { width: 3840, height: 2160, current: () => true });
       start.onNextEpisode("eof"); await flush();
-      assert.deepEqual(f.refreshes, ["tt7:1:2"]);
+      assert.deepEqual(f.refreshes, invalidAnchor ? [] : ["tt7:1:2"], outgoing + " into " + incoming);
       if (f.played[1]?.url !== (ok ? next.url : undefined)) failures.push([outgoing, incoming]);
       if (f.played[1]) assert.deepEqual(f.played[1].options.fallbacks, [next.url]);
     } finally { closeDetail(); }

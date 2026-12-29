@@ -1,7 +1,7 @@
 import type { Stream, Video } from "./types";
 import { networkOffline } from "./networkUse";
 import type { StreamGroup } from "./addon";
-import { automaticQualityAllowed, continuityFacts, englishDirectEvidence, linkAvailability, matchesDirectFile,
+import { automaticQualityAllowed, continuityFacts, englishDirectEvidence, linkAvailability, matchesDirectFile, matchesFileQuery,
   pickPreferred, releaseClassScore, resolutionOf, score, sourceExpired, type RankedGroup } from "./streamRanking";
 import { directPath } from "./sourceShortlist";
 import { isUsenetDirect, type ReleaseSnapshot } from "./usenetReleaseMemory";
@@ -78,7 +78,7 @@ export function admittedGroups(groups: readonly RankedGroup[], watched: WatchedS
   const streams = group.streams.filter(stream => {
     if (stream.behaviorHints?.bingeGroup !== watched.release || expiredEpisodeLink(stream) || releases.verdict(stream) === "dead") return false;
     if (retry ? !sameFile(retry, stream) : watched.sameMedia(stream)) return false;
-    const facts = continuityFacts(stream, episode);
+    const facts = continuityFacts(stream, episode, "incoming");
     return facts?.language === watched.language && facts.tier === watched.tier &&
       lines(resolutionOf(stream)) >= watched.floor;
   });
@@ -135,20 +135,10 @@ function uniqueFiles(groups: readonly StreamGroup[]) {
 
 // A direct file may carry a deadline and opaque signing material. Nothing in
 // the query may choose another resource, episode, language or destination.
-function signedMember(address: string, path: string, file: string, use: "played" | "incoming") {
+function signedMember(address: string, path: string, file: string, episode: Video) {
   const url = new URL(address);
   if (address.includes("#") || /%(?:25|2f|5c|23|3f)/i.test(url.pathname) || /[\\\p{Cc}]/u.test(path)) return false;
-  const fields = new Set<string>();
-  for (const [name, value] of url.searchParams) {
-    const expiry = /^(?:e|expires?|expiry|exp)$/i.test(name);
-    const field = expiry ? "expiry" : name.toLowerCase();
-    if (fields.has(field)) return false;
-    fields.add(field);
-    if (expiry) {
-      if (!/^[1-9](?:\d{9}|\d{12})$/.test(value)) return false;
-      if (use === "incoming" && Number(value) * (value.length === 10 ? 1000 : 1) <= Date.now()) return false;
-    } else if (!/^(?:sig|signature|token)$/i.test(name) || !/^[a-z0-9_-]{1,2048}={0,2}$/i.test(value)) return false;
-  }
+  if (!matchesFileQuery(url, episode, "signed")) return false;
   const parent = path.slice(0, path.lastIndexOf("/") + 1);
   if (/\.(?:mp4|m4v|webm|mkv|avi|mov|m3u8|mpd)\/|s[ ._-]*\d+[ ._-]*e[ ._-]*\d+|(?:^|[^a-z0-9])\d{1,2}x\d+/i.test(parent)) return false;
   const leaf = path.slice(parent.length);
@@ -185,7 +175,7 @@ function directMember(row: Stream, episode: Video, use: "played" | "incoming", s
   const path = directPath(row);
   if (!path || !/\.(?:mp4|m4v|webm)$/i.test(path) || /(?:^|\/)(?:redirect|resolve|proxy)(?:[./]|$)/i.test(path)) return;
   const file = hints.filename;
-  if (!file || /[\\/\r\n]/.test(file) || file.length > 512 || !signedMember(row.url, path, file, use)) return;
+  if (!file || /[\\/\r\n]/.test(file) || file.length > 512 || !signedMember(row.url, path, file, episode)) return;
   const provider = directProvider(row, file);
   if (!provider) return;
   const member = /^(.+?)[ ._-]s(\d{1,3})e(\d{1,4})(?=[ ._(])/i.exec(file);

@@ -1083,10 +1083,43 @@ function conflictingEpisode(text: string, episode: Video): boolean {
   return false;
 }
 
+const shortEpisode = (name: string, value: string) => /^e$/i.test(name) && /^\d{1,5}$/.test(value);
+const signedDeadline = /^[1-9](?:\d{9}|\d{12})$/;
+
+// Coordinates can only corroborate an independently selected episode. Fail closed
+// on partial pairs, repeated aliases and an E used as both an index and a deadline.
+export function matchesFileQuery(url: URL, episode: Video | null | undefined, policy: "ordinary" | "signed" = "ordinary"): boolean {
+  if (!url.search) return true;
+  let seenSeason = false, seenEpisode = false, seenE = false;
+  const fields = policy === "signed" ? new Set<string>() : undefined;
+  for (const [name, value] of url.searchParams) {
+    const key = name.toLowerCase();
+    if (key === "e") {
+      if (seenE || (!shortEpisode(key, value) && !signedDeadline.test(value))) return false;
+      seenE = true;
+    }
+    if (key === "s" || key === "season") {
+      if (seenSeason || !/^\d{1,4}$/.test(value) || +value !== episode?.season) return false;
+      seenSeason = true;
+    } else if (key === "episode" || shortEpisode(key, value)) {
+      if (seenEpisode || !/^\d{1,5}$/.test(value) || +value < 1 || +value !== episode?.episode) return false;
+      seenEpisode = true;
+    } else if (fields) {
+      const expiry = /^(?:e|expires?|expiry|exp)$/.test(key);
+      const field = expiry ? "expiry" : key;
+      if (fields.has(field) || (expiry ? !signedDeadline.test(value)
+        : !/^(?:sig|signature|token)$/.test(key) || !/^[a-z0-9_-]{1,2048}={0,2}$/i.test(value))) return false;
+      fields.add(field);
+    }
+  }
+  return seenSeason === seenEpisode;
+}
+
 /** A signed source may expire during a long pause or the optional cinema intro.
  * Check every declared deadline so a later one cannot conceal an earlier one. */
-export function sourceExpired(url: URL, now = Date.now()): boolean {
+export function sourceExpired(url: URL, now = Date.now(), episode?: Video | null): boolean {
   for (const [name, value] of url.searchParams) {
+    if (episode && shortEpisode(name, value) && matchesFileQuery(url, episode)) continue;
     if (/^(?:e|expires?|expiry|exp)$/i.test(name) && /^\d+$/.test(value)) {
       const expires = Number(value);
       if ((expires < 1e12 ? expires * 1000 : expires) <= now) return true;
@@ -1113,7 +1146,8 @@ export function matchesDirectFile(row: Stream, episode: Video | null, use: "play
   if ("archive" in row || !linkAvailability(row) || !isWebReady(row)) return false;
   try {
     const url = new URL(row.url!);
-    if (url.username || url.password || (use === "incoming" && sourceExpired(url))) return false;
+    if (url.username || url.password || !matchesFileQuery(url, episode) ||
+        (use === "incoming" && sourceExpired(url, Date.now(), episode))) return false;
     const members = [decodeURIComponent(url.pathname)];
     for (const [name, value] of url.searchParams) {
       if (/^(?:file(?:name)?|name|path)$/i.test(name)) members.push(value);
@@ -1164,8 +1198,9 @@ function exactAudioMember(stream: Stream, episode: Video, language: string, path
 
 /** Only unambiguous, instant rows can be considered for automatic playback. A cache
  *  marker on a raw torrent never turns it into a ready HTTP file. */
-export function continuityFacts(stream: Stream, episode?: Video | null): { language: string; tier: "direct" | "cached" } | null {
-  return continuityEvidence(stream, episode, false);
+export function continuityFacts(stream: Stream, episode?: Video | null,
+  use: "played" | "incoming" = "played"): { language: string; tier: "direct" | "cached" } | null {
+  return continuityEvidence(stream, episode, false, use);
 }
 
 // Only a genuinely absent declaration can use an observed track. Keep every veto
@@ -1176,7 +1211,7 @@ export function englishDirectEvidence(stream: Stream, episode: Video, path: stri
   const file = seriesPrefix && stream.behaviorHints?.filename?.toLowerCase();
   const audioText = (text: string) => file && seriesPrefix
     ? text.replaceAll(file, () => file.slice(seriesPrefix.length)) : text;
-  const facts = continuityEvidence(stream, episode, true, audioText);
+  const facts = continuityEvidence(stream, episode, true, "played", audioText);
   if (!facts || facts.tier !== "direct" || (facts.language && facts.language !== "en")) return null;
   const text = audioText(reportedText(stream, "\n") + "\n" + path.toLowerCase());
   const outsideName = [stream.title, stream.description, stream.behaviorHints?.filename, path].join("\n").toLowerCase();
@@ -1193,7 +1228,7 @@ export function englishDirectEvidence(stream: Stream, episode: Video, path: stri
 }
 
 function continuityEvidence(stream: Stream, episode: Video | null | undefined, allowAbsent: boolean,
-  audioText?: (text: string) => string) {
+  use: "played" | "incoming", audioText?: (text: string) => string) {
   if (hasArchive(stream)) return null;
   const text = qualityText(stream);
   const tier = instantTier(stream, text);
@@ -1211,11 +1246,17 @@ function continuityEvidence(stream: Stream, episode: Video | null | undefined, a
   // A second language outside the row parser's supported set is still a conflict.
   if (UNSUPPORTED_LANGUAGE.test(tags)) return null;
   const languages = audioLanguageCodes(tags);
+  let path = "";
+  if (stream.url && (episode || stream.url.includes("?"))) {
+    try {
+      const url = new URL(stream.url);
+      if (!matchesFileQuery(url, episode) || (use === "incoming" && sourceExpired(url, Date.now(), episode))) return null;
+      if (episode) path = decodeURIComponent(url.pathname);
+    } catch { return null; }
+  }
   if (episode) {
     const track = episodeAudio(stream);
     if (track === null || (track && languages.some(code => code !== track.language))) return null;
-    let path = "";
-    try { if (stream.url) path = decodeURIComponent(new URL(stream.url).pathname); } catch { return null; }
     if (track?.standalone && (!languages.length || EPISODE_LABEL.test(text))) {
       if (!exactAudioMember(stream, episode, track.language, path)) return null;
       if (!languages.length) languages.push(track.language);

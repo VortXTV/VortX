@@ -1024,7 +1024,7 @@ function watchPick(groups: RankedGroup[], snapshot: ReleaseSnapshot, resume = fa
   if (resume && owner && !owner.streamsLoading && owner.listingCurrent?.() && allowAutomaticPlayback()) {
     const key = resumeFile(owner);
     if (key) {
-      const matched = preferredFile(owner.groups, key, row => eligible.some(group => group.streams.includes(row)) &&
+      const matched = preferredFile(owner.groups, key, owner.openEpisode, row => eligible.some(group => group.streams.includes(row)) &&
         (!preferredQuality || (resolutionOf(row) ?? 0) <= preferredQuality) && resumeSource(row, owner.openEpisode, snapshot));
       if (matched) return matched;
     }
@@ -4383,7 +4383,7 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
   if (anchor && !isUsenetDirect(stream) && stream.infoHash && Number.isSafeInteger(stream.fileIdx)) {
     const memory = releases(), settings = getSettings();
     const installed = groupsAtPlay?.filter(group => anchor.installedAt(group.transportUrl));
-    const chainGroups = admittedGroups(continuityGroups(installed), anchor, memory, stream);
+    const chainGroups = admittedGroups(continuityGroups(installed), anchor, memory, stream, episode);
     for (const candidate of playbackFallbacks(chainGroups, settings.sourceOrder, memory, settings.preferKeywords)) {
       if (candidate.url && /^https?:\/\//i.test(candidate.url) && !byUrl.has(candidate.url) &&
           allowedForQueue(candidate) && !declaresProtection(candidate) && (!privatePlayback || privateSource(candidate)) &&
@@ -4433,7 +4433,7 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
         // This offered switch must not rely on a browser decoding a Dolby Digital alias.
         const label = [row.name, row.title, row.description, row.behaviorHints?.filename, row.url].join(" ");
         if (/(?<![a-z0-9])(?:e[ ._-]?)?ac[ ._-]?3(?![a-z])|(?<![a-z0-9])dd(?:p|\+)?(?![a-z])/i.test(label)) continue;
-        const facts = continuityFacts(row);
+        const facts = continuityFacts(row, episode, "incoming");
         if (facts?.language !== anchor.language || facts.tier !== anchor.tier ||
             (size && sizeForSort(row) >= size)) continue;
         best = row;
@@ -4493,7 +4493,7 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
   const directRecovery = directFile && owner && meta && groupsAtPlay && sourceFacts && episodeID &&
     meta.id === owner.id && meta.type === owner.type && !owner.liveChannel &&
     (meta.type === "movie" ? !episode : meta.type === "series" && episode) && retry?.permitsRetry() && automatic() ? directFileRecovery({
-      selected: stream, groups: groupsAtPlay,
+      selected: stream, groups: groupsAtPlay, episode: episode ?? null,
       current: () => current() && token === currentPlayToken() && owner.meta === meta && !!sameListing() &&
         ordinaryResume(owner) && releaseContext() === originalContext && automatic() && retry.permitsRetry() &&
         !document.hidden && !networkOffline(),
@@ -4845,7 +4845,7 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
       if (!row || row.url !== url || !current() || token !== currentPlayToken() || owner.meta !== meta ||
           owner.groups !== groupsAtPlay || !owner.listingCurrent?.() || !ordinaryResume(owner) ||
           !resumeSource(row, episode ?? null, releases())) return;
-      return directRecovery?.confirmed(row) ?? playedFile(groupsAtPlay, row);
+      return directRecovery?.confirmed(row) ?? playedFile(groupsAtPlay, row, episode ?? null);
     } : undefined,
     onSourceOutcome: privatePlayback ? undefined : (url, outcome) => {
       if (!current() || token !== currentPlayToken()) return;

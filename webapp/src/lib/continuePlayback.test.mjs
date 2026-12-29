@@ -193,6 +193,47 @@ test("direct renewal accepts a new signature for a named movie file without a re
   assert.equal(await refreshFile(options, 1080), f.streams[0].url);
 });
 
+test("episode query coordinates survive a signed route change and a single renewal", async t => {
+  const original = paired("old");
+  original.url += "&s=1&e=2&expires=9999999999";
+  const before = await rememberPlay(t, series, original);
+  assert.equal(before.plays[0].options.directRecovery.expired(), false);
+  const f = await setup(t, series, undefined, false, null, null, before.local);
+  const recent = paired("now", "second");
+  recent.url += "&season=01&episode=02&e=9999999999";
+  f.streams = [better, recent];
+  await f.click();
+  assert.equal(f.plays[0]?.url, recent.url);
+  assert.equal(f.plays[0].options.startSeconds, 43);
+  const fresh = paired("new", "third");
+  fresh.url += "&season=1&e=2&exp=9999999999";
+  f.streams = [fresh];
+  const { options } = f.plays[0];
+  assert.equal(options.directRecovery.expired(), false);
+  assert.equal(await refreshFile(options), fresh.url);
+  assert.equal(await refreshFile(options), null);
+});
+
+test("episode query conflicts never authorize an ordinary CW press or a movie", async t => {
+  const f = await setup(t, series);
+  f.streams = ["season=1&episode=3", "s=2&e=2", "season=1&s=1&episode=2", "s=1&episode=2&Episode=2",
+    "season=1", "episode=2", "s=1&e=2&E=2", "e=2", "season=1&e=2&exp=1099999999"]
+    .map((query, i) => paired("current" + i + "&" + query));
+  await f.click();
+  assert.deepEqual(f.plays, []);
+  const g = await setup(t, movie);
+  g.streams = [{ ...media, url: media.url + "?season=1&episode=2" }];
+  await g.click();
+  assert.deepEqual(g.plays, []);
+});
+
+test("episode query mismatch or repeated coordinates cannot renew a previously confirmed file", async t => {
+  const f = await rememberPlay(t, series, paired("old"));
+  f.streams = ["s=1&e=2&episode=2", "season=1&episode=3", "s=1&e=2&e=9999999999",
+    "season=1&e=2&expires=1099999999"].map((query, i) => paired("new" + i + "&" + query));
+  assert.equal(await refreshFile(f.plays[0].options), null);
+});
+
 test("direct renewal still recognises a signed file that expired during a pause", async t => {
   const mounted = paired("present");
   mounted.url += "&expires=" + (Date.now() + 60_000);

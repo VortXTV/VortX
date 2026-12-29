@@ -3013,13 +3013,15 @@ test("live titles and marked live episodes keep the original full fan-out", asyn
   assert.deepEqual(streamHosts(),["alpha","bravo","charlie"]);
 });
 
-for (const mode of ["matching","wrong episode","provider change","no measurement","conflicting labels"]) {
+for (const mode of ["matching","matching query","wrong query","wrong episode","provider change","no measurement","conflicting labels"]) {
   test("prepared Next respects the watched episode and backup threshold on "+mode, async () => {
     useBackups(1);
     globalThis.episodePlays=[];
     streamReply=(id,path)=>{
       const next = path.endsWith(":2.json");
       const row=direct(id,next?2:1);
+      if (next && mode==="matching query") row.url+="?s=1&e=2&exp=9999999999";
+      if (next && mode==="wrong query") row.url+="?season=1&episode=3";
       if (next && mode==="wrong episode") row.behaviorHints.filename="Series.S01E03.mp4";
       if (next && mode==="conflicting labels") row.title="Series.S01E03";
       if (next && mode==="provider change") row.behaviorHints.bingeGroup="other";
@@ -3033,13 +3035,14 @@ for (const mode of ["matching","wrong episode","provider change","no measurement
     if (mode!=="no measurement") play.continuity.measured(1920,1080);
     requests.length=0;
     play.onPrepareNextEpisode();await tick();await tick();
-    const expected=mode==="matching"?["alpha","charlie"]:["alpha","charlie","bravo"];
+    const matches=mode==="matching" || mode==="matching query";
+    const expected=matches?["alpha","charlie"]:["alpha","charlie","bravo"];
     assert.deepEqual(streamHosts(),expected);
     play.onNextEpisode();await tick();await tick();
-    const relisted = ["provider change", "wrong episode", "conflicting labels"].includes(mode);
+    const relisted = ["provider change", "wrong episode", "wrong query", "conflicting labels"].includes(mode);
     assert.deepEqual(streamHosts(), relisted ? [...expected, ...expected] : expected);
     if (relisted) assert.equal(episodePlays.length, 1, "re-finding cannot relax the episode or release requirements");
-    if (mode==="matching") {
+    if (matches) {
       assert.equal(episodePlays[1]?.item.resumeId,"tt123:1:2");
       assert.ok(allBackups());
     }
