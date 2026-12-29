@@ -186,7 +186,7 @@ internal fun mapMedia3Tracks(tracks: Tracks, serverFile: Boolean): MappedTracks 
 /// negotiates Atmos/E-AC3-JOC/TrueHD passthrough against the device's AudioCapabilities. That is exactly
 /// why the router sends DV/Atmos here.
 @UnstableApi
-class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, DownloadCaptionRenderer, StreamSubtitleRenderer, CaptionReadingSource, SceneOutput, PlaybackMeterSource, PictureRenderer {
+class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, DownloadCaptionRenderer, StreamSubtitleRenderer, CaptionReadingSource, SceneOutput, PlaybackMeterSource, PictureRenderer, TvDisplayLoadOwner {
 
     private val appContext = context.applicationContext
 
@@ -975,6 +975,7 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
             priorPresentation != PlaybackStartupEvidence.UNAVAILABLE) PlaybackStartupEvidence.SAME_MEDIA_REMOUNT
             else PlaybackStartupEvidence.AWAITING
         val revision = seekReceipt.reset()
+        displayGeneration = media3DisplayGeneration(displayGeneration, revision, lastPlayable, playable, remountPositionMs)
         _state.value = freshPlayerStateForLoad().copy(isPaused = !playWhenReady, startupEvidence = presentation,
             seekLoad = revision, seekRevision = revision)
         lastPlayable = playable
@@ -1369,6 +1370,12 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
     // appended. App-drawn files (add-on, community, own) never take that path: they go to the overlay, whose
     // clock carries the subtitle delay (Media3 itself has no live sub-delay knob).
     private var lastPlayable: Playable? = null
+    private var displayGeneration = 0L
+
+    override fun displayMediaGeneration(): Long? = displayGeneration.takeIf {
+        !subtitleReleased && Looper.myLooper() === player.applicationLooper && canControlPlayback() &&
+            embeddedReferenceLoad != null && player.currentMediaItem?.localConfiguration?.tag === embeddedReferenceLoad
+    }
 
     // The hosted PlayerView, kept so [applySubtitleStyle] can restyle its SubtitleView after creation.
     private var playerView: PlayerView? = null
@@ -2381,6 +2388,21 @@ internal fun media3RequestHeaderPlan(
     videoHeaders = playable.headers,
     subtitleHeaders = subtitles.map { it.headers },
 )
+
+/** A new play always starts a new generation. Only explicit same-video remounts retain the TV hold. */
+internal fun media3DisplayGeneration(
+    previousGeneration: Long,
+    revision: Long,
+    previous: Playable?,
+    next: Playable,
+    remountPositionMs: Long?,
+): Long {
+    if (remountPositionMs == null || previous == null) return revision
+    if (previous === next) return previousGeneration
+    if (previous.mountIdentity !== next.mountIdentity || previous.playbackLease !== next.playbackLease) return revision
+    return if (previous.copy(externalSubtitles = next.externalSubtitles,
+            externalSubtitleTracks = next.externalSubtitleTracks) == next) previousGeneration else revision
+}
 
 internal fun normalizedExternalSubtitles(playable: Playable): List<com.vortx.android.model.ExternalSubtitle> =
     playable.externalSubtitleTracks.ifEmpty {

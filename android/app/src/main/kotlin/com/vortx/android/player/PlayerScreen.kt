@@ -1171,11 +1171,12 @@ fun PlayerScreen(
         val activity = hostActivity
         val controller = if (activity != null && MatchFrameRateSetting.isEnabled(context)) {
             val afr = if (isTvPlayer && !currentPlayable.isLive) {
-                val load = engine.state.value.seekLoad
+                val displayLoad = engine.displayLoad()
                 AfrController(activity, playbackIntent) {
                     engineHolder.get() === engine && playbackIntent.isBound(engine) &&
-                        engine.state.value.seekLoad == load && sourceSwitchState.sessionKey == playbackSessionKey &&
-                        !playerExitRequested && originalPlaybackOwner?.isActive == true
+                        displayLoad != null && engine.displayLoad() == displayLoad &&
+                        sourceSwitchState.sessionKey == playbackSessionKey && !playerExitRequested &&
+                        originalPlaybackOwner?.isActive == true
                 }
             } else AfrController(activity)
             afr.also { it.start(engine) }

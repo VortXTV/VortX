@@ -42,6 +42,14 @@ object MatchFrameRateSetting {
     }
 }
 
+/** Some engines remount the current video when adding a subtitle or changing its output route. */
+internal interface TvDisplayLoadOwner {
+    fun displayMediaGeneration(): Long?
+}
+
+internal fun PlayerEngine.displayLoad(): Long? =
+    if (this is TvDisplayLoadOwner) displayMediaGeneration() else state.value.seekLoad
+
 /** A preferred mode is only a request. Hold the clock once this TV reports the requested mode. */
 internal class TvDisplaySwitch(
     private val intent: PlaybackIntentController,
@@ -49,12 +57,12 @@ internal class TvDisplaySwitch(
     private val displayId: Int,
     private val targetModeId: Int,
 ) {
-    private val load = engine.state.value.seekLoad
+    private val load = engine.displayLoad()
     private var confirmed = false
     private var finished = false
 
     private fun validLoad() = engine.state.value.run {
-        seekLoad == load && !hasError && !hasEnded && engineFallbackReason == null
+        load != null && engine.displayLoad() == load && !hasError && !hasEnded && engineFallbackReason == null
     }
 
     fun observe(display: Int, mode: Int): Boolean {

@@ -75,6 +75,66 @@ class PlaybackIntentControllerTest {
         assertEquals(listOf("play"), decoder.actions)
     }
 
+    @Test fun subtitleAndConversionRemountsDuringDisplayHoldFollowCurrentViewerIntent() {
+        for (action in listOf("add subtitle", "convert", "convert then recover", "pause", "background")) {
+            val subject = PlaybackIntentController()
+            val file = com.vortx.android.model.Playable("https://media.example/video", "Episode", mountIdentity = Any())
+            val decoder = RemountingEngine(file)
+            subject.bind(decoder)
+            val switch = TvDisplaySwitch(subject, decoder, 2, 5)
+            val original = decoder.displayLoad()
+            assertTrue(switch.observe(2, 5))
+            if (action == "pause") subject.userPause()
+            if (action == "background") subject.setBlocked(PlaybackBlocker.BACKGROUND, true)
+            val revised = if (action.startsWith("convert")) file
+                else withAdditionalExternalSubtitle(file, "https://media.example/subtitle.srt")
+            decoder.mount(revised, remount = true)
+            if (action == "convert then recover") decoder.mount(file, remount = true)
+            assertEquals(action, original, decoder.displayLoad())
+            assertTrue(decoder.state.value.isPaused)
+            assertFalse(subject.snapshot().shouldPlay)
+            switch.finish(resume = true)
+            val plays = if (action == "pause" || action == "background") 1 else 2
+            assertEquals(action, plays, decoder.actions.count { it == "play" })
+            assertEquals(null, decoder.requested)
+            assertEquals(13_217L, decoder.state.value.positionMs)
+        }
+    }
+
+    @Test fun freshMedia3LoadsDoNotInheritDisplayHoldsEvenWhenTheUrlMatches() {
+        val file = com.vortx.android.model.Playable("https://media.example/video", "Episode", mountIdentity = Any())
+        for ((next, remount) in listOf(file to false, file.copy(mountIdentity = Any()) to true,
+            file.copy(url = "https://media.example/other") to true,
+            file.copy(watchPartyVideoId = "different-episode") to true,
+            file.copy(playbackLease = AutoCloseable { }) to true)) {
+            val subject = PlaybackIntentController()
+            val decoder = RemountingEngine(file)
+            subject.bind(decoder)
+            val switch = TvDisplaySwitch(subject, decoder, 2, 5)
+            val original = decoder.displayLoad()
+            assertTrue(switch.observe(2, 5))
+            decoder.mount(next, remount)
+            assertFalse(original == decoder.displayLoad())
+            switch.finish(resume = true)
+            assertEquals(listOf("play", "pause"), decoder.actions)
+            assertTrue(subject.snapshot().shouldPlay)
+        }
+    }
+
+    private class RemountingEngine(private var file: com.vortx.android.model.Playable) :
+        RecordingEngine(), TvDisplayLoadOwner {
+        private var generation = 1L
+        init { state.value = PlayerState(seekLoad = generation, positionMs = 13_217L) }
+        override fun displayMediaGeneration() = generation
+
+        fun mount(next: com.vortx.android.model.Playable, remount: Boolean) {
+            val revision = state.value.seekLoad + 1L
+            generation = media3DisplayGeneration(generation, revision, file, next, state.value.positionMs.takeIf { remount })
+            file = next
+            state.value = state.value.copy(seekLoad = revision, isPaused = true)
+        }
+    }
+
     @Test fun retiringAFileCancelsDisplayWorkWithoutTouchingItsSuccessor() {
         val subject = PlaybackIntentController()
         val original = RecordingEngine()
@@ -564,7 +624,7 @@ class PlaybackIntentControllerTest {
         assertEquals(0L, engine.requested)
     }
 
-    private class RecordingEngine : PlayerEngine {
+    private open class RecordingEngine : PlayerEngine {
         override val state = MutableStateFlow(PlayerState())
         val actions = mutableListOf<String>()
         override fun load(playable: com.vortx.android.model.Playable) { actions += "load" }
