@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Selected actual adapter proof only. No media/network/app/device launch or native mpv calls.
-# DIFFERENT gates: Swift5/app-default-concurrency actual lifecycle; strict6 NEW scheduling.
+# Swift 5 app-default lifecycle and Swift 6 strict scheduling both use the actual native retirement path.
 set -euo pipefail
 repo_root="$(cd "$(dirname "$0")/.." && pwd -P)"
 cd "$repo_root"
@@ -194,9 +194,9 @@ for baseline in legacy5 strict6-scheduling; do
   runtime_status=0
   run_case "$baseline" || runtime_status=$?
   if [[ "$baseline" == "legacy5" ]]; then
-    expected_pass='PASS: 42 project-Swift5 actual lifecycle adapter assertions; NOT full strict-Swift6/native/thread/device proof'
+    expected_pass='PASS: 50 project-Swift5 actual lifecycle adapter assertions; NOT full strict-Swift6/native/thread/device proof'
   else
-    expected_pass='PASS: 18 strict-Swift6 NEW scheduling adapter assertions; production teardown/native/thread/device EXCLUDED'
+    expected_pass='PASS: 41 strict-Swift6 scheduling and retirement adapter assertions; native/thread/device EXCLUDED'
   fi
   if [[ "$runtime_status" -ne 0 ]] ||
       ! normal_exit_receipt "$run_dir/$baseline.runtime.supervisor.json" 0 ||
@@ -241,8 +241,8 @@ while IFS=$'\t' read -r mutation source_name expected_assertion; do
     fail_suite "$runtime_status"
   fi
 done < "$run_dir/mutants.tsv"
-if [[ "$mutant_count" -ne 5 ]]; then
-  echo "Expected five activated mutants, observed $mutant_count; no complete suite claim." >&2
+if [[ "$mutant_count" -ne 7 ]]; then
+  echo "Expected seven activated mutants, observed $mutant_count; no complete suite claim." >&2
   fail_suite
 fi
 stop_if_interrupted
@@ -252,5 +252,5 @@ shasum -a 256 "$run_dir/manifest.json" "$run_dir/results.tsv" \
   "$run_dir/legacy5" "$run_dir/strict6-scheduling" \
   "$run_dir/"*.supervisor.json > "$run_dir/final-receipt.sha256"
 stop_if_interrupted
-echo "PASS: two distinct current-source proof lanes and five activated runtime mutants."
-echo "Full strict6 teardown, whole Apple target, native/thread/device behavior remain separate OPEN gates."
+echo "PASS: two distinct current-source proof lanes and seven activated runtime mutants."
+echo "Full controller, whole Apple target and native/thread/device behavior remain separate OPEN gates."
