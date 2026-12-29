@@ -87,6 +87,39 @@ enum VortxMetaLoadingProjectionTests {
             expect(try! denied.decode(CoreMetaDetails.self).appleCWResumeMeta(for: "title") == nil,
                    "retain exact preferred title, request and settlement fences when resuming")
         }
+        // The foreground queue press needs a verified episode, never a full-series completion proof.
+        func press(_ rows: [VortxJSON], anchor: String = "episode-two") -> [CoreVideo] {
+            let frame = try! projection(rows, episode: "episode-two").decode(CoreMetaDetails.self)
+            return frame.appleCWPlayEpisodes(for: "title", anchor: anchor)
+        }
+        let shell = replacing(ready, "content", replacing(metadata, "videos", .array([])))
+        let delayed = projection([row("addon-a", ready), row("addon-b", loading)], episode: "episode-two")
+        let current = try! delayed.decode(CoreMetaDetails.self)
+        expect(current.appleCWTerminalFullMeta(for: "title") == nil
+            && current.appleCWPlayEpisodes(for: "title", anchor: "episode-two").first?.id == "episode-two",
+            "a slower lower-priority provider cannot block a confirmed episode or authorise completion")
+        expect(resume.appleCWPlayEpisodes(for: "title", anchor: "episode-two").count == 1,
+               "a secondary alias without embedded streams cannot veto an exact Up Next inventory")
+        expect(press([row("addon-a", shell), row("addon-b", ready)]).first?.id == "episode-two",
+               "an empty title-only card may use one unambiguous exact listing for this press")
+        expect(press([row("addon-a", shell), row("addon-b", ready)], anchor: "episode-three").isEmpty,
+               "the donor must include the exact history episode")
+        expect(press([row("addon-a", loading), row("addon-b", ready)]).isEmpty,
+               "never skip a pending higher-ranked response")
+        expect(press([row("addon-a", alias), row("addon-b", ready)]).isEmpty,
+               "a mismatched preferred title cannot borrow the listing")
+        expect(press([row("addon-a", shell), row("addon-b", alias)]).isEmpty,
+               "a different title cannot fill the preferred shell")
+        expect(try! conflict.decode(CoreMetaDetails.self).appleCWPlayEpisodes(for: "title", anchor: "episode-two").isEmpty,
+               "a conflicting row is not allowed to supply embedded streams")
+        expect(displayed.appleCWPlayEpisodes(for: "title", anchor: "episode-two").isEmpty,
+               "never borrow retained display metadata for navigation")
+        let variant = replacing(ready, "content", replacing(metadata, "videos", .array([.object([
+            "id": .string("episode-two"), "season": .integer(3), "episode": .integer(4)])])))
+        expect(press([row("addon-a", shell), row("addon-b", ready), row("addon-c", variant)]).isEmpty,
+               "competing supplemental timelines cannot agree by id alone")
+        expect(press([row("addon-a", ready), row("addon-b", variant)], anchor: "episode-three").isEmpty,
+               "never replace a nonempty preferred inventory with an alternate series")
         let freshProjection = replacing(initial, "metaItems", .array([row("addon-a", fresh), row("addon-b", error)]))
         let refreshed = try! carry(freshProjection).decode(CoreMetaDetails.self)
         expect(refreshed.meta?.name == "Changed title" && refreshed.appleCWTerminalFullMeta(for: "title")?.name == "Changed title"

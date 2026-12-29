@@ -1500,6 +1500,55 @@ struct CoreMetaDetails: Decodable, Sendable {
         return item
     }
 
+    /// A press can use the current preferred listing before unrelated lower-ranked
+    /// metadata settles. This is a navigation decision only, never a completion proof.
+    func appleCWPlayEpisodes(for requestedID: String, anchor: String) -> [CoreVideo] {
+        guard !anchor.isEmpty, let preferred = advisoryMetadata, preferred.type == "series",
+              preferred.id.utf8.elementsEqual(requestedID.utf8), let path = selected?.metaPath else { return [] }
+        let primary = preferred.videos ?? []
+        let disabled = ProfileStore.activeDisabledAddons()
+        let order = ProfileStore.activeAddonOrder(accountOrder: VortXSyncManager.appliedAddonOrder)
+        let ranked = ProfileAddonPreferencesPolicy.sorted(metaItems, order: order, key: { $0.request.base })
+        var reachedPreferred = false
+        var supplemental: [CoreVideo]?
+        for entry in ranked {
+            guard entry.request.path == path else { return [] }
+            let base = entry.request.base
+            if !disabled.isEmpty && disabled.contains(ProfileAddonPreferencesPolicy.identity(base)) { continue }
+            guard case let .ready(item)? = entry.content else {
+                if case .err? = entry.content { continue }
+                // A pending higher-ranked response can still change the selected title.
+                guard reachedPreferred, !primary.isEmpty,
+                      metaStreams?.contains(where: { $0.request.base == base }) != true else { return [] }
+                continue
+            }
+            if item.type != "series" || !item.id.utf8.elementsEqual(requestedID.utf8) || item.indicatesLive {
+                guard reachedPreferred, metaStreams?.contains(where: { $0.request.base == base }) != true else { return [] }
+                continue
+            }
+            if !reachedPreferred {
+                reachedPreferred = true
+                continue
+            }
+            // Only an empty shell may borrow an exact, independently consistent
+            // inventory. Do not inherit title artwork, embedded streams or text.
+            guard primary.isEmpty, let rows = item.videos, !rows.isEmpty else { continue }
+            guard Self.agreeOnYear(preferred.releaseInfo, item.releaseInfo),
+                  Self.consistentEpisodes(rows, title: requestedID, preferred: preferred, donor: item),
+                  rows.allSatisfy({ !$0.indicatesLive && $0.labelScope.allows(requestedID)
+                      && $0.releaseScope.allows(requestedID) && $0.advisoryScope.allows(requestedID) }) else { return [] }
+            let candidates = rows.orderedBySeasonEpisode.map {
+                $0.preview(showTitle: false, showOverview: false, showArtwork: false)
+            }
+            if let supplemental, !supplemental.elementsEqual(candidates, by: {
+                $0.id == $1.id && $0.season == $1.season && $0.episode == $1.episode && $0.released == $1.released
+            }) { return [] }
+            supplemental = candidates
+        }
+        let episodes = primary.isEmpty ? supplemental ?? [] : primary
+        return reachedPreferred && episodes.contains(where: { $0.id.utf8.elementsEqual(anchor.utf8) }) ? episodes : []
+    }
+
     /// A terminal exact-title meta response for Apple refreshes. General `metaResolution` is intentionally
     /// broader: it becomes `.ready` when ANY provider is ready. This seam waits for every provider entry to
     /// be terminal (`Ready` or `Err`), requires at least one ready item for the exact selected title, rejects

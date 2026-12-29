@@ -130,8 +130,7 @@ struct CWManualSourcePage: View {
     private func accept(_ details: CoreMetaDetails?) {
         guard resolved == nil, !retired, request.isCurrent, let details,
               let target = request.card.target(in: details, core: core), let episode = target.episode,
-              let meta = details.advisoryMetadata else { return }
-        let videos = details.appleCWLaunchEpisodes(for: request.card.id)
+              let (meta, videos) = request.card.playbackContext(in: details) else { return }
         guard let video = videos.first(where: {
             $0.id == episode.id && $0.season == episode.season && $0.episode == episode.episode
         }), request.isCurrent else { return }

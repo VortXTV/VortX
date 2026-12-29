@@ -1462,9 +1462,11 @@ struct CoreContinueWatchingRow: View {
             guard current() else { return }
             VXProbe.log("cw-resume", "finding sources")
             guard let launch = await AppleCWSourceResolver.resolve(card, core: core, stillCurrent: current) else {
-                if current() {
-                    VXProbe.log("cw-resume", "no current source, opening details")
-                    openDetails(item)
+                if current(), let intent, let owner = intent.context.nativeTarget {
+                    let fallback = CWManualSourceRequest(card: card, title: item.name, owner: owner, intent: intent)
+                    guard fallback.isCurrent else { return }
+                    VXProbe.log("cw-resume", "no safe automatic match, offering sources")
+                    manualSource = fallback
                 }
                 return
             }

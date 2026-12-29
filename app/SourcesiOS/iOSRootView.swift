@@ -3051,8 +3051,8 @@ struct iOSHomeView: View {
             if let target = cwDetailTarget(for: item, provenance: provenance) { path.append(target) }
             return
         }
-        // Computing the resume offset may await the account, so resolve the direct-resume launch in a
-        // Task; fall back to opening detail when no remembered link fits.
+        // The offset may require the account. Revalidate the card before offering
+        // its exact sources when automatic selection cannot resume it.
         let requestID = UUID()
         continueWatchingRequestID = requestID
         let start = iOSContinueWatchingStart(for: item, profiles: profiles)
@@ -3101,6 +3101,10 @@ struct iOSHomeView: View {
                 } else {
                     resumeHoardTask = nil
                 }
+            } else if provenance.source == .local, let owner = provenance.intent.context.nativeTarget {
+                let fallback = CWManualSourceRequest(card: item.resumeCard, title: item.name,
+                                                     owner: owner, intent: provenance.intent)
+                if fallback.isCurrent { path.append(fallback) }
             } else if let target = cwDetailTarget(for: item, provenance: provenance) {
                 path.append(target)
             }
@@ -3986,7 +3990,8 @@ struct iOSLibraryView: View {
             if let launch {
                 downloadPlayer = launch
             } else {
-                path.append(iOSLibraryCWDetailTarget(item, owner: owner))
+                let fallback = CWManualSourceRequest(card: item.resumeCard, title: item.name, owner: owner, intent: nil)
+                if fallback.isCurrent { path.append(fallback) }
             }
         }
         #else

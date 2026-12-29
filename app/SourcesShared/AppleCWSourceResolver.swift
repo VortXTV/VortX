@@ -191,18 +191,25 @@ extension AppleCWCard {
     }
 
     @MainActor
-    fileprivate func playbackMeta(in details: CoreMetaDetails) -> CoreMetaItem? {
-        if type == "series", !upNext, let seconds, seconds > 0, videoID?.isEmpty == false {
-            return details.appleCWResumeMeta(for: id)
+    func playbackContext(in details: CoreMetaDetails) -> (meta: CoreMetaItem, videos: [CoreVideo])? {
+        if type == "series" {
+            guard let anchor = videoID, !anchor.isEmpty else { return nil }
+            if !upNext, let seconds, seconds > 0, let meta = details.appleCWResumeMeta(for: id),
+               let videos = meta.videos, videos.contains(where: { $0.id.utf8.elementsEqual(anchor.utf8) }) {
+                return (meta, videos)
+            }
+            let videos = details.appleCWPlayEpisodes(for: id, anchor: anchor)
+            guard !videos.isEmpty, let meta = details.advisoryMetadata else { return nil }
+            return (meta, videos)
         }
         guard details.appleCWTerminalFullMeta(for: id) != nil,
               let meta = details.advisoryMetadata, meta.id == id, meta.type == type else { return nil }
-        return meta
+        return (meta, [])
     }
 
     @MainActor
     func target(in details: CoreMetaDetails, core: CoreBridge) -> Target? {
-        guard let meta = playbackMeta(in: details) else { return nil }
+        guard let (meta, videos) = playbackContext(in: details) else { return nil }
         guard type == "series" else {
             let videos = meta.videos ?? []
             guard videos.count <= 1, videos.allSatisfy({
@@ -210,7 +217,6 @@ extension AppleCWCard {
             }) else { return nil }
             return target(in: [])
         }
-        let videos = details.appleCWLaunchEpisodes(for: id)
         guard let inventory = EpisodePlaybackIdentity.appleCWSeriesInventory(from: videos, authority: .launch) else { return nil }
         let unavailable = Set(videos.lazy.filter {
             !$0.labelScope.allows(id) || !ReleaseAgenda.episodeHasAired($0.released)
@@ -279,7 +285,7 @@ enum AppleCWSourceResolver {
             // Do not guess E+1 from an identifier or request sources for the completed episode.
             guard let preview = core.beginCWSourceLookup(type: card.type, id: card.id, videoID: nil),
                   await core.awaitCWPublication(deadline: deadline, isCurrent: { preview() && stillCurrent() && admitted() },
-                      ready: { core.metaDetails.flatMap { card.playbackMeta(in: $0) } != nil }),
+                      ready: { core.metaDetails.flatMap { card.playbackContext(in: $0) } != nil }),
                   preview(), let details = core.metaDetails, details.selected?.streamPath == nil,
                   let exact = card.target(in: details, core: core) else {
                 VXProbe.log("cw-resume", "series metadata did not confirm episode")
@@ -301,8 +307,8 @@ enum AppleCWSourceResolver {
         }
         guard await core.awaitCWPublication(deadline: .now + .seconds(10),
                   isCurrent: { owns() && stillCurrent() && admitted() },
-                  ready: { core.metaDetails.flatMap { card.playbackMeta(in: $0) } != nil }),
-              owns(), exactFrame(), let details = core.metaDetails, let title = card.playbackMeta(in: details) else {
+                  ready: { core.metaDetails.flatMap { card.playbackContext(in: $0) } != nil }),
+              owns(), exactFrame(), let details = core.metaDetails, let (title, videos) = card.playbackContext(in: details) else {
             VXProbe.log("cw-resume", "source lookup lost exact metadata")
             return nil
         }
@@ -420,7 +426,7 @@ enum AppleCWSourceResolver {
                 return nil
             }
             let name = target.episode.map { "\(title.name)  ·  S\($0.season)E\($0.episode)" } ?? title.name
-            return Launch(meta: metadata, title: name, seconds: seconds, videos: details.appleCWLaunchEpisodes(for: card.id),
+            return Launch(meta: metadata, title: name, seconds: seconds, videos: videos,
                           stream: stream, origin: origin, url: url, ref: ref, providers: providers,
                           installation: PlaybackInstallation.token(for: origin.id, profile: choice.profile), isCurrent: current)
         }

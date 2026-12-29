@@ -15,6 +15,14 @@ enum AppleCWStartTests {
             print("FAIL stale download, resolved source headers or Library offset")
             exit(1)
         }
+        let resolver = try String(contentsOfFile: "app/SourcesShared/AppleCWSourceResolver.swift", encoding: .utf8)
+        guard resolver.contains("appleCWPlayEpisodes(for:"),
+              tv.contains("manualSource = fallback"),
+              touch.contains("path.append(fallback)"),
+              !tv.contains("no current source, opening details") else {
+            print("FAIL an automatic Play miss must keep the exact episode instead of falling back to the series list")
+            exit(1)
+        }
         typealias Row = AppleCWSeriesEpisode
         let series = "tt1234567"
         let one = Row(id: series + ":1:1", season: 1, episode: 1)

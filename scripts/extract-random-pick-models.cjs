@@ -14,6 +14,7 @@ function full(start, text = source) {
   if (depth) throw Error('unbalanced production declaration');
   return text.slice(first, end) + '\n';
 }
+const profileOrder = fs.readFileSync(process.argv[2] + '/app/SourcesShared/ProfileAddonPreferences.swift', 'utf8');
 // Unrelated CoreCWItem lifecycle helpers and CoreVideo's global EPG formatter are
 // not dependencies of this picker. No replacement behavior or mock parser is used.
 process.stdout.write('import Foundation\n' +
@@ -24,6 +25,11 @@ process.stdout.write('import Foundation\n' +
   full('struct CoreResourceRequest: Decodable, Sendable {') + full('struct CoreResourcePath: Decodable, Sendable {') +
   full('enum CoreLoadable<T: Decodable>: Decodable {') +
   full('extension CoreLoadable: Sendable where T: Sendable {') + full('struct CoreMetaSelection: Decodable, Sendable {') +
+  full('extension CoreResourcePath: Equatable {') + full('extension Array where Element == CoreVideo {') +
+  'enum ProfileAddonPreferencesPolicy {\n' + full('    static func identity(', profileOrder) +
+  full('    static func unique(', profileOrder) + full('    static func sorted<T>(', profileOrder) + '}\n' +
+  'extension CoreMetaDetails {\n' + full('    private static func agreeOnYear(') +
+  full('    private static func consistentEpisodes(') + '}\n' +
   full('struct CoreMetaDetails: Decodable, Sendable {') + full('struct CoreMetaEntry: Decodable, Sendable {') +
   prefix('struct CoreMetaItem: Decodable, Sendable {', '    /// A title ID is not a version of its metadata.',
     full('    struct Credit: Equatable, Sendable {') + full('    private struct CreditRows: Decodable, Equatable, Sendable {') +
@@ -48,7 +54,6 @@ enum ProfileStore {
     static func activeDisabledAddons() -> Set<String> { [] }
     static func activeAddonOrder(accountOrder: [String]) -> [String] { accountOrder }
 }
-enum ProfileAddonPreferencesPolicy { static func identity(_ value: String) -> String { value } }
 enum VortXSyncManager { static let appliedAddonOrder: [String] = [] }
 struct CoreStream: Decodable, Sendable {}
 enum EpisodePlaybackIdentity {
