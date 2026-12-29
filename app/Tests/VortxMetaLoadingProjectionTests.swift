@@ -93,6 +93,35 @@ enum VortxMetaLoadingProjectionTests {
             return frame.appleCWPlayEpisodes(for: "title", anchor: anchor)
         }
         let shell = replacing(ready, "content", replacing(metadata, "videos", .array([])))
+        func episode(_ id: String, _ season: Int64, _ number: Int64) -> VortxJSON {
+            .object(["id": .string(id), "season": .integer(season), "episode": .integer(number)])
+        }
+        let special = replacing(episode("bonus", 0, 1), "isSpecial", .bool(true))
+        let first = episode("episode-one", 1, 1), second = episode("episode-two", 1, 2)
+        let future = replacing(episode("episode-three", 1, 3), "isReleased", .bool(false))
+        func mixed(_ chosen: VortxJSON, shell envelope: VortxJSON, hidden: Bool = false) -> [CoreVideo] {
+            let listing = replacing(metadata, "videos", .array([future, chosen, first, special]))
+            let source = replacing(ready, "content", hidden ? replacing(listing, "hidden", .bool(true)) : listing)
+            return press([row("addon-a", envelope), row("addon-b", source)], anchor: "episode-one")
+        }
+        let series = mixed(second, shell: shell)
+        expect(series.map(\.id) == ["bonus", "episode-one", "episode-two", "episode-three"],
+               "an unrelated special or future episode cannot erase the released successor")
+        let upNext = AppleCWCard(id: "title", type: "series", videoID: "episode-one", seconds: 0, upNext: true)
+        func successor(_ videos: [CoreVideo], watched: Set<String> = []) -> String? {
+            guard let inventory = EpisodePlaybackIdentity.appleCWSeriesInventory(from: videos, authority: .launch) else { return nil }
+            let unavailable = Set(videos.filter { !$0.permitsCWPlayback(in: "title") }.map(\.id))
+            return upNext.target(in: inventory.ordered, unavailable: unavailable, watched: watched)?.id
+        }
+        expect(successor(series) == "episode-two" && successor(series, watched: ["episode-two"]) == nil,
+               "only the exact available successor may play automatically")
+        for key in ["hidden", "blocked", "isPrivate", "withdrawn", "isSpecial"] {
+            expect(successor(mixed(replacing(second, key, .bool(true)), shell: shell)) == nil,
+                   "the selected episode retains its provider veto")
+        }
+        let hiddenShell = replacing(shell, "content", replacing(replacing(metadata, "videos", .array([])), "hidden", .bool(true)))
+        expect(mixed(second, shell: hiddenShell).isEmpty && mixed(second, shell: shell, hidden: true).isEmpty,
+               "a title restriction on either provider must survive the join")
         let delayed = projection([row("addon-a", ready), row("addon-b", loading)], episode: "episode-two")
         let current = try! delayed.decode(CoreMetaDetails.self)
         expect(current.appleCWTerminalFullMeta(for: "title") == nil

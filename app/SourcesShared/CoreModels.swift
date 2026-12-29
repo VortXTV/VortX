@@ -1481,7 +1481,7 @@ struct CoreMetaDetails: Decodable, Sendable {
     /// and never take embedded streams from a conflicting response. Up Next and
     /// completion decisions still require the stricter all-provider proof below.
     func appleCWResumeMeta(for requestedID: String) -> CoreMetaItem? {
-        guard let item = advisoryMetadata, item.type == "series",
+        guard let item = advisoryMetadata, item.type == "series", item.permitsRelease,
               item.id.utf8.elementsEqual(requestedID.utf8) else { return nil }
         for entry in metaItems {
             let path = entry.request.path
@@ -1503,7 +1503,7 @@ struct CoreMetaDetails: Decodable, Sendable {
     /// A press can use the current preferred listing before unrelated lower-ranked
     /// metadata settles. This is a navigation decision only, never a completion proof.
     func appleCWPlayEpisodes(for requestedID: String, anchor: String) -> [CoreVideo] {
-        guard !anchor.isEmpty, let preferred = advisoryMetadata, preferred.type == "series",
+        guard !anchor.isEmpty, let preferred = advisoryMetadata, preferred.type == "series", preferred.permitsRelease,
               preferred.id.utf8.elementsEqual(requestedID.utf8), let path = selected?.metaPath else { return [] }
         let primary = preferred.videos ?? []
         let disabled = ProfileStore.activeDisabledAddons()
@@ -1533,15 +1533,17 @@ struct CoreMetaDetails: Decodable, Sendable {
             // Only an empty shell may borrow an exact, independently consistent
             // inventory. Do not inherit title artwork, embedded streams or text.
             guard primary.isEmpty, let rows = item.videos, !rows.isEmpty else { continue }
-            guard Self.agreeOnYear(preferred.releaseInfo, item.releaseInfo),
+            guard item.permitsRelease, Self.agreeOnYear(preferred.releaseInfo, item.releaseInfo),
                   Self.consistentEpisodes(rows, title: requestedID, preferred: preferred, donor: item),
-                  rows.allSatisfy({ !$0.indicatesLive && $0.labelScope.allows(requestedID)
-                      && $0.releaseScope.allows(requestedID) && $0.advisoryScope.allows(requestedID) }) else { return [] }
+                  !rows.contains(where: \.indicatesLive) else { return [] }
+            // Keep the full order, including specials and future rows. Their individual
+            // vetoes apply when walking from the anchor, never as a reason to skip a gap.
             let candidates = rows.orderedBySeasonEpisode.map {
                 $0.preview(showTitle: false, showOverview: false, showArtwork: false)
             }
             if let supplemental, !supplemental.elementsEqual(candidates, by: {
                 $0.id == $1.id && $0.season == $1.season && $0.episode == $1.episode && $0.released == $1.released
+                    && $0.permitsCWPlayback(in: requestedID) == $1.permitsCWPlayback(in: requestedID)
             }) { return [] }
             supplemental = candidates
         }
@@ -2894,6 +2896,11 @@ struct CoreVideo: Decodable, Identifiable, Equatable, Sendable {
     let permitsAirInventory: Bool
     let permitsRelease: Bool
     let liveAllowance: CoreLink.LiveAllowance
+
+    func permitsCWPlayback(in titleID: String) -> Bool {
+        permitsRelease && !indicatesLive && labelScope.allows(titleID) &&
+            releaseScope.allows(titleID) && advisoryScope.allows(titleID)
+    }
 
     /// A provider may explicitly say a future episode has not been released.
     /// This does not override a restriction on showing that episode at all.

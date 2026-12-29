@@ -203,7 +203,7 @@ extension AppleCWCard {
             return (meta, videos)
         }
         guard details.appleCWTerminalFullMeta(for: id) != nil,
-              let meta = details.advisoryMetadata, meta.id == id, meta.type == type else { return nil }
+              let meta = details.advisoryMetadata, meta.permitsRelease, meta.id == id, meta.type == type else { return nil }
         return (meta, [])
     }
 
@@ -213,13 +213,13 @@ extension AppleCWCard {
         guard type == "series" else {
             let videos = meta.videos ?? []
             guard videos.count <= 1, videos.allSatisfy({
-                Self.isMovieVideo($0.id, season: $0.season, episode: $0.episode) && $0.labelScope.allows(id)
+                Self.isMovieVideo($0.id, season: $0.season, episode: $0.episode) && $0.permitsCWPlayback(in: id)
             }) else { return nil }
             return target(in: [])
         }
         guard let inventory = EpisodePlaybackIdentity.appleCWSeriesInventory(from: videos, authority: .launch) else { return nil }
         let unavailable = Set(videos.lazy.filter {
-            !$0.labelScope.allows(id) || !ReleaseAgenda.episodeHasAired($0.released)
+            !$0.permitsCWPlayback(in: id) || !ReleaseAgenda.episodeHasAired($0.released)
         }.map(\.id))
         let profiles = ProfileStore.shared
         let local = core.usesNativeProfileState ? details.watchedIds :
