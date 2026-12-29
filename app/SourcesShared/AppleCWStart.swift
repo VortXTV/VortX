@@ -27,13 +27,11 @@ struct AppleCWCard: Hashable {
               ["http", "https"].contains(parts.scheme?.lowercased() ?? ""), parts.host?.isEmpty == false,
               parts.user == nil, parts.password == nil else { return false }
         let fields = parts.queryItems ?? []
-        let hasSeason = fields.contains {
-            ["s", "season"].contains($0.name.lowercased()) && (0...9999).contains(Int($0.value ?? "") ?? -1)
-        }
+        let coordinates = EpisodePlaybackIdentity.DeliveryQuery(fields)
+        if case .invalid = coordinates { return false }
         for key in fields where ["expires", "expire", "expiry", "exp", "e"].contains(key.name.lowercased()) {
             guard let value = key.value, let raw = Int64(value), raw > 0 else { return false }
-            // In a season/episode pair the short e is a coordinate. Check every other deadline.
-            if hasSeason && key.name.lowercased() == "e" && raw <= 999_999 { continue }
+            if coordinates.isEpisodeField(key) { continue }
             guard TimeInterval(raw > 10_000_000_000 ? raw / 1000 : raw) > now.timeIntervalSince1970 else { return false }
         }
         return true
@@ -49,26 +47,11 @@ struct AppleCWCard: Hashable {
                     options: .regularExpression) == nil
     }
 
-    /// A signed link can rotate without changing its filename. A declared episode pair must
-    /// still identify this episode. Long e values are expiry timestamps, not episode numbers.
-    private static func permitsCoordinates(_ fields: [URLQueryItem], season: Int?, episode: Int?) -> Bool {
-        let seasons = fields.filter { ["s", "season"].contains($0.name.lowercased()) }
-        guard !seasons.isEmpty else { return true }
-        let episodes = fields.filter {
-            let key = $0.name.lowercased()
-            return key == "episode" || (key == "e" && (Int64($0.value ?? "") ?? -1) <= 999_999)
-        }
-        guard !episodes.isEmpty else { return true }
-        guard seasons.count == 1, episodes.count == 1, let season, let episode,
-              season >= 0, episode > 0 else { return false }
-        return Int(seasons[0].value ?? "") == season && Int(episodes[0].value ?? "") == episode
-    }
-
     /// Inspect only declared coordinates and member names. Never use provider tokens as file evidence.
     static func permitsMediaLocation(_ url: URL?, season: Int?, episode: Int?, filename: String? = nil) -> Bool {
         guard let url else { return true }
         guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
-              permitsCoordinates(parts.queryItems ?? [], season: season, episode: episode),
+              EpisodePlaybackIdentity.DeliveryQuery(parts.queryItems ?? []).matches(season: season, episode: episode),
               permitsMedia(url.path, season: season, episode: episode, filename: filename) else { return false }
         for field in parts.queryItems ?? [] where ["filename", "file", "path", "name"].contains(field.name.lowercased()) {
             let value = field.value?.replacingOccurrences(of: "+", with: " ")

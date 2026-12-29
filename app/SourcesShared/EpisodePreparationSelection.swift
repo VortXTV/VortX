@@ -110,9 +110,13 @@ struct WatchedRelease: Sendable {
               let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return false }
         var hasSignature = false
         var hasExpiry = false
-        for item in components.queryItems ?? [] {
+        let fields = components.queryItems ?? []
+        let coordinates = EpisodePlaybackIdentity.DeliveryQuery(fields)
+        if case .invalid = coordinates { return false }
+        for item in fields {
             switch item.name.lowercased() {
-            case "expires", "expiry", "exp", "e":
+            case "expires", "expire", "expiry", "exp", "e":
+                if coordinates.isEpisodeField(item) { continue }
                 guard let value = item.value, let expiry = Int64(value), expiry > 0,
                       TimeInterval(expiry > 10_000_000_000 ? expiry / 1000 : expiry) > now.timeIntervalSince1970 else { return false }
                 hasExpiry = true
@@ -166,6 +170,8 @@ struct WatchedRelease: Sendable {
               pick.installation == installation,
               pick.bingeGroup == release, !pick.torrent, pick.infoHash == nil, pick.debridService == nil,
               let url = URL(string: pick.url), WatchedRelease.admitsDirectURL(url),
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              EpisodePlaybackIdentity.DeliveryQuery(components.queryItems ?? []).matches(season: pick.season, episode: pick.episode),
               let text = pick.qualityText, let label = StreamRanking.knownResolution(text),
               (label == 4000 ? 2160 : label) >= floor else { return false }
         if let file = pick.fileEvidence {
@@ -196,7 +202,11 @@ struct WatchedRelease: Sendable {
             return matches(name, corroboratedBy: filename)
         }
         if let name = stream.name, !validLabel(name) { return false }
-        if let component = stream.url.flatMap({ URL(string: $0)?.lastPathComponent }), !validLabel(component) { return false }
+        if let raw = stream.url, let url = URL(string: raw) {
+            guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+                  EpisodePlaybackIdentity.DeliveryQuery(components.queryItems ?? []).matches(season: season, episode: episode),
+                  validLabel(url.lastPathComponent) else { return false }
+        }
         guard let description = stream.description else { return true }
         // A slash between audio languages is not a directory boundary. Strip only a
         // complete audio field alongside the title and member, before interpreting paths.

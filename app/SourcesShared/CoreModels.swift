@@ -3261,6 +3261,42 @@ enum EpisodePlaybackIdentity {
         let episode: Int
     }
 
+    /// A rotated address can point at a different episode even when the filename is unchanged.
+    /// Short e is an episode number only with a season. Real timestamps remain deadlines.
+    enum DeliveryQuery {
+        case absent, invalid, pair(EpisodeNumbers, shortE: Bool)
+
+        init(_ fields: [URLQueryItem]) {
+            let seasons = fields.filter { ["s", "season"].contains($0.name.lowercased()) }
+            guard !seasons.isEmpty else { self = .absent; return }
+            let episodes = fields.filter {
+                let key = $0.name.lowercased()
+                return key == "episode" || (key == "e" && (Int64($0.value ?? "") ?? -1) <= 999_999)
+            }
+            guard !episodes.isEmpty else { self = .absent; return }
+            guard seasons.count == 1, episodes.count == 1,
+                  let season = Int(seasons[0].value ?? ""), (0...9999).contains(season),
+                  let episode = Int(episodes[0].value ?? ""), (1...999_999).contains(episode) else {
+                self = .invalid
+                return
+            }
+            self = .pair(EpisodeNumbers(season: season, episode: episode), shortE: episodes[0].name.lowercased() == "e")
+        }
+
+        func isEpisodeField(_ item: URLQueryItem) -> Bool {
+            guard case .pair(_, true) = self else { return false }
+            return item.name.lowercased() == "e" && (Int64(item.value ?? "") ?? -1) <= 999_999
+        }
+
+        func matches(season: Int?, episode: Int?) -> Bool {
+            switch self {
+            case .absent: return true
+            case .invalid: return false
+            case .pair(let numbers, _): return numbers.season == season && numbers.episode == episode
+            }
+        }
+    }
+
     static func provenEpisodeNumbers(season: Int?, episode: Int?) -> EpisodeNumbers? {
         guard let season, season >= 0, let episode, episode > 0 else { return nil }
         return EpisodeNumbers(season: season, episode: episode)

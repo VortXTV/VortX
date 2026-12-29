@@ -936,6 +936,20 @@ enum BingeSourceMemoryRaceContractTests {
             headers: nil, torrent: false, infoHash: nil, fileIdx: nil, debridService: nil, debridFileId: nil,
             debridTorrentId: nil, preparedAt: Date(), stickyAddon: "Same", stickyBingeGroup: "cut",
             stickyAudioLanguage: "en", stickyResolution: 2160, installation: token)
+        for (query, accepted) in [("s=1&e=2", true), ("season=01&episode=02", true),
+                                  ("s=1&e=3", false), ("season=0&episode=2", false),
+                                  ("s=1&season=1&e=2", false), ("season=1&e=2&episode=2", false),
+                                  ("s=1&e=2&token=opaque", false), ("s=1&e=2&expire=1", false),
+                                  ("s=1&e=2&exp=4102444800&sig=x", true), ("s=1&e=2&redirect=other", false)] {
+            var offer = saved
+            offer.url += "?" + query
+            expect(proof.admits(saved: offer) == accepted, "saved next episode query " + query)
+            let row = stream(#"{"url":"https://fixture.invalid/Show.S01E02.mkv?\#(query)","name":"2160p English","behaviorHints":{"bingeGroup":"cut"}}"#)
+            let allowed = proof.admits(row) && WatchedRelease.matchesEpisode(row, season: 1, episode: 2)
+            expect(allowed == accepted, "source selection must agree with prepared episode for " + query)
+        }
+        expect(!WatchedRelease.admitsDirectURL(URL(string: "https://fixture.invalid/a.mkv?s=1&e=2")!, signedQueryOnly: true),
+               "an episode pair cannot bypass the per-file query whitelist")
         expect(!fileProof.admits(saved: saved) && proof.admits(saved: saved), "legacy pick cannot bypass a newer file anchor")
         saved.fileEvidence = .init(height: 2160, sourceGrade: "bluRay", releaseTeamKey: watchedFile.teamKey)
         expect(fileProof.admits(saved: saved), "a matching saved file can still start immediately")
