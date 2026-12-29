@@ -188,6 +188,7 @@ enum PreviewState { case hidden, loading, ready, unavailable }
     func acceptsCapture(_ v: SeekPreviewVisit) -> Bool { accept(v, time: 16) }
     var fetching: Bool { savedPreviewTask != nil }
     var hasFrames: Bool { savedFrames != nil }
+    var uploadedForCurrentKey: Bool { communityExistingFrameCount > 0 }
     func shouldSkipCapture(_ t: Double, _ v: SeekPreviewVisit) -> Bool { savedPreviewCovers(t, visit: v) }
 '''
     + cut(thumbnails, "    private struct SavedVisit:", "    private var activeScrubTime:")
@@ -413,11 +414,16 @@ import Foundation
             t.run(m, moved)
             await awaitMetadata()
             t.captureDurations.observe(100 + shift, source: v.owner.source)
+            t.configureCommunity(imdbId: m.libraryId, season: m.season, episode: m.episode, duration: 100 + shift)
             t.run(m, moved)
             await net.release()
             await settle(t)
             check(await net.count() == 3 && t.move(moved, to: 16) && t.shouldSkipCapture(16, moved),
                   "duration jitter reuses one saved sheet across in-flight metadata and preview \(shift)")
+            check(t.uploadedForCurrentKey == (shift >= 0), "display reuse cannot populate a different upload bucket")
+            t.configureCommunity(imdbId: m.libraryId, season: m.season, episode: m.episode, duration: 100)
+            t.run(m, moved)
+            check(await net.count() == 3 && t.hasFrames && t.uploadedForCurrentKey, "clock returns to the original bucket without re-fetch")
             let further = timed(shift < 0 ? 97.49 : 102.51)
             check(!t.shouldSkipCapture(16, further), "successive small changes cannot move the anchor \(shift)")
             t.captureDurations.observe(further.window.duration, source: v.owner.source)

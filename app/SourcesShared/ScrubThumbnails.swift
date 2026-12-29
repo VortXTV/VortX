@@ -326,6 +326,9 @@ final class ScrubThumbnailsStore: ObservableObject {
         let episode: Int
         let source: Int
         let localKey: String
+        let imdb: String
+        let season: Int?
+        let number: Int?
         let durationAnchor: Double
 
         func matches(_ visit: SeekPreviewVisit, measured: Double?) -> Bool {
@@ -343,12 +346,17 @@ final class ScrubThumbnailsStore: ObservableObject {
     private var savedEpoch: UInt64 = 0
     private var savedFetch = TrickplayCommunityFetchPolicy()
     private var communityExistingFrameCount: Int {
-        max(uploadPolicy.progressiveStoredFrameCount ?? 0, savedFrames?.frameCount ?? 0)
+        // A display may outlive a bucket transition. Its frames aren't evidence
+        // that the newly keyed upload already exists.
+        let existing = savedVisit?.key == communityKey ? savedFrames?.frameCount : nil
+        return max(uploadPolicy.progressiveStoredFrameCount ?? 0, existing ?? 0)
     }
 
     private var canReadSavedPreviews: Bool {
         guard let savedVisit, viewer == savedVisit.viewer, viewer == SeekPreviewViewer.current(),
-              localCacheKey == savedVisit.localKey, communityKey == savedVisit.key,
+              localCacheKey == savedVisit.localKey, communityKey != nil,
+              communityImdb == savedVisit.imdb, communitySeason == savedVisit.season,
+              communityEpisode == savedVisit.number,
               CommunityTrickplay.isEnabled, savedVisit.endpoint.absoluteString == CommunityTrickplay.baseURL
         else { return false }
         return true
@@ -370,7 +378,7 @@ final class ScrubThumbnailsStore: ObservableObject {
     func prepareSavedPreviews(metadata: PlaybackMeta, visit: SeekPreviewVisit,
                               current: @escaping @MainActor () -> SeekPreviewVisit?) {
         let owner = visit.owner
-        guard enabled, viewer == owner.viewer, hasRealDuration, let key = communityKey,
+        guard enabled, viewer == owner.viewer, hasRealDuration, let activeKey = communityKey,
               !visit.window.pending, !visit.window.hasHiddenScenes,
               CommunityTrickplay.isEnabled, let endpoint = URL(string: CommunityTrickplay.baseURL),
               let localCacheKey, localCacheKey == "v:\(metadata.libraryId):\(metadata.videoId)",
@@ -388,13 +396,15 @@ final class ScrubThumbnailsStore: ObservableObject {
             retireSavedPreviews()
             guard communityDurationBucket == CommunityTrickplay.durationBucket(measured)
                 || communityDurationBucket == CommunityTrickplay.durationBucket(visit.window.duration) else { return }
-            claim = SavedVisit(key: key, endpoint: endpoint, viewer: owner.viewer, session: owner.session,
+            claim = SavedVisit(key: activeKey, endpoint: endpoint, viewer: owner.viewer, session: owner.session,
                                episode: owner.episodeGeneration, source: owner.sourceGeneration,
-                               localKey: localCacheKey, durationAnchor: measured)
+                               localKey: localCacheKey, imdb: imdb, season: metadata.season,
+                               number: metadata.episode, durationAnchor: measured)
             savedVisit = claim
         }
         guard savedFetch.begin(now: ProcessInfo.processInfo.systemUptime) else { return }
         let epoch = savedEpoch
+        let key = claim.key
         VXProbe.log("tp", "saved preview lookup started")
         savedPreviewTask = Task(priority: .utility) { @MainActor [weak self] in
             let stillCurrent: @MainActor @Sendable () -> Bool = { [weak self] in
@@ -587,7 +597,11 @@ final class ScrubThumbnailsStore: ObservableObject {
         if communityKey != nil, !isRealDuration { return }   // keep the provisional key until the real one lands
         let rekeying = communityKey != nil
         VXProbe.log("tp", "community \(rekeying ? "re-keyed" : "keyed"): \(VXProbeRedaction.identityToken(key)) (imdb=\(VXProbeRedaction.identityToken(imdbId)) real=\(isRealDuration ? "yes" : "no"))")
-        retireSavedPreviews()
+        if !isRealDuration || !canReadSavedPreviews || communityImdb != imdbId
+            || communitySeason != season || communityEpisode != episode
+            || !SeekPreviewWindow.matchesDuration(duration, anchor: savedVisit?.durationAnchor) {
+            retireSavedPreviews()
+        }
         communityKey = key
         communityImdb = imdbId
         communitySeason = season
