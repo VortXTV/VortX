@@ -139,7 +139,9 @@ typedef BOOL (^VXTrailerOutput)(NSData *data);
         && (_start != 0 || _stop != _fileLength - 1);
     // A clipped full-track reply must make progress. Never let a peer turn
     // one continuous read into millions of single-byte requests.
-    BOOL tinyFragment = self.output && _expected < MIN(64 * 1024, _stop - _start + 1);
+    // One audio packet is useful progress. Allow the final partial packet on either leg.
+    NSUInteger minimum = MIN(64 * 1024, self.outputSize);
+    BOOL tinyFragment = self.output && _expected < MIN(minimum, _stop - _start + 1);
     if (_expected == 0 || _payload || _refused || !_completion || wrongRange || tinyFragment ||
         (!self.output && _expected > VXTrailerWindowSize)) {
         _refused = YES;

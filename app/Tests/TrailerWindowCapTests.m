@@ -12,6 +12,7 @@ static NSUInteger VXFixtureLength(NSString *name) {
     if ([name isEqualToString:@"track-audio"]) return 2817735;
     if ([name isEqualToString:@"track-audio-short"]) return 719737;
     if ([name isEqualToString:@"track-audio-cut"]) return 1267233;
+    if ([name isEqualToString:@"track-audio-clipped"]) return 21 * 32768 + 911;
     if ([name isEqualToString:@"track-video"] || [name isEqualToString:@"track-cut"]) return 35823579;
     return 2097189;
 }
@@ -43,23 +44,25 @@ static NSUInteger VXFixtureLength(NSString *name) {
         BOOL refused = [name isEqualToString:@"track-denied"];
         BOOL overrun = [name isEqualToString:@"track-overrun"];
         BOOL mistargeted = [name isEqualToString:@"track-wrong"];
-        BOOL clipped = [name isEqualToString:@"track-clipped"];
-        BOOL tiny = [name isEqualToString:@"track-tiny"];
+        BOOL clipped = [name isEqualToString:@"track-clipped"] || [name isEqualToString:@"track-audio-clipped"];
+        BOOL tiny = [name isEqualToString:@"track-tiny"] || [name isEqualToString:@"track-audio-tiny"];
+        NSUInteger fragment = audio ? 32768 : 65536;
         NSUInteger size = VXFixtureLength(name);
         NSUInteger interrupted = audio ? 3 * 16384 : 1048576;
-        NSUInteger first = clipped ? (attempt - 1) * 65536 : (cut && attempt == 2 ? interrupted : 0);
-        NSUInteger limit = clipped ? MIN(first + 65536, size) : tiny ? 1 : size;
+        NSUInteger first = clipped ? (attempt - 1) * fragment : (cut && attempt == 2 ? interrupted : 0);
+        NSUInteger limit = clipped ? MIN(first + fragment, size) : tiny ? 1 : size;
         NSString *range = [NSString stringWithFormat:@"bytes=%lu-%lu", (unsigned long)first, (unsigned long)size-1];
         assert([[self.request valueForHTTPHeaderField:@"Range"] isEqualToString:range]);
         NSMutableDictionary *fields = [@{@"Content-Type": audio ? @"audio/mp4" : @"video/mp4",
                                            @"Content-Length": @(limit-first).stringValue} mutableCopy];
-        if (!audio || first) {
+        BOOL partial = !audio || first || limit < size;
+        if (partial) {
             fields[@"Content-Range"] = [NSString stringWithFormat:@"bytes %lu-%lu/%lu",
                                          (unsigned long)(mistargeted ? 33 : first),
                                          (unsigned long)limit-1, (unsigned long)size];
         }
         NSHTTPURLResponse *head = [[NSHTTPURLResponse alloc] initWithURL:self.request.URL
-            statusCode:refused ? 403 : (audio && !first ? 200 : 206) HTTPVersion:@"HTTP/1.1" headerFields:fields];
+            statusCode:refused ? 403 : (partial ? 206 : 200) HTTPVersion:@"HTTP/1.1" headerFields:fields];
         [self.client URLProtocol:self didReceiveResponse:head cacheStoragePolicy:NSURLCacheStorageNotAllowed];
         if (refused || mistargeted) return;
         if ([name isEqualToString:@"track-cancel"]) { dispatch_semaphore_signal(fixtureBegan); return; }
@@ -347,6 +350,8 @@ int main(void) {
         VXCheckFixture(@"track-video", 35823579, 1);
         VXCheckFixture(@"track-audio", 2817735, 1);
         VXCheckFixture(@"track-audio-short", 719737, 1);
+        VXCheckFixture(@"track-audio-clipped", 21 * 32768 + 911, 22);
+        VXCheckFixture(@"track-audio-tiny", 0, 1);
         VXCheckFixture(@"audio-seek", 3 * 64 * 1024, 3);
         VXCheckFixture(@"track-audio-cut", 1267233, 2);
         VXCheckFixture(@"track-cut", 35823579, 2);
