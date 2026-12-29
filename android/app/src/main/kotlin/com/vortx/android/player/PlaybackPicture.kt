@@ -51,6 +51,8 @@ internal fun rememberPlaybackPicture(
 ): PlaybackPicture? {
     val playable = key.playable
     val renderer = engine as? PictureRenderer ?: return null
+    // Keep the native load cap through temporary duration loss, opt-out and timeline changes.
+    val starts = remember(engine, state.seekLoad) { CommunityPreviewBudget.Load() }
     if (privateSession || viewer == null || playable.isLive || playable.isTrailer ||
         playable.playbackContext?.owner?.profileId?.let { it != viewer.profileId } == true ||
         !state.startupEvidence.canPrepareQualityMenu || state.startupEvidence == PlaybackStartupEvidence.AUDIO_ONLY ||
@@ -104,9 +106,8 @@ internal fun rememberPlaybackPicture(
                 it.attach(playable, anchor.durationMs)
             }
         }
-    // A completed request belongs to this session's sheet. A replacement must be able
-    // to fetch the same server key even if it falls into the same ten-second bucket.
-    val downloads = remember(session) { CommunityPreviewBudget() }
+    // A corrected timeline may need the previous server key again, within the shared cap.
+    val downloads = remember(starts, session) { CommunityPreviewBudget(starts) }
     if (session != null) {
         DisposableEffect(session) {
             val initial = reset

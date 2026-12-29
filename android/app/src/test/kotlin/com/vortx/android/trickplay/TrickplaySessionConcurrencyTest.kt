@@ -1,5 +1,8 @@
 package com.vortx.android.trickplay
 
+import com.vortx.android.model.Playable
+import com.vortx.android.player.PlayerPlaybackSessionKey
+import com.vortx.android.player.PreviewTimeline
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -21,7 +24,7 @@ import org.junit.Test
 class TrickplaySessionConcurrencyTest {
 
     @Test fun durationJitterCannotMintAnotherDownloadBudget() {
-        val budget = CommunityPreviewBudget()
+        val budget = CommunityPreviewBudget(CommunityPreviewBudget.Load())
         val keys = List(8) { index ->
             val seconds = (180_000 + index % 2) / 1_000.0
             requireNotNull(CommunityTrickplay.contentKey("tt1234567", 1, 3, seconds))
@@ -29,11 +32,38 @@ class TrickplaySessionConcurrencyTest {
         assertEquals(1, keys.distinct().size)
         assertEquals(2, keys.count { budget.admit(it) })
         assertFalse(budget.admit("new duration bucket"))
-        val otherLoad = CommunityPreviewBudget()
+        val otherLoad = CommunityPreviewBudget(CommunityPreviewBudget.Load())
         assertTrue(otherLoad.admit(keys.first()))
         otherLoad.settle(keys.first())
         assertFalse(otherLoad.admit(keys.first()))
         assertTrue(otherLoad.admit("new duration bucket"))
+    }
+
+    @Test fun onlyOneTimelineCorrectionCanRefetchAnAlreadySettledKeyOnTheSameLoad() {
+        val source = PlayerPlaybackSessionKey(1, Playable(url = "unused", title = "HDR"), 1)
+        val renderer = Any()
+        val viewer = Any()
+        var timeline = PreviewTimeline(source, renderer, viewer, 7, 3_601_000)
+        val outcomes = mutableListOf<Boolean>()
+        val keys = mutableSetOf<String>()
+        val starts = CommunityPreviewBudget.Load()
+        val newSession = { CommunityPreviewBudget(starts) }
+        var session = newSession()
+        // Three large discontinuities, with a 1 ms refinement between each correction.
+        for (ms in listOf(3_601_000L, 3_601_001, 3_604_000, 3_604_001, 3_601_000, 3_601_001, 3_604_000)) {
+            val next = timeline.follow(source, renderer, viewer, 7, ms)
+            if (next !== timeline) session = newSession()
+            timeline = next
+            val key = requireNotNull(CommunityTrickplay.contentKey("tt1234567", 1, 3, ms / 1_000.0))
+            keys += key
+            val started = session.admit(key)
+            outcomes += started
+            if (started) session.settle(key)
+        }
+        assertEquals(1, keys.size)
+        assertEquals(listOf(true, false, true, false, false, false, false), outcomes)
+        assertFalse(newSession().admit("another bucket"))
+        assertTrue(CommunityPreviewBudget(CommunityPreviewBudget.Load()).admit(keys.single()))
     }
 
     @Test fun optOutDuringDetachedFlushSurvivesImmediateReenableUntilAllUploadsDrain() {

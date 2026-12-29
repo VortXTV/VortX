@@ -94,13 +94,15 @@ class CommunityTrickplayConsentContractTest {
         val enqueue = session.substringAfter("fun recordFrame(").substringBefore("private suspend fun keepFrame")
         val deny = enqueue.indexOf("if (source.identity.imdb == null && source.identity.tmdb == null) return@enqueue")
         assertTrue(deny >= 0 && deny < enqueue.indexOf("prepareContribution(request)"))
-        // Picture tuning must survive turning previews off and on. A new preview session
-        // still gets a fresh budget, even for a settled key in the same ten-second bucket.
+        // A session owns the settled keys. Even a temporarily unavailable duration
+        // must not reset the native load's cap or retire picture tuning on opt-out.
         assertTrue(host.contains("remember(anchor, mounted) {"))
         assertFalse(host.contains("remember(reset, previews)"))
         assertTrue(host.contains("remember(anchor, reset) {"))
         assertTrue(host.contains("it.attach(playable, anchor.durationMs)"))
-        assertTrue(host.contains("remember(session) { CommunityPreviewBudget() }"))
+        val starts = host.indexOf("remember(engine, state.seekLoad) { CommunityPreviewBudget.Load() }")
+        assertTrue(starts >= 0 && starts < host.indexOf("if (privateSession"))
+        assertTrue(host.contains("remember(starts, session) { CommunityPreviewBudget(starts) }"))
         assertTrue(host.contains("session.beginCommunityPreview(shield, downloads)"))
         assertTrue(host.contains("anchor.ownsClock(it.seekLoad, it.durationMs)"))
         assertFalse(host.contains("it.durationMs == duration"))

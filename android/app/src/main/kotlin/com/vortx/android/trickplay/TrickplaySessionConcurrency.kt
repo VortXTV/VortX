@@ -8,16 +8,21 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-/** Two starts per native load, even if the renderer adjusts the measured duration repeatedly. */
-internal class CommunityPreviewBudget {
-    private var starts = 0
+/** Settled keys belong to the sheet session. Timeline corrections share the native load's cap. */
+internal class CommunityPreviewBudget(private val starts: Load) {
+    class Load {
+        private var count = 0
+
+        @Synchronized fun tryStart(): Boolean {
+            if (count >= 2) return false
+            count++
+            return true
+        }
+    }
+
     private val settled = mutableSetOf<String>()
 
-    @Synchronized fun admit(key: String): Boolean {
-        if (starts >= 2 || key in settled) return false
-        starts++
-        return true
-    }
+    @Synchronized fun admit(key: String): Boolean = key !in settled && starts.tryStart()
 
     @Synchronized fun settle(key: String) { settled += key }
 }
