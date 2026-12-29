@@ -1,3 +1,4 @@
+import { createFakeDom } from "./fixtures/fakeDom.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
@@ -18,15 +19,11 @@ const saved = new Map();
 globalThis.localStorage = { getItem: key => saved.has(key) ? saved.get(key) : null,
   setItem: (key, value) => saved.set(key, String(value)), removeItem: key => saved.delete(key),
   clear: () => saved.clear() };
-class Element {
-  innerHTML = "";
-  dataset;
-  constructor(dataset = {}) { this.dataset = dataset; }
-  closest() { return this; }
-  querySelector() { return null; }
-  querySelectorAll() { return []; }
-}
-globalThis.HTMLElement = Element;
+globalThis.HTMLElement = class {};
+globalThis.document = createFakeDom({ Base: HTMLElement }).document;
+document.documentElement.style = { setProperty() {}, removeProperty() {} };
+globalThis.window = new EventTarget();
+globalThis.matchMedia = () => ({ matches: false });
 
 const { renderSettings, handleSettingsClick } = await import("../views/settings.ts");
 const { webReleaseMemory } = await import("./usenetReleaseMemory.ts");
@@ -34,7 +31,7 @@ const { webReleaseMemory } = await import("./usenetReleaseMemory.ts");
 const forgetButton = html => html.match(/<button[^>]*data-action="forget-usenet-releases"[^>]*>[^<]*<\/button>/)?.[0];
 
 test("settings forget what this browser remembers about usenet links", () => {
-  const host = new Element();
+  const host = document.body.appendChild(document.createElement("main"));
   renderSettings(host);
   const idle = forgetButton(host.innerHTML);
   assert.ok(idle, "the settings offer the control");
@@ -46,7 +43,7 @@ test("settings forget what this browser remembers about usenet links", () => {
   renderSettings(host);
   assert.doesNotMatch(forgetButton(host.innerHTML), /disabled/);
 
-  assert.equal(handleSettingsClick(new Element({ action: "forget-usenet-releases" })), true);
+  assert.equal(handleSettingsClick(host.querySelector('[data-action="forget-usenet-releases"]')), true);
   assert.equal(webReleaseMemory.snapshot().verdict(link), null);
   assert.match(forgetButton(host.innerHTML), /disabled/, "the screen shows the memory is empty");
   assert.match(host.innerHTML, /Remembered releases forgotten\./);

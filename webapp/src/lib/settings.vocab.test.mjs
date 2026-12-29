@@ -1,3 +1,4 @@
+import { createFakeDom, FakeEvent } from "./fixtures/fakeDom.mjs";
 // Drift guard + legacy-shim test for the six SYNCED playback enums.
 //
 // WHY THIS FILE EXISTS. These six fields are written by the webapp into the account doc and read back RAW by
@@ -510,24 +511,14 @@ test("the local backup carries the source list settings and restores them", asyn
 
 // The Streams group on the real Settings screen: plain labels, each control off at first, and every press saved
 // on this browser only.
-class ScreenElement {
-  innerHTML = "";
-  dataset;
-  constructor(dataset = {}) { this.dataset = dataset; }
-  closest() { return this; }
-  querySelector() { return null; }
-  querySelectorAll() { return []; }
-}
-
-/** The real Settings screen, with the few browser globals it touches stubbed (settings.remembered-usenet does
- *  the same). */
 async function settingsScreen() {
-  globalThis.document ??= { documentElement: { dataset: {}, style: { setProperty() {}, removeProperty() {} } } };
+  globalThis.HTMLElement ??= class {};
+  globalThis.document = createFakeDom({ Base: HTMLElement }).document;
+  document.documentElement.style = { setProperty() {}, removeProperty() {} };
   globalThis.window ??= new EventTarget();
   globalThis.matchMedia ??= () => ({ matches: false });
-  globalThis.HTMLElement ??= ScreenElement;
-  assert.equal(globalThis.HTMLElement, ScreenElement, "the screen reads clicks from this stub");
-  return { ...(await import("../views/settings.ts")), Element: ScreenElement };
+  const host = document.body.appendChild(document.createElement("main"));
+  return { ...(await import("../views/settings.ts")), host };
 }
 
 /** The rendered Streams group, up to the next group's heading. */
@@ -548,10 +539,9 @@ function streamsRow(html, label) {
 
 test("Streams shows the source list settings with plain labels, each off at first", async () => {
   store.delete(SETTINGS_KEY);
-  const { renderSettings, Element } = await settingsScreen();
+  const { renderSettings, host } = await settingsScreen();
   const { updateSettings } = await import("./settings.ts");
   updateSettings(SOURCE_LIST_DEFAULTS);
-  const host = new Element();
   renderSettings(host);
   const html = host.innerHTML;
   const prefer = streamsRow(html, "Prefer words");
@@ -564,15 +554,22 @@ test("Streams shows the source list settings with plain labels, each off at firs
     const row = streamsRow(html, label);
     assert.match(row, new RegExp(`role="switch" aria-checked="false" data-action="${action}"`), label);
   }
-  const minimum = streamsRow(html, "Minimum quality");
-  for (const [value, name] of [["0", "Off"], ["720", "720p"], ["1080", "1080p"], ["2160", "4K"]]) {
-    const selected = value === "0" ? " selected" : "";
-    assert.ok(minimum.includes(`<button class="seg${selected}" aria-pressed="${selected ? "true" : "false"}" data-action="set-minq" data-minq="${value}">${name}</button>`), name);
+  function checkChoice(label, action, field, value, name, selected) {
+    const selector = '[data-action="' + action + '"][data-' + field + '="' + value + '"]';
+    const row = document.createElement("div");
+    row.innerHTML = streamsRow(html, label);
+    const option = row.querySelector(selector);
+    assert.ok(option, name);
+    assert.equal(option.textContent, name);
+    assert.equal(option.classList.contains("seg"), true);
+    assert.equal(option.classList.contains("selected"), selected);
+    assert.equal(option.getAttribute("aria-pressed"), String(selected));
   }
-  const sort = streamsRow(html, "Sort sources by");
+  for (const [value, name] of [["0", "Off"], ["720", "720p"], ["1080", "1080p"], ["2160", "4K"]]) {
+    checkChoice("Minimum quality", "set-minq", "minq", value, name, value === "0");
+  }
   for (const [value, name] of [["addon", "Add-on"], ["best", "Best"], ["size", "Size"], ["seeders", "Seeders"]]) {
-    const selected = value === "addon" ? " selected" : "";
-    assert.ok(sort.includes(`<button class="seg${selected}" aria-pressed="${selected ? "true" : "false"}" data-action="set-source-sort" data-sort="${value}">${name}</button>`), name);
+    checkChoice("Sort sources by", "set-source-sort", "sort", value, name, value === "addon");
   }
   assert.match(html, /stay on this browser/, "the group says which settings do not travel with the account");
   assert.match(html, /Match words as patterns follows your account while you are signed in/);
@@ -585,12 +582,15 @@ test("Streams shows the source list settings with plain labels, each off at firs
 });
 
 test("pressing each source list control saves it on this browser", async () => {
-  const { renderSettings, handleSettingsClick, Element } = await settingsScreen();
+  const { renderSettings, handleSettingsClick, host } = await settingsScreen();
   const { updateSettings } = await import("./settings.ts");
   updateSettings(SOURCE_LIST_DEFAULTS);
-  const host = new Element();
   renderSettings(host);
-  const press = (action, data = {}) => assert.equal(handleSettingsClick(new Element({ action, ...data })), true, action);
+  const press = (action, data = {}) => {
+    const button = document.createElement("button");
+    for (const [field, value] of Object.entries({ action, ...data })) button.setAttribute("data-" + field, value);
+    assert.equal(handleSettingsClick(button), true, action);
+  };
   try {
     for (const [action, field] of [["toggle-keyword-patterns", "keywordsAreRegex"], ["toggle-unknown-quality", "hideUnknownResolution"],
       ["toggle-my-audio", "preferredAudioOnly"], ["toggle-compact-rows", "compactLabels"],
@@ -616,12 +616,9 @@ test("pressing each source list control saves it on this browser", async () => {
     assert.equal(stored.defaultSourceSort, "addon");
 
     // The Prefer words field saves on change, trimmed, like Hide and Require words.
-    const listeners = {};
-    const input = { dataset: { textInput: "prefer" }, value: "  remux, imax ", addEventListener: (type, fn) => { listeners[type] = fn; } };
-    const wired = new Element();
-    wired.querySelectorAll = (selector) => (selector === "input[data-text-input]" ? [input] : []);
-    renderSettings(wired);
-    listeners.change();
+    const input = host.querySelector('input[data-text-input="prefer"]');
+    input.value = "  remux, imax ";
+    input.dispatchEvent(new FakeEvent("change"));
     assert.equal(getSettings().preferKeywords, "remux, imax");
   } finally {
     updateSettings(SOURCE_LIST_DEFAULTS);

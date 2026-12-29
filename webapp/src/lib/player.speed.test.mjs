@@ -891,7 +891,8 @@ test("Save frame exports only the clicked picture once, leaves playback alone an
   ui.pending.shift()(new Blob());
   assert.deepEqual(ui.saved, [["blob:frame", "vortx-frame-70s.png"]]);
   assert.match(ui.find(".pl-flash").textContent, /Frame download started/);
-  for (const job of ui.timers.values()) if (job.ms === 1000) job.fn();
+  // A clock tick schedules the next second. Run only timers pending at this instant.
+  for (const job of [...ui.timers.values()]) if (job.ms === 1000) job.fn();
   assert.deepEqual(ui.revoked, ["blob:frame"]);
   await ui.play({ live: true });
   ui.save();
