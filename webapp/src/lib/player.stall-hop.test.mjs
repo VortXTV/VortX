@@ -867,6 +867,50 @@ function loadedNews(video, width = 1920, height = 1080) {
   video.dispatchEvent(new Event("playing"));
 }
 
+test("direct renewal waits for Resume, retains the last good position and refreshes once", withClock(async () => {
+  let attempts = 0;
+  const { choices, options } = newsSession(async () => { attempts++; return CHAIN[2]; });
+  options.directRecovery = options.usenetRecovery;
+  delete options.usenetRecovery;
+  await player.play(CHAIN[0], "Harbour", options);
+  const old = current();
+  loadedNews(old);
+  old.currentTime = 127.25;
+  old.pause(); old.dispatchEvent(new Event("pause"));
+  mock.timers.tick(3_600_000);
+  old.currentTime = 0;
+  old.error = { code: 2 };
+  old.dispatchEvent(new Event("error"));
+  await settle();
+  assert.equal(attempts, 0);
+  assert.equal(state.controls.at(-1).ctx.onResumeFailedSource(), true);
+  await settle();
+  assert.equal(attempts, 1);
+  assert.equal(current().src, CHAIN[2]);
+  loadedNews(current());
+  assert.equal(current().currentTime, 127.25);
+  assert.deepEqual(choices, []);
+  assert.deepEqual(state.toasts, [], "a fresh address is still the same source");
+}));
+
+for (const [code, message, allowed, expired] of [
+  [2, "Network read failed", true], [4, "HTTP 410", true], [2, "HTTP 403", false],
+  [2, "Access denied", false], [3, "Decoder failed", false], [4, "Unsupported format", false],
+  [4, "", true, true], [4, "", false, false], [4, "HTTP 403", false, true],
+]) test("direct renewal after " + (message || (expired ? "expiry" : "an unexplained failure")), withClock(async () => {
+  let attempts = 0;
+  const { choices, options } = newsSession(async () => { attempts++; return CHAIN[2]; });
+  options.directRecovery = { ...options.usenetRecovery, expired: () => expired };
+  delete options.usenetRecovery;
+  await player.play(CHAIN[0], "Harbour", options);
+  current().error = { code, message };
+  current().dispatchEvent(new Event("error"));
+  await settle();
+  assert.equal(attempts, Number(allowed));
+  assert.equal(choices.length, Number(!allowed));
+  assert.equal(current().src, allowed ? CHAIN[2] : CHAIN[0]);
+}));
+
 test("Usenet can fail before metadata twice and keep the original episode link time and picture", withClock(async () => {
   const floors = [], urls = [CHAIN[2], CHAIN[3]];
   const { choices, options } = newsSession(async floor => { floors.push(floor); return urls.shift() ?? null; }, { startSeconds: 136.5 });

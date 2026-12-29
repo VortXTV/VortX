@@ -10,7 +10,7 @@ import { onDemandVisit } from "../lib/onDemandVisit";
 import { releaseWithheld, stationAllowed } from "../lib/liveMultiviewPolicy";
 import type { LiveStationPanel } from "../lib/liveStation";
 import type { ResumeVisit } from "./homeWatch";
-import { cwSource, playedFile, preferredFile } from "../lib/continueSource";
+import { cwSource, directFileRecovery, playedFile, preferredFile } from "../lib/continueSource";
 import { continueInventoryAvailable, rememberContinueEpisodes } from "../lib/continueView";
 import type { MixVisit } from "./seriesMixes";
 import type { FocusedMovie } from "../lib/focusLookup";
@@ -4325,7 +4325,11 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
   const fallbacks = [...byUrl.keys()];
   const retry = owner && !kids ? badSourceAutoRetrySetting(profileID, nativeBinding) : null;
   const directNews = anchor && !kids && !liveProgramme && isUsenetDirect(stream);
-  const checksCurrent = anchor && !kids && !liveProgramme && (directNews || !tvFocusOn()) ? captureSourceChecks() : null;
+  const directFile = !kids && !privatePlayback && !liveProgramme && !scheduledSource && !refreshed && fallbacks.length === 1 &&
+    !isUsenetDirect(stream) && owner && ordinaryResume(owner) && resumeSource(stream, episode ?? null, releases()) &&
+    automaticQualityAllowed(stream);
+  const checksCurrent = (directFile || (anchor && !kids && !liveProgramme && (directNews || !tvFocusOn())))
+    ? captureSourceChecks() : null;
   const initialRules = checksCurrent ? sourceRules(getSettings()) : "";
   const sameListing = () => checksCurrent?.() && owner?.sourcesCurrent?.() &&
     owner.groups === groupsAtPlay && !!owner.listingCurrent?.() && !owner.streamsLoading && sourceRules(getSettings()) === initialRules;
@@ -4386,6 +4390,10 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
     sameMedia: (candidate: Stream) => anchor.sameMedia(candidate) || (!!candidate.url && byUrl.has(candidate.url)),
   };
   const sourceFacts = owner ? sourceFactsOf(fallbacks, byUrl) : undefined;
+  const acceptRenewal = (row: Stream, url: string) => {
+    byUrl.set(url, row);
+    sourceFacts?.set(url, { resolution: resolutionOf(row), p2p: false });
+  };
   // Re-read just this installation, and only on a real failure of an admitted play.
   // Keep the displayed listing intact so a delayed response cannot replace a viewer selection.
   const recovery = directNews && anchor && owner && meta && groupsAtPlay && sourceFacts && meta.id === owner.id &&
@@ -4408,10 +4416,29 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
         return fetchStreams(providers, meta.type, id, { current: valid, refind: true, foreground: true, signal, titleId: meta.id,
           movieVideoID: movieVideoID(meta.type, id, meta, episode ?? null, false), onDemand: owner.onDemand ?? owner.fromQueue });
       },
-      accept: (row, url) => {
-        byUrl.set(url, row);
-        sourceFacts.set(url, { resolution: resolutionOf(row), p2p: false });
+      accept: acceptRenewal,
+    }) : undefined;
+  const episodeID = episode?.id ?? meta?.id;
+  const releaseContext = () => JSON.stringify([meta?.id, meta?.type, episode?.id, episode?.season, episode?.episode,
+    getSettings().preferredQuality]);
+  const originalContext = releaseContext();
+  const directRecovery = directFile && owner && meta && groupsAtPlay && sourceFacts && episodeID &&
+    meta.id === owner.id && meta.type === owner.type && !owner.liveChannel &&
+    (meta.type === "movie" ? !episode : meta.type === "series" && episode) && retry?.permitsRetry() && automatic() ? directFileRecovery({
+      selected: stream, groups: groupsAtPlay,
+      current: () => current() && token === currentPlayToken() && owner.meta === meta && !!sameListing() &&
+        ordinaryResume(owner) && releaseContext() === originalContext && automatic() && retry.permitsRetry() &&
+        !document.hidden && !networkUse().saving,
+      refresh: async (base, signal, valid) => {
+        const providers = addons.filter(addon => addon.transportUrl === base);
+        if (providers.length !== 1 || !valid()) return [];
+        return fetchStreams(providers, meta.type, episodeID, { current: valid, refind: true, foreground: true, signal,
+          titleId: meta.id, movieVideoID: movieVideoID(meta.type, episodeID, meta, episode ?? null, false) });
       },
+      allowed: (groups, row) => !isUsenetDirect(row) && !minimum?.sameMedia(row) &&
+        automaticQualityAllowed(row) && resumeSource(row, episode ?? null, releases()) &&
+        continuityGroups(groups).some(group => group.streams.includes(row)),
+      accept: acceptRenewal,
     }) : undefined;
   // A removed installation or a viewer round trip retires delayed caption choices.
   const subtitleChoiceCurrent = owner && meta && meta.id === owner.id && meta.type === owner.type && !kids &&
@@ -4540,7 +4567,7 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
     fallbacks,
     badSourceAutoRetry: () => current() && retry?.permitsRetry() === true,
     viewerSelectedSource: choice === "viewer",
-    sourceFacts, usenetRecovery: recovery,
+    sourceFacts, usenetRecovery: recovery, directRecovery,
     receiverEligible: owner && meta && !kids && !privatePlayback ? url => {
       const row = byUrl.get(url);
       // Unknown transport fields may carry credentials, a license, or a proxy requirement
@@ -4626,7 +4653,7 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
       current, minimumHeight: minimum?.height ?? null, minimumFloor: minimum?.floor ?? null,
       automatic: () => automatic() && (resumeAt === undefined || !!watched || (!tvFocusOn() && !!sameListing())),
       requiredStart: startingResume?.position || resumeAt,
-      reviewLower: resumeAt === undefined && checksCurrent && !tvFocusOn() ? reviewLower : undefined,
+      reviewLower: resumeAt === undefined && anchor && checksCurrent && !tvFocusOn() ? reviewLower : undefined,
       language: anchor?.language ?? (choice === "cold" ? minimum?.language : undefined),
       requireMainEnglish: choice === "cold" && !anchor,
       audioChanged: () => { audioChanged = true; },
@@ -4747,7 +4774,7 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
       if (!row || row.url !== url || !current() || token !== currentPlayToken() || owner.meta !== meta ||
           owner.groups !== groupsAtPlay || !owner.listingCurrent?.() || !ordinaryResume(owner) ||
           !resumeSource(row, episode ?? null, releases())) return;
-      return playedFile(groupsAtPlay, row);
+      return directRecovery?.confirmed(row) ?? playedFile(groupsAtPlay, row);
     } : undefined,
     onSourceOutcome: privatePlayback ? undefined : (url, outcome) => {
       if (!current() || token !== currentPlayToken()) return;

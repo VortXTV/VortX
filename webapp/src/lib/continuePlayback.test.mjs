@@ -135,6 +135,138 @@ async function rememberPlay(t, meta, row) {
   return f;
 }
 
+const refreshFile = (options, floor = 720, signal = new AbortController().signal) =>
+  options.directRecovery.next(floor, signal, () => true);
+
+for (const platform of ["browser", "TV", "desktop"]) {
+  test(platform + " can renew only the selected episode's direct file once, without losing its next resume", async t => {
+    if (platform === "desktop") {
+      globalThis.__TAURI__ = { core: { invoke: () => assert.fail("No native command expected") } };
+      t.after(() => { delete globalThis.__TAURI__; });
+    }
+    const before = await rememberPlay(t, series, paired("mounted"));
+    const f = await setup(t, series, undefined, platform === "TV", null, null, before.local);
+    const initial = paired("current");
+    f.streams = [better, initial];
+    await f.click();
+    assert.equal(f.plays[0].url, initial.url);
+    const { options } = f.plays[0];
+    assert.equal(options.startSeconds, 43);
+    assert.ok(options.directRecovery);
+    assert.equal(options.usenetRecovery, undefined);
+    const renewed = paired("next", "new");
+    options.onSourceOutcome(initial.url, { kind: "failed", code: 2 });
+    f.streams = [better, initial, renewed];
+    const count = f.requests.length;
+    assert.equal(await refreshFile(options), renewed.url);
+    assert.equal(f.cache, "reload");
+    assert.deepEqual(f.requests.slice(count), [f.requests[count - 1]]);
+    assert.equal(options.sourceFacts.get(renewed.url).resolution, 720);
+    assert.equal(await refreshFile(options), null);
+    assert.equal(f.requests.length, count + 1);
+    assert.equal(f.plays.length, 1);
+    options.continuity.measured(1280, 720);
+    options.onSourceOutcome(renewed.url, { kind: "played", width: 1280, height: 720 });
+    const key = options.continueSource(renewed.url);
+    assert.match(key, /^[0-9a-f]{64}$/);
+    assert.equal(key, before.store.cwSource("series", series.id, "tt72:1:2"));
+    f.store.recordProgress(options.item, 54, 120, options.continuity.current, key);
+    const again = await setup(t, series, undefined, false, null, null, before.local);
+    const next = paired("afterRestart", "latest");
+    again.streams = [better, next];
+    await again.click();
+    assert.equal(again.plays[0].url, next.url);
+    assert.equal(again.plays[0].options.startSeconds, 54);
+    const memory = [...f.local.values].filter(([name]) => name.startsWith("vortx.web.continue-source."));
+    assert.doesNotMatch(JSON.stringify(memory), /media\.invalid|\.mp4|afterRestart|same-pack|tt72/);
+  });
+}
+
+test("direct renewal accepts a new signature for a named movie file without a release tag", async t => {
+  const f = await setup(t, movie);
+  f.streams = [{ ...media, url: media.url + "?sig=old" }];
+  await f.click();
+  f.streams = [{ ...media, url: media.url + "?sig=fresh" }];
+  const { options } = f.plays[0];
+  assert.equal(await refreshFile(options, 1080), f.streams[0].url);
+});
+
+test("direct renewal still recognises a signed file that expired during a pause", async t => {
+  const mounted = paired("present");
+  mounted.url += "&expires=" + (Date.now() + 60_000);
+  const f = await rememberPlay(t, series, mounted);
+  const replacement = paired("fresh", "new");
+  f.streams = [mounted, replacement];
+  const now = Date.now;
+  const { directRecovery } = f.plays[0].options;
+  assert.equal(directRecovery.expired(), false);
+  try {
+    Date.now = () => now() + 120_000;
+    assert.equal(directRecovery.expired(), true);
+    assert.equal(await refreshFile(f.plays[0].options), replacement.url);
+  } finally { Date.now = now; }
+});
+
+for (const stage of ["original", "new"]) {
+  test("direct renewal rejects a conflicting file at the same address in the " + stage + " listing", async t => {
+    const before = await rememberPlay(t, series, paired("first"));
+    const f = await setup(t, series, undefined, false, null, null, before.local);
+    const selected = paired("current"), renewal = paired("new", "other");
+    renewal.url += "&token=second";
+    const conflict = { name: "1080p", url: renewal.url.replace("sig=new&token=second", "token=second&sig=new") };
+    f.streams = stage === "original" ? [conflict, selected] : [selected];
+    await f.click();
+    assert.equal(f.plays[0].url, selected.url);
+    f.streams = stage === "new" ? [conflict, renewal] : [renewal];
+    assert.equal(await refreshFile(f.plays[0].options), null);
+  });
+}
+
+for (const reason of ["episode", "duplicate", "different size", "query", "same address", "lower", "protected", "expired"]) {
+  test("direct renewal refuses " + reason + " and does not fall through to a higher ranked row", async t => {
+    const f = await rememberPlay(t, series, paired("current"));
+    const { options } = f.plays[0];
+    const row = paired("fresh", "new");
+    f.streams = [better, row];
+    if (reason === "episode") row.title = "S01E03";
+    if (reason === "duplicate") f.streams.push(paired("duplicate", "third"));
+    if (reason === "different size") row.behaviorHints.videoSize++;
+    if (reason === "query") row.url += "&file=1";
+    if (reason === "same address") row.url = f.plays[0].url;
+    if (reason === "protected") row.drm = "widevine";
+    if (reason === "expired") row.url += "&expires=1099999999";
+    assert.equal(await refreshFile(options, reason === "lower" ? 1080 : 720), null);
+    assert.equal(options.sourceFacts.size, 1);
+    assert.equal(await refreshFile(options), null);
+  });
+}
+
+for (const change of ["viewer", "close", "opt-out", "data saver", "audio", "cancel"]) {
+  test("direct renewal cannot outlive a change to " + change, async t => {
+    const f = await rememberPlay(t, series, paired("current"));
+    const { options } = f.plays[0], reply = deferred(), abort = new AbortController();
+    const count = f.requests.length;
+    f.streams = reply.promise;
+    const result = refreshFile(options, 720, abort.signal);
+    await tick();
+    assert.equal(f.requests.length, count + 1);
+    assert.equal(await refreshFile(options), null);
+    if (change === "viewer") f.local.setItem("vortx.web.activeProfile.v1", "other");
+    if (change === "close") f.detail.closeDetail();
+    if (change === "opt-out") {
+      const { badSourceAutoRetrySetting } = await import("./badSourceAutoRetry.ts" + f.query);
+      assert.equal(badSourceAutoRetrySetting("owner").toggle(), true);
+    }
+    if (change === "data saver") f.local.setItem("vortx.network-use.v1", "always");
+    if (change === "audio") options.continuity.audioChanged();
+    if (change === "cancel") abort.abort();
+    reply.resolve([paired("fresh", "new")]);
+    assert.equal(await result, null);
+    assert.equal(options.sourceFacts.size, 1);
+    assert.equal(f.requests.length, count + 1);
+  });
+}
+
 test("a proven episode wins after another title, restart, changed listing order and a renewed route", async t => {
   const before = await rememberPlay(t, series, paired("oldSecret"));
   before.store.recordProgress(movie, 25, 100, () => true, "b".repeat(64));

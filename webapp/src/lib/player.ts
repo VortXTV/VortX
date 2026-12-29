@@ -67,7 +67,7 @@ import { nearCredits, preparationDue } from "./nextEpisodeTiming";
 import { networkUse } from "./networkUse";
 import { PreparedEpisodeVideo, type EpisodeVideoOffer } from "./preparedEpisodeVideo";
 import { browserOnline } from "./usenetReleaseMemory";
-import type { UsenetRecovery } from "./usenetRecovery";
+import type { UsenetRecovery as FileRecovery } from "./usenetRecovery";
 import type { SourceMedia } from "./sourceShortlist";
 
 /** The slim title context the player needs to record Continue Watching progress. */
@@ -124,7 +124,9 @@ export interface PlayOptions {
   /** Recheck at failure time. Next, a deliberate source choice and autoplay permission are independent. */
   badSourceAutoRetry?: () => boolean;
   /** Same-file direct links, requested only after this play fails. */
-  usenetRecovery?: UsenetRecovery;
+  usenetRecovery?: FileRecovery;
+  /** One freshly listed, identical direct file after a network failure. */
+  directRecovery?: FileRecovery & { expired: () => boolean };
   viewerSelectedSource?: boolean;
   /** Intro / outro segments (seconds) that render a "Skip Intro" / "Skip Outro" button while inside them. */
   skipSegments?: SkipSegment[];
@@ -503,8 +505,9 @@ async function mountAndLoad(
   playedHeight = null;
   playedFloor = 0;
   const start = sessionIndex === 0 ? guard?.requiredStart : recoveredPosition;
+  const fileRecovery = opts.usenetRecovery ?? opts.directRecovery;
   const retryAllowed = () => recoveredPosition === undefined ||
-    (opts.badSourceAutoRetry?.() === true && opts.usenetRecovery?.current());
+    (opts.badSourceAutoRetry?.() === true && fileRecovery?.current());
   let positioned = start === undefined;
   let refused = false;
   const refuseSwitch = () => {
@@ -814,8 +817,8 @@ async function mountAndLoad(
   let protectedUntil = timingPending ? Infinity : 0;
   let maySkipScene: ((start: number, end: number, preview?: boolean) => boolean) | undefined;
   let refreshTiming: ((force: boolean) => SkipSegment[] | undefined) | undefined;
-  const recovery = !protectedPlay && !opts.live && !isHls(url) && opts.item && guard && opts.usenetRecovery && subAbort
-    ? wireUsenetRecovery(host, vid, ownsPlay, opts.item, guard, opts.usenetRecovery, subAbort.signal, () => positioned ? undefined : start) : undefined;
+  const recovery = !protectedPlay && !opts.live && !isHls(url) && opts.item && guard && fileRecovery && subAbort
+    ? wireFileRecovery(host, vid, ownsPlay, opts.item, guard, fileRecovery, subAbort.signal, () => positioned ? undefined : start) : undefined;
   const replayId = item?.id, replayEpisode = item?.resumeId, replayType = item?.type;
   const liveStation = opts.liveChannel && opts.live && item && isLiveType(item.type) && item.id === item.resumeId &&
     !opts.subtitleEpisode && !opts.onNextEpisode && opts.startSeconds === undefined;
@@ -1125,6 +1128,16 @@ async function mountAndLoad(
     vid.textTracks?.addEventListener?.("change", updateTiming);
   }
   let playedSource: string | undefined;
+  let awaitingPicture = false;
+  const fileForProgress = () => {
+    // Some TV browsers dispatch playing before the decoder reports its dimensions.
+    if (awaitingPicture && ownsPlay() && !vid.error && !vid.paused && !vid.ended && vid.readyState >= 2 &&
+        vid.videoWidth > 0 && vid.videoHeight > 0 && vid.currentSrc === new URL(url).href && acceptPicture(true)) {
+      awaitingPicture = false;
+      try { playedSource = opts.continueSource?.(url); } catch { /* Optional file memory. */ }
+    }
+    return playedSource;
+  };
   // A sliding live window can have a finite duration. It is never a VOD
   // playhead or completion, even when the listing uses a movie or series ID.
   if (opts.item) {
@@ -1134,7 +1147,7 @@ async function mountAndLoad(
       () => {
         refreshTiming?.(true);
         return vid.currentTime < protectedUntil;
-      }, sessionProgressAdmission.movieEnd ?? null, () => playedSource);
+      }, sessionProgressAdmission.movieEnd ?? null, fileForProgress);
   }
   wireKeyboard(host, vid, selectSubtitle, ownsPlay, nextEpisode);
   wireMobileAudio(vid, ownsPlay);
@@ -1163,9 +1176,12 @@ async function mountAndLoad(
     outcomeReported = true;
     try {
       opts.onSourceOutcome?.(url, outcome);
-      if (outcome.kind === "played" && outcome.width && outcome.height && opts.continueSource &&
-          !channel && !opts.privatePlayback && !opts.providerBound && !protectedPlay && ownsPlay() &&
-          !vid.error && vid.currentSrc === new URL(url).href) playedSource = opts.continueSource(url);
+      if (outcome.kind === "played" && opts.continueSource && !channel && !opts.privatePlayback &&
+          !opts.providerBound && !protectedPlay && !isHls(url) && ownsPlay() && !vid.error &&
+          vid.currentSrc === new URL(url).href) {
+        if (outcome.width && outcome.height) playedSource = opts.continueSource(url);
+        else awaitingPicture = true;
+      }
       if (outcome.kind === "played" && opts.advisory && item && !channel && !protectedPlay && !opts.privatePlayback &&
           ownsPlay() && !vid.paused && !vid.ended && !vid.error && vid.readyState >= 2 && vid.videoHeight > 0 && vid.videoWidth > 0) {
         dismissAdvisory = opts.advisory(host, ownsPlay, item);
@@ -1690,8 +1706,8 @@ function showAudioUndecodable(): void {
 
 /** A direct link may expire before metadata or while paused. Remember the last
  *  settled position, but let only a failure during playback or Resume request a link. */
-function wireUsenetRecovery(host: HTMLElement, video: HTMLVideoElement, owns: () => boolean, item: CWItem,
-  guard: NonNullable<PlayOptions["continuity"]>, recovery: UsenetRecovery, signal: AbortSignal, pendingStart: () => number | undefined) {
+function wireFileRecovery(host: HTMLElement, video: HTMLVideoElement, owns: () => boolean, item: CWItem,
+  guard: NonNullable<PlayOptions["continuity"]>, recovery: FileRecovery, signal: AbortSignal, pendingStart: () => number | undefined) {
   let paused = false, failed = false, pending = false, finished = false;
   let position = pendingStart() ?? sessionStartSeconds;
   let resumedAt: number | null = null;
@@ -1766,6 +1782,14 @@ function wireUsenetRecovery(host: HTMLElement, video: HTMLVideoElement, owns: ()
     fail: () => {
       if (video.error?.code === 1) return;
       failed = true;
+      if (recovery === sessionOptions.directRecovery) {
+        const message = video.error?.message?.slice(0, 1024) ?? "";
+        const denied = /\b(?:401|403|407|unauthori[sz]ed|forbidden|(?:access|permission) denied|authentication required)\b/i.test(message);
+        const transport = video.error?.code === 2 || (video.error?.code === 4 &&
+          (/\b(?:404|408|410|5\d\d|timed? out|link expired)\b/i.test(message) ||
+            (!message && sessionOptions.directRecovery.expired())));
+        if (denied || !transport) return choose();
+      }
       void retry();
     },
   };
@@ -1844,7 +1868,7 @@ function replaceSource(host: HTMLElement, reason: "decode" | "silent" | "manual"
     );
   }
   void mountAndLoad(source, nextUrl, sessionTitle, sessionOptions, reason !== "manual", recovered ? resumeAt : undefined).then(() => {
-    if (!ownsPlay()) return;
+    if (!ownsPlay() || (recovered && sessionOptions.directRecovery)) return;
     if (reason === "silent")
       controller?.toast("This source's audio can't be decoded in the browser. Switched to another source.");
     else if (reason === "decode") controller?.toast("That source failed to play. Switched to another source.");
@@ -1896,7 +1920,7 @@ const STALL_HOP_MESSAGE = "That source stopped loading. Switched to another sour
  *  offline, or in the source's last seconds, it keeps waiting. An expired direct link
  *  has its own same-file retry budget and can resume even in the closing seconds. */
 function wireStallHop(host: HTMLElement, vid: HTMLVideoElement, opts: PlayOptions, isCurrentSource: () => boolean,
-  recovery?: ReturnType<typeof wireUsenetRecovery>): void {
+  recovery?: ReturnType<typeof wireFileRecovery>): void {
   const facts = opts.sourceFacts, guard = opts.continuity;
   const url = sessionFallbacks[sessionIndex];
   const review = opts.item && !opts.live && !isLiveType(opts.item.type) && !isHls(url) ? guard?.reviewLower : undefined;

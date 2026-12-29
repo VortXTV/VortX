@@ -351,6 +351,39 @@ test("only the fallback that delivered a current picture can supply a Continue W
   player.close();
 });
 
+test("a late picture after playing can still confirm a Continue Watching file once", async () => {
+  const url = "https://media.test/late-picture.mp4";
+  state.recorded = [];
+  const confirmed = [];
+  await player.play(url, "Film", { item: { type: "movie", id: "tt71", name: "Film" },
+    continueSource: value => { confirmed.push(value); return "b".repeat(64); } });
+  const video = state.controls.at(-1).video;
+  Object.assign(video, { currentSrc: url, currentTime: 8, readyState: 2 });
+  video.dispatchEvent(new Event("playing"));
+  assert.deepEqual(confirmed, []);
+  Object.assign(video, { currentTime: 12, videoWidth: 1280, videoHeight: 720 });
+  video.dispatchEvent(new Event("timeupdate"));
+  video.dispatchEvent(new Event("timeupdate"));
+  assert.deepEqual(confirmed, [url]);
+  assert.equal(state.recorded.at(-1)[4], "b".repeat(64));
+  player.close();
+});
+
+test("a late change of address cannot claim a picture that started on another file", async () => {
+  const url = "https://media.test/late-address.mp4";
+  state.recorded = [];
+  const confirmed = [];
+  await player.play(url, "Film", { item: { type: "movie", id: "tt71", name: "Film" },
+    continueSource: value => { confirmed.push(value); return "b".repeat(64); } });
+  const video = state.controls.at(-1).video;
+  Object.assign(video, { currentSrc: "https://media.test/elsewhere.mp4", currentTime: 8, readyState: 2 });
+  video.dispatchEvent(new Event("playing"));
+  Object.assign(video, { currentSrc: url, currentTime: 12, videoWidth: 1280, videoHeight: 720 });
+  video.dispatchEvent(new Event("timeupdate"));
+  assert.deepEqual(confirmed, []);
+  player.close();
+});
+
 test("each source reports whether it failed before playing or started, and only while it is current", async () => {
   const outcomes = [];
   await player.play("https://media.test/missing.mp4", "Outcomes", {
