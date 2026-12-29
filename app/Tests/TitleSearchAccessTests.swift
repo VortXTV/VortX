@@ -9,8 +9,8 @@ import Foundation
     }
     struct Registry { var generation = UUID() }
     struct Viewer { var isCurrentViewer = true }
-    struct Owner { let token: UUID }
-    func nativeAcceptedNavigationTargetIsCurrent(_ owner: Owner) -> Bool { owner.token == currentOwner }
+    struct Owner: Equatable { let token: UUID }
+    func currentLibraryOwner() -> Owner { .init(token: currentOwner) }
     var currentOwner = UUID()
     var nativeRegistryBinding: Registry? = .init()
     var enginePublicationBlocked = false

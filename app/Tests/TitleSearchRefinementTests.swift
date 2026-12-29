@@ -22,7 +22,7 @@ enum TitleSearchRefinementTests {
         return try JSONDecoder().decode(CoreCWItem.self, from: JSONSerialization.data(withJSONObject: fields))
     }
 
-    @MainActor static func main() throws {
+    @MainActor static func main() async throws {
         SearchAccessFixture.verify()
         var checks = 0
         func expect(_ ok: @autoclosure () -> Bool, _ message: String) {
@@ -37,6 +37,7 @@ enum TitleSearchRefinementTests {
         let excluded = try card("ad", "Forbidden", ["ageRestricted": true])
         let savedMovie = try saved("u", "Fólk")
         let removed = try saved("x", "Forbidden", ["removed": true])
+        await SearchReadinessFixture.verify(first: coming, saved: savedMovie)
         var fixtureFirst = LiveTitleMatches(query: " f ")
         for item in [related, beginning, beginning, coming, excluded] { fixtureFirst.include(item) }
         for item in [savedMovie, removed] { fixtureFirst.includeSaved(item) }
@@ -217,6 +218,21 @@ enum TitleSearchRefinementTests {
         let pages = board["catalogs"]?.array?.first?.array ?? []
         expect(pages.map { $0["content"]?["content"]?.array?.count } == [2, 1, 0], "keep new editions, skip boundary overlaps and stop repeated pages")
         expect(pages.allSatisfy { $0["content"]?["sourceCount"]?.projectedUInt64 == 2 }, "provider offsets always use raw counts")
+        func cards(_ board: VortxJSON) throws -> [CoreMeta] {
+            try (board["catalogs"]?.array?.first?.array ?? []).flatMap {
+                try $0["content"]!["content"]!.decode([CoreSearchCard].self).compactMap(\.card)
+            }
+        }
+        let editions = try cards(board)
+        expect(editions.count == 3 && editions.allSatisfy { !$0.liveAllowance.permitsSinglePlayback },
+               "distinct years for one ID stay listed without authorizing ambiguous playback")
+        let unplayable = try page(#"[{"id":"m","type":"movie","name":"Sky","canPlay":false}]"#, at: 2)
+        let publicTitles = try cards(VortxResourceProjection.board(pages: [firstPage, unplayable], registry: [addon]))
+        expect(!publicTitles.isEmpty && publicTitles.allSatisfy { !$0.liveAllowance.permitsSinglePlayback },
+               "a playback denial alone cannot remove visible titles")
+        let withheld = try page(#"[{"id":"m","type":"movie","name":"Sky","hiddenFromSearch":true}]"#, at: 4)
+        let hiddenEditions = try cards(VortxResourceProjection.board(pages: [firstPage, unplayable, withheld], registry: [addon]))
+        expect(hiddenEditions.isEmpty, "a later explicit listing veto applies to all pages")
         let plain = try page(firstRows, at: 0, searching: false)
         let browse = try VortxResourceProjection.entry(plain.groups[0], request: plain.request, registry: [addon])
         expect(browse["content"]?["content"]?.array?.count == 1, "ordinary browsing retains its own identity policy")

@@ -71,11 +71,14 @@ enum VortxResourceProjection {
     // Keep only vetoes and validated region codes. Never propagate the provider's
     // account dictionary, URLs or arbitrary envelope fields into a result row.
     private struct Restrictions {
-        var denied = false
+        private var denied = false
+        // A playback-only denial includes ambiguous editions of an otherwise
+        // public title. Keep reading so a later explicit listing veto still wins.
+        var playbackOnlyDenied = false
         private var hiddenFromSearch = false
         private var allowed: Set<String>?
         private var blocked = Set<String>()
-        var empty: Bool { !denied && !hiddenFromSearch && allowed == nil && blocked.isEmpty }
+        var empty: Bool { !denied && !playbackOnlyDenied && !hiddenFromSearch && allowed == nil && blocked.isEmpty }
 
         mutating func read(_ value: VortxJSON?, onDemand: Bool, depth: Int = 0) {
             guard !denied, let value, value != .null else { return }
@@ -87,15 +90,18 @@ enum VortxResourceProjection {
                     if field != .bool(false) { hiddenFromSearch = true }
                 case "rights", "permissions", "userinfo", "behaviorhints", "behaviourhints":
                     read(field, onDemand: onDemand, depth: depth + 1)
-                case "canplay", "allowplayback", "playbackallowed", "playable", "isplayable", "canstream",
-                     "available", "isavailable", "visible", "isvisible", "regionallowed", "regionavailable",
-                     "availableinregion", "isavailableinregion", "isreleased", "enabled", "isenabled":
+                case "canplay", "allowplayback", "playbackallowed", "playable", "isplayable", "canstream", "isreleased":
+                    if field != .bool(true) { playbackOnlyDenied = true }
+                case "upcoming", "isupcoming", "unreleased", "isunreleased":
+                    if field != .bool(false) { playbackOnlyDenied = true }
+                case "available", "isavailable", "visible", "isvisible", "regionallowed", "regionavailable",
+                     "availableinregion", "isavailableinregion", "enabled", "isenabled":
                     if field != .bool(true) { denied = true }
                 case "withdrawn", "iswithdrawn", "removed", "isremoved", "disabled", "isdisabled",
                      "hidden", "ishidden", "private", "isprivate", "blocked", "isblocked", "restricted", "isrestricted",
                      "geoblocked", "isgeoblocked", "regionblocked", "isregionblocked", "georestricted", "isgeorestricted",
                      "regionrestricted", "isregionrestricted", "unavailable", "isunavailable",
-                     "upcoming", "isupcoming", "unreleased", "isunreleased", "adult", "isadult", "nsfw", "isnsfw",
+                     "adult", "isadult", "nsfw", "isnsfw",
                      "sensitive", "issensitive", "drm", "isdrm", "drmprotected", "isdrmprotected", "requiresdrm",
                      "encrypted", "isencrypted", "protected", "isprotected", "copyprotected":
                     if field != .bool(false) { denied = true }
@@ -131,7 +137,7 @@ enum VortxResourceProjection {
                     }
                     if let date = (try? Date(stamp, strategy: .iso8601)) ??
                         (try? Date(stamp, strategy: .iso8601.time(includingFractionalSeconds: true))), date > Date() {
-                        denied = true
+                        playbackOnlyDenied = true
                     }
                 case "agerating", "certification", "contentrating", "mpaa", "mpaarating", "rated",
                      "maturityrating", "maturity", "parentalrating":
@@ -162,8 +168,8 @@ enum VortxResourceProjection {
             merged.read(item, onDemand: onDemand)
             // Preserve the response veto even when the envelope is stripped.
             // Search-only omissions must not disable ordinary browsing or playback.
-            if merged.hiddenFromSearch || denied { row["hiddenFromSearch"] = .bool(true) }
-            if merged.denied {
+            if merged.hiddenFromSearch || merged.denied { row["hiddenFromSearch"] = .bool(true) }
+            if merged.denied || merged.playbackOnlyDenied {
                 row["allowPlayback"] = .bool(false)
             } else {
                 if let allowed = merged.allowed { row["allowedRegions"] = .array(allowed.sorted().map(VortxJSON.string)) }
@@ -189,7 +195,7 @@ enum VortxResourceProjection {
             policy.read(item, onDemand: onDemand)
             if ["name", "releaseInfo", "year", "releaseYear"].contains(where: {
                 item[$0] != nil && previous[$0] != nil && item[$0] != previous[$0]
-            }) { policy.denied = true }
+            }) { policy.playbackOnlyDenied = true }
             if !policy.empty { restrictions[key] = policy }
             return fresh
         }

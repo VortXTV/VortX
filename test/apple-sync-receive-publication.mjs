@@ -197,6 +197,8 @@ if (process.argv[2] === '--extract') {
     'private func nativePlaybackBinding(', 'func mergeNativeAccountDocument(', 'func mergeNativeAccountDocumentReceipt(',
     'private func refreshNativeProfiles(',
     '@MainActor func nativeWatchlist()', 'struct NativeWatchlistTarget:', 'private func captureNativeWatchlistTarget()',
+    'struct NativeNavigationTarget:', 'func captureNativeNavigationTarget()', 'func nativeWatchlistTargetIsCurrent(',
+    'func nativeNavigationTargetIsCurrent(', 'struct NativeLibraryOwner:', 'private func currentLibraryOwner(',
     'struct NativeOwnerHistoryRead {', 'struct NativeSubtitleOwnerProof:', '@MainActor var hasOwnerHistorySession:',
     '@MainActor func cancelNativeOwnerHistoryRead(', 'private var enginePublicationBlocked:', 'private func capturePublicationToken()',
     'private func publicationStillCurrent(', 'private func publicationEpochMatches(',
@@ -213,11 +215,15 @@ if (process.argv[2] === '--extract') {
   const lifetime = currentMember('private struct NativeCallbackLifetime:');
   combined += '\n' + lifetime + '\nextension CoreBridge {\n'
     + coreMembers.map(currentMember).join('\n')
+    + '\n' + slice(core, '    @MainActor private var currentSearchLibrary:', '\n    }', true)
     + '\n' + slice(core, '    @MainActor static let decoder:', '\n    }()', true)
     + '\n' + slice(core, '    @MainActor\n    func rebuildContinueWatching()', '\n    /// Record an owner-tagged history receipt')
     + '\n    @MainActor func refreshProfilesForFixture() throws { try refreshNativeProfiles() }\n}\n';
   const historyFixture = await source('app/Tests/AppleHistoryFixture.swift');
   combined += '\n' + historyFixture.text;
+  const stations = await source('app/SourcesShared/LiveStationLocks.swift');
+  combined += '\n' + slice(stations, 'extension Array where Element == CoreCWItem {', '\n}', true)
+    + '\n' + slice(stations, 'extension CoreLibrary {', '\n}', true) + '\n';
   receipts.push({path:historyFixture.path,marker:'whole explicit fixture source-event/host plumbing',
     sourceSHA256:sha256(historyFixture.text),sliceSHA256:sha256(historyFixture.text)});
   const [traktProducer, traktConsumer, traktShadow, simklReader, simklShadow] = await Promise.all([
@@ -264,6 +270,7 @@ if (process.argv[2] === '--extract') {
     + slice(target, '    static func capture(core: CoreBridge)', '\n    func stillOwnsAccountContext(') + '\n}\n';
   // Full typed projection declarations; unrelated player/source models are excluded.
   await writeFile(join(output, 'Models.swift'), slice(models, 'import Foundation', '// MARK: Continue-Watching exact-source resume')
+    + '\nenum CoreMeta {\n' + member(models, '    struct LiveAllowance: ') + '\n}\n'
     + slice(models, 'struct CoreLibrary:', '// MARK: round-trippable requests')
     + slice(models, 'struct CoreLibraryRequest:', '// MARK: - VortX account-owned add-on')
     + slice(models, 'struct CoreCtx:', '// MARK: assembled UI row')
@@ -378,6 +385,7 @@ try {
   check(received.receivedViewer === 'Received Viewer' && received.accountGenerationAdvanced && received.accountGenerationCertified,
     'actual bridge refresh publishes remote roster and certifies advanced facade account generation');
   check(received.library.includes('tt-receive-fixture'), 'actual NewState main-queue publication exposes received Library title');
+  assert(received.searchableLibrary, 'published Library is available to title search for the same acknowledged viewer');
   check(received.watchlist.includes('tt-receive-fixture'), 'actual bridge/native-host projection exposes received profile Watchlist membership');
   check(received.watchlistAddedAt === 200.5, 'received Watchlist preserves fractional membership timestamp');
   check(received.cw.includes('tt-receive-fixture'), 'actual CW publication exposes received in-progress title');
@@ -414,6 +422,7 @@ try {
       const sent = await peer(`sequence-a-v${stage}`, 'upload-sequence', { stage, version: stage }, 'sequence-a');
       check(sent.accepted && sent.version === stage && sent.stamped === 1, `revision ${stage} acknowledged by actual encrypted uploader`);
       const pulled = await receiver.send(stage === 2 ? 'broadcast-while-pending' : 'pull'); revisions.push(pulled);
+      assert(pulled.searchableLibrary, 'revision ' + stage + ' has an acknowledged searchable Library');
       if (stage === 2) {
         check(pulled.broadcastDeferredDuringUpload && pulled.pollDeferredWhileQueued,
           'actual updated handler and poll refuse receive while upload is busy and while local push remains pending');

@@ -42,6 +42,8 @@ private final class DiscoverCoalesceContractTests {
     private var discover: CoreDiscover? { didSet { publishes += 1 } }
     private var searchLoaded = false
     private var ranges = 0
+    private var localRefreshes = 0
+    private func refreshLocalMatches() { localRefreshes += 1 }
     private var addonNamesCache: String?
     private func loadSearchRange() { ranges += 1 }
     private func replayOwnedMetadataAfterIdentityChange() {}
@@ -158,13 +160,13 @@ private final class DiscoverCoalesceContractTests {
         expect(host.discover?.items.map(\.id) == ["tt2"], "a distinct current result can follow an intervening publication")
 
         _ = host.capture(base, fields: ["ctx"])
-        expect(host.ranges == 0, "an idle search does not replan")
+        expect(host.ranges == 0 && host.localRefreshes == 1, "a current context refreshes local matches without a remote search")
         host.searchLoaded = true
         _ = host.capture(base, fields: ["board"])
         _ = host.capture(base, fields: ["ctx"], current: false)
-        expect(host.ranges == 0, "unrelated or retired contexts cannot restart an active search")
+        expect(host.ranges == 0 && host.localRefreshes == 1, "unrelated or retired contexts cannot restart an active search")
         _ = host.capture(base, fields: ["ctx"])
-        expect(host.ranges == 1, "a current context replans the active search exactly once")
+        expect(host.ranges == 1 && host.localRefreshes == 2, "a current context replans the active search exactly once")
 
         let bridge = try String(contentsOfFile: "app/SourcesShared/CoreBridge.swift", encoding: .utf8)
         let admission = member(bridge, "private func admitNativeLegacyChange(")
@@ -205,7 +207,7 @@ private final class DiscoverCoalesceContractTests {
             #"searchLoaded = dispatch(action: ["action": "Load","#, #"field: "search")"#,
             "if searchLoaded { loadSearchRange() }", "else { markInterruptedSearch(token) }"
         ]) && range.contains("markInterruptedSearch(token)") && containsInOrder(retry, [
-            "searchPublication.accepts(token)", "searchLoaded = false", "titleSearchRetry = true", "searchIsLoading = false"
+            "searchPublication.accepts(token)", "searchLoaded = false", "titleSearchRetry = searchPublication.activeQuery != nil", "searchIsLoading = false"
         ]), "a rejected load or range settles with retry and only accepted loads request a range")
         if failures > 0 { print("\(failures) FAILURE(S)"); exit(1) }
         print("ALL PASS")

@@ -1,4 +1,5 @@
 import Foundation
+import Combine
 import CryptoKit
 import CoreFoundation
 import os
@@ -104,6 +105,32 @@ struct VortxNativeCredentialSelectionRelay {
 }
 enum EpisodePlaybackIdentity { static func usesSeriesLifecycle(type: String) -> Bool { type == "series" } }
 
+// Only in-memory, on-demand titles participate in this isolated receive peer.
+// UI-side observers record the signal without opening any real profile stores.
+@MainActor final class RecommendationFeedback {
+    static let shared = RecommendationFeedback()
+    private var binding: String?
+    func reconcile(retaining: Set<UUID>) { if retaining.isEmpty { retire() } }
+    func install(target: PlaybackMutationTarget, binding: String) { self.binding = binding }
+    func retire() { binding = nil }
+}
+@MainActor enum ContentAdvisoryMemory {
+    static var installedProfiles = Set<UUID>()
+    static func reconcile(retaining: Set<UUID>, target: PlaybackMutationTarget) { installedProfiles = retaining }
+}
+@MainActor enum SceneCareAccess {
+    static var installedProfiles = Set<UUID>()
+    static func reconcile(retaining: Set<UUID>, state: VortxJSON, target: PlaybackMutationTarget) { installedProfiles = retaining }
+}
+enum LiveStationPrivacy { static let membership = LiveStationMembership() }
+struct LiveStationMembership: Sendable {
+    let restricted = true
+    func withholds(_ name: String) -> Bool { false }
+}
+enum LiveTypes {
+    static func contains(_ type: String) -> Bool { type != "movie" && type != "series" && !type.isEmpty }
+}
+
 final class CoreBridge: @unchecked Sendable {
     static let shared = CoreBridge()
     let nativeFacadeLock = NSLock()
@@ -119,6 +146,12 @@ final class CoreBridge: @unchecked Sendable {
     var usesNativeProfileState = true
     var continueWatching: [CoreCWItem] = []
     var library: CoreLibrary?
+    let homeProfilePublished = PassthroughSubject<PlaybackMutationTarget, Never>()
+    @MainActor var searchLibrary: (owner: NativeLibraryOwner, revision: UUID)?
+    @MainActor private(set) var searchRevision: Int = 0
+    @MainActor func refreshLocalMatches() { searchRevision += 1 }
+    @MainActor var searchableLibrary: Bool { currentSearchLibrary && searchRevision > 0 }
+    let usesHomeCatalogueWindow = false
     let continueWatchingRebuildLock = NSLock()
     var continueWatchingRebuildGeneration: Int = 0
     struct PublicationToken: Equatable, Sendable { let epoch: UInt64 }
@@ -507,6 +540,7 @@ final class TraktNextEpisodeConsumer<Owner: Hashable & Sendable>: Sendable {}
             "viewerAvatar": viewerProfile?.avatar ?? "", "viewerKids": viewerProfile?.isKids ?? false,
             "viewerDisabled": viewerProfile?.disabledAddons ?? [], "ownerDisabled": ProfileStore.shared.active?.disabledAddons ?? [],
             "library": core.library?.catalog.map(\.id) ?? [], "cw": core.continueWatching.map(\.id),
+            "searchableLibrary": core.searchableLibrary,
             "watchlist": watchlist.map(\.id), "watchlistAddedAt": watchlist.map(\.addedAt),
             "selection": selected.selection.items.map { ["id": $0.id, "type": $0.type, "videoId": $0.state.videoId ?? "", "offset": $0.state.timeOffset, "duration": $0.state.duration] },
             "selectionCurrent": selected.intent.isCurrent(core: core, profiles: .shared),
@@ -625,7 +659,7 @@ final class TraktNextEpisodeConsumer<Owner: Hashable & Sendable>: Sendable {}
                         core.handleHistoryFields(["library", "continue_watching_preview", "ctx"])
                         CredentialScopeRegistry.shared.retire()
                         await drainMainQueue()
-                        try emit(["staleLibraryRejected": core.library == nil, "staleCWRejected": core.continueWatching.isEmpty,
+                        try emit(["staleLibraryRejected": core.library == nil && !core.searchableLibrary, "staleCWRejected": core.continueWatching.isEmpty,
                             "staleAddonsRejected": core.addons.isEmpty && core.rawAddonsByUrl.isEmpty,
                             "staleReceiptRejected": core.acceptedHistoryReceiptRevision == receipts,
                             "staleSelectionRejected": !selected.intent.isCurrent(core: core, profiles: .shared)])
@@ -691,6 +725,7 @@ final class TraktNextEpisodeConsumer<Owner: Hashable & Sendable>: Sendable {}
                     "accountGenerationAdvanced": originalAccountGeneration != facade.accountGeneration,
                     "accountGenerationCertified": core.nativePublishedAccountGeneration == facade.accountGeneration,
                     "library": core.library?.catalog.map(\.id) ?? [], "watchlist": watchlist.map(\.id),
+                    "searchableLibrary": core.searchableLibrary,
                     "cw": core.continueWatching.map(\.id), "selection": values,
                     "selectionCurrent": selected.intent.isCurrent(core: core, profiles: .shared),
                     "stamped": manager.stamped, "version": manager.lastSyncedVersion, "hasApplied": manager.hasAppliedAccountDoc,
@@ -704,7 +739,7 @@ final class TraktNextEpisodeConsumer<Owner: Hashable & Sendable>: Sendable {}
                 CredentialScopeRegistry.shared.retire()
                 await drainMainQueue()
                 var final = result
-                final["staleLibraryRejected"] = core.library == nil
+                final["staleLibraryRejected"] = core.library == nil && !core.searchableLibrary
                 final["staleCWRejected"] = core.continueWatching.isEmpty
                 final["staleReceiptRejected"] = core.acceptedHistoryReceiptRevision == acceptedReceipt
                 final["staleSelectionRejected"] = !selected.intent.isCurrent(core: core, profiles: .shared)

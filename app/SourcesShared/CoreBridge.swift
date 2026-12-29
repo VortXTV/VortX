@@ -1074,6 +1074,7 @@ final class CoreBridge: ObservableObject {
         }
         #endif
         homeProfilePublished.send(projection)
+        refreshLocalMatches()
     }
     @MainActor
     func saveNativeSourceBadges(_ change: SourceBadgePatch, expected: NativeBadgeRecord, target: PlaybackMutationTarget,
@@ -3930,10 +3931,25 @@ final class CoreBridge: ObservableObject {
     private let searchPublication = CoreSearchPublicationFence()
     @MainActor private var instantTitles: (token: UUID, items: [CoreMeta])?
     @MainActor private var stationSearch: (token: UUID, viewer: LiveStationAccess, items: [CoreMeta], revision: UUID, registry: UUID)?
-    @MainActor private var searchLibrary: (owner: NativeAcceptedNavigationTarget, revision: UUID)?
+    @MainActor private var searchLibrary: (owner: NativeLibraryOwner, revision: UUID)?
     @MainActor private var currentSearchLibrary: Bool {
-        if let searchLibrary { return nativeAcceptedNavigationTargetIsCurrent(searchLibrary.owner) }
+        if let searchLibrary { return currentLibraryOwner() == searchLibrary.owner }
         return false
+    }
+
+    // The Library callback can precede account acknowledgement. Keep its original
+    // viewer, then require a matching acknowledged viewer at read time. A provider
+    // refresh cannot invalidate saved titles or assign them to a different viewer.
+    struct NativeLibraryOwner: Equatable {
+        let source, installation, account, selection: UUID
+        let profile: String
+        let credential: CredentialScopeRegistry.Capture
+    }
+    private func currentLibraryOwner() -> NativeLibraryOwner? {
+        guard let target = captureNativeWatchlistTarget() else { return nil }
+        return .init(source: target.facade.sourceID, installation: target.owner.sessionGeneration,
+                     account: target.binding.accountGeneration, selection: target.binding.profileGeneration,
+                     profile: target.binding.profileID, credential: target.owner.credential)
     }
 
     /// The compact rails collapse repeated IDs. An explicit refinement needs every
@@ -4052,21 +4068,35 @@ final class CoreBridge: ObservableObject {
     /// A read during an ordinary sync merge may temporarily lack a playback binding.
     /// Retain the accepted viewer to wait, never to authorize the provider request itself.
     @MainActor private struct SearchReader {
-        let target: NativeAcceptedNavigationTarget
+        let target: NativeAcceptedNavigationTarget?
+        let credential: CredentialScopeRegistry.Capture
+        let profile: UUID
+        let epoch: UUID
         let disabled: Set<String>
         let revision: UUID
 
         init?(_ core: CoreBridge) {
-            guard !ProfileStore.shared.needsPicker, let target = core.captureNativeAcceptedNavigationTarget() else { return nil }
-            self.target = target
+            guard !ProfileStore.shared.needsPicker, let profile = ProfileStore.shared.activeID else { return nil }
+            self.profile = profile
+            credential = CredentialScopeRegistry.shared.capture()
+            epoch = LegacyWatchOwnership.session()
+            target = core.captureNativeAcceptedNavigationTarget()
             disabled = ProfileStore.activeDisabledAddons()
             revision = core.installedSearchRevision
         }
 
+        // Local matches recheck each publisher. They may appear before an add-on
+        // registry is available and after a settings-only registry replacement.
+        var sameViewer: Bool {
+            !ProfileStore.shared.needsPicker && ProfileStore.shared.activeID == profile
+                && CredentialScopeRegistry.shared.isCurrent(credential)
+                && LegacyWatchOwnership.applicationEpochIsCurrent(epoch)
+        }
+
         func isCurrent(in core: CoreBridge) -> Bool {
-            !ProfileStore.shared.needsPicker && revision == core.installedSearchRevision
-                && ProfileStore.activeDisabledAddons() == disabled
-                && core.nativeAcceptedNavigationTargetIsCurrent(target)
+            guard let target, sameViewer, revision == core.installedSearchRevision,
+                  ProfileStore.activeDisabledAddons() == disabled else { return false }
+            return core.nativeAcceptedNavigationTargetIsCurrent(target)
         }
     }
 
@@ -4086,16 +4116,16 @@ final class CoreBridge: ObservableObject {
         searchLoaded = false
         searchPageOptions = []
         stationSearch = nil
-        titleSearchRetry = true
+        titleSearchRetry = searchPublication.activeQuery != nil
         searchIsLoading = false
-        if searchReader?.isCurrent(in: self) == true {
-            let items = localTitleMatches(searchPublication.activeQuery ?? "")
+        searchSuggestions = []
+        if searchReader?.sameViewer == true, let (query, _) = searchPublication.typed {
+            let items = localTitleMatches(query)
             instantTitles = items.isEmpty ? nil : (token, items)
             searchResults = items
         } else {
             instantTitles = nil
             searchResults = []
-            searchSuggestions = []
         }
     }
 
@@ -4107,7 +4137,12 @@ final class CoreBridge: ObservableObject {
             try? await Task.sleep(for: .milliseconds(75))
             guard !Task.isCancelled, let self else { return }
             self.pendingLocalMatches = nil
-            guard self.searchPublication.accepts(token), reader.isCurrent(in: self) else { return }
+            guard self.searchPublication.accepts(token) else { return }
+            guard reader.sameViewer,
+                  query.count < 2 || self.searchReader?.isCurrent(in: self) == true else {
+                self.markInterruptedSearch(token)
+                return
+            }
             let items = self.localTitleMatches(query)
             guard !items.isEmpty || self.instantTitles != nil else { return }
             self.instantTitles = items.isEmpty ? nil : (token, items)
@@ -4157,7 +4192,7 @@ final class CoreBridge: ObservableObject {
     @MainActor
     private func displayedTitleMatches(_ items: [CoreMeta], token: UUID, membership: LiveStationMembership) -> [CoreMeta] {
         var cards = items
-        if let instant = instantTitles, instant.token == token, searchReader?.isCurrent(in: self) == true {
+        if let instant = instantTitles, instant.token == token, searchReader?.sameViewer == true {
             cards.append(contentsOf: instant.items)
         }
         let visible = cards.visibleSearch(membership)
@@ -4174,7 +4209,8 @@ final class CoreBridge: ObservableObject {
         let reader = trimmed.isEmpty ? nil : SearchReader(self)
         let current: @MainActor () -> Bool = { [weak self] in
             guard let self, self.searchPublication.accepts(prepared.token), !ProfileStore.shared.needsPicker else { return false }
-            if trimmed.isEmpty || reader?.isCurrent(in: self) == true { return true }
+            if trimmed.isEmpty || (trimmed.count == 1 && reader?.sameViewer == true)
+                || reader?.isCurrent(in: self) == true { return true }
             self.markInterruptedSearch(prepared.token)
             return false
         }
@@ -4297,6 +4333,15 @@ final class CoreBridge: ObservableObject {
                                 field: "search")
         if searchLoaded { loadSearchRange() }
         else { markInterruptedSearch(token) }
+    }
+
+    /// An admitted Load may finish decoding after its LoadRange was refused.
+    /// That stale loading frame must never replace the settled retry action.
+    @MainActor
+    private func acceptsTitleSample(_ token: UUID) -> Bool {
+        guard searchLoaded, searchPublication.accepts(token) else { return false }
+        guard searchReader?.isCurrent(in: self) == true else { markInterruptedSearch(token); return false }
+        return true
     }
 
     @MainActor
@@ -7266,6 +7311,7 @@ final class CoreBridge: ObservableObject {
            nativeLegacyReceiptIsCurrent(receipt, origin: origin, field: "ctx") {
             addonNamesCache = nil
             if searchLoaded { loadSearchRange() }
+            refreshLocalMatches()
             replayOwnedMetadataAfterIdentityChange()
         }
         let work = NativeLegacyWork(receipt: receipt, fields: fieldSet,
@@ -7411,7 +7457,7 @@ final class CoreBridge: ObservableObject {
             fields: work.fields, receipt: receipt, origin: origin, cwGeneration: cwGeneration)
         if let search = sample.search, let searchToken,
            nativeLegacyReceiptIsCurrent(receipt, origin: origin, field: "search"),
-           searchPublication.accepts(searchToken) {
+           acceptsTitleSample(searchToken) {
             if !search.isLoading, let query = searchPublication.activeQuery, let nativeFacade {
                 searchPageOptions = nativeFacade.searchPageOptions(query: query, through: Self.searchLoadRangeEnd)
             } else {
@@ -7420,7 +7466,7 @@ final class CoreBridge: ObservableObject {
             titleSearchRetry = search.interrupted
             searchIsLoading = search.isLoading
             if nativeLegacyReceiptIsCurrent(receipt, origin: origin, field: "search"),
-               searchPublication.accepts(searchToken),
+               acceptsTitleSample(searchToken),
                !search.isLoading || !search.items.isEmpty {
                 stationSearch = (searchToken, LiveStationAccess(), search.items, UUID(), receipt.registryGeneration)
                 searchResults = displayedTitleMatches(search.items, token: searchToken, membership: LiveStationPrivacy.membership)
@@ -7480,7 +7526,11 @@ final class CoreBridge: ObservableObject {
             if value != nil,
                nativeLegacyReceiptIsCurrent(receipt, origin: origin, field: "library"),
                CredentialScopeRegistry.shared.isCurrent(origin.credential) {
-                searchLibrary = captureNativeAcceptedNavigationTarget().map { ($0, UUID()) }
+                let owner = NativeLibraryOwner(source: receipt.sourceID,
+                    installation: nativeFacadeLock.withLock { nativeInstallGeneration },
+                    account: receipt.accountGeneration, selection: receipt.profileGeneration,
+                    profile: receipt.profileID, credential: origin.credential)
+                searchLibrary = (owner, UUID())
                 refreshLocalMatches()
                 recordAcceptedHistoryReceipt(fields: ["library"],
                     publicationToken: origin.publication, credentialCapture: origin.credential)
