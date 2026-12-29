@@ -131,6 +131,21 @@ class ContinueWatchingStartTest {
         assertFalse(admission.isCurrent())
     }
 
+    @Test fun rememberedResumeNeverSubstitutesARankedSiblingWhenTheLinkIsStaleOrFiltered() {
+        val sibling = StreamSource("best", "Other", "Show 1080p", url = "https://example.invalid/other")
+        val row = StreamSource("new", "Saved", "Show 1080p", url = "https://example.invalid/file?expires=4102444800")
+        fun picks(remembered: StreamSource?) = continueWatchingSources(remembered, sibling, listOf(sibling),
+            1080, first, requireRemembered = true)
+        assertTrue(row.currentContinueLink())
+        assertEquals(listOf(row), picks(row))
+        val expired = row.copy(url = "https://example.invalid/file?exp=1")
+        assertFalse(expired.currentContinueLink())
+        assertTrue(picks(expired).isEmpty())
+        assertTrue(picks(null).isEmpty())
+        assertTrue(picks(row.copy(filename = "Show.S01E02.mkv")).isEmpty())
+        assertTrue(picks(row.copy(title = "Show 480p")).isEmpty())
+    }
+
     @Test fun anExpiredOrMislabeledMovieYieldsToAnAdmittedSibling() {
         val safe = StreamSource("safe", "First", "Film 1080p", url = "https://example.invalid/movie")
         val wrong = safe.copy(id = "wrong", filename = "Episode.S01E02.mkv")

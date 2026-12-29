@@ -96,6 +96,9 @@ private fun Episode?.acceptsLabel(name: String?, floor: Int? = null): Boolean {
     return height >= (if (floor == 4000) 2160 else floor)
 }
 
+internal fun StreamSource.currentContinueLink(): Boolean =
+    url?.toHttpUrlOrNull()?.let { NextVideoBuffer.expiresAt(it) }?.let { it > System.currentTimeMillis() } ?: true
+
 private fun Episode?.acceptsLink(url: String?, floor: Int?): Boolean {
     val link = url?.toHttpUrlOrNull() ?: return true // Non-HTTP sources are owned by their resolver.
     if (NextVideoBuffer.expiresAt(link)?.let { it <= System.currentTimeMillis() } == true) return false
@@ -122,11 +125,14 @@ internal fun ContinueWatchingStart.acceptsPlayback(playable: Playable, id: Strin
 /** Only current, admitted rows enter here. A server version is selected exclusively by its own resolver. */
 internal fun continueWatchingSources(
     remembered: StreamSource?, best: StreamSource?, ranked: List<StreamSource>, floor: Int?, episode: Episode? = null,
-    rememberedDebridHash: String? = null,
+    rememberedDebridHash: String? = null, requireRemembered: Boolean = false,
 ): List<StreamSource> {
     if (best == null) return emptyList()
-    val candidates = if (best.isMediaServer) listOfNotNull(remembered, best) else
-        listOfNotNull(remembered, best) + ranked
+    val candidates = when {
+        requireRemembered -> listOfNotNull(remembered)
+        best.isMediaServer -> listOfNotNull(remembered, best)
+        else -> listOfNotNull(remembered, best) + ranked
+    }
     return candidates.filter {
         // A previous instant result permits a fresh debrid lookup for that exact row only.
         // The transport and final handoff still reject peer playback on a cache miss.

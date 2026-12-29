@@ -2,6 +2,10 @@ package com.vortx.android.profile
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.vortx.android.data.ContinueWatchingOwner
+import com.vortx.android.model.MetaItem
+import com.vortx.android.model.SourceInstallation
+import com.vortx.android.sources.SourcePinOrigin
 import com.vortx.android.model.MediaRef
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.Playable
@@ -28,13 +32,8 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * The last played source holds a resolved address and debrid identifiers obtained with one account's own
- * keys. The owner profile id is the same fixed value in every account, so the profile key alone does not
- * keep two accounts on one device apart: a saved source is readable only by the owner that saved it. Until
- * the session manager confirms who owns the device, and while it cannot tell, nothing is read or written.
- * A source saved before owners were recorded names nobody, so nobody can tell whose keys it was obtained
- * with: it is offered to no owner, and the first time an owner is confirmed and the store reads it, it is
- * deleted.
+ * Each presented title retains release evidence for one confirmed viewer. Neither a new
+ * request nor another account can recover a prior transport from these device hints.
  */
 class LastStreamStoreAccountOwnerTest {
     private val context = RevisionContext()
@@ -47,6 +46,113 @@ class LastStreamStoreAccountOwnerTest {
     @Before fun launch() = LastStreamStore.resetOwnerForTest()
     @After fun quit() = LastStreamStore.resetOwnerForTest()
 
+    @Test fun retainedTitlesSurviveRestartInterveningPlaysAndAccountSwitches() {
+        LastStreamStore.activateAccount("account-a")
+        val first = store()
+        play(first, "first", "mount-a")
+        first.saveProgress("first", "mount-a", 12000, force = true)
+        play(store(), "another", "mount-b")
+        first.saveProgress("first", "mount-a", 77000, force = true)
+        LastStreamStore.resetOwnerForTest()
+        assertNull(store().load("first", MediaType.MOVIE))
+        LastStreamStore.activateAccount("account-b")
+        assertNull(store().load("first", MediaType.MOVIE))
+        play(store(), "first")
+        LastStreamStore.activateAccount("account-a")
+        assertEquals(12000L, store().load("first", MediaType.MOVIE)?.positionMs)
+        assertNull(store().load("first", MediaType.SERIES))
+        assertEquals("another", store().load()?.mediaId)
+        profile = "child"
+        assertNull(store().load("first", MediaType.MOVIE))
+    }
+
+    @Test fun ownerBoundLegacyRecordIsMigratedBeforeAnotherTitlePlays() {
+        saveWithoutOwner("older")
+        val legacy = JSONObject(prefs.getString(ownerKey, null)!!).put("owner", "account-a")
+        prefs.edit().putString(ownerKey, legacy.toString()).apply()
+        LastStreamStore.activateAccount("account-b")
+        play(store(), "new")
+        assertEquals(legacy.toString(), prefs.getString(ownerKey, null))
+        LastStreamStore.activateAccount("account-a")
+        play(store(), "replacement")
+        assertEquals(60000L, store().load("older", MediaType.MOVIE)?.positionMs)
+        assertFalse(prefs.contains(ownerKey))
+        assertFalse(prefs.all.toString().contains("token=signed"))
+    }
+
+    @Test fun confirmedMembershipRetiresOnlyDepartedTitlesAndRejectsStaleOrForeignReads() {
+        LastStreamStore.activateAccount("account-a")
+        val viewer = ContinueWatchingOwner(profile, "slot", "account.account-a", true, 1)
+        val first = MetaItem("first", MediaType.MOVIE, "Title")
+        val second = first.copy(id = "other")
+        val local = store()
+        fun publish(rows: List<MetaItem>) = requireNotNull(local.observeMembership(viewer))(rows)
+        play(local, first.id)
+        publish(emptyList()) // Presentation may precede the first progress projection.
+        assertEquals("first", local.load("first", MediaType.MOVIE)?.mediaId)
+        publish(listOf(first))
+        val stale = requireNotNull(local.observeMembership(viewer))
+        play(local, second.id)
+        stale(emptyList())
+        assertEquals("first", local.load("first", MediaType.MOVIE)?.mediaId)
+        assertNull(local.observeMembership(viewer.copy(principal = "account.account-b")))
+        publish(listOf(first, second))
+        publish(listOf(second))
+        assertNull(local.load(first.id, first.type))
+        assertEquals("other", local.load(second.id, second.type)?.mediaId)
+    }
+
+    @Test fun renewedLinksNeedOneCurrentInstalledFileAndTheSameEpisodeBeforeFiltering() {
+        LastStreamStore.activateAccount("account-a")
+        val base = "https://addon.invalid/manifest.json?config=fixture-config"
+        fun group(rows: List<StreamSource>, configured: String = base): StreamGroup {
+            val descriptor = JSONObject().put("transportUrl", configured).put("manifest", JSONObject().put("name", "Same"))
+            val origin = SourcePinOrigin.installed(profile, listOf(descriptor)).getValue(configured)
+            return StreamGroup("Same", rows, configured, origin)
+        }
+        val signed = "https://media.invalid/file?token=fixture-stale&expires=1"
+        val old = StreamSource(signed, "Same", "Show S01E02 1080p", url = signed,
+            filename = "Show.S01E02.1080p.mkv", videoHash = "abcdef0123456789", videoSize = 4567890,
+            requestHeaders = mapOf("Authorization" to "Bearer fixture-old"),
+            sourceInstallation = SourceInstallation(), nativePlaybackToken = "fixture-native-old")
+        val movie = Playable(signed, "Show", watchPartyVideoId = "tt0001:1:2",
+            mediaRef = MediaRef(true, "tt0001", season = 1, episode = 2))
+        fun present(source: StreamSource) = store().saveReady("tt0001", MediaType.SERIES, movie, source,
+            null, null, "mount", listOf(group(listOf(source))))
+        present(old)
+        play(store(), "other")
+        LastStreamStore.resetOwnerForTest()
+        LastStreamStore.activateAccount("account-a")
+        val saved = requireNotNull(store().load("tt0001", MediaType.SERIES))
+        assertTrue(saved.sameVideo("tt0001:1:2"))
+        assertFalse(saved.sameVideo("tt0001:1:3"))
+        assertFalse(prefs.all.toString().contains("fixture-"))
+        val link = "https://media.invalid/renewed?token=fixture-fresh&expires=4102444800"
+        val fresh = old.copy(id = link, url = link, requestHeaders = mapOf("Authorization" to "Bearer fixture-new"),
+            sourceInstallation = SourceInstallation(), nativePlaybackToken = "new")
+        fun choose(row: StreamSource, configured: String = base) =
+            currentRememberedSource(listOf(group(listOf(row), configured)), saved, profile)
+        assertTrue(choose(fresh) === fresh)
+        assertNull(choose(fresh, "https://addon.invalid/manifest.json?config=other"))
+        assertNull(choose(fresh.copy(videoSize = 1)))
+        assertNull(choose(fresh.copy(videoHash = "1111111111111111")))
+        assertNull(choose(fresh.copy(filename = "Show.S01E03.1080p.mkv")))
+        assertNull(choose(fresh.copy(title = "Show S01E02 1080p [AD+]")))
+        assertNull(choose(fresh.copy(url = "$link&episode=3")))
+        assertNull(choose(fresh.copy(url = "https://media.invalid/Another.Movie.2020.mkv?sig=2")))
+        assertNull(choose(fresh.copy(nativePlaybackToken = null)))
+        val shown = group(listOf(fresh))
+        val renewed = group(listOf(old.copy(sourceInstallation = fresh.sourceInstallation), fresh))
+        assertTrue(currentRememberedSource(listOf(renewed), saved, profile) === fresh)
+        val duplicate = fresh.copy(id = "second", nativePlaybackToken = "second")
+        assertNull(currentRememberedSource(listOf(shown), saved, profile, listOf(group(listOf(fresh, duplicate)))))
+        assertNull(currentRememberedSource(emptyList(), saved, profile, listOf(shown)))
+        assertNull(currentRememberedSource(listOf(shown, shown), saved, profile))
+        present(old.copy(videoHash = null, videoSize = null))
+        val weak = requireNotNull(store().load("tt0001", MediaType.SERIES))
+        assertNull(currentRememberedSource(listOf(shown), weak, profile))
+    }
+
     @Test fun privateRequestsStayOutOfPreferencesEvenAfterProgressAndRestart() {
         LastStreamStore.activateAccount("account-a")
         val signed = "https://cdn.example.invalid/video.mp4?token=fixture-secret"
@@ -57,7 +163,7 @@ class LastStreamStoreAccountOwnerTest {
         val current = store()
         current.saveReady("tt0001", MediaType.SERIES, Playable(signed, "Series", mediaRef = media), source, null, null, "mount")
         current.saveProgress("tt0001", "mount", 83_000, force = true)
-        assertFalse(prefs.getString(ownerKey, null).orEmpty().contains("fixture-"))
+        assertFalse(prefs.all.toString().contains("fixture-"))
         LastStreamStore.resetOwnerForTest()
         LastStreamStore.activateAccount("account-a")
         val restored = requireNotNull(store().load())
@@ -177,7 +283,7 @@ class LastStreamStoreAccountOwnerTest {
         assertEquals(60_000L, migrated.positionMs)
         assertEquals("release-b", migrated.source.bingeGroup)
         assertTrue(migrated.url.isEmpty())
-        assertFalse(prefs.getString(ownerKey, null).orEmpty().contains("token=signed"))
+        assertFalse(prefs.all.toString().contains("token=signed"))
         assertEquals(migrated, store().load())
     }
 
@@ -193,7 +299,7 @@ class LastStreamStoreAccountOwnerTest {
             store().saveReady("tt0001", MediaType.MOVIE, Playable(row.url!!, "Movie", startPositionMs = 5600),
                 row, null, null, "mount")
             assertTrue(store().load()?.url.isNullOrEmpty())
-            assertFalse(prefs.getString(ownerKey, null).orEmpty().contains("movie.mp4"))
+            assertFalse(prefs.all.toString().contains("movie.mp4"))
         }
         store().saveReady("tt0002", MediaType.MOVIE, Playable(file, "Trailer", isTrailer = true),
             source, null, null, "trailer")
@@ -201,15 +307,18 @@ class LastStreamStoreAccountOwnerTest {
         assertEquals(5600L, store().load()?.positionMs)
     }
 
-    @Test fun freshPlainPublicDirectLinksStillResumeAfterRestart() {
+    @Test fun evenPlainPublicLinksResumeByDigestWithoutPersistingAnAddress() {
         val direct = "https://cdn.example.invalid/movie.mp4"
         LastStreamStore.activateAccount("account-a")
         store().saveReady("tt0001", MediaType.MOVIE, Playable(direct, "Movie"),
             StreamSource("source-1", "Addon", "English", url = direct), null, null, "mount")
         LastStreamStore.resetOwnerForTest()
         LastStreamStore.activateAccount("account-a")
-        assertEquals(direct, store().load()?.url)
-        assertEquals(direct, store().load()?.source?.url)
+        val restored = requireNotNull(store().load("tt0001", MediaType.MOVIE))
+        assertTrue(restored.matches(StreamSource("source-1", "Addon", "English", url = direct)))
+        assertTrue(restored.url.isEmpty())
+        assertNull(restored.source.url)
+        assertFalse(prefs.all.toString().contains(direct))
     }
 
     @Test fun closeOfAnEarlierPlayerCannotReplaceALaterEpisodesPositionForTheSameSeries() {
@@ -236,7 +345,7 @@ class LastStreamStoreAccountOwnerTest {
         LastStreamStore.activateAccount(null)
         current.saveProgress("series", "second", 191_000L, force = true)
         assertEquals(70_000L, current.load()?.positionMs)
-        assertFalse(prefs.getString(ownerKey, null).orEmpty().contains("second"))
+        assertFalse(prefs.all.toString().contains("second"))
     }
 
     @Test fun opaqueServerPlaybackDoesNotExposeAnUnresumableLastStream() {
@@ -247,7 +356,7 @@ class LastStreamStoreAccountOwnerTest {
         assertEquals("item", store().load()?.mediaId)
         store().saveReady("item", MediaType.MOVIE, Playable("vortx-server://media/opaque", "Private"), source, null, null, "server")
         assertNull(store().load())
-        assertNull(prefs.getString(ownerKey, null))
+        assertNull(store().load("item", MediaType.MOVIE))
     }
 
     /** A source as the build before the update saved it: no owner. */
@@ -283,7 +392,7 @@ class LastStreamStoreAccountOwnerTest {
         assertEquals("tt0001", store().load()?.mediaId)
         assertEquals(60_000L, store().load()?.positionMs)
         assertTrue(store().load()?.url.isNullOrEmpty())
-        assertFalse(prefs.getString(ownerKey, null).orEmpty().contains("token=signed"))
+        assertFalse(prefs.all.toString().contains("token=signed"))
     }
 
     @Test fun `a signed-out device does not read what an account saved`() {
@@ -296,17 +405,17 @@ class LastStreamStoreAccountOwnerTest {
     @Test fun `the next account on the same owner profile does not read or extend the previous account's source`() {
         LastStreamStore.activateAccount("account-a")
         play(store(), "tt0001")
-        val saved = prefs.getString(ownerKey, null)
+        val saved = prefs.all
         LastStreamStore.activateAccount("account-b")
         val next = store()
         assertNull(next.load())
         next.saveProgress("tt0001", "test", positionMs = 120_000L, force = true)
-        assertEquals("a progress tick of another account must not rewrite the saved source", saved, prefs.getString(ownerKey, null))
+        assertEquals("a progress tick of another account must not rewrite the saved source", saved, prefs.all)
         play(next, "tt0002")
         assertEquals("tt0002", next.load()?.mediaId)
-        // One saved source per profile: the previous account's is gone once the next account plays.
         LastStreamStore.activateAccount("account-a")
-        assertNull(store().load())
+        assertEquals("tt0001", store().load()?.mediaId)
+        assertNull(store().load("tt0002", MediaType.MOVIE))
     }
 
     @Test fun `an account does not read what was saved while no account was signed in`() {
@@ -371,22 +480,22 @@ class LastStreamStoreAccountOwnerTest {
         LastStreamStore.activateAccount(null)
         play(store(), "tt0001")
         LastStreamStore.resetOwnerForTest()
-        val saved = prefs.getString(ownerKey, null)
+        val saved = prefs.all
         val early = store()
         assertNull("a cold start does not read the signed-out device's source before the session is read", early.load())
         play(early, "tt0002")
         early.saveProgress("tt0001", "test", positionMs = 120_000L, force = true)
-        assertEquals("nothing is saved under an owner nobody confirmed", saved, prefs.getString(ownerKey, null))
+        assertEquals("nothing is saved under an owner nobody confirmed", saved, prefs.all)
     }
 
     @Test fun `while the saved session cannot be read nothing is read or written`() {
         LastStreamStore.activateAccount("account-a")
         play(store(), "tt0001")
-        val saved = prefs.getString(ownerKey, null)
+        val saved = prefs.all
         LastStreamStore.activateAccount(null, confirmed = false)
         assertNull(store().load())
         play(store(), "tt0002")
-        assertEquals(saved, prefs.getString(ownerKey, null))
+        assertEquals(saved, prefs.all)
         LastStreamStore.activateAccount(null)
         LastStreamStore.ownerUnknown()
         assertNull("an unreadable session is not the signed-out device", store().load())

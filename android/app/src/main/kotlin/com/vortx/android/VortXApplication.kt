@@ -286,6 +286,7 @@ class VortXApplication : Application(), SingletonImageLoader.Factory {
         { check(syncManager?.signOut() == true) { "Account sign-out could not be stored securely" } },
         filmOrders = { filmOrders },
         liveLocks = liveLocks,
+        lastStreams = com.vortx.android.profile.LastStreamStore(this),
         captureReclaimAdmission = { session, owner ->
             syncManager?.let { manager -> com.vortx.android.engine.captureNativeReclaimAdmission(nativeAccounts, session, owner,
                 { if (syncManager === manager) manager.sessionOwnerSnapshot() else com.vortx.android.sync.SessionOwnerSnapshot.UnknownOrUnavailable(0) },

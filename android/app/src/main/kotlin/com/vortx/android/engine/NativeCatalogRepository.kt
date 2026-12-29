@@ -301,6 +301,7 @@ internal class NativeCatalogRepository(
     private val addonSearch: AddonSearchStore? = null,
     private val captureSearchViewer: (() -> SearchAdmission)? = null,
     internal val liveLocks: LiveLockStore? = null,
+    private val lastStreams: com.vortx.android.profile.LastStreamStore? = null,
     private val sessionProvider: () -> VortxNativeSession,
 ) : CatalogRepository, AuthRepository, PagedCatalogSearch {
     private val unlocked = LiveLockRules()
@@ -1416,12 +1417,15 @@ internal class NativeCatalogRepository(
     }.flowOn(Dispatchers.IO)
 
     private fun cw(read: VortxNativeRead): List<MetaItem> {
+        val membership = lastStreams?.observeMembership(owner(read.owner))
         val saved = savedItems(read).groupBy(MetaItem::id)
         val projection = playback(read)
         val watched = projection.optJSONObject("watchedVideoIdsByTitle")
         val rows = projection.getJSONArray("continueWatching").objects().map { row ->
             nativeContinueWatchingItem(row, saved[row.optString("metaId")].orEmpty())
         }
+        // Reconcile before parental and layout filtering. Device hints must never block the rail.
+        if (membership != null) runCatching { membership(rows) }
         return visibleLocal(rows, read).map { item ->
             val timing = item.continueTiming ?: return@map item
             if (item.type != MediaType.SERIES) return@map item

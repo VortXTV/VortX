@@ -93,6 +93,9 @@ class UsenetPlayedOnProgressTest {
         assertFalse(outside.contains("sourceSticky.record("))
         assertTrue(confirming.contains("presentation.confirms(video, progressOwner)"))
         assertTrue(confirming.contains("lastStreamStore.saveReady("))
+        // A missing publication is different from a confirmed empty list.
+        assertTrue(confirming.contains("currentGroups(presentation.request)?.let"))
+        assertFalse(confirming.contains("currentGroups(presentation.request).orEmpty()"))
         assertTrue(confirming.contains("sourceSticky.record("))
         assertTrue(confirming.contains("rememberWatchedClass("))
         for (file in listOf("ui/VortXApp.kt", "ui/tv/TvApp.kt")) {

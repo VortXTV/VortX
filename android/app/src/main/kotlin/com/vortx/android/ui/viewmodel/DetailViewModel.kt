@@ -475,13 +475,29 @@ internal fun matchingRememberedEpisodeSource(groups: List<StreamGroup>, saved: S
     }
 }
 
-/** The stored row has no authority. Resolve only one current, unambiguous match. */
-internal fun currentRememberedSource(groups: List<StreamGroup>, saved: LastStreamStore.Record): StreamSource? {
+/** Resolve in the complete response before intersecting with the currently admitted rows.
+ * A filter must never break a tie between two releases or two configured installations. */
+internal fun currentRememberedSource(
+    groups: List<StreamGroup>, saved: LastStreamStore.Record,
+    profile: String? = null, raw: List<StreamGroup> = groups,
+): StreamSource? {
     val addon = saved.source.addon.takeIf { it.isNotBlank() } ?: return null
-    val group = groups.singleOrNull { it.addon == addon || it.streams.any { row -> row.addon == addon } }
-        ?: return null
-    if (group.base.isBlank() || groups.count { it.sourceInstanceId == group.sourceInstanceId } != 1) return null
-    return group.streams.singleOrNull { it.addon == addon && saved.matches(it) }
+    val group = if (saved.installation != null) {
+        if (profile == null) return null
+        raw.singleOrNull { LastStreamStore.installationKey(it, profile) == saved.installation }
+    } else {
+        // Older records carry no installation witness. Allow only their exact transport digest.
+        raw.singleOrNull { it.addon == addon || it.streams.any { row -> row.addon == addon } }
+    } ?: return null
+    if (group.base.isBlank() || raw.count { it.sourceInstanceId == group.sourceInstanceId } != 1) return null
+    val matches = group.streams.filter { it.addon == addon && saved.sameFile(it) }
+    // A provider may publish its expired address alongside its replacement. Only an explicit
+    // expiry may eliminate a duplicate. A hidden, lower-ranked or failed row still breaks the tie.
+    val match = matches.singleOrNull() ?: matches.singleOrNull { it.currentContinueLink() } ?: return null
+    if (saved.installation != null && (match.sourceInstallation == null || match.nativePlaybackToken.isNullOrBlank()))
+        return null
+    return groups.singleOrNull { it.base == group.base && it.pinOrigin == group.pinOrigin }
+        ?.streams?.singleOrNull { it == match }
 }
 
 /** First paint and Smart Source readiness can precede a slow matching or duplicate add-on.
@@ -2908,7 +2924,11 @@ class DetailViewModel(
         sourceObservations.started(presentation.source)
         val source = presentation.source
         val stored = presentation.resume
-        lastStreamStore.saveReady(id, type, video, source, stored?.ref, stored?.savedAtMs, progressOwner)
+        // A retired publication cannot confirm or invalidate the last presented file.
+        if (!choosingDownloadSource) sourcePublicationBridge.currentGroups(presentation.request)?.let { groups ->
+            lastStreamStore.saveReady(id, type, video, source, stored?.ref,
+                stored?.savedAtMs, progressOwner, groups)
+        }
         if (presentation.explicit) presentation.stickyWrite?.let {
             sourceSticky.record(it, source.addon, source.bingeGroup, StreamRanking.knownResolution(source))
         }
@@ -4863,6 +4883,7 @@ class DetailViewModel(
      */
     internal suspend fun playContinueWatching(
         item: MetaItem, prepared: PreparedEpisodePick?, admitted: () -> Boolean,
+        refreshed: LastStreamStore.Record? = null,
     ): Playback.Ready? {
         if (item.id != id || item.type != type || item.continueWatchingAdmission !== continueWatchingAdmission ||
             continueWatchingAdmission?.canStart() != true || !admitted() || _playback.value !is Playback.Idle ||
@@ -4893,12 +4914,16 @@ class DetailViewModel(
         val best = bestSource()?.takeIf { row -> groups.any { row in it.streams } } ?: return null
         val sticky = bingePreference()
         val upNext = item.preferredEpisode?.takeIf { it.upNext }
-        val saved = lastStreamStore.load()?.takeIf { saved ->
-            saved.mediaId == id && saved.mediaType == type && saved.releaseKey != null && upNext == null &&
-                if (target.episode == null) saved.mediaRef?.isSeries != true else saved.mediaRef?.let {
-                    it.isSeries && it.season == target.episode.season && it.episode == target.episode.episode
-                } == true
+        val saved = if (upNext != null) null else lastStreamStore.load(id, type)?.takeIf { saved ->
+            saved.releaseKey != null && saved.sameVideo(target.episode?.id ?: id) &&
+                when {
+                    target.episode == null -> saved.mediaRef?.isSeries != true
+                    saved.mediaRef == null -> saved.videoKey != null
+                    else -> saved.mediaRef.isSeries && saved.mediaRef.season == target.episode.season &&
+                        saved.mediaRef.episode == target.episode.episode
+                }
         }
+        if (refreshed != null && saved != refreshed) return null
         fun preparedCurrent(pick: PreparedEpisodePick): Boolean {
             val access = pick.access ?: return false
             if (upNext == null || pick.videoId != target.episode?.id || pick.season != target.episode.season ||
@@ -4908,37 +4933,54 @@ class DetailViewModel(
                     sticky, access.directOnly, access.kids, System.currentTimeMillis()).start
         }
         val preparedRow = prepared?.takeIf(::preparedCurrent)?.let { PreparedEpisodePickPolicy.sourceToStart(groups, it, sticky) }
-        val remembered = preparedRow ?: saved?.let { currentRememberedSource(groups, it) }
+        val remembered = preparedRow ?: saved?.let {
+            currentRememberedSource(groups, it, profile, sourcePublicationBridge.currentGroups(request) ?: return null)
+                ?: return null
+        }
         val floor = listOfNotNull(sticky?.resolution, saved?.source?.let(StreamRanking::knownResolution),
             remembered?.let(StreamRanking::knownResolution)).maxOrNull()
-        val ranked = StreamRanking.rankedCandidates(groups, continuity = null, pin = currentPin(), sticky = sticky,
+        val ranked = if (saved != null) emptyList() else StreamRanking.rankedCandidates(groups,
+            continuity = null, pin = currentPin(), sticky = sticky,
             providerPenalty = { ProviderHealth.penaltyActive(it) }, prefs = manualSourcePreferences(),
             releases = assembled.releases, keepInstantSource = true)
         val debridHash = if (preparedRow != null && !prepared.torrent) prepared.source.infoHash
             else saved?.takeIf { it.debridService != null }?.infoHash
-        val candidates = continueWatchingSources(remembered, best, ranked, floor, target.episode, debridHash)
+        val candidates = continueWatchingSources(remembered, best, ranked, floor, target.episode, debridHash,
+            requireRemembered = saved != null)
             .filter { StreamRanking.releaseVerdict(it, assembled.releases) != UsenetReleaseMemory.Verdict.DEAD }
         val original = sourceModel.observationGuard(assembled)
         fun accepts(source: StreamSource) = current(request) && partySettlement.value === request &&
             (_meta.value as? UiState.Success)?.data === detail && original() &&
             sourcePublicationBridge.visibleGroups(request, assembled.groups).any { source in it.streams } &&
-            (source !== preparedRow || preparedCurrent(prepared))
-        // Retry a rejected release once through the current ranking. Never carry the click
-        // to another edition, an incomplete publication or a new selection.
+            (source !== preparedRow || preparedCurrent(prepared)) &&
+            (saved == null || lastStreamStore.load(id, type) == saved)
         var generation = attempt
+        // One fresh fan-out, under the same click and outer deadline. Never retry a provider
+        // write, a different release, or another selection's request.
+        suspend fun refresh(): Playback.Ready? {
+            if (refreshed != null || saved?.fileKey == null || remembered?.url == null ||
+                !accepts(remembered) || playbackResolveFence.attemptGeneration != generation) return null
+            if (_playback.value is Playback.Failed) clearPlayback()
+            if (_playback.value !is Playback.Idle) return null
+            startSourceLoad(request.targetId, forceRefresh = true)
+            val next = sourceRequestFence.currentToken() ?: return null
+            if (next === request || next.targetId != request.targetId || !current(next)) return null
+            return playContinueWatching(item, prepared, admitted, refreshed = saved)
+        }
+        if (saved != null && remembered != null && !remembered.currentContinueLink()) return refresh()
         for (source in candidates.take(2)) {
             if (!accepts(source) || playbackResolveFence.attemptGeneration != generation ||
                 _playback.value is Playback.Resolving || _playback.value is Playback.Ready) return null
-            if (saved != null && lastStreamStore.load() != saved) return null
             play(source, manualPick = false, startPositionOverrideMs = target.offsetMs.takeIf { upNext == null },
                 bingeQualityFloor = floor,
-                continueWatching = target, preparedAdmission = { accepts(source) })
+                continueWatching = target, preparedAdmission = { accepts(source) && source.currentContinueLink() })
             generation++
             val result = _playback.first { it !is Playback.Resolving }
             if (playbackResolveFence.attemptGeneration != generation) return null
             if (result is Playback.Ready) return result
             if (result !is Playback.Failed || result.retryServerVersion || source.isMediaServer)
                 return null
+            if (saved != null) return refresh()
         }
         return null
     }
