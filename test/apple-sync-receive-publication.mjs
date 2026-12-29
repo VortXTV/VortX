@@ -195,7 +195,7 @@ if (process.argv[2] === '--extract') {
   const coreMembers = ['func hasCertifiedNativeSession(', 'func captureNativePlaybackTarget(',
     'func nativePlaybackTargetIsCurrent(', 'private func currentNativePlaybackBinding(',
     'private func nativePlaybackBinding(', 'func mergeNativeAccountDocument(', 'func mergeNativeAccountDocumentReceipt(',
-    'private func refreshNativeProfiles(',
+    'private func refreshNativeProfiles(', 'private func retainedLibraryRead(', 'private func nativeInstalledSourceOrigin(', 'func loadLibrary()',
     '@MainActor func nativeWatchlist()', 'struct NativeWatchlistTarget:', 'private func captureNativeWatchlistTarget()',
     'struct NativeNavigationTarget:', 'func captureNativeNavigationTarget()', 'func nativeWatchlistTargetIsCurrent(',
     'func nativeNavigationTargetIsCurrent(', 'struct NativeLibraryOwner:', 'private func currentLibraryOwner(',
@@ -495,6 +495,10 @@ try {
         if (stage === 4) check(pulled.pendingPush, 'newer relay revision carrying older native/host state arms actual causal repair after retained join');
       }
     }
+    const roster = await receiver.send('edit-other-viewer');
+    assert(roster.add_profileAccount && roster.add_profileRetired && roster.delete_profileRetired, 'a roster edit must retire the old Library identity');
+    assert(roster.add_profileCurrent && roster.delete_profileCurrent, 'unchanged saved titles return after adding and deleting another viewer');
+    assert(roster.ownerRestored && roster.otherIsolated, 'switch restores the saved Library and keeps the empty viewer isolated');
     stale = await receiver.send('stale');
     await writeFile(join(root, 'sequence-b-stale-result.json'), JSON.stringify(stale, null, 2));
     check(stale.staleLibraryRejected && stale.staleCWRejected && stale.staleReceiptRejected && stale.staleAddonsRejected,

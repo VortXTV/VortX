@@ -1073,6 +1073,12 @@ final class CoreBridge: ObservableObject {
             TopShelfSnapshotWriter.refreshPendingPublication()
         }
         #endif
+        // A roster edit can replace the account or installation while leaving
+        // the selected Library byte-for-byte identical. Re-read the acknowledged
+        // snapshot, never transfer the old rows to a new owner.
+        if library != nil, !currentSearchLibrary, let (libraryReceipt, origin) = retainedLibraryRead() {
+            receiveNativeLegacyHostSeed(libraryReceipt, origin: origin)
+        }
         homeProfilePublished.send(projection)
         refreshLocalMatches()
     }

@@ -196,7 +196,13 @@ final class CoreBridge: @unchecked Sendable {
     func nativeAccountMode(profileID: UUID) -> String? { "shared" }
     func nativeCredentialSlot(profileID: UUID) -> String? { nil }
     func dispatchCtx(_ value: [String: Any]) -> Bool { fatalError("legacy add-on hydration was entered") }
-    func dispatch(action: [String: Any], field: String) { fatalError("board resources were entered") }
+    @discardableResult
+    func dispatch(action: [String: Any], field: String) -> Bool {
+        guard field == "library", let data = try? JSONSerialization.data(withJSONObject: action) else {
+            fatalError("unexpected fixture dispatch")
+        }
+        return nativeFacade?.dispatch(data: data, field: field) == true
+    }
     func catalogOrderDidChange() {}
     func rebuildBoardRows() {}
 }
@@ -651,6 +657,45 @@ final class TraktNextEpisodeConsumer<Owner: Hashable & Sendable>: Sendable {}
                         // A persisted push/previous-process version is not this mount's receive receipt.
                         manager.lastSyncedVersion = 1; manager.hasAppliedAccountDoc = true
                         try emit(["seededHighwater": true]); continue
+                    }
+                    if instruction == "edit-other-viewer" {
+                        let other = "10000000-0000-0000-0000-000000000099"
+                        var evidence: [String: Bool] = [:]
+                        for action in ["add_profile", "delete_profile"] {
+                            let epoch = facade.accountGeneration
+                            var edit: [String: VortxJSON] = ["type": .string(action), "id": .string(other)]
+                            if action == "add_profile" { edit["name"] = .string("Other viewer") }
+                            try await facade.mutateProfiles([.object(edit)], hostEdits: [],
+                                expectedProfileID: owner, expectedAccountGeneration: epoch)
+                            if action == "delete_profile" { core.nativeInstallGeneration = UUID() }
+                            await drainMainQueue()
+                            if action == "add_profile" { evidence["add_profileAccount"] = epoch != facade.accountGeneration }
+                            evidence[action + "Retired"] = !core.searchableLibrary
+                            try core.refreshProfilesForFixture()
+                            await drainMainQueue()
+                            evidence[action + "Current"] = core.searchableLibrary
+                                && core.library?.catalog.contains(where: { $0.id == "tt-receive-fixture" }) == true
+                            guard action == "add_profile" else { continue }
+                            for (from, to) in [(owner, other), (other, owner)] {
+                                let old = core.searchLibrary?.owner
+                                try await facade.mutateProfiles([.object(["type": .string("switch_profile"), "id": .string(to)])],
+                                    hostEdits: [], expectedProfileID: from, expectedAccountGeneration: facade.accountGeneration)
+                                await drainMainQueue()
+                                // Switch clears the screen after the source change was delivered.
+                                core.nativeInstallGeneration = UUID()
+                                core.library = nil
+                                core.searchLibrary = nil
+                                try core.refreshProfilesForFixture()
+                                core.loadLibrary()
+                                await drainMainQueue()
+                                let ids = core.library?.catalog.map(\.id)
+                                evidence[to == owner ? "ownerRestored" : "otherIsolated"] = core.searchableLibrary
+                                    && core.searchLibrary?.owner != old && core.searchLibrary?.owner.profile == to
+                                    && (to == owner ? ids == ["tt-receive-fixture"] : ids == [])
+                            }
+                        }
+                        try emit(evidence)
+                        continue
                     }
                     if instruction == "stale" {
                         let selected = HomeContinueWatchingSelection.current(core: core, profiles: .shared)
