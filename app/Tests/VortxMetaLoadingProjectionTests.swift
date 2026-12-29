@@ -124,6 +124,15 @@ enum VortxMetaLoadingProjectionTests {
                "a title restriction on either provider must survive the join")
         let delayed = projection([row("addon-a", ready), row("addon-b", loading)], episode: "episode-two")
         let current = try! delayed.decode(CoreMetaDetails.self)
+        expect(!current.appleCWLookupSettled(type: "series", id: "title", videoID: "episode-two"),
+               "a pending metadata provider cannot finish a lookup")
+        let settledShell = try! projection([row("addon-a", shell), row("addon-b", error)],
+                                           episode: "episode-two").decode(CoreMetaDetails.self)
+        expect(settledShell.appleCWLookupSettled(type: "series", id: "title", videoID: "episode-two")
+            && !settledShell.appleCWLookupSettled(type: "series", id: "title", videoID: nil)
+            && !settledShell.appleCWLookupSettled(type: "series", id: "other", videoID: "episode-two")
+            && !settledShell.appleCWLookupSettled(type: "series", id: "title", videoID: "episode-one"),
+               "only this lookup may stop waiting after all metadata replies")
         expect(current.appleCWTerminalFullMeta(for: "title") == nil
             && current.appleCWPlayEpisodes(for: "title", anchor: "episode-two").first?.id == "episode-two",
             "a slower lower-priority provider cannot block a confirmed episode or authorise completion")

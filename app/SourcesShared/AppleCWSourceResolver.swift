@@ -110,6 +110,20 @@ extension LastStreamStore.Entry {
         return playedRelease.preferred(in: groups, profile: profile, pin: pin, episode: target.episode, cached: cached)
     }
 
+    /// A verified direct file cannot benefit from a torrent or NZB cache check.
+    /// Before settlement it must also be the currently admitted Watch choice.
+    @MainActor
+    func immediateResume(for card: AppleCWCard, target: AppleCWCard.Target, in groups: [CoreStreamSourceGroup],
+                         profile: String, pin: ResolvedPin?, cached: Set<String>,
+                         requiring offer: (CoreStream, SourceOrigin)?) -> (stream: CoreStream, origin: SourceOrigin)? {
+        guard playedRelease?.canMatchNewDirectAddress == true,
+              let match = resumeMatch(for: card, target: target, in: groups, profile: profile, pin: pin, cached: cached),
+              !match.stream.isTorrent, !match.stream.isUsenet, match.stream.installedServiceID == nil,
+              let url = match.stream.url.flatMap(URL.init(string:)), AppleCWCard.permitsPlaybackURL(url) else { return nil }
+        if let offer, offer.0 != match.stream || offer.1 != match.origin { return nil }
+        return match
+    }
+
     /// Only attach metadata from the installation and member that actually played.
     /// While the list is loading we can still play the live request without guessing an origin.
     func resumeGroups(_ groups: [CoreStreamSourceGroup], profileID: UUID?) -> [CoreStreamSourceGroup] {
@@ -285,7 +299,11 @@ enum AppleCWSourceResolver {
             // Do not guess E+1 from an identifier or request sources for the completed episode.
             guard let preview = core.beginCWSourceLookup(type: card.type, id: card.id, videoID: nil),
                   await core.awaitCWPublication(deadline: deadline, isCurrent: { preview() && stillCurrent() && admitted() },
-                      ready: { core.metaDetails.flatMap { card.playbackContext(in: $0) } != nil }),
+                      ready: {
+                          guard let frame = core.metaDetails, frame.selected?.streamPath == nil else { return false }
+                          return card.playbackContext(in: frame) != nil ||
+                              frame.appleCWLookupSettled(type: card.type, id: card.id, videoID: nil)
+                      }),
                   preview(), let details = core.metaDetails, details.selected?.streamPath == nil,
                   let exact = card.target(in: details, core: core) else {
                 VXProbe.log("cw-resume", "series metadata did not confirm episode")
@@ -307,7 +325,11 @@ enum AppleCWSourceResolver {
         }
         guard await core.awaitCWPublication(deadline: .now + .seconds(10),
                   isCurrent: { owns() && stillCurrent() && admitted() },
-                  ready: { core.metaDetails.flatMap { card.playbackContext(in: $0) } != nil }),
+                  ready: {
+                      guard let frame = core.metaDetails, frame.selected?.streamPath?.id == target.id else { return false }
+                      return card.playbackContext(in: frame) != nil ||
+                          frame.appleCWLookupSettled(type: card.type, id: card.id, videoID: target.id)
+                  }),
               owns(), exactFrame(), let details = core.metaDetails, let (title, videos) = card.playbackContext(in: details) else {
             VXProbe.log("cw-resume", "source lookup lost exact metadata")
             return nil
@@ -338,8 +360,18 @@ enum AppleCWSourceResolver {
         var checkedCache = false
         for await _ in list.selectionUpdates.observe() {
             guard stillCurrent(), owns(), admitted(), exactFrame() else { return nil }
-            guard let receipt = list.playbackReceipt(pin: pin) else { continue }
-            if !checkedCache {
+            let receipt = list.playbackReceipt(pin: pin)
+            let offer = receipt == nil ? list.earlyWatchOffer : nil
+            var admittedOffer: (CoreStream, SourceOrigin)?
+            if let offer, let origin = list.admittedEarlyWatchOrigin(offer.stream, offer: offer, pin: pin) {
+                admittedOffer = (offer.stream, origin)
+            }
+            guard receipt != nil || admittedOffer != nil else { continue }
+            let immediate = saved?.immediateResume(for: card, target: target, in: list.groups, profile: choice.profile,
+                                                   pin: pin, cached: cache.providerSnapshot.hashes,
+                                                   requiring: admittedOffer)
+            guard receipt != nil || immediate != nil else { continue }
+            if let receipt, immediate == nil, !checkedCache {
                 checkedCache = true
                 let raw = core.streamGroups(forStreamId: target.id)
                 await cache.refreshForContinueWatching(from: raw + list.groups)
@@ -350,8 +382,8 @@ enum AppleCWSourceResolver {
             let groups = list.groups
             let selected: CoreStream?
             var selectedOrigin: SourceOrigin?
-            if let match = saved?.resumeMatch(for: card, target: target, in: groups, profile: choice.profile,
-                                              pin: pin, cached: providers.hashes) {
+            if let match = immediate ?? saved?.resumeMatch(for: card, target: target, in: groups, profile: choice.profile,
+                                                           pin: pin, cached: providers.hashes) {
                 VXProbe.log("cw-resume", "matched the last played release")
                 selected = match.stream
                 selectedOrigin = match.origin
@@ -388,11 +420,16 @@ enum AppleCWSourceResolver {
             let floor = AppleCWCard.minimumHeight(savedRank: saved?.qualityText.flatMap(StreamRanking.knownResolution),
                                                    chosenRank: choice.resolution, measuredHeight: choice.measuredResolution)
             guard AppleCWCard.meetsHistoryFloor(stream, floor: floor, remembered: selectedOrigin != nil) else { return nil }
+            func publicationIsCurrent() -> Bool {
+                if let receipt { return list.playbackReceiptIsCurrent(receipt, pin: pin) }
+                guard let offer, let immediate, immediate.stream == stream, immediate.origin == origin else { return false }
+                return list.admittedEarlyWatchOrigin(stream, offer: offer, pin: pin) == origin
+            }
             func current() -> Bool {
                 // These contributors are weakly held by the source list. Retain them through admission.
                 withExtendedLifetime((search, index, servers, cache)) {
                     owns() && admitted() && exactFrame() && automatic.isCurrent()
-                        && list.playbackReceiptIsCurrent(receipt, pin: pin)
+                        && publicationIsCurrent()
                         && SourceOrigin.current(for: stream, clicked: origin, groups: list.groups) == origin
                         && servers.admits(stream, for: serverTarget)
                         && (stream.installedServiceID.map { InstalledDebridAccess.shared.selection($0) != nil } ?? true)

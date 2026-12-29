@@ -1500,6 +1500,24 @@ struct CoreMetaDetails: Decodable, Sendable {
         return item
     }
 
+    /// End the wait on a conclusive miss only for the exact request. An empty bridge
+    /// slot, an older episode or a provider still loading cannot resolve this press.
+    func appleCWLookupSettled(type: String, id: String, videoID: String?) -> Bool {
+        guard let selected, selected.metaPath.resource == "meta", selected.metaPath.type == type,
+              selected.metaPath.id.utf8.elementsEqual(id.utf8), !metaItems.isEmpty else { return false }
+        if let videoID {
+            guard let stream = selected.streamPath, stream.resource == "stream", stream.type == type,
+                  stream.id.utf8.elementsEqual(videoID.utf8) else { return false }
+        } else if selected.streamPath != nil { return false }
+        return metaItems.allSatisfy { entry in
+            guard entry.request.path == selected.metaPath else { return false }
+            switch entry.content {
+            case .ready?, .err?: return true
+            case .loading?, .none: return false
+            }
+        }
+    }
+
     /// A press can use the current preferred listing before unrelated lower-ranked
     /// metadata settles. This is a navigation decision only, never a completion proof.
     func appleCWPlayEpisodes(for requestedID: String, anchor: String) -> [CoreVideo] {

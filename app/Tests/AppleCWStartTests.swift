@@ -43,6 +43,14 @@ enum AppleCWStartTests {
         precondition(!AppleCWCard.permitsPlaybackURL(URL(string: "https://example.invalid/file?e=1234")!, now: now))
         precondition(AppleCWCard.permitsPlaybackURL(URL(string: "https://example.invalid/file?e=12345")!, now: now))
         precondition(!AppleCWCard.permitsPlaybackURL(URL(string: "https://example.invalid/file?exp=broken")!, now: now))
+        for suffix in ["s=1&e=2", "s=1&e=2&expires=12345", "e=2&season=1&exp=12345"] {
+            precondition(AppleCWCard.permitsPlaybackURL(URL(string: "https://example.invalid/file?" + suffix)!, now: now),
+                         "episode coordinates are not timestamps")
+        }
+        for suffix in ["s=1&e=2&expire=1", "s=1&e=2&expiry=bad", "s=1&e=2&exp=1234", "s=1&e=bad"] {
+            precondition(!AppleCWCard.permitsPlaybackURL(URL(string: "https://example.invalid/file?" + suffix)!, now: now),
+                         "coordinates cannot hide an expired or invalid deadline")
+        }
         precondition(!AppleCWCard.permitsPlaybackURL(URL(string: "file:///unowned")!))
         precondition(!AppleCWCard.permitsPlaybackURL(URL(string: "magnet:?xt=synthetic")!))
         precondition(!AppleCWCard.permitsMedia("Seaside.S01E02.Sample.mkv", season: 1, episode: 2))

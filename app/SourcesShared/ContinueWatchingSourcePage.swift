@@ -6,6 +6,7 @@ struct CWManualSourceRequest: Hashable {
     let title: String
     let owner: PlaybackMutationTarget
     let intent: HomeContinueWatchingSelection.Intent?
+    var afterAutomaticLookup = false
 
     @MainActor var isCurrent: Bool {
         let core = CoreBridge.shared, profiles = ProfileStore.shared
@@ -92,6 +93,14 @@ struct CWManualSourcePage: View {
                         timedOut = false
                         accept(core.metaDetails)
                         guard resolved == nil, request.isCurrent else { return }
+                        // Do not turn a finished or timed-out press into another 15-second
+                        // lookup. The publisher below still accepts a late matching reply.
+                        if request.afterAutomaticLookup, attempt == 0,
+                           let path = core.metaDetails?.selected?.metaPath, path.type == card.type,
+                           path.id.utf8.elementsEqual(card.id.utf8) {
+                            timedOut = true
+                            return
+                        }
                         core.loadMeta(type: "series", id: card.id)
                         do { try await Task.sleep(for: .seconds(15)) } catch { return }
                         if resolved == nil { timedOut = true }

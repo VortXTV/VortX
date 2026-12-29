@@ -1463,7 +1463,8 @@ struct CoreContinueWatchingRow: View {
             VXProbe.log("cw-resume", "finding sources")
             guard let launch = await AppleCWSourceResolver.resolve(card, core: core, stillCurrent: current) else {
                 if current(), let intent, let owner = intent.context.nativeTarget {
-                    let fallback = CWManualSourceRequest(card: card, title: item.name, owner: owner, intent: intent)
+                    let fallback = CWManualSourceRequest(card: card, title: item.name, owner: owner,
+                                                         intent: intent, afterAutomaticLookup: true)
                     guard fallback.isCurrent else { return }
                     VXProbe.log("cw-resume", "no safe automatic match, offering sources")
                     manualSource = fallback
@@ -1610,14 +1611,13 @@ struct CoreContinueWatchingRow: View {
     }
 
     /// An Up next press. The card was decided when it rendered, so decide again now, then capture the profile,
-    /// PIN and Kids setting the press belongs to. A pick that no longer fits opens the detail page, the same
-    /// place an Up next card without a pick goes.
+    /// PIN and Kids setting the press belongs to. Renew an expired pick only for its current owner.
     private func startPreparedUpNext(_ item: CoreCWItem, entry rendered: PreparedEpisodeLaunch, profileID pid: UUID?) {
         guard isActive, detailTarget == nil, presenter.request == nil,
               intent?.isCurrent(core: core, profiles: profiles) != false else { return }
-        guard let lock = currentProfileLock(), lock.profileID == pid, upNextStartIsCurrent(lock),
-              preparedUpNextEntry(item, profileID: pid) == rendered else {
-            openDetails(item)
+        guard let lock = currentProfileLock(), lock.profileID == pid, upNextStartIsCurrent(lock) else { return }
+        guard preparedUpNextEntry(item, profileID: pid) == rendered else {
+            resolveResume(item)
             return
         }
         startRemembered(item, entry: rendered.entry, profileID: pid, upNextLock: lock, preparedChoice: rendered.choice)
@@ -1711,7 +1711,7 @@ struct CoreContinueWatchingRow: View {
                   traktSessionID == nil || TraktAuth.storedSessionID == traktSessionID else { return }
             guard profiles.activeID == pid else { return }
             guard ownsRememberedRequest() else {
-                openDetails(item)
+                resolveResume(item)
                 return
             }
             let hashShort = (entry.infoHash?.prefix(8)).map(String.init) ?? "-"

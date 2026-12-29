@@ -26,9 +26,15 @@ struct AppleCWCard: Hashable {
         guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
               ["http", "https"].contains(parts.scheme?.lowercased() ?? ""), parts.host?.isEmpty == false,
               parts.user == nil, parts.password == nil else { return false }
-        for key in parts.queryItems ?? [] where ["expires", "expiry", "exp", "e"].contains(key.name.lowercased()) {
-            guard let value = key.value, let raw = Int64(value),
-                  TimeInterval(raw > 10_000_000_000 ? raw / 1000 : raw) > now.timeIntervalSince1970 else { return false }
+        let fields = parts.queryItems ?? []
+        let hasSeason = fields.contains {
+            ["s", "season"].contains($0.name.lowercased()) && (0...9999).contains(Int($0.value ?? "") ?? -1)
+        }
+        for key in fields where ["expires", "expire", "expiry", "exp", "e"].contains(key.name.lowercased()) {
+            guard let value = key.value, let raw = Int64(value), raw > 0 else { return false }
+            // In a season/episode pair the short e is a coordinate. Check every other deadline.
+            if hasSeason && key.name.lowercased() == "e" && raw <= 999_999 { continue }
+            guard TimeInterval(raw > 10_000_000_000 ? raw / 1000 : raw) > now.timeIntervalSince1970 else { return false }
         }
         return true
     }

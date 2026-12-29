@@ -3103,7 +3103,7 @@ struct iOSHomeView: View {
                 }
             } else if provenance.source == .local, let owner = provenance.intent.context.nativeTarget {
                 let fallback = CWManualSourceRequest(card: item.resumeCard, title: item.name,
-                                                     owner: owner, intent: provenance.intent)
+                                                     owner: owner, intent: provenance.intent, afterAutomaticLookup: true)
                 if fallback.isCurrent { path.append(fallback) }
             } else if let target = cwDetailTarget(for: item, provenance: provenance) {
                 path.append(target)
@@ -3990,7 +3990,8 @@ struct iOSLibraryView: View {
             if let launch {
                 downloadPlayer = launch
             } else {
-                let fallback = CWManualSourceRequest(card: item.resumeCard, title: item.name, owner: owner, intent: nil)
+                let fallback = CWManualSourceRequest(card: item.resumeCard, title: item.name, owner: owner,
+                                                     intent: nil, afterAutomaticLookup: true)
                 if fallback.isCurrent { path.append(fallback) }
             }
         }

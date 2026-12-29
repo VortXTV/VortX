@@ -128,6 +128,18 @@ enum AppleCWSelectionTests {
             known.resumeMatch(for: card, target: target, in: replies, profile: viewer, pin: nil, cached: [])?.stream
         }
         check(resumeSource(resume, sameEpisode) == received, "exact episode after advertised language and resolution disappear")
+        let source = SourceOrigin(id: primary, addon: replies[1].addon)
+        func fast(_ offer: CoreStream, _ origin: SourceOrigin, target: AppleCWCard.Target? = nil) -> Bool {
+            known.immediateResume(for: resume, target: target ?? sameEpisode, in: replies, profile: viewer,
+                                  pin: nil, cached: [], requiring: (offer, origin)) != nil
+        }
+        check(fast(received, source), "current direct release needs no secondary cache check")
+        check(!fast(better, source), "an early winner from another file cannot replace the saved release")
+        check(!fast(received, SourceOrigin(id: other, addon: replies[0].addon)), "the other installation cannot win")
+        check(!fast(received, source, target: noOffset), "an Up Next selection cannot reuse a release")
+        check(known.immediateResume(for: resume, target: sameEpisode, in: replies, profile: viewer,
+                                    pin: nil, cached: [], requiring: nil)?.stream == received,
+              "a settled match is independent of unrelated pending cache checks")
         check(AppleCWCard.meetsHistoryFloor(received, floor: 1080, remembered: true), "missing tags on the same file")
         check(!AppleCWCard.meetsHistoryFloor(received, floor: 1080, remembered: false), "no proof for an unlabelled alternative")
         check(!AppleCWCard.meetsHistoryFloor(fresh, floor: 2160, remembered: true), "explicit resolution downgrade")
