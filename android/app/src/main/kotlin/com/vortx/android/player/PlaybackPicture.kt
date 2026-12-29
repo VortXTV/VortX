@@ -126,7 +126,7 @@ internal fun rememberPlaybackPicture(
 
     if (source != null && session != null && shield.permitsCommunity) {
         val network = (context as? VortXApplication)?.networkUse?.state?.collectAsState()?.value
-        DisposableEffect(session, shield, network) {
+        DisposableEffect(session, shield, network?.online) {
             val download = if (active()) session.beginCommunityPreview(shield, downloads) {
                 mounted() && engine.state.value.let {
                     it.seekLoad == load && it.durationMs == duration

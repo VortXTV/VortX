@@ -55,12 +55,24 @@ internal fun verifiedPreviewVideo(playable: Playable, profileId: String?): Strin
 internal fun replayKey(
     viewerBinding: String, video: String, durationMs: Long, file: SubtitleRequestMetadata,
 ): String? {
+    if (durationMs <= 0) return null
+    return replayHasher(viewerBinding, video, file)?.invoke(durationMs)
+}
+
+/** One digest per IO lookup, with the original file and profile binding fixed for the whole range. */
+private fun replayHasher(viewer: String, video: String, file: SubtitleRequestMetadata): ((Long) -> String)? {
     val hash = file.videoHash ?: return null
     val size = file.videoSize ?: return null
-    if (durationMs <= 0 || viewerBinding.isBlank() || video.isBlank() || size <= 0 ||
+    if (viewer.isBlank() || video.isBlank() || size <= 0 ||
         !videoHash.matches(hash) || hash.all { it == '0' }) return null
-    val value = "scrub-v1|$viewerBinding|$video|$durationMs|${hash.lowercase()}|$size"
-    return MessageDigest.getInstance("SHA-256").digest(value.toByteArray()).toHexString()
+    val prefix = "scrub-v1|$viewer|$video|".toByteArray()
+    val suffix = "|${hash.lowercase()}|$size".toByteArray()
+    val digest = MessageDigest.getInstance("SHA-256")
+    return { ms ->
+        digest.update(prefix)
+        digest.update(ms.toString().toByteArray())
+        digest.digest(suffix).toHexString()
+    }
 }
 
 /** Never invent missing coverage. A cue may continue for a long interval after a sparse capture. */
@@ -77,7 +89,11 @@ internal fun coveredPreview(
 }
 
 /** App-private, disposable local captures. Scrubs cannot import JPEGs into a new contribution. */
-internal class SavedScrubFrames(private val directory: File, private val key: String) {
+internal class SavedScrubFrames(
+    private val directory: File,
+    private val key: String,
+    private val neighbours: Map<Long, List<String>> = emptyMap(),
+) {
     fun read(
         target: Long, shield: PreviewShield, played: Long, density: PreviewDensity, sameInstant: Boolean = false,
         newerThan: Long = -1L,
@@ -86,23 +102,34 @@ internal class SavedScrubFrames(private val directory: File, private val key: St
         if (newerThan >= target) return null
         val window = if (sameInstant) 1_000L else density.everyMs + 2_000L
         val earliest = maxOf(0L, newerThan + 1L, target - window)
-        // At most six direct probes, with no directory scan on a seek.
+        // Newest safe frame wins across all matching durations, not just the current key.
         for (bucket in target / SLOT_MS downTo earliest / SLOT_MS) {
-            val file = File(directory, "$key-$bucket.frame")
-            val length = file.length()
-            if (length !in 9L..(8L + LocalTrickplayFrameCache.MAX_FRAME_BYTES)) continue
-            try {
-                DataInputStream(file.inputStream().buffered()).use { input ->
-                    val time = input.readLong()
-                    if (time < earliest || time / SLOT_MS != bucket ||
-                        !permitsFrame(time, target, shield, played, density)) return@use
-                    val bytes = ByteArray((length - 8).toInt())
-                    input.readFully(bytes)
-                    if (input.read() == -1) return bytes
+            var bestTime = earliest - 1
+            var best: ByteArray? = null
+            fun probe(candidate: String) {
+                if (bestTime == target) return
+                val file = File(directory, "$candidate-$bucket.frame")
+                val length = file.length()
+                if (length !in 9L..(8L + LocalTrickplayFrameCache.MAX_FRAME_BYTES)) return
+                try {
+                    DataInputStream(file.inputStream().buffered()).use { input ->
+                        val time = input.readLong()
+                        if (time <= bestTime || time / SLOT_MS != bucket ||
+                            !permitsFrame(time, target, shield, played, density)) return
+                        val bytes = ByteArray((length - 8).toInt())
+                        input.readFully(bytes)
+                        if (input.read() == -1) {
+                            bestTime = time
+                            best = bytes
+                        }
+                    }
+                } catch (_: IOException) {
+                    // Evicted, replaced or truncated between the stat and the read.
                 }
-            } catch (_: IOException) {
-                // Evicted, replaced or truncated between the stat and the read.
             }
+            probe(key)
+            neighbours[bucket]?.forEach(::probe)
+            if (best != null) return best
         }
         return null
     }
@@ -127,10 +154,48 @@ internal class SavedScrubFrames(private val directory: File, private val key: St
         }
     }
 
-    private companion object {
-        const val SLOT_MS = 5_000L
-        const val MAX_FILES = 1_200
-        const val MAX_BYTES = 32L * 1024 * 1024
+    companion object {
+        // Open once per verified mount on IO. A hit is read-only, so A near B near C
+        // cannot let C borrow from A. Only the original duration is used for matching.
+        fun forReplay(
+            directory: File, viewer: String, video: String, durationMs: Long, file: SubtitleRequestMetadata,
+        ): SavedScrubFrames? {
+            if (durationMs !in 500L..Long.MAX_VALUE - 3_000L) return null
+            val rounded = (durationMs + 500L) / 1_000L * 1_000L
+            val keyAt = replayHasher(viewer, video, file) ?: return null
+            val key = "s" + keyAt(rounded)
+            val entries = directory.list()?.filter { it.endsWith(".frame") } ?: return SavedScrubFrames(directory, key)
+            val keys = entries.mapTo(mutableSetOf()) { it.substringBefore('-') }
+            val matches = mutableSetOf<String>()
+            for (delta in listOf(-1_000L, 1_000L, -2_000L, 2_000L)) {
+                if (rounded + delta <= 0) continue
+                val neighbour = keyAt(rounded + delta)
+                if ("s$neighbour" in keys) matches += "s$neighbour"
+            }
+            // Older files hashed the exact millisecond and have no duration header.
+            // Compare only those five seconds against the in-memory index, never
+            // thousands of file probes or a second search on subsequent scrubs.
+            val legacy = keys.filterTo(mutableSetOf()) { it.length == 64 }
+            if (legacy.isNotEmpty()) {
+                for (ms in maxOf(1L, rounded - 2_500L)..rounded + 2_499L) {
+                    val candidate = keyAt(ms)
+                    if (legacy.remove(candidate)) matches += candidate
+                    if (legacy.isEmpty()) break
+                }
+            }
+            val bySlot = mutableMapOf<Long, MutableList<String>>()
+            for (entry in entries) {
+                val candidate = entry.substringBefore('-')
+                if (candidate !in matches) continue
+                val slot = entry.substringAfter('-').removeSuffix(".frame").toLongOrNull() ?: continue
+                bySlot.getOrPut(slot) { mutableListOf() }.add(candidate)
+            }
+            return SavedScrubFrames(directory, key, bySlot)
+        }
+
+        private const val SLOT_MS = 5_000L
+        private const val MAX_FILES = 1_200
+        private const val MAX_BYTES = 32L * 1024 * 1024
 
         // Conservative accounting includes replacements. Re-scan on first use or near the cap,
         // never on every five-second sample or on the UI thread.
@@ -138,7 +203,7 @@ internal class SavedScrubFrames(private val directory: File, private val key: St
         private var filesLeft = 0
         private var bytesLeft = 0L
 
-        @Synchronized fun account(directory: File, size: Int) {
+        @Synchronized private fun account(directory: File, size: Int) {
             if (directory == root && filesLeft > 0 && bytesLeft >= size) {
                 filesLeft--
                 bytesLeft -= size

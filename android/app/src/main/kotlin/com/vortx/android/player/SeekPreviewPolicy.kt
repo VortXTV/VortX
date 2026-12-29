@@ -13,7 +13,7 @@ internal enum class PreviewDensity(val everyMs: Long) {
     OFF(0), LIGHT(20_000), STANDARD(10_000), DENSE(5_000)
 }
 
-internal data class SeekPreviewSettings(val density: PreviewDensity = PreviewDensity.STANDARD, val delayMs: Int = 250) {
+internal data class SeekPreviewSettings(val density: PreviewDensity = PreviewDensity.STANDARD, val delayMs: Int = 0) {
     fun encode() = "${density.name}:$delayMs"
 
     /** The destination owns the delay. Moving the drag cancels it before decoding another JPEG. */

@@ -18,7 +18,7 @@ import org.junit.Test
 
 class SeekPreviewPolicyTest {
     @Test fun onlySupportedChoicesSurviveStorage() {
-        assertEquals(250, SeekPreviewSettings().delayMs)
+        assertEquals(0, SeekPreviewSettings().delayMs)
         assertEquals(10_000L, SeekPreviewSettings().density.everyMs)
         for (density in PreviewDensity.entries) for (delay in SeekPreviewSettings.delays) {
             val options = SeekPreviewSettings(density, delay)
@@ -57,6 +57,19 @@ class SeekPreviewPolicyTest {
             val credits = SkipTimeline(listOf(SkipSegment(kind, 175.0, 180.0)), 0.0)
             assertFalse(shield.copy(timeline = credits).allows(176_000, 176_000, 187_000))
         }
+    }
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test fun deliberateScrubsReadAvailableFramesImmediatelyAndRespectAnExplicitDelay() = runTest {
+        val current = shield.copy(spoilerSafe = false)
+        val defaults = SeekPreviewSettings.decode(null)
+        val frame = defaults.readAt(12_045, current, { 5_000L }) { "cached" }
+        assertEquals("cached", frame)
+        assertEquals(0L, testScheduler.currentTime)
+        val delayed = SeekPreviewSettings.decode("STANDARD:250")
+        assertEquals("cached", delayed.readAt(12_045, current, { 5_000L }) { "cached" })
+        assertEquals(250L, testScheduler.currentTime)
+        assertNull(defaults.readAt(30_075, current, { 5_000L }) { error("restricted scene") })
     }
 
     @Test fun previewsNeverUseAnotherLoadEvenWithAnIdenticalUrlAndDuration() {

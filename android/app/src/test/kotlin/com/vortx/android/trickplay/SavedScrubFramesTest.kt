@@ -100,6 +100,60 @@ class SavedScrubFramesTest {
         assertNull(replayKey("p1", video, 200_000, file.copy(videoSize = null)))
     }
 
+    @Test fun replayRoundsOnlyDurationAndLooksAcrossBothBoundariesWithoutChaining() {
+        val dir = temp.newFolder()
+        fun mount(duration: Long) = requireNotNull(SavedScrubFrames.forReplay(dir, "p1", video, duration, file))
+        val still = byteArrayOf(1, 2, 3)
+        mount(199_500).save(29_999, still) { true }
+        for (duration in listOf(197_500L, 198_000, 199_499, 200_000, 200_499, 201_000, 202_499)) {
+            val disk = mount(duration)
+            val now = shield.copy(duration = duration)
+            assertArrayEquals("duration $duration", still, disk.read(30_050, now, 0, density))
+            assertArrayEquals(still, disk.read(29_999, now, 0, density, sameInstant = true))
+            assertNull(disk.read(29_998, now, 0, density))
+        }
+        assertEquals(1, dir.listFiles()!!.size)
+        // Reads of a neighbour never stamp an old frame with a new duration.
+        for (duration in listOf(197_499L, 202_500, 204_000))
+            assertNull(mount(duration).read(29_999, shield.copy(duration = duration), 0, density))
+    }
+
+    @Test fun legacyFractionalKeyIsReadableOnlyForTheSameViewerVideoAndVerifiedFile() {
+        val dir = temp.newFolder()
+        val still = byteArrayOf(4)
+        SavedScrubFrames(dir, requireNotNull(replayKey("p1", video, 199_683, file))).save(30_075, still) { true }
+        fun lookup(duration: Long = 202_405, viewer: String = "p1", episode: String = video,
+            source: SubtitleRequestMetadata = file, plan: PreviewShield = shield): ByteArray? =
+            SavedScrubFrames.forReplay(dir, viewer, episode, duration, source)
+                ?.read(31_000, plan.copy(duration = duration), 0, density)
+        assertArrayEquals(still, lookup())
+        assertArrayEquals(still, lookup(source = file.copy(filename = "renewed.mp4")))
+        assertNull(lookup(duration = 202_500))
+        assertNull(lookup(viewer = "p2"))
+        assertNull(lookup(episode = "tt1234567:1:4"))
+        assertNull(lookup(source = file.copy(videoSize = 123456788L)))
+        assertNull(lookup(source = file.copy(videoHash = "0123456789abcde0")))
+        assertNull(lookup(source = file.copy(videoHash = null)))
+        assertNull(lookup(plan = shield.copy(scenes = listOf(SceneRange(30_001, 30_015, SceneAction.SKIP)))))
+        assertNull(lookup(plan = shield.copy(scenes = null)))
+        assertNull(lookup(plan = shield.copy(waiting = true)))
+    }
+
+    @Test fun nearestEligibleFrameAcrossNeighbourDurationsWinsWithoutOverwritingSavedFrames() {
+        val dir = temp.newFolder()
+        fun mount(duration: Long) = requireNotNull(SavedScrubFrames.forReplay(dir, "p1", video, duration, file))
+        val older = byteArrayOf(2)
+        val nearer = byteArrayOf(3)
+        mount(200_000).save(30_000, older) { true }
+        mount(202_000).save(30_730, nearer) { true }
+        val disk = mount(200_000)
+        assertArrayEquals(older, disk.read(30_729, shield, 0, density))
+        assertArrayEquals(nearer, disk.read(30_750, shield, 0, density))
+        assertArrayEquals(nearer, disk.read(30_750, shield, 0, density, newerThan = 30_729))
+        assertNull(disk.read(30_750, shield, 0, density, newerThan = 30_730))
+        assertNull(disk.read(30_750, shield, 0, PreviewDensity.OFF))
+    }
+
     @Test fun savedCaptureSurvivesRemountAndKeepsCurrentProtectionAndConsent() {
         val dir = temp.newFolder()
         val key = requireNotNull(replayKey("p1", video, 200_000, file))

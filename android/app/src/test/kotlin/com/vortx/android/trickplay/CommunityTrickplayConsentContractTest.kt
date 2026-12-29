@@ -61,6 +61,29 @@ class CommunityTrickplayConsentContractTest {
         assertFalse(phoneSettings.contains("CommunityTrickplay.setEnabled(appContext, !it)"))
     }
 
+    @Test fun savingDataDoesNotDisableCachedOrConsentedSeekPreviews() {
+        val session = projectFile("src/main/kotlin/com/vortx/android/trickplay/TrickplaySession.kt")
+        val host = projectFile("src/main/kotlin/com/vortx/android/player/PlaybackPicture.kt")
+        val readable = session.substringAfter("private fun readAllowed()").substringBefore("internal fun beginCommunityPreview")
+        assertTrue(readable.contains("permissions.canRead()") && readable.contains("network.online"))
+        assertFalse(readable.contains(".saving") || readable.contains("UNMETERED") || readable.contains("sourcePrefs"))
+        assertTrue(host.contains("spoilerSafe = false"))
+        assertFalse(host.contains("DisposableEffect(session, shield, network)"))
+        val preview = session.substringAfter("internal suspend fun loadPreviewAt(").substringBefore("fun recordFrame(")
+        assertTrue(preview.contains("permissions.canRead()"))
+        assertFalse(preview.contains("readAllowed()"))
+    }
+
+    @Test fun reusePrecedesCaptureEvenForContributorsAndNeverEnqueuesSavedBytes() {
+        val session = projectFile("src/main/kotlin/com/vortx/android/trickplay/TrickplaySession.kt")
+        val host = projectFile("src/main/kotlin/com/vortx/android/player/PlaybackPicture.kt")
+        val reuse = session.substringAfter("internal suspend fun hasSavedCapture(").substringBefore("internal suspend fun loadPreviewAt(")
+        assertTrue(reuse.contains("permissions.local()") && reuse.contains("publication.isCurrent(expected)"))
+        assertFalse(reuse.contains("permissions.canUpload()") || reuse.contains("recordFrame("))
+        val saved = host.indexOf("session.hasSavedCapture(")
+        assertTrue(saved >= 0 && host.indexOf("engine.captureFrameJpeg(") > saved)
+    }
+
     @Test fun sharedRequestsAndContributionsRequireAnAdmittedVideoAndRetainTheirOwnLifetimes() {
         val session = projectFile("src/main/kotlin/com/vortx/android/trickplay/TrickplaySession.kt")
         val host = projectFile("src/main/kotlin/com/vortx/android/player/PlaybackPicture.kt")
