@@ -174,7 +174,7 @@ private enum MPVCacheFlushReceiptContractTests {
         section(
             source,
             from: "func invalidateLoadToken()",
-            to: "    private func callbackLoadToken"
+            to: "    private nonisolated func callbackLoadToken"
         )
     }
 
@@ -190,7 +190,7 @@ private enum MPVCacheFlushReceiptContractTests {
         section(
             source,
             from: "private func loadFile(",
-            to: "    private static func returnedPlaylistEntryID("
+            to: "    fileprivate nonisolated static func returnedPlaylistEntryID("
         )
     }
 
@@ -209,12 +209,14 @@ private enum MPVCacheFlushReceiptContractTests {
     /// matching reset or assignment in another branch to satisfy the ownership contract.
     private static func replacementLoadSections(_ source: String) -> ReplacementLoadSections? {
         guard let load = loadFileSource(source),
-              let command = load.range(of: "        loadTokenLock.lock()\n        var commandNode = mpv_node()"),
-              let admissionEnd = load.range(
-                of: "        loadTokenLock.unlock()\n        if commandResult >= 0 {",
-                range: command.upperBound..<load.endIndex
-              ), let rejection = load.range(of: "\n        } else {\n", options: .backwards),
+              let node = load.range(of: "        var commandNode = mpv_node()"),
+              let command = load.range(of: "        loadTokenLock.lock()", options: .backwards,
+                                       range: load.startIndex..<node.lowerBound),
+              let reset = load.range(of: "seekSettlement.reset(owner: issuedToken)", range: node.upperBound..<load.endIndex),
+              let unlock = load.range(of: "        loadTokenLock.unlock()", range: reset.upperBound..<load.endIndex),
+              let admissionEnd = load.range(of: "\n        if commandResult >= 0 {", range: unlock.upperBound..<load.endIndex),
               let returned = load.range(of: "\n        return issuedToken", options: .backwards),
+              let rejection = load.range(of: "\n        } else {\n", options: .backwards, range: load.startIndex..<returned.lowerBound),
               command.upperBound <= admissionEnd.lowerBound,
               admissionEnd.upperBound <= rejection.lowerBound,
               rejection.upperBound <= returned.lowerBound else { return nil }
@@ -232,15 +234,19 @@ private enum MPVCacheFlushReceiptContractTests {
                 from: "guard headerStatus >= 0 else {",
                 to: "        setString(\"user-agent\"") else { return false }
         let acceptedOnly = [
-            "mpv_set_property_string(mpv, \"demuxer-max-bytes\", appliedCap)",
+            "writeDemuxerMaxBytes(appliedCap)",
             "activeReadAheadCap = appliedCap",
             "baselineReadAheadCap = appliedCap",
             "pausedCacheClampWork?.cancel(); pausedCacheClampWork = nil",
             "pausedCacheClamped = false",
             "memoryCacheClamped = false",
         ]
+        guard let cap = section(source, from: "private func writeDemuxerMaxBytes(",
+                                to: "private func reapplyDemuxerMaxBytes()"),
+              cap.contains("setString(Self.demuxerMaxBytesOption, bingePrefetch.demuxerMaxBytesValue(requested: requested))")
+        else { return false }
         return ordered([
-                "let issuedToken = PlayerLoadToken()",
+                "let issuedToken = preissuedToken ?? PlayerLoadToken()",
                 "guard mpv != nil else {",
                 "guard let priorPlaybackProfile = MPVPlaybackProfileSnapshot(",
                 "let headerStatus = MPVHTTPHeaderOptions.set(fields, on: mpv)",
@@ -249,7 +255,7 @@ private enum MPVCacheFlushReceiptContractTests {
                 "setString(\"referrer\", referrer)",
                 "finishCacheFlushFlight(cacheFlushFlight.reset())",
             ], in: load.beforeCommand)
-            && load.beforeCommand.components(separatedBy: "let issuedToken = PlayerLoadToken()").count == 2
+            && load.beforeCommand.components(separatedBy: "let issuedToken = preissuedToken ?? PlayerLoadToken()").count == 2
             && load.beforeCommand.components(separatedBy: "finishCacheFlushFlight(cacheFlushFlight.reset())").count == 2
             && headerFailure.contains("return issuedToken")
             && !headerFailure.contains("cacheFlushFlight.reset(")
@@ -266,7 +272,7 @@ private enum MPVCacheFlushReceiptContractTests {
             && !load.commandAdmission.contains("cacheFlushFlight.reset(")
             && ordered([
                 "finishCacheFlushFlight(cacheFlushFlight.reset(), sampleLiveState: false)",
-                "mpv_set_property_string(mpv, \"demuxer-max-bytes\", appliedCap)",
+                "writeDemuxerMaxBytes(appliedCap)",
                 "activeReadAheadCap = appliedCap",
                 "baselineReadAheadCap = appliedCap",
             ], in: load.accepted)
@@ -349,8 +355,8 @@ private enum MPVCacheFlushReceiptContractTests {
                 in: flush
             )
             && !flush.contains("cacheFlushFlight.settle(")
-            && !source.contains("mpv_command_async")
-            && !source.contains("MPV_EVENT_COMMAND_REPLY")
+            && !flush.contains("mpv_command_async")
+            && events.contains("case MPV_EVENT_COMMAND_REPLY:\n                    context.completeOwnedSubtitleReply(event!.pointee)\n                case MPV_EVENT_GET_PROPERTY_REPLY:")
             && !source.contains("beginSeekRequest")
             && !source.contains("awaitingSeekReply")
             && !source.contains("awaitingRestart")
@@ -428,7 +434,7 @@ private enum MPVCacheFlushReceiptContractTests {
                 "VortXCacheShedPolicy.shouldClampPausedCache(",
                 "isBackgrounded: UIApplication.shared.applicationState == .background",
                 "foreground paused buffer preserved",
-                "setString(\"demuxer-max-bytes\", Self.clampedCacheCap)",
+                "writeDemuxerMaxBytes(Self.clampedCacheCap)",
                 "flushDemuxerCachePreservingPosition(reason: .pausedCacheClamp)",
             ],
             in: pausedClamp
@@ -518,7 +524,8 @@ private enum MPVCacheFlushReceiptContractTests {
             ],
             in: lifecycle
         )
-            && ordered(["invalidateLoadToken()", "guard let handle = mpv else { return }", "mpv = nil"], in: stop)
+            && ordered(["invalidateLoadToken()", "guard mpv != nil else { return }", "mpv = nil",
+                        "let context = native.takeContext()", "context?.retire(sendQuit: true, surface: surface)"], in: stop)
             && hasLoadReplacementAdmissionContract(source)
             && events.contains("case MPV_EVENT_END_FILE:")
             && events.contains("cacheFlushFlight.reset(owner: loadToken)")
@@ -538,7 +545,7 @@ private enum MPVCacheFlushReceiptContractTests {
         return ordered(
             [
                 "finishCacheFlushFlight(cacheFlushFlight.reset(), sampleLiveState: false)",
-                "mpv_set_property_string(mpv, \"demuxer-max-bytes\", appliedCap)",
+                "writeDemuxerMaxBytes(appliedCap)",
                 "activeReadAheadCap = appliedCap",
                 "baselineReadAheadCap = appliedCap",
             ],
@@ -570,7 +577,7 @@ private enum MPVCacheFlushReceiptContractTests {
     private static func hasCacheNativeOwnershipContract(_ source: String) -> Bool {
         guard let flush = cacheFlushSource(source), let events = eventLoopSource(source),
               let accept = section(source, from: "private func acceptsCacheReanchorEventWitness", to: "    /// The source inputs"),
-              let sample = section(source, from: "private func cacheReanchorNativeSample", to: "    /// Three bounded observations"),
+              let sample = section(source, from: "private nonisolated func cacheReanchorNativeSample", to: "    /// Three bounded observations"),
               let play = section(source, from: "func play()", to: "    /// Internal EOF repair"),
               let pause = section(source, from: "func pause()", to: "    /// A new viewer seek") else { return false }
         return ordered(["self.loadTokenLock.lock()", "mpv_wait_event(handle, 0)",
@@ -615,8 +622,8 @@ private enum MPVCacheFlushReceiptContractTests {
             check("hostile: \(name)", !hasLoadReplacementAdmissionContract(mutant))
         }
         checkLoadMutation("maintenance cannot reset before token issuance", replacingFirst(
-            "let issuedToken = PlayerLoadToken()",
-            with: "finishCacheFlushFlight(cacheFlushFlight.reset())\n        let issuedToken = PlayerLoadToken()",
+            "let issuedToken = preissuedToken ?? PlayerLoadToken()",
+            with: "finishCacheFlushFlight(cacheFlushFlight.reset())\n        let issuedToken = preissuedToken ?? PlayerLoadToken()",
             in: replacementLoad))
         checkLoadMutation("maintenance cancellation requires header admission", replacingFirst(
             "let headerStatus = MPVHTTPHeaderOptions.set(fields, on: mpv)",
