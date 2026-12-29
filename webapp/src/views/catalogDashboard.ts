@@ -43,7 +43,8 @@ export function dashboardShell(): string {
       <p id="release-help">Choose rows for releases from today and yesterday. Only visible titles count. Hidden rows and closed folders stay out. Reset layout keeps these choices.</p>
       <div class="layout-line" id="release-sources" role="group" aria-labelledby="release-heading" aria-describedby="release-help"></div>
       <div class="layout-line">
-        <button type="button" class="board-unhide" id="release-clear" hidden>Clear selection</button>
+        <button type="button" class="board-unhide" id="release-all" aria-pressed="false">All visible rows</button>
+        <button type="button" class="board-unhide" id="release-clear" hidden>Turn off</button>
         <span id="release-status" role="status"></span>
       </div>
     </section>

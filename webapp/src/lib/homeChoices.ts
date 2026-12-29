@@ -14,7 +14,8 @@ export interface HomeWatchOptions {
 
 export interface HomeChoices {
   watch?: HomeWatchOptions;
-  releases?: string[];
+  releases?: string[] | "all";
+  freshDefaults?: true;
   featured: string[];
   dismissed: string[];
   tasteEnabled?: boolean;
@@ -54,6 +55,15 @@ export function openHomeViewer() {
   return { binding, current, catalogLayout: initial.catalogLayout };
 }
 
+// Layout and choices occupy separate slots. Carry the fresh profile marker on
+// the first edit of either, so editing one never resets the other on reload.
+export function freshHomeDefaults(otherKey: string): boolean {
+  try {
+    const other = localStorage.getItem(otherKey);
+    return other === null || (other.length <= 262144 && JSON.parse(other)?.freshDefaults === true);
+  } catch { return false; }
+}
+
 export function openHomeChoices() {
   const viewer = openHomeViewer();
   if (!viewer) return null;
@@ -65,6 +75,11 @@ export function openHomeChoices() {
     try {
       raw = localStorage.getItem(key);
       const value = raw === null ? { featured: [], dismissed: [] } : JSON.parse(raw);
+      if (raw === null && !viewer?.catalogLayout && localStorage.getItem("vortx.web.hiddenRails.v1") === null &&
+          freshHomeDefaults("vortx.web.catalog-layout.v1." + binding)) {
+        value.freshDefaults = true;
+        value.releases = "all";
+      }
       if (!validList(value.featured, 3) || !validList(value.dismissed, 100)) return false;
       if (value.tasteEnabled !== undefined && typeof value.tasteEnabled !== "boolean") return false;
       if (value.tasteEnabled === true && (typeof value.tasteGrant !== "string" ||
@@ -82,8 +97,9 @@ export function openHomeChoices() {
   }
   return {
     key, current, reload, ownsChoices, get choices() { return choices; },
-    get releaseSources(): string[] | null {
+    get releaseSources(): string[] | "all" | null {
       const selected = choices.releases;
+      if (selected === "all") return selected;
       return selected === undefined ? [] : validList(selected, 512) ? selected : null;
     },
     allowsTaste(): boolean {

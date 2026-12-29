@@ -324,12 +324,31 @@ test("selected genre follows the displayed maturity label", async t => {
   assert.deepEqual(titles(0), ["B"]);
 });
 
+test("fresh Home keeps suppressed duplicates out of provider-specific release observations", async t => {
+  const f = await fixture(t);
+  f.save("Weekend");
+  const query = "?auth-fixture=discovery" + realm;
+  const store = await import("./store.ts" + query);
+  const { calendarRows } = await import("./releaseCalendar.ts" + query);
+  const a = movie("First", "tt9922211", { released: "2021-01-11" });
+  f.replies[0] = [a]; f.replies[1] = [a];
+  assert.ok(store.toggleLibrary(a));
+  await f.load();
+  assert.equal(el("rail-body-1").querySelector("a.poster").hidden, true);
+  assert.deepEqual(titles(0), ["First"]);
+  assert.deepEqual(calendarRows(f.addons).map(row => row.providerName), ["Cinema · 1"]);
+  assert.equal(f.requests.length, 3);
+});
+
 test("shared Home observer updates both shelves and provider-specific calendar rows while preserving paging", async t => {
   const f = await fixture(t);
   f.save("Weekend");
   const query = "?auth-fixture=discovery" + realm;
   const store = await import("./store.ts"+query);
   const {calendarRows} = await import("./releaseCalendar.ts"+query);
+  const { openHomeViewer } = await import("./homeChoices.ts" + query);
+  const layout = { order: [], names: {}, pinned: [], folders: [], hidden: [], hideRepeats: false };
+  f.local.values.set("vortx.web.catalog-layout.v1." + openHomeViewer().binding, JSON.stringify(layout));
   const a = movie("A &amp; B", "tt9922211", {released: "2021-01-11"});
   const b = movie("Other", "tt1112299", {released: "2021-01-11"});
   f.replies[0]=[a]; f.replies[1]=[a];

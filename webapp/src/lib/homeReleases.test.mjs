@@ -19,7 +19,7 @@ const item = (id, released = "2026-03-09", name = id) => ({ id, released, name, 
 const storage = key => window.dispatchEvent(Object.assign(new Event("storage"), { key }));
 let realm = 0;
 
-async function fixture(t, { account = false, zone = "America/Los_Angeles", now = "2026-03-09T19:00:00Z" } = {}) {
+async function fixture(t, { fresh = false, account = false, zone = "America/Los_Angeles", now = "2026-03-09T19:00:00Z" } = {}) {
   const prior = process.env.TZ;
   process.env.TZ = zone;
   t.after(() => { if (prior === undefined) delete process.env.TZ; else process.env.TZ = prior; });
@@ -64,9 +64,156 @@ async function fixture(t, { account = false, zone = "America/Los_Angeles", now =
     board.disposeFeatured();
     return board.loadBoard(sources, board.renderBoardShell(document.body, sources));
   };
-  const homeKey = () => [...local.values.keys()].find(k => k.startsWith("vortx.web.home.v1."));
-  return { local, addons, requests, replies, load, store, homeKey, board, timers };
+  const { openHomeViewer } = await import("./homeChoices.ts" + query);
+  const binding = () => openHomeViewer().binding;
+  const layoutKey = () => "vortx.web.catalog-layout.v1." + binding();
+  const homeKey = () => "vortx.web.home.v1." + binding();
+  // Exercise existing opt-in layouts throughout the manual selection suite.
+  if (!fresh) local.values.set(homeKey(), JSON.stringify({ featured: [], dismissed: [] }));
+  return { local, addons, requests, replies, load, store, homeKey, layoutKey, board, timers };
 }
+
+test("a fresh Home hides duplicate titles and shows releases without a write or a second fetch", async t => {
+  const f = await fixture(t, { fresh: true });
+  f.replies[0] = [item("same"), item("first"), item("old", "2026-03-06")];
+  f.replies[1] = [item("same"), item("second"), { ...item("blocked"), behaviorHints: { restricted: true } }];
+  await f.load();
+  assert.deepEqual(titles(), ["same", "first", "second"]);
+  assert.equal(el("rail-body-1").querySelector("a.poster").hidden, true);
+  assert.equal(f.local.getItem(f.homeKey()), null);
+  assert.equal(f.local.getItem(f.layoutKey()), null);
+  assert.equal(f.requests.length, 2);
+  edit();
+  assert.equal(el("catalog-repeats").getAttribute("aria-pressed"), "true");
+  assert.equal(el("release-all").getAttribute("aria-pressed"), "true");
+  assert.equal(el("release-source-0").getAttribute("aria-pressed"), "true");
+  choose(1);
+  assert.deepEqual(titles(), ["same", "first"]);
+  assert.equal(el("release-all").getAttribute("aria-pressed"), "false");
+  el("release-clear").click();
+  await f.load();
+  assert.deepEqual(titles(), []);
+  assert.equal(el("rail-body-1").querySelector("a.poster").hidden, true, "the first choice preserves the layout default");
+  edit();
+  el("catalog-repeats").click();
+  await f.load();
+  assert.deepEqual(titles(), []);
+  assert.equal(el("rail-body-1").querySelector("a.poster").hidden, false);
+  edit();
+  el("release-all").click();
+  await f.load();
+  assert.deepEqual(titles(), ["same", "first", "second"]);
+  assert.equal(el("rail-body-1").querySelector("a.poster").hidden, false);
+  assert.equal(f.requests.length, 8);
+});
+
+test("automatic releases follow visibility, new catalogues and edits without storing catalogue addresses", async t => {
+  const f = await fixture(t, { fresh: true });
+  await f.load([f.addons[0]]);
+  assert.deepEqual(titles(), ["first"]);
+  edit();
+  el("catalog-landscape-0").click();
+  await f.load();
+  assert.deepEqual(titles(), ["first", "second"], "the first layout change preserves automatic releases");
+  edit();
+  el("catalog-visibility-1").click();
+  assert.deepEqual(titles(), ["first"]);
+  el("home-watch-dim").click();
+  await f.load();
+  assert.deepEqual(titles(), ["first"]);
+  assert.equal(f.requests.length, 4);
+  edit();
+  el("catalog-visibility-1").click();
+  await flush();
+  assert.deepEqual(titles(), ["first", "second"]);
+  assert.equal(f.requests.length, 5);
+  assert.doesNotMatch(f.local.getItem(f.homeKey()), /example|private|first|second|https:/);
+  el("release-clear").click();
+  el("catalog-reset").click();
+  await f.load();
+  assert.deepEqual(titles(), [], "reset preserves an explicit Off");
+});
+
+test("saved layouts, old Home choices and legacy hides retain previous opt-outs", async t => {
+  const f = await fixture(t, { fresh: true });
+  const legacy = "vortx.web.hiddenRails.v1";
+  for (const [slot, value] of [[f.layoutKey(), { order: [], names: {} }],
+    [f.layoutKey(), { order: [], names: {}, folders: [], pinned: [], hidden: [] }],
+    [f.homeKey(), { featured: [], dismissed: [] }], [legacy, ["movie:previous:same"]]]) {
+    f.local.values.set(slot, JSON.stringify(value));
+    await f.load(); edit();
+    assert.deepEqual(titles(), []);
+    assert.equal(el("catalog-repeats").getAttribute("aria-pressed"), "false");
+    assert.equal(f.local.getItem(slot), JSON.stringify(value));
+    f.local.values.delete(slot);
+  }
+});
+
+test("fresh releases reject restricted item, row and installation metadata and keep profile scope", async t => {
+  const f = await fixture(t, { fresh: true });
+  f.replies[0] = [item("visible"), { ...item("secret"), isLocked: true }, { ...item("denied"), allowPlayback: false },
+    { ...item("waiting"), upcoming: true }, { ...item("later"), behaviorHints: { unreleased: true } }];
+  f.addons[1].manifest.catalogs[0].restricted = true;
+  await f.load();
+  assert.deepEqual(titles(), ["visible"]);
+  delete f.addons[1].manifest.catalogs[0].restricted;
+  f.addons[1].manifest.isLocked = true;
+  await f.load();
+  assert.deepEqual(titles(), ["visible"]);
+  const held = el("home-releases").querySelector("a.poster");
+  f.local.values.set(active, "child");
+  const click = new FakeEvent("click", { bubbles: true });
+  held.dispatchEvent(click);
+  assert.ok(click.defaultPrevented);
+  await f.load();
+  assert.deepEqual(titles(), []);
+  assert.equal(el("home-release-options"), null);
+});
+
+test("automatic releases retire held choices and actions when profile limits change", async t => {
+  const f = await fixture(t, { fresh: true });
+  await f.load(); edit();
+  const held = el("home-releases").querySelector("a.poster");
+  const action = el("release-clear");
+  const roster = "vortx.web.profiles.v1";
+  const profiles = JSON.parse(f.local.getItem(roster));
+  profiles[0].maturityCeiling = 12;
+  f.local.values.set(roster, JSON.stringify(profiles));
+  const click = new FakeEvent("click", { bubbles: true });
+  held.dispatchEvent(click);
+  assert.ok(click.defaultPrevented);
+  action.click();
+  window.dispatchEvent(new Event("focus"));
+  assert.deepEqual(titles(), []);
+  assert.ok(el("home-release-options").hidden);
+  assert.equal(f.local.getItem(f.homeKey()), null);
+  assert.equal(f.timers.size, 0);
+});
+
+test("automatic releases skip undated pages without walking other catalogues or waking a timer", async t => {
+  const f = await fixture(t, { fresh: true });
+  f.replies[0] = [item("first", "2001")];
+  f.replies[1] = [item("second", "2002")];
+  await f.load();
+  assert.equal(f.timers.size, 0);
+  const row = el("rail-body-0").closest(".rail-section");
+  const query = row.querySelectorAll;
+  let scans = 0;
+  row.querySelectorAll = function(selector) {
+    if (selector === "a.poster:not([hidden])") scans++;
+    return query.call(this, selector);
+  };
+  f.replies[1] = [item("next", "2026")];
+  el("rail-body-1").querySelector(".catalog-more").click();
+  await flush();
+  assert.equal(scans, 0);
+  assert.equal(f.timers.size, 0);
+  f.replies[1] = [item("current")];
+  el("rail-body-1").querySelector(".catalog-more").click();
+  await flush();
+  assert.deepEqual(titles(), ["current"]);
+  assert.equal(f.requests.length, 4);
+});
 
 test("Latest releases selects visible Home rows only, orders local days and canonical titles, and keeps poster actions", async t => {
   const f = await fixture(t);
@@ -205,7 +352,8 @@ test("warm sources keep installation identity, guest and Kids isolation and stal
   assert.ok(click.defaultPrevented);
   assert.equal(f.local.writes.length, before);
   await f.load();
-  assert.deepEqual(titles(), []);
+  assert.deepEqual(titles(), ["first", "second"], "the other viewer has their own automatic selection");
+  assert.equal(f.local.getItem(f.homeKey()), null);
   f.local.values.set(active, "child");
   await f.load();
   assert.deepEqual(titles(), []);

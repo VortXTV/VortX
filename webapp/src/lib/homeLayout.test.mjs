@@ -258,5 +258,7 @@ test("Catalogue presentation only admits known profile options under hashed row 
     assert.equal(read({ rowStyles: invalid }), null);
   }
   for (const invalid of [null, 1, "on", {}]) assert.equal(read({ hideRepeats: invalid }), null);
+  assert.equal(read({ freshDefaults: true }).freshDefaults, true);
+  for (const invalid of [false, 1, null, {}, "true"]) assert.equal(read({ freshDefaults: invalid }), null);
   assert.equal(read({ extra: true }), null);
 });

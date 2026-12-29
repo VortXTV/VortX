@@ -18,8 +18,8 @@ export const ordinary = (type: string) => type === "movie" || type === "series";
 
 // A catalogue card can still be displayed in place without permission to
 // represent a title outside that row. Check provider flags and both hint spellings.
-export function previewAllowed(value: unknown): boolean {
-  if (!recommendationFacts(value)) return false;
+export function previewAllowed(value: unknown, schedule?: "calendar"): boolean {
+  if (!recommendationFacts(value, schedule)) return false;
   const row = value as Record<string, unknown>;
   for (const fields of [row, row.behaviorHints, row.behaviourHints]) {
     if (!fields || typeof fields !== "object") continue;
@@ -248,5 +248,13 @@ export function catalogRows(keys: string[], sections: (HTMLElement | null | unde
       trackImage?.(tile);
     }
   }
-  return { arrange, append, covers, clear: (i: number) => rails.delete(i) };
+  // A reload can move a duplicate ahead of the card used to open Detail.
+  // Only follow the visible winner of that exact, still admitted card.
+  function restoreCard(i: number, href: string) {
+    const origin = rails.get(i)?.provider.find(entry => entry.admitted && entry.card.getAttribute("href") === href);
+    if (!origin?.key || !hideRepeats) return;
+    const winner = winners.get(origin.key)?.card;
+    if (winner?.getAttribute("href") === href && !winner.closest("[hidden]")) winner.focus();
+  }
+  return { arrange, append, covers, restoreCard, clear: (i: number) => rails.delete(i) };
 }
