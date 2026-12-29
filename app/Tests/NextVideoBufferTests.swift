@@ -197,6 +197,65 @@ private enum NextVideoBufferTests {
         check((try? gateway.register(upstream: target)) != nil, "listener restarts after stopping")
     }
 
+    @MainActor private static func pauseAfterBuffering() async throws {
+        // The origin survives the initial 150 s countdown, but no longer does after a 200 s pause.
+        // Use both a complete direct file and a partial opening with its own delivery deadline.
+        for deliveryLifetime in [nil, 900, 478] as [Int?] {
+            let viewer = Viewer(), origin = Origin()
+            let issued = Date(timeIntervalSince1970: 1_800_000_000)
+            viewer.now = issued
+            let selection = URL(string: source.absoluteString + "?expires=1800000300")!
+            let redirect = deliveryLifetime.map { URL(string: target.absoluteString + "?expires=\(1_800_000_000 + $0)")! }
+            await origin.signed(redirect ?? selection)
+            let upstream = await origin.stream
+            let slot = NextVideoPreloader(now: { viewer.now }, prepare: { url, _, current in
+                try await NextVideoBuffer.load(source: url, expectedSize: nil,
+                    headBytes: redirect == nil ? content.count : headBytes, tailBytes: tailBytes,
+                    stream: { request, head, body in
+                        if let redirect, request.url == selection {
+                            try await head(.init(statusCode: 302, headers: ["location": redirect.absoluteString]))
+                        } else {
+                            try await upstream(request, head, body)
+                        }
+                    }, current: current)
+            })
+            defer { slot.stop() }
+            let key = NextVideoPreloader.Key(episode: "s1e2", generation: 7, source: selection)
+            slot.update(key, position: 850, duration: 1_000, eligible: true, expectedSize: nil,
+                        allow: { true }, current: { viewer.valid })
+            for _ in 0..<200 where slot.busy { try await Task.sleep(nanoseconds: 5_000_000) }
+            viewer.now.addTimeInterval(200)
+            func shouldReplace(_ candidate: NextVideoPreloader.Key) -> Bool {
+                slot.needsSignedRenewal(candidate, preparedAt: issued, position: 850, duration: 1_000)
+            }
+            if deliveryLifetime == 478 {
+                check(shouldReplace(key), "a redirect reaching the margin still needs a fresh selection")
+                continue
+            }
+            check(!shouldReplace(key), "a pause retains a complete file or long-lived delivery through the countdown")
+            let other = URL(string: selection.absoluteString + "&other=1")!
+            check(shouldReplace(.init(episode: "s1e3", generation: 7, source: selection)) &&
+                  shouldReplace(.init(episode: key.episode, generation: 8, source: selection)) &&
+                  shouldReplace(.init(episode: key.episode, generation: 7, source: other)),
+                  "another episode, generation or source cannot suppress renewal")
+            viewer.valid = false
+            check(shouldReplace(key), "a retired owner cannot vouch for a ready delivery")
+            viewer.valid = true
+            viewer.now.addTimeInterval(150)
+            check(!slot.canUseSource(.init(episode: key.episode, generation: 8, source: selection)),
+                  "another generation cannot use this opening after its own link expires")
+            guard slot.canUseSource(key), let ready = slot.take(key),
+                  let local = slot.open(ready, episode: key.episode, source: key.source) else {
+                check(false, "Next consumes the retained file after the origin expires")
+                continue
+            }
+            slot.didLoad(local)
+            let middle = try await get(local, "80-95")
+            check(middle.1 == 206 && middle.0 == content.subdata(in: 80..<96),
+                  "Next serves the retained file after the origin expires")
+        }
+    }
+
     @MainActor private static func episodeExpiry() async throws {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let origin = Origin()
@@ -206,19 +265,21 @@ private enum NextVideoBufferTests {
                                            current: current)
         })
         defer { slot.stop() }
-        func episode(_ query: String) -> URL { URL(string: source.absoluteString + "?" + query)! }
+        func episode(_ query: String) -> NextVideoPreloader.Key {
+            .init(episode: "s1e2", generation: 1, source: URL(string: source.absoluteString + "?" + query)!)
+        }
         for query in ["s=1&e=2&expires=1799999990", "e=2&EXP=1799999990000&expires=1800000500",
                       "e=2&e=1799999990"] {
-            let url = episode(query)
-            check(slot.sourceExpiry(url) == now.addingTimeInterval(-10) && !slot.canUseSource(url),
+            let candidate = episode(query)
+            check(slot.sourceExpiry(candidate.source) == now.addingTimeInterval(-10) && !slot.canUseSource(candidate),
                   "the earliest signed deadline survives an episode field in \(query)")
         }
         for query in ["e=2&expires=invalid", "e=2&X-Amz-Expires=120", "e=2&exp=2", "e=invalid"] {
             check(!slot.canUseSource(episode(query)), "invalid or expired deadline fails closed in \(query)")
         }
-        let selection = episode("s=1&e=2")
+        let key = episode("s=1&e=2")
+        let selection = key.source
         await origin.signed(selection)
-        let key = NextVideoPreloader.Key(episode: "episode-2", generation: 1, source: selection)
         slot.update(key, position: 800, duration: 1000, eligible: true, expectedSize: nil,
                     allow: { true }, current: { true })
         for _ in 0..<200 where slot.busy { try await Task.sleep(nanoseconds: 5_000_000) }
@@ -486,13 +547,15 @@ private enum NextVideoBufferTests {
         })
         let expiredURL = URL(string: source.absoluteString + "?expires=\(Int(viewer.now.timeIntervalSince1970)-10)")!
         let episodeURL = URL(string: source.absoluteString + "?s=1&e=2")!
-        check(!directSlot.canUseSource(expiredURL), "an expired signed link cannot reach the player after a pause")
-        check(directSlot.canUseSource(episodeURL) && directSlot.sourceExpiry(episodeURL) == nil,
+        func directKey(_ url: URL) -> NextVideoPreloader.Key {
+            .init(episode: key.episode, generation: key.generation, source: url)
+        }
+        check(!directSlot.canUseSource(directKey(expiredURL)), "an expired signed link cannot reach the player after a pause")
+        check(directSlot.canUseSource(directKey(episodeURL)) && directSlot.sourceExpiry(episodeURL) == nil,
               "a short episode query is not a signed timestamp")
         func visitSigned(remaining: Double, lifetime: Int) async throws {
             let expires = Int(viewer.now.timeIntervalSince1970) + lifetime
-            let selected = NextVideoPreloader.Key(episode: key.episode, generation: key.generation,
-                source: URL(string: source.absoluteString + "?expires=\(expires)")!)
+            let selected = directKey(URL(string: source.absoluteString + "?expires=\(expires)")!)
             directSlot.update(selected, position: 1000 - remaining, duration: 1000, eligible: true, expectedSize: nil,
                           allow: { true }, current: { true })
             for _ in 0..<100 where directSlot.busy { try await Task.sleep(nanoseconds: 3_000_000) }
@@ -827,6 +890,7 @@ private enum NextVideoBufferTests {
         try await directMovies()
         try await competingReads()
         try await episodeExpiry()
+        try await pauseAfterBuffering()
         try await sessions()
         try await socketDeadlines()
         if failures > 0 { exit(1) }

@@ -15789,7 +15789,7 @@ struct TVPlayerView: View {
         if let pre = preloaded, pre.episodeID == v.id, preloaded?.choice == choice,
            PreparedEpisodeAttemptPolicy.preparedValueIsFresh(preparedAt: pre.preparedAt, now: Date()),
            pre.generation == preloadGeneration, preloadedSourceOwner?.isCurrent == true,
-           nextVideo.canUseSource(pre.url),
+           nextVideo.canUseSource(.init(episode: v.id, generation: preloadGeneration, source: pre.url)),
            preloadedSourceOwner?.watchedRelease(choice)?.admitsPrepared(pre.stream, url: pre.url, base: pre.addonBase) == true,
            !pre.isRawTorrent || (choice?.keepsInstantSource != true && pre.torrentWarmed
                 && preloadTorrentLease?.target == NextEpisodePreloadPolicy.Target(episodeID: v.id, generation: pre.generation)
@@ -16462,9 +16462,9 @@ struct TVPlayerView: View {
             let stale = !PreparedEpisodeAttemptPolicy.preparedValueIsFresh(preparedAt: held.preparedAt, now: clock)
                 || PreparedEpisodeAttemptPolicy.needsNewSelection(
                     preparedAt: held.preparedAt, now: clock, position: currentTime, duration: duration)
-            let renewSignedLink = !stale && !held.isRawTorrent && PreparedEpisodeAttemptPolicy.needsSignedRenewal(
-                preparedAt: held.preparedAt, now: clock, position: currentTime, duration: duration,
-                sourceExpiry: nextVideo.sourceExpiry(held.url))
+            let renewSignedLink = !stale && !held.isRawTorrent && nextVideo.needsSignedRenewal(
+                .init(episode: held.episodeID, generation: held.generation, source: held.url),
+                preparedAt: held.preparedAt, position: currentTime, duration: duration)
             if stale || renewSignedLink,
                preloadPolicy.preparedValueExpired(for: preloadTarget, renewSignedLink: renewSignedLink) {
                 let age = Int(clock.timeIntervalSince(held.preparedAt))

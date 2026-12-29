@@ -95,8 +95,9 @@ struct NextEpisodePreloadPolicyTests {
             let plan = source.components(separatedBy: path.contains("SourcesTV")
                 ? "private func preloadNextIfNeeded()" : "private func warmNextIfNeeded()").last?
                 .components(separatedBy: "\n    }").first ?? ""
-            expect(plan.contains("nextVideo.sourceExpiry(") && plan.contains("renewSignedLink"),
-                   "a signed selection can trigger one fresh, owned lookup before expiry")
+            expect(plan.contains("nextVideo.needsSignedRenewal(") && plan.contains("renewSignedLink")
+                   && !plan.contains("nextVideo.sourceExpiry("),
+                   "source renewal checks the owned buffered delivery before either player replaces a pick")
             let take = source.components(separatedBy: path.contains("SourcesTV")
                 ? "private func play(episode" : "private func takePreparedEpisode(").last?
                 .components(separatedBy: "\n    }").first ?? ""

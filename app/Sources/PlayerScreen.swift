@@ -12020,9 +12020,11 @@ struct PlayerScreen: View {
         let heldLink = warmedEpisodeID == nextID && preparedEpisode?.isRawTorrent == false
         let replaceForAdvance = heldLink && PreparedEpisodeAttemptPolicy.needsNewSelection(
             preparedAt: preparedEpisodeReadyAt, now: clock, position: currentTime, duration: duration)
-        let renewSignedLink = heldLink && !replaceForAdvance && PreparedEpisodeAttemptPolicy.needsSignedRenewal(
-            preparedAt: preparedEpisodeReadyAt, now: clock, position: currentTime, duration: duration,
-            sourceExpiry: preparedEpisode.flatMap { nextVideo.sourceExpiry($0.url) })
+        let renewSignedLink = heldLink && !replaceForAdvance && preparedEpisode.map { held in
+            nextVideo.needsSignedRenewal(
+                .init(episode: nextID, generation: nextEpisodePreparationGeneration, source: held.url),
+                preparedAt: preparedEpisodeReadyAt, position: currentTime, duration: duration)
+        } == true
         if warmedEpisodeID == nextID,
            !PreparedEpisodeAttemptPolicy.preparedValueIsFresh(preparedAt: preparedEpisodeReadyAt, now: clock) {
             evaluated.preparedValueExpired()
@@ -12263,7 +12265,8 @@ struct PlayerScreen: View {
     private var preparedLinkStillValid: Bool {
         guard let preparedEpisode else { return false }
         return PreparedEpisodeAttemptPolicy.preparedValueIsFresh(preparedAt: preparedEpisodeReadyAt, now: Date())
-            && nextVideo.canUseSource(preparedEpisode.url)
+            && nextVideo.canUseSource(.init(episode: preparedEpisode.meta.videoId,
+                generation: nextEpisodePreparationGeneration, source: preparedEpisode.url))
     }
 
     private func takePreparedEpisode(for videoID: String) -> PlayerEpisodeStream? {

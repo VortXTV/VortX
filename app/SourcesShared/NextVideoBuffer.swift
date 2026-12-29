@@ -114,8 +114,8 @@ final class NextVideoPreloader {
     struct Key { let episode: String; let generation: Int; let source: URL }
     struct Ready {}
     init(maxAge: TimeInterval) {}
-    func sourceExpiry(_ source: URL) -> Date? { nil }
-    func canUseSource(_ source: URL) -> Bool { true }
+    func needsSignedRenewal(_ key: Key, preparedAt: Date?, position: Double, duration: Double) -> Bool { false }
+    func canUseSource(_ key: Key) -> Bool { true }
     func update(_ key: Key, position: Double, duration: Double, eligible: Bool, expectedSize: Int64?,
                 authorized: () -> Bool, allow: () -> Bool, current: () -> Bool) {}
     func take(_ key: Key?) -> Ready? { nil }
@@ -601,10 +601,21 @@ final class NextVideoPreloader {
         return deadline?.expires
     }
 
-    func canUseSource(_ source: URL) -> Bool {
-        guard let expires = sourceExpiry(source), expires <= now() else { return true }
-        // A complete file or still-valid redirected delivery no longer needs the origin.
-        return ready.map { $0.key.source == source && fresh($0) } ?? false
+    /// After a pause the origin can expire while a complete file or the pinned delivery
+    /// remains usable. Both players check the exact opening before replacing the selection.
+    func needsSignedRenewal(_ key: Key, preparedAt: Date?, position: Double, duration: Double) -> Bool {
+        let clock = now()
+        guard PreparedEpisodeAttemptPolicy.needsSignedRenewal(
+            preparedAt: preparedAt, now: clock, position: position, duration: duration,
+            sourceExpiry: sourceExpiry(key.source)) else { return false }
+        guard let ready, ready.key == key, fresh(ready) else { return true }
+        guard let lifetime = ready.video.deliveryLifetime(from: clock) else { return false }
+        return lifetime <= duration - position + PreparedEpisodeAttemptPolicy.handoffMargin
+    }
+
+    func canUseSource(_ key: Key) -> Bool {
+        guard let expires = sourceExpiry(key.source), expires <= now() else { return true }
+        return ready.map { $0.key == key && fresh($0) } ?? false
     }
 
     init(maxAge: TimeInterval = 600, now: @escaping () -> Date = Date.init, prepare: @escaping Prepare = { source, size, current in
