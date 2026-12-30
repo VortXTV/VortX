@@ -1424,7 +1424,8 @@ fun PlayerScreen(
     }
     val episodeAudio = remember(playbackSessionKey, engine) {
         if (!isLocalSession && currentPlayable.privateSession == null && currentPlayable.watchPartyVideoId != null &&
-            currentPlayable.playbackContext?.isSeriesEpisode == true && WatchedRelease.observeEpisodeAudio(sourceSwitchState.currentSource))
+            currentPlayable.playbackContext?.isSeriesEpisode == true &&
+            WatchedRelease.observeEpisodeAudio(sourceSwitchState.currentSource, currentPlayable.episodeTitle))
             EpisodeAudioReceipt(currentPlayable) else null
     }
     val pendingEpisodeSwitch = sourceSwitchState.pendingEpisodeSwitch

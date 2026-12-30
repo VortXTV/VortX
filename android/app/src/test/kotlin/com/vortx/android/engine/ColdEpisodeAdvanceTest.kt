@@ -369,6 +369,121 @@ class ColdEpisodeAdvanceTest {
         assertTrue(skips.toString(), skips.isEmpty())
     }
 
+    @Test fun labelledSubtitleAndTrackListsRespectTheLanguageActuallyHeard() {
+        val missed = mutableSetOf<String>()
+        fun check(from: StreamSource, row: StreamSource, tag: String, language: String? = "en") {
+            for (only in listOf(false, true)) for (pick in listOf(null, ManualEpisodeTarget(next) { true })) {
+                val selected = fresh(row, source = from, picked = pick, current = false, language = language,
+                    reading = prefs.copy(audioLanguages = listOf(language ?: "en"), preferredAudioOnly = only))
+                if (selected != listOf(row)) missed.add("$tag $language/$only")
+            }
+        }
+        for (tag in listOf("🇬🇧", "🇬🇧 🇮🇹", "Multi Audio 🇬🇧 🇮🇹", "English + French", "English | French",
+            "Subs: English", "Subs FR", "Subs: French", "Audio: ENG\nSubs: French", "Audio: ENG | Subtitles: French",
+            "Audio: English + French", "Hindi.English", "iTA.ENG")) {
+            check(direct(1).copy(description = tag), direct(2).copy(description = tag), tag)
+        }
+        for ((tag, lang) in listOf("Hindi.English" to "hi", "iTA.ENG" to "it", "English + French" to "fr")) {
+            val item = direct(2, "2160p.WEB-DL.$tag").let { it.copy(url = episodeUrl(it.filename!!)) }
+            check(direct(1), item, tag, lang)
+            check(direct(1), item, tag)
+        }
+        for (tag in listOf("MULTi", "Dual", "Dual.Audio")) {
+            val from = direct(1, "2160p.WEB-DL.$tag").copy(description = "Audio: ENG")
+            val to = direct(2, "2160p.WEB-DL.$tag").copy(description = "Audio: ENG")
+            check(from, to, tag)
+            check(from, to, tag, null)
+        }
+        for (bad in listOf("Audio: French", "Subtitles: English | Audio: French", "Audio: French | Subs: English",
+            "Subs: English\nAudio: French", "Audio: French\nSubs: English", "🇮🇹", "🇬🇧\nAudio: French",
+            "French + German", "German | French", "MULTi\nAudio: French", "English + French\nAudio: French"))
+            assertTrue(bad, fresh(direct(2).copy(description = bad), source = direct(1)).isEmpty())
+        for (tag in listOf("English + French", "iTA.ENG", "🇬🇧 🇮🇹", "English + German"))
+            assertTrue(tag, fresh(direct(2).copy(description = tag), source = direct(1), language = "ja").isEmpty())
+        assertTrue(missed.toString(), missed.isEmpty())
+    }
+
+    @Test fun ordinaryTechnicalTagsAndFolderNamesCannotInventAForeignVoice() {
+        val missed = mutableSetOf<String>()
+        fun check(a: StreamSource, b: StreamSource, tag: String) {
+            for (pick in listOf(null, ManualEpisodeTarget(next) { true })) for (only in listOf(false, true)) {
+                val result = fresh(b, source = a, language = null, current = false, picked = pick,
+                    reading = prefs.copy(preferredAudioOnly = only, audioLanguages = listOf("en")))
+                if (result != listOf(b)) missed.add("$tag $only")
+            }
+            assertTrue(tag, fresh(b.copy(description = "Audio: German"), source = direct(1)).isEmpty())
+        }
+        for (tag in listOf("DDP5.1.DV.H.265", "DDP5.1.DV.HDR.H.265", "DDP5.1.HDR.DV.H.265",
+            "HDR.DV.HEVC", "DV.HDR10Plus.HEVC", "HEVC.DV", "H.265.DV.HDR", "DV.HDR.DDP5.1.H.265",
+            "CR", "AE", "CC", "DTS-HD.HR"))
+            check(direct(1, "2160p.WEB-DL.$tag"), direct(2, "2160p.WEB-DL.$tag"), tag)
+        check(direct(1, "2160p.DV.WEB-DL"), direct(2, "2160p.DV.WEB-DL"), "DV.WEB-DL")
+        for (tag in listOf("4K DV HDR", "4K HDR DV Atmos", "Audio: DDP 5.1", "Audio - 5.1"))
+            check(direct(1).copy(description = tag), direct(2).copy(description = tag), tag)
+        for (folder in listOf("fr", "id")) {
+            fun link(number: Int) = direct(number).let { it.copy(url = "https://media.invalid/$folder/" + it.filename) }
+            check(link(1), link(2), folder)
+        }
+        for (bad in listOf("Audio: dv", "Audio: FR", "DV", "Audio: CR", "Audio: AE", "Audio: HR"))
+            assertTrue(bad, fresh(direct(2).copy(description = bad), source = direct(1)).isEmpty())
+        assertTrue(missed.toString(), missed.isEmpty())
+    }
+
+    @Test fun anEpisodeOrSeriesNameCanContainOrdinaryTrackAndClipWords() {
+        val missed = mutableSetOf<String>()
+        fun check(a: StreamSource, b: StreamSource, label: String, meta: MetaDetail = detail) {
+            for (pick in listOf(null, ManualEpisodeTarget(next) { true })) for (only in listOf(false, true)) {
+                val target = if (pick == null) null else ManualEpisodeTarget(meta.videos.last()) { true }
+                val result = fresh(b, source = a, meta = meta, selected = meta.videos.last(), language = null,
+                    current = false, picked = target, reading = prefs.copy(preferredAudioOnly = only, audioLanguages = listOf("en")))
+                if (result != listOf(b)) missed.add("$label $only")
+            }
+        }
+        for (title in listOf("Going to Town", "Road to Nowhere", "This is It", "The French Connection",
+            "The Russian Job", "The Italian Job", "Lost in Translation", "Multiple Choice", "The Only Way",
+            "To Be or Not", "The Way to Dusty Death", "The Trailer", "The Sample", "Preview of Coming Attractions", "Captions")) {
+            val b = direct(2, title.replace(' ', '.') + ".2160p.WEB-DL")
+            check(direct(1), b, title, detail.copy(videos = listOf(first, next.copy(title = title))))
+            assertTrue(fresh(b.copy(description = "Audio: French"), source = direct(1)).isEmpty())
+        }
+        for (name in listOf("Trailer Park Boys", "Russian Doll", "Only Murders in the Building", "The Spanish Princess",
+            "Dub Life")) {
+            fun row(n: Int) = direct(n, series = name.replace(' ', '.')).let {
+                it.copy(description = "$name S01E01-E10\n" + it.filename)
+            }
+            check(row(1), row(2), name, detail.copy(name = name))
+        }
+        for (bad in listOf("French", "German", "French.Only", "Audio.FR", "Trailer", "Sample", "Preview", "Featurette"))
+            assertTrue(bad, fresh(direct(2, "$bad.2160p.WEB-DL"), source = direct(1)).isEmpty())
+        assertTrue(missed.toString(), missed.isEmpty())
+    }
+
+    @Test fun captionRecognitionNeverHidesAClipOrAnExplicitTrackDeclaration() {
+        for (text in listOf("French Only", "Audio FR", "No English", "Trailer", "Featurette", "Preview", "Sample")) {
+            val tagged = direct(2, text.replace(' ', '.') + ".2160p.WEB-DL")
+            val episode = next.copy(title = text)
+            assertTrue(text, fresh(tagged, source = direct(1), selected = episode,
+                meta = detail.copy(videos = listOf(first, episode))).isEmpty())
+        }
+        val film = direct(1, "The.French.Connection.2160p.WEB-DL")
+        assertTrue(WatchedRelease.observeEpisodeAudio(film, "The French Connection"))
+        assertFalse(WatchedRelease.observeEpisodeAudio(film, "A different title"))
+        val clip = direct(2, "The.Trailer.2160p.WEB-DL")
+        assertTrue(fresh(clip, source = direct(1)).isEmpty())
+        val title = next.copy(title = "The Trailer")
+        for (bad in listOf(clip.copy(description = "Trailer"), clip.copy(title = "4K\nSample"),
+            clip.copy(url = "https://media.invalid/preview/" + clip.filename),
+            direct(2, "The.Trailer.2160p.WEB-DL.Trailer"), direct(2, "The.Trailer.2160p.WEB-DL.French")))
+            assertTrue(fresh(bad, source = direct(1), selected = title,
+                meta = detail.copy(videos = listOf(first, title))).isEmpty())
+        for (tag in listOf("Road.to.Nowhere", "Going.to.Town", "Lost.in.Translation", "This.is.It")) {
+            val from = direct(1, "$tag.2160p.WEB-DL")
+            assertEquals(tag, listOf(direct(2)), fresh(direct(2), source = from))
+        }
+        for (tag in listOf("Audio.fr.only", "Movie.Title.fr", "English.only.fr", "French.No.English"))
+            assertTrue(tag, fresh(direct(2, "$tag.2160p.WEB-DL"), source = direct(1)).isEmpty())
+    }
+
     @Test fun nonDialogueLabelsAreNotSingleForeignAudioEvidence() {
         val missed = mutableListOf<String>()
         for (tags in listOf("2160p.iT.WEB-DL", "2160p.WEB-DL.SUBFRENCH", "2160p.WEB-DL.German.Subbed",
