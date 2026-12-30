@@ -4471,7 +4471,7 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
   const startSeconds = resumeAt === undefined ? fromHome?.position ?? selectedPosition ?? owner?.privatePlayback?.position ??
     useLinkOffer(episode?.id ?? state?.meta?.id) : undefined;
 
-  const anchor = sourceAnchor(groupsAtPlay ?? [], stream, audio, episode);
+  const anchor = sourceAnchor(groupsAtPlay ?? [], stream, audio, episode, meta?.name);
   const member = (row = stream) => JSON.stringify([groupsAtPlay?.find(group => group.streams.includes(row))?.transportUrl,
     row.url, row.name, row.title, row.description, row.behaviorHints]);
   const hints = stream.behaviorHints;

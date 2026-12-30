@@ -346,7 +346,8 @@ test("episode query coordinates gate both the watched file and the next preload"
     ["s=1&e=1", "s=1&e=2&filename=Show.S01E03.mp4", false],
     ["s=1&e=1", "name=Show.S01E02.mp4&file=Show.S01E03.mp4", false],
     ["s=1&e=1&path=Show%2FS01E02.mp4", "s=1&e=2", false],
-    ["s=1&e=1", "name=Show.S01E02.mp4", true],
+    ["s=1&e=1", "name=Harbour.S01E02.mp4", true],
+    ["s=1&e=1", "name=Show.S01E02.mp4", false],
     ["s=opaque", "s=nextsig&e=4102444800", true],
     ["s=1&e=1", "s=opaque&e=2", false],
     ["s=1&e=1", "s=opaque&season=1&episode=2", false],
@@ -3809,6 +3810,126 @@ function reviewFile(file, path, extra) {
 }
 const reviewTail = "2160p.WEB-DL.HEVC-Group.mkv";
 const reviewName = n => "Harbour.S01E0" + n + "." + reviewTail;
+for (const mode of ["prepared","Next","drawer"]) for (const kind of ["running","local","unverified","wrong"]) {
+  test("episode safeguards cross a verified season boundary (" + kind + ", " + mode + ")", async t => {
+    const videos = Array.from({length:14},(_,i) => ({ ...episodeAt(i < 12 ? 1 : 2,i % 12 + 1),
+      absoluteNumber:kind === "unverified" ? undefined : i + 1 }));
+    const release = n => reviewFile("[Crew] Harbour - " + n + " (2160p) [ABCD1234].mkv");
+    const next = release(kind === "local" ? "01" : kind === "wrong" ? "14" : "13");
+    const f = fixture(id => [addon("a",id === videos[11].id ? release("12") : next)]);
+    f.meta = async () => ({ ...series,videos });
+    t.after(() => closeDetail());
+    await watchEpisode(newHost(),12);
+    const start = episodeFrame(f,0,"en");
+    const expected = kind === "running" || kind === "local" ? next.url : undefined;
+    if (mode === "prepared") {
+      start.onPrepareNextEpisode(); await flush();
+      assert.equal((await start.onPreloadNextEpisode())?.url,expected);
+    }
+    if (mode === "drawer") start.browse.play(start.browse.episodes().find(v => v.id === videos[12].id));
+    else start.onNextEpisode(mode === "prepared" ? "eof" : undefined);
+    await flush();
+    assert.equal(f.played[1]?.url,expected);
+  });
+}
+for (const hidden of [true,false]) for (const kind of ["other show","downgrade","new hash","named","opaque"]) {
+  test("episode safeguards compare an opaque source with its catalogue (" + kind + ", hidden=" + hidden + ")", async t => {
+    globalThis.detailLocal = { hideUnknownAudio:hidden };
+    t.after(() => { closeDetail(); delete globalThis.detailLocal; });
+    const first = reviewFile(reviewName(1)), next = reviewFile(kind === "other show" ?
+      reviewName(2).replace("Harbour","Another.Show") : reviewName(2));
+    first.name = next.name = "2160p English";
+    first.url = "https://media.invalid/f/1/abc.mp4";
+    delete first.behaviorHints.filename;
+    if (kind === "new hash") {
+      first.name = next.name = "[RD+] 2160p English";
+      Object.assign(next,{ infoHash:"b".repeat(40),fileIdx:0 });
+    }
+    if (kind === "downgrade" || kind === "opaque") {
+      next.url = (kind === "downgrade" ? "http:" : "https:") + "//media.invalid/f/2/abc.mp4";
+      delete next.behaviorHints.filename;
+    }
+    const f = fixture(id => [addon("a",id.endsWith(":1") ? first : next)]);
+    await watchEpisode(newHost(),1);
+    const start = episodeFrame(f,0,"en");
+    start.onPrepareNextEpisode(); await flush();
+    const offer = await start.onPreloadNextEpisode();
+    start.onNextEpisode("eof"); await flush();
+    const expected = kind === "opaque" || kind === "named" ? next.url : undefined;
+    assert.deepEqual([offer?.url,f.played[1]?.url],[expected,expected]);
+  });
+}
+for (const hidden of [true,false]) for (const style of ["P2P offer","other show","downgrade","another date","plain"]) {
+  test("episode safeguards retain delivery checks on labelled fallback (" + style + ", hidden=" + hidden + ")", async t => {
+    globalThis.detailLocal = { hideUnknownAudio:hidden };
+    t.after(() => { closeDetail(); delete globalThis.detailLocal; });
+    const first = reviewFile(reviewName(1)), next = reviewFile(style === "other show" ?
+      reviewName(2).replace("Harbour","Another.Show") : reviewName(2));
+    first.name = next.name = "2160p English";
+    if (style === "P2P offer") next.description = "P2P";
+    if (style === "downgrade") next.url = next.url.replace("https:","http:");
+    if (style === "another date") next.title = "Another.Show.2026.04.19.2160p";
+    const f = fixture(id => [addon("a",id.endsWith(":1") ? first : next)]);
+    await watchEpisode(newHost(),1);
+    const start = f.played[0].options;
+    start.onSourceOutcome(first.url,{ kind:"played",width:3840,height:2160 },hidden ? {language:"en",current:()=>true} : null);
+    start.onPrepareNextEpisode(); await flush();
+    const offer = await start.onPreloadNextEpisode();
+    start.onNextEpisode("eof"); await flush();
+    const expected = style === "plain" ? next.url : undefined;
+    assert.deepEqual([offer?.url,f.played[1]?.url],[expected,expected]);
+  });
+}
+for (const mode of ["prepared","Next","drawer"]) for (const style of ["P2P title","P2P description","P2P badge",
+  "P2P hash","cached size","resolved","same day","shared day","labelled day","explicit","other date title",
+  "other date folder","other absolute","unique despite invalid absolute","absolute despite shared day"]) {
+  test("episode safeguards in Detail (" + mode + ", " + style + ")", async t => {
+    const shared = ["shared day","labelled day","explicit","absolute despite shared day"].includes(style);
+    const dates = ["","2026-04-12",style === "same day" ? "2026-04-12" : "2026-04-19",
+      shared ? "2026-04-19T12:00:00Z" : "2026-04-26"];
+    const absolute = style === "other absolute" || style === "absolute despite shared day";
+    const dated = !absolute && (style.includes("day") || style.includes("date") || style.startsWith("unique"));
+    const numbers = [0,13,21,22];
+    const sample = n => {
+      let file = reviewName(n);
+      if (dated) file = file.replace(/S01E0\d/,dates[n].slice(0,10).replaceAll("-","."));
+      if (style === "labelled day") file = file.replace(".mkv",".English.mkv");
+      if (absolute) file = "[Crew] Harbour - " + numbers[n] + " (2160p) [a1b2c3d4].mkv";
+      const item = reviewFile(file);
+      if (style === "same day") item.url = item.url.replace("/d/A/","/d/" + n + "/");
+      if (style === "labelled day") item.name += " English";
+      if (style === "resolved") Object.assign(item,{ infoHash:"a".repeat(40),fileIdx:n });
+      if (n === 2) {
+        if (style === "P2P title") item.title = "P2P";
+        if (style === "P2P description") item.description = "P2P";
+        if (style === "P2P badge") item.name += " (P2P)";
+        if (style === "P2P hash") Object.assign(item,{ description:"P2P", infoHash:"b".repeat(40),fileIdx:n });
+        if (style === "cached size") item.description = "P2P 3 GB";
+        if (style === "other date title") item.title = "Another.Show.2026.04.19.2160p";
+        if (style === "other date folder") item.url = item.url.replace("/d/A/","/d/Another.Show.2026.04.18.2160p/");
+        if (style === "other absolute") item.title = "[Crew] Another.Show - 21 (2160p) [abcd1234].mkv";
+      }
+      return item;
+    };
+    const f = fixture(id => [addon("a",sample(Number(id.at(-1))))]);
+    f.meta = async () => ({ ...series,videos:series.videos.map((v,i) => ({ ...v,released:dates[i+1],
+      absoluteNumber:absolute ? numbers[i+1] : style.startsWith("unique") ? 1 : undefined })) });
+    const allowed = ["cached size","resolved","explicit","unique despite invalid absolute","absolute despite shared day"].includes(style);
+    t.after(() => closeDetail());
+    await watchEpisode(newHost(),1);
+    const start = episodeFrame(f,0,"en");
+    let offer;
+    if (mode === "prepared") {
+      start.onPrepareNextEpisode(); await flush();
+      offer = await start.onPreloadNextEpisode();
+    }
+    if (mode === "drawer") start.browse.play(start.browse.episodes()[1]);
+    else start.onNextEpisode(mode === "prepared" ? "eof" : undefined);
+    await flush();
+    assert.deepEqual([offer?.url,f.played[1]?.url],[allowed && mode === "prepared" && style !== "resolved" ?
+      sample(2).url : undefined, allowed ? sample(2).url : undefined]);
+  });
+}
 for (const mode of ["prepared","Next","drawer"]) for (const style of ["short edition","named pack","year",
   "spaced","version","Japanese","dated","unverified date","absolute","unverified running","wrong series id",
   "custom headers","proxy file","proxy token","team P2P","HDTS","Czech","bonus","hidden"]) {
