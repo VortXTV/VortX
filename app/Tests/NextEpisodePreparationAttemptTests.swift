@@ -170,7 +170,7 @@ struct EpisodeSourceOwner: @unchecked Sendable {
 
     // This harness isolates transport ownership after the source policy stage.
     func automaticGroups(_ groups: [CoreStreamSourceGroup], choice: SeriesSourceSticky.Choice?,
-                         season: Int?, episode: Int?) -> [CoreStreamSourceGroup] {
+                         season: Int?, episode: Int?, checkingAudioFor title: String? = nil) -> [CoreStreamSourceGroup] {
         groups
     }
 
