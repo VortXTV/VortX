@@ -50,12 +50,34 @@ typealias PlayerLoadToken = Int
         hold.begin(engine, loadToken: 1)
         engine.activeLoadToken = 2
         hold.finish()
-        precondition(engine.writes == [true], "late cleanup cannot unmute another load")
+        precondition(engine.writes == [true, false], "an internal reload must not inherit temporary mute")
+        engine.writes = []
+        hold.begin(engine, loadToken: 2)
+        hold.viewerChangedMute()
+        engine.activeLoadToken = 3
+        hold.finish()
+        precondition(engine.writes == [true], "an explicit mute also wins across an internal reload")
         let next = TestPlayer()
         hold.begin(next, loadToken: 1)
         hold.viewerChangedMute()
         hold.finish()
         precondition(next.writes == [true], "a viewer mute survives admission")
-        print("PASS temporary audio hold, user override, unknown mute and retired decoder")
+        for path in ["app/SourcesTV/TVPlayerView.swift", "app/Sources/PlayerScreen.swift"] {
+            let shell = try! String(contentsOfFile: path, encoding: .utf8)
+            let retire = shell.components(separatedBy: "private func retireSceneCare() {")[1]
+                .components(separatedBy: "\n    }")[0]
+            precondition(!retire.contains("incomingAudioHold"),
+                         "changing the first-frame cover must not release the incoming audio hold")
+            let start = shell.components(separatedBy: "private func loadIntoPlayer(")[1]
+                .components(separatedBy: "\n    }")[0]
+            precondition(start.range(of: "incomingAudioHold.finish()")!.upperBound <
+                         start.range(of: "incomingAudioHold.begin(player, loadToken: issuedToken)")!.lowerBound,
+                         "retire the previous load before starting the new hold")
+            for scope in shell.components(separatedBy: "coordinator.player?.invalidateLoadToken()").dropLast() {
+                precondition(scope.suffix(140).contains("incomingAudioHold.finish()"),
+                             "a rejected or cancelled episode must release its provisional mute")
+            }
+        }
+        print("PASS temporary audio hold, user override, engine reload and both player lifecycles")
     }
 }

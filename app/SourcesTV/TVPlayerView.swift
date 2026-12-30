@@ -415,6 +415,7 @@ struct TVPlayerView: View {
         if pendingAdvance?.issued == true {
             resumeAfterLanguageRetry = resumeAfterLanguageRetry || !isPaused
             coordinator.player?.pause()
+            incomingAudioHold.finish()
             retireSceneCare()
             coordinator.player?.invalidateLoadToken()
             loadTimeout?.cancel()
@@ -564,6 +565,7 @@ struct TVPlayerView: View {
               choice.installation == mountedInstallation,
               let release = sourceOwner.watchedRelease(choice) else {
             coordinator.player?.pause()
+            incomingAudioHold.finish()
             retireSceneCare()
             coordinator.player?.invalidateLoadToken()
             loadErrorMsg = "Your source choice changed. Choose a source to continue."
@@ -648,6 +650,7 @@ struct TVPlayerView: View {
         DiagnosticsLog.log("binge", "audio inventory rejected target=\(VXProbeRedaction.identityToken(pendingAdvance?.meta.videoId ?? curMeta?.videoId ?? "")) desired=\(desired) reason=\(decision) rejected=\(languageRejectedStreams.count) retry=\(retry)")
         resumeAfterLanguageRetry = resumeAfterLanguageRetry || !isPaused
         coordinator.player?.pause()
+        incomingAudioHold.finish()
         retireSceneCare()
         coordinator.player?.invalidateLoadToken()
         loadTimeout?.cancel()
@@ -2025,7 +2028,7 @@ struct TVPlayerView: View {
         .onAppear { restoreWatchPartyPlayer() }
         .onReceive(WatchPartyLobby.shared.$connected.removeDuplicates().dropFirst().receive(on: DispatchQueue.main)) { connected in
             if connected { liveWatch?.suspend() }
-            if connected { retireSceneCare(); replayTools.cancel(); restoreWatchPartyPlayer() }
+            if connected { incomingAudioHold.finish(); retireSceneCare(); replayTools.cancel(); restoreWatchPartyPlayer() }
             else if !showWatchParty, watchPartyModel != nil { invalidateWatchParty() }
         }
         .onChange(of: playbackDeadlineClock.isPaused) { refreshPlaybackIdleTimer() }
@@ -6734,7 +6737,6 @@ struct TVPlayerView: View {
     }
 
     private func retireSceneCare() {
-        incomingAudioHold.finish()
         sceneCareEditor = nil
         sceneCare.retire()
     }
@@ -7102,6 +7104,7 @@ struct TVPlayerView: View {
         }
         guard let player = coordinator.player else { return nil }
         if let owner = player.activeLoadToken { adoptResumeSurfaceIfCurrent(loadToken: owner) }
+        incomingAudioHold.finish()
         retireSceneCare()
         let retiringOwner = recoveryOwner ?? player.activeLoadToken
         clearCachedAudioOutputTruth()
@@ -11835,6 +11838,7 @@ struct TVPlayerView: View {
                         preservingNativeDebridRecoveryGeneration: true
                     )
                 } else {
+                    incomingAudioHold.finish()
                     retireSceneCare()
                     coordinator.player?.invalidateLoadToken()
                     hasStartedPlaying = false; buffering = true; appliedVolume = false; appliedSize = false
@@ -17899,6 +17903,7 @@ struct TVPlayerView: View {
             flushExitProgress(integrityOwner: exitLoadToken, assetSanityAccepted: assetSanityAccepted)
             downloadHandoffProgressFlushed = isDownloadedHandoff
         }
+        incomingAudioHold.finish()
         retireSceneCare()
         coordinator.player?.invalidateLoadToken()
         // External sync (Trakt/SIMKL): scrobble STOP on a genuine user exit (Back / close / terminal
@@ -18486,6 +18491,7 @@ struct TVPlayerView: View {
             }
             return
         }
+        incomingAudioHold.finish()
         retireSceneCare()
         replayTools.cancel()
         watchPartySleepHold = false

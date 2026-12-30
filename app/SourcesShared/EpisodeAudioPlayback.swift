@@ -50,11 +50,13 @@ import Foundation
     func viewerChangedMute() { changedMute = false }
 
     func finish() {
-        let engine = player, token = load, restore = changedMute
+        let engine = player, restore = changedMute
         player = nil
         load = nil
         changedMute = false
-        if restore, let engine, let token, engine.activeLoadToken == token, engine.replayMute == true {
+        // The mute is owned by the engine. A seek recovery can replace its
+        // internal load token without replacing the engine or resetting mute.
+        if restore, let engine, engine.replayMute == true {
             engine.setMuted(false)
         }
     }

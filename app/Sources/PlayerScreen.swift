@@ -3898,7 +3898,7 @@ struct PlayerScreen: View {
         .onAppear { restoreWatchPartyPlayer() }
         .onReceive(WatchPartyLobby.shared.$connected.removeDuplicates().dropFirst().receive(on: DispatchQueue.main)) { connected in
             if connected { liveWatch?.suspend() }
-            if connected { retireSceneCare(); replayTools.cancel(); restoreWatchPartyPlayer() }
+            if connected { incomingAudioHold.finish(); retireSceneCare(); replayTools.cancel(); restoreWatchPartyPlayer() }
             else if !showWatchParty, watchPartyPanelModel != nil { invalidateWatchPartyOwner() }
         }
     }
@@ -3955,7 +3955,7 @@ struct PlayerScreen: View {
         }
         .onValueChange(of: castOwnsPlayback) { casting in
             if casting { liveWatch?.suspend() }
-            if casting { retireSceneCare(); replayTools.cancel() }
+            if casting { incomingAudioHold.finish(); retireSceneCare(); replayTools.cancel() }
             if casting, watchPartyPanelModel != nil { invalidateWatchPartyOwner() }
         }
     }
@@ -7259,6 +7259,7 @@ struct PlayerScreen: View {
         }
         guard let player = coordinator.player else { return nil }
         if let owner = player.activeLoadToken { adoptResumeSurfaceIfCurrent(loadToken: owner) }
+        incomingAudioHold.finish()
         retireSceneCare()
         let retiringOwner = recoveryOwner ?? player.activeLoadToken
         clearCachedAudioOutputTruth()
@@ -7711,6 +7712,7 @@ struct PlayerScreen: View {
                 if let requestedEngine = joinedEngine, requestedEngine != isAVPlayerActive {
                     switchPlayerEngine(toAVPlayer: requestedEngine, preservingNativeDebridRecoveryGeneration: true)
                 } else {
+                    incomingAudioHold.finish()
                     retireSceneCare()
                     coordinator.player?.invalidateLoadToken()
                     hasStartedPlaying = false; buffering = true; appliedSize = false; appliedAutoTracks = false
@@ -8410,6 +8412,7 @@ struct PlayerScreen: View {
 
     private func beginWatchParty() {
         guard currentWatchPartyContext != nil, let room = WatchPartyLobby.shared.open() else { return }
+        incomingAudioHold.finish()
         retireSceneCare()
         replayTools.cancel()
         watchPartySleepHold = false
@@ -10744,6 +10747,7 @@ struct PlayerScreen: View {
         if pendingAdvance?.issued == true {
             resumeAfterLanguageRetry = resumeAfterLanguageRetry || !isPaused
             coordinator.player?.pause()
+            incomingAudioHold.finish()
             retireSceneCare()
             coordinator.player?.invalidateLoadToken()
             loadTimeout?.cancel()
@@ -10776,6 +10780,7 @@ struct PlayerScreen: View {
               choice.installation == mountedInstallation,
               let release = sourceOwner.watchedRelease(choice) else {
             coordinator.player?.pause()
+            incomingAudioHold.finish()
             retireSceneCare()
             coordinator.player?.invalidateLoadToken()
             loadErrorMsg = "Your source choice changed. Choose a source to continue."
@@ -10860,6 +10865,7 @@ struct PlayerScreen: View {
         DiagnosticsLog.log("binge", "audio inventory rejected target=\(VXProbeRedaction.identityToken(pendingAdvance?.meta.videoId ?? curMeta?.videoId ?? "")) desired=\(desired) reason=\(decision) rejected=\(languageRejectedStreams.count) retry=\(retry)")
         resumeAfterLanguageRetry = resumeAfterLanguageRetry || !isPaused
         coordinator.player?.pause()
+        incomingAudioHold.finish()
         retireSceneCare()
         coordinator.player?.invalidateLoadToken()
         loadTimeout?.cancel()
@@ -12715,6 +12721,7 @@ struct PlayerScreen: View {
         supersededAdvance = nil
         failedEpisodeResolutionID = nil
         switchingEpisode = false
+        incomingAudioHold.finish()
         retireSceneCare()
         coordinator.player?.invalidateLoadToken()
         // Exit keeps the persisted pick: it is what Continue Watching "Up next" starts directly.
@@ -18138,7 +18145,6 @@ struct PlayerScreen: View {
     }
 
     private func retireSceneCare() {
-        incomingAudioHold.finish()
         sceneCareEditor = nil
         sceneCare.retire()
     }
