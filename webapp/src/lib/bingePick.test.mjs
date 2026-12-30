@@ -15,7 +15,7 @@ registerHooks({ resolve(specifier, context, next) {
   return next(specifier, context);
 } });
 
-const { admittedGroups, bingePick, coldPick, coldSource, episodeSiblings, episodeSource, peerEpisodeSource, noteEpisodeNumbers, preloadEpisodeFile, reanchor, sourceAnchor } = await import("./bingePick.ts");
+const { admittedGroups, bingePick, coldPick, coldSource, episodeBonus, episodeSiblings, episodeSource, peerEpisodeSource, noteEpisodeNumbers, preloadEpisodeFile, reanchor, sourceAnchor } = await import("./bingePick.ts");
 const { pickPreferred, applyStreamFilters } = await import("./streamRanking.ts");
 const { EMPTY_RELEASES } = await import("./usenetReleaseMemory.ts");
 const timing = await import("./nextEpisodeTiming.ts");
@@ -378,6 +378,9 @@ for (const route of ["direct","peer"]) {
     const clip = { ...right, behaviorHints:{ ...right.behaviorHints, filename:bonus } };
     if (right.url) clip.url = right.url.replace(fileName,bonus);
     assert.equal(accepts(clip),false);
+    for (const field of ["title","description"]) {
+      assert.equal(accepts({...right,[field]:"The Office S01E02 Behind the Scenes"}),false);
+    }
     if (route === "peer") assert.equal(accepts(right,bonus),false);
     const heading = prefix => ({...right,description:prefix + " S01 E01-E08\n" + fileName});
     assert.equal(accepts(heading("The Office US")),true);
@@ -816,6 +819,18 @@ for (const mark of ["S01E02v2","S01.Episode.02","Season.1.Episode.2","S01.E.02",
     assert.deepEqual(recheck(chapterFile(1),[clip]),[]);
   });
 }
+test("a bonus heading must identify this chapter, even next to an ordinary filename", () => {
+  const file = chapterFile(2), next = chapter(2);
+  for (const line of ["Harbour S01E02 Behind the Scenes","Harbour 1x02 [Featurette]","S1 Episode 2 - Deleted Scenes"]) {
+    assert.equal(episodeBonus({...file,description:"2160p\n" + line + "\nAudio: English"},next),true,line);
+  }
+  for (const line of ["Behind the Scenes","Harbour S01E02 includes Behind the Scenes",
+    "Harbour S01E03 Behind the Scenes","Harbour S02E02 Behind the Scenes",
+    "Harbour S01E02 / S01E03 Behind the Scenes","Harbour S01E01\nHarbour S01E03 Behind the Scenes",
+    "Harbour S01E02-E10 Behind the Scenes","Another Show S01E02 Behind the Scenes"]) {
+    assert.equal(episodeBonus({...file,description:line},next),false,line);
+  }
+});
 test("a series or episode called Behind the Scenes stays a full-length option", () => {
   const episode = releaseFile("Harbour","S01E02","Behind.the.Scenes.");
   const ordinary = chapterFile(2);

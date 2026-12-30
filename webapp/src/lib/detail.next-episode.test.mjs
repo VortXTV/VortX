@@ -3814,10 +3814,11 @@ function reviewFile(file, path, extra) {
 }
 const reviewTail = "2160p.WEB-DL.HEVC-Group.mkv";
 const reviewName = n => "Harbour.S01E0" + n + "." + reviewTail;
-for (const path of ["Watch","EOF","Next","drawer","labelled","title","series"]) {
-  test("a lone numbered bonus stays in Sources unless the catalogue confirms the title (" + path + ")", async t => {
+for (const field of ["filename","title","description"]) for (const path of ["Watch","EOF","Next","drawer","labelled","title","series"]) {
+  test("a lone numbered bonus stays in Sources unless the catalogue confirms the title (" + field + ", " + path + ")", async t => {
     const current = reviewFile(reviewName(1));
-    const candidate = reviewFile(reviewName(2).replace("2160p", "(Behind.the.Scenes).2160p"));
+    const candidate = reviewFile(field === "filename" ? reviewName(2).replace("2160p","(Behind.the.Scenes).2160p") : reviewName(2));
+    if (field !== "filename") candidate[field] = "Harbour S01E02 Behind the Scenes";
     current.name = candidate.name = "[RD+] 2160p English";
     const f = fixture(id => [addon("a", id.endsWith(":1") ? current : candidate)]);
     if (path === "series") {
@@ -3825,6 +3826,7 @@ for (const path of ["Watch","EOF","Next","drawer","labelled","title","series"]) 
         item.behaviorHints.filename = item.behaviorHints.filename.replace("Harbour","Behind.the.Scenes");
         item.url = item.url.replace("Harbour","Behind.the.Scenes");
       }
+      if (field !== "filename") candidate[field] = "Behind the Scenes S01E02 Behind the Scenes";
       f.meta = async () => ({ ...series, name:"Behind the Scenes" });
     }
     if (path === "title") f.meta = async () => ({ ...series, videos:series.videos.map(v =>

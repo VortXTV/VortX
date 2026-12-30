@@ -343,11 +343,15 @@ for (const action of ["EOF", "Next", "drawer"]) for (const shape of ["anime","qu
     assert.deepEqual(route.opens,[member(1,1).url,member(2,2).url,member(2,3).url]);
   });
 }
-for (const scenario of ["alone","filtered full","other episode","also full","actual title","chosen clip"]) {
-  test("Retry distinguishes a full episode from its numbered bonus (" + scenario + ")", async t => {
+for (const field of ["filename","description"]) for (const scenario of ["alone","filtered full","other episode","also full","actual title","chosen clip"]) {
+  test("Retry distinguishes a full episode from its numbered bonus (" + field + ", " + scenario + ")", async t => {
     route.quality = "";
     const clip = (n, copy) => {
       const item = row(n,copy);
+      if (field === "description") {
+        item.description = "Harbour S01E0" + n + " Behind the Scenes\nAudio: English";
+        return item;
+      }
       item.behaviorHints.filename = item.behaviorHints.filename.replace("2160p","Behind.the.Scenes.2160p");
       item.url = "https://media.invalid/" + item.behaviorHints.filename;
       item.description = "Audio: English";
