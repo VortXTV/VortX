@@ -101,6 +101,56 @@ enum SubtitleReleaseFingerprint {
         return shortHash(components.joined(separator: "|"))
     }
 
+    /// Keep the pool's quality-only preferences out of the device-local namespace. A file hash or
+    /// indexed torrent survives changes to the provider, label, tracker, seed count and reported size.
+    static func localReleaseFingerprint(releaseName: String, videoHash: String? = nil, videoSize: Int64? = nil,
+                                        infoHash: String? = nil, fileIndex: Int? = nil, filename: String? = nil,
+                                        linkFilename: @autoclosure () -> String? = nil) -> String? {
+        func validHash(_ value: String?, lengths: [Int]) -> String? {
+            guard let value, lengths.contains(value.utf8.count), value.allSatisfy(\.isHexDigit),
+                  value.contains(where: { $0 != "0" }) else { return nil }
+            return value.lowercased()
+        }
+        if let video = validHash(videoHash, lengths: [16]) {
+            return "local1-" + shortHash("video:\(video)")
+        }
+        if let torrent = validHash(infoHash, lengths: [40, 64]), let fileIndex, fileIndex >= 0 {
+            return "local1-" + shortHash("torrent:\(torrent)|index:\(fileIndex)")
+        }
+
+        // Prefer an actual filename over the add-on's surrounding display text. Only a validated
+        // filename leaf may come from a link. Never use a locator, host or query as the release.
+        let hint = filename?.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last.map(String.init)
+        let lines = releaseName.split(whereSeparator: \.isNewline)
+        guard let name = localName(hint)
+            ?? lines.lazy.compactMap({ localName(String($0), requireExtension: true) }).first
+            ?? localName(linkFilename(), requireExtension: true)
+            ?? localName(releaseName.replacingOccurrences(of: listingStats, with: " ", options: .regularExpression))
+        else { return nil }
+        let size = videoSize.flatMap { $0 > 0 ? "size:\($0)|" : nil } ?? ""
+        return "local1-" + shortHash(size + "name:" + name)
+    }
+
+    private static func localName(_ text: String?, requireExtension: Bool = false) -> String? {
+        guard let text, !text.contains("://"), !text.contains("?"), !text.contains("/") else { return nil }
+        var name = text.lowercased().split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        if let suffix = name.range(of: #"\.(?:mkv|mp4|m4v|avi|webm|mov|m2ts|ts|mpg|mpeg)\z"#,
+                                   options: .regularExpression) {
+            name.removeSubrange(suffix)
+        } else if requireExtension { return nil }
+        guard !["unknown", "play", "stream", "video", "download", "file"].contains(name) else { return nil }
+        let remainder = name.replacingOccurrences(of: qualityPattern, with: "", options: .regularExpression)
+        return remainder.rangeOfCharacter(from: .alphanumerics) == nil ? nil : name
+    }
+
+    // Strip only labelled counts and display sizes. Episode, year, edition and group numbers matter.
+    private static let listingStats =
+        #"(?i)(?:👤|👥|🌱|💾|📦|💽|\b(?:seed(?:er)?s?|peers?|size)\b)\s*[:=]?\s*\d[\d.,]*(?:\s*[kmgt]i?b\b)?"# +
+        #"|(?<![\w.])\d+(?:[.,]\d+)?\s*(?:[kmgt]i?b|seed(?:er)?s?|peers?)\b"#
+
+    private static let qualityPattern = "(?<![a-z0-9])(?:" +
+        qualityMarkers.map(NSRegularExpression.escapedPattern(for:)).joined(separator: "|") + ")(?![a-z0-9])"
+
     // MARK: - helpers
 
     /// Strong, unambiguous release-quality tokens, lowercased and SORTED so token order in the source name is

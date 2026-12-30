@@ -339,6 +339,13 @@ final class SubtitleTimingCoordinator: ObservableObject {
         return (pick.subtitleKey, data)
     }
 
+    /// A delayed community post must still belong to the exact subtitle the viewer adjusted.
+    var communityTimingKey: String? {
+        guard let mount = machine.activeMount, mount.kind != .file,
+              mount.subtitleKey == mounting?.subtitleKey else { return nil }
+        return mount.subtitleKey
+    }
+
     /// A preview may adjust only the same unmodified viewer file on the original timing base.
     /// The presenting player separately checks that its own transfer is still the selected track.
     func viewerCueOffset(_ key: String) -> Int64? {
@@ -642,7 +649,8 @@ final class SubtitleTimingCoordinator: ObservableObject {
     private func refreshContext(for event: SubtitleTimingEvent) {
         let kind: SubtitleMountKind
         if case .mount(let mount) = event { kind = mount.kind } else { kind = machine.activeMount?.kind ?? .embedded }
-        machine.context = SubtitleTimingContext(settingOn: settingOn(), communityGate: communityGate(),
+        // A community shift can wait for a later add-on, but it must never retime a personal file.
+        machine.context = SubtitleTimingContext(settingOn: settingOn(), communityGate: kind != .file && communityGate(),
                                                 playerCanCheck: port.canCheck, delayAvailable: port.delayAvailable(kind),
                                                 postsCommunity: port.postsCommunity)
     }

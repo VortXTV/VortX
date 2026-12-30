@@ -8853,11 +8853,11 @@ struct TVPlayerView: View {
         case let .embedded(lang, title):
             let l = lang.lowercased(), t = title.lowercased()
             let match = subtitleTracks.first {
-                $0.isSelectable
+                $0.isSelectable && !$0.isAddedSubtitle
                     && $0.lang.lowercased() == l
                     && $0.title.lowercased() == t
             } ?? subtitleTracks.first {
-                $0.isSelectable && $0.lang.lowercased() == l
+                $0.isSelectable && !$0.isAddedSubtitle && $0.lang.lowercased() == l
             }
             let id = match?.id ?? -1
             noteEmbeddedSubtitleTiming(id)
@@ -12554,10 +12554,10 @@ struct TVPlayerView: View {
                   let file = mountedForcedFiles.forcedFile(track: track.id, series: series, player: player) {
             SeriesSubtitleMemory.recordOn(seriesKey: series, language: file.language, kind: .addon, forced: true,
                                           forcedInstallation: file.installation)
-        } else {
-            let language = track.flatMap { TrackLanguage.resolve($0.lang, title: $0.title)?.code } ?? track?.lang
+        } else if let track, !track.isAddedSubtitle {
+            let language = TrackLanguage.resolve(track.lang, title: track.title)?.code ?? track.lang
             SeriesSubtitleMemory.recordOn(seriesKey: series, language: language, kind: kind,
-                                          forced: track.map { $0.forced || $0.title.lowercased().contains("forced") } ?? false)
+                                          forced: track.forced || track.title.lowercased().contains("forced"))
         }
     }
 
@@ -12785,18 +12785,16 @@ struct TVPlayerView: View {
         return communityContentKey(for: curMeta)
     }
 
-    /// Stable local timing scope. It requires the actual stream's release description and never falls back to
-    /// a URL, title, duration, or display label when that authority is absent.
+    /// Use only evidence for the target file. During an advance the current player's clocks and URL
+    /// may still belong to the previous episode.
     private func subtitleTimingScope(for targetMeta: PlaybackMeta?, stream: CoreStream?) -> SubtitleTimingScope? {
         guard let contentKey = communityContentKey(for: targetMeta),
               let stream else { return nil }
-        let releaseDescription = StreamRanking.signature(stream)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !releaseDescription.isEmpty,
-              releaseDescription.caseInsensitiveCompare("unknown") != .orderedSame else {
-            return nil
-        }
-        let releaseFingerprint = SubtitleReleaseFingerprint.releaseFingerprint(releaseName: releaseDescription)
+        let releaseDescription = [stream.description, stream.name].compactMap { $0 }.joined(separator: "\n")
+        let releaseFingerprint = SubtitleReleaseFingerprint.localReleaseFingerprint(
+            releaseName: releaseDescription, videoHash: stream.behaviorHints?.videoHash,
+            videoSize: stream.behaviorHints?.videoSize, infoHash: stream.infoHash, fileIndex: stream.fileIdx,
+            filename: stream.behaviorHints?.filename, linkFilename: StreamRanking.perFileURLLabel(stream))
         return SubtitleTimingScope(contentKey: contentKey, releaseFingerprint: releaseFingerprint)
     }
 
@@ -14182,12 +14180,18 @@ struct TVPlayerView: View {
     /// are just "subtitles" with a subtle community provenance shown in the row detail.
     private func pooledLabel(_ sub: SubtitlePoolClient.PooledSubtitle) -> String { langName(CaptionMenu.languageKey(sub.lang)) }
 
+    private var shareableSubtitleTimingKey: String? {
+        CaptionOffers.communityTimingKey(subtitleTiming.communityTimingKey, player: coordinator.player,
+                                         addons: subtitleMenuFiles, pooled: pooledSubs)
+    }
+
     /// P3 capture: debounce a hand timing the timing machine allows to be shared (a plain value on the original
     /// file, H2), then submit it to the pool. Gated + fail-soft inside the client.
     private func captureSubOffset(_ seconds: Double) {
         guard transferredSubtitle?.selected(on: coordinator.player) != true else { return }
         guard !infusePreviewTracks.selected(in: coordinator.player) else { return }
-        guard let capturedContentKey = communityContentKey,
+        guard let capturedSubtitleKey = shareableSubtitleTimingKey,
+              let capturedContentKey = communityContentKey,
               let capturedFingerprint = subFingerprint else { return }
         guard let capturedTimingScope = SubtitleTimingScope(
                   contentKey: capturedContentKey,
@@ -14200,6 +14204,7 @@ struct TVPlayerView: View {
             try? await Task.sleep(for: .milliseconds(1500))
             guard !Task.isCancelled,
                   capturedTimingGeneration == subtitleTimingGeneration,
+                  capturedSubtitleKey == shareableSubtitleTimingKey,
                   capturedTimingScope == SubtitleTimingScope(
                       contentKey: communityContentKey,
                       releaseFingerprint: subFingerprint
