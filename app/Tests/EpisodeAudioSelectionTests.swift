@@ -490,6 +490,32 @@ extension EpisodeAudioSelectionTests {
         }
         let linkA = unknown("opaqueA"), linkB = unknown("opaqueB")
         check(picked(live(linkA, siblings: [linkB])).isEmpty, "two unknown handles alone do not identify a file")
+        let onRoute = row(1, path: "play", leaf: "opaque0")
+        let noName = unknown("opaque0")
+        for watched in [onRoute, noName] {
+            let offered = live(linkA, watching: watched, siblings: [linkB])
+            check(picked(offered) == [linkA] && !opens(linkB, offered) && !opens(linkA, offered, prepared: true) &&
+                  opens(linkA, offered) && !opens(linkB, offered) && !opens(linkA, offered),
+                  "two compatible handles on the watched route grant one foreground open")
+            check(picked(live(linkA, deadline: 0, watching: watched, siblings: [linkB])).isEmpty &&
+                  picked(live(linkA, watching: watched, siblings: [linkB, noName])).isEmpty,
+                  "an expired or repeated list cannot identify the next episode")
+        }
+        func handle(_ key: String, _ episode: Int, label: String = "Server 4K", host: String = standard,
+                    path: String = "v3/assets") -> CoreStream {
+            row(episode, server: host, path: path, leaf: key, extra: ["name": label,
+                "description": "Example S01E0\(episode) 2160p", "behaviorHints": ["bingeGroup": "watched"]])
+        }
+        let mounted = handle("before", 1), firstHandle = handle("first", 2), other = handle("second", 2)
+        let handles = live(firstHandle, watching: mounted, siblings: [other])
+        check(picked(handles) == [firstHandle] && opens(firstHandle, handles) && !opens(other, handles),
+              "a text-only episode may have equivalent delivery handles")
+        for bad in [handle("other", 2, label: "[TB+] 4K"), handle("other", 2, label: "Server 1080p"),
+                    handle("other", 2, host: "https://new.example.org"), handle("other", 2, path: "other"),
+                    handle("other", 3), handle("other", 2, label: "[RD+] [TB+] 4K")] {
+            check(picked(live(firstHandle, watching: mounted, siblings: [bad])).isEmpty,
+                  "conflicting or unverified handles never become mirrors")
+        }
         let copyA = unknown("opaqueA", digest: "0123456789abcdef"), copyB = unknown("opaqueB", digest: "0123456789abcdef")
         let mirrors = live(copyA, siblings: [copyB])
         check(picked(mirrors) == [copyA] && !opens(copyB, mirrors) && opens(copyA, mirrors) && !opens(copyA, mirrors),

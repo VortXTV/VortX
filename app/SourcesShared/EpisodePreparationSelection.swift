@@ -1095,6 +1095,24 @@ extension WatchedRelease {
         return .live
     }
 
+    // Opaque handles can stand for alternate deliveries of this request only.
+    // Require the same mounted route and identical reply metadata. A repeat
+    // of the outgoing list, even if a filter hid that copy, is not a successor.
+    private func equivalentHandles(_ copies: [CoreStream], watching current: CoreStream) -> Bool {
+        guard let first = copies.first, let mounted = EpisodePreparationSelection(current)?.url,
+              let height = StreamRanking.watchedPictureHeight(current),
+              let service = StreamRanking.perFileService(current, addon: "")
+        else { return false }
+        return copies.allSatisfy { row in
+            guard let url = EpisodePreparationSelection(row)?.url else { return false }
+            return url.scheme == mounted.scheme && url.host == mounted.host && url.port == mounted.port &&
+                url.deletingLastPathComponent().path == mounted.deletingLastPathComponent().path &&
+                url.pathExtension == mounted.pathExtension && StreamRanking.watchedPictureHeight(row) == height &&
+                StreamRanking.perFileService(row, addon: "") == service &&
+                row.name == first.name && row.description == first.description && row.behaviorHints == first.behaviorHints
+        }
+    }
+
     fileprivate func watchedMembers(_ groups: [CoreStreamSourceGroup], watching current: CoreStream,
                                     target: SourceTitleMatch.Target, directOnly: Bool,
                                     allowing: (CoreStream) -> Bool) -> [CoreStreamSourceGroup] {
@@ -1130,14 +1148,22 @@ extension WatchedRelease {
                 return nil
             })
             let destinations = Set(copies.compactMap { $0.row.playableURL.map(Self.mediaPath) })
+            if name == nil {
+                let anonymous = group.streams.filter { $0.behaviorHints?.bingeGroup == release && Self.memberLeaf($0) == nil }
+                guard anonymous.count == copies.count else { continue }
+            }
             if name == nil && destinations.count > 1 {
-                // Unlabelled addresses are mirrors only with independent file evidence.
-                guard let hash = hashes.first, hash.utf8.count == 16, hash.allSatisfy(\.isHexDigit),
-                      hash.contains(where: { $0 != "0" }), let size = sizes.first,
-                      copies.allSatisfy({ $0.row.behaviorHints?.videoHash?.lowercased() == hash &&
-                          $0.row.behaviorHints?.videoSize == size }),
-                      group.streams.filter({ $0.behaviorHints?.videoHash?.lowercased() == hash }).count == copies.count
-                else { continue }
+                if hashes.isEmpty {
+                    guard destinations.count == copies.count,
+                          equivalentHandles(copies.map(\.row), watching: current) else { continue }
+                } else {
+                    guard let hash = hashes.first, hash.utf8.count == 16, hash.allSatisfy(\.isHexDigit),
+                          hash.contains(where: { $0 != "0" }), let size = sizes.first,
+                          copies.allSatisfy({ $0.row.behaviorHints?.videoHash?.lowercased() == hash &&
+                              $0.row.behaviorHints?.videoSize == size }),
+                          group.streams.filter({ $0.behaviorHints?.videoHash?.lowercased() == hash }).count == copies.count
+                    else { continue }
+                }
             }
             if sizes.count > 1 {
                 // Independent uploads may have slightly different sizes. A
