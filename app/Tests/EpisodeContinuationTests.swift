@@ -137,7 +137,9 @@ import Foundation
             checkPaths([mix], expected: [mix], name: "caption and codec labels do not declare a foreign dub")
         }
         for (code, tag) in [("tr","Turkish"), ("tr","TR"), ("nl","Dutch"), ("pl","Polish"), ("pl","PL"),
-                            ("sv","Swedish"), ("fr","🇫🇷")] {
+                            ("sv","Swedish"), ("fr","🇫🇷"), ("hu","Hungarian"), ("uk","Ukrainian"),
+                            ("da","Danish"), ("el","Greek"), ("ro","Romanian"), ("th","Thai"),
+                            ("ta","Tamil"), ("cs","CZ"), ("uk","Ukr")] {
             let language = SeriesSourceSticky.Snapshot(seriesKey: choice.seriesKey, profile: profile, addon: addon,
                 bingeGroup: "watched", audioLanguage: code, resolution: 2160, watchedClass: .instant,
                 installation: choice.installation, measuredResolution: 2160, displayedHeight: 1744,
@@ -148,8 +150,18 @@ import Foundation
             var limited = StubPrefs()
             limited.preferredAudioOnly = true
             SourcePreferences.$stub.withValue(limited) {
-                checkPaths([named], expected: [], name: "an explicit language filter still excludes other languages")
+                checkPaths([named], expected: [], name: "an explicit language filter still excludes \(tag)")
+                checkPaths([named], expected: [named], name: "an explicit language filter accepts its own \(tag)",
+                           snapshot: language)
             }
+        }
+        for tag in ["Hungarian.Subs", "Ukr.Subtitles", "Danish.Commentary", "SubGreek", "Romanian.Subbed",
+                    "Thai.SDH", "Tamil.CC", "CZ.Subs", "ThaiMULTi", "Czechia"] {
+            let candidate = row("2160p.WEB-DL." + tag, release: "watched")
+            check(StreamRanking.episodeAudioPriority(candidate, desired: "en") == 0 &&
+                  StreamRanking.permitsPerFileAudio(candidate, language: "en", advertised: false,
+                      confirmingSelection: true, watchedMember: true),
+                  "a caption, commentary or substring is not a dub \(tag)")
         }
         let teamMember = row("2160p.WEB-DL", release: "watched")
         let remux = row("2160p.BluRay.REMUX", release: "watched", team: "")
@@ -866,6 +878,20 @@ extension EpisodeContinuationTests {
         for line in ["🇪🇸 Subtitles", "Czech Subs", "Subs: 🇮🇹"] {
             check(StreamRanking.episodeAudioPriority(row("Example.S01E02" + tags, text: line), desired: "en") == 0,
                   "caption-only tags cannot demote a file with unknown sound")
+        }
+        for (code, token) in [("hu", "HUN"), ("uk", "UKR"), ("da", "DAN"), ("el", "ELL"), ("el", "GRE"),
+                              ("ro", "RON"), ("ro", "RUM"), ("th", "THA"), ("ta", "TAM"), ("cs", "CZ")] {
+            let labelled = row("Example.S01E02." + token + tags)
+            check(StreamRanking.episodeAudioPriority(labelled, desired: code) == 1 &&
+                  StreamRanking.episodeAudioPriority(labelled, desired: "en") == -1,
+                  "a standalone \(token) audio tag before the height identifies the audio")
+        }
+        for name in ["The.Danish.Girl.S01E02", "Example.S01E02.The.Greek.Wedding", "Thai.Street.Food.S01E02"] {
+            let episode = row(name + tags)
+            check(StreamRanking.episodeAudioPriority(episode, desired: "en") == 0 &&
+                  StreamRanking.permitsPerFileAudio(episode, language: "en", advertised: false,
+                      confirmingSelection: true, watchedMember: true),
+                  "language words inside titles do not declare audio \(name)")
         }
         for tag in ["Behind.the.Scenes", "Recap", "Promo", "Deleted.Scenes", "Teaser", "Featurette", "Preview"] {
             let extra = row("Example.S01E02." + tag + ".TrueHD.Atmos" + tags, size: 90_000_000)

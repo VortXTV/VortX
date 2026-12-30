@@ -413,7 +413,7 @@ enum StreamRanking {
         // language alongside a release or encoding tag is technical evidence
         // regardless of which order the provider printed those tags in.
         let prefix = suffix[..<marker].trimmingCharacters(in: .punctuationCharacters.union(.whitespaces))
-        if declaredAudioCodes[prefix] != nil || sourceGrade(prefix) != nil || hdrTag(prefix) != nil
+        if declaredAudioCodes[prefix] != nil || episodeAudioLabels[prefix] != nil || sourceGrade(prefix) != nil || hdrTag(prefix) != nil
             || boundedMatch(prefix, #"audio|[xh][ ._-]?26[45]|hevc|avc|av1|[0-9]{1,2}bit|aac|e-?ac3|ac3|dts|truehd|atmos"#) {
             return suffix
         }
@@ -1168,7 +1168,10 @@ enum StreamRanking {
     private static let episodeAudioLabels = [
         "🇮🇹": "it", "🇪🇸": "es", "🇷🇺": "ru", "🇨🇿": "cs", "🇫🇷": "fr", "🇩🇪": "de",
         "🇹🇷": "tr", "🇳🇱": "nl", "🇵🇱": "pl", "🇸🇪": "sv", "🇵🇹": "pt", "🇧🇷": "pt",
-        "🇯🇵": "ja", "🇰🇷": "ko", "🇨🇳": "zh", "czech": "cs", "čeština": "cs", "ces": "cs", "cze": "cs"
+        "🇯🇵": "ja", "🇰🇷": "ko", "🇨🇳": "zh", "czech": "cs", "čeština": "cs", "ces": "cs", "cze": "cs", "cz": "cs",
+        "hungarian": "hu", "hun": "hu", "ukrainian": "uk", "ukr": "uk", "danish": "da", "dan": "da",
+        "greek": "el", "ell": "el", "gre": "el", "romanian": "ro", "ron": "ro", "rum": "ro",
+        "thai": "th", "tha": "th", "tamil": "ta", "tam": "ta"
     ]
 
     static func episodeAudioPriority(_ stream: CoreStream, desired: String?) -> Int {
@@ -1182,8 +1185,8 @@ enum StreamRanking {
                 if boundedMatch(tags, #"multi(?:lang|audio)?|dual(?:audio)?"#) { return 0 }
                 for word in tags.split(whereSeparator: { !$0.isLetter && !$0.isNumber }) {
                     let key = String(word)
-                    if let code = episodeAudioLabels[key] ?? declaredAudioCodes[key],
-                       word.count > 2 || word == line { languages.insert(code) }
+                    if let code = episodeAudioLabels[key] { languages.insert(code) }
+                    else if word.count > 2 || word == line, let code = declaredAudioCodes[key] { languages.insert(code) }
                 }
                 for flag in tags where !flag.isASCII && !flag.isLetter {
                     let key = String(flag)
@@ -1719,7 +1722,7 @@ enum StreamRanking {
     // Keep explicit audio declarations. A store before WEB-DL, an embedded
     // subtitle label and a commentary credit do not identify the main track.
     private static let nonAudioLabel: String = {
-        let names = langTokens.values.flatMap { $0 }.map { NSRegularExpression.escapedPattern(for: $0) }
+        let names = (langTokens.values.flatMap { $0 } + episodeAudioLabels.keys).map { NSRegularExpression.escapedPattern(for: $0) }
         let language = "(?:" + (names + Array(audioAliases.values)).sorted().joined(separator: "|") + ")"
         return #"(?<![\p{L}\p{N}])(?:sub(?:s|titles?)?\#(language)|\#(language)[ ._-]+(?:subbed|commentar(?:y|ies))|(?<!audio[ ._:=\-])it(?=[ ._-]+web(?:[ ._-]?(?:dl|rip))?\b))(?![\p{L}\p{N}])"#
     }()
