@@ -278,7 +278,7 @@ extension CoreCWItem {
     /// The text block shows only while focus is in the page's TOP row; deeper rows keep just the
     /// backdrop art, so the details can never collide with content that scrolled up.
     @Published private(set) var detailsVisible = true
-    private var pending: Task<Void, Never>?
+    private var pending: DispatchWorkItem?
     private var pendingHero: FocusedHero?
     private var pendingDetails = true
     // One ordered provider chain per admitted page, grant and exact title. A warm subscriber
@@ -402,9 +402,8 @@ extension CoreCWItem {
         }
         pendingHero = hero
         pendingDetails = showsDetails
-        pending = Task { [weak self] in
-            do { try await Task.sleep(for: .milliseconds(90)) } catch { return }
-            guard let self, !Task.isCancelled, self.artworkAccess?.id == access.id else { return }
+        pending = MainQueueTimer.start(after: .milliseconds(90)) { [weak self] in
+            guard let self, self.artworkAccess?.id == access.id else { return }
             self.pendingHero = nil
             self.pending = nil
             guard access.isCurrent else { return }

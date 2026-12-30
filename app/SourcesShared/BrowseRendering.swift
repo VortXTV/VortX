@@ -55,6 +55,20 @@ struct TrailerTiming: Hashable, Sendable {
     func revealDelay(tv: Bool) -> TimeInterval { seconds == nil ? (tv ? 2.5 : 0.4) : 0 }
 }
 
+/// Short waits for remote focus. A suspended task needs a shared task thread to resume, even on the main actor,
+/// and for the first minute after a launch those can all be busy, which made a 3 second wait take up to 8.
+/// A main queue callback needs none, so keep the work in the action and do not await it.
+@MainActor enum MainQueueTimer {
+    /// Cancelling the item keeps the action from running.
+    typealias Start = @MainActor (Duration, @escaping @MainActor () -> Void) -> DispatchWorkItem
+
+    static func start(after delay: Duration, _ action: @escaping @MainActor () -> Void) -> DispatchWorkItem {
+        let work = DispatchWorkItem { MainActor.assumeIsolated(action) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay / .seconds(1), execute: work)
+        return work
+    }
+}
+
 /// The seeded backdrop is not a focus grant. An old cell's departure cannot clear the new cell.
 /// A full-window preview temporarily owns focus while its original remote seat is underneath.
 @MainActor final class TrailerFocus {
