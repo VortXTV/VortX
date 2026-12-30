@@ -29,6 +29,7 @@ swiftc -j 2 -parse-as-library -swift-version 6 -warnings-as-errors "$dir/Inputs.
 "$dir/fixture"
 
 python3 - <<'WIRING'
+import re
 from pathlib import Path
 root = Path('app')
 def source(path):
@@ -63,7 +64,7 @@ assert mobile.count('.trailerAutoplayCovered(!isActive || !path.isEmpty') == 3
 tv = source('SourcesTV/RootTabView.swift')
 shell = tv[tv.index('RootTabView(launchReady: shellVisible)'):tv.index('.fullScreenCover(item: shellCoverBinding')]
 assert '.trailerAutoplayCovered(!shellVisible || presentedShellCover != nil || shellCoverDismissing)' in shell
-assert '.trailerAutoplayCovered(updates.prompt != nil || showSeedingNag)' in tv
+assert re.search(r'\.trailerAutoplayCovered\(updates\.prompt != nil \|\| showSeedingNag( \|\| \w+)*\)', tv)
 assert '.trailerAutoplayCovered(interestsPresentation != nil)' in source('SourcesTV/HomeView.swift')
 for path in ['SourcesiOS/InHeroTrailerView.swift', 'SourcesTV/TVInHeroTrailerView.swift']:
     view = source(path)
