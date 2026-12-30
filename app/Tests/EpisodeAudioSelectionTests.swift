@@ -620,6 +620,73 @@ extension EpisodeAudioSelectionTests {
             check((result?.candidates ?? []) == expected && replay.directNext?.ranked == expected,
                   "only verified direct members may survive a final cold refind")
         }
+        // A changed file-specific release token is useful only with an unchanged
+        // namespace, service, edition, installation and verified episode.
+        for namespace in ["provider", "multisource|service"] {
+            let playing = namespace + "|" + String(repeating: "a", count: 40)
+            let following = namespace + "|" + String(repeating: "b", count: 40)
+            let current = row(1, release: playing)
+            let watched = WatchedRelease(installed: [(base, addon)], profile: profile, installation: choice.installation,
+                addon: addon, release: playing, language: "en", resolution: 2160, measured: 2160, instant: true,
+                sourceGrade: file.grade?.rawValue, releaseTeamKey: file.teamKey)!
+            func perFile(_ next: CoreStream, mine: Bool = false) -> [CoreStream] {
+                var prefs = StubPrefs()
+                prefs.preferredAudioOnly = mine
+                prefs.noFiltersActive = !mine
+                return SourcePreferences.$stub.withValue(prefs) {
+                    watched.directNextGroups([.init(id: base, addon: addon, streams: [next])],
+                        title: meta.name, season: 1, episode: 2, watching: current, audio: "en",
+                        excluding: [current.playableURL!]).flatMap(\.streams)
+                }
+            }
+            for label in ["", ".English"] {
+                let item = row(2, label: label, release: following)
+                check(perFile(item) == [item] && perFile(item, mine: true) == [item],
+                      "a verified series edition may use a new file-specific token")
+            }
+            func runRequest(_ language: String?, manual: Bool, deadline: TimeInterval = .infinity,
+                            mismatch: Bool = false) -> Bool {
+                let snapshot = SeriesSourceSticky.Snapshot(seriesKey: meta.libraryId, profile: profile, addon: addon,
+                    bingeGroup: playing, audioLanguage: language, resolution: 2160, watchedClass: .instant,
+                    installation: choice.installation, measuredResolution: 2160, displayedHeight: 2160,
+                    sourceGrade: file.grade?.rawValue, releaseTeamKey: file.teamKey)
+                let next = row(2, release: following)
+                let ticket = live(next, deadline: deadline, watching: current)
+                ticket.directNext = .init(seriesID: meta.libraryId, title: meta.name, season: 1, episode: 2, current: current,
+                    excluded: [current.playableURL!], audio: language ?? "und", selectedByViewer: manual)
+                let result = ticket.recoverDirectNext(video, choice: snapshot) { $0.flatMap(\.streams) }
+                guard result?.candidates == [next] else { return false }
+                if mismatch {
+                    ticket.acceptWatched(.init(id: base, addon: addon, streams: [row(3, release: following)]),
+                        seriesID: meta.libraryId, provider: .init(source: .init(base: base, name: addon),
+                        videoID: meta.videoId, streamID: meta.videoId, metadataID: nil, matchesWatchedInstallation: true),
+                        deadline: .infinity)
+                }
+                func issue() -> Bool {
+                    ticket.admitsMemberForPlayback(next, url: next.playableURL!, base: base, meta: meta,
+                                                   choice: snapshot, resolved: false, prepared: false)
+                }
+                let opened = issue()
+                if opened {
+                    check(!issue() && ticket.confirmsIssuedResolution(next, url: next.playableURL!, meta: meta),
+                          "one verified per-file member authorizes only the issued address")
+                }
+                return opened
+            }
+            for manual in [false, true] {
+                for language in ["en", nil] {
+                    check(runRequest(language, manual: manual), "a live per-file proof works for initiated and manual advances")
+                    check(!runRequest(language, manual: manual, deadline: 0) && !runRequest(language, manual: manual, mismatch: true),
+                          "a stale or superseded per-file reply grants no playback")
+                }
+            }
+            for bad in [row(2, release: "other|" + following), row(2, release: following + "0"),
+                        row(2, release: following, extra: ["name": "[AD+] 4K"]),
+                        row(2, label: ".French", release: following), row(3, release: following),
+                        row(2, series: "Other", release: following), row(2, height: 1080, release: following)] {
+                check(perFile(bad).isEmpty, "a file-specific release never permits a conflicting namespace or file")
+            }
+        }
         let normal = row(2)
         let right = row(2, label: ".V2")
         let digest = String(repeating: "f", count: 40)
