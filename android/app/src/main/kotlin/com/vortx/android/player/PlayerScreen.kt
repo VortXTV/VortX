@@ -5924,6 +5924,24 @@ private const val WATCHDOG_START_TIMEOUT_MS = 30_000L
 /// dead connection, and the verdict self-clears if the stream recovers.
 private const val WATCHDOG_STALL_TIMEOUT_MS = 20_000L
 
+private const val WATCHDOG_EPISODE_OPEN_MS = 45_000L
+
+/** A verified episode already exposing media data can need longer to render its first picture.
+ * This changes the fixed limit only. A buffering event never resets or extends the deadline. */
+internal fun PlayerState.watchdogLimitMs(playable: Playable, everAdvanced: Boolean): Long {
+    if (everAdvanced) return WATCHDOG_STALL_TIMEOUT_MS
+    val context = playable.playbackContext
+    if (playable.mountIdentity == null || (playable.bingeMeasuredHeight ?: 0) <= 0 ||
+        playable.isLive || playable.isTrailer || playable.privateSession != null || playable.userForcedSource ||
+        context?.isSeriesEpisode != true || context.videoId != playable.watchPartyVideoId ||
+        !context.hasExplicitSeason || !context.hasExplicitEpisode || !isBuffering || isPaused ||
+        hasError || hasEnded || engineFallbackReason != null || seekPending ||
+        startupEvidence != PlaybackStartupEvidence.AWAITING) return WATCHDOG_START_TIMEOUT_MS
+    val opening = bufferedPositionMs > maxOf(0L, positionMs) || metadata.width > 0 && metadata.height > 0 ||
+        durationMs > 0 && audioTracks.any { it.fileAudio }
+    return if (opening) WATCHDOG_EPISODE_OPEN_MS else WATCHDOG_START_TIMEOUT_MS
+}
+
 /// The scrubber band colour for a skippable segment kind. Cool cyan for the intro, amber for a recap,
 /// violet for the credits, and orange for a next-episode preview, so a glance at the bar reads what each
 /// coloured stretch is. Kept next to the player because [PlayerChrome]'s scrubber is colour-agnostic.
@@ -5970,7 +5988,7 @@ private fun rememberPlaybackStall(
     // samples the transport once a second and trips [stallError] -- rendered through the chrome as the
     // SAME error overlay + retry path the engines' own hasError drives -- when either bound passes with
     // no position advance:
-    //   - [WATCHDOG_START_TIMEOUT_MS] before playback ever advanced (the source never produced data);
+    //   - [WATCHDOG_START_TIMEOUT_MS] for a cold start, or [WATCHDOG_EPISODE_OPEN_MS] for an opening episode
     //   - the tighter [WATCHDOG_STALL_TIMEOUT_MS] once it had (a mid-stream stall that never recovers).
     // A user pause resets the clock (holding position is then intent, not failure), a terminal
     // error/ended state suspends it, and any position advance both re-arms the clock AND clears a
@@ -6014,7 +6032,7 @@ private fun rememberPlaybackStall(
                 if (stallError) stallError = false
                 continue
             }
-            val bound = if (everAdvanced) WATCHDOG_STALL_TIMEOUT_MS else WATCHDOG_START_TIMEOUT_MS
+            val bound = s.watchdogLimitMs(playbackSessionKey.playable, everAdvanced)
             if (now - lastProgressAt >= bound) stallError = true
         }
     }

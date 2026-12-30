@@ -36,6 +36,34 @@ class PlayerRecoveryParityTest {
         assertNull(accepted.failedEpisode); assertEquals(1L, accepted.revision)
     }
 
+    @Test fun onlyAStillOpeningMeasuredEpisodeCanUseTheLongerStartupLimit() {
+        val context = PlaybackContext(PlaybackContext.Owner("p", true), "show", target.id, "series", 2, 4,
+            "Show", null, PlaybackContext.Provenance(null, null, false, null, null))
+        val episode = outgoing.copy(watchPartyVideoId = target.id, mountIdentity = Any(), playbackContext = context,
+            bingeMeasuredHeight = 1080, bingeQualityFloor = 1080)
+        val opening = PlayerState(startupEvidence = PlaybackStartupEvidence.AWAITING, isBuffering = true,
+            bufferedPositionMs = 500)
+        assertEquals(45_000L, opening.watchdogLimitMs(episode, everAdvanced = false))
+        assertEquals(20_000L, opening.watchdogLimitMs(episode, everAdvanced = true))
+        val waiting = opening.copy(bufferedPositionMs = 0)
+        assertEquals(45_000L, waiting.copy(metadata = PlaybackMetadata(width = 1920, height = 1080))
+            .watchdogLimitMs(episode, false))
+        assertEquals(45_000L, waiting.copy(durationMs = 1_800_000,
+            audioTracks = listOf(PlayerTrack(1, "Main", null, fileAudio = true))).watchdogLimitMs(episode, false))
+        for (other in listOf(outgoing, episode.copy(isTrailer = true), episode.copy(isLive = true),
+            episode.copy(mountIdentity = null), episode.copy(userForcedSource = true), episode.copy(playbackContext = null),
+            episode.copy(watchPartyVideoId = "elsewhere"), episode.copy(bingeMeasuredHeight = null),
+            episode.copy(playbackContext = context.copy(type = "movie"))))
+            assertEquals(30_000L, opening.watchdogLimitMs(other, false))
+        for (state in listOf(waiting, opening.copy(isBuffering = false), opening.copy(hasError = true),
+            opening.copy(hasEnded = true), opening.copy(isPaused = true), opening.copy(seekPending = true),
+            opening.copy(engineFallbackReason = EngineFallbackReason.AUDIO_OUTPUT_FAILED),
+            opening.copy(startupEvidence = PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME),
+            opening.copy(startupEvidence = PlaybackStartupEvidence.MPV_CONFIGURED_SETTLED_CLOCK),
+            opening.copy(startupEvidence = PlaybackStartupEvidence.UNAVAILABLE)))
+            assertEquals(30_000L, state.watchdogLimitMs(episode, false))
+    }
+
     @Test fun remoteRetryRetainsOnlyTheFailedEpisodeDecisionAndNeverThePlayGrant() {
         for (destination in listOf(Episode("show:1:5", "Five", 1, 5), Episode("show:1:1", "One", 1, 1))) {
             for (action in listOf("pick", "automatic", "advance")) {
