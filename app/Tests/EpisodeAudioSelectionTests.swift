@@ -886,6 +886,33 @@ extension EpisodeAudioSelectionTests {
             }
             check(numberedPick([third, next]) == [next], "direct first-season absolute numbering selects only the requested member")
             let name = next.behaviorHints!.filename!
+            let japanese = SeriesSourceSticky.Snapshot(seriesKey: meta.libraryId, profile: profile, addon: addon,
+                bingeGroup: "watched", audioLanguage: "ja", resolution: 2160, watchedClass: .instant,
+                installation: choice.installation, measuredResolution: 2160, displayedHeight: 2160,
+                sourceGrade: profileFile.grade?.rawValue, releaseTeamKey: profileFile.teamKey)
+            func opensNumbered(_ text: String, manual: Bool) -> Bool {
+                let item = labelled(name, 2, about: text)
+                let input = live(item, watching: current)
+                input.directNext = .init(seriesID: meta.libraryId, title: meta.name, season: 1, episode: 2,
+                    current: current, excluded: [current.playableURL!], audio: "ja", selectedByViewer: manual)
+                let selected = owner.automaticGroups(input.groups ?? [], choice: japanese, season: 1, episode: 2,
+                    directOnly: false, cold: input, checkingAudioFor: meta.name).flatMap(\.streams)
+                return selected == [item] && input.admitsMemberForPlayback(item, url: item.playableURL!, base: base,
+                    meta: meta, choice: japanese, resolved: false, prepared: false)
+            }
+            for manual in [true, false] {
+                for detail in ["Japanese", "Audio: Japanese", "🇯🇵", "🔊 Japanese", "Dual Audio", "MULTi",
+                               "👤 47", "⚙️ Tracker", "🔍 Nyaa.si", "📺 2160p", "HEVC 10bit", "3.1 GB", "HDR", "Nyaa.si"] {
+                    check(opensNumbered(name + "\n" + stats + "\n" + detail, manual: manual) &&
+                          opensNumbered(detail, manual: manual),
+                          "a numbered episode tolerates a separate metadata line \(detail)")
+                }
+                for detail in ["OVA", "Movie", "Special", "Example - 03", "S01E03", "Another Show",
+                               "⚙️ OVA", "👤 2 - 03", "Other.Show.mkv", "Movie.mkv", "Japanese (E03)", "💾 3 GB\n03"] {
+                    check(!opensNumbered(name + "\n" + stats + "\n" + detail, manual: manual),
+                          "a conflicting edition or number cannot hide in the metadata \(detail)")
+                }
+            }
             for about in [stats, name + "\n" + stats, name + "\n💾 3 GB"] {
                 let item = labelled(name, 2, about: about)
                 check(numberedPick([item]) == [item], "season-one numbering survives a transfer summary")

@@ -1522,6 +1522,29 @@ extension WatchedRelease {
             options: .regularExpression) != nil
     }
 
+    // An add-on can put each piece of metadata on a separate line after
+    // an absolute episode number. Recognize complete fields only. Titles,
+    // another episode and a different edition are never summary data.
+    private static func numberedSummary(_ description: String?, filename: String) -> Bool {
+        guard let description else { return true }
+        guard description.utf8.count <= 4096 else { return false }
+        let lines = description.split(maxSplits: 8, whereSeparator: \.isNewline)
+        guard lines.count <= 8 else { return false }
+        return lines.allSatisfy { line in
+            let value = line.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "\u{FE0F}", with: "")
+            if value == filename || onlyMemberSummary(value, filename: filename) { return true }
+            let audio = value.replacingOccurrences(of: #"(?i)^(?:🔊|🌐|audio\s*[:=])\h*"#, with: "",
+                                                  options: .regularExpression)
+            let tracks = "Audio: " + audio
+            if StreamRanking.declaredAudioTracks(in: tracks[...]) != nil ||
+                StreamRanking.matches(audio, #"(?i)^(?:multi(?: audio)?|dual audio|(?:[\x{1F1E6}-\x{1F1FF}]{2}[\h/,|]*){1,12})$"#) { return true }
+            if StreamRanking.matches(value, #"(?i)^(?:👤\h*[0-9]{1,8}|[0-9]{1,6}(?:[.,][0-9]{1,3})?\h*[kmgt]i?b)$"#) { return true }
+            if StreamRanking.matches(value, #"(?i)^(?:📺\h*)?(?:2160p|1080p|720p|480p|4k|hevc|av1|[hx]\.?26[45]|web[ .-]?dl|hdr(?:10\+?)?|10bit|8bit)(?:\h+10bit)?$"#) { return true }
+            return StreamRanking.matches(value, #"(?i)^(?:(?:⚙|🔍)\h*[\p{L}]{2,32}(?:\.(?:si|org|net|com|io|to))?|nyaa\.si)$"#)
+                && !StreamRanking.matches(value, #"(?i)\b(?:ova|oad|specials?|movies?|extras?|recap|trailer|sample)\b"#)
+        }
+    }
+
     private static func bareFilename(_ name: String) -> Bool {
         name.range(of: #"(?i)^s[0-9]{1,4}[ ._-]?ep?[0-9]{1,4}[ ._-]+(?:[0-9]{3,4}[pi]|4k)\b"#,
                    options: .regularExpression) != nil
@@ -1544,7 +1567,7 @@ extension WatchedRelease {
     private func witnessedNumbering(_ row: CoreStream, url: URL, watching current: CoreStream,
                                      season: Int, episode: Int, title: String) -> Bool {
         guard let name = row.behaviorHints?.filename, name == url.lastPathComponent,
-              Self.onlyMemberSummary(row.description, filename: name),
+              Self.numberedSummary(row.description, filename: name),
               Self.permitsEpisodeAsset(row),
               Self.permitsCoordinates(row, season: season, episode: episode),
               SourceTitleMatch.score(texts: [row.name], target: .init(title: title)) == nil,
