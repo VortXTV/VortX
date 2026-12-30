@@ -19,7 +19,7 @@ batch=app/SourcesiOS/iOSBatchDownloadCoordinator.swift
   sed -n '/^    private static func fileComponents(/,/^    }/p; /^    static func episodeMatches(/,/^    }/p' "$shared/DebridResolver.swift"
   echo '}'
   echo 'enum AppleCWCard {'
-  sed -n '/^    static func isMovieLabel(/,/^    }/p; /^    static func permitsMediaLocation(/,/^    }/p; /^    static func permitsMedia(/,/^    }/p' "$shared/AppleCWStart.swift"
+  sed -n '/^    static func isMovieLabel(/,/^    }/p; /^    static func permitsMediaLocation(/,/^    }/p; /^    static func withoutCodes(/,/^    }/p; /^    static func permitsMedia(/,/^    }/p' "$shared/AppleCWStart.swift"
   echo '}'
   sed '/^\/\/ MARK: - Episode source owner/,$d' "$shared/EpisodePreparationSelection.swift"
   sed -n '/^@MainActor$/,$p' app/SourcesiOS/DownloadQualityPickerView.swift

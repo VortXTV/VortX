@@ -13,7 +13,7 @@ nice -n 15 xcrun swiftc -j 1 -num-threads 1 -whole-module-optimization -parse-as
   sed '/^\/\/ MARK: - Episode source owner/,$d' app/SourcesShared/EpisodePreparationSelection.swift
   sed -n '/^struct DebridFile: /,/^}/p' app/SourcesShared/DebridResolver.swift
   echo 'enum AppleCWCard {'
-  sed -n '/^    static func isMovieLabel(/,/^    }/p; /^    static func permitsMediaLocation(/,/^    }/p; /^    static func permitsMedia(/,/^    }/p' app/SourcesShared/AppleCWStart.swift
+  sed -n '/^    static func isMovieLabel(/,/^    }/p; /^    static func permitsMediaLocation(/,/^    }/p; /^    static func withoutCodes(/,/^    }/p; /^    static func permitsMedia(/,/^    }/p' app/SourcesShared/AppleCWStart.swift
   echo '}'
   echo 'enum DebridResolve {'
   sed -n '/^    private static func fileComponents(/,/^    }/p; /^    static func episodeMatches(/,/^    }/p' app/SourcesShared/DebridResolver.swift

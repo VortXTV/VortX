@@ -41,12 +41,51 @@ struct AppleCWCard: Hashable {
         guard let url else { return true }
         guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
               EpisodePlaybackIdentity.DeliveryQuery(parts.queryItems ?? []).matches(season: season, episode: episode),
-              permitsMedia(url.path, season: season, episode: episode, filename: filename) else { return false }
+              permitsMedia(withoutCodes(parts.percentEncodedPath), season: season, episode: episode, filename: filename)
+        else { return false }
         for field in parts.queryItems ?? [] where ["filename", "file", "path", "name"].contains(field.name.lowercased()) {
-            let value = field.value?.replacingOccurrences(of: "+", with: " ")
+            let value = (field.value?.replacingOccurrences(of: "+", with: " ")).map(withoutCodes)
             guard permitsMedia(value, season: season, episode: episode, filename: filename) else { return false }
         }
         return true
+    }
+
+    /// An encrypted or signed part of an address spells "2x04" or "S1E7" by chance, more often the longer it is.
+    /// Its letters and digits keep changing kind, which those of a readable name rarely do. Only a complete
+    /// S02E04, or a separate 2x04, still counts inside such a part.
+    static func withoutCodes(_ path: String) -> String {
+        func kind(_ byte: UInt8) -> Int {
+            switch byte {
+            case 65...90: 1
+            case 97...122: 2
+            case 48...57: 3
+            default: 0
+            }
+        }
+        func isCode(_ run: Substring) -> Bool {
+            let kinds = run.utf8.map(kind)
+            let changes = zip(kinds, kinds.dropFirst()).filter { before, after in
+                before != after && before != 0 && after != 0 && !(before == 1 && after == 2)
+            }.count
+            return kinds.count >= 20 && changes * 100 >= (kinds.count - 1) * 28
+        }
+        // Decode each part on its own. An escaped slash belongs to the code, not to the address.
+        return path.split(separator: "/", omittingEmptySubsequences: false).map { part -> String in
+            let text = part.removingPercentEncoding ?? String(part)
+            guard text.utf8.count >= 20 else { return text }
+            var result = "", rest = text[...]
+            while let run = rest.range(of: "[A-Za-z0-9_+/=-]{20,}", options: .regularExpression) {
+                result += rest[..<run.lowerBound]
+                if isCode(rest[run]) {
+                    let label = #"(?i)s[0-9]{2}e[0-9]{2,3}(?:[-_]?e[0-9]{2,3})*|(?<=[-_])[0-9]{1,2}x[0-9]{2,3}(?=[-_])"#
+                    if let named = rest[run].range(of: label, options: .regularExpression) { result += rest[named] }
+                } else {
+                    result += rest[run]
+                }
+                rest = rest[run.upperBound...]
+            }
+            return result + rest
+        }.joined(separator: "/")
     }
 
     /// Direct rows can carry explicit contradictions in a parent folder or a file

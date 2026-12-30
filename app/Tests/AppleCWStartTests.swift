@@ -2,6 +2,43 @@ import Foundation
 
 @main
 enum AppleCWStartTests {
+    /// A random code in the address proves nothing about an episode. A readable name still does.
+    static func checkCodesInAddresses() {
+        func permits(_ path: String, movie: Bool = false) -> Bool {
+            AppleCWCard.permitsMediaLocation(URL(string: "https://example.invalid/" + path)!,
+                                             season: movie ? nil : 2, episode: movie ? nil : 3)
+        }
+        let right = "/Example.S02E03.Arrival.1080p.BluRay-Group.mkv"
+        for path in ["stream/xZ2J-hGkta4X9-2aY2elUR", "stream/7I4SO3goUfHNnr3yyeLoUyEcXHmT6mJaJBqPwdgE6X5",
+                     "proxy/e.wjTwF0benMXNIwaSE6gzqI.-o47BjNXSUjDKFBI7pd0x0" + right,
+                     "dl/Ep8z5UafTvEUpZBmlICBKm" + right, "dl/zF9x0DpY-07XKwD4JB4hOd.mkv"] {
+            precondition(permits(path), path)
+        }
+        precondition(permits("dl/zF9x0DpY-07x12wD4JB4hOd.mkv", movie: true), "a code is no episode label on a movie")
+        // The same draws on every run. Long codes carry a chance pattern most of the time.
+        var seed: UInt64 = 20_261_230
+        let letters = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
+        func code(_ count: Int) -> String {
+            String((0..<count).map { _ in
+                seed = seed &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+                return letters[Int(seed >> 58)]
+            })
+        }
+        for size in [43, 128, 400] {
+            let refused = (0..<200).filter { _ in !permits("proxy/e.\(code(size)).\(code(size))" + right) }.count
+            precondition(refused * 100 <= 200, "\(refused) of 200 right files refused at \(size) characters")
+        }
+        let long = "e." + code(400)
+        for path in ["proxy/\(long)/Example.S02E04.mkv", "proxy/\(long)/Season%202/Episode%204.mkv", "Example.S01E03/\(code(43)).mkv",
+                     "dl/q8Zt3-S02E04-kV7xL2mPw9Rb.mkv", "dl/Example%2FS02E04.mkv", "dl/\(code(43)).torrent",
+                     "The_Office_US_S02E04_Health_Care_1080p_BluRay_x265-Group.mkv", "Example-Show-2x04-720p-HDTV-x264-LOL.mkv",
+                     "S02E04_1080p_x264_DDP5_10bit_HDR10.mkv", "2x04_1080p_x265_10bit_AAC5.mkv", "S02E04-DDP5-1-H264-WEB-DL-1080p.mkv",
+                     "MyShowS02E04MULTi1080pWEBx265-TEAM.mkv"] {
+            precondition(!permits(path), path)
+        }
+        precondition(!permits("dl/q8Zt3-S02E04-kV7xL2mPw9Rb.mkv", movie: true))
+    }
+
     static func main() throws {
         let tv = try String(contentsOfFile: "app/SourcesTV/HomeView.swift", encoding: .utf8)
         let touch = try String(contentsOfFile: "app/SourcesiOS/iOSRootView.swift", encoding: .utf8)
@@ -98,6 +135,7 @@ enum AppleCWStartTests {
         precondition(!acceptsMember("name=Sample.mp4"))
         precondition(!acceptsMember("name=Show.7Z"))
         precondition(acceptsMember("file=Show.S01E02.mkv&opaque=S02E17.7z"))
+        checkCodesInAddresses()
         let movie = card(movie: true)
         precondition(AppleCWCard.isMovieVideo(series, season: nil, episode: nil))
         precondition(!AppleCWCard.isMovieVideo(one.id, season: nil, episode: nil))
