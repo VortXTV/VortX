@@ -3805,6 +3805,41 @@ function reviewFile(file, path, extra) {
 }
 const reviewTail = "2160p.WEB-DL.HEVC-Group.mkv";
 const reviewName = n => "Harbour.S01E0" + n + "." + reviewTail;
+for (const style of ["dashed", "tight", "resolution note", "size note", "size unit", "Direct Download", "The Pack", "The Pack unknown", "episode range",
+  "new download", "misleading download", "technical conflict", "direct to peer", "explicit foreign audio", "title range"]) {
+  test("a filename separator is not an episode range (" + style + ")", async t => {
+    const entry = n => {
+      const number = "S01E0" + n;
+      let file = reviewName(n);
+      if (style === "dashed") file = "Harbour - " + number + " - " + reviewTail;
+      if (style === "tight") file = "Harbour." + number + "-" + reviewTail;
+      if (style === "episode range" && n === 2) file = "Harbour." + number + "-03." + reviewTail;
+      if (style === "The Pack") file = "Harbour." + number + ".The.Pack.WEB-DL.English.HEVC-Group.mkv";
+      if (style === "The Pack unknown") file = "Harbour." + number + ".The.Pack.WEB-DL.HEVC-Group.mkv";
+      const item = reviewFile(file);
+      if (style === "The Pack unknown") item.name = "[RD+]";
+      if (style === "Direct Download" || (style === "new download" && n === 2)) item.description = "Direct Download";
+      if (style === "misleading download" && n === 2) item.description = "Direct Download\n[RD download]";
+      if (style === "resolution note") item.description = "Harbour " + number + " - 2160p";
+      if (style === "size note") item.description = "Harbour " + number + " - 3.1 GB";
+      if (style === "size unit") item.description = "Harbour " + number + " - 3200 MB";
+      if (style === "technical conflict" && n === 2) item.description = "Harbour " + number + " - 1080p";
+      if (style === "title range" && n === 2) item.description = "Harbour " + number + " - 03";
+      if (style === "direct to peer" && n === 2) item.name = "[RD+] 4K P2P";
+      if (style === "explicit foreign audio" && n === 2) item.description = "French Audio Only";
+      return item;
+    };
+    const accepted = ["dashed","tight","resolution note","size note","size unit","Direct Download","The Pack","The Pack unknown"].includes(style);
+    const f = fixture(id => [addon("a", entry(id.endsWith(":1") ? 1 : 2))]);
+    t.after(() => closeDetail());
+    await watchEpisode(newHost(), 1);
+    const start = episodeFrame(f);
+    start.onPrepareNextEpisode(); await flush();
+    if (!accepted || style === "Direct Download") assert.equal(await start.onPreloadNextEpisode(), null);
+    start.onNextEpisode("eof"); await flush();
+    assert.equal(f.played[1]?.url, accepted ? entry(2).url : undefined);
+  });
+}
 function reviewVariation(shape, n) {
   const titles = { HE:"What?", HF:"100%", HG:"Hit #1", HH:"Emergency", HI:"3 Days",
     HJ:"To.Eternity", HK:"012 - The Storm", HL:"2019", "The French Connection":"The French Connection" };
@@ -3902,7 +3937,7 @@ for (const [shape, file] of Object.entries(reviewCases)) for (const mode of ["Ne
   });
 }
 
-for (const shape of ["YL", "YM", "YN", "YO", "YP", "YQ", "YR", "YS", "P2P cached", "lower", "lower path",
+for (const shape of ["YL", "YM", "YN", "YO", "YP", "YQ", "YR", "YS", "repeated signed links", "P2P cached", "lower", "lower path",
   "new per-file namespace", "unknown per-file service", "changed year", "changed territory", "folder",
   "wrong file index", "changed selector", "wrong disposition", "two selectors", "conflicting label"]) {
   test("never repurpose a conflicting file as episode two (" + shape + ")", async t => {
@@ -3919,6 +3954,10 @@ for (const shape of ["YL", "YM", "YN", "YO", "YP", "YQ", "YR", "YS", "P2P cached
     }
     if (shape === "YO") Object.assign(next, reviewFile("Other.Movie.2022." + reviewTail));
     if (shape === "YP") { Object.assign(first, opaque("a")); listing.splice(0, 1, ...["a","b","c"].map(opaque)); }
+    if (shape === "repeated signed links") {
+      Object.assign(first, opaque("a?token=before"));
+      listing.splice(0, 1, ...["a","b","c"].map(id => opaque(id + "?token=after")));
+    }
     if (shape === "YQ") next.url = "https://192-168-1-5.519b6502d940.stremio.rocks:12470/" + "a".repeat(40) + "/1";
     if (shape === "YR") next.name = "[P2P] 4K";
     if (shape === "P2P cached") next.name += " P2P";

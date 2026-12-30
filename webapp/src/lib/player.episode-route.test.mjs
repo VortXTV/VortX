@@ -65,8 +65,9 @@ const { resetBingeStreak } = await import("./stillWatching.ts");
 const video = () => host.querySelector("video");
 const flush = () => new Promise(resolve => setImmediate(resolve));
 function row(n, version) {
-  const filename = "Harbour.S01E0" + n + ".2160p.WEB-DL.V" + version + ".x264-Crew.mp4";
-  return { name:"[RD+] 4K", url:"https://media.invalid/" + filename,
+  const hidden = route.quality === "unstated" || (route.quality === "remaining unstated" && n === 2 && version !== 1);
+  const filename = "Harbour.S01E0" + n + (hidden ? "." : ".2160p.") + "WEB-DL.V" + version + ".x264-Crew.mp4";
+  return { name:hidden ? "[RD+]" : "[RD+] 4K", url:"https://media.invalid/" + filename,
     behaviorHints:{ filename, bingeGroup:"edition", videoSize:3_000_000_000 } };
 }
 function playing() {
@@ -114,8 +115,10 @@ function drawer(n) {
   card.onclick();
   if (card.isConnected) card.onclick();
 }
-for (const mode of ["EOF", "Next", "all dead", "drawer", "Previous", "Retry", "Next during opening", "drawer during opening"]) {
+for (const mode of ["EOF", "Next", "all dead", "drawer", "Previous", "Retry", "Next during opening", "drawer during opening",
+  "unstated", "remaining unstated"]) {
   test("real Detail and player keep the episode selection and its siblings (" + mode + ")", async t => {
+    route.quality = mode;
     const first = await start(t);
     if (mode === "Retry") {
       Object.assign(first, { currentTime:1200, ended:true });

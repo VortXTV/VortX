@@ -1283,7 +1283,7 @@ export function episodeFileFacts(stream: Stream, episode: Video, path: string) {
     .replace(/\[[a-f0-9]{8}\]/g, "")
     // Between a chapter number and a title, "-" and "To" need not be
     // range markers. Leave other chapter numbers and bare ranges visible.
-    .replace(/(s[ ._-]*\d+[ ._-]*e\d+|\b\d{1,3}x\d+)[ ._]*(?:-|to)[ ._]+(?=e(?!\d)|\d{3,4}[pi]|\d\s+\p{L}|\d{3,5}\s+-\s+\p{L})/gu, "$1 ")
+    .replace(/(s[ ._-]*\d+[ ._-]*e\d+|\b\d{1,3}x\d+)[ ._]*(?:-|to)[ ._]*(?=e(?!\d)|\d{3,4}[pi]|\d+(?:[.,]\d+)?\s*[kmgt]i?b\b|\d\s+\p{L}|\d{3,5}\s+-\s+\p{L})/gu, "$1 ")
     .replace(/(s[ ._-]*\d+[ ._-]*e(?:p(?:isode)?)?[ ._-]*\d+|\b\d{1,3}x\d+)[ \t]*\(e\d+\)/g, "$1");
   if (conflictingEpisode(coordinates, episode)) return null;
   if (/(?:s[ ._-]*\d+[ ._-]*e\d+|\b\d{1,3}x\d+)[ ._-]+(?:samples?|trailers?|preview|extras?|bonus)(?![a-z0-9])/i.test(text)) return null;
@@ -1301,7 +1301,10 @@ export function episodeFileFacts(stream: Stream, episode: Video, path: string) {
       if (numbered && /^\s+-\s+\p{L}+(?:\s+\p{L}+){2,}$/u.test(suffix)) return "";
       if (/^[\p{L}'’]+(?:\s+[\p{L}'’]+){2,}$/u.test(suffix)) return suffix.replace(/\b[a-z]{2}\b/g, "");
     }
-    return technicalTags(suffix);
+    // A multi-word chapter title can end in "Pack" even without a picture
+    // label. Keep standalone pack claims, season packs and range vetoes.
+    return technicalTags(numbered && !bounded(suffix, "season|complete|batch")
+      ? suffix.replace(/(\p{L}{2,}[ ._-]+)pack(?=[ ._-]+(?:web[ ._-]?(?:dl|rip)|blu[ ._-]?ray|[hx]26[45]|hevc)\b)/u, "$1") : suffix);
   }).join("\n");
   if (bounded(tags, "samples?|trailers?|preview|extras?|bonus|pack|commentary")) return null;
   const languages = new Set(audioLanguageCodes(tags));

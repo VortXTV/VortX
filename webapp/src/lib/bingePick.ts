@@ -117,7 +117,7 @@ export function episodeSiblings(groups: readonly RankedGroup[], watched: Watched
   const routes = new Set<string>(), priority = new Map<Stream, number>();
   // If this response repeats the watched file, other anonymous links in it
   // could be mirrors of the old episode. Named new members remain eligible.
-  const repeats = installed[0].streams.some(watched.sameMedia);
+  const repeats = installed[0].streams.some(row => row.behaviorHints?.bingeGroup === watched.release && watched.sameMedia(row));
   for (const row of installed[0].streams) {
     if (releases.verdict(row) === "dead") continue;
     const match = watched.member(row, episode);
@@ -186,11 +186,12 @@ function publicMediaName(url: URL): boolean {
 }
 const publicMediaHost = (url: URL) => url.protocol === "https:" && publicMediaName(url);
 const actionPath = /(?:^|\/)(?:resolve|redirect|proxy|play(?:back)?|unrestrict|debrid|stream|download)(?:[./_-]|$)/i;
+const directDownload = (row: Stream) => /^direct download$/i.test(row.description?.trim() ?? "");
 
 // A listing can be prepared without requesting the media. Until real playback,
 // keep action routes, private servers, opaque cached URLs and keys out of video.src.
 export function preloadEpisodeFile(row: Stream, installations: readonly string[]): boolean {
-  if (!row.url || isUsenetDirect(row) || row.infoHash) return false;
+  if (!row.url || isUsenetDirect(row) || row.infoHash || directDownload(row)) return false;
   try {
     const url = new URL(row.url), path = decodeURIComponent(url.pathname);
     if (!publicMediaHost(url) || url.username || url.password || url.hash || /[\\\p{Cc}]|:\/\//u.test(path) ||
@@ -294,7 +295,7 @@ function episodeAddress(row: Stream, episode: Video, incoming: boolean) {
     if (/^\/[a-f0-9]{40}\/\d+(?:\/|$)/i.test(path)) return;
     if (proxy && !namedFile) return;
     const publicHttpFile = url.protocol === "http:" && publicMediaName(url) && namedFile && !actionPath.test(path);
-    return { file, path, publicHost: publicMediaHost(url), publicHttpFile, proxy, endpoint, origin: url.origin,
+    return { file, path, namedFile, publicHost: publicMediaHost(url), publicHttpFile, proxy, endpoint, origin: url.origin,
       route: url.origin + path + (endpoint ? "?" + selector : "") };
   } catch { return; }
 }
@@ -342,6 +343,13 @@ function episodeMember(row: Stream, episode: Video, incoming: boolean) {
   if (!address) return;
   const { file, path } = address;
   const parts = path.split("/").slice(-2);
+  // Some providers label an ordinary named file "Direct Download" even
+  // after it has played. A pending download or a new label still vetoes.
+  const download = directDownload(row);
+  if (download) {
+    if (!address.namedFile || !address.publicHost || address.proxy || actionPath.test(path)) return;
+    row = { ...row, description: undefined };
+  }
   // A pack heading above an exact filename describes the containing release.
   // A range on the file itself is still a conflict.
   const description = row.description?.split(/\r?\n/);
@@ -360,7 +368,7 @@ function episodeMember(row: Stream, episode: Video, incoming: boolean) {
   const facts = episodeMemberFacts(row, episode, path);
   if (!facts) return;
   const claims = episodeClaims(row, episode, file, parts);
-  return claims && { ...facts, ...address, ...claims };
+  return claims && { ...facts, ...address, ...claims, download };
 }
 
 function episodeClaims(row: Stream, episode: Video, file: string, parts: string[]) {
@@ -425,7 +433,7 @@ export function peerEpisodeSource(groups: readonly StreamGroup[], stream: Stream
         (language && !candidate.mixed && candidate.languages.size && !candidate.languages.has(language))) return;
     const priority = Number(candidate.languages.has(language) && !candidate.mixed);
     if (direct) {
-      if (!direct.publicHost || direct.proxy || !direct.named?.series) return;
+      if (!direct.publicHost || direct.proxy || direct.download || !direct.named?.series) return;
       return { priority: priority + 2, route: direct.route };
     }
     // Never silently introduce a tracker absent from the viewer's original selection.
@@ -455,7 +463,10 @@ export function episodeSource(groups: readonly StreamGroup[], stream: Stream, pr
   if (!minimum) return null;
   const played = physicalKeys(stream, current.route).filter(key => !key.startsWith("torrentio|"));
   const floor = minimum.floor === 1088 ? 1080 : minimum.floor;
-  return { ...minimum, member(row, episode) {
+  // A refreshed signature on the old path must also disqualify an opaque
+  // replayed listing. Verified query selectors have their own media route.
+  const sameMedia = (row: Stream) => minimum.sameMedia(row) || physicalKeys(row).some(key => played.includes(key));
+  return { ...minimum, sameMedia, member(row, episode) {
     if (episode !== next) return;
     const group = row.behaviorHints?.bingeGroup ?? "";
     if (typeof group !== "string") return;
@@ -465,6 +476,7 @@ export function episodeSource(groups: readonly StreamGroup[], stream: Stream, pr
     if (!sameRelease && !perFile) return;
     const candidate = episodeMember(row, next, true);
     if (!candidate || current.proxy !== candidate.proxy || current.endpoint !== candidate.endpoint ||
+        (candidate.download && (!current.download || !sameRelease)) ||
         (current.proxy && (!sameRelease || candidate.origin !== current.origin)) ||
         (!candidate.publicHost && candidate.origin !== current.origin &&
           !(sameRelease && current.publicHttpFile && candidate.publicHttpFile)) ||
