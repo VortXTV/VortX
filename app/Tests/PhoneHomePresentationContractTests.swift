@@ -91,7 +91,7 @@ expect(home.contains("private var homeAmbientCanvas: some View")
        && home.contains("reduceTransparency: reduceTransparency, highContrast: accessibilityContrast == .increased"),
        "Home reuses its current hero tint with a profile-accent and accessibility fallback")
 expect(home.contains("FeaturedHeroView(model: hero, onOpen: { path.append($0) }")
-       && home.contains("onTintChange: heroOwner.acceptHomeHeroTint, extraHeight: Self.homeHeroExtension)"),
+       && home.contains("onTintChange: heroOwner.acceptHomeHeroTint, extraHeight: Self.homeHeroExtension,"),
        "Home uses the shared hero's contained card geometry and owned tint callback")
 let sharedHero = home.components(separatedBy: "private var homeFeaturedHero: some View {")[1]
     .components(separatedBy: "private var homeNavigation: some View {")[0]
