@@ -10,7 +10,8 @@ const hlsMock = `
   state.importStarted = true; await state.gate.promise;
   export const ErrorTypes = { NETWORK_ERROR: "network", MEDIA_ERROR: "media" };
   export default class Hls {
-    static Events = { MEDIA_ATTACHED: "attached", ERROR: "error", AUDIO_TRACKS_UPDATED: "audio" };
+    static Events = { MEDIA_ATTACHED: "attached", ERROR: "error", AUDIO_TRACKS_UPDATED: "audio",
+      MANIFEST_LOADED: "manifest", KEY_LOADING: "key" };
     static isSupported() { return true; }
     constructor() { this.handlers = new Map(); this.starts = 0; this.recovers = 0; this.destroyed = false; state.instances.push(this); }
     loadSource(url) { this.url = url; }
@@ -942,6 +943,62 @@ for (const format of ["m3u8", "mp4"]) {
       ctx.onNextEpisode();
       assert.deepEqual(events, ["next"]);
     } finally { player.close(); }
+  });
+}
+
+for (const mode of ["native", "clear VOD", "missing language", "different URL", "detached", "live", "key", "owner", "redirect", "emptied"]) {
+  test("episode audio proof stays with the confirmed HLS source and viewer: " + mode, async () => {
+    const native = mode === "native";
+    state.gate.resolve();
+    const url = "https://media.test/season/episode-2.m3u8";
+    const support = Video.prototype.canPlayType, browser = navigator.userAgent;
+    let proof, outcome, admitted = true;
+    try {
+      if (native) { navigator.userAgent = "Safari"; Video.prototype.canPlayType = () => "probably"; }
+      await player.play(url, "Episode", {
+        item: { id: "show", name: "Show", type: "series", resumeId: "show:1:2" },
+        continuity: { current: () => admitted, automatic: () => true, measured() {}, choose() {}, allowUnknownAudio: true },
+        onSourceOutcome: (_url, result, active) => { proof = active; outcome = result; },
+      });
+      const { video, hls, ctx } = state.controls.at(-1);
+      const src = native ? url : "blob:episode-playback";
+      Object.assign(video, { src, currentSrc: src, videoWidth: 1920, videoHeight: 1080, readyState: 4 });
+      if (native) video.audioTracks = [{ language: "en", enabled: true }, { language: "ja", enabled: false }];
+      else {
+        Object.assign(hls, { media: mode === "detached" ? null : video, latestLevelDetails: { live: mode === "live" },
+          audioTracks: mode === "missing language" ? [] : [{ lang: "en" }, { lang: "ja" }], audioTrack: 0 });
+        hls.handlers.get("manifest")?.(null, { url, sessionKeys: null, levels: [{ attrs: {} }], iframeVariants: [],
+          networkDetails: { responseText: "#EXTM3U\n#EXT-X-ENDLIST", responseURL: mode === "redirect" ? url + "?other" : url } });
+        if (mode === "different URL") hls.url += "?other";
+      }
+      video.dispatchEvent(new Event("playing"));
+      assert.deepEqual(outcome, { kind: "played" }, "the adaptive level must not be counted as a fixed source size");
+      if (["different URL", "detached", "live", "redirect"].includes(mode)) {
+        assert.equal(proof, null);
+        return;
+      }
+      assert.ok(proof?.current());
+      assert.deepEqual([proof.hls, proof.width, proof.height], [true, 1920, 1080]);
+      if (mode === "missing language") assert.equal(proof.language, "");
+      else {
+        assert.equal(proof.language, "en");
+        ctx.audioMenu().tracks[1].choose();
+        assert.equal(proof.language, "ja");
+      }
+      if (mode === "key") hls.handlers.get("key")();
+      else if (mode === "owner") admitted = false;
+      else if (mode === "emptied") video.dispatchEvent(new Event("emptied"));
+      else video.src = video.currentSrc = "blob:a-different-playback";
+      assert.equal(proof.current(), false);
+      assert.equal(proof.language, "");
+      admitted = true;
+      video.src = video.currentSrc = src;
+      assert.equal(proof.current(), false, "a retired proof cannot be restored by reusing a URL or viewer");
+    } finally {
+      player.close();
+      navigator.userAgent = browser;
+      Video.prototype.canPlayType = support;
+    }
   });
 }
 
