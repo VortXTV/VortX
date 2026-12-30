@@ -3587,17 +3587,20 @@ test("desktop Intro menu lets a new opening act before the old position check re
 });
 
 for (const mode of ["FA labelled", "FB no language", "My audio", "manual Next", "drawer jump", "same pack",
+  "FC cache", "FD direct", "FE direct unlabelled", "direct drawer", "direct My audio", "direct preferred",
+  "direct unavailable", "direct wrong episode", "direct foreign", "direct lower", "direct private", "direct other group",
   "earlier exact file", "wrong episode", "other group", "other provider", "no movement", "instant", "direct only",
   "new trackers", "foreign", "quality drop", "server episode", "server quality", "server language", "server series",
   "ambiguous file", "lost viewer", "retired session"]) {
   test("only a witnessed peer episode can open the next verified peer file (" + mode + ")", async () => {
     const f = await setup("#/detail/series/tt9");
-    const target = mode === "drawer jump" ? 3 : 2;
-    const fileName = n => "Title.S01E0" + n + ".2160p.WEB-DL." + (mode === "FA labelled" ? "English." : "") + "x264-Crew.mkv";
+    const target = mode === "drawer jump" || mode === "direct drawer" ? 3 : 2;
+    const fileName = n => "Title.S01E0" + n + ".2160p.WEB-DL." +
+      (["FA labelled", "FC cache", "FD direct"].includes(mode) ? "English." : "") + "x264-Crew.mkv";
     const peer = n => ({ name:"4K", infoHash:(n === 1 ? "c" : "d").repeat(40), fileIdx:0,
       behaviorHints:{ filename:fileName(n), bingeGroup:"watched" } });
     const first = peer(1), next = peer(target);
-    if (mode === "My audio") f.episodeSettings = { preferredAudioOnly:true };
+    if (mode.endsWith("My audio")) f.episodeSettings = { preferredAudioOnly:true };
     if (mode === "same pack") { next.infoHash = first.infoHash; next.fileIdx = 1; }
     if (mode === "earlier exact file") next.infoHash = first.infoHash;
     if (mode === "other group") next.behaviorHints.bingeGroup = "unrelated";
@@ -3606,8 +3609,20 @@ for (const mode of ["FA labelled", "FB no language", "My audio", "manual Next", 
     if (mode === "quality drop") next.behaviorHints.filename = fileName(target).replace("2160p", "720p");
     if (mode === "wrong episode") next.behaviorHints.filename = fileName(3);
     if (mode === "instant") next.url = "https://media.invalid/" + fileName(target);
+    const direct = { name:"[RD+] 4K", url:"https://media.invalid/" + fileName(target),
+      behaviorHints:{ filename:fileName(target), bingeGroup:"watched" } };
+    if (mode === "FC cache") Object.assign(direct, { infoHash:next.infoHash, fileIdx:0 });
+    if (mode === "direct unavailable") direct.name = "[RD download] 4K";
+    if (mode === "direct wrong episode") direct.url = "https://media.invalid/" + fileName(3);
+    if (mode === "direct foreign") direct.name += " French";
+    if (mode === "direct lower") direct.name = "[RD+] 720p";
+    if (mode === "direct private") direct.url = "http://127.0.0.1/" + fileName(target);
+    if (mode === "direct other group") direct.behaviorHints.bingeGroup = "other";
+    const upgrade = ["FC cache","FD direct","FE direct unlabelled","direct drawer","direct My audio","direct preferred"].includes(mode);
+    const offers = mode === "direct preferred" ? [next, direct] :
+      upgrade || (mode.startsWith("direct ") && mode !== "direct only") ? [direct] : [next];
     f.rows = async id => id.endsWith(":1") ? rows(first) :
-      [{ ...rows(next)[0], transportUrl:mode === "other provider" ? "b" : "a" }];
+      [{ ...rows(next)[0], streams:offers, transportUrl:mode === "other provider" ? "b" : "a" }];
     globalThis.fetch = async (url, init) => {
       const initial = !f.creates.length;
       f.creates.push(url);
@@ -3641,7 +3656,7 @@ for (const mode of ["FA labelled", "FB no language", "My audio", "manual Next", 
     }
     await flush();
     assert.equal(f.creates.length, 1, "a clock tick never starts a peer job");
-    if (mode === "drawer jump") {
+    if (mode === "drawer jump" || mode === "direct drawer") {
       f.player.querySelector("#pl-browse").click();
       const episode = [...f.player.querySelectorAll(".pb-episode")].find(row => /S1 E3/.test(row.textContent));
       episode.onclick(); // Reveal a spoiler-safe card first.
@@ -3655,7 +3670,14 @@ for (const mode of ["FA labelled", "FB no language", "My audio", "manual Next", 
     await flush(); await flush();
     const allowed = ["FA labelled","FB no language","My audio","manual Next","drawer jump","same pack"].includes(mode);
     const checked = allowed || mode.startsWith("server ") || ["ambiguous file", "lost viewer", "retired session"].includes(mode);
-    assert.equal(f.web.length, 0);
+    assert.equal(f.web.length, Number(upgrade));
+    if (upgrade) {
+      assert.equal(f.web[0].url, direct.url);
+      assert.deepEqual(f.web[0].options.fallbacks, [direct.url]);
+      assert.equal(f.web[0].options.continuity.minimumFloor, 2160);
+      assert.equal(f.web[0].options.continuity.episodeSiblings, true);
+      assert.equal(f.requests.filter(id => id === "tt9:1:" + target).length, 1);
+    }
     assert.equal(f.creates.length, checked ? 2 : 1, f.requests.join(", "));
     assert.equal(f.urls.length, allowed ? 2 : 1);
     if (allowed) {

@@ -3757,3 +3757,269 @@ for (const shape of ["GA", "GB", "GC", "GE", "GF", "GG", "GH", "GK", "GL", "GM",
     });
   }
 }
+
+for (const mode of ["Next", "drawer", "My audio"]) for (const shape of ["GD", "GI", "GP", "GQ", "GR", "GS", "FF"]) {
+  test("installed reply diversity keeps the selected episode (" + shape + ", " + mode + ")", async t => {
+    globalThis.detailSettings = { preferredAudioOnly: mode === "My audio" };
+    t.after(() => { globalThis.detailSettings = {}; closeDetail(); });
+    const source = (n, server) => {
+      const row = releaseMember(n);
+      const cdn = "cdn" + (2 * n + 1) + ".invalid/d/A" + n + "/" + row.behaviorHints.filename;
+      if (shape === "GI") row.url = "http://" + cdn;
+      else if (shape === "GD") row.url = proxy(n);
+      else if (shape === "FF") Object.assign(row, { infoHash: (n === 1 ? "a" : "b").repeat(40), fileIdx: 0 });
+      else {
+        row.url = "https://addon.invalid/play/abc" + server;
+        row.behaviorHints = { bingeGroup: "edition" };
+        row.name = "Server 4K";
+        if (shape === "GR" || shape === "GS") row.description = "Harbour S01E0" + (shape === "GS" && n === 2 ? 3 : n) + " 2160p";
+      }
+      return row;
+    };
+    const incoming = [source(2, "A")];
+    if (["GQ", "GR", "GS"].includes(shape)) incoming.push(source(2, "B"));
+    const f = fixture(id => [addon("a", ...(id.endsWith(":1") ? [source(1, "0")] : incoming))]);
+    await watchEpisode(newHost(), 1);
+    const start = episodeFrame(f);
+    if (mode === "drawer") start.browse.play(start.browse.episodes()[1]);
+    else {
+      start.onPrepareNextEpisode(); await flush();
+      assert.equal(await start.onPreloadNextEpisode(), null);
+      start.onNextEpisode("eof");
+    }
+    await flush();
+    assert.equal(f.played[1]?.url, shape !== "GS" ? incoming[0].url : undefined);
+    if (shape !== "GS") assert.deepEqual(f.played[1].options.fallbacks, incoming.map(row => row.url));
+  });
+}
+
+function proxy(n, path = "d/A" + n + "/" + releaseMember(n).behaviorHints.filename) {
+  return "https://proxy.invalid/proxy/stream?d=" + encodeURIComponent("https://cdn.invalid/" + path) + "&api_password=abc";
+}
+
+function reviewFile(file, path, extra) {
+  const entry = releaseMember(1);
+  entry.behaviorHints.filename = file;
+  entry.url = "https://media.invalid/" + (path ?? "d/A/" + encodeURIComponent(file));
+  return Object.assign(entry, extra);
+}
+const reviewTail = "2160p.WEB-DL.HEVC-Group.mkv";
+const reviewName = n => "Harbour.S01E0" + n + "." + reviewTail;
+function reviewVariation(shape, n) {
+  const titles = { HE:"What?", HF:"100%", HG:"Hit #1", HH:"Emergency", HI:"3 Days",
+    HJ:"To.Eternity", HK:"012 - The Storm", HL:"2019", "The French Connection":"The French Connection" };
+  const file = reviewName(n);
+  if (shape === "HA") return reviewFile(file.replace("Harbour", n === 1 ? "Greys.Anatomy" : "Grey's.Anatomy"));
+  if (shape === "HB" || shape === "territory") return reviewFile(n === 1 ? file : file.replace("Harbour", shape === "HB" ? "Harbour.2019" : "Harbour.US"));
+  if (titles[shape] && n === 2) {
+    if (shape === "HL") return reviewFile("Harbour - 2019 - S01E02 - " + reviewTail);
+    const dash = ["HH","HI","HK"].includes(shape);
+    return reviewFile((dash ? "Harbour - S01E02 - " : "Harbour.S01E02.") + titles[shape] + "." + reviewTail);
+  }
+  if (shape === "HM" && n === 2) return reviewFile("[Crew] Harbour S01E02 [E5B2C3D4] " + reviewTail);
+  const item = reviewFile(file);
+  const description = {
+    HC:"WEB-DL - " + (n + 2) + ".1 GB", HD:"Audio - 5.1", HW:"🎬 Harbour (2019) S01E0" + n,
+    HX:"Episode: S01E0" + n, HY:"Harbour.S01-S05.COMPLETE." + reviewTail + "\n" + file,
+    HZ:"Harbour.S01E01-E10." + reviewTail + "\n" + file, IA:"📦 Season Pack\n" + file,
+    IB:"It's Always Sunny in Philadelphia\n3.1 GB", IC:"La Casa de Papel\n3.1 GB",
+    ID:"Subs FR", "subs icon":"💬 FR", "title text":"Harbour S01E0" + n + " - Let It Go",
+    "French story":"Harbour S01E0" + n + " - The French Connection",
+    "technical description":"HEVC - 10 bit - 60 fps", "seed count":"Seeders - 120",
+  };
+  if (description[shape]) item.description = description[shape];
+  if (shape === "HN") item.url = item.url.replace("/d/A/", "/3f2a91bc-e4c1-4c1d-9a7e-0b1c2d3e4f5" + n + "/");
+  if (shape === "HO") item.url = item.url.replace("/d/A/", "/resolve/realdebrid/KEY/e5b2c3d4e5f60718293a4b5c6d7e8f901234567" + n + "/null/0/");
+  if (shape === "HQ") item.url += "?name=Harbour";
+  if (shape === "HR") item.url += "?fileIdx=" + n;
+  if (shape === "HS") item.url += "?redirect=true";
+  if (shape === "HT") item.url += "?response-content-disposition=" + encodeURIComponent('attachment; filename="' + file + '"');
+  if (shape === "HU") item.url = item.url.replace("/d/", "/fr/");
+  if (shape === "HV") item.url = item.url.replace(file, "S01E0" + n + ".2160p.mkv");
+  if (shape === "IF" || shape === "empty header") item.behaviorHints.proxyHeaders = shape === "IF" ? {} : null;
+  if (shape === "IG") item.behaviorHints.filename = "/" + file;
+  if (shape === "spaces") item.url = item.url.replace(file, file.replaceAll(".", " ").replace(" mkv",".mkv"));
+  if (shape === "store") return reviewFile(file.replace("WEB-DL.HEVC", "iT.WEB.H265"));
+  if (shape === "display title") {
+    item.behaviorHints.filename = file.replace("Harbour", "Law.and.Order");
+    item.url = item.url.replace(file, item.behaviorHints.filename);
+    item.description = "Law & Order S01E0" + n;
+  }
+  return item;
+}
+for (const shape of ["HA","HB","HC","HD","HE","HF","HG","HH","HI","HJ","HK","HL","HM","HN","HO","HQ","HR",
+  "HS","HT","HU","HV","HW","HX","HY","HZ","IA","IB","IC","ID","IF","IG","territory","spaces",
+  "empty header","subs icon","title text","French story","The French Connection","technical description","seed count","store","display title"]) {
+  test("labelled release variation keeps a verified member (" + shape + ")", async t => {
+    const from = reviewVariation(shape, 1), next = reviewVariation(shape, 2);
+    const f = fixture(id => [addon("a", id.endsWith(":1") ? from : next)]);
+    const audio = shape === "IC" ? "es" : "en";
+    globalThis.detailSettings = { audioLang:audio, preferredAudioOnly:true };
+    t.after(() => { globalThis.detailSettings = {}; closeDetail(); });
+    await watchEpisode(newHost(), 1);
+    const start = episodeFrame(f, 0, audio);
+    start.onPrepareNextEpisode(); await flush();
+    if (["HO","HS","HR"].includes(shape)) assert.equal(await start.onPreloadNextEpisode(), null);
+    start.onNextEpisode("eof"); await flush();
+    assert.equal(f.played[1]?.url, next.url);
+    assert.deepEqual(f.refreshes, []);
+  });
+}
+const reviewCases = {
+  YA: n => "[Crew]_Harbour_-_0" + n + "_[2160p][HEVC].mkv",
+  YB: n => "Harbour.-.0" + n + "." + reviewTail,
+  YC: n => "Harbour.10" + n + "." + reviewTail,
+  YD: n => "Harbour.Cap.10" + n + "." + reviewTail,
+  YE: n => "Harbour 0" + n + " 2160p WEB-DL HEVC-Group.mkv",
+  YF: n => "[Crew][Harbour][0" + n + "][2160p][HEVC].mkv",
+  YG: n => "[Crew] Harbour - 0" + n + "v2 [2160p][HEVC].mkv",
+  YH: n => "Harbour.S01.0" + n + "." + reviewTail,
+  YI: n => "Harbour.Folge." + n + "." + reviewTail,
+  YJ: n => "Harbour.Part." + n + "." + reviewTail,
+  YK: n => "Harbour.0" + n + "of06." + reviewTail,
+  II: n => "[Crew] Harbour - 0" + n + " [2160p][HEVC].mkv",
+  IJ: n => "Harbour.1x0" + n + "." + reviewTail,
+};
+for (const [shape, file] of Object.entries(reviewCases)) for (const mode of ["Next", "drawer", "My audio"]) {
+  test("a correlated episode number must match before ranking or reading (" + shape + ", " + mode + ")", async t => {
+    globalThis.detailSettings = { preferredAudioOnly: mode === "My audio" };
+    t.after(() => { globalThis.detailSettings = {}; closeDetail(); });
+    const from = reviewFile(file(1)), bad = reviewFile(file(3)), good = reviewFile(file(2));
+    bad.name += " English";
+    const f = fixture(id => [addon("a", ...(id.endsWith(":1") ? [from] : [bad, good]))]);
+    await watchEpisode(newHost(), 1);
+    const start = episodeFrame(f);
+    if (mode === "drawer") start.browse.play(start.browse.episodes()[1]);
+    else {
+      start.onPrepareNextEpisode(); await flush();
+      const offer = await start.onPreloadNextEpisode();
+      if (offer) assert.equal(offer.url, good.url);
+      start.onNextEpisode("eof");
+    }
+    await flush();
+    assert.equal(f.played[1]?.url, good.url);
+    assert.deepEqual(f.played[1].options.fallbacks, [good.url]);
+  });
+}
+
+for (const shape of ["YL", "YM", "YN", "YO", "YP", "YQ", "YR", "YS", "P2P cached", "lower", "lower path",
+  "new per-file namespace", "unknown per-file service", "changed year", "changed territory", "folder",
+  "wrong file index", "changed selector", "wrong disposition", "two selectors", "conflicting label"]) {
+  test("never repurpose a conflicting file as episode two (" + shape + ")", async t => {
+    const first = reviewFile(reviewName(1)), next = reviewFile(reviewName(2));
+    const opaque = id => ({ name:"Server 4K", url:"https://addon.invalid/play/k-" + id, behaviorHints:{ bingeGroup:"edition" } });
+    const listing = [next];
+    if (shape === "YL") for (const [row, n] of [[first,1],[next,3]]) {
+      row.url = "https://addon.invalid/play/tt7:1:" + n;
+      row.behaviorHints.filename = "Harbour." + reviewTail;
+    }
+    if (shape === "YM" || shape === "YN") {
+      Object.assign(next, reviewFile("Harbour.S01E02." + (shape === "YM" ? "SAMPLE." : "Trailer.") + reviewTail));
+      next.behaviorHints.videoSize = 45_000_000;
+    }
+    if (shape === "YO") Object.assign(next, reviewFile("Other.Movie.2022." + reviewTail));
+    if (shape === "YP") { Object.assign(first, opaque("a")); listing.splice(0, 1, ...["a","b","c"].map(opaque)); }
+    if (shape === "YQ") next.url = "https://192-168-1-5.519b6502d940.stremio.rocks:12470/" + "a".repeat(40) + "/1";
+    if (shape === "YR") next.name = "[P2P] 4K";
+    if (shape === "P2P cached") next.name += " P2P";
+    if (shape === "YS") next.url = "https://stream.invalid/stream?link=" + "a".repeat(40) + "&index=1";
+    if (shape === "lower") Object.assign(next, reviewFile(reviewName(2).replace("2160p","1080p")), { name:"[RD+] 2160p" });
+    if (shape === "lower path") next.url = next.url.replace("2160p","720p");
+    if (shape === "conflicting label") next.description = "2160p WEB-DL / 720p";
+    if (shape.includes("per-file")) {
+      first.behaviorHints.bingeGroup = "comet|tb|" + "a".repeat(40);
+      next.behaviorHints.bingeGroup = (shape.startsWith("new") ? "other|tb|" : "comet|rd|") + "b".repeat(40);
+    }
+    if (shape.startsWith("changed ") && shape !== "changed selector") {
+      const year = shape === "changed year";
+      Object.assign(first,reviewFile(reviewName(1).replace("Harbour", year ? "Harbour.2019" : "Harbour.UK")));
+      Object.assign(next,reviewFile(reviewName(2).replace("Harbour", year ? "Harbour.2021" : "Harbour.US")));
+    }
+    if (shape === "folder") next.url = next.url.replace("/A/", "/Other.S01E02/");
+    if (shape === "wrong file index") next.url += "?fileIdx=3";
+    if (shape === "changed selector" || shape === "two selectors") {
+      first.url = "https://api.invalid/requestdl?token=k&torrent_id=77&file_id=1";
+      next.url = first.url.replace("file_id=1", "file_id=2");
+      next.url = shape === "changed selector" ? next.url.replace("77", "88") : next.url + "&file_id=3";
+    }
+    if (shape === "wrong disposition") next.url += "?response-content-disposition=" + encodeURIComponent('attachment; filename="' + reviewName(3) + '"');
+    const f = fixture(id => [addon("a", ...(id.endsWith(":1") ? [first] : listing))]);
+    t.after(() => closeDetail());
+    await watchEpisode(newHost(), 1);
+    const start = episodeFrame(f);
+    start.onPrepareNextEpisode(); await flush();
+    assert.equal(await start.onPreloadNextEpisode(), null);
+    start.onNextEpisode("eof"); await flush();
+    assert.equal(f.played.length, 1);
+  });
+}
+
+for (const shape of ["IK","IL","IM","IN","HP","id","f"]) for (const mode of ["Next", "drawer", "My audio"]) {
+  test("keep the same route for a corroborated file change (" + shape + ", " + mode + ")", async t => {
+    globalThis.detailSettings = { preferredAudioOnly: mode === "My audio" };
+    t.after(() => { globalThis.detailSettings = {}; closeDetail(); });
+    const row = (n, i = 0) => {
+      const file = ["IM","IN"].includes(shape) ? reviewName(n).replace("HEVC", "English.HEVC") : reviewName(n);
+      const entry = reviewFile(file);
+      if (shape.startsWith("I")) entry.behaviorHints.bingeGroup =
+        (["IK","IM"].includes(shape) ? "torrentio|" : "comet|torbox|") + (n + "a").repeat(20);
+      if (shape === "HP") entry.url = "https://api.invalid/v1/api/torrents/requestdl?token=k&torrent_id=77&file_id=" + n;
+      if (shape === "id") entry.url = "https://media.invalid/stream?id=k" + n + i;
+      if (shape === "f") entry.url = "https://addon.invalid/download?token=k&f=8" + n;
+      return entry;
+    };
+    const first = row(1), matches = shape === "id" ? [row(2),row(2,1),row(2,2)] : [row(2)];
+    const f = fixture(id => [addon("a", ...(id.endsWith(":1") ? [first] : matches))]);
+    await watchEpisode(newHost(), 1);
+    const start = episodeFrame(f);
+    if (mode === "drawer") start.browse.play(start.browse.episodes()[1]);
+    else {
+      start.onPrepareNextEpisode(); await flush();
+      if (!shape.startsWith("I")) assert.equal(await start.onPreloadNextEpisode(), null);
+      start.onNextEpisode("eof");
+    }
+    await flush();
+    assert.equal(f.played[1]?.url, matches[0].url);
+    assert.deepEqual(f.played[1].options.fallbacks, matches.map(row => row.url));
+    assert.deepEqual(f.refreshes, []);
+  });
+}
+for (const change of ["new proxy", "new destination", "new password", "changed proxy", "wrong episode",
+  "nested proxy", "action", "private", "no filename", "new peer", "extra key", "direct to HTTP", "private HTTP",
+  "unidentified HTTP", "different HTTP release", "HTTP to loopback", "different title", "multiple destinations"]) {
+  test("a same proxy or selected public HTTP release cannot authorize " + change, async t => {
+    const first = releaseMember(1), next = releaseMember(2);
+    const direct = next.url;
+    if (change.includes("HTTP")) {
+      if (change !== "direct to HTTP") first.url = first.url.replace("https:", "http:");
+      next.url = next.url.replace("https://media", "http://another");
+      if (change === "private HTTP") next.url = next.url.replace("another.invalid", "office.local");
+      if (change === "HTTP to loopback") next.url = next.url.replace("another.invalid", "127.0.0.1");
+      if (change === "unidentified HTTP") { delete next.behaviorHints.filename; next.url = "http://another.invalid/play/abc"; }
+      if (change === "different HTTP release") next.behaviorHints.bingeGroup = "other";
+    } else {
+      if (change !== "new proxy") first.url = proxy(1);
+      next.url = proxy(2);
+      if (change === "new destination") next.url = next.url.replace("cdn.invalid", "other.invalid");
+      if (change === "new password") next.url += "changed";
+      if (change === "changed proxy") next.url = next.url.replace("proxy.invalid", "other.invalid");
+      if (change === "wrong episode") next.url = proxy(3);
+      if (change === "nested proxy") next.url = proxy(2, "stream?d=" + encodeURIComponent(direct));
+      if (change === "action") next.url = proxy(2, "resolve/key/" + next.behaviorHints.filename);
+      if (change === "private") next.url = next.url.replace("cdn.invalid", "127.0.0.1");
+      if (change === "no filename") next.url = proxy(2, "x/abc");
+      if (change === "new peer") next.url = proxy(2, "x/download.torrent");
+      if (change === "extra key") next.url += "&target=https://unrelated.invalid";
+      if (change === "different title") next.url = next.url.replace("Harbour", "Another");
+      if (change === "multiple destinations") next.url += "&d=" + encodeURIComponent(direct);
+    }
+    const f = fixture(id => [addon("a", id.endsWith(":1") ? first : next)]);
+    t.after(() => closeDetail());
+    await watchEpisode(newHost(), 1);
+    const start = episodeFrame(f);
+    start.onPrepareNextEpisode(); await flush();
+    assert.equal(await start.onPreloadNextEpisode(), null);
+    start.onNextEpisode("eof"); await flush();
+    assert.equal(f.played.length, 1);
+  });
+}

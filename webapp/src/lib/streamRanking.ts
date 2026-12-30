@@ -1251,7 +1251,8 @@ export function englishDirectEvidence(stream: Stream, episode: Video, path: stri
 // A store abbreviation, subtitle or optional commentary is not a declaration
 // of the main audio. Use the same evidence for My audio and episode handoffs.
 function withoutSecondaryLanguages(text: string): string {
-  return text.replace(/(?<![a-z0-9])it(?=[ ._-]+web[ ._-]*(?:dl|rip))/g, "")
+  return text.replace(/(?<![a-z0-9])it(?=[ ._-]+web[ ._-]*(?:dl|rip|[hx]26[45]))/g, "")
+    .replace(/(?:\b(?:subs?|subtitles?|captions?)|💬)\s+[a-z]{2,12}(?![a-z0-9])/gu, "")
     .replace(/(?<![a-z0-9])(?:sub(?:s|titles?)?|captions?)\s*[:=][^\r\n]*/g, "")
     .replace(/(?<![a-z0-9])(?:sub(?:bed)?[ ._-]*[a-z]{2,12}|[a-z]{2,12}[ ._-]+(?:subbed|subs?|subtitles?|commentary))(?![a-z0-9])/g, "");
 }
@@ -1279,8 +1280,13 @@ export function episodeFileFacts(stream: Stream, episode: Video, path: string) {
   // UUID components can look like episode labels. A parenthesized absolute number
   // after an explicit season/episode is an annotation, never a second file.
   const coordinates = [text, ...folders].join("\n").replace(/\b[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}\b/g, "")
+    .replace(/\[[a-f0-9]{8}\]/g, "")
+    // Between a chapter number and a title, "-" and "To" need not be
+    // range markers. Leave other chapter numbers and bare ranges visible.
+    .replace(/(s[ ._-]*\d+[ ._-]*e\d+|\b\d{1,3}x\d+)[ ._]*(?:-|to)[ ._]+(?=e(?!\d)|\d{3,4}[pi]|\d\s+\p{L}|\d{3,5}\s+-\s+\p{L})/gu, "$1 ")
     .replace(/(s[ ._-]*\d+[ ._-]*e(?:p(?:isode)?)?[ ._-]*\d+|\b\d{1,3}x\d+)[ \t]*\(e\d+\)/g, "$1");
   if (conflictingEpisode(coordinates, episode)) return null;
+  if (/(?:s[ ._-]*\d+[ ._-]*e\d+|\b\d{1,3}x\d+)[ ._-]+(?:samples?|trailers?|preview|extras?|bonus)(?![a-z0-9])/i.test(text)) return null;
   for (const claim of text.matchAll(/(?<![a-z0-9])(?:season|s)[ ._-]*(\d+)(?![a-z0-9])/g)) {
     if (+claim[1] !== episode.season) return null;
   }
@@ -1288,7 +1294,14 @@ export function episodeFileFacts(stream: Stream, episode: Video, path: string) {
     const audio = withoutSecondaryLanguages(line);
     // A show name can itself include a year or a language.
     const numbered = /(?:s[ ._-]*\d+[ ._-]*e(?:p(?:isode)?)?[ ._-]*\d+|\d{1,3}x\d+| - \d+)(?![a-z0-9])/i.exec(audio);
-    return technicalTags(numbered ? audio.slice(numbered.index + numbered[0].length) : audio);
+    const suffix = numbered ? audio.slice(numbered.index + numbered[0].length) : audio;
+    // Unpunctuated prose may contain "It" or "de". A full language name
+    // still counts unless it belongs to a distinct episode title.
+    if (!/\b(?:audio|lang(?:uage)?|dub(?:bed)?|multi|dual|only|subs?|commentary)\b/.test(suffix)) {
+      if (numbered && /^\s+-\s+\p{L}+(?:\s+\p{L}+){2,}$/u.test(suffix)) return "";
+      if (/^[\p{L}'’]+(?:\s+[\p{L}'’]+){2,}$/u.test(suffix)) return suffix.replace(/\b[a-z]{2}\b/g, "");
+    }
+    return technicalTags(suffix);
   }).join("\n");
   if (bounded(tags, "samples?|trailers?|preview|extras?|bonus|pack|commentary")) return null;
   const languages = new Set(audioLanguageCodes(tags));
