@@ -443,6 +443,12 @@ export function peerEpisodeSource(groups: readonly StreamGroup[], stream: Stream
   } };
 }
 
+// A source badge or a grade before the resolution is outside the technical
+// suffix. Include the verified file even when only the URL supplied its name.
+function episodeGrade(row: Stream, file: string) {
+  return releaseClassScore(row.behaviorHints?.filename ? row : { ...row, behaviorHints: { filename: file } });
+}
+
 /** A measured picture belongs to one installation. The add-on answers for the
  * exact requested episode. Unknown metadata cannot undo that evidence. */
 export function episodeSource(groups: readonly StreamGroup[], stream: Stream, preference: string, from: Video, next: Video,
@@ -463,6 +469,8 @@ export function episodeSource(groups: readonly StreamGroup[], stream: Stream, pr
   if (!minimum) return null;
   const played = physicalKeys(stream, current.route).filter(key => !key.startsWith("torrentio|"));
   const floor = minimum.floor === 1088 ? 1080 : minimum.floor;
+  const namespace = fileNamespace(minimum.release);
+  const grade = namespace && episodeGrade(stream, current.file);
   // A refreshed signature on the old path must also disqualify an opaque
   // replayed listing. Verified query selectors have their own media route.
   const sameMedia = (row: Stream) => minimum.sameMedia(row) || physicalKeys(row).some(key => played.includes(key));
@@ -471,7 +479,6 @@ export function episodeSource(groups: readonly StreamGroup[], stream: Stream, pr
     const group = row.behaviorHints?.bingeGroup ?? "";
     if (typeof group !== "string") return;
     const sameRelease = !!minimum.release && group === minimum.release;
-    const namespace = fileNamespace(minimum.release);
     const perFile = (!group && !minimum.release) || (namespace && fileNamespace(group) === namespace);
     if (!sameRelease && !perFile) return;
     const candidate = episodeMember(row, next, true);
@@ -488,6 +495,7 @@ export function episodeSource(groups: readonly StreamGroup[], stream: Stream, pr
     // installation. A bare URL, episode number or quality alone never suffices.
     if (!sameRelease && (!current.named?.series || !candidate.named || !current.named.cut ||
         current.named.cut !== candidate.named.cut || !current.team || candidate.team !== current.team)) return;
+    if (group !== minimum.release && episodeGrade(row, candidate.file) !== grade) return;
     const matching = language ? candidate.languages.has(language) && !candidate.mixed : !candidate.languages.size;
     const priority = Number(sameRelease) * 32 + Number(action === "retry" && row.url !== stream.url) * 16 +
       Number(matching) * 8 + Number(candidate.service === current.service) * 4 +
@@ -587,10 +595,11 @@ export function coldSource(groups: readonly StreamGroup[], stream: Stream, prefe
     if (minimum.sameMedia(row) || physicalKeys(row).some(key => played.includes(key)) ||
         lines(resolutionOf(row)) < minimum.floor) return false;
     const candidate = directMember(row, next, "incoming", seriesTitle);
+    const sameRelease = row.behaviorHints?.bingeGroup === minimum.release;
     return !!candidate && candidate.provider === current.provider && candidate.series === current.series &&
-      (current.provider !== "usenet" || row.behaviorHints?.bingeGroup === minimum.release) &&
+      (current.provider !== "usenet" || sameRelease) &&
       (!(current.named || candidate.named) || (!!observed && candidate.origin === current.origin)) &&
-      candidate.cut === current.cut && candidate.grade >= current.grade &&
+      candidate.cut === current.cut && (sameRelease ? candidate.grade >= current.grade : candidate.grade === current.grade) &&
       (candidate.audio === "declared" || !!observed);
   } };
 }
