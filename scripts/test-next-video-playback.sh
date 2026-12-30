@@ -1,7 +1,16 @@
 #!/usr/bin/env bash
 # Run from the repository root on a Mac. Point MPV_SUPPORT_ARTIFACTS at the
 # resolved MPVKit directory containing the per-package xcframework directories.
+# Pass --uhd on a VideoToolbox HEVC Mac to exercise the real 8 MiB + 1 MiB window.
 set -euo pipefail
+case "$*" in
+    "") size=640x360; prefix=$((768 * 1024)); codec=(-c:v mpeg4 -threads 3 -q:v 4) ;;
+    --uhd)
+        size=3840x2160; prefix=$((8 << 20))
+        codec=(-c:v hevc_videotoolbox -profile:v main10 -pix_fmt p010le -b:v 26000k
+               -maxrate 30000k -bufsize 25000k -realtime 1) ;;
+    *) echo "Usage: $0 [--uhd]" >&2; exit 2 ;;
+esac
 : "${MPV_SUPPORT_ARTIFACTS:?Set MPV_SUPPORT_ARTIFACTS to the existing MPVKit support artifacts}"
 command -v ffmpeg >/dev/null && command -v ffprobe >/dev/null || { echo "FFmpeg tools required" >&2; exit 2; }
 fixture=${NEXT_VIDEO_FIXTURE_DIR:-app/Tests}
@@ -46,12 +55,12 @@ xcrun swiftc -parse-as-library -strict-concurrency=complete -warnings-as-errors 
     app/SourcesShared/JSProviders/{JSProviderURLPolicy,PinnedHTTPClient,CommunityStreamGateway}.swift \
     "$work/player.o" "${link[@]}" -lbz2 -liconv -lexpat -lresolv -lxml2 -lz -lc++ -o "$work/check"
 
-ffmpeg -nostdin -hide_banner -loglevel error -f lavfi -i testsrc2=size=640x360:rate=24:duration=14 \
+ffmpeg -nostdin -hide_banner -loglevel error -filter_threads 2 -f lavfi -i "testsrc2=size=$size:rate=24:duration=14" \
     -f lavfi -i anullsrc=r=48000:cl=stereo:d=14 -map 0:v:0 -map 1:a:0 -map 1:a:0 \
     -metadata:s:a:0 language=jpn -metadata:s:a:1 language=eng -disposition:a:0 default -disposition:a:1 0 \
-    -c:v mpeg4 -threads 3 -g 24 -q:v 4 -c:a aac -shortest "$work/synthetic.mkv"
+    "${codec[@]}" -g 24 -c:a aac -shortest "$work/synthetic.mkv"
 cd "$work"
 # The read-through assertion must extend past the last cached opening frame.
 ffprobe -v error -select_streams v:0 -show_entries packet=pts_time,pos -of csv=p=0 synthetic.mkv |
-    awk -F, '$2 >= 768*1024 && $1 < 4 { found=1 } END { if (!found) exit 1 }'
-env -i HOME="$work" TMPDIR="$work/" PATH=/usr/bin:/bin NO_PROXY=127.0.0.1 no_proxy=127.0.0.1 ./check
+    awk -F, -v prefix="$prefix" '$2 >= prefix && $1 < 4 { found=1 } END { if (!found) exit 1 }'
+env -i HOME="$work" TMPDIR="$work/" PATH=/usr/bin:/bin NO_PROXY=127.0.0.1 no_proxy=127.0.0.1 ./check "$@"

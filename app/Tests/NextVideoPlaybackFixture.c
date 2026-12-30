@@ -70,7 +70,7 @@ void nvDestroy(NVPlayer *p) {
     free(p);
 }
 
-NVPlayer *nvCreate(bool smallCache) {
+NVPlayer *nvCreate(bool smallCache, bool uhd) {
     NVPlayer *p = calloc(1, sizeof(*p));
     if (!p) return NULL;
     atomic_init(&p->frames, 0);
@@ -82,7 +82,8 @@ NVPlayer *nvCreate(bool smallCache) {
     const char *options[][2] = {
         {"config", "no"}, {"terminal", "no"}, {"load-scripts", "no"}, {"ytdl", "no"},
         {"resume-playback", "no"}, {"audio-file-auto", "no"}, {"sub-auto", "no"},
-        {"idle", "yes"}, {"ao", "null"}, {"vo", "libmpv"}, {"hwdec", "no"}, {"speed", "2"},
+        {"idle", "yes"}, {"ao", "null"}, {"vo", "libmpv"}, {"hwdec", uhd ? "videotoolbox-copy" : "no"},
+        {"speed", uhd ? "1" : "2"},
         {"prefetch-playlist", "no"}, {"network-timeout", "5"}, {"cache", "yes"},
         {"cache-pause-initial", "no"}, {"cache-pause-wait", "1"}, {"demuxer-readahead-secs", "300"},
         {"demuxer-max-bytes", smallCache ? "192KiB" : "512MiB"},

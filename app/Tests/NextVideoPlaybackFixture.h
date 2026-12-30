@@ -9,7 +9,7 @@ typedef struct {
     bool buffering;
 } NVState;
 
-NVPlayer *nvCreate(bool smallCache);
+NVPlayer *nvCreate(bool smallCache, bool uhd);
 void nvDestroy(NVPlayer *player);
 bool nvPoll(NVPlayer *player, NVState *state);
 bool nvStillReading(NVPlayer *player);
