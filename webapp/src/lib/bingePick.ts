@@ -794,7 +794,7 @@ function seriesEdition(row: Stream, episode: Video, file: string, path: string, 
     // when the formatter has omitted the season from this line.
     const prefix = heading ? heading[1] ?? "" : text.split(
       /(?:^|[ ._[(])(?:\d{3,4}[pi]|[48]k|uhd|web(?:[ ._-]?dl|rip)?|blu[ ._-]?ray|hevc|[hx][ .]?26[45])(?![a-z0-9])/i, 1)[0];
-    const claim = seriesPrefix(prefix);
+    const claim = seriesPrefix(prefix.replace(/[ ._-]+season[ ._-]+\p{L}+$/iu, ""));
     if (conflict(claim, series) || conflict(claim, known)) return null;
     const region = edition.exec(claim);
     if (region?.[2] && region[1] === selected?.[1]) {
@@ -804,8 +804,10 @@ function seriesEdition(row: Stream, episode: Video, file: string, path: string, 
       known = claim;
     } else if (!incoming && region?.[3] && region[1] === known) known = claim;
     if ((!heading && !titled) || !claim || (heading && /^[ ._-]*e(?:p(?:isode)?)?[ ._-]*\d/i.test(heading[3]))) continue;
-    if (/^\p{L}/u.test(region?.[1] ?? "") && !/^(?:complete|pack|season|series)$/i.test(claim) &&
-        region?.[1] !== selected?.[1] && !(title && sameSeries(claim, title))) return null;
+    // A numeric show such as 9-1-1 still identifies a series. A lone
+    // production year, size or count carries no title information.
+    if (/^(?:complete|pack|season|series|(?:19|20)\d\d|\d+(?: \d+)? (?:[kmgt]i?b|seeders?|peers?))$/i.test(claim)) continue;
+    if (region?.[1] !== selected?.[1] && !(title && sameSeries(claim, title))) return null;
   }
   return known;
 }

@@ -3820,6 +3820,8 @@ for (const [field,claim,allowed = false] of [
   ["description","Title: Other Show"], ["title","The Office (UK) WEB-DL HEVC"],
   ["watched title","Other Show S01"], ["watched title","The Office UK S01 COMPLETE"],
   ["description","The 100 S01 COMPLETE 2160p"], ["description","Title: The 100"], ["name","Other Show 2 S01 COMPLETE"],
+  ["description","9-1-1 S01 COMPLETE"], ["title","Title: 9-1-1"], ["description","The Office UK (2001) Season One"],
+  ["description","3 Body Problem S01 COMPLETE"], ["description","The Office US (2005) Season One",true],
   ["name","The Office US S01 COMPLETE 2160p",true], ["description","The Office US 2160p",true],
   ["title","The Office (US) 2160p WEB-DL",true], ["description","Title: The Office",true],
   ["name","[RD+] Torrentio 2160p",true], ["description","English Audio • 2160p WEB-DL\n120 seeders • 3 GB",true],
