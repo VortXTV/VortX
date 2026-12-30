@@ -12,10 +12,15 @@ static const NSUInteger VXTrailerOutputSize = 256 * 1024;
 static const NSUInteger VXTrailerWindowOutputSize = 64 * 1024;
 static const NSUInteger VXTrailerAudioOutputSize = 16 * 1024;
 static const NSTimeInterval VXTrailerHeaderDeadline = 15.0;
+static const NSUInteger VXTrailerMaxLeaseRefreshes = 2;
 
 static NSData *VXDataFromDispatchData(dispatch_data_t content);
 static NSString *VXDecodeBase64URL(NSString *encoded);
 static BOOL VXParseExactInteger(NSString *value, NSInteger *result);
+
+static NSString *VXTrailerLeg(NSString *mime) {
+    return [mime isEqualToString:@"audio/mp4"] ? @"audio" : @"video";
+}
 
 static BOOL VXTrailerMediaURL(NSURL *url) {
     NSString *host = url.host.lowercaseString;
@@ -68,6 +73,16 @@ static NSDictionary *VXTrailerMediaIdentity(NSURL *url) {
         identity[item.name] = item.value;
     }
     return identity[@"id"] && identity[@"itag"] && identity[@"clen"] ? identity : nil;
+}
+
+// Each player answer signs its own video id. A refreshed address must be the same encoded
+// track in every other respect, or the bytes after the refusal would not follow on.
+static BOOL VXTrailerSameTrack(NSURL *refused, NSURL *replacement) {
+    NSMutableDictionary *before = [VXTrailerMediaIdentity(refused) mutableCopy];
+    NSMutableDictionary *after = [VXTrailerMediaIdentity(replacement) mutableCopy];
+    [before removeObjectForKey:@"id"];
+    [after removeObjectForKey:@"id"];
+    return before != nil && [before isEqualToDictionary:after];
 }
 
 // Query-window requests normally return 200 without Content-Range. Never truncate a
@@ -316,6 +331,8 @@ typedef BOOL (^VXTrailerOutput)(NSData *data);
 @property(nonatomic, strong, nullable) NSURLSessionDataTask *windowTask;
 @property(nonatomic, strong, nullable) NSURLSession *trackSession;
 @property(nonatomic, strong, nullable) dispatch_semaphore_t pendingSend;
+/// The refusal this connection is held on while the lease looks for a new address, or zero.
+@property(nonatomic, assign) NSInteger refusedStatus;
 @property(nonatomic, assign) uint64_t headerGeneration;
 @end
 
@@ -331,6 +348,11 @@ typedef BOOL (^VXTrailerOutput)(NSData *data);
 @property(nonatomic, strong) NSMutableArray *failureCompletions;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *userAgentsByURL;
 @property(nonatomic, strong) NSMutableSet<NSString *> *unavailableTracks;
+/// Refused address to the one that carries on from it. The player keeps opening the first one.
+@property(nonatomic, strong) NSMutableDictionary<NSString *, NSURL *> *replacements;
+@property(nonatomic, assign) NSUInteger refreshes;
+@property(nonatomic, assign) BOOL refreshing;
+@property(nonatomic, copy) dispatch_block_t cancelRefresh;
 @property(nonatomic, assign) uint64_t readinessGeneration;
 @property(nonatomic, assign) NSUInteger completedReports;
 @property(nonatomic, assign) NSUInteger failureReports;
@@ -340,6 +362,7 @@ typedef BOOL (^VXTrailerOutput)(NSData *data);
 @property(nonatomic) dispatch_queue_t queue;
 @property(nonatomic, strong) NSURLSession *session;
 @property(nonatomic, copy) void (^transferReport)(NSString *summary);
+@property(nonatomic, copy) dispatch_block_t (^refreshHandler)(NSString *refusedURL, VXTrailerRefreshReply reply);
 @property(nonatomic, strong) NSMutableDictionary<NSNumber *, VXTrailerLeaseState *> *leases;
 @property(nonatomic, assign) uint64_t nextConnectionID;
 - (void)stopLeaseOnQueue:(uint64_t)leaseID state:(VXTrailerLeaseState *)lease;
@@ -367,6 +390,7 @@ typedef BOOL (^VXTrailerOutput)(NSData *data);
         _failureCompletions = [NSMutableArray array];
         _userAgentsByURL = [NSMutableDictionary dictionary];
         _unavailableTracks = [NSMutableSet set];
+        _replacements = [NSMutableDictionary dictionary];
     }
     return self;
 }
@@ -410,6 +434,10 @@ typedef BOOL (^VXTrailerOutput)(NSData *data);
     dispatch_async(self.queue, ^{ self.transferReport = report; });
 }
 
+- (void)refreshRefusedURLs:(dispatch_block_t (^)(NSString *refusedURL, VXTrailerRefreshReply reply))refresh {
+    dispatch_async(self.queue, ^{ self.refreshHandler = refresh; });
+}
+
 - (void)reportTransfer:(VXTrailerConnectionState *)state served:(NSUInteger)served
                 status:(NSInteger)status errorCode:(NSInteger)errorCode {
     VXTrailerLeaseState *lease = self.leases[@(state.leaseID)];
@@ -425,7 +453,7 @@ typedef BOOL (^VXTrailerOutput)(NSData *data);
     }
     self.transferReport([NSString stringWithFormat:
         @"proxy %@ leg=%@ served=%lu/%lu total=%lu retries=%lu status=%ld error=%ld",
-        complete ? @"complete" : @"failed", [state.mime isEqualToString:@"audio/mp4"] ? @"audio" : @"video",
+        complete ? @"complete" : @"failed", VXTrailerLeg(state.mime),
         (unsigned long)served, (unsigned long)state.promisedLength, (unsigned long)state.fileLength,
         (unsigned long)state.retries, (long)status, (long)errorCode]);
 }
@@ -568,6 +596,7 @@ typedef BOOL (^VXTrailerOutput)(NSData *data);
 - (void)stopLeaseOnQueue:(uint64_t)leaseID state:(VXTrailerLeaseState *)lease {
     lease.stopping = YES;
     lease.accepting = NO;
+    [self endRefresh:lease cancel:YES];
     // A cancelled readiness wait still owns a Swift continuation. Retire the
     // callback exactly once, after clearing the lease's handler, so cancellation
     // cannot leave `prepare` suspended forever. A ready lease has already
@@ -615,6 +644,11 @@ typedef BOOL (^VXTrailerOutput)(NSData *data);
         nw_listener_set_new_connection_handler(lease.listener, nil);
         nw_listener_cancel(lease.listener);
         lease.listener = nil;
+    }
+    // Only bytes that are already authorized may drain. Nothing new is looked up for them.
+    [self endRefresh:lease cancel:YES];
+    for (VXTrailerConnectionState *state in lease.connections.allValues) {
+        if (state.refusedStatus) [self refuseConnection:state lease:lease status:state.refusedStatus errorCode:0];
     }
     // Accepted connections remain in the lease dictionary and continue to use
     // the serial owner queue. Once the last one closes, retire the old lease.
@@ -807,7 +841,122 @@ typedef BOOL (^VXTrailerOutput)(NSData *data);
     if (lease.connections[@(state.connectionID)] == state) {
         [lease.connections removeObjectForKey:@(state.connectionID)];
     }
+    if (state.refusedStatus) {
+        // A closed player no longer needs the address it was waiting for.
+        state.refusedStatus = 0;
+        if (![self hasRefusedConnections:lease]) [self endRefresh:lease cancel:YES];
+    }
     [self retireDrainedLeaseIfEmpty:lease];
+}
+
+- (BOOL)hasRefusedConnections:(VXTrailerLeaseState *)lease {
+    for (VXTrailerConnectionState *state in lease.connections.allValues) {
+        if (state.refusedStatus) return YES;
+    }
+    return NO;
+}
+
+- (void)endRefresh:(VXTrailerLeaseState *)lease cancel:(BOOL)cancel {
+    dispatch_block_t stop = lease.cancelRefresh;
+    lease.cancelRefresh = nil;
+    lease.refreshing = NO;
+    if (cancel && stop) stop();
+}
+
+- (NSURL *)currentURL:(NSURL *)url lease:(VXTrailerLeaseState *)lease {
+    // A replacement is never an address this lease already gave up, so the chain ends.
+    for (NSURL *next; (next = lease.replacements[url.absoluteString]);) url = next;
+    return url;
+}
+
+// A refused address can belong to a limited player answer. Hold the connection at this byte
+// while one lookup, shared by both legs, asks for a full one. Returns NO when the refusal stands.
+- (BOOL)refreshConnection:(VXTrailerConnectionState *)state
+                     lease:(VXTrailerLeaseState *)lease
+                    status:(NSInteger)status {
+    if ((status != 401 && status != 403 && status != 410) || !self.refreshHandler || !lease.accepting ||
+        !VXTrailerMediaIdentity(state.upstreamURL)) { return NO; }
+    NSURL *current = [self currentURL:state.upstreamURL lease:lease];
+    if (![current isEqual:state.upstreamURL]) {
+        state.refusedStatus = 0;
+        state.upstreamURL = current;
+        state.requestUserAgent = lease.userAgentsByURL[current.absoluteString];
+        [self fetchWindowForConnection:state position:state.rangeStart stop:state.rangeStop sent:state.bytesSent attempt:1];
+        return YES;
+    }
+    if (!lease.refreshing && lease.refreshes >= VXTrailerMaxLeaseRefreshes) { return NO; }
+    state.refusedStatus = status;
+    if (state.connection != NULL) {
+        // Nothing is being written while the connection waits, so only a read notices that the player left.
+        nw_connection_receive(state.connection, 1, 1, ^(__unused dispatch_data_t content,
+            __unused nw_content_context_t context, bool isComplete, nw_error_t error) {
+            if (state.refusedStatus && (isComplete || error != NULL)) { [self cancelConnection:state]; }
+        });
+    }
+    if (lease.refreshing) { return YES; }
+    lease.refreshing = YES;
+    NSUInteger refresh = ++lease.refreshes;
+    CFAbsoluteTime began = CFAbsoluteTimeGetCurrent();
+    NSString *leg = VXTrailerLeg(state.mime);
+    NSUInteger position = state.rangeStart;
+    __weak VXTrailerNetworkOwner *weakSelf = self;
+    lease.cancelRefresh = self.refreshHandler(state.upstreamURL.absoluteString,
+        ^(NSDictionary<NSString *, NSString *> *replacements, NSString *userAgent, NSUInteger responses) {
+            VXTrailerNetworkOwner *owner = weakSelf;
+            if (!owner) { return; }
+            dispatch_async(owner.queue, ^{
+                if (owner.leases[@(lease.leaseID)] != lease || !lease.refreshing || lease.refreshes != refresh) { return; }
+                [owner endRefresh:lease cancel:NO];
+                BOOL found = [owner replaceURLs:replacements userAgent:userAgent lease:lease];
+                if (owner.transferReport) {
+                    owner.transferReport(found ?
+                        [NSString stringWithFormat:@"proxy refreshed leg=%@ at=%lu status=%ld rolls=%lu ms=%.0f", leg,
+                            (unsigned long)position, (long)status, (unsigned long)responses,
+                            (CFAbsoluteTimeGetCurrent() - began) * 1000] :
+                        [NSString stringWithFormat:@"proxy refresh exhausted leg=%@ rolls=%lu", leg, (unsigned long)responses]);
+                }
+                for (VXTrailerConnectionState *waiting in lease.connections.allValues) {
+                    NSInteger refused = waiting.refusedStatus;
+                    if (!refused || (found && [owner refreshConnection:waiting lease:lease status:refused])) { continue; }
+                    [owner refuseConnection:waiting lease:lease status:refused errorCode:0];
+                }
+            });
+        });
+    return YES;
+}
+
+- (BOOL)replaceURLs:(NSDictionary<NSString *, NSString *> *)replacements
+           userAgent:(NSString *)userAgent
+               lease:(VXTrailerLeaseState *)lease {
+    if (!replacements.count || !userAgent.length) { return NO; }
+    NSMutableDictionary<NSString *, NSURL *> *accepted = [NSMutableDictionary dictionary];
+    for (NSString *refused in replacements) {
+        NSURL *replacement = [NSURL URLWithString:replacements[refused]];
+        NSString *address = replacement.absoluteString;
+        if (!VXTrailerSameTrack([NSURL URLWithString:refused], replacement) || [address isEqualToString:refused] ||
+            lease.replacements[address] || [lease.unavailableTracks containsObject:address]) { return NO; }
+        // A lookup can return the sibling leg even when this lease plays only one of them.
+        if (lease.userAgentsByURL[refused]) { accepted[refused] = replacement; }
+    }
+    for (NSString *refused in accepted) {
+        lease.replacements[refused] = accepted[refused];
+        lease.userAgentsByURL[accepted[refused].absoluteString] = userAgent;
+    }
+    return accepted.count > 0;
+}
+
+- (void)refuseConnection:(VXTrailerConnectionState *)state
+                    lease:(VXTrailerLeaseState *)lease
+                   status:(NSInteger)status
+                errorCode:(NSInteger)errorCode {
+    // libmpv may reopen after an early EOF. A refused URL stays terminal
+    // across those loopback connections for this exact playback lease.
+    if ((status >= 300 && status < 400) || status == 401 || status == 403 ||
+        status == 407 || status == 410 || status == 429 || status == 451) {
+        if (state.upstreamURL) [lease.unavailableTracks addObject:state.upstreamURL.absoluteString];
+    }
+    [self reportTransfer:state served:state.bytesSent status:status errorCode:errorCode];
+    [self cancelConnection:state];
 }
 
 - (void)serveHeader:(NSData *)header connection:(VXTrailerConnectionState *)state {
@@ -848,6 +997,7 @@ typedef BOOL (^VXTrailerOutput)(NSData *data);
         return;
     }
     VXTrailerLeaseState *lease = self.leases[@(state.leaseID)];
+    upstream = [self currentURL:upstream lease:lease];
     NSString *requestUserAgent = lease.userAgentsByURL[upstream.absoluteString];
     if (requestUserAgent.length == 0 || [lease.unavailableTracks containsObject:upstream.absoluteString]) {
         // Only resolver-registered exact upstream identities may be fetched;
@@ -1119,12 +1269,7 @@ typedef BOOL (^VXTrailerOutput)(NSData *data);
     NSUInteger stop = state.rangeStop;
     NSUInteger sent = state.bytesSent;
     if (!data) {
-        // libmpv may reopen after an early EOF. A refused URL stays terminal
-        // across those loopback connections for this exact playback lease.
-        if ((status >= 300 && status < 400) || status == 401 || status == 403 ||
-            status == 407 || status == 410 || status == 429 || status == 451) {
-            if (state.upstreamURL) [lease.unavailableTracks addObject:state.upstreamURL.absoluteString];
-        }
+        if ([self refreshConnection:state lease:lease status:status]) { return; }
         if (retryable && attempt < VXTrailerMaxWindowAttempts) {
             state.retries++;
             // A connection that cannot deliver a MiB before the deadline may still sustain
@@ -1138,8 +1283,7 @@ typedef BOOL (^VXTrailerOutput)(NSData *data);
                 [self fetchWindowForConnection:state position:position stop:stop sent:sent attempt:attempt + 1];
             });
         } else {
-            [self reportTransfer:state served:sent status:status errorCode:errorCode];
-            [self cancelConnection:state];
+            [self refuseConnection:state lease:lease status:status errorCode:errorCode];
         }
         return;
     }
