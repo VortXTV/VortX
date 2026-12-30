@@ -736,6 +736,72 @@ struct RootView: View {
     }
 }
 
+/// A quiet Home row. Sign-in starts only on Select, using the existing same-account QR flow.
+private struct TVSyncSignInNotice: View {
+    @EnvironmentObject private var sync: VortXSyncManager
+    @EnvironmentObject private var profiles: ProfileStore
+    @EnvironmentObject private var presenter: PlayerPresenter
+    @ObservedObject private var playback = FullscreenPlaybackGate.shared
+    @Binding var showQR: Bool
+    @State private var presentedFor: PlaybackMutationTarget?
+
+    private var eligibleViewer: PlaybackMutationTarget? {
+        guard sync.accountSignInAgainRequired, presenter.request == nil, !playback.playerActive,
+              !profiles.needsPicker, profiles.pickerPresentation().pinChallenge == nil,
+              profiles.nativeProfileError == nil else { return nil }
+        let core = CoreBridge.shared
+        let target = core.captureNativePlaybackTarget()
+        guard case .native(let binding?) = target, case .account(let id) = binding.credential.scope,
+              id.uuidString.lowercased() == sync.account?.id,
+              core.isUnrestrictedActiveAdult(target) else { return nil }
+        return target
+    }
+
+    private var noOtherPresentation: Bool {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        guard let root = scenes.first(where: { $0.activationState == .foregroundActive })?.keyWindow?.rootViewController
+        else { return false }
+        return root.presentedViewController == nil && !root.isBeingDismissed
+    }
+
+    var body: some View {
+        let viewer = eligibleViewer
+        VStack(spacing: 0) {
+            if let presentedFor, presentedFor == viewer, !showQR, noOtherPresentation {
+                HStack(spacing: Theme.Space.md) {
+                    Label("This TV isn’t saving changes to your account.", systemImage: "exclamationmark.icloud.fill")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Button("Sign in again") {
+                        guard eligibleViewer == presentedFor, noOtherPresentation else { return }
+                        showQR = true
+                    }
+                    Button("Not now") { self.presentedFor = nil }
+                }
+                .padding(Theme.Space.md)
+                .vortxGlassStrip(edge: .top)
+            }
+        }
+        .task(id: viewer) {
+            if presentedFor != viewer { presentedFor = nil; showQR = false }
+            guard let viewer, presentedFor == nil else { return }
+            // Let a picker or another launch presentation finish dismissing first.
+            do { try await Task.sleep(for: .milliseconds(450)) } catch { return }
+            guard !Task.isCancelled, eligibleViewer == viewer, noOtherPresentation,
+                  sync.claimSyncSignInNotice() else { return }
+            presentedFor = viewer
+        }
+        .sheet(isPresented: $showQR, onDismiss: { presentedFor = nil }) {
+            if let presentedFor, presentedFor == eligibleViewer {
+                VStack(spacing: Theme.Space.lg) {
+                    VortXAccountJoinerView(onSignedIn: { showQR = false })
+                    Button("Cancel") { showQR = false }
+                }
+                .vortxDialogSurface()
+            }
+        }
+    }
+}
+
 /// The app shell: Home · Discover · Library · Add-ons · Search · Settings.
 ///
 /// Uses the native tvOS `TabView` so the top tab bar gets correct focus behaviour for free: tabs switch
@@ -756,12 +822,21 @@ struct RootTabView: View {
     @EnvironmentObject private var presenter: PlayerPresenter
     /// Phase-0 seeding nag (com.vortx move): armed once per launch by MoveSeeding.armLaunchNag.
     @State private var showSeedingNag = false
+    @State private var showReconnectQR = false
+    @State private var homeTrailerMoving = false
+    @State private var homeTrailerExpanded = false
     @State private var selection = 0
     @StateObject private var navigation = TVTabNavigation()
     @Environment(\.tvShellCovered) private var shellCovered
     @State private var homePartyActivation = UUID()
     @ObservedObject private var partyLobby = WatchPartyLobby.shared
     private var showsPartyTab: Bool { launchReady && partyLobby.eligible }
+    private var canOfferSyncSignIn: Bool {
+        launchReady && presenter.request == nil && scenePhase == .active && selection == 0
+            && !navigation.homeHasDestination && !navigation.hasDestination(tab: 0)
+            && !shellCovered && updates.prompt == nil && !showSeedingNag
+            && !homeTrailerMoving && !homeTrailerExpanded
+    }
 
     // Per-tab identity token. Each tab owns its own NavigationStack whose pushed pages persist
     // while the tab stays alive (tvOS keeps tabs mounted). Bumping the token of the tab you LEAVE
@@ -847,6 +922,8 @@ struct RootTabView: View {
     private var browsingTabs: some View {
         TabView(selection: selectionBinding) {
             HomeView(isActive: selection == 0).id(resetTokens[0])
+                .onPreferenceChange(TrailerBackdropMovingKey.self) { [binding = $homeTrailerMoving] in binding.wrappedValue = $0 }
+                .onPreferenceChange(TrailerExpandedKey.self) { [binding = $homeTrailerExpanded] in binding.wrappedValue = $0 }
                 .environment(\.tvHomePartyActivation, launchReady && presenter.request == nil ? $homePartyActivation : nil)
                 .environment(\.engineObservationActive, engineVisible(0))
                 .tabItem { Label("Home", systemImage: "house.fill") }.tag(0)
@@ -905,12 +982,15 @@ struct RootTabView: View {
                 .padding(.horizontal, simpleViewOptions.tvHorizontalInset)
                 .padding(.vertical, simpleViewOptions.tvVerticalInset)
                 .environment(\.tvTabNavigation, navigation)
-                .environment(\.tvShellCovered, shellCovered || updates.prompt != nil || showSeedingNag)
-                .disablePosterTrailers(updates.prompt != nil || showSeedingNag)
-                .trailerAutoplayCovered(updates.prompt != nil || showSeedingNag)
+                .environment(\.tvShellCovered, shellCovered || updates.prompt != nil || showSeedingNag || showReconnectQR)
+                .disablePosterTrailers(updates.prompt != nil || showSeedingNag || showReconnectQR)
+                .trailerAutoplayCovered(updates.prompt != nil || showSeedingNag || showReconnectQR)
             offlineBanner
             if launchReady, presenter.request == nil {
                 VStack(spacing: 0) {
+                    if canOfferSyncSignIn {
+                        TVSyncSignInNotice(showQR: $showReconnectQR)
+                    }
                     NativeWatchedMigrationNotice()
                     // The room tab reviews invites itself. Other tabs retain one invisible presenter.
                     if selection != 7 {
@@ -941,7 +1021,7 @@ struct RootTabView: View {
         .onExitCommand(perform: navigation.exitAction(
             tab: selection,
             available: launchReady && !shellCovered && presenter.request == nil
-                && updates.prompt == nil && !showSeedingNag && scenePhase == .active,
+                && updates.prompt == nil && !showSeedingNag && !showReconnectQR && scenePhase == .active,
             returnHome: { selection = 0 }
         ))
         // Automatic update popup on the shell (never over the player, which replaces this view). Appears once
@@ -976,6 +1056,9 @@ struct RootTabView: View {
             let name = Self.tabName(selection)
             VXProbeState.shared.setRoute(name)
             VXProbe.event("nav", "tab \(name)")
+        }
+        .onChange(of: canOfferSyncSignIn) { _, available in
+            if !available { showReconnectQR = false }
         }
         .onChange(of: launchReady) { _, _ in presentUpdateIfReady() }
         .onChange(of: showsPartyTab) { _, visible in
@@ -1061,7 +1144,8 @@ struct RootTabView: View {
     /// playing (the player covers the shell); MoveSeeding gates once-per-launch + needs-seeding.
     private func armSeedingNag() async {
         await MoveSeeding.armLaunchNag {
-            guard presenter.request == nil, updates.prompt == nil else { return false }
+            guard presenter.request == nil, updates.prompt == nil, !showReconnectQR,
+                  !VortXSyncManager.shared.accountSignInAgainRequired else { return false }
             showSeedingNag = true
             return true
         }
@@ -1069,7 +1153,7 @@ struct RootTabView: View {
 
     /// Present only after the real Home shell is visible, never behind the splash, picker, or player.
     private func presentUpdateIfReady(force: Bool = false) {
-        guard launchReady, selection == 0, !showSeedingNag else { return }
+        guard launchReady, selection == 0, !showSeedingNag, !showReconnectQR else { return }
         updates.presentAvailableIfNeeded(force: force)
     }
 

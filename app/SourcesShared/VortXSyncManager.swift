@@ -136,10 +136,24 @@ final class VortXSyncManager: ObservableObject {
     @Published private(set) var nativePlaylistCloudReceiptRevision: UInt64 = 0
     private var nativePlaylistReceiptLedger = NativePlaylistCloudReceiptLedger()
 
+    var syncWarningMessage: String? {
+        guard isSignedIn else { return nil }
+        if accountSignInAgainRequired { return "Sign in again to sync. Your changes are saved on this device." }
+        return backupUploadFailure?.message
+    }
+
+    /// A remounted TV shell must not repeat a reminder that was already shown this launch.
+    private var didPresentSyncSignInNotice = false
+    func claimSyncSignInNotice() -> Bool {
+        guard !didPresentSyncSignInNotice, accountSignInAgainRequired else { return false }
+        didPresentSyncSignInNotice = true
+        return true
+    }
+
     /// Transport success does not mean every locally retained preference has converged.
     var pendingSettingsMessage: String? {
         guard isSignedIn else { return nil }
-        if let backupUploadFailure { return backupUploadFailure.message }
+        if let syncWarningMessage { return syncWarningMessage }
         return !nativeUnsupportedSettings.isEmpty || !dirtySettings.isEmpty || nativePreferenceIntentStatus != "idle"
             ? "Some changes still need to sync." : nil
     }
@@ -175,7 +189,7 @@ final class VortXSyncManager: ObservableObject {
         accountReconnectFailureCapture == capture && isCurrent(capture)
     }
 
-    /// Expired sessions can still read during the server's grace period. Only uploads pause.
+    /// A rejected upload does not establish whether the same session can still read.
     var backupUploadReconnectRequired: Bool {
         isSignedIn && backupUploadReconnectRequired(for: credentialAuthority.capture())
     }
@@ -2397,10 +2411,30 @@ final class VortXSyncManager: ObservableObject {
     /// account exactly like versionKey(for:) so an account switch shows that account's own stamp. Under the
     /// `vortx.sync.` prefix so SettingsBackup.deviceLocalKeyPrefixes keeps it out of every synced blob.
     private func lastSyncKey(for accountId: String?) -> String { "vortx.sync.lastSuccessAt." + (accountId ?? "") }
+    /// A PUT 401 is authoritative only for that exact sign-in. Keep one device-local digest
+    /// across launches, outside SettingsBackup. No bearer, account ID or clock enters the key.
+    private struct UploadRejection {
+        private static let key = "vortx.sync.rejectedUpload"
+        private let digest: Data
+
+        init(accountID: String, token: String) {
+            digest = Data(SHA256.hash(data: Data((accountID + "\0" + token).utf8)))
+        }
+
+        @MainActor var isStored: Bool { UserDefaults.standard.data(forKey: Self.key) == digest }
+        @MainActor func store() { UserDefaults.standard.set(digest, forKey: Self.key) }
+    }
+
     /// Re-seed the published `lastSyncAt` from the persisted per-account stamp (sign-in / Keychain restore).
     private func reloadLastSyncStamp() {
         backupUploadFailure = nil // A transport issue belongs to the previous session, not another account.
         backupUploadReconnectFailureCapture = nil
+        let capture = credentialAuthority.capture()
+        if isSignedIn, isCurrent(capture), let account, let token, !token.isEmpty,
+           UploadRejection(accountID: account.id, token: token).isStored {
+            backupUploadReconnectFailureCapture = capture
+            backupUploadFailure = .authorization
+        }
         let t = UserDefaults.standard.double(forKey: lastSyncKey(for: account?.id))
         lastSyncAt = t > 0 ? Date(timeIntervalSince1970: t) : nil
     }
@@ -2869,7 +2903,8 @@ final class VortXSyncManager: ObservableObject {
     private func conditionalReceiveVersion(_ capture: CredentialScopeRegistry.Capture) -> Int? {
         guard let receipt = nativeReceiveReceipt, receipt.capture == capture, isCurrent(capture),
               receipt.key == dataKey, receipt.version == lastSyncedVersion,
-              hasAppliedAccountDoc, !hasPendingPush, !hasPendingAccountDocApply(for: capture),
+              hasAppliedAccountDoc, !hasPendingPush || backupUploadReconnectRequired(for: capture),
+              !hasPendingAccountDocApply(for: capture),
               CoreBridge.shared.nativePlaybackTargetIsCurrent(receipt.target),
               CoreBridge.shared.hasCertifiedNativeSession(capture: capture, profileID: ProfileStore.shared.activeID)
         else { nativeReceiveReceipt = nil; return nil }
@@ -2878,7 +2913,8 @@ final class VortXSyncManager: ObservableObject {
 
     private func rememberCompletedNativeReceive(version: Int, capture: CredentialScopeRegistry.Capture,
                                                 target: PlaybackMutationTarget?) {
-        guard isCurrent(capture), !Task.isCancelled, let key = dataKey, !hasPendingPush,
+        guard isCurrent(capture), !Task.isCancelled, let key = dataKey,
+              !hasPendingPush || backupUploadReconnectRequired(for: capture),
               let target, CoreBridge.shared.nativePlaybackTargetIsCurrent(target),
               !hasPendingAccountDocApply(for: capture),
               CoreBridge.shared.hasCertifiedNativeSession(capture: capture, profileID: ProfileStore.shared.activeID)
@@ -5110,8 +5146,12 @@ final class VortXSyncManager: ObservableObject {
         }
         guard code == 200 else {
             if code == 401 {
-                guard token == sentToken else { return .error }
+                guard let sentToken, !sentToken.isEmpty, token?.utf8.elementsEqual(sentToken.utf8) == true,
+                      !capturedAccountID.isEmpty, account?.id == capturedAccountID else { return .error }
                 backupUploadReconnectFailureCapture = capture
+                withRemoteApplySuppressed {
+                    UploadRejection(accountID: capturedAccountID, token: sentToken).store()
+                }
             }
             let failure = SyncBackupUploadFailure.classify(status: code, serverCode: json?["error"] as? String)
             backupUploadFailure = failure
@@ -6142,7 +6182,11 @@ final class VortXSyncManager: ObservableObject {
         let pendingBeforeReceive = hasPendingAccountDocApply(for: capture)
         let mustRestore = !hasAppliedAccountDoc || hasPendingAccountDocApply(for: capture)
         let effectiveForce = force || mustRestore
-        if !effectiveForce, hasPendingPush { outcome = .pending; return false }
+        // A paused writer cannot drain the queue. Keep its durable intent and per-key dirty
+        // stamps while accepting peer changes through the normal owner-fenced receive.
+        if !effectiveForce, hasPendingPush, !backupUploadReconnectRequired(for: capture) {
+            outcome = .pending; return false
+        }
         var conditionalVersion: Int? = nil
         if effectiveForce { nativeReceiveReceipt = nil }
         conditionalVersion = routineReceive && !effectiveForce ? conditionalReceiveVersion(capture) : nil

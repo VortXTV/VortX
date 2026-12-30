@@ -59,6 +59,7 @@ if (process.argv[2] === '--extract') {
   }
   selected.push(block(source, '    private enum VersionedPull '),
     block(source, '    private enum PushOutcome '));
+  if (source.includes('    private struct UploadRejection {')) selected.push(block(source, '    private struct UploadRejection {'));
   const observation = xperienceInputs.observationProperty(source);
   if (observation) selected.push(observation);
   const usesWebsiteAdoption = selected.some(value => value.includes('authorizedWebsiteAccountAdoption('));

@@ -33,9 +33,20 @@ function extractMethod(marker) {
   return manager.slice(start, end + 6);
 }
 const readVerdict = extractMethod('    private enum VersionedPull {');
+const access = ['    private func backupUploadReconnectRequired(for capture:',
+  '    private struct UploadRejection {', '    private func reloadLastSyncStamp(',
+  '    var accountReconnectRequired: Bool {', '    var backupUploadReconnectRequired: Bool {',
+  '    var pendingSettingsMessage: String? {', '    var syncWarningMessage: String? {',
+  '    func claimSyncSignInNotice()'].map(extractMethod);
+access.push(manager.split('\n').find(line => line.includes('private var didPresentSyncSignInNotice = false')));
+access.push(manager.split('\n').find(line => line.includes('var accountSignInAgainRequired: Bool')));
+const uploadStart = manager.indexOf('    func syncUp(afterUserChoseThisDevice:');
+const merge = manager.indexOf('        guard let initial = await mergeLocalIntoDoc(', uploadStart);
+assert(uploadStart >= 0 && merge > uploadStart, 'exact upload admission through the first merge');
+access.push(manager.slice(uploadStart, merge) + '        mergeCount += 1\n        _ = orderIntent\n        return await send() == "accepted"\n    }');
 const observation = xperienceInputs.observationProperty(manager);
 const observationSources = xperienceInputs.observationInputs(readFileSync(xperienceInputs.observationInputList, 'utf8'));
-writeFileSync(source, template.replace('    /* PRODUCTION_UPLOAD */', observation + '\n' + verdict + '\n' + manager.slice(start, end + 6)
+writeFileSync(source, template.replace('    /* PRODUCTION_UPLOAD */', access.join('\n') + '\n' + observation + '\n' + verdict + '\n' + manager.slice(start, end + 6)
   + '\n' + readVerdict + '\n' + manager.slice(readStart, readEnd + 6)
   + '\n' + extractMethod('    private func openSyncDocument(')
   + '\n' + extractMethod(manager.includes('    nonisolated private static func decodeDecryptedSyncDocument(')

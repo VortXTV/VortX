@@ -1,5 +1,15 @@
 import Foundation
 import CoreFoundation
+import CryptoKit
+
+@MainActor private final class UserDefaults {
+    static let standard = UserDefaults()
+    var values: [String: Data] = [:]
+    func data(forKey key: String) -> Data? { values[key] }
+    func double(forKey key: String) -> Double { 0 }
+    func set(_ data: Data, forKey key: String) { values[key] = data }
+}
+
 
 private enum CredentialScopeRegistry {
     struct Capture: Equatable { let generation: Int }
@@ -12,7 +22,42 @@ private enum CredentialScopeRegistry {
     static var messages: [String] = []
     static func log(_ category: String, _ message: String) { messages.append(message) }
 }
+private enum VortxNativeSyncExportPolicy {
+    static func permitsStateOnlyExport(hasDirtySettings: Bool, hasLegacyAddonOrderIntent: Bool,
+                                       overridingLegacySource: Bool) -> Bool { true }
+}
 @MainActor private final class UploadHarness {
+    var isSignedIn = true
+    var mergeCount = 0
+    var lastSyncAt: Date?
+    func lastSyncKey(for accountID: String?) -> String { "fixture.lastSync" }
+    func reload() { reloadLastSyncStamp() }
+    func withRemoteApplySuppressed(_ body: () -> Void) { body() }
+    var hasAppliedAccountDoc = true
+    var activeSyncUp: (id: UUID, capture: CredentialScopeRegistry.Capture)?
+    var activeSyncDown: (id: UUID, capture: CredentialScopeRegistry.Capture)?
+    let nativeUnsupportedSettings: [String] = []
+    let dirtySettings: [String: Double] = [:]
+    let nativePreferenceIntentStatus = "idle"
+    var pendingAddonOrderIntent: Int?
+    func requestSyncSoon() {}
+    func nativeMutationDidCommit(credentialCapture: CredentialScopeRegistry.Capture) {}
+    func ensureNativeCheckpoint(credentialCapture: CredentialScopeRegistry.Capture) async -> Bool { true }
+    func settleNativeProviderJournal(capture: CredentialScopeRegistry.Capture) async -> Bool { true }
+    func restoreAccountDocIfNeeded(credentialCapture: CredentialScopeRegistry.Capture) async -> Bool { false }
+    func finishSyncUp(_ id: UUID) { activeSyncUp = nil }
+    func nativeGlobalEdits() throws -> [Int] { [] }
+
+    func syntheticToken(expires: Int64, id: String? = nil, malformed: Bool = false) -> String {
+        func segment(_ data: Data) -> String {
+            data.base64EncodedString().replacingOccurrences(of: "+", with: "-")
+                .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+        }
+        let accountID = id ?? account!.id
+        let claims = #"{"a":"\#(accountID)","v":1,"exp":\#(expires)}"#
+        return segment(Data(claims.utf8)) + "." + segment(Data(repeating: 7, count: malformed ? 31 : 32))
+    }
+
     // These existing fixtures do not run a concurrent account-file restore.
     var accountFileRestoreBusy = false
     struct Account { let id: String }
@@ -62,9 +107,6 @@ private enum CredentialScopeRegistry {
     static func sawDocV2(_ accountID: String) -> Bool { versionBoundAccounts.contains(accountID) }
     static func markSawDocV2(_ accountID: String) { versionBoundAccounts.insert(accountID) }
     func accountReconnectRequired(for capture: CredentialScopeRegistry.Capture) -> Bool { accountReconnectFailureCapture == capture }
-    func backupUploadReconnectRequired(for capture: CredentialScopeRegistry.Capture) -> Bool {
-        backupUploadReconnectFailureCapture == capture && isCurrent(capture)
-    }
     func clearAccountReconnectFailure(for capture: CredentialScopeRegistry.Capture) {
         if accountReconnectFailureCapture == capture { accountReconnectFailureCapture = nil }
     }
@@ -155,17 +197,81 @@ private enum CredentialScopeRegistry {
         expect(!(accepted.sentBodies[0]["document"] as! String).hasPrefix(VortXSyncCrypto.docV2Prefix),
                "existing legacy rollout remains off for an unrelated account")
 
+        let now = Int64(Date().timeIntervalSince1970 * 1_000)
+        let refusedSession = UploadHarness()
+        refusedSession.account = .init(id: UUID().uuidString.lowercased())
+        refusedSession.token = refusedSession.syntheticToken(expires: now - 86_400_000)
+        refusedSession.reply = (401, nil)
+        let refused = await refusedSession.syncUp()
+        expect(!refused && refusedSession.mergeCount == 1 && refusedSession.sentBodies.count == 1,
+               "even an apparently expired token reaches the service before rejection")
+        let pausedUpload = await refusedSession.syncUp()
+        expect(!pausedUpload && refusedSession.mergeCount == 1 && refusedSession.sentBodies.count == 1,
+               "the rejected session stops before preparing the next upload")
+        let reopened = UploadHarness()
+        reopened.account = refusedSession.account
+        reopened.token = refusedSession.token
+        reopened.reload()
+        let retried = await reopened.syncUp()
+        _ = await reopened.send()
+        expect(!retried && reopened.mergeCount == 0 && reopened.sentBodies.isEmpty && reopened.backupUploadReconnectRequired,
+               "restoring the exact rejected session skips both the expensive merge and a direct write")
+        expect(reopened.accountSignInAgainRequired && reopened.backupUploadFailure == .authorization
+               && reopened.accountReconnectFailureCapture == nil, "the reopened rejection still allows a receive")
+        expect(UserDefaults.standard.values.count == 1 && UserDefaults.standard.values.values.allSatisfy { $0.count == 32 && $0 != Data(refusedSession.token!.utf8) },
+               "only a digest can be stored in the device-local upload receipt")
+        let anotherAccount = UploadHarness()
+        anotherAccount.token = refusedSession.token
+        anotherAccount.reload()
+        expect(!anotherAccount.accountSignInAgainRequired, "a receipt cannot cross account scopes")
+        let forbidden = UploadHarness()
+        forbidden.reply = (403, nil)
+        _ = await forbidden.syncUp()
+        forbidden.reload()
+        expect(!forbidden.accountSignInAgainRequired, "a 403 does not create a rejected-session receipt")
+        let healthy = UploadHarness()
+        expect(!healthy.claimSyncSignInNotice(), "a healthy session cannot consume the launch notice")
+        healthy.account = refusedSession.account
+        healthy.reply = (200, ["accepted": true])
+        for token in [healthy.syntheticToken(expires: now + 86_400_000),
+                      healthy.syntheticToken(expires: now - 86_400_000, malformed: true),
+                      healthy.syntheticToken(expires: now - 86_400_000, id: UUID().uuidString.lowercased()),
+                      "opaque-compatibility-session"] {
+            healthy.token = token
+            healthy.reload()
+            let result = await healthy.syncUp()
+            expect(result && !healthy.accountSignInAgainRequired, "the service decides on a valid or unrecognized session")
+        }
+        healthy.hasAppliedAccountDoc = false
+        let beforeRestore = await healthy.syncUp()
+        expect(!beforeRestore && healthy.mergeCount == 4, "upload still requires a completed initial restore")
         let grace = UploadHarness()
         grace.reply = (401, nil)
         let deniedByGrace = await grace.send()
         expect(deniedByGrace == "error" && grace.backupUploadReconnectFailureCapture == grace.credentialAuthority.capture()
                && grace.accountReconnectFailureCapture == nil, "write-only authorization loss keeps the account readable")
+        expect(grace.accountSignInAgainRequired && grace.pendingSettingsMessage?.contains("Sign in again") == true,
+               "a rejected writer publishes the reconnect action in Settings")
+        expect(grace.claimSyncSignInNotice() && !grace.claimSyncSignInNotice(), "a rejected upload offers one notice per launch")
         let paused = await grace.send()
         expect(paused == "error" && grace.sentBodies.count == 1, "paused uploads do not contact the server again")
         grace.supplyBackup(Data("{}".utf8))
         let stillReadable = await grace.pullDocument()
         expect(stillReadable != nil && grace.backupUploadReconnectFailureCapture != nil,
                "an authenticated grace read stays available and does not clear the write restriction")
+        grace.credentialAuthority.generation += 1
+        grace.token = "replacement-bearer"
+        grace.reload()
+        grace.reply = (200, ["accepted": true])
+        let resumed = await grace.syncUp()
+        expect(resumed && grace.mergeCount == 1 && grace.sentBodies.count == 2 && !grace.accountSignInAgainRequired,
+               "same-account sign-in admits the next queued upload under the replacement capture")
+        let rotated = UploadHarness()
+        rotated.reply = (401, nil)
+        rotated.token = "fixture-\u{00e9}"
+        rotated.whileSending = { rotated.token = "fixture-e\u{0301}" }
+        _ = await rotated.send()
+        expect(!rotated.accountSignInAgainRequired, "a 401 matches bearer bytes, not equivalent Unicode text")
         let renewed = UploadHarness()
         renewed.reply = (401, nil)
         renewed.whileSending = { renewed.token = "replacement-bearer" }

@@ -32,6 +32,7 @@ const methods = ['    private func mergedNativeProviderState(', '    private fun
   '    private func persistMergedNativeProviders(', '    private func acknowledgeNativeProviders(', '    func nativeMutationDidCommit('].map(method).join('\n')
   + '\n' + current.split('\n').find(line => line.includes('private enum PushOutcome'))
   + '\n' + block(current, '    private static func sawDocV2(', '\n    }')
+  + '\n' + block(current, '    private struct UploadRejection {', '\n    }')
   + '\n' + block(current, '    private func pushSyncDocAt(', '\n    }');
 const projection = ['            doc["nativeProviderCredentials"] =', '            doc["apiKeys"] = try mirrorNativeProviderKeys']
   .map(prefix => { const line = current.split('\n').find(line => line.startsWith(prefix)); assert(line); return line; }).join('\n');

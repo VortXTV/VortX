@@ -103,7 +103,7 @@ function extract(root,directory,f1Baseline=false){
  const pushEnd='\n    private struct DerivedSyncDoc {';
  assert.equal(read(M).split(pushEnd).length,2,'ambiguous sender end declaration');
  const actual=managerBlock+['    private func hasPendingDebridApply(', '    private func hasPendingProviderApply(', '    private func hasPendingAccountDocApply('].map(a=>select(M,a)).join('')+select(M,'    private enum VersionedPull {')+select(M,'    private struct NativeReceiveReceipt {')+
-  select(M,'    private func conditionalReceiveVersion(')+select(M,'    private func rememberCompletedNativeReceive(')+select(M,'    private enum PushOutcome {')+select(M,'    private func pushSyncDocAt(','\n    private struct DerivedSyncDoc {')+
+  select(M,'    private func conditionalReceiveVersion(')+select(M,'    private func rememberCompletedNativeReceive(')+select(M,'    private struct UploadRejection {')+select(M,'    private enum PushOutcome {')+select(M,'    private func pushSyncDocAt(','\n    private struct DerivedSyncDoc {')+
   ['    private struct PendingDebridApply:','    private enum ProviderApplyService:','    private enum ProviderApplyValue:','    private struct PendingProviderApply:'].map(a=>select(M,a)).join('')+sync;
  assert.equal(seam.split('// @@ACTUAL_LOCAL_ADOPTION_MANAGER@@').length,2);
  seam=seam.replace('// @@ACTUAL_LOCAL_ADOPTION_MANAGER@@',actual);

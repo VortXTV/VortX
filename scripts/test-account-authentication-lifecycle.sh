@@ -13,6 +13,8 @@ paths={
     'touch':'app/SourcesiOS/iOSSignInView.swift',
     'manager':'app/SourcesShared/VortXSyncManager.swift',
     'tvroot':'app/SourcesTV/RootTabView.swift',
+    'tvsettings':'app/SourcesTV/SettingsView.swift',
+    'touchsettings':'app/SourcesiOS/iOSSettingsView.swift',
     'touchroot':'app/SourcesiOS/iOSRootView.swift',
 }
 sources={key:(root/path).read_text() for key,path in paths.items()}
@@ -96,6 +98,29 @@ assert 'sync.backupUploadReconnectRequired' in settings
 assert 'resolveConflict(decision) { await sync.useAccountData()' in settings
 assert 'Button("Not now", role: .cancel) { cancelConflict(decision) }' in settings
 assert 'Button("Review sync conflict") { reviewConflict(decision) }' in settings
+# A warning must pre-empt a historic success, and only a deliberate action opens pairing.
+for key in ['tvsettings','touchsettings']:
+    status=method(key,'    @ViewBuilder private var backupStatus: some View {')
+    assert status.index('if let warning = vortxSync.syncWarningMessage') < status.index('vortxSync.hasCompletedFirstSync')
+    assert 'SyncSettingsView()' in status and 'Sign in again' in status
+    assert sources[key].count('vortxSync.syncWarningMessage') == 2
+shell=method('tvroot','    private var canOfferSyncSignIn: Bool {')
+for gate in ['launchReady','presenter.request == nil','scenePhase == .active','selection == 0',
+             '!navigation.homeHasDestination','!navigation.hasDestination(tab: 0)','!shellCovered','updates.prompt == nil',
+             '!showSeedingNag','!homeTrailerMoving','!homeTrailerExpanded']:
+    assert gate in shell, gate
+root=sources['tvroot']
+notice=root[root.index('private struct TVSyncSignInNotice: View {'):root.index('struct RootTabView: View {')]
+assert 'if canOfferSyncSignIn {' in root and 'TVSyncSignInNotice(showQR: $showReconnectQR)' in root
+for gate in ['!playback.playerActive','!profiles.needsPicker','profiles.pickerPresentation().pinChallenge == nil',
+             'profiles.nativeProfileError == nil','core.isUnrestrictedActiveAdult(target)','root.presentedViewController == nil',
+             'eligibleViewer == viewer, noOtherPresentation','sync.claimSyncSignInNotice()','eligibleViewer == presentedFor, noOtherPresentation']:
+    assert gate in notice, gate
+for forbidden in ['.username','.email','DiagnosticsLog','VXProbe','sync.token','profiles.active?.name','\\(']:
+    assert forbidden not in notice, forbidden
+assert notice.count('showQR = true') == 1 and notice.index('Button("Sign in again")') < notice.index('showQR = true')
+assert 'Button("Not now")' in notice and 'VortXAccountJoinerView(onSignedIn:' in notice
+print('PASS suppressed upload notice stays inside an unlocked adult Home with a deliberate pairing action')
 print('PASS auth route diagnostics, code priority, shared parent state and distinct QR/Stremio wiring')
 PY
 swiftc -swift-version 6 -strict-concurrency=complete -warnings-as-errors -j 1 -num-threads 1 \

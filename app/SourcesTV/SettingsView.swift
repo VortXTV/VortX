@@ -534,7 +534,15 @@ struct SettingsView: View {
 
     // Keep the live sync state with the backup actions, including changes still pending.
     @ViewBuilder private var backupStatus: some View {
-        if vortxSync.hasCompletedFirstSync {
+        if let warning = vortxSync.syncWarningMessage {
+            Label(warning, systemImage: "exclamationmark.icloud.fill")
+                .foregroundStyle(.orange)
+                .font(Theme.Typography.body.weight(.semibold))
+            NavigationLink { SyncSettingsView() } label: {
+                Text(vortxSync.accountSignInAgainRequired ? "Sign in again" : "Review sync")
+            }
+            .buttonStyle(PrimaryActionStyle())
+        } else if vortxSync.hasCompletedFirstSync {
             HStack(spacing: Theme.Space.md) {
                 Image(systemName: "checkmark.icloud.fill")
                     .font(.system(size: 40)).foregroundStyle(Theme.Palette.accent)
@@ -599,8 +607,16 @@ struct SettingsView: View {
                         }
                         Spacer(minLength: 0)
                     }
+                    if let warning = vortxSync.syncWarningMessage {
+                        Label(warning, systemImage: "exclamationmark.icloud.fill")
+                            .font(Theme.Typography.label).foregroundStyle(.orange)
+                    }
                     NavigationLink { SyncSettingsView() } label: {
-                        Label("VortX account & sync", systemImage: "arrow.triangle.2.circlepath")
+                        if vortxSync.accountSignInAgainRequired {
+                            Label("Sign in again", systemImage: "person.crop.circle")
+                        } else {
+                            Label("VortX account & sync", systemImage: "arrow.triangle.2.circlepath")
+                        }
                     }
                     .buttonStyle(ChipButtonStyle(selected: false))
                     .focused($accountFocus, equals: .vortx)

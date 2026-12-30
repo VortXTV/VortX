@@ -871,7 +871,12 @@ struct iOSSettingsView: View {
 
     // Keep the live sync state with the backup actions, including changes still pending.
     @ViewBuilder private var backupStatus: some View {
-        if vortxSync.hasCompletedFirstSync {
+        if let warning = vortxSync.syncWarningMessage {
+            Label(warning, systemImage: "exclamationmark.icloud.fill")
+                .foregroundStyle(.orange)
+                .font(.subheadline.weight(.semibold))
+            PushLink(vortxSync.accountSignInAgainRequired ? "Sign in again" : "Review sync") { SyncSettingsView() }
+        } else if vortxSync.hasCompletedFirstSync {
             Label {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(MoveSeeding.backedUpLine(
@@ -926,7 +931,10 @@ struct iOSSettingsView: View {
                         .foregroundStyle(.secondary)
                 }
             }
-            PushLink("VortX account & sync") { SyncSettingsView() }
+            if let warning = vortxSync.syncWarningMessage {
+                Label(warning, systemImage: "exclamationmark.icloud.fill").foregroundStyle(.orange)
+            }
+            PushLink(vortxSync.accountSignInAgainRequired ? "Sign in again" : "VortX account & sync") { SyncSettingsView() }
             // Optional imports and services that enrich VortX (Stremio, Trakt, SIMKL, Nuvio).
             PushLink("Integrations") { IntegrationsSettingsView() }
             ServiceHealthView.SettingsLink()
