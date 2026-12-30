@@ -267,9 +267,9 @@ function mountPreview(host: HTMLElement, item: MetaItem, current: () => boolean,
   // A moving preview keeps its place through the end. Never request fullscreen, create
   // a second player or consume the input that brings the catalogue back.
   function followPreview(clip: HTMLVideoElement) {
-    // Older TV browsers do not support a parent selector. Raise only this
-    // Details surface above the navigation while its own clip fills the screen.
-    const idleOverlay = detail?.contains(host) ? detail : undefined;
+    // Home and Discover give an untouched preview the whole screen. Details never does:
+    // its source search and actions stay readable, and idling there only starts the sound.
+    const fillsScreen = !detail?.contains(host);
     const contrast = window.matchMedia("(prefers-contrast: more), (forced-colors: active), (prefers-reduced-transparency: reduce)");
     const inputs = ["pointerdown", "pointermove", "touchstart", "touchmove", "wheel", "scroll", "keydown", "focusin", "focusout", "input", "click"];
     const interruptions = ["pause", "waiting", "seeking", "stalled"];
@@ -288,8 +288,7 @@ function mountPreview(host: HTMLElement, item: MetaItem, current: () => boolean,
     };
     // The browser can pause on an attempted unmute. Never retry play or persist the temporary mute.
     const expand = () => {
-      host.classList.add("preview-idle");
-      idleOverlay?.classList.add("detail-preview-idle");
+      if (fillsScreen) host.classList.add("preview-idle");
       if (!soundAllowed || !hasAudio(clip) || getSettings("permissions").trailerAutoplaySound !== true) return;
       const saved = previewVolume();
       if (!saved || saved.muted === true || saved.volume === 0) return silence();
@@ -316,7 +315,6 @@ function mountPreview(host: HTMLElement, item: MetaItem, current: () => boolean,
     const wake = () => {
       window.clearTimeout(idle);
       host.classList.remove("preview-idle");
-      idleOverlay?.classList.remove("detail-preview-idle");
       audible = false;
       if (!clip.muted) clip.muted = true;
       if (!advancing() || contrast.matches || request.signal.aborted) return;
@@ -368,7 +366,6 @@ function mountPreview(host: HTMLElement, item: MetaItem, current: () => boolean,
       window.removeEventListener("blur", wake);
       window.removeEventListener("focus", wake);
       host.classList.remove("preview-playing", "preview-idle");
-      idleOverlay?.classList.remove("detail-preview-idle");
     };
   }
 

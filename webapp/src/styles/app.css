@@ -2267,7 +2267,7 @@ html.tv .source-guidance, html.tv .source-start { font-size: 1rem; }
   object-fit: contain;
   background: #000;
 }
-.detail-bg:not(.preview-idle) .featured-trailer[data-framing="zoom"],
+.detail-bg .featured-trailer[data-framing="zoom"],
 .featured:not(.preview-idle):not(.preview-expanded) .featured-trailer[data-framing="zoom"] {
   transform: scale(1.15);
 }
@@ -2318,9 +2318,6 @@ html.tv .source-guidance, html.tv .source-start { font-size: 1rem; }
    catalogue while idle, below the full player, menus and announcements. */
 .featured.preview-expanded,
 .featured.preview-idle { z-index: 17; overflow: visible; }
-.detail-bg.preview-idle { z-index: 4; overflow: visible; filter: none; }
-.detail-overlay.detail-preview-idle { z-index: 17; }
-.detail-bg.preview-idle .featured-trailer.playing,
 .featured.preview-idle .featured-trailer.playing {
   position: fixed;
   z-index: 2;
@@ -2330,7 +2327,6 @@ html.tv .source-guidance, html.tv .source-start { font-size: 1rem; }
   cursor: none;
 }
 .featured-poster-preview.preview-idle .featured-trailer.playing { pointer-events: none; }
-.detail-bg.preview-idle .featured-trailer.playing,
 .featured.preview-idle .featured-trailer.playing,
 #featured-expanded .featured-trailer {
   object-position: center !important;
