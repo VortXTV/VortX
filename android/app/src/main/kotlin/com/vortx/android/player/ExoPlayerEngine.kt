@@ -198,6 +198,7 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
     }
     private val routedAudio = Media3RoutedAudio()
     private val player: ExoPlayer = buildPlayer(appContext, initial)
+    private val episodeAudio = Media3EpisodeAudio()
 
     /**
      * Build the ExoPlayer. The renderers factory is always [DefaultRenderersFactory] (the DV/Atmos codec
@@ -1003,6 +1004,12 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
             _state.value = _state.value.withPlaybackError().copy(startupEvidence = PlaybackStartupEvidence.UNAVAILABLE)
             return
         }
+        val params = player.trackSelectionParameters
+        episodeAudio.onLoad(params.preferredAudioLanguages, playable.episodeOpeningLanguage())?.let { languages ->
+            player.trackSelectionParameters = params.buildUpon()
+                .setPreferredAudioLanguages(*languages.toTypedArray()).build()
+        }
+
         // Record this stream so the adaptive tuner can (when opted in, on an unmetered link) measure its
         // host in the background for the NEXT play. Fail-soft and gated inside noteStream.
         if (server == null) noteAdaptiveStreamIfTrusted(playable) { url, headers ->
@@ -2497,5 +2504,19 @@ private fun PlayerView.applyEmberScrubber(argb: Int) {
     if (bar is androidx.media3.ui.DefaultTimeBar) {
         bar.setPlayedColor(argb)
         bar.setScrubberColor(argb)
+    }
+}
+
+/** Media3 keeps its language list across loads. Undo only a preference we still own. */
+internal class Media3EpisodeAudio {
+    private var original: List<String>? = null
+    private var applied: List<String>? = null
+
+    fun onLoad(current: List<String>, language: String?): List<String>? {
+        if (current != applied) original = null
+        val fallback = original ?: current
+        applied = language?.let { listOf(it) }
+        original = fallback.takeIf { applied != null }
+        return (applied ?: fallback).takeUnless { it == current }
     }
 }

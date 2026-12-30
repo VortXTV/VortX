@@ -51,6 +51,16 @@ internal enum class MountedAudioVerdict { PENDING, ACCEPTED, WRONG, UNVERIFIED }
 internal fun Playable.requiredPlaybackAudio(localSession: Boolean): PlaybackAudioIntent? =
     inheritedAudioIntent?.takeUnless { localSession || isTrailer || isLive || userForcedSource }
 
+/** A hint for the opening demux only. The selected, decoded track must still pass admission. */
+internal fun Playable.episodeOpeningLanguage(): String? {
+    if ((bingeMeasuredHeight ?: 0) <= 0 || mediaRef?.isSeries != true || privateSession != null || audioUrl != null) return null
+    val intent = requiredPlaybackAudio(isLocalFilePlayback(this)) ?: return null
+    if (intent.role != PlaybackAudioIntent.Role.MAIN || intent.variant != null) return null
+    return playbackAudioLanguage(intent.language)?.takeIf { code ->
+        code.length in 2..3 && code.all { it in 'a'..'z' }
+    }
+}
+
 /** Manual navigation can reuse an explicit track preference, but never requires a particular inventory. */
 internal fun Playable.preferredPlaybackAudio(selected: PlaybackAudioIntent?, localSession: Boolean): PlaybackAudioIntent? =
     selected?.takeUnless { localSession || isLive || isTrailer || inheritedAudioIntent != null }

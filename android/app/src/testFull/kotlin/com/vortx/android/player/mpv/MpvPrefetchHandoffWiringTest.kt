@@ -60,7 +60,7 @@ class MpvPrefetchHandoffWiringTest {
 
     @Test fun `the advance opens the frozen armed URL, then completes the replace before restoring its cap`() {
         assertTrue(load.contains("val target = prefetchTarget(playable)"))
-        val replace = load.substringAfter("val metadataEntryID = mpv.loadFileWithEntryID(target)")
+        val replace = load.substringAfter("val metadataEntryID = mpv.loadFileWithEntryID(target, playable.episodeOpeningLanguage())")
         assertTrue(replace.contains("prefetchHandoff.completeReplace(target, prefetchCommands)"))
         assertTrue(replace.indexOf("completeReplace") < replace.indexOf("reapplyDemuxerMaxBytes()"))
         val targetFn = player.substringAfter("private fun prefetchTarget(playable: Playable): String")

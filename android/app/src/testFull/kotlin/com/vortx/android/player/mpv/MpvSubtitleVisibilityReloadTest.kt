@@ -24,7 +24,7 @@ class MpvSubtitleVisibilityReloadTest {
         .substringBefore("private fun consumePendingResumeSeek()")
 
     @Test fun `a load never writes the primary subtitle visibility`() {
-        assertTrue("the slice is the load", load.contains("mpv.loadFileWithEntryID(target)"))
+        assertTrue("the slice is the load", load.contains("mpv.loadFileWithEntryID(target, playable.episodeOpeningLanguage())"))
         assertFalse("a load writes sub-visibility", load.contains("PROP_SUB_VISIBILITY"))
         assertFalse("a load writes sub-visibility", load.contains("\"sub-visibility\""))
     }

@@ -24,7 +24,7 @@ class PreparedTransportWiringContractTest {
     @Test
     fun `libmpv opens the final url, says so, and reopens the add-on link once`() {
         val mpv = source("src/full/kotlin/com/vortx/android/player/mpv/MpvPlayer.kt")
-        assertTrue(mpv.contains("mpv.loadFileWithEntryID(target)"))
+        assertTrue(mpv.contains("mpv.loadFileWithEntryID(target, playable.episodeOpeningLanguage())"))
         assertTrue(mpv.contains("finalTransportFallback.arm(loadGeneration)"))
         assertTrue(mpv.contains("finalTransportFallback.takeFallback("))
         assertTrue(mpv.contains("load(origin.copy(transportUrl = null))"))

@@ -60,6 +60,44 @@ class PlayerRecoveryParityTest {
         assertFalse(knownWrongAutomaticAudio(listOf(PlayerTrack(1, title = "Unknown", lang = "zzz")), prefs, false))
     }
 
+    @Test fun media3RestoresTheOriginalPreferencesAndLeavesSubsequentChoicesAlone() {
+        val hint = Media3EpisodeAudio()
+        val original = listOf("ja", "fr")
+        assertNull(hint.onLoad(original, null))
+        assertEquals(listOf("en"), hint.onLoad(original, "en"))
+        assertNull(hint.onLoad(listOf("en"), "en"))
+        assertEquals(listOf("hi"), hint.onLoad(listOf("en"), "hi"))
+        assertEquals(original, hint.onLoad(listOf("hi"), null))
+        assertNull(hint.onLoad(original, null))
+        assertEquals(listOf("en"), hint.onLoad(emptyList(), "en"))
+        assertEquals(emptyList<String>(), hint.onLoad(listOf("en"), null))
+        assertEquals(listOf("en"), hint.onLoad(original, "en"))
+        assertNull(hint.onLoad(listOf("de"), null))
+    }
+
+    @Test fun openOnTheProvenLanguageWithoutTreatingTheHintAsASelectedTrack() {
+        val inherited = PlaybackAudioIntent("eng", PlaybackAudioIntent.Role.MAIN, requireDecodedMain = true)
+        val episode = outgoing.copy(bingeMeasuredHeight = 2160, inheritedAudioIntent = inherited,
+            mediaRef = MediaRef(isSeries = true, season = 1, episode = 2))
+        assertEquals("en", episode.episodeOpeningLanguage())
+        assertEquals("hi", episode.copy(inheritedAudioIntent = inherited.copy(language = "hin")).episodeOpeningLanguage())
+        assertEquals(MountedAudioVerdict.UNVERIFIED, inheritedAudioDecision(inherited, emptyList()).verdict)
+        assertEquals(MountedAudioVerdict.WRONG, inheritedAudioDecision(inherited,
+            listOf(PlayerTrack(2, "Main", "jpn", selected = true))).verdict)
+        assertNull(episode.copy(bingeMeasuredHeight = null).episodeOpeningLanguage())
+        assertNull(episode.copy(mediaRef = MediaRef(isSeries = false)).episodeOpeningLanguage())
+        assertNull(episode.copy(inheritedAudioIntent = null).episodeOpeningLanguage())
+        assertNull(episode.copy(audioUrl = "https://fixture.invalid/audio").episodeOpeningLanguage())
+        assertNull(episode.copy(url = "file:///fixture.mkv").episodeOpeningLanguage())
+        assertNull(episode.copy(isTrailer = true).episodeOpeningLanguage())
+        assertNull(episode.copy(isLive = true).episodeOpeningLanguage())
+        assertNull(episode.copy(userForcedSource = true).episodeOpeningLanguage())
+        assertNull(episode.copy(inheritedAudioIntent = inherited.copy(variant = "en-GB")).episodeOpeningLanguage())
+        assertNull(episode.copy(inheritedAudioIntent = inherited.copy(role = PlaybackAudioIntent.Role.COMMENTARY))
+            .episodeOpeningLanguage())
+        assertNull(episode.copy(inheritedAudioIntent = inherited.copy(language = "en,sid=2")).episodeOpeningLanguage())
+    }
+
     @Test fun inheritedHindiMainRejectsWrongLanguageAndRoleDespiteEnglishPreference() {
         val wanted = PlaybackAudioIntent.fromTrack(PlayerTrack(9, "Hindi Main", "hin"))
         val english = PlayerTrack(9, "English", "eng", selected = true)

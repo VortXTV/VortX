@@ -84,7 +84,7 @@ class SubtitleOriginalRequestWiringTest {
         assertTrue(load.contains("val original = subtitleSelections.beginSource(generation) ?: return"))
         assertTrue(load.contains("generation to original"))
         assertTrue(load.contains("val target = prefetchTarget(playable)"))
-        assertTrue(load.contains("mpv.loadFileWithEntryID(target)"))
+        assertTrue(load.contains("mpv.loadFileWithEntryID(target, playable.episodeOpeningLanguage())"))
         assertTrue(load.contains("subtitleLoadScope.coroutineContext.cancelChildren()"))
         val release = mpv.substringAfter("override fun release() {").substringBefore("override fun")
         val boundary = release.indexOf("synchronized(subtitleGenerationGate)")

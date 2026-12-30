@@ -87,6 +87,7 @@ import com.vortx.android.player.PlayerSubtitleTimingEvent
 import com.vortx.android.player.SubtitleReferenceRetention
 import com.vortx.android.player.SubtitleReferenceSnapshot
 import com.vortx.android.player.SubtitleTimingEventGate
+import com.vortx.android.player.episodeOpeningLanguage
 import com.vortx.android.player.permitsAutomaticAttempt
 import com.vortx.android.player.SubtitleTimingVerdict
 import com.vortx.android.player.subtitles.SubtitleAlignmentFile
@@ -1104,7 +1105,7 @@ class MpvPlayer private constructor(
             }
             val previousEntryID = mpv.getPropertyString("playlist/0/id")?.toLongOrNull()
             val previousKnown = previousEntryID != null || mpv.getPropertyInt("playlist-count") == 0
-            val metadataEntryID = mpv.loadFileWithEntryID(target)
+            val metadataEntryID = mpv.loadFileWithEntryID(target, playable.episodeOpeningLanguage())
             // The replace leaves a single entry. If the command result was malformed, only a
             // demonstrably different native entry can still authorise playback clock events.
             val clockFallback = if (metadataEntryID == null && previousKnown && mpv.getPropertyInt("playlist-count") == 1) {
