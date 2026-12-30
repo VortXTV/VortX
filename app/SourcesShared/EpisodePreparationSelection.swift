@@ -200,10 +200,15 @@ struct WatchedRelease: Sendable {
 
     private static func permitsCoordinates(_ row: CoreStream, season: Int, episode: Int) -> Bool {
         guard let pattern = extraCoordinates else { return false }
-        let fields = [row.name, row.description, row.behaviorHints?.filename, row.url.flatMap { URL(string: $0)?.path }]
+        let path = row.playableURL?.pathComponents.suffix(2).filter { UUID(uuidString: $0) == nil }.joined(separator: "/")
+        let fields = [row.name, row.description, row.behaviorHints?.filename, path]
         for case let text? in fields {
             guard text.utf8.count <= 4096 else { return false }
-            for match in pattern.matches(in: text, range: NSRange(text.startIndex..., in: text)) {
+            let matches = pattern.matches(in: text, range: NSRange(text.startIndex..., in: text))
+            let paired = matches.contains { $0.range(at: 1).location != NSNotFound }
+            for match in matches {
+                // A complete SxxEyy also identifies the episode when an absolute number follows.
+                if paired && match.range(at: 1).location == NSNotFound { continue }
                 if let s = Range(match.range(at: 1), in: text), Int(text[s]) != season { return false }
                 if let e = Range(match.range(at: 2), in: text), Int(text[e]) != episode { return false }
             }
@@ -399,7 +404,10 @@ struct WatchedRelease: Sendable {
         return match
     }
 
-    private static func privateIPv4(_ host: String) -> Bool {
+    private static func homeHost(_ host: String) -> Bool {
+        if host.lowercased().hasSuffix(".local") {
+            return host.range(of: #"(?i)\A(?:[a-z0-9][a-z0-9-]{0,62}\.)+local\z"#, options: .regularExpression) != nil
+        }
         let parts = host.split(separator: ".", omittingEmptySubsequences: false)
         let bytes = parts.compactMap { UInt8($0) }
         guard bytes.count == 4, bytes.map(String.init).joined(separator: ".") == host,
@@ -412,10 +420,10 @@ struct WatchedRelease: Sendable {
         guard let base, PlaybackInstallation.token(for: base, profile: profile) == installation,
               let selection = EpisodePreparationSelection(stream), selection.url == url,
               url.scheme?.lowercased() == "https", url.port == nil || url.port == 443,
-              let host = url.host, !Self.privateIPv4(host) else { return false }
+              let host = url.host, !Self.homeHost(host), Self.permitsPlaybackQuery(url) else { return false }
         if admits(stream, directOnly: true) { return true }
         return rejection(stream, cachedHashes: [], directOnly: true, checkingMember: true) == .unprovenAudio
-            && canCheckAudioOnOpen(stream, confirmingSelection: true)
+            && canCheckAudioOnOpen(stream, confirmingSelection: true, forPlayback: true)
     }
 
     private static let dimensions = try? NSRegularExpression(
@@ -427,7 +435,7 @@ struct WatchedRelease: Sendable {
         let sameRelease = row.behaviorHints?.bingeGroup == release
         let label = StreamRanking.knownResolution(StreamRanking.signature(row)) ?? StreamRanking.knownResolution(member)
         guard label != nil || sameRelease, (label == 4000 ? 2160 : label ?? floor) >= floor, let pattern = Self.dimensions,
-              (StreamRanking.watchedPictureHeight(StreamRanking.perFileTags(row)) ?? floor) >= floor,
+              (StreamRanking.watchedPictureHeight(row) ?? floor) >= floor,
               (StreamRanking.watchedPictureHeight(member) ?? floor) >= floor,
               sameRelease || !StreamRanking.implausibleForResolution(StreamRanking.signature(row)) else { return false }
         if !sameRelease, let bytes = row.behaviorHints?.videoSize,
@@ -497,48 +505,35 @@ struct WatchedRelease: Sendable {
             (file.height ?? 0) >= floor && admits(file: file)
     }
 
-    // Some installed add-ons supply a fresh, short-lived /resolve/<id>/<episode>
-    // endpoint. Only the live reply can authorize one play. It is never a media URL.
-    fileprivate func isFreshResolver(_ row: CoreStream, url: URL, episode: Int) -> Bool {
-        let path = url.pathComponents.filter { $0 != "/" }
-        guard exactEdition(row), url.scheme?.lowercased() == "https", url.port == nil || url.port == 443,
-              path.count == 3, path[0] == "resolve", path[2] == String(episode),
-              !row.blocksOfflineCopy, !path[1].isEmpty, path[1] != ".", path[1] != "..",
-              path[1].utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0)
-                  || (97...122).contains($0) || $0 == 45 || $0 == 95 }),
+    fileprivate static func permitsPlaybackQuery(_ url: URL) -> Bool {
+        guard EpisodePlaybackIdentity.DeliveryQuery.permitsPlaybackURL(url, now: Date()),
               let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
-              parts.percentEncodedPath == "/resolve/\(path[1])/\(episode)",
-              let fields = parts.queryItems, (1...2).contains(fields.count),
-              EpisodePlaybackIdentity.DeliveryQuery.permitsPlaybackURL(url, now: Date()) else { return false }
-        var signed = false
-        for item in fields {
-            guard let value = item.value, !value.isEmpty, value.utf8.count <= 2048 else { return false }
-            switch item.name.lowercased() {
-            case "token", "sig", "signature":
-                guard !signed, value.range(of: #"\A[a-zA-Z0-9_~=.+-]+\z"#, options: .regularExpression) != nil else { return false }
-                signed = true
-            case "expires", "expire", "expiry", "exp", "e":
-                guard value.utf8.allSatisfy({ (48...57).contains($0) }) else { return false }
-            default: return false
-            }
+              !url.pathComponents.contains(where: { [".", ".."].contains($0) }) else { return false }
+        // The installed source may change folders, ports, keys or delivery hosts.
+        // Never allow an indirect destination or a malformed explicit lifetime.
+        var keys = Set<String>()
+        for field in parts.queryItems ?? [] {
+            let key = field.name.lowercased()
+            guard !key.isEmpty, keys.insert(key).inserted, !["url", "redirect", "target"].contains(key),
+                  let value = field.value, !value.isEmpty, !value.contains("://"), !value.hasPrefix("//"),
+                  value.rangeOfCharacter(from: .controlCharacters) == nil else { return false }
+            if ["expires", "expire", "expiry", "exp", "e"].contains(key),
+               !value.utf8.allSatisfy({ (48...57).contains($0) }) { return false }
         }
-        return signed
+        return true
     }
 
-    private func permitsDelivery(_ row: CoreStream, url: URL, resolvingEpisode: Int? = nil) -> Bool {
+    private func permitsDelivery(_ row: CoreStream, url: URL, forPlayback: Bool = false) -> Bool {
         let exact = exactEdition(row)
-        guard Self.permitsDirectMember(row, url: url, tags: StreamRanking.perFileTags(row), exact: exact) else { return false }
-        if Self.admitsDirectURL(url, signedQueryOnly: true) { return true }
-        guard exact else { return false }
-        if url.query == "download=1", Self.admitsDirectURL(url) { return true }
-        return resolvingEpisode.map { isFreshResolver(row, url: url, episode: $0) } == true
+        return Self.permitsDirectMember(row, url: url, tags: StreamRanking.perFileTags(row), exact: exact)
+            && Self.permitsPlaybackQuery(url) && Self.admitsDirectURL(url, signedQueryOnly: !(exact && forPlayback))
     }
 
-    private func canCheckAudioOnOpen(_ row: CoreStream, confirmingSelection: Bool, resolvingEpisode: Int? = nil) -> Bool {
+    private func canCheckAudioOnOpen(_ row: CoreStream, confirmingSelection: Bool, forPlayback: Bool = false) -> Bool {
         guard installedInstant, sameAddonName,
               let direct = EpisodePreparationSelection(row), direct.url.scheme?.lowercased() == "https",
               direct.url.port == nil || direct.url.port == 443, row.mediaServerLinkedFile != true, row.archive == nil,
-              permitsDelivery(row, url: direct.url, resolvingEpisode: resolvingEpisode),
+              permitsDelivery(row, url: direct.url, forPlayback: forPlayback),
               !StreamRanking.deniesInstant(row, StreamRanking.signature(row)),
               permitsAudio(row, confirmingSelection: confirmingSelection) else { return false }
         let file = StreamRanking.episodeFile(row)
@@ -601,8 +596,7 @@ struct WatchedRelease: Sendable {
                 return !directOnly && audioFileHost != nil && permitsUnlabelledCachedAudio(row, base: group.id,
                     season: season, episode: episode, cachedHashes: cachedHashes)
             }
-            guard canCheckAudioOnOpen(row, confirmingSelection: audioFileHost != nil,
-                                      resolvingEpisode: audioFileHost == nil ? nil : episode),
+            guard canCheckAudioOnOpen(row, confirmingSelection: audioFileHost != nil),
                   let name = row.behaviorHints?.filename ?? (audioFileHost != nil ? StreamRanking.perFileURLLabel(row) : nil),
                   let host = row.playableURL?.host, audioFileHost?(host) != false,
                   Self.matchesEpisode(row, season: season, episode: episode) else { return false }
@@ -636,8 +630,17 @@ struct WatchedRelease: Sendable {
     }
 
     fileprivate static func memberLeaf(_ row: CoreStream) -> String? {
-        row.behaviorHints?.filename?.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last?.lowercased()
-            ?? StreamRanking.perFileURLLabel(row)?.lowercased()
+        if let file = row.behaviorHints?.filename?.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last?.lowercased() {
+            if let url = row.playableURL, url.deletingPathExtension().lastPathComponent.lowercased() == file {
+                return url.lastPathComponent.lowercased()
+            }
+            return file
+        }
+        for line in row.description?.split(whereSeparator: \.isNewline) ?? [] {
+            let name = line.trimmingCharacters(in: .whitespaces).lowercased()
+            if DebridFile(id: 0, name: name, shortName: "", size: 0, mimetype: nil).isVideo { return name }
+        }
+        return StreamRanking.perFileURLLabel(row)?.lowercased()
     }
 
     // A filename alone cannot prove two addresses carry the same media.
@@ -898,7 +901,7 @@ extension WatchedRelease {
 
     // A current, mounted file can corroborate an alternate catalogue name or
     // delivery route. It cannot grant a new origin access to a private service.
-    private enum Delivery { case direct, live, signature }
+    private enum Delivery { case direct, live }
 
     func admitsWatchedMember(_ row: CoreStream, url: URL, base: String?, watching current: CoreStream?,
                              season: Int?, episode: Int?, title: String?) -> Bool {
@@ -923,57 +926,45 @@ extension WatchedRelease {
               let previous = EpisodePreparationSelection(current)?.url, EpisodePreparationSelection(row)?.url == url,
               Self.mediaPath(previous) != Self.mediaPath(url), compatibleService(row, watching: current),
               let target = EpisodePlaybackIdentity.provenEpisodeNumbers(season: season, episode: episode),
-              let name = Self.memberLeaf(row), row.behaviorHints?.filename != nil,
               !row.indicatesLive, row.archive == nil, row.mediaServerLinkedFile != true, !row.isYouTubeTrailer,
               !StreamRanking.deniesInstant(row, StreamRanking.signature(row)),
-              Self.permitsDirectMember(row, url: url, tags: StreamRanking.perFileTags(row), exact: exactEdition(row)),
-              StreamRanking.witnessedSeries(row, watching: current, title: title),
-              Self.confirmsEpisode(row, season: target.season, episode: target.episode),
-              !Self.matchesEpisode(current, season: target.season, episode: target.episode),
-              meetsPictureFloor(row, member: name, displayed: floor), permitsAudio(row, confirmingSelection: true)
-        else { return nil }
+              Self.permitsDirectMember(row, url: url, tags: StreamRanking.perFileTags(row), exact: true),
+              !Self.confirmsEpisode(current, season: target.season, episode: target.episode),
+              permitsAudio(row, confirmingSelection: true) else { return nil }
+        let name = Self.memberLeaf(row)
+        guard meetsPictureFloor(row, member: name ?? "", displayed: floor) else { return nil }
+        if name != nil {
+            guard Self.confirmsEpisode(row, season: target.season, episode: target.episode),
+                  StreamRanking.witnessedSeries(row, watching: current, title: title) else { return nil }
+        } else {
+            // No filename can be trusted beyond this episode's own response.
+            guard Self.permitsCoordinates(row, season: target.season, episode: target.episode),
+                  Self.matchesEpisode(row, season: target.season, episode: target.episode),
+                  StreamRanking.perFileSeries(row, title: title, required: false),
+                  StreamRanking.perFileSeries(current, title: title, required: false) else { return nil }
+        }
         if let hash = current.behaviorHints?.videoHash?.lowercased(), !hash.isEmpty,
            hash == row.behaviorHints?.videoHash?.lowercased() { return nil }
         let web = grade == .webDL && StreamRanking.episodeFile(current).grade == .webDL
         guard admits(file: StreamRanking.episodeFile(row), allowWebRip: web),
               admits(file: StreamRanking.episodeFile(row, basename: url.lastPathComponent.lowercased()), allowWebRip: web),
-              let host = url.host, EpisodePlaybackIdentity.DeliveryQuery.permitsPlaybackURL(url, now: Date()) else { return nil }
-        let publicHost = SourceIndexContract.isPublicPooledHost(host)
-        let https = url.scheme?.lowercased() == "https"
-        let standard = https && (url.port == nil || url.port == 443) && publicHost
-        if standard && isFreshResolver(row, url: url, episode: target.episode) { return .live }
+              let host = url.host, Self.permitsPlaybackQuery(url) else { return nil }
         let sameOrigin = previous.scheme?.lowercased() == url.scheme?.lowercased()
             && previous.host?.lowercased() == host.lowercased() && previous.port == url.port
-        let sameRoute = sameOrigin && previous.deletingLastPathComponent().path == url.deletingLastPathComponent().path
-            && !row.blocksOfflineCopy && !current.blocksOfflineCopy && previous.fragment == nil
-            && !url.pathComponents.contains(where: { [".", ".."].contains($0) })
-            && Self.permitsDirectMember(current, url: previous, tags: StreamRanking.perFileTags(current))
+        let publicHost = SourceIndexContract.isPublicPooledHost(host)
+        guard publicHost || (sameOrigin && Self.homeHost(host)),
+              url.scheme?.lowercased() == "https" || sameOrigin,
+              url.port.map({ (1...65535).contains($0) }) != false,
+              let parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
+        if publicHost && url.scheme?.lowercased() == "https" && Self.admitsDirectURL(url) {
+            return name == nil ? .live : .direct
+        }
+        // Neither opaque handles nor links with an unbounded signature can
+        // be retained, prefetched or issued without this request's live receipt.
         if url.pathExtension.isEmpty {
-            guard sameRoute, standard, url.query == nil, previous.query == nil,
-                  url.deletingLastPathComponent().path == "/playback",
-                  [previous, url].allSatisfy({ $0.lastPathComponent.range(of: #"\A[a-zA-Z0-9_-]{4,256}\z"#,
-                      options: .regularExpression) != nil }) else { return nil }
-            return .live
-        }
-        // A container change may leave the original file name in the hints.
-        // Neither a changed stem nor an archive is a container change.
-        guard url.deletingPathExtension().lastPathComponent.lowercased() == (name as NSString).deletingPathExtension
-        else { return nil }
-        if standard && Self.admitsDirectURL(url, signedQueryOnly: true) { return .direct }
-        if standard, sameOrigin, !row.blocksOfflineCopy, exactEdition(row),
-           url.query?.range(of: #"\A(?:sig|signature)=[a-zA-Z0-9_~=.+-]{1,2048}\z"#, options: .regularExpression) != nil,
-           url.pathExtension.lowercased() == (name as NSString).pathExtension { return .signature }
-        guard sameRoute, Self.admitsDirectURL(url), Self.admitsDirectURL(previous),
-              let old = Self.memberLeaf(current), previous.lastPathComponent.lowercased() == old else { return nil }
-        if url.query != nil {
-            guard standard, previous.query == url.query,
-                  url.query?.range(of: #"\Akey=[a-zA-Z0-9_-]{1,256}&d=[0-9]{1,20}\z"#, options: .regularExpression) != nil
-            else { return nil }
-            return .direct
-        }
-        guard previous.query == nil, url.port.map({ (1...65535).contains($0) }) != false else { return nil }
-        if https && publicHost { return .direct }
-        guard Self.privateIPv4(host) else { return nil }
+            if Int(url.lastPathComponent) != nil,
+               url.lastPathComponent != String(target.episode) || parts.percentEncodedPath.hasSuffix("/") { return nil }
+        } else if StreamRanking.perFileURLLabel(row) == nil { return nil }
         return .live
     }
 
@@ -982,37 +973,51 @@ extension WatchedRelease {
                                     allowing: (CoreStream) -> Bool) -> [CoreStreamSourceGroup] {
         let selected = groups.filter { PlaybackInstallation.token(for: $0.id, profile: profile) == installation }
         guard selected.count == 1, let group = selected.first, group.addon == addon else { return [] }
+        // Keep one representative for each verified member, in provider order.
+        // Reject contradictions before ranking, including claims on the same URL.
         let paths = Dictionary(grouping: group.streams, by: { $0.url.flatMap(URL.init(string:)).map(Self.mediaPath) })
-        var seen = Set<String>(), mirrors = Set<String>()
-        var members: [CoreStream] = []
+        var candidates: [(row: CoreStream, delivery: Delivery)] = []
         for row in group.streams where row.behaviorHints?.bingeGroup == release {
-            guard let url = row.playableURL, seen.insert(Self.mediaPath(url)).inserted,
-                  let copies = paths[Self.mediaPath(url)], allowing(row),
+            guard let url = row.playableURL, allowing(row),
                   let delivery = witnessedDelivery(row, url: url, base: group.id, watching: current,
                       season: target.season, episode: target.episode, title: target.title),
                   !directOnly || delivery == .direct else { continue }
-            if delivery == .signature {
-                guard copies.count > 1, copies.first == row, (row.behaviorHints?.videoSize ?? 0) > 0,
-                      let separator = url.absoluteString.lastIndex(of: "?"),
-                      let field = url.query?.prefix(while: { $0 != "=" }),
-                      Set(copies.map(\.url)).count == copies.count,
-                      copies.dropFirst().allSatisfy({ copy in
-                          guard copy.behaviorHints == row.behaviorHints, copy.name == row.name,
-                                copy.description == row.description, copy.declaredType == row.declaredType,
-                                let link = copy.playableURL, link.absoluteString.hasPrefix(url.absoluteString[...separator]),
-                                link.query?.hasPrefix(field + "=") == true, allowing(copy) else { return false }
-                          return witnessedDelivery(copy, url: link, base: group.id, watching: current,
-                              season: target.season, episode: target.episode, title: target.title) == .signature
-                      }) else { continue }
-                mirrors.formUnion(copies.dropFirst().compactMap(\.url))
-            } else if copies.count != 1 { continue }
-            members.append(row)
+            candidates.append((row, delivery))
         }
-        // Count each signed file once and retain unrelated hash conflicts.
-        let raw = mirrors.isEmpty ? group.streams : group.streams.filter { !mirrors.contains($0.url ?? "") }
-        let unique = uniqueMembers(members, in: raw)
-        guard !unique.isEmpty else { return [] }
-        return [.init(id: group.id, addon: group.addon, streams: unique)]
+        let admittedPaths = Dictionary(grouping: candidates, by: { $0.row.playableURL.map(Self.mediaPath) })
+        let names = Dictionary(grouping: candidates, by: { Self.memberLeaf($0.row) })
+        var seen = Set<String?>(), members: [CoreStream] = []
+        for candidate in candidates {
+            let name = Self.memberLeaf(candidate.row)
+            guard seen.insert(name).inserted, let copies = names[name],
+                  name != nil || Set(copies.compactMap { $0.row.playableURL.map(Self.mediaPath) }).count == 1,
+                  copies.allSatisfy({ copy in
+                      guard let url = copy.row.playableURL, let raw = paths[Self.mediaPath(url)],
+                            raw.count == admittedPaths[Self.mediaPath(url)]?.count,
+                            raw.allSatisfy({ Self.memberLeaf($0) == name }) else { return false }
+                      return copy.delivery == .direct || raw.filter({ $0 == copy.row }).count == 1
+                  }) else { continue }
+            let hashes = Set(copies.compactMap { $0.row.behaviorHints?.videoHash?.lowercased() })
+            let sizes = Set(copies.compactMap { $0.row.behaviorHints?.videoSize }.filter { $0 > 0 })
+            let services = Set(copies.compactMap { copy -> String? in
+                if case .identified(let id) = StreamRanking.perFileService(copy.row, addon: "") { return id }
+                return nil
+            })
+            guard sizes.count <= 1, hashes.count <= 1, services.count <= 1,
+                  !hashes.isEmpty || Set(copies.compactMap { $0.row.playableURL?.host }).count == 1,
+                  !group.streams.contains(where: { row in
+                      guard let hash = row.behaviorHints?.videoHash?.lowercased(), hashes.contains(hash) else { return false }
+                      return Self.memberLeaf(row) != name
+                  }) else { continue }
+            let best = copies.max { a, b in
+                if a.delivery != b.delivery { return b.delivery == .direct }
+                let sized = (a.row.behaviorHints?.videoSize ?? 0) > 0
+                if sized != ((b.row.behaviorHints?.videoSize ?? 0) > 0) { return !sized }
+                return StreamRanking.score(a.row) < StreamRanking.score(b.row)
+            }
+            if let best { members.append(best.row) }
+        }
+        return members.isEmpty ? [] : [.init(id: group.id, addon: group.addon, streams: members)]
     }
 
     func compatibleService(_ row: CoreStream, watching current: CoreStream) -> Bool {
@@ -1159,11 +1164,14 @@ extension WatchedRelease {
     // A short-lived provider action must come from this advance's own reply.
     func admitsRetainedMember(_ row: CoreStream, url: URL, base: String?, watching current: CoreStream?,
                               season: Int?, episode: Int?, title: String?) -> Bool {
-        guard !admitsFreshMember(row, url: url, base: base, watching: current, season: season,
-                                 episode: episode, title: title) else { return false }
+        guard let target = EpisodePlaybackIdentity.provenEpisodeNumbers(season: season, episode: episode),
+              Self.confirmsEpisode(row, season: target.season, episode: target.episode) else { return false }
+        if let current, !usesPerFileGroups, current.behaviorHints?.bingeGroup == release,
+           EpisodePreparationSelection(current) != nil {
+            return admitsWatchedMember(row, url: url, base: base, watching: current,
+                                       season: season, episode: episode, title: title)
+        }
         return admitsPrepared(row, url: url, base: base)
-            || admitsWatchedMember(row, url: url, base: base, watching: current,
-                                   season: season, episode: episode, title: title)
     }
 }
 
@@ -1312,9 +1320,8 @@ extension EpisodeSourceReceipt {
               let group = watchedReply(seriesID: target.seriesID, requiringFresh: true), let base,
               PlaybackInstallation.token(for: base, profile: proof.profile) == proof.installation,
               EpisodePreparationSelection(row)?.url == url,
-              proof.isFreshResolver(row, url: url, episode: target.episode)
-                || proof.admitsFreshMember(row, url: url, base: base, watching: target.current,
-                                           season: target.season, episode: target.episode, title: target.title),
+              proof.admitsFreshMember(row, url: url, base: base, watching: target.current,
+                                      season: target.season, episode: target.episode, title: target.title),
               !target.excluded.contains(where: { WatchedRelease.mediaPath($0) == WatchedRelease.mediaPath(url) }),
               owner.automaticGroups([group], choice: choice, season: target.season, episode: target.episode,
                                     directOnly: false, cold: self, checkingAudioFor: target.title)
@@ -1459,7 +1466,8 @@ extension EpisodeSourceOwner {
                 else { return false }
                 if let url = EpisodePreparationSelection(row)?.url {
                     guard let host = url.host, SourceIndexContract.isPublicPooledHost(host),
-                          url.scheme?.lowercased() == "https", url.port == nil || url.port == 443 else { return false }
+                          url.scheme?.lowercased() == "https", url.port == nil || url.port == 443,
+                          WatchedRelease.permitsPlaybackQuery(url) else { return false }
                 }
             }
             if !proof.usesPerFileGroups, let current {
@@ -1475,7 +1483,16 @@ extension EpisodeSourceOwner {
         }
         guard ordinary.isEmpty, let current, let target, !proof.usesPerFileGroups else { return ordinary }
         return proof.watchedMembers(groups, watching: current, target: target, directOnly: directOnly) { row in
-            allowing(row) && cold?.directNext?.permitsRetry(row) != false
+            guard allowing(row), cold?.directNext?.permitsRetry(row) != false else { return false }
+            if WatchedRelease.memberLeaf(row) != nil { return true }
+            guard !directOnly, let cold, let pending = cold.directNext,
+                  pending.seriesID == choice?.seriesKey, pending.title == target.title,
+                  pending.season == numbers.season, pending.episode == numbers.episode,
+                  pending.issuedFreshResolution == nil, pending.audio == proof.observedAudio,
+                  let fresh = cold.watchedReply(seriesID: pending.seriesID, requiringFresh: true),
+                  PlaybackInstallation.token(for: fresh.id, profile: proof.profile) == proof.installation,
+                  fresh.addon == proof.addon, fresh.streams.contains(row) else { return false }
+            return true
         }
     }
 }

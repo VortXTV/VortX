@@ -218,9 +218,10 @@ extension SourcePreferences {
                   "a subtitle tag cannot confirm or deny the selected audio")
             check(ranked([best, other, member("SDR", release: "other", query: "?exp=4102444800")],
                          prepared: prepared) == [best], "only the disputed delivery path is excluded")
-            check(ranked([best, member("HDR.Atmos", folder: "mirror")], prepared: prepared).isEmpty,
-                  "two addresses for one member remain ambiguous")
-            check(ranked([best, member("HDR.Atmos", query: "?exp=4102444800")], prepared: prepared).isEmpty,
+            let expectedMirror = prepared ? [] : [best] // Only the cold receipt here has a mounted file.
+            check(ranked([best, member("HDR.Atmos", folder: "mirror")], prepared: prepared) == expectedMirror,
+                  "a mounted file can corroborate mirrors while an unowned pair remains ambiguous")
+            check(ranked([best, member("HDR.Atmos", query: "?exp=4102444800")], prepared: prepared) == expectedMirror,
                   "rotated delivery credentials do not make a new file")
             check(ranked([member("SDR", hash: "0102030405060708"), member("HDR", hash: "0102030405060708")],
                          prepared: prepared).isEmpty, "same media hash cannot establish distinct files")
@@ -245,7 +246,8 @@ extension SourcePreferences {
             check(ranked([other, fresh], prepared: prepared, selected: resumed) == [fresh, other],
                   "resume permits distinct named members from that installation")
         }
-        check(ranked([best, fresh], prepared: false).isEmpty, "two simultaneous links to the same member remain ambiguous")
+        check(ranked([best, fresh], prepared: false) == [best] && ranked([best, fresh], prepared: true).isEmpty,
+              "same-authority copies require a mounted witness and keep the first equally ranked link")
         check(ranked([best, other, member("HDR")], prepared: false, excluding: best) == [member("HDR"), other],
               "a cold retry ranks the remaining verified members")
         var inventory = BingeAudioInventoryAdmission<String>()
@@ -337,6 +339,117 @@ extension EpisodeAudioSelectionTests {
                   select([next], watching: mounted, title: name, allow: { _ in false }).isEmpty,
                   "ownership and caller filters remain binding for \(description)")
         }
+        let folder = "http://media-room.local:8024"
+        let custom = "https://media.example.org:9443"
+        let alt = "Example.S01E02.2160p.WEB-DL.HEVC-Group.mkv"
+        let named = row(2)
+        let textOnly = row(2, path: "d", leaf: "abc2.mkv", extra:
+            ["description": "4K\n" + alt, "behaviorHints": ["bingeGroup": "watched"]])
+        let extensionless = row(2, extra: ["behaviorHints": ["filename": String(alt.dropLast(4)), "bingeGroup": "watched"]])
+        let differentlySpelled = row(2, leaf: "Example.S01E02.2160p.WEB-DL.x265.Group.mkv", extra:
+            ["behaviorHints": ["filename": "Example S01E02 (2160p WEB-DL x265 Group).mkv", "bingeGroup": "watched"]])
+        for (variant, pair) in [(row(1, server: folder, path: "item/a"), row(2, server: folder, path: "item/b")),
+                                (row(1, server: custom, path: "x"), row(2, server: custom, path: "z/different-depth")),
+                                (row(1, server: lan, path: "item1"), row(2, server: lan, path: "item2/files")),
+                                (previous, row(2, query: "?grantKey=abc&part=7")),
+                                (previous, row(2, path: "client/abc/resolve-member", leaf: "x3y7_42")),
+                                (previous, row(2, path: "go", leaf: "next")),
+                                (previous, row(2, query: "?token=opaque")),
+                                (previous, extensionless), (previous, textOnly), (previous, differentlySpelled)].enumerated() {
+            let (mounted, next) = pair
+            check(select([next], watching: mounted) == [next], "a verified alternate spelling survives cold ranking \(variant)")
+            let direct = proof.admitsWatchedMember(next, url: next.playableURL!, base: base, watching: mounted,
+                                                    season: 1, episode: 2, title: "Example")
+            let live = proof.admitsFreshMember(next, url: next.playableURL!, base: base, watching: mounted,
+                                                season: 1, episode: 2, title: "Example")
+            check(direct != live && (!live || select([next], watching: mounted, prepared: true).isEmpty),
+                  "a witnessed member carries exactly one kind of admission \(variant)")
+        }
+        check(select([row(2, server: lan, path: "s2/files")], watching: row(1, server: lan, path: "s1")).isEmpty,
+              "a conflicting season folder is still positive evidence on a known home server")
+        for bad in [row(2, server: "http://other.local:8024"), row(2, server: "http://media-room.local:8100"),
+                    row(2, server: "http://localhost:8024"), row(2, server: folder, path: "proxy"),
+                    row(2, server: folder, query: "?go=https%3A%2F%2Fother.example.org"),
+                    row(2, server: folder, query: "?skip=1&exp=bad")] {
+            check(select([bad], watching: row(1, server: folder)).isEmpty,
+                  "a familiar route cannot authorize a private redirect or change the server")
+        }
+        let noService = row(2, path: "a", extra: ["name": "4K"])
+        let duplicate = row(2, path: "b", extra: ["name": "4K"])
+        let missingSize = row(2, path: "b", extra: ["behaviorHints": ["bingeGroup": "watched", "filename": alt]])
+        for prepared in [false, true] {
+            check(select([noService, duplicate], watching: row(1, extra: ["name": "4K"]), prepared: prepared).count == 1,
+                  "same-release mirrors have one representative even without a service label")
+            check(select([missingSize, named], watching: previous, prepared: prepared) == [named],
+                  "the better-described copy wins when the other omits its size")
+            check(select([named, row(2, extra: ["name": "[RD+] 4K WEB"])], watching: previous,
+                         prepared: prepared).count == 1, "two labels for the same live URL are one choice")
+        }
+        for tags in ["2160p.iT.WEB-DL", "2160p.WEB-DL.SUBFRENCH", "2160p.WEB-DL.German.Subbed",
+                     "2160p.BluRay.with.French.Commentary", "2160p.WEB-DL.Spanish.Subs", "2160p.WEB-DL.SubItalian"] {
+            let name = "Example.S01E02.\(tags).HEVC-Group.mkv"
+            let candidate = row(2, leaf: name, extra: ["behaviorHints": ["bingeGroup": "watched", "filename": name]])
+            var prefs = StubPrefs()
+            prefs.preferredAudioOnly = true
+            prefs.noFiltersActive = false
+            check(!StreamRanking.continuityLanguageMismatch(candidate, desired: "en") &&
+                  select([candidate], watching: previous) == [candidate] && SourcePreferences.$stub.withValue(prefs) {
+                    select([candidate], watching: previous) == [candidate]
+                  }, "an audio-neutral store, subtitle or commentary label stays viable \(tags)")
+        }
+        for about in ["4K Ultra HD, HDR10", "2160p, HD Audio 7.1", "4K | DTS:X HD MA", "S01E02 (E12)",
+                      "Ultra HD", "True HD Atmos", "4K DTS HD audio", "S01E02 (E103)"] {
+            let candidate = row(2, extra: ["description": about])
+            check(select([candidate], watching: previous) == [candidate],
+                  "a package, audio format or absolute episode cannot contradict a numbered file \(about)")
+        }
+        let id = row(2, path: "d/25dd4f14-e332-4108-9e2c-530031816ebd")
+        check(select([id], watching: previous) == [id], "an identifier containing e and digits is not episode evidence")
+        func anonymous(_ number: Int, description: String, service: String = "[RD+] 4K") -> CoreStream {
+            row(number, leaf: "member\(number).mkv", extra: ["name": service, "description": description,
+                "behaviorHints": ["bingeGroup": "watched"]])
+        }
+        let anonymousPrevious = anonymous(1, description: "2160p WEB-DL English")
+        let meta = PlaybackMeta(libraryId: "series", videoId: "next", type: "series", name: "Example",
+            poster: nil, season: 1, episode: 2)
+        func live(_ next: CoreStream, deadline: TimeInterval = .infinity, armed: Bool = true) -> EpisodeSourceReceipt {
+            let receipt = EpisodeSourceReceipt(videoID: meta.videoId, owner: owner)
+            if armed {
+                receipt.directNext = .init(seriesID: meta.libraryId, title: meta.name, season: 1, episode: 2,
+                    current: anonymousPrevious, excluded: [anonymousPrevious.playableURL!], audio: "en")
+            }
+            receipt.acceptWatched(.init(id: base, addon: addon, streams: [next]), seriesID: meta.libraryId,
+                provider: .init(source: .init(base: base, name: addon), videoID: meta.videoId, streamID: meta.videoId,
+                                metadataID: nil, matchesWatchedInstallation: true), deadline: deadline)
+            return receipt
+        }
+        func picked(_ receipt: EpisodeSourceReceipt) -> [CoreStream] {
+            owner.automaticGroups(receipt.groups ?? [], choice: choice, season: 1, episode: 2, directOnly: false,
+                cold: receipt, watching: anonymousPrevious, checkingAudioFor: meta.name).flatMap(\.streams)
+        }
+        func opens(_ next: CoreStream, _ receipt: EpisodeSourceReceipt, prepared: Bool = false) -> Bool {
+            receipt.admitsMemberForPlayback(next, url: next.playableURL!, base: base, meta: meta, choice: choice,
+                                            resolved: false, prepared: prepared)
+        }
+        for next in [anonymous(2, description: "2160p WEB-DL English"), anonymous(2, description: "", service: "")] {
+            let receipt = live(next)
+            check(picked(receipt) == [next] && !opens(next, receipt, prepared: true) &&
+                  opens(next, receipt) && !opens(next, receipt), "a fresh, unnumbered reply authorizes exactly one play")
+            check(picked(live(next, deadline: 0)).isEmpty && picked(live(next, armed: false)).isEmpty &&
+                  !opens(next, live(next, deadline: 0)) && !opens(next, live(next, armed: false)),
+                  "an unnumbered file needs a live installation reply and the exact target")
+        }
+        for bad in [anonymousPrevious, anonymous(2, description: "Another.Show.S01E02.2160p.WEB-DL.mkv"),
+                    anonymous(2, description: "Example.S01E03.2160p.WEB-DL.mkv"), anonymous(2, description: "2160p French"),
+                    anonymous(2, description: "720p WEB-DL"), anonymous(2, description: "English", service: "[AD+]")] {
+            let receipt = live(bad)
+            check(picked(receipt).isEmpty && !opens(bad, receipt), "an opaque link never defeats a positive contradiction")
+        }
+        let labelledRedirect = row(2, label: ".English", query: "?continue=https%3A%2F%2Fother.example.org")
+        for prepared in [false, true] {
+            check(select([labelledRedirect], watching: previous, prepared: prepared).isEmpty,
+                  "even a labelled member cannot carry a nested destination")
+        }
         let labelledLAN = row(2, label: ".English", server: lan)
         check(!proof.admitsPrepared(labelledLAN, url: labelledLAN.playableURL!, base: base) &&
               select([labelledLAN], watching: previous).isEmpty && select([labelledLAN], watching: row(1, server: lan),
@@ -346,8 +459,11 @@ extension EpisodeAudioSelectionTests {
             let a = row(2, label: label, query: "?sig=a"), b = row(2, label: label, query: "?sig=b")
             check(select([a, b], watching: previous) == [a] && select([b, a], watching: previous) == [b],
                   "two rotated signatures identify one live file in provider order")
-            check(select([a, b], watching: previous, prepared: true).isEmpty && select([a], watching: previous).isEmpty,
-                  "a rotated signature does not grant a stored pick or a lone unbounded signature")
+            check(select([a, b], watching: previous, prepared: true).isEmpty && select([a], watching: nil).isEmpty &&
+                  select([a], watching: previous) == [a] &&
+                  proof.admitsFreshMember(a, url: a.playableURL!, base: base, watching: previous,
+                      season: 1, episode: 2, title: "Example") && !proof.admitsPrepared(a, url: a.playableURL!, base: base),
+                  "a single current signature is live only and cannot grant a stored pick")
         }
         for other in [signed, row(2, query: "?sig=b", size: 400_000_000),
                       row(2, query: "?sig=b", release: "other"), row(2, query: "?sig=b&exp=1"),
@@ -360,8 +476,8 @@ extension EpisodeAudioSelectionTests {
         let hashed = row(2, query: "?sig=a", extra: signedHints)
         check(select([hashed, row(2, query: "?sig=b", extra: signedHints)], watching: previous) == [hashed],
               "matching video hashes corroborate rotated signatures")
-        check(select([signed, row(2, query: "?signature=a")], watching: previous).isEmpty,
-              "renaming a signature does not demonstrate two signed addresses")
+        check(select([signed, row(2, query: "?signature=a")], watching: previous) == [signed],
+              "rotating the signature field never creates two candidates")
         check(select([signed, second, row(2, query: "?sig=c", size: 9)], watching: previous).isEmpty,
               "a third conflicting row defeats signature grouping")
         for bad in [row(2, server: "http://127.0.0.1:3000"), row(2, server: "http://169.254.169.254:3000"),
@@ -373,10 +489,10 @@ extension EpisodeAudioSelectionTests {
         }
         check(select([row(2, server: "http://127.0.0.1:3000")], watching: row(1, server: "http://127.0.0.1:3000")).isEmpty,
               "even a witnessed loopback address cannot authorize another request")
-        check(select([row(2, server: port)], watching: previous).isEmpty &&
-              select([row(2, query: query)], watching: previous).isEmpty,
-              "an unseen port or query is not a witnessed delivery")
-        check(select([opaque], watching: previous).isEmpty &&
+        check(select([row(2, server: port)], watching: nil).isEmpty &&
+              select([row(2, query: query)], watching: nil).isEmpty,
+              "an unowned port or query is not a witnessed delivery")
+        check(select([opaque], watching: nil).isEmpty &&
               select([row(2, path: "playback", leaf: "a1234xy1")], watching: mountedOpaque).isEmpty,
               "a new route or repeat opaque locator cannot name the next file")
         let translated = row(1, series: "Local.Name")
