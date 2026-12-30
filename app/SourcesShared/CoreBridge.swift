@@ -232,6 +232,11 @@ final class CoreBridge: ObservableObject {
         let credential: CredentialScopeRegistry.Capture
         let profileID: UUID?
     }
+    private struct LibraryLoadIdentity: Equatable {
+        let credential: CredentialScopeRegistry.Capture
+        let profileID: UUID?
+        let installation: UUID
+    }
     private var nativeSearchRequestScope: NativeResourceIntentScope?
     @MainActor
     func captureNativeResourceRestore(capture: CredentialScopeRegistry.Capture,
@@ -1993,7 +1998,9 @@ final class CoreBridge: ObservableObject {
         // direct tasks,CW/refind/load arms,NZB/watched state; no callback here.
         let cancelEffects = detachNativeMetadataClearEffects(preservingClear: clear.identity)
         // Existing nonmetadata plain resets finish BEFORE the first callout.
-        discoverPublishedFingerprint = nil; resetDiscoverPagination(); searchLoaded = false
+        discoverPublishedFingerprint = nil; resetDiscoverPagination()
+        libraryLoadInFlight = nil
+        searchLoaded = false; searchUnloadIssued = false
         rawAddonsByUrl = [:]; manifestPreviewCache = [:]
         AddonPairingClient.retireViewer()
         boardCatalogTotal = 0; boardPageInFlight = false; boardRowPageInFlight = [:]; boardRowExhausted = []
@@ -2086,6 +2093,7 @@ final class CoreBridge: ObservableObject {
     @MainActor var streamsEpoch: Int { metadataPresentation.streamsEpoch }
     @Published private(set) var discover: CoreDiscover?
     @Published private(set) var library: CoreLibrary?
+    @MainActor private var libraryLoadInFlight: LibraryLoadIdentity?
     /// The last account-owned history payload that was actually accepted for the currently settled
     /// engine binding. `changedFields` is only the newest engine event and can be overwritten by a
     /// board/meta receipt before Home first appears; this durable, owner-tagged receipt is the
@@ -3874,12 +3882,23 @@ final class CoreBridge: ObservableObject {
     /// Load the Library (all types, most-recent first). Auto-refreshes on library changes.
     @MainActor
     func loadLibrary() {
+        let identity = LibraryLoadIdentity(credential: CredentialScopeRegistry.shared.capture(),
+                                           profileID: ProfileStore.shared.activeID,
+                                           installation: nativeFacadeLock.withLock { nativeCallbackGeneration })
+        guard libraryLoadInFlight != identity else { return }
+        libraryLoadInFlight = identity
         let retained = library == nil ? retainedLibraryRead() : nil
-        guard dispatch(action: ["action": "Load",
-                                "args": ["model": "LibraryWithFilters",
-                                         "args": ["request": ["type": NSNull(), "sort": "lastwatched", "page": 1]]]],
-                       field: "library"), library == nil, let (receipt, origin) = retained else { return }
-        receiveNativeLegacyHostSeed(receipt, origin: origin)
+        let started = dispatch(action: ["action": "Load",
+                                        "args": ["model": "LibraryWithFilters",
+                                                 "args": ["request": ["type": NSNull(), "sort": "lastwatched", "page": 1]]]],
+                               field: "library")
+        guard started else {
+            if libraryLoadInFlight == identity { libraryLoadInFlight = nil }
+            return
+        }
+        if library == nil, let (receipt, origin) = retained {
+            receiveNativeLegacyHostSeed(receipt, origin: origin)
+        }
     }
 
     /// Dispatch `loadLibrary()` and AWAIT the engine populating its `library` field (LibraryWithFilters), so a
@@ -3903,6 +3922,8 @@ final class CoreBridge: ObservableObject {
     @MainActor
     func selectLibrary(_ request: CoreLibraryRequest) {
         guard let requestDict = Self.encodeToDict(request) else { return }
+        // A changed sort/type is an explicit refresh and must supersede the default request's latch.
+        libraryLoadInFlight = nil
         dispatch(action: ["action": "Load", "args": ["model": "LibraryWithFilters", "args": ["request": requestDict]]],
                  field: "library")
     }
@@ -3933,6 +3954,8 @@ final class CoreBridge: ObservableObject {
     /// `LoadRange`), matching the file's `playerActive` convention.
     @MainActor
     private var searchLoaded = false
+    @MainActor
+    private var searchUnloadIssued = false
     @MainActor private var searchPageOptions: [VortxNativeCoreFacade.SearchPageOption] = []
     private let searchPublication = CoreSearchPublicationFence()
     @MainActor private var instantTitles: (token: UUID, items: [CoreMeta])?
@@ -4167,6 +4190,14 @@ final class CoreBridge: ObservableObject {
         titleSearchRetry = false
     }
 
+    /// Retire the engine's previous search at most once until a new title search Load is accepted.
+    /// Query changes still retire the UI immediately; later keystrokes only replace the publication token.
+    @MainActor private func unloadSearchIfNeeded() {
+        guard !searchUnloadIssued,
+              dispatch(action: ["action": "Unload"], field: "search") else { return }
+        searchUnloadIssued = true
+    }
+
     /// Respond before debounce using only already published, viewer-owned rows.
     /// Never broaden a provider's search permissions to populate the first letter.
     @MainActor
@@ -4225,7 +4256,7 @@ final class CoreBridge: ObservableObject {
         searchReader = reader
         searchLoaded = false
         searchPageOptions = []
-        dispatch(action: ["action": "Unload"], field: "search")
+        unloadSearchIfNeeded()
         let clear: @MainActor @Sendable () -> Void = { [weak self] in
             guard let self, self.searchPublication.accepts(prepared.token) else { return }
             self.stationSearch = nil
@@ -4298,7 +4329,7 @@ final class CoreBridge: ObservableObject {
             // just cleared reappeared in the grid, in the suggestion titles, and in the genre stats. Unload
             // drops both the selection and the pages engine-side, so the re-announce carries nothing.
             // Mirrors `unloadMeta` / `unloadEnginePlayer`; the `field` scopes it to this model alone.
-            dispatch(action: ["action": "Unload"], field: "search")
+            self.unloadSearchIfNeeded()
             // The first letter has no remote query. Keep the viewer's instant results.
             if trimmed.isEmpty { searchResults = [] }
             return
@@ -4337,7 +4368,10 @@ final class CoreBridge: ObservableObject {
                                          "args": ["model": "CatalogsWithExtra",
                                                   "args": ["type": NSNull(), "extra": [["search", trimmed]]]]],
                                 field: "search")
-        if searchLoaded { loadSearchRange() }
+        if searchLoaded {
+            searchUnloadIssued = false
+            loadSearchRange()
+        }
         else { markInterruptedSearch(token) }
     }
 
@@ -7526,6 +7560,12 @@ final class CoreBridge: ObservableObject {
         if fields.contains("library"),
            nativeLegacyReceiptIsCurrent(receipt, origin: origin, field: "library"),
            CredentialScopeRegistry.shared.isCurrent(origin.credential) {
+            if let inFlight = libraryLoadInFlight,
+               inFlight.credential == origin.credential,
+               inFlight.profileID?.uuidString == receipt.profileID,
+               inFlight.installation == origin.installation {
+                libraryLoadInFlight = nil
+            }
             searchLibrary = nil
             library = value?.excludingUnboundLive(LiveStationPrivacy.membership)
             VXProbe.log("library", "published decoded=\(value != nil) items=\(value?.catalog.count ?? 0)")
