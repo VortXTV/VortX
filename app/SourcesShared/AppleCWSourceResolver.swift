@@ -431,11 +431,13 @@ struct CWInstalledSource: Sendable {
             let fields = name.lowercased().split(separator: "|", omittingEmptySubsequences: false).map(String.init)
             guard (4...15).contains(fields.count), StreamRanking.minimumEpisodeHeight(fields[1]) != nil,
                   StreamRanking.sourceGrade(fields[2]) != nil else { return false }
-            let named = fields.dropFirst(3).map { field -> String? in
+            // One field can hold a whole list, as in "French, English".
+            let named = fields.dropFirst(3).flatMap { $0.split(whereSeparator: { ",/+&".contains($0) }) }.map { field -> [String]? in
                 let word = field.trimmingCharacters(in: .whitespaces)
-                return StreamRanking.declaredAudioTracks(in: "audio:\(word)"[...])?.first ?? Self.languageNames[word]
+                return StreamRanking.declaredAudioTracks(in: "audio:\(word)"[...]) ?? Self.languageNames[word].map { [$0] }
             }
-            return !named.contains(nil) && !named.contains(AudioLanguagePolicy.canonical(language))
+            return !named.isEmpty && !named.contains(nil)
+                && !named.contains { $0?.contains(AudioLanguagePolicy.canonical(language)) == true }
         }
 
         /// The English name of every language, for the ones the ranking has no words for.
