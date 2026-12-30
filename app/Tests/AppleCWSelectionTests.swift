@@ -512,6 +512,17 @@ enum AppleCWSelectionTests {
                       "a \(next) byte episode after \(first) stays the episode beside \(big)")
             }
             watchedFile("Example.S01E01.2160p.WEB-DL.HEVC-TeamOne.mkv", size: 4_000_000_000)
+            for name in ["Recap", "Sneak.Peek", "Bloopers", "Making.Of"] {
+                let clip = file("Example.S01E02.\(name).2160p.WEB-DL.HEVC-TeamOne.mkv", size: 1_500_000_000, path: "clip")
+                let full = file("Example.S01E02.2160p.WEB-DL.HEVC-TeamOne.mkv", size: 4_000_000_000, path: "full")
+                let known = previousEntry
+                watchedFile("Example.S01E01.2160p.WEB-DL.HEVC-TeamOne.mkv", size: 4_000_000_000)
+                check(carryOn([clip, full], floor: 2160, oneName) == full && carryOn([full, clip], floor: 2160, oneName) == full,
+                      "a \(name) of more than a quarter of the episode is still a clip")
+                previousEntry.sourceRow = nil
+                check(carryOn([clip, full], floor: 2160, oneName) == full, "a \(name) is a clip without the watched size too")
+                previousEntry = known
+            }
             for name in ["Recap", "The.Trailer", "The.Promo", "Preview", "Teaser"] {
                 let mine = file("Example.S01E02.\(name).2160p.WEB-DL.HEVC-TeamOne.mkv")
                 let other = file("Example.S01E02.2160p.WEB-DL.HEVC-TeamTwo.mkv", path: "y")

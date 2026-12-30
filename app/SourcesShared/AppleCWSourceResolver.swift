@@ -523,9 +523,8 @@ struct CWInstalledSource: Sendable {
         return CoreStreamSourceGroup(id: transport, addon: reply.addon, streams: reply.streams)
     }
 
-    /// Whether this file names its series exactly as the last played file did.
-    private static let clipWords = #"(?i)(?<![a-z0-9])(?:behind[ ._-]+the[ ._-]+scenes|deleted[ ._-]+scenes?|featurettes?)(?![a-z0-9])"#
-    private static let shortClipWords = #"(?i)(?<![a-z0-9])(?:recap|teaser|promo|preview|trailers?)(?![a-z0-9])"#
+    /// Words that name a bonus clip, unless the episode itself is called that.
+    private static let clipWords = #"(?i)(?<![a-z0-9])(?:behind[ ._-]+the[ ._-]+scenes|deleted[ ._-]+scenes?|featurettes?|recap|teaser|promo|preview|trailers?|sneak[ ._-]+peek|making[ ._-]+of|bloopers?)(?![a-z0-9])"#
 
     /// The number in "[Group] Example - 02 (1080p).mkv", for a file that has no season and episode label.
     static func runningNumber(_ filename: String?) -> Int? {
@@ -614,14 +613,11 @@ struct CWInstalledSource: Sendable {
         }
         let largest = size > 0 ? Dictionary(group.streams.map { (kind($0), $0.behaviorHints?.videoSize ?? 0) }, uniquingKeysWith: max) : [:]
         // An episode can be called "The Trailer" or "Behind the Scenes". Its own name in the catalogue says so, and for the
-        // shorter words a size near the watched one does too.
+        // shorter words a size near the watched one does too. Without that size the word alone counts.
         let titles = (continuing ?? edition)?.titles ?? []
+        let namedLikeClip = titles.contains { $0.range(of: Self.clipWords, options: .regularExpression) != nil }
         func isClip(_ row: CoreStream) -> Bool {
-            guard StreamRanking.isExtra(row, largest: 0, watched: 0), let name = row.behaviorHints?.filename,
-                  !titles.contains(where: { $0.range(of: Self.clipWords + "|" + Self.shortClipWords, options: .regularExpression) != nil })
-            else { return false }
-            return size <= 0 || (row.behaviorHints?.videoSize ?? 0) <= size / 2
-                || StreamRanking.perFileTags(name).range(of: Self.clipWords, options: .regularExpression) != nil
+            !namedLikeClip && StreamRanking.isEpisodeSupplement(row, watched: size > 0 ? size : .max)
         }
         func isExtra(_ row: CoreStream) -> Bool {
             let own = row.behaviorHints?.videoSize ?? 0
