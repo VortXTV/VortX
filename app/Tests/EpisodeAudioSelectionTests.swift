@@ -460,6 +460,49 @@ extension EpisodeAudioSelectionTests {
                            withHeaders([String: String](), extra: ["drm": true]), withHeaders(NSNull())] {
             check(select([restricted], watching: previous).isEmpty, "unsupported and restricted headers remain ineligible")
         }
+        for detail in ["Folder: Example S01E02", "Title: Example S01E02", "File S01E02 3 GB",
+                       "WEB-DL - 02 (GB)", "P2P 3 GB", "Example Complete Season 1"] {
+            let next = row(2, extra: ["description": detail])
+            let receipt = live(next, watching: previous)
+            check(picked(receipt) == [next] && opens(next, receipt), "display metadata preserves a numbered file \(detail)")
+        }
+        for detail in ["Folder: Other S01E02", "Title: Example S01E03", "File S01E01 3 GB",
+                       "File: Other S01E02", "P2P", "[P2P]", "Peer-to-peer", "P2P\n3 GB"] {
+            let next = row(2, extra: ["description": detail])
+            let receipt = live(next, watching: previous)
+            check(picked(receipt).isEmpty && !opens(next, receipt), "contradictory detail \(detail) cannot authorize playback")
+        }
+        for marker in ["S01.E0", "S01_E0", "S01EP0", "S01 E0", "S01E0"] {
+            func marked(_ n: Int) -> CoreStream {
+                let name = "Example.\(marker)\(n)v2.2160p.WEB-DL.HEVC-Group.mkv"
+                return row(n, leaf: name, extra: ["behaviorHints": ["filename": name, "bingeGroup": "watched"]])
+            }
+            let earlier = marked(1), next = marked(2), wrong = marked(3)
+            let receipt = live(wrong, watching: earlier, siblings: [next])
+            check(picked(receipt) == [next] && !opens(wrong, receipt) && opens(next, receipt),
+                  "a versioned episode with \(marker) must still match its own number")
+        }
+        let priorType = row(1, label: ".Upscaled")
+        let sameType = row(2, label: ".Upscaled")
+        check(select([sameType], watching: previous).isEmpty &&
+              select([sameType], watching: priorType) == [sameType],
+              "a matching treatment follows the watched release only")
+        func requests(_ n: Int, _ headers: [String: String], server: String? = nil) -> CoreStream {
+            let file = row(n).behaviorHints!.filename!
+            return row(n, server: server ?? standard, extra: ["behaviorHints": [
+                "filename": file, "bingeGroup": "watched", "proxyHeaders": ["request": headers]] as [String: Any]])
+        }
+        let publicHeaders = ["User-Agent": "Player", "Accept": "*/*"]
+        let accepted = requests(2, publicHeaders)
+        let start = requests(1, publicHeaders)
+        check(select([accepted], watching: start) == [accepted] && select([accepted], watching: previous).isEmpty &&
+              select([requests(2, publicHeaders, server: "https://other.example.org")], watching: start).isEmpty,
+              "the simple media header belongs to this HTTPS origin and witnessed release")
+        for headers in [["Cookie": "fixture"], ["Referer": "http://example.org/"], ["Referer": "https://example.org/?q=fixture"]] {
+            let next = requests(2, headers), ticket = live(next, watching: requests(1, headers))
+            check(picked(ticket).isEmpty && !opens(next, ticket),
+                  "unverified request identity cannot displace a playable file")
+        }
         let decorated = "[Crew] Example S01E02 [E5B2C3D4] 2160p.WEB-DL.HEVC-Group.mkv"
         func filename(_ value: String) -> CoreStream {
             row(2, leaf: value, extra: ["behaviorHints": ["filename": value, "bingeGroup": "watched"]])
@@ -930,6 +973,24 @@ extension EpisodeAudioSelectionTests {
             return row(episode, label: label, server: host, path: "proxy", leaf: "stream",
                        query: "?" + components.percentEncodedQuery! + additional)
         }
+        func namedRelay(_ n: Int, inner: Int? = nil, remote: String? = nil, account: String = "one") -> CoreStream {
+            var components = URLComponents()
+            components.queryItems = [.init(name: "d", value: row(inner ?? n, server: remote ?? standard).url),
+                                     .init(name: "profile", value: account)]
+            return row(n, server: "https://relay.example.org", path: "proxy/stream",
+                       query: "?" + components.percentEncodedQuery!)
+        }
+        let known = namedRelay(1)
+        check(onePlay(namedRelay(2), watching: known), "named stream proxy uses the same outer and inner member once")
+        for bad in [namedRelay(2, inner: 3), namedRelay(2, account: "other"),
+                    namedRelay(2, remote: "https://another.example.org"), namedRelay(2, remote: "https://127.0.0.1")] {
+            let ticket = live(bad, watching: known)
+            check(picked(ticket).isEmpty && !opens(bad, ticket), "changed profile, host or inner episode is not the mounted stream")
+        }
+        let rotated = row(1, path: "_token_abc1234/proxy/stream")
+        check(onePlay(row(2, path: "_token_def4567/proxy/stream"), watching: rotated) &&
+              !onePlay(row(2, path: "S01E03_abc1234/proxy/stream"), watching: rotated),
+              "only the opaque handle can rotate on a verified stream route")
         let mountedProxy = proxy(1), nextProxy = proxy(2)
         for manual in [false, true] {
             retryOpening(mountedProxy, [nextProxy, proxy(2, label: ".AAC")],

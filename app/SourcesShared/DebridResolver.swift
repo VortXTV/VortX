@@ -128,7 +128,7 @@ struct DebridFile: Sendable, Equatable {
     }
 
     fileprivate static let episodeExpression = try? NSRegularExpression(
-        pattern: #"(?i)(?<![0-9])(?:s([0-9]{1,4})e([0-9]{1,4})|(?!(?:[0-9]{3,5})x[0-9]{3,5}(?![0-9]))([0-9]{1,4})x([0-9]{1,4})|season[ ._-]+([0-9]{1,4})[ ._-]+episode[ ._-]+([0-9]{1,4}))"#
+        pattern: #"(?i)(?<![0-9])(?:s([0-9]{1,4})[ ._-]?ep?([0-9]{1,4})|(?!(?:[0-9]{3,5})x[0-9]{3,5}(?![0-9]))([0-9]{1,4})x([0-9]{1,4})|season[ ._-]+([0-9]{1,4})[ ._-]+episode[ ._-]+([0-9]{1,4}))"#
     )
     private static let sample = try? NSRegularExpression(
         pattern: #"(?i)(?:^|[^\p{L}\p{N}]|[0-9][pik]?)sample(?:s|clip)?(?:[0-9]+[pik]?)?(?=$|[^\p{L}\p{N}])"#

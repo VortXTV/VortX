@@ -533,7 +533,18 @@ enum StreamRanking {
                                 (stream.description ?? "", false), (stream.name ?? "", false)] {
             for line in field.split(whereSeparator: \.isNewline) {
                 if numberedFile && line.lowercased() == file { continue }
-                let label = String(line)
+                var label = String(line)
+                if !direct && numberedFile {
+                    // Strip only presentation labels. The series and episode after
+                    // them still veto the file when either conflicts.
+                    if let tag = label.range(of: #"(?i)^\s*(?:folder|file|title)\s*:\s*"#, options: .regularExpression) {
+                        label.removeSubrange(tag)
+                    }
+                    if matches(label, #"(?i)^\s*file\s+s[0-9]{1,4}[ ._-]?ep?[0-9]{1,4}(?:\s+[0-9.,]+\s*[kmgt]i?b)?\s*$"#)
+                        || matches(label, #"(?i)^\s*(?:web[ ._-]?dl|blu[ ._-]?ray|webrip)\s*-\s*[0-9.,]+\s*\([kmgt]i?b\)\s*$"#) {
+                        continue
+                    }
+                }
                 let name = numberedTitle(label)
                 if let name {
                     if let stated = SourceTitleMatch.year(from: name) {
