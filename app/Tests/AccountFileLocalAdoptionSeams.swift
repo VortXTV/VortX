@@ -204,7 +204,7 @@ struct CredentialProviderRetryOutcome {
     }
 }
 enum DiagnosticsLog { static func log(_ category: String, _ message: String) {} }
-enum SyncBackupUploadFailure { case upgradeRequired, other
+enum SyncBackupUploadFailure { case upgradeRequired, authorization, other
     static func classify(status: Int, serverCode: String?) -> Self { .other }
     var diagnosticCode: String { "synthetic" }
 }

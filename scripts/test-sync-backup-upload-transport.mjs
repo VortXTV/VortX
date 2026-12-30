@@ -33,9 +33,22 @@ function extractMethod(marker) {
   return manager.slice(start, end + 6);
 }
 const readVerdict = extractMethod('    private enum VersionedPull {');
+const access = ['    private func backupUploadReconnectRequired(for capture:',
+  '    private struct RenewalClaims {', '    private static func decodeCanonicalBase64URL(',
+  '    private static func exactSafeUnsignedInteger(', '    private static func sessionNowMilliseconds()',
+  '    private static func renewalClaims(', '    private struct UploadRejection {', '    private func reloadLastSyncStamp(',
+  '    var accountReconnectRequired: Bool {', '    var backupUploadReconnectRequired: Bool {',
+  '    var pendingSettingsMessage: String? {', '    var syncWarningMessage: String? {',
+  '    var shouldPresentSyncSignInNotice: Bool {', '    func dismissSyncSignInNotice()'].map(extractMethod);
+access.push(manager.split('\n').find(line => line.includes('private var didDismissSyncSignInNotice = false')));
+access.push(manager.split('\n').find(line => line.includes('var accountSignInAgainRequired: Bool')));
+const uploadStart = manager.indexOf('    func syncUp(afterUserChoseThisDevice:');
+const merge = manager.indexOf('        guard let initial = await mergeLocalIntoDoc(', uploadStart);
+assert(uploadStart >= 0 && merge > uploadStart, 'exact upload admission through the first merge');
+access.push(manager.slice(uploadStart, merge) + '        mergeCount += 1\n        _ = orderIntent\n        return await send() == "accepted"\n    }');
 const observation = xperienceInputs.observationProperty(manager);
 const observationSources = xperienceInputs.observationInputs(readFileSync(xperienceInputs.observationInputList, 'utf8'));
-writeFileSync(source, template.replace('    /* PRODUCTION_UPLOAD */', observation + '\n' + verdict + '\n' + manager.slice(start, end + 6)
+writeFileSync(source, template.replace('    /* PRODUCTION_UPLOAD */', access.join('\n') + '\n' + observation + '\n' + verdict + '\n' + manager.slice(start, end + 6)
   + '\n' + readVerdict + '\n' + manager.slice(readStart, readEnd + 6)
   + '\n' + extractMethod('    private func openSyncDocument(')
   + '\n' + extractMethod(manager.includes('    nonisolated private static func decodeDecryptedSyncDocument(')
@@ -43,7 +56,9 @@ writeFileSync(source, template.replace('    /* PRODUCTION_UPLOAD */', observatio
 const json = readFileSync('app/SourcesShared/VortxResourceBridge.swift', 'utf8').match(/^indirect enum VortxJSON: [\s\S]*?^}/m);
 assert(json);
 const valueSource = join(directory, 'VortxJSON.swift');
-writeFileSync(valueSource, 'import Foundation\n' + json[0]);
+const scope = xperienceInputs.extractDeclaration(readFileSync('app/SourcesShared/CredentialScope.swift', 'utf8'),
+  'enum CredentialScope: Equatable, Hashable, Sendable {');
+writeFileSync(valueSource, 'import Foundation\n' + scope + '\n' + json[0]);
 for (const native of [true, false]) {
   const binary = join(directory, native ? 'native-checks' : 'lite-checks');
   execFileSync('/usr/bin/nice', ['-n', '15', 'xcrun', 'swiftc', '-j', '1', '-num-threads', '1', '-whole-module-optimization', '-parse-as-library', '-swift-version', '6', '-strict-concurrency=complete',

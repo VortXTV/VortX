@@ -59,19 +59,42 @@ if (process.argv[2] === '--extract') {
   }
   selected.push(block(source, '    private enum VersionedPull '),
     block(source, '    private enum PushOutcome '));
+  if (source.includes('UploadRejection.expired(')) {
+    selected.push(...['    private struct RenewalClaims {', '    private static func decodeCanonicalBase64URL(',
+      '    private static func exactSafeUnsignedInteger(', '    private static func sessionNowMilliseconds()'].map(marker => block(source, marker)));
+  }
+  if (source.includes('    private struct UploadRejection {')) selected.push(block(source, '    private struct UploadRejection {'));
   const observation = xperienceInputs.observationProperty(source);
   if (observation) selected.push(observation);
+  // Keep --baseline-ref able to compile pre-worker managers without making the
+  // validating closure or authenticated input optional in the current fixture.
+  if (source.includes('private func nativeLegacyWatchlists(_ document: [String: Any]) throws')) {
+    selected.push(`    func nativeLegacyWatchlists(_ doc: [String: Any]) throws -> [UUID: [VortxNativeWatchlist.Entry]] { [:] }`);
+  }
   const usesWebsiteAdoption = selected.some(value => value.includes('authorizedWebsiteAccountAdoption('));
   if (usesWebsiteAdoption) {
     selected.push(block(source, '    private struct NativeWebsiteAccountAdoption {'));
     selected.push(`    // Existing upload scenarios have no separately authenticated website-roster checkpoint.
     private func authorizedWebsiteAccountAdoption(_ document: [String: Any], plaintext: Data, revision: Int,
-        capture: CredentialScopeRegistry.Capture, requiringCheckpoint: Bool) throws -> NativeWebsiteAccountAdoption? { nil }
-    private func prepareNativeLegacyMaterial(_ document: [String: Any], capture: CredentialScopeRegistry.Capture,
-        websiteAdoption: NativeWebsiteAccountAdoption?) async throws -> NativeLegacyPreparation {
+        capture: CredentialScopeRegistry.Capture, requiringCheckpoint: Bool) throws -> NativeWebsiteAccountAdoption? { nil }`);
+    if (block(source, '    private func prepareNativeLegacyMaterial(').includes('websiteAdoption: NativeWebsiteAccountAdoption?')) {
+      selected.push(`    private func prepareNativeLegacyMaterial(_ document: [String: Any], capture: CredentialScopeRegistry.Capture,
+        websiteAdoption: NativeWebsiteAccountAdoption?, carriers: VortxNativeOwnerHistoryIngress.Carriers? = nil) async throws -> NativeLegacyPreparation {
         precondition(websiteAdoption == nil)
         return try await prepareNativeLegacyMaterial(document, capture: capture)
     }`);
+    } else {
+      selected.push(`    private func prepareNativeLegacyMaterial(_ document: [String: Any], capture: CredentialScopeRegistry.Capture,
+        sourcePlaintext: Data, cloudAuthority: ReceivedProviderCloudAuthority,
+        carriers: VortxNativeOwnerHistoryIngress.Carriers?) async throws -> NativeLegacyPreparation {
+        try cloudAuthority.withActive {}
+        guard let carriers else { throw VortxNativeError.invalidSnapshot }
+        let strict = try Self.decodeDecryptedSyncDocument(sourcePlaintext)
+        precondition((carriers.native != nil) == (strict["nativeSync"] != nil))
+        precondition((carriers.host != nil) == (strict["nativeHostPreferences"] != nil))
+        return try await prepareNativeLegacyMaterial(document, capture: capture)
+    }`);
+    }
   }
   const profiles = await readFile('app/SourcesShared/Profiles.swift', 'utf8');
   const preferenceFixture = await readFile('app/Tests/NativePreferenceAcknowledgementTests.swift', 'utf8');
@@ -115,7 +138,9 @@ if (process.argv[2] === '--extract') {
       currentPattern.replace(', _, _, _)', hasCompletePull ? ', _, _)' : ')'));
   }
   const credentialValues = await readFile('app/SourcesShared/CredentialScope.swift', 'utf8');
-  const durableRead = xperienceInputs.extractDeclaration(credentialValues, 'enum CredentialDurableReadResult: Equatable, Sendable {');
+  const durableRead = xperienceInputs.extractDeclaration(credentialValues, 'enum CredentialDurableReadResult: Equatable, Sendable {')
+    + (source.includes('UploadRejection.expired(') ? '\n' + xperienceInputs.extractDeclaration(credentialValues,
+      'enum CredentialScope: Equatable, Hashable, Sendable {') : '');
   // The current WHOLE Session always needs these actual carrier declarations, even when
   // a historical manager is selected. Do not substitute the baseline manager's old ABI.
   const currentManager = await readFile('app/SourcesShared/VortXSyncManager.swift', 'utf8');
