@@ -91,3 +91,22 @@ test("expiry follows the current signed address after a renewal", async t => {
   t.mock.timers.tick(120_000);
   assert.equal(f.recovery.expired(), true);
 });
+
+test("a reply overtaken by a seek keeps the previous file and the one-attempt limit", async () => {
+  const first = file("first", "2160p"), playing = file("second", "2160p");
+  const discarded = file("unused", "2160p"), last = file("last", "2160p");
+  const f = listing(first, [playing], [discarded], [discarded, last]);
+  assert.equal(await f.next(), playing.url);
+  f.recovery.rearm(playing.url);
+  assert.equal(await f.next(), discarded.url);
+  f.recovery.discard(playing.url);
+  assert.ok(f.recovery.confirmed(discarded), "only the unused reply itself may be discarded");
+  f.recovery.discard(discarded.url);
+  assert.ok(f.recovery.confirmed(playing));
+  assert.equal(f.recovery.confirmed(discarded), undefined);
+  f.recovery.rearm(discarded.url);
+  assert.equal(await f.next(), null, "discarding a reply grants no immediate retry");
+  f.recovery.rearm(playing.url);
+  assert.equal(await f.next(), last.url);
+  assert.equal(f.reads(), 3);
+});
