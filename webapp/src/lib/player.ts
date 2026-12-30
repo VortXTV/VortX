@@ -197,7 +197,7 @@ export interface PlayOptions {
     requireMainEnglish?: boolean;
     audioChanged: () => void;
     current: () => boolean;
-    /** The viewer requested another episode while this mount was still current. */
+    /** The player accepted an episode transition while this mount was current. */
     changingEpisode?: () => boolean;
     automatic: () => boolean;
     measured: (width: number, height: number) => void;
@@ -643,7 +643,7 @@ async function mountAndLoad(
       // A correctly measured file with another main track can be used after
       // trying the remaining preferred and unlabelled siblings. Keep at most
       // one such file in case none of the others can open.
-      if (policy && actual && !matches && episodeChain &&
+      if (policy && actual && !matches && episodeChain && !manualAudio?.language &&
           sessionFallbacks.slice(sessionIndex + 1).some(next => guard.audioFallback?.(next) !== "last")) {
         episodeChain.differentAudio ??= url;
         refuseSwitch();
@@ -1317,17 +1317,17 @@ async function mountAndLoad(
     try {
       const engine = hls, attached = vid.src;
       let retired = false;
-      const ownsEpisode = (explicit: boolean) => guard?.current() === true ||
-        (explicit && episodeAdvance === "requested" && guard?.changingEpisode?.() === true);
-      const matches = (explicit: boolean) => isCurrentSource() && sessionProgressAdmission() && !withdrawn &&
+      const ownsEpisode = () => guard?.current() === true ||
+        (episodeAdvance === "requested" && guard?.changingEpisode?.() === true);
+      const matches = () => isCurrentSource() && sessionProgressAdmission() && !withdrawn &&
         !vid.srcObject && !vid.mediaKeys && !!attached && vid.currentSrc === attached && vid.src === attached &&
-        (!playlist || (episode && ownsEpisode(explicit) && Number.isFinite(vid.duration) && vid.duration > 0)) &&
+        (!playlist || (episode && ownsEpisode() && Number.isFinite(vid.duration) && vid.duration > 0)) &&
         (engine ? engine === hls && engine === episodeManifest && engine.media === vid &&
           engine.url === url && engine.latestLevelDetails?.live === false : attached === new URL(url).href);
       const current = (explicit = false) => {
         // A viewer can leave a broken file using the picture already witnessed
         // on this exact mount. A failure is never an automatic episode end.
-        if (!retired && matches(explicit)) return !vid.error || (explicit === true && episode && ownsEpisode(true));
+        if (!retired && matches()) return !vid.error || (explicit === true && episode && ownsEpisode());
         if (playlist) retired = true;
         return false;
       };
@@ -1339,6 +1339,9 @@ async function mountAndLoad(
       if (proven && episode) vid.addEventListener("emptied", () => { retired = true; }, { once: true });
       const heard = () => {
         const language = episodeAudio(vid) ?? "";
+        // A replacement can lack the main track selected earlier in this
+        // episode. Keep the working file and remember that explicit choice.
+        if (episode && manualAudio?.language && !audio.viewerChoice()) return manualAudio.language;
         // A last-resort track is not a new series preference. A subsequent
         // deliberate switch still supplies the language actually chosen.
         const automatic = acceptedAudio !== undefined && (!acceptedAudio || !language || language === acceptedAudio);

@@ -4746,7 +4746,7 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
   // The episode switch replaces the listing. Keep the actual playing sibling
   // pinned while reapplying current filters to the incoming episode's own rows.
   const sourceForEpisode = (requested: Video | null | undefined, action: "next" | "drawer" | "retry", explicit = false) => {
-    if (!automatic() || !requested || (explicit && owner?.openEpisode !== requested)) return null;
+    if (!automatic() || !requested || ((explicit || !current()) && owner?.openEpisode !== requested)) return null;
     if (!frame) {
       if (explicit && episodeChain && minimum && episode && groupsAtPlay && episodeChecks?.valid() &&
           episodeChecks.title === meta?.name && member() === memberAtPlay && siblingRules === sourceRules(getSettings())) {
@@ -4939,8 +4939,8 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
     } : undefined,
     continuity: owner ? {
       current, minimumHeight: minimum?.height ?? null, minimumFloor: minimum?.floor ?? null,
-      // Detail selects the target before consulting the source of the old
-      // mount. Only the viewer's explicit move can use it during this switch.
+      // The player selects the target before consulting the previous mount.
+      // A decoder error still requires an explicit viewer action.
       changingEpisode: () => !!episode && owner.openEpisode !== episode && !!owner.openEpisode &&
         state === owner && owner.meta === meta && action === detailActionToken && token === currentPlayToken() &&
         ownsProfile() && (!startingResume || startingResume.current()),

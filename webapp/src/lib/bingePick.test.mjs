@@ -192,6 +192,25 @@ for (const prefix of ["torrentio","comet|torbox"]) {
     assert.deepEqual(recheck(first,wrong),[]);
   });
 }
+for (const word of ["French","VFF","Français","German","🇫🇷","Czech","🇮🇹"]) {
+  test("choice review gives the actual member's audio priority over the heading (" + word + ")", () => {
+    const first = chapterFile(1), unknown = chapterFile(2);
+    const labelled = language => ({ ...chapterFile(2,chapterName(2).replace("HEVC",language + ".HEVC")), name:"1080p English" });
+    const foreign = labelled(word), mixed = labelled("MULTi." + word);
+    const from = chapter(1), next = chapter(2);
+    const select = (rows,allow) => {
+      const source = episodeSource([{transportUrl:"a",streams:[first]}],first,"en",from,next,
+        {width:1920,height:1080,language:"en"},null,"next","Harbour","tt7",allow);
+      return episodeSiblings([group("a",...rows)],source,next,0,[],EMPTY_RELEASES,"");
+    };
+    assert.deepEqual(select([foreign,unknown],true),[unknown,foreign]);
+    assert.deepEqual(select([foreign],true),[foreign]);
+    assert.deepEqual(select([foreign],false),[]);
+    assert.deepEqual(select([foreign,mixed],false),[mixed]);
+    assert.deepEqual(select([{...foreign,name:"[AD+] 1080p English"}],true),[]);
+    assert.deepEqual(select([{...foreign,url:foreign.url.replace("media.invalid","other.invalid")}],true),[]);
+  });
+}
 const releaseFile = (name, coordinate, tag = "") => {
   const file = name + "." + coordinate + "." + tag + "1080p.WEB-DL.HEVC-Crew.mkv";
   return chapterFile(1,file);

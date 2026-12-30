@@ -808,7 +808,12 @@ function episodeMember(row: Stream, episode: Video, incoming: boolean, context?:
   const claims = episodeClaims(row, episode, file, parts, context, title);
   if (address.opaqueLeaf && (!claims?.team || !claims.label || resolutionOf({ name: file }) !== claims.label ||
       !releaseClassScore({ name: file }))) return;
-  return claims && { ...facts, ...address, ...claims, download, marked:!!marked };
+  // A generic badge saying English beside a French filename does not prove
+  // a bilingual release. A MULTi file or multiple file languages still do.
+  const member = facts.mixed && claims?.named && mediaSuffix.test(file) ?
+    episodeFileFacts({}, episode, file) : null;
+  const audio = member && !member.mixed && member.languages.size === 1 ? member : facts;
+  return claims && { ...facts, languages:audio.languages, mixed:audio.mixed, ...address, ...claims, download, marked:!!marked };
 }
 
 function episodeClaims(row: Stream, episode: Video, file: string, parts: string[], context?: string, title?: string) {
@@ -1033,9 +1038,14 @@ export function episodeSource(groups: readonly StreamGroup[], stream: Stream, pr
     const groupLanguage = !candidate.languages.size && suffix?.length === 1 ? suffix[0] : undefined;
     const heard = candidate.languages.has(language) || groupLanguage === language;
     const different = !!language && !candidate.mixed && !!(candidate.languages.size || groupLanguage) && !heard;
+    const unmarkedFile = sameRelease && sameTeam && current.named && candidate.named && grade &&
+      candidate.publicHost && current.origin === candidate.origin && current.namedFile && candidate.namedFile &&
+      !candidate.service && candidate.tier === "direct" && !candidate.proxy && !candidate.delivery &&
+      !actionPath.test(candidate.path);
     const eligible = allowDifferent && !!(sameRelease || changedLanguage || (rotating && sameTeam && grade && current.label === candidate.label)) &&
       (!candidate.team || !current.team || sameTeam) &&
-      candidate.service === current.service && candidate.tier === current.tier && episodeGrade(row, candidate.file) >= grade;
+      (unmarkedFile || (candidate.service === current.service && candidate.tier === current.tier)) &&
+      episodeGrade(row, candidate.file) >= grade;
     if (different && !eligible) return;
     const audio = eligible ? different ? "last" as const : "eligible" as const : undefined;
     const matching = !language ? Number(!candidate.languages.size) :

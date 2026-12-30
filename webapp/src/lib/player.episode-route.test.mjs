@@ -43,7 +43,7 @@ document.documentElement.style = { setProperty() {}, removeProperty() {} };
 function makeVideo() {
   const v = Object.assign(new dom.FakeElement("video"), {
     duration:1500, currentTime:0, paused:true, muted:false, volume:1, ended:false, error:null, seeking:false,
-    playbackRate:1, readyState:4, buffered:{ length:0 }, textTracks:[], canPlayType:() => "", load() {},
+    playbackRate:1, readyState:4, buffered:{ length:0 }, textTracks:[], canPlayType:type => type === "application/vnd.apple.mpegurl" ? "maybe" : "", load() {},
     async play() { this.paused = false; this.dispatchEvent(new FakeEvent("play")); },
     pause() { if (!this.paused) { this.paused = true; this.dispatchEvent(new FakeEvent("pause")); } },
   });
@@ -191,6 +191,66 @@ for (const action of ["EOF","Next","drawer"]) for (const service of ["Comet","Me
     else await next();
     await flush();
     assert.deepEqual(route.opens,[member(1,1).url,member(2,3).url]);
+  });
+}
+for (const kind of ["direct to HLS","HLS to direct","HLS to HLS"]) for (const action of ["Next","drawer","EOF","stale"]) {
+  test("episode choice checks the native playlist mount (" + kind + ", " + action + ")", async t => {
+    route.quality = "";
+    const prior = Object.getOwnPropertyDescriptor(globalThis,"navigator");
+    Object.defineProperty(globalThis,"navigator",{ value:{userAgent:"iPhone Safari"}, configurable:true });
+    t.after(() => Object.defineProperty(globalThis,"navigator",prior));
+    const member = (n,copy) => {
+      const stream = row(n,copy);
+      if (n === 1 ? kind.startsWith("HLS") : kind.endsWith("HLS")) {
+        stream.url = "https://media.invalid/v/" + n + "/" + copy + "/master.m3u8";
+      }
+      return stream;
+    };
+    const original = await start(t,member);
+    if (action === "Next") await next();
+    else if (action === "drawer") drawer(2);
+    else {
+      if (action === "stale") original.currentSrc = "https://other.invalid/master.m3u8";
+      Object.assign(original,{ currentTime:original.duration, ended:true });
+      original.dispatchEvent(new FakeEvent("ended"));
+    }
+    await flush();
+    if (action === "stale") return assert.deepEqual(route.opens,[member(1,1).url]);
+    assert.equal(video()?.src,member(2,1).url);
+    playing(); await flush();
+    assert.equal(video()?.src,member(2,1).url);
+  });
+}
+for (const mirror of ["ja","en","fr","strict"]) {
+  test("episode audio keeps the viewer's choice across a necessary mirror (" + mirror + ")", async t => {
+    route.quality = "";
+    await start(t,row,{ preferredAudioOnly:mirror === "strict" });
+    const third = [row(3,1), row(3,2)];
+    third[0].description = "Audio: English";
+    third[1].description = "Audio: Japanese";
+    const read = route.read;
+    route.read = (id,opts) => id.endsWith(":3") ? [{ transportUrl:"a",addonName:"A",streams:third }] : read(id,opts);
+    await next();
+    const activate = tracks => {
+      video().audioTracks = tracks;
+      video().dispatchEvent(new FakeEvent("loadedmetadata"));
+      playing();
+    };
+    activate([{enabled:true,language:"en"},{enabled:false,language:"ja"}]);
+    host.querySelector("#pl-settings-btn").click();
+    host.querySelector('[data-action="player-audio"][data-value="1"]').click();
+    assert.equal(video().audioTracks[1].enabled,true);
+    await fail();
+    assert.equal(video()?.src,row(2,2).url);
+    const tracks = [{enabled:true,language:mirror === "ja" ? "en" : mirror === "strict" ? "fr" : mirror}];
+    if (mirror === "ja") tracks.push({enabled:false,language:"ja",label:"Japanese 5.1"});
+    activate(tracks); await flush();
+    if (mirror === "strict") return assert.equal(video()?.src,row(2,3).url);
+    assert.equal(video()?.src,row(2,2).url,"keep the one playable main track on this admitted mirror");
+    assert.equal(tracks.find(track => track.enabled)?.language,mirror);
+    assert.equal(getSettings().audioLang,"en");
+    await next();
+    assert.equal(video()?.src,third[1].url,"a fallback must not become the next episode's preference");
   });
 }
 for (const action of ["Next","drawer","wait"]) {
