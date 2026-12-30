@@ -2809,6 +2809,145 @@ class ColdEpisodeAdvanceTest {
         }
     }
 
+    @Test fun aLanguageListCanNameTheWantedTrackOrOnlyOfferAnotherMainTrack() {
+        val problems = mutableSetOf<String>()
+        val groupBase = "provider|2160p|WEB-DL"
+        fun member(n: Int, key: String, names: String?) = direct(n).let { file ->
+            file.copy(id = key, nativePlaybackToken = key, bingeGroup = groupBase + if (names == null) "" else "|$names",
+                url = "https://media.invalid/d/$key/" + file.filename)
+        }
+        val origin = member(1, "a", "English")
+        val blank = member(2, "b", null)
+        val known = member(2, "c", "English")
+        val mixed = member(2, "d", "MULTi")
+        val main = PlaybackAudioIntent("en", PlaybackAudioIntent.Role.MAIN, requireDecodedMain = true, allowOtherMain = true)
+        val live = EpisodePlaybackAccess(mainAudio = main)
+        val proof = requireNotNull(WatchedRelease.capture(origin, video.copy(url = origin.url!!), 2160, "en", 2L))
+        for (pick in listOf(null, ManualEpisodeTarget(next) { true })) for (only in listOf(false, true)) {
+            val reading = prefs.copy(preferredAudioOnly = only, audioLanguages = listOf("en"))
+            fun select(vararg rows: StreamSource, from: WatchedRelease = proof, open: EpisodePlaybackAccess? = live,
+                       dead: Set<StreamSource> = emptySet()): List<StreamSource> {
+                val raw = listOf(group(*rows))
+                return from.freshEpisode(raw, StreamRanking.applyUserFilters(raw, reading), detail, next,
+                    reading, false, releases, pick, open) { it in dead }.flatMap { it.streams }
+            }
+            for (separator in listOf("|", ", ", " / ")) {
+                val different = member(2, "e", "Hungarian" + separator + "French")
+                val available = member(2, "f", "French" + separator + "English")
+                val listed = member(2, "g", "French" + separator + "German")
+                val fallback = listOfNotNull(different.takeUnless { only })
+                if (select(different) != fallback) problems += "last resort $separator $only"
+                if (select(listed) != listOfNotNull(listed.takeUnless { only })) problems += "list $separator $only"
+                if (select(different, blank, available) != listOf(available, blank) + fallback)
+                    problems += "matching $separator $only"
+                if (select(different, mixed).firstOrNull() != mixed) problems += "mixed $separator $only"
+                if (select(different, known, dead = setOf(known)) != fallback) problems += "failed $separator $only"
+                if (select(different, open = null).isNotEmpty()) problems += "read ahead $separator"
+                if (proof.permitsRetryAudio(listed, next.title, reading, main) == only) problems += "retry $separator $only"
+                if (!proof.permitsRetryAudio(available, next.title, reading, main)) problems += "matching retry $separator"
+                if (!WatchedRelease.sameLanguageEdition(known, different)) problems += "retry family $separator"
+                if (WatchedRelease.reportedLanguage(listed) != null) problems += "invented language $separator"
+                val before = member(1, "a", "French" + separator + "English")
+                val prior = WatchedRelease.capture(before, video.copy(url = before.url!!), 2160, "en", 2L)
+                if (prior == null || select(known, from = prior) != listOf(known)) problems += "reverse $separator"
+                val multi = member(1, "a", "French" + separator + "German")
+                for (heard in listOf(null, "en")) {
+                    val mounted = WatchedRelease.capture(multi, video.copy(url = multi.url!!), 2160, heard, 2L)
+                    if (mounted == null || select(listed, known, from = mounted).firstOrNull() != known ||
+                        select(listed, from = mounted) != listOfNotNull(listed.takeUnless { only }))
+                        problems += "watched list $separator $heard $only"
+                }
+                val heardFrench = requireNotNull(WatchedRelease.capture(multi, video.copy(url = multi.url!!), 2160, "fr", 2L))
+                val french = main.copy(language = "fr")
+                val playing = EpisodePlaybackAccess(mainAudio = french)
+                if (select(listed, from = heardFrench, open = playing).isEmpty() != only ||
+                    heardFrench.permitsRetryAudio(listed, next.title, reading, french) == only ||
+                    select(available, from = heardFrench, open = playing) != listOf(available))
+                    problems += "current language filter $separator $only"
+                val conflict = multi.copy(description = "Audio: English")
+                if (WatchedRelease.capture(conflict, video.copy(url = multi.url), 2160, "en", 2L)?.verifiedEpisodeGroup == true)
+                    problems += "contradictory fields $separator"
+                val inherited = video.copy(url = different.url!!, inheritedAudioIntent = main, watchPartyVideoId = next.id)
+                val again = WatchedRelease.capture(different, inherited, 2160, "en", 2L)
+                if (again?.language != "en") problems += "carry $separator"
+                for (wrong in listOf(different.copy(description = "Audio: English"),
+                    different.copy(filename = direct(3).filename), different.copy(sourceInstallation = SourceInstallation()),
+                    different.copy(bingeGroup = "other|2160p|WEB-DL|French" + separator + "German"),
+                    different.copy(bingeGroup = groupBase + "|English" + separator + "OtherTeam"),
+                    different.copy(bingeGroup = groupBase + "|English" + separator + "Audio: French"),
+                    different.copy(bingeGroup = groupBase + "|English" + separator + "German" + separator))) {
+                    if (select(wrong).isNotEmpty()) problems += "identity or contradiction $separator"
+                }
+            }
+        }
+        assertTrue(problems.toString(), problems.isEmpty())
+    }
+
+    @Test fun seriesAndEpisodeTitlesCannotSupplyOrVetoAnAudioLanguage() {
+        val problems = mutableSetOf<String>()
+        val base = "provider|2160p|WEB-DL"
+        val dan = detail.copy(name = "DAN DA DAN")
+        val from = direct(1, series = "DAN.DA.DAN").copy(bingeGroup = base)
+        val blank = direct(2, series = "DAN.DA.DAN").copy(bingeGroup = base)
+        val listed = blank.copy(id = "listed", nativePlaybackToken = "listed", bingeGroup = "$base|French / Danish",
+            url = "https://media.invalid/d/" + blank.filename)
+        val mounted = requireNotNull(WatchedRelease.capture(from, video.copy(url = from.url!!), 2160, "da", 2L))
+        val options = listOf(group(blank, listed))
+        val access = EpisodePlaybackAccess(mainAudio = PlaybackAudioIntent("da", PlaybackAudioIntent.Role.MAIN))
+        assertSame(listed, mounted.freshEpisode(options, options, dan, next, prefs, false, releases, open = access) { false }
+            .flatMap { it.streams }.firstOrNull())
+        for ((name, memberName) in listOf("DAN DA DAN" to "DAN DA DAN", "DAN DA DAN" to "Dandadan",
+            "German Crime Story" to "German Crime Story", "The Spanish Princess" to "The Spanish Princess",
+            "The Turkish Detective" to "The Turkish Detective", "Turkish Detective" to "The Turkish Detective")) {
+            for (episodeName in listOf(false, true)) for (active in listOf(false, true)) {
+                val display = if (episodeName) "Test Series" else name
+                val series = if (episodeName) "Test Series" else memberName
+                val wanted = if (episodeName) next.copy(title = name) else next
+                val show = detail.copy(name = display, videos = listOf(first, wanted))
+                val marker = name.replace(' ', '.')
+                fun file(n: Int, key: String, heading: String, team: String = "-Group"): StreamSource {
+                    val tags = if (episodeName && n == 2) "$marker.2160p.WEB-DL" else "2160p.WEB-DL"
+                    val row = direct(n, tags, series = series.replace(' ', '.'), team = team)
+                    return row.copy(id = key, nativePlaybackToken = key,
+                        description = if (heading.isEmpty()) row.filename else "$heading\n" + row.filename)
+                }
+                for (head in listOf("$name S01", "$name Season 1", name)) {
+                    if (episodeName && head != name) continue
+                    val origin = file(1, "a", if (active && !episodeName) head else "")
+                    val heading = if (episodeName) "S01E02 - $name" else head
+                    val target = file(2, "b", heading)
+                    val other = file(2, "c", "", "-Other")
+                    for (lang in listOf("en", "ja")) for (only in listOf(false, true)) {
+                        val proof = WatchedRelease.capture(origin, video.copy(url = origin.url!!), 2160, lang, 2L)
+                        if (proof == null) { problems += "capture $head"; continue }
+                        val reading = prefs.copy(preferredAudioOnly = only, audioLanguages = listOf(lang))
+                        val live = EpisodePlaybackAccess(mainAudio = PlaybackAudioIntent(lang, PlaybackAudioIntent.Role.MAIN))
+                        for (pick in listOf(null, ManualEpisodeTarget(wanted) { true })) {
+                            fun select(vararg rows: StreamSource): List<StreamSource> {
+                                val raw = listOf(group(*rows))
+                                return proof.freshEpisode(raw, StreamRanking.applyUserFilters(raw, reading), show,
+                                    wanted, reading, false, releases, pick, live) { false }.flatMap { it.streams }
+                            }
+                            if (select(other, target).firstOrNull() != target || select(target) != listOf(target))
+                                problems += "title $heading $only"
+                            if (!episodeName && name != memberName) {
+                                for (bad in listOf("$name S02", "$name UK S01", "Another Series S01")) {
+                                    if (select(file(2, "d", bad)).isNotEmpty()) problems += "mismatch $bad"
+                                }
+                            }
+                            if (only) {
+                                for (tag in listOf(" | Danish", "\nAudio: Danish", " | 🇫🇷")) {
+                                    if (select(file(2, "d", heading + tag)).isNotEmpty()) problems += "conflict $heading $tag"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assertTrue(problems.toString(), problems.isEmpty())
+    }
+
     @Test fun aKnownDifferentLanguageComesAfterAllViableCopiesOnlyAtActualHandoff() {
         val missed = mutableSetOf<String>()
         val main = PlaybackAudioIntent("en", PlaybackAudioIntent.Role.MAIN)
