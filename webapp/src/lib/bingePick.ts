@@ -548,6 +548,17 @@ function episodeAddress(row: Stream, episode: Video, incoming: boolean) {
     const named = namedEpisode(file, episode);
     const namedFile = leaf === file && (!!named?.series || bareEpisode(leaf)) && mediaSuffix.test(leaf);
     const namedHint = named?.series && mediaSuffix.test(file) ? hint : undefined;
+    // Torrentio's cached TorBox resolver selects the *inner* name. The
+    // final display name alone cannot identify the requested file.
+    const torbox = /^\/resolve\/torbox\//i.test(path) ? path.split("/") : undefined;
+    const namedTorbox = !!torbox && torbox.length >= 7 && !/^(?:null|\d+)$/.test(torbox[5]);
+    if (torbox && namedTorbox) {
+      const group = row.behaviorHints?.bingeGroup ?? "";
+      if (torbox.length !== 8 || !torbox[3] || !publicMediaHost(url) || url.search || /%2f/i.test(url.pathname) ||
+          !/^[a-f0-9]{40}$/i.test(torbox[4]) || !/^\d+$/.test(torbox[6]) || !Number.isSafeInteger(+torbox[6]) ||
+          !namedFile || !named?.series || fullHint !== file || torbox[5] !== file ||
+          (fileGroup.test(group) && group.split("|")[1].toLowerCase() !== torbox[4].toLowerCase())) return;
+    }
     const hashRoute = torrentRoute.test(path);
     // Comet and MediaFusion put a season/episode pair after the torrent
     // selector. An ordinary hash/index path has no such interpretation.
@@ -637,7 +648,7 @@ function episodeAddress(row: Stream, episode: Video, incoming: boolean) {
     if (proxy && !namedFile) return;
     const publicHttpFile = url.protocol === "http:" && publicMediaName(url) && namedFile && !actionPath.test(path);
     if (headers && (!publicMediaHost(url) || !named?.series || proxy || endpoint)) return;
-    return { file, path, namedFile, ...delivery, publicHost: publicMediaHost(url), publicHttpFile, proxy, endpoint, headers, origin: url.origin,
+    return { file, path, namedFile, namedTorbox, ...delivery, publicHost: publicMediaHost(url), publicHttpFile, proxy, endpoint, headers, origin: url.origin,
       playlist, hashIndex:hashRoute || url.searchParams.has("idx"), route: url.origin + path + (selector && !namedFile ? "?" + selector : "") };
   } catch { return; }
 }
@@ -954,7 +965,8 @@ function episodeMember(row: Stream, episode: Video, incoming: boolean, context?:
   row = episodeListing(row, episode, file);
   if (marked) row = { ...row, behaviorHints:{ ...row.behaviorHints, notWebReady:false } };
   const facts = episodeMemberFacts(row, episode, evidence);
-  if (!facts || (address.hashIndex && facts.tier !== "cached")) return;
+  if (!facts || (address.hashIndex && facts.tier !== "cached") ||
+      (address.namedTorbox && (facts.tier !== "cached" || facts.service !== "tb"))) return;
   const claims = episodeClaims(row, episode, file, parts, context, title);
   if (address.opaqueLeaf && (!claims?.team || !claims.label || resolutionOf({ name: file }) !== claims.label ||
       !releaseClassScore({ name: file }))) return;
@@ -1191,6 +1203,10 @@ function uploadCut(member: EpisodeMember) {
 function sameDelivery(a: EpisodeMember, b: EpisodeMember, fixed: boolean, grade: number, nextGrade: number) {
   if (a.proxy !== b.proxy || a.endpoint !== b.endpoint || a.headers !== b.headers ||
       (b.processing && b.processing !== a.processing)) return false;
+  if ((a.namedTorbox || b.namedTorbox) && /^\/resolve\//i.test(a.path) && /^\/resolve\//i.test(b.path)) {
+    if (!a.namedTorbox || !b.namedTorbox || a.origin !== b.origin || a.team !== b.team ||
+        a.path.split("/", 4)[3] !== b.path.split("/", 4)[3]) return false;
+  }
   if (a.delivery === b.delivery && a.playlist === b.playlist) return true;
   // A provider can offer the identical release on its own proxy, playback
   // route or a direct CDN. Only the returned URL is ever used. Keep custom

@@ -155,6 +155,43 @@ test("choice review keeps direct playback and a witnessed HLS rendition on the s
   assert.deepEqual(recheck(chapterFile(1),[other,right]),[right]);
   assert.deepEqual(recheck(chapterFile(1),[other]),[]);
 });
+function cachedTorbox(n, changes = {}) {
+  const hash = String(n).repeat(40);
+  const file = chapterName(n).replace(".mkv",".mp4").replace("Harbour.","Harbour ");
+  const encoded = encodeURIComponent(file);
+  const { inner = encoded, outer = encoded, hint = file, index = "3", group = "torrentio|" + hash,
+    provider = "torbox", slot = "fixture", digest = hash } = changes;
+  const item = chapterFile(n, hint, ["resolve",provider,slot,digest,inner,index,outer].join("/"));
+  item.name = "[TB+] Torrentio 1080p";
+  item.behaviorHints.bingeGroup = group;
+  return item;
+}
+
+test("cached TorBox checks the selected name, index and upload before using a resolver answer", () => {
+  const first = cachedTorbox(1), right = cachedTorbox(2);
+  const encoded = encodeURIComponent(right.behaviorHints.filename);
+  const contrary = [cachedTorbox(2,{inner:encoded.replace("Crew","Other")}),
+    cachedTorbox(2,{inner:encoded.replace("Harbour","Another")}), cachedTorbox(2,{inner:encoded.replace("E02","E03")}),
+    cachedTorbox(2,{inner:encoded.replace("%20","+")}), cachedTorbox(2,{inner:encoded.replace("%20","%2520")}),
+    cachedTorbox(2,{index:"x"}), cachedTorbox(2,{index:"-1"}), cachedTorbox(2,{digest:"3".repeat(40)}),
+    cachedTorbox(2,{index:"999999999999999999"}), cachedTorbox(2,{slot:"other"}), cachedTorbox(2,{provider:"realdebrid"}),
+    {...right,url:right.url.replace("media.invalid","another.invalid")}];
+  assert.equal(recheck(first,contrary).length,0);
+  assert.deepEqual(recheck(first,[...contrary,right]),[right]);
+  const stale = encodeURIComponent(first.behaviorHints.filename.replace("Crew","Other"));
+  assert.equal(recheck(cachedTorbox(1,{inner:stale}),[right]),null);
+  assert.equal(preloadEpisodeFile(right,[]),false);
+});
+
+test("cached TorBox keeps consistent names and independent legacy selectors", () => {
+  for (const group of ["edition",undefined]) for (const legacy of ["null","0",undefined]) {
+    const first = cachedTorbox(1,{group,inner:legacy});
+    const next = cachedTorbox(2,{group,inner:legacy});
+    assert.deepEqual(recheck(first,[next]),[next]);
+    assert.equal(preloadEpisodeFile(next,[]),false);
+  }
+});
+
 test("choice review holds private, encoded and ambiguous provider actions until actual playback", () => {
   for (const folder of ["eyJhIjoxfQ/files/v2","a%2Fb/files","resolve/realdebrid","nzb/play","v0/store/link",packHash + "/123"]) {
     assert.equal(preloadEpisodeFile(chapterFile(2,chapterName(2),folder + "/" + chapterName(2)),[]),false,folder);
