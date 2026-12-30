@@ -92,7 +92,9 @@ internal fun isKnownAudioLanguage(value: String?): Boolean =
 private fun PlayerTrack.hasKnownAudioLanguage(): Boolean = isKnownAudioLanguage(lang)
 
 /** A matching row is a selection opportunity. Only the engine's selected row confirms the handoff. */
-internal fun inheritedAudioDecision(intent: PlaybackAudioIntent, tracks: List<PlayerTrack>): InheritedAudioDecision {
+internal fun inheritedAudioDecision(
+    intent: PlaybackAudioIntent, tracks: List<PlayerTrack>, decodedLanguage: String? = null,
+): InheritedAudioDecision {
     val labelled = tracks.filter { it.hasKnownAudioLanguage() }
     val main = intent.requireDecodedMain && intent.role == PlaybackAudioIntent.Role.MAIN
     fun internalMain(track: PlayerTrack) = main && track.fileAudio &&
@@ -110,9 +112,9 @@ internal fun inheritedAudioDecision(intent: PlaybackAudioIntent, tracks: List<Pl
         labelled.isNotEmpty() && labelled.size == tracks.size && matches.isEmpty() -> MountedAudioVerdict.WRONG
         else -> MountedAudioVerdict.UNVERIFIED
     }
+    val voice = playbackAudioLanguage(current?.lang) ?: playbackAudioLanguage(decodedLanguage)
     val differentMain = intent.mayUseOtherMain && verdict == MountedAudioVerdict.ACCEPTED &&
-        intent.language != null && current != null && current.hasKnownAudioLanguage() &&
-        playbackAudioLanguage(current.lang) != playbackAudioLanguage(intent.language)
+        intent.language != null && voice != null && voice != playbackAudioLanguage(intent.language)
     return InheritedAudioDecision(matches, verdict, differentMain)
 }
 

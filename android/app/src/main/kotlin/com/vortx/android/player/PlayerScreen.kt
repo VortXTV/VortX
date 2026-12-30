@@ -6199,12 +6199,15 @@ private fun MountedAudioEffect(
         else playerState.hasEnded || playerState.startupEvidence != PlaybackStartupEvidence.AWAITING &&
             (playerState.startupEvidence != PlaybackStartupEvidence.UNAVAILABLE || playerState.durationMs > 0L)
     val intent = admission.intent ?: admission.preferred
-    LaunchedEffect(admission, engine, tracks, phase(), intent, started, decoded) {
+    val decodedLanguage = playerState.metadata.audioLanguage?.takeIf {
+        intent?.mayUseOtherMain == true && playerState.matchesDecodedAudio()
+    }
+    LaunchedEffect(admission, engine, tracks, phase(), intent, started, decoded, decodedLanguage) {
         if (phase() == DefaultTrackPhase.HELD_BY_EXPLICIT_SELECTION ||
             phase() == DefaultTrackPhase.WAITING_FOR_INVENTORY && tracks.isNotEmpty()) return@LaunchedEffect
         if (engine.state.value.audioTracks != tracks) return@LaunchedEffect
         if (intent != null) {
-            val decision = inheritedAudioDecision(intent, tracks)
+            val decision = inheritedAudioDecision(intent, tracks, decodedLanguage)
             val matching = decision.matches
             val target = com.vortx.android.player.audio.AudioTrackFidelity.refine(
                 matching, matching.firstOrNull()?.id, emptyList(),

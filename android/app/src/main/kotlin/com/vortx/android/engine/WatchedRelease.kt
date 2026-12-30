@@ -221,7 +221,11 @@ internal fun PlayerState.acceptsEpisodeMain(mounted: Playable, preferred: String
     } else if (metadata.audioCodec.isNullOrBlank() || !matchesDecodedAudio()) return false
     val languages = listOfNotNull(playbackAudioLanguage(track.lang), playbackAudioLanguage(metadata.audioLanguage))
     if (preferred == null || languages.all { it == preferred }) return true
-    return otherMain && languages.distinct().size == 1 && !metadata.audioCodec.isNullOrBlank() && matchesDecodedAudio()
+    // The decoder can identify an unlabelled selection while the engine is
+    // switching to a listed preferred track. Do not reveal the former in that gap.
+    return otherMain && languages.distinct().size == 1 && !metadata.audioCodec.isNullOrBlank() && matchesDecodedAudio() &&
+        audioTracks.none { it.fileAudio && playbackAudioLanguage(it.lang) == preferred &&
+            PlaybackAudioIntent.fromTrack(it).role == PlaybackAudioIntent.Role.MAIN }
 }
 
 private val englishTag = Regex("""(?i)eng?(?:[-_][a-z]{2}|[-_][0-9]{3})?""")
@@ -326,6 +330,12 @@ internal class WatchedRelease private constructor(
         return seriesPrefix(after)?.sameSeries(before) == true &&
             episodeFileClaim(after, DebridResolver.Episode(next.season, next.episode)) == true
     }
+
+    // The display filter intentionally tolerates uncertain language tags. A retry
+    // must also reapply the spoken-language evidence used for this publication.
+    fun permitsRetryAudio(row: StreamSource, caption: String?, prefs: SourcePrefsSnapshot, intent: PlaybackAudioIntent?) =
+        stableDirectGroup && (!prefs.preferredAudioOnly && intent?.mayUseOtherMain == true ||
+            row.audioCompatible(true, wantedAudio, caption))
 
     fun matchesResolvedEpisode(video: Playable, row: StreamSource, next: Episode, detail: MetaDetail,
                                owner: ContinueWatchingOwner, open: EpisodePlaybackAccess): Boolean {
@@ -632,9 +642,12 @@ internal class WatchedRelease private constructor(
                 else -> 2
             }
         }.thenBy { it in shortExtras }.thenBy { languageRanks[it] ?: 2 }
-        if (stablePeerGroup && candidates.none { !it.isTorrent && it in shown && !failed(it) }) {
-            // Peer identity is the integer-indexed hash, never a delivery URL or a guessed pack ordinal.
+        if (stablePeerGroup && candidates.none { !it.isTorrent && it !in otherAudio && it in shown && !failed(it) }) {
+            // A preferred or unlabelled file already held by the viewer may outrank a
+            // different-language direct upgrade. Never create a peer job for that choice.
+            val direct = candidates.any { !it.isTorrent && it in shown && !failed(it) }
             val chosen = candidates.filter { it.isTorrent }.sortedWith(order).firstOrNull { row ->
+                if (direct && (row in otherAudio || open?.held?.invoke(row) != true)) return@firstOrNull false
                 val displayed = row in shown || open?.held?.invoke(row) == true && shown.any {
                     it.accountConfirmedCacheRevision != null && it.copy(accountConfirmedCacheRevision = null) == row
                 }
@@ -646,8 +659,9 @@ internal class WatchedRelease private constructor(
                         !row.videoHash.isNullOrBlank() && !other.videoHash.isNullOrBlank() && !sameVideo ||
                         row.videoSize != null && other.videoSize != null && row.videoSize != other.videoSize)
                 }
-            } ?: return emptyList()
-            return listOf(group.copy(streams = listOf(chosen)))
+            }
+            if (chosen != null) return listOf(group.copy(streams = listOf(chosen)))
+            if (!direct) return emptyList()
         }
         val tokens = hashSetOf<String>()
         val paths = hashSetOf<Pair<String, List<String>>>()

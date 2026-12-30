@@ -2346,6 +2346,67 @@ class ColdEpisodeAdvanceTest {
             assertFalse(EpisodeDeliveries("batch", listOf(en, bad)).continues(en, bad, "batch"))
     }
 
+    @Test fun anAudioOnlyLockEnabledBeforeRetryMustRecheckTheRemainingVerifiedFiles() {
+        val voice = PlaybackAudioIntent("en", PlaybackAudioIntent.Role.MAIN, requireDecodedMain = true, allowOtherMain = true)
+        val initial = direct(2, "2160p.WEB-DL.English")
+        val video = video.copy(url = initial.url!!, watchPartyVideoId = next.id, inheritedAudioIntent = voice)
+        val proof = requireNotNull(WatchedRelease.capture(initial, video, 2160, "en", 2L))
+        val locked = prefs.copy(audioLanguages = listOf("en"), preferredAudioOnly = true)
+        val free = locked.copy(preferredAudioOnly = false)
+        for (label in listOf("🇫🇷", "Audio: Japanese", "German.Dubbed", "French only")) {
+            val other = direct(2).copy(id = "other", nativePlaybackToken = "other", description = label)
+            fun retry(reading: SourcePrefsSnapshot, row: StreamSource, intent: PlaybackAudioIntent = voice): List<StreamSource> {
+                val groups = StreamRanking.applyUserFilters(listOf(group(initial, row)), reading)
+                return EpisodeDeliveries("batch", listOf(initial, row)).next(initial, "batch", groups) {
+                    !proof.permitsRetryAudio(it, next.title, reading, intent)
+                }.flatMap { it.streams }
+            }
+            assertEquals(listOf(other), retry(free, other))
+            assertTrue(label, retry(locked, other).isEmpty())
+            assertTrue(label, retry(free, other, voice.copy(allowOtherMain = false)).isEmpty())
+            for (ordinary in listOf(other.copy(description = null), other.copy(description = "MULTi"),
+                other.copy(description = "Audio: English"))) assertEquals(listOf(ordinary), retry(locked, ordinary))
+        }
+    }
+
+    @Test fun aCurrentHeldMainTrackOutranksAOneOffForeignDirectUpgradeWithoutCreatingAPeer() {
+        val origin = direct(1, badge = "4K").copy(url = null, isTorrent = true, infoHash = "a".repeat(40), fileIdx = 0)
+            .withDeclaredIndex(0)
+        val mounted = video.copy(isTorrent = true, viaStreamingServer = true, url = "http://127.0.0.1:11470/${origin.infoHash}/0")
+        val proof = requireNotNull(WatchedRelease.capture(origin, mounted, 2160, "en", 2L))
+        val different = direct(2, "2160p.WEB-DL.FRENCH")
+        val intent = PlaybackAudioIntent("en", PlaybackAudioIntent.Role.MAIN)
+        for (pick in listOf(null, ManualEpisodeTarget(next) { true })) for (only in listOf(false, true)) {
+            val prefs = prefs.copy(preferredAudioOnly = only, audioLanguages = listOf("en"))
+            for (tags in listOf("", ".English", ".MULTi")) {
+                val cached = direct(2, "2160p.WEB-DL$tags", badge = "4K").copy(id = "held",
+                    nativePlaybackToken = "held", url = null, isTorrent = true, infoHash = "b".repeat(40), fileIdx = 0)
+                    .withDeclaredIndex(0)
+                var current = true
+                val open = EpisodePlaybackAccess(mainAudio = intent, held = { current && it === cached })
+                fun select(vararg rows: StreamSource, access: EpisodePlaybackAccess = open): List<StreamSource> {
+                    val groups = listOf(group(*rows))
+                    return proof.freshEpisode(groups, groups, detail, next, prefs, false, releases, pick, access) { false }
+                        .flatMap { it.streams }
+                }
+                val fallback = listOfNotNull(different.takeUnless { only })
+                assertEquals(listOf(cached), select(cached))
+                assertEquals(listOf(cached), select(different, cached))
+                val instant = direct(2, "2160p.WEB-DL.English").copy(id = "instant", nativePlaybackToken = "instant")
+                assertEquals(instant, select(different, cached, instant).first())
+                assertNull(open.peerGrant(cached))
+                current = false
+                assertEquals(fallback, select(different, cached))
+                assertTrue(select(cached).isEmpty())
+                assertNull(open.peerGrant(cached))
+                if (!only) {
+                    val grant = EpisodePlaybackAccess(peerPlay = { true }, mainAudio = intent)
+                    assertEquals(listOf(different), select(different, cached, access = grant))
+                }
+            }
+        }
+    }
+
     @Test fun anIsolatedLanguageOrFlagOutranksAHighBitrateCopyWithNoVoiceLabel() {
         val from = direct(1)
         fun delivery(text: String, key: String, sound: String) = direct(2, "2160p.WEB-DL.$sound").let { row ->

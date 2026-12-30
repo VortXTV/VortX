@@ -165,6 +165,44 @@ class BingeQualityAdmissionTest {
         }
     }
 
+    @Test fun anUnlabelledSelectionCannotRevealContraryDecoderAudioOverThePreferredMain() {
+        val intent = PlaybackAudioIntent("en", PlaybackAudioIntent.Role.MAIN, requireDecodedMain = true, allowOtherMain = true)
+        val clip = Playable("https://video.invalid/next", "Next", watchPartyVideoId = "two", mountIdentity = Any(),
+            inheritedAudioIntent = intent, bingeMeasuredHeight = 1080)
+        val unknown = PlayerTrack(3, "Main", "und", selected = true, fileAudio = true, channels = 2)
+        val preferred = unknown.copy(id = 4, lang = "eng", selected = false)
+        val tracks = listOf(unknown, preferred)
+        val engine = Any()
+        for (evidence in listOf(PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME,
+            PlaybackStartupEvidence.MPV_CONFIGURED_SETTLED_CLOCK)) {
+            val admission = PlayerMountAdmission(clip, false, androidx.compose.runtime.mutableStateOf(null))
+            assertTrue(admission.initialMute(false))
+            admission.pendingPicture = false
+            val provisional = inheritedAudioDecision(intent, tracks)
+            assertEquals(listOf(preferred), provisional.matches)
+            admission.checkedAudio(engine, tracks)
+            admission.audio = provisional.verdict
+            val frame = PlayerState(startupEvidence = evidence, audioTracks = tracks,
+                metadata = PlaybackMetadata(audioSelected = true, audioTrackId = 3, audioLanguage = "fr",
+                    audioCodec = "audio/aac", audioChannels = 2))
+            assertFalse(admission.reveal(engine, frame, false, false) { throw AssertionError("unexpected audio") })
+            assertFalse(admission.decoded(frame))
+            assertTrue(admission.verifyingDecoder)
+            assertTrue(inheritedAudioDecision(intent, listOf(unknown), frame.metadata.audioLanguage).differentMain)
+            assertFalse(inheritedAudioDecision(intent, listOf(unknown), null).differentMain)
+            for (ignored in listOf(preferred.copy(title = "Commentary"), preferred.copy(fileAudio = false)))
+                assertTrue(admission.decoded(frame.copy(audioTracks = listOf(unknown, ignored))))
+            assertTrue(admission.decoded(frame.copy(audioTracks = listOf(unknown))))
+            assertTrue(admission.decoded(frame.copy(metadata = frame.metadata.copy(audioLanguage = null))))
+            val confirmed = frame.copy(audioTracks = listOf(unknown.copy(selected = false), preferred.copy(selected = true)),
+                metadata = frame.metadata.copy(audioTrackId = 4, audioLanguage = "en"))
+            admission.checkedAudio(engine, confirmed.audioTracks)
+            admission.audio = inheritedAudioDecision(intent, confirmed.audioTracks).verdict
+            assertTrue(admission.reveal(engine, confirmed, false, false) { assertFalse(it) })
+            assertFalse(admission.pending.value)
+        }
+    }
+
     @Test fun onlyACompleteOrRefreshedStableGroupArmsTheDecoderCoverOnBothRoutes() {
         val vm = source("ui/viewmodel/DetailViewModel.kt")
         val cold = vm.substringAfter("val open = EpisodePlaybackAccess(peerPlay").substringBefore("private fun preparedEpisodeResolution(")
@@ -178,6 +216,9 @@ class BingeQualityAdmissionTest {
         assertTrue(prepared.contains("allowOtherMain = prepared.completePublication != null && mainAudio != null"))
         assertTrue(prepared.contains("selection.proof.namedEpisode(prepared.source, target)"))
         assertTrue(vm.contains("mount.access.carriedLanguage(access, mount.playable)"))
+        val retry = vm.substringAfter("private inner class AutomaticChoice(").substringBefore("private fun automaticChoice(")
+        assertTrue(retry.contains("preferredAudioOnly != playbackSourcePreferences().preferredAudioOnly"))
+        assertTrue(retry.contains("!proof.permitsRetryAudio(row, mount.playable.episodeTitle, prefs, inheritedAudioIntent)"))
         val screen = source("player/PlayerScreen.kt")
         assertTrue(screen.contains("decoded && !decision.differentMain"))
         assertTrue(screen.contains("target.setMuted(admission.initialMute(playerMuted))"))

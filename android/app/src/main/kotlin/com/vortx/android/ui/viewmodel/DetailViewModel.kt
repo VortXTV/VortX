@@ -1657,11 +1657,12 @@ class DetailViewModel(
             sameEpisode && proof.stableDirectGroup && sourcePresentation?.progressOwner == null
         }
         private val measuredClass = mount.decodedClass
+        private val preferredAudioOnly = playbackSourcePreferences().preferredAudioOnly
         val inheritedAudioIntent = playbackAudioPreference.inherited(proof.language ?: wantedLanguage,
             proof.verifiedEpisodeGroup && (proof.observedOnly || mount.playable.inheritedAudioIntent?.requireDecodedMain == true))
             ?.let { intent ->
                 if (sameEpisode && mount.playable.inheritedAudioIntent?.mayUseOtherMain == true &&
-                    mount.access.accepts(access) && !playbackSourcePreferences().preferredAudioOnly)
+                    mount.access.accepts(access) && !preferredAudioOnly)
                     intent.copy(allowOtherMain = true) else intent
             }
         fun qualityFloor(sticky: Int?): Int = maxOf(measuredClass, sticky ?: 0)
@@ -1669,7 +1670,8 @@ class DetailViewModel(
 
         fun current(): Boolean {
             if (acceptedMount !== mount || mount.height != proof.measuredHeight || mount.decodedClass != measuredClass ||
-                inheritedAudioIntent == null || !access.acceptsOnline(automaticAccess(), playbackOnline()) || !isRouteAdmissionCurrent() ||
+                inheritedAudioIntent == null || preferredAudioOnly != playbackSourcePreferences().preferredAudioOnly ||
+                !access.acceptsOnline(automaticAccess(), playbackOnline()) || !isRouteAdmissionCurrent() ||
                 mount.owner != repo.continueWatchingOwner() || !mount.playable.providerIsCurrent()) return false
             if (heard != null && mount.heardLanguage?.invoke(mount.playable) != heard) return false
             if (deliveries != null && sourcePresentation?.progressOwner != null) return false
@@ -1702,7 +1704,8 @@ class DetailViewModel(
                     sourcePublicationBridge.isRevoked(request) || prefs.isKids) return emptyList()
                 val visible = StreamRanking.applyUserFilters(groups, prefs)
                 return deliveries.next(proof.source, sourcePublicationBridge.publicationId(request), visible) { row ->
-                    failedRows.contains(target, row, now) ||
+                    !proof.permitsRetryAudio(row, mount.playable.episodeTitle, prefs, inheritedAudioIntent) ||
+                        failedRows.contains(target, row, now) ||
                         StreamRanking.releaseVerdict(row, releases) == UsenetReleaseMemory.Verdict.DEAD ||
                         !StreamRanking.admitsBingeSource(row, bingePreference(), keepInstantSource = true)
                 }
