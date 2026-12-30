@@ -99,6 +99,69 @@ struct SyncMainActorBudget {
         line("upload before the network", upload)
         precondition(steps.allSatisfy { $0.milliseconds > 0 }, "every step was measured")
         try await checkResponsiveness(plaintext, reference: parsed)
+        try await checkArchive(merge, plaintext: plaintext, reference: parsed)
+    }
+
+    @MainActor private static func checkArchive(_ merge: MergeBudget, plaintext: Data, reference: [String: Any]) async throws {
+        let started = DispatchTime.now().uptimeNanoseconds
+        let expected = try VortxNativeBootstrapArchive.captureLegacyDocument(reference)
+        let expectedDocument = try JSONDecoder().decode(VortxJSON.self, from: expected.document)
+        let projected = DispatchTime.now().uptimeNanoseconds
+        let expectedArchive = try VortxNativeBootstrapArchive.encode(capture: expected)
+        let encoded = DispatchTime.now().uptimeNanoseconds
+        let heartbeat = Heartbeat()
+        let ticker = Task { @MainActor in
+            while !Task.isCancelled {
+                heartbeat.sample()
+                try await Task.sleep(for: .milliseconds(8))
+            }
+        }
+        defer { ticker.cancel() }
+        let worker = MergeBudget.LegacyArchiveWorker.shared
+        let (capture, document) = try await merge.checkedLegacyRead { try await worker.project(plaintext) }
+        let result = try await merge.checkedLegacyRead {
+            try await worker.encode(capture, material: nil, authenticatedSourceArchive: nil)
+        }
+        heartbeat.sample()
+        precondition(heartbeat.samples > 2, "main actor did not run during archive preparation")
+        let decoded = try JSONDecoder().decode(VortxJSON.self, from: capture.document)
+        precondition(document == decoded && document["nativeSync"] == expectedDocument["nativeSync"])
+        try compareArchiveFields(capture.document, expected.document)
+        var actualEnvelope = try OwnerHistoryExactJSON.Object(result)
+        var referenceEnvelope = try OwnerHistoryExactJSON.Object(expectedArchive)
+        try compareArchiveFields(actualEnvelope.required("hostDocument"), referenceEnvelope.required("hostDocument"))
+        actualEnvelope.remove("hostDocument")
+        referenceEnvelope.remove("hostDocument")
+        precondition(actualEnvelope.fields == referenceEnvelope.fields)
+        print(String(format: "  archive serial reference projection %.1f ms, encode %.1f ms, worker main actor samples %d, longest interval %.1f ms",
+                     Double(projected - started) / 1e6, Double(encoded - projected) / 1e6, heartbeat.samples, heartbeat.maxGap))
+        let fixture = Data(#"{"authKey":"redaction-fixture","websiteField":12.5}"#.utf8)
+        let sanitized = try await worker.bootstrap(fixture)
+        precondition(!String(decoding: sanitized, as: UTF8.self).contains("redaction-fixture"))
+        try VortxNativeBootstrapArchive.validate(sanitized)
+        do {
+            _ = try await worker.project(Data(#"{"a":1,"a":2}"#.utf8))
+            preconditionFailure("duplicate fields cannot reach archive projection")
+        } catch {}
+        print("  PASS exact archive fields, nested settings values, strict source validation and credential exclusions")
+    }
+
+    // Foundation can serialize an identical settings dictionary to a different binary
+    // property-list order on consecutive captures. Compare every nested Data value and
+    // keep byte-exact comparisons for every other authenticated field and envelope field.
+    private static func compareArchiveFields(_ actual: Data, _ reference: Data) throws {
+        func components(_ bytes: Data) throws -> (host: [String: Data], envelope: [String: Data], settings: [String: Data]) {
+            var host = try OwnerHistoryExactJSON.Object(bytes)
+            let encoded = try host.text("settings")
+            host.remove("settings")
+            var envelope = try OwnerHistoryExactJSON.Object(Data(base64Encoded: encoded)!)
+            let payload = try envelope.text("payloadBase64")
+            envelope.remove("payloadBase64")
+            let entries = try PropertyListSerialization.propertyList(from: Data(base64Encoded: payload)!, format: nil)
+            return (host.fields, envelope.fields, entries as! [String: Data])
+        }
+        let a = try components(actual), b = try components(reference)
+        precondition(a.host == b.host && a.envelope == b.envelope && a.settings == b.settings && !a.settings.isEmpty)
     }
 
     @MainActor private static func checkWatchlists(_ merge: MergeBudget, _ parsed: [String: Any],
@@ -176,7 +239,19 @@ struct SyncMainActorBudget {
             preconditionFailure("cancelled read published a result")
         } catch is CancellationError {}
         precondition(merge.nativeLegacyWatchlistPending == rejected && merge.nativeUnsupportedSettings == rejected.sorted())
-        print("  PASS watchlist quarantine, seven stale-owner cases, cloud-source refusal and cancellation")
+        let launch = try await merge.checkedLegacyRead(enforceMountedFence: false) {
+            CoreBridge.shared.target = UUID()
+            return true
+        }
+        precondition(launch, "launch conversion permits its opener to replace the old session")
+        do {
+            _ = try await merge.checkedLegacyRead(enforceMountedFence: false) {
+                merge.nativeCheckpointGeneration = UUID()
+                return true
+            }
+            preconditionFailure("a different opener cannot consume the deferred conversion")
+        } catch VortxNativeError.superseded {}
+        print("  PASS watchlist quarantine, seven stale-owner cases, launch replacement, cloud-source refusal and cancellation")
     }
 
     @MainActor private static func checkResponsiveness(_ bytes: Data, reference: [String: Any]) async throws {
