@@ -2,6 +2,7 @@ package com.vortx.android.trailer
 
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaItem
+import com.vortx.android.model.MetaDetail
 import com.vortx.android.model.TrackPreferenceViewer
 import com.vortx.android.model.TrackPreferencesStore
 import com.vortx.android.model.trackViewerKey
@@ -171,6 +172,21 @@ class TrailerAutoplayTest {
         assertEquals("later000001", autoplayTrailerId(movie, latest, "de") { rows })
         val phone = movie.copy(trailerYouTubeId = null)
         assertEquals("german00001", autoplayTrailerId(phone, TrailerAutoplay(), "de", discoverMissing = true) { rows })
+    }
+
+    @Test fun publicDetailDiscoveryAcceptsTypedSeriesButRejectsRestrictedAndPrivateRows() = runBlocking {
+        val detail = MetaDetail("tmdb:series:22", MediaType.SERIES, "Series", releaseInfo = "2026-")
+        val card = requireNotNull(detail.publicTrailerCard())
+        assertEquals("2026", card.year)
+        assertEquals("series00001", catalogueTrailerId(card, "en", { true }) {
+            assertTrue(it.startsWith("/tv/22/videos"))
+            videos(video("series00001"))
+        })
+        assertEquals("series00001", detail.copy(trailerYouTubeId = "series00001").publicTrailerCard()?.trailerYouTubeId)
+        for (invalid in listOf(detail.copy(type = MediaType.MOVIE), detail.copy(id = "private:1"),
+            detail.copy(liveEvidence = true), detail.copy(queueBlocked = true), detail.copy(id = "tt0000000"))) {
+            assertNull(invalid.publicTrailerCard())
+        }
     }
 
     @Test fun lookupUsesOnlyTypedTitleIdsAndStopsBeforeAnyPrivateOrUnsupportedLookup() = runBlocking {

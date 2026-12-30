@@ -30,6 +30,15 @@ internal fun MetaItem.supportsCardTrailer(): Boolean {
     return kind.isEmpty() || kind == type.id || (type == MediaType.SERIES && kind in listOf("tv", "show"))
 }
 
+/** A verified public title may lack a video key. A direct provider file remains tap-only. */
+internal fun MetaDetail.publicTrailerCard(): MetaItem? {
+    if (liveEvidence || queueBlocked || hasEpisodeChoices || directTrailer != null && trailerYouTubeId == null)
+        return null
+    val card = MetaItem(id, type, name, year = releaseInfo?.take(4), trailerYouTubeId = trailerYouTubeId)
+    if (!card.supportsCardTrailer()) return null
+    return card.takeIf { trailerYouTubeId != null || id.startsWith("tmdb:") || CanonicalContentIdentity.imdb(id) != null }
+}
+
 /** TMDB movie and series numbers overlap. A failed mapping can only fall back to the original typed id. */
 internal suspend fun MetaItem.cardTrailerTarget(
     current: () -> Boolean,

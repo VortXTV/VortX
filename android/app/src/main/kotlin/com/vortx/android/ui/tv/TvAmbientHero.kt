@@ -124,6 +124,16 @@ internal fun TvAmbientHero(
     }
 }
 
+/** The detail backdrop shares Home's owner, dwell, audio, motion and data-use policy. */
+@Composable
+internal fun DetailTrailerLayer(item: MetaItem?, phone: Boolean, visible: () -> Boolean) {
+    if (item == null || !visible()) return
+    val effects = currentVisualEffects()
+    if (!effects.ambientMotion || effects.backdrop != VisualEffects.Backdrop.ANIMATED) return
+    val chrome = remember(item.type, item.id) { HeroTrailerChrome() }
+    HeroTrailerLayer(item, rememberReducedMotion(), chrome, phone, Modifier.fillMaxSize(), focused = visible)
+}
+
 /** Dispose the entire resolver and player while the hero is covered or its owner is changing. */
 @Composable
 internal fun HeroTrailerLayer(

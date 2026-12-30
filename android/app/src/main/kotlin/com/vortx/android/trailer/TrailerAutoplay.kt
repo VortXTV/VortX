@@ -131,7 +131,8 @@ internal suspend fun catalogueTrailerId(
     val tmdb = when {
         id.matches(Regex("tt[0-9]+")) -> load("/find/$id?external_source=imdb_id")
             ?.optJSONArray("${media}_results")?.optJSONObject(0)?.optInt("id")
-        id.matches(Regex("tmdb:(?:$media:)?[0-9]+")) -> id.substringAfterLast(':').toIntOrNull()
+        // supportsCardTrailer has already rejected a mismatched type or non-numeric id.
+        id.startsWith("tmdb:") -> id.substringAfterLast(':').toIntOrNull()
         else -> null
     }?.takeIf { it > 0 } ?: return null
     val preferred = language.substringBefore('-').lowercase().takeIf { it.matches(Regex("[a-z]{2}")) } ?: "en"

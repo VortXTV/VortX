@@ -114,6 +114,8 @@ import com.vortx.android.player.warm.SourceWarmer
 import com.vortx.android.singularity.SourceIndexClient
 import com.vortx.android.singularity.SourceIndexServeSource
 import com.vortx.android.trailer.TrailerCoordinator
+import com.vortx.android.trailer.catalogueTrailerId
+import com.vortx.android.trailer.publicTrailerCard
 import com.vortx.android.usenet.UsenetPlayedLatch
 import com.vortx.android.usenet.UsenetReleaseMemory
 import com.vortx.android.profile.LastStreamStore
@@ -4444,28 +4446,45 @@ class DetailViewModel(
         _downloadNotice.value = null
     }
 
-    /// Keep the YouTube resolver and explicit dubs when available. A direct-only trailer
-    /// enters the same guarded player handoff without a resolver or feature history.
+    internal fun detailTrailerCard(detail: MetaDetail): MetaItem? {
+        if (!titleActionsAllowed || choosingDownloadSource || liveStation != null || seriesMix != null ||
+            continueWatchingAdmission != null || detail.id != metaId || detail.type != type ||
+            ProfileStore.sharedOrNull()?.active?.isKids != false || !isRouteAdmissionCurrent() ||
+            !com.vortx.android.config.RemoteConfig.isFeatureOn("trailers",
+                com.vortx.android.config.RemoteConfigDefaults.FEATURE_TRAILERS)) return null
+        return detail.publicTrailerCard()
+    }
+
+    /// Keep explicit dubs and direct-only trailers. Only a public title without a clip needs discovery.
     fun playTrailer() {
         clearRandomEpisodePick()
         if (_playback.value is Playback.Resolving) return
         val request = sourceRequestFence.currentToken() ?: return
         if (!sourceRequestFence.accepts(request, sourceSticky.currentProfileId())) return
         val detail = (_meta.value as? UiState.Success)?.data ?: return
-        if (!detail.hasManualTrailer || !isRouteAdmissionCurrent()) return
-        val ytId = detail.trailerYouTubeId
+        if (!isRouteAdmissionCurrent()) return
+        val discover = if (detail.hasManualTrailer) null else detailTrailerCard(detail) ?: return
         resetPlaybackAudioIntent()
         _playback.value = Playback.Resolving
         playbackResolveJob?.cancel()
         val resolveLease = playbackResolveFence.begin(request) {
-            // A pending tap must still match the selected provider's detail and original viewer.
-            ytId != null || (detail.id == metaId && detail.type == type &&
-                (_meta.value as? UiState.Success)?.data?.let {
-                    it.directTrailer === detail.directTrailer && it.hasManualTrailer
-                } == true)
+            (_meta.value as? UiState.Success)?.data?.let {
+                it.id == detail.id && it.type == detail.type && it.trailerYouTubeId == detail.trailerYouTubeId &&
+                    it.directTrailer === detail.directTrailer &&
+                    (if (discover == null) it.hasManualTrailer else detailTrailerCard(it) == discover)
+            } == true
         }
         playbackResolveJob = viewModelScope.launch {
-            val playable = resolveManualTrailer(detail)
+            val playable = try {
+                if (discover == null) resolveManualTrailer(detail) else withTimeoutOrNull(20_000L) {
+                    val key = catalogueTrailerId(discover, trackPrefs.trailerAudioLanguages.firstOrNull() ?: "en",
+                        current = { canPublishPlaybackResolve(resolveLease) }) ?: return@withTimeoutOrNull null
+                    if (!canPublishPlaybackResolve(resolveLease)) return@withTimeoutOrNull null
+                    resolveManualTrailer(detail.copy(trailerYouTubeId = key))
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) { null }
             publishPlaybackResolve(
                 resolveLease,
                 playable?.let { Playback.Ready(it) }

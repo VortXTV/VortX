@@ -37,6 +37,21 @@ class TrailerAutoplayWiringTest {
         assertTrue("an idle or silent preview may never loop", "REPEAT_MODE_ALL" !in surface)
     }
 
+    @Test fun bothDetailHostsUseTheHomeAdmissionAndKeepManualDiscoverySeparate() {
+        for (path in listOf("ui/screens/DetailScreen", "ui/tv/TvDetailScreen")) {
+            val screen = source(path)
+            assertTrue(path, "DetailTrailerLayer(" in screen)
+            assertTrue(path, "viewModel.detailTrailerCard(" in screen)
+        }
+        val layer = source("ui/tv/TvAmbientHero").substringAfter("fun DetailTrailerLayer(").substringBefore("fun HeroTrailerLayer(")
+        assertTrue("HeroTrailerLayer(" in layer && "rememberReducedMotion()" in layer)
+        val model = source("ui/viewmodel/DetailViewModel")
+        val manual = model.substringAfter("fun playTrailer()").substringBefore("internal suspend fun preshowTrailer")
+        assertTrue("catalogueTrailerId(" in manual)
+        assertTrue("canPublishPlaybackResolve(resolveLease)" in manual)
+        assertTrue("allowsAutomaticTrailers" !in manual && "saving" !in manual)
+    }
+
     @Test fun failedTrailersNeverInvokeTheFeatureSourceLadder() {
         val ladder = source("player/PlayerScreen").substringAfter("var sourceFailureDispatched by")
             .substringBefore("sourceOptions.observations?.failed(")
