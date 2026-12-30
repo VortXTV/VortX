@@ -62,6 +62,23 @@ function recheck(first, rows, { previous = [first], from = chapter(1), next = ch
 }
 
 const packHash = "b".repeat(40);
+for (const token of ["FRENCH","GERMAN","iTALiAN","SPANISH","HINDI","RUS","ITA","VFF","TRUEFRENCH","LATINO",
+  "DUBBED.FRENCH","FRENCH.REPACK","Half.Loop.FRENCH.PROPER","JAPANESE.HDR"]) {
+  test("episode language immediately before the resolution yields to unlabelled audio (" + token + ")", () => {
+    const first = chapterFile(1), clean = chapterFile(2), tagged = releaseFile("Harbour","S01E02",token+".");
+    assert.deepEqual(recheck(first,[tagged,clean]),[clean,tagged]);
+    assert.deepEqual(recheck(first,[tagged]),[tagged]);
+  });
+}
+test("the heard language also wins before resolution while episode titles stay neutral", () => {
+  const first = chapterFile(1), clean = chapterFile(2), french = releaseFile("Harbour","S01E02","FRENCH.");
+  assert.deepEqual(recheck(first,[clean,french],{language:"fr"}),[french,clean]);
+  for (const title of ["The French Connection","German Lessons","In French We Trust","French","Speak Spanish"]) {
+    const file = releaseFile("Harbour","S01E02",title.replaceAll(" ",".") + ".");
+    assert.deepEqual(recheck(first,[file,clean],{next:{...chapter(2),title}}),[file,clean]);
+  }
+});
+
 
 for (const heading of ["S01 E02","S1 E2","S01.E02","S01 EP02","S01 • E02","S01 | E02","[S01 E02]",
   "📁 Harbour (2022) S01 • E02","🎬 Harbour (2022) 🍂 S01 🎞️ E02","S01-S02 • E02","S01 of 3 • E02",

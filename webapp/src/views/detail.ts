@@ -1002,9 +1002,13 @@ function imdbId(meta: MetaItem): string | undefined {
   return meta.id.startsWith("tt") ? meta.id : undefined;
 }
 
+function episodeContext(video?: Video | null) {
+  return video ? { video, series: state?.meta?.name } : undefined;
+}
+
 /** state.groups after the user's Streams filters (Hide/Require/Safety/HDR-only/Max-quality/size/...). */
 function filteredGroups(effects?: UnknownEffects, rejected?: WeakMap<Stream, string>): StreamGroup[] {
-  return state ? applyStreamFilters(state.groups, getSettings(), sourcePreferences(), effects, rejected) : [];
+  return state ? applyStreamFilters(state.groups, getSettings(), sourcePreferences(), effects, rejected, episodeContext(state.openEpisode)) : [];
 }
 
 /** Leave manual rows and installation identity intact, even when an entire group fails the check. */
@@ -1064,8 +1068,8 @@ function watchPick(groups: RankedGroup[], snapshot: ReleaseSnapshot, resume = fa
 }
 
 /** Keep rows separate until the automatic admission rule has checked every installation. */
-function continuityGroups(groups = state?.groups ?? []): RankedGroup[] {
-  const filtered = applyStreamFilters(groups, getSettings(), sourcePreferences());
+function continuityGroups(groups = state?.groups ?? [], episode = state?.openEpisode): RankedGroup[] {
+  const filtered = applyStreamFilters(groups, getSettings(), sourcePreferences(), undefined, undefined, episodeContext(episode));
   return automaticGroups(filtered.map(({ transportUrl, addonName, streams }) =>
     ({ base: transportUrl, addon: addonName, streams })));
 }
@@ -1244,7 +1248,7 @@ function findStreams(owner: DetailState, type: string, id: string, episode: Vide
       if (streams.length !== group.streams.length) group = { ...group, streams };
     }
     const local = sourcePreferences();
-    const [filtered] = applyStreamFilters([group], getSettings(), local);
+    const [filtered] = applyStreamFilters([group], getSettings(), local, undefined, undefined, episodeContext(episode));
     if (startingDesktop) {
       const checkable = (row: Stream) => isTorrent(row) && !declaresProtection(row);
       if (!waitingTorrent && filtered.streams.some(checkable)) waitingTorrent = group;
@@ -1299,7 +1303,7 @@ function findStreams(owner: DetailState, type: string, id: string, episode: Vide
       if (controller.signal.aborted || (priority && !priority(group.transportUrl)) ||
           !current() || !order.current() || !fastResume.ready() || resumeFile(owner) !== fastResume.key) return;
       const snapshot = releases();
-      const eligible = automaticGroups(playableGroups(applyStreamFilters([group], getSettings(), sourcePreferences()), snapshot), episode);
+      const eligible = automaticGroups(playableGroups(applyStreamFilters([group], getSettings(), sourcePreferences(), undefined, undefined, episodeContext(episode)), snapshot), episode);
       const row = matchingResumeFile([group], fastResume.key, episode, eligible, snapshot);
       if (!row || !current() || !order.current() || !fastResume.ready()) return;
       const groups = order.addons.flatMap(addon => nextReplies.get(addon.transportUrl) ?? []);
@@ -4114,13 +4118,13 @@ async function checkDesktopFile(owner: DetailState, stream: Stream,
     if (how === "binge" && video && minimum) {
       const checked = { ...stream, behaviorHints:{ ...stream.behaviorHints, filename:choice.path.split("/").pop() } };
       const installation = groups.find(group => group.streams.includes(stream));
-      const proof = installation && continuityGroups([{...installation,streams:[checked]}]).some(group => group.streams.includes(checked))
+      const proof = installation && continuityGroups([{...installation,streams:[checked]}], video).some(group => group.streams.includes(checked))
         ? minimum.member?.(stream, video, choice.path) : undefined;
       if (!proof || proof.audio === "last") {
         // Reconsider ready files from this exact episode when the actual
         // path reveals a different language. Never start another peer job.
         const { preferredQuality, sourceOrder, preferKeywords } = getSettings();
-        const direct = allowAutomaticPlayback() && episodeSiblings(episodeGroups(groups, minimum), minimum, video,
+        const direct = allowAutomaticPlayback() && episodeSiblings(episodeGroups(groups, minimum, video), minimum, video,
           preferredQuality, sourceOrder, releases(), preferKeywords).find(row => row.url && minimum.member?.(row, video)?.audio !== "last");
         if (!retained()) return;
         if (direct) {
@@ -4525,7 +4529,7 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
   const episodeChain = !!minimum?.member && !!episode && !!groupsAtPlay && how === "binge";
   if (episodeChain && minimum && episode && groupsAtPlay && retry?.permitsRetry()) {
     const { preferredQuality, sourceOrder, preferKeywords } = getSettings();
-    const candidates = episodeSiblings(episodeGroups(groupsAtPlay, minimum), minimum, episode, preferredQuality, sourceOrder,
+    const candidates = episodeSiblings(episodeGroups(groupsAtPlay, minimum, episode), minimum, episode, preferredQuality, sourceOrder,
       releases(), preferKeywords);
     for (const row of candidates) {
       if (row.url && !byUrl.has(row.url) && allowedForQueue(row)) byUrl.set(row.url, row);
@@ -5323,17 +5327,17 @@ async function loadEpisodeStreams(owner: DetailState, episodeId: string, current
   return true;
 }
 
-function episodeGroups(groups: StreamGroup[], watched: WatchedSource): RankedGroup[] {
+function episodeGroups(groups: StreamGroup[], watched: WatchedSource, episode: Video | null): RankedGroup[] {
   const installed = groups.filter(group => watched.installedAt(group.transportUrl))
     .map(group => ({ ...group, streams: group.streams.filter(row => (!watched.member || !declaresProtection(row)) &&
       !isSchedule(row as Parameters<typeof isSchedule>[0])) }));
-  return continuityGroups(installed);
+  return continuityGroups(installed, episode);
 }
 
 function nextStream(groups: StreamGroup[], watched: WatchedSource | null, episode: Video | null): Stream | undefined {
   if (!watched || !allowAutomaticPlayback()) return undefined;
   const { preferredQuality, sourceOrder, preferKeywords } = getSettings();
-  return bingePick(episodeGroups(groups, watched), watched, preferredQuality, sourceOrder, releases(), preferKeywords, episode);
+  return bingePick(episodeGroups(groups, watched, episode), watched, preferredQuality, sourceOrder, releases(), preferKeywords, episode);
 }
 
 /** Start the open episode on its own: the binge pick (see bingePick). With sources but none as good as the one

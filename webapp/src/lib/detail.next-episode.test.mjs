@@ -4509,6 +4509,44 @@ for (const route of ["proxy","playback"]) for (const mode of ["Next","drawer","M
   }
 }
 
+for (const mode of ["Next","drawer","EOF"]) for (const token of ["FRENCH","ITA","VFF","RUS","LATINO","Half.Loop.GERMAN.REPACK",
+  "French Lessons","Speak Spanish","The French Connection","FRENCH.PROPER","Subs.French"]) {
+  test("My audio distinguishes pre-resolution audio from titles (" + mode + ", " + token + ")", async t => {
+    const title = token.includes(" ") ? token : "Half Loop";
+    const first = reviewFile(reviewName(1)), item = reviewFile(reviewName(2).replace("2160p",token.replaceAll(" ",".") + ".2160p"));
+    const f = fixture(id => [addon("a",id.endsWith(":1") ? first : item)]);
+    f.meta = async () => ({...series,videos:series.videos.map(v => v.episode === 2 ? {...v,title} : v)});
+    globalThis.detailSettings = { preferredAudioOnly:true, audioLang:"en" };
+    t.after(() => { globalThis.detailSettings = {}; closeDetail(); });
+    await watchEpisode(newHost(),1);
+    const start = episodeFrame(f,0,"en");
+    if (mode === "drawer") start.browse.play(start.browse.episodes()[1]);
+    else start.onNextEpisode(mode === "EOF" ? "eof" : undefined);
+    await flush();
+    assert.equal(f.played[1]?.url,token === title || token === "Subs.French" ? item.url : undefined);
+  });
+}
+for (const name of ["Russian Doll","The Spanish Princess","The Italian Job Show","German Crime Story","The French Dispatch",
+  "The Turkish Detective","Dutch Uncle"]) for (const style of ["repeat","heading","explicit"]) {
+  test("My audio separates the catalogue title from track claims (" + name + ", " + style + ")", async t => {
+    const file = n => {
+      const row = reviewFile(reviewName(n).replace("Harbour",name.replaceAll(" ",".")));
+      row.description = style === "heading" ? name + " S01E0" + n + "\n2160p" : row.behaviorHints.filename;
+      if (style === "explicit" && n === 2) row.description += "\nAudio: French";
+      return row;
+    };
+    const first = file(1), next = file(2);
+    const f = fixture(id => [addon("a",id.endsWith(":1") ? first : next)]);
+    f.meta = async () => ({...series,name});
+    globalThis.detailSettings = { preferredAudioOnly:true, audioLang:"en" };
+    t.after(() => { globalThis.detailSettings = {}; closeDetail(); });
+    await watchEpisode(newHost(),1);
+    assert.equal(f.played[0]?.url,first.url);
+    episodeFrame(f,0,"en").onNextEpisode(); await flush();
+    assert.equal(f.played[1]?.url,style === "explicit" ? undefined : next.url);
+  });
+}
+
 async function fromFormat(t, from, rows, mode = "Next", prepareOnly = true) {
   globalThis.detailSettings = { preferredAudioOnly: mode === "My audio" };
   t.after(() => { globalThis.detailSettings = {}; });

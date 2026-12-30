@@ -1295,6 +1295,48 @@ function withoutSecondaryLanguages(text: string): string {
     .replace(/(?<![a-z0-9])(?:sub(?:bed)?[ ._-]*[a-z]{2,12}|[a-z]{2,12}[ ._-]+(?:subbed|subs?|subtitles?|captions?|commentary))(?![a-z0-9])/g, "");
 }
 
+const AUDIO_CHAPTER = /(?:s[ ._-]*\d+[ ._-]*e(?:p(?:isode)?)?[ ._-]*\d+|\d{1,3}x\d+| - \d+)(?![a-z0-9])/i;
+
+function titleWords(title?: string): RegExp | undefined {
+  const words = title?.toLowerCase().match(/[\p{L}\p{N}]+/gu);
+  if (words?.length) return new RegExp("(?<![\\p{L}\\p{N}])" + words.join("[^\\p{L}\\p{N}]+") + "(?![\\p{L}\\p{N}])", "u");
+}
+
+// A language immediately before the picture label can be a release tag.
+// Ignore earlier words (The French Connection) and the actual chapter title.
+function episodeAudioSuffix(suffix: string, title?: RegExp): string {
+  const named = title?.exec(suffix);
+  if (named && !/[\p{L}\p{N}]/u.test(suffix.slice(0, named.index))) suffix = suffix.slice(named.index + named[0].length);
+  const height = /(?<![a-z0-9])(?:2160|1080|720|480)[pi]?(?![a-z0-9])/.exec(suffix);
+  if (!height) return suffix;
+  const words = suffix.slice(0, height.index).match(/[\p{L}\p{N}]+/gu) ?? [];
+  const labels: string[] = [];
+  for (const word of words.reverse()) {
+    if (/^(?:proper|repack|hdr(?:10)?)$/.test(word)) continue;
+    if (word.length < 3) break;
+    const code = /^(?:vff|vfi|vfq|vf2)$/.test(word) ? "fr" : episodeGroupLanguage(word);
+    if (code === undefined) break;
+    labels.push(LANGUAGE_TOKENS.find(([id]) => id === code)?.[1][0] ?? word);
+  }
+  return [suffix.slice(height.index), ...labels].join(" ");
+}
+
+type EpisodeContext = { video: Video; series?: string };
+
+// Keep the catalogue context local to My audio. Other filters and the visible
+// source list must still receive the provider's original text.
+function episodeAudioFields(context: EpisodeContext) {
+  const series = titleWords(context.series);
+  const title = titleWords(context.video.title || context.video.name);
+  return (field: string) => field.split(/\r?\n/).map(line => {
+    const chapter = AUDIO_CHAPTER.exec(line);
+    if (!chapter) return line;
+    const prefix = line.slice(0, chapter.index);
+    const suffix = line.slice(chapter.index + chapter[0].length);
+    return [series ? prefix.replace(series, "") : prefix, chapter[0], episodeAudioSuffix(suffix, title)].join(" ");
+  }).join("\n");
+}
+
 // This release has already played. Read only technical tags and explicit audio fields:
 // an episode title, subtitle language or unreadable rendition is not an audio veto.
 export function episodeMemberFacts(stream: Stream, episode: Video, path: string) {
@@ -1335,17 +1377,19 @@ export function episodeFileFacts(stream: Stream, episode: Video, path: string) {
   const title = (episode.title || episode.name)?.trim().toLowerCase();
   const extra = /^[ ._-]+(samples?|trailers?|preview|extras?|bonus)(?![a-z0-9])/;
   const standalone = /^(?:[ ._()[\]-]*(?:\d{3,4}[pi]?|4k|uhd|web|blu[ ._-]*ray|[hx]26[45]|hevc|mp4|mkv|m4v|webm|avi|mov)(?![a-z0-9])|[ ._-]*$)/;
+  const episodeTitle = titleWords(title);
   let bonus = false;
   const tags = text.split(/[\r\n/]/).map(line => {
     const audio = withoutSecondaryLanguages(line);
     // A show name can itself include a year or a language.
-    const numbered = /(?:s[ ._-]*\d+[ ._-]*e(?:p(?:isode)?)?[ ._-]*\d+|\d{1,3}x\d+| - \d+)(?![a-z0-9])/i.exec(audio);
+    const numbered = AUDIO_CHAPTER.exec(audio);
     let suffix = numbered ? audio.slice(numbered.index + numbered[0].length) : audio;
     const heading = numbered && extra.exec(suffix);
     if (heading) {
       suffix = suffix.slice(heading[0].length);
       if (standalone.test(suffix) && title !== heading[1]) bonus = true;
     }
+    if (numbered) suffix = episodeAudioSuffix(suffix, episodeTitle);
     // Unpunctuated prose may contain "It" or "de". A full language name
     // still counts unless it belongs to a distinct episode title.
     if (!/\b(?:audio|lang(?:uage)?|dub(?:bed)?|multi|dual|only|subs?|commentary)\b/.test(suffix)) {
@@ -1615,13 +1659,14 @@ function isMultiLanguage(t: string): boolean {
  *  release naming the viewer's language, several languages or none is kept, and so is everything when the
  *  viewer's language is one the parser cannot read. Only the technical tags count (streamTechnicalTags, as the
  *  row facts read them), so a title word is no claim. */
-function singleForeignAudio(s: Stream, viewerLang: string): boolean {
+function singleForeignAudio(s: Stream, viewerLang: string, episodeFields?: (text: string) => string): boolean {
   const viewer = ANY_LANGUAGE_MATCHERS.find(([code]) => code === viewerLang);
   // Check for the viewer's language and multilingual audio only after
   // removing subtitle claims from each independently supplied field.
   const labels: string[] = [];
   const [name, rest] = nameAndRest(s, text => {
-    const field = withoutSecondaryLanguages(text);
+    const clean = withoutSecondaryLanguages(text);
+    const field = episodeFields ? episodeFields(clean) : clean;
     // A separate audio list may precede the filename and its resolution.
     for (const label of field.matchAll(/(?<![a-z0-9])(?:audio|languages?)\s*[:=]([^\r\n·•]*)/g)) labels.push(label[1]);
     return field;
@@ -1700,12 +1745,13 @@ const audioLabels = LANGUAGE_TOKENS.flatMap(([code, tokens]) => tokens
 const SUBTITLE_LABEL = boundedPattern("(?:hard|soft)?sub(?:s|bed|titles?)?|vostfr|korsub|legendado|中字|字幕|简体|繁體");
 const AUDIO_LABEL = boundedPattern("audio|dubbed");
 
-export function statedAudio(stream: Stream, separateSubtitles = false): ReadonlySet<string> {
+export function statedAudio(stream: Stream, separateSubtitles = false, episodeFields?: (text: string) => string): ReadonlySet<string> {
   const languages = new Set<string>();
   for (const field of [stream.name, stream.title, stream.description, stream.behaviorHints?.filename]) {
     if (typeof field !== "string") continue;
     const text = field.toLowerCase();
-    const clean = withoutRowNoise(separateSubtitles ? withoutSecondaryLanguages(text) : text);
+    const audio = separateSubtitles ? withoutSecondaryLanguages(text) : text;
+    const clean = withoutRowNoise(episodeFields ? episodeFields(audio) : audio);
     const hasSubtitleList = SUBTITLE_LABEL.test(clean);
     for (const label of clean.split(/[·|•\n]+|(?=\b(?:audio|subs?|subtitles?)\s*:)/)) {
       const text = label.trim();
@@ -1735,7 +1781,7 @@ export interface UnknownEffects {
  *  Returns groups with the same shape but pruned `streams`. Filters that only make sense for torrents
  *  (dead-torrent, direct-links-only) still run so the surfaced/greyed torrent list honours them too. */
 export function applyStreamFilters(groups: StreamGroup[], s: Settings,
-  local?: SourcePreferences, effects?: UnknownEffects, rejected?: WeakMap<Stream, string>): StreamGroup[] {
+  local?: SourcePreferences, effects?: UnknownEffects, rejected?: WeakMap<Stream, string>, episode?: EpisodeContext): StreamGroup[] {
   // Pattern mode reads each field as one pattern; otherwise they are comma separated plain words. Any one
   // Hide word hides a source and any one Require word keeps it, as the Apple and Android apps read the same
   // synced words (the Require field is "Only words" there).
@@ -1746,6 +1792,7 @@ export function applyStreamFilters(groups: StreamGroup[], s: Settings,
   const needPattern = patterns ? userPattern(s.requireWords) : null;
   const viewerLang = s.preferredAudioOnly ? rowViewerLanguage(s.audioLang ?? "") : "";
   const supportedLanguage = !!viewerLang && LANGUAGE_TOKENS.some(([code]) => code === viewerLang);
+  const audioFields = supportedLanguage && episode ? episodeAudioFields(episode) : undefined;
   const exclude = (stream: Stream, reason: string) => {
     rejected?.set(stream, reason);
     return false;
@@ -1774,10 +1821,10 @@ export function applyStreamFilters(groups: StreamGroup[], s: Settings,
     }
     // When both filters apply, subtitles cannot supply the viewer's
     // language or erase a real audio label on the same file.
-    const languages = local?.hideUnknownAudio ? statedAudio(stream, supportedLanguage) : null;
+    const languages = local?.hideUnknownAudio ? statedAudio(stream, supportedLanguage, audioFields) : null;
     if (supportedLanguage && (languages
       ? languages.size === 1 && !languages.has(viewerLang)
-      : singleForeignAudio(stream, viewerLang))) return exclude(stream, "Only another audio language reported");
+      : singleForeignAudio(stream, viewerLang, audioFields))) return exclude(stream, "Only another audio language reported");
     if (hide.length && hide.some((w) => t.includes(w))) return exclude(stream, "Matches a Hide rule");
     if (need.length && !need.some((w) => t.includes(w))) return exclude(stream, "No required term found");
     if (hidePattern?.test(t)) return exclude(stream, "Matches a Hide rule");
