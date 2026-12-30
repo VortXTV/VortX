@@ -1217,7 +1217,9 @@ enum StreamRanking {
             let largest = slots.compactMap { ordered[$0].stream.behaviorHints?.videoSize }.max() ?? 0
             let copies = slots.map { index in
                 let stream = ordered[index].stream
-                let extra = isExtra(stream, largest: largest, watched: 0)
+                // With no previous size, only an explicit clip label can
+                // affect ordering. All the original rows remain selectable.
+                let extra = isEpisodeSupplement(stream, watched: largest)
                 return (index: index, extra: extra, audio: episodeAudioPriority(stream, desired: desiredAudioLanguage))
             }.sorted {
                 if $0.extra != $1.extra { return !$0.extra }
@@ -1261,8 +1263,7 @@ enum StreamRanking {
     static func isExtra(_ stream: CoreStream, largest: Int64, watched: Int64, episodeTitle: String? = nil) -> Bool {
         if isEpisodeSupplement(stream, watched: watched, episodeTitle: episodeTitle) { return true }
         let size = stream.behaviorHints?.videoSize ?? 0
-        if watched > 0 && size > watched / 2 { return false }
-        return size > 0 && size < largest / 4
+        return size > 0 && size <= watched / 4 && size < largest / 4
     }
 
     // Single-language labels help order continuation copies and enforce the

@@ -130,11 +130,11 @@ struct DebridFile: Sendable, Equatable {
     private static let firstSeason = try? NSRegularExpression(
         pattern: #"(?i)(?<![a-z0-9])(?:s(?:easons?)?[ ._-]*([0-9]{1,4})|([0-9]{1,4})(?:st|nd|rd|th)[ ._-]+season)(?![a-z0-9])"#)
     private static let nextSeason = try? NSRegularExpression(
-        pattern: #"(?i)[ ._]*(?:(\p{Pd}|to|a)|and|[+&,]|(?=s))[ ._]*(?:s(?:eason)?[ ._-]*)?([0-9]{1,4})(?![a-z0-9]|\.[0-9](?:[ ._]|$))"#)
+        pattern: #"(?i)[ ._]*(?:(\p{Pd}|to|a)|and|[+&,]|(?=s))[ ._]*(?:s(?:eason)?[ ._-]*|(?![0-9]{1,4}[ ._-]*ep(?:isode)?s?(?![a-z0-9])))([0-9]{1,4})(?![a-z0-9]|\.[0-9](?:[ ._]|$))"#)
 
     /// A directory can rule a season out, but can never identify an episode.
     /// Ranges include the seasons between their ends. Lists only name their
-    /// members. A bare year, picture size or channel layout isn't a season.
+    /// members. A bare year, episode count, picture size or channel layout isn't a season.
     static func permitsSeason(_ season: Int, in directory: String) -> Bool {
         let text = directory as NSString
         guard let first = firstSeason?.firstMatch(in: directory, range: NSRange(location: 0, length: text.length)),
