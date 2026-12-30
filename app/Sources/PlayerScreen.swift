@@ -12912,6 +12912,10 @@ struct PlayerScreen: View {
             sourceReceipt.expectDirectNext(from: current, route: automaticEpisodeRoute,
                 rows: episodeSnapshot.navigation, current: currentStream, url: curURL, exhausted: exhaustedURLs,
                 audio: selected?.lang ?? observedAudioLanguage)
+        } else if sourceReceipt.directNext == nil, let current = curMeta,
+                  resolutionBudget.origin == .manual || resolutionBudget.origin == .retry {
+            sourceReceipt.expectSelectedEpisode(from: current, rows: episodeSnapshot.navigation, current: currentStream,
+                url: curURL, exhausted: exhaustedURLs, choice: choice, releaseDate: automaticReleaseDate(videoId))
         }
         armEpisodeResolutionDeadline(owner: resolutionOwner, budget: resolutionBudget)
         episodeResolutionSourceIsCurrent = { sourceOwner.isCurrent && SeriesSourceSticky.admits(choice) }

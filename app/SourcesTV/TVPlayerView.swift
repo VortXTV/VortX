@@ -16156,6 +16156,9 @@ struct TVPlayerView: View {
             handoff.expectDirectNext(from: m, route: automaticEpisodeRoute,
                 rows: episodeSnapshot.navigation, current: currentStream, url: curURL, exhausted: exhaustedURLs,
                 audio: selected?.lang ?? observedAudioLanguage)
+        } else if handoff.directNext == nil, resolutionBudget.origin == .manual || resolutionBudget.origin == .retry {
+            handoff.expectSelectedEpisode(from: m, rows: episodeSnapshot.navigation, current: currentStream, url: curURL,
+                                          exhausted: exhaustedURLs, choice: choice, releaseDate: automaticReleaseDate(v.id))
         }
         pendingAdvance?.selectionReceipt = handoff
         armEpisodeResolutionDeadline(owner: resolutionOwner, budget: resolutionBudget)
@@ -16408,6 +16411,7 @@ struct TVPlayerView: View {
                 firstDeadline: firstDeadline,
                 refindEnabled: { RemoteConfig.snapshot.isFeatureOn("refindSources", default: RemoteConfigDefaults.featureRefindSources) },
                 isCurrent: admitted, verifiedAudioRetry: handoff.directNext?.rejected.isEmpty == false,
+                verifiedSelection: handoff.directNext?.selectedByViewer == true,
                 ifExhausted: { handoff.recoverDirectNext(v, choice: choice, rank: rank) },
                 collect: rankedSources
             ) else { return }

@@ -906,7 +906,7 @@ extension WatchedRelease {
         }
         var tiers: [URL: Int] = [:]
         func refusal(_ row: CoreStream) -> Refusal? {
-            if (hasRelease || confirmedLanguage == nil) && row.behaviorHints?.bingeGroup != release { return .release }
+            if (target.selectedByViewer || hasRelease || confirmedLanguage == nil) && row.behaviorHints?.bingeGroup != release { return .release }
             guard [row.name, row.description, row.behaviorHints?.filename, row.url].allSatisfy({ ($0?.utf8.count ?? 0) <= 4096 }),
                   let groupID = row.behaviorHints?.bingeGroup, !groupID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                   let url = EpisodePreparationSelection(row)?.url, !row.isTorrent, !row.isUsenet,
@@ -998,6 +998,25 @@ extension EpisodeSourceReceipt {
                                 current: current, excluded: exhausted.union([url]), audio: TrackLanguage(audio ?? "")?.base ?? "und")
     }
 
+    /// A tap or remote selection identifies its own episode. It need not be
+    /// adjacent to the one playing and confers no right to infer another file.
+    func expectSelectedEpisode(from meta: PlaybackMeta, rows: [AppleManualEpisodeNavigationCandidate],
+                               current: CoreStream?, url: URL?, exhausted: Set<URL>,
+                               choice: SeriesSourceSticky.Snapshot?, releaseDate: Date? = nil) {
+        guard directNext == nil, meta.usesSeriesLifecycle, let choice, choice.seriesKey == meta.libraryId,
+              !videoID.isEmpty, videoID != meta.videoId, releaseDate.map({ $0 <= Date() }) ?? true,
+              let watched = owner.watchedRelease(choice), let current, let url,
+              watched.release == current.behaviorHints?.bingeGroup, EpisodePreparationSelection(current)?.url == url,
+              let row = rows.first(where: { $0.id == videoID }),
+              let target = EpisodePlaybackIdentity.provenEpisodeNumbers(season: row.season, episode: row.episode),
+              (target.season != meta.season || target.episode != meta.episode),
+              rows.lazy.filter({ $0.id == row.id || ($0.season == row.season && $0.episode == row.episode) }).prefix(2).count == 1
+        else { return }
+        directNext = DirectNext(seriesID: meta.libraryId, title: meta.name, season: target.season, episode: target.episode,
+                                current: current, excluded: exhausted.union([url]), audio: watched.observedAudio,
+                                selectedByViewer: true)
+    }
+
     func recoverDirectNext(_ video: CoreVideo, choice: SeriesSourceSticky.Snapshot?,
                            rank: ([CoreStreamSourceGroup]) -> [CoreStream])
         -> (groups: [CoreStreamSourceGroup], candidates: [CoreStream])? {
@@ -1012,6 +1031,7 @@ extension EpisodeSourceReceipt {
             directNext?.ranked = result.candidates
             return result
         }
+        guard !target.selectedByViewer else { return nil }
         let groups = proof.directNextGroups([group], title: target.title, season: target.season, episode: target.episode,
                                             watching: target.current, audio: target.audio, excluding: target.excluded)
         let title = SourceTitleMatch.Target(title: target.title, season: target.season, episode: target.episode)
@@ -1103,7 +1123,7 @@ extension EpisodeSourceReceipt {
         }
         let next = DirectNext(seriesID: target.seriesID, title: target.title, season: target.season,
                               episode: target.episode, current: target.current, excluded: target.excluded.union([url]),
-                              audio: target.audio, rejected: target.rejected + [row])
+                              audio: target.audio, rejected: target.rejected + [row], selectedByViewer: target.selectedByViewer)
         let retry = AudioRetry()
         retry.pending = (videoID, owner, choice, next)
         directNext = nil
@@ -1179,7 +1199,7 @@ extension EpisodeSourceOwner {
         let current = cold?.directNext?.current ?? watching
         if proof.confirmedLanguage == nil, let current, current.behaviorHints?.bingeGroup != proof.release { return [] }
         var consistent: ((CoreStream) -> Bool)?
-        if proof.usesPerFileGroups, let target = cold?.directNext {
+        if proof.usesPerFileGroups, let target = cold?.directNext, !target.selectedByViewer {
             let raw = cold?.watchedReply(seriesID: target.seriesID).map { [$0] } ?? groups
             let episode = DebridEpisode(season: target.season, episode: target.episode)
             consistent = proof.directClaims(raw, title: target.title, target: episode, watching: target.current,

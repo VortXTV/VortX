@@ -158,6 +158,7 @@ struct EpisodeSourceProvider: Equatable, Sendable {
         var ranked: [CoreStream] = []
         var rejected: [CoreStream] = []
         var issuedFreshResolution: CoreStream?
+        var selectedByViewer = false
     }
     var directNext: DirectNext?
     func watchedReply(seriesID: String, requiringFresh: Bool = false) -> CoreStreamSourceGroup? {

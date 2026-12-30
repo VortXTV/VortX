@@ -205,6 +205,46 @@ import Foundation
         let sibling = opaque("?token=2")
         let origin = PlaybackMeta(libraryId: meta.libraryId, videoId: "first", type: "series", name: meta.name,
                                   poster: nil, season: 1, episode: 1)
+        // A viewer selection is scoped to the chosen row, including Previous and
+        // jumps across seasons. It cannot authorize a different autoplay target.
+        let navigation: [AppleManualEpisodeNavigationCandidate] = [
+            .init(id: "first", season: 1, episode: 1), .init(id: "next", season: 1, episode: 2),
+            .init(id: "third", season: 1, episode: 3), .init(id: "fourth", season: 1, episode: 4),
+            .init(id: "s2", season: 2, episode: 1)
+        ]
+        func manual(_ id: String, rows: [AppleManualEpisodeNavigationCandidate] = navigation,
+                    from: PlaybackMeta = origin, mounted: CoreStream = current, release: Date? = nil,
+                    active: EpisodeSourceOwner = owner) -> EpisodeSourceReceipt {
+            let r = EpisodeSourceReceipt(videoID: id, owner: active)
+            r.expectSelectedEpisode(from: from, rows: rows, current: mounted, url: mounted.playableURL,
+                                    exhausted: [], choice: choice, releaseDate: release)
+            return r
+        }
+        let picked = manual(video.id)
+        let alreadyPlaying = row("2160p.WEB-DL", release: "watched", episode: 2)
+        check(picked.directNext?.selectedByViewer == true &&
+              picked.directNext?.current == current && picked.directNext?.episode == 2,
+              "selecting the immediate successor keeps the watched file")
+        check(manual("first", from: meta, mounted: alreadyPlaying).directNext?.episode == 1,
+              "Previous can authorize the earlier file")
+        check(manual("fourth").directNext?.episode == 4 && manual("s2").directNext?.season == 2,
+              "a viewer can skip episodes and select another season")
+        let automatic = EpisodeSourceReceipt(videoID: "fourth", owner: owner)
+        automatic.expectDirectNext(from: origin, route: .init(after: 0, rows: navigation), rows: navigation,
+                                   current: current, url: current.playableURL, exhausted: [], audio: "en")
+        check(automatic.directNext == nil, "manual selection never broadens automatic Next")
+        check(manual("missing").directNext == nil && manual("first").directNext == nil &&
+              manual("next", rows: navigation + [navigation[1]]).directNext == nil &&
+              manual("next", rows: navigation + [.init(id: "another", season: 1, episode: 2)]).directNext == nil &&
+              manual("next", release: Date.distantFuture).directNext == nil,
+              "a missing, ambiguous, current or unreleased target cannot grant a fresh link")
+        check(manual("next", mounted: row("2160p.WEB-DL", release: "other", episode: 1)).directNext == nil &&
+              manual("next", active: .init(installed: [(base + "/other", addon)])).directNext == nil,
+              "changing the mounted release or installation loses authority")
+        let group = CoreStreamSourceGroup(id: base, addon: addon, streams: [fresh])
+        picked.acceptWatched(group, seriesID: meta.libraryId, provider: .init(source: .init(base: base, name: addon),
+            videoID: video.id, streamID: video.id, metadataID: nil, matchesWatchedInstallation: true), deadline: .infinity)
+        check(admits(picked, fresh) && !admits(picked, fresh), "a viewer-issued resolver link opens exactly once")
         check(!live.confirmsIssuedResolution(sibling, url: sibling.playableURL!, meta: meta)
               && !live.confirmsIssuedResolution(fresh, url: sibling.playableURL!, meta: meta)
               && !live.confirmsIssuedResolution(fresh, url: fresh.playableURL!, meta: origin),
