@@ -3810,6 +3810,59 @@ function reviewFile(file, path, extra) {
 }
 const reviewTail = "2160p.WEB-DL.HEVC-Group.mkv";
 const reviewName = n => "Harbour.S01E0" + n + "." + reviewTail;
+const episodePackForms = ["Example S01 E01-E10 2160p", "Example.S01.E01-E10.2160p.WEB-DL",
+  "Example S01 E01 - E10", "Example S01EP01-EP10 2160p", "Example S01E01-E10 2160p",
+  "Example S01E01-10 2160p", "Example S01E01-S01E10 2160p"];
+const episodePackNotes = ["👤 89 💾 2.71 GB ⚙️ 1337x", "🎥 WEB-DL 🎞️ HEVC 📺 HDR10\n📦 2.7 GB ⏱️ 52m\n🌐 English",
+  "3 GB · WEB-DL · HEVC", "Size: 2.7 GB", "🇬🇧 / 🇫🇷", "⚡ Ready 📦 2.7 GB 🔎 Site"];
+for (const mode of ["prepared","Next","drawer","My audio","labelled"]) {
+  const check = (heading, layout, stats = "") => {
+    test("episode pack through Detail (" + mode + ", " + heading + ", " + layout + " " + stats + ")", async t => {
+      globalThis.detailSettings = { audioLang:"en", preferredAudioOnly:mode === "My audio" };
+      globalThis.detailLocal = { hideUnknownAudio:mode === "labelled" };
+      t.after(() => { closeDetail(); delete globalThis.detailLocal; globalThis.detailSettings = {}; });
+      const allowed = !["wrong file","wrong line","excluded"].includes(layout);
+      const file = n => "Example.S01E0" + n + ".2160p.WEB-DL.English.HEVC-Group.mkv";
+      const make = n => {
+        const selected = file(layout === "wrong file" && n === 2 ? 3 : n);
+        const item = reviewFile(selected);
+        if (layout === "alone" || layout === "wrong file") item.description = [heading,stats].join("\n");
+        else if (layout === "excluded") item.description = n === 2 ? "Example S01 E05-E10 2160p" : "";
+        else if (layout === "wrong line") item.description = n === 2 ? [heading,file(5),stats].join("\n") : "";
+        else item.description = [heading,selected,stats].join("\n");
+        return item;
+      };
+      const first = make(1), next = make(2);
+      const f = fixture(id => [addon("a",id.endsWith(":1") ? first : next)]);
+      f.meta = async () => ({...series,name:"Example"});
+      await watchEpisode(newHost(),1);
+      const start = episodeFrame(f,0,"en");
+      const expected = allowed ? next.url : undefined;
+      if (mode === "prepared" || mode === "labelled") {
+        start.onPrepareNextEpisode(); await flush();
+        assert.equal((await start.onPreloadNextEpisode())?.url,expected);
+      }
+      if (mode === "drawer") start.browse.play(start.browse.episodes()[1]);
+      else start.onNextEpisode(mode === "Next" ? undefined : "eof");
+      await flush();
+      assert.equal(f.played[1]?.url,expected);
+    });
+  };
+  for (const pack of episodePackForms) {
+    check(pack,"alone");
+    check(pack,"above","3 GB");
+    check(pack,"wrong file");
+  }
+  check(episodePackForms[0],"excluded");
+  if (mode === "labelled") continue;
+  for (const stats of episodePackNotes) {
+    check(episodePackForms[0],"above",stats);
+    check(episodePackForms[4],"above",stats);
+    check(episodePackForms[0],"wrong file",stats);
+  }
+  check("🎬 Example\n" + episodePackForms[0],"above");
+  check(episodePackForms[0],"wrong line",episodePackNotes[0]);
+}
 for (const mode of ["prepared","Next","drawer"]) for (const kind of ["running","local","unverified","wrong"]) {
   test("episode safeguards cross a verified season boundary (" + kind + ", " + mode + ")", async t => {
     const videos = Array.from({length:14},(_,i) => ({ ...episodeAt(i < 12 ? 1 : 2,i % 12 + 1),

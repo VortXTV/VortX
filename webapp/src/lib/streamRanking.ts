@@ -1296,7 +1296,7 @@ export function episodeFileFacts(stream: Stream, episode: Video, path: string) {
     .replace(/\[[a-f0-9]{8}\]/g, "")
     // Between a chapter number and a title, "-" and "To" need not be
     // range markers. Leave other chapter numbers and bare ranges visible.
-    .replace(/(s[ ._-]*\d+[ ._-]*e\d+|\b\d{1,3}x\d+)[ ._]*(?:-|to)[ ._]*(?=e(?!\d)|\d{3,4}[pi]|\d+(?:[.,]\d+)?\s*[kmgt]i?b\b|\d\s+\p{L}|\d{3,5}\s+-\s+\p{L})/gu, "$1 ")
+    .replace(/(s[ ._-]*\d+[ ._-]*e\d+|\b\d{1,3}x\d+)[ ._]*(?:-|to)[ ._]*(?=e(?!\d)|\d{3,4}[pi]|\d+(?:[.,]\d+)?[ \t]*[kmgt]i?b\b|\d[ \t]+\p{L}|\d{3,5}[ \t]+-[ \t]+\p{L})/gu, "$1 ")
     .replace(/(s[ ._-]*\d+[ ._-]*e(?:p(?:isode)?)?[ ._-]*\d+|\b\d{1,3}x\d+)[ \t]*\(e\d+\)/g, "$1");
   if (conflictingEpisode(coordinates, episode)) return null;
   for (const claim of coordinates.matchAll(/(?<![a-z0-9])(?:(\d+)(?:st|nd|rd|th)[ ._-]+season|(?:season|s)[ ._-]*(\d+))(?![a-z0-9])/g)) {

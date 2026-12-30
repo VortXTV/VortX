@@ -15,7 +15,7 @@ registerHooks({ resolve(specifier, context, next) {
   return next(specifier, context);
 } });
 
-const { admittedGroups, bingePick, coldPick, coldSource, episodeSiblings, episodeSource, noteEpisodeNumbers, preloadEpisodeFile, reanchor, sourceAnchor } = await import("./bingePick.ts");
+const { admittedGroups, bingePick, coldPick, coldSource, episodeSiblings, episodeSource, peerEpisodeSource, noteEpisodeNumbers, preloadEpisodeFile, reanchor, sourceAnchor } = await import("./bingePick.ts");
 const { pickPreferred, applyStreamFilters } = await import("./streamRanking.ts");
 const { EMPTY_RELEASES } = await import("./usenetReleaseMemory.ts");
 const timing = await import("./nextEpisodeTiming.ts");
@@ -94,6 +94,60 @@ for (const heading of ["Breaking Bad Complete Series S01-S05 1080p", "Complete S
     }
   });
 }
+for (const route of ["peer","direct","Usenet"]) {
+  test("episode packs require a verified file at each fallback (" + route + ")", () => {
+    const from = chapter(1), next = chapter(2);
+    const make = n => {
+      const file = "Harbour.S01E0" + n + ".2160p.WEB-DL.x264-Crew.mp4";
+      const pack = "Harbour S01 E01-E10 2160p";
+      const item = { name:route === "peer" ? "[P2P] 2160p" : route === "direct" ? "Torrentio 2160p" : "Easynews 2160p",
+        description:[pack,file,"3 GB"].join("\n"), behaviorHints:{ filename:file, videoSize:3_000_000_000,
+          bingeGroup:route === "direct" ? "torrentio|" + String(n).repeat(40) : "watched" } };
+      if (route === "peer") Object.assign(item,{infoHash:packHash,fileIdx:n});
+      else item.url = "https://media.invalid/files/" + file;
+      return item;
+    };
+    const first = make(1), second = make(2);
+    const listing = [{ transportUrl:"a", addonName:"Installed", streams:[first] }];
+    const proof = route === "peer" ? peerEpisodeSource(listing,first,first.behaviorHints.filename,"en",from,next,"next") :
+      coldSource(listing,first,"en",from,next,null,{ width:3840,height:2160 },true,"Harbour");
+    const accepts = row => route === "peer" ? !!proof?.member(row,next,row.behaviorHints.filename) : proof?.accepts(row);
+    assert.equal(accepts(second),true);
+    assert.equal(accepts(make(3)),false);
+    for (const replacement of ["Harbour S01E05-E10", "Other.Show S01E01-E10","Harbour S02E01-E10",
+      "Harbour S01E01-S02E10","Harbour S01E01-E10\nHarbour.S01E03.2160p.mp4"]) {
+      assert.equal(accepts({...second,description:second.description.replace("Harbour S01 E01-E10",replacement)}),false,replacement);
+    }
+    if (route === "direct") {
+      for (const extra of ["4 GB","[RD+] 2160p","P2P","720p.WEB-DL","2160p.BluRay.REMUX"]) {
+        assert.equal(accepts({...second,description:second.description.replace("3 GB",extra)}),false,extra);
+      }
+      assert.equal(accepts({...second,description:second.behaviorHints.filename + "\n3 GB"}),false);
+    }
+  });
+}
+test("episode packs keep a range, a secondary member or an unproved file out", () => {
+  const before = chapterFile(1), right = chapterFile(2);
+  const heading = "Harbour S01 E01-E10";
+  const alternative = file => ({ ...chapterFile(2,file),description:heading });
+  const member = chapterName(2);
+  for (const wrong of ["S01E02-03","S01E02 - 3","S01 E02-E10","S01.E02-E10","S01EP02-EP10",
+    "S01E02-S01E10","S02E02","S01E03"]) {
+    const bad = member.replace("S01E02",wrong);
+    assert.deepEqual(recheck(before,[alternative(bad)]),[],wrong);
+    assert.deepEqual(recheck(before,[{...right,description:[heading,member,bad].join("\n")}]),[],wrong);
+  }
+  assert.deepEqual(recheck(before,[alternative("video.mp4")]),[]);
+  const bare = alternative("Harbour.S01E02");
+  assert.deepEqual(recheck(before,[bare]),[bare]);
+  assert.equal(preloadEpisodeFile(bare,[]),false);
+  for (const bad of ["Harbour S01E02-03","Harbour S01E02 - 3",heading + " 720p",heading + "\nHarbour S01 E05-E10",
+    heading + "\nHarbour.S01E03",heading + "\nOther.Show.S01E02"]) {
+    assert.deepEqual(recheck(before,[{ ...right,description:bad }]),[],bad);
+  }
+  const copy = { ...right,title:[member,heading,"👤 120 💾 3 GB ⚙️ Tracker"].join("\n") };
+  assert.deepEqual(recheck(before,[copy]),[copy]);
+});
 test("selection parity does not erase a pack's conflicting media or another show", () => {
   for (const heading of ["Harbour Complete Series S01-S05 720p", "Harbour S01-S05 1080p Czech Audio Only",
     "Harbour Complete Series S01-S05 1080p Other.Show.S01E02", "Another.Harbour.S01E02", "Harbour.S01E02-03"]) {
