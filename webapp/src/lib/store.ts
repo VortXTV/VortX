@@ -1203,7 +1203,7 @@ function writeCWTombstone(key: string, keys: Set<string>, removedAt: number): vo
 }
 
 // Keep file choices outside the progress document, account journal and portable backup.
-// One digest per exact local position. A dismissal, finish or eviction retires that choice.
+// File and optional provider digests per local position. A dismissal, finish or eviction retires that choice.
 function sourceMemory(key: string, create = false) {
   const { session, revision } = sessionOwner();
   const viewer = sourcePreferenceProfile(session?.account.id);
@@ -1217,8 +1217,9 @@ function sourceMemory(key: string, create = false) {
   if ((!raw && !create) || (raw && raw.length > 8192)) return;
   const files: Record<string, string> = JSON.parse(raw ?? "{}");
   const digest = /^[0-9a-f]{64}$/;
+  const choice = /^[0-9a-f]{64}(?::[0-9a-f]{64})?$/;
   if (!files || typeof files !== "object" || Array.isArray(files) ||
-    Object.entries(files).some(([id, value]) => !digest.test(id) || typeof value !== "string" || !digest.test(value))) return;
+    Object.entries(files).some(([id, value]) => !digest.test(id) || typeof value !== "string" || !choice.test(value))) return;
   const stamp = (row: CWEntry) => canonicalJSONHashSync([row.type, row.id, row.resumeId, row.updatedAt,
     row.position, row.duration], "continue-source-position-v1");
   return {
@@ -1230,7 +1231,7 @@ function sourceMemory(key: string, create = false) {
         const id = stamp(row);
         if (files[id]) next[id] = files[id];
       }
-      if (rows.length && source && digest.test(source)) next[stamp(rows[0])] = source;
+      if (rows.length && source && choice.test(source)) next[stamp(rows[0])] = source;
       if (!canDisplaySavedPosters(revision) || localStorage.getItem(name) !== raw) return;
       if (Object.keys(next).length) localStorage.setItem(name, JSON.stringify(next));
       else localStorage.removeItem(name);

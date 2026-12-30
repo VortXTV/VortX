@@ -9,6 +9,19 @@ import type { Stream, Video } from "./types";
 // playback URL is a reusable credential in Continue Watching.
 export { cwSource };
 
+const providerKey = (base: string) => canonicalJSONHashSync(base, "continue-source-installation-v1");
+
+// An optional installation digest lets a restart put the provider in the first
+// batch. It only affects scheduling. The original file proof is still required.
+export function rememberProvider(file: string, base: string): string {
+  return file + ":" + providerKey(base);
+}
+
+export function resumeProvider(key: string) {
+  const provider = key.split(":")[1];
+  return provider ? (base: string) => providerKey(base) === provider : undefined;
+}
+
 function fileKey(base: string, row: Stream, episode: Video | null, at = Date.now()): string | undefined {
   if (row.infoHash !== undefined && (typeof row.infoHash !== "string" || /^0+$/.test(row.infoHash))) return;
   const path = directPath(row);
@@ -48,6 +61,7 @@ export function playedFile(groups: StreamGroup[], row: Stream, episode: Video | 
 }
 
 export function preferredFile(groups: StreamGroup[], key: string, episode: Video | null, allowed: (row: Stream) => boolean) {
+  key = key.split(":")[0];
   const matches = groups.flatMap(group => group.streams.filter(row => fileKey(group.transportUrl, row, episode) === key));
   const row = matches[0];
   return matches.length === 1 && allowed(row) && playedFile(groups, row, episode) === key ? row : undefined;

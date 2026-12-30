@@ -39,7 +39,7 @@ const series = { id: "tt72", type: "series", name: "Seaside", videos: [1, 2, 3].
 const media = { name: "1080p WEB-DL", url: "https://media.invalid/film.mp4" };
 let realm = 0;
 async function setup(t, meta, resumeId = meta.type === "movie" ? meta.id : "tt72:1:2", split = false, native, localRows, restored,
-                     transportUrl = "https://fixture.invalid/manifest.json", alternates = []) {
+                     transportUrl = "https://fixture.invalid/manifest.json", alternates = [], otherProviders = []) {
   const query = "?auth-fixture=continue" + ++realm;
   globalThis.HTMLElement = class extends EventTarget {};
   globalThis.document = createFakeDom({ Base: HTMLElement }).document;
@@ -54,16 +54,22 @@ async function setup(t, meta, resumeId = meta.type === "movie" ? meta.id : "tt72
   local.setItem("vortx.web.activeProfile.v1", "owner");
   const addons = [{ transportUrl, manifest: {
     id: "demo", name: "Example", resources: ["meta", "stream"], types: ["movie", "series"] } }];
+  otherProviders.forEach((_, index) => addons.unshift({ transportUrl: "https://other" + index + ".invalid/manifest.json",
+    manifest: { id: "other" + index, name: "Other", resources: ["stream"], types: ["movie", "series"] } }));
   alternates.forEach((_, index) => addons.push({ transportUrl: "https://meta" + index + ".invalid/manifest.json",
     manifest: { id: "meta" + index, name: "Metadata", resources: ["meta"], types: ["series"] } }));
   local.setItem("vortx.web.addons.v1", JSON.stringify(addons.map(addon => addon.transportUrl)));
-  const f = { meta, streams: [media], requests: [], visits: [], plays: globalThis.plays = [], local };
+  const f = { meta, streams: [media], requests: [], providers: [], visits: [], plays: globalThis.plays = [], local };
   globalThis.fetch = async (url, options) => {
     const { pathname, hostname } = new URL(url);
     f.requests.push(pathname);
     const secondary = /^meta(\d+)\.invalid$/.exec(hostname);
     if (pathname.includes("/meta/")) return Response.json({ meta: await (secondary ? alternates[+secondary[1]] : f.meta) });
     if (pathname.includes("/stream/")) {
+      f.providers.push({ hostname, signal: options.signal });
+      const other = /^other(\d+)\.invalid$/.exec(hostname);
+      if (other) return Response.json({ streams: await Promise.race([otherProviders[+other[1]],
+        new Promise((_, reject) => options.signal.addEventListener("abort", () => reject(options.signal.reason), { once: true }))]) });
       f.cache = options?.cache;
       return Response.json({ streams: await f.streams });
     }
@@ -131,7 +137,7 @@ async function rememberPlay(t, meta, row) {
   options.continuity.measured(1280, 720);
   options.onSourceOutcome(url, { kind: "played", width: 1280, height: 720 });
   const source = options.continueSource(url);
-  assert.match(source, /^[0-9a-f]{64}$/);
+  assert.match(source, /^[0-9a-f]{64}:[0-9a-f]{64}$/);
   f.store.recordProgress(options.item, 43, 120, options.continuity.current, source);
   assert.equal(f.store.cwSource(meta.type, meta.id, options.item.resumeId), source);
   return f;
@@ -170,7 +176,7 @@ for (const platform of ["browser", "TV", "desktop"]) {
     options.continuity.measured(1280, 720);
     options.onSourceOutcome(renewed.url, { kind: "played", width: 1280, height: 720 });
     const key = options.continueSource(renewed.url);
-    assert.match(key, /^[0-9a-f]{64}$/);
+    assert.match(key, /^[0-9a-f]{64}:[0-9a-f]{64}$/);
     assert.equal(key, before.store.cwSource("series", series.id, "tt72:1:2"));
     f.store.recordProgress(options.item, 54, 120, options.continuity.current, key);
     const again = await setup(t, series, undefined, false, null, null, before.local);
@@ -332,6 +338,80 @@ test("a proven episode wins after another title, restart, changed listing order 
   assert.equal(f.plays[0].options.startSeconds, 43);
   await f.detail.handleDetailClick(f.host.querySelector('[data-action="play-best"]'));
   assert.equal(f.plays.at(-1).url, f.streams[1].url);
+});
+
+for (const meta of [series, movie]) {
+  test("a remembered " + meta.type + " is in the first batch and starts without waiting for unrelated providers", async t => {
+    const old = meta === series ? paired("old") : media;
+    const before = await rememberPlay(t, meta, old);
+    const pending = deferred();
+    const f = await setup(t, meta, undefined, true, null, null, before.local, undefined, [], Array(5).fill(pending.promise));
+    const fresh = meta === series ? paired("fresh", "renewed") : { ...media, url: media.url + "?sig=fresh" };
+    f.streams = [fresh];
+    await f.click();
+    assert.ok(f.providers.slice(0, 4).some(row => row.hostname === "fixture.invalid"));
+    assert.equal(f.plays.length, 1);
+    assert.equal(f.plays[0].url, fresh.url);
+    assert.equal(f.plays[0].options.startSeconds, 43);
+    assert.ok(f.providers.filter(row => row.hostname !== "fixture.invalid").every(row => row.signal.aborted));
+    pending.resolve([better]);
+    await tick();
+    assert.equal(f.plays.length, 1);
+    assert.ok(f.plays[0].options.continuity.current());
+  });
+}
+
+test("an older file digest can start an exact resume while another provider is still pending", async t => {
+  const before = await rememberPlay(t, series, paired("old"));
+  const key = before.store.cwSource("series", series.id, "tt72:1:2");
+  before.store.recordProgress({ ...series, resumeId: "tt72:1:2" }, 46, 120, () => true, key.split(":")[0]);
+  const pending = deferred();
+  const f = await setup(t, series, undefined, false, null, null, before.local, undefined, [], [pending.promise]);
+  f.streams = [better, paired("renewed")];
+  await f.click();
+  assert.equal(f.plays[0].url, f.streams[1].url);
+  assert.equal(f.plays[0].options.startSeconds, 46);
+  pending.resolve([]);
+});
+
+for (const change of ["ambiguous", "other file", "expired", "protected", "wrong episode", "withdrawn progress"]) {
+  test("early resume waits for normal ranking on " + change, async t => {
+    const before = await rememberPlay(t, series, paired("old"));
+    const pending = deferred();
+    const f = await setup(t, series, undefined, false, null, null, before.local, undefined, [], [pending.promise]);
+    const row = paired("fresh");
+    if (change === "other file") row.behaviorHints.videoSize++;
+    if (change === "expired") row.url += "&expires=1099999999";
+    if (change === "protected") row.drm = "widevine";
+    if (change === "wrong episode") row.title = "S01E03";
+    const first = deferred();
+    f.streams = first.promise;
+    await f.click();
+    if (change === "withdrawn progress") f.store.clearProgress(series.id, series.type);
+    first.resolve(change === "ambiguous" ? [row, paired("duplicate")] : [row]);
+    await tick();
+    assert.deepEqual(f.plays, []);
+    pending.resolve([better]);
+    await tick();
+    if (change === "withdrawn progress") assert.deepEqual(f.plays, []);
+    else assert.equal(f.plays[0].url, better.url);
+  });
+}
+
+test("a duplicate already received from another installation vetoes the early match", async t => {
+  const before = await rememberPlay(t, series, paired("old"));
+  const pending = deferred(), original = deferred();
+  const fresh = paired("new");
+  const f = await setup(t, series, undefined, false, null, null, before.local, undefined, [], [[fresh], pending.promise]);
+  f.streams = original.promise;
+  await f.click();
+  assert.deepEqual(f.plays, []);
+  original.resolve([fresh]);
+  await tick();
+  assert.deepEqual(f.plays, []);
+  pending.resolve([better]);
+  await tick();
+  assert.equal(f.plays[0].url, better.url);
 });
 
 test("a movie without add-on hints can renew the signature of its exact file", async t => {
