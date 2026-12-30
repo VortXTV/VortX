@@ -8044,6 +8044,12 @@ struct PlayerScreen: View {
             return
         }
         if refreshMountedSource(msg) { return }
+        // A one-use address cannot be reloaded after a failed open. Try its
+        // remaining matching copies without waiting out the same-link backoff.
+        if let pending = pendingAdvance, pending.issued, !currentPickWasExplicit,
+           pending.debridRef == nil, pending.selectionReceipt?.directNext != nil,
+           let url = pending.url, !WatchedRelease.admitsDirectURL(url),
+           BadSourceAutoRetrySetting.isEnabled(), hopToNextSource(reason: "episode link failed to open") { return }
         guard autoRetryCount < maxAutoRetries, BadSourceAutoRetrySetting.isEnabled() else {
             reconnecting = false
             // A native-debrid transport can expire during an ordinary startup or a mid-play recovery. Once the
@@ -8154,6 +8160,10 @@ struct PlayerScreen: View {
         let mountedRef = pendingAdvance == nil ? curDebridRef : pendingAdvance?.debridRef
         if !resetAutoRetries, decodedQualityGateApplies, !isLive, downloadedPlayback == nil,
            mountedRef == nil, !curIsTorrent, !WatchedRelease.admitsDirectURL(curURL ?? url) {
+            // A provider action cannot be replayed. Its unused siblings still
+            // belong to this advance and are checked under a new one-use grant.
+            if pendingAdvance != nil, !hasStartedPlaying, !currentPickWasExplicit,
+               hopToNextSource(reason: "episode link failed to open") { return }
             reconnecting = false
             loadErrorMsg = "This link expired. Choose a source to continue."
             presentTerminalLoadFailure()
@@ -10922,7 +10932,8 @@ struct PlayerScreen: View {
             SourceTitleMatch.Target(title: $0.meta.name, season: $0.meta.season, episode: $0.meta.episode)
         }
         let eligible = proof.groups(currentSourceGroups, directOnly: true, advancing: pendingAdvance != nil,
-                                    audioCheck: audioCheck, matchesTarget: { s in
+                                    audioCheck: audioCheck, audioFileHost: SourceIndexContract.isPublicPooledHost,
+                                    matchesTarget: { s in
             guard s != curSourceStream, !languageRejectedStreams.contains(s.id),
                   WatchedRelease.matchesEpisode(s, season: target?.season, episode: target?.episode),
                   !StreamRanking.continuityLanguageMismatch(s, desired: choice.audioLanguage),
@@ -11003,6 +11014,29 @@ struct PlayerScreen: View {
         // key number: if the fresh streams haven't loaded yet this is ~0, so the hop returns false and the
         // "Tried N sources, none worked" overlay appears even though a working cached source exists in a row
         // the user CAN pick manually a moment later (once currentSourceGroups has populated).
+        // A pending EOF/error marks the attempt terminal before entering recovery.
+        // The matching load token still owns the uncommitted episode until we retire it.
+        if let pending = pendingAdvance, pending.issued, !hasStartedPlaying,
+           pending.debridRef == nil, !curIsTorrent, !currentPickWasExplicit,
+           let receipt = pending.selectionReceipt, receipt.directNext != nil {
+            guard BadSourceAutoRetrySetting.isEnabled(), !playbackExited,
+                  playbackMutationTarget.stillOwnsCurrentContext(core: core),
+                  pending.generation == episodeSwitchGeneration, pending.url == curURL,
+                  let token = pending.loadToken, coordinator.player?.activeLoadToken == token,
+                  let choice = incomingEpisodeChoice, let key = seriesStickyKey,
+                  choice == SeriesSourceSticky.currentSnapshot(for: key),
+                  let retry = receipt.openingRetry(after: currentStream, url: pending.url,
+                                                   choice: choice, maxHops: maxSourceHops) else { return false }
+            DiagnosticsLog.log("binge", "episode open failed, checking remaining copies")
+            pendingAdvance?.terminal = true
+            uncommittedIdentityBlocked = true
+            loadTimeout?.cancel()
+            recoveryDeadline?.cancel(); recoveryDeadline = nil
+            incomingAudioHold.finish()
+            retireSceneCare()
+            coordinator.player?.invalidateLoadToken()
+            return goToEpisode(pending.meta.videoId, origin: .sourceRecovery, openingRetry: retry)
+        }
         let srcProbeCandidateCount = currentSourceGroups.reduce(0) {
             $0 + $1.streams.filter { playableURL(for: $0) != nil }.count
         }
@@ -12817,12 +12851,13 @@ struct PlayerScreen: View {
     @discardableResult
     private func goToEpisode(_ videoId: String, autoAdvance: Bool = false,
                              origin: EpisodeResolutionBudget.Origin? = nil,
+                             openingRetry: EpisodeSourceReceipt.MemberRetry? = nil,
                              inheritedBudget: EpisodeResolutionBudget? = nil) -> Bool {
         guard privatePlayback == nil else { return false }
         guard downloadedPlayback == nil else { return false }
         // Between taking the preload and issuing the load there is no pendingAdvance yet.
         // Play Now and EOF can both arrive in that window. Keep the original task and deadline.
-        if origin != .retry, origin != .languageRecovery, !loadFailed,
+        if origin != .retry, origin != .languageRecovery, origin != .sourceRecovery, !loadFailed,
            let owner = episodeResolutionOwner, owner.videoID == videoId,
            episodeResolveGeneration == owner.episodeGeneration,
            episodeResolutionTask?.isCancelled == false,
@@ -12892,7 +12927,7 @@ struct PlayerScreen: View {
         // Keep this through nil results, duplicate outgoing files and rejected player commands.
         // Only an accepted replacement (or a restored healthy pending owner) may clear it.
         failedEpisodeResolutionID = videoId
-        if languageRejectedEpisodeID != videoId || !autoAdvance {
+        if languageRejectedEpisodeID != videoId || (!autoAdvance && openingRetry == nil) {
             languageRejectedEpisodeID = videoId
             languageRejectedStreams = []
         }
@@ -12906,7 +12941,9 @@ struct PlayerScreen: View {
         // Only a single-use receipt can carry the original watched release across a mismatch.
         let previous = origin == .languageRecovery && autoAdvance ? pendingAdvance?.selectionReceipt : nil
         let ownsRelease: Bool
-        if let previous, previous.directNext != nil {
+        if origin == .sourceRecovery {
+            ownsRelease = sourceReceipt.resumeDirectNext(openingRetry, choice: choice)
+        } else if let previous, previous.directNext != nil {
             let retry = previous.audioRetry(after: currentStream, url: pendingAdvance?.url, choice: choice)
             ownsRelease = sourceReceipt.resumeDirectNext(retry, choice: choice)
         } else if let episodeViewerRetry, origin == .retry || (origin == .languageRecovery && !autoAdvance) {
@@ -13184,7 +13221,7 @@ struct PlayerScreen: View {
                     sourceSignature: StreamRanking.signature(es.stream)
                 )
             }
-            let preserveQualityHop = origin == .languageRecovery && qualityFloorHopUsed
+            let preserveQualityHop = (origin == .languageRecovery || openingRetry != nil) && qualityFloorHopUsed
             // The final media URL the prepared warm captured, for exactly this episode and add-on link and
             // still fresh. libmpv opens it instead of replaying the add-on redirect; nil opens the add-on link.
             let adoptTransport = {
@@ -13226,6 +13263,7 @@ struct PlayerScreen: View {
             admissionCommandIssued = issued
             if issued, advancesEpisode { currentEpisodeIsInPlayerAdvance = true }
             if issued {
+                sourceHops = sourceReceipt.directNext?.failedOpenings ?? 0
                 if preserveQualityHop { qualityFloorHopUsed = true }
                 let baseID = es.engineAddonBase ?? "prepared"
                 let siblings = es.preparedAlternatives.filter { $0.id == baseID }.flatMap(\.streams)

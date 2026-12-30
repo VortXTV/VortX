@@ -1686,7 +1686,7 @@ extension EpisodeSourceReceipt.DirectNext {
         // These identifiers live only for the attempted transition. A match can
         // only exclude a file, never authorize playback or identify the episode.
         let digest = row.behaviorHints?.videoHash?.lowercased()
-        return RefusedFile(location: row.playableURL.map { WatchedRelease.mediaPath($0).hashValue },
+        return RefusedFile(unopened: false, location: row.playableURL.map { WatchedRelease.mediaPath($0).hashValue },
                            filename: WatchedRelease.memberLeaf(row)?.hashValue,
                            videoHash: digest.flatMap { $0.isEmpty ? nil : $0.hashValue })
     }
@@ -1970,19 +1970,35 @@ extension EpisodeSourceReceipt {
 
     /// A single handoff between two attempts for the same pending successor.
     /// Never replace the original watched row with the rejected incoming file.
-    @MainActor final class AudioRetry {
+    @MainActor final class MemberRetry {
+        fileprivate var unspent: EpisodeSourceReceipt?
         fileprivate var pending: (videoID: String, owner: EpisodeSourceOwner,
                                   choice: SeriesSourceSticky.Snapshot, target: DirectNext)?
     }
 
-    func audioRetry(after row: CoreStream?, url: URL?, choice: SeriesSourceSticky.Snapshot?) -> AudioRetry? {
+    func audioRetry(after row: CoreStream?, url: URL?, choice: SeriesSourceSticky.Snapshot?) -> MemberRetry? {
+        guard let target = directNext, BingeAudioContinuityPolicy.shouldRetry(
+            newlyRejected: true, rejectedCount: target.rejected.count - target.failedOpenings + 1) else { return nil }
+        return retryMember(row, url: url, choice: choice, unopened: false)
+    }
+
+    /// An address that would not open does not condemn every mirror of the
+    /// same file. Keep the hop limit across fresh attempts and audio changes.
+    func openingRetry(after row: CoreStream?, url: URL?, choice: SeriesSourceSticky.Snapshot?,
+                      maxHops: Int) -> MemberRetry? {
+        guard let target = directNext, target.failedOpenings < maxHops,
+              choice?.watchedClass != .peerToPeer, target.currentCachedService == nil else { return nil }
+        return retryMember(row, url: url, choice: choice, unopened: true)
+    }
+
+    private func retryMember(_ row: CoreStream?, url: URL?, choice: SeriesSourceSticky.Snapshot?,
+                             unopened: Bool) -> MemberRetry? {
         guard owner.isCurrent, let target = directNext, let choice, let proof = owner.watchedRelease(choice, watching: target.current),
               target.seriesID == choice.seriesKey, target.current.behaviorHints?.bingeGroup == proof.release,
               proof.observedAudio == target.audio, let row, let url,
               EpisodePreparationSelection(row)?.url == url, target.permitsRetry(row),
               WatchedRelease.matchesEpisode(row, season: target.season, episode: target.episode),
-              !target.excluded.contains(where: { WatchedRelease.mediaPath($0) == WatchedRelease.mediaPath(url) }),
-              BingeAudioContinuityPolicy.shouldRetry(newlyRejected: true, rejectedCount: target.rejected.count + 1)
+              !target.excluded.contains(where: { WatchedRelease.mediaPath($0) == WatchedRelease.mediaPath(url) })
         else { return nil }
         // A spent playback or proxy link can prove which file failed, but
         // cannot grant a second opening. The new receipt starts without a reply.
@@ -1999,24 +2015,31 @@ extension EpisodeSourceReceipt {
                                              season: target.season, episode: target.episode, title: target.title)
             else { return nil }
         }
+        let refusal = unopened
+            ? DirectNext.RefusedFile(unopened: true, location: WatchedRelease.mediaPath(url).hashValue,
+                                     filename: nil, videoHash: nil)
+            : DirectNext.refusal(of: row)
         let next = DirectNext(seriesID: target.seriesID, title: target.title, season: target.season,
                               episode: target.episode, current: target.current, excluded: target.excluded,
-                              audio: target.audio, rejected: target.rejected + [DirectNext.refusal(of: row)],
+                              audio: target.audio, rejected: target.rejected + [refusal],
                               watchedURL: target.watchedURL, currentCachedService: target.currentCachedService,
                               selectedByViewer: target.selectedByViewer)
-        let retry = AudioRetry()
+        let retry = MemberRetry()
+        if unopened { retry.unspent = self }
         retry.pending = (videoID, owner, choice, next)
         directNext = nil
         return retry
     }
 
     @discardableResult
-    func resumeDirectNext(_ retry: AudioRetry?, choice: SeriesSourceSticky.Snapshot?) -> Bool {
+    func resumeDirectNext(_ retry: MemberRetry?, choice: SeriesSourceSticky.Snapshot?) -> Bool {
         guard let retry, let pending = retry.pending else { return false }
         retry.pending = nil
+        defer { retry.unspent = nil }
         guard directNext == nil, pending.videoID == videoID, pending.choice == choice,
               pending.owner.isCurrent, owner.watchedRelease(choice) != nil else { return false }
         directNext = pending.target
+        if let prior = retry.unspent { inheritRemaining(from: prior) }
         return true
     }
 }

@@ -3,7 +3,7 @@ import Foundation
 /// One monotonic budget, minted before episode discovery and inherited through callback-based
 /// resolvers. A nested local NNTP/cloud wait cannot silently start a new full request window.
 struct EpisodeResolutionBudget: Equatable, Sendable {
-    enum Origin: String, Sendable { case automatic, manual, languageRecovery, retry }
+    enum Origin: String, Sendable { case automatic, manual, languageRecovery, sourceRecovery, retry }
     static let preferredUsenetSeconds: TimeInterval = 35
     static let fallbackSeconds: TimeInterval = 8
     static let admissionSeconds: TimeInterval = 2
@@ -41,7 +41,7 @@ struct EpisodeResolutionBudget: Equatable, Sendable {
         refindEnabled: () -> Bool,
         isCurrent: () -> Bool,
         now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
-        verifiedAudioRetry: Bool = false,
+        verifiedMemberRetry: Bool = false,
         verifiedSelection: Bool = false,
         ifExhausted: () -> (groups: Groups, candidates: [Candidate])? = { nil },
         collect: (TimeInterval, Bool) async -> (groups: Groups, candidates: [Candidate])?
@@ -50,9 +50,9 @@ struct EpisodeResolutionBudget: Equatable, Sendable {
               let first = await collect(firstDeadline, false),
               !Task.isCancelled, isCurrent() else { return nil }
         guard first.candidates.isEmpty else { return first }
-        // A failed decoder check already caused a fresh lookup. Only a transfer of the
-        // original automatic receipt can use its remaining candidates. Never re-list twice.
-        if origin == .languageRecovery, verifiedAudioRetry, now() < candidateDeadline {
+        // Only the transferred attempt can use the remaining copies. The
+        // failed address/file is already excluded. Never re-list twice here.
+        if (origin == .languageRecovery || origin == .sourceRecovery), verifiedMemberRetry, now() < candidateDeadline {
             return ifExhausted() ?? first
         }
         guard origin == .automatic || (verifiedSelection && (origin == .manual || origin == .retry)) else { return first }

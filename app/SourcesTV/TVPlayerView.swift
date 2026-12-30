@@ -7648,7 +7648,8 @@ struct TVPlayerView: View {
             SourceTitleMatch.Target(title: $0.meta.name, season: $0.meta.season, episode: $0.meta.episode)
         }
         let eligible = proof.groups(currentSourceGroups, directOnly: true, advancing: pendingAdvance != nil,
-                                    audioCheck: audioCheck, matchesTarget: { s in
+                                    audioCheck: audioCheck, audioFileHost: SourceIndexContract.isPublicPooledHost,
+                                    matchesTarget: { s in
             guard s != curSourceStream, !languageRejectedStreams.contains(s.id),
                   WatchedRelease.matchesEpisode(s, season: target?.season, episode: target?.episode),
                   !StreamRanking.continuityLanguageMismatch(s, desired: choice.audioLanguage),
@@ -7823,6 +7824,29 @@ struct TVPlayerView: View {
         guard allowBeyondFailureBudget || sourceHops < maxSourceHops else {
             DiagnosticsLog.log("player", "source hop unavailable: budget exhausted")
             return false
+        }
+        // A pending EOF/error marks the attempt terminal before entering recovery.
+        // The matching load token still owns the uncommitted episode until we retire it.
+        if let pending = pendingAdvance, pending.issued, !hasStartedPlaying,
+           pending.debridRef == nil, !curIsTorrent, !currentPickWasExplicit,
+           let receipt = pending.selectionReceipt, receipt.directNext != nil {
+            guard BadSourceAutoRetrySetting.isEnabled(), !leftPlayback,
+                  playbackMutationTarget.stillOwnsCurrentContext(core: core),
+                  pending.generation == episodeSwitchGeneration, pending.url == curURL,
+                  let token = pending.loadToken, coordinator.player?.activeLoadToken == token,
+                  let choice = incomingEpisodeChoice, let key = seriesStickyKey,
+                  choice == SeriesSourceSticky.currentSnapshot(for: key),
+                  let retry = receipt.openingRetry(after: currentStream, url: pending.url,
+                                                   choice: choice, maxHops: maxSourceHops) else { return false }
+            DiagnosticsLog.log("binge", "episode open failed, checking remaining copies")
+            pendingAdvance?.terminal = true
+            uncommittedIdentityBlocked = true
+            loadTimeout?.cancel()
+            recoveryDeadline?.cancel(); recoveryDeadline = nil
+            incomingAudioHold.finish()
+            retireSceneCare()
+            coordinator.player?.invalidateLoadToken()
+            return play(episode: pending.retryVideo, origin: .sourceRecovery, openingRetry: retry)
         }
         guard let stream = nextUntriedStream() else {
             DiagnosticsLog.log("player", "source hop unavailable: no untried playable candidate")
@@ -12161,6 +12185,12 @@ struct TVPlayerView: View {
             return
         }
         if refreshMountedSource(msg) { return }
+        // A one-use address cannot be reloaded after a failed open. Try its
+        // remaining matching copies without waiting out the same-link backoff.
+        if let pending = pendingAdvance, pending.issued, !currentPickWasExplicit,
+           pending.debridRef == nil, pending.selectionReceipt?.directNext != nil,
+           let url = pending.url, !WatchedRelease.admitsDirectURL(url),
+           BadSourceAutoRetrySetting.isEnabled(), hopToNextSource(reason: "episode link failed to open") { return }
         guard autoRetryCount < maxAutoRetries, BadSourceAutoRetrySetting.isEnabled() else {
             reconnecting = false
             // Honor an explicit user pick: a hard failure after the in-place retries surfaces a clear
@@ -12250,6 +12280,10 @@ struct TVPlayerView: View {
         let mountedRef = pendingAdvance == nil ? curDebridRef : pendingAdvance?.debridRef
         if !resetAutoRetries, decodedQualityGateApplies, !isCurrentLiveStream, downloadedPlayback == nil,
            mountedRef == nil, !curIsTorrent, !WatchedRelease.admitsDirectURL(curURL ?? url) {
+            // A provider action cannot be replayed. Its unused siblings still
+            // belong to this advance and are checked under a new one-use grant.
+            if pendingAdvance != nil, !hasStartedPlaying, !currentPickWasExplicit,
+               hopToNextSource(reason: "episode link failed to open") { return }
             reconnecting = false
             loadErrorMsg = "This link expired. Choose a source to continue."
             presentTerminalLoadFailure()
@@ -16016,6 +16050,7 @@ struct TVPlayerView: View {
     @discardableResult
     private func play(episode v: CoreVideo, retryingAudio: Bool = false,
                       origin: EpisodeResolutionBudget.Origin = .manual,
+                      openingRetry: EpisodeSourceReceipt.MemberRetry? = nil,
                       inheritedBudget: EpisodeResolutionBudget? = nil) -> Bool {
         guard privatePlayback == nil else { return false }
         episodeInventoryUnavailable = false
@@ -16068,7 +16103,9 @@ struct TVPlayerView: View {
         // Only a single-use receipt can carry the original watched release across a mismatch.
         let previous = retryingAudio ? pendingAdvance?.selectionReceipt : nil
         let ownsRelease: Bool
-        if let previous, previous.directNext != nil {
+        if origin == .sourceRecovery {
+            ownsRelease = handoff.resumeDirectNext(openingRetry, choice: choice)
+        } else if let previous, previous.directNext != nil {
             let retry = previous.audioRetry(after: currentStream, url: pendingAdvance?.url, choice: choice)
             ownsRelease = handoff.resumeDirectNext(retry, choice: choice)
         } else if let episodeViewerRetry, origin == .retry || (origin == .languageRecovery && !retryingAudio) {
@@ -16091,7 +16128,7 @@ struct TVPlayerView: View {
             presentTerminalLoadFailure()
             return false
         }
-        if languageRejectedEpisodeID != v.id || !retryingAudio {
+        if languageRejectedEpisodeID != v.id || (!retryingAudio && openingRetry == nil) {
             languageRejectedEpisodeID = v.id
             languageRejectedStreams = []
         }
@@ -16099,7 +16136,7 @@ struct TVPlayerView: View {
         let conflictingURLs = nextVideo.beginAdvance(episode: v.id, generation: preloadGeneration)
         incomingEpisodeChoice = choice
         manualSourceToRemember = nil
-        let preserveQualityHop = retryingAudio && qualityFloorHopUsed
+        let preserveQualityHop = (retryingAudio || openingRetry != nil) && qualityFloorHopUsed
         // A ranked hash is not a prepared torrent. Its tracker-bearing lease and measured warm
         // must both still belong to this target before the preparation is suspended for adoption.
         let preparedEpisode: PreloadedEpisode?
@@ -16141,7 +16178,7 @@ struct TVPlayerView: View {
         } else {
             invalidateNextEpisodePreparation(reason: "episode switch", keepPersistedPick: true)
         }
-        if let pending = pendingAdvance, pending.issued {
+        if let pending = pendingAdvance, pending.issued, !pending.terminal {
             supersededAdvance = SupersededEpisodeAdvance(
                 pending: pending, source: currentEpisodeSourceSnapshot()
             )
@@ -16458,7 +16495,7 @@ struct TVPlayerView: View {
             guard let (groups, candidates) = await resolutionBudget.collectRanked(
                 firstDeadline: firstDeadline,
                 refindEnabled: { RemoteConfig.snapshot.isFeatureOn("refindSources", default: RemoteConfigDefaults.featureRefindSources) },
-                isCurrent: admitted, verifiedAudioRetry: handoff.directNext?.rejected.isEmpty == false,
+                isCurrent: admitted, verifiedMemberRetry: handoff.directNext?.rejected.isEmpty == false,
                 verifiedSelection: handoff.directNext?.selectedByViewer == true,
                 ifExhausted: { handoff.recoverDirectNext(v, choice: choice, rank: rank) },
                 collect: rankedSources
@@ -16572,6 +16609,7 @@ struct TVPlayerView: View {
                     ) else { return }
                     if selected.ref == nil { prepareTorrent(s) }
                     resetRuntimeForIssuedEpisode()
+                    sourceHops = handoff.directNext?.failedOpenings ?? 0
                     if preserveQualityHop { qualityFloorHopUsed = true }
                     resumeSeconds = resolvedResume
                     curBinge = s.behaviorHints?.bingeGroup

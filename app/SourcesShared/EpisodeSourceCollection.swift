@@ -158,11 +158,13 @@ struct EpisodeSourceProvider: Equatable, Sendable {
         var ranked: [CoreStream] = []
         // Memory-only negative evidence. A retry cannot open or restore the refused link.
         struct RefusedFile {
+            let unopened: Bool
             let location: Int?
             let filename: Int?
             let videoHash: Int?
         }
         var rejected: [RefusedFile] = []
+        var failedOpenings: Int { rejected.filter(\.unopened).count }
         var issuedFreshResolution: CoreStream?
         var issuedResolutionURL: URL?
         var issuedInstallation: String?
@@ -183,8 +185,30 @@ struct EpisodeSourceProvider: Equatable, Sendable {
         return pending.group
     }
     private(set) var groups: [CoreStreamSourceGroup]?
-    private var pending: (seriesID: String, provider: EpisodeSourceProvider, group: CoreStreamSourceGroup,
-                          deadline: TimeInterval)?
+    private typealias Reply = (seriesID: String, provider: EpisodeSourceProvider, group: CoreStreamSourceGroup,
+                               deadline: TimeInterval)
+    private var pending: Reply?
+    private var remaining: Reply?
+
+    // Only an unexpired answer to this very advance may save a second network
+    // trip. This carries the complete inventory for duplicate checks, never a pick.
+    func inheritRemaining(from prior: EpisodeSourceReceipt) {
+        guard let target = directNext, target.rejected.last?.unopened == true,
+              prior.owner.isCurrent, prior.videoID == videoID, let reply = prior.pending,
+              reply.seriesID == target.seriesID, reply.group.streams.count > 1 else { return }
+        remaining = reply
+        prior.pending = nil
+    }
+
+    func remainingReply(seriesID: String, provider: EpisodeSourceProvider) -> CoreStreamSourceGroup? {
+        defer { remaining = nil }
+        guard owner.isCurrent, let reply = remaining, reply.seriesID == seriesID, reply.provider == provider,
+              provider.matchesWatchedInstallation == true, provider.streamID == videoID,
+              provider.videoID == videoID, provider.source.base == reply.group.id,
+              ProcessInfo.processInfo.systemUptime < reply.deadline else { return nil }
+        acceptWatched(reply.group, seriesID: seriesID, provider: provider, deadline: reply.deadline)
+        return reply.group
+    }
     fileprivate var panelReads: EpisodeSourceCollection.PanelReads?
     func cancelPanelReads() { panelReads = nil }
     var needsPanel: Bool { groups == nil || pending != nil }
@@ -193,6 +217,7 @@ struct EpisodeSourceProvider: Equatable, Sendable {
     func accept(_ groups: [CoreStreamSourceGroup], videoID: String) {
         guard self.videoID == videoID, owner.isCurrent else { return }
         directNext?.ranked = []
+        remaining = nil
         self.groups = groups
         panelReads = nil
         pending = nil
@@ -204,6 +229,7 @@ struct EpisodeSourceProvider: Equatable, Sendable {
                        provider: EpisodeSourceProvider, deadline: TimeInterval) {
         guard videoID == provider.videoID, owner.isCurrent else { return }
         directNext?.ranked = []
+        remaining = nil
         panelReads = nil
         groups = EpisodeSourceCollection.displayGroups([group])
         pending = (seriesID, provider, group, deadline)
@@ -362,6 +388,11 @@ enum EpisodeSourceCollection {
             let matching = exactProviders.filter { $0.matchesWatchedInstallation == true }
             if matching.count == 1, let watched = matching.first, watched.videoID == videoID,
                exactProviders.allSatisfy({ $0.matchesWatchedInstallation != nil }) {
+                if !refind, exactProviders.filter({ $0.source.base == watched.source.base }).count == 1,
+                   let reply = handoff?.remainingReply(seriesID: seriesID, provider: watched) {
+                    DiagnosticsLog.log("binge", "checking remaining mirrors in the current episode reply")
+                    return displayGroups([reply])
+                }
                 async let selection = rawGroups(providers: matching, episodeID: videoID, wantedAddon: wantedAddon,
                     deadline: deadline, attemptSequence: refind ? 2 : 1, fetchBudget: SourceSettlementPolicy.maximumWait,
                     wantedAddonReserve: 0, fetch: fetch, fetchMetadata: fetchMetadata)

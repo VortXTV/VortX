@@ -699,6 +699,108 @@ extension EpisodeAudioSelectionTests {
         let stream = "api/v1/engine/stream"
         // The decoder is the first place we may learn the file has only the wrong language.
         // Only a new reply may issue a sibling, even when all six use the same provider.
+        // A failed open says nothing about the audio of a mirror. Two or more
+        // copies can have exactly the same filename and different delivery URLs.
+        func openingCopies(_ route: String, label: String, count: Int, manual: Bool) {
+            func copy(_ number: Int, _ index: Int) -> CoreStream {
+                let key = number == 1 ? keyA : keyB
+                switch route {
+                case "play": return row(number, label: label, path: play + key + "/-/" + key + "\(index)/" + keyA)
+                case "proxy": return row(number, label: label, path: routed + key + "\(index)")
+                case "engine": return row(number, label: label, path: stream, leaf: key + "\(index)")
+                default: return row(number, label: label, path: "media/\(key)\(index)")
+                }
+            }
+            let rows = (0..<count).map { copy(2, $0) }
+            let first = rows[0], mounted = copy(1, 0)
+            let issued = live(first, watching: mounted, siblings: Array(rows.dropFirst()))
+            issued.directNext?.selectedByViewer = manual
+            let caseName = "\(route) \(count) \(label) \(manual ? "selected" : "automatic")"
+            guard picked(issued).contains(first), opens(first, issued) else {
+                check(false, "the first file starts \(caseName)")
+                return
+            }
+            check(issued.openingRetry(after: first, url: mounted.playableURL, choice: choice, maxHops: 4) == nil &&
+                  issued.openingRetry(after: first, url: first.playableURL, choice: choice, maxHops: 0) == nil,
+                  "no open retry after a URL change or with no remaining budget \(caseName)")
+            let attempt = issued.openingRetry(after: first, url: first.playableURL, choice: choice, maxHops: 4)
+            let next = EpisodeSourceReceipt(videoID: meta.videoId, owner: owner)
+            guard next.resumeDirectNext(attempt, choice: choice) else {
+                check(false, "a failed open advances only this release \(caseName)")
+                return
+            }
+            check(next.directNext?.failedOpenings == 1 && next.directNext?.selectedByViewer == manual &&
+                  !EpisodeSourceReceipt(videoID: meta.videoId, owner: owner).resumeDirectNext(attempt, choice: choice),
+                  "an opening receipt can be spent once \(caseName)")
+            let provider = EpisodeSourceProvider(source: .init(base: base, name: addon), videoID: meta.videoId,
+                streamID: meta.videoId, metadataID: nil, matchesWatchedInstallation: true)
+            let retained = next.remainingReply(seriesID: meta.libraryId, provider: provider)
+            check((count == 1 ? retained == nil : retained?.streams == rows) &&
+                  next.remainingReply(seriesID: meta.libraryId, provider: provider) == nil,
+                  "only a still-live multi-file reply can save one lookup \(caseName)")
+            if retained == nil {
+                next.acceptWatched(.init(id: base, addon: addon, streams: rows), seriesID: meta.libraryId,
+                                   provider: provider, deadline: .infinity)
+            }
+            let remaining = picked(next)
+            // The ranker intentionally collapses equivalent names. Each new
+            // pass must expose the first unspent copy in provider order.
+            check(remaining.first == rows.dropFirst().first && remaining.allSatisfy { rows.dropFirst().contains($0) } &&
+                  !opens(first, next) && (count == 1 || opens(rows[1], next)),
+                  "an unopened mirror stays available \(caseName)")
+            guard count > 1 else { return }
+            if count == 2 {
+                for different in [true, false] {
+                    let failed = live(first, watching: mounted, siblings: [rows[1]])
+                    guard picked(failed).contains(first), opens(first, failed) else {
+                        check(false, "the original address must open before the handoff")
+                        return
+                    }
+                    if !different {
+                        failed.acceptWatched(.init(id: base, addon: addon, streams: rows), seriesID: meta.libraryId,
+                                             provider: provider, deadline: 0)
+                    }
+                    let another = EpisodeSourceReceipt(videoID: meta.videoId, owner: owner)
+                    let fresh = failed.openingRetry(after: first, url: first.playableURL, choice: choice, maxHops: 4)
+                    check(another.resumeDirectNext(fresh, choice: choice) &&
+                          another.remainingReply(seriesID: different ? "other" : meta.libraryId, provider: provider) == nil &&
+                          another.remainingReply(seriesID: meta.libraryId, provider: provider) == nil && picked(another).isEmpty,
+                          "expired or foreign replies cannot grant a second play \(caseName)")
+                }
+            }
+            check(next.openingRetry(after: rows[1], url: rows[1].playableURL, choice: choice, maxHops: 1) == nil,
+                  "failed opens share one hop limit \(caseName)")
+            var ticket = next
+            for i in 1..<min(count, 5) {
+                let again = ticket.openingRetry(after: rows[i], url: rows[i].playableURL, choice: choice, maxHops: 4)
+                if i == 4 {
+                    check(again == nil, "nine copies cannot restart the hop budget \(caseName)")
+                    break
+                }
+                let fresh = EpisodeSourceReceipt(videoID: meta.videoId, owner: owner)
+                guard fresh.resumeDirectNext(again, choice: choice) else {
+                    check(false, "another failed mirror reuses only this target \(caseName)")
+                    break
+                }
+                fresh.acceptWatched(.init(id: base, addon: addon, streams: rows), seriesID: meta.libraryId,
+                    provider: .init(source: .init(base: base, name: addon), videoID: meta.videoId, streamID: meta.videoId,
+                           metadataID: nil, matchesWatchedInstallation: true), deadline: .infinity)
+                let available = picked(fresh)
+                check(available.first == rows.dropFirst(i+1).first &&
+                      available.allSatisfy { rows.dropFirst(i+1).contains($0) } &&
+                      (i+1 == count || opens(rows[i+1], fresh)), "skip every spent mirror \(caseName) \(i)")
+                ticket = fresh
+            }
+        }
+        for route in ["play", "proxy", "engine", "direct"] {
+            for label in ["", ".English", ".MULTi"] {
+                for count in [1, 2, 3, 9] {
+                    for manual in [false, true] {
+                        openingCopies(route, label: label, count: count, manual: manual)
+                    }
+                }
+            }
+        }
         func retryOpening(_ mounted: CoreStream, _ rows: [CoreStream], rotated: CoreStream, manual: Bool) {
             let refused = rows[0], second = rows[1]
             let issued = live(refused, watching: mounted, siblings: Array(rows.dropFirst()))
@@ -739,6 +841,12 @@ extension EpisodeAudioSelectionTests {
         for manual in [false, true] {
             retryOpening(row(1, path: play + keyA + "/-/" + keyA + "/" + keyB), requests,
                          rotated: row(2, path: play + keyB + "/-/" + keyA + "/" + keyB), manual: manual)
+        }
+        // Opaque engine handles must also retry correctly after decoder refusal.
+        for manual in [false, true] {
+            retryOpening(row(1, path: stream, leaf: keyA),
+                         [row(2, path: stream, leaf: keyB), row(2, label: ".DDP", path: stream, leaf: keyB + keyA)],
+                         rotated: row(2, path: stream, leaf: keyA + keyB), manual: manual)
         }
         for label in ["", ".English"] {
             let source = row(1, label: label, path: play + keyA + "/-/" + keyA + "/" + keyB)

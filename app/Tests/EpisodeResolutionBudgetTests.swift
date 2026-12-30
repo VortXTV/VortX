@@ -61,7 +61,7 @@ import Foundation
             active = true
             recoveredListings = []
             return await budget.collectRanked(firstDeadline: 125, refindEnabled: { enabled },
-                isCurrent: { active }, now: { now }, verifiedAudioRetry: audioRetry, verifiedSelection: selected, ifExhausted: {
+                isCurrent: { active }, now: { now }, verifiedMemberRetry: audioRetry, verifiedSelection: selected, ifExhausted: {
                     recoveredListings.append(listing)
                     return (listing, ["direct"])
                 }) { _, refind in
@@ -79,10 +79,15 @@ import Foundation
             let preferred = await recovery(auto, strict: stage)
             precondition(preferred?.candidates == ["strict"] && preferred?.groups == stage && recoveredListings.isEmpty)
         }
-        for origin in [EpisodeResolutionBudget.Origin.manual, .retry, .languageRecovery] {
+        for origin in [EpisodeResolutionBudget.Origin.manual, .retry, .languageRecovery, .sourceRecovery] {
             let other = await recovery(.init(episodeID: "episode2", origin: origin, now: 100))
             precondition(other?.candidates.isEmpty == true && recoveredListings.isEmpty)
         }
+        let opening = EpisodeResolutionBudget(episodeID: "episode2", origin: .sourceRecovery, now: 100)
+        let sibling = await recovery(opening, audioRetry: true)
+        precondition(sibling?.candidates == ["direct"] && recoveredListings == [1])
+        let expired = await recovery(opening, now: opening.candidateDeadline, audioRetry: true)
+        precondition(expired?.candidates.isEmpty == true && recoveredListings.isEmpty)
         let audio = EpisodeResolutionBudget(episodeID: "episode2", origin: .languageRecovery, now: 100)
         let retry = await recovery(audio, audioRetry: true)
         precondition(retry?.candidates == ["direct"] && recoveredListings == [1],
@@ -194,6 +199,22 @@ import Foundation
                          && surface.contains("audio: selected?.lang ?? observedAudioLanguage")
                          && surface.contains("exhausted: exhaustedURLs"),
                          "both cold players bind the recovery to watched tracks, blocked media and issue-time admission")
+            // End-file and premature EOF mark the issued mount terminal before handleLoadFailure.
+            // Recovery is still about that same mount until a different command owns the player.
+            let hop = surface.components(separatedBy: "private func hopToNextSource(").last!
+                .components(separatedBy: "let retry = receipt.openingRetry(").first!
+            precondition(hop.contains("if let pending = pendingAdvance, pending.issued, !hasStartedPlaying,") &&
+                         !hop.contains("!pending.terminal") &&
+                         hop.contains("pending.generation == episodeSwitchGeneration, pending.url == curURL") &&
+                         hop.contains("coordinator.player?.activeLoadToken == token") &&
+                         surface.contains("sourceHops = \(surface == tvRoutes ? "handoff" : "sourceReceipt").directNext?.failedOpenings ?? 0"),
+                         "terminal open and ordinary timeout must see the original release and a shared hop limit")
+            precondition(surface.contains("hopToNextSource(reason: \"episode link failed to open\")") &&
+                         surface.contains("receipt.openingRetry(after: currentStream, url: pending.url,") &&
+                         surface.contains("origin: .sourceRecovery, openingRetry: retry)") &&
+                         surface.contains(".resumeDirectNext(openingRetry, choice: choice)") &&
+                         surface.contains("audioCheck: audioCheck, audioFileHost: SourceIndexContract.isPublicPooledHost,"),
+                         "a failed link or a timeout retries the same pending episode and verifies unlabelled siblings")
             precondition(surface.contains("pendingAdvance?.selectionReceipt")
                          && surface.contains(".audioRetry(after: currentStream, url: pendingAdvance?.url, choice: choice)")
                          && surface.contains(".resumeDirectNext(")

@@ -763,6 +763,30 @@ final class EpisodeFixtureProtocol: URLProtocol, @unchecked Sendable {
         seed()
         check(retry.takeWatched(seriesID: "TITLE", videoID: "E7", providers: providers) == nil,
               "the same series cannot borrow a different episode reply")
+        let pending = EpisodeSourceReceipt(videoID: "E8", owner: owner)
+        let failedAddress = EpisodeSourceReceipt.DirectNext.RefusedFile(unopened: true, location: 1,
+                                                                       filename: nil, videoHash: nil)
+        func carry(_ deadline: TimeInterval = ProcessInfo.processInfo.systemUptime + 1) {
+            pending.acceptWatched(group, seriesID: "TITLE", provider: providers[1], deadline: deadline)
+            retry.directNext = .init(seriesID: "TITLE", title: "Series", season: 1, episode: 8, current: .init(id: "E7"),
+                                     excluded: [], audio: "en", rejected: [failedAddress])
+            retry.inheritRemaining(from: pending)
+        }
+        let count = await probe.starts.count
+        carry()
+        let siblingRows = await advance(providers, fetch: fetch)
+        check(await probe.starts.count == count && siblingRows == issued && take() == group,
+              "a failed open ranks the remaining exact reply without another request")
+        carry(0)
+        let expired = await advance(providers, fetch: fetch)
+        check(await probe.starts.count > count && expired == issued,
+              "after a slow open expires the player obtains a new answer")
+        let refound = await probe.starts.count
+        carry()
+        let refetch = await advance(providers, refind: true, fetch: fetch)
+        check(await probe.starts.count > refound && refetch == issued,
+              "explicit re-find cannot use another opening's reply")
+        retry.directNext = nil
         seed()
         let unscoped = providers.map { record in
             EpisodeSourceProvider(source: record.source, videoID: record.videoID, streamID: record.streamID,
