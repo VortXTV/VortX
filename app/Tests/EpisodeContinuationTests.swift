@@ -240,6 +240,35 @@ import Foundation
                 } else { check(false, "the watched release must still be current") }
                 check(selected(receipt([ours, updated], from: watched)).first == ours,
                       "an intact exact group stays first over a language variant")
+                // The provider can return an opaque delivery handle with the actual filenames in hints.
+                let key = "aY2elURIYQa8xZ2J_hGkta4X9-7I4SO3goUfHNnr3yyeLoUyEcXHmT6mJaJBqPwdgE6X5"
+                for path in ["dl/\(key)#", "api/v1/debrid/playback/\(key)/-/\(key)#/bWV0YQ#/unknown",
+                             "api/v1/debrid/playback/\(key)/-/\(key)#/bWV0YQ#/Example.S01E0#.\(tags).HEVC-Group.mkv"] {
+                    func link(_ episode: Int, team: String = "Group", route: String? = nil,
+                              group: String? = nil, host: String = "cdn.example.org") -> CoreStream {
+                        let raw = (route ?? path).replacingOccurrences(of: "#", with: String(episode))
+                        return row(tags, release: group ?? (episode == 1 ? release : revised), team: team, episode: episode,
+                                   extra: ["url": "https://\(host)/\(raw)"])
+                    }
+                    let active = link(1), advance = link(2)
+                    let fresh = receipt([advance], from: active)
+                    func matches(_ input: EpisodeSourceReceipt, prepare: Bool = false) -> [CoreStream] {
+                        owner.automaticGroups(input.groups ?? [], choice: chosen, season: 1, episode: 2,
+                            directOnly: prepare, cold: prepare ? nil : input, watching: active,
+                            checkingAudioFor: meta.name).flatMap(\.streams)
+                    }
+                    check(matches(fresh, prepare: true).isEmpty && matches(fresh) == [advance] &&
+                          fresh.admitsMemberForPlayback(advance, url: advance.playableURL!, base: base, meta: meta,
+                              choice: chosen, resolved: false, prepared: false),
+                          "a delivery handle with verified filenames and a changed audio suffix opens once at play")
+                    for bad in [link(2, team: "Different"), link(3), link(2, host: "elsewhere.example.org"),
+                                link(2, route: "dl/1"), link(2, route: "dl/Example.S01E03.2160p.WEB-DL.HEVC-Group.mkv"),
+                                link(2, route: "dl/redirect/#"), link(2, route: "api/v2/engine/stream/\(key)#"),
+                                link(2, route: "api/v2/debrid/playback/\(key)#"), link(2, group: common + "|French")] {
+                        check(matches(receipt([bad], from: active)).isEmpty,
+                              "a changed language field cannot override contradictory filename, address or series evidence")
+                    }
+                }
                 for bad in [row(tags, release: revised, team: "Another"), row(tags, release: revised, episode: 3),
                             row(tags, release: revised, title: "Other"), row(tags + ".French", release: revised),
                             row(tags, release: revised, service: "[TB+]"), row(tags, release: common + "|Other"),

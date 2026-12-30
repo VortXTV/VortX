@@ -117,12 +117,15 @@ struct WatchedRelease: Sendable {
 
     // A provider may put the filename after a playback request. A GET on
     // that route can start work even when the path ends in a media extension.
-    private static func requiresLiveRequest(_ url: URL) -> Bool {
+    private static func playbackRoute(_ url: URL) -> ArraySlice<String>? {
         let path = url.pathComponents
-        return zip(path, path.dropFirst()).contains { first, second in
-            (first.lowercased() == "debrid" && second.lowercased() == "playback") ||
-                (first.lowercased() == "engine" && second.lowercased() == "stream")
+        for index in path.indices.dropFirst() {
+            switch (path[index - 1].lowercased(), path[index].lowercased()) {
+            case ("debrid", "playback"), ("engine", "stream"): return path[...index]
+            default: continue
+            }
         }
+        return nil
     }
 
     /// Only a media path can automatically replace playback. Expiring or redirect-shaped rows with
@@ -130,7 +133,7 @@ struct WatchedRelease: Sendable {
     static func admitsDirectURL(_ url: URL, now: Date = Date(), signedQueryOnly: Bool = false) -> Bool {
         guard ["http", "https"].contains(url.scheme?.lowercased() ?? ""), url.host?.isEmpty == false,
               url.user == nil, url.password == nil, url.fragment == nil,
-              !requiresLiveRequest(url), !url.pathComponents.contains(where: { $0.lowercased() == "proxy" }),
+              playbackRoute(url) == nil, !url.pathComponents.contains(where: { $0.lowercased() == "proxy" }),
               ["mkv", "mp4", "m4v", "webm", "mov", "avi", "ts", "m2ts", "m3u8", "mpd"].contains(url.pathExtension.lowercased()),
               let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return false }
         var hasSignature = false
@@ -1153,10 +1156,17 @@ extension WatchedRelease {
             return tracks.contains(AudioLanguagePolicy.canonical(desired))
         }
         guard languageList(earlier, incoming: false), languageList(incoming, incoming: true) else { return false }
+        // A provider can put both filenames in the response instead of in the links.
+        // Never let a filename hint override a readable, conflicting path.
+        let handles = StreamRanking.perFileURLLabel(current) == nil && StreamRanking.perFileURLLabel(row) == nil
         for member in [current, row] {
-            guard let name = Self.memberLeaf(member), name == member.playableURL?.lastPathComponent.lowercased(),
+            guard let name = Self.memberLeaf(member), let url = member.playableURL,
                   StreamRanking.sourceGrade(name) == grade, StreamRanking.minimumEpisodeHeight(name) == floor,
                   StreamRanking.episodeFile(member, basename: name).teamKey == teamKey else { return false }
+            if name != url.lastPathComponent.lowercased() {
+                guard handles, member.behaviorHints?.filename?.lowercased() == name,
+                      url.pathExtension.isEmpty, url.lastPathComponent.count >= 5 else { return false }
+            }
         }
         return true
     }
@@ -1396,16 +1406,20 @@ extension WatchedRelease {
               url.scheme?.lowercased() == "https" || sameOrigin || continuingHTTP,
               url.port.map({ (1...65535).contains($0) }) != false,
               let parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
-        if !exactEdition || changedAudio {
-            guard publicHost, sameOrigin, url.scheme == "https", fileProxy || Self.admitsDirectURL(url) else { return nil }
-            return changedAudio ? .languageVariant : .formatSibling
+        let variant: Delivery? = changedAudio ? .languageVariant : (!exactEdition ? .formatSibling : nil)
+        if let route = Self.playbackRoute(url) {
+            guard proxy == nil, publicHost, sameOrigin, url.scheme == "https", Self.playbackRoute(previous) == route
+            else { return nil }
+            return variant ?? .live
+        }
+        if let variant {
+            guard publicHost, sameOrigin, url.scheme == "https", proxy == nil else { return nil }
+            let handle = changedAudio && url.pathExtension.isEmpty && StreamRanking.perFileURLLabel(row) == nil &&
+                url.deletingLastPathComponent() == previous.deletingLastPathComponent()
+            guard fileProxy || handle || Self.admitsDirectURL(url) else { return nil }
+            return variant
         }
         if fileProxy { return publicHost ? .live : nil }
-        if Self.requiresLiveRequest(url) {
-            guard proxy == nil, publicHost, sameOrigin, url.scheme == "https", Self.requiresLiveRequest(previous)
-            else { return nil }
-            return .live
-        }
         if let proxy {
             let file = proxy.file
             guard publicHost, let mounted = Self.proxyMedia(previous), mounted.configuration == proxy.configuration,
