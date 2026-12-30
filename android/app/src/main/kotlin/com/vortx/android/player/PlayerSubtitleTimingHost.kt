@@ -17,6 +17,7 @@ import com.vortx.android.player.subtitles.SubtitleTimingEvent
 import com.vortx.android.player.subtitles.SubtitleTimingMachine
 import com.vortx.android.player.subtitles.SubtitleTimingMath
 import com.vortx.android.player.subtitles.SubtitleTimingNotice
+import com.vortx.android.player.subtitles.SubtitleTimingOriginalReason
 import com.vortx.android.player.subtitles.SubtitleTimingRecord
 import com.vortx.android.player.subtitles.SubtitleTimingRow
 import com.vortx.android.player.subtitles.SubtitleTimingSession
@@ -640,7 +641,7 @@ internal class PlayerSubtitleTimingHost(
         }
     }
 
-    // ---- "Time it by ear" (design S3) ----
+    // ---- Sync a spoken line ----
 
     /** Opens the ear bar for the subtitle on screen; the line picker closes. */
     fun openEar(form: SubtitleEarTool.Form) {
@@ -653,7 +654,9 @@ internal class PlayerSubtitleTimingHost(
     }
 
     /** A press of the bar at the video position [atMs]. */
-    suspend fun earPress(control: SubtitleEarTool.Control, atMs: Long) = earStep(SubtitleEarTool.Event.Press(control, atMs))
+    suspend fun earPress(control: SubtitleEarTool.Control, atMs: Long) {
+        if (!paused) earStep(SubtitleEarTool.Event.Press(control, atMs))
+    }
 
     suspend fun earAnswer(first: SubtitleEarTool.First) = earStep(SubtitleEarTool.Event.Answer(first))
 
@@ -835,11 +838,17 @@ internal class PlayerSubtitleTimingHost(
         val delayAvailable = capabilities.contextFor(kind).delayAvailable
         val state = session.timingState
         val shown = shownBase(state)
+        val rows = if (session.timingSubtitleKey == null) emptyList() else
+            session.timingRows(capabilities.settingOn, delayAvailable, externalActive).filter { it in SURFACE_ROWS }
+        // If the automatic check could not run, lead with the available manual action.
+        val manualFirst = when ((state as? SubtitleTimingState.Original)?.reason) {
+            SubtitleTimingOriginalReason.NO_REFERENCE, SubtitleTimingOriginalReason.NOT_ELIGIBLE,
+            SubtitleTimingOriginalReason.PLAYER_CANNOT, SubtitleTimingOriginalReason.ENGINE_UNAVAILABLE -> true
+            else -> false
+        }
         published.value = SubtitleTimingUi(
             statusRows = session.timingStatusRows(delayAvailable, externalActive),
-            // No subtitle, nothing to time: the page shows the status line only.
-            rows = if (session.timingSubtitleKey == null) emptyList() else
-                session.timingRows(capabilities.settingOn, delayAvailable, externalActive).filter { it in SURFACE_ROWS },
+            rows = if (manualFirst) rows.sortedByDescending { it == SubtitleTimingRow.R_TAP } else rows,
             handSeconds = (state as? SubtitleTimingState.Hand)?.handSeconds ?: 0.0,
             activeKey = session.timingSubtitleKey,
             externalActive = externalActive,

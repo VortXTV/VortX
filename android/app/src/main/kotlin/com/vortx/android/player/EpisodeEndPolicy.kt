@@ -106,6 +106,18 @@ internal fun PlayerState.stillEnded(current: PlayerState) =
         current.durationMs > 0 && current.durationMs == durationMs && current.seekLoad == seekLoad &&
         current.seekRevision == seekRevision
 
+/** A failed source can offer a deliberate Next near the end. Never use this to confirm progress or autoplay. */
+internal fun PlayerState.canOfferRecoveryNext(playable: Playable, stalled: Boolean, admittedPositionMs: Long): Boolean {
+    if ((!hasEnded && !hasError && !stalled) || engineFallbackReason != null ||
+        playable.isLive || playable.isTrailer || playable.privateSession != null || durationMs <= 0 ||
+        isJunkPlayerDuration(durationMs, playable) ||
+        (startupEvidence != PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME &&
+            startupEvidence != PlaybackStartupEvidence.MPV_CONFIGURED_SETTLED_CLOCK)) return false
+    // A seek target or a reset error clock cannot replace a position the mounted player reached.
+    val position = if (seekPending || positionMs == 0L) admittedPositionMs else positionMs
+    return position in 1..durationMs && durationMs - position <= minOf(30_000L, durationMs / 50)
+}
+
 /** No percentage heuristic. A prompt before EOF needs the active, final, story-safe credits span. */
 internal fun SkipTimeline.canOfferCredits(state: PlayerState, waiting: Boolean): Boolean {
     if (waiting || state.hasEnded || state.hasError || state.isBuffering || state.isPaused || state.seekPending ||
@@ -114,4 +126,17 @@ internal fun SkipTimeline.canOfferCredits(state: PlayerState, waiting: Boolean):
     val segment = SkipSegments.activeAt(segments, state.positionMs) ?: return false
     return segment.kind == SkipSegment.Kind.CREDITS && !segment.manualOnly && !segment.serverPrompt &&
         segment.end.isFinite() && segment.end * 1_000 >= state.durationMs - 1_000
+}
+
+/** A clean stop in proven final credits can offer the normal Up Next, never grant a completion write. */
+internal fun SkipTimeline.canHandoffLateCredits(
+    end: PlayerState, played: PlayerState?, playable: Playable, waiting: Boolean,
+): Boolean {
+    if (played == null || playable.userForcedSource || !end.hasEnded || end.hasError || end.isBuffering ||
+        end.seekPending || !end.isRejectedPlayerEnd(playable) || !end.canOfferRecoveryNext(playable, false, 0L) ||
+        end.startupEvidence != played.startupEvidence || end.durationMs != played.durationMs ||
+        end.seekLoad != played.seekLoad || end.seekRevision != played.seekRevision ||
+        end.positionMs - played.positionMs !in 0L..2_000L || !played.hasPlaybackReceipt() ||
+        !canOfferCredits(played, waiting)) return false
+    return SkipSegments.activeAt(segments, end.positionMs) == SkipSegments.activeAt(segments, played.positionMs)
 }

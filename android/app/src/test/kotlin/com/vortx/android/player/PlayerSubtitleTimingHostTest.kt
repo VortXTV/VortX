@@ -815,6 +815,47 @@ class PlayerSubtitleTimingHostTest {
         assertEquals(listOf("delay -1.2", "save addon:a"), port.calls)
     }
 
+    @Test fun anUnavailableCheckOffersTheManualActionWithoutApplyingOrSavingAnOffset() = runBlocking {
+        for (verdict in listOf(SubtitleTimingVerdict.NoReference, SubtitleTimingVerdict.NotEligible,
+            SubtitleTimingVerdict.EngineUnavailable, SubtitleTimingVerdict.PlayerCannot)) {
+            val port = FakePort()
+            val (host, _) = host(port)
+            val request = PlayerSubtitleSelection(Any(), Any(), null)
+            host.mount("addon:a", SubtitleKind.ADDON, eligible = true, record = null, request = request) { }
+            port.calls.clear()
+            host.onPlayerEvent(PlayerSubtitleTimingEvent.Verdict(request, verdict))
+            val page = host.ui.value
+            assertEquals(SubtitleTimingRow.R_TAP, page.rows.first())
+            assertEquals(1, page.rows.count { it == SubtitleTimingRow.R_TAP })
+            assertTrue(SubtitleTimingRow.R_LINE in page.rows)
+            assertTrue(page.fits.isEmpty())
+            assertTrue(port.calls.isEmpty())
+            assertTrue(port.saved.isEmpty())
+        }
+    }
+
+    @Test fun aPausedPictureCannotSupplyTwoMarksOrEraseTheAnswerToCompletedMarks() = runBlocking {
+        val port = FakePort()
+        val (host, _) = mounted(port)
+        host.playback(paused = true, positionMs = 60_000L)
+        for (form in SubtitleEarTool.Form.entries) {
+            host.openEar(form)
+            for (control in SubtitleEarTool.Control.entries) repeat(2) { host.earPress(control, 60_000L) }
+            assertEquals(SubtitleEarBarUi(form), host.ui.value.ear)
+            assertTrue(port.calls.isEmpty())
+        }
+        host.openEar(SubtitleEarTool.Form.REMOTE)
+        host.playback(paused = false, positionMs = 60_000L)
+        host.earPress(SubtitleEarTool.Control.MARK, 61_000L)
+        host.earPress(SubtitleEarTool.Control.MARK, 62_000L)
+        assertTrue(checkNotNull(host.ui.value.ear).asking)
+        assertTrue(port.calls.isEmpty())
+        host.playback(paused = true, positionMs = 63_000L)
+        host.earAnswer(SubtitleEarTool.First.SOUND)
+        assertEquals(listOf("delay -1.0", "save addon:a"), port.calls)
+        assertNull(host.ui.value.ear)
+    }
+
     @Test fun aSubtitleChangeClosesBothToolsWithNoChange() = runBlocking {
         val port = FakePort().apply { original = lines(598_000, 601_000) }
         val (host, session) = mounted(port)

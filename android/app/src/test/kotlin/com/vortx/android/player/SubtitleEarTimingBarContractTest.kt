@@ -57,6 +57,26 @@ class SubtitleEarTimingBarContractTest {
         assertTrue(touch.contains("R.string.subtitle_timing_t_ear_hear") && touch.contains("R.string.subtitle_timing_t_ear_see"))
     }
 
+    @Test fun theRemoteExplainsTheSecondPressOnTheSameFocusedButton() {
+        val remote = body(bar, "private fun RemoteMarkStep(")
+        assertTrue(remote.contains("bar.marks == 1"))
+        assertTrue(remote.contains("R.string.subtitle_timing_t_ear_prompt_again"))
+        assertTrue(remote.contains("R.string.subtitle_timing_t_ear_mark_again"))
+        assertTrue(remote.contains("LaunchedEffect(Unit)"))
+        assertFalse("the next press is still needed", remote.contains("done = bar.marks > 0"))
+    }
+
+    @Test fun pausedPlaybackOffersPlayBeforeANewTimingMark() {
+        assertTrue("the two recorded positions can still be answered", bar.contains("paused && !bar.asking"))
+        assertTrue(bar.contains("R.string.subtitle_timing_t_ear_play"))
+        assertTrue(bar.contains("R.string.subtitle_timing_t_ear_prompt_paused"))
+        val touch = body(bar, "private fun TouchStep(")
+        assertTrue(touch.contains("bar.heard -> R.string.subtitle_timing_t_ear_prompt_see"))
+        assertTrue(touch.contains("bar.seen -> R.string.subtitle_timing_t_ear_prompt_hear"))
+        assertTrue("bind the paused state to the actual player", chrome.contains("paused = state.isPaused"))
+        assertTrue("resume only when pressed", chrome.contains("onPlay = subtitleTimingTools.onEarPlay"))
+    }
+
     @Test fun theBarShowsOnlyTheContractCopy() {
         val code = withoutComments(bar)
         assertFalse("no literal viewer text", Regex("""Text\(\s*(text\s*=\s*)?"""").containsMatchIn(code))

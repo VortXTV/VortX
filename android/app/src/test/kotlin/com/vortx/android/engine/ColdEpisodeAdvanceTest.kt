@@ -40,10 +40,10 @@ class ColdEpisodeAdvanceTest {
     private fun fresh(
         vararg raw: StreamSource, source: StreamSource = watched, visible: List<StreamSource> = raw.toList(),
         selected: Episode = next, meta: MetaDetail = detail, current: Boolean = true,
-        reading: SourcePrefsSnapshot = prefs, failed: (StreamSource) -> Boolean = { false },
+        reading: SourcePrefsSnapshot = prefs, language: String = "en", failed: (StreamSource) -> Boolean = { false },
     ): List<StreamSource> {
         val mounted = video.copy(url = source.url ?: return emptyList())
-        val proof = WatchedRelease.capture(source, mounted, 2160, "en", 2L, observedEnglish = current)
+        val proof = WatchedRelease.capture(source, mounted, 2160, language, 2L, observedEnglish = current)
             ?: return emptyList()
         val allowed = proof.freshEpisode(listOf(group(*raw)), listOf(group(*visible.toTypedArray())),
             meta, selected, reading, current, releases, failed)
@@ -164,6 +164,56 @@ class ColdEpisodeAdvanceTest {
             row.copy(communityJsTransport = true), row.copy(isTorrent = true), row.copy(isMediaServer = true))) {
             assertTrue(match(refused).isEmpty())
         }
+    }
+
+    @Test fun aCompleteBatchCanOfferSeveralDeliveriesOfOneProvenEpisode() {
+        val firstName = "Test.Series.S01E01.2160p.WEB-DL.DV.x265-FLUX.mkv"
+        val nextName = firstName.replace("S01E01", "S01E02")
+        val origin = watched.copy(title = "Easynews 2160p", description = null, filename = firstName,
+            url = "https://media.invalid/first/$firstName", bingeGroup = "stable")
+        fun row(index: Int, file: String = nextName) = origin.copy(id = "row-$index", filename = file,
+            nativePlaybackToken = "token-$index", url = "https://media.invalid/$index/$file", videoSize = 12_000_000L)
+        for ((total, count) in listOf(85 to 1, 85 to 5, 92 to 6, 90 to 7, 97 to 9)) {
+            val exact = List(count) { row(it) }
+            val others = List(total - count) { row(it + count, nextName.replace("FLUX", "OTHER$it")) }
+            val raw = others.take(20) + exact + others.drop(20)
+            val survivors = fresh(*raw.toTypedArray(), source = origin)
+            assertEquals("batch of $total with $count exact matches", 1, survivors.size)
+            val winner = survivors.single()
+            assertTrue(winner in exact)
+            assertEquals(listOf(winner), fresh(*raw.reversed().toTypedArray(), source = origin))
+            assertTrue(fresh(*raw.toTypedArray(), source = origin, current = false).isEmpty())
+            assertTrue(fresh(*raw.toTypedArray(), source = origin, language = "fr").isEmpty())
+            assertTrue(fresh(*raw.toTypedArray(), source = origin, reading = prefs.copy(preferredAudioOnly = true)).isEmpty())
+            if (count == 9) {
+                val foreign = exact.map { it.copy(title = "Easynews 2160p\nAudio: French") }
+                assertTrue(fresh(*(others + foreign).toTypedArray(), source = origin).isEmpty())
+                val mixed = others + foreign.dropLast(1) + exact.last()
+                assertEquals(listOf(exact.last()), fresh(*mixed.toTypedArray(), source = origin))
+            }
+        }
+        val first = row(1)
+        val second = row(2)
+        val firstHash = first.copy(videoHash = "a".repeat(16))
+        val secondHash = second.copy(videoHash = "A".repeat(16))
+        assertEquals(listOf(firstHash), fresh(firstHash, secondHash, source = origin))
+        assertEquals(listOf(second), fresh(first, second, visible = listOf(second), source = origin))
+        assertTrue(fresh(firstHash, secondHash.copy(videoHash = "b".repeat(16)), source = origin).isEmpty())
+        assertTrue(fresh(firstHash, second, source = origin).isEmpty())
+        assertTrue(fresh(firstHash, secondHash, row(3, nextName.replace("S01E02", "S01E03"))
+            .copy(videoHash = firstHash.videoHash), source = origin).isEmpty())
+        assertTrue(fresh(first.copy(videoSize = null), second.copy(videoSize = null), source = origin).isEmpty())
+        val otherFile = row(3, nextName.replace("x265", "x264"))
+        assertTrue(fresh(first, otherFile, source = origin).isEmpty())
+        assertTrue(fresh(first, second.copy(videoSize = 10L), source = origin).isEmpty())
+        assertTrue(fresh(first, second.copy(nativePlaybackToken = first.nativePlaybackToken), source = origin).isEmpty())
+        assertTrue(fresh(first, second.copy(url = first.url), source = origin).isEmpty())
+        assertTrue(fresh(first, second.copy(url = "https://media.invalid/opaque"), source = origin).isEmpty())
+        assertTrue(fresh(first, second, visible = emptyList(), source = origin).isEmpty())
+        val collision = row(3, nextName.replace("S01E02", "S01E03")).copy(url = first.url)
+        assertTrue(fresh(first, second, collision, source = origin).isEmpty())
+        val weaker = row(3, nextName.replace("2160p", "1080p"))
+        assertTrue(fresh(weaker, weaker.copy(id = "four"), source = origin).isEmpty())
     }
 
     @Test fun preservesExactEditionAndDeniesContradictionsAcrossRawRows() {
@@ -340,6 +390,19 @@ class ColdEpisodeAdvanceTest {
         receipt.observe(frame)
         assertTrue(live(video))
         assertFalse(live(video.copy(mountIdentity = Any())))
+        val renewed = watched.copy(url = watched.url + "?token=renewed", nativePlaybackToken = "rotated")
+        val remounted = video.copy(url = requireNotNull(renewed.url), mountIdentity = Any())
+        assertFalse(live(remounted))
+        val refreshed = EpisodeAudioReceipt(remounted)
+        refreshed.attach { state }
+        assertFalse(refreshed.acceptsCurrent(remounted))
+        refreshed.observe(frame)
+        val afterRefresh = requireNotNull(WatchedRelease.capture(renewed, remounted, 2160, "en", 2L,
+            observedEnglish = refreshed.acceptsCurrent(remounted)))
+        assertEquals(listOf(candidate), afterRefresh.freshEpisode(listOf(group(candidate)), listOf(group(candidate)),
+            detail, next, prefs, refreshed.acceptsCurrent(remounted), releases) { false }.flatMap { it.streams })
+        refreshed.detach()
+        assertFalse(refreshed.acceptsCurrent(remounted))
         val proof = requireNotNull(WatchedRelease.capture(watched, video, 2160, "en", 2L, observedEnglish = live(video)))
         assertTrue(proof.observedOnly)
         assertTrue(proof.eligible(listOf(group(candidate)), next, 2L, releases) { false }.isEmpty())

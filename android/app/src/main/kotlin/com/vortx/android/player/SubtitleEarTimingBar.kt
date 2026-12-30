@@ -34,7 +34,10 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
@@ -45,14 +48,14 @@ import com.vortx.android.player.subtitles.SubtitleEarTool
 import com.vortx.android.ui.theme.vortxPlayerPanel
 
 /**
- * "Time it by ear" (design S3, task K7): a compact bar at the top of the picture, its own surface beside the
- * selection sheets, so the picture and the subtitle stay fully visible. Touch: "I hear it" and "I see it", once
- * each in either order. Remote: one Mark control pressed twice with no focus move between the presses, then
- * "Which came first?". Back closes it. Nothing is drawn when [bar] is null.
+ * Keep the picture and subtitle visible. Touch marks the two events directly. A remote uses one
+ * focused button for both presses and asks which event came first once the interval is captured.
  */
 @Composable
 internal fun SubtitleEarTimingBar(
     bar: SubtitleEarBarUi?,
+    paused: Boolean,
+    onPlay: () -> Unit,
     emberAccent: Color,
     onPress: (SubtitleEarTool.Control) -> Unit,
     onAnswer: (SubtitleEarTool.First) -> Unit,
@@ -76,6 +79,15 @@ internal fun SubtitleEarTimingBar(
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         when {
+            paused && !bar.asking -> {
+                val focus = remember { FocusRequester() }
+                LaunchedEffect(Unit) {
+                    withFrameNanos { }
+                    runCatching { focus.requestFocus() }
+                }
+                Prompt(R.string.subtitle_timing_t_ear_prompt_paused)
+                BarButton(R.string.subtitle_timing_t_ear_play, emberAccent, Modifier.focusRequester(focus), onClick = onPlay)
+            }
             bar.form == SubtitleEarTool.Form.TOUCH -> TouchStep(bar, emberAccent, onPress)
             bar.asking -> RemoteQuestion(emberAccent, onAnswer)
             else -> RemoteMarkStep(bar, emberAccent, onPress)
@@ -87,12 +99,16 @@ internal fun SubtitleEarTimingBar(
 @Composable
 private fun TouchStep(bar: SubtitleEarBarUi, emberAccent: Color, onPress: (SubtitleEarTool.Control) -> Unit) {
     val (left, right) = remember { FocusRequester() to FocusRequester() }
-    Prompt(R.string.subtitle_timing_t_ear_prompt_touch)
+    Prompt(when {
+        bar.heard -> R.string.subtitle_timing_t_ear_prompt_see
+        bar.seen -> R.string.subtitle_timing_t_ear_prompt_hear
+        else -> R.string.subtitle_timing_t_ear_prompt_touch
+    })
     Row(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.pairNavigation(left, right)) {
-        BarButton(R.string.subtitle_timing_t_ear_hear, emberAccent, done = bar.heard, modifier = Modifier.focusRequester(left)) {
+        BarButton(R.string.subtitle_timing_t_ear_hear, emberAccent, done = bar.heard, modifier = Modifier.weight(1f).focusRequester(left)) {
             onPress(SubtitleEarTool.Control.HEAR)
         }
-        BarButton(R.string.subtitle_timing_t_ear_see, emberAccent, done = bar.seen, modifier = Modifier.focusRequester(right)) {
+        BarButton(R.string.subtitle_timing_t_ear_see, emberAccent, done = bar.seen, modifier = Modifier.weight(1f).focusRequester(right)) {
             onPress(SubtitleEarTool.Control.SEE)
         }
     }
@@ -106,8 +122,10 @@ private fun RemoteMarkStep(bar: SubtitleEarBarUi, emberAccent: Color, onPress: (
         withFrameNanos { }
         runCatching { focus.requestFocus() }
     }
-    Prompt(R.string.subtitle_timing_t_ear_prompt_remote)
-    BarButton(R.string.subtitle_timing_t_ear_mark, emberAccent, done = bar.marks > 0, modifier = Modifier.focusRequester(focus)) {
+    val again = bar.marks == 1
+    Prompt(if (again) R.string.subtitle_timing_t_ear_prompt_again else R.string.subtitle_timing_t_ear_prompt_remote)
+    BarButton(if (again) R.string.subtitle_timing_t_ear_mark_again else R.string.subtitle_timing_t_ear_mark,
+        emberAccent, modifier = Modifier.focusRequester(focus)) {
         onPress(SubtitleEarTool.Control.MARK)
     }
 }
@@ -135,6 +153,7 @@ private fun RemoteQuestion(emberAccent: Color, onAnswer: (SubtitleEarTool.First)
 private fun Prompt(@StringRes text: Int) {
     Text(
         text = stringResource(text),
+        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
         color = Color.White.copy(alpha = .94f),
         fontSize = 14.sp,
         textAlign = TextAlign.Center,
@@ -154,6 +173,7 @@ private fun BarButton(
     val shape = RoundedCornerShape(10.dp)
     Text(
         text = stringResource(label),
+        textAlign = TextAlign.Center,
         color = Color.White,
         fontSize = 15.sp,
         fontWeight = if (done) FontWeight.Black else FontWeight.SemiBold,

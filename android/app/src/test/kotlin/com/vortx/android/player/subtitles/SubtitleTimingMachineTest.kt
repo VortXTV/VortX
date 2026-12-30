@@ -81,6 +81,18 @@ class SubtitleTimingMachineTest {
         for (context in CONTEXTS) repeat(1_500) { walk(context, List(30) { random.nextInt(ALPHABET.size) }) }
     }
 
+    @Test fun missingReferenceAndAnIneligibleTrackExplainDifferentWaysToContinue() {
+        for ((result, status) in listOf(VerdictResult.NoReference to "ST_ORIGINAL_NOREF",
+            VerdictResult.NotEligible to "ST_ORIGINAL_INELIGIBLE")) {
+            val machine = SubtitleTimingMachine(context = LIBMPV)
+            machine.apply(mount("addon:A"))
+            assertTrue(machine.apply(SubtitleTimingEvent.Verdict(1, result)).isEmpty())
+            assertEquals(status, machine.statusRows(true, true).single().entry.id)
+            assertTrue(SubtitleTimingRow.R_TAP in machine.rows(true, true, true))
+            assertFalse(machine.state is SubtitleTimingState.Corrected)
+        }
+    }
+
     @Test fun onlyARejectionAgainstAFullReferenceIsNoFit() {
         val outcomes = listOf(
             VerdictResult.Rejected(40) to true, VerdictResult.Rejected(39) to false, VerdictResult.Rejected(1_024) to true,
