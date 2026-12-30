@@ -1736,6 +1736,43 @@ class ColdEpisodeAdvanceTest {
         assertTrue(missed.toString(), missed.isEmpty())
     }
 
+    @Test fun seasonRangesDescribeOnlyASeparatelyNamedEpisodeWithinThePack() {
+        val missed = mutableSetOf<String>()
+        val headings = listOf("Test Series S01 E01-E10 2160p", "Test.Series.S01.E01-E10.2160p.WEB-DL",
+            "Test Series S01 E01 - E10", "Test Series S01EP01-EP10 2160p", "Test Series S01E01-E10 2160p",
+            "Test Series S01E01-10 2160p", "Test Series S01E01-S01E10 2160p")
+        val stats = "👤 89 💾 2.71 GB ⚙️ 1337x"
+        for (pick in listOf(null, ManualEpisodeTarget(next) { true })) for (only in listOf(false, true)) {
+            val reading = prefs.copy(preferredAudioOnly = only, audioLanguages = listOf("en"))
+            fun row(n: Int, pack: String, lines: String? = null) = direct(n, "2160p.WEB-DL.English").let {
+                it.copy(description = if (lines == null) pack else "$pack\n${it.filename}\n$lines")
+            }
+            fun offer(a: StreamSource, b: StreamSource) = fresh(b, source = a, picked = pick, reading = reading)
+            for (pack in headings) {
+                for (lines in listOf(null, stats)) {
+                    val origin = row(1, pack, lines)
+                    val chosen = row(2, pack, lines)
+                    if (offer(origin, chosen) != listOf(chosen)) missed.add(pack)
+                    assertTrue(offer(origin, row(3, pack, lines)).isEmpty())
+                    assertTrue(offer(origin, chosen.copy(filename = "Test.Series.S01E01-E10.2160p.WEB-DL.mkv")).isEmpty())
+                }
+            }
+            val first = headings.first()
+            for (label in listOf("🎥 WEB-DL 🎞️ HEVC 📺 HDR10\n📦 2.7 GB ⏱️ 52m\n🌐 English", "3 GB · WEB-DL · HEVC",
+                "Size: 2.7 GB", "🇬🇧 / 🇫🇷", "⚡ Ready 📦 2.7 GB 🔎 Site", "Indexed today")) {
+                val chosen = row(2, "🎬 Test Series\n$first", label)
+                if (offer(row(1, first, label), chosen) != listOf(chosen)) missed.add(label)
+                for (conflict in listOf("Test Series S01E05", "Another S01E02", "Audio: French only", "1080p"))
+                    assertTrue(offer(direct(1), chosen.copy(description = "${chosen.description}\n$conflict")).isEmpty())
+            }
+            for (bad in listOf("S01 E05-E10", "S02 E01-E10", "S01E01-S02E10", "S01E05-01", "S01E01-E05-E10",
+                "S01E01-S01E10 1080p", "S01 E01-E10 2160p.WEBRip", "S01E02 - 3"))
+                assertTrue(bad, offer(direct(1), row(2, "Test Series $bad", stats)).isEmpty())
+            assertTrue(offer(direct(1), row(2, first).copy(filename = null)).isEmpty())
+        }
+        assertTrue(missed.toString(), missed.isEmpty())
+    }
+
     @Test fun aTechnicalPackHeadingMayDescribeButNeverReplaceACorrectMember() {
         val origin = direct(1)
         val chosen = direct(2)

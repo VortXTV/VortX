@@ -807,23 +807,28 @@ internal class WatchedRelease private constructor(
         return true
     }
 
-    // A season range is only a directory when the add-on also names the exact
-    // member. Keep the same range, season and continuation checks as file selection.
+    // A pack can describe a single named episode. The heading cannot identify the
+    // member, and extra display lines still veto a conflicting episode or edition.
     private fun displayClaimsAgree(description: String, filename: String?, expected: DebridResolver.Episode): Boolean {
         val labels = description.lineSequence().map { it.displayLabel() }
-            .filter { !StreamRanking.isEpisodeTrackLine(it) && episodeFileClaim(it, expected) != null }.toMutableList()
+            .filter { !StreamRanking.isEpisodeTrackLine(it) && episodeFileClaim(it, expected) != null }.toList()
         if (labels.none { episodeFileClaim(it, expected) == false }) return true
         if (filename == null || episodeFileClaim(filename, expected) != true) return false
-        // A range alone can describe the parent pack. The separate filename must still name
-        // this one episode, and the range must include it in the same season.
-        if (labels.size == 1) labels.add(filename)
-        if (labels.size != 2 || labels.last() != filename) return false
-        val heading = labels.first().trim()
+        if (labels.size > 2 || labels.size == 2 && labels.last() != filename) return false
+        val heading = labels.first()
         val range = packTitle.find(heading) ?: return false
+        val (show, season, first, repeated, last) = range.destructured
+        if (season.toInt() != expected.season || repeated.isNotEmpty() && repeated.toInt() != expected.season ||
+            expected.episode !in first.toInt()..last.toInt() || heading.isVideoMember()) return false
+        val series = SourceTitleMatch.normalized(show)
+        if (series.isNotEmpty() && seriesPrefix(filename)?.sameSeries(series) != true) return false
         val suffix = heading.drop(range.range.last + 1)
-        if (suffix.isNotEmpty() && (!filename.substringBeforeLast('.').endsWith(suffix, ignoreCase = true) ||
-                releaseStart.find(suffix)?.range?.first != 1)) return false
-        return episodeFileClaim(labels.joinToString("/"), expected) == true
+        if (suffix.isEmpty()) return true
+        // A formatter can show just the resolution or the leading release tags.
+        val tail = filename.substringBeforeLast('.').drop((episodeMarker.find(filename) ?: return false).range.last + 1)
+        val tags = tail.drop(releaseStart.find(tail)?.range?.first ?: return false)
+        return releaseStart.find(suffix)?.range?.first == 1 &&
+            (tail.endsWith(suffix, true) || tags.startsWith(suffix.drop(1) + ".", true))
     }
 
     // A decoded media filename can veto a match but cannot establish one or break a tie.
@@ -981,7 +986,9 @@ internal class WatchedRelease private constructor(
         private fun String.consistentSeries(series: String, display: Boolean = false) = lineSequence().all { line ->
             if (episodeLabel.matches(line)) return@all true
             line.split('/', '\\', '|').all { part ->
-                seriesPrefix(if (display) part.displayLabel() else part)?.sameSeries(series) != false && episodeMarker.findAll(part).drop(1).none()
+                val label = if (display) part.displayLabel() else part
+                seriesPrefix(label)?.sameSeries(series) != false && (episodeMarker.findAll(part).drop(1).none() ||
+                    display && packTitle.find(label)?.groups?.get(4) != null)
             }
         }
 
@@ -1320,7 +1327,11 @@ internal class WatchedRelease private constructor(
             return linked ?: url?.toHttpUrlOrNull()?.pathSegments?.lastOrNull()?.takeIf { opaqueMember(it) }
         }
 
-        private val packTitle = Regex("""(?i)^[^/%\\]*\bs[0-9]{1,4}e[0-9]{1,4}[ ._]*\p{Pd}[ ._]*e[0-9]{1,4}(?=$|[ ._])""")
+        // A bare end ordinal must touch the dash (E01-10). A separate "- 3" is ambiguous.
+        private val packTitle = Regex(
+            """(?i)^([^/%\\]*?)(?<![a-z0-9])s([0-9]{1,4})[ ._-]*ep?[ ._-]*([0-9]{1,4})""" +
+                """(?:[ ._]*\p{Pd}[ ._]*(?:s([0-9]{1,4})[ ._-]*)?ep?[ ._-]*|\p{Pd})([0-9]{1,4})(?=$|[ ._])""",
+        )
         private val absoluteEpisode = Regex("""(?i)(?:^|\s+\p{Pd}\s+)[0-9]{1,4}(?:v[0-9]+)?(?=[ ._\[]|$)""")
         private fun quality(value: Int) = if (value == 4000) 2160 else value
         private fun accessTier(row: StreamSource, cacheRevision: Long): Tier? = when {
