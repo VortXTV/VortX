@@ -1053,6 +1053,17 @@ const episodeLanguages: Readonly<Record<string, string>> = {
   indonesian: "id", swedish: "sv", danish: "da", finnish: "fi", norwegian: "no",
 };
 
+// A configurable episode group can omit its language column entirely. Only
+// whole language labels can account for that difference, never arbitrary tags.
+export function episodeGroupLanguage(field: string): string | undefined {
+  const token = field.trim().toLowerCase();
+  if (/^(?:unknown|und|multi|dual(?: audio)?)$/.test(token)) return "";
+  if (SUBTITLE_CONTEXT_TOKENS.has(token)) return;
+  if (Object.prototype.hasOwnProperty.call(episodeLanguages, token)) return episodeLanguages[token];
+  if (Object.prototype.hasOwnProperty.call(AUDIO_ISO_CODES, token)) return AUDIO_ISO_CODES[token];
+  return LANGUAGE_TOKENS.find(([code, tokens]) => code === token || tokens.includes(token))?.[0];
+}
+
 const UNSUPPORTED_LANGUAGE = boundedPattern(Object.keys(episodeLanguages).join("|"));
 const EPISODE_LABEL = /s[ ._-]*\d+[ ._-]*e[ ._-]*\d+|(?:^|[^a-z0-9])(?:\d{1,3}x\d{1,4}|(?:e|ep|episode|season)[ ._-]*\d+)/i;
 const AUDIO_FORMAT = /^(?:(?:aac|e?ac-?3|dts(?:-hd(?: ma)?)?|truehd|flac|ddp?)\s*)?(?:[1-9]\.[01](?:\.[246])?)?(?:\s+\d{1,4}\s*kbps)?$/;
@@ -1308,6 +1319,12 @@ export function episodeFileFacts(stream: Stream, episode: Video, path: string) {
   }).join("\n");
   if (bounded(tags, "samples?|trailers?|preview|extras?|bonus|pack|commentary")) return null;
   const languages = new Set(audioLanguageCodes(tags));
+  // A service can put the language badge before the height. Require the
+  // entire prefix to be labels, so title words never become a track claim.
+  const prefix = (stream.name ?? "").toLowerCase().split(TECHNICAL_TAGS_START_RE, 1)[0]
+    .replace(DEBRID_TAG_RE, "").replace(/[✅⚡🌐•]/gu, " ").trim();
+  const labels = prefix.split(/[\s,|+]+/).map(episodeGroupLanguage);
+  if (!labels.includes(undefined)) for (const code of labels) if (code) languages.add(code);
   if (bounded(tags, "vff|vfi|vfq|vf2")) languages.add("fr");
   for (const [token] of tags.matchAll(/(?<![a-z0-9])[a-z]{2,12}(?![a-z0-9])/g)) {
     if (Object.prototype.hasOwnProperty.call(episodeLanguages, token)) languages.add(episodeLanguages[token]);

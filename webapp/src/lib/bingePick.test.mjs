@@ -15,7 +15,7 @@ registerHooks({ resolve(specifier, context, next) {
   return next(specifier, context);
 } });
 
-const { admittedGroups, bingePick, coldPick, coldSource, reanchor, sourceAnchor } = await import("./bingePick.ts");
+const { admittedGroups, bingePick, coldPick, coldSource, episodeSource, preloadEpisodeFile, reanchor, sourceAnchor } = await import("./bingePick.ts");
 const { pickPreferred, applyStreamFilters } = await import("./streamRanking.ts");
 const { EMPTY_RELEASES } = await import("./usenetReleaseMemory.ts");
 const timing = await import("./nextEpisodeTiming.ts");
@@ -30,6 +30,117 @@ const proof = (stream, preference = "en") =>
 const watched = (width = 1920, height = 1080) => reanchor(proof(row("1080p")), width, height);
 const pick = (groups, w = watched(), maxRes = 0, releases = EMPTY_RELEASES) =>
   bingePick(groups, w, maxRes, undefined, releases, "")?.name;
+
+const opaqueCode = "vT9wY5TqB1NE7-a3sKf2YmL9";
+const codeFile = n => "Harbour.S02E0" + n + ".1080p.BluRay.REMUX.AVC-Group.mkv";
+function serviceFile(n, address) {
+  const filename = codeFile(n);
+  return { name: "1080p", url: "https://media.invalid" + address.replace("$file", filename),
+    behaviorHints: { filename, bingeGroup: "aggregate.invalid|1080p|BluRay REMUX|English" } };
+}
+function serviceSelector(first) {
+  const watched = episodeSource([{ transportUrl: "a", addonName: "Installed", streams: [first] }], first, "en",
+    { season: 2, episode: 2, id: "tt7:2:2" }, nextServiceEpisode, { width: 1920, height: 1080, language: "en" }, null);
+  assert.ok(watched);
+  return candidate => watched.member(candidate, nextServiceEpisode);
+}
+const nextServiceEpisode = { season: 2, episode: 3, id: "tt7:2:3" };
+for (const address of ["/api/v1/engine/stream/$code", "/api/v1/proxy/e.z0Ww4kQj17D.$code/$file",
+  "/api/v1/debrid/playback/key/-/data/$code/$file", "/dl/$code/$file", "/dl/$code.mkv"]) {
+  test("compressed route data is neither a chapter nor permission for another file (" + address + ")", () => {
+    const link = (n, code) => serviceFile(n, address.replace("$code", code));
+    const accepts = serviceSelector(link(2, opaqueCode + "2"));
+    for (const code of [opaqueCode + "3", opaqueCode.replace("E7", "2x"), opaqueCode.replace("E7", "04"), opaqueCode.replace("E7", "-576"),
+      "ABcdEaNNdPQrTCXvXTnTRy", "e5b2c3d4e5f60718293a4b5c6d7e8f9012345678", opaqueCode.repeat(38)]) {
+      const next = link(3, code);
+      assert.ok(accepts(next), code.length + " characters");
+      assert.equal(preloadEpisodeFile(next, []), false);
+      assert.equal(accepts(link(4, code)), undefined);
+    }
+    for (const code of ["E04", "Season-4", "Episode-4", "2x04", "Harbour.E04.A.Story.About.A.New.Friend",
+      opaqueCode.replace("E7", "S02E04"), opaqueCode.replace("E7", "-S02.EP04"), opaqueCode.replace("E7", "-2x04")]) {
+      assert.equal(accepts(link(3, code)), undefined, code);
+    }
+    const next = link(3, opaqueCode + "3");
+    for (const url of [next.url.replace("media.invalid", "another.invalid"), next.url.replace("https:", "http:"),
+      next.url.replace("media.invalid", "media.invalid:9443"), next.url + "?url=https%3A%2F%2Fother.invalid",
+      next.url + "?season=2&episode=4", next.url.replace("/api/", "/unrelated/").replace("/dl/", "/unrelated/")]) {
+      assert.equal(accepts({ ...next, url }), undefined);
+    }
+    assert.equal(accepts({ ...next, description: codeFile(4) }), undefined);
+  });
+}
+test("compressed route keeps all episode labels and separators, including ranges and a conflicting second label", () => {
+  const link = (n, code) => serviceFile(n, "/dl/" + code + ".mkv");
+  const accepts = serviceSelector(link(2, opaqueCode));
+  const k = "pZ2GhY6Nca4P82UvX2elUR1YQn";
+  for (const middle of ["S02E03-" + k + "-S02E04", "S02E04-" + k + "-S02E03", "S2E4", "Episode-04", "ep4", "2x4",
+    "E04", "S02E03-E04", "S02E03-04", "S02E03E04"]) {
+    assert.equal(accepts(link(3, k + "-" + middle + "-" + k)), undefined, middle);
+  }
+  assert.equal(accepts(link(3, k + "S02E04")), undefined);
+  for (const middle of ["S02E03", "S2E3", "Episode-03", "2x03", "S02E03-" + k + "_04"]) {
+    assert.ok(accepts(link(3, k + "-" + middle + "-" + k)), middle);
+  }
+});
+for (const kind of ["e.", "u.", "", "single"]) {
+  test("compressed route only recognizes complete proxy keys (" + kind + ")", () => {
+    const path = key => "/api/v1/proxy/" + key + "/$file";
+    const key = n => (kind === "single" ? "" : kind + opaqueCode + ".") + opaqueCode.repeat(16) + n;
+    const accepts = serviceSelector(serviceFile(2, path(key(2))));
+    assert.ok(accepts(serviceFile(3, path(key(3)))));
+    for (const invalid of ["e..data", ".xx", "e.abc.def.ghi", "too.long." + "k".repeat(5000), "abc+def", "e.example."]) {
+      assert.equal(accepts(serviceFile(3, path(invalid))), undefined, invalid.slice(0, 16));
+    }
+  });
+}
+test("compressed route never reads the proxy format marker as a chapter label", () => {
+  const path = auth => "/api/v1/proxy/e." + auth + "." + opaqueCode + "/$file";
+  const accepts = serviceSelector(serviceFile(2, path(opaqueCode + "2")));
+  assert.ok(accepts(serviceFile(3, path("07_" + opaqueCode))));
+  assert.equal(accepts(serviceFile(3, path("E07_" + opaqueCode))), undefined);
+});
+for (const route of ["/dl/" + opaqueCode, "/api/v1/engine/stream/" + opaqueCode,
+  "/api/v1/debrid/playback/key/-/data/" + opaqueCode]) {
+  test("compressed route with a hidden file requires the filename itself to confirm the edition (" + route.slice(0, route.lastIndexOf("/")) + ")", () => {
+    const link = n => serviceFile(n, route + n + (route.includes("/playback/") ? "/unknown" : ""));
+    const accepts = serviceSelector(link(2));
+    assert.ok(accepts(link(3)));
+    for (const omitted of ["1080p.", "BluRay.REMUX.", "-Group"]) {
+      const next = link(3);
+      next.name += " BluRay REMUX";
+      next.behaviorHints.filename = next.behaviorHints.filename.replace(omitted, "");
+      assert.equal(accepts(next), undefined, omitted);
+    }
+  });
+}
+test("delivery protections pair redirect flags with the same route before a named file can open", () => {
+  const file = n => serviceFile(n, "/d/A" + n + "/$file");
+  const signed = n => serviceFile(n, "/d/A" + n + "/$file?redirect=true");
+  const accepts = serviceSelector(signed(2));
+  const next = signed(3);
+  assert.ok(accepts(next));
+  assert.equal(preloadEpisodeFile(next, []), false);
+  assert.equal(serviceSelector(file(2))(next), undefined);
+  for (const url of [next.url + "&redirect=true", next.url.replace("media.invalid", "other.invalid"),
+    next.url.replace("/d/", "/other/"), next.url.replace("=true", "=false")]) {
+    assert.equal(accepts({ ...next, url }), undefined);
+  }
+});
+for (const slot of [0, 1, 2, 3]) {
+  test("compressed route preserves readable playback folder " + slot, () => {
+    const path = (n, value) => {
+      const parts = ["key", "-", "data", opaqueCode + n];
+      parts[slot] = value;
+      return serviceFile(n, "/api/v1/debrid/playback/" + parts.join("/") + "/$file");
+    };
+    const accepts = serviceSelector(path(2, opaqueCode + "a"));
+    assert.ok(accepts(path(3, opaqueCode + "b")));
+    for (const value of ["Episode-4", "E04", "2x04", "S02E04", "Season-4", "S02.EP04"]) {
+      assert.equal(accepts(path(3, value)), undefined, value);
+    }
+  });
+}
 
 test("an expired signed link cannot outrank an available matching episode", () => {
   const fresh = row("A 1080p WEB-DL");

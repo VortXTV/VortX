@@ -3805,6 +3805,292 @@ function reviewFile(file, path, extra) {
 }
 const reviewTail = "2160p.WEB-DL.HEVC-Group.mkv";
 const reviewName = n => "Harbour.S01E0" + n + "." + reviewTail;
+const aggregateBase = "https://aggregate.invalid/manifest.json";
+const formatGroup = "aggregate.invalid|1080p|WEB-DL";
+function routeCode(id, length) {
+  let state = BigInt(id + 1) * 0x9E3779B97F4A7C15n;
+  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+  return Array.from({ length }, () => {
+    state = BigInt.asUintN(64, state * 6364136223846793005n + 1442695040888963407n);
+    return alphabet[Number(state >> 58n)];
+  }).join("");
+}
+function formattedEpisode(n, { route = "proxy", team = "Group", grade = "WEB-DL", language = "", group,
+  code, height = 1080, label = language } = {}) {
+  const file = "Harbour.S01E0" + n + "." + height + "p." + grade + ".H.264-" + team + ".mkv";
+  const base = "https://aggregate.invalid/api/v1/";
+  const id = n * 10 + ["Group", "First", "Second", "Third", "Fourth", "Fifth"].indexOf(team);
+  const paths = {
+    proxy: base + "proxy/" + (code ?? "e." + routeCode(id, 43) + "." + routeCode(id + 200, 400)) + "/" + file,
+    playback: base + "debrid/playback/" + routeCode(1, 43) + "/-/" + routeCode(id, 86) + "/" + (code ?? routeCode(id + 100, 22)) + "/" + file,
+    engine: base + "engine/stream/" + (code ?? routeCode(id, 128)),
+    worker: "https://worker.invalid/dl/" + (code ?? "a" + id + "b") + "/" + file,
+    direct: "https://cdn.invalid/f" + n + "/" + file,
+  };
+  return {
+    url: paths[route], name: (label.includes("English") ? "EN " : "") + "✅ • " + height + "p\n📦1.4 GB" +
+      (label ? "\n🌐 " + label.replaceAll("|", " | ") : ""),
+    description: file + "\n👤 21 💾 1.4 GB ⚙️ Index",
+    behaviorHints: { filename: file, bingeGroup: group ?? formatGroup + (language ? "|" + language : ""), videoSize: 1_400_000_000 },
+  };
+}
+async function fromFormat(t, from, rows, mode = "Next", prepareOnly = true) {
+  globalThis.detailSettings = { preferredAudioOnly: mode === "My audio" };
+  t.after(() => { globalThis.detailSettings = {}; });
+  const f = await openNews(t, id => [addon(aggregateBase, ...(id.endsWith(":1") ? [from] : rows))], [aggregateBase]);
+  const { url, options } = f.played[0];
+  options.onSourceOutcome(url, { kind: "played", width: 1920, height: 1080 }, { language: "en", current: () => true });
+  if (mode === "drawer") options.browse.play(options.browse.episodes()[1]);
+  else {
+    options.onPrepareNextEpisode(); await flush();
+    if (prepareOnly) assert.equal(await options.onPreloadNextEpisode(), null, "a service action must wait for playback");
+    assert.equal(f.played.length, 1);
+    options.onNextEpisode("eof");
+  }
+  await flush();
+  return f.played[1];
+}
+for (const mode of ["Next", "drawer", "My audio"]) for (const route of ["proxy", "playback", "worker", "direct"]) {
+  for (const language of ["", "Unknown", "English", "Multi", "Dual Audio", "English|French"]) {
+    test("fixed release K keeps the team first and the other teams in reserve (" + route + ", " + language + ", " + mode + ")", async t => {
+      const entry = (n, team) => formattedEpisode(n, { route, team, language });
+      const same = entry(2, "Group"), others = ["First", "Second", "Third", "Fourth", "Fifth"].map(team => entry(2, team));
+      const play = await fromFormat(t, entry(1, "Group"), [entry(3, "Group"), ...others, same], mode, route !== "direct");
+      assert.equal(play?.url, same.url);
+      assert.deepEqual(new Set(play.options.fallbacks), new Set([same, ...others].map(row => row.url)));
+    });
+  }
+  for (const shape of ["other teams only", "prefer team over labelled", "lower grade", "wrong episode", "drop language", "gain language", "drop two languages"]) {
+    test("fixed release K " + shape + " (" + route + ", " + mode + ")", async t => {
+      const from = formattedEpisode(1, { route, language: shape === "drop language" ? "English" :
+        shape === "drop two languages" ? "English|French" : "" });
+      const same = formattedEpisode(2, { route, language: shape === "gain language" ? "English" : "" });
+      const other = formattedEpisode(2, { route, team: "Other", grade: shape === "lower grade" ? "WEBRip" : "WEB-DL", label: "English" });
+      const rows = shape === "prefer team over labelled" ? [other, same] : shape === "wrong episode" ? [formattedEpisode(3, { route })] :
+        shape === "other teams only" || shape === "lower grade" ? [other] : [same];
+      const play = await fromFormat(t, from, rows, mode, route !== "direct");
+      const allowed = !["wrong episode", "lower grade"].includes(shape);
+      assert.equal(play?.url, allowed ? (shape === "other teams only" ? other.url : same.url) : undefined);
+      if (shape === "prefer team over labelled") assert.deepEqual(play.options.fallbacks, [same.url, other.url]);
+    });
+  }
+}
+for (const route of ["proxy", "playback", "engine", "worker"]) for (const mode of ["Next", "drawer"]) {
+  for (const shape of ["embedded E7", "2x", "2x08", "s03", "fr", "full conflict", "readable E7", "wrong origin", "missing hint"]) {
+    test("explicit media route separates encoded data from coordinates (" + route + ", " + mode + ", " + shape + ")", async t => {
+      const entry = n => {
+        const fragment = n === 1 ? "ok" : shape === "full conflict" ? "S01E03" : shape;
+        const code = "vT9wY5TqB1N-" + fragment.replaceAll(" ", "") + "-a3sKf2YmL9" + n;
+        return formattedEpisode(n, { route, code: route === "proxy" ? "e.F6zBe0uW8kY." + code : code });
+      };
+      const first = entry(1), next = entry(2);
+      if (shape === "readable E7") next.url = next.url.replace(/\/vT9[^/]+|\/e\.F6z[^/]+/, "/Episode-7");
+      if (shape === "wrong origin") next.url = next.url.replace(/\/\/[^/]+/, "//unrelated.invalid");
+      if (shape === "missing hint") delete next.behaviorHints.filename;
+      const play = await fromFormat(t, first, [next], mode);
+      const allowed = ["embedded E7", "2x", "fr"].includes(shape) || (shape === "missing hint" && route !== "engine");
+      assert.equal(play?.url, allowed ? next.url : undefined);
+    });
+  }
+}
+
+for (const mode of ["Next", "drawer", "My audio"]) for (const kind of ["playback", "proxy", "unnamed", "unknown"]) {
+  for (const [before, after] of [["English", ""], ["", "English"], ["English", "English"], ["", ""], ["English", "wrong episode"]]) {
+    test("explicit media route KN (" + kind + ", " + before + " to " + after + ", " + mode + ")", async t => {
+      const entry = (n, language, team = "Group") => {
+        const id = n * 10 + team.length;
+        const item = formattedEpisode(n, { route: kind === "proxy" ? "proxy" : "playback", team, language, label: "" });
+        if (kind === "unnamed") item.url = "https://worker.invalid/dl/" + routeCode(90, 72) + id;
+        if (kind === "unknown") item.url = item.url.replace(item.behaviorHints.filename, "unknown");
+        return item;
+      };
+      const wrong = after === "wrong episode";
+      const same = entry(wrong ? 3 : 2, wrong ? "" : after);
+      const rows = wrong ? [same] : [entry(2, after, "Others"), same];
+      const play = await fromFormat(t, entry(1, before), rows, mode);
+      assert.equal(play?.url, wrong ? undefined : same.url);
+      if (!wrong && before !== after) assert.deepEqual(play.options.fallbacks, [same.url]);
+    });
+  }
+}
+for (const marker of ["File: ", "Name: ", "🎬 ", "📁 ", "📂 ", "🗂️ ", "📺 "]) {
+  test("described episode keeps an exact name following a field marker (" + marker + ")", async t => {
+    const first = formattedEpisode(1), next = formattedEpisode(2);
+    next.description = marker + next.description;
+    assert.equal((await fromFormat(t, first, [next]))?.url, next.url);
+  });
+}
+for (const leaf of ["S01E02/E03.mkv", "media/03.mkv", "ep3.mp4", "Harbour-3.mkv", "play/tt7/1/3", "S02/02.mkv",
+  "Harbour.103.mkv", "Cap.103.mkv", "[03].mkv", "03v2.mkv", "S01.03.mkv", "Folge.3.mkv", "Part.3.mkv", "03of06.mkv"]) {
+  test("delivery protections keep another episode out of short file addresses (" + leaf + ")", async t => {
+    const make = path => ({ url: "https://cdn.invalid/" + path, name: "1080p English", behaviorHints: { bingeGroup: "edition" } });
+    const good = make("media/02.mkv");
+    const play = await fromFormat(t, make("media/01.mkv"), [make(leaf), good], "Next", false);
+    assert.equal(play?.url, good.url);
+    assert.deepEqual(play.options.fallbacks, [good.url]);
+  });
+}
+for (const reason of ["[RD❌]", "Not Cached", "Uncached", "[RD download]", "stale list", "cached to direct", "foreign only"]) {
+  test("delivery protections keep the fixed release from taking " + reason, async t => {
+    const first = formattedEpisode(1), next = formattedEpisode(2, { team: "Others" });
+    first.name = "[RD+] 1080p";
+    const rows = [next];
+    if (reason === "stale list") {
+      first.url = "https://cdn.invalid/stream/k1";
+      rows.splice(0, 1, first, ...["k2", "k3"].map(id => ({ url: "https://cdn.invalid/stream/" + id,
+        name: "[RD+] 1080p English", behaviorHints: { bingeGroup: formatGroup } })));
+    } else if (reason !== "cached to direct") next.name = (reason === "foreign only" ? "[RD+] French" : reason) + " 1080p";
+    assert.equal(await fromFormat(t, first, rows), undefined);
+  });
+}
+
+for (const change of ["opaque to name", "name to opaque", "missing member", "weaker grade", "unpaired origin",
+  "masked conflict", "invalid current key", "malformed current query", "new redirect", "foreign only"]) {
+  test("delivery protections require matching proof for a named or hidden action file (" + change + ")", async t => {
+    const entry = n => {
+      const row = formattedEpisode(n, { route: "playback", language: "English" });
+      row.name = "1080p English";
+      if (change !== "name to opaque" && change !== "new redirect") row.url = row.url.replace(row.behaviorHints.filename, "unknown");
+      return row;
+    };
+    const first = entry(1), next = entry(2);
+    if (change === "opaque to name") next.url = next.url.replace("unknown", next.behaviorHints.filename);
+    if (change === "name to opaque") next.url = next.url.replace(next.behaviorHints.filename, "unknown");
+    if (change === "missing member") delete next.behaviorHints.filename;
+    if (change === "weaker grade") next.description = next.behaviorHints.filename = next.behaviorHints.filename.replace("WEB-DL", "WEBRip");
+    if (change === "unpaired origin") next.url = next.url.replace("aggregate.invalid", "other.invalid");
+    if (change === "masked conflict") next.description = "File: Harbour.S01E03.1080p.WEB-DL.H.264-Group.mkv";
+    if (change === "invalid current key") first.url = "https://aggregate.invalid/api/v1/proxy/e..broken/" + first.behaviorHints.filename;
+    if (change === "malformed current query") first.url += "?redirect=true";
+    if (change === "new redirect") next.url += "?redirect=true";
+    if (change === "foreign only") next.name = "French 1080p";
+    assert.equal((await fromFormat(t, first, [next]))?.url, undefined);
+  });
+}
+for (const change of ["matching route", "new action", "new origin", "new route", "malformed", "wrong number"]) {
+  test("delivery protections survive the labelled-only selector (" + change + ")", async t => {
+    globalThis.detailLocal = { hideUnknownAudio: true };
+    t.after(() => { globalThis.detailLocal = {}; });
+    const entry = n => {
+      const row = formattedEpisode(n, { route: "proxy", code: "ZGF0YQ" + n, language: "English" });
+      row.name = "1080p English";
+      row.description = row.behaviorHints.filename;
+      return row;
+    };
+    const first = entry(1), next = entry(2);
+    if (change === "new action") first.url = "https://cdn.invalid/plain/" + first.behaviorHints.filename;
+    if (change === "new origin") next.url = next.url.replace("aggregate.invalid", "other.invalid");
+    if (change === "new route") next.url = next.url.replace("/proxy/", "/debrid/playback/part/-/data/");
+    if (change === "malformed") next.url = next.url.replace("ZGF0YQ2", "e..missing");
+    if (change === "wrong number") next.url = next.url.replace("S01E02", "S01E03");
+    const play = await fromFormat(t, first, [next]);
+    assert.equal(play?.url, change === "matching route" ? next.url : undefined);
+  });
+}
+for (const change of ["new playback", "new worker", "new origin", "new query", "matching route"]) {
+  test("delivery protections also bind the next file after the cold direct recheck (" + change + ")", async t => {
+    const first = episodeLink(1, "a", "from", "English"), next = episodeLink(2, "b", "next", "English");
+    if (change !== "new playback" && change !== "new worker") first.url = first.url.replace("/from/", "/dl/a1b/");
+    next.url = next.url.replace("/next/", change === "new playback" ? "/api/v1/debrid/playback/abcdef/-/box/data/" : "/dl/a2b/");
+    if (change === "new origin") next.url = next.url.replace("media.invalid", "other.invalid");
+    if (change === "new query") next.url += "?token=unexpected";
+    const f = fixture(id => [addon("a", ...(id.endsWith(":1") ? [first] : f.refreshes.length ? [next] : []))]);
+    t.after(() => closeDetail());
+    await watchEpisode(newHost(), 1);
+    const start = episodeFrame(f, 0, "en");
+    start.onMainEnglish(first.url, { width: 3840, height: 2160, current: () => true });
+    start.onNextEpisode("eof"); await flush();
+    assert.deepEqual(f.refreshes, ["tt7:1:2"]);
+    assert.equal(f.played[1]?.url, change === "matching route" ? next.url : undefined);
+  });
+}
+
+for (const mode of ["Next", "drawer", "My audio"]) for (const [before, after] of [
+  ["English", ""], ["", "English"], ["English", "Multi"], ["English", "Unknown"], ["English", "English|French"],
+  ["English|French", "English"], ["Multi", ""], ["Group", "Group"],
+]) {
+  test("language suffix KL and default team KM stay on the watched file (" + mode + ", " + before + " to " + after + ")", async t => {
+    const entry = (n, language, team = "Group") => formattedEpisode(n, { route: "worker", code: "" + team.length + n, language, label: "", team });
+    const same = entry(2, after), other = entry(2, after === "Group" ? "Other" : after, "Other");
+    const play = await fromFormat(t, entry(1, before), [other, same], mode);
+    assert.equal(play?.url, same.url);
+    assert.deepEqual(play.options.fallbacks, [same.url]);
+  });
+}
+
+for (const shape of ["not language", "other team", "another grade", "other installation", "other base", "stale height", "lower",
+  "foreign group", "explicit foreign", "no filename", "unnamed group", "hash", "changed audio", "weak group", "no grade",
+  "two groups", "no team", "another season", "another show"]) {
+  test("language suffix cannot mask a release change (" + shape + ")", async t => {
+    const first = formattedEpisode(1, { language: "English" });
+    const next = formattedEpisode(2, { team: shape === "other team" ? "Another" : "Group",
+      grade: shape === "another grade" ? "BluRay.REMUX" : "WEB-DL", height: shape === "lower" ? 720 : 1080,
+      label: shape === "explicit foreign" ? "French" : "" });
+    const a = first.behaviorHints, b = next.behaviorHints;
+    if (shape === "not language") a.bingeGroup = formatGroup + "|Crew";
+    if (shape === "other installation") next.url = next.url.replace("aggregate.invalid", "other.invalid");
+    if (shape === "other base") b.bingeGroup = "another.invalid|1080p|WEB-DL";
+    if (shape === "stale height") { b.bingeGroup = "aggregate.invalid|2160p|WEB-DL"; a.bingeGroup = b.bingeGroup + "|English"; }
+    if (shape === "foreign group") { a.bingeGroup = formatGroup; b.bingeGroup = formatGroup + "|French"; }
+    if (shape === "no filename") { delete b.filename; delete next.description; next.url = next.url.replace(/\/Harbour.*$/, "/opaque"); }
+    if (shape === "unnamed group") { a.bingeGroup = "|1080p|WEB-DL|English"; b.bingeGroup = "|1080p|WEB-DL"; }
+    if (shape === "hash") { b.bingeGroup = "torrentio|" + "a".repeat(40); a.bingeGroup = b.bingeGroup + "|English"; }
+    if (shape === "changed audio") b.bingeGroup = formatGroup + "|Spanish";
+    if (shape === "weak group") { b.bingeGroup = "release"; a.bingeGroup = "release|English"; }
+    if (shape === "no grade") { b.bingeGroup = "aggregate.invalid|1080p"; a.bingeGroup = b.bingeGroup + "|English"; }
+    if (shape === "two groups") a.bingeGroup += "|Other";
+    if (["no team", "another season", "another show"].includes(shape)) {
+      const file = shape === "no team" ? b.filename.replace("-Group", "") : shape === "another season" ?
+        b.filename.replace("S01", "S02") : b.filename.replace("Harbour", "Other");
+      next.url = next.url.replace(b.filename, file);
+      next.description = b.filename = file;
+    }
+    assert.equal(await fromFormat(t, first, [next]), undefined);
+  });
+}
+for (const shape of ["HP", "HPb", "HPc", "HPd", "new redirect", "new auth", "new host", "new path", "new target",
+  "wrong episode", "duplicate file", "duplicate pack", "same member", "selector conflict", "incomplete", "unpaired"]) {
+  test("permanent provider file selectors must stay on the same witnessed endpoint (" + shape + ")", async t => {
+    const entry = n => {
+      const item = formattedEpisode(n);
+      const usenet = shape === "HPc";
+      const pack = shape === "HPd" ? "7" + n : "77";
+      item.url = "https://provider.invalid/v1/api/" + (usenet ? "usenet" : "torrents") +
+        "/requestdl?token=test&" + (usenet ? "usenet" : "torrent") + "_id=" + pack + "&file_id=" + (shape === "HPd" ? 0 : n);
+      if (shape === "HPb") item.url += "&redirect=true";
+      return item;
+    };
+    const first = entry(1), next = entry(shape === "wrong episode" ? 3 : 2);
+    if (shape === "new redirect") next.url += "&redirect=true";
+    if (shape === "new auth") next.url = next.url.replace("test", "new");
+    if (shape === "new host") next.url = next.url.replace("provider", "another");
+    if (shape === "new path") next.url = next.url.replace("torrents", "usenet");
+    if (shape === "new target") next.url += "&url=https%3A%2F%2Fother.invalid";
+    if (shape === "duplicate file") next.url += "&file_id=3";
+    if (shape === "duplicate pack") next.url += "&torrent_id=4";
+    if (shape === "same member") next.url = first.url;
+    if (shape === "selector conflict") next.url += "&episode=3&season=1";
+    if (shape === "incomplete") next.url = next.url.replace("torrent_id=77&", "");
+    if (shape === "unpaired") first.url = formattedEpisode(1).url;
+    const play = await fromFormat(t, first, [next]);
+    assert.equal(play?.url, shape.startsWith("HP") ? next.url : undefined);
+  });
+}
+for (const mode of ["Next", "drawer", "My audio"]) for (const shape of ["BP", "HI", "HK", "IH", "II"]) {
+  test("described episode still matches its number and title (" + mode + ", " + shape + ")", async t => {
+    const file = n => {
+      const row = shape === "BP" ? reviewFile("Harbour.S01E0" + n + ".Let.It.Go." + reviewTail) :
+        shape === "IH" || shape === "II" ? reviewFile(reviewCases[shape === "IH" ? "YA" : shape](n)) : reviewVariation(shape, n);
+      row.description = row.behaviorHints.filename + "\n👤 27 💾 1.41 GB ⚙️ Index";
+      return row;
+    };
+    const next = file(2);
+    const play = await fromFormat(t, file(1), [file(3), next], mode, false);
+    assert.equal(play?.url, next.url);
+    assert.deepEqual(play.options.fallbacks, [next.url]);
+  });
+}
+
 for (const [prefix, provider] of [["Z", "torrentio"], ["ZZ", "comet|torbox"]]) {
   for (const audio of ["", ".English"]) for (const mode of ["prepared", "drawer", "cold", "refreshed"]) {
     for (const scenario of ["A", "G", "H", "grade first", "grade first mixed", "badge only", "badge only mixed", "URL only", "URL only mixed"]) {
