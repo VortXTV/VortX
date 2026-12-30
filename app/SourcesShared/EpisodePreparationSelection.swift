@@ -493,6 +493,10 @@ struct WatchedRelease: Sendable {
     /// The existing player route supplies the URL. Neither an add-on URL nor
     /// an implicit file index can authorize a peer transfer.
     static func peerMediaURL(_ row: CoreStream) -> URL? {
+        torrentMemberURL(row, held: false)
+    }
+
+    fileprivate static func torrentMemberURL(_ row: CoreStream, held: Bool) -> URL? {
         guard !PlaybackSettings.torrentsDisabled, row.isTorrent, row.url == nil,
               let hash = row.infoHash, hash.utf8.count == 40, hash.allSatisfy(\.isHexDigit), hash.contains(where: { $0 != "0" }),
               let index = row.fileIdx, index >= 0, !row.indicatesLive, !row.blocksOfflineCopy,
@@ -503,30 +507,18 @@ struct WatchedRelease: Sendable {
               ["", "torrent", "episode", "series", "video"].contains(row.declaredType?.lowercased() ?? ""),
               let name = row.behaviorHints?.filename?.lowercased(), name.utf8.count <= 4096,
               StreamRanking.perFileTags(name) != name,
-              StreamRanking.sourceType(row, StreamRanking.signature(row)) == .torrent,
-              !StreamRanking.isCachedSource(row), StreamRanking.junkClass(StreamRanking.perFileTags(row)) == nil,
+              StreamRanking.junkClass(StreamRanking.perFileTags(row)) == nil,
               let url = row.playableURL(isEpisode: true), url.query == nil,
               EpisodePlaybackIdentity.DeliveryQuery.permitsPlaybackURL(url, now: Date()) else { return nil }
+        let signature = StreamRanking.signature(row)
+        let type = StreamRanking.sourceType(row, signature)
+        if held {
+            guard type == .torrent || type == .debrid, !StreamRanking.deniesInstant(row, signature) else { return nil }
+        } else {
+            guard type == .torrent, !StreamRanking.isCachedSource(row) else { return nil }
+        }
         let member = DebridFile(id: 0, name: name, shortName: "", size: 0, mimetype: nil)
         return member.isVideo && !member.isSample ? url : nil
-    }
-
-    func permitsPeerMember(_ row: CoreStream, base: String?, watching current: CoreStream?,
-                           season: Int?, episode: Int?, title: String?) -> Bool {
-        guard installedPeer, sameAddonName, let base, let current, let title, !title.isEmpty,
-              PlaybackInstallation.token(for: base, profile: profile) == installation,
-              current.behaviorHints?.bingeGroup == release, row.behaviorHints?.bingeGroup == release,
-              let previous = Self.peerMediaURL(current), let next = Self.peerMediaURL(row), previous != next,
-              let target = EpisodePlaybackIdentity.provenEpisodeNumbers(season: season, episode: episode),
-              let member = Self.memberLeaf(row), member != Self.memberLeaf(current),
-              !Self.matchesEpisode(current, season: target.season, episode: target.episode),
-              Self.confirmsEpisode(row, season: target.season, episode: target.episode),
-              StreamRanking.witnessedSeries(row, watching: current, title: title),
-              admits(file: StreamRanking.episodeFile(row)), meetsPictureFloor(row, member: member, displayed: floor),
-              permitsAudio(row, confirmingSelection: true) else { return false }
-        if let hash = current.behaviorHints?.videoHash?.lowercased(), !hash.isEmpty,
-           hash == row.behaviorHints?.videoHash?.lowercased() { return false }
-        return true
     }
 
     /// This only admits an already cached episode to the cold resolver. The
@@ -957,6 +949,45 @@ struct PreparedEpisodeLaunch: Equatable {
 extension WatchedRelease {
     private enum Refusal: String, CaseIterable {
         case installation, release, service, transport, height, grade, link, title, episode, foreign, duplicate, filter
+    }
+
+    func permitsPeerMember(_ row: CoreStream, base: String?, watching current: CoreStream?,
+                           season: Int?, episode: Int?, title: String?, held: Bool = false) -> Bool {
+        guard installedPeer, sameAddonName, let base, let current, let title, !title.isEmpty,
+              PlaybackInstallation.token(for: base, profile: profile) == installation,
+              current.behaviorHints?.bingeGroup == release, row.behaviorHints?.bingeGroup == release,
+              let previous = Self.peerMediaURL(current),
+              let target = EpisodePlaybackIdentity.provenEpisodeNumbers(season: season, episode: episode),
+              let member = Self.memberLeaf(row), member != Self.memberLeaf(current),
+              !Self.matchesEpisode(current, season: target.season, episode: target.episode),
+              Self.confirmsEpisode(row, season: target.season, episode: target.episode),
+              StreamRanking.witnessedSeries(row, watching: current, title: title),
+              admits(file: StreamRanking.episodeFile(row)), meetsPictureFloor(row, member: member, displayed: floor),
+              permitsAudio(row, confirmingSelection: true) else { return false }
+        if let hash = current.behaviorHints?.videoHash?.lowercased(), !hash.isEmpty,
+           hash == row.behaviorHints?.videoHash?.lowercased() { return false }
+        if row.isTorrent {
+            guard let next = Self.torrentMemberURL(row, held: held), next != previous else { return false }
+            return true
+        }
+        guard !held, let url = EpisodePreparationSelection(row)?.url, row.archive == nil,
+              row.mediaServerLinkedFile != true, !row.isYouTubeTrailer,
+              !StreamRanking.deniesInstant(row, StreamRanking.signature(row)),
+              Self.permitsDirectMember(row, url: url, tags: StreamRanking.perFileTags(row), exact: true)
+        else { return false }
+        return permitsPeerUpgradeURL(row, url: url, season: target.season, episode: target.episode)
+    }
+
+    // A provider reference can resolve a pack to a different URL. Reject any
+    // explicit disagreement with the exact member before accepting that URL.
+    fileprivate func permitsPeerUpgradeURL(_ row: CoreStream, url: URL, season: Int, episode: Int) -> Bool {
+        guard url.scheme?.lowercased() == "https", let host = url.host, SourceIndexContract.isPublicPooledHost(host),
+              url.port == nil || url.port == 443, Self.admitsDirectURL(url), Self.permitsPlaybackQuery(url),
+              !url.pathComponents.contains(where: { ["redirect", "proxy", "unrestrict"].contains($0.lowercased()) }),
+              AppleCWCard.permitsMediaLocation(url, season: season, episode: episode),
+              Self.permitsCoordinates(row, season: season, episode: episode, location: url),
+              let name = Self.memberLeaf(row) else { return false }
+        return StreamRanking.perFileURLLabel(url).map { $0.lowercased() == name } ?? true
     }
 
     /// A selected, untagged track can continue on the verified episode. This
@@ -1390,22 +1421,38 @@ extension EpisodeSourceReceipt {
     // Shared last check immediately before handing a chosen row to either
     // player. A file extension alone cannot authorize a link on another route.
     func admitsMemberForPlayback(_ row: CoreStream, url: URL, base: String?, meta: PlaybackMeta,
-                                 choice: SeriesSourceSticky.Snapshot?, resolved: Bool, prepared: Bool) -> Bool {
+                                 choice: SeriesSourceSticky.Snapshot?, resolved: Bool, prepared: Bool,
+                                 verifiedCachedHash: String? = nil) -> Bool {
         guard owner.isCurrent, videoID == meta.videoId, let choice,
               meta.libraryId == choice.seriesKey,
               let proof = owner.watchedRelease(choice, watching: directNext?.current) else { return false }
         if choice.watchedClass == .peerToPeer {
-            // Only the live reply for the selected member may start another peer transfer.
-            // Recheck its index and the user's filters after the asynchronous resume lookup.
-            guard !prepared, !resolved, let target = directNext,
+            // Cache classification can veto a raw transfer, never authorize a
+            // provider open. The resolver must also attest this exact reference.
+            guard !prepared, let target = directNext,
                   target.season == meta.season, target.episode == meta.episode,
                   target.seriesID == meta.libraryId, target.issuedFreshResolution == nil,
-                  let reply = watchedReply(seriesID: target.seriesID, requiringFresh: true),
-                  reply.id == base, WatchedRelease.peerMediaURL(row) == url,
-                  StreamRanking.passesUserFilters(row),
+                  let reply = watchedReply(seriesID: target.seriesID, requiringFresh: true), reply.id == base,
+                  !target.excluded.contains(where: { WatchedRelease.mediaPath($0) == WatchedRelease.mediaPath(url) }),
                   owner.automaticGroups([reply], choice: choice, season: target.season, episode: target.episode,
-                                        directOnly: false, cold: self, checkingAudioFor: target.title)
+                                        cachedHashes: target.peerCachedHashes, directOnly: false, cold: self,
+                                        checkingAudioFor: target.title)
                     .contains(where: { $0.streams.contains(row) }) else { return false }
+            if let hash = row.infoHash?.lowercased(), target.peerCachedHashes.contains(hash) {
+                guard resolved, verifiedCachedHash == hash,
+                      proof.permitsPeerUpgradeURL(row, url: url, season: target.season, episode: target.episode)
+                else { return false }
+            } else {
+                guard !resolved, verifiedCachedHash == nil,
+                      (EpisodePreparationSelection(row)?.url ?? WatchedRelease.peerMediaURL(row)) == url else { return false }
+            }
+            func passesFilters() -> Bool {
+                StreamRanking.passesUserFilters(row, debridCachedHashes: target.peerCachedHashes)
+            }
+            if let language = proof.confirmedLanguage {
+                guard TrackPreferences.$audioLanguagesOverride.withValue([language], operation: passesFilters) else { return false }
+            } else if !passesFilters() { return false }
+            directNext?.issuedResolutionURL = url
             directNext?.issuedFreshResolution = row
             return true
         }
@@ -1473,7 +1520,8 @@ extension EpisodeSourceReceipt {
         guard owner.isCurrent, let target = directNext, target.issuedFreshResolution == row,
               videoID == meta.videoId, target.seriesID == meta.libraryId,
               target.season == meta.season, target.episode == meta.episode,
-              (EpisodePreparationSelection(row)?.url ?? WatchedRelease.peerMediaURL(row)) == url else { return false }
+              (target.issuedResolutionURL ?? EpisodePreparationSelection(row)?.url ?? WatchedRelease.peerMediaURL(row)) == url
+        else { return false }
         return true
     }
 
@@ -1566,6 +1614,7 @@ extension EpisodeSourceOwner {
                          season: Int?, episode: Int?, cachedHashes: Set<String> = [],
                          directOnly: Bool = true, cold: EpisodeSourceReceipt? = nil,
                          watching: CoreStream? = nil, checkingAudioFor title: String? = nil,
+                         recordingPeerCache: Bool = false,
                          allowing: (CoreStream) -> Bool = { _ in true }) -> [CoreStreamSourceGroup] {
         let current = cold?.directNext?.current ?? watching
         guard let proof = watchedRelease(choice, watching: current) else {
@@ -1597,17 +1646,29 @@ extension EpisodeSourceOwner {
             let offered = groups.filter { $0.id == fresh.id && $0.addon == fresh.addon }
             guard offered.count == 1, let entries = offered.first?.streams else { return [] }
             let rows = fresh.streams.filter { row in
+                let held = row.infoHash.map { cachedHashes.contains($0.lowercased()) } == true
                 guard row.behaviorHints?.bingeGroup == proof.release, entries.contains(row), allowing(row),
-                      StreamRanking.isPeerToPeer(row, debridCachedHashes: cachedHashes),
                       proof.permitsPeerMember(row, base: fresh.id, watching: current,
-                          season: numbers.season, episode: numbers.episode, title: title),
-                      let url = WatchedRelease.peerMediaURL(row), !pending.excluded.contains(url),
-                      let hash = row.infoHash?.lowercased(), let name = WatchedRelease.memberLeaf(row),
-                      fresh.streams.lazy.filter({ other in
-                          other.infoHash?.lowercased() == hash &&
-                              (other.fileIdx == row.fileIdx || WatchedRelease.memberLeaf(other) == name)
-                      }).prefix(2).count == 1 else { return false }
+                          season: numbers.season, episode: numbers.episode, title: title, held: held)
+                else { return false }
+                if let hash = row.infoHash?.lowercased() {
+                    guard let url = WatchedRelease.torrentMemberURL(row, held: held), !pending.excluded.contains(url),
+                          let name = WatchedRelease.memberLeaf(row),
+                          fresh.streams.lazy.filter({ other in
+                              other.infoHash?.lowercased() == hash &&
+                                  (other.fileIdx == row.fileIdx || WatchedRelease.memberLeaf(other) == name)
+                          }).prefix(2).count == 1 else { return false }
+                } else {
+                    guard let url = EpisodePreparationSelection(row)?.url, pending.permitsRetry(row),
+                          fresh.streams.lazy.filter({ other in
+                              other.url.flatMap(URL.init(string:)).map(WatchedRelease.mediaPath) == WatchedRelease.mediaPath(url)
+                          }).prefix(2).count == 1 else { return false }
+                }
                 return pin.map { SourcePinStore.matches(row, addon: fresh.addon, groupID: fresh.id, pin: $0) } ?? true
+            }
+            if recordingPeerCache {
+                let hits = rows.compactMap { $0.infoHash?.lowercased() }.filter(cachedHashes.contains)
+                cold?.directNext?.peerCachedHashes.formUnion(hits)
             }
             return rows.isEmpty ? [] : [.init(id: fresh.id, addon: fresh.addon, streams: rows)]
         }

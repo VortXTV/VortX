@@ -716,9 +716,14 @@ extension EpisodeAudioSelectionTests {
         let nav: [AppleManualEpisodeNavigationCandidate] = [
             .init(id: "before", season: 1, episode: 1), .init(id: "next", season: 1, episode: 2)
         ]
+        func direct(_ item: CoreStream, location: String? = nil) -> CoreStream {
+            peer(2, extra: ["infoHash": NSNull(), "fileIdx": NSNull(), "name": "[RD+] 4K",
+                "url": location ?? "https://cdn.example.org/media/" + item.behaviorHints!.filename!,
+                "behaviorHints": ["bingeGroup": item.behaviorHints!.bingeGroup!, "filename": item.behaviorHints!.filename!]])
+        }
         for snapshot in [choice, unknown] {
             for manual in [false, true] {
-                func issueReceipt(_ deadline: TimeInterval) -> EpisodeSourceReceipt {
+                func issueReceipt(_ deadline: TimeInterval, rows: [CoreStream] = [next]) -> EpisodeSourceReceipt {
                     let ticket = EpisodeSourceReceipt(videoID: after.videoId, owner: owner)
                     if manual {
                         ticket.expectSelectedEpisode(from: before, rows: nav, current: previous, url: previous.playableURL,
@@ -727,16 +732,17 @@ extension EpisodeAudioSelectionTests {
                         ticket.expectDirectNext(from: before, route: .init(after: 0, rows: nav), rows: nav,
                             current: previous, url: previous.playableURL, exhausted: [], audio: snapshot.audioLanguage)
                     }
-                    ticket.acceptWatched(.init(id: base, addon: addon, streams: [next]), seriesID: "series",
+                    ticket.acceptWatched(.init(id: base, addon: addon, streams: rows), seriesID: "series",
                         provider: .init(source: .init(base: base, name: addon), videoID: "next", streamID: "next",
                                         metadataID: nil, matchesWatchedInstallation: true), deadline: deadline)
                     return ticket
                 }
                 let live = issueReceipt(.infinity)
                 func opens(_ ticket: EpisodeSourceReceipt, _ item: CoreStream = next, prepared: Bool = false,
-                           resolved: Bool = false, address: URL? = nil) -> Bool {
+                           resolved: Bool = false, address: URL? = nil, verified: String? = nil) -> Bool {
                     ticket.admitsMemberForPlayback(item, url: address ?? item.playableURL!, base: base, meta: after,
-                                                   choice: snapshot, resolved: resolved, prepared: prepared)
+                                                   choice: snapshot, resolved: resolved, prepared: prepared,
+                                                   verifiedCachedHash: verified)
                 }
                 check(!opens(issueReceipt(0)) && !opens(live, prepared: true) && !opens(live, resolved: true) &&
                       !opens(live, named) && !opens(live, address: previous.playableURL),
@@ -745,7 +751,46 @@ extension EpisodeAudioSelectionTests {
                       live.confirmsIssuedResolution(next, url: next.playableURL!, meta: after) &&
                       !live.confirmsIssuedResolution(next, url: previous.playableURL!, meta: after),
                       "an active peer continues once by picker or Next, with or without an audio tag")
+                for upgrade in [direct(next), direct(named)] {
+                    let ticket = issueReceipt(.infinity, rows: [upgrade])
+                    check(ranked([upgrade], snapshot: snapshot, viewer: manual) == [upgrade] &&
+                          ranked([upgrade], snapshot: snapshot, prepared: true).isEmpty &&
+                          !opens(ticket, upgrade, prepared: true) && !opens(ticket, upgrade, resolved: true) &&
+                          opens(ticket, upgrade) && !opens(ticket, upgrade) &&
+                          ticket.confirmsIssuedResolution(upgrade, url: upgrade.playableURL!, meta: after),
+                          "one live direct file of the same release can follow a peer")
+                }
+                func lookup(_ ticket: EpisodeSourceReceipt, recording: Bool) -> [CoreStream] {
+                    owner.automaticGroups(ticket.groups ?? [], choice: snapshot, season: 1, episode: 2,
+                        cachedHashes: [secondHash, firstHash], directOnly: false, cold: ticket,
+                        checkingAudioFor: before.name, recordingPeerCache: recording).flatMap(\.streams)
+                }
+                let held = issueReceipt(.infinity), address = direct(next).playableURL!
+                check(lookup(held, recording: false) == [next] && held.directNext?.peerCachedHashes.isEmpty == true &&
+                      !opens(held, resolved: true, address: address, verified: secondHash),
+                      "independent eligibility checks never create a provider receipt")
+                check(lookup(held, recording: true) == [next] && held.directNext?.peerCachedHashes == [secondHash] &&
+                      !opens(held) && !opens(held, resolved: true, address: address) &&
+                      !opens(held, resolved: true, address: address, verified: firstHash) &&
+                      !opens(held, resolved: true, address: next.playableURL!, verified: secondHash),
+                      "a known cache hit needs a matching live reference and cannot fall back to the local engine")
+                for rejected in [direct(peer(3)).playableURL!, direct(peer(2, series: "Other")).playableURL!,
+                                 direct(peer(2, height: 720)).playableURL!, URL(string: "https://127.0.0.1/file.mkv")!,
+                                 URL(string: address.absoluteString + "?exp=1")!] {
+                    check(!opens(held, resolved: true, address: rejected, verified: secondHash),
+                          "a live provider reference cannot authorize another file, an expired link or a private host")
+                }
+                check(opens(held, resolved: true, address: address, verified: secondHash) &&
+                      !opens(held, resolved: true, address: address, verified: secondHash) &&
+                      held.confirmsIssuedResolution(next, url: address, meta: after) &&
+                      !held.confirmsIssuedResolution(next, url: next.playableURL!, meta: after),
+                      "a cached upgrade binds the exact open and decoder address")
             }
+        }
+        for bad in [direct(peer(3)), direct(peer(2, height: 720)), direct(peer(2, release: "unrelated")),
+                    direct(peer(2, series: "Other")), direct(peer(2, label: ".French")),
+                    direct(next, location: "https://127.0.0.1/file.mkv"), direct(next, location: "https://cdn.example.org/redirect/file.mkv")] {
+            check(ranked([bad]).isEmpty, "direct upgrades cannot widen peer identity, language or transport")
         }
         let digest = "1234567812345678"
         let sameHash = [1, 2].map { episode in

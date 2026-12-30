@@ -158,6 +158,9 @@ struct EpisodeSourceProvider: Equatable, Sendable {
         var ranked: [CoreStream] = []
         var rejected: [CoreStream] = []
         var issuedFreshResolution: CoreStream?
+        var issuedResolutionURL: URL?
+        // A known hit vetoes raw fallback. Only a verified live reference can authorize it.
+        var peerCachedHashes: Set<String> = []
         var selectedByViewer = false
     }
     var directNext: DirectNext?
