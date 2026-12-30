@@ -155,6 +155,7 @@ struct EpisodeSourceProvider: Equatable, Sendable {
         let current: CoreStream
         let excluded: Set<URL>
         let audio: String
+        var episodeTitle: String?
         var ranked: [CoreStream] = []
         // Memory-only negative evidence. A retry cannot open or restore the refused link.
         struct RefusedFile {
