@@ -893,7 +893,7 @@ test("a scrub paints only already decoded frames within one fixed sheet and comm
     assert.equal(frame.hidden, true, "unseen video has only a time preview");
     assert.match(ui.host.querySelector("#pl-tip").textContent, /33:20/);
     scrub("pointermove", 598);
-    assert.equal(frame.hidden, true, "do not show a frame from after the preview time");
+    assert.equal(frame.hidden, false, "the nearest decoded picture can be just ahead of the pointer");
     scrub("pointermove", 609);
     assert.equal(frame.hidden, false);
     assert.deepEqual(writes, []);
@@ -913,6 +913,24 @@ test("a scrub paints only already decoded frames within one fixed sheet and comm
     assert.equal(atlases[0].width, 0, "the retired viewer's sheet has been erased");
     scrub("pointermove", 609);
     assert.equal(frame.hidden, true);
+  });
+});
+
+test("a stationary scrub picks up a new local frame immediately and keeps it during a pending seek", () => {
+  withScrubFrames(({ ui, frame, draws, sample, scrub, writes }) => {
+    scrub("pointermove", 562);
+    assert.ok(frame.hidden);
+    sample(565);
+    assert.equal(frame.hidden, false, "a sample in the next cell repaints without a second pointer event");
+    assert.equal(draws.length, 2);
+    ui.video.seeking = true;
+    scrub("pointermove", 535);
+    assert.equal(frame.hidden, false, "a saved picture remains valid at the 30 second boundary");
+    sample(538);
+    assert.equal(draws.length, 2, "never draw a new video frame until the seek settles");
+    scrub("pointermove", 534);
+    assert.ok(frame.hidden);
+    assert.deepEqual(writes, []);
   });
 });
 

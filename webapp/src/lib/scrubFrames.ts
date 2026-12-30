@@ -15,6 +15,7 @@ const grids = {
 };
 const COLS = 8, WIDTH = 160, HEIGHT = 90;
 const SLOW_CAPTURE_MS = 12, MAX_CAPTURE_MS = 96;
+const NEAREST_SECONDS = 30;
 type PreviewOptions = Partial<PreviewSettings> & {
   viewer?: { key: string; current: () => boolean };
   allow?: (start: number, end: number, hosted: boolean) => boolean;
@@ -135,14 +136,33 @@ export function scrubFrames(video: HTMLVideoElement, frame: HTMLCanvasElement, s
   }
   const sameDuration = () => originalDuration !== undefined &&
     (originalDuration === video.duration || matchesPreviewDuration(originalDuration, video.duration));
+  const allowedSample = (sample: number, target: number) => sample < video.duration &&
+    allow(Math.min(sample, target), Math.max(sample, target) + 0.001, false);
+  // The grid limits capture, not lookup. A scrub can fall just across a cell
+  // boundary or just before the first picture we saw after an earlier seek.
+  function nearest(time: number) {
+    let prior: number | undefined, next: number | undefined;
+    for (const [cell, sample] of times) {
+      if (Math.abs(sample - time) > NEAREST_SECONDS) continue;
+      if (sample <= time) {
+        if (prior === undefined || sample > times.get(prior)!) prior = cell;
+      } else if (next === undefined || sample < times.get(next)!) next = cell;
+    }
+    if (next !== undefined && prior !== undefined && times.get(next)! - time < time - times.get(prior)!) {
+      [prior, next] = [next, prior];
+    }
+    for (const cell of [prior, next]) {
+      if (cell !== undefined && allowedSample(times.get(cell)!, time)) return cell;
+    }
+  }
   // Chapters can change in place without a track event or pointer movement.
   // Recheck the displayed interval without repainting or starting a read.
   function validateShown() {
     if (active === undefined) return true;
     if (!local() || !source.current()) { clear(); return false; }
     const sample = displayed === undefined ? undefined : times.get(displayed);
-    if (video.seeking || active >= video.duration || (showingHosted && !hosted?.tile(active)) ||
-        (displayed !== undefined && (sample === undefined || !allow(sample, active + 0.001, false)))) {
+    if (active >= video.duration || (showingHosted && !hosted?.tile(active)) ||
+        (displayed !== undefined && (sample === undefined || !allowedSample(sample, active)))) {
       hide();
       return false;
     }
@@ -190,6 +210,9 @@ export function scrubFrames(video: HTMLVideoElement, frame: HTMLCanvasElement, s
       spent += cost;
       if (!Number.isFinite(spent) || cost < 0 || cost >= SLOW_CAPTURE_MS) spent = MAX_CAPTURE_MS;
       times.set(cell, time);
+      if (active !== undefined && timer === undefined && !showingHosted && Math.abs(active - time) <= NEAREST_SECONDS) {
+        paint(active);
+      }
     } catch { retire(); }
   }
   function request(time: number) {
@@ -199,7 +222,7 @@ export function scrubFrames(video: HTMLVideoElement, frame: HTMLCanvasElement, s
     queueMicrotask(() => {
       if (token !== revision || (attempted && !reopen) || !source.preview) return;
       try {
-        const current = () => matchesPreviewDuration(duration, video.duration) && !video.seeking && local() && source.current();
+        const current = () => matchesPreviewDuration(duration, video.duration) && local() && source.current();
         if (!current() || !allow(time, time + 0.001, true)) return;
         reopen = false;
         hosted = hostedFrames(source.preview, duration, current,
@@ -212,13 +235,13 @@ export function scrubFrames(video: HTMLVideoElement, frame: HTMLCanvasElement, s
   function paint(time: number) {
     try {
       if (!local() || !source.current()) return clear();
-      if (video.seeking || !allow(time, time + 0.001, false)) return hide();
+      if (!allow(time, time + 0.001, false)) return hide();
       restore();
       if (originalDuration !== undefined && !sameDuration()) return clear();
       originalDuration ??= video.duration;
       if (source.preview && allow(time, time + 0.001, true)) {
         try {
-          if (!attempted || reopen) request(time);
+          if (!video.seeking && (!attempted || reopen)) request(time);
           const tile = hosted?.tile(time);
           if (tile) {
             if (showingHosted?.x === tile.x && showingHosted.y === tile.y) return;
@@ -235,10 +258,8 @@ export function scrubFrames(video: HTMLVideoElement, frame: HTMLCanvasElement, s
         } catch { hosted?.dispose(); conceal(); }
       }
       if (!sheet) return conceal();
-      const cell = Math.floor(time / interval());
-      const sample = times.get(cell);
-      // Never borrow a future picture or cross a protected range.
-      if (sample === undefined || sample > time || time - sample > 30 || !allow(sample, time + 0.001, false)) return conceal();
+      const cell = nearest(time);
+      if (cell === undefined) return conceal();
       if (displayed === cell) return;
       frame.width = WIDTH;
       frame.height = HEIGHT;
@@ -251,8 +272,8 @@ export function scrubFrames(video: HTMLVideoElement, frame: HTMLCanvasElement, s
     } catch { retire(); }
   }
   function show(time: number) {
-    if (blocked || (!sheet && !source.preview)) return;
-    if (!Number.isFinite(time) || time < 0 || time >= video.duration || video.seeking) return hide();
+    if (blocked || (!captureLocal && !source.preview)) return;
+    if (!Number.isFinite(time) || time < 0 || time >= video.duration) return hide();
     if (time !== active) {
       cancel(true);
       active = time;

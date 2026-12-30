@@ -438,7 +438,8 @@ test("a permitted network request ignores cost hints while cached images need no
   try {
     f.sample();
     f.frames.show(12);
-    await until(() => !f.canvas.hidden);
+    assert.equal(f.canvas.hidden, false, "the local picture appears before the server answers");
+    await until(() => f.draws.at(-1)?.[0] === f.bitmap);
     assert.equal(f.calls.length, 2);
     navigator.onLine = false;
     connection.type = "none";
@@ -621,6 +622,34 @@ test("same-tab local previews survive normal exit and natural end, without a new
     drift.frames.dispose();
     window.dispatchEvent(new Event("pagehide"));
   }
+});
+
+test("a saved sparse sheet fills both sides of a gap without crossing a hidden scene or reading the network", () => {
+  const first = fixture({ allow: false, duration: 120 });
+  first.sample();
+  first.video.currentTime = 25;
+  first.sample();
+  first.frames.dispose();
+  let hidden = false;
+  const again = fixture({ allow: false, duration: 122, options: {
+    allow: (start, end) => !hidden || end <= 22 || start >= 23,
+  } });
+  try {
+    again.video.seeking = true;
+    again.frames.show(14);
+    assert.equal(again.canvas.hidden, false);
+    assert.equal(again.draws.at(-1)[1], 0, "a tie favours the earlier frame");
+    again.frames.show(18);
+    assert.equal(again.draws.at(-1)[1], 320, "the nearest frame is ahead");
+    hidden = true;
+    again.sample();
+    assert.equal(again.canvas.hidden, true, "an edited scene revokes the forward interval");
+    again.frames.show(18);
+    assert.equal(again.draws.at(-1)[1], 0, "the nearest allowed frame is behind");
+    again.frames.show(56);
+    assert.ok(again.canvas.hidden);
+    assert.deepEqual(again.calls, []);
+  } finally { again.frames.dispose(); }
 });
 
 test("a small duration correction in place keeps previews but does not move the original duration", async () => {
