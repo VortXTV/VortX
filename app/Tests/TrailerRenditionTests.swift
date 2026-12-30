@@ -3,6 +3,100 @@ import Foundation
 
 enum TMDBClient { static let preferredTrailerLanguages = ["en"] }
 
+enum DiagnosticsLog {
+    static func log(_ category: String, _ message: String) {
+        precondition(category == "trailer")
+        Wire.shared.logged(message)
+    }
+}
+
+/// The player endpoint and the media host. Every request this process makes ends here, never on a network.
+final class Wire: @unchecked Sendable {
+    struct Answer {
+        var seconds: Int? = 174
+        var height = 1080, limited = false, hls = false, urls = true
+        /// Languages of the audio tracks. One track has no language tag, as on an ordinary clip.
+        var dubs = [String]()
+        /// The status at the end of a leg. nil never answers. 302 leads to another clip that answers 200,
+        /// and 307 to the same track on another host.
+        var end: Int? = 200
+    }
+    static let shared = Wire()
+    private let lock = NSLock()
+    private var answer: (@Sendable (String, Int) -> Answer?) = { _, _ in nil }
+    private var asked: [(client: String, at: Date)] = []
+    private var ends: [URLRequest] = []
+    private var lines: [String] = []
+
+    /// `answer` gets the client and how often it has been asked. nil refuses the call.
+    func script(_ answer: @escaping @Sendable (String, Int) -> Answer?) {
+        lock.withLock { self.answer = answer; asked = []; ends = []; lines = [] }
+    }
+    var clients: [String] { lock.withLock { asked.map(\.client) } }
+    var times: [Date] { lock.withLock { asked.map(\.at) } }
+    var tails: [URLRequest] { lock.withLock { ends } }
+    var log: [String] { lock.withLock { lines } }
+    func logged(_ line: String) { lock.withLock { lines.append(line) } }
+
+    func respond(to request: URLRequest) -> (status: Int, body: Data, location: URL?)? {
+        let url = request.url!
+        if url.path == "/youtubei/v1/player" {
+            let agent = request.value(forHTTPHeaderField: "User-Agent") ?? ""
+            let client = agent.contains("ios.youtube") ? "IOS" : agent.contains("android.youtube") ? "ANDROID" : "TV"
+            let (answer, turn) = lock.withLock {
+                asked.append((client, Date()))
+                return (self.answer, asked.filter { $0.client == client }.count)
+            }
+            guard let offer = answer(client, turn) else { return (403, Data(), nil) }
+            return (200, Self.body(offer, issue: "\(client)\(turn)"), nil)
+        }
+        precondition(url.path == "/videoplayback", "only the player call and a leg's end are ever read")
+        lock.withLock { ends.append(request) }
+        let status = URLComponents(url: url, resolvingAgainstBaseURL: false)!.queryItems!.first { $0.name == "end" }!.value!
+        guard let code = Int(status) else { return nil }
+        guard code == 302 || code == 307 else { return (code, Data(count: 8), nil) }
+        let landed = url.absoluteString.replacingOccurrences(of: "end=\(code)", with: "end=200")
+        return (code, Data(), URL(string: code == 302 ? landed.replacingOccurrences(of: "?id=", with: "?id=another")
+                                                      : landed.replacingOccurrences(of: "//m.", with: "//mirror.")))
+    }
+
+    private static func body(_ offer: Answer, issue: String) -> Data {
+        let base = "https://m.googlevideo.com/videoplayback?id=\(issue)&lmt=5" + (offer.seconds.map { "&dur=\($0).007" } ?? "")
+            + "&end=\(offer.limited ? "403" : offer.end.map(String.init) ?? "never")"
+        func track(_ itag: Int, _ size: Int, _ mime: String, height: Int? = nil, dub: String? = nil) -> [String: Any] {
+            var fields: [String: Any] = ["itag": itag, "mimeType": mime]
+            fields["height"] = height
+            if let dub { fields["audioTrack"] = ["id": dub + ".1"] }
+            if offer.urls { fields["url"] = base + "&itag=\(itag)&clen=\(size)" + (dub.map { "&xtags=\($0)" } ?? "") }
+            return fields
+        }
+        var tracks = [track(137, 35823579, "video/mp4; codecs=\"avc1.64\"", height: offer.height),
+                      track(248, 20000000, "video/webm; codecs=\"vp9\"", height: 1080)]
+        if offer.dubs.isEmpty { tracks.append(track(140, 2817735, "audio/mp4; codecs=\"mp4a\"")) }
+        for dub in offer.dubs { tracks.append(track(140, 2817735, "audio/mp4; codecs=\"mp4a\"", dub: dub)) }
+        var streaming: [String: Any] = ["adaptiveFormats": tracks]
+        if offer.hls { streaming["hlsManifestUrl"] = "https://manifest.googlevideo.com/api/manifest/hls_variant/\(issue)/x.m3u8" }
+        return try! JSONSerialization.data(withJSONObject: ["playabilityStatus": ["status": "OK"], "streamingData": streaming])
+    }
+}
+
+final class WireProtocol: URLProtocol, @unchecked Sendable {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+    override func startLoading() {
+        guard let reply = Wire.shared.respond(to: request) else { return }
+        let response = HTTPURLResponse(url: request.url!, statusCode: reply.status, httpVersion: nil,
+                                       headerFields: ["Content-Type": "application/octet-stream"])!
+        if let location = reply.location {
+            client?.urlProtocol(self, wasRedirectedTo: URLRequest(url: location), redirectResponse: response)
+        }
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: reply.body)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+}
+
 extension YouTubeDirectResolver {
     static func testCache() {
         let store = ResolveCache()
@@ -76,13 +170,195 @@ extension YouTubeDirectResolver {
             let result = try select(rejected, splitPair: false)
             precondition(result == nil)
         }
+        // A small combined file must not hide the taller split pair beside it.
+        func combinedPick(_ itag: Int, _ height: Int, beside split: Int?) throws -> Resolved? {
+            var source: [String: Any] = ["formats": [["itag": itag, "height": height, "url": combined]]]
+            if let split {
+                source["adaptiveFormats"] = [["url": self.split, "height": split, "mimeType": "video/mp4; codecs=avc1"],
+                                             ["url": voice, "mimeType": "audio/mp4"]]
+            }
+            let data = try JSONSerialization.data(withJSONObject: source)
+            return delivery(from: try JSONDecoder().decode(PlayerResponse.StreamingData.self, from: data), maxHeight: 1080,
+                            wantMuxedOnly: false, preferredLanguages: ["en"], userAgent: "test-client")
+        }
+        let taller = try combinedPick(18, 360, beside: 1080)
+        precondition(taller?.height == 1080 && taller?.audioURL?.absoluteString == voice)
+        let equal = try combinedPick(18, 360, beside: 360), alone = try combinedPick(18, 360, beside: nil)
+        precondition(equal?.isMuxed == true && alone?.isMuxed == true)
+        let steady = try combinedPick(22, 720, beside: 1080)
+        precondition(steady?.isMuxed == true, "one HD file with its own sound stays first")
         print("Trailer master, combined and split tracks, language selection and bound fallback passed")
+    }
+
+    private static let split = "https://m.googlevideo.com/split"
+    private static func key(_ id: String, _ languages: String = "en") -> String { "\(id)|1080|0|\(languages)" }
+    private static func isKept(_ id: String, after seconds: Double) -> Bool {
+        cache.get(key(id), now: Date().addingTimeInterval(seconds)) != nil
+    }
+
+    /// The trailer starts on the first usable answer. How long that answer is kept depends on what is known of its end.
+    static func testFirstAnswer() async {
+        let wire = Wire.shared
+        wire.script { client, _ in client == "IOS" ? .init(limited: true) : nil }
+        let first = await resolve(videoID: "long-clip")
+        precondition(first?.videoURL.absoluteString.contains("id=IOS1") == true && first?.height == 1080)
+        precondition(wire.clients == ["IOS"] && wire.tails.isEmpty, "nothing may stand between the answer and the first frame")
+        // Focus can return to a title many times. It must not ask the provider each time.
+        let again = await resolve(videoID: "long-clip")
+        precondition(again?.videoURL == first?.videoURL && wire.clients == ["IOS"])
+        precondition(isKept("long-clip", after: 60) && !isKept("long-clip", after: 900), "an unproven pair is not kept for hours")
+
+        for (id, answer) in [("short-clip", Wire.Answer(seconds: 50)), ("segmented", Wire.Answer(hls: true))] {
+            wire.script { _, _ in answer }
+            _ = await resolve(videoID: id)
+            precondition(isKept(id, after: 7000) && !isKept(id, after: 7300))
+        }
+        wire.script { _, _ in .init(seconds: nil) }
+        _ = await resolve(videoID: "no-length")
+        precondition(!isKept("no-length", after: 900))
+        print("Trailer first answer, repeated focus and unproven lifetime passed")
+    }
+
+    static func testLog() async {
+        let wire = Wire.shared
+        wire.script { client, _ in client == "TV" ? nil : .init(height: 480, urls: client != "IOS") }
+        _ = await resolve(videoID: "logged-clip")
+        _ = await resolve(videoID: "logged-clip")
+        let lines = wire.log
+        let shape = "transport=pair height=480 codec=avc1 avc1=480 vp9=1080 av1=0 tail=unproven ms="
+        precondition(lines.count == 3 && lines[0] == "resolve client=IOS result=no-url")
+        precondition(lines[1].hasPrefix("resolve client=ANDROID hls=no cache=miss " + shape))
+        precondition(lines[2].hasPrefix("resolve client=ANDROID hls=no cache=hit " + shape))
+        wire.script { client, _ in client == "IOS" ? .init(hls: true) : nil }
+        let master = await resolve(videoID: "logged-master")
+        _ = await resolve(videoID: "logged-master", preferredAudioLanguages: ["fr"])
+        precondition(wire.log[0].hasPrefix("resolve client=IOS hls=yes cache=miss transport=hls height=auto codec=auto avc1=1080"))
+        wire.script { _, _ in nil }
+        _ = await resolve(videoID: "logged-miss")
+        precondition(wire.log.prefix(3) == ["resolve client=IOS result=no-answer", "resolve client=ANDROID result=no-answer",
+                                            "resolve client=TVHTML5_SIMPLY_EMBEDDED_PLAYER result=no-answer"])
+        for line in lines + wire.log {
+            for secret in ["logged", "http", "googlevideo", "id=", "clen", master!.videoURL.lastPathComponent] {
+                precondition(!line.contains(secret), line)
+            }
+        }
+        print("Trailer log lines without titles, ids or addresses passed")
+    }
+
+    /// Only the player asks for this, once, while a trailer the viewer started is already running.
+    static func testReplacement() async {
+        let wire = Wire.shared
+        func started(_ id: String, _ languages: [String] = ["en"]) async -> Resolved {
+            await resolve(videoID: id, preferredAudioLanguages: languages)!
+        }
+
+        // Whole to its last byte: nothing to swap, and now it may be kept.
+        wire.script { _, _ in .init() }
+        let whole = await started("whole")
+        var swap = await replacement(for: whole.videoURL)
+        precondition(swap == nil && wire.clients == ["IOS"] && isKept("whole", after: 7000))
+        precondition(Set(wire.tails.map { $0.url!.query!.components(separatedBy: "&range=").last! }) ==
+                     ["35822555-35823578", "2816711-2817734"], "one small read at the end of each leg")
+        precondition(wire.tails.allSatisfy { $0.value(forHTTPHeaderField: "User-Agent") == googlevideoUserAgent
+            && $0.value(forHTTPHeaderField: "Range") == nil })
+        precondition(wire.log.last?.hasPrefix("replacement tail=proven answers=0 found=no ms=") == true)
+        swap = await replacement(for: whole.videoURL)
+        precondition(swap == nil && wire.tails.count == 2, "a proven pair is not read again")
+
+        // A silent host, a server error or another clip proves nothing. Play on and ask for nothing.
+        for (id, end) in [("silent", nil), ("broken", 503), ("moved", 302)] as [(String, Int?)] {
+            wire.script { _, _ in .init(end: end) }
+            let unknown = await started(id)
+            swap = await replacement(for: unknown.videoURL)
+            precondition(swap == nil && wire.clients == ["IOS"] && !isKept(id, after: 900), id)
+            precondition(wire.log.last?.hasPrefix("replacement tail=unknown answers=0 found=no") == true)
+        }
+
+        wire.script { _, _ in .init(end: 307) }
+        let mirrored = await started("mirrored")
+        swap = await replacement(for: mirrored.videoURL)
+        precondition(swap == nil && isKept("mirrored", after: 7000), "another host may answer for the same track")
+
+        // Limited: ask the same client again, about once a second, until one answer reads to its end.
+        wire.script { client, turn in client == "IOS" ? .init(limited: turn < 4) : .init() }
+        let limited = await started("limited")
+        swap = await replacement(for: limited.videoURL)
+        precondition(swap?.videoURL.absoluteString.contains("id=IOS4") == true)
+        precondition(swap?.audioURL?.absoluteString.contains("id=IOS4") == true, "both legs come from one answer")
+        precondition(wire.clients == ["IOS", "IOS", "IOS", "IOS"])
+        let gaps = zip(wire.times.dropFirst(), wire.times.dropFirst(2)).map { $1.timeIntervalSince($0) }
+        precondition(gaps.count == 2 && gaps.allSatisfy { $0 > 0.9 })
+        precondition(wire.log.last?.hasPrefix("replacement tail=limited answers=3 found=yes ms=") == true)
+        let next = await started("limited")
+        precondition(next.videoURL == swap?.videoURL && isKept("limited", after: 7000), "the next press starts on the whole pair")
+
+        // Never more than six, and never a pair that stops at the same place.
+        wire.script { _, _ in .init(limited: true) }
+        let hopeless = await started("hopeless")
+        swap = await replacement(for: hopeless.videoURL)
+        precondition(swap == nil && wire.clients.count == 7 && !isKept("hopeless", after: 900))
+
+        // The dub the viewer chose is part of the clip.
+        wire.script { _, turn in .init(limited: turn == 1, hls: turn == 2, dubs: turn == 2 ? ["de", "es"] : ["de", "fr"]) }
+        let dubbed = await started("dubbed", ["fr"])
+        swap = await replacement(for: dubbed.videoURL)
+        precondition(swap?.videoURL.absoluteString.contains("id=IOS3") == true)
+        precondition(swap?.audioURL?.absoluteString.contains("xtags=fr") == true)
+
+        // A master cannot be told which dub to play. Keep the same track, even one the viewer did not ask for.
+        wire.script { _, turn in .init(limited: turn == 1, hls: turn > 1, dubs: ["de", "fr"]) }
+        let original = await started("original")
+        swap = await replacement(for: original.videoURL)
+        precondition(swap?.audioURL?.absoluteString.contains("id=IOS2") == true && swap?.isManifest == false)
+        precondition(field("xtags", in: swap?.audioURL) == field("xtags", in: original.audioURL))
+        wire.script { _, turn in .init(limited: turn == 1, hls: turn > 1) }
+        let plain = await started("plain")
+        swap = await replacement(for: plain.videoURL)
+        precondition(swap?.isManifest == true && swap?.audioURL == nil && wire.tails.count == 2)
+        _ = await started("plain")
+        precondition(wire.log.last?.contains("cache=hit transport=hls") == true && wire.log.last?.contains("tail=skipped") == true)
+
+        // After a real failure the end need not be read first.
+        wire.script { _, turn in .init(limited: turn == 1) }
+        let failed = await started("failed")
+        playbackFailed(video: failed.videoURL, audio: failed.audioURL)
+        swap = await replacement(for: failed.videoURL)
+        precondition(swap?.videoURL.absoluteString.contains("id=IOS2") == true && wire.tails.count == 2)
+        precondition(wire.log.last?.hasPrefix("replacement tail=failed answers=1 found=yes") == true)
+
+        // Leaving the player ends it.
+        wire.script { _, _ in .init(limited: true) }
+        let left = await started("left")
+        let pending = Task { await replacement(for: left.videoURL)?.videoURL }
+        try? await Task.sleep(for: .milliseconds(300))
+        pending.cancel()
+        let late = await pending.value
+        let calls = wire.clients.count
+        try? await Task.sleep(for: .milliseconds(1300))
+        precondition(late == nil && calls <= 2 && wire.clients.count == calls)
+
+        wire.script { _, _ in .init() }
+        swap = await replacement(for: URL(string: "https://m.googlevideo.com/videoplayback?id=unknown&dur=99&clen=9")!)
+        precondition(swap == nil && wire.clients.isEmpty && wire.tails.isEmpty, "only an address issued here")
+        print("Trailer replacement, end reads, pacing, dub, failure and cancellation passed")
+    }
+
+    static func testEarlyEnd() {
+        let clip = URL(string: "https://m.googlevideo.com/videoplayback?id=a&dur=174.007")!
+        precondition(endedEarly(clip, at: 61) && !endedEarly(clip, at: 171) && !endedEarly(clip, at: 174))
+        precondition(!endedEarly(URL(string: "https://m.googlevideo.com/x.m3u8")!, at: 3), "an unknown length proves nothing")
+        print("Trailer early end passed")
     }
 }
 
 @main enum TrailerRenditionTests {
-    static func main() throws {
-        try YouTubeDirectResolver.testDelivery()
+    static func main() async throws {
+        precondition(URLProtocol.registerClass(WireProtocol.self))
         YouTubeDirectResolver.testCache()
+        YouTubeDirectResolver.testEarlyEnd()
+        await YouTubeDirectResolver.testFirstAnswer()
+        await YouTubeDirectResolver.testLog()
+        await YouTubeDirectResolver.testReplacement()
+        try YouTubeDirectResolver.testDelivery()
     }
 }
