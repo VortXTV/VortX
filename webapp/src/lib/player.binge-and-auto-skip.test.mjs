@@ -1948,7 +1948,15 @@ test("a button press and an early EOF both ask for the current chapter boundary"
 
 const warmURL = "https://media.test/second.mp4";
 const secondItem = { id: "tt0001", type: "series", name: "Show", resumeId: "two" };
-const warmed = () => createdVideos.find(v => v.src === warmURL);
+const warmed = () => createdVideos.findLast(v => !v.isConnected && v.preload === "auto");
+function preloadTest(name, run) {
+  test(name, async t => {
+    t.mock.method(globalThis, "fetch", async () => new Response(new Uint8Array([1, 2]), {
+      status: 206, headers: { "Content-Range": "bytes 0-1/1000000", "Content-Length": "2" },
+    }));
+    return run();
+  });
+}
 const waitOffer = () => new Promise(resolve => setImmediate(resolve));
 async function warmPlay(offer, onNextEpisode = () => {}) {
   createdVideos.length = 0;
@@ -1968,7 +1976,7 @@ function clockTick(v, position) {
 }
 
 for (const signal of ["resize", "timeupdate"]) {
-  test("a late " + signal + " arms the next video after the first playing callback has no dimensions", async () => {
+  preloadTest("a late " + signal + " arms the next video after the first playing callback has no dimensions", async () => {
     const row = {};
     createdVideos.length = 0;
     const measured = [];
@@ -2007,7 +2015,7 @@ for (const signal of ["resize", "timeupdate"]) {
 }
 
 for (const interruption of ["offline", "waiting"]) {
-  test("the prepared episode can recover once after a brief " + interruption + " during credits", async () => {
+  preloadTest("the prepared episode can recover once after a brief " + interruption + " during credits", async () => {
     let reads = 0;
     const v = await warmPlay(async () => {
       if (++reads === 1) return null;
@@ -2037,7 +2045,7 @@ for (const interruption of ["offline", "waiting"]) {
   });
 }
 
-test("the detached video can be renewed once after a long pause, even inside the credits", async () => {
+preloadTest("the detached video can be renewed once after a long pause, even inside the credits", async () => {
   let reads = 0;
   const row = {};
   const v = await warmPlay(async () => {
@@ -2068,7 +2076,7 @@ test("the detached video can be renewed once after a long pause, even inside the
   assert.equal(reads, 3, "one renewal, not a loop");
 });
 
-test("the player opens one silent detached video and adopts that element without another src assignment", async () => {
+preloadTest("the player reads one opening and assigns the seekable media URL only on adoption", async () => {
   const row = {};
   let asks = 0;
   const v = await warmPlay(async () => {
@@ -2098,7 +2106,7 @@ test("the player opens one silent detached video and adopts that element without
   assert.equal(warm.plays, 0);
   assert.ok(!warm.isConnected && !warm.autoplay);
   assert.equal(warm.paused, true);
-  assert.equal(warm.srcAssignments, 1);
+  assert.equal(warm.srcAssignments, 0);
   warm.dispatchEvent(new FakeEvent("loadedmetadata"));
   warm.dispatchEvent(new FakeEvent("timeupdate"));
   clockTick(v, 1410);
@@ -2112,7 +2120,7 @@ test("the player opens one silent detached video and adopts that element without
 });
 
 for (const first of ["end", "Next"]) {
-  test(first + " followed by the other action adopts the prepared episode once", async () => {
+  preloadTest(first + " followed by the other action adopts the prepared episode once", async () => {
     const row = {};
     let requests = 0, advances = 0;
     const old = await warmPlay(async () => {
@@ -2146,7 +2154,7 @@ for (const first of ["end", "Next"]) {
   });
 }
 
-test("a retired or mismatched media request is torn down even if the URL is identical", async () => {
+preloadTest("a retired or mismatched media request is torn down even if the URL is identical", async () => {
   for (const reason of ["account", "row", "episode", "revoked", "error", "encrypted", "rewind", "closed", "late"]) {
     const row = {};
     let valid = true;
@@ -2178,7 +2186,7 @@ test("a retired or mismatched media request is torn down even if the URL is iden
   }
 });
 
-test("retiring a prepared source unloads the paused element before any further play", async () => {
+preloadTest("retiring a prepared source unloads the paused element before any further play", async () => {
   for (const event of ["vortx:addons-changed", "vortx:profile-changed", "vortx:account-sync-changed", "storage", "tick"]) {
     let valid = true;
     const v = await warmPlay(async () => ({

@@ -23,7 +23,7 @@ const mocks = {
     export const cwPosition=()=>f.resume; export const completedMovieIds=()=>null; export const completedEpisodeIds=()=>new Set(); export const cwProgressForEpisodes=ids=>ids.map(()=>0);export const cwResumeId=()=>null;
     export const inLibrary=()=>false;export const toggleLibrary=()=>{};export const hasNativeAccountProjection=()=>false;
     export const canEditAccountWatchlist=()=>false;export const inAccountWatchlist=()=>false;export const setAccountWatchlist=()=>false;`,
-  "../lib/settings": `export const getSettings=()=>({useAddonOrder:true,onlineSkipSuggestions:f.skipAllowed===true,hideWords:"",requireWords:"",safetyFilter:"off",audioLang:"en",preferredQuality:0});
+  "../lib/settings": `export const getSettings=()=>({useAddonOrder:true,onlineSkipSuggestions:f.skipAllowed===true,hideWords:"",requireWords:"",safetyFilter:"off",audioLang:"en",preferredQuality:0,...f.episodeSettings});
     export const updateSettings=()=>{};`,
   "../lib/trailer": `export const resolveBackendTrailer=async()=>null;export const userTrailerLang=()=>"en";`,
   "../lib/skip": `export const fetchSkipSegments=async()=>[];`,
@@ -93,7 +93,7 @@ async function open(hash="#/watch/series/tt9?s=1&e=1") {
 async function setup(hash, legacy = false) {
   const f=fixture;
   Object.assign(f,{player:element(),detail:element(),profile:{id:"A",nativeBinding:"a"},account:1,token:0,
-    metadata:null,providers:[],backup:null,movieEnds:0,creates:[],commands:[],urls:[],starts:[],addresses:[],requests:[],web:[],recorded:[],resume:75,rows:async()=>rows(),
+    metadata:null,providers:[],backup:null,episodeSettings:null,movieEnds:0,creates:[],commands:[],urls:[],starts:[],addresses:[],requests:[],web:[],recorded:[],resume:75,rows:async()=>rows(),
     progress:null,status:"playing",readStatus:null,delayed:null,failed:false,stopped:false,pause:null,manifest:null});
   f.player.id = "player";
   f.player.classList.add("hidden");
@@ -3585,3 +3585,82 @@ test("desktop Intro menu lets a new opening act before the old position check re
   await flush();
   assert.deepEqual(ui.seeks, [23]);
 });
+
+for (const mode of ["FA labelled", "FB no language", "My audio", "manual Next", "drawer jump", "same pack",
+  "earlier exact file", "wrong episode", "other group", "other provider", "no movement", "instant", "direct only",
+  "new trackers", "foreign", "quality drop", "server episode", "server quality", "server language", "server series",
+  "ambiguous file", "lost viewer", "retired session"]) {
+  test("only a witnessed peer episode can open the next verified peer file (" + mode + ")", async () => {
+    const f = await setup("#/detail/series/tt9");
+    const target = mode === "drawer jump" ? 3 : 2;
+    const fileName = n => "Title.S01E0" + n + ".2160p.WEB-DL." + (mode === "FA labelled" ? "English." : "") + "x264-Crew.mkv";
+    const peer = n => ({ name:"4K", infoHash:(n === 1 ? "c" : "d").repeat(40), fileIdx:0,
+      behaviorHints:{ filename:fileName(n), bingeGroup:"watched" } });
+    const first = peer(1), next = peer(target);
+    if (mode === "My audio") f.episodeSettings = { preferredAudioOnly:true };
+    if (mode === "same pack") { next.infoHash = first.infoHash; next.fileIdx = 1; }
+    if (mode === "earlier exact file") next.infoHash = first.infoHash;
+    if (mode === "other group") next.behaviorHints.bingeGroup = "unrelated";
+    if (mode === "new trackers") next.sources = ["tracker:https://new.invalid/announce"];
+    if (mode === "foreign") next.name += " Japanese";
+    if (mode === "quality drop") next.behaviorHints.filename = fileName(target).replace("2160p", "720p");
+    if (mode === "wrong episode") next.behaviorHints.filename = fileName(3);
+    if (mode === "instant") next.url = "https://media.invalid/" + fileName(target);
+    f.rows = async id => id.endsWith(":1") ? rows(first) :
+      [{ ...rows(next)[0], transportUrl:mode === "other provider" ? "b" : "a" }];
+    globalThis.fetch = async (url, init) => {
+      const initial = !f.creates.length;
+      f.creates.push(url);
+      const hash = initial ? first.infoHash : next.infoHash;
+      assert.equal(url, "http://127.0.0.1:49152/" + hash + "/create");
+      assert.equal(init.redirect, "error");
+      const title = n => {
+        let name = fileName(n);
+        if (n === target) {
+          if (mode === "server episode") name = fileName(3);
+          if (mode === "server quality") name = name.replace("2160p", "720p");
+          if (mode === "server language") name = name.replace("x264", "French.x264");
+          if (mode === "server series") name = name.replace("Title", "Another");
+          if (mode === "ambiguous file") name = "unidentified.mkv";
+        }
+        return { name, length:2345678901 };
+      };
+      const files = mode === "same pack" ? [title(1), title(target)] : [title(initial ? 1 : target)];
+      if (!initial && mode === "lost viewer") f.account++;
+      if (!initial && mode === "retired session") await native.closeNative();
+      const response = new Response(JSON.stringify({ infoHash:hash, files }));
+      Object.defineProperty(response, "url", { value:url });
+      return response;
+    };
+    await open();
+    await press();
+    assert.deepEqual(f.urls, ["http://127.0.0.1:49152/" + first.infoHash + "/0"]);
+    if (mode === "direct only") f.episodeSettings = { directLinksOnly:true };
+    if (mode !== "no movement") {
+      for (const positionMs of [85000, 90000, 99000]) f.progress({payload:{sessionId:"1", positionMs, durationMs:100000}});
+    }
+    await flush();
+    assert.equal(f.creates.length, 1, "a clock tick never starts a peer job");
+    if (mode === "drawer jump") {
+      f.player.querySelector("#pl-browse").click();
+      const episode = [...f.player.querySelectorAll(".pb-episode")].find(row => /S1 E3/.test(row.textContent));
+      episode.onclick(); // Reveal a spoiler-safe card first.
+      episode.onclick();
+    } else if (mode === "manual Next" || mode === "no movement" || mode === "retired session") {
+      f.player.onclick({target:f.player.querySelector('[data-native-action="next"]')});
+    } else {
+      f.readStatus = () => eof("1");
+      await pollStatus();
+    }
+    await flush(); await flush();
+    const allowed = ["FA labelled","FB no language","My audio","manual Next","drawer jump","same pack"].includes(mode);
+    const checked = allowed || mode.startsWith("server ") || ["ambiguous file", "lost viewer", "retired session"].includes(mode);
+    assert.equal(f.web.length, 0);
+    assert.equal(f.creates.length, checked ? 2 : 1, f.requests.join(", "));
+    assert.equal(f.urls.length, allowed ? 2 : 1);
+    if (allowed) {
+      assert.equal(f.urls[1], "http://127.0.0.1:49152/" + next.infoHash + "/" + next.fileIdx);
+      assert.equal(f.requests.filter(id => id === "tt9:1:" + target).length, 1);
+    }
+  });
+}
