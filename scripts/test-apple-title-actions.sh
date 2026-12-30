@@ -79,6 +79,7 @@ python3 - <<'PY'
 from pathlib import Path
 app = Path("app")
 menu = (app / "SourcesShared/PosterTrailerMenu.swift").read_text()
+assert ".trailerAutoplayCovered(session.pending != nil)" in menu, "a manual lookup must hold back the preview"
 for needle in ['Label("Play Trailer"', 'Button("Play Trailer", action: play)',
                'isTrailer: true', 'recordMeta: nil', 'presenter.requestGeneration',
                'presenter.request == nil', 'FullscreenPlaybackGate.shared', 'stillOwnsCurrentContext',
