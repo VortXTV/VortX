@@ -59,6 +59,36 @@ import Foundation
         precondition(!inventory.permitsCommit(owner: "unlabelled"))
         precondition(inventory.evaluate(owner: "unlabelled", languages: ["eng"], desired: "en", now: 104,
                                         requireKnownMatch: true, selectedLanguage: "eng") == .accepted)
+        // An exact successor from the viewer's release doesn't have to prove a missing
+        // language twice. It still needs a real audio track under the current load.
+        for desired in ["en", "und"] {
+            for tag in ["", "unknown", "und", "mul", "zxx"] {
+                let id = "installed-\(desired)-\(tag)"
+                precondition(inventory.evaluate(owner: id, languages: [], desired: desired, now: 1,
+                    requireKnownMatch: true, verifiedMember: true) == .waiting)
+                precondition(!inventory.permitsCommit(owner: id))
+                precondition(inventory.evaluate(owner: id, languages: [tag], desired: desired, now: 1.01,
+                    requireKnownMatch: true, selectedLanguage: tag, verifiedMember: true) == .accepted)
+                precondition(inventory.permitsCommit(owner: id))
+            }
+        }
+        precondition(inventory.evaluate(owner: "unknown-to-known", languages: ["eng", "fre"], desired: "und",
+            now: 3, requireKnownMatch: true, selectedLanguage: "fre", verifiedMember: true) == .accepted)
+        precondition(inventory.evaluate(owner: "mixed", languages: ["jpn", "und"], desired: "en",
+            now: 3, requireKnownMatch: true, selectedLanguage: "und", verifiedMember: true) == .accepted)
+        precondition(inventory.evaluate(owner: "stay-specific", languages: ["eng", "und"], desired: "en",
+            now: 3, requireKnownMatch: true, selectedLanguage: "und", verifiedMember: true) == .waiting)
+        precondition(inventory.evaluate(owner: "stay-specific", languages: ["eng", "und"], desired: "en",
+            now: 3.1, requireKnownMatch: true, selectedLanguage: "eng", verifiedMember: true) == .accepted)
+        precondition(inventory.evaluate(owner: "no-sound", languages: [], desired: "und", now: 3,
+            requireKnownMatch: true, verifiedMember: true) == .waiting)
+        precondition(inventory.evaluate(owner: "no-sound", languages: [], desired: "und", now: 6.1,
+            requireKnownMatch: true, verifiedMember: true) == .unavailable)
+        precondition(inventory.evaluate(owner: "other", languages: ["fre"], desired: "en", now: 4,
+            requireKnownMatch: true, selectedLanguage: "fre", verifiedMember: true) == .mismatch)
+        precondition(inventory.evaluate(owner: "unknown-unrelated", languages: ["und"], desired: "und", now: 3,
+            requireKnownMatch: true, selectedLanguage: "und") == .waiting)
+        precondition(!inventory.permitsCommit(owner: "stay-specific"))
         // A valid track list is not confirmation of the playing track. A delayed/no-op
         // engine switch must never admit the wrong dub or dispatch the same request twice.
         precondition(inventory.evaluate(owner: "dual", languages: ["spa", "eng"], desired: "en", now: 104,
@@ -394,6 +424,10 @@ import Foundation
             let admission = source.components(separatedBy: "private func admitIncomingEpisodeAudio").last!
                 .components(separatedBy: "private func").first!
             precondition(admission.contains("guard !pending.terminal else { return false }"))
+            precondition(admission.contains("let release = sourceOwner.watchedRelease(choice)") &&
+                         admission.contains("verifiedMember:") &&
+                         !source.contains("currentPickWasExplicit || incomingEpisodeChoice?.audioLanguage == nil"),
+                         "only the loaded episode can confirm audio, even when the previous file had no language")
             precondition(admission.contains("coordinator.player?.invalidateLoadToken()"),
                          "rejected file's queued frames must not terminate or commit its replacement")
             precondition(source.contains("rememberSeriesAudio(track.lang, explicit: true)"))

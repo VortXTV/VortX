@@ -200,6 +200,15 @@ import Foundation
         check(recover(live).isEmpty && live.directNext?.ranked.isEmpty == true, "a resolver cannot enter the media retry list")
         check(admits(live, fresh), "a verified current reply authorizes a one-load resolution address")
         check(!admits(live, fresh), "one live grant cannot be spent twice")
+        check(live.confirmsIssuedResolution(fresh, url: fresh.playableURL!, meta: meta),
+              "the exact decoder mount can prove its unlabelled member")
+        let sibling = opaque("?token=2")
+        let origin = PlaybackMeta(libraryId: meta.libraryId, videoId: "first", type: "series", name: meta.name,
+                                  poster: nil, season: 1, episode: 1)
+        check(!live.confirmsIssuedResolution(sibling, url: sibling.playableURL!, meta: meta)
+              && !live.confirmsIssuedResolution(fresh, url: sibling.playableURL!, meta: meta)
+              && !live.confirmsIssuedResolution(fresh, url: fresh.playableURL!, meta: origin),
+              "a fresh grant cannot confirm a sibling, a different URL or the previous episode")
         check(live.audioRetry(after: fresh, url: fresh.playableURL, choice: choice) == nil,
               "a fresh resolver cannot be retained for retry")
         let dated = opaque("?token=1&exp=4102444800")
@@ -375,7 +384,9 @@ import Foundation
         var prefs = StubPrefs()
         prefs.preferredAudioOnly = true
         SourcePreferences.$stub.withValue(prefs) {
-            check(recover(receipt([same])).isEmpty, "strict audio preference keeps the fallback closed")
+            check(recover(receipt([same])) == [same], "My audio retains an unlabelled multi-language member of the watched release")
+            check(recover(receipt([row("2160p.WEB-DL.French", release: "watched")])).isEmpty,
+                  "a positively different language still conflicts with the selected track")
         }
         let pin = SourcePin(installation: PlaybackInstallation.pinToken(for: base, profile: profile),
                             addon: addon, quality: "4K", flavor: "", bingeGroup: "watched")
@@ -523,7 +534,7 @@ extension EpisodeContinuationTests {
                 url: untagged.playableURL!, base: base, meta: meta, choice: choice),
                 "cold proof and its issue-time check permit the exact same release")
         }
-        for (total, pending) in [(105, 8), (101, 6), (92, 6)] {
+        for (total, pending) in [(105, 8), (101, 6), (92, 6), (91, 6)] {
             let background = (0..<(total - pending)).map { row("2160p.WEB-DL.Alt\($0)", release: "other\($0)") }
             for tag in ["", "MULTi."] {
                 let members = (0..<pending).map { row("2160p.WEB-DL.\(tag)V\($0)") }
@@ -618,10 +629,10 @@ extension EpisodeContinuationTests {
         filtered.preferredAudioOnly = true
         SourcePreferences.$stub.withValue(filtered) {
             check(actualProof?.permitsUnlabelledAudio(untagged, url: untagged.playableURL!,
-                  base: base, season: 1, episode: 2) == false, "the selected language filter also applies at issue")
-            check(offered(only, unknown, prepared: true).isEmpty &&
-                  only.recoverDirectNext(video, choice: unknown, rank: { rank($0, unknown) }) == nil,
-                  "an explicit language-only choice is still enforced")
+                  base: base, season: 1, episode: 2) == true, "My audio accepts the unlabelled decoder member")
+            check(offered(only, unknown, prepared: true) == [untagged] &&
+                  only.recoverDirectNext(video, choice: unknown, rank: { rank($0, unknown) })?.candidates == [untagged],
+                  "My audio keeps the witnessed member through preparation and cold recovery")
         }
     }
 }

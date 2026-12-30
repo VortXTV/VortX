@@ -407,7 +407,8 @@ struct BingeAudioInventoryAdmission<Owner: Equatable> {
     }
 
     mutating func evaluate(owner: Owner, languages: [String], desired: String, now: TimeInterval,
-                           requireKnownMatch: Bool = false, selectedLanguage: String? = nil) -> Decision {
+                           requireKnownMatch: Bool = false, selectedLanguage: String? = nil,
+                           verifiedMember: Bool = false) -> Decision {
         if self.owner != owner {
             self.owner = owner
             startedAt = now
@@ -416,11 +417,18 @@ struct BingeAudioInventoryAdmission<Owner: Equatable> {
         // For a provisional file, a language in the inventory or a dispatched
         // selection command is insufficient. Wait for the decoder to select it.
         let wanted = BingeAudioContinuityPolicy.canonical(desired)
-        if BingeAudioContinuityPolicy.inventoryLacksDesired(languages, desired: desired) {
+        let available = languages.compactMap { BingeAudioContinuityPolicy.canonical($0) }
+        let hasDesired = wanted.map(available.contains) ?? false
+        // A real track without a tag is playable on a proven member. When the
+        // desired track exists, continue waiting for that exact switch instead.
+        let unknown = verifiedMember && !languages.isEmpty && (wanted == nil ||
+            (!hasDesired && available.count < languages.count))
+        if unknown {
+            decision = .accepted
+        } else if BingeAudioContinuityPolicy.inventoryLacksDesired(languages, desired: desired) {
             decision = .mismatch
-        } else if languages.isEmpty || (requireKnownMatch && (wanted == nil ||
-            BingeAudioContinuityPolicy.canonical(selectedLanguage) != wanted ||
-            !languages.contains { BingeAudioContinuityPolicy.canonical($0) == wanted })) {
+        } else if languages.isEmpty || (requireKnownMatch && (!hasDesired ||
+            BingeAudioContinuityPolicy.canonical(selectedLanguage) != wanted)) {
             decision = now - startedAt >= Self.observationGraceSeconds ? .unavailable : .waiting
         } else {
             decision = .accepted

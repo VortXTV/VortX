@@ -419,7 +419,7 @@ struct WatchedRelease: Sendable {
     // profile override. The actual file still has to match the pending episode.
     fileprivate func permitsAudio(_ row: CoreStream, confirmingSelection: Bool) -> Bool {
         guard let language = confirmedLanguage else {
-            return confirmingSelection && row.behaviorHints?.bingeGroup == release && !SourcePreferences.reading.preferredAudioOnly
+            return confirmingSelection && row.behaviorHints?.bingeGroup == release
         }
         let advertised = StreamRanking.advertisesAudio(row, language: language)
             || StreamRanking.declaredEpisodeAudio(row, language: language) != nil
@@ -433,7 +433,7 @@ struct WatchedRelease: Sendable {
     func permitsUnlabelledCachedAudio(_ row: CoreStream, base: String?, season: Int?, episode: Int?,
                                       cachedHashes: Set<String>) -> Bool {
         guard installedInstant, sameAddonName, let base, PlaybackInstallation.token(for: base, profile: profile) == installation,
-              row.behaviorHints?.bingeGroup == release, !SourcePreferences.reading.preferredAudioOnly,
+              row.behaviorHints?.bingeGroup == release,
               row.url == nil, row.isTorrent, !row.isUsenet, !row.indicatesLive, !row.blocksOfflineCopy,
               row.ytId == nil, row.externalUrl == nil, row.vortxProvider == nil, row.archive == nil,
               row.servers == nil, row.fileMustInclude == nil, row.nzbUrl == nil, row.nzbUrls == nil,
@@ -845,7 +845,7 @@ extension WatchedRelease {
     /// A selected, untagged track can continue on the verified episode. This
     /// never overrides a concrete mismatch from the player's track inventory.
     func permitsUnlabelledAudio(_ row: CoreStream, url: URL, base: String?, season: Int?, episode: Int?) -> Bool {
-        guard !SourcePreferences.reading.preferredAudioOnly, row.behaviorHints?.bingeGroup == release,
+        guard row.behaviorHints?.bingeGroup == release,
               let host = url.host, SourceIndexContract.isPublicPooledHost(host),
               let target = EpisodePlaybackIdentity.provenEpisodeNumbers(season: season, episode: episode),
               let name = Self.memberLeaf(row), admitsPrepared(row, url: url, base: base),
@@ -1051,7 +1051,7 @@ extension EpisodeSourceReceipt {
     /// reply are still present. A display group or a prepared pick cannot recreate it.
     func admitsFreshResolution(_ row: CoreStream, url: URL, base: String?, meta: PlaybackMeta,
                                choice: SeriesSourceSticky.Snapshot?) -> Bool {
-        guard let target = directNext, !target.issuedFreshResolution, target.ranked.isEmpty,
+        guard let target = directNext, target.issuedFreshResolution == nil, target.ranked.isEmpty,
               meta.libraryId == target.seriesID, meta.videoId == videoID,
               meta.season == target.season, meta.episode == target.episode,
               let choice, choice.seriesKey == target.seriesID, let proof = owner.watchedRelease(choice),
@@ -1066,7 +1066,17 @@ extension EpisodeSourceReceipt {
               StreamRanking.passesUserFilters(row) else { return false }
         if let pin = SourcePinStore.shared.effectivePin(.init(metaId: target.seriesID, isSeries: true)),
            !SourcePinStore.matches(row, addon: proof.addon, groupID: base, pin: pin) { return false }
-        directNext?.issuedFreshResolution = true
+        directNext?.issuedFreshResolution = row
+        return true
+    }
+
+    /// The decoder can identify the exact file that already spent this grant.
+    /// This does not grant another open, even for a sibling in the same reply.
+    func confirmsIssuedResolution(_ row: CoreStream, url: URL, meta: PlaybackMeta) -> Bool {
+        guard owner.isCurrent, let target = directNext, target.issuedFreshResolution == row,
+              videoID == meta.videoId, target.seriesID == meta.libraryId,
+              target.season == meta.season, target.episode == meta.episode,
+              EpisodePreparationSelection(row)?.url == url else { return false }
         return true
     }
 

@@ -190,7 +190,11 @@ extension SourcePreferences {
             var restricted = StubPrefs()
             restricted.preferredAudioOnly = true
             SourcePreferences.$stub.withValue(restricted) {
-                check(ranked([best, other], prepared: prepared).isEmpty, "explicit language filters still apply")
+                check(ranked([best, other], prepared: prepared) == [best, other],
+                      "My audio keeps unlabelled members of the watched release")
+                check(ranked([member("French")], prepared: prepared).isEmpty, "My audio preserves positive conflicts")
+                check(ranked([member("SDR", release: "different")], prepared: prepared).isEmpty,
+                      "another release cannot borrow the missing-tag rule")
             }
             let unsafeRows = [
                 ("episode", member("HDR", episode: 3)), ("low resolution", member("HDR", height: 1080)),

@@ -542,9 +542,12 @@ final class EpisodeFixtureProtocol: URLProtocol, @unchecked Sendable {
                   && inventory.contains("decodedQualityGateApplies") && inventory.contains("pendingAdvance == nil")
                   && recheck.contains("pendingAdvance == nil") && recheck.contains("incomingAudioInventory.owner == loadToken"),
                   "Home and recovery without a pending episode verify actual tracks and can re-enter a parked first frame")
-            check(inventory.contains("selectedLanguage: admission.id == nil ? tracks.first(where: \\.selected)?.lang : nil")
+            check(inventory.contains("let selected = tracks.first(where: \\.selected)")
+                  && inventory.contains("selectedLanguage: admission.id == nil ? selected?.lang : nil")
+                  && inventory.contains("verifiedMember: canUseUntagged && sourceOwner.confirmsMember(release,")
+                  && inventory.contains("receipt: pendingAdvance?.selectionReceipt")
                   && inventory.contains("incomingAudioInventory.requestSelection(owner: loadToken"),
-                  "unlabelled episodes wait for the actual selected language and issue a track change at most once")
+                  "the player verifies unlabelled members and requests a known track at most once")
             check(host.contains("incomingEpisodeChoice = initialPreparedChoice")
                   && host.contains("incomingEpisodeChoice = recoveryChoice"),
                   "Up next and an admitted replacement carry watched audio to auto-selection")

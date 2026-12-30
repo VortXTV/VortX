@@ -1426,8 +1426,11 @@ enum StreamRanking {
     static func permitsPerFileAudio(_ stream: CoreStream, language: String, advertised: Bool,
                                     confirmingSelection: Bool = false, watchedMember: Bool = false) -> Bool {
         guard let code = TrackLanguage(language)?.base, confirmingSelection || langTokens[code] != nil else { return false }
-        if !advertised && (SourcePreferences.reading.preferredAudioOnly || (!confirmingSelection && code != "en")) {
-            return false
+        // My audio keeps unknown and multi-language files (#117). Only a
+        // witnessed member can carry that exception through to the decoder.
+        if !advertised {
+            if !confirmingSelection && code != "en" { return false }
+            if SourcePreferences.reading.preferredAudioOnly && !(confirmingSelection && watchedMember) { return false }
         }
         for case let field? in [stream.name, stream.description, stream.behaviorHints?.filename,
                                stream.playableURL?.lastPathComponent] {

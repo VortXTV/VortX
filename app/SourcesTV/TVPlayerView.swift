@@ -388,11 +388,13 @@ struct TVPlayerView: View {
     private func rememberSeriesAudio(_ language: String, explicit: Bool) {
         guard !leftPlayback, playbackMutationTarget.stillOwnsCurrentContext(core: core),
               let key = seriesStickyKey, let language = BingeAudioContinuityPolicy.canonical(language),
-              explicit || (observedAudioLanguage == nil && incomingEpisodeChoice == nil) else { return }
+              explicit || (observedAudioLanguage == nil && pendingAdvance == nil &&
+                           incomingEpisodeChoice?.audioLanguage == nil) else { return }
         observedAudioLanguage = language
         let old = continuityChoice
         SeriesSourceSticky.recordAudio(seriesKey: key, language: language)
         if old != continuityChoice {
+            if !explicit, incomingEpisodeChoice != nil { incomingEpisodeChoice = continuityChoice }
             invalidateNextEpisodePreparation(reason: "selected audio changed")
             if explicit, let choice = continuityChoice { restartEpisodeResolutionForAudioChoice(choice) }
         }
@@ -510,7 +512,6 @@ struct TVPlayerView: View {
         guard origin.installation == choice.installation else { return "installation" }
         guard choice.bingeGroup?.isEmpty == false, stream.behaviorHints?.bingeGroup == choice.bingeGroup else { return "group" }
         guard (choice.measuredResolution ?? 0) > 0, (choice.displayedHeight ?? 0) > 0 else { return "height" }
-        guard choice.audioLanguage?.isEmpty == false else { return "audio" }
         return "eligibility"
     }
 
@@ -557,9 +558,10 @@ struct TVPlayerView: View {
         guard !currentPickWasExplicit else { return true }
         guard !leftPlayback, playbackMutationTarget.stillOwnsCurrentContext(core: core),
               coordinator.player?.activeLoadToken == loadToken else { return false }
+        let sourceOwner = EpisodeSourceOwner(core: core, account: account)
         guard let choice = incomingEpisodeChoice, SeriesSourceSticky.admits(choice),
               choice.installation == mountedInstallation,
-              let desired = EpisodeSourceOwner(core: core, account: account).watchedRelease(choice)?.language else {
+              let release = sourceOwner.watchedRelease(choice) else {
             coordinator.player?.pause()
             retireSceneCare()
             coordinator.player?.invalidateLoadToken()
@@ -567,6 +569,7 @@ struct TVPlayerView: View {
             presentTerminalLoadFailure()
             return false
         }
+        let desired = release.confirmedLanguage ?? ""
         let tracks = coordinator.player?.tracks(ofType: "audio").filter(\.isSelectable) ?? []
         if incomingAudioInventory.owner != loadToken {
             incomingAudioInventoryWaitTask?.cancel(); incomingAudioInventoryWaitTask = nil
@@ -579,15 +582,22 @@ struct TVPlayerView: View {
         let admission = AppleTrackRecoveryPolicy.admissionAudio(
             desired: desired, tracks: tracks, pending: pendingAudioReapply,
             issuedID: issuedAudio?.currentID(owner: loadToken, tracks: tracks))
-        let needsConfirmation = currentStream.map {
+        let needsConfirmation = release.confirmedLanguage == nil || (currentStream.map {
             $0.behaviorHints?.bingeGroup != choice.bingeGroup
                 || (!StreamRanking.advertisesAudio($0, language: desired)
                     && StreamRanking.declaredEpisodeAudio($0, language: desired) == nil)
-        } ?? false
+        } ?? false)
+        let selected = tracks.first(where: \.selected)
+        let canUseUntagged = needsConfirmation && !tracks.isEmpty && !admission.waitingForMix &&
+            (release.confirmedLanguage == nil || tracks.contains { BingeAudioContinuityPolicy.canonical($0.lang) == nil })
         let decision = incomingAudioInventory.evaluate(
             owner: loadToken, languages: admission.waitingForMix ? [] : tracks.map(\.lang), desired: desired,
             now: ProcessInfo.processInfo.systemUptime, requireKnownMatch: needsConfirmation,
-            selectedLanguage: admission.id == nil ? tracks.first(where: \.selected)?.lang : nil
+            selectedLanguage: admission.id == nil ? selected?.lang : nil,
+            verifiedMember: canUseUntagged && sourceOwner.confirmsMember(release,
+                row: currentStream, url: curURL, meta: pendingAdvance?.meta ?? curMeta,
+                ref: pendingAdvance == nil ? curDebridRef : pendingAdvance?.debridRef,
+                providers: debridProviders, receipt: pendingAdvance?.selectionReceipt)
         )
         if decision == .waiting {
             if needsConfirmation, let id = admission.id,
@@ -618,6 +628,12 @@ struct TVPlayerView: View {
             }
             if let id = admission.id {
                 coordinator.player?.setAudioTrack(id)
+                guard coordinator.player?.activeLoadToken == loadToken else { return false }
+            } else if canUseUntagged, let wanted = release.confirmedLanguage,
+                      let playing = BingeAudioContinuityPolicy.canonical(selected?.lang), playing != wanted,
+                      !tracks.contains(where: { BingeAudioContinuityPolicy.canonical($0.lang) == wanted }),
+                      let track = tracks.first(where: { BingeAudioContinuityPolicy.canonical($0.lang) == nil }) {
+                coordinator.player?.setAudioTrack(track.id)
                 guard coordinator.player?.activeLoadToken == loadToken else { return false }
             }
             return true
@@ -3540,7 +3556,7 @@ struct TVPlayerView: View {
                         publishAssetSanityStartEffectsIfNeeded(
                             loadToken: event.loadToken, position: assetSanityDeferredStartPosition
                         )
-                    } else if observedAudioLanguage == nil, incomingEpisodeChoice == nil, !leftPlayback,
+                    } else if observedAudioLanguage == nil, incomingEpisodeChoice?.audioLanguage == nil, !leftPlayback,
                               metadataRetry.shouldRetryAudio(owner: event.loadToken, now: ProcessInfo.processInfo.systemUptime),
                               playbackMutationTarget.stillOwnsCurrentContext(core: core) {
                         rememberAcceptedSeriesChoice()
@@ -16462,7 +16478,9 @@ struct TVPlayerView: View {
                     DiagnosticsLog.log("binge", "auto-next selected desiredAudio=\(choice?.audioLanguage ?? "unknown") wantedAddon=\(VXProbeRedaction.identityToken(choice?.addon ?? "")) wantedRelease=\(VXProbeRedaction.identityToken(choice?.bingeGroup ?? "")) gotRelease=\(VXProbeRedaction.identityToken(s.behaviorHints?.bingeGroup ?? ""))")
                     pendingAdvance?.url = u
                     pendingAdvance?.debridRef = selected.ref
-                    guard selected.ref != nil || WatchedRelease.admitsDirectURL(u) else { break resolution }
+                    guard selected.ref != nil || WatchedRelease.admitsDirectURL(u)
+                        || handoff.admitsFreshResolution(s, url: u, base: engineAddonBase(for: s, groups: groups),
+                                                        meta: newMeta, choice: choice) else { break resolution }
                     let nextHint = StreamRanking.signature(s)
                     let nextHeaders = selected.ref == nil ? s.requestHeaders : nil
                     let nextIsTorrent = selected.ref == nil && s.isTorrent
@@ -16561,8 +16579,7 @@ struct TVPlayerView: View {
         guard let pending = pendingAdvance,
               !pending.terminal,
               currentPickWasExplicit || SeriesSourceSticky.admits(incomingEpisodeChoice),
-              currentPickWasExplicit || incomingEpisodeChoice?.audioLanguage == nil
-                || incomingAudioInventory.permitsCommit(owner: loadToken),
+              currentPickWasExplicit || incomingAudioInventory.permitsCommit(owner: loadToken),
               pending.generation == episodeSwitchGeneration,
               PlayerLoadProvenanceState.canCommit(
                 callbackToken: loadToken,
