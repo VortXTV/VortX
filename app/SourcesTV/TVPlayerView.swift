@@ -7332,13 +7332,13 @@ struct TVPlayerView: View {
         let stream = row.stream
         let movieAttempt = movieFiles.begin(stream, movie: !isEpisodePlaybackContext && target.type == "movie", providerBase: row.origin.engineBase)
         let panelBeforeClaim = panelOwner
-        sourceResolutionTask?.cancel()
-        sourceResolutionTask = nil
         // A panel claim can resolve back to the playing file or be cancelled.
         if pendingAdvance == nil {
             committedEpisodeAudio = committedEpisodeAudio?.reissuingMount(
                 episode: episodeSwitchGeneration, source: sourceSwitchGeneration)
         }
+        sourceResolutionTask?.cancel()
+        sourceResolutionTask = nil
         sourceSwitchGeneration &+= 1
         panelHistory.claimSelection(from: panelBeforeClaim, to: panelOwner)
         let generation = sourceSwitchGeneration
