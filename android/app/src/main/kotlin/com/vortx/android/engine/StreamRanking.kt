@@ -1040,8 +1040,7 @@ object StreamRanking {
         }
         // A proposed grade observes only direct rows. Cache markers and unverified revisions do not count.
         val instant = if (!grades) isCached(source, text) else !source.url.isNullOrBlank() && source.infoHash == null &&
-            !boundedMatch(text, """(?:un|non)[ ._-]*cached|not[ ._-]+(?:cached|instant|ready|available)|cached[\s:=._()\[\]-]+false""") &&
-            !matches(text, """❌|⏳|⬇|🎟|\[(?:rd|ad|pm|tb|dl|oc|ed|st|db|pp|putio)\s+download\]""")
+            !cacheMiss(text)
         return tokens.joinToString(" ") to instant
     }
 
@@ -1508,14 +1507,18 @@ object StreamRanking {
         return SourceType.DIRECT
     }
 
+    // A cache miss is not a direct link or a grant to start a provider transfer.
+    internal fun reportsCacheMiss(source: StreamSource) = cacheMiss(qualityText(source))
+
+    private fun cacheMiss(text: String) = "uncached" in text ||
+        boundedMatch(text, """(?:un|non)[ ._-]*cached|not[ ._-]+(?:cached|instant|ready|available)|cached[\s:=._()\[\]-]+false""") ||
+        matches(text, """❌|⏳|⬇|🎟|\[(?:rd|ad|pm|tb|dl|oc|ed|st|db|pp|putio)\s+download\]""")
+
     /// Whether this stream plays instantly (debrid-cached / direct). Explicit add-on markers override the
     /// handle-shape heuristic. Order matters: "uncached" contains "cached", so negatives test first. Mirrors
     /// Apple `isCached`.
     private fun isCached(source: StreamSource, text: String): Boolean {
-        if (text.contains("⏳") || text.contains("⬇") || text.contains("uncached") ||
-            text.contains("not ready") || text.contains("🎟") ||
-            "download]" in text && matches(text, """\[(rd|ad|pm|tb|dl|oc|ed|st|db|pp|putio)\s+download\]""")
-        ) return false
+        if (cacheMiss(text)) return false
         if (text.contains("⚡") || "+]" in text && matches(text, """\[(rd|ad|pm|tb|dl|oc|ed|st|db|pp|putio)\+\]""") ||
             "instant" in text && matches(text, """instant\s*(rd|ad|pm|tb|dl|oc|ed|st|db|pp|putio)(?![a-z0-9])""") ||
             "cached" in text && boundedMatch(technicalTags(text), "cached") || text.contains("🎫")

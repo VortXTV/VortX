@@ -26,6 +26,7 @@ import com.vortx.android.player.warm.episodeLinkAgrees
 import com.vortx.android.player.warm.episodePathLabels
 import com.vortx.android.player.warm.episodeQuery
 import com.vortx.android.player.warm.mediaExtensions
+import com.vortx.android.player.warm.namesEpisode
 import com.vortx.android.sources.SourcePrefsSnapshot
 import com.vortx.android.ui.episodes.EpisodeAdvance
 import com.vortx.android.usenet.UsenetReleaseMemory
@@ -407,6 +408,12 @@ internal class WatchedRelease private constructor(
             !played.validFor(current, edition, service, series, previous, allowExpired = true, active = open != null)) return emptyList()
         val rows = group.streams.filter { it.sourceInstallation === source.sourceInstallation }
         val family = if (stable) source.fileFamily() else null
+        val repeatedList = stableDirectGroup && rows.any { row ->
+            row.nativePlaybackToken == source.nativePlaybackToken || row.url?.toHttpUrlOrNull()?.let {
+                it.host == played.host && it.pathSegments == played.pathSegments && it.requestFile() == played.requestFile()
+            } == true
+        }
+        val identified = hashSetOf<StreamSource>()
         val exact = hashSetOf<StreamSource>()
         val variants = hashSetOf<StreamSource>()
         val languageRanks = hashMapOf<StreamSource, Int>()
@@ -446,6 +453,11 @@ internal class WatchedRelease private constructor(
             val file = StreamRanking.mediaFileTags(member).retaining(StreamRanking.episodeFile(row))
             val link = if (torrent) null else row.url?.toHttpUrlOrNull() ?: return@filter false
             val named = seriesPrefix(member) == series && episodeFileClaim(member, expected) == true
+            // A reply containing the mounted file may be the previous episode's whole list.
+            // A new opaque handle in such a reply cannot identify a different episode.
+            if (named || link?.namesEpisode(expected) == true ||
+                listOfNotNull(row.title, row.description).any { episodeFileClaim(it, expected) == true }) identified.add(row)
+            else if (repeatedList) return@filter false
             if (prefs.isKids && (changedFile || !named || link == null || link.host != played.host ||
                 link.port != played.port || link.scheme != played.scheme || file.team != edition.team ||
                 file.grade != edition.grade)) return@filter false
@@ -503,9 +515,10 @@ internal class WatchedRelease private constructor(
         val verified = candidates.toSet()
         val order = compareBy<StreamSource> {
             when (it) {
+                in alternates -> 4
+                !in identified -> 3
                 in variants -> 1
                 in exact -> 0
-                in alternates -> 3
                 else -> 2
             }
         }.thenBy { languageRanks[it] ?: 2 }
@@ -920,7 +933,7 @@ internal class WatchedRelease private constructor(
             !isMediaServer && vortxProvider == null && !communityJsTransport && !liveEvidence &&
             !isUsenet && archive == null && ytId == null && externalUrl == null && requestHeaders.isEmpty() &&
             fileMustInclude == null && fileIdx != null && indexedTorrentEvidence == fileIdx &&
-            infoHash?.matches(torrentHash) == true && provesEdition(wanted)
+            infoHash?.matches(torrentHash) == true && !StreamRanking.reportsCacheMiss(this) && provesEdition(wanted)
 
         private fun ProviderRenewal.identifies(row: StreamSource, expected: DebridResolver.Episode,
                                                profileId: String): Boolean {

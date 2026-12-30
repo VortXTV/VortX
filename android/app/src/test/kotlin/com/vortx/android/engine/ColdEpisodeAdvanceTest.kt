@@ -484,6 +484,64 @@ class ColdEpisodeAdvanceTest {
         }
     }
 
+    @Test fun anExplicitDownloadOrCacheMissCannotTurnIntoAPlayOrARead() {
+        val origin = direct(1)
+        val ready = direct(2)
+        val markers = listOf("[RD❌]", "[RD] Not Cached", "[RD] non-cached", "[RD] not instant",
+            "[RD] not_available", "[RD] cached: false", "[RD download]", "🎟", "⬇", "⏳", "uncached")
+        for (marker in markers) {
+            val row = ready.copy(title = "[RD+] 4K $marker")
+            assertFalse(marker, StreamRanking.isCachedSource(row))
+            assertFalse(marker, StreamRanking.comparisonTokens(row, grades = true).second)
+            assertTrue(marker, fresh(row, source = origin).isEmpty())
+            assertTrue(marker, fresh(row, source = origin, picked = ManualEpisodeTarget(next) { true }).isEmpty())
+            assertEquals(listOf(ready), fresh(ready, source = origin))
+        }
+    }
+
+    @Test fun anOldAnonymousListAndConflictingShortEpisodeLinksCannotSubstituteAnotherFile() {
+        fun bare(n: Int) = direct(n).copy(url = "https://media.invalid/play/key$n", filename = null)
+        val origin = bare(1)
+        val unknown = bare(2)
+        val correct = bare(3).copy(url = "https://media.invalid/play/E02.mkv")
+        val repeated = origin.copy(nativePlaybackToken = "new-handle")
+        for (gesture in listOf(null, ManualEpisodeTarget(next) { true })) {
+            fun offer(vararg rows: StreamSource) = fresh(*rows, source = origin, language = null, picked = gesture)
+            assertEquals(listOf(unknown), offer(unknown))
+            assertTrue(offer(repeated, unknown, bare(3)).isEmpty())
+            assertTrue(offer(repeated.copy(url = origin.url + "?token=renewed"), unknown).isEmpty())
+            assertEquals(correct, offer(unknown, correct).firstOrNull())
+            assertEquals(listOf(correct), offer(repeated, unknown, correct))
+            for (wrong in listOf("E03.mkv", "03.mkv", "ep3.mp4", "Example-3.mkv", "Example-03.mkv",
+                "S01E02/E03.mkv", "tt7/1/3", "tt7:1:3", "tt7/2/2", "S02/02.mkv", "Show.1x03.mkv")) {
+                val file = direct(2).copy(url = "https://media.invalid/play/$wrong")
+                assertTrue(wrong, fresh(file, source = direct(1), picked = gesture).isEmpty())
+            }
+        }
+    }
+
+    @Test fun anEnglishLabelDoesNotOverruleAnotherNumberInALegacyFileName() {
+        val suffix = "2160p.WEB-DL.HEVC-Group.mkv"
+        val names = listOf<(Int) -> String>(
+            { "[Crew]_Example_-_0${it}_[2160p][HEVC].mkv" }, { "Example.-.0$it.$suffix" },
+            { "Example.10$it.$suffix" }, { "Example.Cap.10$it.$suffix" },
+            { "Example 0$it 2160p WEB-DL HEVC-Group.mkv" }, { "[Crew][Example][0$it][2160p][HEVC].mkv" },
+            { "[Crew] Example - 0${it}v2 [2160p][HEVC].mkv" }, { "Example.S01.0$it.$suffix" },
+            { "Example.Folge.$it.$suffix" }, { "Example.Part.$it.$suffix" }, { "Example.0${it}of06.$suffix" },
+        )
+        val wrong = mutableListOf<Int>()
+        for ((index, name) in names.withIndex()) {
+            fun row(n: Int) = direct(n, badge = "[RD+] 4K\nAudio: ENG").copy(
+                bingeGroup = "torrentio|" + "a".repeat(40), filename = name(n), url = "https://media.invalid/stream/key$n")
+            val from = row(1)
+            val proof = requireNotNull(WatchedRelease.capture(from, video.copy(url = from.url!!, mountIdentity = null), 2160, "en", 2L))
+            fun selected(n: Int) = proof.eligible(listOf(group(row(n))), next, 2L, releases) { false }.flatMap { it.streams }
+            if (selected(3).isNotEmpty()) wrong.add(index)
+            assertEquals("matching ordinal $index", listOf(row(2)), selected(2))
+        }
+        assertTrue(wrong.toString(), wrong.isEmpty())
+    }
+
     @Test fun severalOpaqueRepliesNeedTheSameMountedRouteAndNoContradictoryText() {
         fun bare(key: String, text: String? = null, badge: String = "Server 4K") =
             direct(if (key == "abc0") 1 else 2, badge = badge).copy(id = key, filename = null, nativePlaybackToken = key,
