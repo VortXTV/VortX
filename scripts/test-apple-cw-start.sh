@@ -53,8 +53,9 @@ assert "noFiltersActive" not in accepts and "titleMatchThreshold" not in accepts
 assert "isAddonDisabledForActive(base: mount.base)" in accepts and "keepsPin(pin" in accepts
 assert resolver.index("return await resolveInstalled(lookup, supplied: supplied") < resolver.index("if let token, CWInstalledSource.isInstalled(")
 installed = resolver.split("private static func resolveInstalled(", 1)[1].split("return Launch(", 1)[0]
-assert installed.index("refreshForContinueWatching(") < installed.index("if selected == nil, !unproven, let continuing {") \
+assert installed.index("refreshForContinueWatching(") < installed.index("guard selected == nil, !unproven, continuing != nil else { break }") \
     < installed.index("guard let stream = selected"), "the watched release's cached files come before another one"
+assert installed.count("choose(unproven ? continuing : nil)") == 2, "the add-on's own answer gets the same cache check"
 assert "guard !checks.isEmpty else { return nil }" not in installed, "nothing to check is no reason to give up"
 for launch in ["app/SourcesTV/HomeView.swift", "app/SourcesiOS/iOSRootView.swift"]:
     assert "preparedUnproven: launch.successorUnproven" in Path(launch).read_text()

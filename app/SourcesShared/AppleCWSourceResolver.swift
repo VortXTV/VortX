@@ -376,6 +376,8 @@ struct CWInstalledSource: Sendable {
         /// Team and source of the watched file, for an add-on whose release name also says the language.
         var team: String? = nil
         var grade: String? = nil
+        /// The names of the series and the episode. A language in them, as in "Russian Doll", is no audio label.
+        var titles: [String] = []
 
         /// Never a peer transfer the viewer did not choose, or a link that only asks the service to download
         /// the file. Another known language only when the caller has nothing better left.
@@ -391,6 +393,8 @@ struct CWInstalledSource: Sendable {
         /// episode and its title is the same as in the watched file.
         func isWatchedTeam(_ row: CoreStream, after watched: String?) -> Bool {
             let file = StreamRanking.episodeFile(row)
+            func picture(_ name: String?) -> String? { name.flatMap { StreamRanking.junkClass(StreamRanking.perFileTags($0.lowercased())) } }
+            guard picture(row.behaviorHints?.filename) == picture(watched) else { return false }
             guard (release != nil && row.behaviorHints?.bingeGroup == release)
                     || (grade != nil && file.grade?.rawValue == grade) else { return false }
             if let team { return file.teamKey == team }
@@ -399,16 +403,69 @@ struct CWInstalledSource: Sendable {
             return ending(name) == ending(watched)
         }
 
+        /// The watched release in the heard language or without a label. Everything else is a later choice.
+        func isWatched(_ row: CoreStream, cached: Set<String>, after watched: String?) -> Bool {
+            admits(row, cached: cached) && (isWatchedTeam(row, after: watched) || isWatchedRelease(row))
+        }
+
         /// Every label counts on its own, as it does for Next Episode. A heading in the heard language does not
         /// make up for a file name in another one. A file without a label or with several languages is fine.
         private func namesAnotherLanguage(_ row: CoreStream) -> Bool {
             guard let language else { return false }
-            let named = StreamRanking.advertisesAudio(row, language: language)
-                || StreamRanking.declaredEpisodeAudio(row, language: language) != nil
-            return StreamRanking.continuityLanguageMismatch(row, desired: language)
-                || StreamRanking.episodeAudioPriority(row, desired: language) < 0
-                || !StreamRanking.permitsPerFileAudio(row, language: language, advertised: named,
-                                                      confirmingSelection: true, watchedMember: true)
+            if releaseNamesAnotherLanguage(row, than: language) { return true }
+            func mismatch(_ row: CoreStream) -> Bool {
+                let named = StreamRanking.advertisesAudio(row, language: language)
+                    || StreamRanking.declaredEpisodeAudio(row, language: language) != nil
+                return StreamRanking.continuityLanguageMismatch(row, desired: language)
+                    || StreamRanking.episodeAudioPriority(row, desired: language) < 0
+                    || !StreamRanking.permitsPerFileAudio(row, language: language, advertised: named,
+                                                          confirmingSelection: true, watchedMember: true)
+            }
+            return mismatch(row) && withoutTitles(row).map(mismatch) != false
+        }
+
+        /// An add-on can tell the language only in its release name: "id|2160p|WEB-DL|French". Several languages,
+        /// "Multi" and words that are no language say nothing against the file.
+        private func releaseNamesAnotherLanguage(_ row: CoreStream, than language: String) -> Bool {
+            guard let name = row.behaviorHints?.bingeGroup, name.utf8.count <= 512 else { return false }
+            let fields = name.lowercased().split(separator: "|", omittingEmptySubsequences: false).map(String.init)
+            guard (4...15).contains(fields.count), StreamRanking.minimumEpisodeHeight(fields[1]) != nil,
+                  StreamRanking.sourceGrade(fields[2]) != nil else { return false }
+            let named = fields.dropFirst(3).map { field -> String? in
+                let word = field.trimmingCharacters(in: .whitespaces)
+                return StreamRanking.declaredAudioTracks(in: "audio:\(word)"[...])?.first ?? Self.languageNames[word]
+            }
+            return !named.contains(nil) && !named.contains(AudioLanguagePolicy.canonical(language))
+        }
+
+        /// The English name of every language, for the ones the ranking has no words for.
+        private static let languageNames: [String: String] = {
+            let english = Locale(identifier: "en")
+            return Dictionary(NSLocale.isoLanguageCodes.compactMap { code in
+                english.localizedString(forLanguageCode: code).map { ($0.lowercased(), AudioLanguagePolicy.canonical(code)) }
+            }, uniquingKeysWith: { first, _ in first })
+        }()
+
+        /// The row without the names of the series and the episode, or nil when it shows neither. A name of one word
+        /// counts only at the start of a line or right after the episode number. Every other word still counts.
+        private func withoutTitles(_ row: CoreStream) -> CoreStream? {
+            var text = LastStreamStore.Entry.SourceRow(row)
+            let whole = text
+            for title in titles {
+                let words = title.split { !$0.isLetter && !$0.isNumber }.map { NSRegularExpression.escapedPattern(for: String($0)) }
+                guard !words.isEmpty else { continue }
+                let place = words.count > 1 ? #"((?<![\p{L}\p{N}]))"#
+                    : #"((?:(?m:^)|(?<![a-z0-9])s[0-9]{1,4}[ ._-]?e[0-9]{1,4}(?![0-9]))[^\p{L}\p{N}\n]*)"#
+                let phrase = words.joined(separator: #"[^\p{L}\p{N}\n]+"#) + #"(?![\p{L}\p{N}])"#
+                func removing(_ field: String?) -> String? {
+                    field?.replacingOccurrences(of: "(?i)" + place + phrase, with: "$1", options: .regularExpression)
+                }
+                text.name = removing(text.name)
+                text.description = removing(text.description)
+                text.filename = removing(text.filename)
+            }
+            guard text != whole else { return nil }
+            return text.stream(row.url.map { ["url": $0] } ?? ["infoHash": row.infoHash ?? ""])
         }
 
         /// The release that was watched, also when its name now says another language. One release name can
@@ -466,7 +523,30 @@ struct CWInstalledSource: Sendable {
         return CoreStreamSourceGroup(id: transport, addon: reply.addon, streams: reply.streams)
     }
 
-    /// Whether this file names its series exactly as the last played file did.
+    /// Words that name a bonus clip, unless the episode itself is called that.
+    private static let clipWords = #"(?i)(?<![a-z0-9])(?:behind[ ._-]+the[ ._-]+scenes|deleted[ ._-]+scenes?|featurettes?|recap|teaser|promo|preview|trailers?|sneak[ ._-]+peek|making[ ._-]+of|bloopers?)(?![a-z0-9])"#
+
+    /// The number in "[Group] Example - 02 (1080p).mkv", for a file that has no season and episode label.
+    static func runningNumber(_ filename: String?) -> Int? {
+        guard let filename, filename.range(of: #"(?i)(?<![a-z0-9])s[0-9]{1,4}[ ._-]?ep?[0-9]{1,4}(?![a-z0-9])"#, options: .regularExpression) == nil,
+              let field = filename.range(of: #"[ _]\p{Pd}[ _]+[0-9]{1,4}(?=v[0-9]|$|\.(?![0-9])|[ _]*[\[(]|[ _]+(?:[0-9]{3,4}[pi]|4k))"#,
+                                         options: .regularExpression) else { return nil }
+        return Int(filename[field].filter(\.isNumber))
+    }
+
+    /// The season in "Example S2 - 02" or "Example 2nd Season - 02".
+    static func seasonMark(_ filename: String?) -> Int? {
+        guard runningNumber(filename) != nil, let filename,
+              let field = filename.range(of: #"(?i)[ _](?:s[0-9]{1,2}|season[ _][0-9]{1,2}|[0-9]{1,2}(?:st|nd|rd|th)[ _]season)(?=[ _]+\p{Pd})"#,
+                                         options: .regularExpression) else { return nil }
+        return Int(filename[field].filter(\.isNumber))
+    }
+
+    /// The year that belongs to the name of the show, in front of the episode number.
+    static func seriesYear(_ filename: String?) -> Int? {
+        filename.flatMap { SourceTitleMatch.year(from: StreamRanking.numberedTitle($0)) }
+    }
+
     /// A catalogue often names a series differently from its files, for example in another language.
     static func spellsSeries(_ row: CoreStream, as saved: LastStreamStore.Entry?, installation: String) -> Bool {
         if let played = saved?.playedRelease?.series {
@@ -491,6 +571,23 @@ struct CWInstalledSource: Sendable {
         guard card.id == titleID, card.type == type, target.id == provider.videoID, group.id == transport,
               group.addon == provider.source.name,
               PlaybackInstallation.token(for: group.id, profile: profile) == installation else { return nil }
+        // "Example - 02" counts within a season or over all of them, so it has to follow the number of the watched file.
+        // A season in the name, as in "Example S2 - 02", counts too, also when files and catalogue number them differently.
+        let watchedName = target.seconds == nil ? saved?.sourceRow?.filename : nil
+        let count = Self.runningNumber(watchedName), watchedYear = Self.seriesYear(watchedName)
+        func continuesCount(_ row: CoreStream) -> Bool {
+            let name = row.behaviorHints?.filename
+            guard let episode = target.episode, let number = Self.runningNumber(name) else { return true }
+            let sameSeason = saved?.season == episode.season, mark = Self.seasonMark(name)
+            if let mark, mark != episode.season, !sameSeason || mark != Self.seasonMark(watchedName) { return false }
+            if mark == episode.season, number == episode.episode { return true }
+            guard let count else { return episode.season != 1 || number == episode.episode }
+            return number == count + (sameSeason ? saved?.episode.map { episode.episode - $0 } ?? 1 : 1)
+        }
+        func keepsYear(_ row: CoreStream) -> Bool {
+            guard let watchedYear, let own = Self.seriesYear(row.behaviorHints?.filename) else { return true }
+            return own == watchedYear
+        }
         func eligible(_ row: CoreStream, remembered: Bool, named: Bool = true) -> Bool {
             guard let release = CWPlayedRelease(stream: row, installation: installation),
                   AppleCWCard.acceptsMedia(row, episode: target.episode),
@@ -499,20 +596,42 @@ struct CWInstalledSource: Sendable {
                   SourceTitleMatch.passes(texts: [row.behaviorHints?.filename, row.description, row.name],
                                           target: title, threshold: threshold) else { return false }
             if target.seconds == nil {
-                guard saved?.playedRelease?.repeatsFile(release) != true,
-                      !named || StreamRanking.perFileSeries(row, title: title.title, required: false) else { return false }
+                guard saved?.playedRelease?.repeatsFile(release) != true, continuesCount(row), keepsYear(row),
+                      !named || StreamRanking.perFileSeries(row, title: title.title, required: false, watchedYear: watchedYear) else { return false }
             }
             return true
         }
         if let exact = saved?.resumeMatch(for: card, target: target, in: [group], profile: profile, pin: pin, cached: cached) {
             return eligible(exact.stream, remembered: true) ? exact.stream : nil
         }
-        // A bonus clip or a sample is not the episode while a full file is there. Sizes say so only next to the watched one.
+        // A bonus clip or a sample is not the episode. Sizes say so only next to the watched one, and only against files
+        // of the same picture and source. A long pilot or a pack size must not turn the next episode into a clip.
         let size = saved?.sourceRow?.videoSize ?? 0
-        let largest = size > 0 ? group.streams.compactMap { $0.behaviorHints?.videoSize }.max() ?? 0 : 0
+        func kind(_ row: CoreStream) -> String {
+            let file = StreamRanking.episodeFile(row)
+            return "\(file.height ?? 0)|\(file.grade?.rawValue ?? "")"
+        }
+        let largest = size > 0 ? Dictionary(group.streams.map { (kind($0), $0.behaviorHints?.videoSize ?? 0) }, uniquingKeysWith: max) : [:]
+        // An episode can be called "The Trailer" or "Behind the Scenes". Its own name in the catalogue says so, and for the
+        // shorter words a size near the watched one does too. Without that size the word alone counts.
+        let titles = (continuing ?? edition)?.titles ?? []
+        let namedLikeClip = titles.contains { $0.range(of: Self.clipWords, options: .regularExpression) != nil }
+        func isClip(_ row: CoreStream) -> Bool {
+            !namedLikeClip && StreamRanking.isEpisodeSupplement(row, watched: size > 0 ? size : .max)
+        }
+        func isExtra(_ row: CoreStream) -> Bool {
+            let own = row.behaviorHints?.videoSize ?? 0
+            return own > 0 && own <= size / 4 && own < (largest[kind(row)] ?? 0) / 4 || isClip(row)
+        }
         func withoutExtras(_ rows: [CoreStream]) -> [CoreStream] {
-            let full = rows.filter { !StreamRanking.isExtra($0, largest: largest, watched: size) }
-            return full.isEmpty ? rows : full
+            let full = rows.filter { !isExtra($0) }
+            guard full.isEmpty, !rows.isEmpty else { return full }
+            // Only extras are left. A full file elsewhere in the answer decides, and a clip with a known episode name never plays.
+            let clips = rows.allSatisfy(isClip)
+            if clips && titles.count > 1 || group.streams.contains(where: {
+                !isExtra($0) && (clips ? AppleCWCard.acceptsMedia($0, episode: target.episode) : eligible($0, remembered: false))
+            }) { return [] }
+            return rows
         }
         // Copies of one file can report a rounded size, or that of the whole pack. The one nearest to the watched file
         // goes first. A pin and the add-on's own order are the viewer's choice and stay as they are.
@@ -538,11 +657,13 @@ struct CWInstalledSource: Sendable {
         // not hold the text of the watched file, so there a translated heading only comes after a plain one.
         let watchedRow = saved.flatMap { $0.replayRow(url: URL(string: "https://watched.invalid/")) }
         func bestHeaded(_ rows: [CoreStream], _ best: ([CoreStream]) -> CoreStream?) -> CoreStream? {
-            let plain = rows.filter {
+            let permitted = rows.filter {
                 StreamRanking.permitsEpisodeHeadings($0, title: title.title, watchedFilename: saved?.sourceRow?.filename,
                                                      watching: watchedRow)
             }
-            return best(plain) ?? (saved?.sourceRow == nil && plain.count < rows.count ? best(rows) : nil)
+            let plain = StreamRanking.preferringPlainHeadings(permitted, watching: watchedRow, title: title.title)
+            return best(plain) ?? best(permitted)
+                ?? (saved?.sourceRow == nil && permitted.count < rows.count ? best(rows) : nil)
         }
         // A copy that names the heard language comes before one of the same release that names none.
         func bestHeard(_ rows: [CoreStream], _ language: String?, _ best: ([CoreStream]) -> CoreStream?) -> CoreStream? {
@@ -572,11 +693,11 @@ struct CWInstalledSource: Sendable {
             }
             // One release name can stand for every team, so the watched team goes first: under that name, then under
             // another one in the same picture.
-            let team = offered.filter { row in
-                continuing.isWatchedTeam(row, after: saved?.sourceRow?.filename)
-                    && (eligible(row, remembered: true) || spelled(row))
-            }
-            let own = watchedRow.map { StreamRanking.sameSeriesSpelling(team, watching: $0) } ?? team
+            let team = offered.filter { continuing.isWatchedTeam($0, after: saved?.sourceRow?.filename) }
+            // A row that shows the name of the series is safer than one that only repeats the last file's spelling.
+            let checked = team.filter { eligible($0, remembered: true) }
+            let known = checked.isEmpty ? team.filter(spelled) : checked
+            let own = watchedRow.map { StreamRanking.sameSeriesSpelling(known, watching: $0) } ?? known
             let named = own.filter { $0.behaviorHints?.bingeGroup == continuing.release }
             // Another team's file of the same source and picture follows, in the heard language first. The last choice is
             // the watched release in another language. That is better than no next episode.
@@ -591,7 +712,8 @@ struct CWInstalledSource: Sendable {
                 ?? bestOfWatched(same) ?? bestHeaded(offered.filter { eligible($0, remembered: false) }, ofAnyTeam)
                 ?? bestOfWatched(withoutExtras(group.streams.filter {
                     !continuing.admits($0, cached: cached)
-                        && continuing.admits($0, cached: cached, inAnyLanguage: true) && continuing.isWatchedRelease($0)
+                        && continuing.admits($0, cached: cached, inAnyLanguage: true)
+                        && (continuing.isWatchedRelease($0) || continuing.isWatchedTeam($0, after: saved?.sourceRow?.filename))
                 }))
         }
         // A missing or ambiguous fingerprint cannot authorise a different cut of the same episode.
@@ -750,7 +872,8 @@ enum AppleCWSourceResolver {
         let cache = DebridCacheAwareness()
         let continuing = target.seconds == nil && target.episode != nil
             ? CWInstalledSource.Continuity(release: choice.bingeGroup, language: choice.audioLanguage,
-                                           team: choice.releaseTeamKey, grade: choice.sourceGrade) : nil
+                                           team: choice.releaseTeamKey, grade: choice.sourceGrade,
+                                           titles: [title.name, videos.first { $0.id == target.id }?.title].compactMap { $0 }) : nil
         let edition = continuing
         func choose(_ continuing: CWInstalledSource.Continuity?) -> CoreStream? {
             lookup.select(in: group, card: card, target: target, saved: saved, watched: proof, prepared: prepared,
@@ -758,28 +881,36 @@ enum AppleCWSourceResolver {
                           threshold: SourcePreferences.shared.titleMatchThreshold, floor: floor, continuing: continuing,
                           edition: edition, report: { VXProbe.log("cw-resume", "watched release " + $0) })
         }
+        // A press plays the episode. Knowing the last file well must never refuse more than knowing nothing of it, so
+        // without a proven file the add-on's own answer decides.
         var unproven = continuing != nil && proof == nil
-        var selected = choose(unproven ? continuing : nil)
-        if selected == nil || selected?.isTorrent == true || selected?.isUsenet == true {
-            let checks = rows.filter { row in
-                guard row.isTorrent || row.isUsenet, AppleCWCard.acceptsMedia(row, episode: target.episode) else { return false }
-                if unproven { return true }
-                if target.seconds == nil { return row.behaviorHints?.bingeGroup == proof?.release }
-                guard let key = CWPlayedRelease(stream: row, installation: lookup.installation) else { return false }
-                return saved?.playedRelease?.confirms(key) == true
+        var selected: CoreStream?
+        while true {
+            selected = choose(unproven ? continuing : nil)
+            // Another team or language is only a late choice. A cached file of the watched release still goes first.
+            let late = unproven && selected.map { row in
+                continuing?.isWatched(row, cached: cache.cachedHashes, after: saved?.sourceRow?.filename) == false
+            } == true
+            if selected == nil || selected?.isTorrent == true || selected?.isUsenet == true || late {
+                let checks = rows.filter { row in
+                    guard row.isTorrent || row.isUsenet, AppleCWCard.acceptsMedia(row, episode: target.episode) else { return false }
+                    if unproven { return true }
+                    if target.seconds == nil { return row.behaviorHints?.bingeGroup == proof?.release }
+                    guard let key = CWPlayedRelease(stream: row, installation: lookup.installation) else { return false }
+                    return saved?.playedRelease?.confirms(key) == true
+                }
+                if !checks.isEmpty {
+                    await cache.refreshForContinueWatching(from: [.init(id: group.id, addon: group.addon, streams: checks)])
+                    guard current(), stillCurrent() else { return nil }
+                    selected = choose(unproven ? continuing : nil)
+                }
             }
-            if !checks.isEmpty {
-                await cache.refreshForContinueWatching(from: [.init(id: group.id, addon: group.addon, streams: checks)])
-                guard current(), stillCurrent() else { return nil }
-                selected = choose(unproven ? continuing : nil)
+            if unproven, proof != nil {
+                VXProbe.log("cw-resume", "next episode carried on by its add-on rows=\(rows.count) found=\(selected != nil) "
+                    + "release=\(selected.map { $0.behaviorHints?.bingeGroup == continuing?.release ? "same" : "other" } ?? "none")")
             }
-        }
-        // A press plays the episode. Knowing the last file well must never refuse more than knowing nothing of it.
-        if selected == nil, !unproven, let continuing {
+            guard selected == nil, !unproven, continuing != nil else { break }
             unproven = true
-            selected = choose(continuing)
-            VXProbe.log("cw-resume", "next episode carried on by its add-on rows=\(rows.count) found=\(selected != nil) "
-                + "release=\(selected.map { $0.behaviorHints?.bingeGroup == continuing.release ? "same" : "other" } ?? "none")")
         }
         guard let stream = selected, !stream.isTorrent || (!PlaybackSettings.torrentsDisabled && !PlaybackSettings.directLinksOnly),
               let origin = SourceOrigin.current(for: stream, clicked: nil, groups: [group]) else { return nil }
