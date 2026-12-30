@@ -73,16 +73,42 @@ enum YouTubeDirectResolver {
     precondition(third.answers == [nil] && !slow.isAnswering)
 
     // A clip that was only slow and moves again is left alone. One that failed for good is not.
-    let resumed = TrailerReplacement()
-    resumed.answer(after: clip, within: 0.05, slowAt: 40, find: { _ in
+    let resumed = TrailerReplacement(), kept = Log()
+    resumed.answer(after: clip, within: 0.05, slowAt: .init(seconds: 40, drawables: 900), find: { _ in
+        kept.asked += 1
         try? await Task.sleep(for: .milliseconds(20))
         return fresh
     }) { _ in preconditionFailure("a healthy clip was replaced") }
-    precondition(!resumed.movedOn(to: 40.3) && resumed.isAnswering, "a repeated clock reading is not movement")
-    precondition(resumed.movedOn(to: 40.6) && !resumed.isAnswering && !resumed.movedOn(to: 41))
+    precondition(!resumed.movedOn(to: 40.3, drawables: 901) && resumed.isAnswering, "a repeated clock reading is not movement")
+    precondition(!resumed.movedOn(to: 44, drawables: 900) && resumed.isAnswering, "sound under a frozen picture is not movement")
+    precondition(resumed.movedOn(to: 44, drawables: 901) && !resumed.isAnswering && !resumed.movedOn(to: 45, drawables: 950))
+    try? await Task.sleep(for: .milliseconds(80))
+    // It stops again. What the first search found is still there, so nobody is asked twice.
+    resumed.answer(after: clip, find: { _ in kept.asked += 1; return nil }) { kept.answers.append($0) }
+    await settle { !kept.answers.isEmpty }
+    precondition(kept.answers == [fresh] && kept.asked == 1)
+    // Slow to start: nothing was open. The first picture is enough, and a hidden window leaves only the clock.
+    let opening = TrailerReplacement(), hidden = TrailerReplacement()
+    for replacement in [opening, hidden] {
+        replacement.answer(after: clip, slowAt: .init(seconds: -1, drawables: nil), find: { _ in nil }) { _ in
+            preconditionFailure("a clip that started was given up")
+        }
+    }
+    precondition(!opening.movedOn(to: 0.1, drawables: 0) && opening.movedOn(to: 0.2, drawables: 1))
+    precondition(hidden.movedOn(to: 0.1, drawables: nil))
+    // Paused before the answer came: the player puts it back, and the next stall gets it at once.
+    let paused = TrailerReplacement(), sixth = Log()
+    paused.answer(after: clip, slowAt: .init(seconds: 40, drawables: 900), find: { _ in fresh }) { pair in
+        paused.prepare(for: clip) { _ in pair }
+        sixth.answers.append(pair)
+    }
+    await settle { !sixth.answers.isEmpty }
+    paused.answer(after: clip, find: { _ in preconditionFailure("found already") }) { sixth.answers.append($0) }
+    await settle { sixth.answers.count == 2 }
+    precondition(sixth.answers == [fresh, fresh])
     let broken = TrailerReplacement(), fourth = Log()
     broken.answer(after: clip, find: { _ in fresh }) { fourth.answers.append($0) }
-    precondition(!broken.movedOn(to: 90) && broken.isAnswering)
+    precondition(!broken.movedOn(to: 90, drawables: 1000) && broken.isAnswering)
     await settle { !fourth.answers.isEmpty }
     precondition(fourth.answers == [fresh])
 

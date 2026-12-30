@@ -185,8 +185,14 @@ struct TrailerRenditionRecovery {
     private var deadline: DispatchWorkItem?
     /// The picture still plays while this question is open, so nobody waits for its answer.
     private var quiet = false
-    /// Where the clip stood when it only went slow. Nil after a failure it cannot come back from.
-    private var slowAt: Double?
+    /// A clip that only went slow: its clock, and how many pictures it had drawn. No count means that nothing
+    /// was open or on screen yet.
+    struct Standstill {
+        let seconds: Double
+        let drawables: UInt64?
+    }
+    /// Nil after a failure the clip cannot come back from.
+    private var slowAt: Standstill?
     /// The viewer is waiting for an answer, so a second failure of the same clip has nothing to add.
     var isAnswering: Bool { deadline != nil && !quiet }
 
@@ -204,7 +210,7 @@ struct TrailerRenditionRecovery {
 
     /// Answers exactly once, within the limit, or never after `cancel`. A quiet question gives way when the
     /// viewer has to wait after all, and its lookup is then used for that.
-    func answer(after video: URL, within limit: TimeInterval = 12, slowAt: Double? = nil, quietly: Bool = false,
+    func answer(after video: URL, within limit: TimeInterval = 12, slowAt: Standstill? = nil, quietly: Bool = false,
                 find: @escaping Find, then: @escaping @MainActor (Pair?) -> Void) {
         guard deadline == nil || (quiet && !quietly) else { return }
         if source != video { cancel() }
@@ -235,10 +241,15 @@ struct TrailerRenditionRecovery {
         }
     }
 
-    /// A clip that was only slow moves again, by itself or because the viewer sought. It keeps its place.
-    func movedOn(to seconds: Double) -> Bool {
-        guard isAnswering, let slowAt, abs(seconds - slowAt) >= 0.5 else { return false }
-        cancel()
+    /// A clip that was only slow moves again, by itself or because the viewer sought. It keeps its place, and
+    /// the lookup goes on in case it stops once more. Its separate sound can run on under a frozen picture, so
+    /// the clock alone decides only while no picture can be seen (`drawables` is nil).
+    func movedOn(to seconds: Double, drawables: UInt64?) -> Bool {
+        guard isAnswering, let slowAt, abs(seconds - slowAt.seconds) >= 0.5,
+              drawables == nil || drawables != slowAt.drawables ?? 0 else { return false }
+        deadline?.cancel()
+        deadline = nil
+        self.slowAt = nil
         return true
     }
 

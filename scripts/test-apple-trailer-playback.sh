@@ -98,23 +98,26 @@ for path in ["SourcesTV/TVPlayerView.swift", "Sources/PlayerScreen.swift"]:
     assert fresh.index("trailerReplacement.mount(next)") < fresh.index("retryLoad(trailerRetry: retry)")
     assert "!trailerReplacement.isAnswering" in bounded and "trailerReplacement.cancel()" in player
     # Only a clip that went slow may take its place back. A pause during that wait is not the end of it.
-    assert "slowAt: slow ? currentTime : nil" in bounded and "YouTubeDirectResolver.lastResort(for: playing)" in fresh
-    assert fresh.index("if slow, isPaused, hasStartedPlaying") < fresh.index(ends)
-    assert stall.index("trailerReplacement.movedOn(to: event.seconds)") < stall.index("trailerVideoProgress.observe(")
+    assert "slowAt: slow ? standstill : nil" in bounded and "trailerDrawableCount(for: $0)" in bounded and "YouTubeDirectResolver.lastResort(for: playing)" in fresh
+    assert fresh.index("if slow, isPaused, hasStartedPlaying") < fresh.index("trailerRecovery.take("), "a pause must not spend the one swap"
+    assert stall.index("trailerReplacement.movedOn(to: event.seconds, drawables: drawn)") < stall.index("trailerVideoProgress.observe(")
     # A replacement that needs the local listener waits for it. The old load stays until it can be opened.
     assert "deferTrailerRetry(of: trailerRetry?.url ?? curURL ?? url," in retry and "trailerRetry: trailerRetry)" in retry
     assert retry.index("deferTrailerRetry(") < retry.index("IntoPlayer(")
     silent = player.split("func watchTrailerSound(", 1)[1].split("func deferTrailerRetry(", 1)[0]
     assert "trailerAudio(for: playing) != nil" in silent and "trailerSoundIsMissing(for:" in silent
+    answered = silent.split("quietly: true", 1)[1]
+    assert answered.index("guard !isPaused, mpv.trailerSoundIsMissing(for: event.loadToken)") < answered.index("trailerRecovery.take("), \
+        "sound that came back while the lookup ran must not be interrupted"
     assert "quietly: true" in silent and "finishUnplayableTrailer" not in silent and "presentTerminalLoadFailure" not in silent
     assert player.count("audioSidecarURL : nil") == 0, "both legs of a trailer come from trailerAudio(for:)"
     started = player.split("func trailerStarted()", 1)[1].split("func recoverTrailer(", 1)[0]
     if player == tv:
         handoff = player.split("private func finishUnplayableTrailer()", 1)[1].split("@discardableResult", 1)[0]
         assert handoff.index("guard !openingYouTubeApp else { return }") < handoff.index("YouTubeAppOpener.openTrailer(")
-        assert handoff.index("guard !leftPlayback, opened || ") < handoff.index("leavePlayback()")
+        assert handoff.index("guard !leftPlayback, (coordinator.player?.activeLoadToken ?? load) == load else") < handoff.index("leavePlayback()")
     assert "guard isTrailer else" in started and "trailerReplacement.prepare(" in started
-    assert started.index("if trailerReplacement.isAnswering") < started.index("trailerReplacement.prepare(")
+    assert "keepTrailer()" not in started, "a running clock is not yet a picture"
     for event in ["func handleMidPlayFailure(", "func handleLoadFailure(", "func handleStartTimeout(", "func recoverFromStall("]:
         body = player.split(event, 1)[1].split("private func", 1)[0]
         assert "if isTrailer" in body and "recoverTrailer(at:" in body, event
