@@ -1699,11 +1699,12 @@ const audioLabels = LANGUAGE_TOKENS.flatMap(([code, tokens]) => tokens
 const SUBTITLE_LABEL = boundedPattern("(?:hard|soft)?sub(?:s|bed|titles?)?|vostfr|korsub|legendado|中字|字幕|简体|繁體");
 const AUDIO_LABEL = boundedPattern("audio|dubbed");
 
-export function statedAudio(stream: Stream): ReadonlySet<string> {
+export function statedAudio(stream: Stream, separateSubtitles = false): ReadonlySet<string> {
   const languages = new Set<string>();
   for (const field of [stream.name, stream.title, stream.description, stream.behaviorHints?.filename]) {
     if (typeof field !== "string") continue;
-    const clean = withoutRowNoise(field.toLowerCase());
+    const text = field.toLowerCase();
+    const clean = withoutRowNoise(separateSubtitles ? withoutSecondaryLanguages(text) : text);
     const hasSubtitleList = SUBTITLE_LABEL.test(clean);
     for (const label of clean.split(/[·|•\n]+|(?=\b(?:audio|subs?|subtitles?)\s*:)/)) {
       const text = label.trim();
@@ -1770,7 +1771,9 @@ export function applyStreamFilters(groups: StreamGroup[], s: Settings,
       const r = resolutionOf(stream);
       if (r !== null && r < s.minResolution) return exclude(stream, "Below your minimum quality"); // a floor on stated quality; unstated is kept
     }
-    const languages = local?.hideUnknownAudio ? statedAudio(stream) : null;
+    // When both filters apply, subtitles cannot supply the viewer's
+    // language or erase a real audio label on the same file.
+    const languages = local?.hideUnknownAudio ? statedAudio(stream, supportedLanguage) : null;
     if (supportedLanguage && (languages
       ? languages.size === 1 && !languages.has(viewerLang)
       : singleForeignAudio(stream, viewerLang))) return exclude(stream, "Only another audio language reported");

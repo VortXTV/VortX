@@ -3814,6 +3814,23 @@ function reviewFile(file, path, extra) {
 }
 const reviewTail = "2160p.WEB-DL.HEVC-Group.mkv";
 const reviewName = n => "Harbour.S01E0" + n + "." + reviewTail;
+for (const label of ["Hungarian","Ukrainian","Danish","Greek","Romanian","Thai","Tamil","CZ"]) {
+  for (const [audio, subtitle] of [[label,"English"],["English",label],["",label]]) {
+    for (const kind of ["Subs","Captions"]) {
+      test("My audio with hidden unknown tracks separates " + (audio || "unlabelled") + " from " + kind + "." + subtitle, async t => {
+        const tags = [audio,"H.264",kind,subtitle].filter(Boolean).join(".");
+        const item = reviewFile("Harbour.S01E01.2160p.WEB-DL." + tags + "-FLUX.mkv");
+        const f = fixture(() => [addon("a",item)]);
+        globalThis.detailLocal = { hideUnknownAudio:true };
+        globalThis.detailSettings = { preferredAudioOnly:true, audioLang:"en", safetyFilter:"off" };
+        t.after(() => { globalThis.detailSettings = {}; globalThis.detailLocal = {}; closeDetail(); });
+        await watchEpisode(newHost(),1);
+        assert.equal(f.played[0]?.url,audio === "English" ? item.url : undefined);
+      });
+    }
+  }
+}
+
 for (const label of ["Hungarian","Ukrainian","Danish","Greek","Romanian","Thai","Tamil","CZ","French"]) {
   for (const [tag, description, allowed] of [
     [label + ".H.264.Subs.English", "", false],
