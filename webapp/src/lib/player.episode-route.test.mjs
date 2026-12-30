@@ -115,6 +115,30 @@ function drawer(n) {
   card.onclick();
   if (card.isConnected) card.onclick();
 }
+for (const action of ["EOF","Next","drawer"]) for(const known of [false,true]) {
+  test("a numbered bonus never replaces the full episode (" + action + ", listed language=" + known + ")", async t => {
+    route.quality = "";
+    const first = await start(t,row,{preferredAudioOnly:false});
+    const bonus = row(2,1), full = row(2,2);
+    bonus.behaviorHints.filename = bonus.behaviorHints.filename.replace("2160p","Behind.the.Scenes.2160p");
+    bonus.url = "https://media.invalid/" + bonus.behaviorHints.filename;
+    bonus.description = "Audio: English";
+    if (known) full.description = "Audio: French";
+    route.read = () => [{transportUrl:"a",addonName:"A",streams:[bonus,full]}];
+    if (action === "EOF") {
+      Object.assign(first,{currentTime:first.duration,ended:true});
+      first.dispatchEvent(new FakeEvent("ended"));
+    } else if (action === "drawer") drawer(2);
+    else await next();
+    await flush();
+    assert.equal(video()?.src,full.url);
+    video().audioTracks = [{enabled:true,language:"fr",kind:"main"}];
+    playing(); await flush();
+    assert.equal(video()?.src,full.url);
+    assert.equal(video()?.paused,false);
+    assert.equal(route.opens.includes(bonus.url),false);
+  });
+}
 for (const action of ["EOF","Next","drawer"]) for (const mode of ["known","unlabelled","later match","later dead",
   "use available track","late inventory","unlabelled late inventory","commentary","descriptions","main-desc","Descriptive Audio","Audio-Description",
   "strict","strict at decoder","low picture"]) {

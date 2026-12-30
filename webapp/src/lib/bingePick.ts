@@ -21,7 +21,7 @@ export interface WatchedSource {
   readonly watchedSize?: number;
   /** Bound to the exact episode requested while this file was playing. */
   readonly member?: (row: Stream, episode: Video, checkedPath?: string) =>
-    { priority: number; route: string; opaque?: boolean; audio?: "last" | "eligible" } | undefined;
+    { priority: number; route: string; opaque?: boolean; bonus?: boolean; audio?: "last" | "eligible" } | undefined;
   /** A labelled-only or cold handoff has no sibling callback. */
   readonly otherAudio?: (row: Stream, episode: Video) => boolean;
   readonly matchesDelivery?: (row: Stream, episode: Video) => boolean;
@@ -149,7 +149,7 @@ export function bingePick(
   if (!pool.length) return;
   let rows = pool[0].streams;
   if (watched.otherAudio && episode) {
-    const preferred = rows.filter(row => !watched.otherAudio!(row, episode));
+    const preferred = rows.filter(row => !watched.otherAudio!(row, episode) && (watched.labelledPriority?.(row, episode) ?? 0) >= 0);
     if (preferred.length) rows = preferred;
   }
   // The strict audio route has no sibling callback. Compare only approved,
@@ -177,7 +177,7 @@ export function episodeSiblings(groups: readonly RankedGroup[], watched: Watched
   const installed = groups.filter(group => watched.installedAt(group.base));
   if (!watched.member || installed.length !== 1) return [];
   const cap = maxRes > 0 ? Math.max(lines(maxRes), watched.floor) : 0;
-  const routes = new Map<string, Stream>(), matches = new Map<Stream, { priority: number; last: boolean }>();
+  const routes = new Map<string, Stream>(), matches = new Map<Stream, { priority: number; last: boolean; bonus: boolean }>();
   // If this response repeats the watched file, other anonymous links in it
   // could be mirrors of the old episode. Named new members remain eligible.
   const repeats = installed[0].streams.some(row => row.behaviorHints?.bingeGroup === watched.release && watched.sameMedia(row));
@@ -192,13 +192,19 @@ export function episodeSiblings(groups: readonly RankedGroup[], watched: Watched
       // Keep the first signature for equivalent evidence. A duplicate with
       // preferred audio still outranks a last-resort copy of the same route.
       const before = matches.get(previous)!;
-      if (before.last === last ? before.priority >= priority : last) continue;
+      if (before.bonus !== !!match.bonus) {
+        if (match.bonus) continue;
+      } else if (before.last === last ? before.priority >= priority : last) continue;
       matches.delete(previous);
     }
     routes.set(match.route, row);
-    matches.set(row, { priority, last });
+    matches.set(row, { priority, last, bonus: !!match.bonus });
   }
-  const rows = playbackFallbacks([{ ...installed[0], streams: [...matches.keys()] }], sourceOrder, releases, preferKeywords);
+  const admitted = playbackFallbacks([{ ...installed[0], streams: [...matches.keys()] }], sourceOrder, releases, preferKeywords);
+  // Keep bonus clips in Sources, outside a full episode's automatic retry
+  // list. A decoder discovering another language cannot send us to a clip.
+  const full = admitted.filter(row => !matches.get(row)!.bonus);
+  const rows = full.length ? full : admitted;
   preferSimilarCopies(rows, watched, episode);
   return rows.sort((a, b) => {
     const first = matches.get(a)!, second = matches.get(b)!;
@@ -1078,12 +1084,12 @@ export function peerEpisodeSource(groups: readonly StreamGroup[], stream: Stream
     if (direct) {
       if (!direct.publicHost || direct.proxy || direct.delivery || direct.endpoint || direct.download ||
           direct.playlist || direct.marked || !direct.named?.series) return;
-      return { priority: priority + 2, route: direct.route, audio };
+      return { priority: priority + 2, route: direct.route, audio, bonus: numberedBonus(candidate.file, episode) };
     }
     // Never silently introduce a tracker absent from the viewer's original selection.
     if (row.sources && (!Array.isArray(row.sources) || row.sources.some(item => typeof item !== "string" ||
         (item !== "dht:" + row.infoHash && !(Array.isArray(stream.sources) && stream.sources.includes(item)))))) return;
-    return { priority, route: row.infoHash!.toLowerCase() + "/" + row.fileIdx, audio };
+    return { priority, route: row.infoHash!.toLowerCase() + "/" + row.fileIdx, audio, bonus: numberedBonus(candidate.file, episode) };
   } };
 }
 
@@ -1097,10 +1103,17 @@ function preferredCut(current: Edition, candidate: Edition) {
     !!current.named?.cut && current.named.cut === candidate.named?.cut;
 }
 
+function numberedBonus(file: string, episode: Video) {
+  const chapter = /(?:^|[ ._-])(?:s\d+[ ._-]*ep?\d+|\d+x\d+|ep?\d+)(?![a-z0-9])/i.exec(file);
+  if (!chapter) return false;
+  return /[ ._-]+behind[ ._-]+the[ ._-]+scenes(?![a-z0-9])/i.test(file.slice(chapter.index + chapter[0].length)) &&
+    ![episode.title, episode.name].some(title => title && seriesName(title).includes("behind the scenes"));
+}
+
 function supplemental(row: Stream, file: string, episode: Video) {
   const size = episodeSizeBytes(row);
-  const extra = /(?:^|[ ._-])(behind[ ._-]+the[ ._-]+scenes|featurettes?|recap)(?![a-z0-9])/i.exec(file);
-  return (size > 0 && size < 128 * 1024 ** 2) ||
+  const extra = /(?:^|[ ._-])(featurettes?|recap)(?![a-z0-9])/i.exec(file);
+  return (size > 0 && size < 128 * 1024 ** 2) || numberedBonus(file, episode) ||
     !!(extra && seriesName(extra[1]) !== seriesName(episode.title || episode.name || ""));
 }
 
@@ -1258,7 +1271,7 @@ export function episodeSource(groups: readonly StreamGroup[], stream: Stream, pr
     const priority = Number(preferred) * 64 + Number(!!(sameRelease || changedLanguage)) * 32 +
       Number(action === "retry" && row.url !== stream.url) * 16 + matching * 4 + Number(candidate.service === current.service) * 2 + Number(candidate.tier === current.tier) -
       (short ? 128 : 0) - (supplement ? 256 : 0);
-    return { priority, route: candidate.route, opaque: action !== "retry" && !candidate.named, audio };
+    return { priority, route: candidate.route, opaque: action !== "retry" && !candidate.named, audio, bonus: numberedBonus(candidate.file, episode) };
   } };
 }
 

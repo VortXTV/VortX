@@ -4202,7 +4202,7 @@ for (const mode of ["prepared","Next","drawer"]) for (const style of ["short edi
     await flush();
     assert.equal(f.played[1]?.url,blocked ? undefined : right.url);
     if (!blocked) assert.deepEqual(f.played[1].options.fallbacks,
-      ["short edition","bonus"].includes(style) || style === "Czech" && mode !== "drawer" ? [right.url,bad.url] : [right.url]);
+      style === "short edition" || style === "Czech" && mode !== "drawer" ? [right.url,bad.url] : [right.url]);
   });
 }
 for (const mode of ["prepared","manual","drawer"]) {

@@ -802,6 +802,17 @@ for (const route of ["peer","direct","Usenet"]) {
     if (route === "peer") assert.equal(proof(true).member(other,next,make(3,"French").behaviorHints.filename),undefined);
   });
 }
+test("a series or episode called Behind the Scenes stays a full-length option", () => {
+  const episode = releaseFile("Harbour","S01E02","Behind.the.Scenes.");
+  const ordinary = chapterFile(2);
+  for (const key of ["title","name"]) {
+    const next = { ...chapter(2), [key]:"Behind the Scenes" };
+    assert.deepEqual(recheck(chapterFile(1),[episode,ordinary],{next}),[episode,ordinary]);
+  }
+  const first = releaseFile("Behind.the.Scenes","S01E01"), right = releaseFile("Behind.the.Scenes","S01E02");
+  const clip = releaseFile("Behind.the.Scenes","S01E02","Behind.the.Scenes.");
+  assert.deepEqual(recheck(first,[clip,right]),[right]);
+});
 for (const kind of ["featurette","small file","size text","behind the scenes"]) {
   test("selection parity keeps the normal episode before likely extras (" + kind + ")", () => {
     const first = chapterFile(1), right = chapterFile(2);
@@ -810,7 +821,7 @@ for (const kind of ["featurette","small file","size text","behind the scenes"]) 
     extra.description = "English";
     if (kind === "small file") extra.behaviorHints.videoSize = 90_000_000;
     if (kind === "size text") extra.description += "\n90 MB";
-    assert.deepEqual(recheck(first,[extra,right]),[right,extra]);
+    assert.deepEqual(recheck(first,[extra,right]),kind === "behind the scenes" ? [right] : [right,extra]);
     assert.deepEqual(recheck(first,[extra]),[extra]);
   });
 }
