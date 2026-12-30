@@ -464,8 +464,11 @@ enum StreamRanking {
     }
 
     static func perFileURLLabel(_ stream: CoreStream) -> String? {
+        stream.playableURL.flatMap { perFileURLLabel($0) }
+    }
+
+    static func perFileURLLabel(_ url: URL) -> String? {
         // A simple opaque transport key such as play.mkv supplies no title.
-        guard let url = stream.playableURL else { return nil }
         let key = url.deletingPathExtension().lastPathComponent.lowercased()
         if matches(key, #"^[a-z0-9]+$"#) || UUID(uuidString: key) != nil { return nil }
         if key.contains("-"), key.contains("_"), matches(key, #"^[a-z0-9]+(?:[-_][a-z0-9]+)+$"#),
