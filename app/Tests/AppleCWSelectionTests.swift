@@ -550,7 +550,7 @@ enum AppleCWSelectionTests {
             }
             let inEnglish = CWInstalledSource.Continuity(release: "addon|2160p|WEB-DL|English", language: "en",
                                                          team: heard.teamKey, grade: heard.grade?.rawValue)
-            for language in ["|French", "|Hungarian", "|French|German"] {
+            for language in ["|French", "|Hungarian", "|French|German", "|French, German", "|Hungarian / French"] {
                 let mine = grouped(language, team: "TeamOne")
                 for other in [grouped("|English", team: "TeamTwo"), grouped("", team: "TeamTwo"), grouped("|Unknown", team: "TeamTwo")] {
                     check(carryOn([mine, other], floor: 2160, inEnglish) == other && carryOn([other, mine], floor: 2160, inEnglish) == other,
@@ -559,7 +559,7 @@ enum AppleCWSelectionTests {
                 check(carryOn([mine], floor: 2160, inEnglish) == mine, "it still plays when nothing else is there")
                 check(carryOn([grouped(language, team: "TeamTwo")], floor: 2160, inEnglish) == nil, "another team in \(language) stays out")
             }
-            for language in ["|Multi", "|Dual Audio", "|English|French", "|Unknown", ""] {
+            for language in ["|Multi", "|Dual Audio", "|English|French", "|French, English", "|French / English", "|Hungarian, English", "|French|Hungarian + English", "|Unknown", ""] {
                 let mine = grouped(language, team: "TeamOne")
                 check(carryOn([grouped("|English", team: "TeamTwo"), mine], floor: 2160, inEnglish) == mine,
                       "the watched team stays first when its release name says \(language)")
