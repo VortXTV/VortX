@@ -2558,6 +2558,84 @@ async function upNextFixture({ autoplay = true, countdown = true, segments = [],
   return { v, events, retire: () => { active = false; } };
 }
 
+function closingFrames(v, duration = 1723.723, stop = 1699.531) {
+  Object.assign(v, { duration, currentSrc: v.src, videoWidth: 1920, videoHeight: 1080, currentTime: stop - 2 });
+  v.dispatchEvent(new FakeEvent("playing"));
+  atCredits(v, stop - 2);
+  for (const position of [stop - 1, stop]) {
+    now += 1000;
+    atCredits(v, position);
+  }
+}
+
+function earlyEnd(v) {
+  v.ended = true;
+  v.pause(); // Browsers can dispatch the transport's own pause immediately before ended.
+  v.dispatchEvent(new FakeEvent("ended"));
+}
+
+test("a moving episode ending 24.2 seconds early requests Next once without inventing progress", async () => {
+  const requested = [];
+  const { v } = await upNextFixture({ onNextEpisode: why => requested.push(why) });
+  closingFrames(v);
+  assert.deepEqual(requested, [], "time alone cannot start the next episode");
+  earlyEnd(v);
+  assert.equal($("up-next").hidden, true, "an accepted request retires the early-end buttons");
+  earlyEnd(v);
+  assert.deepEqual(requested, ["eof"]);
+  assert.deepEqual(state.progress, []);
+});
+
+for (const mode of ["no movement", "pause", "error", "seek", "waiting", "stale", "story", "short", "outside 2%", "outside 30s",
+  "autoplay off", "viewer changed", "credits requested", "no picture", "timing pending", "jump", "changed source", "changed duration"]) {
+  test(`an early episode end cannot force Next or completion after ${mode}`, async () => {
+    const { v, events, retire } = await upNextFixture({ autoplay: mode !== "autoplay off", skipTimingPending: mode === "timing pending" });
+    if (mode === "no movement") atCredits(v, 1497);
+    else if (mode === "short") closingFrames(v, 95, 94);
+    else if (mode === "outside 2%") closingFrames(v, 1100, 1076);
+    else if (mode === "outside 30s") closingFrames(v, 2200, 2169);
+    else closingFrames(v);
+    if (mode === "pause") v.pause();
+    if (mode === "error") v.error = { code: 2 };
+    if (mode === "seek") v.dispatchEvent(new FakeEvent("seeking"));
+    if (mode === "waiting") v.dispatchEvent(new FakeEvent("waiting"));
+    if (mode === "stale") now += 10_000;
+    if (mode === "viewer changed") retire();
+    if (mode === "credits requested") $("up-next-stay").click();
+    if (mode === "no picture") v.videoHeight = 0;
+    if (mode === "changed source") v.currentSrc = "https://media.test/different.mp4";
+    if (mode === "changed duration") v.duration += 1;
+    if (mode === "jump") v.currentTime += 20;
+    if (mode === "story") {
+      v.textTracks = [{ kind: "chapters", mode: "hidden",
+        cues: [{ text: "Post-credits scene", startTime: 1701, endTime: 1721 }] }];
+    }
+    earlyEnd(v);
+    assert.deepEqual(events, []);
+    assert.deepEqual(state.progress, []);
+  });
+}
+
+for (const action of ["stay", "source", "play"]) {
+  test(`an uncertain early end offers current and next episode choices (${action})`, async () => {
+    const { v, events } = await upNextFixture({ onShowSources: () => { events.push("retry"); return true; } });
+    atCredits(v, 1486);
+    earlyEnd(v);
+    assert.deepEqual(events, []);
+    assert.equal($("up-next").hidden, false);
+    assert.equal($("up-next-status").textContent, "Source ended early");
+    assert.equal($("up-next-time").hidden, true);
+    assert.equal($("up-next-stay").textContent, "Retry this episode");
+    assert.equal($("up-next-source").textContent, "Next sources");
+    const button = $("up-next-" + action);
+    button.dispatchEvent(new FakeEvent("pointerdown", { bubbles: true, isPrimary: true, button: 0 }));
+    assert.deepEqual(events, [], "a pointer press alone is not a selection");
+    button.click();
+    assert.deepEqual(events, [action === "stay" ? "retry" : action === "source" ? "sources" : "play"]);
+    assert.deepEqual(state.progress, []);
+  });
+}
+
 test("Up next counts real playback, clears on seek and stale metadata, and never advances on a timer", async () => {
   const { v, events, retire } = await upNextFixture();
   atCredits(v, 1399);

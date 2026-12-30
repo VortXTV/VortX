@@ -4904,9 +4904,22 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
       } };
     } : undefined,
     onMainEnglish: memberAtPlay && owner && !privatePlayback && !kids && !liveProgramme ? (url, proof) => {
-      if (url === watchedAddress && current() && token === currentPlayToken() && owner.groups === groupsAtPlay && proof.current()) {
+      if (!current() || token !== currentPlayToken() || owner.groups !== groupsAtPlay || !proof.current()) return;
+      if (url === watchedAddress) {
         english = proof;
+        return;
       }
+      // A re-signed address can keep the original installation only after the
+      // player's same-file recovery verified it. Do not carry a track across
+      // a changed route or let a later edit turn the renewal into a new row.
+      const row = byUrl.get(url);
+      if (!row || row.url !== url || !(recovery?.current() || directRecovery?.confirmed(row))) return;
+      const original = new URL(watchedAddress), renewed = new URL(url);
+      if (original.origin !== renewed.origin || original.pathname !== renewed.pathname) return;
+      const sameMember = () => byUrl.get(url) === row && row.url === url && row.name === stream.name &&
+        row.title === stream.title && row.description === stream.description &&
+        JSON.stringify(row.behaviorHints) === JSON.stringify(stream.behaviorHints);
+      if (sameMember()) english = { ...proof, current: () => proof.current() && sameMember() };
     } : undefined,
     onSourceMedia: owner && meta && !privatePlayback && !kids && !liveProgramme ? (url, media) => {
       const row = byUrl.get(url);

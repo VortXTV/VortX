@@ -247,6 +247,17 @@ export function coldSource(groups: readonly StreamGroup[], stream: Stream, prefe
   } };
 }
 
+// Some listings use different separators or zero padding for the same named
+// member. Each route still has to be unique in the full reply. Without hashes,
+// every qualifier must agree on the complete file name and exact byte count.
+function namedMemberKey(row: Stream): string | undefined {
+  const hints = row.behaviorHints;
+  if (!hints?.filename || hints.videoHash !== undefined || !isUsenetDirect(row)) return;
+  const name = hints.filename.toLowerCase().replace(/[ ._-]+/g, " ")
+    .replace(/ s0*(\d+)e0*(\d+)(?=[ (])/, " s$1e$2");
+  return JSON.stringify([name, hints.videoSize]);
+}
+
 export function coldPick(raw: readonly StreamGroup[], filtered: readonly RankedGroup[], cold: ColdSource,
   maxRes: number, sourceOrder: readonly unknown[] | undefined, releases: ReleaseSnapshot, preferKeywords: string): Stream | undefined {
   const installed = filtered.filter(group => cold.minimum.installedAt(group.base));
@@ -254,7 +265,7 @@ export function coldPick(raw: readonly StreamGroup[], filtered: readonly RankedG
   const unique = uniqueFiles(raw);
   const group = installed[0];
   const streams = group.streams.filter(row => unique(row) && releases.verdict(row) !== "dead" && cold.accepts(row));
-  if (streams.length > 1 && streams.some(row => isUsenetDirect(row) && row.behaviorHints?.videoHash === undefined)) return;
+  if (streams.length > 1 && new Set(streams.map(namedMemberKey)).size > 1) return;
   const cap = maxRes > 0 ? Math.max(lines(maxRes), cold.minimum.floor) : 0;
   return pickPreferred([{ ...group, streams }], cap, sourceOrder, releases, preferKeywords);
 }

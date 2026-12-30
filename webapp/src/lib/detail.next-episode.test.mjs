@@ -2677,6 +2677,136 @@ for (const named of [false, true]) test(`Easynews cold Next uses observed main E
   } finally { closeDetail(); }
 });
 
+function namedNews(number, prefix = "Harbour.S01E0", extra = {}) {
+  const filename = `${prefix}${number}.2160p.WEB-DL.x264-Crew.mp4`;
+  return { name: "Easynews 2160p", description: "", url: "https://media.invalid/" + encodeURIComponent(filename),
+    behaviorHints: { filename, bingeGroup: "edition", videoSize: 4_000_000_000 }, ...extra };
+}
+
+for (const [total, count] of [[1, 1], [85, 5], [89, 6], [92, 7]]) {
+  test(`EOF ranks ${count} verified named files among ${total} rows and checks English again on the next play`, async t => {
+    const files = n => ["Harbour.S01E0", "Harbour S01E0", "Harbour_S01E0", "Harbour-S01E0",
+      "Harbour.S1E0", "Harbour.S01E", "Harbour.S1E"].slice(0, count).map(prefix => namedNews(n, prefix));
+    const rows = n => [
+      ...Array.from({ length: total - count }, (_, i) => row(`other-${i}`, "2160p WEB-DL", {
+        behaviorHints: { bingeGroup: "other" },
+      })),
+      ...files(n),
+    ];
+    const f = await openNews(t, id => [addon(newsBase, ...(id.endsWith(":1") ? [namedNews(1)] : rows(+id.at(-1))))]);
+    for (const n of [2, 3]) {
+      const { options, url } = f.played[n - 2];
+      firstFrame(f, n - 2, 3840, 2160);
+      options.onMainEnglish(url, { width: 3840, height: 2160, current: () => true });
+      options.onPrepareNextEpisode(); await flush();
+      assert.equal(await options.onPreloadNextEpisode(), null);
+      options.onNextEpisode("eof"); await flush();
+      const play = f.played[n - 1];
+      assert.ok(files(n).some(candidate => candidate.url === play?.url), "only the requested episode and watched cut");
+      assert.equal(play.options.item.resumeId, `tt7:1:${n}`);
+      assert.equal(play.options.continuity.requireMainEnglish, true);
+      assert.equal(play.options.continuity.minimumHeight, 2160);
+      assert.deepEqual(play.options.fallbacks, [play.url]);
+    }
+    assert.deepEqual(f.refreshes, ["tt7:1:2", "tt7:1:3"]);
+  });
+}
+
+test("a resumed episode can advance after its first frame retires the original Home offer", async t => {
+  const previous = globalThis.location;
+  globalThis.location = { origin: "https://shell.invalid", hash: "#/detail/series/tt7" };
+  t.after(() => { closeDetail(); globalThis.location = previous; });
+  const from = namedNews(1), next = namedNews(2);
+  const f = fixture(id => [addon("a", id.endsWith(":1") ? from : next)]);
+  let offered = true;
+  await openDetail(newHost(), [], "series", series.id, null, undefined, undefined, undefined, {
+    entry: { id: series.id, type: "series", resumeId: "tt7:1:1", position: 401, duration: 1200 },
+    current: () => offered,
+  });
+  const start = f.played[0]?.options;
+  assert.equal(start?.continuity.requiredStart, 401);
+  start.continuity.measured(3840, 2160);
+  firstFrame(f, 0, 3840, 2160);
+  offered = false;
+  start.onMainEnglish(from.url, { width: 3840, height: 2160, current: () => true });
+  start.onNextEpisode("eof"); await flush();
+  assert.equal(f.played[1]?.url, next.url);
+  assert.equal(f.played[1].options.continuity.requireMainEnglish, true);
+});
+
+for (const mode of ["renewed", "unknown URL", "withdrawn", "changed row", "other route"]) {
+  test(`after a recovery reload only the verified playing file can supply main English (${mode})`, async t => {
+    const original = namedNews(1, undefined, { name: "Easynews 2160p English" });
+    original.behaviorHints.videoHash = "1234567890abcdef";
+    original.url += "?token=old";
+    const fresh = { ...original, url: original.url.replace("token=old", "token=new") };
+    if (mode === "other route") fresh.url = fresh.url.replace("media.invalid/", "media.invalid/another/");
+    const next = namedNews(2);
+    let first = true;
+    const f = await openNews(t, id => {
+      if (!id.endsWith(":1")) return [addon(newsBase, next)];
+      const item = first ? original : fresh;
+      first = false;
+      return [addon(newsBase, item)];
+    });
+    const start = f.played[0].options;
+    firstFrame(f, 0, 3840, 2160);
+    start.onSourceOutcome(original.url, { kind: "failed", code: 2 });
+    const renewed = await retryNews(start, 2160);
+    assert.equal(renewed, fresh.url);
+    start.onSourceOutcome(renewed, { kind: "played", width: 3840, height: 2160 });
+    let active = true;
+    start.onMainEnglish(mode === "unknown URL" ? renewed + "2" : renewed,
+      { width: 3840, height: 2160, current: () => active });
+    if (mode === "withdrawn") active = false;
+    if (mode === "changed row") fresh.name = "Easynews 2160p French";
+    start.onNextEpisode("eof"); await flush();
+    assert.equal(f.played[1]?.url, mode === "renewed" ? next.url : undefined);
+    if (mode !== "renewed") assert.ok(currentHost.innerHTML.includes(HELD_NOTE));
+  });
+}
+
+for (const mode of ["unobserved", "foreign", "duplicate", "title conflict", "size conflict", "other release", "lower", "other episode"]) {
+  test(`EOF offers the next episode's sources when named rows are unsafe (${mode})`, async t => {
+    const from = namedNews(1), a = namedNews(2), b = namedNews(2, "Harbour S01E0");
+    const url = file => file.url = "https://media.invalid/" + encodeURIComponent(file.behaviorHints.filename);
+    if (mode === "title conflict") {
+      b.behaviorHints.filename = b.behaviorHints.filename.replace(".2160p", ".Another.2160p");
+      url(b);
+    }
+    if (mode === "size conflict") b.behaviorHints.videoSize++;
+    for (const candidate of [a, b]) {
+      if (mode === "foreign") candidate.description = "French";
+      if (mode === "other release") candidate.behaviorHints.bingeGroup = "other";
+      if (mode === "lower") {
+        candidate.name = "Easynews 1080p";
+        candidate.behaviorHints.filename = candidate.behaviorHints.filename.replace("2160p", "1080p");
+        url(candidate);
+      }
+      if (mode === "other episode") {
+        candidate.behaviorHints.filename = candidate.behaviorHints.filename.replace("E02", "E03");
+        url(candidate);
+      }
+    }
+    const candidates = mode === "duplicate" ? [a, { ...a, url: a.url + "?file=other" }] : [a, b];
+    const f = await openNews(t, id => [addon(newsBase, ...(id.endsWith(":1") ? [from] : candidates))]);
+    firstFrame(f, 0, 3840, 2160);
+    const start = f.played[0].options;
+    if (mode !== "unobserved") start.onMainEnglish(from.url, { width: 3840, height: 2160, current: () => true });
+    start.onNextEpisode("eof"); await flush();
+    assert.equal(f.played.length, 1);
+    assert.equal(f.closed, 1);
+    assert.ok(currentHost.innerHTML.includes(HELD_NOTE));
+    const choice = currentHost.querySelector('[data-action="play-stream"]');
+    assert.ok(choice);
+    assert.equal(dom.document.activeElement, choice);
+    if (mode === "other release") {
+      await handleDetailClick(choice);
+      assert.equal(f.played[1].options.item.resumeId, "tt7:1:2");
+    }
+  });
+}
+
 test("the cold episode matches only one signed file and one provider on each side of EOF", async () => {
   const cases = [
     ["expired e", row => { row.url += "?e=1"; }],
