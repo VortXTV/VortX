@@ -27,6 +27,7 @@ import com.vortx.android.player.warm.episodePathLabels
 import com.vortx.android.player.warm.episodeQuery
 import com.vortx.android.player.warm.mediaExtensions
 import com.vortx.android.sources.SourcePrefsSnapshot
+import com.vortx.android.ui.episodes.EpisodeAdvance
 import com.vortx.android.usenet.UsenetReleaseMemory
 import java.util.Locale
 import okhttp3.HttpUrl
@@ -360,7 +361,8 @@ internal class WatchedRelease private constructor(
     fun freshEpisode(
         raw: List<StreamGroup>, visible: List<StreamGroup>, detail: MetaDetail, next: Episode,
         prefs: SourcePrefsSnapshot, observedEnglish: Boolean, releases: UsenetReleaseMemory.Snapshot,
-        picked: ManualEpisodeTarget? = null, open: EpisodePlaybackAccess? = null, failed: (StreamSource) -> Boolean,
+        picked: ManualEpisodeTarget? = null, open: EpisodePlaybackAccess? = null,
+        plan: EpisodeAdvance? = null, deliberate: Boolean = false, failed: (StreamSource) -> Boolean,
     ): List<StreamGroup> {
         val stable = verifiedEpisodeGroup
         if (stablePeerGroup) {
@@ -369,10 +371,15 @@ internal class WatchedRelease private constructor(
                     (renewal?.let(open.owns) != true || !playedUrl.currentDelivery(playedContext))) return emptyList()
         } else if (tier != Tier.DIRECT || !stable && (language != "en" || !observedEnglish) ||
             playedUrl != source.url || !source.directEpisode(wantedAudio)) return emptyList()
-        if (prefs.isKids || !source.audioCompatible(stable, wantedAudio) ||
-            detail.automaticEpisode(next.id) != next) return emptyList()
+        if (!source.audioCompatible(stable, wantedAudio) || detail.automaticEpisode(next.id) != next) return emptyList()
+        // Keep Kids on the mounted, filtered direct release at actual advance. No general
+        // picker, peer grant, account upgrade, pre-read or wider sibling search is implied.
+        if (prefs.isKids && (!stableDirectGroup || open == null || picked != null ||
+                !StreamRanking.passesUserFilters(source, prefs))) return emptyList()
         if (picked != null) {
             if (!stable || !picked.accepts(detail, target, next.id)) return emptyList()
+        } else if (plan != null) {
+            if (!stable || !plan.accepts(detail.videos, target, next.id, deliberate)) return emptyList()
         } else if (automaticSuccessor(detail.videos, target) != next) return emptyList()
         val group = raw.singleOrNull { g -> g.streams.any { it.sourceInstallation === source.sourceInstallation } }
             ?.takeIf { it.base.isNotBlank() && it.addon == source.addon } ?: return emptyList()
@@ -439,6 +446,9 @@ internal class WatchedRelease private constructor(
             val file = StreamRanking.mediaFileTags(member).retaining(StreamRanking.episodeFile(row))
             val link = if (torrent) null else row.url?.toHttpUrlOrNull() ?: return@filter false
             val named = seriesPrefix(member) == series && episodeFileClaim(member, expected) == true
+            if (prefs.isKids && (changedFile || !named || link == null || link.host != played.host ||
+                link.port != played.port || link.scheme != played.scheme || file.team != edition.team ||
+                file.grade != edition.grade)) return@filter false
             if (languageChange) {
                 if (open == null || !named || link == null || !played.ordinaryDelivery() || !link.ordinaryDelivery() ||
                     played.host != link.host || played.port != link.port) return@filter false

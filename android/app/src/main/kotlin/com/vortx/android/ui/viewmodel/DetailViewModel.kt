@@ -1648,6 +1648,9 @@ class DetailViewModel(
     ) {
         private val advancePlan = episodeAdvance
         private val sameEpisode = target == proof.target
+        private val allowsCompleteRelease get() = ProfileStore.sharedOrNull()?.active?.let { profile ->
+            !profile.isKids || proof.stableDirectGroup && picked == null && !sameEpisode
+        } == true
         // Once this episode starts, a retry must preserve its exact cut and resume position.
         val deliveries = mount.deliveries.takeIf {
             sameEpisode && proof.stableDirectGroup && sourcePresentation?.progressOwner == null
@@ -1665,14 +1668,14 @@ class DetailViewModel(
             if (heard != null && mount.heardLanguage?.invoke(mount.playable) != heard) return false
             if (deliveries != null && sourcePresentation?.progressOwner != null) return false
             if (proof.observedOnly && (!proof.verifiedEpisodeGroup && observedEnglish?.invoke(mount.playable) != true ||
-                    !titleActionsAllowed || episodeAdvance != null || sourcePresentation?.progressOwner == null && deliveries == null ||
-                    ProfileStore.sharedOrNull()?.active?.isKids != false)) return false
+                    !titleActionsAllowed || sourcePresentation?.progressOwner == null && deliveries == null ||
+                    !allowsCompleteRelease)) return false
             val selected = _selectedEpisodeId.value ?: id
             if (sameEpisode) return picked == null && selected == target
             if (!mount.redirects.permits(target)) return false
             if (selected != proof.target && selected != target) return false
             val detail = (_meta.value as? UiState.Success)?.data ?: return false
-            if (picked != null) return advancePlan == null && proof.verifiedEpisodeGroup && canCheckComplete &&
+            if (picked != null) return proof.verifiedEpisodeGroup && canCheckComplete &&
                 picked.accepts(detail, proof.target, target)
             val videos = detail.videos
             if (advancePlan != null) return episodeAdvance === advancePlan &&
@@ -1723,7 +1726,8 @@ class DetailViewModel(
                 prefs.cacheTag != playbackSourcePreferences().cacheTag) return emptyList()
             val now = System.nanoTime() / 1_000_000L
             val verified = proof.freshEpisode(raw, shown, detail, next, prefs, heard,
-                UsenetReleaseMemory.installed()?.snapshot() ?: _releaseMemory.value, picked, open) { row ->
+                UsenetReleaseMemory.installed()?.snapshot() ?: _releaseMemory.value, picked, open,
+                plan = advancePlan, deliberate = deliberate) { row ->
                 failedRows.contains(target, row, now) || handleOf(row) in failedHandlesByTarget[target].orEmpty()
             }
             val sticky = bingePreference()
@@ -1739,8 +1743,7 @@ class DetailViewModel(
         // A provider may label the watched audio and still use a different group for every file.
         // Only a live receipt can bridge that gap, under the same restrictions as a cold refresh.
         val canCheckComplete get() = (proof.verifiedEpisodeGroup || observedEnglish != null && proof.language == "en") &&
-            episodeAdvance == null && titleActionsAllowed && sourcePresentation?.progressOwner != null &&
-            ProfileStore.sharedOrNull()?.active?.isKids == false
+            titleActionsAllowed && sourcePresentation?.progressOwner != null && allowsCompleteRelease
 
         fun completeCandidates(raw: List<StreamGroup>, ctx: SourceListModel.Context,
                                detail: MetaDetail, next: Episode, live: EpisodePlaybackAccess? = null): List<StreamSource> {
@@ -4111,7 +4114,7 @@ class DetailViewModel(
             var recovered: List<StreamSource>? = null
             fun freshCandidates(): List<StreamSource> {
                 val current = (_meta.value as? UiState.Success)?.data ?: return emptyList()
-                if (selection == null || !selection.canCheckComplete || !ownsTarget() || episodeAdvance != null ||
+                if (selection == null || !selection.canCheckComplete || !ownsTarget() ||
                     current.id != detail.id || current.type != type || prefs.cacheTag != playbackSourcePreferences().cacheTag ||
                     selection.inheritedAudioIntent?.role != PlaybackAudioIntent.Role.MAIN) return emptyList()
                 val settlement = sourceSettlement.value

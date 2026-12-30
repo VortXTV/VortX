@@ -8,6 +8,11 @@ import com.vortx.android.player.PlayerSourceSwitchResolution
 import com.vortx.android.player.PlayerSourceSwitchState
 import com.vortx.android.player.beginPlayerEpisodeSwitch
 import com.vortx.android.player.resolveAndApplyPlayerEpisodeSwitch
+import com.vortx.android.ui.episodes.EpisodeAdvance
+import com.vortx.android.ui.episodes.EpisodeBook
+import com.vortx.android.ui.episodes.EpisodeIndex
+import com.vortx.android.ui.episodes.EpisodeRule
+import com.vortx.android.ui.episodes.WholeKind
 import com.vortx.android.ui.viewmodel.resolvePlaybackChoice
 import com.vortx.android.model.Episode
 import com.vortx.android.model.PlaybackContext
@@ -56,7 +61,7 @@ class ColdEpisodeAdvanceTest {
         val proof = WatchedRelease.capture(source, mounted, 2160, language, 2L, observedEnglish = current)
             ?: return emptyList()
         val allowed = proof.freshEpisode(listOf(group(*raw)), listOf(group(*visible.toTypedArray())),
-            meta, selected, reading, current, releases, picked, EpisodePlaybackAccess(), failed)
+            meta, selected, reading, current, releases, picked, EpisodePlaybackAccess(), failed = failed)
         return StreamRanking.rankedCandidates(allowed, StreamRanking.signature(source), source.bingeGroup,
             prefs = reading, automaticBinge = true)
     }
@@ -805,6 +810,60 @@ class ColdEpisodeAdvanceTest {
         }
         current = false
         assertTrue(load(pick).isEmpty())
+    }
+
+    @Test fun aLiveSkipPlanAuthorizesOnlyItsSelectedTargetAndNeverChangesAManualPick() {
+        val series = "tt9100021"
+        val rows = (1..4).map { Episode("$series:1:$it", "Episode $it", 1, it) }
+        val show = detail.copy(id = series, videos = rows)
+        val rules = requireNotNull(EpisodeIndex(series, rows, EpisodeBook()).edited(rows[1], WholeKind.RECAP))
+            .copy(recap = EpisodeRule(omit = true))
+        val plan = EpisodeAdvance(EpisodeIndex(series, rows, rules)) { true }
+        val from = direct(1)
+        val mount = video.copy(watchPartyVideoId = rows.first().id, url = from.url!!)
+        val proof = requireNotNull(WatchedRelease.capture(from, mount, 2160, null, 2L))
+        fun offer(number: Int, pick: ManualEpisodeTarget? = null, explicit: Boolean = false,
+                  active: EpisodeAdvance? = plan, listing: MetaDetail = show, live: EpisodePlaybackAccess? = EpisodePlaybackAccess(),
+                  source: StreamSource = direct(number)): List<StreamSource> {
+            val groups = listOf(group(source))
+            return proof.freshEpisode(groups, groups, listing, rows[number - 1], prefs, false, releases,
+                pick, live, active, explicit) { false }.flatMap { it.streams }
+        }
+        assertEquals(listOf(direct(3)), offer(3))
+        assertEquals(listOf(direct(3)), offer(3, live = null))
+        assertTrue(offer(3, active = null).isEmpty())
+        assertTrue(offer(2).isEmpty())
+        assertTrue(offer(4, explicit = true).isEmpty())
+        assertEquals(listOf(direct(2)), offer(2, explicit = true))
+        assertTrue(offer(3, listing = show.copy(videos = rows.toList())).isEmpty())
+        assertTrue(offer(3, source = direct(2)).isEmpty())
+        val pick = ManualEpisodeTarget(rows[3]) { true }
+        assertEquals(listOf(direct(4)), offer(4, pick))
+        assertTrue(offer(3, pick).isEmpty())
+        plan.retire()
+        assertTrue(offer(3).isEmpty())
+        assertEquals(listOf(direct(4)), offer(4, pick))
+    }
+
+    @Test fun aChildCanContinueOnlyTheSameAdmittedDirectReleaseAtPlay() {
+        for (suffix in listOf(".English", "")) {
+            val origin = direct(1, "2160p.WEB-DL$suffix")
+            val wanted = direct(2, "2160p.WEB-DL$suffix")
+            val kids = prefs.copy(isKids = true)
+            fun offer(item: StreamSource, reading: SourcePrefsSnapshot = kids) = fresh(item,
+                source = origin, reading = reading, language = "en", current = true)
+            assertEquals(listOf(wanted), offer(wanted))
+            assertTrue(offer(wanted.copy(title = "4K NSFW")).isEmpty())
+            assertTrue(offer(wanted.copy(title = "4K CAM")).isEmpty())
+            assertTrue(offer(wanted, kids.copy(excludeTerms = listOf("hevc"), avoidBehavior = "rank")).isEmpty())
+            assertTrue(offer(wanted, kids.copy(maxResolution = 1080)).isEmpty())
+            assertTrue(offer(direct(2, team = "-Others")).isEmpty())
+            assertTrue(offer(direct(2, tags = "2160p.WEBRip")).isEmpty())
+            assertTrue(offer(direct(2, host = "https://other.invalid")).isEmpty())
+            assertTrue(offer(direct(3)).isEmpty())
+            assertTrue(fresh(wanted, source = origin, reading = kids, visible = emptyList()).isEmpty())
+            assertTrue(fresh(wanted, source = origin, reading = kids, picked = ManualEpisodeTarget(next) { true }).isEmpty())
+        }
     }
 
     @Test fun gesturesCanGoBackOrChangeSeasonWithoutMakingEitherAnAutomaticSuccessor() {

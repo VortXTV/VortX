@@ -68,6 +68,17 @@ class NextEpisodePreloadHostTest {
         assertTrue("carry the target to the new engine", "inherited(proof.language ?: wantedLanguage" in vm)
     }
 
+    @Test fun onlyTheLiveSkipPlanCanReplaceTheNormalSuccessorAndTheBrowserKeepsItsOwnTarget() {
+        val selection = vm.substringAfter("private inner class AutomaticChoice(").substringBefore("private fun automaticChoice(")
+        assertTrue("a plan cannot alter a viewer pick", "if (picked != null) return proof.verifiedEpisodeGroup" in selection)
+        assertTrue("retired plans cannot authorise", "episodeAdvance === advancePlan" in selection)
+        assertTrue("same plan for the complete candidate", "plan = advancePlan" in selection)
+        assertTrue("Kids retain the same direct release only", "proof.stableDirectGroup && picked == null" in selection)
+        assertTrue("explicit parental profile still required", "active?.let" in selection)
+        val cold = vm.substringAfter("fun freshCandidates(): List<StreamSource>").substringBefore("val ranked = budget.collectRanked(")
+        assertFalse("a valid plan can reach the fresh response", "episodeAdvance != null" in cold)
+    }
+
     @Test fun decoderEvidenceCanStageAnUnlabelledDirectFileWithoutBecomingAStandingPermission() {
         val player = base.resolve("player/PlayerScreen.kt").readText()
         assertTrue("presented decoder receipt", "episodeAudio?.let { it::heardLanguage }" in player)
