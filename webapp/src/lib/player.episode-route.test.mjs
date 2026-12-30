@@ -76,7 +76,7 @@ function playing() {
   v.dispatchEvent(new FakeEvent("playing"));
   return v;
 }
-async function start(t) {
+async function start(t, member = row) {
   resetBingeStreak();
   updateSettings({ audioLang:"en", preferredAudioOnly:true, onlineSkipSuggestions:false, stillWatchingPrompt:false });
   route.opens = [];
@@ -84,8 +84,8 @@ async function start(t) {
     ({ id:"tt7:1:" + n, season:1, episode:n, title:"Episode " + n })) };
   route.read = (id, opts) => {
     const n = +id.at(-1);
-    const streams = n === 2 ? [1, 2, 3].map(i => row(n, i)) : [row(n, opts.refind ? 2 : 1)];
-    return [{ transportUrl:"a", addonName:"A", streams }, { transportUrl:"b", addonName:"B", streams:[row(n, 9)] }];
+    const streams = n === 2 ? [1, 2, 3].map(i => member(n, i)) : [member(n, opts.refind ? 2 : 1)];
+    return [{ transportUrl:"a", addonName:"A", streams }, { transportUrl:"b", addonName:"B", streams:[member(n, 9)] }];
   };
   t.after(() => { player.close(); closeDetail(); });
   await openDetail(detail, [], "series", "tt7");
@@ -96,7 +96,7 @@ async function start(t) {
   await flush();
   await handleDetailClick(detail.querySelector('[data-action="play-best"]'));
   await flush();
-  assert.equal(video()?.src, row(1, 1).url);
+  assert.equal(video()?.src, member(1, 1).url);
   return playing();
 }
 async function next() {
@@ -114,6 +114,36 @@ function drawer(n) {
   const card = host.querySelectorAll(".pb-episode")[n - 1];
   card.onclick();
   if (card.isConnected) card.onclick();
+}
+for (const action of ["EOF", "Next", "drawer"]) for (const shape of ["anime","query id","file index","proxy","audio","pack"]) {
+  test("episode recheck in real Detail and player skips a misleading first row (" + action + ", " + shape + ")", async t => {
+    route.quality = "";
+    const member = (episode, copy) => {
+      const n = episode === 2 && copy === 1 ? 3 : episode;
+      const item = row(n, copy);
+      if (shape === "anime") {
+        item.behaviorHints.filename = "[Crew] Harbour - 0" + n + " (2160p HEVC).mkv";
+        item.url = "https://media.invalid/" + copy + "/" + encodeURIComponent(item.behaviorHints.filename);
+      }
+      if (shape === "query id") item.url = "https://cdn" + n + ".invalid/dl?id=k" + n + copy + "&sig=sign" + n;
+      if (shape === "file index") item.url = "https://media.invalid/p/" + "a".repeat(40) + "/" + (n * 10 + copy);
+      if (shape === "proxy") item.url = "https://worker.invalid/api/v1/proxy/e.signed.file" + n + copy + "/" + item.behaviorHints.filename;
+      if (shape === "audio") item.description = "WEB-DL DDP5.1 2160p\nAudio: English, Italian";
+      if (shape === "pack") item.title = "Harbour S01 - S05\n📄 " + item.behaviorHints.filename;
+      return item;
+    };
+    const original = await start(t,member);
+    if (action === "EOF") {
+      Object.assign(original, { currentTime:original.duration, ended:true });
+      original.dispatchEvent(new FakeEvent("ended"));
+    } else if (action === "drawer") drawer(2);
+    else await next();
+    await flush();
+    assert.equal(video()?.src,member(2,2).url);
+    await fail();
+    assert.equal(video()?.src,member(2,3).url);
+    assert.deepEqual(route.opens,[member(1,1).url,member(2,2).url,member(2,3).url]);
+  });
 }
 for (const mode of ["EOF", "Next", "all dead", "drawer", "Previous", "Retry", "Next during opening", "drawer during opening",
   "unstated", "remaining unstated"]) {

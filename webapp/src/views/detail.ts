@@ -4479,7 +4479,7 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
   const episodeChecks = memberAtPlay && !owner?.onDemand && !owner?.fromQueue && !privatePlayback && !kids && !liveProgramme &&
     !sourcePreferences().hideUnknownAudio
     ? { title: meta?.name, valid: captureSourceChecks() } : null;
-  let frame: { row: Stream; width: number; height: number; language: string; current: () => boolean } | undefined;
+  let frame: { row: Stream; width: number; height: number; language: string; hls?: boolean; current: () => boolean } | undefined;
   let watched: WatchedSource | null = null;
   let english: { width: number; height: number; current: () => boolean } | undefined;
   // A delayed seek still belongs to the original press. Once a picture is confirmed,
@@ -4619,8 +4619,8 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
   const releaseContext = () => JSON.stringify([meta?.id, meta?.type, episode?.id, episode?.season, episode?.episode,
     getSettings().preferredQuality]);
   const originalContext = releaseContext();
-  // Capture each file while its signature is valid. A renewed address shares
-  // the original file's single retry and cannot spend a sibling's allowance.
+  // Renewed addresses share the original file's recovery budget. They cannot
+  // spend a sibling's allowance or renew again on a failed opening.
   type Repair = NonNullable<ReturnType<typeof directFileRecovery>>;
   const repairs = new Map<string, { selected: Stream; repair: Repair }>();
   if (directFile && owner && meta && groupsAtPlay && sourceFacts && episodeID && meta.id === owner.id &&
@@ -4717,13 +4717,13 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
     if (!frame) {
       if (explicit && episodeChain && minimum && episode && groupsAtPlay && episodeChecks?.valid() &&
           episodeChecks.title === meta?.name && member() === memberAtPlay && siblingRules === sourceRules(getSettings())) {
-        return episodeSource(groupsAtPlay, stream, audio, episode, requested, null, minimum, action);
+        return episodeSource(groupsAtPlay, stream, audio, episode, requested, null, minimum, action, meta?.name);
       }
       return action === "retry" ? null : watched;
     }
     if (!episodeChecks?.valid() || episodeChecks.title !== meta?.name || !episode || !groupsAtPlay ||
         member() !== memberAtPlay || !frame.current()) return null;
-    const source = episodeSource(groupsAtPlay, frame.row, audio, episode, requested, frame, watched ?? minimum, action);
+    const source = episodeSource(groupsAtPlay, frame.row, audio, episode, requested, frame, watched ?? minimum, action, meta?.name);
     return source ?? (action === "retry" ? null : watched);
   };
   const nextSource = () => sourceForEpisode(target, "next");
@@ -5080,7 +5080,10 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
         if (width && height) watched = reanchor(identity, width, height, watched ?? minimum);
         if (episodeChecks) {
           const playing = activeAudio === null ? undefined : playingMember(url, { current: () => activeAudio?.current() ?? true });
-          frame = playing && { ...playing, width, height,
+          // The selected rendition belongs only to this live HLS receipt.
+          // Never persist it as a fixed height for the playlist.
+          const hls = activeAudio?.hls === true;
+          frame = playing && { ...playing, hls, width:hls ? activeAudio.width ?? 0 : width, height:hls ? activeAudio.height ?? 0 : height,
             get language() { return activeAudio?.language ?? (english?.current() ? "en" : ""); } };
         }
       }
