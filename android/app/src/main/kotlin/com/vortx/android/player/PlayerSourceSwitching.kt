@@ -150,10 +150,15 @@ internal data class PendingPlayerEpisodeSwitch(
     val retry: Boolean = false,
     val providerGesture: (() -> Boolean)? = if (automatic || retry) null else captureProviderGesture(),
     val advance: Boolean = false,
+    private val retryingPick: Boolean = false,
 ) {
+    // Retry keeps the failed destination's meaning, never its provider authorization.
+    val automaticResolution get() = automatic || retry && !retryingPick
+    val manualPick get() = !automaticResolution && !advance
+
     /** A denied Next offers sources for its target. Browsing other episodes stays in the player. */
     fun deniedAdvance(previous: PlayerSourceSwitchState, result: PlayerSourceSwitchState): Boolean =
-        (automatic || retry || advance) && previous.pendingEpisodeSwitch == this &&
+        !manualPick && previous.pendingEpisodeSwitch == this &&
             result.pendingEpisodeSwitch == null && result.failedEpisode == episode
 }
 
@@ -283,6 +288,7 @@ internal data class PlayerSourceSwitchState(
     val pendingEpisodeSwitch: PendingPlayerEpisodeSwitch? = null,
     val errorMessage: String? = null,
     val failedEpisode: Episode? = null,
+    val failedEpisodeWasPick: Boolean = false,
 ) {
     val isSwitching: Boolean get() = pendingSwitch != null || pendingEpisodeSwitch != null
     val sessionKey: PlayerPlaybackSessionKey get() = PlayerPlaybackSessionKey(outerSessionId, playable, revision)
@@ -610,7 +616,9 @@ internal fun beginPlayerEpisodeSwitch(
     advance: Boolean = false,
 ): PlayerSourceSwitchState = if (state.playable.privateSession != null) state else state.copy(
     pendingSwitch = null,
-    pendingEpisodeSwitch = PendingPlayerEpisodeSwitch(authority, episode, automatic, retry, providerGesture, advance),
+    pendingEpisodeSwitch = PendingPlayerEpisodeSwitch(authority, episode, automatic, retry,
+        providerGesture.takeUnless { automatic || retry }, advance,
+        retryingPick = retry && !advance && state.failedEpisode == episode && state.failedEpisodeWasPick),
     errorMessage = null,
 )
 
@@ -625,6 +633,10 @@ internal data class PlayerEpisodeSwitchCompletion(
     val requestAccepted: Boolean,
     val resolution: PlayerSourceSwitchResolution? = null,
 )
+
+private fun PlayerSourceSwitchState.episodeFailed(pending: PendingPlayerEpisodeSwitch, message: String = "") =
+    copy(pendingEpisodeSwitch = null, failedEpisode = pending.episode, failedEpisodeWasPick = pending.manualPick,
+        errorMessage = message)
 
 /**
  * Accept only the result for the pending episode. Success advances the session key and starts the new
@@ -648,7 +660,7 @@ internal fun completePlayerEpisodeSwitch(
             if (resolution.playable.url.isBlank() || resolution.resolvedSource == null) {
                 resolution.discard()
                 PlayerEpisodeSwitchCompletion(
-                    state.copy(pendingEpisodeSwitch = null, failedEpisode = pending.episode, errorMessage = ""),
+                    state.episodeFailed(pending),
                     requestAccepted = true,
                 )
             } else {
@@ -660,6 +672,7 @@ internal fun completePlayerEpisodeSwitch(
                         pendingEpisodeSwitch = null,
                         errorMessage = null,
                         failedEpisode = null,
+                        failedEpisodeWasPick = false,
                     ),
                     requestAccepted = true,
                     resolution = resolution,
@@ -668,7 +681,7 @@ internal fun completePlayerEpisodeSwitch(
         },
         onFailure = { error ->
             PlayerEpisodeSwitchCompletion(
-                state.copy(pendingEpisodeSwitch = null, failedEpisode = pending.episode, errorMessage = error.message.orEmpty()),
+                state.episodeFailed(pending, error.message.orEmpty()),
                 requestAccepted = true,
             )
         },
@@ -695,13 +708,13 @@ internal fun applyPlayerEpisodeSwitchCompletion(
     // Keep the interruption visible instead of opening the next episode's recovery sheet.
     if (currentState.playable.serverAccessEnded()) {
         completion.resolution?.discard()
-        return currentState.copy(pendingEpisodeSwitch = null, failedEpisode = null)
+        return currentState.copy(pendingEpisodeSwitch = null, failedEpisode = null, failedEpisodeWasPick = false)
     }
     val resolution = completion.resolution ?: return completion.state
     val mayAdvance = { hostAuthorityIsCurrent() && !currentState.playable.serverAccessEnded() }
     if (resolution.commitIfCurrent(mayAdvance) { publishAccepted(completion.state, it) }) return completion.state
-    if (currentState.playable.serverAccessEnded()) return currentState.copy(pendingEpisodeSwitch = null, failedEpisode = null)
-    return currentState.copy(pendingEpisodeSwitch = null, failedEpisode = pending.episode, errorMessage = "")
+    if (currentState.playable.serverAccessEnded()) return currentState.copy(pendingEpisodeSwitch = null, failedEpisode = null, failedEpisodeWasPick = false)
+    return currentState.episodeFailed(pending)
 }
 
 /**
@@ -811,6 +824,7 @@ internal fun completePlayerSourceSwitch(
                         pendingSwitch = null,
                         errorMessage = null,
                         failedEpisode = null,
+                        failedEpisodeWasPick = false,
                     ),
                     requestAccepted = true,
                     resolution = resolution,

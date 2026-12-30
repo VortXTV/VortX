@@ -1040,8 +1040,7 @@ object StreamRanking {
         }
         // A proposed grade observes only direct rows. Cache markers and unverified revisions do not count.
         val instant = if (!grades) isCached(source, text) else !source.url.isNullOrBlank() && source.infoHash == null &&
-            !boundedMatch(text, """(?:un|non)[ ._-]*cached|not[ ._-]+(?:cached|instant|ready|available)|cached[\s:=._()\[\]-]+false""") &&
-            !matches(text, """❌|⏳|⬇|🎟|\[(?:rd|ad|pm|tb|dl|oc|ed|st|db|pp|putio)\s+download\]""")
+            !cacheMiss(text)
         return tokens.joinToString(" ") to instant
     }
 
@@ -1262,11 +1261,17 @@ object StreamRanking {
         val language = audioMarkers.filter { it.all(Char::isLetter) }.joinToString("|") { Regex.escape(it) }
         Regex("""(?i)(?<![a-z0-9])(?:sub(?:titles?)?(?:$language)|(?:$language)[ ._-]+(?:subbed|subtitles?|commentary))(?![a-z0-9])""")
     }
+    // Scope a labelled subtitle language to its own field. In particular, leave the next
+    // "Audio: ..." intact on a combined track line.
+    private val subtitleField = Regex(
+        """(?i)(?<![a-z0-9])sub(?:s|titles?)?(?:[ \t]*[:=][ \t]*|[ \t]+)(?!audio\b)[\p{L}]{2,24}(?![\p{L}0-9])""",
+    )
     private val explicitAudio = Regex("""(?i)(?<![a-z0-9])audio[ .:_=-]+$""")
     internal fun dialogueTags(text: String): String {
         if (!text.contains("sub", true) && !text.contains("commentary", true)) return text
-        return ancillaryLanguage.replace(text) {
-            if (explicitAudio.containsMatchIn(text.take(it.range.first))) it.value else " "
+        val main = subtitleField.replace(text, " ")
+        return ancillaryLanguage.replace(main) {
+            if (explicitAudio.containsMatchIn(main.take(it.range.first))) it.value else " "
         }
     }
 
@@ -1508,14 +1513,18 @@ object StreamRanking {
         return SourceType.DIRECT
     }
 
+    // A cache miss is not a direct link or a grant to start a provider transfer.
+    internal fun reportsCacheMiss(source: StreamSource) = cacheMiss(qualityText(source))
+
+    private fun cacheMiss(text: String) = "uncached" in text ||
+        boundedMatch(text, """(?:un|non)[ ._-]*cached|not[ ._-]+(?:cached|instant|ready|available)|cached[\s:=._()\[\]-]+false""") ||
+        matches(text, """❌|⏳|⬇|🎟|\[(?:rd|ad|pm|tb|dl|oc|ed|st|db|pp|putio)\s+download\]""")
+
     /// Whether this stream plays instantly (debrid-cached / direct). Explicit add-on markers override the
     /// handle-shape heuristic. Order matters: "uncached" contains "cached", so negatives test first. Mirrors
     /// Apple `isCached`.
     private fun isCached(source: StreamSource, text: String): Boolean {
-        if (text.contains("⏳") || text.contains("⬇") || text.contains("uncached") ||
-            text.contains("not ready") || text.contains("🎟") ||
-            "download]" in text && matches(text, """\[(rd|ad|pm|tb|dl|oc|ed|st|db|pp|putio)\s+download\]""")
-        ) return false
+        if (cacheMiss(text)) return false
         if (text.contains("⚡") || "+]" in text && matches(text, """\[(rd|ad|pm|tb|dl|oc|ed|st|db|pp|putio)\+\]""") ||
             "instant" in text && matches(text, """instant\s*(rd|ad|pm|tb|dl|oc|ed|st|db|pp|putio)(?![a-z0-9])""") ||
             "cached" in text && boundedMatch(technicalTags(text), "cached") || text.contains("🎫")
@@ -1644,10 +1653,16 @@ object StreamRanking {
     /// it reads the whole text as [technicalTags] does. Matches Apple and the web, read by the shared vectors.
     private fun streamTechnicalTags(source: StreamSource): String {
         val name = cleanedText(listOf(source.title))
-        val rest = cleanedText(listOf(source.description, source.quality, source.filename))
+        // Some descriptions already print the entire member. Reading it a second time
+        // after the first quality tag turns show names like "Russian Doll" into audio.
+        val filename = source.filename?.takeUnless { file ->
+            source.description?.lineSequence()?.any { it.trim().endsWith(file) } == true
+        }
+        val rest = cleanedText(listOf(source.description, source.quality, filename))
         val nameStart = technicalTagsStart(name)
         val restStart = technicalTagsStart(rest)
-        if (nameStart == null || restStart == null) return technicalTags(qualityText(source))
+        if (nameStart == null || restStart == null) return technicalTags(
+            if (filename == source.filename) qualityText(source) else "$name $rest")
         return name.substring(nameStart) + " " + rest.substring(restStart)
     }
 

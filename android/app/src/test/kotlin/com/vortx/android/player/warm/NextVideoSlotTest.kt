@@ -128,7 +128,10 @@ class NextVideoSlotTest {
 
     @Test fun unknownOrActionLinksWaitForPlayAtTheFirstHopAndEveryRedirect() = runBlocking {
         val media = "Show.S01E02.mkv"
-        for (held in listOf("https://addon.example/resolve/abc/2?token=1", "https://addon.example/playback/hash2",
+        val code = "aY2elURIYQa8xZ2J_hGkta4X9-7I4SO3goUfHNnr3yyeLoUyEcXHmT6mJaJBqPwdgE6X5"
+        for (held in listOf("https://addon.example/api/v1/proxy/e.$code.$code/$media",
+            "https://addon.example/api/v1/debrid/playback/$code/-/$code/$code/$media",
+            "https://addon.example/api/v1/engine/stream/$code", "https://addon.example/resolve/abc/2?token=1", "https://addon.example/playback/hash2",
             "https://addon.example/resolve/realdebrid/key/0/$media", "https://addon.example/play/key/$media",
             "https://addon.example/config/playback/rd/$media", "https://addon.example/queue/transfer/$media",
             "https://addon.example/one-time/abc/$media", "https://addon.example/opaque2",

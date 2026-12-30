@@ -319,7 +319,7 @@ internal class NextVideoBuffer private constructor(
             if (headBytes !in 16..HEAD || tailBytes !in 1..TAIL) refused()
             fun checkEpisode(link: HttpUrl): HttpUrl {
                 if (!link.episodeLinkAgrees(context) || context != null &&
-                    !episodeLabelAgrees(link.pathSegments.joinToString("/"), context.season, context.episode)) {
+                    !episodeLabelAgrees(link.episodePathLabels().joinToString("/"), context.season, context.episode)) {
                     // Mark the original link before closing the response. Next may cancel a slow close.
                     onEpisodeConflict()
                     refused()

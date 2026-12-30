@@ -76,9 +76,15 @@ class NextEpisodeArrivalTest {
             assertTrue(tag, WatchedRelease.observeEpisodeAudio(row))
             for (claim in listOf("MULTI", "Dual Audio", "Audio: und", "Audio: EN/FR"))
                 assertTrue(claim, WatchedRelease.observeEpisodeAudio(row.copy(description = claim)))
-            for (claim in listOf("DV", "Audio: dv", "Audio: fr")) {
+            for (claim in listOf("DV", "Audio: dv")) {
                 assertFalse(claim, WatchedRelease.observeEpisodeAudio(row.copy(description = claim)))
             }
+            val french = row.copy(description = "Audio: fr")
+            val video = Playable(french.url!!, "First", watchPartyVideoId = "one", mountIdentity = Any())
+            // A foreign file can report what actually played. It cannot claim an English handoff.
+            assertTrue(WatchedRelease.observeEpisodeAudio(french))
+            assertNull(WatchedRelease.capture(french, video, 2160, "en", 2L))
+            assertNotNull(WatchedRelease.capture(french, video, 2160, "fr", 2L))
         }
         for (tag in listOf("DV+ENG", "MULTI.DV")) {
             assertTrue(tag, WatchedRelease.observeEpisodeAudio(direct(1, range = tag)))

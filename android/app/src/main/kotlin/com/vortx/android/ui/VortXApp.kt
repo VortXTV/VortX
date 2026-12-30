@@ -1520,9 +1520,9 @@ fun VortXApp(
                     // the next episode's source off the fence and report the outcome back to the policy. All
                     // policy access stays on this composition dispatcher (the tick and the launch both run on
                     // it), so the plain state machine is never touched concurrently.
-                    onSourcePresented = { video, progressOwner, confirmedEnglish ->
+                    onSourcePresented = { video, progressOwner, heardLanguage ->
                         if (ownsReplacement()) {
-                            advanceVm?.confirmPresentedSource(video, progressOwner, confirmedEnglish)
+                            advanceVm?.confirmPresentedSource(video, progressOwner, heardLanguage)
                             episodeEnd.preload?.wake()
                         }
                     },

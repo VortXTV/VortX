@@ -24,6 +24,41 @@ class ContinueWatchingStartTest {
     private val movie = MetaItem("title", MediaType.MOVIE, "Film", resumeSeconds = 123.456,
         progress = .25f, continueWatchingActivityAtMillis = 50)
 
+    @Test fun deliveryCodesAreNotEpisodeLabelsButFilesFoldersAndSelectorsStillCount() {
+        val episode = Episode("series:2:3", "Arrival", 2, 3)
+        val start = ContinueWatchingStart(episode, 0L)
+        val code = "aY2elURIYQa8xZ2J_hGkta4X9-7I4SO3goUfHNnr3yyeLoUyEcXHmT6mJaJBqPwdgE6X5"
+        val file = "Example.S02E03.Arrival.1080p.BluRay.REMUX.AVC-Group.mkv"
+        fun accepts(route: String) = start.acceptsPlayback(
+            Playable("https://media.invalid/$route", "Example", watchPartyVideoId = episode.id), "series", "p", 1080)
+        for (path in listOf("api/v1/engine/stream/$code", "api/v1/proxy/e.$code.$code/$file",
+            "api/v1/debrid/playback/$code/-/$code/$code/$file", "dl/$code/$file", "dl/$code.mkv")) {
+            assertTrue(accepts(path))
+        }
+        for (path in listOf("dl/${code}S02E04/$file", "dl/${code}9S02E04.mkv", "dl/${code}S02E03E04.mkv",
+            "dl/$code/Show_2x04_Another_Story.mkv", "dl/$code/Show_Season2_2x04_An_Episode.mkv", "dl/$code/S02/E04/$file", "dl/$code/Trailer/$file",
+            "dl/$code/Example_2x04_Arrival.mkv", "dl/$code/archive.rar/$file", "dl/$code/Example.S02E03.720p.mkv",
+            "dl/$code/$file?season=2&episode=4", "dl/$code/$file?file=Example.S02E04.mkv")) {
+            assertFalse(accepts(path))
+        }
+    }
+
+    @Test fun everyEpisodeClaimBetweenAndInsideTwoDeliveryCodesStillCounts() {
+        val episode = Episode("series:2:3", "Arrival", 2, 3)
+        val start = ContinueWatchingStart(episode, 0L)
+        val k = "xZ2JhGkta4X92aY2elURIYQa"
+        fun accepts(route: String) = start.acceptsPlayback(
+            Playable("https://media.invalid/dl/$route", "Example", watchPartyVideoId = episode.id), "series", "p", 1080)
+        val bad = listOf("$k-S02E03-$k-S02E04-$k.mkv", "$k-S02E04-$k-S02E03-$k.mkv",
+            "$k?filename=$k-S02E03-$k-S02E04.mkv", "$k-S2E4-$k.mkv", "$k-Episode-04-$k.mkv", "$k-ep4-$k.mkv",
+            "$k-2x4-$k.mkv", "${k}_S02E03-E04_${k}.mkv", "$k-S02E03-04-$k.mkv", "${k}S02E04.mkv",
+            "$k-S02E03E04-$k.mkv", "$k-Trailer-$k.mkv", "$k-720p-$k.mkv", "$k-S02E03-$k.rar")
+        val ok = listOf("$k-S02E03-$k.mkv", "$k-S2E3-$k.mkv", "$k-Episode-03-$k.mkv", "$k-2x03-$k.mkv",
+            "S02E03-${k}_04-$k.mkv", "$k?filename=$k-S02E03-$k.mkv")
+        assertEquals(emptyList<Int>(), bad.indices.filter { accepts(bad[it]) })
+        assertEquals(emptyList<Int>(), ok.indices.filterNot { accepts(ok[it]) })
+    }
+
     @Test fun aRefreshedPositionCannotInheritAnEarlierTap() {
         assertTrue(movie.matchesContinueWatchingResume(movie.copy(name = "New artwork")))
         assertFalse(movie.matchesContinueWatchingResume(movie.copy(resumeSeconds = 999.0)))
