@@ -205,6 +205,62 @@ private struct TVPlayerLayer: View {
     var body: some View { render() }
 }
 
+/// Frame delivery should invalidate the preview alone, never the full player.
+private struct TVSeekPreviewBubble: View {
+    @ObservedObject var store: ScrubThumbnailsStore
+    let visit: SeekPreviewVisit?
+    let target: Double
+    let label: String
+    let width: CGFloat
+    let knob: CGFloat
+    let scrubbing: Bool
+    let reduceMotion: Bool
+
+    var body: some View {
+        let frame = store.visibleImage(at: target, for: visit)
+        let size: CGFloat = frame == nil ? 180 : 412
+        return Group {
+            if let frame {
+                picture(frame)
+                    .onAppear { VXProbe.log("tp", "seek preview displayed") }
+                    .transition(reduceMotion ? .identity : .opacity.combined(with: .scale(scale: 0.97, anchor: .bottom)))
+            } else if scrubbing {
+                Text(label)
+                    .font(.callout.monospacedDigit())
+                    .foregroundStyle(Theme.Palette.textPrimary)
+                    .padding(.horizontal, 18)
+                    .frame(height: 54)
+                    .vortxGlassInk()
+                    .vortxGlassToast(in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+        }
+        .frame(width: size)
+        .offset(x: min(max(0, knob - size / 2), max(0, width - size)))
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: frame != nil)
+        .privacySensitive()
+        .accessibilityHidden(true)
+    }
+
+    private func picture(_ image: UIImage) -> some View {
+        VStack(spacing: 6) {
+            Image(uiImage: image)
+                .resizable().aspectRatio(contentMode: .fit)
+                .frame(width: 400, height: 225)
+                .background(.black)
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            Text(label)
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(Theme.Palette.textPrimary)
+        }
+        .padding(6)
+        .vortxGlassInk()
+        .vortxGlassToast(in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
+            .stroke(Theme.Palette.textPrimary.opacity(0.18), lineWidth: 1))
+        .shadow(color: .black.opacity(0.45), radius: 12, y: 6)
+    }
+}
+
 /// Full-screen libmpv player for tvOS. All remote input is handled at the UIKit level by a focusable
 /// `RemoteCatcher` (pressesBegan), and the control bar / options panel are driven by plain state with
 /// no SwiftUI focus, because SwiftUI `@FocusState` is unreliable inside a full-screen cover on tvOS.
@@ -1317,7 +1373,10 @@ struct TVPlayerView: View {
     @State private var watchPartyModel: WatchPartyPanelModel?
     @ObservedObject private var partyLobby = WatchPartyLobby.shared
     @StateObject private var watchPartyOwner = TVWatchPartyPlaybackOwner()
-    @StateObject private var scrubThumbnails = ScrubThumbnailsStore()
+    // Only the small bubble observes frame delivery. Rebuilding the entire
+    // transport and the episode browser on each JPEG stalls rapid TV presses.
+    @State private var scrubThumbnails = ScrubThumbnailsStore()
+    @State private var scrubPreviewTarget: Double?
     @State private var localTrickplayCaptureBreaker = TrickplayLocalCaptureBreaker()
     @State private var lastLocalTrickplayCapture = -1000.0
     @State private var localTrickplayCaptureInFlight = false
@@ -17865,7 +17924,7 @@ struct TVPlayerView: View {
 
     private func issueSeek(to target: Double, reason: String) {
         scrubThumbnails.cancelCapture()
-        scrubThumbnails.clear()
+        if reason != "scrub" || scrubPreviewTarget != target { dismissScrubPreview() }
         if reason != "personal-scene" { sceneCare.seek(to: target) }
         let manualRewind = PlayerReplayTools.isManualSeek(reason) ? replayInput : nil
         if target.isFinite && reason != "automatic-skip" { nextSourceJoin?.withdraw() }
@@ -18026,13 +18085,13 @@ struct TVPlayerView: View {
         scrubOwner = nil
         scrubbing = false
         issueSeek(to: scrubTarget, reason: "scrub")
+        if scrubPreviewTarget != scrubTarget { dismissScrubPreview() }
         currentTime = scrubTarget
         inFlightSeekTarget = scrubTarget   // stale pre-seek ticks must not clobber this commit
         inFlightSeekIssuedAt = Date().timeIntervalSinceReferenceDate
         // A paused mpv scrub can report a single late landing. Leave the previous save
         // intact until the owned callback can commit that actual position, even on rewind.
         if holdsSeekProgress(coordinator.player?.activeLoadToken) {
-            scrubThumbnails.clear()
             flashControls()
             return
         }
@@ -18052,12 +18111,11 @@ struct TVPlayerView: View {
             core.reportProgress(timeSeconds: scrubTarget, durationSeconds: historyDuration,
                                 target: playbackMutationTarget)
         }
-        scrubThumbnails.clear()
         flashControls()
     }
     private func commitScrubIfNeeded() { if scrubbing { commitScrub() } }
     /// Discard the in-progress scrub preview and keep playing where we are (Menu while scrubbing).
-    private func cancelScrub() { scrubCommit?.cancel(); scrubOwner = nil; scrubbing = false; scrubThumbnails.clear(); flashControls() }
+    private func cancelScrub() { scrubCommit?.cancel(); scrubOwner = nil; scrubbing = false; dismissScrubPreview(); flashControls() }
 
     // MARK: - Watch Party caller ownership
 
@@ -18375,11 +18433,22 @@ struct TVPlayerView: View {
         }
     }
 
+    private func dismissScrubPreview() {
+        scrubPreviewTarget = nil
+        scrubThumbnails.clear()
+    }
+
     private func showScrubPreview(at time: Double) {
+        guard let visit = seekPreviewVisit, visit.window.permits(time) else {
+            dismissScrubPreview()
+            return
+        }
+        scrubPreviewTarget = time
         prepareSavedPreviews()
         scrubThumbnails.cancelCapture()
-        scrubThumbnails.requestPreview(at: time, visit: seekPreviewVisit, current: {
-            guard scrubbing && scrubTarget == time else { return nil }
+        scrubThumbnails.requestPreview(at: time, visit: visit, current: {
+            guard selected == .scrub, showInfo, !showOptions, !loadFailed,
+                  scrubPreviewTarget == time, !scrubbing || scrubTarget == time else { return nil }
             return seekPreviewVisit
         }) {
             showAcceptedScrubPreview(at: time)
@@ -18627,42 +18696,56 @@ struct TVPlayerView: View {
         // "1:23:45" but clipped the ends-at clock to its first digits (#71).
         let sideWidth: CGFloat = 210
         let spacing = Theme.Space.md
-        let bubbleWidth: CGFloat = 480
-        let bubbleHeight: CGFloat = 270
-        let previewImage = scrubbing ? scrubThumbnails.visibleImage(at: shown) : nil
-        let bubbleVisible = previewImage != nil
+        let focused = selected == .scrub
+        let preview = focused ? scrubPreviewTarget : nil
         return GeometryReader { geo in
             let scrubWidth = max(1, geo.size.width - sideWidth * 2 - spacing * 2)
             let knobX = sideWidth + spacing + scrubWidth * frac
-            ZStack(alignment: .bottomLeading) {
-                if scrubbing {
-                    if let image = previewImage {
-                        trickplayBubble(image, time: shown)
-                            .privacySensitive()
-                            .accessibilityHidden(true)
-                            .offset(x: min(max(0, knobX - bubbleWidth / 2), max(0, geo.size.width - bubbleWidth)), y: -42)
-                            .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .bottom)))
-                    } else {
-                        trickplayStatusBubble(timeString(shown))
-                            .frame(width: 180)
-                            .offset(x: min(max(0, knobX - 90), max(0, geo.size.width - 180)), y: -42)
-                    }
-                }
-                HStack(spacing: spacing) {
-                    Text(timeString(shown)).font(.callout.monospacedDigit())
-                        .foregroundStyle(.white)
-                        .vortxPlayerTimeLabelProtection()
-                        .frame(width: sideWidth, alignment: .leading)
-                    scrubber
-                    TVPlayerTimeLabel(mode: timeLabelMode, position: shown, duration: duration, rate: playSpeed,
-                                      segments: timeLabelSegments, focused: selected == .timeLabel)
-                        .frame(width: sideWidth, alignment: .trailing)
-                }
-                .frame(maxHeight: .infinity, alignment: .bottom)
+            HStack(spacing: spacing) {
+                Text(timeString(shown)).font(.callout.monospacedDigit())
+                    .foregroundStyle(.white)
+                    .vortxPlayerTimeLabelProtection()
+                    .frame(width: sideWidth, alignment: .leading)
+                scrubber
+                TVPlayerTimeLabel(mode: timeLabelMode, position: shown, duration: duration, rate: playSpeed,
+                                  segments: timeLabelSegments, focused: selected == .timeLabel)
+                    .frame(width: sideWidth, alignment: .trailing)
             }
-            .animation(accessibilityReduceMotion ? nil : .easeOut(duration: 0.12), value: scrubThumbnails.previewState)
+            .frame(maxHeight: .infinity, alignment: .bottom)
+            .overlay(alignment: .bottomLeading) {
+                if let time = preview {
+                    TVSeekPreviewBubble(store: scrubThumbnails, visit: seekPreviewVisit, target: time, label: timeString(time),
+                                        width: geo.size.width, knob: knobX, scrubbing: scrubbing,
+                                        reduceMotion: accessibilityReduceMotion)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .offset(y: -56)
+                } else if scrubbing {
+                    trickplayStatusBubble(timeString(shown))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(width: 180)
+                        .offset(x: min(max(0, knobX - 90), max(0, geo.size.width - 180)), y: -56)
+                }
+            }
         }
-        .frame(height: bubbleVisible ? bubbleHeight + 26 : 28)
+        // Overlay the preview above a fixed bar. Changing its height used to
+        // move the caption safe area and the transport on every hit and miss.
+        .frame(height: 28)
+        .onChange(of: focused, initial: true) { _, active in
+            if !active { dismissScrubPreview() }
+            else if !scrubbing { showScrubPreview(at: currentTime) }
+        }
+        .onDisappear { dismissScrubPreview() }
+        .task(id: scrubbing ? nil : preview) {
+            // Commit the seek at 600 ms as before. Let the user see a late
+            // result without delaying playback or keeping an old thumb alive.
+            guard !scrubbing, let preview else { return }
+            try? await Task.sleep(for: .milliseconds(1400))
+            guard !Task.isCancelled, !scrubbing, scrubPreviewTarget == preview else { return }
+            if scrubThumbnails.visibleImage(at: preview) == nil {
+                VXProbe.log("tp", "seek preview empty state=\(scrubThumbnails.previewState)")
+            }
+            dismissScrubPreview()
+        }
     }
 
     private func trickplayStatusBubble(_ text: String) -> some View {
@@ -18675,25 +18758,6 @@ struct TVPlayerView: View {
             .vortxGlassToast(in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .stroke(Theme.Palette.textPrimary.opacity(0.18), lineWidth: 1))
-    }
-
-    private func trickplayBubble(_ image: UIImage, time: Double) -> some View {
-        VStack(spacing: 6) {
-            Image(uiImage: image)
-                .resizable().aspectRatio(contentMode: .fit)
-                .frame(width: 480, height: 270)
-                .background(.black)
-                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-            Text(timeString(time))
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(Theme.Palette.textPrimary)
-        }
-        .padding(6)
-        .vortxGlassInk()
-        .vortxGlassToast(in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
-            .stroke(Theme.Palette.textPrimary.opacity(0.18), lineWidth: 1))
-        .shadow(color: .black.opacity(0.45), radius: 12, y: 6)
     }
 
     /// Reveal the bar from a hidden state, selecting Play, and restart the auto-hide timer.

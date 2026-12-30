@@ -425,7 +425,9 @@ final class ScrubThumbnailsStore: ObservableObject {
             case .hit(let sheet):
                 savedFrames = sheet
                 VXProbe.log("tp", "saved preview hit frames=\(sheet.frameCount)")
-                if image == nil, let time = activeScrubTime { _ = displaySavedPreview(at: time) }
+                if image == nil, let time = activeScrubTime, !displaySavedPreview(at: time) {
+                    _ = displayNearbySavedPreview(at: time)
+                }
             case .unavailable(let reason):
                 VXProbe.log("tp", "saved preview miss reason=\(reason.diagnosticCode)")
             case .cancelled: break
@@ -450,6 +452,19 @@ final class ScrubThumbnailsStore: ObservableObject {
         else { return false }
         cancelPendingLocalRead()
         pendingLocalReadToken = nil
+        savedFrameToken = showToken
+        image = frame
+        previewState = .ready
+        return true
+    }
+
+    /// A placeholder can be refined by a local read. It never suppresses
+    /// capture, counts as a local hit or enters the export path.
+    private func displayNearbySavedPreview(at time: Double) -> Bool {
+        guard let visit, let savedVisit, let savedFrames, activeScrubTime == time,
+              previewCurrent?() == true, canReadSavedPreviews,
+              savedVisit.matches(visit, measured: captureDurations.duration(for: visit.owner.source)),
+              let frame = savedFrames.nearbyCrop(at: time, in: visit.window) else { return false }
         savedFrameToken = showToken
         image = frame
         previewState = .ready
@@ -753,6 +768,8 @@ final class ScrubThumbnailsStore: ObservableObject {
     /// Disk reads run off the main actor and may publish only to the original request.
     func show(time: Double) {
         guard time.isFinite, time >= 0 else { clear(); return }
+        // A settled provider miss must not restart the same local decode.
+        if activeScrubTime == time, pendingLocalReadToken == showToken, pendingLocalReadLease != nil { return }
         // Retire queued I/O even when the newest preview resolves from memory.
         cancelPendingLocalRead()
         guard previewCurrent?() != false, previewWindow?.permits(time) != false else { clear(); return }
@@ -768,7 +785,7 @@ final class ScrubThumbnailsStore: ObservableObject {
         // captures must not conceal the prior session's fuller disk cache across the whole seek bar.
         if let placeholder = Self.localFrameCache.placeholder(for: keys, time: time, allowed: allowed) {
             image = placeholder; previewState = .ready
-        } else {
+        } else if !displayNearbySavedPreview(at: time) {
             previewState = .loading
         }
         // Cache miss: read + decode off the main thread, then assign on the MainActor if still current.
@@ -790,6 +807,7 @@ final class ScrubThumbnailsStore: ObservableObject {
             self.pendingLocalReadToken = nil
             self.pendingLocalReadLease = nil
             if let resolved {
+                self.savedFrameToken = nil
                 self.image = resolved; self.previewState = .ready
             } else if self.image == nil {
                 self.previewState = self.previewStateForRemoteState()
@@ -844,33 +862,37 @@ final class ScrubThumbnailsStore: ObservableObject {
         activeScrubTime = time
         previewWindow = window
         previewCurrent = current
-        // A TV press commits after 600 ms. Delaying even resident pictures
-        // until the last repeat left little or no time to see them. Display
-        // admitted in-memory tiles immediately. Only settled positions start I/O.
-        if delay > 0, let key = scopedFrameKey {
-            let allowed = window.localBuckets(at: time, seconds: LocalTrickplayFramePolicy.bucketSeconds)
-            let keys = readableFrameKeys(key)
-            if displayReadyPreview(at: time, keys: keys, allowed: allowed) { return }
-            if let warm = Self.localFrameCache.placeholder(for: keys, time: time, allowed: allowed) {
-                image = warm
-                previewState = .ready
-            }
-        }
+        // The 600 ms TV seek commits independently of the preview delay.
+        // Start the cancellable local read now, including on a held press.
+        // Only an uncovered, settled position may start a provider request.
+        if delay > 0 { self.show(time: time) }
         delayGate.schedule(milliseconds: delay) { [weak self] in
             guard let self, current() else { self?.clear(); return }
-            if image != nil {
-                // Refine the placeholder from the local disk only. Never
-                // request a remote image over an already-covered position.
-                if savedFrameToken != showToken { self.show(time: time) }
-            } else {
-                show()
-            }
+            if image == nil { show() }
         }
     }
 
+    /// A callback from the remote or drag gesture captures an older SwiftUI
+    /// view. During a body update @State reads on that copy can still describe
+    /// the previous press. Validate the visit supplied by this render instead.
+    func visibleImage(at time: Double, for current: SeekPreviewVisit?) -> ScrubImage? {
+        guard let current, let visit, let anchor = displayDurationAnchor,
+              current.owner == visit.owner, current.options == visit.options,
+              current.edition == visit.edition, current.localFile == visit.localFile,
+              current.window.sameSceneRules(as: visit.window), current.window.permits(time),
+              SeekPreviewWindow.matchesDuration(current.window.duration, anchor: anchor)
+        else { return nil }
+        return admittedImage(at: time)
+    }
+
+    /// Outside a render pass an async completion still needs the live request.
     func visibleImage(at time: Double) -> ScrubImage? {
-        guard let image, activeScrubTime == time, previewWindow?.permits(time) == true,
-              previewCurrent?() == true else { return nil }
+        guard previewCurrent?() == true else { return nil }
+        return admittedImage(at: time)
+    }
+
+    private func admittedImage(at time: Double) -> ScrubImage? {
+        guard let image, activeScrubTime == time, previewWindow?.permits(time) == true else { return nil }
         if savedFrameToken == showToken && !canReadSavedPreviews { return nil }
         return image
     }

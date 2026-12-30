@@ -460,6 +460,29 @@ private enum TrickplayLocalReadCancellationTests {
                "distant prior frame must not shadow an allowed future image")
         crossing.clear()
 
+        let bedroom = PreviewHarness(cache: cache, key: "bedroom-replay")
+        let episode = SeekPreviewWindow(duration: 3296.224, pending: false, protected: [])
+        cache.store(image: recent, data: recentData, for: "bedroom-replay", time: 2023)
+        for target in [2041.154, 2031.206] {
+            bedroom.schedulePreview(time: target, in: episode, delay: 250, current: { true }) {
+                bedroom.show(time: target)
+            }
+            expect(value(bedroom.visibleImage(at: target)) == 210, "resident tile ready on each TV press")
+        }
+        bedroom.clear()
+        let cold = PreviewHarness(cache: cache, key: "bedroom-cold")
+        try disk.write(oldData, mediaKey: "bedroom-cold", bucket: 1011)
+        let target = 2041.154
+        cold.schedulePreview(time: target, in: episode, delay: 500, current: { true }) {
+            fatalError("the admitted disk tile must not need a second provider lookup")
+        }
+        // A read submitted after the gesture is a deterministic FIFO barrier.
+        // The disk tile must be available without running the provider timer.
+        _ = await read(cache, key: "bedroom-cold", time: 2022)
+        expect(value(cold.visibleImage(at: target)) == 40,
+               "eligible disk read starts on press even on a short TV commit window")
+        cold.clear()
+
         var coldReads = 0
         crossing.schedulePreview(time: 90, in: openTimeline, delay: 500, current: { true }) { coldReads += 1 }
         expect(value(crossing.visibleImage(at: 90)) == 210 && coldReads == 0,

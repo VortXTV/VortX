@@ -661,7 +661,7 @@ private enum TrickplayEndToEndCorrectionTests {
               let clearEnd = store.range(of: "private func previewStateForRemoteState", range: clearStart.upperBound..<store.endIndex),
               let deinitStart = store.range(of: "    deinit {"),
               let deinitEnd = store.range(of: "\n    }", range: deinitStart.upperBound..<store.endIndex),
-              let uiStart = tv.range(of: "private var trickplayControls"), let bubbleStart = tv.range(of: "private func trickplayBubble", range: uiStart.upperBound..<tv.endIndex) else {
+              let uiStart = tv.range(of: "private var trickplayControls"), let bubbleStart = tv.range(of: "private func trickplayStatusBubble", range: uiStart.upperBound..<tv.endIndex) else {
             fatalError("cannot inspect trickplay completion boundaries")
         }
         let show = store[showStart.lowerBound..<clearStart.lowerBound]; let clear = store[clearStart.lowerBound..<clearEnd.lowerBound]
@@ -715,8 +715,15 @@ private enum TrickplayEndToEndCorrectionTests {
                 && store.contains("hostedTask == nil && savedPreviewTask == nil ? .unavailable : .loading"),
                "clear must hide, while a local miss remains loading only for an active remote fetch")
         expect(ui.contains("trickplayStatusBubble(timeString(shown))") && !ui.contains("Previews unavailable")
-            && ui.contains("let bubbleVisible = previewImage != nil") && ui.contains("value: scrubThumbnails.previewState"),
+            && ui.contains(".frame(height: 28)") && ui.contains(".overlay(alignment: .bottomLeading)") &&
+               ui.contains("TVSeekPreviewBubble(store: scrubThumbnails, visit: seekPreviewVisit"),
                "a missing thumbnail still gives an exact seek time without expanding an empty preview")
+        expect(tv.contains("store.visibleImage(at: target, for: visit)") &&
+               source("app/Sources/PlayerScreen.swift").contains("visibleImage(at: time, for: seekPreviewVisit)") &&
+               show.contains("current.owner == visit.owner") && show.contains("current.window.permits(time)") &&
+               show.contains("current.window.sameSceneRules(as: visit.window)") &&
+               show.contains("savedFrameToken == showToken && !canReadSavedPreviews"),
+               "the live render validates the current player and scene instead of the previous press")
     }
 
     private static func testProtectedUHDHDRCaptureContract() {

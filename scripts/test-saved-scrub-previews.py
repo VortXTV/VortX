@@ -155,7 +155,9 @@ enum PreviewState { case hidden, loading, ready, unavailable }
         func placeholder(for keys: [String], time: Double, allowed: Range<Int>) -> ScrubImage? { nil }
     }
     private static let localFrameCache = EmptyLocalCache()
-    func show(time: Double) { _ = displaySavedPreview(at: time) }
+    func show(time: Double) {
+        if !displaySavedPreview(at: time) { _ = displayNearbySavedPreview(at: time) }
+    }
     var hostedTask: Task<Void, Never>?
     var previewWindow: SeekPreviewWindow?
     var previewCurrent: (@MainActor () -> Bool)?
@@ -458,7 +460,47 @@ import Foundation
                       t.visibleImage(at: seconds - 41) == nil, "the selected frame is visible immediately")
                 check(t.shouldSkipCapture(seconds, episode), "the renderer skips already saved positions")
             }
+            for seconds in [11.9, 30, 42, 51, 52.99] {
+                t.requestPreview(at: seconds, visit: episode, current: { [episode] in episode }) {}
+                check(t.visibleImage(at: seconds)?.size.width == 16, "nearby tile in a sparse gap appears while moving")
+                check(!t.shouldSkipCapture(seconds, episode), "an approximation never suppresses an actual capture")
+            }
+            var blocked = episode
+            blocked.window = .init(duration: episode.window.duration, pending: false, protected: [26..<49])
+            t.requestPreview(at: 23, visit: blocked, current: { [blocked] in blocked }) {}
+            check(t.visibleImage(at: 23) != nil, "a preceding permitted cue remains available")
+            t.requestPreview(at: 50, visit: blocked, current: { [blocked] in blocked }) {}
+            check(t.visibleImage(at: 50) == nil, "never approximate next to a boundary within capture tolerance")
+            blocked.window = .init(duration: episode.window.duration, pending: false, protected: [25..<26], hasHiddenScenes: true)
+            t.requestPreview(at: 31, visit: blocked, current: { [blocked] in blocked }) {}
+            check(t.visibleImage(at: 31) == nil, "a hidden scene excludes approximate shared tiles")
             check(!t.shouldSkipCapture(30, episode), "an actual hole still allows local capture")
+            let captured = episode
+            var oldHandler: SeekPreviewVisit? = captured
+            t.requestPreview(at: 14, visit: captured, current: { oldHandler }) {}
+            oldHandler = nil
+            check(t.visibleImage(at: 14) == nil, "an expired handler cannot publish an async result")
+            check(t.visibleImage(at: 14, for: captured)?.size.width == 16,
+                  "the live SwiftUI render can draw its own admitted tile despite a stale callback")
+            check(t.visibleImage(at: 15, for: captured) == nil &&
+                  t.visibleImage(at: 14, for: nil) == nil &&
+                  t.visibleImage(at: 14, for: blocked) == nil, "never render for an old target, scene or missing viewer")
+            for change in 0..<6 {
+                var other = captured
+                switch change {
+                case 0...2:
+                    let live = captured.owner
+                    other.owner = PlayerVideoVisit(
+                        viewer: change == 2 ? .init(viewer: .init(stamp: "different")) : live.viewer,
+                        source: live.source, session: live.session,
+                        sourceGeneration: live.sourceGeneration + (change == 1 ? 1 : 0),
+                        episodeGeneration: live.episodeGeneration + (change == 0 ? 1 : 0))
+                case 3: other.localFile = "different"
+                case 4: other.window = .init(duration: 2965, pending: false, protected: [])
+                default: other.edition = .init(localFingerprint: "other-edition")
+                }
+                check(t.visibleImage(at: 14, for: other) == nil, "render revalidates the whole visit")
+            }
             check(await net.count() == 3, "scrubbing never fetches the sheet again")
         }
         for shift in [-2.49, -0.001, 0.001, 2.49] {

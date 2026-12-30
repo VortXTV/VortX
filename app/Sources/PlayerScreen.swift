@@ -7033,7 +7033,7 @@ struct PlayerScreen: View {
     @ViewBuilder
     private func trickplayPopup(time: Double) -> some View {
         VStack(spacing: 4) {
-            if let image = scrubThumbnails.visibleImage(at: time) {
+            if let image = scrubThumbnails.visibleImage(at: time, for: seekPreviewVisit) {
                 #if canImport(AppKit)
                 let img = Image(nsImage: image)
                 #else

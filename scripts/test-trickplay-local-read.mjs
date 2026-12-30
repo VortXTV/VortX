@@ -129,6 +129,7 @@ extension SeekPreviewOptions {
     var savedFrameToken: Int?
     var canReadSavedPreviews: Bool { false }
     func displaySavedPreview(at time: Double) -> Bool { false }
+    func displayNearbySavedPreview(at time: Double) -> Bool { false }
     var activeScrubTime: Double?
     var showToken = 0
     var pendingLocalReadToken: Int?

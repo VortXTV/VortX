@@ -291,6 +291,17 @@ enum TrickplayTimeline {
         return lower
     }
 
+    /// Only the two neighbouring capture instants can be closest. A long cue
+    /// end is not the time its picture was taken.
+    static func adjacentSamples(to time: Double, in cues: [TrickplayTimelineCue]) -> [TrickplayTimelineCue] {
+        guard time.isFinite, time >= 0, !cues.isEmpty else { return [] }
+        let next = firstCue(after: time, in: cues)
+        if next == 0 { return [cues[0]] }
+        if next == cues.count { return [cues[next - 1]] }
+        let a = cues[next - 1], b = cues[next]
+        return time - a.start <= b.start - time ? [a, b] : [b, a]
+    }
+
     /// Approximate preview only. Keep a real gap out of exact coverage, even when we can show a nearby tile.
     static func nearestCue(
         at time: Double,
@@ -803,6 +814,19 @@ enum CommunityTrickplay {
                 tileH: tileH
             ) else { return nil }
             return crop(cue)
+        }
+
+        /// A sparse sheet can show a nearby frame without claiming that the
+        /// requested instant was captured. Never cross an excluded segment.
+        func nearbyCrop(at time: Double, in window: SeekPreviewWindow) -> ScrubImage? {
+            guard let cues, !window.hasHiddenScenes, window.permitsCapture(at: time) else { return nil }
+            for cue in TrickplayTimeline.adjacentSamples(to: time, in: cues) {
+                guard abs(cue.start - time) <= SeekPreviewWindow.localRadius,
+                      window.permitsSharedFrame(at: cue.start, start: cue.start, end: cue.end),
+                      window.permits(min(cue.start, time), through: max(cue.end, time.nextUp)) else { continue }
+                return crop(cue)
+            }
+            return nil
         }
 
         /// An approximate fallback. The search already prefers the covering tile when there is one.
