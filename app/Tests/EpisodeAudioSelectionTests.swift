@@ -5,6 +5,14 @@ import Foundation
 @MainActor struct EpisodeSourceOwner {
     let installed: [(base: String, name: String)]
     var isCurrent = true
+
+    func canPlayOtherMain(_ release: WatchedRelease, row: CoreStream?, url: URL?,
+                          meta: PlaybackMeta?, ref: DebridPlaybackRef?, providers: DebridProviderSnapshot?,
+                          receipt: EpisodeSourceReceipt?, preparedLaunch: Bool = false) -> Bool {
+        audioAdmission(release, row: row, url: url, meta: meta, ref: ref, providers: providers,
+                       receipt: receipt, preparedLaunch: preparedLaunch, episode: 0, source: 0,
+                       committed: nil)?.permitsOtherMain == true
+    }
 }
 
 extension SeriesSourceSticky {
@@ -1463,6 +1471,42 @@ extension EpisodeAudioSelectionTests {
                     check(ticket.owner.canPlayOtherMain(proof, row: next, url: next.playableURL, meta: meta,
                         ref: nil, providers: nil, receipt: ticket) == (language != nil),
                         "a proven per-file release can play its only real main track")
+                    let granted = ticket.owner.audioAdmission(proof, row: next, url: next.playableURL,
+                        meta: meta, ref: nil, providers: nil, receipt: ticket, preparedLaunch: false,
+                        episode: 3, source: 5, committed: nil)
+                    func reopen(_ saved: EpisodeSourceOwner.AudioAdmission?, _ stream: CoreStream,
+                                episode: Int = 3, source: Int = 5, url: URL? = nil,
+                                target: PlaybackMeta? = nil) -> EpisodeSourceOwner.AudioAdmission? {
+                        ticket.owner.audioAdmission(proof, row: stream, url: url ?? stream.playableURL,
+                            meta: target ?? meta, ref: nil, providers: nil, receipt: nil, preparedLaunch: false,
+                            episode: episode, source: source, committed: saved)
+                    }
+                    check(reopen(granted, next)?.permitsOtherMain == (language != nil),
+                          "the exact committed episode reopens without retaining its source collection")
+                    check(reopen(nil, next) == nil && reopen(granted, next, episode: 4) == nil &&
+                          reopen(granted, next, source: 6) == nil && reopen(granted, next, url: current.playableURL) == nil &&
+                          reopen(granted, current, url: next.playableURL) == nil &&
+                          reopen(granted, next, target: PlaybackMeta(libraryId: meta.libraryId, videoId: "off-target",
+                              type: meta.type, name: meta.name, poster: nil, season: 1, episode: 3)) == nil,
+                          "admission cannot cross episode, file, address or selection generations")
+                    SourcePreferences.$stub.withValue(languageOnly) {
+                        check(reopen(granted, next)?.permitsOtherMain != true,
+                              "enabling a language-only filter supersedes the stored permission")
+                    }
+                    let rotated = row(2, label: label, query: "?sig=renewed", release: following, credit: credit)
+                    let panel = WatchedRelease.Panel(titleID: meta.libraryId, videoID: meta.videoId, groups: [],
+                        evidence: [.init(id: base, addon: addon, streams: [rotated])],
+                        resumeInstallation: proof.installation)
+                    func renew(_ old: CoreStream, _ replacement: CoreStream, _ evidence: WatchedRelease.Panel?)
+                        -> EpisodeSourceOwner.AudioAdmission? {
+                        granted?.renewed(from: old, at: next.playableURL!, to: replacement,
+                                         url: replacement.playableURL!, evidence: evidence)
+                    }
+                    let renewed = renew(next, rotated, panel)
+                    check(reopen(renewed, rotated)?.permitsOtherMain == (language != nil) &&
+                          reopen(renewed, next) == nil && renew(next, rotated, nil) == nil &&
+                          renew(current, rotated, panel) == nil && renew(next, current, panel) == nil,
+                          "only fresh evidence of the same installed file updates its address")
                     let installation = ticket.directNext?.issuedInstallation
                     ticket.directNext?.issuedInstallation = "another"
                     check(!confirms(next, at: next.playableURL!), "a different installation cannot grant a decoder track")
@@ -1819,6 +1863,23 @@ extension EpisodeAudioSelectionTests {
                         check(false, "the decoder needs the original held release")
                         continue
                     }
+                    let cached = owner.audioAdmission(proof, row: member, url: address, meta: after,
+                        ref: .init(service: .torBox, hash: hash), providers: nil, receipt: receipt,
+                        preparedLaunch: false, episode: 3, source: 5, committed: nil)
+                    func reopens(_ at: URL, hash actual: String?) -> Bool {
+                        owner.audioAdmission(proof, row: member, url: at, meta: after,
+                            ref: actual.map { DebridPlaybackRef(service: .torBox, hash: $0) }, providers: nil,
+                            receipt: nil, preparedLaunch: false, episode: 3, source: 5, committed: cached) != nil
+                    }
+                    let rotated = URL(string: address.absoluteString + "?sig=rotated&exp=4102444800")!
+                    check(!reopens(URL(string: address.absoluteString + "?sig=rotated&exp=1")!, hash: hash),
+                          "a renewed provider address cannot already be expired")
+                    check(cached != nil && reopens(address, hash: hash), "the admitted cached file reopens")
+                    check(reopens(rotated, hash: hash), "the new provider address reopens the exact file")
+                    check(!reopens(playing, hash: hash), "a new provider address cannot name the outgoing episode")
+                    check(!reopens(rotated, hash: nil), "a provider address still needs an active account")
+                    check(!reopens(rotated, hash: String(repeating: "8", count: 40)),
+                          "a refresh from a different provider file is refused")
                     func confirms(_ confirmed: String?, at url: URL = address) -> Bool {
                         owner.confirmsMember(proof, row: member, url: url, meta: after,
                             ref: confirmed.map { DebridPlaybackRef(service: .torBox, hash: $0) },

@@ -231,6 +231,25 @@ private enum NativeServerAndTVAudioRecoveryTests {
         let selectedDub = MPVTrack(id: 66, type: "audio", title: "Dub", lang: "ja", selected: true)
         let extra = MPVTrack(id: 67, type: "audio", title: "Commentary", lang: "ja", selected: true)
         let otherDub = MPVTrack(id: 68, type: "audio", title: "Main", lang: "ja", selected: false)
+        let remembered = PlayerRecoveryAudioChoice(language: "jpn", title: "Dub")
+        let specialDub = PlayerRecoveryAudioChoice(language: "ja", title: "Commentary")
+        check("on remount a previously admitted main language keeps its saved track",
+              AppleTrackRecoveryPolicy.admissionAudio(desired: "en", tracks: [selectedDub],
+                pending: remembered, allowOtherMain: true) == .init(restoredID: selectedDub.id, otherMain: true))
+        check("request the saved main mix on its new physical track",
+              AppleTrackRecoveryPolicy.admissionAudio(desired: "en", tracks: [extra, otherDub],
+                pending: remembered, allowOtherMain: true)
+                == .init(id: otherDub.id, restoredID: otherDub.id, otherMain: true))
+        check("recovery keeps the other main even when its id was issued before the gate",
+              AppleTrackRecoveryPolicy.admissionAudio(desired: "en", tracks: [selectedDub],
+                pending: nil, issuedID: selectedDub.id, allowOtherMain: true) == .init(otherMain: true))
+        check("a stale issued id, commentary request or missing ownership cannot authorize fallback",
+              AppleTrackRecoveryPolicy.admissionAudio(desired: "en", tracks: [selectedDub],
+                pending: nil, issuedID: 77, allowOtherMain: true) == .init() &&
+              AppleTrackRecoveryPolicy.admissionAudio(desired: "en", tracks: [extra, otherDub],
+                pending: specialDub, allowOtherMain: true) == .init() &&
+              AppleTrackRecoveryPolicy.admissionAudio(desired: "en", tracks: [selectedDub],
+                pending: remembered) == .init())
         check("use an already playing main track only when authorized",
               AppleTrackRecoveryPolicy.admissionAudio(desired: "en", tracks: [selectedDub],
                 pending: nil, allowOtherMain: true) == .init(otherMain: true) &&

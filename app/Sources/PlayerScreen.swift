@@ -2631,6 +2631,7 @@ struct PlayerScreen: View {
     @State private var incomingAudioInventory = BingeAudioInventoryAdmission<PlayerLoadToken>()
     @State private var incomingAudioInventoryWaitTask: Task<Void, Never>?
     @State private var incomingAudioHold = EpisodeAudioHold()
+    @State private var committedEpisodeAudio: EpisodeSourceOwner.AudioAdmission?
     @State private var preparedEpisodeChoice: SeriesSourceSticky.Snapshot?
     @State private var languageRejectedEpisodeID: String?
     @State private var languageRejectedStreams: Set<String> = []
@@ -3418,6 +3419,7 @@ struct PlayerScreen: View {
         var deferredSeekable: Bool? = nil
         var subtitleTimingScope: SubtitleTimingScope? = nil
         var selectionReceipt: EpisodeSourceReceipt?
+        var audioAdmission: EpisodeSourceOwner.AudioAdmission?
     }
     private struct EpisodeSourceSnapshot {
         let url: URL?
@@ -8017,6 +8019,8 @@ struct PlayerScreen: View {
                 (.init(episode: episodeSwitchGeneration, source: sourceSwitchGeneration,
                        stream: fresh.stream, url: fresh.url), panel, owner)
             }
+            committedEpisodeAudio = committedEpisodeAudio?.renewed(from: stream, at: failed,
+                to: fresh.stream, url: fresh.url, evidence: refreshedMount?.panel)
             exhaustedURLs.insert(failed)
             // A movie keeps its existing binding. Its replacement URL isn't in the Details snapshot.
             if meta.usesSeriesLifecycle { enginePlayerVideoId = fresh.bindEpisode(core, to: meta) }
@@ -11002,12 +11006,14 @@ struct PlayerScreen: View {
         let preparedLaunch = pendingAdvance == nil && startedPreparedUpNext && choice == initialPreparedChoice &&
             currentStream == initialSourceStream && mountedInstallation == initialSourceInstallation &&
             curURL == url && curMeta?.videoId == recordMeta?.videoId && choice.seriesKey == curMeta?.libraryId
+        let admittedFile = sourceOwner.audioAdmission(release, row: currentStream, url: curURL,
+            meta: pendingAdvance?.meta ?? curMeta,
+            ref: pendingAdvance == nil ? curDebridRef : pendingAdvance?.debridRef, providers: sourceCache?.providerSnapshot,
+            receipt: pendingAdvance?.selectionReceipt, preparedLaunch: preparedLaunch,
+            episode: episodeSwitchGeneration, source: sourceSwitchGeneration,
+            committed: pendingAdvance == nil ? committedEpisodeAudio : nil)
         let otherMain = BingeAudioContinuityPolicy.inventoryLacksDesired(tracks.map(\.lang), desired: desired) &&
-            sourceOwner.canPlayOtherMain(release, row: currentStream, url: curURL,
-                meta: pendingAdvance?.meta ?? curMeta,
-                ref: pendingAdvance == nil ? curDebridRef : pendingAdvance?.debridRef, providers: sourceCache?.providerSnapshot,
-                receipt: pendingAdvance?.selectionReceipt,
-                preparedLaunch: preparedLaunch)
+            admittedFile?.permitsOtherMain == true
         let audioNow = ProcessInfo.processInfo.systemUptime
         let admission = AppleTrackRecoveryPolicy.admissionAudio(
             desired: desired, tracks: tracks, pending: pendingAudioReapply,
@@ -11025,10 +11031,7 @@ struct PlayerScreen: View {
             owner: loadToken, languages: admission.waitingForMix ? [] : tracks.map(\.lang), desired: desired,
             now: audioNow, requireKnownMatch: needsConfirmation,
             selectedLanguage: admission.id == nil ? selected?.lang : nil,
-            verifiedMember: canUseUntagged && sourceOwner.confirmsMember(release,
-                row: currentStream, url: curURL, meta: pendingAdvance?.meta ?? curMeta,
-                ref: pendingAdvance == nil ? curDebridRef : pendingAdvance?.debridRef,
-                providers: sourceCache?.providerSnapshot, receipt: pendingAdvance?.selectionReceipt, preparedLaunch: preparedLaunch),
+            verifiedMember: canUseUntagged && admittedFile != nil,
             otherMain: admission.otherMain,
             selectingMix: needsConfirmation && admission.id != nil && admission.restoredID != nil
         )
@@ -11056,6 +11059,11 @@ struct PlayerScreen: View {
         }
         incomingAudioInventoryWaitTask?.cancel(); incomingAudioInventoryWaitTask = nil
         if decision == .accepted {
+            if pendingAdvance != nil {
+                pendingAdvance?.audioAdmission = admittedFile
+            } else if preparedLaunch {
+                committedEpisodeAudio = admittedFile
+            }
             if let id = admission.restoredID {
                 issuedAudio = .init(owner: loadToken, track: tracks.first { $0.id == id })
                 pendingAudioReapply = nil
@@ -13539,6 +13547,7 @@ struct PlayerScreen: View {
               ) else { return false }
         incomingAudioHold.finish()
         let acceptedSubtitleTimingScope = pending.subtitleTimingScope
+        committedEpisodeAudio = pending.audioAdmission
         episodeViewerRetry = nil
         pendingAdvance = nil
         supersededAdvance = nil

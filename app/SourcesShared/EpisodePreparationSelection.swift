@@ -1277,7 +1277,7 @@ extension WatchedRelease {
 
     // A provider reference can resolve a pack to a different URL. Reject any
     // explicit disagreement with the exact member before accepting that URL.
-    fileprivate static func permitsPeerUpgradeURL(_ row: CoreStream, url: URL, season: Int, episode: Int) -> Bool {
+    static func permitsPeerUpgradeURL(_ row: CoreStream, url: URL, season: Int, episode: Int) -> Bool {
         guard url.scheme?.lowercased() == "https", let host = url.host, SourceIndexContract.isPublicPooledHost(host),
               url.port == nil || url.port == 443, Self.admitsDirectURL(url), Self.permitsPlaybackQuery(url),
               !url.pathComponents.contains(where: { ["redirect", "proxy", "unrestrict"].contains($0.lowercased()) }),

@@ -327,12 +327,25 @@ enum AppleTrackRecoveryPolicy {
         guard !language.isEmpty else { return .init() }
         let matches = tracks.filter { $0.isSelectable && PlayerRecoveryAudioChoice.identity($0.lang) == language }
         if matches.isEmpty {
-            guard allowOtherMain, pending == nil, issuedID == nil else { return .init() }
-            let main = tracks.filter { $0.type == "audio" && $0.isSelectable && $0.id >= 0 &&
+            guard allowOtherMain else { return .init() }
+            var main = tracks.filter { $0.type == "audio" && $0.isSelectable && $0.id >= 0 &&
                 !PlayerRecoveryAudioChoice.requiresTitle($0.title) }
+            // After a player change the saved mix may be the alternate audio
+            // that was actually playing on this admitted file.
+            if let pending {
+                guard !PlayerRecoveryAudioChoice.requiresTitle(pending.title) else { return .init() }
+                let saved = PlayerRecoveryAudioChoice.identity(pending.language)
+                main = main.filter { PlayerRecoveryAudioChoice.identity($0.lang) == saved }
+                if case let .reapply(id) = audioAction(choice: pending, tracks: main, automaticID: nil) {
+                    main = main.filter { $0.id == id }
+                }
+            } else if let issuedID {
+                main = main.filter { $0.id == issuedID }
+            }
             guard let track = main.first(where: \.selected) ?? main.first else { return .init() }
             let settled = track.selected && tracks.filter(\.selected).count == 1
-            return .init(id: settled ? nil : track.id, otherMain: true)
+            return .init(id: settled ? nil : track.id, restoredID: pending == nil ? nil : track.id,
+                         otherMain: true)
         }
         if let pending {
             if case let .reapply(id) = audioAction(choice: pending, tracks: matches, automaticID: nil) {
