@@ -1188,8 +1188,8 @@ enum StreamRanking {
         return (size > 0 && size < largest / 4) || (tags != file && boundedMatch(tags, extraLabel))
     }
 
-    // Single-language labels help order continuation copies. They do not
-    // establish a decoded track or change the source list.
+    // Single-language labels help order continuation copies and enforce the
+    // explicit audio filter on numbered files. They do not prove a decoded track.
     private static let episodeAudioLabels = [
         "🇮🇹": "it", "🇪🇸": "es", "🇷🇺": "ru", "🇨🇿": "cs", "🇫🇷": "fr", "🇩🇪": "de",
         "🇹🇷": "tr", "🇳🇱": "nl", "🇵🇱": "pl", "🇸🇪": "sv", "🇵🇹": "pt", "🇧🇷": "pt",
@@ -1200,14 +1200,20 @@ enum StreamRanking {
     ]
 
     static func episodeAudioPriority(_ stream: CoreStream, desired: String?) -> Int {
-        guard let desired, let code = TrackLanguage(desired)?.base else { return 0 }
+        guard let desired, let code = TrackLanguage(desired)?.base,
+              let label = singleEpisodeAudio(in: [stream.name, stream.description, stream.behaviorHints?.filename])
+        else { return 0 }
+        return label == code ? 1 : -1
+    }
+
+    private static func singleEpisodeAudio(in fields: [String?]) -> String? {
         var languages = Set<String>()
-        for case let text? in [stream.name, stream.description, stream.behaviorHints?.filename] {
+        for case let text? in fields {
             let audio = withoutSubtitleLabels(text.lowercased(), pattern: episodeSubtitleLabelPattern)
             for line in audio.split(whereSeparator: \.isNewline) {
                 if let tracks = declaredAudioTracks(in: line) { languages.formUnion(tracks); continue }
                 let tags = perFileTags(String(line), audioOnly: true)
-                if boundedMatch(tags, #"multi(?:lang|audio)?|dual(?:audio)?"#) { return 0 }
+                if boundedMatch(tags, #"multi(?:lang|audio)?|dual(?:audio)?"#) { return nil }
                 for word in tags.split(whereSeparator: { !$0.isLetter && !$0.isNumber }) {
                     let key = String(word)
                     if let code = episodeAudioLabels[key] { languages.insert(code) }
@@ -1219,8 +1225,28 @@ enum StreamRanking {
                 }
             }
         }
-        guard languages.count == 1 else { return 0 }
-        return languages.contains(code) ? 1 : -1
+        return languages.count == 1 ? languages.first : nil
+    }
+
+    // A flag alone does not mean the parser recognizes the language's name
+    // in a mixed release. Preserve unrecognized viewer preferences (#136).
+    private static let namedEpisodeLanguages = Set(langTokens.keys).union(
+        episodeAudioLabels.compactMap { $0.key.count > 1 ? $0.value : nil })
+
+    private static func episodeFilenameAudio(_ stream: CoreStream) -> String? {
+        if let file = stream.behaviorHints?.filename, matches(file, episodeMarker) {
+            return singleEpisodeAudio(in: [file])
+        }
+        // Some providers show the filename on its own line and deliver a handle.
+        for case let field? in [stream.description, stream.name] where field.utf8.count <= 4096 {
+            for line in field.split(whereSeparator: \.isNewline) {
+                let file = String(line)
+                if matches(file, #"(?i)\.(?:mkv|mp4|m4v|webm|mov)\s*$"#), matches(file, episodeMarker) {
+                    return singleEpisodeAudio(in: [file])
+                }
+            }
+        }
+        return nil
     }
 
     /// The release hint an automatic pick may use: with a known anchored add-on, only a group that add-on's own
@@ -2165,11 +2191,15 @@ enum StreamRanking {
            res < prefs.minResolution { return false }   // floor KNOWN resolutions; unlabelled sources are kept (#117)
         if prefs.hideUnknownResolution, knownResolution(text) == nil { return false }  // no recognizable resolution token (#117)
         // Best-effort audio-language filter (#117): drop ONLY when the parse POSITIVELY identifies a
-        // single foreign-audio release (languageScore's conservative -5000 case). A release with no
-        // language stated, the viewer's language, or multiple languages scores 0 and is always kept,
-        // so untagged add-on output can never be emptied by this toggle.
-        if prefs.preferredAudioOnly,
-           languageScore(s, text: text, preferredAudioLanguages: preferredAudioLanguages) < 0 { return false }
+        // single foreign-audio release. A subtitle in the preferred language
+        // must not mask a different dub in the episode's technical tags.
+        if prefs.preferredAudioOnly {
+            if languageScore(s, text: text, preferredAudioLanguages: preferredAudioLanguages) < 0 { return false }
+            if !preferredAudioLanguages.isEmpty, let label = episodeFilenameAudio(s) {
+                let wanted = Set(preferredAudioLanguages.compactMap { TrackLanguage($0)?.base })
+                if !wanted.contains(label), !wanted.isDisjoint(with: namedEpisodeLanguages) { return false }
+            }
+        }
         if prefs.maxFileSizeGB > 0 {                                                          // cap advertised file size
             let gb = sizeGB(text) > 0 ? sizeGB(text) : sizeMB(text) / 1024
             if gb > 0, gb > prefs.maxFileSizeGB { return false }                              // unknown-size sources pass

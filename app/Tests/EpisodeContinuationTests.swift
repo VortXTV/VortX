@@ -814,6 +814,44 @@ extension EpisodeContinuationTests {
             return try! JSONDecoder().decode(CoreStream.self, from: JSONSerialization.data(withJSONObject: data))
         }
         let tags = ".2160p.WEB-DL.HEVC-Group.mkv"
+        func initialWatch(_ file: String, preferred: [String], allowed: Bool, only: Bool = true, displayed: Bool = false) {
+            let item = displayed ? row("", text: file, leaf: "media.mkv") : row(file)
+            let groups = [CoreStreamSourceGroup(id: "source", addon: "Provider", streams: [item])]
+            var prefs = StubPrefs()
+            prefs.noFiltersActive = !only
+            prefs.preferredAudioOnly = only
+            let direct = SourcePreferences.$stub.withValue(prefs) {
+                TrackPreferences.$audioLanguagesOverride.withValue(preferred) { StreamRanking.best(groups) }
+            }
+            let snapshot = StreamRanking.WorkerPreferences(source: prefs, audioLanguages: preferred, isKids: false)
+            let shown = StreamRanking.capturedPresentation(groups, preferences: snapshot, continuity: nil, pin: nil,
+                sticky: nil, providerPenalty: nil, debridCachedHashes: [])
+            let expected: CoreStream? = allowed ? item : nil
+            check(direct == expected && shown.1 == expected && shown.0.flatMap(\.streams) == (allowed ? [item] : []),
+                  "Watch and displayed sources agree for \(file) with \(preferred), only=\(only) displayed=\(displayed)")
+        }
+        let beginning = "Harbour.S01E01.2160p.WEB-DL."
+        for (code, name) in [("hu", "Hungarian"), ("uk", "Ukr"), ("da", "Danish"), ("el", "Greek"),
+                             ("ro", "Romanian"), ("th", "Thai"), ("ta", "Tamil"), ("cs", "CZ"), ("fr", "French")] {
+            let file = beginning + name + ".H.264.Subs.English-FLUX.mkv"
+            initialWatch(file, preferred: ["en"], allowed: false)
+            initialWatch(file, preferred: [code], allowed: true)
+            initialWatch(file, preferred: ["en", code], allowed: true)
+            initialWatch(file, preferred: ["en"], allowed: true, only: false)
+        }
+        for text in ["Hungarian.H.264", "Hungarian.H.264.English.Subs", "Hungarian.H.264.SDH.English"] {
+            initialWatch(beginning + text + "-FLUX.mkv", preferred: ["en"], allowed: false)
+        }
+        for text in ["H.264.Subs.Hungarian", "Hungarian.Subs.H.264", "H.264", "MULTi.Hungarian.H.264",
+                     "DUAL.Hungarian.H.264", "Hungarian.English.H.264", "English.H.264.Subs.Hungarian"] {
+            initialWatch(beginning + text + "-FLUX.mkv", preferred: ["en"], allowed: true)
+        }
+        initialWatch("The.Hungarian.Harbour.S01E01" + tags, preferred: ["en"], allowed: true)
+        initialWatch(beginning + "Hungarian.H.264-FLUX.mkv", preferred: [], allowed: true)
+        initialWatch(beginning + "English.H.264.Subs.Hungarian-FLUX.mkv", preferred: ["hu"], allowed: false)
+        initialWatch(beginning + "English.Turkish.H.264-FLUX.mkv", preferred: ["tr"], allowed: true)
+        initialWatch(beginning + "Hungarian.H.264.Subs.English-FLUX.mkv", preferred: ["en"], allowed: false, displayed: true)
+        initialWatch(beginning + "H.264.Subs.Hungarian-FLUX.mkv", preferred: ["en"], allowed: true, displayed: true)
         func continues(_ previous: String, _ next: String, title: String, text: String = "", leaf: String? = nil) -> Bool {
             StreamRanking.witnessedSeries(row(next + tags, text: text, leaf: leaf), watching: row(previous + tags), title: title)
         }
