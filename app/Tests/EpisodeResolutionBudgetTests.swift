@@ -178,6 +178,10 @@ import Foundation
                      "Apple TV holds the pending identity before scheduling resolution")
         let selector = try! String(contentsOfFile: "app/SourcesShared/EpisodePreparationSelection.swift", encoding: .utf8)
         for surface in [ios, tv] {
+            precondition(surface.contains("let verifiedCurrentHash = EpisodeCacheWitness.hash(for: currentStream, url: curURL,")
+                && surface.components(separatedBy: "verifiedCurrentHash: verifiedCurrentHash, currentService: currentCachedService)").count == 4
+                && surface.contains("verifiedCachedService: "),
+                "manual selection, automatic Next and explicit retry must recheck the outgoing and incoming cache service")
             precondition(surface.contains(".expectSelectedEpisode(from:") && surface.contains(".admitsMemberForPlayback(")
                          && selector.contains("return !prepared && admitsFreshResolution("),
                          "the episode browser can open an exact one-use link without broadening automatic Next")

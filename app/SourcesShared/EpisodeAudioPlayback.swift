@@ -31,24 +31,29 @@ import Foundation
               let base = installed.first(where: {
                   PlaybackInstallation.token(for: $0.base, profile: release.profile) == release.installation
               })?.base else { return false }
-        // Some add-ons assign each episode a different group. Only the file
-        // already issued for this installation can carry the outgoing choice.
-        if row.behaviorHints?.bingeGroup != release.release {
-            guard ref == nil, let receipt, let target = receipt.directNext,
-                  target.current.behaviorHints?.bingeGroup == release.release,
-                  target.issuedInstallation == release.installation else { return false }
-            return receipt.confirmsIssuedResolution(row, url: url, meta: meta)
+        // Issued files can have their own group. Recheck the exact installation,
+        // file, URL and any live provider evidence before accepting unknown audio.
+        if let receipt, let target = receipt.directNext, target.issuedFreshResolution != nil {
+            guard target.current.behaviorHints?.bingeGroup == release.release,
+                  target.issuedInstallation == release.installation,
+                  receipt.confirmsIssuedResolution(row, url: url, meta: meta) else { return false }
+            if let ref {
+                guard let hash = EpisodeCacheWitness.hash(for: row, url: url, ref: ref, providers: providers),
+                      hash == row.infoHash?.lowercased(), target.peerCachedHashes.contains(hash),
+                      target.currentCachedService == nil || target.currentCachedService == ref.service else { return false }
+            } else if target.currentCachedService != nil ||
+                        row.infoHash.map({ target.peerCachedHashes.contains($0.lowercased()) }) == true {
+                return false
+            }
+            return true
         }
+        guard row.behaviorHints?.bingeGroup == release.release else { return false }
         if let ref {
             guard let hash = EpisodeCacheWitness.hash(for: row, url: url, ref: ref, providers: providers)
             else { return false }
-            if let receipt, receipt.directNext?.peerCachedHashes.contains(hash) == true {
-                return receipt.confirmsIssuedResolution(row, url: url, meta: meta)
-            }
             return release.permitsUnlabelledCachedAudio(row, base: base, season: meta.season,
                 episode: meta.episode, cachedHashes: [hash])
         }
-        if receipt?.confirmsIssuedResolution(row, url: url, meta: meta) == true { return true }
         if let receipt, let target = receipt.directNext, receipt.videoID == meta.videoId,
            target.seriesID == meta.libraryId, target.season == meta.season, target.episode == meta.episode,
            release.admitsWatchedMember(row, url: url, base: base, watching: target.current,

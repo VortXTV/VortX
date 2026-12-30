@@ -12885,6 +12885,9 @@ struct PlayerScreen: View {
         let choice = seriesStickyKey.map { SeriesSourceSticky.currentSnapshot(for: $0) }
         let sourceOwner = EpisodeSourceOwner(core: core, account: account)
         let sourceReceipt = EpisodeSourceReceipt(videoID: videoId, owner: sourceOwner)
+        let verifiedCurrentHash = EpisodeCacheWitness.hash(for: currentStream, url: curURL,
+                                                          ref: curDebridRef, providers: sourceCache?.providerSnapshot)
+        let currentCachedService = verifiedCurrentHash == nil ? nil : curDebridRef?.service
         // Once an incoming file has issued, currentStream belongs to that uncommitted file.
         // Only a single-use receipt can carry the original watched release across a mismatch.
         let previous = origin == .languageRecovery && autoAdvance ? pendingAdvance?.selectionReceipt : nil
@@ -12895,7 +12898,8 @@ struct PlayerScreen: View {
         } else if let episodeViewerRetry, origin == .retry || (origin == .languageRecovery && !autoAdvance) {
             ownsRelease = sourceReceipt.restartSelection(episodeViewerRetry, from: curMeta,
                 rows: episodeSnapshot.navigation, choice: choice, exhausted: exhaustedURLs,
-                releaseDate: automaticReleaseDate(videoId))
+                releaseDate: automaticReleaseDate(videoId), currentURL: curURL,
+                verifiedCurrentHash: verifiedCurrentHash, currentService: currentCachedService)
         } else {
             ownsRelease = ownsWatchedRelease
         }
@@ -12947,11 +12951,13 @@ struct PlayerScreen: View {
             let selected = coordinator.player?.tracks(ofType: "audio").first { $0.selected && $0.isSelectable }
             sourceReceipt.expectDirectNext(from: current, route: automaticEpisodeRoute,
                 rows: episodeSnapshot.navigation, current: currentStream, url: curURL, exhausted: exhaustedURLs,
-                audio: selected?.lang ?? observedAudioLanguage)
+                audio: selected?.lang ?? observedAudioLanguage,
+                verifiedCurrentHash: verifiedCurrentHash, currentService: currentCachedService)
         } else if sourceReceipt.directNext == nil, let current = curMeta,
                   resolutionBudget.origin == .manual || resolutionBudget.origin == .retry {
             sourceReceipt.expectSelectedEpisode(from: current, rows: episodeSnapshot.navigation, current: currentStream,
-                url: curURL, exhausted: exhaustedURLs, choice: choice, releaseDate: automaticReleaseDate(videoId))
+                url: curURL, exhausted: exhaustedURLs, choice: choice, releaseDate: automaticReleaseDate(videoId),
+                verifiedCurrentHash: verifiedCurrentHash, currentService: currentCachedService)
         }
         episodeViewerRetry = sourceReceipt.viewerRetry(from: curMeta, choice: choice)
         armEpisodeResolutionDeadline(owner: resolutionOwner, budget: resolutionBudget)
@@ -13058,7 +13064,8 @@ struct PlayerScreen: View {
                       meta: es.meta, choice: choice, resolved: es.debridRef != nil,
                       prepared: retainedPreparedEpisode != nil,
                       verifiedCachedHash: EpisodeCacheWitness.hash(for: es.stream, url: es.url,
-                          ref: es.debridRef, providers: sourceCache?.providerSnapshot)) else {
+                          ref: es.debridRef, providers: sourceCache?.providerSnapshot),
+                      verifiedCachedService: es.debridRef?.service) else {
                 invalidateEpisodeResolution()
                 episodeResolveGeneration = nil
                 srcProbe("goToEpisode(\(videoId)) resolve returned nil (autoAdvance=\(autoAdvance ? "Y" : "N"))")

@@ -1014,6 +1014,18 @@ extension EpisodeAudioSelectionTests {
                           !issue(playing), "a held successor needs a newly resolved member from the same service")
                     check(issue(address) && !issue(address) && receipt.confirmsIssuedResolution(member, url: address, meta: after),
                           "both a different file in a pack and a separate held torrent bind one issued address")
+                    guard let proof = owner.watchedRelease(held, watching: packStart) else {
+                        check(false, "the decoder needs the original held release")
+                        continue
+                    }
+                    func confirms(_ confirmed: String?, at url: URL = address) -> Bool {
+                        owner.confirmsMember(proof, row: member, url: url, meta: after,
+                            ref: confirmed.map { DebridPlaybackRef(service: .torBox, hash: $0) },
+                            providers: nil, receipt: receipt)
+                    }
+                    check(confirms(hash) && !confirms(nil) && !confirms(hash, at: playing)
+                        && !confirms(hash == firstHash ? secondHash : firstHash),
+                        "an unlabelled held decoder track must still belong to the same issued cache member")
                     guard let retry = receipt.viewerRetry(from: before, choice: held) else {
                         check(false, "a held member can offer an explicit retry")
                         continue

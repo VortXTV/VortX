@@ -16061,6 +16061,9 @@ struct TVPlayerView: View {
         let choice = continuityChoice
         let sourceOwner = EpisodeSourceOwner(core: core, account: account)
         let handoff = EpisodeSourceReceipt(videoID: v.id, owner: sourceOwner)
+        let verifiedCurrentHash = EpisodeCacheWitness.hash(for: currentStream, url: curURL,
+                                                          ref: curDebridRef, providers: debridProviders)
+        let currentCachedService = verifiedCurrentHash == nil ? nil : curDebridRef?.service
         // Once an incoming file has issued, currentStream belongs to that uncommitted file.
         // Only a single-use receipt can carry the original watched release across a mismatch.
         let previous = retryingAudio ? pendingAdvance?.selectionReceipt : nil
@@ -16071,7 +16074,8 @@ struct TVPlayerView: View {
         } else if let episodeViewerRetry, origin == .retry || (origin == .languageRecovery && !retryingAudio) {
             ownsRelease = handoff.restartSelection(episodeViewerRetry, from: curMeta,
                 rows: episodeSnapshot.navigation, choice: choice, exhausted: exhaustedURLs,
-                releaseDate: automaticReleaseDate(v.id))
+                releaseDate: automaticReleaseDate(v.id), currentURL: curURL,
+                verifiedCurrentHash: verifiedCurrentHash, currentService: currentCachedService)
         } else {
             ownsRelease = ownsWatchedRelease
         }
@@ -16188,10 +16192,12 @@ struct TVPlayerView: View {
             let selected = coordinator.player?.tracks(ofType: "audio").first { $0.selected && $0.isSelectable }
             handoff.expectDirectNext(from: m, route: automaticEpisodeRoute,
                 rows: episodeSnapshot.navigation, current: currentStream, url: curURL, exhausted: exhaustedURLs,
-                audio: selected?.lang ?? observedAudioLanguage)
+                audio: selected?.lang ?? observedAudioLanguage,
+                verifiedCurrentHash: verifiedCurrentHash, currentService: currentCachedService)
         } else if handoff.directNext == nil, resolutionBudget.origin == .manual || resolutionBudget.origin == .retry {
             handoff.expectSelectedEpisode(from: m, rows: episodeSnapshot.navigation, current: currentStream, url: curURL,
-                                          exhausted: exhaustedURLs, choice: choice, releaseDate: automaticReleaseDate(v.id))
+                                          exhausted: exhaustedURLs, choice: choice, releaseDate: automaticReleaseDate(v.id),
+                                          verifiedCurrentHash: verifiedCurrentHash, currentService: currentCachedService)
         }
         pendingAdvance?.selectionReceipt = handoff
         episodeViewerRetry = handoff.viewerRetry(from: curMeta, choice: choice)
@@ -16422,7 +16428,9 @@ struct TVPlayerView: View {
                 retainEpisodeSources(settledGroups, titleID: m.libraryId, videoID: v.id, owner: sourceOwner)
                 let groups = sourceOwner.automaticGroups(settledGroups, choice: choice,
                                                          season: v.season, episode: v.episode,
-                                                         cachedHashes: debridCachedHashes, directOnly: false, cold: handoff,
+                                                         cachedHashes: EpisodeCacheWitness.eligibleHashes(
+                                                             in: debridProviders, service: handoff.directNext?.currentCachedService),
+                                                         directOnly: false, cold: handoff,
                                                          checkingAudioFor: m.name, recordingPeerCache: true, allowing: allowEpisode)
                 return (groups, rank(groups))
             }
@@ -16463,6 +16471,8 @@ struct TVPlayerView: View {
                         let confirmed = knownCachedHash(for: candidate)
                         let evidence = debridProviders?.evidence(for: candidate)
                         let continuePeer = choice?.watchedClass == .peerToPeer
+                        let heldService = handoff.directNext?.currentCachedService
+                        if let heldService, candidate.isTorrent, evidence?.service != heldService { continue }
                         if continuePeer, evidence == nil {
                             // Never turn a failed cache lookup into a transfer or a raw fallback.
                             let direct = candidate.isTorrent ? nil : candidate.playableURL(isEpisode: true)
@@ -16479,7 +16489,8 @@ struct TVPlayerView: View {
                                     for: candidate, episode: hint, confirmedCachedHashes: confirmed,
                                     waitForLocalUsenetNode: candidate.isUsenet,
                                     usenetResolveTimeout: .seconds(max(0, legDeadline - ProcessInfo.processInfo.systemUptime)),
-                                    providerEvidence: evidence, permitsProviderCreate: resolutionBudget.origin == .manual && index == 0 && !continuePeer
+                                    providerEvidence: evidence, permitsProviderCreate: resolutionBudget.origin == .manual
+                                        && index == 0 && !continuePeer && heldService == nil
                                 )
                             } ?? nil
                             guard admitted(), resolutionBudget.canAdmit(at: ProcessInfo.processInfo.systemUptime) else {
@@ -16525,7 +16536,8 @@ struct TVPlayerView: View {
                                                            meta: newMeta, choice: choice, resolved: selected.ref != nil,
                                                            prepared: false,
                                                            verifiedCachedHash: EpisodeCacheWitness.hash(for: s, url: u,
-                                                               ref: selected.ref, providers: debridProviders)) else { break resolution }
+                                                               ref: selected.ref, providers: debridProviders),
+                                                           verifiedCachedService: selected.ref?.service) else { break resolution }
                     DiagnosticsLog.log("binge", "auto-next selected desiredAudio=\(choice?.audioLanguage ?? "unknown") wantedAddon=\(VXProbeRedaction.identityToken(choice?.addon ?? "")) wantedRelease=\(VXProbeRedaction.identityToken(choice?.bingeGroup ?? "")) gotRelease=\(VXProbeRedaction.identityToken(s.behaviorHints?.bingeGroup ?? ""))")
                     pendingAdvance?.url = u
                     pendingAdvance?.debridRef = selected.ref

@@ -1637,7 +1637,7 @@ enum DebridPlayAuthorityTests {
         check(lines.contains("\(admit) { return } \(resolve) \(admit) { ref?.nativeUsenetLease?.close() return }") &&
               lines.contains("sourceGenerationAlreadyClaimed: true, preparedMovie: prepared, addon: row.origin.addon, selectedBase: row.origin.id ) { ref?.nativeUsenetLease?.close() }"),
               "late source changes cancel earlier tasks and release rejected leases")
-        check(player.contains("permitsProviderCreate: resolutionBudget.origin == .manual && index == 0") &&
+        check(lines.contains("permitsProviderCreate: resolutionBudget.origin == .manual && index == 0 && !continuePeer && heldService == nil") &&
               player.contains("play(episode: target, origin: .retry)") &&
               sharedPlayer.contains("goToEpisode(target, origin: .retry)") &&
               sharedPlayer.contains("goToEpisode(target, origin: .languageRecovery)"),
