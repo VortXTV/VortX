@@ -2653,6 +2653,29 @@ test("the cold match follows a scene release when the filename drops only an Eng
   } finally { closeDetail(); }
 });
 
+test("Easynews cold Next uses the observed main English track for a stable direct file", async t => {
+  const easyNewsFile = (number, route, english) => {
+    const filename = `Harbour S01E0${number} 2160p WEB-DL x264-Crew.mp4`;
+    return {
+      url: `https://media.invalid/${route}`, name: "Easynews 2160p" + (english ? " English" : ""), description: "",
+      behaviorHints: {
+        filename, bingeGroup: "edition", videoHash: `abcdef012345678${number}`, videoSize: 4_000_000_000,
+      },
+    };
+  };
+  const from = easyNewsFile(1, "easy-one", true), next = easyNewsFile(2, "easy-two", false);
+  const f = await openNews(t, id => [addon(newsBase, id.endsWith(":1") ? from : next)]);
+  try {
+    firstFrame(f, 0, 3840, 2160);
+    const start = f.played[0].options;
+    assert.equal(typeof start.onMainEnglish, "function");
+    start.onMainEnglish(from.url, { width: 3840, height: 2160, current: () => true });
+    start.onSourceMedia(from.url, { width: 3840, height: 2160, audio: ["en"], captions: [], seconds: 1200 });
+    start.onNextEpisode("eof"); await flush();
+    assert.equal(f.played[1]?.url, next.url);
+  } finally { closeDetail(); }
+});
+
 test("the cold episode matches only one signed file and one provider on each side of EOF", async () => {
   const cases = [
     ["expired e", row => { row.url += "?e=1"; }],

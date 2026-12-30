@@ -169,14 +169,21 @@ function directProvider(row: Stream, file: string) {
 // full technical suffix (including the team), independently of the episode title.
 function directMember(row: Stream, episode: Video, use: "played" | "incoming", seriesTitle?: string) {
   const hints = row.behaviorHints;
-  if (!hints?.bingeGroup || !fileGroup.test(hints.bingeGroup) || !row.url?.startsWith("https://") ||
-      row.infoHash !== undefined || row.fileIdx !== undefined || isUsenetDirect(row) || score(row) < 0 ||
+  const usenet = isUsenetDirect(row);
+  const videoHash = hints?.videoHash;
+  const videoSize = hints?.videoSize;
+  const stableUsenetFile = usenet && typeof videoHash === "string" && /^(?!0+$)[a-f0-9]{16}$/i.test(videoHash) &&
+    Number.isSafeInteger(videoSize) && videoSize > 0;
+  if (!hints?.bingeGroup || (!usenet && !fileGroup.test(hints.bingeGroup)) || !row.url?.startsWith("https://") ||
+      row.infoHash !== undefined || row.fileIdx !== undefined || (usenet && !stableUsenetFile) || score(row) < 0 ||
       linkAvailability(row) !== "Web link" || !matchesDirectFile(row, episode, use) || !automaticQualityAllowed(row)) return;
   const path = directPath(row);
-  if (!path || !/\.(?:mp4|m4v|webm)$/i.test(path) || /(?:^|\/)(?:redirect|resolve|proxy)(?:[./]|$)/i.test(path)) return;
+  if (!path || (!usenet && !/\.(?:mp4|m4v|webm)$/i.test(path)) || /(?:^|\/)(?:redirect|resolve|proxy)(?:[./]|$)/i.test(path)) return;
   const file = hints.filename;
-  if (!file || /[\\/\r\n]/.test(file) || file.length > 512 || !signedMember(row.url, path, file, episode)) return;
-  const provider = directProvider(row, file);
+  if (!file || /[\\/\r\n]/.test(file) || file.length > 512 ||
+      (!usenet && !signedMember(row.url, path, file, episode)) ||
+      (usenet && !/\.(?:mp4|m4v|webm)$/i.test(file))) return;
+  const provider = usenet ? "usenet" : directProvider(row, file);
   if (!provider) return;
   const member = /^(.+?)[ ._-]s(\d{1,3})e(\d{1,4})(?=[ ._(])/i.exec(file);
   if (!member || +member[2] !== episode.season || +member[3] !== episode.episode) return;
@@ -185,6 +192,7 @@ function directMember(row: Stream, episode: Video, use: "played" | "incoming", s
   if (!suffix || /^[ ._]+\d{1,3}(?![a-z0-9])/i.test(tail) || /(?:^|[^a-z0-9])(?:s\d+e\d+|e\d+|\d{1,2}x\d+)(?![a-z0-9])/i.test(tail)) return;
   const normalize = (title: string) => title.trim().toLowerCase().replace(/[ ._-]+/g, " ");
   const verifiedTitle = !!seriesTitle && normalize(member[1]) === normalize(seriesTitle);
+  if (usenet && !verifiedTitle) return;
   const audio = englishDirectEvidence(row, episode, path, verifiedTitle ? member[1] : undefined);
   if (!audio) return;
   const cut = suffix[0].slice(1).toLowerCase().replace(/[ ._](?:english|eng)(?=[ ._][a-z0-9]+[ ._-])/g, "");

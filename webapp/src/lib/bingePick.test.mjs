@@ -15,7 +15,7 @@ registerHooks({ resolve(specifier, context, next) {
   return next(specifier, context);
 } });
 
-const { admittedGroups, bingePick, reanchor, sourceAnchor } = await import("./bingePick.ts");
+const { admittedGroups, bingePick, coldSource, reanchor, sourceAnchor } = await import("./bingePick.ts");
 const { pickPreferred, applyStreamFilters } = await import("./streamRanking.ts");
 const { EMPTY_RELEASES } = await import("./usenetReleaseMemory.ts");
 const timing = await import("./nextEpisodeTiming.ts");
@@ -132,6 +132,28 @@ test("missing, malformed and conflicting audio proof requires a manual choice", 
   }
   assert.equal(proof(row("A 1080p"), "en-GB").language, "en");
   assert.equal(proof(row("A 1080p"), "hi"), null);
+});
+
+test("an observed English track can admit a stable direct Usenet member without trusting its missing audio label", () => {
+  const from = { id: "from", season: 1, episode: 1 };
+  const next = { id: "next", season: 1, episode: 2 };
+  const file = (episode, english) => {
+    const filename = `Harbour.S01E0${episode}.2160p.WEB-DL.x264-Crew.mp4`;
+    return row(`Easynews 2160p${english ? " English" : ""}`, {
+      description: "",
+      url: `https://easy.invalid/opaque-${episode}?token=${episode}`,
+      behaviorHints: {
+        filename, bingeGroup: "edition", videoHash: `abcdef012345678${episode}`, videoSize: 4_000_000_000,
+      },
+    });
+  };
+  const current = file(1, true), candidate = file(2, false);
+  const groups = [group("a", current)];
+  const watched = reanchor(sourceAnchor([{ transportUrl: "a", addonName: "Easynews", streams: [current] }], current, "en", from), 3840, 2160);
+  const cold = coldSource(groups, current, "en", from, next, watched,
+    { width: 3840, height: 2160, current: () => true }, true, "Harbour");
+  assert.ok(cold, "stable direct Usenet playback should create a cold handoff");
+  assert.equal(cold.accepts(candidate), true, "runtime English proof, not the missing label, admits the exact member");
 });
 
 test("a standalone track before the pack needs the exact episode file, even with a second matching add-on name", () => {
