@@ -555,6 +555,24 @@ extension EpisodeAudioSelectionTests {
                 }
             }
             let plain = headed(2, "Example S01", path: "plain")
+            let severance = row(1, series: "Severance")
+            let member = row(2, series: "Severance").behaviorHints!.filename!
+            for heading in ["1.44 GB . S01 E02", "Half Loop (S01 E02)", "Severance - Half Loop - S01 E02",
+                            "English . S01 E02", "52m . S01 E02", "Title: Half Loop (S1 E2) 52m", "Half Loop · 1x02 · 52m"] {
+                for detail in [heading, heading + "\n" + member] {
+                    let next = row(2, series: "Severance", extra: ["description": detail])
+                    check(StreamRanking.perFileSeries(next, title: "Severance", required: true) &&
+                          select([next], watching: severance, title: "Severance") == [next] &&
+                          select([next], watching: severance, title: "Severance", prepared: true) == [next],
+                          "a display line can spell the member's episode number differently \(heading)")
+                }
+            }
+            for heading in ["Half Loop (S01 E03)", "Half Loop (S02 E02)", "English . S01 E02 . S01 E03",
+                            "Other Show S01 E02 2160p.mkv", "Another.Show.S01E02.mp4", "File: Other S01 E02"] {
+                let wrong = row(2, series: "Severance", extra: ["description": heading + "\n" + member])
+                check(select([wrong], watching: severance, title: "Severance").isEmpty,
+                      "a heading cannot conceal another episode or a second video's name \(heading)")
+            }
             for (series, label, wrong) in [("The.Office", "The Office", "The Office UK"),
                                            ("Battlestar.Galactica", "Battlestar Galactica (2004)", "Battlestar Galactica (1978)"),
                                            ("Doctor.Who", "Doctor Who (2005)", "Doctor Who (1963)")] {
@@ -579,6 +597,33 @@ extension EpisodeAudioSelectionTests {
                       select([unknown, plain], watching: previous) == [plain],
                       "an unrelated numbered heading is a last resort on the proven episode \(heading)")
             }
+            for (series, title, label, conflicting) in [
+                ("Severance.2022", "Severance", "Severance (2022-2025)", "Severance (2010-2019)"),
+                ("Severance.2024", "Severance", "Severance (2022–2025)", "Severance (2025–2027)"),
+                ("Battlestar.Galactica.2003", "Battlestar Galactica", "Battlestar Galactica (2004)", "Battlestar Galactica (1978)"),
+                ("Battlestar.Galactica.2004", "Battlestar Galactica", "Battlestar Galactica (2003)", "Battlestar Galactica (1978)"),
+                ("House.of.Cards.2013", "House of Cards", "House of Cards (2014)", "House of Cards (2011)"),
+                ("The.Office.US", "The Office", "The Office USA", "The Office UK"),
+                ("The.Office.USA", "The Office", "The Office US", "The Office UK")
+            ] {
+                let playing = row(1, series: series)
+                let observed = StreamRanking.WatchedSeries(watching: playing, title: title)
+                for marker in ["S01", "S01 E02"] {
+                    func labelled(_ name: String) -> CoreStream {
+                        let file = row(2, series: series).behaviorHints!.filename!
+                        return row(2, series: series, extra: ["description": "\(name) \(marker)\n\(file)"])
+                    }
+                    let next = labelled(label), wrong = labelled(conflicting)
+                    check(observed.hasPlainHeading(next) && select([next], watching: playing, title: title) == [next] &&
+                          select([next], watching: playing, title: title, prepared: true) == [next],
+                          "a compatible edition heading still identifies the watched release \(label) \(marker)")
+                    check(!observed.admits(wrong) && select([wrong], watching: playing, title: title).isEmpty,
+                          "an incompatible year range, remake or country cannot pass \(conflicting) \(marker)")
+                }
+            }
+            check(select([row(2, series: "House.of.Cards.2014")], watching: row(1, series: "House.of.Cards.2013"),
+                         title: "House of Cards").isEmpty,
+                  "one-year tolerance for a display heading cannot change the actual file edition")
             let translated = headed(2, "La Casa de Papel S01E02")
             check(select([translated], watching: headed(1, "La Casa de Papel S01E01")) == [translated],
                   "a repeated translated numbered heading does not change the show")
@@ -954,13 +999,15 @@ extension EpisodeAudioSelectionTests {
             }
             for manual in [true, false] {
                 for detail in ["Japanese", "Audio: Japanese", "🇯🇵", "🔊 Japanese", "Dual Audio", "MULTi",
-                               "👤 47", "⚙️ Tracker", "🔍 Nyaa.si", "📺 2160p", "HEVC 10bit", "3.1 GB", "HDR", "Nyaa.si"] {
+                               "👤 47", "⚙️ Tracker", "🔍 Nyaa.si", "📺 2160p", "HEVC 10bit", "3.1 GB", "HDR", "Nyaa.si",
+                               "👥 12", "Nyaa", "HEVC | AAC", "HEVC | EAC3 5.1"] {
                     check(opensNumbered(name + "\n" + stats + "\n" + detail, manual: manual) &&
                           opensNumbered(detail, manual: manual),
                           "a numbered episode tolerates a separate metadata line \(detail)")
                 }
                 for detail in ["OVA", "Movie", "Special", "Example - 03", "S01E03", "Another Show",
-                               "⚙️ OVA", "👤 2 - 03", "Other.Show.mkv", "Movie.mkv", "Japanese (E03)", "💾 3 GB\n03"] {
+                               "⚙️ OVA", "👤 2 - 03", "👥 2 - 03", "Nyaa - 03", "HEVC | Movie",
+                               "Other.Show.mkv", "Movie.mkv", "Japanese (E03)", "💾 3 GB\n03"] {
                     check(!opensNumbered(name + "\n" + stats + "\n" + detail, manual: manual),
                           "a conflicting edition or number cannot hide in the metadata \(detail)")
                 }
