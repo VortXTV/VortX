@@ -193,6 +193,9 @@ struct TrailerRenditionRecovery {
     }
     /// Nil after a failure the clip cannot come back from.
     private var slowAt: Standstill?
+    /// The clip closed for good while the question was open. Only its replacement can go on, also when the viewer
+    /// paused meanwhile. Stands until the next question.
+    private(set) var isLost = false
     /// The viewer is waiting for an answer, so a second failure of the same clip has nothing to add.
     var isAnswering: Bool { deadline != nil && !quiet }
 
@@ -217,6 +220,7 @@ struct TrailerRenditionRecovery {
         deadline?.cancel()
         source = video
         self.slowAt = slowAt
+        isLost = false
         quiet = quietly
         let early = lookups.last
         let lookup = Task { () -> Pair? in
@@ -239,6 +243,13 @@ struct TrailerRenditionRecovery {
             self.cancel()
             then(pair)
         }
+    }
+
+    /// The slow clip has now failed. It cannot move again, and the open question is asked for good.
+    func lose() {
+        guard isAnswering else { return }
+        slowAt = nil
+        isLost = true
     }
 
     /// A clip that was only slow moves again, by itself or because the viewer sought. It keeps its place, and

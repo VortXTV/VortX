@@ -96,6 +96,21 @@ enum YouTubeDirectResolver {
     }
     precondition(!opening.movedOn(to: 0.1, drawables: 0) && opening.movedOn(to: 0.2, drawables: 1))
     precondition(hidden.movedOn(to: 0.1, drawables: nil))
+    // It fails for good while the search runs. Nothing keeps it any more, and the next question starts clean.
+    let lost = TrailerReplacement(), end = Log()
+    lost.lose()
+    precondition(!lost.isLost, "a clip that nobody asked about cannot be lost")
+    lost.answer(after: clip, slowAt: .init(seconds: 40, drawables: 900), find: { _ in fresh }) { pair in
+        precondition(lost.isLost, "the answer must know that the clip is gone")
+        end.answers.append(pair)
+    }
+    lost.lose()
+    precondition(!lost.movedOn(to: 44, drawables: 950) && lost.isAnswering, "a late sample revived a closed clip")
+    await settle { !end.answers.isEmpty }
+    lost.answer(after: fresh.video, slowAt: .init(seconds: 41, drawables: 1), find: { _ in nil }) { end.answers.append($0) }
+    precondition(!lost.isLost)
+    await settle { end.answers.count == 2 }
+    precondition(end.answers == [fresh, nil])
     // Paused before the answer came: the player puts it back, and the next stall gets it at once.
     let paused = TrailerReplacement(), sixth = Log()
     paused.answer(after: clip, slowAt: .init(seconds: 40, drawables: 900), find: { _ in fresh }) { pair in

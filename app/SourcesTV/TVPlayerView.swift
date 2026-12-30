@@ -9060,8 +9060,11 @@ struct TVPlayerView: View {
     /// alternative should never enter the ordinary source or player fallback ladder.
     /// `slow` is a clip that stands still without having failed. It keeps its place if it moves again.
     private func recoverTrailer(at position: Double, slow: Bool = false) {
-        guard isTrailer, !leftPlayback, !loadFailed, !trailerReplacement.isAnswering,
-              playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return }
+        guard isTrailer, !leftPlayback, !loadFailed, playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return }
+        if trailerReplacement.isAnswering {
+            if !slow { trailerReplacement.lose() }   // a real failure, so a pause no longer keeps the clip
+            return
+        }
         let playing = curURL ?? url
         YouTubeDirectResolver.playbackFailed(video: playing, audio: trailerAudio(for: playing))
         let alternate = YouTubeDirectResolver.alternateRendition(for: playing)
@@ -9088,7 +9091,7 @@ struct TVPlayerView: View {
             withAnimation { reconnecting = false }
             // Paused while it was slow, it has not failed. The stall watchdog looks again once it should play,
             // and what was found is ready then.
-            if slow, isPaused, hasStartedPlaying {
+            if slow, !trailerReplacement.isLost, isPaused, hasStartedPlaying {
                 buffering = false
                 if let pair { trailerReplacement.prepare(for: playing) { _ in pair } }
                 return
@@ -9116,7 +9119,8 @@ struct TVPlayerView: View {
     private func handleTrailerVideoStall(_ event: PlayerTimePositionEvent) -> Bool {
         guard isTrailer, let mpv = coordinator.player as? MPVMetalViewController else { return false }
         let drawn = mpv.trailerDrawableCount(for: event.loadToken)
-        if trailerReplacement.movedOn(to: event.seconds, drawables: drawn) { keepTrailer() }
+        // A jump of the clock during a seek is not yet movement.
+        if event.transportSettled, trailerReplacement.movedOn(to: event.seconds, drawables: drawn) { keepTrailer() }
         guard let count = drawn else { return false }
         let active = hasStartedPlaying && !leftPlayback && !loadFailed && !reconnecting
             && !isPaused && !playbackDeadlineClock.isPaused && !buffering && !scrubbing

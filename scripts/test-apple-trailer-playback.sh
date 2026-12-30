@@ -96,10 +96,13 @@ for path in ["SourcesTV/TVPlayerView.swift", "Sources/PlayerScreen.swift"]:
     fresh = bounded.split("trailerReplacement.answer(", 1)[1]
     assert "(curURL ?? url) == playing" in fresh and "activeLoadToken == load" in fresh and ends in fresh
     assert fresh.index("trailerReplacement.mount(next)") < fresh.index("retryLoad(trailerRetry: retry)")
-    assert "!trailerReplacement.isAnswering" in bounded and "trailerReplacement.cancel()" in player
+    assert bounded.index("if trailerReplacement.isAnswering {") < bounded.index("trailerRecovery.take(") and "trailerReplacement.cancel()" in player
+    assert "if !slow { trailerReplacement.lose() }" in bounded.split("trailerRecovery.take(", 1)[0], \
+        "a hard failure must not be dropped while a slow clip is looked up"
     # Only a clip that went slow may take its place back. A pause during that wait is not the end of it.
     assert "slowAt: slow ? standstill : nil" in bounded and "trailerDrawableCount(for: $0)" in bounded and "YouTubeDirectResolver.lastResort(for: playing)" in fresh
-    assert fresh.index("if slow, isPaused, hasStartedPlaying") < fresh.index("trailerRecovery.take("), "a pause must not spend the one swap"
+    assert fresh.index("if slow, !trailerReplacement.isLost, isPaused, hasStartedPlaying") < fresh.index("trailerRecovery.take("), "a pause must not spend the one swap"
+    assert "if event.transportSettled, trailerReplacement.movedOn(" in stall, "a seek must not count as movement"
     assert stall.index("trailerReplacement.movedOn(to: event.seconds, drawables: drawn)") < stall.index("trailerVideoProgress.observe(")
     # A replacement that needs the local listener waits for it. The old load stays until it can be opened.
     assert "deferTrailerRetry(of: trailerRetry?.url ?? curURL ?? url," in retry and "trailerRetry: trailerRetry)" in retry
