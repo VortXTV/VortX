@@ -490,6 +490,32 @@ extension EpisodeAudioSelectionTests {
         }
         let linkA = unknown("opaqueA"), linkB = unknown("opaqueB")
         check(picked(live(linkA, siblings: [linkB])).isEmpty, "two unknown handles alone do not identify a file")
+        let onRoute = row(1, path: "play", leaf: "opaque0")
+        let noName = unknown("opaque0")
+        for watched in [onRoute, noName] {
+            let offered = live(linkA, watching: watched, siblings: [linkB])
+            check(picked(offered) == [linkA] && !opens(linkB, offered) && !opens(linkA, offered, prepared: true) &&
+                  opens(linkA, offered) && !opens(linkB, offered) && !opens(linkA, offered),
+                  "two compatible handles on the watched route grant one foreground open")
+            check(picked(live(linkA, deadline: 0, watching: watched, siblings: [linkB])).isEmpty &&
+                  picked(live(linkA, watching: watched, siblings: [linkB, noName])).isEmpty,
+                  "an expired or repeated list cannot identify the next episode")
+        }
+        func handle(_ key: String, _ episode: Int, label: String = "Server 4K", host: String = standard,
+                    path: String = "v3/assets") -> CoreStream {
+            row(episode, server: host, path: path, leaf: key, extra: ["name": label,
+                "description": "Example S01E0\(episode) 2160p", "behaviorHints": ["bingeGroup": "watched"]])
+        }
+        let mounted = handle("before", 1), firstHandle = handle("first", 2), other = handle("second", 2)
+        let handles = live(firstHandle, watching: mounted, siblings: [other])
+        check(picked(handles) == [firstHandle] && opens(firstHandle, handles) && !opens(other, handles),
+              "a text-only episode may have equivalent delivery handles")
+        for bad in [handle("other", 2, label: "[TB+] 4K"), handle("other", 2, label: "Server 1080p"),
+                    handle("other", 2, host: "https://new.example.org"), handle("other", 2, path: "other"),
+                    handle("other", 3), handle("other", 2, label: "[RD+] [TB+] 4K")] {
+            check(picked(live(firstHandle, watching: mounted, siblings: [bad])).isEmpty,
+                  "conflicting or unverified handles never become mirrors")
+        }
         let copyA = unknown("opaqueA", digest: "0123456789abcdef"), copyB = unknown("opaqueB", digest: "0123456789abcdef")
         let mirrors = live(copyA, siblings: [copyB])
         check(picked(mirrors) == [copyA] && !opens(copyB, mirrors) && opens(copyA, mirrors) && !opens(copyA, mirrors),
@@ -594,9 +620,84 @@ extension EpisodeAudioSelectionTests {
             check((result?.candidates ?? []) == expected && replay.directNext?.ranked == expected,
                   "only verified direct members may survive a final cold refind")
         }
+        // A changed file-specific release token is useful only with an unchanged
+        // namespace, service, edition, installation and verified episode.
+        for namespace in ["provider", "multisource|service"] {
+            let playing = namespace + "|" + String(repeating: "a", count: 40)
+            let following = namespace + "|" + String(repeating: "b", count: 40)
+            let current = row(1, release: playing)
+            let watched = WatchedRelease(installed: [(base, addon)], profile: profile, installation: choice.installation,
+                addon: addon, release: playing, language: "en", resolution: 2160, measured: 2160, instant: true,
+                sourceGrade: file.grade?.rawValue, releaseTeamKey: file.teamKey)!
+            func perFile(_ next: CoreStream, mine: Bool = false) -> [CoreStream] {
+                var prefs = StubPrefs()
+                prefs.preferredAudioOnly = mine
+                prefs.noFiltersActive = !mine
+                return SourcePreferences.$stub.withValue(prefs) {
+                    watched.directNextGroups([.init(id: base, addon: addon, streams: [next])],
+                        title: meta.name, season: 1, episode: 2, watching: current, audio: "en",
+                        excluding: [current.playableURL!]).flatMap(\.streams)
+                }
+            }
+            for label in ["", ".English"] {
+                let item = row(2, label: label, release: following)
+                check(perFile(item) == [item] && perFile(item, mine: true) == [item],
+                      "a verified series edition may use a new file-specific token")
+            }
+            func runRequest(_ language: String?, manual: Bool, deadline: TimeInterval = .infinity,
+                            mismatch: Bool = false) -> Bool {
+                let snapshot = SeriesSourceSticky.Snapshot(seriesKey: meta.libraryId, profile: profile, addon: addon,
+                    bingeGroup: playing, audioLanguage: language, resolution: 2160, watchedClass: .instant,
+                    installation: choice.installation, measuredResolution: 2160, displayedHeight: 2160,
+                    sourceGrade: file.grade?.rawValue, releaseTeamKey: file.teamKey)
+                let next = row(2, release: following)
+                let ticket = live(next, deadline: deadline, watching: current)
+                ticket.directNext = .init(seriesID: meta.libraryId, title: meta.name, season: 1, episode: 2, current: current,
+                    excluded: [current.playableURL!], audio: language ?? "und", selectedByViewer: manual)
+                let result = ticket.recoverDirectNext(video, choice: snapshot) { $0.flatMap(\.streams) }
+                guard result?.candidates == [next] else { return false }
+                if mismatch {
+                    ticket.acceptWatched(.init(id: base, addon: addon, streams: [row(3, release: following)]),
+                        seriesID: meta.libraryId, provider: .init(source: .init(base: base, name: addon),
+                        videoID: meta.videoId, streamID: meta.videoId, metadataID: nil, matchesWatchedInstallation: true),
+                        deadline: .infinity)
+                }
+                func issue() -> Bool {
+                    ticket.admitsMemberForPlayback(next, url: next.playableURL!, base: base, meta: meta,
+                                                   choice: snapshot, resolved: false, prepared: false)
+                }
+                let opened = issue()
+                if opened {
+                    check(!issue() && ticket.confirmsIssuedResolution(next, url: next.playableURL!, meta: meta),
+                          "one verified per-file member authorizes only the issued address")
+                }
+                return opened
+            }
+            for manual in [false, true] {
+                for language in ["en", nil] {
+                    check(runRequest(language, manual: manual), "a live per-file proof works for initiated and manual advances")
+                    check(!runRequest(language, manual: manual, deadline: 0) && !runRequest(language, manual: manual, mismatch: true),
+                          "a stale or superseded per-file reply grants no playback")
+                }
+            }
+            for bad in [row(2, release: "other|" + following), row(2, release: following + "0"),
+                        row(2, release: following, extra: ["name": "[AD+] 4K"]),
+                        row(2, label: ".French", release: following), row(3, release: following),
+                        row(2, series: "Other", release: following), row(2, height: 1080, release: following)] {
+                check(perFile(bad).isEmpty, "a file-specific release never permits a conflicting namespace or file")
+            }
+        }
         let normal = row(2)
         let right = row(2, label: ".V2")
+        let digest = String(repeating: "f", count: 40)
+        let trailer = "Example.S01E02.Trailer.2160p.WEB-DL.HEVC-Group.mkv"
         var wrong = [
+            row(2, leaf: trailer, extra: ["behaviorHints": ["filename": trailer, "bingeGroup": "watched", "videoSize": 45_000_000]]),
+            row(2, label: ".English", extra: ["name": "[P2P] 4K"]),
+            row(2, label: ".English", extra: ["name": "Peer-to-peer 4K"]),
+            row(2, leaf: "stream", query: "?link=\(digest)&index=1"),
+            row(2, query: "?infoHash=\(digest)&fileIdx=2"),
+            row(2, path: "gateway/" + digest, leaf: "1"),
             row(2, path: "files/S01", leaf: "E03.mkv"), row(2, path: "files", leaf: "s01ep03.mkv"),
             row(2, path: "files/S01E02", leaf: "E03.mkv"), row(2, path: "files/E03"),
             row(2, extra: ["description": "Example.S01E02\nE03.mkv"]),
