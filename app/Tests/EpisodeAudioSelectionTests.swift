@@ -11,10 +11,15 @@ extension SeriesSourceSticky {
     static func admits(_ choice: Snapshot) -> Bool { true }
 }
 
-@MainActor struct EpisodeSourceReceipt {
-    let directNext: DirectNext?
-    let reply: CoreStreamSourceGroup
-    func watchedReply(seriesID: String) -> CoreStreamSourceGroup? { directNext?.seriesID == seriesID ? reply : nil }
+extension PlaybackSettings { static var directLinksOnly: Bool { false } }
+extension SourcePreferences {
+    static var shared: Self.Type { Self.self }
+    static var titleMatchThreshold: Int { 90 }
+}
+@MainActor enum SourcePinStore {
+    static var shared: Self.Type { Self.self }
+    static var pin: ResolvedPin?
+    static func effectivePin(_ context: SourcePinContext?) -> ResolvedPin? { pin }
 }
 
 @MainActor enum DiagnosticsLog {
@@ -60,9 +65,11 @@ extension SeriesSourceSticky {
                     origin: String = base, selected: SeriesSourceSticky.Snapshot? = nil) -> [CoreStream] {
             DiagnosticsLog.lines = []
             let snapshot = selected ?? choice, reply = group(rows, origin: origin)
-            let cold = prepared ? nil : EpisodeSourceReceipt(directNext: .init(
-                seriesID: snapshot.seriesKey, title: "Example", season: 1, episode: 2, current: launched,
-                excluded: [launched.playableURL!], audio: "en"), reply: reply)
+            let cold = prepared ? nil : EpisodeSourceReceipt(videoID: "second", owner: owner)
+            cold?.directNext = .init(seriesID: snapshot.seriesKey, title: "Example", season: 1, episode: 2,
+                                     current: launched, excluded: [launched.playableURL!], audio: TrackLanguage(snapshot.audioLanguage ?? "")?.base ?? "")
+            cold?.acceptWatched(reply, seriesID: snapshot.seriesKey, provider: .init(source: .init(base: origin, name: addon),
+                videoID: "second", streamID: "second", metadataID: nil, matchesWatchedInstallation: true), deadline: .infinity)
             let groups = owner.automaticGroups([reply], choice: snapshot, season: 1, episode: 2,
                 directOnly: prepared, cold: cold, checkingAudioFor: "Example", allowing: { $0 != excluding })
             return StreamRanking.rankedCandidates(groups, continuity: nil, binge: snapshot.bingeGroup,
@@ -114,7 +121,57 @@ extension SeriesSourceSticky {
                       "\(path) retry excludes a failed file")
             }
         }
+        // Four prepared attempts and two cold replies all had this distribution.
+        // The diagnostics do not distinguish omitted language tags from MULTi.
+        let otherEditions = (0..<88).map { member("Alt\($0)", release: "other") }
         for prepared in [true, false] {
+            for code in ["en", "ja", "pt-BR", "tr"] {
+                let snapshot = SeriesSourceSticky.Snapshot(seriesKey: choice.seriesKey, profile: profile,
+                    addon: addon, bingeGroup: choice.bingeGroup, audioLanguage: code, resolution: choice.resolution,
+                    watchedClass: .instant, installation: choice.installation, measuredResolution: choice.measuredResolution,
+                    displayedHeight: choice.displayedHeight, sourceGrade: choice.sourceGrade, releaseTeamKey: choice.releaseTeamKey)
+                for marker in ["", "MULTi."] {
+                    let winner = member(marker + "HDR.Atmos")
+                    let variants = (0..<8).map { member(marker + "SDR.V\($0)") } + [winner]
+                    let files = ranked(otherEditions + variants, prepared: prepared, selected: snapshot)
+                    check(DiagnosticsLog.lines.first?.hasSuffix("input=97 installation=97 eligible=0 release=88 unprovenAudio=9") == true,
+                          "97 rows have nine matching members awaiting track confirmation")
+                    let counts = marker.isEmpty ? "unlabelled=9 multi=0 other=0" : "unlabelled=0 multi=9 other=0"
+                    check(DiagnosticsLog.lines.contains(where: { $0.hasSuffix("pending audio " + counts) }),
+                          "reason counts distinguish omitted from multilingual labels")
+                    check(files.count == 9 && files.first == winner && variants.allSatisfy(files.contains),
+                          "choose the best same-edition member from nine with and without a mix label")
+                    check(owner.watchedRelease(snapshot)?.admitsPrepared(winner, url: winner.playableURL!, base: base) == true,
+                          "the second check permits opening this file for decoder confirmation")
+                }
+            }
+            for marker in ["VFF", "French", "French.MULTi", "VFF.MULTi"] {
+                let foreign = (0..<9).map { member(marker + ".V\($0)") }
+                check(ranked(otherEditions + foreign, prepared: prepared).isEmpty,
+                      "nine tracks with a conflicting foreign claim cannot confirm English")
+                if !marker.contains("MULTi") {
+                    check(DiagnosticsLog.lines.contains(where: { $0.hasSuffix("pending audio unlabelled=0 multi=0 other=9") }),
+                          "count conflicting labels without exposing names")
+                }
+            }
+            let evidence = ["name": "[RD+] 4K"]
+            let original = member("MULTi", hash: "0123456789abcdef", extra: evidence)
+            let copy = member("MULTi", folder: "mirror", hash: "0123456789abcdef", extra: evidence)
+            check(ranked(otherEditions + [copy, original], prepared: prepared) == [copy] &&
+                  ranked(otherEditions + [original, copy], prepared: prepared) == [original],
+                  "two verified deliveries of one physical file count once")
+            check(ranked([copy, member("MULTi", hash: "0123456789abcdef", extra: ["name": "[AD+] 4K"])],
+                         prepared: prepared).isEmpty, "different services cannot assert a mirror")
+            let labelled = member("English", extra: evidence)
+            let labelledCopy = member("English", folder: "mirror", extra: evidence)
+            let independent = member("English.HDR", extra: evidence)
+            check(ranked([labelled, labelledCopy, independent], prepared: prepared) == [independent, labelled],
+                  "verified deliveries of an advertised track count once")
+            check(ranked([member("English.1712p")], prepared: prepared).isEmpty,
+                  "advertised audio cannot mask a contradictory file height")
+            check(ranked([member("MULTi", extra: evidence), member("MULTi", folder: "mirror",
+                         extra: ["name": "[AD+] 4K"]), independent], prepared: prepared) == [independent],
+                  "a verified independent file remains available when two addresses conflict")
             let oldRows = (0..<13).map { member("Alt\($0)", release: "other") }
                 + (0..<7).map { member("Alt\($0)", team: "Elsewhere") }
             let single = ranked(oldRows + [best, member("English", query: "?exp=1")], prepared: prepared)
@@ -133,8 +190,9 @@ extension SeriesSourceSticky {
             }
             let unsafeRows = [
                 ("episode", member("HDR", episode: 3)), ("low resolution", member("HDR", height: 1080)),
-                ("unknown resolution", member("HDR", height: 0)), ("language", member("French")),
-                ("cache", member("Uncached")), ("mixed audio", member("Multi")), ("subtitles", member("ENG.SUBS")),
+                ("contradictory size", member("1712p")), ("unknown resolution", member("HDR", height: 0)), ("language", member("French")),
+                ("cache", member("Uncached")), ("VFF before quality", member("HDR", extra: ["title": "Example.S01E02.VFF.2160p.WEB-DL"])),
+                ("incompatible mixed audio", member("Multi.French.Japanese")), ("subtitles", member("ENG.SUBS")),
                 ("local host", member("HDR", host: "127.0.0.1")), ("redirect", member("HDR", folder: "redirect")),
                 ("delivery target", member("HDR", query: "?target=other")), ("protected", member("HDR", extra: ["requiresAuth": true])),
                 ("mixed torrent", member("HDR", extra: ["infoHash": String(repeating: "a", count: 40)]))
@@ -188,6 +246,7 @@ extension SeriesSourceSticky {
         check(inventory.evaluate(owner: "b", languages: ["fra", "eng"], desired: proof.language, now: 2,
             requireKnownMatch: true, selectedLanguage: "eng") == .accepted && inventory.permitsCommit(owner: "b")
             && !inventory.permitsCommit(owner: "a"), "only the confirmed replacement can commit")
+        EpisodeContinuationTests.run(check)
         if failures > 0 { print("FAIL \(failures) assertions"); exit(1) }
         print("PASS \(checks) checks for prepared and cold audio selection, unique member checks, ranking, retry and decoder admission")
     }

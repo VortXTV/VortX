@@ -12,6 +12,7 @@ src=app/SourcesShared
     # The ranker shares the existing preference and transport doubles. None can start playback.
     sed -n '/^enum DebridService: /,/^\/\/ MARK: - Assertion harness/p' app/Tests/BingeSourceMemoryRaceContractTests.swift |
         sed -E 's/^final class (DebridKeys|DebridPlaybackAvailability|CommunityStreamGateway) \{/final class \1: Sendable {/
+            /^struct ResolvedPin:/d; /^enum SourcePinStore \{/,/^\}/d
             s/static var stub = StubPrefs\(\)/@TaskLocal static var stub = StubPrefs()/'
     sed -n '/^struct DebridFile: /,/^}$/p' "$src/DebridResolver.swift"
     echo 'enum DebridResolve {'
@@ -20,14 +21,24 @@ src=app/SourcesShared
     echo 'enum AppleCWCard {'
     sed -n '/^    static func isMovieLabel(/,/^    }$/p; /^    static func permitsMediaLocation(/,/^    }$/p; /^    static func permitsMedia(/,/^    }$/p' "$src/AppleCWStart.swift"
     echo '}'
-    echo 'extension EpisodeSourceReceipt {'
-    sed -n '/^    struct DirectNext {/,/^    }$/p' "$src/EpisodeSourceCollection.swift"
+    sed -n '/^struct StreamSource: /p' "$src/Addon.swift"
+    sed -n '/^struct PlaybackMeta: /,/^}$/p' "$src/StremioAccount.swift"
+    sed -n '/^struct EpisodeSourceProvider: /,/^}$/p; /^@MainActor final class EpisodeSourceReceipt {/,/^}$/p' "$src/EpisodeSourceCollection.swift"
+    echo 'enum EpisodeSourceCollection { final class PanelReads {}'
+    sed -n '/^    static func displayGroups(/,/^    }$/p' "$src/EpisodeSourceCollection.swift"
+    echo '}'
+    sed -n '/^struct SourcePin:/,/^}$/p; /^enum SourcePinScope:/p; /^struct ResolvedPin:/,/^}$/p; /^struct SourcePinContext:/,/^}$/p' "$src/SourcePin.swift"
+    echo 'extension SourcePinStore {'
+    sed -n '/^    nonisolated static func matches(/,/^    }$/p' "$src/SourcePin.swift"
     echo '}'
     echo 'extension SeriesSourceSticky {'
     sed -n '/^    enum WatchedClass:/,/^    }$/p; /^    struct Snapshot:/,/^    }$/p' "$src/SeriesSourceSticky.swift"
     echo '}'
     sed -n '/^enum BingeAudioContinuityPolicy /,/^}$/p; /^struct BingeAudioInventoryAdmission</,/^}$/p' "$src/SeriesSourceSticky.swift"
     sed '/^\/\/ MARK: - Episode source owner/,$d' "$src/EpisodePreparationSelection.swift"
+    sed -n '/^extension WatchedRelease {/,/^}$/p; /^extension EpisodeSourceReceipt.DirectNext {/,/^}$/p' "$src/EpisodePreparationSelection.swift"
+    echo 'extension EpisodeSourceReceipt {'
+    sed -n '/^    func recoverDirectNext(/,/^}$/p' "$src/EpisodePreparationSelection.swift"
     echo 'extension EpisodeSourceOwner {'
     sed -n '/^    func watchedRelease(_ choice:/,$p' "$src/EpisodePreparationSelection.swift"
 } >"$out/Selection.swift"
@@ -38,5 +49,5 @@ nice -n 15 xcrun swiftc -swift-version 6 -strict-concurrency=complete -warnings-
     "$src"/{SourceIndexContract,SourceSettlementPolicy,RankingMemo,StreamRanking,UsenetReleaseMemory,SourceTitleMatch}.swift \
     "$src"/{NextEpisodePreparationWork,PreparedEpisodeRetentionPolicy,PreparedEpisodePickStore}.swift \
     app/Sources/Player/AudioLanguagePolicy.swift "$src/CoreModels.swift" "$out/Selection.swift" \
-    app/Tests/EpisodeAudioSelectionTests.swift -o "$out/check"
+    app/Tests/EpisodeAudioSelectionTests.swift app/Tests/EpisodeContinuationTests.swift -o "$out/check"
 "$out/check"
