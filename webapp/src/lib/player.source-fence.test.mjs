@@ -901,6 +901,57 @@ for (const via of ["button", "key", "retry", "unknown language", "drawer"]) {
   });
 }
 
+test("an HLS episode with no expected language keeps its next lookup with named renditions", async () => {
+  state.gate.resolve();
+  const events = [];
+  await player.play("https://media.test/show.m3u8", "Show", {
+    continuity: { allowUnknownAudio: true, language: "", minimumHeight: null, minimumFloor: null,
+      current: () => true, automatic: () => true, measured() {}, audioChanged: () => events.push("changed") },
+    onPrepareNextEpisode: () => events.push("lookup"),
+  });
+  try {
+    const hls = state.instances.at(-1);
+    Object.assign(hls, { audioTracks: [{ lang: "eng" }, { lang: "fr" }], audioTrack: 1 });
+    Object.assign(hls.video, { videoWidth: 1920, videoHeight: 1080, currentTime: 75 });
+    hls.video.dispatchEvent(new Event("playing"));
+    hls.video.dispatchEvent(new Event("timeupdate"));
+    assert.deepEqual(events, ["lookup"]);
+  } finally { player.close(); }
+});
+
+for (const minimumHeight of [null, 1080]) {
+  test("the live audio selection can change language, mix or role without losing the measured file, height " + minimumHeight, async () => {
+    const url = "https://media.test/show.mkv";
+    const events = [];
+    let proof;
+    await player.play(url, "Show", {
+      item: { id: "show", name: "Show", type: "series", resumeId: "show:1:2" },
+      continuity: { language: "en", allowUnknownAudio: true, minimumHeight, minimumFloor: minimumHeight, current: () => true,
+        automatic: () => true, measured() {}, audioChanged: () => events.push("changed"), choose: () => events.push("choose") },
+      onSourceOutcome: (_url, _outcome, audio) => { proof = audio; },
+      onNextEpisode: () => events.push(["next", proof.current(), proof.language]),
+    });
+    try {
+      const { video, ctx } = state.controls.at(-1);
+      Object.assign(video, { videoWidth: 1920, videoHeight: 1080, currentSrc: url, audioTracks: [
+        { enabled: true, language: "eng", label: "English" }, { enabled: false, language: "en", label: "English Stereo" },
+        { enabled: false, language: "eng", kind: "commentary" }, { enabled: false, language: "jpn", label: "Japanese" },
+      ] });
+      video.dispatchEvent(new Event("playing"));
+      for (const [i, language] of [[1, "en"], [2, ""], [3, "ja"]]) {
+        ctx.audioMenu().tracks[i].choose();
+        video.dispatchEvent(new Event("timeupdate"));
+        assert.deepEqual(events, []);
+        assert.equal(proof.current(), true);
+        assert.equal(proof.language, language);
+      }
+      ctx.onNextEpisode();
+      assert.deepEqual(events, [["next", true, "ja"]]);
+    } finally { player.close(); }
+    assert.equal(proof.current(), false);
+  });
+}
+
 for (const reason of ["final seconds", "unknown duration", "different length", "pending frame", "drawer before frame"]) {
   test("a guarded retry holds for choice if it cannot resume: " + reason, async () => {
     const first = "https://media.invalid/first", alternate = "https://media.invalid/mirror";

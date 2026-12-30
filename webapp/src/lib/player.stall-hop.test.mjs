@@ -916,6 +916,165 @@ test("direct renewal waits for Resume, retains the last good position and refres
   assert.deepEqual(state.toasts, [], "a fresh address is still the same source");
 }));
 
+function siblingOptions(fallbacks, overrides = {}) {
+  const { options, choices } = newsSession(undefined, {
+    usenetRecovery: undefined, fallbacks, sourceFacts: facts(fallbacks.map(url => [url, 1080])),
+  });
+  Object.assign(options.continuity, { language: "en", allowUnknownAudio: true, episodeSiblings: true, ...overrides });
+  return { options, choices };
+}
+
+test("a dead start, a false label, a wrong language and silence give way to the first working episode sibling", withClock(async () => {
+  const links = Array.from({ length: 7 }, (_, i) => `https://media.test/episode-${i}.mkv`);
+  const { options, choices } = siblingOptions(links, { minimumHeight: 1088 });
+  const outcomes = [], measured = [];
+  options.onSourceOutcome = (url, outcome) => outcomes.push([url, outcome.kind]);
+  options.continuity.measured = (w, h) => measured.push([w, h]);
+  await player.play(links[0], "Episode", options);
+  const initial = current();
+  initial.duration = NaN;
+  expire();
+  assert.equal(current().src, links[1]);
+  expire(initial);
+  assert.equal(current().src, links[1], "stale errors cannot skip the replacement");
+  loadedNews(current(), 1280, 720);
+  assert.equal(current().src, links[2]);
+  current().audioTracks = [{ enabled: true, language: "fr" }];
+  loadedNews(current());
+  assert.equal(current().src, links[3]);
+  current().webkitAudioDecodedByteCount = 0;
+  loadedNews(current(), 1920, 1088);
+  playFor(3);
+  assert.equal(current().src, links[4]);
+  expire();
+  assert.equal(current().src, links[5]);
+  current().audioTracks = [{ enabled: true, language: "und" }];
+  loadedNews(current());
+  assert.equal(current().currentTime, 3);
+  assert.deepEqual(measured, [[1920, 1088], [1920, 1080]]);
+  assert.deepEqual(outcomes, [[links[0], "failed"], [links[3], "played"], [links[4], "failed"], [links[5], "played"]]);
+  assert.deepEqual(choices, []);
+  playFor(60);
+  assert.equal(current().src, links[5], "keep the first accepted sibling");
+}));
+
+test("an episode opening never exceeds nine distinct direct links and keeps the exact episode's seek through dead starts", withClock(async () => {
+  const links = Array.from({ length: 12 }, (_, i) => `https://media.test/episode-${i}.mkv`);
+  const { options, choices } = siblingOptions([links[0], ...links], { requiredStart: 80 });
+  await player.play(links[0], "Episode", options);
+  for (const link of links.slice(0, 8)) {
+    assert.equal(current().src, link);
+    expire();
+  }
+  assert.equal(current().src, links[8]);
+  loadedNews(current());
+  assert.equal(current().currentTime, 80);
+  expire();
+  assert.equal(current().src, links[8]);
+  assert.deepEqual(choices, [undefined]);
+}));
+
+test("a sibling must retain the direct route and quality gates, including on a local HTTP origin", withClock(async () => {
+  const local = "http://media.test/episode.mkv", good = "http://media.test/another.mkv";
+  const links = [local, "http://other.test/file", "https://viewer@media.test/secret", "blob:unsafe",
+    "https://media.test/manifest.mpd", "https://media.test/a.m3u8", "https://media.test/a.torrent", ...CHAIN.slice(0, 3), good];
+  const { options, choices } = siblingOptions(links);
+  options.sourceFacts.set(CHAIN[0], { resolution: 1080, p2p: true });
+  options.sourceFacts.set(CHAIN[1], { resolution: 720, p2p: false });
+  options.sourceFacts.delete(CHAIN[2]);
+  await player.play(local, "Episode", options);
+  expire();
+  assert.equal(current().src, good);
+  loadedNews(current());
+  assert.deepEqual(choices, []);
+}));
+
+test("a missing first picture times out even when the browser keeps playing audio", withClock(async () => {
+  const { options, choices } = siblingOptions([CHAIN[0], CHAIN[2], CHAIN[3]]);
+  await player.play(CHAIN[0], "Episode", options);
+  current().dispatchEvent(new Event("playing"));
+  playFor(14);
+  assert.equal(current().src, CHAIN[0]);
+  playFor(1);
+  assert.equal(current().src, CHAIN[2]);
+  stallFor(15);
+  assert.equal(current().src, CHAIN[3]);
+  loadedNews(current());
+  playFor(20);
+  assert.deepEqual(choices, []);
+}));
+
+test("an empty episode ending before a picture keeps the explicit restart at zero on the next file", withClock(async () => {
+  const { options, choices } = siblingOptions([CHAIN[0], CHAIN[2]], { requiredStart: 0 });
+  options.onNextEpisode = () => assert.fail("cannot leave the requested episode");
+  await player.play(CHAIN[0], "Episode", options);
+  const empty = current();
+  empty.dispatchEvent(new Event("loadedmetadata"));
+  empty.currentTime = empty.duration;
+  empty.ended = true;
+  empty.dispatchEvent(new Event("ended"));
+  assert.equal(current().src, CHAIN[2]);
+  current().currentTime = 70;
+  loadedNews(current());
+  assert.equal(current().currentTime, 0);
+  assert.deepEqual(choices, []);
+}));
+
+test("turning off retry before the replacement opens ends the chain before giving it playback credit", withClock(async () => {
+  let enabled = true;
+  const { options, choices } = siblingOptions([CHAIN[0], CHAIN[2], CHAIN[3]], { measured: () => assert.fail("late receipt") });
+  options.badSourceAutoRetry = () => enabled;
+  await player.play(CHAIN[0], "Episode", options);
+  expire();
+  assert.equal(current().src, CHAIN[2]);
+  enabled = false;
+  loadedNews(current());
+  assert.equal(current().src, CHAIN[2]);
+  assert.deepEqual(choices, [undefined]);
+}));
+
+for (const reason of ["paused", "offline", "hidden", "owner", "settings", "opt-out", "viewer selected", "manual sources"]) {
+  test("automatic episode siblings respect " + reason, withClock(async () => {
+    let owner = true, enabled = true;
+    const { options, choices } = siblingOptions([CHAIN[0], CHAIN[2]], { current: () => owner, automatic: () => enabled });
+    options.viewerSelectedSource = reason === "viewer selected";
+    options.badSourceAutoRetry = () => reason !== "opt-out";
+    await player.play(CHAIN[0], "Episode", options);
+    const first = current();
+    try {
+      if (reason === "owner") owner = false;
+      if (reason === "settings") enabled = false;
+      if (reason === "offline") navigator.onLine = false;
+      if (reason === "hidden") document.hidden = true;
+      if (reason === "paused") first.pause();
+      if (reason === "manual sources") state.controls.at(-1).ctx.onTryNextSource();
+      else if (["paused", "offline", "hidden"].includes(reason)) stallFor(75);
+      else expire();
+      assert.equal(current(), first);
+      assert.equal(choices.length, Number(["settings", "opt-out", "viewer selected", "manual sources"].includes(reason)));
+    } finally { delete document.hidden; delete navigator.onLine; }
+  }));
+}
+
+test("a direct renewal keeps the unlabelled track and measured episode position", withClock(async () => {
+  const { choices, options } = newsSession(async () => CHAIN[2]);
+  options.directRecovery = options.usenetRecovery;
+  delete options.usenetRecovery;
+  Object.assign(options.continuity, { allowUnknownAudio: true, language: "en", episodeSiblings: true });
+  await player.play(CHAIN[0], "Episode", options);
+  current().audioTracks = [{ enabled: true, language: "und" }];
+  loadedNews(current());
+  current().currentTime = 53;
+  current().error = { code: 2 };
+  current().dispatchEvent(new Event("error"));
+  await settle();
+  assert.equal(current().src, CHAIN[2]);
+  current().audioTracks = [{ enabled: true, language: "" }];
+  loadedNews(current());
+  assert.equal(current().currentTime, 53);
+  assert.deepEqual(choices, []);
+}));
+
 for (const [code, message, allowed, expired] of [
   [2, "Network read failed", true], [4, "HTTP 410", true], [2, "HTTP 403", false],
   [2, "Access denied", false], [3, "Decoder failed", false], [4, "Unsupported format", false],

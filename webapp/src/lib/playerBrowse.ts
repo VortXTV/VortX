@@ -32,6 +32,8 @@ export interface PlayerBrowse {
   compatibleOnly?: boolean;
   sources: (address?: string, compatibleOnly?: boolean) => BrowseSource[];
   episodes: () => Video[];
+  /** Resolve the previous aired episode against the current listing at the time of the press. */
+  previous?: () => Video | undefined;
   spoilerSafe?: boolean;
   watched: (episodes: Video[]) => ReadonlySet<string>;
   related: () => Promise<MetaItem[]>;

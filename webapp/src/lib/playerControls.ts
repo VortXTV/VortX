@@ -166,6 +166,7 @@ export interface PlayerControlsCtx {
   canSeek?: () => boolean;
   shortcutsAllowed?: () => boolean;
   onShowSources?: () => boolean;
+  onRetryEpisode?: () => boolean;
   onResumeFailedSource?: () => boolean;
   speedMemory?: SpeedMemory;
   nightMemory?: NightMemory;
@@ -812,8 +813,11 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       },
       hold: keepWarm => { ctx.autoAdvance?.stay(keepWarm); renderSkip(); },
       restore: () => { if (mounted()) stage.focus({ preventScroll: true }); },
-      retry: ctx.onShowSources ? () => {
-        if (!ctx.onShowSources?.()) flash("Sources unavailable.");
+      sourcesOnly: !ctx.onRetryEpisode,
+      retry: ctx.onRetryEpisode || ctx.onShowSources ? () => {
+        if (ctx.onRetryEpisode?.() || ctx.onShowSources?.()) return true;
+        flash("Sources unavailable.");
+        return false;
       } : undefined,
       advance: choose => { if (choose) ctx.upNext?.choose(); else requestNextEpisode(); },
     });
@@ -837,6 +841,8 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   };
   const dismissUpcoming = (action: "back" | "stay"): boolean => {
     if (upcoming?.visible()) {
+      // Back leaves an ended file. Hiding its only recovery actions would strand the viewer.
+      if (action === "back" && video.ended) return false;
       if (action === "back" && activeSeg?.kind !== "credits" && cancelCountdown()) return true;
       return upcoming.dismiss();
     }
@@ -3186,11 +3192,17 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     if (declared && !chapters.length) return false;
     const target = resolveShoulder({
       direction: action, position: video.currentTime, chapters, live: false,
-      hasPreviousEpisode: false, hasNextEpisode: !!ctx.hasNextEpisode && !!ctx.onNextEpisode,
+      hasPreviousEpisode: !!ctx.browse?.previous, hasNextEpisode: !!ctx.hasNextEpisode && !!ctx.onNextEpisode,
     });
     if (target.kind === "none") return false;
     if (target.kind === "chapter") skipTo(target.seconds);
-    else requestNextEpisode();
+    else if (action === "previous") {
+      const browse = ctx.browse;
+      if (!browse?.current() || ctx.privatePlayback || ctx.protectedPlayback || !ownsVideo()) return false;
+      const previous = browse.previous?.();
+      if (!previous || !browse.current() || !ownsVideo()) return false;
+      browse.play(previous);
+    } else requestNextEpisode();
     return true;
   };
 

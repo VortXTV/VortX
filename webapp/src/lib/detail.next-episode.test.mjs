@@ -877,13 +877,13 @@ test("100 orders keep the exact installation, cut, instant tier, language and re
       proved("wrong-cut", "2160p English REMUX", "other"),
       proved("wrong-language", "2160p Hindi REMUX"),
       proved("uncached", "2160p English uncached"),
-      proved("missing-audio", "2160p REMUX"),
-      proved("unmeasured", "English WEB-DL"),
       proved("lower", "720p English WEB-DL"),
-      proved("ambiguous", "2160p Hindi English"),
       proved("missing-release", "2160p English WEB-DL", " "),
     ];
-    if (run % 2 === 0) alternatives.push(match);
+    // Unknown and mixed audio are valid backups. A known match wins. On
+    // alternate runs every row contradicts a requirement and must be held.
+    if (run % 2 === 0) alternatives.push(match, proved("missing-audio", "2160p REMUX"),
+      proved("unmeasured", "English WEB-DL"), proved("mixed", "2160p Hindi English"));
     for (let n = alternatives.length - 1; n > 0; --n) {
       const at = (run * 31 + n * 11) % (n + 1);
       [alternatives[n], alternatives[at]] = [alternatives[at], alternatives[n]];
@@ -1631,7 +1631,7 @@ function newsFile(id, route, changes = {}) {
   const filename = "Harbour.S01E0" + id.at(-1) + ".1080p.English.mp4";
   return {
     url: "https://media.invalid/" + route, name: "Usenet 1080p English",
-    behaviorHints: { filename, bingeGroup: "original", videoSize: 1_234_567_890, videoHash: "abcdef0123456789" },
+    behaviorHints: { filename, bingeGroup: "original", videoSize: 1_234_567_890, videoHash: "abcdef012345678" + id.at(-1) },
     ...changes,
   };
 }
@@ -1793,8 +1793,17 @@ test("changing an episode ID in place cannot retarget a pending Usenet recovery"
 
 test("a repaired Next episode cannot reopen the previous episode's URL under new labels", async t => {
   const next = "tt7:1:2";
+  // Different episodes carry distinct file hashes. A reused old hash and
+  // the old route are independently ineligible, even with new metadata.
+  const second = route => {
+    const row = newsFile(next, route);
+    row.behaviorHints.videoHash = "abcdef012345678a";
+    return row;
+  };
+  const oldHash = newsFile(next, "old-hash");
+  oldHash.behaviorHints.videoHash = newsFile("tt7:1:1", "one").behaviorHints.videoHash;
   const f = await openNews(t, id => [addon(newsBase, ...(id === next ?
-    [newsFile(id, "two"), newsFile(id, "one"), newsFile(id, "two-mirror")] : [newsFile(id, "one")]))]);
+    [oldHash, second("two"), second("one"), second("two-mirror")] : [newsFile(id, "one")]))]);
   firstFrame(f, 0, 1920, 1080);
   f.played[0].options.onNextEpisode(); await flush();
   assert.equal(f.played[1].url, newsFile(next, "two").url);
@@ -2502,19 +2511,19 @@ function episodeLink(number, hash, leaf, language = "", cut = "2160p x264 10bit 
     behaviorHints: { filename, bingeGroup: "torrentio|" + hash.repeat(40) } };
 }
 
-test("only EOF uses a per-file release after a strict miss and exactly one fresh listing", async () => {
+test("a prepared release plays immediately while a different per-file tag needs EOF and one fresh listing", async () => {
   for (const [language, nextLanguage, observed, hash] of [
     ["English", "", ["en"], "b"], ["English", "", ["en-GB"], "a"],
     ["", "", ["en"], "b"], ["English", "English", [], "b"],
   ]) {
     const from = episodeLink(1, "a", "first", language);
-    const stale = episodeLink(2, hash, "stale", nextLanguage);
+    const prepared = episodeLink(2, hash, "prepared", nextLanguage);
     const expired = episodeLink(2, "c", "expired", nextLanguage);
     expired.url += "?e=1";
     const fresh = episodeLink(2, hash, "fresh", nextLanguage);
     fresh.url += "?e=9999999999&sig=6y_7a-B";
     const f = fixture(id => id.endsWith(":1") ? [addon("a", from)] :
-      [addon("a", ...(f.refreshes.length ? [expired, fresh] : [stale]))]);
+      [addon("a", ...(f.refreshes.length ? [expired, fresh] : [prepared]))]);
     try {
       await watchEpisode(newHost(), 1);
       firstFrame(f, 0, 3840, 2160);
@@ -2522,17 +2531,20 @@ test("only EOF uses a per-file release after a strict miss and exactly one fresh
       if (observed.length === 1) start.onMainEnglish?.(from.url, { width: 3840, height: 2160, current: () => true });
       start.onSourceMedia(from.url, { width: 3840, height: 2160, audio: observed, captions: [], seconds: 1200 });
       start.onPrepareNextEpisode(); await flush();
-      assert.equal(await start.onPreloadNextEpisode(), null);
+      const same = hash === "a";
+      const offer = await start.onPreloadNextEpisode();
+      assert.equal(offer?.url, same ? prepared.url : undefined);
       assert.equal(f.calls("tt7:1:2"), 1);
       assert.equal(f.played.length, 1);
       start.onNextEpisode("eof"); await flush();
-      assert.deepEqual(f.refreshes, ["tt7:1:2"]);
-      assert.equal(f.calls("tt7:1:2"), 2);
-      assert.equal(f.played[1]?.url, fresh.url);
+      assert.deepEqual(f.refreshes, same ? [] : ["tt7:1:2"]);
+      assert.equal(f.calls("tt7:1:2"), same ? 1 : 2);
+      assert.equal(f.played[1]?.url, same ? prepared.url : fresh.url);
       assert.equal(f.played[1].options.continuity.minimumHeight, 2160);
       assert.equal(f.played[1].options.continuity.language, "en");
-      assert.equal(f.played[1].options.continuity.requireMainEnglish, !nextLanguage);
-      assert.deepEqual(f.played[1].options.fallbacks, [fresh.url]);
+      assert.equal(f.played[1].options.continuity.requireMainEnglish, !same && !nextLanguage);
+      assert.equal(f.played[1].options.continuity.allowUnknownAudio, true);
+      assert.deepEqual(f.played[1].options.fallbacks, [same ? prepared.url : fresh.url]);
     } finally { closeDetail(); }
   }
 });
@@ -2630,7 +2642,7 @@ test("EOF rejects ambiguous files, contradictory languages and unsupported route
   }
 });
 
-test("the cold match follows a scene release when the filename drops only an English tag", async () => {
+test("a verified scene release needs no extra lookup when the filename drops only an English tag", async () => {
   const scene = (number, hash, language, cut) => {
     const link = episodeLink(number, hash, "scene" + number + hash);
     const file = `Harbour.S01E0${number}.2160p.${language}${cut}.x264-Crew.mp4`;
@@ -2648,7 +2660,7 @@ test("the cold match follows a scene release when the filename drops only an Eng
     start.onMainEnglish?.(from.url, { width: 3840, height: 2160, current: () => true });
     start.onSourceMedia(from.url, { width: 3840, height: 2160, audio: ["en"], captions: [], seconds: 1200 });
     start.onNextEpisode("eof"); await flush();
-    assert.deepEqual(f.refreshes, ["tt7:1:2"]);
+    assert.deepEqual(f.refreshes, []);
     assert.equal(f.played[1]?.url, next.url);
   } finally { closeDetail(); }
 });
@@ -2684,7 +2696,7 @@ function namedNews(number, prefix = "Harbour.S01E0", extra = {}) {
 }
 
 for (const [total, count] of [[1, 1], [85, 5], [89, 6], [92, 7]]) {
-  test(`EOF ranks ${count} verified named files among ${total} rows and checks English again on the next play`, async t => {
+  test(`EOF ranks ${count} verified named files among ${total} rows without requiring the browser to expose audio tracks`, async t => {
     const files = n => ["Harbour.S01E0", "Harbour S01E0", "Harbour_S01E0", "Harbour-S01E0",
       "Harbour.S1E0", "Harbour.S01E", "Harbour.S1E"].slice(0, count).map(prefix => namedNews(n, prefix));
     const rows = n => [
@@ -2697,18 +2709,19 @@ for (const [total, count] of [[1, 1], [85, 5], [89, 6], [92, 7]]) {
     for (const n of [2, 3]) {
       const { options, url } = f.played[n - 2];
       firstFrame(f, n - 2, 3840, 2160);
-      options.onMainEnglish(url, { width: 3840, height: 2160, current: () => true });
+      if (n === 2) options.onMainEnglish(url, { width: 3840, height: 2160, current: () => true });
       options.onPrepareNextEpisode(); await flush();
       assert.equal(await options.onPreloadNextEpisode(), null);
       options.onNextEpisode("eof"); await flush();
       const play = f.played[n - 1];
       assert.ok(files(n).some(candidate => candidate.url === play?.url), "only the requested episode and watched cut");
       assert.equal(play.options.item.resumeId, `tt7:1:${n}`);
-      assert.equal(play.options.continuity.requireMainEnglish, true);
+      assert.equal(play.options.continuity.requireMainEnglish, false);
+      assert.equal(play.options.continuity.allowUnknownAudio, true);
       assert.equal(play.options.continuity.minimumHeight, 2160);
-      assert.deepEqual(play.options.fallbacks, [play.url]);
+      assert.deepEqual(play.options.fallbacks, files(n).map(row => row.url));
     }
-    assert.deepEqual(f.refreshes, ["tt7:1:2", "tt7:1:3"]);
+    assert.deepEqual(f.refreshes, []);
   });
 }
 
@@ -2731,7 +2744,8 @@ test("a resumed episode can advance after its first frame retires the original H
   start.onMainEnglish(from.url, { width: 3840, height: 2160, current: () => true });
   start.onNextEpisode("eof"); await flush();
   assert.equal(f.played[1]?.url, next.url);
-  assert.equal(f.played[1].options.continuity.requireMainEnglish, true);
+  assert.equal(f.played[1].options.continuity.requireMainEnglish, false);
+  assert.equal(f.played[1].options.continuity.allowUnknownAudio, true);
 });
 
 for (const mode of ["renewed", "unknown URL", "withdrawn", "changed row", "other route"]) {
@@ -2761,13 +2775,15 @@ for (const mode of ["renewed", "unknown URL", "withdrawn", "changed row", "other
     if (mode === "withdrawn") active = false;
     if (mode === "changed row") fresh.name = "Easynews 2160p French";
     start.onNextEpisode("eof"); await flush();
-    assert.equal(f.played[1]?.url, mode === "renewed" ? next.url : undefined);
-    if (mode !== "renewed") assert.ok(currentHost.innerHTML.includes(HELD_NOTE));
+    // The already confirmed media remains valid when an optional English
+    // track observation disappears. Changing the actual renewed file retires it.
+    assert.equal(f.played[1]?.url, mode === "changed row" ? undefined : next.url);
+    if (mode === "changed row") assert.ok(currentHost.innerHTML.includes(HELD_NOTE));
   });
 }
 
 for (const mode of ["unobserved", "foreign", "duplicate", "title conflict", "size conflict", "other release", "lower", "other episode"]) {
-  test(`EOF offers the next episode's sources when named rows are unsafe (${mode})`, async t => {
+  test(`EOF checks each named file independently before offering sources (${mode})`, async t => {
     const from = namedNews(1), a = namedNews(2), b = namedNews(2, "Harbour S01E0");
     const url = file => file.url = "https://media.invalid/" + encodeURIComponent(file.behaviorHints.filename);
     if (mode === "title conflict") {
@@ -2794,6 +2810,12 @@ for (const mode of ["unobserved", "foreign", "duplicate", "title conflict", "siz
     const start = f.played[0].options;
     if (mode !== "unobserved") start.onMainEnglish(from.url, { width: 3840, height: 2160, current: () => true });
     start.onNextEpisode("eof"); await flush();
+    if (["unobserved", "duplicate", "title conflict", "size conflict"].includes(mode)) {
+      assert.equal(f.played[1]?.url, a.url, "the first identified member remains playable");
+      assert.equal(f.played[1].options.continuity.allowUnknownAudio, true);
+      assert.deepEqual(f.refreshes, []);
+      return;
+    }
     assert.equal(f.played.length, 1);
     assert.equal(f.closed, 1);
     assert.ok(currentHost.innerHTML.includes(HELD_NOTE));
@@ -2920,3 +2942,595 @@ test("a verified series title is separate from the selected English audio and co
     } finally { closeDetail(); }
   }
 });
+
+function releaseMember(n, tag = "", { label = "[RD+] 4K", team = "-Crew", path = "media", height = "2160p.", release = "edition" } = {}) {
+  const filename = `Harbour.S01E0${n}.${height}WEB-DL.${tag}x264${team}.mp4`;
+  return { name: label, url: `https://media.invalid/${path}/${filename}`,
+    behaviorHints: { filename, bingeGroup: release, videoSize: 3_000_000_000 } };
+}
+
+function episodeFrame(f, index = 0, language = "", current = () => true) {
+  const { options, url } = f.played[index];
+  options.onSourceOutcome(url, { kind: "played", width: 3840, height: 2160 }, { language, current });
+  return options;
+}
+
+for (const [total, count, mode] of [[105, 8, "plain"], [101, 6, "unknown"], [92, 6, "plain"], [101, 6, "no preference"], [97, 9, "multi"], [97, 9, "no team"],
+  [97, 9, "no service"], [97, 9, "badge only"], [97, 9, "French viewer"], [97, 9, "Japanese viewer"],
+  [97, 9, "duplicate"], [97, 9, "different sizes"], [97, 9, "five hashes and eight sizes"], [97, 9, "one name"],
+  [97, 9, "one matching team"], [97, 9, "different sizes with main English"], [1, 1, "plain"],
+  [97, 9, "mixed languages"], [97, 9, "dual"], [97, 9, "no next service"], [97, 9, "opaque hash"]]) {
+  test(`same release plays ${count} identified files among ${total} before refetch, without track metadata (${mode})`, async t => {
+    const language = mode === "French viewer" ? "fr" : mode === "Japanese viewer" ? "ja" : mode === "no preference" ? "" : "en";
+    const tags = mode === "multi" ? "MULTi." : mode === "unknown" ? "und." : "";
+    const opts = { label: mode === "no service" ? "4K" : "[RD+] 4K", team: mode === "no team" ? "" : "-Crew" };
+    const files = n => Array.from({ length: count }, (_, i) => {
+      const row = releaseMember(n, tags + "V" + i + ".", { ...opts, height: mode === "badge only" ? "" : "2160p." });
+      if (mode === "one name") return releaseMember(n, "V0.", { ...opts, path: "route" + i });
+      if (mode === "one matching team" && i) return releaseMember(n, "V" + i + ".", { ...opts, team: "-Team" + i });
+      if (mode.startsWith("different sizes")) row.behaviorHints.videoSize += i;
+      if (mode === "five hashes and eight sizes") {
+        row.behaviorHints.videoSize += i % 8;
+        if (i < 5) row.behaviorHints.videoHash = "abcdef01234567" + n + i;
+      }
+      if (mode === "unknown") row.description = "Audio: Unknown";
+      if (mode === "mixed languages") row.name += " MULTi English French";
+      if (mode === "dual") row.name += " DUAL AUDIO";
+      if (mode === "no next service") row.name = "4K";
+      if (mode === "opaque hash") {
+        row.name = "Easynews 4K";
+        row.behaviorHints.videoHash = "abcdef01234567" + n + i;
+        row.url = "https://media.invalid/opaque-" + n + "-" + i + "?token=xyz";
+      }
+      return row;
+    });
+    const from = mode === "opaque hash" ? files(1)[0] : releaseMember(1, tags, opts);
+    const list = n => [
+      ...Array.from({ length: total - count }, (_, i) => releaseMember(n, "English.V" + i + ".", { release: "other-" + i })),
+      ...files(n), ...(mode === "duplicate" ? [releaseMember(n, "V0.", { ...opts, path: "mirror" })] : []),
+    ];
+    globalThis.detailSettings = { audioLang: language };
+    t.after(() => { globalThis.detailSettings = {}; });
+    const f = await openNews(t, id => [addon(newsBase, ...(id.endsWith(":1") ? [from] : list(+id.at(-1))))]);
+    for (const n of [2, 3]) {
+      const start = episodeFrame(f, n - 2);
+      if (mode === "different sizes with main English") start.onMainEnglish(f.played[n - 2].url,
+        { width: 3840, height: 2160, current: () => true });
+      start.onPrepareNextEpisode(); await flush();
+      const offer = await start.onPreloadNextEpisode();
+      if (mode === "opaque hash") assert.equal(offer, null, "Usenet prepares the listing without opening the video");
+      else {
+        assert.equal(offer?.url, files(n)[0].url);
+        assert.equal(offer.current(), true);
+      }
+      assert.equal(f.calls("tt7:1:" + n), 1);
+      assert.equal(f.played.length, n - 1);
+      start.onNextEpisode("eof"); await flush();
+      const play = f.played[n - 1];
+      assert.equal(play?.url, files(n)[0].url);
+      assert.equal(play.options.continuity.allowUnknownAudio, true);
+      assert.equal(play.options.continuity.language, language);
+      assert.equal(play.options.continuity.minimumHeight, 2160);
+      assert.equal(play.options.item.resumeId, "tt7:1:" + n);
+      assert.deepEqual(f.refreshes, []);
+    }
+  });
+}
+
+for (const mode of ["declared first", "declared last", "known played", "no labels", "foreign with unknown", "explicit next",
+  "foreign", "contrary played", "contrary track", "foreign label", "foreign path", "other release", "other add-on", "other service",
+  "other team", "other series", "wrong episode", "wrong route", "lower", "expired", "ambiguous identity", "unsafe duplicate",
+  "unsafe query", "stale", "preferred only", "hide unknown", "audio changed", "changed row", "foreign mix",
+  "foreign ISO", "unsafe sibling", "label-only team conflict", "another file", "repeated exact row"]) {
+  test(`the next direct member keeps known language and identity safeguards (${mode})`, async t => {
+    const from = releaseMember(1, mode === "known played" || mode === "hide unknown" ? "English." : mode === "contrary played" ? "French." : "");
+    const a = releaseMember(2, "V0."), known = releaseMember(2, "English.V1."), french = releaseMember(2, "French.V2.");
+    let rows = [a];
+    if (mode === "declared first") rows = [known, a];
+    if (mode === "declared last") rows = [a, known];
+    if (mode === "foreign with unknown") rows = [french, a];
+    if (mode === "foreign") rows = [french];
+    if (mode === "foreign label") a.description = "Language: French";
+    if (mode === "foreign mix") a.name += " MULTi French Spanish";
+    if (mode === "foreign ISO") a.name += " FRA";
+    if (mode === "unsafe sibling") rows = [a, { ...a, url: a.url + "?file=other" }, known];
+    if (mode === "repeated exact row") rows.push({ ...a });
+    if (mode === "another file") a.title = "Wrong.Show.S01E02.2160p.WEB-DL.mp4";
+    if (mode === "label-only team conflict") a.description = "Wrong.Show.S01E02.2160p.WEB-DL-Other";
+    if (mode === "foreign path") a.url = a.url.replace("media/", "fr/");
+    if (mode === "other release") a.behaviorHints.bingeGroup = "other";
+    if (mode === "other service") a.name = "[AD+] 4K";
+    if (mode === "other team") rows = [releaseMember(2, "V0.", { team: "-Other" })];
+    if (mode === "other series") rows = [JSON.parse(JSON.stringify(a).replaceAll("Harbour", "Another"))];
+    if (mode === "wrong episode") rows = [releaseMember(3)];
+    if (mode === "wrong route") a.url = a.url.replace("S01E02", "S01E03");
+    if (mode === "lower") rows = [releaseMember(2, "", { height: "1080p.", label: "[RD+] 1080p" })];
+    if (mode === "expired") a.url += "?expires=1000000000";
+    if (mode === "unsafe duplicate") rows.push({ ...a, url: a.url + "?file=other" });
+    if (mode === "unsafe query") a.url += "?file=other";
+    if (mode === "preferred only") globalThis.detailSettings = { preferredAudioOnly: true };
+    if (mode === "hide unknown") globalThis.detailLocal = { hideUnknownAudio: true };
+    t.after(() => { globalThis.detailSettings = {}; globalThis.detailLocal = {}; });
+    const f = await openNews(t, id => id.endsWith(":1") ? [addon(newsBase, from)] :
+      [{ ...addon(mode === "other add-on" ? otherBase : newsBase, ...rows), incompleteIdentity: mode === "ambiguous identity" }]);
+    let valid = true;
+    const start = episodeFrame(f, 0, mode === "contrary track" ? "fr" : "", () => valid);
+    if (mode === "audio changed") start.continuity.audioChanged();
+    if (mode === "changed row") from.description = "French";
+    if (mode === "stale") valid = false;
+    start.onNextEpisode(mode === "explicit next" ? undefined : "eof"); await flush();
+    const expected = mode.startsWith("declared") || mode === "unsafe sibling" ? known :
+      ["known played", "no labels", "foreign with unknown", "explicit next", "repeated exact row", "contrary played",
+        "contrary track", "other service", "ambiguous identity", "unsafe duplicate", "preferred only", "foreign mix"].includes(mode)
+        ? a : mode === "other team" ? rows[0] : undefined;
+    assert.equal(f.played[1]?.url, expected?.url);
+    if (!expected) assert.ok(currentHost.innerHTML.includes(HELD_NOTE) || currentHost.querySelector('[data-action="refresh-sources"]'));
+  });
+}
+
+for (const mode of ["no preference", "same name elsewhere", "same name twice without size", "torrent duplicate", "mixed French tag",
+  "dual French English", "small HD", "small 4K", "unrecognized service", "frame rate", "Turkish", "matching team", "torrent only",
+  "opaque resolver", "custom headers", "foreign Turkish", "foreign French flag", "wrong file hash"]) {
+  test(`a verified direct release stays with the intended episode (${mode})`, async t => {
+    const hd = mode === "small HD", height = hd ? 1080 : 2160;
+    const label = mode === "unrecognized service" ? "[PKP+] 4K" : mode === "same name twice without size" ? "4K" :
+      hd ? "[RD+] 1080p" : "[RD+] 4K";
+    const config = { height: height + "p.", label };
+    const language = mode === "Turkish" ? "tr" : mode === "no preference" ? "" : "en";
+    const tag = mode === "Turkish" ? "Turkish." : mode === "frame rate" ? "60p.English." : "";
+    const start = releaseMember(1, tag, config);
+    const row = releaseMember(2, mode === "mixed French tag" ? "MULTi.VFF." : mode === "dual French English" ? "DUAL.VFF.ENG." :
+      mode === "foreign Turkish" ? "Turkish." : mode === "foreign French flag" ? "VFF." : mode.startsWith("same name") ? "English." : tag, config);
+    const torrent = { ...row, infoHash: "a".repeat(40), fileIdx: 2 };
+    delete torrent.url;
+    let rows = [row];
+    if (mode === "same name elsewhere") rows.unshift(releaseMember(2, "English.", { release: "other", label: "[AD+] 4K", path: "ad" }));
+    if (mode === "same name twice without size") {
+      delete row.behaviorHints.videoSize;
+      rows.push({ ...row, url: row.url.replace("/media/", "/another/") });
+    }
+    if (mode === "torrent duplicate") rows.unshift(torrent);
+    if (mode === "torrent only") rows = [torrent];
+    if (mode === "matching team") {
+      const higher = releaseMember(2, "", { team: "" });
+      rows.unshift(JSON.parse(JSON.stringify(higher).replaceAll("WEB-DL", "BluRay.REMUX")));
+    }
+    if (mode.startsWith("small")) {
+      row.behaviorHints.videoSize = hd ? 110_000_000 : 600_000_000;
+      row.description = hd ? "110 MB" : "600 MB";
+    }
+    if (mode === "wrong file hash") start.behaviorHints.videoHash = row.behaviorHints.videoHash = "abcd1234abcd1234";
+    if (mode === "opaque resolver") row.url = "https://media.invalid/resolve/abc/2?token=1";
+    if (mode === "custom headers") row.behaviorHints.proxyHeaders = { request: { Referer: "https://another.invalid" } };
+    globalThis.detailSettings = { audioLang: language };
+    t.after(() => { globalThis.detailSettings = {}; });
+    const f = await openNews(t, id => [addon(newsBase, ...(id.endsWith(":1") ? [start] : rows))]);
+    firstFrame(f, 0, hd ? 1920 : 3840, height);
+    const playing = f.played[0].options;
+    playing.onPrepareNextEpisode(); await flush();
+    const allowed = !["wrong file hash", "torrent only", "custom headers", "foreign Turkish", "foreign French flag"].includes(mode);
+    const offer = await playing.onPreloadNextEpisode();
+    assert.equal(offer?.url, allowed && mode !== "opaque resolver" ? row.url : undefined);
+    playing.onNextEpisode("eof"); await flush();
+    assert.equal(f.played[1]?.url, allowed ? row.url : undefined);
+    if (allowed) assert.deepEqual(f.refreshes, []);
+    else if (mode === "torrent only") {
+      assert.equal(f.closed, 1);
+      assert.ok(currentHost.querySelector('[data-action="refresh-sources"]'));
+    } else assert.ok(currentHost.innerHTML.includes(HELD_NOTE));
+  });
+}
+
+const episodeAt = (season, episode) => ({ id: `tt7:${season}:${episode}`, season, episode });
+function drawerRow(video, tag = "", options) {
+  const item = releaseMember(video.episode, tag, options);
+  item.behaviorHints.filename = item.behaviorHints.filename.replace("S01", "S0" + video.season);
+  item.url = item.url.replace("S01", "S0" + video.season);
+  return item;
+}
+
+for (const [mode, origin, destination] of [
+  ["previous from finale", 5, 4], ["jump forward", 0, 3], ["jump back", 3, 0], ["next", 0, 1],
+  ["earlier season", 5, 2], ["later season", 1, 5], ["retry", 0, 4], ["unknown then named", 2, 5],
+  ["named then unknown", 4, 0], ["multi", 2, 4], ["prepared", 0, 1], ["controller previous", 4, 3],
+]) for (const preferredAudioOnly of [false, true]) {
+  test(`episode drawer chooses six members among 91 (${mode}, My audio ${preferredAudioOnly})`, async t => {
+    globalThis.detailSettings = { preferredAudioOnly };
+    t.after(() => { globalThis.detailSettings = {}; closeDetail(); });
+    const videos = [1, 2, 3, 4].map(n => episodeAt(1, n)).concat([episodeAt(2, 1), episodeAt(2, 2)]);
+    const from = videos[origin], to = videos[destination];
+    const played = drawerRow(from, mode === "named then unknown" ? "English." : mode === "multi" ? "Dual.Audio." : "");
+    const tag = mode === "unknown then named" ? "English." : mode === "multi" ? "MULTi.TRUEFRENCH." : "und.";
+    const matches = Array.from({ length: 6 }, (_, i) => drawerRow(to, tag + "V" + i + "."));
+    const other = Array.from({ length: 85 }, (_, i) => drawerRow(to, "English.V" + i + ".", { release: "other-" + i }));
+    const f = fixture(id => id === from.id ? [addon("a", played)] : [addon("a", ...other,
+      ...(mode === "retry" && !f.refreshes.length ? [] : matches))]);
+    f.meta = async () => ({ ...series, videos });
+    await openDetail(newHost(), [], "series", series.id);
+    await action("open-episode", { videoId: from.id }); await flush();
+    await action("play-best");
+    const start = episodeFrame(f);
+    if (mode === "prepared") { start.onPrepareNextEpisode(); await flush(); }
+    const video = mode === "controller previous" ? start.browse.previous() : start.browse.episodes().find(v => v.id === to.id);
+    assert.equal(video?.id, to.id);
+    start.browse.play(video); await flush();
+    assert.equal(f.played[1]?.options.item.resumeId, to.id);
+    assert.equal(f.played[1].url, matches[0].url);
+    assert.deepEqual(f.played[1].options.fallbacks, matches.map(row => row.url));
+    assert.equal(f.played[1].options.continuity.episodeSiblings, true);
+    assert.equal(f.played[1].options.continuity.minimumHeight, 2160);
+    assert.deepEqual(f.refreshes, mode === "retry" ? [to.id] : []);
+    assert.equal(f.calls(to.id), mode === "retry" ? 2 : 1);
+  });
+}
+
+for (const mode of ["future", "duplicate coordinates", "wrong ID", "changed request", "retired viewer", "other release",
+  "other provider", "foreign", "wrong season", "hidden", "strict unknown", "automatic gap"]) {
+  test(`episode drawer never guesses a source (${mode})`, async t => {
+    globalThis.detailSettings = { preferredAudioOnly: true, hideWords: mode === "hidden" ? "V9" : "" };
+    if (mode === "strict unknown") globalThis.detailLocal = { hideUnknownAudio: true };
+    t.after(() => { globalThis.detailSettings = {}; globalThis.detailLocal = {}; closeDetail(); });
+    const from = episodeAt(1, 1), to = episodeAt(1, 3);
+    if (mode === "future") to.released = "2999-01-01T00:00:00.000Z";
+    if (mode === "wrong ID") to.id = "tt8:1:3";
+    const videos = [from, to];
+    if (mode === "duplicate coordinates") videos.push({ ...to, id: "duplicate" });
+    const row = drawerRow(mode === "wrong season" ? episodeAt(2, 3) : to, mode === "foreign" ? "French." : "V9.",
+      { release: mode === "other release" ? "different" : "edition" });
+    const pending = deferred();
+    const f = fixture(id => id === from.id ? [addon("a", drawerRow(from, "English."))] : pending.promise);
+    f.meta = async () => ({ ...series, videos });
+    await watchEpisode(newHost(), 1);
+    const start = episodeFrame(f);
+    const target = start.browse.episodes().find(v => v.id === to.id);
+    if (mode === "automatic gap") start.onNextEpisode?.();
+    else if (target) start.browse.play(target);
+    if (mode === "changed request") target.episode++;
+    if (mode === "retired viewer") f.account++;
+    pending.resolve([addon(mode === "other provider" ? "b" : "a", row)]);
+    await flush();
+    assert.equal(f.played.length, 1);
+  });
+}
+
+for (const mode of ["release title", "episode description", "MKV HEVC", "EAC3 Atmos", "different container",
+  "matching translated series", "year and country", "other CDN", "same local server", "port and signing fields",
+  "opaque link", "resolver path", "cached hash", "extra display field", "mixed flags", "mixed label", "multi audio",
+  "VOSTFR", "subtitles only", "language-like words", "numbered title", "1088 coded height", "SD", "no quality tag",
+  "unlabelled route name", "1x02", "absolute", "special", "stated Japanese", "heard Japanese", "English signed twice",
+  "other provider duplicates", "watched duplicate", "bad sibling", "single foreign last", "matching per-file release",
+  "matching named release", "deferred dimensions", "change preferred words", "WEBRip", "missing extension", "other team labelled"]) {
+  test(`prepared and explicit Next follow the file that played (${mode})`, async t => {
+    globalThis.detailSettings = { audioLang: mode === "single foreign last" ? "" : "en" };
+    t.after(() => { globalThis.detailSettings = {}; closeDetail(); });
+    const season = mode === "special" ? 0 : 1;
+    const make = n => {
+      const tag = mode === "stated Japanese" ? "Japanese." : mode === "mixed label" ? "DUAL.Latino." :
+        mode === "multi audio" ? "Multi.Audio." : mode === "VOSTFR" ? "VOSTFR." :
+        ["English signed twice", "other team labelled", "change preferred words"].includes(mode) ? "English." : "";
+      const item = drawerRow(episodeAt(season, n), tag);
+      let file = item.behaviorHints.filename;
+      if (mode === "MKV HEVC") file = file.replace("x264", "HEVC").replace(".mp4", ".mkv");
+      if (mode === "EAC3 Atmos") file = file.replace("x264", "H.265.EAC3.DDP5.1.Atmos");
+      if (mode === "different container" && n === 2) file = file.replace(".mp4", ".mkv");
+      if (mode === "matching translated series") file = file.replace("Harbour", "Money.Heist");
+      if (mode === "year and country") file = file.replace("Harbour", "Harbour.US.2014");
+      if (mode === "language-like words") file = file.replace("2160p", "Let.It.Go.Ben.Da.Vinci.The.Pack.2160p");
+      if (mode === "numbered title") file = file.replace("2160p", "24.Hours.2160p");
+      if (mode === "1088 coded height" || mode === "SD" || mode === "no quality tag") {
+        item.name = "[RD+]";
+        file = file.replace("2160p.", mode === "1088 coded height" ? "1080p." : mode === "SD" ? "480p." : "");
+      }
+      if (mode === "1x02") file = file.replace("S01E", "1x");
+      if (mode === "absolute") file = file.replace(".S01E", " - ");
+      if (mode === "WEBRip" && n === 2) file = file.replace("WEB-DL", "WEBRip");
+      if (mode === "other team labelled" && n === 2) file = file.replace("-Crew", "-B");
+      if (mode === "missing extension") file = file.replace(".mp4", "");
+      item.behaviorHints.filename = file;
+      const origin = mode === "same local server" ? "http://192.168.1.5:3000" : mode === "port and signing fields" ?
+        "https://media.invalid:8443" : mode === "other CDN" && n === 2 ? "https://sgp2.media.invalid" : "https://media.invalid";
+      item.url = origin + (mode === "resolver path" ? "/resolve/provider/file/" : "/media/") +
+        (mode === "opaque link" ? "item-" + n : encodeURIComponent(file));
+      if (mode === "port and signing fields") item.url += "?key=ab12&d=56";
+      if (mode === "release title") item.title = file.slice(0, -4) + "\n3.1 GB";
+      if (mode === "episode description") item.description = "Harbour S01E0" + n;
+      if (mode === "mixed flags") item.description = "Multi Audio / 🇬🇧 / 🇫🇷";
+      if (mode === "subtitles only") item.description = "Subs: FR";
+      if (mode === "extra display field") item.tag = "HD";
+      if (mode === "cached hash") item.infoHash = String(n).repeat(40);
+      if (mode === "unlabelled route name") delete item.behaviorHints.filename;
+      if (mode === "matching per-file release") item.behaviorHints.bingeGroup = "torrentio|" + String(n).repeat(40);
+      if (mode === "matching named release") delete item.behaviorHints.bingeGroup;
+      return item;
+    };
+    const from = make(1), next = make(2);
+    const rows = [next];
+    if (mode === "English signed twice") rows.push({ ...next, url: next.url + "?sig=abcd", title: "3.2 GB" });
+    if (mode === "single foreign last") rows.unshift(releaseMember(2, "French."));
+    const f = fixture(id => id.endsWith(":1") ? [addon("a", from, ...(mode === "watched duplicate" ? [{ ...from, title: "3.2 GB" }] : []))] :
+      [{ ...addon("a", ...rows), incompleteIdentity: mode === "bad sibling" },
+        ...(mode === "other provider duplicates" ? [addon("b", { ...next })] : [])]);
+    f.meta = async () => ({ ...series, videos: [episodeAt(season, 1), episodeAt(season, 2)] });
+    await openDetail(newHost(), [], "series", series.id);
+    await action("open-episode", { videoId: `tt7:${season}:1` }); await flush();
+    await action("play-best");
+    const start = f.played[0].options;
+    const [width, height] = mode === "1088 coded height" ? [1920, 1088] : mode === "SD" ? [854, 480] : [3840, 2160];
+    start.onSourceOutcome(from.url, mode === "deferred dimensions" ? { kind: "played" } : { kind: "played", width, height },
+      { language: mode === "heard Japanese" ? "ja" : "", current: () => true });
+    if (mode === "deferred dimensions") start.continuity.measured(width, height);
+    if (mode === "change preferred words") globalThis.detailSettings.preferKeywords = "quality";
+    start.onPrepareNextEpisode(); await flush();
+    const offer = await start.onPreloadNextEpisode();
+    const deferredMedia = ["cached hash", "same local server", "port and signing fields", "opaque link",
+      "resolver path", "missing extension"].includes(mode);
+    assert.equal(offer?.url, deferredMedia ? undefined : next.url);
+    start.onNextEpisode(); await flush();
+    assert.equal(f.played[1]?.url, next.url);
+    assert.equal(f.played[1].options.continuity.minimumHeight, height);
+    if (mode.endsWith("Japanese")) assert.equal(f.played[1].options.continuity.language, "ja");
+    assert.deepEqual(f.refreshes, []);
+  });
+}
+
+for (const mode of ["ready", "empty", "other episode", "other release", "other add-on", "expired", "changed", "invalid time"]) {
+  test("Retry this episode requests the same episode once after an early end (" + mode + ")", async t => {
+    const from = releaseMember(3), fresh = releaseMember(mode === "other episode" ? 2 : 3, "V1.",
+      { release: mode === "other release" ? "other" : "edition" });
+    if (mode === "expired") fresh.url += "?expires=1000000000";
+    const reply = deferred();
+    const f = fixture(() => f.refreshes.length ? reply.promise : [addon("a", from)]);
+    t.after(() => closeDetail());
+    await watchEpisode(newHost(), 3);
+    const start = episodeFrame(f);
+    assert.equal(start.onRetryEpisode(mode === "invalid time" ? NaN : 2675), mode !== "invalid time");
+    if (mode === "changed") ++f.account;
+    reply.resolve([addon(mode === "other add-on" ? "b" : "a", ...(mode === "empty" ? [] : [fresh]))]);
+    await flush();
+    assert.deepEqual(f.refreshes, mode === "invalid time" ? [] : ["tt7:1:3"]);
+    assert.equal(f.played[1]?.url, mode === "ready" ? fresh.url : undefined);
+    if (mode === "ready") {
+      assert.equal(f.played[1].options.item.resumeId, "tt7:1:3");
+      assert.equal(f.played[1].options.continuity.requiredStart, 2665);
+      assert.equal(f.played[1].options.continuity.automatic(), true);
+      assert.equal(f.played[1].options.continuity.episodeSiblings, true);
+    } else if (mode !== "changed" && mode !== "invalid time") {
+      assert.equal(f.closed, 1);
+      assert.ok(currentHost.querySelector('[data-action="refresh-sources"]'));
+    }
+  });
+}
+
+for (const mode of ["alternate track", "no matching language", "same service", "duplicate signature", "nine limit", "retry opt out"]) {
+  test("an episode handoff ranks the current track and plays only accepted siblings (" + mode + ")", async t => {
+    const from = releaseMember(1);
+    const first = releaseMember(2, "V1."), second = releaseMember(2, mode === "alternate track" ? "Japanese.V2." : "V2.");
+    const wrong = releaseMember(2, "French."), later = releaseMember(3);
+    if (mode === "same service") first.name = "[TB+] 4K";
+    if (mode === "duplicate signature") second.url = first.url + "?sig=other";
+    const rows = mode === "nine limit" ? Array.from({ length: 16 }, (_, n) => releaseMember(2, "V" + n + ".")) :
+      mode === "no matching language" ? [] : [first, second];
+    const f = fixture(id => id.endsWith(":1") ? [addon("a", from)] : id.endsWith(":2") ?
+      [addon("a", wrong, ...rows, later), addon("b", releaseMember(2, "English."))] : [addon("a", later)]);
+    t.after(() => closeDetail());
+    await watchEpisode(newHost(), 1);
+    const start = f.played[0].options;
+    let language = "en";
+    start.onSourceOutcome(from.url, { kind: "played", width: 3840, height: 2160 }, {
+      get language() { return language; }, current: () => true,
+    });
+    if (mode === "retry opt out") {
+      const { badSourceAutoRetrySetting } = await import("./badSourceAutoRetry.ts");
+      const { activeProfile } = await import("./profiles.ts");
+      const active = activeProfile(), setting = () => badSourceAutoRetrySetting(active.id, active.nativeBinding);
+      assert.ok(setting().toggle());
+      t.after(() => { if (setting()?.enabled === false) setting().toggle(); });
+    }
+    start.onPrepareNextEpisode(); await flush();
+    if (mode === "alternate track") language = "ja";
+    start.onNextEpisode(); await flush();
+    if (!rows.length) { assert.equal(f.played.length, 1); return; }
+    const next = f.played[1];
+    const expected = ["alternate track", "same service"].includes(mode) ? [second, first] :
+      rows.slice(0, ["duplicate signature", "retry opt out"].includes(mode) ? 1 : 9);
+    assert.deepEqual(next.options.fallbacks, expected.map(row => row.url));
+    assert.equal(next.options.continuity.language, language);
+    if (mode === "same service") {
+      next.options.onSourceOutcome(second.url, { kind: "failed", code: 4 });
+      next.options.onSourceOutcome(first.url, { kind: "played", width: 3840, height: 2160 }, { language, current: () => true });
+      next.options.onNextEpisode("eof"); await flush();
+      assert.equal(f.played[2]?.url, later.url, "the sibling that played can anchor the next transition");
+    }
+  });
+}
+
+for (const mode of ["downgrade", "new local network", "cross local network", "credentials", "proxy header",
+  "redirect", "forwarded path", "different filename", "bad query", "wrong season", "different title", "wrong number",
+  "multi episode", "sample", "trailer", "archive", "protected", "live", "per file different team", "unverified group",
+  "lower route", "lower file", "reused hash", "retired file"]) {
+  test("a matching group cannot override positive evidence against a file (" + mode + ")", async t => {
+    const from = releaseMember(1), next = releaseMember(2);
+    if (mode === "downgrade") next.url = next.url.replace("https:", "http:");
+    if (mode === "new local network") next.url = next.url.replace("media.invalid", "192.168.1.8");
+    if (mode === "cross local network") {
+      from.url = from.url.replace("media.invalid", "192.168.1.7");
+      next.url = next.url.replace("media.invalid", "192.168.1.8");
+    }
+    if (mode === "credentials") next.url = next.url.replace("media.invalid", "viewer@media.invalid");
+    if (mode === "proxy header") next.behaviorHints.proxyHeaders = { request: { Referer: "https://other.invalid" } };
+    if (mode === "redirect") next.url += "?target=https%3A%2F%2Fother.invalid%2Fmovie";
+    if (mode === "forwarded path") next.url = next.url.replace("/media/", "/proxy/https://other.invalid/");
+    if (mode === "different filename") next.url = "https://media.invalid/media/A.Different.Movie.2160p.mp4";
+    if (mode === "bad query") next.url += "?key=abc&file=another.mp4";
+    if (mode === "wrong season") next.description = "Harbour S02E02";
+    if (mode === "different title") next.title = "Another.Show.S01E02";
+    if (mode === "wrong number") next.title = "Harbour 1x03";
+    if (mode === "multi episode") next.description = "Harbour S01E02-03";
+    if (mode === "sample") next.name += " sample";
+    if (mode === "trailer") next.title = "Trailer";
+    if (mode === "archive") next.rarUrls = ["https://media.invalid/sample.rar"];
+    if (mode === "protected") next.licenseUrl = "https://media.invalid/license";
+    if (mode === "live") next.isLive = true;
+    if (mode === "per file different team") {
+      from.behaviorHints.bingeGroup = "torrentio|" + "a".repeat(40);
+      next.behaviorHints.bingeGroup = "torrentio|" + "b".repeat(40);
+      next.behaviorHints.filename = next.behaviorHints.filename.replace("Crew", "Other");
+      next.url = next.url.replace("Crew", "Other");
+    }
+    if (mode === "unverified group") delete next.behaviorHints.bingeGroup;
+    if (mode === "lower route") next.url = next.url.replace("2160p", "720p");
+    if (mode === "lower file") next.behaviorHints.filename = next.behaviorHints.filename.replace("2160p", "720p");
+    if (mode === "reused hash") next.behaviorHints.videoHash = from.behaviorHints.videoHash = "abcd1234abcd1234";
+    const f = fixture(id => [addon("a", id.endsWith(":1") ? from : next)]);
+    t.after(() => closeDetail());
+    await watchEpisode(newHost(), 1);
+    const start = episodeFrame(f);
+    if (mode === "retired file") from.behaviorHints.proxyHeaders = { request: {} };
+    start.onPrepareNextEpisode(); await flush();
+    assert.equal(await start.onPreloadNextEpisode(), null);
+    start.onNextEpisode("eof"); await flush();
+    assert.equal(f.played.length, 1);
+  });
+}
+
+for (const [mode, accepts] of [["same release", true], ["My audio", true], ["no group", false], ["changed group", false],
+  ["another provider", false], ["explicit conflict", false], ["raw torrent", false], ["earlier URL", false]]) {
+  test("an exact episode reply with an opaque URL and no file hint (" + mode + ")", async t => {
+    globalThis.detailSettings = { preferredAudioOnly: mode === "My audio" };
+    t.after(() => { globalThis.detailSettings = {}; closeDetail(); });
+    const first = { url: "https://media.invalid/file/a1b", name: "2160p", behaviorHints: { bingeGroup: "edition" } };
+    const next = { url: "https://media.invalid/file/c3d", name: "2160p", behaviorHints: { bingeGroup: "edition" } };
+    if (mode === "no group") { delete first.behaviorHints.bingeGroup; delete next.behaviorHints.bingeGroup; }
+    if (mode === "changed group") next.behaviorHints.bingeGroup = "other";
+    if (mode === "explicit conflict") next.title = "Harbour.S01E03.mp4";
+    if (mode === "raw torrent") { delete next.url; next.infoHash = "a".repeat(40); }
+    if (mode === "earlier URL") next.url = first.url + "?signature=renew";
+    const f = fixture(id => id.endsWith(":1") ? [addon("a", first)] : [addon(mode === "another provider" ? "b" : "a", next)]);
+    await watchEpisode(newHost(), 1);
+    const start = episodeFrame(f);
+    start.onPrepareNextEpisode(); await flush();
+    const offer = await start.onPreloadNextEpisode();
+    assert.equal(offer, null, "an opaque link is opened only on the actual advance");
+    start.onNextEpisode(); await flush();
+    assert.equal(f.played.length, accepts ? 2 : 1);
+    if (accepts) assert.deepEqual(f.refreshes, []);
+  });
+}
+
+for (const mode of ["changed viewer", "removed installation", "hidden", "changed file", "reread policy"]) {
+  test("a sibling switch rechecks the requested episode and installation (" + mode + ")", async t => {
+    const from = releaseMember(1), a = releaseMember(2, "V0."), b = releaseMember(2, "V1.");
+    t.after(() => { globalThis.detailSettings = {}; });
+    const f = await openNews(t, id => [addon(newsBase, ...(id.endsWith(":1") ? [from] : [a, b]))]);
+    const start = episodeFrame(f);
+    start.onNextEpisode(); await flush();
+    const next = f.played[1].options;
+    assert.equal(next.continuity.automatic(), true);
+    assert.equal(next.badSourceAutoRetry(), true);
+    if (mode === "changed viewer") f.account++;
+    if (mode === "removed installation") f.installed = [];
+    if (mode === "hidden") globalThis.detailSettings = { hideWords: "V1" };
+    if (mode === "changed file") b.behaviorHints.filename = "Harbour.S01E03.mp4";
+    if (mode === "reread policy") f.checksRetired = true;
+    assert.equal(next.badSourceAutoRetry(), false);
+    assert.equal(next.continuity.automatic(), false);
+  });
+}
+
+for (const mode of ["resolve", "playback", "encoded playback", "configured", "play", "redirect", "proxy", "opaque cached", "key"]) {
+  test("preparing a listing defers a potentially resolving link until Play (" + mode + ")", async t => {
+    const first = releaseMember(1), next = releaseMember(2, "English.");
+    const path = mode === "encoded playback" ? "%70layback/1" : mode === "configured" ? "settings/playback/rd" : mode;
+    if (mode === "key") next.url += "?apikey=test";
+    else if (mode === "opaque cached") next.url = "https://media.invalid/opaque-2";
+    else next.url = next.url.replace("/media/", "/" + path + "/");
+    const f = fixture(id => [addon("a", id.endsWith(":1") ? first : next)]);
+    t.after(() => closeDetail());
+    await watchEpisode(newHost(), 1);
+    const start = episodeFrame(f);
+    start.onPrepareNextEpisode(); await flush();
+    assert.equal(await start.onPreloadNextEpisode(), null);
+    assert.equal(f.calls("tt7:1:2"), 1);
+    assert.equal(f.played.length, 1);
+    start.onNextEpisode("eof"); await flush();
+    assert.equal(f.played[1]?.url, next.url);
+    assert.equal(f.calls("tt7:1:2"), 1);
+  });
+}
+
+for (const mode of ["S01.E03", "S01EP03", "different series", "download", "split path", "1080p60", "local torrent"]) {
+  test("an English label cannot outrank a verified sibling with contradictory evidence (" + mode + ")", async t => {
+    const first = releaseMember(1), good = releaseMember(2, "V2."), bad = releaseMember(2, "English.");
+    let file = bad.behaviorHints.filename;
+    if (mode === "S01.E03" || mode === "S01EP03") file = file.replace("S01E02", mode);
+    if (mode === "different series") file = file.replace("Harbour", "Other.Show");
+    if (mode === "download") bad.name = "[RD download] 4K";
+    if (mode === "1080p60") { file = file.replace("2160p", "1080p60"); bad.name = "[RD+]"; }
+    bad.url = bad.url.replace(bad.behaviorHints.filename, file);
+    bad.behaviorHints.filename = file;
+    if (mode === "split path") bad.url = "https://media.invalid/x/S01/E03.mkv";
+    if (mode === "local torrent") bad.url = "http://127.0.0.1:11470/" + "c".repeat(40) + "/0";
+    const f = fixture(id => [addon("a", ...(id.endsWith(":1") ? [first] : [bad, good]))]);
+    t.after(() => closeDetail());
+    await watchEpisode(newHost(), 1);
+    const start = episodeFrame(f);
+    start.onPrepareNextEpisode(); await flush();
+    start.onNextEpisode(); await flush();
+    assert.equal(f.played[1]?.url, good.url);
+    assert.deepEqual(f.played[1].options.fallbacks, [good.url]);
+  });
+}
+
+for (const mode of ["2160p.iT.WEB-DL", "2160p.WEB-DL.SUBFRENCH", "2160p.WEB-DL.German.Subbed",
+  "2160p.BluRay.with.French.Commentary", "text only", "extension omitted", "alternate spelling"]) {
+  test("Technical tags and alternate spellings keep the correct file with My audio enabled (" + mode + ")", async t => {
+    globalThis.detailSettings = { preferredAudioOnly: true };
+    t.after(() => { globalThis.detailSettings = {}; closeDetail(); });
+    const from = releaseMember(1), next = releaseMember(2);
+    if (mode.startsWith("2160p.")) {
+      for (const row of [from, next]) {
+        row.behaviorHints.filename = row.behaviorHints.filename.replace("2160p.WEB-DL", mode);
+        row.url = row.url.replace("2160p.WEB-DL", mode);
+      }
+    } else if (mode === "text only") {
+      next.description = next.behaviorHints.filename;
+      delete next.behaviorHints.filename;
+      next.url = "https://media.invalid/d/abc2.mkv";
+    } else if (mode === "extension omitted") next.behaviorHints.filename = next.behaviorHints.filename.slice(0, -4);
+    else next.behaviorHints.filename = "Harbour S01E02 (2160p WEB-DL x264 Crew).mp4";
+    const f = fixture(id => [addon("a", id.endsWith(":1") ? from : next)]);
+    await watchEpisode(newHost(), 1);
+    const start = episodeFrame(f);
+    start.onNextEpisode("eof"); await flush();
+    assert.equal(f.played[1]?.url, next.url);
+    assert.equal(f.played[1]?.options.continuity.language, "en");
+  });
+}
+
+for (const mode of ["edge folders", "LAN name", "configured opaque", "encoded filename", "renewed token"]) {
+  test("changing the delivery spelling preserves the watched file without an early action (" + mode + ")", async t => {
+    const file = n => {
+      const row = releaseMember(n);
+      const name = row.behaviorHints.filename;
+      if (mode === "edge folders") row.url = "https://edge.invalid:9917/file-" + n + "/chunk/" + name;
+      if (mode === "LAN name") row.url = "http://screen-room.local:8099/content/" + n + "/" + name;
+      if (mode === "configured opaque") row.url = "https://provider.invalid/config/v2/pick/media-" + n + "?access_key=a" + n;
+      if (mode === "encoded filename") row.url = "https://edge.invalid/" + encodeURIComponent(name.replaceAll(".", " ").replace(" mp4", ".mp4"));
+      if (mode === "renewed token") row.url += "?token=abc" + n;
+      return row;
+    };
+    const next = file(2);
+    const rows = mode === "renewed token" ? [next, { ...next, url: next.url.replace("abc", "renewed"), title: "3.15 GB" }] : [next];
+    const f = fixture(id => [addon("a", ...(id.endsWith(":1") ? [file(1)] : rows))]);
+    t.after(() => closeDetail());
+    await watchEpisode(newHost(), 1);
+    const start = episodeFrame(f);
+    start.onPrepareNextEpisode(); await flush();
+    const offer = await start.onPreloadNextEpisode();
+    if (mode === "LAN name" || mode === "configured opaque") assert.equal(offer, null);
+    start.onNextEpisode(); await flush();
+    assert.equal(f.played[1]?.url, next.url);
+    assert.deepEqual(f.played[1].options.fallbacks, [next.url]);
+    assert.deepEqual(f.refreshes, []);
+  });
+}

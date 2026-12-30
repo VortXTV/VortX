@@ -16,7 +16,8 @@ interface Actions {
   hold(keepWarm?: boolean): void;
   restore(): void;
   advance(choose: boolean): void;
-  retry?(): void;
+  retry?(): boolean;
+  sourcesOnly?: boolean;
   desktop?: boolean;
 }
 
@@ -66,7 +67,7 @@ export function mountUpNext(host: HTMLElement, model: UpNext, actions: Actions) 
     const clock = !disposed && !dismissed && root.isConnected && actions.clock(confirm);
     if (!clock || !Number.isFinite(clock.position) || !Number.isFinite(clock.duration) || clock.duration <= 0 ||
         clock.position <= 0 || clock.position > clock.duration + 0.25 ||
-        (!clock.credits && !nearCredits(clock.position, clock.duration))) return clear();
+        (!clock.ended && !clock.credits && !nearCredits(clock.position, clock.duration))) return clear();
     const early = clock.ended && clock.position + 0.25 < clock.duration;
     const card = model.read();
     if (!card || (clock.ended && !early && card.autoplay && !held)) return clear();
@@ -85,7 +86,8 @@ export function mountUpNext(host: HTMLElement, model: UpNext, actions: Actions) 
       else art.removeAttribute("src");
     }
     retry = !!early && !!actions.retry;
-    setText(stay, retry ? "Retry this episode" : clock.ended ? "Dismiss" : "Watch credits");
+    const retryLabel = actions.sourcesOnly ? "Sources" : "Retry this episode";
+    setText(stay, retry ? retryLabel : clock.ended ? "Dismiss" : "Watch credits");
     if (retry) stay.removeAttribute("aria-keyshortcuts");
     else if (!stay.hasAttribute("aria-keyshortcuts")) stay.setAttribute("aria-keyshortcuts", "Escape");
     setText(source, early ? "Next sources" : "Choose source");
@@ -117,7 +119,10 @@ export function mountUpNext(host: HTMLElement, model: UpNext, actions: Actions) 
     if (root.hidden || !refresh(true)) return false;
     if (button === stay) {
       if (!retry) return false;
-      actions.retry?.();
+      if (actions.retry?.()) {
+        dismissed = true;
+        clear();
+      }
       return true;
     }
     dismissed = true;

@@ -1045,7 +1045,15 @@ export function linkAvailability(stream: Stream): "Web link" | "Instant per add-
   return stream.infoHash ? null : "Web link";
 }
 
-const UNSUPPORTED_LANGUAGE = boundedPattern("tamil|telugu|malayalam|kannada|marathi|punjabi|bengali|urdu|gujarati|dutch|polish|turkish|thai|vietnamese|indonesian|swedish|danish|finnish|norwegian");
+// These names are outside the display filter's language table. Keep them
+// usable for a matching viewer without treating them as absent for others.
+const episodeLanguages: Readonly<Record<string, string>> = {
+  tamil: "ta", telugu: "te", malayalam: "ml", kannada: "kn", marathi: "mr", punjabi: "pa", bengali: "bn",
+  urdu: "ur", gujarati: "gu", dutch: "nl", polish: "pl", turkish: "tr", thai: "th", vietnamese: "vi",
+  indonesian: "id", swedish: "sv", danish: "da", finnish: "fi", norwegian: "no",
+};
+
+const UNSUPPORTED_LANGUAGE = boundedPattern(Object.keys(episodeLanguages).join("|"));
 const EPISODE_LABEL = /s[ ._-]*\d+[ ._-]*e[ ._-]*\d+|(?:^|[^a-z0-9])(?:\d{1,3}x\d{1,4}|(?:e|ep|episode|season)[ ._-]*\d+)/i;
 const AUDIO_FORMAT = /^(?:(?:aac|e?ac-?3|dts(?:-hd(?: ma)?)?|truehd|flac|ddp?)\s*)?(?:[1-9]\.[01](?:\.[246])?)?(?:\s+\d{1,4}\s*kbps)?$/;
 
@@ -1075,7 +1083,7 @@ function episodeAudio(stream: Stream): { language: string; standalone: boolean }
 // Independently of the audio marker, reject a different episode in the listing
 // or URL. A separately verified pack is handled by exactAudioMember instead.
 function conflictingEpisode(text: string, episode: Video): boolean {
-  for (const claim of text.matchAll(/(?:s[ ._-]*(\d+)[ ._-]*e[ ._-]*|(?<![a-z0-9])(\d{1,3})x|(?<![a-z0-9])(?:e|ep|episode)[ ._-]*)(\d+)/gi)) {
+  for (const claim of text.matchAll(/(?:s[ ._-]*(\d+)[ ._-]*e(?:p(?:isode)?)?[ ._-]*|(?<![a-z0-9])(\d{1,3})x|(?<![a-z0-9])(?:e|ep|episode)[ ._-]*)(\d+)/gi)) {
     const season = claim[1] ?? claim[2];
     if ((season && +season !== episode.season) || +claim[3] !== episode.episode ||
         /^(?:e\d|[ ._]*(?:[-+&]|to)[ ._]*(?:e|\d))/i.test(text.slice(claim.index! + claim[0].length))) return true;
@@ -1240,6 +1248,43 @@ export function englishDirectEvidence(stream: Stream, episode: Video, path: stri
   return facts.language ? "declared" : "absent";
 }
 
+// A store abbreviation, subtitle or optional commentary is not a declaration
+// of the main audio. Use the same evidence for My audio and episode handoffs.
+function withoutSecondaryLanguages(text: string): string {
+  return text.replace(/(?<![a-z0-9])it(?=[ ._-]+web[ ._-]*(?:dl|rip))/g, "")
+    .replace(/(?<![a-z0-9])(?:sub(?:s|titles?)?|captions?)\s*[:=][^\r\n]*/g, "")
+    .replace(/(?<![a-z0-9])(?:sub(?:bed)?[ ._-]*[a-z]{2,12}|[a-z]{2,12}[ ._-]+(?:subbed|subs?|subtitles?|commentary))(?![a-z0-9])/g, "");
+}
+
+// This release has already played. Read only technical tags and explicit audio fields:
+// an episode title, subtitle language or unreadable rendition is not an audio veto.
+export function episodeMemberFacts(stream: Stream, episode: Video, path: string) {
+  const tier = instantTier(stream, qualityText(stream));
+  if (!tier || !linkAvailability(stream)) return null;
+  const text = reportedText(stream, "\n") + "\n" + path.toLowerCase();
+  if (conflictingEpisode(text, episode)) return null;
+  for (const claim of text.matchAll(/(?<![a-z0-9])(?:season|s)[ ._-]*(\d+)(?![a-z0-9])/g)) {
+    if (+claim[1] !== episode.season) return null;
+  }
+  const tags = text.split(/[\r\n/]/).map(line => {
+    const audio = withoutSecondaryLanguages(line);
+    // A show name can itself include a year or a language.
+    const numbered = /(?:s[ ._-]*\d+[ ._-]*e(?:p(?:isode)?)?[ ._-]*\d+|\d{1,3}x\d+| - \d+)(?![a-z0-9])/i.exec(audio);
+    return technicalTags(numbered ? audio.slice(numbered.index + numbered[0].length) : audio);
+  }).join("\n");
+  if (bounded(tags, "samples?|trailers?|preview|extras?|bonus|pack|commentary")) return null;
+  const languages = new Set(audioLanguageCodes(tags));
+  if (bounded(tags, "vff|vfi|vfq|vf2")) languages.add("fr");
+  for (const [token] of tags.matchAll(/(?<![a-z0-9])[a-z]{2,12}(?![a-z0-9])/g)) {
+    if (Object.prototype.hasOwnProperty.call(episodeLanguages, token)) languages.add(episodeLanguages[token]);
+    else if (Object.prototype.hasOwnProperty.call(AUDIO_ISO_CODES, token)) languages.add(AUDIO_ISO_CODES[token]);
+    else if (LANGUAGE_TOKENS.some(([code]) => code === token)) languages.add(token);
+  }
+  const mixed = isMultiLanguage(tags) || languages.size > 1;
+  const service = DEBRID_TAG_RE.exec(text)?.[1];
+  return { tier, languages, mixed, service };
+}
+
 function continuityEvidence(stream: Stream, episode: Video | null | undefined, allowAbsent: boolean,
   use: "played" | "incoming", audioText?: (text: string) => string) {
   if (hasArchive(stream)) return null;
@@ -1275,7 +1320,9 @@ function continuityEvidence(stream: Stream, episode: Video | null | undefined, a
       if (!languages.length) languages.push(track.language);
     } else if (conflictingEpisode(text, episode) || conflictingEpisode(path, episode)) return null;
   }
-  if (allowAbsent && !languages.length) return { language: "", tier };
+  if (allowAbsent && !languages.length) {
+    return { language: "", tier };
+  }
   if (languages.length !== 1) return null;
   for (const [token] of tags.matchAll(/(?<![a-z0-9])[a-z]{3}(?![a-z0-9])/g)) {
     const code = AUDIO_ISO_CODES[token];
@@ -1478,7 +1525,7 @@ function isMultiLanguage(t: string): boolean {
 function singleForeignAudio(s: Stream, t: string, viewerLang: string): boolean {
   const viewer = ANY_LANGUAGE_MATCHERS.find(([code]) => code === viewerLang);
   if (!viewer || claimed(viewer[1], t) || isMultiLanguage(t)) return false;
-  const tags = streamTechnicalTags(s);
+  const tags = streamTechnicalTags(s, withoutSecondaryLanguages);
   return AUDIO_LANGUAGE_MATCHERS.some(([code, matchers]) => code !== viewerLang && claimed(matchers, tags));
 }
 

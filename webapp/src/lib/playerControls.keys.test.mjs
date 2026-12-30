@@ -489,6 +489,37 @@ test("gamepad shoulders prefer chapters, use the real next episode and refuse li
   } finally { live.dispose(); }
 });
 
+test("Previous uses the drawer's current target only when the chapter action reaches an episode boundary", () => {
+  const episode = { id: "show:2:1", season: 2, episode: 1 };
+  const previous = { id: "show:1:8", season: 1, episode: 8 };
+  let valid = true, target = previous;
+  const plays = [];
+  const browse = {
+    item: { type: "series", id: "show", name: "Show" }, episode, current: () => valid,
+    episodes: () => [previous, episode], previous: () => target, play: picked => plays.push(picked),
+  };
+  const ui = mount({ context: { browse } });
+  try {
+    ui.video.textTracks = [{ kind: "chapters", mode: "hidden", cues: [{ startTime: 0 }, { startTime: 120 }] }];
+    assert.equal(padPress(ui, "previous"), true);
+    assert.equal(ui.video.currentTime, 120);
+    assert.deepEqual(plays, []);
+    ui.video.currentTime = 1;
+    assert.equal(padPress(ui, "previous"), true);
+    assert.deepEqual(plays, [previous]);
+    ui.video.textTracks = [{ kind: "chapters", mode: "disabled", cues: [] }];
+    assert.equal(padPress(ui, "previous"), false);
+    ui.video.textTracks = [];
+    assert.equal(padPress(ui, "previous"), true);
+    target = undefined;
+    assert.equal(padPress(ui, "previous"), false);
+    target = previous;
+    valid = false;
+    assert.equal(padPress(ui, "previous"), false);
+    assert.deepEqual(plays, [previous, previous]);
+  } finally { ui.dispose(); }
+});
+
 test("a focused volume range still allows controller navigation, while a text editor owns the input", () => {
   const ui = mount();
   try {
