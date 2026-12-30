@@ -247,6 +247,22 @@ import Foundation
             row("2160p.WEB-DL", release: "watched", extra: ["url": path + query])
         }
         let fresh = opaque("?token=1")
+        // A season-pack size cannot veto an episode when the original
+        // size was never supplied or when the old episode was a long pilot.
+        for (size, own, other, keep) in [(nil as Int64?, Int64(4_000_000_000), Int64(20_000_000_000), true),
+                                          (9_000_000_000, 2_500_000_000, 11_000_000_000, true),
+                                          (9_000_000_000, 4_000_000_000, 60_000_000_000, true),
+                                          (9_000_000_000, 1_000_000_000, 8_000_000_000, false)] {
+            let previous = row("2160p.WEB-DL.English", release: "watched", episode: 1, size: size)
+            let ours = row("2160p.WEB-DL.English", release: "watched", size: own)
+            let larger = row("2160p.WEB-DL.English.Atmos", release: "watched", size: other)
+            for order in [[ours, larger], [larger, ours]] {
+                let input = receipt(order, from: previous)
+                let result = owner.automaticGroups(input.groups ?? [], choice: choice, season: 1, episode: 2,
+                    directOnly: false, cold: input, watching: previous, checkingAudioFor: meta.name).flatMap(\.streams)
+                check(result.contains(ours) == keep && result.contains(larger), "compare like editions only \(own) \(other)")
+            }
+        }
         // The last episode was only available dubbed. Its group must not
         // overrule the language the viewer heard before that fallback.
         for prefix in ["media", "api/v1/proxy", "api/v1/debrid/playback"] {

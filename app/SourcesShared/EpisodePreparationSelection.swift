@@ -877,14 +877,37 @@ struct WatchedRelease: Sendable {
     }
 
     // An add-on can use one group for every upload of a given quality.
+    // A long pilot or the reported size of an entire pack can dwarf
+    // a full episode. Compare only like formats and known byte counts.
+    private func fullEpisodes(_ rows: [CoreStream], watching current: CoreStream?) -> [CoreStream] {
+        guard rows.count > 1, let watched = current?.behaviorHints?.videoSize, watched > 0,
+              rows.contains(where: { row in
+                  let size = row.behaviorHints?.videoSize ?? 0
+                  return size > 0 && size <= watched / 4
+              }) else { return rows }
+        struct Format: Hashable {
+            let height: Int
+            let grade: StreamRanking.SourceGrade
+        }
+        var largest: [Format: Int64] = [:]
+        let formats = rows.map { row -> Format? in
+            let file = StreamRanking.episodeFile(row)
+            guard let height = file.height, let grade = file.grade else { return nil }
+            let format = Format(height: height, grade: grade)
+            largest[format] = max(largest[format] ?? 0, row.behaviorHints?.videoSize ?? 0)
+            return format
+        }
+        return zip(rows, formats).compactMap { row, format in
+            guard let format, let limit = largest[format] else { return row }
+            return StreamRanking.isExtra(row, largest: limit, watched: watched, episodeTitle: episodeTitle) ? nil : row
+        }
+    }
+
     // Rank only already eligible files. For unparsed credits, an identical
     // technical suffix is a preference, never evidence for opening a file.
     private func preferredEdition(_ rows: [CoreStream], watching current: CoreStream?) -> [CoreStream] {
         guard rows.count > 1 else { return rows }
-        let largest = rows.compactMap { $0.behaviorHints?.videoSize }.max() ?? 0
-        let watched = current?.behaviorHints?.videoSize ?? 0
-        let features = rows.filter { !StreamRanking.isExtra($0, largest: largest, watched: watched, episodeTitle: episodeTitle) }
-        guard !features.isEmpty else { return rows }
+        let features = fullEpisodes(rows, watching: current)
         if let teamKey {
             let same = features.filter { StreamRanking.episodeFile($0).teamKey == teamKey }
             if !same.isEmpty { return current.map { StreamRanking.sameSeriesSpelling(same, watching: $0) } ?? same }
@@ -1065,10 +1088,10 @@ struct WatchedRelease: Sendable {
     }
 
     fileprivate func preferredFiles(_ rows: [CoreStream], watching: CoreStream) -> [CoreStream] {
-        var copies = rows
+        var copies = fullEpisodes(rows, watching: watching)
         if teamKey == nil, let previous = Self.memberLeaf(watching) {
             let ending = Self.ending(previous)
-            let matching = rows.filter { Self.memberLeaf($0).map(Self.ending) == ending }
+            let matching = copies.filter { Self.memberLeaf($0).map(Self.ending) == ending }
             if !matching.isEmpty { copies = matching }
         }
         guard copies.count > 1, let heard = confirmedLanguage else { return copies }
