@@ -413,13 +413,14 @@ extension EpisodeAudioSelectionTests {
         let anonymousPrevious = anonymous(1, description: "2160p WEB-DL English")
         let meta = PlaybackMeta(libraryId: "series", videoId: "next", type: "series", name: "Example",
             poster: nil, season: 1, episode: 2)
-        func live(_ next: CoreStream, deadline: TimeInterval = .infinity, armed: Bool = true) -> EpisodeSourceReceipt {
+        func live(_ next: CoreStream, deadline: TimeInterval = .infinity, armed: Bool = true,
+                  watching: CoreStream = anonymousPrevious, siblings: [CoreStream] = []) -> EpisodeSourceReceipt {
             let receipt = EpisodeSourceReceipt(videoID: meta.videoId, owner: owner)
             if armed {
                 receipt.directNext = .init(seriesID: meta.libraryId, title: meta.name, season: 1, episode: 2,
-                    current: anonymousPrevious, excluded: [anonymousPrevious.playableURL!], audio: "en")
+                    current: watching, excluded: [watching.playableURL!], audio: "en")
             }
-            receipt.acceptWatched(.init(id: base, addon: addon, streams: [next]), seriesID: meta.libraryId,
+            receipt.acceptWatched(.init(id: base, addon: addon, streams: [next] + siblings), seriesID: meta.libraryId,
                 provider: .init(source: .init(base: base, name: addon), videoID: meta.videoId, streamID: meta.videoId,
                                 metadataID: nil, matchesWatchedInstallation: true), deadline: deadline)
             return receipt
@@ -445,6 +446,85 @@ extension EpisodeAudioSelectionTests {
                     anonymous(2, description: "720p WEB-DL"), anonymous(2, description: "English", service: "[AD+]")] {
             let receipt = live(bad)
             check(picked(receipt).isEmpty && !opens(bad, receipt), "an opaque link never defeats a positive contradiction")
+        }
+        let nearest = row(2, path: "one", size: 3_010_000_000)
+        let farther = row(2, path: "two", size: 3_100_000_000)
+        for preparing in [false, true] {
+            for uploads in [[nearest, farther], [farther, nearest]] {
+                check(select(uploads, watching: previous, prepared: preparing) == [nearest],
+                      "for two verified uploads prefer the size nearest the watched file")
+            }
+            check(select([nearest, row(2, path: "one", size: 3_100_000_000)], watching: previous,
+                         prepared: preparing).isEmpty, "conflicting sizes on one file path are ambiguous")
+        }
+        let previousHTTP = row(1, server: "http://a.example.org")
+        let otherHTTP = row(2, server: "http://b.example.org")
+        let longID = row(2, path: "movie/lookup", leaf: "19403859")
+        func onePlay(_ next: CoreStream, watching: CoreStream = previous) -> Bool {
+            let receipt = live(next, watching: watching)
+            return picked(receipt) == [next] && select([next], watching: watching, prepared: true).isEmpty &&
+                !opens(next, receipt, prepared: true) && opens(next, receipt) && !opens(next, receipt) &&
+                !opens(next, live(next, deadline: 0, watching: watching)) &&
+                !proof.admitsPrepared(next, url: next.playableURL!, base: base)
+        }
+        for next in [row(2, query: "?download"), row(2, label: ".English", query: "?name=&key=abc"),
+                     row(2, query: "?inline&part=2"), row(2, query: "?filename=&part=2"),
+                     longID, row(2, path: "item", leaf: "10000")] {
+            check(onePlay(next), "an ordinary empty option or long storage ID stays live-only")
+        }
+        for bad in [row(2, query: "?token"), row(2, query: "?exp="), row(2, query: "?expires=&download"),
+                    row(2, query: "?url="), row(2, query: "?target"), row(2, query: "?action=delete&inline"),
+                    row(2, query: "?action"), row(2, query: "?sig=&name="), row(2, query: "?name=&name=another"),
+                    row(2, path: "play", leaf: "0023"), row(2, path: "item", leaf: "9999"), otherHTTP] {
+            let receipt = live(bad, watching: previous)
+            check(picked(receipt).isEmpty && !opens(bad, receipt), "a control field, downgrade or conflicting coordinate stays closed")
+        }
+        check(onePlay(otherHTTP, watching: previousHTTP), "an already HTTP public transfer may rotate public delivery hosts")
+        for bad in [row(2, server: "http://127.0.0.1:8080"), row(2, server: lan), row(2, server: folder)] {
+            check(picked(live(bad, watching: previousHTTP)).isEmpty, "HTTP origin changes cannot reach a private network")
+        }
+        func unknown(_ leaf: String, digest: String? = nil) -> CoreStream {
+            var hints: [String: Any] = ["bingeGroup": "watched", "videoSize": 3_000_000_000]
+            hints["videoHash"] = digest
+            return row(2, path: "play", leaf: leaf, extra: ["behaviorHints": hints])
+        }
+        let linkA = unknown("opaqueA"), linkB = unknown("opaqueB")
+        check(picked(live(linkA, siblings: [linkB])).isEmpty, "two unknown handles alone do not identify a file")
+        let copyA = unknown("opaqueA", digest: "0123456789abcdef"), copyB = unknown("opaqueB", digest: "0123456789abcdef")
+        let mirrors = live(copyA, siblings: [copyB])
+        check(picked(mirrors) == [copyA] && !opens(copyB, mirrors) && opens(copyA, mirrors) && !opens(copyA, mirrors),
+              "two unlabelled deliveries with one matching content identity have one live representative")
+        check(picked(live(copyA, siblings: [unknown("opaqueB", digest: "1123456789abcdef")])).isEmpty &&
+              picked(live(copyA, siblings: [linkB])).isEmpty, "missing or contradictory content identity remains ambiguous")
+        func proxy(_ episode: Int, host: String = "https://relay.example.org", profile: String = "home",
+                   nested: String? = nil, additional: String = "") -> CoreStream {
+            var components = URLComponents()
+            components.queryItems = [.init(name: "d", value: nested ?? row(episode).url!),
+                                     .init(name: "profile", value: profile)]
+            return row(episode, server: host, path: "proxy", leaf: "stream",
+                       query: "?" + components.percentEncodedQuery! + additional)
+        }
+        let mountedProxy = proxy(1), nextProxy = proxy(2)
+        check(onePlay(nextProxy, watching: mountedProxy), "only a previously used proxy may deliver the verified public file once")
+        let declined = EpisodeSourceReceipt.DirectNext(seriesID: "series", title: "Example", season: 1, episode: 2,
+            current: mountedProxy, excluded: [mountedProxy.playableURL!, nextProxy.playableURL!], audio: "en")
+        check(!declined.permitsRetry(row(2)) &&
+              !declined.permitsRetry(proxy(2, nested: row(2, query: "?exp=4102444800").url)),
+              "a new wrapper or rotated signature cannot revive a refused file")
+        check(!opens(nextProxy, live(nextProxy, watching: previous)) &&
+              !opens(nextProxy, live(nextProxy, watching: proxy(1, profile: "other"))),
+              "a new proxy or a changed configuration has no authority")
+        for bad in [proxy(2, nested: row(1).url), proxy(2, nested: row(3).url),
+                    proxy(2, nested: row(2, series: "Other").url), proxy(2, nested: row(2, height: 720).url),
+                    proxy(2, nested: row(2, server: "https://192.168.1.5").url),
+                    proxy(2, nested: row(2, server: "https://127.0.0.1").url),
+                    proxy(2, nested: row(2, server: "http://public.example.org").url),
+                    proxy(2, nested: row(2, query: "?exp=1").url), proxy(2, nested: row(2, query: "?target=other").url),
+                    proxy(2, nested: row(2, path: "redirect").url), proxy(2, nested: nextProxy.url),
+                    proxy(2, additional: "&go=https%3A%2F%2Fother.example.org"),
+                    proxy(2, host: "https://other.example.org"), proxy(2, host: "https://192.168.1.5")] {
+            let request = live(bad, watching: mountedProxy)
+            check(picked(request).isEmpty && !opens(bad, request), "a proxy cannot conceal a contradictory or indirect destination")
         }
         let labelledRedirect = row(2, label: ".English", query: "?continue=https%3A%2F%2Fother.example.org")
         for prepared in [false, true] {
