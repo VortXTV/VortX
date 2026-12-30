@@ -20,10 +20,18 @@ import Foundation
                         meta: PlaybackMeta?, ref: DebridPlaybackRef?, providers: DebridProviderSnapshot?,
                         receipt: EpisodeSourceReceipt?) -> Bool {
         guard isCurrent,
-              let row, let url, let meta, row.behaviorHints?.bingeGroup == release.release,
+              let row, let url, let meta,
               let base = installed.first(where: {
                   PlaybackInstallation.token(for: $0.base, profile: release.profile) == release.installation
               })?.base else { return false }
+        // Some add-ons assign each episode a different group. Only the file
+        // already issued for this installation can carry the outgoing choice.
+        if row.behaviorHints?.bingeGroup != release.release {
+            guard ref == nil, let receipt, let target = receipt.directNext,
+                  target.current.behaviorHints?.bingeGroup == release.release,
+                  target.issuedInstallation == release.installation else { return false }
+            return receipt.confirmsIssuedResolution(row, url: url, meta: meta)
+        }
         if let ref {
             guard let hash = EpisodeCacheWitness.hash(for: row, url: url, ref: ref, providers: providers)
             else { return false }

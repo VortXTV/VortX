@@ -43,6 +43,11 @@ src=app/SourcesShared
     sed -n '/^    func expectDirectNext(/,/^}$/p' "$src/EpisodePreparationSelection.swift"
     echo 'extension EpisodeSourceOwner {'
     sed -n '/^    func watchedRelease(_ choice:/,$p' "$src/EpisodePreparationSelection.swift"
+    # Unlabelled decoder tracks must be admitted by the issued row, without a mock cache hit.
+    echo 'struct DebridPlaybackRef {}'
+    echo 'struct DebridProviderSnapshot {}'
+    echo 'enum EpisodeCacheWitness { static func hash(for row: CoreStream, url: URL, ref: DebridPlaybackRef?, providers: DebridProviderSnapshot?) -> String? { nil } }'
+    sed -n '/^@MainActor extension EpisodeSourceOwner {/,/^}$/p' "$src/EpisodeAudioPlayback.swift"
 } >"$out/Selection.swift"
 nice -n 15 xcrun swiftc -swift-version 6 -strict-concurrency=complete -warnings-as-errors -parse-as-library \
     -j 1 -num-threads 1 -whole-module-optimization -module-cache-path "$root/episode-audio-cache" \

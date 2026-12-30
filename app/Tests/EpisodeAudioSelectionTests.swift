@@ -666,8 +666,23 @@ extension EpisodeAudioSelectionTests {
                     ticket.admitsMemberForPlayback(next, url: next.playableURL!, base: base, meta: meta,
                                                    choice: snapshot, resolved: false, prepared: false)
                 }
+                guard let proof = ticket.owner.watchedRelease(snapshot, watching: current) else { return false }
+                func confirms(_ row: CoreStream, at url: URL) -> Bool {
+                    ticket.owner.confirmsMember(proof, row: row, url: url, meta: meta, ref: nil,
+                                                providers: nil, receipt: ticket)
+                }
+                check(!confirms(next, at: next.playableURL!), "a choice alone cannot admit an unlabelled track")
                 let opened = issue()
                 if opened {
+                    check(confirms(next, at: next.playableURL!),
+                          "the exact issued file can play even when its audio track has no language")
+                    check(!confirms(next, at: current.playableURL!)
+                          && !confirms(row(3, release: following), at: next.playableURL!),
+                          "no other file, episode or address can use the same receipt")
+                    let installation = ticket.directNext?.issuedInstallation
+                    ticket.directNext?.issuedInstallation = "another"
+                    check(!confirms(next, at: next.playableURL!), "a different installation cannot grant a decoder track")
+                    ticket.directNext?.issuedInstallation = installation
                     check(!issue() && ticket.confirmsIssuedResolution(next, url: next.playableURL!, meta: meta),
                           "one verified per-file member authorizes only the issued address")
                 }

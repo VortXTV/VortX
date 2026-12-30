@@ -1521,6 +1521,7 @@ extension EpisodeSourceReceipt {
                 guard TrackPreferences.$audioLanguagesOverride.withValue([language], operation: passesFilters) else { return false }
             } else if !passesFilters() { return false }
             directNext?.issuedResolutionURL = url
+            directNext?.issuedInstallation = proof.installation
             directNext?.issuedFreshResolution = row
             return true
         }
@@ -1531,6 +1532,7 @@ extension EpisodeSourceReceipt {
                 guard !prepared, !resolved, admitsDirectNext(row, url: url, base: base, meta: meta, choice: choice)
                 else { return false }
                 if proof.usesPerFileGroups {
+                    directNext?.issuedInstallation = proof.installation
                     directNext?.issuedFreshResolution = row
                     directNext?.issuedResolutionURL = url
                 }
@@ -1589,6 +1591,7 @@ extension EpisodeSourceReceipt {
               StreamRanking.passesUserFilters(row) else { return false }
         if let pin = SourcePinStore.shared.effectivePin(.init(metaId: target.seriesID, isSeries: true)),
            !SourcePinStore.matches(row, addon: proof.addon, groupID: base, pin: pin) { return false }
+        directNext?.issuedInstallation = proof.installation
         directNext?.issuedFreshResolution = row
         return true
     }
