@@ -96,6 +96,12 @@ enum YouTubeDirectResolver {
     }
     precondition(!opening.movedOn(to: 0.1, drawables: 0) && opening.movedOn(to: 0.2, drawables: 1))
     precondition(hidden.movedOn(to: 0.1, drawables: nil))
+    // The same when the window is covered later. Once it is visible, the stall check looks at the picture again.
+    let covered = TrailerReplacement()
+    covered.answer(after: clip, slowAt: .init(seconds: 40, drawables: 900), find: { _ in nil }) { _ in
+        preconditionFailure("a clip was given up because its window was covered")
+    }
+    precondition(!covered.movedOn(to: 44, drawables: 900) && covered.movedOn(to: 44, drawables: nil))
     // It fails for good while the search runs. Nothing keeps it any more, and the next question starts clean.
     let lost = TrailerReplacement(), end = Log()
     lost.lose()

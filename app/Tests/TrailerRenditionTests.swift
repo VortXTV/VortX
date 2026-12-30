@@ -385,6 +385,9 @@ extension YouTubeDirectResolver {
         let chosen = await started("chosen", ["fr"])
         precondition(!chosen.isManifest && chosen.alternate != nil && chosen.needsTailCheck)
         precondition(alternateRendition(for: chosen.videoURL) == nil && lastResort(for: chosen.videoURL) == chosen.alternate)
+        // Once that master has failed too, it is not offered again.
+        if let master = chosen.alternate { playbackFailed(video: master, audio: nil) }
+        precondition(lastResort(for: chosen.videoURL) == nil, "a master that failed came back")
         swap = await replacement(for: chosen.videoURL)
         precondition(swap?.audioURL?.absoluteString.contains("id=IOS2") == true && swap?.audioURL?.absoluteString.contains("xtags=fr") == true)
 

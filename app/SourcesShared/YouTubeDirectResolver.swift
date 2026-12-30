@@ -173,7 +173,8 @@ enum YouTubeDirectResolver {
         func lookup(_ url: URL) -> (ua: String, alternate: URL?)? {
             lock.lock(); defer { lock.unlock() }
             guard let e = entries[url.absoluteString], Date().timeIntervalSince(e.stored) < ttl else { return nil }
-            return (e.ua, e.alternate)
+            // An alternative the player already gave up on is no alternative.
+            return (e.ua, e.alternate.flatMap { entries[$0.absoluteString]?.failed == true ? nil : $0 })
         }
     }
 
