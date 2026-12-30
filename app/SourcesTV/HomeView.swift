@@ -2038,17 +2038,7 @@ struct CoreContinueWatchingRow: View {
         if let direct = streams.first(where: { $0.url == entry.url || $0.url == url.absoluteString }) {
             return direct
         }
-        var json: [String: Any] = ["name": entry.title]
-        if forceDirect || entry.torrent != true {
-            json["url"] = url.absoluteString
-        } else if let hash = entry.infoHash, let fileIdx = entry.fileIdx, fileIdx >= 0 {
-            json["infoHash"] = hash
-            json["fileIdx"] = fileIdx
-        } else {
-            return nil
-        }
-        guard let data = try? JSONSerialization.data(withJSONObject: json) else { return nil }
-        return try? JSONDecoder().decode(CoreStream.self, from: data)
+        return entry.replayRow(url: forceDirect || entry.torrent != true ? url : nil)
     }
 
     private func bindResumeEngine(_ bridge: CoreBridge, source: CoreStream,

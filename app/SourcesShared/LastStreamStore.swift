@@ -166,6 +166,19 @@ enum LastStreamStore {
         /// replays only while that is unchanged.
         var hiddenAddons: String? = nil
 
+        /// What the add-on wrote about the file that played. Next Episode, the saved subtitle timing and the
+        /// subtitle search all compare this text, so a reopened file needs the same one.
+        struct SourceRow: Codable, Equatable {
+            var name: String?
+            var description: String?
+            var filename: String?
+            var bingeGroup: String?
+            var videoHash: String?
+            var videoSize: Int64?
+        }
+        /// In memory and in `SavedLinkVault` only. The readable record never holds an add-on's free text.
+        var sourceRow: SourceRow? = nil
+
         var releaseInstallation: String? { playedRelease?.installation.base64EncodedString() }
 
         var canRenew: Bool { debridService?.isEmpty == false && infoHash?.isEmpty == false }
@@ -210,6 +223,7 @@ enum LastStreamStore {
         value.url = ""
         value.headers = nil
         value.linkSavedAt = nil
+        value.sourceRow = nil
         value.approvedPublicFile = nil
         if input.headers?.isEmpty != false, input.debridService == nil, input.debridOrigin == nil,
            input.torrent != true, input.infoHash == nil, let url = URL(string: input.url) {
@@ -326,7 +340,7 @@ enum LastStreamStore {
         }
         guard request.isCurrent() else {
             currentRequests[profileID]?[slot] = nil
-            SavedLinkVault.save(nil, headers: nil, title: libraryId, video: video,
+            SavedLinkVault.save(nil, headers: nil, row: nil, title: libraryId, video: video,
                                 presentedAt: request.entry.savedAt, profile: profileID)
             return saved
         }
@@ -338,14 +352,16 @@ enum LastStreamStore {
         return request.entry
     }
 
-    /// The saved record with the address it played, when this device still holds it for that same play.
+    /// The saved record with the row and the address it played, when this device still holds them for that play.
     private static func reopened(_ saved: Entry, title: String, profileID: UUID, at now: Date) -> Entry {
-        guard saved.url.isEmpty, saved.debridService == nil, saved.torrent != true,
-              let link = SavedLinkVault.link(title: title, video: saved.videoId, presentedAt: saved.savedAt,
+        guard let link = SavedLinkVault.link(title: title, video: saved.videoId, presentedAt: saved.savedAt,
                                              profile: profileID, at: now) else { return saved }
         var entry = saved
-        entry.url = link.url
-        entry.headers = link.headers
+        entry.sourceRow = link.row
+        if !link.url.isEmpty, saved.url.isEmpty, saved.debridService == nil, saved.torrent != true {
+            entry.url = link.url
+            entry.headers = link.headers
+        }
         return entry
     }
 
@@ -419,7 +435,10 @@ enum LastStreamStore {
             let sameRenewal = entry.canRenew && entry.infoHash == prior.infoHash && entry.fileIdx == prior.fileIdx
                 && entry.debridService == prior.debridService && entry.debridOrigin == prior.debridOrigin
                 && entry.debridFileId != nil && entry.debridFileId == prior.debridFileId
-            if sameLink || sameRenewal { entry.playedRelease = previous }
+            if sameLink || sameRenewal {
+                entry.playedRelease = previous
+                entry.sourceRow = entry.sourceRow ?? prior.sourceRow
+            }
         }
         if let previous = dict[libraryId], previous.type == "series", previous.videoId != entry.videoId {
             var history = episodes(libraryId, profileID)
@@ -442,8 +461,8 @@ enum LastStreamStore {
         }
         cache[profileID] = dict
         persist(dict, profileID: profileID)
-        SavedLinkVault.save(lastingLink(entry), headers: entry.headers, title: libraryId, video: entry.videoId,
-                            presentedAt: entry.savedAt, profile: profileID)
+        SavedLinkVault.save(lastingLink(entry), headers: entry.headers, row: entry.sourceRow, title: libraryId,
+                            video: entry.videoId, presentedAt: entry.savedAt, profile: profileID)
     }
 
     static func forget(_ ids: [String], profileID: UUID?) {

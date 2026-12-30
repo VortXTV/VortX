@@ -14,8 +14,11 @@ enum SavedLinkVault {
         let video: String
         /// The play this address belongs to. A later play of the same episode retires it.
         let presentedAt: Date
+        /// Empty for a file that is reopened without its old address: a service link, a torrent, a public file.
         let url: String
         let headers: [String: String]?
+        /// What the add-on wrote about that file. Free text, so it is sealed with the address.
+        var row: LastStreamStore.Entry.SourceRow?
     }
 
     static let maximumAge: TimeInterval = 30 * 24 * 60 * 60
@@ -23,6 +26,8 @@ enum SavedLinkVault {
     static let maximumLinkBytes = 8 * 1024
     /// Apple TV gives an app little preference storage in total.
     static let maximumBytes = 64 * 1024
+    /// The newest plays keep their row whatever their addresses take up.
+    static let protectedRows = 10
 
     private static var opened: [UUID: [Link]] = [:]
 
@@ -37,19 +42,25 @@ enum SavedLinkVault {
         }
     }
 
-    /// Replaces what this episode had. A play without a lasting address only forgets the earlier one.
-    static func save(_ url: String?, headers: [String: String]?, title: String, video: String,
-                     presentedAt: Date, profile: UUID) {
+    /// Replaces what this episode had. A play with nothing that lasts only forgets the earlier one.
+    static func save(_ url: String?, headers: [String: String]?, row: LastStreamStore.Entry.SourceRow?,
+                     title: String, video: String, presentedAt: Date, profile: UUID) {
         guard let current = links(profile) else { return }
         var kept = current.filter { $0.title != title || $0.video != video }
-        if let url, let address = URL(string: url), address.user == nil, address.password == nil,
-           ReceiverURLPolicy.permitsExternalHandoff(address) {
-            let link = Link(title: title, video: video, presentedAt: presentedAt, url: url,
-                            headers: headers?.isEmpty == false ? headers : nil)
-            if let size = try? JSONEncoder().encode(link).count, size <= maximumLinkBytes { kept.append(link) }
+        if url.map(lasts) ?? (row != nil) {
+            var link = Link(title: title, video: video, presentedAt: presentedAt, url: url ?? "",
+                            headers: url != nil && headers?.isEmpty == false ? headers : nil, row: row)
+            func fits() -> Bool { (try? JSONEncoder().encode(link).count).map { $0 <= maximumLinkBytes } == true }
+            if !fits() { link.row = nil }
+            if fits(), !link.url.isEmpty || link.row != nil { kept.append(link) }
         }
         guard kept != current else { return }
         write(Array(kept.sorted { $0.presentedAt > $1.presentedAt }.prefix(maximumLinks)), profile: profile)
+    }
+
+    private static func lasts(_ url: String) -> Bool {
+        guard let address = URL(string: url), address.user == nil, address.password == nil else { return false }
+        return ReceiverURLPolicy.permitsExternalHandoff(address)
     }
 
     static func forget(titles: Set<String>, profile: UUID) {
@@ -106,7 +117,12 @@ enum SavedLinkVault {
     private static func write(_ links: [Link], profile: UUID) -> Bool {
         var links = links
         let encoder = JSONEncoder()
-        while let plain = try? encoder.encode(links), plain.count > maximumBytes { links.removeLast() }
+        while let plain = try? encoder.encode(links), plain.count > maximumBytes {
+            // An older title gives up its row before any title gives up its link.
+            if let spare = links.indices.dropFirst(protectedRows).last(where: {
+                links[$0].row != nil && !links[$0].url.isEmpty
+            }) { links[spare].row = nil } else { links.removeLast() }
+        }
         guard !links.isEmpty else {
             clear(profile)
             return true

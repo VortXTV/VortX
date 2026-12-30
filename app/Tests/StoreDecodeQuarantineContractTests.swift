@@ -526,6 +526,46 @@ func savedLinkContract() {
     expect(cold(after: 60)?.playedRelease == proven.playedRelease && cold(after: 60)?.url == signed,
            "A resumed link keeps its release proof after a relaunch")
 
+    // The add-on's own row comes back with the file, also when the link itself is renewed or mounted again.
+    let row = LastStreamStore.Entry.SourceRow(name: "Service 4K", description: "fixture row\nExample.S02E03.2160p-Team",
+        filename: "Example.S02E03.2160p-Team.mkv", bingeGroup: "release-a", videoHash: "8e245d9679d31e12", videoSize: 456)
+    func returns(_ what: String, link: String, _ change: (inout LastStreamStore.Entry) -> Void = { _ in }) {
+        var described = played
+        described.sourceRow = row
+        described.savedAt = began.addingTimeInterval(20)
+        change(&described)
+        record(described)
+        let saved = defaults().data(forKey: prefixes[0]).map { String(decoding: $0, as: UTF8.self) } ?? ""
+        expect(cold(after: 20)?.sourceRow == row && cold(after: 20)?.url == link && !saved.contains("Example.S02E03"), what)
+    }
+    returns("A saved link comes back with the row the add-on wrote", link: signed)
+    returns("A renewed service link comes back with its row", link: "") {
+        $0.debridService = "torbox"; $0.infoHash = hash; $0.linkSavedAt = began
+    }
+    returns("A torrent comes back with its row", link: "") { $0.torrent = true; $0.infoHash = hash; $0.fileIdx = 1 }
+    let open = "https://media.example.org/videos/example.mkv"
+    returns("A public file comes back with its row", link: open) {
+        $0.url = open; $0.headers = nil; $0.approvedPublicFile = true
+    }
+    var refused = played
+    refused.sourceRow = row
+    refused.savedAt = began.addingTimeInterval(30)
+    refused.url = "http://127.0.0.1:11470/fixture/1"
+    record(refused)
+    expect(cold(after: 30)?.sourceRow == nil && cold(after: 30)?.url == "", "A row without a link to reopen is not kept")
+    var plain = proven
+    plain.sourceRow = row
+    record(plain)
+    _ = cold()
+    again.sourceRow = nil
+    LastStreamStore.record(libraryId: title, entry: again, profileID: profile, resumingInstallation: install)
+    expect(cold(after: 60)?.sourceRow == row, "A link reopened before the list arrives keeps its row")
+    var wordy = played
+    wordy.sourceRow = row
+    wordy.sourceRow?.description = String(repeating: "x", count: 9_000)
+    record(wordy)
+    expect(cold()?.url == signed && cold()?.sourceRow == nil, "An endless description never costs the link")
+
     let hidden: Set<String> = ["https://a.invalid/key-one", "https://b.invalid/key-two"]
     let mark = LastStreamStore.hiddenAddonsMark(hidden)
     expect(LastStreamStore.hiddenAddonsMark([]) == nil && mark == LastStreamStore.hiddenAddonsMark(Set(hidden.reversed()))
@@ -548,6 +588,22 @@ func savedLinkContract() {
     let size = defaults().data(forKey: SavedLinkVault.storageKey(profile))?.count ?? .max
     expect(kept.contains(54) && !kept.contains(0) && kept.count >= 30 && kept.count <= SavedLinkVault.maximumLinks
            && size <= SavedLinkVault.maximumBytes + 64, "The newest links are kept within a small, fixed size")
+    for index in 0..<55 {
+        var film = played
+        film.videoId = "fixture-\(index)"
+        film.type = "movie"
+        film.savedAt = began.addingTimeInterval(Double(300 + index))
+        film.url = signed + String(repeating: "p", count: 1_000)
+        film.sourceRow = row
+        film.sourceRow?.description = String(repeating: "d", count: 1_000)
+        record(film, film.videoId)
+    }
+    let films = (0..<55).map { cold("fixture-\($0)", nil, after: 400) }
+    let links = films.indices.filter { films[$0]?.url.isEmpty == false }, rows = films.indices.filter { films[$0]?.sourceRow != nil }
+    expect(links.count == SavedLinkVault.maximumLinks && Array(rows.suffix(10)) == Array(45..<55) && rows.count < links.count,
+           "An older title gives up its row before any title gives up its link")
+    expect((defaults().data(forKey: SavedLinkVault.storageKey(profile))?.count ?? .max) <= SavedLinkVault.maximumBytes + 64,
+           "The rows stay within the same fixed size")
 }
 
 // MARK: - LastStreamStore contract

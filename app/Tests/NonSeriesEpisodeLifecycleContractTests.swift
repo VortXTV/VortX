@@ -194,7 +194,7 @@ private func hasBroadPhysicalWiring(coreModels: String, bridge: String,
         to: "func loadEnginePlayer(for stream: CoreStream, videoId: String"
     )
     let iosDirectResume = slice(
-        iosRoot, from: "private func iOSDirectResume(for item", to: "private func iOSDirectStream"
+        iosRoot, from: "private func iOSDirectResume(for item", to: "private struct iOSOpenLinkView"
     )
     let tvDirectResume = slice(
         tvHome, from: "private func directResume(_ item: CoreCWItem)", to: "private func resumeSource"

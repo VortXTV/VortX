@@ -91,6 +91,7 @@ extension LastStreamStore {
             played.approvedPublicFile = true
         }
         if let source, let profileID, !played.url.isEmpty {
+            played.sourceRow = .init(source)
             let origin = installation ?? WatchedRelease.mountedOrigin(
                 stream: source, url: URL(string: played.url), resolvedHash: played.infoHash,
                 groups: groups(), profile: profileID.uuidString)?.installation
@@ -127,7 +128,39 @@ extension LastStreamStore {
     }
 }
 
+extension LastStreamStore.Entry.SourceRow {
+    init(_ stream: CoreStream) {
+        let hints = stream.behaviorHints
+        self.init(name: stream.name, description: stream.description, filename: hints?.filename,
+                  bingeGroup: hints?.bingeGroup, videoHash: hints?.videoHash, videoSize: hints?.videoSize)
+    }
+
+    func stream(_ address: [String: Any]) -> CoreStream? {
+        var hints: [String: Any] = [:]
+        hints["filename"] = filename
+        hints["bingeGroup"] = bingeGroup
+        hints["videoHash"] = videoHash
+        hints["videoSize"] = videoSize
+        var json = address
+        json["name"] = name
+        json["description"] = description
+        json["behaviorHints"] = hints
+        guard let data = try? JSONSerialization.data(withJSONObject: json) else { return nil }
+        return try? JSONDecoder().decode(CoreStream.self, from: data)
+    }
+}
+
 extension LastStreamStore.Entry {
+    /// The file as its add-on listed it, for a press that is ahead of the list. A direct address, or without one
+    /// the exact file of a torrent. A record from an earlier version only knows its title.
+    @MainActor
+    func replayRow(url: URL?) -> CoreStream? {
+        let row = sourceRow ?? .init(name: title)
+        if let url { return row.stream(["url": url.absoluteString]) }
+        guard let infoHash, let fileIdx, fileIdx >= 0 else { return nil }
+        return row.stream(["infoHash": infoHash, "fileIdx": fileIdx])
+    }
+
     /// On a resume, the same file can return with a new signature and fewer optional tags.
     /// Automatic episode advancement and alternatives still need the series continuity checks.
     @MainActor
@@ -153,8 +186,8 @@ extension LastStreamStore.Entry {
         return match
     }
 
-    /// A still-authorised direct resume may lack its panel. Only reconstruct the
-    /// verified group tag; never put the remembered row in the sources list.
+    /// A still-authorised direct resume may lack its panel. Only reconstruct the row that
+    /// played, with its verified group tag; never put the remembered row in the sources list.
     func directEpisodeOrigin(url: URL, profileID: UUID?, groups: [CoreStreamSourceGroup],
                              installed: [(base: String, name: String)]) -> (stream: CoreStream, addon: String)? {
         guard type == "series", self.url == url.absoluteString, let group = bingeGroup,
@@ -165,12 +198,13 @@ extension LastStreamStore.Entry {
         else { return nil }
         let mounts = installed.filter { PlaybackInstallation.token(for: $0.base, profile: profile) == token }
         guard mounts.count == 1, let mount = mounts.first, !mount.name.isEmpty else { return nil }
-        let json: [String: Any] = ["url": self.url, "behaviorHints": ["bingeGroup": group]]
-        guard let data = try? JSONSerialization.data(withJSONObject: json),
-              let row = try? JSONDecoder().decode(CoreStream.self, from: data),
-              EpisodePreparationSelection(row)?.url == url,
-              WatchedRelease.matchesEpisode(row, season: season, episode: episode) else { return nil }
-        return (row, mount.name)
+        let played = sourceRow.flatMap { $0.bingeGroup == group ? $0 : nil }
+        // What the add-on wrote must not stand in the way of a link that opens without it.
+        for candidate in [played, .init(bingeGroup: group)] {
+            if let row = candidate?.stream(["url": self.url]), EpisodePreparationSelection(row)?.url == url,
+               WatchedRelease.matchesEpisode(row, season: season, episode: episode) { return (row, mount.name) }
+        }
+        return nil
     }
 
     /// Only attach metadata from the installation and member that actually played.

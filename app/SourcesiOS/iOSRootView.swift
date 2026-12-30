@@ -6648,13 +6648,10 @@ private func iOSDirectResume(for item: RailItem, core: CoreBridge,
                    let exact = sameHash.first(where: { $0.fileIdx == fileIdx }) {
                     return exact
                 }
-                if refreshed { return iOSDirectStream(url: playURL, name: entry.title) }
-                return entry.fileIdx.flatMap {
-                    iOSRawTorrentStream(infoHash: hash, fileIdx: $0, name: entry.title)
-                }
+                return entry.replayRow(url: refreshed ? playURL : nil)
             }
             return flattened.first { $0.url == entry.url || $0.url == playURL.absoluteString }
-                ?? iOSDirectStream(url: playURL, name: entry.title)
+                ?? entry.replayRow(url: playURL)
         }()
         launchSource = source
         if let source {
@@ -6691,22 +6688,6 @@ private func iOSDirectResume(for item: RailItem, core: CoreBridge,
                            cancelNextEpisodePreparation: navigation.cancelNextEpisodePreparation,
                            resumeHoardContentID: resumeHoardContentID,
                            resumeHoardStreamID: resumeHoardContentID == nil ? nil : entry.videoId)
-}
-
-private func iOSDirectStream(url: URL, name: String) -> CoreStream? {
-    let json: [String: Any] = ["url": url.absoluteString, "name": name]
-    guard let data = try? JSONSerialization.data(withJSONObject: json) else { return nil }
-    return try? JSONDecoder().decode(CoreStream.self, from: data)
-}
-
-private func iOSRawTorrentStream(infoHash: String, fileIdx: Int, name: String) -> CoreStream? {
-    let json: [String: Any] = [
-        "infoHash": infoHash,
-        "fileIdx": fileIdx,
-        "name": name,
-    ]
-    guard let data = try? JSONSerialization.data(withJSONObject: json) else { return nil }
-    return try? JSONDecoder().decode(CoreStream.self, from: data)
 }
 
 /// Stremio's "paste a link" feature on touch / Mac (#16), the twin of the tvOS `OpenLinkView`. Plays

@@ -444,6 +444,42 @@ enum AppleCWSelectionTests {
               "the same live link recovers its verified group before the list arrives")
         check(replay(immediateEpisode, groups: mountedGroup) == nil && replay(immediateEpisode, viewerID: UUID()) == nil &&
               replay(immediateEpisode, url: prior.url) == nil, "a live panel, different viewer or changed link cannot reuse a synthetic row")
+        // The row that played, exactly as the add-on wrote it. Next Episode, the saved subtitle timing and the
+        // subtitle search compare its text, so a reopened link must give the same one.
+        let listed = stream(["url": successor.url!, "name": "[RD+] 4K", "title": "Example.S01E02.2160p.WEB-DL.HEVC-TeamOne\n3 GB",
+            "behaviorHints": ["filename": "Example.S01E02.2160p.WEB-DL.HEVC-TeamOne.mkv", "bingeGroup": "fixture",
+                              "videoHash": "8e245d9679d31e12", "videoSize": 3_000_000_000]])
+        func same(_ row: CoreStream?) -> Bool {
+            guard let row else { return false }
+            return row.url == listed.url && StreamRanking.signature(row) == StreamRanking.signature(listed)
+                && row.behaviorHints == listed.behaviorHints
+                && StreamRanking.episodeFile(row).teamKey == StreamRanking.episodeFile(listed).teamKey
+        }
+        let address = URL(string: listed.url!)!
+        immediateEpisode.sourceRow = .init(listed)
+        check(same(replay(immediateEpisode)) && same(immediateEpisode.replayRow(url: address)),
+              "a reopened link carries the add-on's own row, so binge, timing and subtitles see the same file")
+        check(panel(address: listed.url)?.groups.isEmpty == true, "the bare row still proves its launch")
+        var contradicting = immediateEpisode
+        contradicting.sourceRow?.filename = "Example.S01E07.2160p.WEB-DL.HEVC-TeamOne.mkv"
+        check(replay(contradicting)?.url == listed.url && replay(contradicting)?.behaviorHints?.filename == nil,
+              "a row that names another episode adds nothing, and the link still opens")
+        contradicting = immediateEpisode
+        contradicting.sourceRow?.bingeGroup = "elsewhere"
+        check(replay(contradicting)?.behaviorHints?.bingeGroup == "fixture" && replay(contradicting)?.name == nil,
+              "a row of another release is not attached to the verified one")
+        let peerHash = String(repeating: "c", count: 40)
+        var peer = immediateEpisode
+        peer.torrent = true; peer.infoHash = peerHash; peer.fileIdx = 3
+        let mountedPeer = peer.replayRow(url: nil)
+        check(mountedPeer?.url == nil && mountedPeer?.infoHash == peerHash && mountedPeer?.fileIdx == 3 &&
+              mountedPeer?.behaviorHints?.filename == listed.behaviorHints?.filename, "a torrent is mounted again with its own row")
+        peer.fileIdx = nil
+        check(peer.replayRow(url: nil) == nil, "a torrent without its file is not guessed")
+        var older = immediateEpisode
+        older.sourceRow = nil
+        check(older.replayRow(url: address)?.name == older.title && older.replayRow(url: address)?.behaviorHints?.filename == nil,
+              "a record from an earlier version still opens its link")
         immediateEpisode.bingeGroup = "other"
         check(replay(immediateEpisode) == nil, "a mismatched stored group cannot create a synthetic row")
         let partial = [group(other, [better])]

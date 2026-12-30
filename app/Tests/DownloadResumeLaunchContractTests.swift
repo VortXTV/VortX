@@ -72,7 +72,7 @@ import Foundation
                      "affirmative contradictions survive an unavailable companion lookup")
         precondition(store.contains("if let displayedResume, displayedResume.isFinite, displayedResume >= 0"))
         let iosCW = root.components(separatedBy: "private func iOSDirectResume(for item:")[1]
-            .components(separatedBy: "private func iOSDirectStream")[0]
+            .components(separatedBy: "private struct iOSOpenLinkView")[0]
         precondition(iosCW.range(of: "url.isFileURL {")!.lowerBound < iosCW.range(of: "CWResume.resolvedURL")!.lowerBound)
         precondition(iosCW.contains("return .downloaded(prepared.copy, resume: prepared.resume)"))
         precondition(iosCW.contains("prepared.copy.ownsCurrentContext(core: core)"))
