@@ -4624,6 +4624,51 @@ for (const mode of ["Next", "drawer", "My audio"]) for (const shape of ["BP", "H
   });
 }
 
+function perFileUpload(n, token, tail = "", title = "Harbour") {
+  const hash = token.repeat(40);
+  const filename = title + ".S01E0" + n + ".1080p.WEB-DL" + tail + ".mkv";
+  return { name:"[TB+] Comet 1080p",
+    url:"https://links.invalid/config/playback/" + hash + "/1/null/null/" + filename,
+    behaviorHints:{ filename, bingeGroup:"comet|" + hash, videoSize:1_500_000_000 } };
+}
+for (const mode of ["prepared", "Next", "drawer", "My audio"]) for (const heard of ["", "en"]) {
+  for (const scenario of ["plain", "language", "mixed", "foreign", "other upload", "same suffix", "identified team"]) {
+    test("uncredited upload follows the numbered member (" + mode + ", " + (heard || "unknown") + ", " + scenario + ")", async t => {
+      const tag = scenario === "identified team" ? ".HEVC-Crew" : "";
+      const first = perFileUpload(1,"a",tag), exact = perFileUpload(2,"b",tag);
+      const english = perFileUpload(2,"c",".English" + tag), french = perFileUpload(2,"d",".French" + tag);
+      const mixed = perFileUpload(2,"e",".MULTi" + tag);
+      const wanted = mode === "My audio" ? "en" : heard;
+      const [rows, expected] = {
+        plain: [[exact], exact],
+        language: [[english], english],
+        mixed: [[mixed], mixed],
+        foreign: [[french], wanted ? undefined : french],
+        "other upload": [[perFileUpload(2,"f","-Others"), perFileUpload(3,"b"), perFileUpload(2,"c","","Harbour.1997")], undefined],
+        "same suffix": [[french,english,exact], exact],
+        "identified team": [[french,english,exact], wanted ? english : exact],
+      }[scenario];
+      globalThis.detailSettings = { preferredAudioOnly:mode === "My audio", audioLang:wanted };
+      t.after(() => { globalThis.detailSettings = {}; closeDetail(); });
+      const f = fixture(id => [addon("a", ...(id.endsWith(":1") ? [first] : rows))]);
+      await watchEpisode(newHost(),1);
+      const start = f.played[0].options;
+      start.onSourceOutcome(first.url,{kind:"played",width:1920,height:1080},{language:heard,current:()=>true});
+      if (mode === "drawer") start.browse.play(start.browse.episodes()[1]);
+      else if (mode === "Next") start.onNextEpisode();
+      else {
+        start.onPrepareNextEpisode(); await flush();
+        assert.equal(await start.onPreloadNextEpisode(),null);
+        start.onNextEpisode("eof");
+      }
+      await flush();
+      assert.equal(f.played[1]?.url,expected?.url);
+      if (tag && wanted) assert.deepEqual(f.played[1].options.fallbacks,
+        (mode === "My audio" ? [english,exact] : [english,exact,french]).map(row => row.url));
+    });
+  }
+}
+
 for (const [prefix, provider] of [["Z", "torrentio"], ["ZZ", "comet|torbox"]]) {
   for (const audio of ["", ".English"]) for (const mode of ["prepared", "drawer", "cold", "refreshed"]) {
     for (const scenario of ["A", "G", "H", "grade first", "grade first mixed", "badge only", "badge only mixed", "URL only", "URL only mixed"]) {

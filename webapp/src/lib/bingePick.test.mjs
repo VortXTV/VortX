@@ -177,6 +177,61 @@ for (const own of ["api/v1/proxy/e.data.sign","api/v1/debrid/playback/cfg/-/data
     });
   }
 }
+test("uncredited upload needs the same service, namespace, file and route", () => {
+  function upload(n, letter, ending = "WEB-DL") {
+    const id = letter.repeat(40), file = "Harbour.S01E0" + n + ".1080p." + ending + ".mkv";
+    const row = chapterFile(n,file,"cfg/playback/" + id + "/1/null/null/" + file);
+    row.behaviorHints.bingeGroup = "comet|" + id;
+    return row;
+  }
+  const first = upload(1,"a"), right = upload(2,"b"), another = upload(2,"c");
+  const at = (word,replacement) => ({...another,url:another.url.replace(word,replacement)});
+  const regroup = group => ({...another,behaviorHints:{...another.behaviorHints,bingeGroup:group}});
+  const wrong = [first,upload(3,"c"),upload(2,"c","WEBRip"),upload(2,"c","WEB-DL.AMZN"),upload(2,"c","WEB-DL-Other"),
+    upload(2,"c","WEB-DL.French"),at("media.invalid","other.invalid"),at("/cfg/","/cfg2/"),at("c".repeat(40),"f".repeat(40)),
+    at("Harbour","Foreign"),at(".mkv",".French.mkv"),at("S01E02","S02E02"),at("1080p","720p"),
+    regroup("other|" + "c".repeat(40)),regroup(""),regroup("comet|short"),
+    {...another,name:"[TB+] 1080p"},{...another,name:"[RD] 1080p"},{...another,name:"1080p"},
+    {...another,behaviorHints:{...another.behaviorHints,notWebReady:true}}];
+  assert.deepEqual(recheck(first,wrong),[]);
+  assert.deepEqual(recheck(first,[...wrong,right]),[right]);
+  assert.deepEqual(recheck(first,[right],{previous:[first,right]}),[]);
+  for (const ending of ["WEB-DL.AMZN","WEB-DL.English","WEB-DL.DDP5.1"]) {
+    const match = upload(2,"d",ending);
+    assert.deepEqual(recheck(upload(1,"a",ending),[right,match]),[match,...(ending === "WEB-DL.English" ? [right] : [])]);
+  }
+  assert.deepEqual(recheck(upload(1,"a","WEB-DL-Crew"),[right]),[]);
+  const bare = row => ({...row,name:"1080p"});
+  assert.deepEqual(recheck(bare(first),[bare(right)]),[]);
+});
+
+test("uncredited upload prefers an unchanged technical ending before an added language", () => {
+  const file = (n,token,tag) => {
+    const name = "Harbour.S01E0" + n + ".1080p.WEB-DL." + tag + "HEVC.mkv";
+    const result = chapterFile(n,name);
+    result.behaviorHints.bingeGroup = "comet|" + token.repeat(40);
+    return result;
+  };
+  const first = file(1,"a",""), exact = file(2,"b",""), english = file(2,"c","English.");
+  assert.deepEqual(recheck(first,[english,exact]),[exact,english]);
+});
+
+for (const language of ["MULTi","DUAL","English","French"]) {
+  test("rotating upload verifies the audio label immediately before the team (" + language + ")", () => {
+    const make = (n,tag,team = "FLUX") => {
+      const file = "Example.S01E0" + n + ".1080p.WEB-DL.DDP5.1.H.264" + (tag ? "." + tag : "") + "-" + team + ".mkv";
+      const row = chapterFile(n,file,"d/" + n + "/" + file);
+      row.behaviorHints.bingeGroup = "comet|" + String(n).repeat(40);
+      return row;
+    };
+    const plain = make(2,""), labelled = make(2,language), foreign = make(2,"French");
+    const bad = [make(3,language),make(2,language,"Other"),make(2,"Extended")];
+    assert.deepEqual(recheck(make(1,""),[...bad,labelled]),[labelled]);
+    assert.deepEqual(recheck(make(1,language),[...bad,plain]),[plain]);
+    if (language !== "French") assert.deepEqual(recheck(make(1,""),[foreign,labelled]),[labelled,foreign]);
+  });
+}
+
 for (const prefix of ["torrentio","comet|torbox"]) {
   test("choice review keeps a language variant on a per-file release last (" + prefix + ")", () => {
     const make = (n,language,team="Crew",grade="WEB-DL",height="1080p") => {
@@ -186,6 +241,8 @@ for (const prefix of ["torrentio","comet|torbox"]) {
       return row;
     };
     const first = make(1,"English"), french = make(2,"French"), unknown = make(2,""), right = make(2,"English");
+    const mixed = make(2,"MULTi");
+    assert.deepEqual(recheck(first,[french,mixed,right]),[right,mixed,french]);
     const wrong = [make(3,"French"),make(2,"French","Other"),make(2,"French","Crew","Remux"),
       make(2,"French","Crew","WEB-DL","720p"),{ ...french, name:"[AD+] 1080p" }];
     assert.deepEqual(recheck(first,[...wrong,french,unknown,right]),[right,unknown,french]);

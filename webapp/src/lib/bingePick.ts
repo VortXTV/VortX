@@ -236,9 +236,10 @@ export function allowAutomaticPlayback(): boolean {
 }
 
 const fileGroup = /^torrentio\|[a-fA-F0-9]{40}$/;
+const uploadId = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i;
 function fileNamespace(release: string) {
   const parts = release.split("|");
-  const index = parts.findIndex(part => /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(part));
+  const index = parts.findIndex(part => uploadId.test(part));
   if (index <= 0 || parts.some(part => !part.trim())) return;
   const width = parts[index].length;
   parts[index] = "{" + width + "}";
@@ -747,7 +748,7 @@ function namedEpisode(text: string, episode: Video, context?: string) {
   const tail = text.slice(match[0].length).toLowerCase();
   const cut = tail.match(/(?:^|[ ._(\[])(?:480p|576p|720p|1080p|1440p|2160p|4k|uhd)(?![a-z0-9]).+/)?.[0];
   return { series, local, absolute, episode, ordinal: dashed ? +digits : undefined, day, offset,
-    explicit: !!explicit, cut: cut?.slice(1).replace(/[ ._](?:english|eng)(?=[ ._][a-z0-9]+[ ._-])/g, "") };
+    explicit: !!explicit, ending: cut?.slice(1), cut: cut?.slice(1).replace(/[ ._](?:english|eng)(?=[ ._][a-z0-9]+[ ._-])/g, "") };
 }
 
 // Season one's final chapter can be both the local and the running number.
@@ -1108,6 +1109,34 @@ function episodeGrade(row: Stream, file: string) {
 }
 
 type EpisodeMember = NonNullable<ReturnType<typeof episodeMember>>;
+// A provider can assign each numbered file its own upload ID without
+// identifying a team or codec. Bind both the file and the surrounding
+// route to that reply. Only the matching upload ID may rotate.
+function uploadRoute(member: EpisodeMember, group: string) {
+  if (!member.named?.explicit || !member.namedFile || bareEpisode(member.file) || !member.publicHost ||
+      !member.service || member.tier !== "cached" || member.delivery || member.endpoint || member.proxy ||
+      member.headers || member.marked || member.download || member.hashIndex ||
+      !releaseClassScore({ name: member.file }) || resolutionOf({ name: member.file }) !== member.label) return;
+  const directory = member.path.slice(0, -member.file.length);
+  const id = group.split("|").find(tag => uploadId.test(tag));
+  if (!id) return;
+  if (directory.includes("/" + id + "/")) return directory.replace("/" + id + "/", "/{upload}/");
+  if (!actionPath.test(directory) && !directory.split("/").some(part => uploadId.test(part))) {
+    const chapter = member.named.episode.episode;
+    return directory.replace(/\/(\d+)\/$/, (suffix, number) => +number === chapter ? "/{episode}/" : suffix);
+  }
+}
+
+function uploadCut(member: EpisodeMember) {
+  const cut = member.named?.cut ?? "";
+  // Only a label separated from the preceding tag by space, dot or
+  // underscore can vary. Keep the dash and the team that follows it.
+  return cut.replace(/[ ._]([a-z]{2,12})(?=[ ._-])/g, (match, tag) => {
+    const code = episodeGroupLanguage(tag);
+    return (code ? member.languages.has(code) : code === "" && member.mixed) ? "" : match;
+  });
+}
+
 function sameDelivery(a: EpisodeMember, b: EpisodeMember, fixed: boolean, grade: number, nextGrade: number) {
   if (a.proxy !== b.proxy || a.endpoint !== b.endpoint || a.headers !== b.headers ||
       (b.processing && b.processing !== a.processing)) return false;
@@ -1150,6 +1179,7 @@ export function episodeSource(groups: readonly StreamGroup[], stream: Stream, pr
   const played = physicalKeys(stream, current.route).filter(key => !key.startsWith("torrentio|"));
   const floor = minimum.floor === 1088 ? 1080 : minimum.floor;
   const namespace = fileNamespace(minimum.release);
+  const upload = namespace && uploadRoute(current, minimum.release);
   const grade = episodeGrade(stream, current.file);
   const series = current.named?.series ?? context;
   // A refreshed signature on the old path must also disqualify an opaque
@@ -1183,14 +1213,17 @@ export function episodeSource(groups: readonly StreamGroup[], stream: Stream, pr
         (candidate.named && series && !sameSeries(candidate.named.series, series))) return;
     // Without a stable group, require the same complete named release from this
     // installation. A bare URL, episode number or quality alone never suffices.
+    const sameUpload = rotating && !sameRelease && !!upload && candidate.named?.series === current.named?.series &&
+      current.origin === candidate.origin && current.label === candidate.label && candidate.tier === current.tier &&
+      upload === uploadRoute(candidate, group) && !sameMedia(row) && uploadCut(current) === uploadCut(candidate);
     if (!sameRelease && (!current.named?.series || !candidate.named || !current.named.cut ||
-        (current.named.cut !== candidate.named.cut && !((changedLanguage || rotating) && candidate.named.cut &&
+        (current.named.cut !== candidate.named.cut && !sameUpload && !((changedLanguage || rotating) && candidate.named.cut &&
           audioCut(current.named.cut, current.languages) === audioCut(candidate.named.cut, candidate.languages))) ||
         candidate.team !== current.team || current.service !== candidate.service)) return;
     if (!sameRelease && (!current.team || !group || !minimum.release) &&
         (!grade || !current.label || current.label !== candidate.label || current.service !== candidate.service ||
         current.tier !== candidate.tier || current.origin !== candidate.origin ||
-        (!current.team && !/(?:^|[ ._-])(?:[hx][.]?26[45]|hevc|avc|av1)(?![a-z0-9])/i.test(current.named!.cut!)))) return;
+        (!current.team && !sameUpload && !/(?:^|[ ._-])(?:[hx][.]?26[45]|hevc|avc|av1)(?![a-z0-9])/i.test(current.named!.cut!)))) return;
     if (group !== minimum.release && episodeGrade(row, candidate.file) !== grade) return;
     if ((current.delivery || current.endpoint) && episodeGrade(row, candidate.file) < grade) return;
     if (changedLanguage && (current.label !== candidate.label || current.tier !== candidate.tier ||
@@ -1220,8 +1253,10 @@ export function episodeSource(groups: readonly StreamGroup[], stream: Stream, pr
     // the complete edition actually watched. Neither signal alone is a veto.
     const short = current.named && candidate.named && current.named.series !== candidate.named.series;
     const supplement = supplemental(row, candidate.file, episode);
-    const priority = Number(preferredCut(current, candidate)) * 64 + Number(!!(sameRelease || changedLanguage)) * 32 + Number(action === "retry" && row.url !== stream.url) * 16 +
-      matching * 4 + Number(candidate.service === current.service) * 2 + Number(candidate.tier === current.tier) -
+    const preferred = sameUpload && !current.team ? current.named?.ending === candidate.named?.ending :
+      preferredCut(current, candidate);
+    const priority = Number(preferred) * 64 + Number(!!(sameRelease || changedLanguage)) * 32 +
+      Number(action === "retry" && row.url !== stream.url) * 16 + matching * 4 + Number(candidate.service === current.service) * 2 + Number(candidate.tier === current.tier) -
       (short ? 128 : 0) - (supplement ? 256 : 0);
     return { priority, route: candidate.route, opaque: action !== "retry" && !candidate.named, audio };
   } };
