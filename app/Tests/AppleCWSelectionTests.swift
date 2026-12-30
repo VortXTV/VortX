@@ -434,6 +434,11 @@ enum AppleCWSelectionTests {
                 check(carryOn([headed(line)], floor: 2160, oneName) == headed(line)
                         && carryOn([headed(line), plainRow], floor: 2160, oneName) == plainRow,
                       "an older record only puts the plain file first: " + line)
+                let spoken = file(name, path: "h", label: "2160p English", about: line + "\n" + name)
+                check(carryOn([spoken, plainRow], floor: 2160, oneName) == plainRow
+                        && carryOn([plainRow, spoken], floor: 2160, oneName) == plainRow
+                        && carryOn([spoken], floor: 2160, oneName) == spoken,
+                      "a language label does not lift a foreign heading: " + line)
                 previousEntry.sourceRow = .init(description: first, filename: first, videoSize: 4_000_000_000)
             }
             for line in ["Example S01 COMPLETE 2160p", "4 GB", "34 seeders", "DDP 5.1 | HDR", "Provider"] {

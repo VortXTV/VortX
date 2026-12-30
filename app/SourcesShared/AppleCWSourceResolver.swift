@@ -554,19 +554,19 @@ struct CWInstalledSource: Sendable {
             // release, and neither does a series name that the last file spelled the same way.
             let offered = withoutExtras(group.streams.filter { continuing.admits($0, cached: cached) })
             let same = offered.filter { continuing.release != nil && $0.behaviorHints?.bingeGroup == continuing.release }
-            func best(_ rows: [CoreStream]) -> CoreStream? {
-                bestHeaded(rows) { rows in
-                    nearestCopy(of: StreamRanking.best([.init(id: group.id, addon: group.addon, streams: rows)],
-                                                       continuity: saved?.qualityText, binge: continuing.release,
-                                                       pin: pin, debridCachedHashes: cached),
-                                in: rows, heard: continuing.language)
-                }
+            func ranked(_ rows: [CoreStream]) -> CoreStream? {
+                nearestCopy(of: StreamRanking.best([.init(id: group.id, addon: group.addon, streams: rows)],
+                                                   continuity: saved?.qualityText, binge: continuing.release,
+                                                   pin: pin, debridCachedHashes: cached),
+                            in: rows, heard: continuing.language)
             }
             func spelled(_ row: CoreStream) -> Bool {
                 eligible(row, remembered: true, named: false)
                     && Self.spellsSeries(row, as: saved, installation: installation)
             }
-            func heard(_ rows: [CoreStream]) -> CoreStream? { bestHeard(rows, continuing.language, best) }
+            func heard(_ rows: [CoreStream]) -> CoreStream? {
+                bestHeaded(rows) { bestHeard($0, continuing.language, ranked) }
+            }
             func bestOfWatched(_ rows: [CoreStream]) -> CoreStream? {
                 heard(rows.filter { eligible($0, remembered: true) }) ?? heard(rows.filter(spelled))
             }
@@ -580,7 +580,7 @@ struct CWInstalledSource: Sendable {
             let named = own.filter { $0.behaviorHints?.bingeGroup == continuing.release }
             // The last choice is the watched release in another language. That is better than no next episode.
             return heard(named) ?? heard(own.filter { StreamRanking.episodeFile($0).height == floor })
-                ?? bestOfWatched(same) ?? best(offered.filter { eligible($0, remembered: false) })
+                ?? bestOfWatched(same) ?? bestHeaded(offered.filter { eligible($0, remembered: false) }, ranked)
                 ?? bestOfWatched(withoutExtras(group.streams.filter {
                     !continuing.admits($0, cached: cached)
                         && continuing.admits($0, cached: cached, inAnyLanguage: true) && continuing.isWatchedRelease($0)
@@ -619,8 +619,8 @@ struct CWInstalledSource: Sendable {
             }
             guard target.seconds == nil else { return ranked(groups) }
             // Every group here is the installed add-on's one answer.
-            return bestHeard(groups.flatMap(\.streams), watched.language) { rows in
-                bestHeaded(rows) { rows in
+            return bestHeaded(groups.flatMap(\.streams)) { rows in
+                bestHeard(rows, watched.language) { rows in
                     nearestCopy(of: ranked([.init(id: group.id, addon: group.addon, streams: rows)]),
                                 in: rows, heard: watched.language)
                 }
