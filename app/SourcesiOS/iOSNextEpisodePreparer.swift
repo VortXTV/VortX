@@ -220,7 +220,7 @@ final class iOSNextEpisodePreparer: ObservableObject {
         let candidates = StreamRanking.rankedCandidates(displayGroups, continuity: context.continuity,
             binge: context.binge, pin: context.pin, sticky: sticky, stickyAuthoritative: false,
             preserveChosenRelease: true, desiredAudioLanguage: choice.audioLanguage, qualityFloor: choice.resolution,
-            keepInstantSource: choice.keepsInstantSource, strictEpisode: true,
+            keepInstantSource: choice.keepsInstantSource, strictEpisode: true, episodeTitle: video.title,
             providerPenalty: { ProviderHealth.penaltyActive(addonName: $0) }, debridCachedHashes: context.cachedHashes)
         // Decide on the first eligible ranked source. Do not skip a denied
         // candidate and silently prepare a lower-ranked release.

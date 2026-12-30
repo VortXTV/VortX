@@ -1831,6 +1831,63 @@ extension EpisodeAudioSelectionTests {
                 check(perFile(bad).isEmpty, "a file-specific release never permits a conflicting namespace or file")
             }
         }
+        // The series and episode names can contain real language codes. They
+        // describe what is playing, even on a line separate from the filename.
+        do {
+            let format = "provider.example.org|2160p|WEB-DL"
+            let watched = SeriesSourceSticky.Snapshot(seriesKey: meta.libraryId, profile: profile, addon: addon,
+                bingeGroup: format, audioLanguage: "ja", resolution: 2160, watchedClass: .instant,
+                installation: choice.installation, measuredResolution: 2160, displayedHeight: 2160,
+                sourceGrade: file.grade?.rawValue, releaseTeamKey: file.teamKey)
+            func pick(_ heading: String, series: String = "DAN DA DAN", member: String = "DAN.DA.DAN",
+                      letter: String = "", episodeTitle: String? = nil, strict: Bool = true,
+                      other: Bool = false, prepared: Bool = false, manual: Bool = false) -> [CoreStream] {
+                let prior = row(1, series: member, release: format, extra: ["description": "\(series) S01"])
+                let filename = "\(member).S01E02\(letter).2160p.WEB-DL.HEVC-Group.mkv"
+                let candidate = row(2, series: member, leaf: filename, release: format,
+                    extra: ["description": heading + "\n" + filename,
+                            "behaviorHints": ["filename": filename, "bingeGroup": format, "videoSize": 3_000_000_000]])
+                let sibling = row(2, series: member, release: format, credit: ".HEVC-Other")
+                var prefs = StubPrefs()
+                prefs.preferredAudioOnly = strict
+                prefs.noFiltersActive = !strict
+                return SourcePreferences.$stub.withValue(prefs) {
+                    let input = live(candidate, watching: prior, siblings: other ? [sibling] : [])
+                    input.directNext = .init(seriesID: meta.libraryId, title: series, season: 1, episode: 2,
+                        current: prior, excluded: [prior.playableURL!], audio: "ja", selectedByViewer: manual)
+                    let selected = owner.automaticGroups(input.groups ?? [], choice: watched, season: 1, episode: 2,
+                        episodeTitle: episodeTitle, directOnly: prepared, cold: prepared ? nil : input,
+                        watching: prior, checkingAudioFor: series)
+                    return StreamRanking.rankedCandidates(selected, continuity: nil, binge: watched.bingeGroup,
+                        sticky: watched.source, stickyAuthoritative: false, preserveChosenRelease: true,
+                        desiredAudioLanguage: "ja", qualityFloor: 2160, keepInstantSource: true, strictEpisode: true, episodeTitle: episodeTitle)
+                }
+            }
+            for (prepared, manual) in [(true, false), (false, false), (false, true)] {
+                for heading in ["Dan Da Dan S01", "DAN DA DAN Season 1", "DAN DA DAN S01E02", "Title: DAN DA DAN S01"] {
+                    check(pick(heading, prepared: prepared, manual: manual).count == 1,
+                          "a show name cannot turn missing audio into Danish \(heading)")
+                    let selected = pick(heading, strict: false, other: true, prepared: prepared, manual: manual)
+                    check(selected.first?.behaviorHints?.filename?.hasSuffix("-Group.mkv") == true,
+                          "the watched group stays ahead when the heading contains Dan \(heading)")
+                }
+                check(pick("DAN DA DAN S01", series: "Dandadan", member: "Dandadan",
+                           prepared: prepared, manual: manual).count == 1, "joined title matches its split heading")
+                check(pick("German Crime Story S01", series: "German Crime Story", member: "German.Crime.Story",
+                           prepared: prepared, manual: manual).count == 1, "My audio must keep the file through final ranking")
+                for heading in ["Dan Da Dan S01 | Danish", "DAN DA DAN S01\nAudio: Danish",
+                                "DAN DA DAN S01\n2160p DAN", "DAN DA DAN S01\n🇫🇷"] {
+                    check(pick(heading, prepared: prepared, manual: manual).isEmpty,
+                          "the title cannot hide a separate audio claim \(heading)")
+                }
+                check(pick("S01E02 Danish", series: "Example", member: "Example", letter: ".Danish",
+                           episodeTitle: "Danish", prepared: prepared, manual: manual).count == 1,
+                      "the episode title immediately after the episode marker is not an audio tag")
+                check(pick("S01E02 Danish\n2160p Danish", series: "Example", member: "Example", letter: ".Danish",
+                           episodeTitle: "Danish", prepared: prepared, manual: manual).isEmpty,
+                      "an audio label after the height still applies when the episode shares its name")
+            }
+        }
         let normal = row(2)
         let right = row(2, label: ".V2")
         do {

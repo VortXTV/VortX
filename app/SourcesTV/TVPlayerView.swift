@@ -16754,7 +16754,7 @@ struct TVPlayerView: View {
                     desiredAudioLanguage: choice?.audioLanguage,
                     qualityFloor: choice?.resolution,
                     keepInstantSource: choice?.keepsInstantSource == true,
-                    strictEpisode: true,
+                    strictEpisode: true, episodeTitle: v.title,
                     providerPenalty: { ProviderHealth.penaltyActive(addonName: $0) },
                     debridCachedHashes: debridCachedHashes
                 ).filter(allowEpisode)
@@ -17278,6 +17278,7 @@ struct TVPlayerView: View {
             let selected = await Self.resolvePreloadedEpisode(
                 groups: sourceOwner.automaticGroups(completeGroups, choice: choice, season: next.season, episode: next.episode, episodeTitle: next.title,
                                                     watching: currentStream, checkingAudioFor: currentMeta?.name),
+                episodeTitle: next.title,
                 continuityHint: hint,
                 bingeGroup: binge,
                 pin: pin,
@@ -17371,7 +17372,7 @@ struct TVPlayerView: View {
     /// Rank settled metadata only. The existing account cache may influence
     /// ordering, but cannot authorize a provider call or an early media open.
     private nonisolated static func resolvePreloadedEpisode(
-        groups: [CoreStreamSourceGroup],
+        groups: [CoreStreamSourceGroup], episodeTitle: String?,
         continuityHint: String?,
         bingeGroup: String?,
         pin: ResolvedPin?,
@@ -17408,7 +17409,7 @@ struct TVPlayerView: View {
             desiredAudioLanguage: desiredAudioLanguage,
             qualityFloor: qualityFloor,
             keepInstantSource: keepInstantSource,
-            strictEpisode: true,
+            strictEpisode: true, episodeTitle: episodeTitle,
             providerPenalty: { ProviderHealth.penaltyActive(addonName: $0) },
             debridCachedHashes: debridCachedHashes
         )
