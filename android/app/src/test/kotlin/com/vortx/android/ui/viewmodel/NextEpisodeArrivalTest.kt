@@ -3,15 +3,29 @@ package com.vortx.android.ui.viewmodel
 import com.vortx.android.data.ContinueWatchingOwner
 import com.vortx.android.data.SourcePreparation
 import com.vortx.android.data.StreamLoadUpdate
+import com.vortx.android.engine.EpisodeAudioReceipt
+import com.vortx.android.engine.StreamRanking
 import com.vortx.android.engine.WatchedRelease
+import com.vortx.android.engine.matchesDirectEpisode
 import com.vortx.android.model.Episode
+import com.vortx.android.model.MediaType
+import com.vortx.android.model.MetaDetail
 import com.vortx.android.model.Playable
+import com.vortx.android.model.PlaybackContext
 import com.vortx.android.model.SourceInstallation
 import com.vortx.android.model.StreamGroup
 import com.vortx.android.model.StreamSource
 import com.vortx.android.player.NextEpisodePreloadPolicy
 import com.vortx.android.player.NextEpisodePreloadTaskOwner
+import com.vortx.android.player.PlaybackMetadata
+import com.vortx.android.player.PlaybackStartupEvidence
 import com.vortx.android.player.PlayerSourceSwitchCommitGate
+import com.vortx.android.player.PlayerState
+import com.vortx.android.player.PlayerTrack
+import com.vortx.android.player.warm.EpisodeOrigin
+import com.vortx.android.player.warm.NextVideoPlayback
+import com.vortx.android.player.warm.NextVideoSlot
+import com.vortx.android.sources.SourcePrefsSnapshot
 import com.vortx.android.sources.SourceRequestFence
 import com.vortx.android.usenet.UsenetReleaseMemory
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -21,6 +35,7 @@ import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -47,6 +62,104 @@ class NextEpisodeArrivalTest {
     }.singleOrNull()?.streams?.singleOrNull()
 
     private fun exact(update: StreamLoadUpdate) = update.readyForAdvance(target, installation, ::choose)
+
+    private fun direct(number: Int, team: String = "FLUX", range: String = "DV"): StreamSource {
+        val file = "Show.S01E0$number.2160p.WEB-DL.$range.x265-$team.mkv"
+        return watched.copy(id = file, title = "Easynews 2160p", filename = file, url = "https://video.invalid/$file",
+            nativePlaybackToken = file, videoHash = null, videoSize = 10L shl 20)
+    }
+
+    @Test fun technicalDolbyVisionTagsCannotOverrideAmbiguousOrForeignAudio() {
+        for (tag in listOf("DoVi", "DV", "DV.HDR10")) {
+            val row = direct(1, range = tag)
+            assertTrue(StreamRanking.isDolbyVision(row))
+            assertTrue(tag, WatchedRelease.observeEpisodeAudio(row))
+            for (claim in listOf("DV", "Audio: dv", "Audio: fr", "Audio: EN/DV", "Dual Audio", "MULTI")) {
+                assertFalse(claim, WatchedRelease.observeEpisodeAudio(row.copy(description = claim)))
+            }
+        }
+        for (tag in listOf("EN.DV", "DV.EN", "DV+ENG", "DV.FR", "Audio.DV", "FR", "MULTI.DV")) {
+            assertFalse(tag, WatchedRelease.observeEpisodeAudio(direct(1, range = tag)))
+        }
+    }
+
+    @Test fun onlyTheExactUnlabelledEpisodeOfTwentyTwoCanHandOffItsVerifiedOpening() = runBlocking {
+        val detail = MetaDetail("series", MediaType.SERIES, "Show", videos = listOf(Episode("one", "First", 1, 1), target))
+        val first = direct(1)
+        val playing = Playable(requireNotNull(first.url), "First", watchPartyVideoId = "one",
+            mountIdentity = Any(), userForcedSource = true)
+        val frame = PlayerState(startupEvidence = PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME,
+            metadata = PlaybackMetadata(audioSelected = true, audioTrackId = 1, audioLanguage = "en",
+                audioCodec = "audio/aac", audioChannels = 2),
+            audioTracks = listOf(PlayerTrack(1, "Main", "eng", selected = true, channels = 2, fileAudio = true)))
+        val audio = EpisodeAudioReceipt(playing)
+        audio.attach { frame }
+        audio.observe(frame)
+        val release = requireNotNull(WatchedRelease.capture(first, playing, 2160, "en", 2L,
+            observedEnglish = audio.acceptsCurrent(playing)))
+        assertTrue(release.observedOnly)
+        val context = PlaybackContext(PlaybackContext.Owner("owner", true), detail.id, target.id, detail.type.id,
+            target.season, target.episode, detail.name, null, PlaybackContext.Provenance(null, null, false, null, null), 1L)
+        val origin = EpisodeOrigin(10 shl 20)
+        for (difference in listOf(0L, 1L)) {
+            val expected = direct(2).copy(videoSize = origin.data.size + difference)
+            val rows = List(22) { index ->
+                when (index) {
+                    13 -> expected
+                    21 -> expected.copy(id = "alternate", nativePlaybackToken = "alternate",
+                        url = "https://other.invalid/${expected.filename}")
+                    else -> direct(2, team = "OTHER$index")
+                }
+            }
+            val published = listOf(group.copy(streams = rows))
+            val preparation = Preparation(context = context) {
+                emit(partial.copy(groups = published, selectionReady = true))
+                emit(partial.copy(groups = published, selectionReady = true, loaded = 4, terminal = true))
+            }.apply { groups = published }
+            val slot = PreparedEpisodeSlot<Int>({ it == 1 })
+            val releases = UsenetReleaseMemory.Snapshot.EMPTY
+            assertTrue(release.freshEpisode(published, published, detail, target,
+                SourcePrefsSnapshot.DEFAULT.copy(preferredAudioOnly = true), audio.acceptsCurrent(playing), releases) { false }.isEmpty())
+            assertTrue(slot.prepare(slot.begin(1), target.id, preparation, choose = { raw ->
+                release.eligible(raw, target, 2L, releases) { false }.singleOrNull()?.streams?.singleOrNull()
+            }, completeChoice = PreparedEpisodeSlot.CompleteChoice({ raw ->
+                val admitted = release.freshEpisode(raw, raw, detail, target, SourcePrefsSnapshot.DEFAULT,
+                    audio.acceptsCurrent(playing), releases) { false }
+                assertEquals(listOf(expected), admitted.flatMap { it.streams })
+                StreamRanking.best(admitted, StreamRanking.signature(first), first.bingeGroup,
+                    prefs = SourcePrefsSnapshot.DEFAULT, releases = releases, automaticBinge = true)
+            }) { row, video -> video.matchesDirectEpisode(row, target, detail, preparation.owner) }))
+            requireNotNull(slot.peek(target.id)).use { prepared ->
+                assertEquals("batch", prepared.completePublication)
+                assertEquals(expected, prepared.source)
+                assertEquals(1, preparation.resolves)
+                assertNull(prepared.source.videoHash)
+                assertEquals(prepared.source.filename, prepared.playable.url.substringAfterLast('/'))
+                // Inject the in-memory HTTP origin at the video slot boundary. No external resolver is opened.
+                NextVideoSlot(prepared.episodeId, prepared.playable, prepared.source.videoSize,
+                    connection = { _, current -> origin.connection(current) }).use { video ->
+                    origin.requests.clear()
+                    requireNotNull(video.start(this, playing, 180_000, 540_000, "VortX", true) {
+                        audio.acceptsCurrent(playing)
+                    }).join()
+                    assertEquals(expected.url, origin.requests.first().url.toString())
+                    assertSame(prepared, slot.claim(target.id)?.episode)
+                    val next = prepared.playable.copy(mountIdentity = Any(), watchPartyVideoId = target.id)
+                    val incoming = requireNotNull(video.adopt(next, true))
+                    if (difference == 0L) {
+                        (incoming.playbackLease as NextVideoPlayback).use { lease ->
+                            assertTrue(lease.matches(incoming))
+                            assertTrue(lease.bytes in 1 until origin.data.size)
+                        }
+                    } else {
+                        assertSame(next, incoming)
+                        assertNull(incoming.transportUrl)
+                        assertNull(incoming.playbackLease)
+                    }
+                }
+            }
+        }
+    }
 
     @Test fun decodedLanguageOnlyAllowsOneCompleteOwnPublication() = runTest {
         val final = partial.copy(terminal = true, loaded = 4, selectionReady = true)
@@ -138,6 +251,7 @@ class NextEpisodeArrivalTest {
 
     private inner class Preparation(
         private val afterResolve: Preparation.(StreamSource) -> String = { requireNotNull(it.url) },
+        private val context: PlaybackContext? = null,
         private val replies: suspend FlowCollector<StreamLoadUpdate>.() -> Unit,
     ) : SourcePreparation {
         override val owner = ContinueWatchingOwner("owner", "account", "viewer", true, 1)
@@ -150,7 +264,7 @@ class NextEpisodeArrivalTest {
         override fun updates() = flow<StreamLoadUpdate> { requests++; replies() }
         override suspend fun resolve(source: StreamSource): Result<Playable> {
             resolves++
-            return Result.success(Playable(afterResolve(source), "Second"))
+            return Result.success(Playable(afterResolve(source), "Second", playbackContext = context))
         }
         override fun close() { closes++ }
         override fun adopt() = null

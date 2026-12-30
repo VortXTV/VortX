@@ -452,9 +452,17 @@ internal class WatchedRelease private constructor(
         private val foreignNames by lazy {
             (Locale.getISOLanguages().toSet() - "en").mapTo(hashSetOf()) { Locale.forLanguageTag(it).getDisplayLanguage(Locale.ENGLISH).lowercase() }
         }
+        // DV is also the language code for Divehi. Exempt only the video tag between a
+        // technical marker and a codec in a media filename, never an audio field or list.
+        private val dolbyVisionFileTag = Regex(
+            """(?i)(?<![a-z0-9])(?:2160p|1080p|uhd|4k|web[ ._-]?(?:dl|rip)|blu[ ._-]?ray|remux|atmos|hdr10\+?)[ ._-]+(dv)[ ._-]+(?:hdr(?:10\+?)?[ ._-]+)?(?:[xh]\.?26[45]|hevc|av1)(?![a-z0-9])""",
+        )
         private fun foreignAudio(value: String) = labels.findAll(value).any { token ->
             val word = token.value
             val code = word.lowercase()
+            if (code == "dv" && value.substringAfterLast('.', "").lowercase() in mediaExtensions &&
+                !value.contains("audio", ignoreCase = true) &&
+                dolbyVisionFileTag.find(value)?.groups?.get(1)?.range == token.range) return@any false
             // Java also recognizes legacy two-letter aliases such as “in”. A lowercase
             // alias inside a title is ordinary prose, unlike a standalone or bracketed tag.
             code in foreignNames || code != "eng" && code != "en" && word.length <= 3 &&
