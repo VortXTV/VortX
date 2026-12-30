@@ -9,12 +9,66 @@ static const NSTimeInterval VXTrailerWindowRetryBaseDelay = 0.3;
 static const NSTimeInterval VXTrailerWindowTimeout = 8.0;
 static const NSTimeInterval VXTrailerTrackLifetime = 15 * 60;
 static const NSUInteger VXTrailerOutputSize = 256 * 1024;
+static const NSUInteger VXTrailerWindowOutputSize = 64 * 1024;
 static const NSUInteger VXTrailerAudioOutputSize = 16 * 1024;
 static const NSTimeInterval VXTrailerHeaderDeadline = 15.0;
 
 static NSData *VXDataFromDispatchData(dispatch_data_t content);
 static NSString *VXDecodeBase64URL(NSString *encoded);
 static BOOL VXParseExactInteger(NSString *value, NSInteger *result);
+
+static BOOL VXTrailerMediaURL(NSURL *url) {
+    NSString *host = url.host.lowercaseString;
+    return [url.scheme.lowercaseString isEqualToString:@"https"] && !url.user && !url.password &&
+        !url.fragment && (!url.port || url.port.integerValue == 443) &&
+        ([host isEqualToString:@"googlevideo.com"] || [host hasSuffix:@".googlevideo.com"]);
+}
+
+// Keep the provider's order, escaping, duplicate fields and empty values byte-for-byte.
+// A redirect may omit the requested interval, but must never change it.
+static NSURL *VXTrailerWindowURL(NSURL *url, NSString *range, BOOL redirect) {
+    NSURLComponents *components = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
+    NSString *query = components.percentEncodedQuery;
+    NSMutableArray<NSString *> *kept = [NSMutableArray array];
+    BOOL signedRange = NO, exactRange = NO;
+    NSUInteger ranges = 0;
+    for (NSString *field in query.length ? [query componentsSeparatedByString:@"&"] : nil) {
+        NSRange separator = [field rangeOfString:@"="];
+        NSString *key = separator.location == NSNotFound ? field : [field substringToIndex:separator.location];
+        key = key.stringByRemovingPercentEncoding;
+        if ([key isEqualToString:@"range"]) {
+            ranges++;
+            exactRange = separator.location != NSNotFound &&
+                [[[field substringFromIndex:NSMaxRange(separator)] stringByRemovingPercentEncoding] isEqualToString:range];
+            continue;
+        }
+        if (([key isEqualToString:@"sparams"] || [key isEqualToString:@"lsparams"]) && separator.location != NSNotFound) {
+            NSString *names = [field substringFromIndex:NSMaxRange(separator)].stringByRemovingPercentEncoding;
+            if ([[names componentsSeparatedByString:@","] containsObject:@"range"]) signedRange = YES;
+        }
+        [kept addObject:field];
+    }
+    if (signedRange || (redirect && ranges)) return ranges == 1 && exactRange ? url : nil;
+    [kept addObject:[@"range=" stringByAppendingString:range]];
+    components.percentEncodedQuery = [kept componentsJoinedByString:@"&"];
+    return components.URL;
+}
+
+// CDN hops may change routing and signatures. They must preserve the exact
+// video, rendition, length and any track selectors supplied by the resolver.
+static NSDictionary *VXTrailerMediaIdentity(NSURL *url) {
+    if (!VXTrailerMediaURL(url)) return nil;
+    NSURLComponents *parts = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
+    if (![parts.percentEncodedPath isEqualToString:@"/videoplayback"]) return nil;
+    NSArray *keys = @[@"id", @"itag", @"clen", @"mime", @"lmt", @"xtags"];
+    NSMutableDictionary *identity = [NSMutableDictionary dictionary];
+    for (NSURLQueryItem *item in parts.queryItems) {
+        if (![keys containsObject:item.name]) continue;
+        if (identity[item.name] || !item.value.length) return nil;
+        identity[item.name] = item.value;
+    }
+    return identity[@"id"] && identity[@"itag"] && identity[@"clen"] ? identity : nil;
+}
 
 // Query-window requests normally return 200 without Content-Range. Never truncate a
 // whole-object response into a later window. A partial reply must prove its exact offset.
@@ -92,12 +146,16 @@ typedef BOOL (^VXTrailerOutput)(NSData *data);
 @interface VXTrailerWindowReceiver : NSObject <NSURLSessionDataDelegate>
 @property(nonatomic, copy) VXTrailerOutput output;
 @property(nonatomic) NSUInteger outputSize;
+@property(nonatomic) BOOL queryWindow;
+@property(nonatomic, strong) dispatch_source_t progressTimer;
+@property(atomic) BOOL progressTimedOut;
+- (void)armProgressTimer;
 - (instancetype)initWithStart:(NSUInteger)start stop:(NSUInteger)stop fileLength:(NSUInteger)fileLength
                    completion:(VXTrailerWindowCompletion)completion;
 @end
 
 @implementation VXTrailerWindowReceiver {
-    NSUInteger _start, _stop, _fileLength, _expected, _received;
+    NSUInteger _start, _stop, _fileLength, _expected, _received, _redirects;
     NSInteger _status;
     BOOL _refused, _retryHTTP;
     NSMutableData *_payload;
@@ -117,10 +175,34 @@ typedef BOOL (^VXTrailerOutput)(NSData *data);
     return self;
 }
 
+- (void)armProgressTimer {
+    if (!_progressTimer) return;
+    dispatch_source_set_timer(_progressTimer,
+        dispatch_time(DISPATCH_TIME_NOW, (int64_t)(VXTrailerWindowTimeout * NSEC_PER_SEC)), DISPATCH_TIME_FOREVER, 0);
+}
+
 - (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task
     willPerformHTTPRedirection:(NSHTTPURLResponse *)response newRequest:(NSURLRequest *)request
              completionHandler:(void (^)(NSURLRequest *))completionHandler {
-    // A track is admitted for one exact URL. Do not forward it to a new origin.
+    NSURLRequest *original = task.originalRequest;
+    NSInteger code = response.statusCode;
+    if (self.queryWindow && _redirects < 3 && !_refused && !_payload &&
+        (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) &&
+        [VXTrailerMediaIdentity(original.URL) isEqualToDictionary:VXTrailerMediaIdentity(request.URL)]) {
+        NSString *range = [NSString stringWithFormat:@"%lu-%lu", (unsigned long)_start, (unsigned long)_stop];
+        NSURL *target = VXTrailerWindowURL(request.URL, range, YES);
+        if (target && ![target isEqual:response.URL]) {
+            // Never copy cookies, credentials, a Referer or the original URL's query to the new host.
+            NSMutableURLRequest *next = [NSMutableURLRequest requestWithURL:target
+                cachePolicy:original.cachePolicy timeoutInterval:original.timeoutInterval];
+            next.HTTPShouldHandleCookies = NO;
+            [next setValue:[original valueForHTTPHeaderField:@"User-Agent"] forHTTPHeaderField:@"User-Agent"];
+            [next setValue:@"identity" forHTTPHeaderField:@"Accept-Encoding"];
+            _redirects++;
+            completionHandler(next);
+            return;
+        }
+    }
     _status = response.statusCode;
     _refused = YES;
     [task cancel];
@@ -135,7 +217,7 @@ typedef BOOL (^VXTrailerOutput)(NSData *data);
     _status = http.statusCode;
     _expected = VXTrailerExpectedWindowLength(http, _start, _stop, _fileLength);
     // For a standard HTTP byte range a bare 200 can only be the whole file.
-    BOOL wrongRange = self.output && _status == 200 && ![http valueForHTTPHeaderField:@"Content-Range"].length
+    BOOL wrongRange = !self.queryWindow && _status == 200 && ![http valueForHTTPHeaderField:@"Content-Range"].length
         && (_start != 0 || _stop != _fileLength - 1);
     // A clipped full-track reply must make progress. Never let a peer turn
     // one continuous read into millions of single-byte requests.
@@ -143,13 +225,19 @@ typedef BOOL (^VXTrailerOutput)(NSData *data);
     NSUInteger minimum = MIN(64 * 1024, self.outputSize);
     BOOL tinyFragment = self.output && _expected < MIN(minimum, _stop - _start + 1);
     if (_expected == 0 || _payload || _refused || !_completion || wrongRange || tinyFragment ||
-        (!self.output && _expected > VXTrailerWindowSize)) {
+        ((self.queryWindow || !self.output) && _expected > VXTrailerWindowSize)) {
         _refused = YES;
         _retryHTTP = _status == 408 || _status == 500 ||
                      _status == 502 || _status == 503 || _status == 504;
         _payload = nil;
         completionHandler(NSURLSessionResponseCancel);
         return;
+    }
+    // A bare, unframed 200 cannot prove that the server honoured this window
+    // until exact EOF. Buffer at most one such window before exposing any bytes.
+    if (self.queryWindow && ![http valueForHTTPHeaderField:@"Content-Range"].length &&
+        ![http valueForHTTPHeaderField:@"Content-Length"].length) {
+        self.outputSize = _expected;
     }
     _payload = [NSMutableData dataWithCapacity:MIN(_expected, self.outputSize)];
     completionHandler(NSURLSessionResponseAllow);
@@ -188,6 +276,10 @@ typedef BOOL (^VXTrailerOutput)(NSData *data);
     VXTrailerWindowCompletion completion = _completion;
     if (!completion) { return; }
     _completion = nil;
+    if (_progressTimer) dispatch_source_cancel(_progressTimer);
+    if (!_refused && self.progressTimedOut && error.code == NSURLErrorCancelled) {
+        error = [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorTimedOut userInfo:nil];
+    }
     BOOL valid = !_refused && !error && _payload && _received == _expected;
     // A chunked 200 can finish without a transport error after only part of
     // the validated window. Discard those bytes and retry this same range.
@@ -211,6 +303,7 @@ typedef BOOL (^VXTrailerOutput)(NSData *data);
 @property(nonatomic, assign) NSUInteger rangeStop;
 @property(nonatomic, assign) NSUInteger windowBytes;
 @property(nonatomic, assign) BOOL streamingTrack;
+@property(nonatomic, assign) BOOL queryWindows;
 @property(nonatomic, assign) NSUInteger rangeEnd;
 @property(nonatomic, assign) NSUInteger promisedLength;
 @property(nonatomic, assign) NSUInteger fileLength;
@@ -301,6 +394,9 @@ typedef BOOL (^VXTrailerOutput)(NSData *data);
         NSURLSessionConfiguration *configuration = [NSURLSessionConfiguration ephemeralSessionConfiguration];
         configuration.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
         configuration.URLCache = nil;
+        configuration.HTTPShouldSetCookies = NO;
+        configuration.HTTPCookieStorage = nil;
+        configuration.URLCredentialStorage = nil;
         // timeoutInterval alone restarts with each packet. Bound slow trickles too.
         configuration.timeoutIntervalForResource = VXTrailerWindowTimeout;
         _session = [NSURLSession sessionWithConfiguration:configuration];
@@ -462,8 +558,7 @@ typedef BOOL (^VXTrailerOutput)(NSData *data);
     dispatch_sync(self.queue, ^{
         VXTrailerLeaseState *lease = self.leases[@(leaseID)];
         NSURL *parsed = [NSURL URLWithString:url];
-        if (lease == nil || lease.stopping || !lease.accepting || parsed.host.length == 0 ||
-            ![parsed.host containsString:@"googlevideo"] || ua.length == 0) {
+        if (lease == nil || lease.stopping || !lease.accepting || !VXTrailerMediaURL(parsed) || ua.length == 0) {
             return;
         }
         lease.userAgentsByURL[parsed.absoluteString] = ua;
@@ -748,7 +843,7 @@ typedef BOOL (^VXTrailerOutput)(NSData *data);
         ? requestedMime : @"video/mp4";
     NSString *upstreamString = VXDecodeBase64URL(encoded);
     NSURL *upstream = upstreamString.length > 0 ? [NSURL URLWithString:upstreamString] : nil;
-    if (upstream.host.length == 0 || ![upstream.host containsString:@"googlevideo"]) {
+    if (!VXTrailerMediaURL(upstream)) {
         [self closeConnection:state status:@"400 Bad Request"];
         return;
     }
@@ -860,15 +955,18 @@ typedef BOOL (^VXTrailerOutput)(NSData *data);
         [self cancelConnection:state];
         return;
     }
-    BOOL audio = [state.mime isEqualToString:@"audio/mp4"];
-    if (!state.windowBytes) { state.windowBytes = audio ? 64 * 1024 : VXTrailerWindowSize; }
-    // Even a sub-MiB audio track can span a whole trailer. Stream full tracks
-    // immediately and keep seeks and small probes on the bounded window path.
-    NSUInteger threshold = audio ? VXTrailerAudioOutputSize : VXTrailerWindowSize;
-    if (position == 0 && state.rangeEnd + 1 == state.fileLength && state.fileLength > threshold) {
-        state.streamingTrack = YES;
+    if (!state.windowBytes) {
+        BOOL audio = [state.mime isEqualToString:@"audio/mp4"];
+        BOOL provider = VXTrailerMediaURL(state.upstreamURL) && [state.upstreamURL.path isEqualToString:@"/videoplayback"];
+        BOOL full = position == 0 && state.rangeEnd + 1 == state.fileLength;
+        // Window size controls the upstream request, independently of when
+        // validated bytes reach the decoder. Keep standard full-track HTTP reads elsewhere.
+        state.windowBytes = audio && !full ? 64 * 1024 : VXTrailerWindowSize;
+        state.streamingTrack = provider ? state.promisedLength > VXTrailerAudioOutputSize :
+            full && state.fileLength > (audio ? VXTrailerAudioOutputSize : VXTrailerWindowSize);
+        state.queryWindows = provider || !state.streamingTrack;
     }
-    NSUInteger stop = state.streamingTrack ? state.rangeEnd : position + MIN(state.windowBytes - 1, state.rangeEnd - position);
+    NSUInteger stop = state.queryWindows ? position + MIN(state.windowBytes - 1, state.rangeEnd - position) : state.rangeEnd;
     [self fetchWindowForConnection:state position:position stop:stop sent:sent attempt:1];
 }
 
@@ -883,20 +981,13 @@ typedef BOOL (^VXTrailerOutput)(NSData *data);
         return;
     }
     NSMutableURLRequest *request;
-    if (state.streamingTrack) {
+    if (!state.queryWindows) {
         request = [NSMutableURLRequest requestWithURL:state.upstreamURL];
         [request setValue:[NSString stringWithFormat:@"bytes=%lu-%lu", (unsigned long)position, (unsigned long)stop]
             forHTTPHeaderField:@"Range"];
     } else {
-        NSURLComponents *components = [NSURLComponents componentsWithURL:state.upstreamURL resolvingAgainstBaseURL:NO];
-        NSMutableArray<NSURLQueryItem *> *items = [components.queryItems mutableCopy] ?: [NSMutableArray array];
-        NSIndexSet *rangeIndexes = [items indexesOfObjectsPassingTest:^BOOL(NSURLQueryItem *item, NSUInteger idx, BOOL *stopFlag) {
-            return [item.name isEqualToString:@"range"];
-        }];
-        [items removeObjectsAtIndexes:rangeIndexes];
-        [items addObject:[NSURLQueryItem queryItemWithName:@"range" value:[NSString stringWithFormat:@"%lu-%lu", (unsigned long)position, (unsigned long)stop]]];
-        components.queryItems = items;
-        NSURL *windowURL = components.URL;
+        NSString *range = [NSString stringWithFormat:@"%lu-%lu", (unsigned long)position, (unsigned long)stop];
+        NSURL *windowURL = VXTrailerWindowURL(state.upstreamURL, range, NO);
         if (windowURL == nil) {
             [self cancelConnection:state];
             return;
@@ -905,6 +996,7 @@ typedef BOOL (^VXTrailerOutput)(NSData *data);
         request = [NSMutableURLRequest requestWithURL:windowURL];
     }
     request.timeoutInterval = VXTrailerWindowTimeout;
+    request.HTTPShouldHandleCookies = NO;
     VXTrailerLeaseState *lease = self.leases[@(state.leaseID)];
     NSString *ua = state.requestUserAgent.length > 0 ? state.requestUserAgent : lease.userAgent;
     if (ua.length == 0) {
@@ -930,6 +1022,7 @@ typedef BOOL (^VXTrailerOutput)(NSData *data);
                                     taskID:taskID leaseID:leaseID connectionID:connectionID];
             });
         }];
+    receiver.queryWindow = state.queryWindows;
     NSURLSession *session = self.session;
     if (state.streamingTrack) {
         // Separate serial URLSession queues keep audio and video independent.
@@ -938,16 +1031,29 @@ typedef BOOL (^VXTrailerOutput)(NSData *data);
         if (!state.trackSession) {
             NSURLSessionConfiguration *config = self.session.configuration;
             config.timeoutIntervalForResource = VXTrailerTrackLifetime;
-            config.HTTPShouldSetCookies = NO;
-            config.HTTPCookieStorage = nil;
-            config.URLCredentialStorage = nil;
             state.trackSession = [NSURLSession sessionWithConfiguration:config];
         }
         session = state.trackSession;
         // 256 KiB represents roughly 16 seconds at 128 kbps. Deliver audio
         // sooner without opening another upstream request per chunk.
-        receiver.outputSize = [state.mime isEqualToString:@"audio/mp4"] ? VXTrailerAudioOutputSize : VXTrailerOutputSize;
+        receiver.outputSize = [state.mime isEqualToString:@"audio/mp4"] ? VXTrailerAudioOutputSize :
+            state.queryWindows ? VXTrailerWindowOutputSize : VXTrailerOutputSize;
         __weak VXTrailerWindowReceiver *weakReceiver = receiver;
+        if (state.queryWindows) {
+            // URLSession's idle timeout restarts on every packet. A slow trickle
+            // must not outlive the decoder's timeout without delivering a block.
+            __weak VXTrailerConnectionState *weakState = state;
+            receiver.progressTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, self.queue);
+            dispatch_source_set_event_handler(receiver.progressTimer, ^{
+                VXTrailerConnectionState *current = weakState;
+                VXTrailerWindowReceiver *active = weakReceiver;
+                if (!active || current.pendingSend || current.windowTask.delegate != active) return;
+                active.progressTimedOut = YES;
+                [current.windowTask cancel];
+            });
+            [receiver armProgressTimer];
+            dispatch_resume(receiver.progressTimer);
+        }
         receiver.output = ^BOOL(NSData *chunk) {
             VXTrailerNetworkOwner *owner = weakSelf;
             if (!owner) return NO;
@@ -968,6 +1074,7 @@ typedef BOOL (^VXTrailerOutput)(NSData *data);
                         if (current.windowTask.state == NSURLSessionTaskStateSuspended) [current.windowTask resume];
                         current.rangeStart += chunk.length;
                         current.bytesSent += chunk.length;
+                        [weakReceiver armProgressTimer];
                         sentOK = YES;
                     }
                     dispatch_semaphore_signal(acknowledged);
@@ -1014,14 +1121,15 @@ typedef BOOL (^VXTrailerOutput)(NSData *data);
     if (!data) {
         // libmpv may reopen after an early EOF. A refused URL stays terminal
         // across those loopback connections for this exact playback lease.
-        if (status == 401 || status == 403 || status == 407 || status == 410 || status == 429 || status == 451) {
+        if ((status >= 300 && status < 400) || status == 401 || status == 403 ||
+            status == 407 || status == 410 || status == 429 || status == 451) {
             if (state.upstreamURL) [lease.unavailableTracks addObject:state.upstreamURL.absoluteString];
         }
         if (retryable && attempt < VXTrailerMaxWindowAttempts) {
             state.retries++;
             // A connection that cannot deliver a MiB before the deadline may still sustain
             // the clip. Retry from the same byte and retain the smaller size on this leg.
-            if (!state.streamingTrack && errorCode == NSURLErrorTimedOut && stop - position + 1 > 64 * 1024) {
+            if (state.queryWindows && errorCode == NSURLErrorTimedOut && stop - position + 1 > 64 * 1024) {
                 state.windowBytes = MAX(64 * 1024, (stop - position + 1) / 2);
                 stop = position + state.windowBytes - 1;
             }
