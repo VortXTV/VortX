@@ -201,7 +201,7 @@ test("a unique HTTPS Usenet file can use its exact episode filename without a vi
     const alternative = JSON.parse(JSON.stringify(candidate).replaceAll("S01E02.", "S01E02.Other."));
     assert.equal(proof.accepts(alternative), true);
     assert.equal(coldPick(publication(candidate, alternative), [group("a", candidate, alternative)], proof,
-      0, undefined, EMPTY_RELEASES, ""), undefined);
+      0, undefined, EMPTY_RELEASES, ""), candidate, "another independently admitted file does not cancel this one");
   }
 });
 

@@ -1045,13 +1045,21 @@ export function linkAvailability(stream: Stream): "Web link" | "Instant per add-
   return stream.infoHash ? null : "Web link";
 }
 
-const UNSUPPORTED_LANGUAGE = boundedPattern("tamil|telugu|malayalam|kannada|marathi|punjabi|bengali|urdu|gujarati|dutch|polish|turkish|thai|vietnamese|indonesian|swedish|danish|finnish|norwegian");
+// These names are outside the display filter's language table. Keep them
+// usable for a matching viewer without treating them as absent for others.
+const episodeLanguages: Readonly<Record<string, string>> = {
+  tamil: "ta", telugu: "te", malayalam: "ml", kannada: "kn", marathi: "mr", punjabi: "pa", bengali: "bn",
+  urdu: "ur", gujarati: "gu", dutch: "nl", polish: "pl", turkish: "tr", thai: "th", vietnamese: "vi",
+  indonesian: "id", swedish: "sv", danish: "da", finnish: "fi", norwegian: "no",
+};
+
+const UNSUPPORTED_LANGUAGE = boundedPattern(Object.keys(episodeLanguages).join("|"));
 const EPISODE_LABEL = /s[ ._-]*\d+[ ._-]*e[ ._-]*\d+|(?:^|[^a-z0-9])(?:\d{1,3}x\d{1,4}|(?:e|ep|episode|season)[ ._-]*\d+)/i;
 const AUDIO_FORMAT = /^(?:(?:aac|e?ac-?3|dts(?:-hd(?: ma)?)?|truehd|flac|ddp?)\s*)?(?:[1-9]\.[01](?:\.[246])?)?(?:\s+\d{1,4}\s*kbps)?$/;
 
 // Some add-ons put the audio field before the release name. Never feed arbitrary
 // title words back into technicalTags, or a film called "French" would change tracks.
-function episodeAudio(stream: Stream): { language: string; standalone: boolean } | null | undefined {
+function episodeAudio(stream: Stream, sameRelease = false): { language: string; standalone: boolean } | null | undefined {
   let declared: string | undefined, standalone = false;
   for (const field of [stream.name, stream.title, stream.description, stream.behaviorHints?.filename]) {
     if (typeof field !== "string" || !/(?:audio|language)/i.test(field)) continue;
@@ -1062,6 +1070,7 @@ function episodeAudio(stream: Stream): { language: string; standalone: boolean }
         .replace(/^\[([^\]]+)\]$|^\(([^)]+)\)$/, "$1$2").trim();
       const audio = /^audio/i.test(label[0]);
       if (audio && tag && AUDIO_FORMAT.test(tag)) continue;
+      if (sameRelease && (/^(?:unknown|und|multi|dual|mul)?$/.test(tag) || Object.prototype.hasOwnProperty.call(episodeLanguages, tag))) continue;
       const match = LANGUAGE_TOKENS.find(([code, tokens]) =>
         tag === code || AUDIO_ISO_CODES[tag] === code || tokens.includes(tag));
       if (!match || SUBTITLE_CONTEXT_TOKENS.has(tag) || tag === "中字" || (declared && declared !== match[0])) return null;
@@ -1240,8 +1249,38 @@ export function englishDirectEvidence(stream: Stream, episode: Video, path: stri
   return facts.language ? "declared" : "absent";
 }
 
+// For an exact file on the same release, a missing tag or MULTi alone is
+// inconclusive. A named language, including a tag in the route, still counts.
+export function episodeMemberFacts(stream: Stream, episode: Video, use: "played" | "incoming", path: string, title: string) {
+  const file = stream.behaviorHints?.filename?.toLowerCase();
+  if (!file) return null;
+  const stripTitle = (text: string) => text.replaceAll(file, () => file.slice(title.length));
+  const facts = continuityEvidence(stream, episode, true, use, stripTitle, true);
+  if (!facts) return null;
+  const text = stripTitle(reportedText(stream, "\n") + "\n" + path.toLowerCase());
+  if (SUBTITLE_LABEL.test(text) ||
+      bounded(text, "dub|dubbed|subbed|subs?|commentary|nl|nld|dut|pl|pol|tr|tur|th|tha|vi|vie|ind|sv|swe|da|dan|fi|fin|nor|nb|nn|cy|cym|wel") ||
+      /[\u{1f1e6}-\u{1f1ff}]/u.test(text.replace(/🇬🇧|🇺🇸|🇮🇳/gu, ""))) return null;
+  const languages = new Set(audioLanguageCodes(text));
+  if (facts.language) languages.add(facts.language);
+  if (!bounded(text, "multi|dual") && bounded(text, "vff|vfi|vfq|vf2")) languages.add("fr");
+  for (const [token] of text.matchAll(/(?<![a-z0-9])[a-z]{2,12}(?![a-z0-9])/g)) {
+    if (Object.prototype.hasOwnProperty.call(episodeLanguages, token)) languages.add(episodeLanguages[token]);
+    else if (Object.prototype.hasOwnProperty.call(AUDIO_ISO_CODES, token)) languages.add(AUDIO_ISO_CODES[token]);
+    else if (LANGUAGE_TOKENS.some(([code]) => code === token)) languages.add(token);
+  }
+  if (languages.size > 1 && !bounded(text, "multi|dual")) return null;
+  const badges = new Set(Array.from(text.matchAll(new RegExp(DEBRID_TAG_RE.source, "gu")), tag => tag[1]));
+  const named = text.match(/real[ ._-]?debrid|all[ ._-]?debrid|premiumize|torbox|offcloud|pikpak|put\.io/g) ?? [];
+  const services: Record<string, string> = { realdebrid: "rd", alldebrid: "ad", premiumize: "pm", torbox: "tb",
+    offcloud: "oc", pikpak: "pp", putio: "putio" };
+  for (const service of named) badges.add(services[service.replace(/[ ._-]/g, "")]);
+  if (badges.size > 1) return null;
+  return { tier: facts.tier, languages, service: [...badges][0] };
+}
+
 function continuityEvidence(stream: Stream, episode: Video | null | undefined, allowAbsent: boolean,
-  use: "played" | "incoming", audioText?: (text: string) => string) {
+  use: "played" | "incoming", audioText?: (text: string) => string, sameRelease = false) {
   if (hasArchive(stream)) return null;
   const text = qualityText(stream);
   const tier = instantTier(stream, text);
@@ -1254,10 +1293,10 @@ function continuityEvidence(stream: Stream, episode: Video | null | undefined, a
   if (bounded(text, "4k") || bounded(text, "uhd")) sizes.add("2160");
   if (sizes.size > 1) return null;
   const tags = streamTechnicalTags(stream, audioText ? text => withoutRowNoise(audioText(text)) : withoutRowNoise);
-  if (isMultiLanguage(tags) || bounded(tags, "(?:hard|soft)?sub(?:s|bed|titles?)?|vostfr|korsub|legendado")) return null;
+  if ((!sameRelease && isMultiLanguage(tags)) || bounded(tags, "(?:hard|soft)?sub(?:s|bed|titles?)?|vostfr|korsub|legendado")) return null;
   if (bounded(text, "dub|dubbed") && isMultiLanguage(text)) return null;
   // A second language outside the row parser's supported set is still a conflict.
-  if (UNSUPPORTED_LANGUAGE.test(tags)) return null;
+  if (!sameRelease && UNSUPPORTED_LANGUAGE.test(tags)) return null;
   const languages = audioLanguageCodes(tags);
   let path = "";
   if (stream.url && (episode || stream.url.includes("?"))) {
@@ -1268,14 +1307,16 @@ function continuityEvidence(stream: Stream, episode: Video | null | undefined, a
     } catch { return null; }
   }
   if (episode) {
-    const track = episodeAudio(stream);
+    const track = episodeAudio(stream, sameRelease);
     if (track === null || (track && languages.some(code => code !== track.language))) return null;
     if (track?.standalone && (!languages.length || EPISODE_LABEL.test(text))) {
       if (!exactAudioMember(stream, episode, track.language, path)) return null;
       if (!languages.length) languages.push(track.language);
     } else if (conflictingEpisode(text, episode) || conflictingEpisode(path, episode)) return null;
   }
-  if (allowAbsent && !languages.length) return { language: "", tier };
+  if (allowAbsent && (!languages.length || (sameRelease && languages.length > 1 && bounded(tags, "multi|dual")))) {
+    return { language: "", tier };
+  }
   if (languages.length !== 1) return null;
   for (const [token] of tags.matchAll(/(?<![a-z0-9])[a-z]{3}(?![a-z0-9])/g)) {
     const code = AUDIO_ISO_CODES[token];

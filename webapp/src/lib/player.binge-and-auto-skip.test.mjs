@@ -2616,6 +2616,28 @@ for (const mode of ["no movement", "pause", "error", "seek", "waiting", "stale",
   });
 }
 
+for (const [duration, stop, story] of [[1723.7, 1523, false], [2700, 2598, false], [1723.723, 1699.531, true]]) {
+  test(`an early end at ${stop} of ${duration} always leaves a deliberate source or Next choice`, async () => {
+    const { v, events } = await upNextFixture({ onShowSources: () => { events.push("retry"); return true; } });
+    closingFrames(v, duration, stop);
+    if (story) {
+      v.textTracks = [{ kind: "chapters", mode: "hidden",
+        cues: [{ text: "Post-credits scene", startTime: 1701, endTime: 1721 }] }];
+    }
+    const progressAtEnd = [...state.progress];
+    earlyEnd(v);
+    assert.deepEqual(events, []);
+    assert.equal($("up-next").hidden, false);
+    assert.equal($("up-next-status").textContent, "Source ended early");
+    assert.equal($("up-next-time").hidden, true);
+    assert.equal($("up-next-stay").textContent, "Retry this episode");
+    $("up-next-play").click();
+    assert.deepEqual(events, ["play"]);
+    assert.deepEqual(state.progress, progressAtEnd, "no progress beyond the actual cutoff");
+    assert.ok(state.progress.every(([, position]) => position <= stop));
+  });
+}
+
 for (const action of ["stay", "source", "play"]) {
   test(`an uncertain early end offers current and next episode choices (${action})`, async () => {
     const { v, events } = await upNextFixture({ onShowSources: () => { events.push("retry"); return true; } });
@@ -3188,4 +3210,49 @@ test("an automatically matched unlabelled file must confirm its main English aud
     assert.deepEqual([measured, choices], ok ? [1, 0] : [0, 1]);
     player.close();
   }
+});
+
+test("same-release playback accepts unknown audio but never a known contradiction, disabled or commentary track", async () => {
+  const url = "https://media.test/episode.mp4";
+  const main = { enabled: true, kind: "main", language: "en" };
+  for (const [tracks, language] of [[undefined, ""], [[], ""], [[{ ...main, language: "" }], ""],
+    [[{ ...main, language: "unknown" }], ""], [[{ ...main, language: "und" }], ""], [[main], "en"],
+    [[{ ...main, language: "fr" }], null], [[{ ...main, language: "", label: "French" }], null],
+    [[{ ...main, kind: "commentary" }], null], [[{ ...main, enabled: false }], null]]) {
+    let choices = 0, measured = 0, proof;
+    await player.play(url, "Title", {
+      onSourceOutcome: (_, outcome, audio) => { proof = audio; },
+      continuity: { language: "en", allowUnknownAudio: true, minimumHeight: 1080, minimumFloor: 1080,
+        current: () => true, automatic: () => true, measured: () => measured++, choose: () => choices++ },
+    });
+    const v = video();
+    Object.assign(v, { currentSrc: url, videoWidth: 1920, videoHeight: 1080, audioTracks: structuredClone(tracks) });
+    v.dispatchEvent(new FakeEvent("playing"));
+    assert.deepEqual([measured, choices], language === null ? [0, 1] : [1, 0], JSON.stringify(tracks));
+    if (language !== null) {
+      assert.equal(proof?.language, language);
+      assert.equal(proof.current(), true);
+      v.audioTracks = [{ ...main, language: "fr" }];
+      assert.equal(proof.current(), false);
+    }
+    player.close();
+    if (proof) assert.equal(proof.current(), false);
+  }
+});
+
+test("a matching enabled track wins over a different default when an unlabelled release opens", async () => {
+  const url = "https://media.test/episode.mp4";
+  let choices = 0, measured = 0;
+  await player.play(url, "Title", {
+    continuity: { language: "ja", allowUnknownAudio: true, minimumHeight: 1080, minimumFloor: 1080,
+      current: () => true, automatic: () => true, measured: () => measured++, choose: () => choices++ },
+  });
+  const v = video();
+  const tracks = [{ enabled: true, kind: "main", language: "en" }, { enabled: false, kind: "main", language: "ja" }];
+  Object.assign(v, { currentSrc: url, videoWidth: 1920, videoHeight: 1080, audioTracks: tracks });
+  v.dispatchEvent(new FakeEvent("loadedmetadata"));
+  v.dispatchEvent(new FakeEvent("playing"));
+  assert.deepEqual(tracks.map(t => t.enabled), [false, true]);
+  assert.deepEqual([measured, choices], [1, 0]);
+  player.close();
 });

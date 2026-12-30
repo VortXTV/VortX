@@ -126,7 +126,7 @@ import { fetchRatings, ratingsText, type Ratings } from "../lib/mdblist";
 import { resolveBackendTrailer, userTrailerLang } from "../lib/trailer";
 import { hashFor, navigate, parseRoute, replaceRoute, type Route } from "../lib/router";
 import { detailLinkOf, linkLanding, playFromWords, type DetailLink } from "./detailLink";
-import { admittedGroups, allowAutomaticPlayback, bingePick, coldPick, coldSource, expiredEpisodeLink, reanchor, sourceAnchor, stableUsenetMember,
+import { admittedGroups, allowAutomaticPlayback, bingePick, coldPick, coldSource, episodeSource, expiredEpisodeLink, reanchor, sourceAnchor, stableUsenetMember,
   type ColdSource, type WatchedSource } from "../lib/bingePick";
 import { upNextCard, upNextSettings, type UpNext } from "../lib/upNext";
 import { networkOffline, watchOffline } from "../lib/networkUse";
@@ -4438,7 +4438,11 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
     stream.url, stream.name, stream.title, stream.description, stream.behaviorHints]);
   const hints = stream.behaviorHints;
   const memberAtPlay = target && typeof hints?.bingeGroup === "string" &&
-    (hints.bingeGroup.startsWith("torrentio|") || stableUsenetMember(stream)) ? member() : undefined;
+    (hints.bingeGroup.startsWith("torrentio|") || stableUsenetMember(stream) || !!hints.filename) ? member() : undefined;
+  const episodeChecks = memberAtPlay && !owner?.onDemand && !owner?.fromQueue && !privatePlayback && !kids && !liveProgramme &&
+    !getSettings().preferredAudioOnly && !sourcePreferences().hideUnknownAudio
+    ? { title: meta?.name, rules: sourceRules(getSettings()), valid: captureSourceChecks() } : null;
+  let frame: { width: number; height: number; language: string; current: () => boolean } | undefined;
   let watched: WatchedSource | null = null;
   let english: { width: number; height: number; current: () => boolean } | undefined;
   // A delayed seek still belongs to the original press. Once a picture is confirmed,
@@ -4627,6 +4631,30 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
     ? station.watchTime?.(provider) : undefined;
   const deniedProgramme = (recording || liveTime) && recordingVeto(meta?.videos);
   const watchedAddress = stream.url;
+  function playingMember<T extends { current: () => boolean }>(url: string, proof: T): T | undefined {
+    if (!owner || !current() || token !== currentPlayToken() || owner.groups !== groupsAtPlay || !proof.current()) return;
+    if (url === watchedAddress) return proof;
+    // A re-signed address can keep the original installation only after the
+    // player's same-file recovery verified it. Do not carry a track across
+    // a changed route or let a later edit turn the renewal into a new row.
+    const row = byUrl.get(url);
+    if (!row || row.url !== url || !(recovery?.current() || directRecovery?.confirmed(row))) return;
+    const original = new URL(watchedAddress), renewed = new URL(url);
+    if (original.origin !== renewed.origin || original.pathname !== renewed.pathname) return;
+    const sameMember = () => byUrl.get(url) === row && row.url === url && row.name === stream.name &&
+      row.title === stream.title && row.description === stream.description &&
+      JSON.stringify(row.behaviorHints) === JSON.stringify(stream.behaviorHints);
+    if (sameMember()) return { ...proof, current: () => proof.current() && sameMember() };
+  }
+  // The episode switch replaces the listing. Recheck the original member,
+  // profile and settings right up to dispatch, including a prepared response.
+  const nextSource = () => {
+    if (!automatic()) return null;
+    if (!frame) return watched;
+    if (!episodeChecks?.valid() || !episodeChecks.title || episodeChecks.title !== meta?.name || !episode || !target ||
+        !groupsAtPlay || member() !== memberAtPlay || sourceRules(getSettings()) !== episodeChecks.rules || !frame.current()) return null;
+    return episodeSource(groupsAtPlay, stream, audio, episode, target, episodeChecks.title, frame, watched ?? minimum) ?? watched;
+  };
   let stationPanel: LiveStationPanel | undefined;
   const panelCurrent = () => currentLivePlayer() && !activeProfile().restricted && !activeProfile().kids &&
     stream.url === watchedAddress && !!providers && providers[0].transportUrl === provider && providers[0].streams.includes(stream) &&
@@ -4797,7 +4825,8 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
       automatic: () => automatic() && (resumeAt === undefined || !!watched || (!tvFocusOn() && !!sameListing())),
       requiredStart: startingResume?.position || resumeAt,
       reviewLower: resumeAt === undefined && anchor && checksCurrent && !tvFocusOn() ? reviewLower : undefined,
-      language: anchor?.language ?? (choice === "cold" ? minimum?.language : undefined),
+      language: anchor?.language ?? (minimum?.member || choice === "cold" ? minimum?.language : undefined),
+      allowUnknownAudio: !!minimum?.member || (!!episodeChecks && !minimum),
       requireMainEnglish: choice === "cold" && !anchor,
       audioChanged: () => { audioChanged = true; },
       measured: (width, height) => {
@@ -4805,6 +4834,7 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
           startingResume = undefined;
           // Preserve the highest accepted baseline across small crops in a run.
           watched = reanchor(identity, width, height, watched ?? minimum);
+          if (frame) frame = { ...frame, width: Math.max(frame.width, width), height: Math.max(frame.height, height) };
           if (english) english = { ...english, width: Math.max(english.width, width), height: Math.max(english.height, height) };
         }
       },
@@ -4853,19 +4883,19 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
         automatic() && sourceRules(getSettings()) === claim.rules
         ? coldSource(claim.groups, stream, audio, claim.episode, claim.target, watched, english?.current() ? english : undefined,
           !getSettings().preferredAudioOnly && !sourcePreferences().hideUnknownAudio, claim.title) : null;
-      void playEpisodeById(next, owner, token, ownsProfile, () => automatic() ? watched : null,
+      void playEpisodeById(next, owner, token, ownsProfile, nextSource,
         "next", reason === "eof" ? allowedAtEnd : exact, claim ? cold : undefined);
     } : undefined,
     onPrepareNextEpisode: owner && next && next !== "choose" ? () => {
       if (current() && automatic() && token === currentPlayToken() && exact()) prepareNextEpisode(owner, next,
-        () => token === currentPlayToken() && ownsProfile() && exact(), () => automatic() ? watched : null);
+        () => token === currentPlayToken() && ownsProfile() && exact(), nextSource);
     } : undefined,
     onPreloadNextEpisode: owner && episode && next && next !== "choose" && !liveProgramme ? async () => {
       const active = () => state === owner && token === currentPlayToken() && ownsProfile() && automatic() &&
         !!owner.sourcesCurrent?.() && !!owner.listingCurrent?.() && owner.meta === meta &&
         exact();
-      if (!current() || !active() || !watched?.height) return null;
-      prepareNextEpisode(owner, next, () => token === currentPlayToken() && ownsProfile() && exact(), () => automatic() ? watched : null);
+      if (!current() || !active() || !nextSource()?.height) return null;
+      prepareNextEpisode(owner, next, () => token === currentPlayToken() && ownsProfile() && exact(), nextSource);
       const lookup = owner.preparing?.episodeId === next.id ? owner.preparing : null;
       let early: WatchedReply | undefined;
       if (lookup?.request.watchedReply) {
@@ -4878,18 +4908,23 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
       const eligible = () => ready.request.current() && preparedFresh(ready.at, Date.now()) &&
         (!ready.request.more || ready.request.more.sufficient());
       if (!eligible()) return null;
-      const row = nextStream(ready.groups, watched, next);
+      const prior = nextSource();
+      if (!prior) return null;
+      const row = nextStream(ready.groups, prior, next);
       if (!row?.url || row.externalUrl || row.ytId || row.infoHash || row.behaviorHints?.notWebReady ||
           isTorrent(row) || isUsenetDirect(row) || hasArchive(row) || declaresProtection(row)) return null;
       const url = row.url;
       // Use the same row object before and after Detail transfers the prepared listing. A new
       // listing (even one with the same URL), profile, episode, audio or picture invalidates it.
-      const { height, floor } = watched;
+      const { height, floor } = prior;
       const address = new URL(url);
-      const retained = () => state === owner && token === currentPlayToken() && !audioChanged && exact() &&
-        owner.sourcesCurrent !== undefined && (!owner.labels || owner.labels.current()) &&
-        preparedFresh(ready.at, Date.now()) && !sourceExpired(address, Date.now(), next) && !!listed() && watched?.height === height &&
-        watched.floor === floor && allowAutomaticPlayback();
+      const retained = () => {
+        if (state !== owner || token !== currentPlayToken() || audioChanged || !exact() || !owner.sourcesCurrent ||
+            (owner.labels && !owner.labels.current()) || !preparedFresh(ready.at, Date.now()) ||
+            sourceExpired(address, Date.now(), next) || !listed()) return false;
+        const source = nextSource();
+        return source?.height === height && source.floor === floor;
+      };
       const listed = () => {
         if (owner.openEpisode === next) return owner.groups;
         if (owner.openEpisode !== episode) return undefined;
@@ -4900,26 +4935,12 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
         if (!active() || !eligible() || row.url !== url) return false;
         const groups = listed();
         return !!groups && (groups === ready.groups || !!early && groups.includes(early.group)) &&
-          nextStream(groups, watched, next) === row;
+          nextStream(groups, nextSource(), next) === row;
       } };
     } : undefined,
     onMainEnglish: memberAtPlay && owner && !privatePlayback && !kids && !liveProgramme ? (url, proof) => {
-      if (!current() || token !== currentPlayToken() || owner.groups !== groupsAtPlay || !proof.current()) return;
-      if (url === watchedAddress) {
-        english = proof;
-        return;
-      }
-      // A re-signed address can keep the original installation only after the
-      // player's same-file recovery verified it. Do not carry a track across
-      // a changed route or let a later edit turn the renewal into a new row.
-      const row = byUrl.get(url);
-      if (!row || row.url !== url || !(recovery?.current() || directRecovery?.confirmed(row))) return;
-      const original = new URL(watchedAddress), renewed = new URL(url);
-      if (original.origin !== renewed.origin || original.pathname !== renewed.pathname) return;
-      const sameMember = () => byUrl.get(url) === row && row.url === url && row.name === stream.name &&
-        row.title === stream.title && row.description === stream.description &&
-        JSON.stringify(row.behaviorHints) === JSON.stringify(stream.behaviorHints);
-      if (sameMember()) english = { ...proof, current: () => proof.current() && sameMember() };
+      english = playingMember(url, proof);
+      if (episodeChecks) frame = english && { ...english, language: "en" };
     } : undefined,
     onSourceMedia: owner && meta && !privatePlayback && !kids && !liveProgramme ? (url, media) => {
       const row = byUrl.get(url);
@@ -4938,7 +4959,7 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
       const base = groupsAtPlay.find(group => group.streams.includes(renewed ? stream : row))?.transportUrl;
       return key && base ? rememberProvider(key, base) : undefined;
     } : undefined,
-    onSourceOutcome: privatePlayback ? undefined : (url, outcome) => {
+    onSourceOutcome: privatePlayback ? undefined : (url, outcome, activeAudio) => {
       if (!current() || token !== currentPlayToken()) return;
       const played = byUrl.get(url);
       if (quality && played && played.url === url && groupsAtPlay && subtitleChoiceCurrent?.() &&
@@ -4960,9 +4981,16 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
       // A playlist or segment error describes this attempt, not the long-term health of a Usenet link.
       if (outcome.kind === "played" || !outcome.hls) rememberSourceOutcome(played, outcome);
       if (outcome.kind === "failed") {
+        frame = undefined;
         english = undefined;
         if (!recovery) watched = null;
-      } else if (played && outcome.width && outcome.height) watched = reanchor(identity, outcome.width, outcome.height, watched ?? minimum);
+      } else if (played && outcome.width && outcome.height) {
+        watched = reanchor(identity, outcome.width, outcome.height, watched ?? minimum);
+        if (episodeChecks) frame = activeAudio === null ? undefined : playingMember(url, {
+          width: outcome.width, height: outcome.height, language: activeAudio?.language ?? "",
+          current: () => byUrl.get(url) === played && (activeAudio?.current() ?? true),
+        });
+      }
       if (owner && !kids && !liveProgramme && played && played.url === url && owner.groups === groupsAtPlay) {
         const result = outcome.kind === "played" ? "started" : outcome.code === 2 ? "network" :
           outcome.code === 3 ? "decode" : outcome.code === 4 ? "load" : null;
@@ -5160,7 +5188,7 @@ function nextStream(groups: StreamGroup[], watched: WatchedSource | null, episod
   const { preferredQuality, sourceOrder, preferKeywords } = getSettings();
   const installed = groups.filter(group => watched.installedAt(group.transportUrl))
     .map(group => ({ ...group, streams: group.streams.filter(row => !isSchedule(row as Parameters<typeof isSchedule>[0])) }));
-  return bingePick(continuityGroups(installed), watched, preferredQuality, sourceOrder, releases(), preferKeywords, episode);
+  return bingePick(continuityGroups(installed), watched, preferredQuality, sourceOrder, releases(), preferKeywords, episode, groups);
 }
 
 /** Start the open episode on its own: the binge pick (see bingePick). With sources but none as good as the one

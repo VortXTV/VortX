@@ -142,7 +142,8 @@ export interface PlayOptions {
   systemNextAllowed?: (url: string, confirm: boolean) => boolean;
   upNext?: UpNext;
   /** Told how each source in the chain turned out (see SourceOutcome), e.g. to remember a dead link. */
-  onSourceOutcome?: (url: string, outcome: SourceOutcome) => void;
+  onSourceOutcome?: (url: string, outcome: SourceOutcome,
+    audio?: { language: string; current: () => boolean } | null) => void;
   /** Only the file that delivered an accepted picture can accompany its own progress. */
   continueSource?: (url: string) => string | undefined;
   /** Only the currently playing file can report its duration and in-band language codes. */
@@ -180,6 +181,7 @@ export interface PlayOptions {
     minimumHeight: number | null;
     minimumFloor: number | null;
     language?: string;
+    allowUnknownAudio?: boolean;
     requireMainEnglish?: boolean;
     audioChanged: () => void;
     current: () => boolean;
@@ -559,7 +561,7 @@ async function mountAndLoad(
       refuseSwitch();
       return false;
     }
-    if (guard.language && playing && (!matchesAudio(vid, guard.language) ||
+    if ((guard.language || guard.allowUnknownAudio) && playing && (!matchesAudio(vid, guard.language ?? "", guard.allowUnknownAudio) ||
         (guard.requireMainEnglish && (vid.currentSrc !== new URL(url).href || !mainEnglishTrack(vid))))) {
       if (requiredHeight !== null) {
         guard.choose();
@@ -590,7 +592,7 @@ async function mountAndLoad(
     vid.addEventListener("resize", () => acceptPicture(playedHeight !== null));
   }
   const audio = audioSelection(vid, ownsPlay, requiredHeight === null && start === undefined ? undefined : guard?.language,
-    () => livePanel?.());
+    () => livePanel?.(), guard?.allowUnknownAudio);
   vid.addEventListener("loadedmetadata", audio.select);
   nativeAudio(vid)?.addEventListener?.("addtrack", audio.select);
   nativeAudio(vid)?.addEventListener?.("removetrack", audio.select);
@@ -784,7 +786,7 @@ async function mountAndLoad(
   const advanceTo = (start: () => void) => {
     if (!ownsPlay() || episodeAdvance === "requested") return;
     if (guard && requiredHeight !== null && playedHeight === null) return guard.choose();
-    if (guard?.language && !matchesAudio(vid, guard.language)) guard.audioChanged();
+    if (guard?.language && !matchesAudio(vid, guard.language, guard.allowUnknownAudio)) guard.audioChanged();
     episodeAdvance = "requested";
     temporary.cancel();
     start();
@@ -929,7 +931,7 @@ async function mountAndLoad(
     systemNextAllowed: localTitle && item?.type === "series" && nextEpisode && opts.systemNextAllowed ? confirm =>
       ownsPlay() && positioned && credited() && !dismissLower && episodeAdvance !== "requested" &&
       !nativePlaybackOwned() && (requiredHeight === null || playedHeight !== null) &&
-      (!guard?.language || matchesAudio(vid, guard.language)) && !!vid.src && vid.currentSrc === vid.src &&
+      (!guard?.language || matchesAudio(vid, guard.language, guard.allowUnknownAudio)) && !!vid.src && vid.currentSrc === vid.src &&
       (hls ? clearStream === hls && hls.media === vid && hls.url === url && hls.latestLevelDetails?.live === false
         : vid.src === new URL(url, globalThis.location?.href).href) && opts.systemNextAllowed?.(url, confirm) === true : undefined,
     upNext: !channel && !opts.privatePlayback && opts.item?.type === "series" && opts.upNext && nextEpisode ? {
@@ -937,7 +939,8 @@ async function mountAndLoad(
       choose: () => advanceTo(() => opts.upNext?.choose()),
     } : undefined,
     autoAdvance: opts.item && nextEpisode ? {
-      status: () => ownsPlay() && vid.currentTime >= protectedUntil ? episodeAdvance : null,
+      status: () => ownsPlay() && (vid.currentTime >= protectedUntil ||
+        (vid.ended && vid.currentTime + 0.25 < vid.duration)) ? episodeAdvance : null,
       staying: () => ownsPlay() && episodeAdvance === "stay",
       stay: keepWarm => {
         if (ownsPlay() && episodeAdvance !== "requested") {
@@ -1202,7 +1205,16 @@ async function mountAndLoad(
     if (outcomeReported || !ownsPlay()) return;
     outcomeReported = true;
     try {
-      opts.onSourceOutcome?.(url, outcome);
+      const audio = guard?.allowUnknownAudio && outcome.kind === "played" && outcome.width && outcome.height &&
+        !channel && !opts.privatePlayback && !protectedPlay && vid.currentSrc === new URL(url).href && episodeAudio(vid);
+      opts.onSourceOutcome?.(url, outcome, audio ? {
+        language: audio.language,
+        current: () => {
+          const now = episodeAudio(vid);
+          return isCurrentSource() && !vid.error && vid.currentSrc === new URL(url).href &&
+            now?.track === audio.track && now?.language === audio.language;
+        },
+      } : null);
       if (outcome.kind === "played" && opts.continueSource && !channel && !opts.privatePlayback &&
           !opts.providerBound && !protectedPlay && !isHls(url) && ownsPlay() && !vid.error &&
           vid.currentSrc === new URL(url).href) {
@@ -2444,7 +2456,11 @@ function primaryLanguage(tag: string): string {
 
 /** A browser or HLS track can contradict a single advertised language. Browsers
  *  without a track API have only the installation's unambiguous audio tag. */
-function matchesAudio(video: HTMLVideoElement, expected: string): boolean {
+function matchesAudio(video: HTMLVideoElement, expected: string, allowUnknown = false): boolean {
+  if (allowUnknown && !hls) {
+    const audio = episodeAudio(video);
+    return !!audio && (!expected || !audio.language || audio.language === expected);
+  }
   const tracks = (video as HTMLVideoElement & {
     audioTracks?: ArrayLike<{ enabled: boolean; language?: string }>;
   }).audioTracks;
@@ -2457,6 +2473,24 @@ function matchesAudio(video: HTMLVideoElement, expected: string): boolean {
 type NativeAudio = { enabled: boolean; original?: boolean; language?: string; label?: string; kind?: string };
 function nativeAudio(video: HTMLVideoElement) {
   return (video as HTMLVideoElement & { audioTracks?: ArrayLike<NativeAudio> & EventTarget }).audioTracks;
+}
+
+// An absent track API and a genuinely unlabelled track are different from
+// a disabled, conflicting or commentary track. Keep the exact enabled track
+// so an audio change cannot authorize an already-prepared handoff.
+function episodeAudio(video: HTMLVideoElement) {
+  if (hls) return;
+  const tracks = Array.from(nativeAudio(video) ?? []);
+  if (!tracks.length) return { track: undefined, language: "" };
+  const enabled = tracks.filter(track => track.enabled);
+  if (enabled.length !== 1) return;
+  const track = enabled[0];
+  if (/commentary|audio description|describes-video|descriptions/i.test([track.kind, track.label].join(" "))) return;
+  const tag = baseLanguage(subtitleLanguage(track.language ?? ""));
+  const label = baseLanguage(subtitleLanguage("", track.label));
+  const language = tag && tag !== "und" && tag !== "mul" ? tag : label;
+  if (language && label && language !== label) return;
+  return { track, language };
 }
 
 function mainEnglishTrack(video: HTMLVideoElement): NativeAudio | undefined {
@@ -2473,7 +2507,7 @@ function mainEnglishTrack(video: HTMLVideoElement): NativeAudio | undefined {
 // A manual correction belongs to this play, not to a numeric index that can change on the next source.
 let manualAudio: string | null = null;
 function audioSelection(video: HTMLVideoElement, ownsPlay: () => boolean, requiredLanguage?: string,
-    station?: () => LiveStationPanel | undefined) {
+    station?: () => LiveStationPanel | undefined, sameRelease = false) {
   let applied: { track: object; reason: string } | undefined;
   let rejected: object | undefined;
   const inventory = () => {
@@ -2530,8 +2564,8 @@ function audioSelection(video: HTMLVideoElement, ownsPlay: () => boolean, requir
       const language = station?.()?.read()?.language;
       const preferred = language && languagePick(main, language);
       const pick = preferred ? { track: preferred.track, reason: "Channel language" } :
-        audioPick(rows, settings);
-      if (pick && (!requiredLanguage || baseLanguage(pick.track.language) === requiredLanguage)) {
+        sameRelease && requiredLanguage ? languagePick(main, requiredLanguage) : audioPick(rows, settings);
+      if (pick && (!requiredLanguage || baseLanguage(subtitleLanguage(pick.track.language, pick.track.label)) === requiredLanguage)) {
         apply(pick.track, pick.reason);
       }
     }
