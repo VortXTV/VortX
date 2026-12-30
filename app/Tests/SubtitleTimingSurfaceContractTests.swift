@@ -261,7 +261,9 @@ private func scopeBuilderContract(_ value: String) -> Bool {
         ".trimmingCharacters(in: .whitespacesAndNewlines)",
         "guard !releaseDescription.isEmpty",
         "releaseDescription.caseInsensitiveCompare(\"unknown\") != .orderedSame",
-        "let releaseFingerprint = SubtitleReleaseFingerprint.releaseFingerprint(",
+        "let releaseFingerprint = SubtitleReleaseFingerprint.localReleaseFingerprint(",
+        "releaseName: releaseDescription", "stream.behaviorHints?.videoHash",
+        "stream.behaviorHints?.videoSize", "stream.infoHash", "stream.fileIdx",
     ]) && forbidden.allSatisfy { !scopeBuilder.contains($0) }
 }
 
@@ -416,6 +418,11 @@ enum SubtitleTimingSurfaceContractTests {
                 replaceFirstAfter($0, marker: "private func reapplySubtitleChoice(",
                                   old: "noteEmbeddedSubtitleTiming(id)\n            coordinator.player?.setSubtitleTrack(id)",
                                   with: "coordinator.player?.setSubtitleTrack(id)\n            noteEmbeddedSubtitleTiming(id)")
+            }
+            requireRejectedMutant("22 \(surfaceName) local-release-uses-pool-fingerprint", original: surface) {
+                replaceFirstAfter($0, marker: "private func subtitleTimingScope(",
+                                  old: "SubtitleReleaseFingerprint.localReleaseFingerprint(",
+                                  with: "SubtitleReleaseFingerprint.releaseFingerprint(")
             }
         }
 

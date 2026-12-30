@@ -101,6 +101,34 @@ enum SubtitleReleaseFingerprint {
         return shortHash(components.joined(separator: "|"))
     }
 
+    /// A hand preference belongs to this release, not the pool's quality bucket. Use the whole cleaned
+    /// description (the group or cut often comes last) and any stable file evidence from the target stream.
+    /// The target may still be loading, so the running player's duration and frame rate can be another cut's.
+    /// A separate namespace deliberately leaves legacy quality-only preferences unclaimed.
+    static func localReleaseFingerprint(releaseName: String, videoHash: String? = nil, videoSize: Int64? = nil,
+                                        infoHash: String? = nil, fileIndex: Int? = nil) -> String? {
+        let name = releaseName.lowercased().split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        guard !name.isEmpty, name != "unknown", !name.contains("://") else { return nil }
+        var evidence = [String]()
+        if let videoHash = videoHash?.lowercased(),
+           videoHash.range(of: #"^[0-9a-f]{16}$"#, options: .regularExpression) != nil {
+            evidence.append("video:\(videoHash)")
+        }
+        if let infoHash = infoHash?.lowercased(),
+           infoHash.range(of: #"^(?:[0-9a-f]{40}|[0-9a-f]{64})$"#, options: .regularExpression) != nil {
+            evidence.append("torrent:\(infoHash)")
+            if let fileIndex, fileIndex >= 0 { evidence.append("index:\(fileIndex)") }
+        }
+        let remainder = name.replacingOccurrences(of: qualityPattern, with: "", options: .regularExpression)
+        guard !evidence.isEmpty || remainder.rangeOfCharacter(from: .alphanumerics) != nil else { return nil }
+        if let videoSize, videoSize > 0 { evidence.append("size:\(videoSize)") }
+        evidence.append("name:\(name)")
+        return "local1-" + shortHash(evidence.joined(separator: "|"))
+    }
+
+    private static let qualityPattern = "(?<![a-z0-9])(?:" +
+        qualityMarkers.map(NSRegularExpression.escapedPattern(for:)).joined(separator: "|") + ")(?![a-z0-9])"
+
     // MARK: - helpers
 
     /// Strong, unambiguous release-quality tokens, lowercased and SORTED so token order in the source name is

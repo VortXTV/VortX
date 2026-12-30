@@ -346,6 +346,57 @@ func readOffMain(_ read: @escaping SubtitleTimingCueSource) -> [SubtitleTimedCue
     check(later.status == SubtitleTimingContract.ST_HAND.filled(d: "+1.0"), "the status shows the saved hand value")
 }
 
+@MainActor private func localTimingDistinguishesReleases() {
+    let first = "Show.S01E01.1080p.WEB-DL.x264-AAA"
+    let other = "Show.S01E01.EXTENDED.1080p.WEB-DL.x264-BBB"
+    let poolID = SubtitleReleaseFingerprint.releaseFingerprint(releaseName: first)
+    check(poolID == SubtitleReleaseFingerprint.releaseFingerprint(releaseName: other),
+          "the community identity deliberately groups matching quality words")
+    func scope(_ name: String) -> SubtitleTimingScope? {
+        SubtitleTimingScope(contentKey: "imdb:tt0000001:1:1",
+            releaseFingerprint: SubtitleReleaseFingerprint.localReleaseFingerprint(releaseName: name))
+    }
+    guard let original = scope(first), let alternative = scope(other) else {
+        check(false, "a complete release name gives a device-local scope")
+        return
+    }
+    check(original.releaseFingerprint != poolID, "old quality-only preferences cannot silently become local release IDs")
+    check(original != alternative, "different cuts with the same quality tags have different local scopes")
+    check(original != scope(first.replacingOccurrences(of: "AAA", with: "BBB")), "the release group alone matters")
+    let long = String(repeating: "Show.", count: 20) + first
+    check(scope(long) != scope(long + "-REPACK"), "keep release information after a long title")
+    check(original == scope("  " + first.lowercased() + "  "), "harmless case and whitespace are stable")
+    check(scope("1080p.WEB-DL.x264") == nil, "quality tags alone cannot identify a release")
+    check(scope("unknown") == nil && scope("https://example.invalid/movie") == nil,
+          "a placeholder or a locator cannot scope a hand preference")
+    let torrent = String(repeating: "a", count: 40)
+    let byFile = SubtitleReleaseFingerprint.localReleaseFingerprint(releaseName: first, infoHash: torrent, fileIndex: 1)
+    check(byFile != SubtitleReleaseFingerprint.localReleaseFingerprint(releaseName: first, infoHash: torrent, fileIndex: 2),
+          "two files in the same pack can have different timing")
+    check(SubtitleReleaseFingerprint.localReleaseFingerprint(releaseName: first, videoSize: 1000) !=
+          SubtitleReleaseFingerprint.localReleaseFingerprint(releaseName: first, videoSize: 2000),
+          "a different file size disambiguates identical labels")
+    check(SubtitleReleaseFingerprint.localReleaseFingerprint(releaseName: "1080p", videoHash: "abcd1234abcd1234") != nil,
+          "a known video hash can disambiguate a quality-only label")
+    let defaults = freshDefaults()
+    let player = FakePlayer()
+    let coordinator = makeCoordinator(player, defaults: defaults)
+    func select(_ release: SubtitleTimingScope) {
+        coordinator.didLoad(scope: release, profile: Fixture.profile, resetsDelay: false)
+        player.calls = []
+        mountAndShow(coordinator, player, key: Fixture.keyA, url: Fixture.urlA)
+    }
+    select(original)
+    coordinator.nudge(-3.0)
+    coordinator.flush()
+    select(alternative)
+    check(coordinator.state == .checking && player.mounts.last?.attempt != nil &&
+          !player.calls.contains("applyDelay(-3.0)"), "a different cut starts its own automatic check")
+    select(original)
+    check(coordinator.handSeconds == -3 && player.mounts.last?.attempt == nil,
+          "the original cut still restores its saved delay")
+}
+
 @MainActor private func plainHandIsPostedFoldedIsNot() {
     let player = FakePlayer()
     let coordinator = makeCoordinator(player)
@@ -883,6 +934,7 @@ enum SubtitleTimingCoordinatorTests {
         group("effects wait for the confirmed delay reset", effectsWaitForTheDelayReset)
         group("an unconfirmed reset starts no attempt", unconfirmedResetStartsNoAttempt)
         group("a saved hand record restores without an attempt", savedHandRecordRestoresWithoutAttempt)
+        group("hand preferences distinguish complete releases", localTimingDistinguishesReleases)
         group("a plain hand value is posted, a folded one is not", plainHandIsPostedFoldedIsNot)
         group("the attempt budget ends checking", budgetExpiryEndsChecking)
         group("a notice clears after its time", noticeClearsAfterItsTime)
