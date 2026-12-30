@@ -6,31 +6,6 @@ import Foundation
 enum TopShelfPreviewFetcher {
     typealias Preview = TopShelfSnapshot.Preview
 
-    /// Owns the URLSession task across the cancellation handler and the async stream. A task can be
-    /// canceled before `install` runs, so installation observes that state and cancels immediately.
-    private final class TaskBox: @unchecked Sendable {
-        private let lock = NSLock()
-        private var task: URLSessionDataTask?
-        private var canceled = false
-
-        func install(_ task: URLSessionDataTask) {
-            lock.lock()
-            let cancel = canceled
-            if !cancel { self.task = task }
-            lock.unlock()
-            if cancel { task.cancel() }
-        }
-
-        func cancel() {
-            lock.lock()
-            canceled = true
-            let task = self.task
-            self.task = nil
-            lock.unlock()
-            task?.cancel()
-        }
-    }
-
     /// The provider must allow a cached copy. A shared-cache directive alone does not authorise one.
     static func receipt(for response: HTTPURLResponse, source: URL, now: Date) -> Preview? {
         guard response.statusCode == 200, response.url == source,
@@ -157,17 +132,16 @@ enum TopShelfPreviewFetcher {
         request.setValue("video/mp4,video/x-m4v", forHTTPHeaderField: "Accept")
         let task = session.dataTask(with: request)
         task.priority = URLSessionTask.lowPriority
-        let taskBox = TaskBox()
         return await withTaskCancellationHandler(operation: {
-            taskBox.install(task)
+            guard !Task.isCancelled else { return nil }
             task.resume()
             for await preview in result.stream {
-                guard !Task.isCancelled, await playable(temporary) else { return nil }
+                guard !Task.isCancelled, await playable(temporary), !Task.isCancelled else { return nil }
                 return preview
             }
             return nil
         }, onCancel: {
-            taskBox.cancel()
+            task.cancel()
         })
     }
 }

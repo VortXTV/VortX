@@ -33,8 +33,8 @@ import UIKit
     private static var observer: AnyCancellable?
     private static var firstPublication = true
 
-    /// The system may use the snapshot long after a network change. Honour both opt-in saving modes even
-    /// if the app currently has cheap Wi-Fi. Direct trailers have no dates or teaser labels to filter on.
+    /// Use the same Save Data rule as Home. Direct trailers lack dates and teaser labels, so
+    /// a filtered selection must wait for a provider that can supply that metadata.
     private static var enabled: Bool {
         let defaults = UserDefaults.standard
         let networkUse = ConnectivityMonitor.shared.networkUse
