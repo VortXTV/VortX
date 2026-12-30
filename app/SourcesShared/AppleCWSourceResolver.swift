@@ -452,7 +452,10 @@ struct CWInstalledSource: Sendable {
         /// counts only at the start of a line or right after the episode number. Every other word still counts.
         private func withoutTitles(_ row: CoreStream) -> CoreStream? {
             var text = LastStreamStore.Entry.SourceRow(row)
-            let whole = text
+            // The language is read in the link's file name too, so the names have to go there as well.
+            let link = row.url.flatMap(URL.init(string:))
+            var linked = link?.lastPathComponent
+            let whole = text, wholeLink = linked
             for title in titles {
                 let words = title.split { !$0.isLetter && !$0.isNumber }.map { NSRegularExpression.escapedPattern(for: String($0)) }
                 guard !words.isEmpty else { continue }
@@ -465,9 +468,12 @@ struct CWInstalledSource: Sendable {
                 text.name = removing(text.name)
                 text.description = removing(text.description)
                 text.filename = removing(text.filename)
+                linked = removing(linked)
             }
-            guard text != whole else { return nil }
-            return text.stream(row.url.map { ["url": $0] } ?? ["infoHash": row.infoHash ?? ""])
+            guard text != whole || linked != wholeLink else { return nil }
+            let address = linked == wholeLink ? row.url
+                : link?.deletingLastPathComponent().appendingPathComponent(linked ?? "").absoluteString
+            return text.stream(address.map { ["url": $0] } ?? ["infoHash": row.infoHash ?? ""])
         }
 
         /// The release that was watched, also when its name now says another language. One release name can
@@ -528,20 +534,45 @@ struct CWInstalledSource: Sendable {
     /// Words that name a bonus clip, unless the episode itself is called that.
     private static let clipWords = #"(?i)(?<![a-z0-9])(?:behind[ ._-]+the[ ._-]+scenes|deleted[ ._-]+scenes?|featurettes?|recap|teaser|promo|preview|trailers?|sneak[ ._-]+peek|making[ ._-]+of|bloopers?)(?![a-z0-9])"#
 
-    /// The number in "[Group] Example - 02 (1080p).mkv", for a file that has no season and episode label.
+    private static let namedSeason = #"[ _](?:s[0-9]{1,2}|season[ _][0-9]{1,2}|[0-9]{1,2}(?:st|nd|rd|th)[ _]season)"#
+
+    /// The number in "[Group] Example - 02 (1080p).mkv", for a file that has no season and episode label. The episode
+    /// name can follow it, as in "Example - 02 - Title", and after a season the dash can be missing: "Example S2 02".
     static func runningNumber(_ filename: String?) -> Int? {
-        guard let filename, filename.range(of: #"(?i)(?<![a-z0-9])s[0-9]{1,4}[ ._-]?ep?[0-9]{1,4}(?![a-z0-9])"#, options: .regularExpression) == nil,
-              let field = filename.range(of: #"[ _]\p{Pd}[ _]+[0-9]{1,4}(?=v[0-9]|$|\.(?![0-9])|[ _]*[\[(]|[ _]+(?:[0-9]{3,4}[pi]|4k))"#,
+        guard let filename, filename.range(of: #"(?i)(?<![a-z0-9])s[0-9]{1,4}[ ._-]?ep?[0-9]{1,4}(?![a-z0-9])"#, options: .regularExpression) == nil
+        else { return nil }
+        for form in [#"[ _]\p{Pd}[ _]+[0-9]{1,4}(?=v[0-9]|$|\.(?![0-9])|[ _]*[\[(]|[ _]+(?:[0-9]{3,4}[pi]|4k))"#,
+                     #"[ _]\p{Pd}[ _]+[0-9]{1,3}(?=[ _]+\p{Pd}[ _])"#,
+                     "(?i)(?<=" + namedSeason + #"[ _]{1,2}(?:\p{Pd}[ _]{1,2})?)[0-9]{1,3}(?![\p{L}\p{N}]|\.[0-9])"#] {
+            if let field = filename.range(of: form, options: .regularExpression) { return Int(filename[field].filter(\.isNumber)) }
+        }
+        return nil
+    }
+
+    /// The season in "Example S2 - 02" or "Example 2nd Season 02".
+    static func seasonMark(_ filename: String?) -> Int? {
+        guard runningNumber(filename) != nil, let filename,
+              let field = filename.range(of: "(?i)" + namedSeason + #"(?=[ _]+(?:\p{Pd}|[0-9]{1,3}(?![\p{L}\p{N}])))"#,
                                          options: .regularExpression) else { return nil }
         return Int(filename[field].filter(\.isNumber))
     }
 
-    /// The season in "Example S2 - 02" or "Example 2nd Season - 02".
-    static func seasonMark(_ filename: String?) -> Int? {
-        guard runningNumber(filename) != nil, let filename,
-              let field = filename.range(of: #"(?i)[ _](?:s[0-9]{1,2}|season[ _][0-9]{1,2}|[0-9]{1,2}(?:st|nd|rd|th)[ _]season)(?=[ _]+\p{Pd})"#,
-                                         options: .regularExpression) else { return nil }
-        return Int(filename[field].filter(\.isNumber))
+    /// The one season that the text above a file names when its own name has none, as in the folder "Example Season 2".
+    /// Zero stands for an OVA. A list or a range of seasons says nothing about the file.
+    static func headingSeason(name: String?, description: String?, filename: String?) -> Int? {
+        guard let filename, runningNumber(filename) != nil, seasonMark(filename) == nil else { return nil }
+        let text = [name, description].compactMap { $0 }.joined(separator: "\n").replacingOccurrences(of: filename, with: "")
+        guard text.utf8.count <= 4096 else { return nil }
+        var seasons = Set<Int>(), rest = text[...]
+        while let field = rest.range(of: #"(?i)(?<![\p{L}\p{N}])(?:s[0-9]{1,2}|seasons?[ ._-]?[0-9]{1,2}|[0-9]{1,2}(?:st|nd|rd|th)[ ._-]season)(?![\p{L}\p{N}])"#,
+                                     options: .regularExpression) {
+            let after = rest[field.upperBound...]
+            if after.range(of: #"^[ ]?[\p{Pd}+&,~/][ ]?[0-9]"#, options: .regularExpression) != nil { return nil }
+            if let season = Int(rest[field].filter(\.isNumber)) { seasons.insert(season) }
+            rest = after
+        }
+        guard seasons.isEmpty else { return seasons.count == 1 ? seasons.first : nil }
+        return text.range(of: #"(?i)(?<![\p{L}\p{N}])(?:ova|oad)s?(?![\p{L}\p{N}])"#, options: .regularExpression) == nil ? nil : 0
     }
 
     /// The year that belongs to the name of the show, in front of the episode number.
@@ -583,7 +614,14 @@ struct CWInstalledSource: Sendable {
             let sameSeason = saved?.season == episode.season, mark = Self.seasonMark(name)
             if let mark, mark != episode.season, !sameSeason || mark != Self.seasonMark(watchedName) { return false }
             if mark == episode.season, number == episode.episode { return true }
-            guard let count else { return episode.season != 1 || number == episode.episode }
+            guard let count else {
+                guard episode.season != 1, mark == episode.season else { return episode.season != 1 || number == episode.episode }
+                // In the right season another number can only count over all seasons, and the episode's own number wins.
+                return number >= episode.episode + 10 && !group.streams.contains {
+                    let name = $0.behaviorHints?.filename
+                    return Self.seasonMark(name) == mark && Self.runningNumber(name) == episode.episode
+                }
+            }
             return number == count + (sameSeason ? saved?.episode.map { episode.episode - $0 } ?? 1 : 1)
         }
         func keepsYear(_ row: CoreStream) -> Bool {
@@ -672,10 +710,18 @@ struct CWInstalledSource: Sendable {
             guard pin == nil, language != nil, !SourcePreferences.reading.useAddonOrder else { return best(rows) }
             return best(rows.filter { StreamRanking.episodeAudioPriority($0, desired: language) > 0 }) ?? best(rows)
         }
-        if target.seconds == nil, target.episode != nil, let continuing {
+        // A folder of another season above a file that names none, unless the watched file stood in the same one.
+        let watchedFolder = Self.headingSeason(name: saved?.sourceRow?.name, description: saved?.sourceRow?.description,
+                                               filename: watchedName)
+        func isInOtherSeason(_ row: CoreStream) -> Bool {
+            guard let season = Self.headingSeason(name: row.name, description: row.description,
+                                                  filename: row.behaviorHints?.filename) else { return false }
+            return season != target.episode?.season && season != watchedFolder
+        }
+        func nextEpisode(in answer: [CoreStream], after continuing: Continuity) -> CoreStream? {
             // The add-on answered for exactly this episode. A missing label never refuses a file of the watched
             // release, and neither does a series name that the last file spelled the same way.
-            let offered = withoutExtras(group.streams.filter { continuing.admits($0, cached: cached) })
+            let offered = withoutExtras(answer.filter { continuing.admits($0, cached: cached) })
             let same = offered.filter { continuing.release != nil && $0.behaviorHints?.bingeGroup == continuing.release }
             func ranked(_ rows: [CoreStream]) -> CoreStream? {
                 nearestCopy(of: StreamRanking.best([.init(id: group.id, addon: group.addon, streams: rows)],
@@ -712,11 +758,16 @@ struct CWInstalledSource: Sendable {
             }
             return heard(named) ?? heard(own.filter { StreamRanking.episodeFile($0).height == floor })
                 ?? bestOfWatched(same) ?? bestHeaded(offered.filter { eligible($0, remembered: false) }, ofAnyTeam)
-                ?? bestOfWatched(withoutExtras(group.streams.filter {
+                ?? bestOfWatched(withoutExtras(answer.filter {
                     !continuing.admits($0, cached: cached)
                         && continuing.admits($0, cached: cached, inAnyLanguage: true)
                         && (continuing.isWatchedRelease($0) || continuing.isWatchedTeam($0, after: saved?.sourceRow?.filename))
                 }))
+        }
+        if target.seconds == nil, target.episode != nil, let continuing {
+            let settled = group.streams.filter { !isInOtherSeason($0) }
+            return nextEpisode(in: settled, after: continuing)
+                ?? (settled.count < group.streams.count ? nextEpisode(in: group.streams, after: continuing) : nil)
         }
         // A missing or ambiguous fingerprint cannot authorise a different cut of the same episode.
         guard target.episode != nil, let watched, watched.installation == installation,

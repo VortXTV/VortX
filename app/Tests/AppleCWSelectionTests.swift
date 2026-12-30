@@ -591,6 +591,17 @@ enum AppleCWSelectionTests {
             }
             check(titled("Example", "Pt 2", "Example S01E02 - Pt 2") && titled("Example", "The French Mistake", "Example S01E02 The French Mistake")
                     && titled("Example", "Hi", "Example S01E02 - Hi"), "the episode name is no language")
+            // The link repeats the file name, so the episode name stands there as well.
+            for episode in ["Pardon My French", "The German", "Speaking German"] {
+                func linked(_ team: String, _ words: String = "") -> CoreStream {
+                    file("Example.S01E02.\(episode.replacingOccurrences(of: " ", with: ".")).2160p.WEB-DL.\(words)HEVC-\(team).mkv")
+                }
+                watchedFile("Example.S01E01.2160p.WEB-DL.HEVC-TeamOne.mkv", size: 4_000_000_000)
+                let known = named(episode), silent = file("Example.S01E02.2160p.WEB-DL.HEVC-TeamTwo.mkv", path: "y")
+                check(carryOn([linked("TeamTwo")], floor: 2160, known) == linked("TeamTwo"), "the episode \(episode) opens")
+                check(carryOn([silent, linked("TeamOne")], floor: 2160, known) == linked("TeamOne"), "the watched team keeps \(episode)")
+                check(carryOn([linked("TeamTwo", "French.")], floor: 2160, known) == nil, "a language after the picture still counts in \(episode)")
+            }
             let french = file("Russian.Doll.S01E02.2160p.WEB-DL.French.HEVC-TeamTwo.mkv", about: "Russian Doll (2019)")
             let anyDoll = CWInstalledSource.Continuity(release: "addon|2160p|WEB-DL", language: "en", titles: ["Russian Doll", "Two"])
             check(!anyDoll.admits(french, cached: []) && anyDoll.admits(french, cached: [], inAnyLanguage: true),
@@ -613,6 +624,49 @@ enum AppleCWSelectionTests {
                     && carryOn([marked("[SubGroup] Example 2nd Season - 26 (1080p).mkv")], numbered) == nil, "another season in the name does not")
             watchedFile("[SubGroup] Example S2 - 01 (1080p).mkv", size: 4_000_000_000)
             check(carryOn([marked("[SubGroup] Example S2 - 02 (1080p).mkv")], numbered) != nil, "files can count their seasons differently from the catalogue")
+            // The number can stand without a dash, and the episode name can follow it.
+            for form in ["Example S2 - %@ - Some Title.mkv", "Example S2 - %@ Some Title.mkv", "Example S2 %@.mkv"] {
+                func numberedFile(_ number: String) -> CoreStream { marked(form.replacingOccurrences(of: "%@", with: number)) }
+                watchedFile(form.replacingOccurrences(of: "%@", with: "01"), size: 4_000_000_000)
+                check(carryOn([numberedFile("03"), numberedFile("02")], numbered) == numberedFile("02")
+                        && carryOn([numberedFile("03")], numbered) == nil, "episode 3 is not the next one in " + form)
+            }
+            // The last file was named another way. The season in the name then says which number is right.
+            let secondSeason = AppleCWCard.Target(id: noOffset.id, seconds: nil, episode: .init(id: noOffset.id, season: 2, episode: 2))
+            func inSeasonTwo(_ rows: [CoreStream]) -> CoreStream? {
+                let old = previousEntry
+                defer { previousEntry = old }
+                previousEntry.season = 2
+                watchedFile("Example.S02E01.1080p.WEB-DL.HEVC-TeamOne.mkv", size: 4_000_000_000)
+                return lookup.select(in: group(lookup.transport, rows), card: previous, target: secondSeason, saved: previousEntry,
+                                     watched: nil, prepared: nil, pin: nil, cached: [], title: .init(title: "Example", season: 2, episode: 2),
+                                     threshold: 0, floor: 1080, continuing: numbered)
+            }
+            let second = marked("[SubGroup] Example S2 - 02 [1080p].mkv"), third = marked("[SubGroup] Example S2 - 03 [1080p].mkv")
+            let overall = marked("[SubGroup] Example S2 - 14 [1080p].mkv")
+            check(inSeasonTwo([third, second]) == second && inSeasonTwo([third]) == nil, "episode 3 of the named season is not the next one")
+            check(inSeasonTwo([overall]) == overall && inSeasonTwo([overall, second]) == second, "a number over all seasons still counts")
+            // A folder of another season above a file that names none comes after every other file.
+            for folder in ["Example Season 2", "Example S2", "Example 2nd Season", "Example OVA", "Season 2"] {
+                for form in ["%@\n%@", "📁 %@\n📄 %@", "%@ | %@"] {
+                    func inFolder(_ folder: String, _ name: String) -> CoreStream {
+                        file(name, path: "folder", label: "1080p", release: "addon|1080p|WEB-DL",
+                             about: String(format: form, folder, name))
+                    }
+                    let name = "[SubGroup] Example - 02 (1080p).mkv"
+                    watchedFile("[SubGroup] Example - 01 (1080p).mkv", size: 4_000_000_000)
+                    let elsewhere = inFolder(folder, name), plain = running("02")
+                    let otherTeam = marked("[OtherGroup] Example - 02 [1080p].mkv")
+                    check(carryOn([elsewhere, plain], numbered) == plain && carryOn([elsewhere, otherTeam], numbered) == otherTeam,
+                          "a file under \(folder) comes after the file of this season")
+                    for fine in ["Example Season 1", "Example S01-S03", "Example Season 1-3", "Example Season 1 + OVA"] {
+                        let mine = inFolder(fine, name)
+                        check(carryOn([mine], numbered) == mine && carryOn([elsewhere, mine], numbered) == mine,
+                              "a folder \(fine) holds this season, \(folder) does not")
+                    }
+                }
+            }
+            watchedFile("[SubGroup] Example S2 - 01 (1080p).mkv", size: 4_000_000_000)
             previousEntry.sourceRow = nil
             check(carryOn([running("03"), running("02")], numbered) == running("02") && carryOn([running("03")], numbered) == nil,
                   "without the watched file's name the first season still goes by its number")
