@@ -1048,6 +1048,28 @@ extension EpisodeAudioSelectionTests {
         }
         let play = "api/v1/debrid/playback/"
         let stream = "api/v1/engine/stream"
+        // Some providers print the folder and the exact filename on a single line.
+        for (earlier, later) in [("media", "media"), (routed + keyA, routed + keyB),
+                               (play + keyA + "/-/" + keyA, play + keyB + "/-/" + keyB)] {
+            for manual in [false, true] {
+                func accepts(_ prefix: String) -> Bool {
+                    let watching = row(1, path: earlier, extra: ["description": prefix + previous.behaviorHints!.filename! + "\n3 GB"])
+                    let next = row(2, path: later, extra: ["description": prefix + namedFile + "\n3 GB"])
+                    let reply = live(next, watching: watching)
+                    reply.directNext?.selectedByViewer = manual
+                    return picked(reply) == [next] && opens(next, reply)
+                }
+                for delimiter in [">", "→", "➜", "|", "»", "—", "-"] {
+                    check(accepts("Example S01 2160p WEB-DL \(delimiter) "),
+                          "an exact member can follow the folder on the same line \(delimiter)")
+                }
+                check(accepts("Name: "), "a file label may name the same episode")
+                for prefix in ["Example.S01E03 > ", "Example.1x03 | ", "Example.S01E02.mkv → ",
+                               "Other.mp4 — ", "Name: Other.Show."] {
+                    check(!accepts(prefix), "the preceding text cannot conceal another file or episode \(prefix)")
+                }
+            }
+        }
         // The decoder is the first place we may learn the file has only the wrong language.
         // Only a new reply may issue a sibling, even when all six use the same provider.
         // A failed open says nothing about the audio of a mirror. Two or more

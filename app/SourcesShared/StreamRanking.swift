@@ -524,8 +524,17 @@ enum StreamRanking {
     // an episode name between the coordinate and the same technical tags.
     static func isEpisodeDisplayName(_ leaf: String, of member: String) -> Bool {
         if leaf.hasSuffix(member) {
-            let prefix = leaf.dropLast(member.count).filter { $0.isLetter || $0.isNumber }
-            if prefix.isEmpty || prefix == "file" || prefix == "filename" { return true }
+            let lead = leaf.dropLast(member.count)
+            let words = lead.filter { $0.isLetter || $0.isNumber }
+            if words.isEmpty || words == "file" || words == "filename" || words == "name" { return true }
+            // A pack heading may share a line with the exact member. Keep the
+            // separator, so a longer filename cannot pass by its suffix alone.
+            let prefix = lead.trimmingCharacters(in: .whitespaces)
+            if let separator = prefix.last, ">›»→➜➤➡|:–—-".contains(separator),
+               !matches(prefix, episodeMarker),
+               !matches(prefix, #"(?i)(?<![a-z0-9])(?:e(?:p(?:isode)?)?[ ._-]*[0-9]{1,4})(?![a-z0-9])|\.(?:mkv|mp4|avi|mov|ts|m2ts|webm|wmv|flv|m4v)(?![a-z0-9])"#) {
+                return true
+            }
         }
         func tokens(_ file: String) -> [Substring] {
             let stem = (file as NSString).deletingPathExtension.replacingOccurrences(
@@ -558,7 +567,9 @@ enum StreamRanking {
                 if numberedFile && line.lowercased() == file { continue }
                 var label = String(line)
                 if !direct && numberedFile {
-                    if label.hasPrefix("["), isEpisodeDisplayName(label.lowercased(), of: file) { continue }
+                    let display = label.trimmingCharacters(in: .whitespaces).lowercased()
+                    if !file.isEmpty, (display.hasPrefix("[") || display.hasSuffix(file)),
+                       isEpisodeDisplayName(display, of: file) { continue }
                     // Strip only presentation labels. The series and episode after
                     // them still veto the file when either conflicts.
                     if let tag = label.range(of: #"(?i)^\s*(?:folder|file|title)\s*:\s*"#, options: .regularExpression) {
