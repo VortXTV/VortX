@@ -718,9 +718,9 @@ enum StreamRanking {
         EpisodeHeadings(title: title, filename: watchedFilename, watching: current).match(row) != .conflict
     }
 
-    static func preferringPlainHeadings(_ rows: [CoreStream], watching current: CoreStream, title: String? = nil) -> [CoreStream] {
-        let file = episodeBasename(current)
-        guard rows.count > 1, let title = title ?? numberedTitle(file) else { return rows }
+    static func preferringPlainHeadings(_ rows: [CoreStream], watching current: CoreStream?, title: String? = nil) -> [CoreStream] {
+        let file = current.map(episodeBasename)
+        guard rows.count > 1, let title = title ?? file.flatMap(numberedTitle) else { return rows }
         let headings = EpisodeHeadings(title: title, filename: file, watching: current)
         let plain = rows.filter { headings.match($0) == .plain }
         return plain.isEmpty ? rows : plain

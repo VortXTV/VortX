@@ -426,7 +426,9 @@ enum AppleCWSelectionTests {
             func headed(_ line: String) -> CoreStream { file(name, path: "h", about: line + "\n" + name) }
             previousEntry.sourceRow = .init(description: first, filename: first, videoSize: 4_000_000_000)
             for line in ["Example UK S01 COMPLETE", "Example (UK) (2001) S01 2160p", "Other Show S01", "Title: Other Show"] {
-                check(carryOn([headed(line)], floor: 2160, oneName) == nil, "a file under the heading " + line + " is another show")
+                // Another country or year of this show is refused. Any other line is weaker than the file's own name.
+                check(carryOn([headed(line)], floor: 2160, oneName) == (line.contains("UK") ? nil : headed(line)),
+                      "a file alone under the heading " + line)
                 check(carryOn([headed(line), plainRow], floor: 2160, oneName) == plainRow, "the right file plays beside " + line)
                 previousEntry.sourceRow = .init(description: line + "\n" + first, filename: first, videoSize: 4_000_000_000)
                 check(carryOn([headed(line)], floor: 2160, oneName) == headed(line), "the watched heading goes on: " + line)
@@ -443,6 +445,15 @@ enum AppleCWSelectionTests {
             }
             for line in ["Example S01 COMPLETE 2160p", "4 GB", "34 seeders", "DDP 5.1 | HDR", "Provider"] {
                 check(carryOn([headed(line)], floor: 2160, oneName) == headed(line), "a neutral line never refuses: " + line)
+            }
+            // Words above the file say less than its team.
+            let otherTeam = file("Example.S01E02.2160p.WEB-DL.HEVC-TeamTwo.mkv", path: "other")
+            for line in ["1.44 GB (S01 pack)", "42 min | S01 | 1080p", "Half Loop - Season 1, Episode 2", "Title: Half Loop",
+                         "Example The Complete Season 1", "Example MULTi S01", "[ Site.net ] Example S01"] {
+                check(carryOn([headed(line)], floor: 2160, oneName) == headed(line)
+                        && carryOn([otherTeam, headed(line)], floor: 2160, oneName) == headed(line)
+                        && carryOn([headed(line), plainRow, otherTeam], floor: 2160, oneName) == plainRow,
+                      "the watched team goes first, and its plain row before one under " + line)
             }
             // The heard language comes first, no label second, whether the file or the label names it.
             let spoken = file("Example.S01E02.2160p.WEB-DL.English.HEVC-TeamOne.mkv"), labelled = file(name, path: "h", label: "2160p English")

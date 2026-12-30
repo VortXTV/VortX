@@ -661,11 +661,13 @@ struct CWInstalledSource: Sendable {
         // not hold the text of the watched file, so there a translated heading only comes after a plain one.
         let watchedRow = saved.flatMap { $0.replayRow(url: URL(string: "https://watched.invalid/")) }
         func bestHeaded(_ rows: [CoreStream], _ best: ([CoreStream]) -> CoreStream?) -> CoreStream? {
-            let plain = rows.filter {
+            let permitted = rows.filter {
                 StreamRanking.permitsEpisodeHeadings($0, title: title.title, watchedFilename: saved?.sourceRow?.filename,
                                                      watching: watchedRow)
             }
-            return best(plain) ?? (saved?.sourceRow == nil && plain.count < rows.count ? best(rows) : nil)
+            let plain = StreamRanking.preferringPlainHeadings(permitted, watching: watchedRow, title: title.title)
+            return best(plain) ?? best(permitted)
+                ?? (saved?.sourceRow == nil && permitted.count < rows.count ? best(rows) : nil)
         }
         // A copy that names the heard language comes before one of the same release that names none.
         func bestHeard(_ rows: [CoreStream], _ language: String?, _ best: ([CoreStream]) -> CoreStream?) -> CoreStream? {
