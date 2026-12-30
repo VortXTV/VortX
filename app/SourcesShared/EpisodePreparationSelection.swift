@@ -241,10 +241,25 @@ struct WatchedRelease: Sendable {
     private static let extraCoordinates = try? NSRegularExpression(
         pattern: #"(?i)(?<![a-z0-9])(?:s(?:eason)?[ ._-]*([0-9]{1,4})[ ./_\-]*)?e(?:p(?:isode)?)?[ ./_\-]*([0-9]{1,4})(?![a-z0-9])"#)
 
+    // A season pack can describe a range above the one concrete file it
+    // contains. Reuse the provider's parent/member validation for that pair.
+    private static func describesPack(_ row: CoreStream, season: Int, episode: Int) -> Bool {
+        guard let filename = row.behaviorHints?.filename, let lines = row.description?.split(whereSeparator: \.isNewline),
+              lines.count == 2, lines[1] == filename, !filename.contains("/"), !filename.contains("\\"),
+              let range = lines[0].range(of: #"(?i)\bs[0-9]{1,4}e[0-9]{1,4}\s*\p{Pd}\s*e?[0-9]{1,4}(?![a-z0-9])"#,
+                                       options: .regularExpression),
+              !lines[0].contains("/"), !lines[0].contains("\\"),
+              lines[0][range.upperBound...].range(of: #"(?i)(?:^|[^a-z0-9])(?:s|e|ep|episode)[ ._-]*[0-9]"#,
+                                                 options: .regularExpression) == nil else { return false }
+        let file = DebridFile(id: 0, name: lines.joined(separator: "/"), shortName: "", size: 0, mimetype: nil)
+        return DebridResolve.episodeMatches(file, episode: .init(season: season, episode: episode))
+    }
+
     private static func permitsCoordinates(_ row: CoreStream, season: Int, episode: Int, location: URL? = nil) -> Bool {
         guard let pattern = extraCoordinates else { return false }
         let path = (location ?? row.playableURL)?.pathComponents.suffix(2).filter { UUID(uuidString: $0) == nil }.joined(separator: "/")
-        let fields = [row.name, row.description, row.behaviorHints?.filename, path]
+        let description = describesPack(row, season: season, episode: episode) ? nil : row.description
+        let fields = [row.name, description, row.behaviorHints?.filename, path]
         for case let text? in fields {
             guard text.utf8.count <= 4096 else { return false }
             var paired: String.Index?
@@ -299,6 +314,7 @@ struct WatchedRelease: Sendable {
                     url, season: season, episode: episode, filename: filename)) else { return false }
         }
         guard let description = stream.description else { return true }
+        if describesPack(stream, season: numbers.season, episode: numbers.episode) { return true }
         // A slash between audio languages is not a directory boundary. Strip only a
         // complete audio field alongside the title and member, before interpreting paths.
         var lines = description.split(maxSplits: 3, whereSeparator: \.isNewline)
@@ -895,7 +911,8 @@ struct WatchedRelease: Sendable {
 
     private static func permitsDirectMember(_ row: CoreStream, url: URL, tags: String, exact: Bool = false,
                                             witnessedProxy: Bool = false) -> Bool {
-        if row.blocksOfflineCopy || row.behaviorHints?.proxyHeaders != nil {
+        if row.hasNonProxyPlaybackRestrictions || ((row.blocksOfflineCopy || row.behaviorHints?.proxyHeaders != nil) &&
+            !(exact && row.hasEmptyProxyHeaders)) {
             guard exact, !row.hasNonProxyPlaybackRestrictions, let headers = row.requestHeaders,
                   headers.allSatisfy({ field, value in
                       guard value.utf8.count <= 1024, !value.isEmpty, value.utf8.allSatisfy({ (32...126).contains($0) }) else { return false }
@@ -1092,8 +1109,14 @@ extension WatchedRelease {
            hash == row.behaviorHints?.videoHash?.lowercased() { return nil }
         let web = grade == .webDL && StreamRanking.episodeFile(current).grade == .webDL
         let proxy = Self.proxyMedia(url)
-        guard admits(file: StreamRanking.episodeFile(row), allowWebRip: web),
-              admits(file: StreamRanking.episodeFile(row, basename: url.lastPathComponent.lowercased()), allowWebRip: web),
+        func sameEdition(_ leaf: String) -> Bool {
+            if admits(file: StreamRanking.episodeFile(row, basename: leaf), allowWebRip: web) { return true }
+            // An extra bracketed credit cannot override a verified terminal team.
+            let trimmed = StreamRanking.withoutReleasePrefix(leaf)
+            let file = StreamRanking.episodeFile(row, basename: trimmed)
+            return trimmed != leaf && teamKey != nil && teamKey == file.teamKey && admits(file: file, allowWebRip: web)
+        }
+        guard sameEdition(name ?? ""), sameEdition(url.lastPathComponent.lowercased()),
               Self.permitsDirectMember(row, url: url, tags: StreamRanking.perFileTags(row),
                                        exact: true, witnessedProxy: proxy != nil),
               let host = url.host, Self.permitsPlaybackQuery(proxy?.configuration ?? url, live: true) else { return nil }
