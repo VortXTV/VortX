@@ -13055,7 +13055,9 @@ struct PlayerScreen: View {
                   EpisodeRedirectVeto.permits(es.stream.url, excluding: conflictingURL),
                   sourceReceipt.admitsMemberForPlayback(es.stream, url: es.url, base: es.engineAddonBase,
                       meta: es.meta, choice: choice, resolved: es.debridRef != nil,
-                      prepared: retainedPreparedEpisode != nil) else {
+                      prepared: retainedPreparedEpisode != nil,
+                      verifiedCachedHash: EpisodeCacheWitness.hash(for: es.stream, url: es.url,
+                          ref: es.debridRef, providers: sourceCache?.providerSnapshot)) else {
                 invalidateEpisodeResolution()
                 episodeResolveGeneration = nil
                 srcProbe("goToEpisode(\(videoId)) resolve returned nil (autoAdvance=\(autoAdvance ? "Y" : "N"))")

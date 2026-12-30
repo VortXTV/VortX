@@ -1,5 +1,18 @@
 import Foundation
 
+/// A provider result is usable only while the original cache owner and the selected file agree.
+@MainActor enum EpisodeCacheWitness {
+    static func hash(for row: CoreStream, url: URL, ref: DebridPlaybackRef?,
+                     providers: DebridProviderSnapshot?) -> String? {
+        guard let ref, ref.url == url, ref.usenetRoute == nil,
+              ref.fileIdx == row.fileIdx, ref.installedServiceID == row.installedServiceID,
+              let evidence = providers?.evidence(for: row), evidence.hash == ref.infoHash.lowercased(),
+              evidence.service == ref.service, evidence.owner.displayCurrent?() == true,
+              evidence.admits(row, revision: DebridKeys.shared.revision) else { return nil }
+        return evidence.hash
+    }
+}
+
 /// Use an unlabelled track only for an installed release at the exact episode
 /// already admitted by the source picker. A display name cannot prove ownership.
 @MainActor extension EpisodeSourceOwner {
@@ -12,12 +25,13 @@ import Foundation
                   PlaybackInstallation.token(for: $0.base, profile: release.profile) == release.installation
               })?.base else { return false }
         if let ref {
-            guard ref.url == url, ref.usenetRoute == nil,
-                  let evidence = providers?.evidence(for: row), evidence.hash == ref.infoHash.lowercased(),
-                  evidence.service == ref.service, evidence.owner.displayCurrent?() == true,
-                  evidence.admits(row, revision: DebridKeys.shared.revision) else { return false }
+            guard let hash = EpisodeCacheWitness.hash(for: row, url: url, ref: ref, providers: providers)
+            else { return false }
+            if let receipt, receipt.directNext?.peerCachedHashes.contains(hash) == true {
+                return receipt.confirmsIssuedResolution(row, url: url, meta: meta)
+            }
             return release.permitsUnlabelledCachedAudio(row, base: base, season: meta.season,
-                episode: meta.episode, cachedHashes: [evidence.hash])
+                episode: meta.episode, cachedHashes: [hash])
         }
         if receipt?.confirmsIssuedResolution(row, url: url, meta: meta) == true { return true }
         if let receipt, let target = receipt.directNext, receipt.videoID == meta.videoId,

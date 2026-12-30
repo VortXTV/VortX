@@ -197,7 +197,7 @@ func iOSResolveEpisodeStream(videoId: String, in videos: [CoreVideo], seriesId: 
         let groups = preserveChosenRelease
             ? sourceOwner.automaticGroups(settledGroups, choice: choice, season: v.season, episode: v.episode,
                                           cachedHashes: providers?.hashes ?? [], directOnly: false, cold: EpisodeSourceCollection.receipt,
-                                          checkingAudioFor: seriesName, allowing: allowEpisode)
+                                          checkingAudioFor: seriesName, recordingPeerCache: true, allowing: allowEpisode)
             : settledGroups
         return (groups, rank(groups))
     }
@@ -280,7 +280,7 @@ func iOSResolveEpisodeStream(videoId: String, in videos: [CoreVideo], seriesId: 
     allowsRawTorrentFallback: (URL) -> Bool = { _ in true },
     deadline: TimeInterval? = nil, stillCurrent: () -> Bool = { true }
 ) async -> (stream: CoreStream, url: URL, ref: DebridPlaybackRef?, index: Int)? {
-    let permitsNewJob = EpisodeResolutionBudget.current?.origin == .manual
+    let permitsNewJob = !continuePeer && EpisodeResolutionBudget.current?.origin == .manual
     let overallDeadline = deadline ?? EpisodeResolutionBudget.current?.candidateDeadline
         ?? (ProcessInfo.processInfo.systemUptime + 25)
     for (index, stream) in candidates.enumerated() {
@@ -288,9 +288,11 @@ func iOSResolveEpisodeStream(videoId: String, in videos: [CoreVideo], seriesId: 
         let remaining = overallDeadline - ProcessInfo.processInfo.systemUptime
         guard remaining > 0 else { return nil }
         let evidence = providers?.evidence(for: stream)
-        if continuePeer {
-            guard !requireInstant, evidence == nil, let url = WatchedRelease.peerMediaURL(stream),
-                  allowsRawTorrentFallback(url) else { continue }
+        if continuePeer, evidence == nil {
+            // A direct upgrade and an enabled raw peer need no new provider transfer.
+            let direct = stream.isTorrent ? nil : stream.playableURL(isEpisode: true)
+            guard !requireInstant, let url = direct ?? WatchedRelease.peerMediaURL(stream),
+                  !stream.isTorrent || allowsRawTorrentFallback(url) else { continue }
             return (stream, url, nil, index)
         }
         let ref: DebridPlaybackRef?
@@ -8199,7 +8201,7 @@ struct iOSEpisodeStreams: View {
             // A source selected automatically for a different episode must still match the watched release.
             let groups = sourceOwner.automaticGroups(settledGroups, choice: choice, season: v.season, episode: v.episode,
                                                     cachedHashes: providers.hashes, directOnly: false, cold: EpisodeSourceCollection.receipt,
-                                                    checkingAudioFor: meta.name, allowing: allowEpisode)
+                                                    checkingAudioFor: meta.name, recordingPeerCache: true, allowing: allowEpisode)
             return (groups, rank(groups))
         }
         @MainActor func rank(_ groups: [CoreStreamSourceGroup]) -> [CoreStream] {

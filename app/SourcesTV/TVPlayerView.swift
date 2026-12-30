@@ -16418,7 +16418,7 @@ struct TVPlayerView: View {
                 let groups = sourceOwner.automaticGroups(settledGroups, choice: choice,
                                                          season: v.season, episode: v.episode,
                                                          cachedHashes: debridCachedHashes, directOnly: false, cold: handoff,
-                                                         checkingAudioFor: m.name, allowing: allowEpisode)
+                                                         checkingAudioFor: m.name, recordingPeerCache: true, allowing: allowEpisode)
                 return (groups, rank(groups))
             }
             @MainActor func rank(_ groups: [CoreStreamSourceGroup]) -> [CoreStream] {
@@ -16457,10 +16457,12 @@ struct TVPlayerView: View {
                         let ref: DebridPlaybackRef?
                         let confirmed = knownCachedHash(for: candidate)
                         let evidence = debridProviders?.evidence(for: candidate)
-                        if choice?.watchedClass == .peerToPeer {
-                            // Continue the selected peer, without asking a provider to create a new job.
-                            guard confirmed == nil, evidence == nil,
-                                  let url = WatchedRelease.peerMediaURL(candidate), url != conflictingURL else { continue }
+                        let continuePeer = choice?.watchedClass == .peerToPeer
+                        if continuePeer, evidence == nil {
+                            // Never turn a failed cache lookup into a transfer or a raw fallback.
+                            let direct = candidate.isTorrent ? nil : candidate.playableURL(isEpisode: true)
+                            guard confirmed == nil, let url = direct ?? WatchedRelease.peerMediaURL(candidate),
+                                  url != conflictingURL else { continue }
                             selected = (candidate, url, nil)
                             break
                         }
@@ -16472,7 +16474,7 @@ struct TVPlayerView: View {
                                     for: candidate, episode: hint, confirmedCachedHashes: confirmed,
                                     waitForLocalUsenetNode: candidate.isUsenet,
                                     usenetResolveTimeout: .seconds(max(0, legDeadline - ProcessInfo.processInfo.systemUptime)),
-                                    providerEvidence: evidence, permitsProviderCreate: resolutionBudget.origin == .manual && index == 0
+                                    providerEvidence: evidence, permitsProviderCreate: resolutionBudget.origin == .manual && index == 0 && !continuePeer
                                 )
                             } ?? nil
                             guard admitted(), resolutionBudget.canAdmit(at: ProcessInfo.processInfo.systemUptime) else {
@@ -16483,7 +16485,7 @@ struct TVPlayerView: View {
                         // A cache probe is only a hint. Never let failed debrid resolution
                         // fall through to the raw hash URL during an instant-source advance.
                         if choice?.keepsInstantSource == true, candidate.isTorrent, ref == nil { continue }
-                        if confirmed != nil, ref == nil { continue }
+                        if ref == nil, confirmed != nil || evidence != nil { continue }
                         if let url = EpisodePlaybackIdentity.resolvedEpisodeMediaURL(
                             isUsenet: candidate.isUsenet, resolvedURL: ref?.url,
                             fallbackURL: candidate.playableURL(isEpisode: true)
@@ -16516,7 +16518,9 @@ struct TVPlayerView: View {
                     guard admitted(), resolutionBudget.canAdmit(at: ProcessInfo.processInfo.systemUptime) else { return }
                     guard handoff.admitsMemberForPlayback(s, url: u, base: engineAddonBase(for: s, groups: groups),
                                                            meta: newMeta, choice: choice, resolved: selected.ref != nil,
-                                                           prepared: false) else { break resolution }
+                                                           prepared: false,
+                                                           verifiedCachedHash: EpisodeCacheWitness.hash(for: s, url: u,
+                                                               ref: selected.ref, providers: debridProviders)) else { break resolution }
                     DiagnosticsLog.log("binge", "auto-next selected desiredAudio=\(choice?.audioLanguage ?? "unknown") wantedAddon=\(VXProbeRedaction.identityToken(choice?.addon ?? "")) wantedRelease=\(VXProbeRedaction.identityToken(choice?.bingeGroup ?? "")) gotRelease=\(VXProbeRedaction.identityToken(s.behaviorHints?.bingeGroup ?? ""))")
                     pendingAdvance?.url = u
                     pendingAdvance?.debridRef = selected.ref

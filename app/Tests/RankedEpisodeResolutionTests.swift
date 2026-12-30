@@ -7,6 +7,7 @@ struct CoreStream: Sendable {
     var isTorrent = false
     var installedServiceID: UUID? = nil
     var infoHash: String? = nil
+    var fileIdx: Int? = nil
     func playableURL(isEpisode: Bool) -> URL? { url.flatMap(URL.init(string:)) }
 }
 // This fixture isolates routing after the selector has validated an indexed peer.
@@ -21,12 +22,24 @@ enum DebridService: String, CaseIterable, Sendable {
     var poolProviderTag: String { rawValue }
 }
 enum UsenetLocalResolver {
-    struct NativeOwner: Sendable { let generation: Int }
+    struct NativeOwner: Sendable {
+        let generation: Int
+        var displayCurrent: (@Sendable () -> Bool)? { { generation == 1 } }
+    }
 }
 struct DebridPlaybackRef: Sendable {
     struct Lease: Sendable { func close() {} }
     let url: URL
     var nativeUsenetLease: Lease? { nil }
+    var service = DebridService.torBox
+    var infoHash = "owned"
+    var fileIdx: Int?
+    var installedServiceID: UUID?
+    var usenetRoute: String?
+}
+@MainActor final class DebridKeys {
+    static let shared = DebridKeys()
+    var revision: UInt64 = 7
 }
 
 @MainActor final class DebridCoordinator {
@@ -56,7 +69,7 @@ struct DebridPlaybackRef: Sendable {
         onResolve?()
         let delay = delays[stream.name] ?? delay
         if delay > .zero { try? await Task.sleep(for: delay) }
-        return resolved[stream.name].map(DebridPlaybackRef.init(url:))
+        return resolved[stream.name].map { DebridPlaybackRef(url: $0) }
     }
 }
 
@@ -110,6 +123,44 @@ struct DebridPlaybackRef: Sendable {
         precondition(indexed?.url == peer.playableURL(isEpisode: true) && indexed?.ref == nil &&
                      instantOnly == nil && vetoed == nil && backend.calls == callsBeforePeer,
                      "continuing a verified peer never asks the cloud resolver to create a job")
+        let firstCDN = await iOSResolveRankedEpisodeCandidate([good], episode: episode, continuePeer: true)
+        precondition(firstCDN?.stream.name == good.name && backend.calls == callsBeforePeer,
+                     "the same episode on a verified direct source needs no resolver")
+        let beforeCreates = backend.submissions
+        let noUpgrade = await EpisodeResolutionBudget.$current.withValue(manual) {
+            await iOSResolveRankedEpisodeCandidate([attributed, good], episode: episode,
+                                                    providers: providers, continuePeer: true)
+        }
+        precondition(noUpgrade?.stream.name == good.name && backend.submissions == beforeCreates,
+                     "a denied cache upgrade cannot submit or expose a raw peer")
+        backend.resolved[attributed.name] = URL(string: "https://files.example.org/E02.mkv")
+        let upgrade = await EpisodeResolutionBudget.$current.withValue(manual) {
+            await iOSResolveRankedEpisodeCandidate([attributed, good], episode: episode,
+                                                    providers: providers, continuePeer: true)
+        }
+        backend.resolved[attributed.name] = nil
+        guard let upgrade, let heldRef = upgrade.ref else { print("FAIL missing resolved upgrade"); exit(1) }
+        func proved(_ ref: DebridPlaybackRef, account: DebridProviderSnapshot = providers) -> String? {
+            EpisodeCacheWitness.hash(for: upgrade.stream, url: upgrade.url, ref: ref, providers: account)
+        }
+        precondition(backend.submissions == beforeCreates && proved(heldRef) == "owned")
+        var changedRef = heldRef
+        changedRef.fileIdx = 3
+        precondition(proved(changedRef) == nil, "index in the pack changed")
+        changedRef = heldRef
+        changedRef.installedServiceID = UUID()
+        precondition(proved(changedRef) == nil, "installation changed")
+        changedRef = heldRef
+        changedRef.service = .realDebrid
+        precondition(proved(changedRef) == nil, "service changed")
+        changedRef = heldRef
+        changedRef.infoHash = "changed"
+        precondition(proved(changedRef) == nil, "hash changed")
+        precondition(proved(heldRef, account: .init(hashes: ["owned"], tags: ["owned": "torBox"], revision: 7,
+                                                   owner: .init(generation: 2))) == nil, "owner changed")
+        DebridKeys.shared.revision = 8
+        precondition(proved(heldRef) == nil, "provider revision changed")
+        DebridKeys.shared.revision = 7
         let afterMiss = await iOSResolveRankedEpisodeCandidate([attributed, peer, good], episode: episode,
             providers: providers, allowsRawTorrentFallback: { _ in false })
         let firstPeer = await iOSResolveRankedEpisodeCandidate([peer], episode: episode, allowsRawTorrentFallback: { _ in false })
