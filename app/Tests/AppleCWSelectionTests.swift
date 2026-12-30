@@ -324,6 +324,11 @@ enum AppleCWSelectionTests {
             ("a server at home", offer("http://192.168.1.5:3000/m/" + usual)),
             ("a link with its own keys", offer("https://cdn.invalid/m/" + usual + "?key=abc123&d=77")),
             ("no resolution anywhere", offer("https://cdn.invalid/a.mkv", name: "WEB", file: "Example.S01E02.WEB-DL.mkv")),
+            ("a file name without its ending", offer("https://cdn.invalid/a.mkv", file: "Example.S01E02.2160p.WEB-DL.HEVC-TeamOne")),
+            ("the file name only in the text", offer("https://cdn.invalid/d/abc2.mkv", file: nil, about: usual)),
+            ("a link that spells the name differently", offer("https://cdn.invalid/m/Example.S01E02.2160p.WEB-DL.x265.TeamOne.mkv", file: "Example S01E02 (2160p WEB-DL x265 TeamOne).mkv")),
+            ("another container", offer("https://cdn.invalid/m/Example.S01E02.2160p.WEB-DL.HEVC-TeamOne.mp4")),
+            ("another rip", offer("https://cdn.invalid/a.mkv", file: "Example.S01E02.2160p.WEBRip.HEVC-TeamOne.mkv")),
             ("a mixed language label", offer("https://cdn.invalid/a.mkv", file: "Example.S01E02.2160p.WEB-DL.MULTi.TRUEFRENCH.mkv")),
         ] {
             check(limited(group(lookup.transport, crowd + [row]), previous, noOffset, previousEntry, selectedEdition,
@@ -342,6 +347,14 @@ enum AppleCWSelectionTests {
             check((limited(group(lookup.transport, crowd + [row]), previous, noOffset, entry, selectedEdition,
                            floor: 2160, continuing: .init(release: "fixture", language: "en")) == row) == accepted,
                   "the last file names the series: " + nextName)
+        }
+        // The same file listed twice is still one file to play.
+        for twins in [
+            [offer("https://cdn.invalid/a.mkv", file: usual), offer("https://cdn.invalid/a.mkv", name: "4K WEB", file: usual)],
+            [offer("https://cdn.invalid/m/" + usual + "?sig=a"), offer("https://cdn.invalid/m/" + usual + "?sig=b")],
+        ] {
+            check(limited(group(lookup.transport, crowd + twins), previous, noOffset, previousEntry, selectedEdition,
+                          floor: 2160, continuing: watching).map(twins.contains) == true, "a file listed twice plays once")
         }
         for (reason, row) in [
             ("another episode", offer("https://cdn.invalid/a.mkv", file: "Example.S01E03.2160p.WEB-DL.mkv")),
