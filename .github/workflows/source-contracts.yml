@@ -220,6 +220,7 @@ on:
       - "scripts/test-apple-detail-sources.sh"
       - "scripts/test-native-preference-acknowledgement.sh"
       - "scripts/test-binge-language-continuity.sh"
+      - "scripts/test-episode-audio-selection.sh"
       - "scripts/test-series-subtitle-continuity.sh"
       - "scripts/test-ranking-cache-concurrency.sh"
       - "test/mpv-bounded-child.mjs"
@@ -493,6 +494,7 @@ on:
       - "scripts/test-apple-detail-sources.sh"
       - "scripts/test-native-preference-acknowledgement.sh"
       - "scripts/test-binge-language-continuity.sh"
+      - "scripts/test-episode-audio-selection.sh"
       - "scripts/test-series-subtitle-continuity.sh"
       - "scripts/test-ranking-cache-concurrency.sh"
       - "test/mpv-bounded-child.mjs"
@@ -824,6 +826,8 @@ jobs:
       - run: swift app/Tests/SourceRowBadgeContractTests.swift
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
       - run: bash scripts/test-binge-language-continuity.sh
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: bash scripts/test-episode-audio-selection.sh
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
       - run: bash scripts/test-series-subtitle-continuity.sh
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
