@@ -387,6 +387,18 @@ struct CWInstalledSource: Sendable {
             return row.isUsenet || !StreamRanking.deniesInstant(row, StreamRanking.signature(row))
         }
 
+        /// A file of the watched team and source. A name that shows no team counts when everything after the
+        /// episode and its title is the same as in the watched file.
+        func isWatchedTeam(_ row: CoreStream, after watched: String?) -> Bool {
+            let file = StreamRanking.episodeFile(row)
+            guard (release != nil && row.behaviorHints?.bingeGroup == release)
+                    || (grade != nil && file.grade?.rawValue == grade) else { return false }
+            if let team { return file.teamKey == team }
+            func ending(_ name: String) -> String { StreamRanking.perFileTags(name.lowercased(), audioOnly: true) }
+            guard let watched, let name = row.behaviorHints?.filename else { return false }
+            return ending(name) == ending(watched)
+        }
+
         /// Every label counts on its own, as it does for Next Episode. A heading in the heard language does not
         /// make up for a file name in another one. A file without a label or with several languages is fine.
         private func namesAnotherLanguage(_ row: CoreStream) -> Bool {
@@ -474,7 +486,8 @@ struct CWInstalledSource: Sendable {
     func select(in group: CoreStreamSourceGroup, card: AppleCWCard, target: AppleCWCard.Target,
                 saved: LastStreamStore.Entry?, watched: WatchedRelease?, prepared: PreparedEpisodePick?,
                 pin: ResolvedPin?, cached: Set<String>, title: SourceTitleMatch.Target, threshold: Int,
-                floor: Int, continuing: Continuity? = nil, report: ((String) -> Void)? = nil) -> CoreStream? {
+                floor: Int, continuing: Continuity? = nil, edition: Continuity? = nil,
+                report: ((String) -> Void)? = nil) -> CoreStream? {
         guard card.id == titleID, card.type == type, target.id == provider.videoID, group.id == transport,
               group.addon == provider.source.name,
               PlaybackInstallation.token(for: group.id, profile: profile) == installation else { return nil }
@@ -494,28 +507,44 @@ struct CWInstalledSource: Sendable {
         if let exact = saved?.resumeMatch(for: card, target: target, in: [group], profile: profile, pin: pin, cached: cached) {
             return eligible(exact.stream, remembered: true) ? exact.stream : nil
         }
+        // A bonus clip or a sample is not the episode while a full file is there. Sizes say so only next to the watched one.
+        let size = saved?.sourceRow?.videoSize ?? 0
+        let largest = size > 0 ? group.streams.compactMap { $0.behaviorHints?.videoSize }.max() ?? 0 : 0
+        func withoutExtras(_ rows: [CoreStream]) -> [CoreStream] {
+            let full = rows.filter { !StreamRanking.isExtra($0, largest: largest, watched: size) }
+            return full.isEmpty ? rows : full
+        }
         if target.seconds == nil, target.episode != nil, let continuing {
             // The add-on answered for exactly this episode. A missing label never refuses a file of the watched
             // release, and neither does a series name that the last file spelled the same way.
-            let offered = group.streams.filter { continuing.admits($0, cached: cached) }
+            let offered = withoutExtras(group.streams.filter { continuing.admits($0, cached: cached) })
             let same = offered.filter { continuing.release != nil && $0.behaviorHints?.bingeGroup == continuing.release }
             func best(_ rows: [CoreStream]) -> CoreStream? {
                 StreamRanking.best([.init(id: group.id, addon: group.addon, streams: rows)],
                                    continuity: saved?.qualityText, binge: continuing.release,
                                    pin: pin, debridCachedHashes: cached)
             }
-            func bestOfWatched(_ rows: [CoreStream]) -> CoreStream? {
-                best(rows.filter { eligible($0, remembered: true) }) ?? best(rows.filter {
-                    eligible($0, remembered: true, named: false)
-                        && Self.spellsSeries($0, as: saved, installation: installation)
-                })
+            func spelled(_ row: CoreStream) -> Bool {
+                eligible(row, remembered: true, named: false)
+                    && Self.spellsSeries(row, as: saved, installation: installation)
             }
+            func bestOfWatched(_ rows: [CoreStream]) -> CoreStream? {
+                best(rows.filter { eligible($0, remembered: true) }) ?? best(rows.filter(spelled))
+            }
+            // One release name can stand for every team, so the watched team goes first: under that name, then under
+            // another one in the same picture.
+            let own = offered.filter { row in
+                continuing.isWatchedTeam(row, after: saved?.sourceRow?.filename)
+                    && (eligible(row, remembered: true) || spelled(row))
+            }
+            let named = own.filter { $0.behaviorHints?.bingeGroup == continuing.release }
             // The last choice is the watched release in another language. That is better than no next episode.
-            return bestOfWatched(same) ?? best(offered.filter { eligible($0, remembered: false) })
-                ?? bestOfWatched(group.streams.filter {
+            return best(named) ?? best(own.filter { StreamRanking.episodeFile($0).height == floor })
+                ?? bestOfWatched(same) ?? best(offered.filter { eligible($0, remembered: false) })
+                ?? bestOfWatched(withoutExtras(group.streams.filter {
                     !continuing.admits($0, cached: cached)
                         && continuing.admits($0, cached: cached, inAnyLanguage: true) && continuing.isWatchedRelease($0)
-                })
+                }))
         }
         // A missing or ambiguous fingerprint cannot authorise a different cut of the same episode.
         guard target.episode != nil, let watched, watched.installation == installation,
@@ -543,8 +572,18 @@ struct CWInstalledSource: Sendable {
            StreamRanking.passesUserFilters(exact, debridCachedHashes: cached), exact.isPlaybackCandidate {
             return exact
         }
-        return StreamRanking.best(groups, continuity: saved?.qualityText, binge: watched.release,
-                                  pin: pin, debridCachedHashes: cached)
+        func best(_ groups: [CoreStreamSourceGroup]) -> CoreStream? {
+            StreamRanking.best(groups, continuity: saved?.qualityText, binge: watched.release,
+                               pin: pin, debridCachedHashes: cached)
+        }
+        guard target.seconds == nil, let edition else { return best(groups) }
+        // The proof can cover several teams under one release name. The watched one still goes first.
+        groups = groups.map { .init(id: $0.id, addon: $0.addon, streams: withoutExtras($0.streams)) }
+        return best(groups.map { group in
+            .init(id: group.id, addon: group.addon, streams: group.streams.filter {
+                edition.isWatchedTeam($0, after: saved?.sourceRow?.filename)
+            })
+        }) ?? best(groups)
     }
 }
 
@@ -654,11 +693,12 @@ enum AppleCWSourceResolver {
         let continuing = target.seconds == nil && target.episode != nil
             ? CWInstalledSource.Continuity(release: choice.bingeGroup, language: choice.audioLanguage,
                                            team: choice.releaseTeamKey, grade: choice.sourceGrade) : nil
+        let edition = continuing
         func choose(_ continuing: CWInstalledSource.Continuity?) -> CoreStream? {
             lookup.select(in: group, card: card, target: target, saved: saved, watched: proof, prepared: prepared,
                           pin: pin, cached: cache.cachedHashes, title: match,
                           threshold: SourcePreferences.shared.titleMatchThreshold, floor: floor, continuing: continuing,
-                          report: { VXProbe.log("cw-resume", "watched release " + $0) })
+                          edition: edition, report: { VXProbe.log("cw-resume", "watched release " + $0) })
         }
         var unproven = continuing != nil && proof == nil
         var selected = choose(unproven ? continuing : nil)

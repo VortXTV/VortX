@@ -241,9 +241,11 @@ enum AppleCWSelectionTests {
         func limited(_ raw: CoreStreamSourceGroup, _ card: AppleCWCard, _ target: AppleCWCard.Target,
                      _ saved: LastStreamStore.Entry?, _ proof: WatchedRelease? = nil,
                      pin: ResolvedPin? = nil, floor: Int = 1080, cached: Set<String> = [],
-                     continuing: CWInstalledSource.Continuity? = nil) -> CoreStream? {
+                     continuing: CWInstalledSource.Continuity? = nil,
+                     edition: CWInstalledSource.Continuity? = nil) -> CoreStream? {
             lookup.select(in: raw, card: card, target: target, saved: saved, watched: proof, prepared: nil,
-                          pin: pin, cached: cached, title: title, threshold: 0, floor: floor, continuing: continuing)
+                          pin: pin, cached: cached, title: title, threshold: 0, floor: floor, continuing: continuing,
+                          edition: edition)
         }
         check(limited(isolated!, resume, sameEpisode, known) == received,
               "a rotating saved release starts without winning the all-provider rank")
@@ -376,6 +378,54 @@ enum AppleCWSelectionTests {
         check(heard.teamKey != nil && heard.grade != nil, "the watched file names its team and source")
         let perLanguage = CWInstalledSource.Continuity(release: "addon|2160p|WEB-DL|English", language: "en",
                                                        team: heard.teamKey, grade: heard.grade?.rawValue)
+        // One release name for every team: the watched team comes first, also beside a name the app cannot read.
+        func file(_ name: String, size: Int = 4_000_000_000, path: String = "x", label: String = "2160p", release: String = "addon|2160p|WEB-DL") -> CoreStream {
+            let data: [String: Any] = ["url": "https://cdn.invalid/\(path)/\(name.addingPercentEncoding(withAllowedCharacters: .alphanumerics)!)?sig=\(size)&exp=4102444800",
+                                       "name": label, "behaviorHints": ["filename": name, "bingeGroup": release, "videoSize": size]]
+            return stream(data)
+        }
+        let oneName = CWInstalledSource.Continuity(release: "addon|2160p|WEB-DL", language: "en", team: heard.teamKey, grade: heard.grade?.rawValue)
+        let own = file("Example.S01E02.2160p.WEB-DL.HEVC-TeamOne.mkv")
+        for (reason, name, size) in [("a site mark", "Example.S01E02.2160p.ATVP.WEB-DL.DDP5.1.H.265-CAKES[TGx].mkv", 5_000_000_000),
+                                     ("the sound last", "Example.S01E02.2160p.ATVP.WEB-DL.H.265.DDP5.1.Atmos.DV-NTb.mkv", 5_000_000_000),
+                                     ("four times the size", "Example.S01E02.2160p.ATVP.WEB-DL.DV.H.265.DDP5.1.Atmos-DEFLATE.mkv", 39_000_000_000)] {
+            let other = file(name, size: size)
+            check(carryOn([other, own], floor: 2160, oneName) == own && carryOn([own, other], floor: 2160, oneName) == own,
+                  "the watched team comes before a file with " + reason)
+        }
+        let twice = file("Example.S01E02.2160p.WEB-DL.HEVC-TeamOne.mkv", size: 4_010_000_000, path: "y")
+        check([own, twice].contains(carryOn([own, twice], floor: 2160, oneName)), "the same file listed twice with two sizes plays")
+        check(carryOn([file("Example.S01E02.Behind.the.Scenes.2160p.WEB-DL.HEVC-TeamOne.mkv", size: 300_000_000),
+                       file("Example.S01E02.2160p.WEB-DL.HEVC-TeamTwo.mkv")], floor: 2160, oneName)
+                == file("Example.S01E02.2160p.WEB-DL.HEVC-TeamTwo.mkv"), "an extra of the watched team is not the episode")
+        // The watched file shows no team the app can read, for example because the sound comes last.
+        let plain = CWInstalledSource.Continuity(release: "addon|2160p|WEB-DL", language: "en", grade: heard.grade?.rawValue)
+        for ending in ["2160p.WEB-DL.x265.10bit.HDR.DDP5.1-NTb.mkv", "2160p.WEB-DL.H265-ETHEL[EZTVx.to].mkv"] {
+            previousEntry.sourceRow = .init(filename: "Example.S01E01.Arrival." + ending, videoSize: 4_000_000_000)
+            let next = file("Example.S01E02.Departure." + ending)
+            let other = file("Example.S01E02.2160p.WEB-DL.DV.HDR.H.265.DDP5.1.Atmos-Others.mkv", size: 5_000_000_000)
+            check(carryOn([other, next], floor: 2160, plain) == next && carryOn([next, other], floor: 2160, plain) == next,
+                  "the same ending comes first: " + ending)
+            check(carryOn([other], floor: 2160, plain) == other, "another ending of the release still plays")
+            let known = WatchedRelease(installed: [(primary, "Same name")], profile: viewer, installation: token, addon: "Same name",
+                                       release: "fixture", language: "en", resolution: 2160, measured: 2160, instant: true,
+                                       sourceGrade: heard.grade?.rawValue)!
+            let fixture = CWInstalledSource.Continuity(release: "fixture", language: "en", grade: heard.grade?.rawValue)
+            func proven(_ rows: [CoreStream]) -> CoreStream? {
+                limited(group(lookup.transport, rows), previous, noOffset, previousEntry, known, floor: 2160, edition: fixture)
+            }
+            let labelled = [other, next].map {
+                file($0.behaviorHints?.filename ?? "", size: Int($0.behaviorHints?.videoSize ?? 0), label: "2160p English", release: "fixture")
+            }
+            check(proven(labelled) == labelled[1] && proven(labelled.reversed()) == labelled[1] && proven([labelled[0]]) == labelled[0],
+                  "with full proof the same ending comes first too")
+        }
+        previousEntry.sourceRow = nil
+        // The add-on puts the language in the release name: the watched team without a label comes before another team.
+        let englishName = CWInstalledSource.Continuity(release: "addon|2160p|WEB-DL|English", language: "en",
+                                                       team: heard.teamKey, grade: heard.grade?.rawValue)
+        check(carryOn([fixed("|English", team: "TeamTwo", words: "English."), fixed("")], floor: 2160, englishName) == fixed(""),
+              "the watched team without a label comes before another team in the heard language")
         let french = fixed("|French", words: "French.")
         check(carryOn([french], floor: 2160, perLanguage) == french, "the watched team plays in another language")
         check(carryOn([french, fixed("", team: "TeamTwo")], floor: 2160, perLanguage) == fixed("", team: "TeamTwo"),
