@@ -50,6 +50,7 @@ import com.vortx.android.engine.NativeCatalogRepository
 import com.vortx.android.engine.serverEpisode
 import com.vortx.android.engine.TvSeriesPlan
 import com.vortx.android.engine.WatchedRelease
+import com.vortx.android.engine.EpisodePlaybackAccess
 import com.vortx.android.engine.automaticEpisode
 import com.vortx.android.engine.automaticSuccessor
 import com.vortx.android.engine.matchesDirectEpisode
@@ -1703,13 +1704,13 @@ class DetailViewModel(
 
         fun freshCandidates(raw: List<StreamGroup>, shown: List<StreamGroup>, detail: MetaDetail, next: Episode,
                             prefs: com.vortx.android.sources.SourcePrefsSnapshot, heard: Boolean,
-                            peerPlay: (() -> Boolean)? = null): List<StreamSource> {
+                            open: EpisodePlaybackAccess? = null): List<StreamSource> {
             if (!current() || next.id != target || inheritedAudioIntent?.role != PlaybackAudioIntent.Role.MAIN ||
                 (_meta.value as? UiState.Success)?.data?.id != detail.id || detail.type != type ||
                 prefs.cacheTag != playbackSourcePreferences().cacheTag) return emptyList()
             val now = System.nanoTime() / 1_000_000L
             val verified = proof.freshEpisode(raw, shown, detail, next, prefs, heard,
-                UsenetReleaseMemory.installed()?.snapshot() ?: _releaseMemory.value, picked, peerPlay) { row ->
+                UsenetReleaseMemory.installed()?.snapshot() ?: _releaseMemory.value, picked, open) { row ->
                 failedRows.contains(target, row, now) || handleOf(row) in failedHandlesByTarget[target].orEmpty()
             }
             val sticky = bingePreference()
@@ -3994,8 +3995,6 @@ class DetailViewModel(
                 ?: return Result.failure(IllegalStateException("Choose a source to play this episode."))
         else null
         val budget = episodeBudget()
-        if (selection?.proof?.stablePeerGroup == true && (automatic || switchIsCurrent?.invoke() != true))
-            return Result.failure(IllegalStateException("Choose a source to continue this episode."))
         if (settleWarm != null) {
             val outgoing = _selectedEpisodeId.value
             val pending = if (selection != null && nextEpisode()?.id == episodeId && !hasPreparedNextEpisode(episodeId)) {
@@ -4042,6 +4041,20 @@ class DetailViewModel(
                 sourceRequestFence.accepts(request, sourceSticky.currentProfileId()) &&
                 playbackAudioPreference.revision == audioRevision
         }
+        // Only a viewer tap with no configured provider can spend a peer grant. A cache
+        // observation is owner- and request-bound, and is never a grant to create a transfer.
+        val open = EpisodePlaybackAccess(peerPlay = playAdmission?.let { tap ->
+            { tap() && actionOwner != null && debridKeys.torrentServices(actionOwner)?.second?.isEmpty() == true }
+        }, held = held@{ row ->
+            val hash = row.torrentRouteHash() ?: return@held false
+            val evidence = debridCacheEvidence.forOwner(actionOwner, debridKeys.currentCredentialRevision()) ?: return@held false
+            val service = DebridService.TOR_BOX
+            evidence.request === request && evidence.eventRevision == DebridKeys.credentialRevision.value &&
+                evidence.playbackOwner?.let(PlaybackOwnerEpoch::isCurrent) == true &&
+                evidence.torrentServices[hash] == service && row.permitsDebrid(service) &&
+                torrentRoutePlan()?.service(hash, row) == service &&
+                debridKeys.torrentServices(evidence.owner)?.second?.firstOrNull(row::permitsDebrid) == service
+        })
         var selectionLease = EpisodeSwitchSelectionLease(
             request = request,
             targetEpisodeId = target.id,
@@ -4095,7 +4108,7 @@ class DetailViewModel(
                 val shown = sourcePublicationBridge.visibleGroups(request, assembled.groups)
                 if (selection.eligible(shown).isNotEmpty()) return emptyList()
                 return selection.freshCandidates(raw, shown, current, target, prefs,
-                    observedEnglish?.invoke(selection.mount.playable) == true, playAdmission)
+                    observedEnglish?.invoke(selection.mount.playable) == true, open)
             }
             fun refused(candidate: StreamSource) = if (recovered == null) selection?.accepts(candidate) == false
                 else recovered?.none { it === candidate } != false || freshCandidates().none { it === candidate }
@@ -4167,6 +4180,12 @@ class DetailViewModel(
                 withBingeTransport(instantOnly) {
                     suspend fun resolveCandidate(candidate: StreamSource): Result<Playable> {
                         if (refused(candidate)) return Result.failure(CancellationException("Episode switch superseded"))
+                        if (selection?.proof?.stablePeerGroup == true) {
+                            val grant = open.peerGrant(candidate)
+                            return withBingeTransport(instantOnly || grant == null) {
+                                resolvePlaybackChoice(grant) { resolveForOwner(candidate, target, actionOwner) }
+                            }
+                        }
                         return resolvePlaybackChoice(playAdmission.takeIf { candidate === ranked.first() }) {
                             resolveForOwner(candidate, target, actionOwner)
                         }
@@ -4200,10 +4219,11 @@ class DetailViewModel(
             val year = detail.releaseInfo?.take(4)?.toIntOrNull()
             val mediaRef = if (!titleActionsAllowed) null else buildMediaRef(type = type, metaId = id, episode = target, title = detail.name, year = year)
             val resolution = result.mapOwnedPlayable { resolved ->
-                if (resolved.url.isBlank() || (instantOnly && resolved.isTorrent) || selection?.proof?.permits(resolved) == false)
+                if (resolved.url.isBlank() || (instantOnly && resolved.isTorrent) ||
+                    recovered == null && selection?.proof?.permits(resolved) == false)
                     throw IllegalStateException()
                 if (recovered != null && (selection == null || selection.mount.owner.profileId != request.profileId ||
-                        !selection.proof.matchesResolvedEpisode(resolved, source, target, detail, selection.mount.owner))) throw IllegalStateException()
+                        !selection.proof.matchesResolvedEpisode(resolved, source, target, detail, selection.mount.owner, open))) throw IllegalStateException()
                 val incoming = resolved.copy(
                         mountIdentity = Any(),
                         bingeMeasuredHeight = selection?.proof?.measuredHeight,

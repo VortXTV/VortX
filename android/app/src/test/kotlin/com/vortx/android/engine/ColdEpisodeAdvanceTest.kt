@@ -1,6 +1,14 @@
 package com.vortx.android.engine
 
 import com.vortx.android.data.ContinueWatchingOwner
+import com.vortx.android.debrid.claimProviderPlay
+import com.vortx.android.player.PlayerSourceSwitchCommitGate
+import com.vortx.android.player.PlayerSourceSwitchCoordinator
+import com.vortx.android.player.PlayerSourceSwitchResolution
+import com.vortx.android.player.PlayerSourceSwitchState
+import com.vortx.android.player.beginPlayerEpisodeSwitch
+import com.vortx.android.player.resolveAndApplyPlayerEpisodeSwitch
+import com.vortx.android.ui.viewmodel.resolvePlaybackChoice
 import com.vortx.android.model.Episode
 import com.vortx.android.model.PlaybackContext
 import com.vortx.android.model.MediaType
@@ -47,7 +55,7 @@ class ColdEpisodeAdvanceTest {
         val proof = WatchedRelease.capture(source, mounted, 2160, language, 2L, observedEnglish = current)
             ?: return emptyList()
         val allowed = proof.freshEpisode(listOf(group(*raw)), listOf(group(*visible.toTypedArray())),
-            meta, selected, reading, current, releases, picked, failed = failed)
+            meta, selected, reading, current, releases, picked, EpisodePlaybackAccess(), failed)
         return StreamRanking.rankedCandidates(allowed, StreamRanking.signature(source), source.bingeGroup,
             prefs = reading, automaticBinge = true)
     }
@@ -72,17 +80,19 @@ class ColdEpisodeAdvanceTest {
             val reading = prefs.copy(preferredAudioOnly = myAudio)
             fun choose(vararg rows: StreamSource, tapped: Boolean = true, manual: Boolean = false) =
                 proof.freshEpisode(listOf(group(*rows)), listOf(group(*rows)), detail, next, reading, false, releases,
-                    if (manual) ManualEpisodeTarget(next) { tapped } else null, peerPlay = { tapped }) { false }.flatMap { it.streams }
+                    if (manual) ManualEpisodeTarget(next) { tapped } else null, open = EpisodePlaybackAccess(peerPlay = { tapped })) { false }.flatMap { it.streams }
             assertTrue(proof.stablePeerGroup)
             assertTrue(choose(row, tapped = false).isEmpty())
             assertTrue(proof.freshEpisode(listOf(group(row)), listOf(group(row)), detail, next, reading, false,
                 releases) { false }.isEmpty())
-            assertTrue(proof.matchesResolvedEpisode(resolved, row, next, detail, owner))
+            val tap = EpisodePlaybackAccess(peerPlay = { true })
+            assertTrue(proof.matchesResolvedEpisode(resolved, row, next, detail, owner, tap))
+            assertFalse(proof.matchesResolvedEpisode(resolved, row, next, detail, owner, EpisodePlaybackAccess()))
             for (wrong in listOf(resolved.copy(url = mounted.url), resolved.copy(url = "$server/${row.infoHash}/1"),
                 resolved.copy(url = "http://elsewhere.invalid/${row.infoHash}/0"),
                 resolved.copy(playbackContext = context.copy(videoId = first.id)), resolved.copy(isTorrent = false),
                 resolved.copy(viaStreamingServer = false), resolved.copy(providerAdmission = { false }))) {
-                assertFalse(proof.matchesResolvedEpisode(wrong, row, next, detail, owner))
+                assertFalse(proof.matchesResolvedEpisode(wrong, row, next, detail, owner, tap))
             }
             assertEquals(listOf(row), choose(row))
             assertEquals(listOf(row), choose(row, manual = true))
@@ -404,6 +414,205 @@ class ColdEpisodeAdvanceTest {
         assertTrue(missed.distinct().toString(), missed.isEmpty())
     }
 
+    @Test fun onlyTheCurrentManualEpisodeRequestCanSpendAPeerGrantAndCommitTheResolvedMember() = runBlocking {
+        val owner = ContinueWatchingOwner("p", "slot", "account", true, 8L)
+        val context = PlaybackContext(PlaybackContext.Owner("p", true), detail.id, next.id, detail.type.id, 1, 2,
+            "Series", null, PlaybackContext.Provenance(null, null, false, null, null), owner.revision)
+        fun peer(number: Int, hash: String) = direct(number, badge = "4K").copy(
+            url = null, isTorrent = true, infoHash = hash.repeat(40), fileIdx = 0).withDeclaredIndex(0)
+        val from = peer(1, "a")
+        val row = peer(2, "b")
+        val server = "http://127.0.0.1:11470"
+        val mounted = video.copy(isTorrent = true, viaStreamingServer = true, url = "$server/${from.infoHash}/0")
+        val resolved = mounted.copy(url = "$server/${row.infoHash}/0", watchPartyVideoId = next.id,
+            mountIdentity = Any(), playbackContext = context)
+        val proof = requireNotNull(WatchedRelease.capture(from, mounted, 2160, null, 2L))
+        val shown = listOf(group(row))
+        assertTrue(fresh(row, source = direct(1), language = null, current = false).isEmpty())
+        for (wrong in listOf(peer(3, "c"), row.copy(bingeGroup = "other"), row.copy(title = "4K French"),
+            row.copy(filename = row.filename!!.replace("2160p", "1080p")), row.copy(infoHash = from.infoHash))) {
+            val invalid = listOf(group(wrong.withDeclaredIndex(0)))
+            assertTrue(proof.freshEpisode(invalid, invalid, detail, next, prefs, false, releases,
+                open = EpisodePlaybackAccess(peerPlay = { true })) { false }.isEmpty())
+        }
+        for (action in listOf("next", "browser", "automatic", "retry", "expired", "wrong-file")) {
+            val coordinator = PlayerSourceSwitchCoordinator()
+            val session = coordinator.replaceOuterSession()
+            val old = PlayerSourceSwitchState(session, mounted, from)
+            val ticket = requireNotNull(coordinator.beginRequest(session))
+            val request = when (action) {
+                "automatic" -> beginPlayerEpisodeSwitch(old, next, ticket, automatic = true, advance = true)
+                "retry" -> beginPlayerEpisodeSwitch(old, next, ticket, retry = true)
+                else -> beginPlayerEpisodeSwitch(old, next, ticket, providerGesture = { action != "expired" },
+                    advance = action != "browser")
+            }
+            val pending = requireNotNull(request.pendingEpisodeSwitch)
+            var actual = request
+            var grants = 0
+            var commits = 0
+            resolveAndApplyPlayerEpisodeSwitch(coordinator, pending, { episode ->
+                val gesture = pending.providerGesture?.let { valid -> { coordinator.isCurrent(ticket) && valid() } }
+                val manual = if (action == "browser") ManualEpisodeTarget(episode, requireNotNull(gesture)) else null
+                val open = EpisodePlaybackAccess(gesture)
+                val selected = proof.freshEpisode(shown, shown, detail, episode, prefs, false, releases, manual, open) { false }
+                    .singleOrNull()?.streams?.singleOrNull() ?: return@resolveAndApplyPlayerEpisodeSwitch Result.failure(IllegalStateException())
+                resolvePlaybackChoice(open.peerGrant(selected)) {
+                    if (claimProviderPlay()) grants++
+                    if (claimProviderPlay()) grants++
+                    val opened = if (action == "wrong-file") resolved.copy(url = mounted.url) else resolved
+                    if (!proof.permits(opened) || !proof.matchesResolvedEpisode(opened, selected, episode, detail, owner, open))
+                        Result.failure(IllegalStateException())
+                    else Result.success(PlayerSourceSwitchResolution(opened, selected, PlayerSourceSwitchCommitGate(),
+                        { gesture?.invoke() == true }, { commits++ }))
+                }
+            }, { actual }) { replacement, acknowledge -> actual = replacement; acknowledge() }
+            val accepted = action == "browser" || action == "next"
+            assertEquals(action, if (accepted || action == "wrong-file") 1 else 0, grants)
+            assertEquals(action, if (accepted) 1 else 0, commits)
+            assertEquals(action, if (accepted) resolved.url else mounted.url, actual.playable.url)
+            assertEquals(action, !accepted, pending.deniedAdvance(request, actual))
+        }
+    }
+
+    @Test fun severalOpaqueRepliesNeedTheSameMountedRouteAndNoContradictoryText() {
+        fun bare(key: String, text: String? = null, badge: String = "Server 4K") =
+            direct(if (key == "abc0") 1 else 2, badge = badge).copy(id = key, filename = null, nativePlaybackToken = key,
+                url = "https://media.invalid/play/$key", description = text)
+        val origin = bare("abc0")
+        val a = bare("abcA")
+        val b = bare("abcB")
+        for (myAudio in listOf(false, true)) for (choice in listOf(null, ManualEpisodeTarget(next) { true })) {
+            fun pick(watching: StreamSource, vararg rows: StreamSource) = fresh(*rows, source = watching,
+                language = null, current = false, picked = choice, reading = prefs.copy(preferredAudioOnly = myAudio))
+            assertEquals(listOf(a), pick(origin, a))
+            assertEquals(listOf(a, b), pick(origin, a, b))
+            val one = origin.copy(description = "Test Series S01E01 2160p")
+            val both = listOf(a, b).map { it.copy(description = "Test Series S01E02 2160p") }
+            assertEquals(both, pick(one, *both.toTypedArray()))
+            for (wrong in listOf("Test Series S01E03 2160p", "Other Show S01E02 2160p", "Test Series S01E02 1080p",
+                "Test Series S01E02 2160p French")) assertTrue(pick(one, a.copy(description = wrong), b.copy(description = wrong)).isEmpty())
+            val named = direct(1, badge = "Server 4K").copy(url = origin.url)
+            assertEquals(listOf(a, b), pick(named, a, b))
+            assertTrue(pick(named, a.copy(url = "https://changed.invalid/play/abcA")).isEmpty())
+            assertTrue(pick(named, b.copy(url = "https://media.invalid/other/abcB")).isEmpty())
+        }
+    }
+
+    @Test fun aWitnessedPeerMayAdvanceToADirectMemberOrOwnedTransferButNeverCreateOrFallBack() {
+        val owner = ContinueWatchingOwner("p", "slot", "account", true, 8L)
+        val context = PlaybackContext(PlaybackContext.Owner("p", true), detail.id, next.id, detail.type.id, 1, 2,
+            "Series", null, PlaybackContext.Provenance(null, null, false, null, null), owner.revision)
+        val origin = direct(1, badge = "4K").copy(url = null, isTorrent = true, infoHash = "a".repeat(40), fileIdx = 0).withDeclaredIndex(0)
+        val mounted = video.copy(isTorrent = true, viaStreamingServer = true, url = "http://127.0.0.1:11470/${origin.infoHash}/0")
+        val proof = requireNotNull(WatchedRelease.capture(origin, mounted, 2160, null, 2L))
+        val immediate = direct(2)
+        val held = direct(2, badge = "4K").copy(url = null, isTorrent = true, infoHash = "b".repeat(40), fileIdx = 0).withDeclaredIndex(0)
+        val access = EpisodePlaybackAccess(held = { it === held })
+        fun pick(row: StreamSource, permitted: Boolean) =
+            proof.freshEpisode(listOf(group(row)), listOf(group(row)), detail, next, prefs, false, releases,
+                open = if (permitted) access else null) { false }.flatMap { it.streams }
+        assertNull(access.peerGrant(held))
+        assertNull(EpisodePlaybackAccess({ true }) { true }.peerGrant(held))
+        assertTrue(pick(immediate, false).isEmpty())
+        assertEquals(listOf(immediate), pick(immediate, true))
+        assertEquals(listOf(held), pick(held, true))
+        assertTrue(pick(held, false).isEmpty())
+        assertTrue(pick(immediate.copy(filename = origin.filename), true).isEmpty())
+        assertTrue(pick(immediate.copy(url = "https://192.168.0.12/private"), true).isEmpty())
+        val cdn = Playable(immediate.url!!, "Series", playbackContext = context)
+        assertTrue(proof.matchesResolvedEpisode(cdn, immediate, next, detail, owner, access))
+        val file = held.filename!!
+        fun receipt(name: String, hash: String = held.infoHash!!, number: Int = 2) = com.vortx.android.debrid.ProviderRenewal(
+            com.vortx.android.debrid.DebridOwnerToken(com.vortx.android.debrid.DebridOwnerScope.SignedOutLocal, 1L),
+            2L, "p", false, hash, com.vortx.android.debrid.DebridResolver.Episode(1, number), 0, null, 7,
+            com.vortx.android.debrid.DebridResolver.DebridFile(3, name, name, 5_000_000L))
+        val cached = cdn.copy(providerRenewal = receipt(file))
+        assertTrue(proof.matchesResolvedEpisode(cached, held, next, detail, owner, access))
+        assertFalse(proof.matchesResolvedEpisode(cached, held, next, detail, owner, EpisodePlaybackAccess()))
+        assertFalse(proof.matchesResolvedEpisode(mounted.copy(playbackContext = context, url =
+            "http://127.0.0.1:11470/${held.infoHash}/0"), held, next, detail, owner, access))
+        for (bad in listOf(cached.copy(providerRenewal = null), cached.copy(providerRenewal = receipt(file, number = 3)),
+            cached.copy(providerRenewal = receipt(file, "c".repeat(40))), cached.copy(providerRenewal = receipt(origin.filename!!)),
+            cached.copy(providerRenewal = receipt(file.replace("2160p", "1080p"))), cached.copy(providerAdmission = { false }),
+            cached.copy(url = "http://127.0.0.1:11470/other"))) {
+            assertFalse(proof.matchesResolvedEpisode(bad, held, next, detail, owner, access))
+        }
+    }
+
+    @Test fun watchedEpisodeSupportsDirectAlternatesAndRejectsContradictionsOnEachPath() {
+        val origin = direct(1)
+        val two = direct(2)
+        val host = "https://media.invalid"
+        val file = requireNotNull(two.filename)
+        val other = file.replace("S01E02", "S01E03")
+        val errors = mutableListOf<String>()
+        fun expect(label: String, allowed: Boolean, vararg candidates: StreamSource) {
+            for (myAudio in listOf(true, false)) for (gesture in listOf(null, ManualEpisodeTarget(next) { true })) {
+                val choice = fresh(*candidates, source = origin, current = false, language = null, picked = gesture,
+                    reading = prefs.copy(audioLanguages = listOf("en"), preferredAudioOnly = myAudio))
+                if (choice.isNotEmpty() != allowed) errors += label
+            }
+        }
+        fun row(path: String, token: String = "next") = two.copy(url = path, nativePlaybackToken = token)
+        val a = row("$host/d/A1/$file", "a").copy(videoSize = 3_000_000_000)
+        val b = row("$host/d/B2/$file", "b").copy(videoSize = 3_100_000_000)
+        expect("GA", true, a, b.copy(title = "[TB+] 4K"))
+        expect("GB", true, row("https://sgp1.invalid/d/A1/$file", "a"), row("https://fra2.invalid/d/B2/$file", "b"))
+        expect("GC", true, a, b)
+        expect("GD nested credential", false, row("https://proxy.invalid/proxy/stream?d=https%3A%2F%2Fmedia.invalid%2Fd%2F$file&api_password=abc"))
+        expect("GE", true, row("$host/d/A1/$file?download"))
+        expect("GF", true, row("$host/d/A1/$file?name=&key=abc"))
+        expect("GG", true, row("https://addon.invalid/play/98765432"))
+        expect("GH", true, row("https://addon.invalid/resolve/abc/" + file.removeSuffix(".mkv")))
+        expect("GI cleartext", false, row("http://cdn7.invalid/d/A1/$file"))
+        expect("GJ", true, row("$host/v/abc/master.m3u8"))
+        expect("GK unverified", false, row("https://addon.invalid/play/abcA", "a").copy(filename = null),
+            row("https://addon.invalid/play/abcB", "b").copy(filename = null))
+        expect("GL", true, row("https://addon.invalid/play/abcA/"))
+        expect("GM", true, row("$host/d/A1?name=Test%20Series%20S01E02.mkv"))
+        expect("GN", true, row("$host/d/A1/Test.Series.S01.2160p.WEB-DL.HEVC-Group/$file"))
+        expect("GO", true, row("https://addon.invalid/play/abcA").copy(description = "Test.Series.S01.COMPLETE.2160p.WEB-DL.HEVC-Group\n$file"))
+        val anon = row("$host/play/abcA").copy(filename = null)
+        expect("WA", false, anon.copy(description = "Test Series S01E03 2160p"))
+        expect("WB", false, anon.copy(description = "Other Show S01E02 2160p"))
+        expect("WC", false, anon.copy(description = "WEB-DL 1080p"))
+        expect("WD", false, anon.copy(title = "[RD download] 4K"))
+        expect("WE", false, anon.copy(description = "2160p WEB-DL French"))
+        expect("WF", false, row("$host/resolve/abc/3?token=1"))
+        expect("WG", false, row("$host/Test.Series.S01E03.2160p/a/b/video.mkv"))
+        expect("WH", false, row("$host/x/S01E02/E03.mkv"))
+        expect("WI", false, row("$host/x/sample.mkv"))
+        expect("WJ", false, row("$host/x/Test.Series.S01E02.2160p.zip"))
+        expect("WK", false, row(origin.url!!))
+        expect("WL", false, row("$host/d/A1/$other"))
+        expect("WM", false, anon.copy(description = other))
+        expect("WN", false, row("$host/d/A1/x.mkv").copy(filename = file.replace("WEB-DL", "WEB-DL.French.Dubbed")))
+        expect("WO", false, row("$host/d/A1/x.mkv").copy(filename = file.replace("E02", "E02E03")))
+        expect("WP", false, row("$host/Test.Series/Season%202/02.mkv").copy(filename = "02.mkv"))
+        expect("WQ", false, row("$host/d/A1/x.mkv").copy(filename = file.replace("2160p", "720p")))
+        expect("WR", false, row("$host/go?url=https%3A%2F%2Fmedia.invalid%2F$other"))
+        expect("WS", false, row("$host/proxy/stream?d=https%3A%2F%2Fmedia.invalid%2Fd%2F$other&api_password=abc"))
+        expect("wrong proxy name", false, row("$host/d/A1?name=Other%20Series%20S01E02.mkv"))
+        expect("wrong name language", false, row("$host/d/A1?name=Test.Series.S01E02.French.mkv"))
+        expect("wrong name grade", false, row("$host/d/A1?name=Test.Series.S01E02.720p.WEB-DL.mkv"))
+        expect("unrelated query", false, row("$host/d/$file?download=alternate"))
+        expect("two selectors", false, row("$host/d/$file?name=&Name=Other.Show.S01E02.mkv"))
+        expect("expired", false, row("$host/d/$file?download&exp=1"))
+        expect("trailing slash replay", false, row(origin.url + "/"))
+        expect("short numbered root", false, row("$host/3"))
+        expect("matching numeric leaf", true, row("$host/resolve/abc/2"))
+        expect("matching short file", true, row("$host/v/S01E02/E02.mkv"))
+        expect("wrong ordinal", false, row("$host/stream/0003"))
+        expect("wrong short file", false, row("$host/v/S01E02/03.mkv"))
+        expect("wrong season", false, row("$host/season%202/$file"))
+        expect("new header", false, row("https://rotated.invalid/media/$file").copy(
+            requestHeaders = mapOf("Referer" to "https://media.invalid")))
+        for (changed in listOf("https://other.invalid:8443", "https://127.0.0.1", "https://10.0.0.1",
+            "https://router", "https://router.lan", "https://host.internal", "https://box.local", "https://user@other.invalid"))
+            expect("non-public or credentialed delivery", false, row("$changed/media/$file"))
+        assertTrue(errors.distinct().toString(), errors.isEmpty())
+    }
+
     @Test fun witnessedLinksDoNotDependOnOneRouteSpelling() {
         val missed = mutableListOf<String>()
         fun check(case: String, a: StreamSource, b: StreamSource) {
@@ -567,7 +776,7 @@ class ColdEpisodeAdvanceTest {
             filename = "Test.Series.S01E01.2160p.WEB-DL.x265-FLUX.mkv")
         val rows = List(91) { i ->
             val team = if (i < 85) "OTHER$i" else "FLUX"
-            origin.copy(id = "candidate-$i", nativePlaybackToken = "token-$i", url = "https://media.invalid/$i",
+            origin.copy(id = "candidate-$i", nativePlaybackToken = "token-$i", url = "https://media.invalid/sibling$i",
                 filename = "Test.Series.S01E07.2160p.WEB-DL.x265-$team.mkv")
         }
         var current = true
@@ -629,7 +838,7 @@ class ColdEpisodeAdvanceTest {
         val source = watched.copy(title = "Easynews 2160p", description = null, bingeGroup = "stable",
             filename = "Test.Series.S01E01.2160p.WEB-DL.x265-FLUX.mkv")
         val rows = List(5) { n -> source.copy(id = "row-$n", nativePlaybackToken = "token-$n",
-            url = "https://media.invalid/$n", filename = "Test.Series.S01E02.2160p.WEB-DL.x265-FLUX.mkv") }
+            url = "https://media.invalid/sibling$n", filename = "Test.Series.S01E02.2160p.WEB-DL.x265-FLUX.mkv") }
         val permitted = fresh(*rows.toTypedArray(), source = source, current = false, language = null)
         assertEquals(rows, permitted)
         val deliveries = EpisodeDeliveries("batch", permitted)

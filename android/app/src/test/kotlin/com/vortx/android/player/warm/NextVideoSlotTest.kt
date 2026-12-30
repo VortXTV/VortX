@@ -159,6 +159,19 @@ class NextVideoSlotTest {
         }
     }
 
+    @Test fun aFreshDeliveryHostAndNewQueryFlagsWaitUntilPlay() = runBlocking {
+        for (link in listOf("https://rotated.example/m/Show.S01E02.mkv", "https://addon.example:8443/m/Show.S01E02.mkv",
+            "https://addon.example/m/Show.S01E02.mkv?download", "https://addon.example/m/Show.S01E02.mkv?name=&key=abc",
+            "https://addon.example/v/abc/master.m3u8", "https://addon.example/play/98765432")) {
+            val waiting = incoming.copy(url = link)
+            slot(waiting).use {
+                assertNull(link, it.start(this))
+                assertTrue(origin.requests.isEmpty())
+                assertSame(waiting, it.adopt(waiting, true))
+            }
+        }
+    }
+
     @Test fun withoutTheCurrentInstallationBaseOnlyTheActualAdvanceCanOpenTheLink() = runBlocking {
         for (base in listOf(null, "", "stored-identity", "unrecognised://origin")) {
             NextVideoSlot("e2", selected, 128, base, connection = { _, valid -> origin.connection(valid) }).use {
@@ -175,7 +188,7 @@ class NextVideoSlotTest {
         val target = incoming.copy(url = "https://addon.example/Show.S01E02.mp4?s=1&e=2", playbackContext = context)
         for (destination in listOf("file?s=1&e=3", "file?s=1&e=2&filename=Show.S01E03.mp4",
             "file?file=Show.S01E02.mp4&FILE=Show.S01E03.mp4", "file?path=Show%20Season%201%20Episode%203.mp4",
-            "Show.S01E03.mp4", "Show.S01.E03.mp4", "Show.S01EP03.mp4", "S01/E03.mkv", "file?episode=3")) {
+            "Show.S01E03.mp4", "Show.S01.E03.mp4", "Show.S01EP03.mp4", "S01/E03.mkv", "S01E02/E03.mkv", "resolve/id/3", "file?episode=3")) {
             origin.requests.clear()
             origin.redirect = "https://media.example/$destination"
             val pending = slot(target)
