@@ -1170,8 +1170,11 @@ enum StreamRanking {
         guard let size = stream.behaviorHints?.videoSize, size > 0, size <= watched / 2 else { return false }
         let name = episodeBasename(stream)
         let file = name.isEmpty ? perFileURLLabel(stream)?.lowercased() ?? "" : name
-        let tags = perFileTags(file)
-        guard tags != file, boundedMatch(tags, extraLabel) else { return false }
+        guard boundedMatch(file, extraLabel) else { return false }
+        let longForm = #"(?<![a-z0-9])season[ ._-]+[0-9]{1,4}[ ._-]+episode[ ._-]+[0-9]{1,4}(?![a-z0-9])"#
+        guard let marker = firstMatch(file, episodeMarker) ?? firstMatch(file, longForm),
+              let end = file.range(of: marker)?.upperBound else { return false }
+        let tags = String(file[end...])
         if matches(tags, #"^[ ._-]+\#(extraTitle)"#) { return true }
         // A provider can put the label after the height. Ignore captions
         // and preserve a hyphenated team credit such as HEVC-Preview.

@@ -1649,8 +1649,8 @@ extension EpisodeAudioSelectionTests {
                 bingeGroup: format, audioLanguage: "en", resolution: 2160, watchedClass: .instant,
                 installation: choice.installation, measuredResolution: 2160, displayedHeight: 2160,
                 sourceGrade: file.grade?.rawValue, releaseTeamKey: file.teamKey)
-            func titled(_ title: String, size: Int) -> CoreStream {
-                let name = "Example.S01E02.\(title).2160p.WEB-DL.HEVC-Group.mkv"
+            func titled(_ title: String, size: Int, marker: String = "S01E02") -> CoreStream {
+                let name = "Example.\(marker).\(title).2160p.WEB-DL.HEVC-Group.mkv"
                 return row(2, leaf: name, extra: ["behaviorHints": ["filename": name, "bingeGroup": format, "videoSize": size]])
             }
             func selected(_ ticket: EpisodeSourceReceipt, prepared: Bool) -> [CoreStream] {
@@ -1697,6 +1697,15 @@ extension EpisodeAudioSelectionTests {
                 let ticket = live(clip, watching: playing, siblings: [sibling])
                 check(selected(ticket, prepared: true).isEmpty && selected(ticket, prepared: false) == [sibling],
                       "post-quality supplement \(label) still yields to the complete episode")
+            }
+            for marker in ["S01E02v2", "Season.1.Episode.2"] {
+                let full = titled("Half.Loop", size: 3_000_000_000, marker: marker)
+                let clip = titled("Behind.the.Scenes", size: 300_000_000, marker: marker)
+                check(selected(live(full, watching: playing), prepared: false) == [full],
+                      "the numbered full episode still plays \(marker)")
+                let ticket = live(clip, watching: playing, siblings: [sibling])
+                check(selected(ticket, prepared: true).isEmpty && selected(ticket, prepared: false) == [sibling],
+                      "the numbered supplement yields to a full episode \(marker)")
             }
             let show = "Behind.the.Scenes"
             let short = row(2, series: show, size: 300_000_000)
