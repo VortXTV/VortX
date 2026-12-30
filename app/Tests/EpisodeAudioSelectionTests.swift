@@ -555,6 +555,19 @@ extension EpisodeAudioSelectionTests {
             let next = row(2, extra: ["description": "Example S01E02\n\(wrong)\n3 GB"])
             check(picked(live(next, watching: previous)).isEmpty, "conflicting files still veto a repeated label")
         }
+        let sampleName = namedFile.replacingOccurrences(of: "E02.", with: "E02.Sample.")
+        let sampleLabel = row(2, extra: ["description": "\(sampleName)\n3 GB"])
+        let sampleReply = live(sampleLabel, watching: previous)
+        check(picked(sampleReply).isEmpty && !opens(sampleLabel, sampleReply),
+              "a sample label contradicts a clean filename even in the episode title slot")
+        for (number, expected) in [(2, true), (3, false)] {
+            let name = "Example - S01E02 - 3 Days.2160p.WEB-DL.HEVC-Group.mkv"
+            let item = row(2, path: "tt12345678/1/\(number)", leaf: name,
+                           extra: ["behaviorHints": ["filename": name, "bingeGroup": "watched"]])
+            let reply = live(item, watching: previous)
+            check(picked(reply) == (expected ? [item] : []) && opens(item, reply) == expected,
+                  "the numeric episode title exception still checks numbered routes \(number)")
+        }
         let routeHash = String(repeating: "d", count: 40)
         for route in ["cfg/playback/\(routeHash)/0/0", "playback/realdebrid/\(routeHash)",
                       "play/realdebrid/auth/\(routeHash)", "tt12345678"] {
@@ -713,6 +726,26 @@ extension EpisodeAudioSelectionTests {
             var extra: [String: Any] = ["behaviorHints": ["filename": name, "bingeGroup": "watched"]]
             extra["description"] = about
             return row(episode, leaf: name, extra: extra)
+        }
+        let bareStart = labelled("S01E01.2160p.WEB-DL.HEVC-Group.mkv", 1)
+        let bareNext = labelled("S01E02.2160p.WEB-DL.HEVC-Group.mkv", 2)
+        let bareOther = labelled("S01E02.2160p.WEB-DL.French.HEVC-Group.mkv", 2)
+        for item in [bareNext, bareOther] {
+            let grant = live(item, watching: bareStart)
+            check(picked(grant) == [item] && !opens(item, grant, prepared: true) &&
+                  opens(item, grant) && !opens(item, grant),
+                  "two bare season filenames from the same release need a live reply for the requested episode")
+        }
+        check(picked(live(bareOther, watching: bareStart, siblings: [bareNext])) == [bareNext],
+              "the untagged bare file precedes a confirmed different language")
+        SourcePreferences.$stub.withValue(languageOnly) {
+            check(picked(live(bareOther, watching: bareStart)).isEmpty, "an explicit audio filter still wins on bare files")
+        }
+        for bad in [labelled("S01E03.2160p.WEB-DL.HEVC-Group.mkv", 2),
+                    labelled("S01E02.2160p.WEB-DL.HEVC-Other.mkv", 2),
+                    labelled("S01E02.2160p.WEB-DL.HEVC-Group.mkv", 2, about: "Unrelated.S01E02.2160p"),
+                    labelled("Other.S01E02.2160p.WEB-DL.HEVC-Group.mkv", 2)] {
+            check(picked(live(bad, watching: bareStart)).isEmpty, "a bare start cannot mask a release or title conflict")
         }
         for text in ["3 Days", "012 - The Storm"] {
             let next = labelled("Example - S01E02 - " + text + ".2160p.WEB-DL.HEVC-Group.mkv", 2)
@@ -1338,6 +1371,18 @@ extension EpisodeAudioSelectionTests {
             }
             let dubbed = row(2, label: ".French", release: following)
             let unwritten = row(2, release: following)
+            func issuedStart(_ item: CoreStream, prepared: Bool = true, url: URL? = nil) -> Bool {
+                owner.canPlayOtherMain(watched, row: item, url: url ?? item.playableURL, meta: meta,
+                                       ref: nil, providers: nil, receipt: nil, preparedLaunch: prepared)
+            }
+            check(issuedStart(dubbed) && issuedStart(unwritten), "a verified cold launch can play the only main track")
+            check(!issuedStart(dubbed, prepared: false) && !issuedStart(dubbed, url: current.playableURL) &&
+                  !issuedStart(row(3, label: ".French", release: following)) &&
+                  !issuedStart(row(2, label: ".French", release: "elsewhere|" + String(repeating: "b", count: 40))),
+                  "cold audio fallback cannot outlive its launch or change episode, origin or address")
+            SourcePreferences.$stub.withValue(languageOnly) {
+                check(!issuedStart(dubbed), "an explicit audio filter stays in force on the first decoder admission")
+            }
             check(perFile(dubbed) == [dubbed] && perFile(dubbed, mine: true).isEmpty,
                   "only an unlocked final reply can offer a matching per-file dub")
             let perFileChoice = SeriesSourceSticky.Snapshot(seriesKey: meta.libraryId, profile: profile,

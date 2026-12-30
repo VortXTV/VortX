@@ -538,7 +538,7 @@ enum StreamRanking {
         guard shown.count > expected.count,
               let index = expected.firstIndex(where: { matches(String($0), #"^s[0-9]{1,4}ep?[0-9]{1,4}$"#) }),
               index + 1 < expected.count, matches(String(expected[index + 1]), #"^(?:[0-9]{3,4}[pi]|4k)$"#),
-              shown.starts(with: expected[...index]), shown.suffix(from: index + 1 + shown.count - expected.count).elementsEqual(expected[(index + 1)...])
+              shown.starts(with: expected[...index]), shown.suffix(expected.count - index - 1).elementsEqual(expected[(index + 1)...])
         else { return false }
         return shown[(index + 1)...].prefix(shown.count - expected.count).allSatisfy { $0.allSatisfy(\.isLetter) }
     }

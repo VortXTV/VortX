@@ -10827,13 +10827,15 @@ struct PlayerScreen: View {
             pendingAudioReapply = explicitEpisodeAudio?.matchingChoice(
                 series: pending.meta.libraryId, desired: desired, tracks: tracks)
         }
+        let preparedLaunch = pendingAdvance == nil && startedPreparedUpNext && choice == initialPreparedChoice &&
+            currentStream == initialSourceStream && mountedInstallation == initialSourceInstallation &&
+            curURL == url && curMeta?.videoId == recordMeta?.videoId && choice.seriesKey == curMeta?.libraryId
         let otherMain = BingeAudioContinuityPolicy.inventoryLacksDesired(tracks.map(\.lang), desired: desired) &&
             sourceOwner.canPlayOtherMain(release, row: currentStream, url: curURL,
                 meta: pendingAdvance?.meta ?? curMeta,
                 ref: pendingAdvance == nil ? curDebridRef : pendingAdvance?.debridRef, providers: sourceCache?.providerSnapshot,
                 receipt: pendingAdvance?.selectionReceipt,
-                preparedLaunch: pendingAdvance == nil && startedPreparedUpNext && choice == initialPreparedChoice &&
-                    currentStream == initialSourceStream && mountedInstallation == initialSourceInstallation)
+                preparedLaunch: preparedLaunch)
         let admission = AppleTrackRecoveryPolicy.admissionAudio(
             desired: desired, tracks: tracks, pending: pendingAudioReapply,
             issuedID: issuedAudio?.currentID(owner: loadToken, tracks: tracks), allowOtherMain: otherMain)
@@ -10852,7 +10854,7 @@ struct PlayerScreen: View {
             verifiedMember: canUseUntagged && sourceOwner.confirmsMember(release,
                 row: currentStream, url: curURL, meta: pendingAdvance?.meta ?? curMeta,
                 ref: pendingAdvance == nil ? curDebridRef : pendingAdvance?.debridRef,
-                providers: sourceCache?.providerSnapshot, receipt: pendingAdvance?.selectionReceipt),
+                providers: sourceCache?.providerSnapshot, receipt: pendingAdvance?.selectionReceipt, preparedLaunch: preparedLaunch),
             otherMain: admission.otherMain
         )
         if decision == .waiting {

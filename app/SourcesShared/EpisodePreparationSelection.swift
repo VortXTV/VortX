@@ -334,7 +334,7 @@ struct WatchedRelease: Sendable {
     }
 
     private static func permitsCoordinates(_ row: CoreStream, season: Int, episode: Int, location: URL? = nil) -> Bool {
-        if let location, !permitsRoute(location, season: season, episode: episode) { return false }
+        if let url = location ?? row.playableURL, !permitsRoute(url, season: season, episode: episode) { return false }
         guard let pattern = extraCoordinates else { return false }
         let path = (location ?? row.playableURL).flatMap { url in
             URLComponents(url: url, resolvingAgainstBaseURL: false)?.percentEncodedPath
@@ -416,7 +416,9 @@ struct WatchedRelease: Sendable {
         if description.contains(where: \.isNewline), let member = memberLeaf(stream) {
             for line in description.split(whereSeparator: \.isNewline) {
                 let name = (line.removingPercentEncoding ?? String(line)).trimmingCharacters(in: .whitespaces)
-                guard DebridFile(id: 0, name: name, shortName: "", size: 0, mimetype: nil).isVideo else { continue }
+                let displayed = DebridFile(id: 0, name: name, shortName: "", size: 0, mimetype: nil)
+                guard displayed.isVideo else { continue }
+                guard !displayed.isSample else { return false }
                 let leaf = name.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last?.lowercased() ?? ""
                 guard StreamRanking.isEpisodeDisplayName(leaf, of: member) else { return false }
             }
@@ -1298,6 +1300,24 @@ extension WatchedRelease {
 
     // The decoder may discover that even an advertised match is a dub.
     // Never extend that fallback to a different team in a broad format group.
+    // Continue Watching can already have selected a new per-file identifier.
+    // This check is only for the audio inventory of that exact launch.
+    func confirmsPreparedMember(_ row: CoreStream, url: URL, title: String, season: Int?, episode: Int?) -> Bool {
+        guard let target = EpisodePlaybackIdentity.provenEpisodeNumbers(season: season, episode: episode),
+              row.behaviorHints?.bingeGroup == release || (usesPerFileGroups &&
+                  Self.perFileNamespace(row.behaviorHints?.bingeGroup) == Self.perFileNamespace(release)),
+              exactEdition(row, perFile: usesPerFileGroups),
+              EpisodePreparationSelection(row)?.url == url,
+              !row.indicatesLive, row.archive == nil, row.mediaServerLinkedFile != true, !row.isYouTubeTrailer,
+              !StreamRanking.deniesInstant(row, StreamRanking.signature(row)),
+              Self.confirmsEpisode(row, season: target.season, episode: target.episode),
+              StreamRanking.perFileSeries(row, title: title, required: true),
+              let name = Self.memberLeaf(row), meetsPictureFloor(row, member: name, displayed: floor),
+              Self.permitsDirectMember(row, url: url, tags: StreamRanking.perFileTags(row), exact: true)
+        else { return false }
+        return Self.permitsPeerUpgradeURL(row, url: url, season: target.season, episode: target.episode)
+    }
+
     func matchesAudioFallback(_ row: CoreStream, watching current: CoreStream?, issued: Bool) -> Bool {
         guard confirmedLanguage != nil, !SourcePreferences.reading.preferredAudioOnly else { return false }
         if usesPerFileGroups {
@@ -1433,6 +1453,18 @@ extension WatchedRelease {
     // Additional numbering is useful only on the mounted release. The exact
     // filename must also be the actual URL leaf. Never relax the shared
     // provider inventory parser or retain one of these unconfirmed spellings.
+    // A season pack can omit the series name on every member. Only a live
+    // reply for the same edition with two literal, numbered files may do so.
+    private func bareMember(_ row: CoreStream, at url: URL, title: String) -> Bool {
+        guard let name = row.behaviorHints?.filename, name == url.lastPathComponent,
+              name.range(of: #"(?i)^s[0-9]{1,4}[ ._-]?ep?[0-9]{1,4}[ ._-]+(?:[0-9]{3,4}[pi]|4k)\b"#,
+                         options: .regularExpression) != nil,
+              Self.onlyMemberSummary(row.description, filename: name),
+              SourceTitleMatch.score(texts: [row.name], target: .init(title: title)) == nil
+        else { return false }
+        return exactEdition(row)
+    }
+
     private func witnessedNumbering(_ row: CoreStream, url: URL, watching current: CoreStream,
                                      season: Int, episode: Int, title: String) -> Bool {
         guard let name = row.behaviorHints?.filename, name == url.lastPathComponent,
@@ -1502,9 +1534,17 @@ extension WatchedRelease {
         let name = Self.memberLeaf(row)
         guard meetsPictureFloor(row, member: name ?? "", displayed: floor) else { return nil }
         var requiresLiveNumbering = false
+        var bare = false
         if name != nil {
             if Self.confirmsEpisode(row, season: target.season, episode: target.episode) {
-                guard series?.admits(row) ?? StreamRanking.witnessedSeries(row, watching: current, title: title) else { return nil }
+                if !(series?.admits(row) ?? StreamRanking.witnessedSeries(row, watching: current, title: title)) {
+                    guard !changedAudio, previous.host == url.host, previous.port == url.port,
+                          previous.scheme == "https", url.scheme == "https",
+                          let host = url.host, SourceIndexContract.isPublicPooledHost(host),
+                          bareMember(current, at: previous, title: title), bareMember(row, at: url, title: title)
+                    else { return nil }
+                    bare = true
+                }
             } else {
                 guard witnessedNumbering(row, url: url, watching: current, season: target.season,
                                          episode: target.episode, title: title) else { return nil }
@@ -1580,7 +1620,7 @@ extension WatchedRelease {
         }
         if publicHost && url.scheme?.lowercased() == "https" && Self.admitsDirectURL(url) {
             let bareOption = parts.queryItems?.contains { $0.value?.isEmpty != false } == true
-            return name == nil || bareOption || requiresLiveNumbering ? live : (otherAudio ? .otherDirect : .direct)
+            return name == nil || bareOption || requiresLiveNumbering || bare ? live : (otherAudio ? .otherDirect : .direct)
         }
         // Neither opaque handles nor links with an unbounded signature can
         // be retained, prefetched or issued without this request's live receipt.
