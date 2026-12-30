@@ -7334,6 +7334,11 @@ struct TVPlayerView: View {
         let panelBeforeClaim = panelOwner
         sourceResolutionTask?.cancel()
         sourceResolutionTask = nil
+        // A panel claim can resolve back to the playing file or be cancelled.
+        if pendingAdvance == nil {
+            committedEpisodeAudio = committedEpisodeAudio?.reissuingMount(
+                episode: episodeSwitchGeneration, source: sourceSwitchGeneration)
+        }
         sourceSwitchGeneration &+= 1
         panelHistory.claimSelection(from: panelBeforeClaim, to: panelOwner)
         let generation = sourceSwitchGeneration
@@ -7607,6 +7612,7 @@ struct TVPlayerView: View {
             suppressedResumeFloor = carryFloor
             lastSaved = max(lastSaved, carryFloor)
         }
+        committedEpisodeAudio = nil
         curURL = newURL
         curDebridRef = debridRef
         curSourceStream = ServerEditionPlayback.shared.launch(stream, meta: pendingAdvance?.meta ?? target ?? curMeta)

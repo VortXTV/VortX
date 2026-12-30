@@ -7382,6 +7382,10 @@ struct PlayerScreen: View {
             terminalRetiredAssetSanityOwner = nil
             resetRawPosition(owner: issuedToken)
             foregroundMountRevalidation.clear()
+            if pendingAdvance == nil, case .mounted = nativeSource {
+                committedEpisodeAudio = committedEpisodeAudio?.reissuingMount(
+                    episode: episodeSwitchGeneration, source: sourceSwitchGeneration)
+            }
             sourceSwitchGeneration &+= 1
             beginAssetSanityAttemptIfNeeded(
                 loadToken: issuedToken,

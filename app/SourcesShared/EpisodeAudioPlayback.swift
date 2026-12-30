@@ -38,7 +38,7 @@ import Foundation
     @MainActor struct AudioAdmission {
         fileprivate let owner: EpisodeSourceOwner
         fileprivate let episode: Int
-        fileprivate let source: Int
+        fileprivate var source: Int
         fileprivate let meta: PlaybackMeta
         fileprivate let profile: String
         fileprivate let installation: String
@@ -49,6 +49,16 @@ import Foundation
         fileprivate let otherMain: Bool
 
         var permitsOtherMain: Bool { otherMain && !SourcePreferences.reading.preferredAudioOnly }
+
+        // A retry retires callbacks from the previous load, even though the
+        // same file is still mounted. The next decoder rechecks the file,
+        // installation, current filters and provider before using this copy.
+        func reissuingMount(episode: Int, source: Int) -> Self? {
+            guard self.episode == episode, self.source == source, owner.isCurrent else { return nil }
+            var updated = self
+            updated.source &+= 1
+            return updated
+        }
 
         // Only the installed add-on's verified refresh may replace the URL.
         // A different source, episode or service must earn its own admission.

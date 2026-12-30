@@ -1640,6 +1640,16 @@ extension EpisodeAudioSelectionTests {
                     }
                     check(reopen(granted, next)?.permitsOtherMain == (language != nil),
                           "the exact committed episode reopens without retaining its source collection")
+                    let rebound = granted?.reissuingMount(episode: 3, source: 5)
+                    let twice = rebound?.reissuingMount(episode: 3, source: 6)
+                    check(reopen(rebound, next, source: 6)?.permitsOtherMain == (language != nil) &&
+                          reopen(twice, next, source: 7)?.permitsOtherMain == (language != nil),
+                          "same-file retries keep the approved main track on the new generation")
+                    check(granted?.reissuingMount(episode: 4, source: 5) == nil &&
+                          rebound?.reissuingMount(episode: 3, source: 5) == nil &&
+                          reopen(rebound, next) == nil && reopen(rebound, current, source: 6) == nil &&
+                          reopen(rebound, next, source: 6, url: current.playableURL) == nil,
+                          "reissuing cannot skip a generation, change files or authorize a different address")
                     check(reopen(nil, next) == nil && reopen(granted, next, episode: 4) == nil &&
                           reopen(granted, next, source: 6) == nil && reopen(granted, next, url: current.playableURL) == nil &&
                           reopen(granted, current, url: next.playableURL) == nil &&
@@ -1647,6 +1657,8 @@ extension EpisodeAudioSelectionTests {
                               type: meta.type, name: meta.name, poster: nil, season: 1, episode: 3)) == nil,
                           "admission cannot cross episode, file, address or selection generations")
                     SourcePreferences.$stub.withValue(languageOnly) {
+                        check(reopen(rebound, next, source: 6)?.permitsOtherMain != true,
+                              "retries honor a newly selected language-only filter")
                         check(reopen(granted, next)?.permitsOtherMain != true,
                               "enabling a language-only filter supersedes the stored permission")
                     }
@@ -1660,6 +1672,10 @@ extension EpisodeAudioSelectionTests {
                                          url: replacement.playableURL!, evidence: evidence)
                     }
                     let renewed = renew(next, rotated, panel)
+                    let refreshed = rebound?.renewed(from: next, at: next.playableURL!, to: rotated,
+                                                       url: rotated.playableURL!, evidence: panel)
+                    check(reopen(refreshed, rotated, source: 6)?.permitsOtherMain == (language != nil) &&
+                          reopen(refreshed, next, source: 6) == nil, "a verified refresh can follow a reload")
                     check(reopen(renewed, rotated)?.permitsOtherMain == (language != nil) &&
                           reopen(renewed, next) == nil && renew(next, rotated, nil) == nil &&
                           renew(current, rotated, panel) == nil && renew(next, current, panel) == nil,

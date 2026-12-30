@@ -574,6 +574,14 @@ final class EpisodeFixtureProtocol: URLProtocol, @unchecked Sendable {
                   && host.contains("incomingEpisodeChoice = recoveryChoice"),
                   "Up next and an admitted replacement carry watched audio to auto-selection")
         }
+        let reload = region(player, "private func loadIntoPlayer(", "sourceSwitchGeneration &+= 1")
+        let claim = region(tv, "private func resolveAndSwitchStream(", "sourceSwitchGeneration &+= 1")
+        let replacement = region(tv, "private func switchStream(to stream:", "curURL = newURL")
+        check(reload.contains("if pendingAdvance == nil, case .mounted = nativeSource") &&
+              reload.contains("committedEpisodeAudio?.reissuingMount(") &&
+              claim.contains("if pendingAdvance == nil") && claim.contains("committedEpisodeAudio?.reissuingMount(") &&
+              replacement.contains("committedEpisodeAudio = nil"),
+              "same-file reloads and TV re-selection retain committed audio until actual replacement")
         check(tv.contains("let nextHeaders = selected.ref == nil ? s.requestHeaders : nil"),
               "TV cold episode advance separates debrid and direct request headers")
         let tvHome = source("app/SourcesTV/HomeView.swift"), iosHome = source("app/SourcesiOS/iOSRootView.swift")
