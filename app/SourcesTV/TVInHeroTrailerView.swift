@@ -50,6 +50,7 @@ struct TVInHeroTrailerView: View {
     var allowSound = true
     var timing = TrailerTiming("auto")
     var isCurrent: @MainActor () -> Bool = { true }
+    var playbackFailed: @MainActor () -> Void = {}
     @Environment(\.homeTrailerFocus) private var trailerFocus
     @Environment(\.playerPreviewSound) private var previewSound
     @StateObject private var presentation = TrailerPresentation()
@@ -250,6 +251,7 @@ struct TVInHeroTrailerView: View {
                 guard isCurrent() else { failed = true; return }
                 engine.seek(to: event.seconds)
             case .stop:
+                if isCurrent() { playbackFailed() }
                 hidePreview(finished: true)
             }
         case MPVProperty.pause, MPVProperty.pausedForCache:
@@ -260,7 +262,11 @@ struct TVInHeroTrailerView: View {
                 trailerVideoProgress.interrupted(owner: owner)
                 hidePreview()
             }
-        case MPVProperty.endFileError, MPVProperty.endFileEof:
+        case MPVProperty.endFileError:
+            if isCurrent() { playbackFailed() }
+            DiagnosticsLog.log("trailer", "preview returned to artwork reason=engine_error")
+            hidePreview(finished: true)
+        case MPVProperty.endFileEof:
             hidePreview(finished: true)
         default:
             break

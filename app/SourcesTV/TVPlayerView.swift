@@ -9000,6 +9000,7 @@ struct TVPlayerView: View {
         guard isTrailer, !leftPlayback, !loadFailed,
               playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return }
         let playing = curURL ?? url
+        YouTubeDirectResolver.playbackFailed(video: playing, audio: playing == url ? audioSidecarURL : nil)
         let alternate = YouTubeDirectResolver.alternateRendition(for: playing)
         guard let retry = trailerRecovery.take(current: playing, alternate: alternate, position: position) else {
             DiagnosticsLog.log("trailer", "no further rendition, automatic recovery stopped")

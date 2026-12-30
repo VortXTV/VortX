@@ -2142,7 +2142,8 @@ struct iOSDetailView: View {
     @ViewBuilder private func heroTrailerClip(height: CGFloat) -> some View {
         if detailTrailerBlockReason == nil, let m = meta {
             TrailerAutoplayView(metaID: m.id, type: m.type, defaultURL: detailNativeTrailerURL,
-                                defaultYouTubeID: detailAmbientYouTubeID, height: height)
+                                defaultYouTubeID: detailAmbientYouTubeID, detailTitle: m.permitsRelease ? m.name : nil,
+                                height: height)
         } else if detailTrailerBlockReason == nil {
             TrailerAutoplayView(metaID: metaRequestID, type: effectiveType, height: height)
         }

@@ -4,6 +4,30 @@ import Foundation
 enum TMDBClient { static let preferredTrailerLanguages = ["en"] }
 
 extension YouTubeDirectResolver {
+    static func testCache() {
+        let store = ResolveCache()
+        let video = URL(string: "https://media.example/video")!
+        let voice = URL(string: "https://media.example/audio?expire=1900000200")!
+        let current = URL(string: "https://media.example/audio2?expires=1900000300000")!
+        let now = Date(timeIntervalSince1970: 1900000000)
+        let idle = Resolved(videoURL: video, audioURL: voice, height: 1080, isMuxed: false)
+        let fresh = Resolved(videoURL: video, audioURL: current, height: 1080, isMuxed: false)
+        store.set("idle", idle, now: now)
+        store.set("duplicate", idle, now: now)
+        store.set("new", fresh, now: now)
+        store.set("dub", Resolved(videoURL: video, audioURL: nil, height: 720, isMuxed: true), now: now)
+        precondition(store.get("idle", now: now)?.audioURL == voice)
+        store.remove(video: video, audio: voice)
+        precondition(store.get("idle", now: now) == nil && store.get("duplicate", now: now) == nil)
+        precondition(store.get("new", now: now)?.audioURL == current && store.get("dub", now: now) != nil)
+        store.set("idle", idle, now: now)
+        precondition(store.get("idle", now: now.addingTimeInterval(140)) == nil)
+        precondition(store.get("new", now: now.addingTimeInterval(210)) != nil)
+        precondition(store.get("new", now: now.addingTimeInterval(240)) == nil)
+        precondition(store.get("dub", now: now.addingTimeInterval(7200)) == nil)
+        print("Trailer failed pair eviction, refreshed tracks, sidecar deadlines and fallback TTL passed")
+    }
+
     static func testDelivery() throws {
         let master = "https://manifest.googlevideo.com/api/manifest/hls_variant/key/main.m3u8"
         let combined = "https://m.googlevideo.com/combined"
@@ -57,5 +81,8 @@ extension YouTubeDirectResolver {
 }
 
 @main enum TrailerRenditionTests {
-    static func main() throws { try YouTubeDirectResolver.testDelivery() }
+    static func main() throws {
+        try YouTubeDirectResolver.testDelivery()
+        YouTubeDirectResolver.testCache()
+    }
 }

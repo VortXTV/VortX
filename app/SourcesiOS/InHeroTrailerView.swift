@@ -48,6 +48,7 @@ struct InHeroTrailerView: View {
     var allowSound = true
     var timing = TrailerTiming("auto")
     var isCurrent: @MainActor () -> Bool = { true }
+    var playbackFailed: @MainActor () -> Void = {}
     @Environment(\.homeTrailerFocus) private var trailerFocus
     @Environment(\.playerPreviewSound) private var previewSound
     @StateObject private var presentation = TrailerPresentation()
@@ -278,6 +279,7 @@ struct InHeroTrailerView: View {
                 guard isCurrent() else { failed = true; return }
                 engine.seek(to: event.seconds)
             case .stop:
+                if isCurrent() { playbackFailed() }
                 DiagnosticsLog.log("trailer", "preview returned to artwork reason=video_stalled")
                 hidePreview(finished: true)
             }
@@ -296,6 +298,7 @@ struct InHeroTrailerView: View {
             // Retain the title first. Only a new moving frame can restore sound.
             if paused && soundRequested { mutePreview() }
         case MPVProperty.endFileError:
+            if isCurrent() { playbackFailed() }
             DiagnosticsLog.log("trailer", "preview returned to artwork reason=engine_error")
             hidePreview(finished: true)
         case MPVProperty.endFileEof:

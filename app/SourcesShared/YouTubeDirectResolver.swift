@@ -143,7 +143,7 @@ enum YouTubeDirectResolver {
         let v2 = isV2Enabled
         let cacheKey = "\(videoID)|\(maxHeight)|\(wantMuxedOnly ? 1 : 0)|\(prefLangs.joined(separator: "-"))"
             + (v2 ? "|v2" : "")
-        if let hit = await cache.get(cacheKey) {
+        if let hit = cache.get(cacheKey) {
             uaRegistry.record(hit)
             NSLog("[yt-direct] id=%@ client=%@ %@ h=%d", videoID, "cache", hit.isMuxed ? "muxed" : "adaptive", hit.height)
             return hit
@@ -160,7 +160,7 @@ enum YouTubeDirectResolver {
             if let resolved = delivery(from: streaming, maxHeight: maxHeight, wantMuxedOnly: wantMuxedOnly,
                                        preferredLanguages: prefLangs, userAgent: client.ua) {
                 uaRegistry.record(resolved)
-                await cache.set(cacheKey, resolved)
+                cache.set(cacheKey, resolved)
                 NSLog("[yt-direct] id=%@ client=%@ %@ h=%d",
                       videoID, client.name, resolved.isMuxed ? "muxed" : "adaptive", resolved.height)
                 // Verbose probe: the exact video host, whether an audio sidecar rides along, and the UA the
@@ -672,7 +672,7 @@ enum YouTubeDirectResolver {
     private static func finishV2(_ resolved: Resolved, cacheKey: String, videoID: String,
                                  clientName: String) async -> Resolved {
         uaRegistry.record(resolved)
-        await cache.set(cacheKey, resolved)
+        cache.set(cacheKey, resolved)
         let kind = resolved.isManifest ? "manifest" : (resolved.isMuxed ? "muxed" : "adaptive")
         NSLog("[yt-direct] id=%@ client=%@ %@ h=%d", videoID, clientName, kind, resolved.height)
         NSLog("[yt-probe] videoHost=%@ sidecar=%@ requiredUA=%@",
@@ -875,22 +875,47 @@ enum YouTubeDirectResolver {
     /// while letting hero + trailer button share one resolve.
     private static let cacheTTL: TimeInterval = 2 * 60 * 60
 
-    /// Tiny actor-guarded cache: key = videoID|maxHeight|muxedOnly -> Resolved. Expired entries are dropped
-    /// on read; the map stays small (a handful of trailers per browsing session).
-    private actor ResolveCache {
-        private var entries: [String: (value: Resolved, stored: Date)] = [:]
+    /// Evict only the pair that actually failed. A delayed callback from the old player
+    /// must not discard a newly issued track for the same title or another language.
+    static func playbackFailed(video: URL, audio: URL?) {
+        cache.remove(video: video, audio: audio)
+    }
 
-        func get(_ key: String) -> Resolved? {
-            guard let e = entries[key] else { return nil }
-            guard Date().timeIntervalSince(e.stored) < YouTubeDirectResolver.cacheTTL else {
-                entries[key] = nil
-                return nil
-            }
-            return e.value
+    /// The player can report a terminal failure and immediately reopen the title.
+    /// Keep that transition synchronous. No I/O happens under the lock.
+    private final class ResolveCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var entries: [String: (value: Resolved, expires: Date)] = [:]
+
+        func get(_ key: String, now: Date = Date()) -> Resolved? {
+            lock.lock(); defer { lock.unlock() }
+            guard let entry = entries[key] else { return nil }
+            guard entry.expires > now else { entries[key] = nil; return nil }
+            return entry.value
         }
 
-        func set(_ key: String, _ value: Resolved) {
-            entries[key] = (value, Date())
+        func set(_ key: String, _ value: Resolved, now: Date = Date()) {
+            var deadline = now.addingTimeInterval(YouTubeDirectResolver.cacheTTL)
+            for url in [value.videoURL, value.audioURL, value.alternate].compactMap({ $0 }) {
+                let fields = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+                for field in fields where ["expire", "expires", "exp"].contains(field.name.lowercased()) {
+                    guard let raw = field.value, let seconds = Int64(raw), seconds > 0 else { continue }
+                    let expiry = TimeInterval(seconds > 10_000_000_000 ? seconds / 1000 : seconds)
+                    deadline = min(deadline, Date(timeIntervalSince1970: expiry - 60))
+                }
+            }
+            lock.lock(); defer { lock.unlock() }
+            guard deadline > now else { entries[key] = nil; return }
+            if entries.count >= 128, entries[key] == nil,
+               let oldest = entries.min(by: { $0.value.expires < $1.value.expires }) {
+                entries[oldest.key] = nil
+            }
+            entries[key] = (value, deadline)
+        }
+
+        func remove(video: URL, audio: URL?) {
+            lock.lock(); defer { lock.unlock() }
+            entries = entries.filter { $0.value.value.videoURL != video || $0.value.value.audioURL != audio }
         }
     }
 

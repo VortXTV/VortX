@@ -2084,7 +2084,7 @@ struct DetailView: View {
     @ViewBuilder private func heroTrailerLayer(_ m: CoreMetaItem) -> some View {
         if let target = heroTrailerTarget(m) {
             TrailerAutoplayView(metaID: m.id, type: m.type, defaultURL: target.fallbackURL,
-                                defaultYouTubeID: target.youTubeID)
+                                defaultYouTubeID: target.youTubeID, detailTitle: m.permitsRelease ? m.name : nil)
                 .id(target.presentation)
         }
     }

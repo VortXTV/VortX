@@ -23,7 +23,7 @@ struct EpisodeDetailTrailer: View {
             let trailer = TrailerRequest.from(meta: parent)
             TrailerAutoplayView(metaID: parent.id, type: parent.type, defaultURL: trailer?.playableURL,
                                 defaultYouTubeID: trailer?.directURL == nil ? trailer?.youTubeID : nil,
-                                height: height)
+                                detailTitle: parent.name, height: height)
                 .id(video.id)
         }
     }

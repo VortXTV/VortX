@@ -26,6 +26,8 @@ struct TrailerAutoplayView: View {
     let type: String
     var defaultURL: URL?
     var defaultYouTubeID: String?
+    /// Only a verified, visible VOD detail can discover a missing clip by title identity.
+    var detailTitle: String?
     var height: CGFloat = 0
     /// Home validates the focused poster against its provider before any trailer selection.
     var fetchDefault: (@MainActor (TrailerAutoplay) async -> TrailerRequest?)?
@@ -71,7 +73,10 @@ struct TrailerAutoplayView: View {
               accountGeneration == account.credentialBoundaryGeneration,
               PosterTrailerSession.permitted(profiles) else { return nil }
         let selection = TrailerAutoplay(order: .init(rawValue: order) ?? .any, teasersOnly: teasersOnly, sound: sound)
-        guard selection.requiresSelection || defaultURL != nil || fetchDefault != nil else { return nil }
+        if !selection.requiresSelection, defaultURL == nil, fetchDefault == nil {
+            guard let detailTitle, !metaID.hasPrefix("kitsu:"),
+                  PosterTrailer(type: type, id: metaID, title: detailTitle) != nil else { return nil }
+        }
         let level = selection.audioVolume(playerVolume, visible: onScreen, muted: playerMuted).flatMap {
             PlayerSoundProfile(viewer: owner, core: .shared)?.previewVolume($0)
         }
@@ -161,18 +166,21 @@ struct TrailerAutoplayView: View {
         let height: CGFloat
         let fetchDefault: (@MainActor (TrailerAutoplay) async -> TrailerRequest?)?
         let stillFocused: @MainActor () -> Bool
-        @State private var source: (url: URL, audio: URL?)?
+        @State private var source: (url: URL, audio: URL?, issuedAudio: URL?)?
 
         var body: some View {
             ZStack {
                 Color.clear
                 if let source {
+                    let failed = { @MainActor in
+                        YouTubeDirectResolver.playbackFailed(video: source.url, audio: source.issuedAudio)
+                    }
                     #if os(tvOS)
                     TVInHeroTrailerView(url: source.url, audioSidecar: source.audio, volume: request.volume,
-                                        allowSound: receded, timing: request.timing, isCurrent: isCurrent)
+                                        allowSound: receded, timing: request.timing, isCurrent: isCurrent, playbackFailed: failed)
                     #else
                     InHeroTrailerView(url: source.url, height: height, audioSidecar: source.audio, volume: request.volume,
-                                      allowSound: receded, timing: request.timing, isCurrent: isCurrent)
+                                      allowSound: receded, timing: request.timing, isCurrent: isCurrent, playbackFailed: failed)
                     #endif
                 }
             }
@@ -198,7 +206,7 @@ struct TrailerAutoplayView: View {
                 let trailer = await fetchDefault(request.selection)
                 fallback = trailer?.playableURL
                 yt = trailer?.directURL == nil ? trailer?.youTubeID : nil
-            } else if request.selection.requiresSelection {
+            } else if request.selection.requiresSelection || fallback == nil {
                 let videos = await TMDBClient.titleVideos(metaID: request.metaID, type: request.type, limit: .max)
                 guard !Task.isCancelled, isCurrent(), !FullscreenPlaybackGate.shared.playerActive,
                       let selected = request.selection.selectedID(from: videos) else {
@@ -220,7 +228,7 @@ struct TrailerAutoplayView: View {
             guard isCurrent() else { return }
             guard !Task.isCancelled, !FullscreenPlaybackGate.shared.playerActive else { return }
             VXProbe.log("trailer", "ambient source resolved sidecar=\(resolved?.audioURL != nil)")
-            source = (resolved?.videoURL ?? fallback, request.volume == nil ? nil : resolved?.audioURL)
+            source = (resolved?.videoURL ?? fallback, request.volume == nil ? nil : resolved?.audioURL, resolved?.audioURL)
         }
     }
 }
