@@ -954,13 +954,15 @@ extension EpisodeAudioSelectionTests {
             }
             for manual in [true, false] {
                 for detail in ["Japanese", "Audio: Japanese", "🇯🇵", "🔊 Japanese", "Dual Audio", "MULTi",
-                               "👤 47", "⚙️ Tracker", "🔍 Nyaa.si", "📺 2160p", "HEVC 10bit", "3.1 GB", "HDR", "Nyaa.si"] {
+                               "👤 47", "⚙️ Tracker", "🔍 Nyaa.si", "📺 2160p", "HEVC 10bit", "3.1 GB", "HDR", "Nyaa.si",
+                               "👥 12", "Nyaa", "HEVC | AAC", "HEVC | EAC3 5.1"] {
                     check(opensNumbered(name + "\n" + stats + "\n" + detail, manual: manual) &&
                           opensNumbered(detail, manual: manual),
                           "a numbered episode tolerates a separate metadata line \(detail)")
                 }
                 for detail in ["OVA", "Movie", "Special", "Example - 03", "S01E03", "Another Show",
-                               "⚙️ OVA", "👤 2 - 03", "Other.Show.mkv", "Movie.mkv", "Japanese (E03)", "💾 3 GB\n03"] {
+                               "⚙️ OVA", "👤 2 - 03", "👥 2 - 03", "Nyaa - 03", "HEVC | Movie",
+                               "Other.Show.mkv", "Movie.mkv", "Japanese (E03)", "💾 3 GB\n03"] {
                     check(!opensNumbered(name + "\n" + stats + "\n" + detail, manual: manual),
                           "a conflicting edition or number cannot hide in the metadata \(detail)")
                 }

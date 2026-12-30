@@ -1588,9 +1588,9 @@ extension WatchedRelease {
             let tracks = "Audio: " + audio
             if StreamRanking.declaredAudioTracks(in: tracks[...]) != nil ||
                 StreamRanking.matches(audio, #"(?i)^(?:multi(?: audio)?|dual audio|(?:[\x{1F1E6}-\x{1F1FF}]{2}[\h/,|]*){1,12})$"#) { return true }
-            if StreamRanking.matches(value, #"(?i)^(?:👤\h*[0-9]{1,8}|[0-9]{1,6}(?:[.,][0-9]{1,3})?\h*[kmgt]i?b)$"#) { return true }
-            if StreamRanking.matches(value, #"(?i)^(?:📺\h*)?(?:2160p|1080p|720p|480p|4k|hevc|av1|[hx]\.?26[45]|web[ .-]?dl|hdr(?:10\+?)?|10bit|8bit)(?:\h+10bit)?$"#) { return true }
-            return StreamRanking.matches(value, #"(?i)^(?:(?:⚙|🔍)\h*[\p{L}]{2,32}(?:\.(?:si|org|net|com|io|to))?|nyaa\.si)$"#)
+            if StreamRanking.matches(value, #"(?i)^(?:[👤👥]\h*[0-9]{1,8}|[0-9]{1,6}(?:[.,][0-9]{1,3})?\h*[kmgt]i?b)$"#) { return true }
+            if StreamRanking.matches(value, #"(?i)^(?:📺\h*)?(?:2160p|1080p|720p|480p|4k|hevc|av1|[hx]\.?26[45]|web[ .-]?dl|hdr(?:10\+?)?|10bit|8bit)(?:\h+10bit)?(?:\h*\|\h*(?:aac|ac-?3|e-?ac-?3|ddp|flac|opus|dts(?:-?hd)?|truehd)(?:\h*[257]\.1)?)?$"#) { return true }
+            return StreamRanking.matches(value, #"(?i)^(?:(?:⚙|🔍)\h*[\p{L}]{2,32}(?:\.(?:si|org|net|com|io|to))?|nyaa(?:\.si)?)$"#)
                 && !StreamRanking.matches(value, #"(?i)\b(?:ova|oad|specials?|movies?|extras?|recap|trailer|sample)\b"#)
         }
     }
