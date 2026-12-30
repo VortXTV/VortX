@@ -623,7 +623,8 @@ internal class WatchedRelease private constructor(
             if (member.pictureTreatment()?.let { it != watchedTreatment } == true)
                 return@filter false
             val label = episodeTitle(member)
-            if (label in supplemental && label != SourceTitleMatch.normalized(next.title)) extras.add(row)
+            if (label in supplemental && label != SourceTitleMatch.normalized(next.title) ||
+                behindScenes.containsMatchIn(member.episodeTags(next.title))) extras.add(row)
             // Prefer an identical release suffix when neither team's tag is readable.
             // This only orders otherwise eligible deliveries and cannot establish a match.
             if (watchedEnding != null && !changedFile && edition.team == null && file.team == null &&
@@ -1462,6 +1463,7 @@ internal class WatchedRelease private constructor(
         private fun StreamSource.featureName() = filename?.takeIf { (videoSize ?: 0L) > SHORT_VIDEO_BYTES }
 
         private val supplemental = setOf("behind the scenes", "promo", "recap")
+        private val behindScenes = Regex("""(?i)(?<![a-z0-9])behind[ ._-]+the[ ._-]+scenes(?![a-z0-9])""")
         private val seasonHeading = Regex("""(?i)(?:^|[ ._-])s(?:eason[ ._-]+)?([0-9]{1,4})(?![a-z0-9])""")
         private val ordinalSeason = Regex("""(?i)(?:^|[ ._-])([0-9]{1,4})(?:st|nd|rd|th)[ ._-]+season(?![a-z0-9])""")
 

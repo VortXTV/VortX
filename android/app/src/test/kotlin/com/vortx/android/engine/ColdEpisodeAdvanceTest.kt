@@ -2677,6 +2677,40 @@ class ColdEpisodeAdvanceTest {
         assertTrue(problems.toString(), problems.isEmpty())
     }
 
+    @Test fun aNumberedBehindTheScenesClipCannotDisplaceTheEpisode() {
+        val problems = mutableSetOf<String>()
+        for (namespace in listOf("watched", "provider|")) {
+            fun row(n: Int, key: String, type: String) = direct(n, type).let { file ->
+                file.copy(id = key, nativePlaybackToken = key,
+                    bingeGroup = if (namespace == "watched") namespace else namespace + key.repeat(40))
+            }
+            val origin = row(1, "a", "2160p.WEB-DL")
+            val episode = row(2, "b", "2160p.WEB-DL")
+            val proof = requireNotNull(WatchedRelease.capture(origin, video.copy(url = origin.url!!), 2160, "en", 2L))
+            for (pick in listOf(null, ManualEpisodeTarget(next) { true })) {
+                for (word in listOf("Behind.the.Scenes.2160p.WEB-DL", "2160p.WEB-DL.Behind.the.Scenes",
+                    "(Behind.the.Scenes).2160p.WEB-DL", "[Behind.the.Scenes].2160p.WEB-DL",
+                    "Bonus.Behind.the.Scenes.2160p.WEB-DL", "Behind.the.Scenes.English.2160p.WEB-DL")) {
+                    val extra = row(2, "c", word).copy(videoSize = 85_000_000L)
+                    val groups = listOf(group(extra, episode))
+                    val chosen = proof.freshEpisode(groups, groups, detail, next, prefs, false, releases, pick,
+                        EpisodePlaybackAccess()) { false }.flatMap { it.streams }.firstOrNull()
+                    if (chosen != episode) problems += "$namespace $word"
+                    if (word == "Behind.the.Scenes.2160p.WEB-DL") {
+                        val named = next.copy(title = "Behind the Scenes")
+                        val actual = detail.copy(videos = listOf(first, named))
+                        val only = listOf(group(extra))
+                        val explicit = pick?.let { ManualEpisodeTarget(named) { true } }
+                        val kept = proof.freshEpisode(only, only, actual, named, prefs, false, releases, explicit,
+                            EpisodePlaybackAccess()) { false }.flatMap { it.streams }
+                        if (kept != listOf(extra)) problems += "$namespace real title"
+                    }
+                }
+            }
+        }
+        assertTrue(problems.toString(), problems.isEmpty())
+    }
+
     @Test fun aKnownDifferentLanguageComesAfterAllViableCopiesOnlyAtActualHandoff() {
         val missed = mutableSetOf<String>()
         val main = PlaybackAudioIntent("en", PlaybackAudioIntent.Role.MAIN)
