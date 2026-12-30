@@ -52,6 +52,13 @@ enum AppleCWStartTests {
         precondition(!AppleCWCard.permitsPlaybackURL(URL(string: "https://example.invalid/file?e=1234")!, now: now))
         precondition(AppleCWCard.permitsPlaybackURL(URL(string: "https://example.invalid/file?e=12345")!, now: now))
         precondition(!AppleCWCard.permitsPlaybackURL(URL(string: "https://example.invalid/file?exp=broken")!, now: now))
+        for prefix in ["X-Amz-", "X-Goog-"] {
+            let signed = "https://example.invalid/file?" + prefix + "Date=19700101T000000Z&" + prefix + "Expires="
+            precondition(AppleCWCard.permitsPlaybackURL(URL(string: signed + "12345")!, now: now))
+            precondition(!AppleCWCard.permitsPlaybackURL(URL(string: signed + "1234")!, now: now))
+            precondition(!AppleCWCard.permitsPlaybackURL(URL(string: "https://example.invalid/file?" + prefix + "Expires=100")!))
+        }
+        precondition(!AppleCWCard.permitsPlaybackURL(URL(string: "https://example.invalid/file#private")!))
         for suffix in ["s=1&e=2", "s=1&e=2&expires=12345", "e=2&season=1&exp=12345"] {
             precondition(AppleCWCard.permitsPlaybackURL(URL(string: "https://example.invalid/file?" + suffix)!, now: now),
                          "episode coordinates are not timestamps")

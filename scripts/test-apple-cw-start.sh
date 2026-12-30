@@ -30,12 +30,28 @@ tv = Path("app/SourcesTV/HomeView.swift").read_text()
 other = Path("app/SourcesiOS/iOSRootView.swift").read_text()
 page = Path("app/SourcesShared/ContinueWatchingSourcePage.swift").read_text()
 resolver = Path("app/SourcesShared/AppleCWSourceResolver.swift").read_text()
+progress = Path("app/SourcesShared/AppleCWProgress.swift").read_text()
 prepared = tv.split("private func startPreparedUpNext(", 1)[1].split("private func currentProfileLock", 1)[0]
 assert "resolveResume(item)" in prepared and "openDetails(item)" not in prepared
 assert tv.count("afterAutomaticLookup: true") == 1 and other.count("afterAutomaticLookup: true") == 2
 assert page.index("accept(core.metaDetails)") < page.index("request.afterAutomaticLookup") < page.index("core.loadMeta(")
 assert "attempt == 0" in page and ".onReceive(core.metaDetailsPublisher)" in page
-assert resolver.index("saved?.immediateResume(") < resolver.index("cache.refreshForContinueWatching(")
+general = resolver.split("static func resolve(_ card:", 1)[1]
+assert general.index("resolveInstalled(") < general.index("list.bind(")
+assert general.index("async let earlyReply = refresh(early)") < general.index("await core.awaitCWPublication(")
+assert "target.seconds != nil" in general and "early.provider == lookup.provider" in general
+assert "selectionUpdates.observe(timeout: ContinuousClock.now.duration(to: deadline))" in general
+assert "continueWatchingRequestID == nil" in tv.split("HomeHeroTrailerLayer(model: heroTrailer,", 1)[1].split(".trailerAutoplayCovered", 1)[0]
+assert "continueWatchingRequestID != nil || player != nil" in other
+assert "continueWatchingRequestID != nil || downloadPlayer != nil" in other
+assert general.index("saved?.immediateResume(") < general.index("cache.refreshForContinueWatching(")
 assert "list.admittedEarlyWatchOrigin(" in resolver and "list.playbackReceiptIsCurrent(" in resolver
+assert 'Button("Choose Sources")' in progress and "fallback.isCurrent" in progress and "choose(fallback)" in progress
+for host, count in [(tv, 1), (other, 2)]:
+    assert host.count("unavailableSource = fallback") == count
+    assert host.count("unavailable: $unavailableSource, choose: { fallback in") == count
+    for failure in host.split("afterAutomaticLookup: true")[1:]:
+        branch = failure.split("unavailableSource = fallback", 1)[0]
+        assert "path.append(fallback)" not in branch and "manualSource = fallback" not in branch
 print("PASS stale prepared pick, immediate match, one automatic lookup with manual retry on both Apple hosts")
 ROUTING

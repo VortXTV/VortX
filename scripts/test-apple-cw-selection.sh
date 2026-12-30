@@ -24,9 +24,9 @@ src=app/SourcesShared
     echo 'enum DebridResolve {'
     sed -n '/^    private static func fileComponents(/,/^    }$/p; /^    static func episodeMatches(/,/^    }$/p' "$src/DebridResolver.swift"
     echo '}'
-    echo 'enum WatchedRelease {'
-    sed -n '/^    static func isSuccessor(/,/^    }$/p; /^    static func matchesEpisode(/,/^    }$/p' "$src/EpisodePreparationSelection.swift"
-    echo '}'
+    sed '/^\/\/ MARK: - Episode source owner/,$d' "$src/EpisodePreparationSelection.swift"
+    sed -n '/^struct StreamSource: /p' "$src/Addon.swift"
+    sed -n '/^struct EpisodeSourceProvider: /,/^}$/p' "$src/EpisodeSourceCollection.swift"
     echo 'enum WatchPartySourceMatch {'
     sed -n '/^    static func releaseName(/,/^    }$/p' "$src/WatchPartyWire.swift"
     echo '}'
@@ -39,6 +39,7 @@ src=app/SourcesShared
     sed -n '/^    struct Entry: Codable, Equatable {/,/^    }$/p' "$src/LastStreamStore.swift"
     echo '}'
     sed -n '/^extension CWPlayedRelease {/,/^}$/p; /^extension LastStreamStore.Entry {/,/^}$/p' "$src/AppleCWSourceResolver.swift"
+    sed -n '/^struct CWInstalledSource: /,/^}$/p' "$src/AppleCWSourceResolver.swift"
     sed -n '/^struct AppleDirectSourceRefresh:/,/^}$/p' "$src/AppleDirectSourceRefresh.swift"
 } > "$out/Selection.swift"
 nice -n 15 swiftc -swift-version 6 -strict-concurrency=complete -warnings-as-errors -parse-as-library \
@@ -46,6 +47,7 @@ nice -n 15 swiftc -swift-version 6 -strict-concurrency=complete -warnings-as-err
     "$src"/{AppleCWStart,DetailMetaRecoveryPolicy,CatalogRowResolution,SubtitleReleaseFingerprint}.swift \
     "$src"/{UsenetStreamValidation,DiagnosticPlaybackIntegrityPolicy,ProfileAddonPreferences,InstalledDebridAccess}.swift \
     "$src"/{SourceSettlementPolicy,RankingMemo,StreamRanking,UsenetReleaseMemory,SourceTitleMatch}.swift \
+    "$src"/{NextEpisodePreparationWork,PreparedEpisodeRetentionPolicy,PreparedEpisodePickStore}.swift \
     app/Sources/Player/AudioLanguagePolicy.swift "$src/CoreModels.swift" "$out/Selection.swift" \
     app/Tests/AppleCWSelectionTests.swift -o "$out/check"
 "$out/check"

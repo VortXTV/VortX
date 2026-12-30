@@ -24,5 +24,17 @@ import Foundation
             sourceBase: nil, residentMetaRequest: old, residentSourceBase: nil)!
         precondition(legacy.sourceBase == "https://old.example")
         print("PASS legacy matching resident request retained, foreign request rejected")
+        func movie(_ video: String, mediaType: String = "movie", native: Bool = true) -> (metaRequest: [String: Any], sourceBase: String)? {
+            EpisodeEngineBindingRequest.build(libraryID: "other-title", native: native,
+                sourceBase: "https://picked.example/config", residentMetaRequest: old, residentSourceBase: nil,
+                mediaType: mediaType, videoID: video)
+        }
+        let isolated = movie("other-title")!
+        let path = isolated.metaRequest["path"] as! [String: Any]
+        precondition(path["type"] as? String == "movie" && path["id"] as? String == "other-title")
+        precondition(isolated.sourceBase == "https://picked.example/config")
+        precondition(movie("foreign") == nil && movie("other-title:1:1") == nil && movie("other-title", mediaType: "live") == nil)
+        precondition(movie("other-title", native: false) == nil)
+        print("PASS isolated movie binding never borrows a resident series, even with the same catalogue id")
     }
 }

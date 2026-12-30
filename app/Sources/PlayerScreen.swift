@@ -11283,7 +11283,7 @@ struct PlayerScreen: View {
     /// page. This request-owned refresh is fenced to the current physical load and accepts only a settled,
     /// exact title/episode response before it replaces a partial navigation seed.
     private func hydrateDirectResumeMetadataForPlayerUI() {
-        guard startedFromResume, let current = curMeta else { return }
+        guard startedFromResume || startedPreparedUpNext, let current = curMeta else { return }
         if isEpisodePlaybackContext {
             let owner = EpisodeSourceOwner(core: core, account: account)
             hydrateEpisodeSources(current, owner: owner)
@@ -11299,7 +11299,7 @@ struct PlayerScreen: View {
 
     private func hydrateDirectResumeSeriesInventory(force: Bool = false) {
         guard downloadedPlayback == nil else { return }
-        guard (startedFromResume || force), isEpisodePlaybackContext, let launchMeta = curMeta else { return }
+        guard (startedFromResume || startedPreparedUpNext || force), isEpisodePlaybackContext, let launchMeta = curMeta else { return }
         cancelDirectResumeInventoryRefresh()
         directResumeInventoryRefreshTask = Task { @MainActor in
             for _ in 0..<40 {
@@ -18563,14 +18563,21 @@ struct PlayerScreen: View {
         let choice = SeriesSourceSticky.snapshot(for: target.libraryId)
         let deadline = ProcessInfo.processInfo.systemUptime + SourceSettlementPolicy.maximumWait
         let resume: WatchedRelease.Panel?
-        if startedFromResume, downloadedPlayback == nil, pendingAdvance == nil,
+        if startedFromResume || startedPreparedUpNext, downloadedPlayback == nil, pendingAdvance == nil,
            curMeta?.libraryId == target.libraryId, curMeta?.videoId == target.videoId,
            curSourceStream == initialSourceStream, isolatedEpisodeSources[target.videoId] == nil,
            owner.isCurrent, playbackMutationTarget.stillOwnsCurrentContext(core: core) {
+            let scoped = core.streamGroups(forStreamId: target.videoId)
             resume = WatchedRelease.resumeEvidence(
-                titleID: target.libraryId, videoID: target.videoId, scopedGroups: core.streamGroups(forStreamId: target.videoId),
+                titleID: target.libraryId, videoID: target.videoId, scopedGroups: scoped,
                 stream: curSourceStream, url: curURL, resolvedHash: curDebridRef?.infoHash ?? currentTorrentHash,
-                profile: ProfileStore.shared.activeID?.uuidString, installation: mountedInstallation, installed: owner.installed)
+                profile: ProfileStore.shared.activeID?.uuidString, installation: mountedInstallation, installed: owner.installed,
+                suppliedBy: initialSourceAddon, season: target.season, episode: target.episode)
+            if scoped.isEmpty, let resume {
+                // First frame can precede the panel. Keep evidence separate from selectable rows.
+                isolatedEpisodeSources = [target.videoId: resume]
+                isolatedEpisodeSourceOwner = owner
+            }
         } else {
             resume = nil
         }

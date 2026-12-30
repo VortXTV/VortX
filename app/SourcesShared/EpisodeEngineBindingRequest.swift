@@ -4,9 +4,16 @@ import Foundation
 /// identity only and does not fetch this meta URL; legacy dispatch still needs its matching request.
 enum EpisodeEngineBindingRequest {
     static func build(libraryID: String?, native: Bool, sourceBase: String?,
-                      residentMetaRequest: [String: Any]?, residentSourceBase: String?)
+                      residentMetaRequest: [String: Any]?, residentSourceBase: String?,
+                      mediaType: String = "series", videoID: String? = nil)
         -> (metaRequest: [String: Any], sourceBase: String)? {
         let title = libraryID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if mediaType == "movie" {
+            guard native, let title, !title.isEmpty, let videoID, title.utf8.elementsEqual(videoID.utf8),
+                  let sourceBase, !sourceBase.isEmpty else { return nil }
+            return (["base": sourceBase, "path": ["resource": "meta", "type": "movie", "id": title, "extra": []]], sourceBase)
+        }
+        guard mediaType == "series" else { return nil }
         let path = residentMetaRequest?["path"] as? [String: Any]
         let residentMatches = path?["resource"] as? String == "meta"
             && path?["type"] as? String == "series"

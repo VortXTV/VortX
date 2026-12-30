@@ -261,12 +261,23 @@ struct WatchedRelease: Sendable {
 
     static func resumeEvidence(titleID: String, videoID: String, scopedGroups: [CoreStreamSourceGroup],
                                stream: CoreStream?, url: URL?, resolvedHash: String?, profile: String?,
-                               installation: String?, installed: [(base: String, name: String)]) -> Panel? {
-        guard !titleID.isEmpty, !videoID.isEmpty, let stream, let profile,
-              let origin = mountedOrigin(stream: stream, url: url, resolvedHash: resolvedHash, groups: scopedGroups,
+                               installation: String?, installed: [(base: String, name: String)],
+                               suppliedBy addon: String? = nil, season: Int? = nil, episode: Int? = nil) -> Panel? {
+        guard !titleID.isEmpty, !videoID.isEmpty, let stream, let profile else { return nil }
+        // A targeted CW lookup has no resident list. Only its original, exact mounted row
+        // can provide evidence while the player independently fetches the other sources.
+        var groups = scopedGroups
+        if groups.isEmpty, let addon, !addon.isEmpty, let installation {
+            let mounts = installed.filter { PlaybackInstallation.token(for: $0.base, profile: profile) == installation }
+            guard mounts.count == 1, let mount = mounts.first, mount.name == addon,
+                  titleID != videoID, !stream.indicatesLive, !stream.isYouTubeTrailer, stream.archive == nil,
+                  matchesEpisode(stream, season: season, episode: episode) else { return nil }
+            groups = [CoreStreamSourceGroup(id: mount.base, addon: addon, streams: [stream])]
+        }
+        guard let origin = mountedOrigin(stream: stream, url: url, resolvedHash: resolvedHash, groups: groups,
                                          profile: profile, selectedInstallation: installation) else { return nil }
         let matches = installed.filter { PlaybackInstallation.token(for: $0.base, profile: profile) == origin.installation }
-        guard matches.count == 1, let group = scopedGroups.first(where: {
+        guard matches.count == 1, let group = groups.first(where: {
             PlaybackInstallation.token(for: $0.id, profile: profile) == origin.installation && $0.streams.contains(stream)
         }) else { return nil }
         let accepted = CoreStreamSourceGroup(id: group.id, addon: group.addon, streams: [stream])
@@ -370,7 +381,7 @@ struct WatchedRelease: Sendable {
         installedInstant && ["torrentio", "torrentio rd"].contains(addon.lowercased()) && Self.perFileGroup(release)
     }
 
-    private static func memberName(_ row: CoreStream) -> String {
+    static func memberName(_ row: CoreStream) -> String {
         row.behaviorHints?.filename ?? row.description?.split(whereSeparator: \.isNewline).first.map(String.init)
             ?? row.playableURL?.lastPathComponent ?? ""
     }
@@ -380,27 +391,37 @@ struct WatchedRelease: Sendable {
     /// edition, but cannot by itself override a conflicting member or label.
     fileprivate func directClaims(_ input: [CoreStreamSourceGroup], title: String, target: DebridEpisode, watching: CoreStream,
                                   excluding: Set<URL>, recovering: Bool) -> (CoreStream) -> Bool {
-        let selected = input.filter { PlaybackInstallation.token(for: $0.id, profile: profile) == installation }
-        guard sameAddonName, selected.allSatisfy({ $0.addon.caseInsensitiveCompare(addon) == .orderedSame }),
-              watching.behaviorHints?.bingeGroup == release,
+        guard watching.behaviorHints?.bingeGroup == release,
               StreamRanking.perFileSeries(watching, title: title, required: recovering),
               StreamRanking.permitsPerFileAudio(watching, language: language, advertised: true),
               let service = StreamRanking.perFileService(watching, addon: addon) else { return { _ in false } }
         let blocked = Set(excluding.map(Self.mediaPath))
+        let watchedTeam = StreamRanking.perFileTeam(Self.memberName(watching).lowercased())
+        let linkTeam = StreamRanking.perFileTeam(watching.playableURL?.lastPathComponent.lowercased() ?? "")
+        return directClaims(input, title: title, target: target, recovering: recovering) { row in
+            guard let url = row.playableURL, !blocked.contains(Self.mediaPath(url)),
+                  service.admits(StreamRanking.perFileService(row, addon: addon), recovering: recovering) else { return false }
+            let teams = [watchedTeam, linkTeam, StreamRanking.perFileTeam(Self.memberName(row).lowercased()),
+                         StreamRanking.perFileTeam(url.lastPathComponent.lowercased())]
+            return Set(teams.compactMap { $0 }).count <= 1
+        }
+    }
+
+    private func directClaims(_ input: [CoreStreamSourceGroup], title: String, target: DebridEpisode,
+                              recovering: Bool, sameSource: @escaping (CoreStream) -> Bool) -> (CoreStream) -> Bool {
+        let selected = input.filter { PlaybackInstallation.token(for: $0.id, profile: profile) == installation }
+        guard sameAddonName, selected.allSatisfy({ $0.addon.caseInsensitiveCompare(addon) == .orderedSame })
+        else { return { _ in false } }
         var paths: [String: Int] = [:]
         for group in selected {
             for row in group.streams {
                 if let url = row.url.flatMap(URL.init(string:)) { paths[Self.mediaPath(url), default: 0] += 1 }
             }
         }
-        let watchedTeam = StreamRanking.perFileTeam(Self.memberName(watching).lowercased())
-        let watchedLink = watching.playableURL?.lastPathComponent.lowercased() ?? ""
-        let linkTeam = StreamRanking.perFileTeam(watchedLink)
         return { row in
-            guard let url = row.playableURL, paths[Self.mediaPath(url)] == 1, !blocked.contains(Self.mediaPath(url)),
+            guard let url = row.playableURL, paths[Self.mediaPath(url)] == 1, sameSource(row),
                   Self.admitsDirectURL(url, signedQueryOnly: true),
                   !StreamRanking.deniesInstant(row, StreamRanking.signature(row)),
-                  service.admits(StreamRanking.perFileService(row, addon: addon), recovering: recovering),
                   StreamRanking.perFileSeries(row, title: title, required: recovering),
                   StreamRanking.permitsPerFileAudio(row, language: language, advertised: true) else { return false }
             let leaf = url.lastPathComponent.lowercased()
@@ -410,9 +431,7 @@ struct WatchedRelease: Sendable {
                 guard DebridResolve.episodeMatches(file, episode: target),
                       StreamRanking.junkClass(StreamRanking.perFileTags(leaf)) == nil else { return false }
             }
-            let teams = [watchedTeam, linkTeam, StreamRanking.perFileTeam(name), StreamRanking.perFileTeam(leaf)]
-            guard Set(teams.compactMap { $0 }).count <= 1,
-                  admits(file: StreamRanking.episodeFile(row, basename: leaf)),
+            guard admits(file: StreamRanking.episodeFile(row, basename: leaf)),
                   (StreamRanking.minimumEpisodeHeight(leaf) ?? floor) >= floor else { return false }
             if let linked = StreamRanking.sourceGrade(StreamRanking.perFileTags(leaf)),
                let stated = StreamRanking.sourceGrade(StreamRanking.perFileTags(name)),
@@ -429,13 +448,29 @@ struct WatchedRelease: Sendable {
         let target = DebridEpisode(season: season, episode: episode)
         let consistent = directClaims(input, title: title, target: target, watching: watching, excluding: excluding, recovering: true)
         let team = StreamRanking.perFileTeam(Self.memberName(watching).lowercased())
+        return directNextGroups(input, target: target, team: team,
+            watchingHash: watching.behaviorHints?.videoHash, consistent: consistent)
+    }
+
+    /// Reuse the same admission rules across a relaunch. The caller supplies only
+    /// comparison against the previously verified file, never a reconstructed stream.
+    func directNextGroups(_ input: [CoreStreamSourceGroup], title: String, season: Int, episode: Int,
+                          sameSource: @escaping (CoreStream) -> Bool) -> [CoreStreamSourceGroup] {
+        guard usesPerFileGroups else { return [] }
+        let target = DebridEpisode(season: season, episode: episode)
+        let consistent = directClaims(input, title: title, target: target, recovering: true, sameSource: sameSource)
+        return directNextGroups(input, target: target, team: nil, watchingHash: nil, consistent: consistent)
+    }
+
+    private func directNextGroups(_ input: [CoreStreamSourceGroup], target: DebridEpisode, team: String?,
+                                  watchingHash: String?, consistent: (CoreStream) -> Bool) -> [CoreStreamSourceGroup] {
         return filteredGroups(input, advancing: true, report: nil) { row in
             guard [row.name, row.description, row.behaviorHints?.filename, row.url].allSatisfy({
                 ($0?.utf8.count ?? 0) <= 4096
             }) else { return .file }
             if let reason = rejection(row, cachedHashes: [], directOnly: true, perFile: true) { return reason }
             if let hash = row.behaviorHints?.videoHash, !hash.isEmpty,
-               hash.lowercased() == watching.behaviorHints?.videoHash?.lowercased() { return .duplicate }
+               hash.lowercased() == watchingHash?.lowercased() { return .duplicate }
             let text = StreamRanking.perFileTags(row)
             guard let url = EpisodePreparationSelection(row)?.url, url.scheme?.lowercased() == "https",
                   url.port == nil || url.port == 443, consistent(row),
@@ -447,7 +482,7 @@ struct WatchedRelease: Sendable {
                   !row.blocksOfflineCopy, row.behaviorHints?.proxyHeaders == nil,
                   StreamRanking.sourceType(row, text) != .usenet,
                   StreamRanking.junkClass(text) == nil else { return .link }
-            guard Self.matchesEpisode(row, season: season, episode: episode) else { return .episode }
+            guard Self.matchesEpisode(row, season: target.season, episode: target.episode) else { return .episode }
             // Older replies include the complete filename as the first title line.
             // A bare title, directory or unnumbered member cannot establish identity.
             let name = Self.memberName(row)

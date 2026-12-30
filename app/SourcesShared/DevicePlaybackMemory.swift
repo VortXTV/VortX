@@ -174,6 +174,7 @@ enum DevicePlaybackMemory {
         // the whole value back through it, so the view must go with the saved value or the next read would still
         // answer from it and the next write would restore what was purged.
         LastStreamStore.invalidateCache()
+        PreparedEpisodePickStore.invalidateCache(where: isOwned)
         SeriesSubtitleMemory.invalidateCache()
         // The Live TV store publishes the active profile's lists to the Live screens and saves a whole list on each
         // change, so it reads them again: the next account's owner profile sees, and extends, only its own.

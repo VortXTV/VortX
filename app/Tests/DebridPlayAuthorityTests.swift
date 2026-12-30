@@ -429,7 +429,7 @@ struct FixtureLease: Sendable {
 }
 enum LastStreamStore {
     struct Entry {
-        let url = "https://fixture.invalid/saved.mkv"
+        var url = "https://fixture.invalid/saved.mkv"
         let type = "series"
         let videoId = "show:1:2"
         let debridService: String? = "torBox"
@@ -1325,6 +1325,13 @@ enum DebridPlayAuthorityTests {
         check(instant.refreshed && instant.torrentId == 31 && instant.fileId == 4 &&
               instantStats.reads == 0 && instantStats.links == 0,
             "fresh stored resume keeps exact IDs without a provider lookup")
+        await transport.reset(.owned)
+        let expired = await CWResume.resolvedURL(for: .init(url: "https://fixture.invalid/saved.mkv?expires=1",
+            debridTorrentId: 31, debridFileId: 4, linkSavedAt: Date()))
+        let renewedStats = await transport.count()
+        check(expired.refreshed && expired.fileId == 4 && expired.url.query != "expires=1" &&
+              renewedStats.links == 1 && renewedStats.creates == 0,
+            "explicit expiry inside the replay window renews the original file without creating a transfer")
         let absolute = DebridEpisode(season: 2, episode: 3, sourceFilename: "Show - 27.mkv")
         let dualName = "Show.S02E03 - 27.mkv"
         let dual = DebridFile(id: 1, name: dualName, shortName: dualName, size: 800, mimetype: nil)

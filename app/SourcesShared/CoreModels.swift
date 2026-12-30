@@ -246,7 +246,8 @@ enum CWResume {
         // dead-ends (strictly safer than today's fallback, which already plays a possibly-STALE stored link).
         if let stored, let savedAt = entry.linkSavedAt {
             let age = Date().timeIntervalSince(savedAt)
-            if age >= 0, age < Self.freshLinkWindow {
+            if age >= 0, age < Self.freshLinkWindow,
+               EpisodePlaybackIdentity.DeliveryQuery.permitsPlaybackURL(stored, now: Date()) {
                 return (stored, true, entry.debridTorrentId, entry.debridFileId)
             }
         }
@@ -3371,6 +3372,38 @@ enum EpisodePlaybackIdentity {
                 return
             }
             self = .pair(EpisodeNumbers(season: season, episode: episode), shortE: episodes[0].name.lowercased() == "e")
+        }
+
+        /// A submitted debrid link can expire before its local replay window ends.
+        static func permitsPlaybackURL(_ url: URL, now: Date) -> Bool {
+            guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+                  ["http", "https"].contains(parts.scheme?.lowercased() ?? ""), parts.host?.isEmpty == false,
+                  parts.user == nil, parts.password == nil, parts.fragment == nil else { return false }
+            let fields = parts.queryItems ?? []
+            let coordinates = Self(fields)
+            if case .invalid = coordinates { return false }
+            // Object-store signatures give a lifetime relative to their own issue
+            // time. Never measure it from the later time playback was recorded.
+            for prefix in ["x-amz-", "x-goog-"] {
+                let lifetimes = fields.filter { $0.name.lowercased() == prefix + "expires" }
+                guard !lifetimes.isEmpty else { continue }
+                let dates = fields.filter { $0.name.lowercased() == prefix + "date" }
+                guard lifetimes.count == 1, dates.count == 1,
+                      let lifetime = Int(lifetimes[0].value ?? ""), lifetime > 0,
+                      let issued = dates[0].value, issued.utf8.count == 16 else { return false }
+                let parser = DateFormatter()
+                parser.locale = Locale(identifier: "en_US_POSIX")
+                parser.timeZone = TimeZone(secondsFromGMT: 0)
+                parser.dateFormat = "yyyyMMdd'T'HHmmss'Z'"
+                guard let start = parser.date(from: issued), parser.string(from: start) == issued,
+                      start.addingTimeInterval(TimeInterval(lifetime)) > now else { return false }
+            }
+            for key in fields where ["expires", "expire", "expiry", "exp", "e"].contains(key.name.lowercased()) {
+                guard let value = key.value, let raw = Int64(value), raw > 0 else { return false }
+                if coordinates.isEpisodeField(key) { continue }
+                guard TimeInterval(raw > 10_000_000_000 ? raw / 1000 : raw) > now.timeIntervalSince1970 else { return false }
+            }
+            return true
         }
 
         func isEpisodeField(_ item: URLQueryItem) -> Bool {

@@ -231,8 +231,43 @@ func lastStreamPrivacy() {
            && !bytes(key).contains("2160p-Team"), "Private URL, source label and release name are not in the comparison record")
     LastStreamStore.forget(extras, profileID: profile)
     expect(state(80)?.playedRelease == original, "Clearing unrelated titles does not forget this release")
+    LastStreamStore.record(libraryId: "tt0001", entry: stored, profileID: profile)
+    var next = stored
+    next.videoId = "tt0001:2:4"
+    next.episode = 4
+    next.url = "https://cdn.example.invalid/next.mp4?token=fixture-rotated"
+    next.playedRelease = evidence(next.url, file: "Example.S02E04.2160p-Team.mkv")
+    LastStreamStore.record(libraryId: "tt0001", entry: next, profileID: profile)
+    func exact(_ video: String, _ pid: UUID? = nil, at date: Date = Date()) -> LastStreamStore.Entry? {
+        LastStreamStore.entry(for: "tt0001", videoID: video, profileID: pid ?? profile, at: date)
+    }
+    expect(exact(stored.videoId) == stored && exact(next.videoId) == next && state(1) == next,
+           "Both live requests are episode-specific while the title still follows the latest play")
+    expect(exact("tt0001:2:5") == nil && exact(stored.videoId, UUID()) == nil,
+           "No other video or profile can borrow either request")
+    let yearsLater = began.addingTimeInterval(365 * 24 * 3600 * 10)
+    expect(exact(stored.videoId, at: yearsLater)?.url == "" && exact(stored.videoId)?.playedRelease == original,
+           "An archived link expires independently of its durable release evidence")
+    expect(coldRead()?.playedRelease == next.playedRelease && exact(stored.videoId)?.playedRelease == original &&
+           exact(stored.videoId)?.headers == nil && exact(stored.videoId)?.url.isEmpty == true,
+           "An older episode survives cold launch without persisting its private request")
+    let keys = defaults().dictionaryRepresentation().keys.filter { $0.hasPrefix(key) }
+    expect(keys.allSatisfy { !bytes($0).contains("fixture-") && !bytes($0).contains("Authorization") },
+           "The whole episode history is free of raw URL credentials and headers")
+    LastStreamStore.record(libraryId: "tt0001", entry: stored, profileID: profile)
+    expect(coldRead()?.playedRelease == original && exact(next.videoId)?.playedRelease == next.playedRelease,
+           "Revisiting an earlier episode preserves its successor's release")
     LastStreamStore.forget(["tt0001"], profileID: profile)
-    expect(coldRead() == nil, "Removing the CW title retires its release preference too")
+    expect(coldRead() == nil && exact(next.videoId) == nil && keys.allSatisfy { $0 == key || bytes($0).isEmpty },
+           "Removing the CW title retires all episode release preferences")
+    DiagnosticsLog.reset()
+    LastStreamStore.logResume("upNext:noPick", libraryId: "tt0001", profileID: profile)
+    LastStreamStore.logResume("upNext:stickyChanged", libraryId: "tt0001", profileID: profile)
+    LastStreamStore.logResume("upNext:fixture-secret", libraryId: "tt0001", profileID: profile)
+    LastStreamStore.logResume("episodeMoved:tt0001:2:3|tt0001:2:4", libraryId: "tt0001", profileID: profile)
+    let trace = DiagnosticsLog.lines.joined()
+    expect(trace.contains("upNext:noPick") && trace.contains("upNext:stickyChanged")
+           && !trace.contains("fixture") && !trace.contains("tt0001"), "Log only known Up Next rejection reasons")
 
     var direct = LastStreamStore.Entry(videoId: "tt0002", url: "https://cdn.example.com/movie.mp4",
         title: "Movie", season: nil, episode: nil, name: "Movie", poster: nil, type: "movie",

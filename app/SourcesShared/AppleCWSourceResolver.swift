@@ -1,6 +1,20 @@
 import Foundation
 
 extension CWPlayedRelease {
+    func episodeWitness(_ stream: CoreStream, title: String, addon: String, language: String,
+                        release: String) -> EpisodeWitness? {
+        guard ["torrentio", "torrentio rd"].contains(addon.lowercased()), release.hasPrefix("torrentio|"),
+              let url = EpisodePreparationSelection(stream)?.url,
+              case .identified(let service) = StreamRanking.perFileService(stream, addon: addon),
+              StreamRanking.perFileSeries(stream, title: title, required: true),
+              StreamRanking.permitsPerFileAudio(stream, language: language, advertised: true),
+              let team = StreamRanking.perFileTeam(WatchedRelease.memberName(stream).lowercased()),
+              StreamRanking.perFileTeam(url.lastPathComponent.lowercased()).map({ $0 == team }) != false
+        else { return nil }
+        return EpisodeWitness(scope: installation, fields: [title, addon, release, language, service, team],
+                              url: url, hash: stream.behaviorHints?.videoHash)
+    }
+
     init?(stream: CoreStream, installation: String?) {
         guard let installation, !stream.indicatesLive, !stream.isYouTubeTrailer, stream.archive == nil,
               stream.vortxProvider == nil, stream.mediaServerPlaybackURL == nil,
@@ -81,6 +95,17 @@ extension LastStreamStore {
                 stream: source, url: URL(string: played.url), resolvedHash: played.infoHash,
                 groups: groups(), profile: profileID.uuidString)?.installation
             played.playedRelease = CWPlayedRelease(stream: source, installation: origin)
+            if entry.type == "series", source.behaviorHints?.bingeGroup?.hasPrefix("torrentio|") == true,
+               let origin, let identity = played.playedRelease,
+               WatchedRelease.matchesEpisode(source, season: entry.season, episode: entry.episode) {
+                let choice = SeriesSourceSticky.currentSnapshot(for: libraryId)
+                if choice.profile == profileID.uuidString, choice.installation == origin, let addon = choice.addon,
+                   let language = choice.audioLanguage, let release = choice.bingeGroup,
+                   release == source.behaviorHints?.bingeGroup {
+                    played.playedRelease?.nextEpisode = identity.episodeWitness(source, title: entry.name,
+                        addon: addon, language: language, release: release)
+                }
+            }
         }
         // Even a short pause can cross a sign-out, key replacement or add-on removal.
         // Keep identifiers only, never capture the source row, route or credential snapshot.
@@ -152,7 +177,7 @@ extension AppleCWCard {
     @MainActor
     func acceptsRemembered(_ entry: LastStreamStore.Entry) -> Bool {
         guard matches(type: entry.type, videoID: entry.videoId, season: entry.season, episode: entry.episode),
-              !ProfileStore.activeIsKids(), ProfileStore.activeDisabledAddons().isEmpty,
+              !ProfileStore.activeIsKids(),
               entry.torrent != true || (!PlaybackSettings.torrentsDisabled && !PlaybackSettings.directLinksOnly)
         else { return false }
         guard Self.permitsMedia(entry.title, season: entry.season, episode: entry.episode),
@@ -160,10 +185,18 @@ extension AppleCWCard {
               type != "movie" || Self.isMovieLabel(entry.qualityText) else { return false }
         if let token = entry.releaseInstallation {
             let owner = EpisodeSourceOwner(legacySources: [], legacyIsCurrent: { true })
-            guard owner.isCurrent, let profile = ProfileStore.shared.activeID?.uuidString,
-                  owner.installed.filter({ PlaybackInstallation.token(for: $0.base, profile: profile) == token }).count == 1
-            else { return false }
+            guard owner.isCurrent, let profile = ProfileStore.shared.activeID?.uuidString else { return false }
+            let mounted = owner.installed.filter { PlaybackInstallation.token(for: $0.base, profile: profile) == token }
+            guard mounted.count == 1, let mount = mounted.first,
+                  !ProfileStore.shared.isAddonDisabledForActive(base: mount.base),
+                  !ProfileStore.activeDisabledAddons().contains(where: {
+                      PlaybackInstallation.token(for: $0, profile: profile) == token
+                  }) else { return false }
+        } else if !ProfileStore.activeDisabledAddons().isEmpty {
+            return false
         }
+        let context = SourcePinContext(metaId: id, isSeries: type == "series")
+        guard SourcePinStore.shared.effectivePin(context) == nil else { return false }
         if let raw = entry.debridService {
             guard let service = DebridService(rawValue: raw),
                   InstalledDebridAccess.shared.permits(entry.installedServiceID, service) else { return false }
@@ -252,6 +285,97 @@ extension AppleCWCard {
     }
 }
 
+/// Resolve the installed transport and its declared resources independently of the
+/// order in which other providers answer. Keep the original base for engine binding.
+struct CWInstalledSource: Sendable {
+    let installation: String
+    let profile: String
+    let transport: String
+    let type: String
+    let titleID: String
+    let provider: EpisodeSourceProvider
+
+    init?(installation: String, profile: String, type: String, titleID: String, videoID: String,
+          installed: [(base: String, name: String)], providers: [EpisodeSourceProvider], disabled: Set<String>) {
+        let mounts = installed.filter { PlaybackInstallation.token(for: $0.base, profile: profile) == installation }
+        let matches = providers.filter { PlaybackInstallation.token(for: $0.source.base, profile: profile) == installation }
+        guard mounts.count == 1, let mount = mounts.first, matches.count == 1, let source = matches.first,
+              source.videoID == videoID, !videoID.isEmpty, !titleID.isEmpty,
+              source.streamID == nil || source.streamID == videoID,
+              source.metadataID == nil || (type == "series" && source.metadataID == titleID),
+              source.streamID != nil || source.metadataID != nil,
+              (type == "series" && videoID != titleID) || (type == "movie" && videoID == titleID),
+              !disabled.contains(ProfileAddonPreferencesPolicy.identity(mount.base)),
+              !disabled.contains(ProfileAddonPreferencesPolicy.identity(source.source.base)) else { return nil }
+        self.installation = installation
+        self.profile = profile
+        self.transport = mount.base
+        self.type = type
+        self.titleID = titleID
+        self.provider = source
+    }
+
+    @MainActor
+    func fetch(_ read: (EpisodeSourceProvider, String) async -> CoreStreamSourceGroup?) async -> CoreStreamSourceGroup? {
+        guard !Task.isCancelled, let reply = await read(provider, type), !Task.isCancelled,
+              reply.id == provider.source.base, reply.addon == provider.source.name else { return nil }
+        return CoreStreamSourceGroup(id: transport, addon: reply.addon, streams: reply.streams)
+    }
+
+    @MainActor
+    func select(in group: CoreStreamSourceGroup, card: AppleCWCard, target: AppleCWCard.Target,
+                saved: LastStreamStore.Entry?, watched: WatchedRelease?, prepared: PreparedEpisodePick?,
+                pin: ResolvedPin?, cached: Set<String>, title: SourceTitleMatch.Target, threshold: Int,
+                floor: Int, report: ((String) -> Void)? = nil) -> CoreStream? {
+        guard card.id == titleID, card.type == type, target.id == provider.videoID, group.id == transport,
+              group.addon == provider.source.name,
+              PlaybackInstallation.token(for: group.id, profile: profile) == installation else { return nil }
+        func eligible(_ row: CoreStream, remembered: Bool) -> Bool {
+            guard let release = CWPlayedRelease(stream: row, installation: installation),
+                  AppleCWCard.acceptsMedia(row, episode: target.episode),
+                  AppleCWCard.meetsHistoryFloor(row, floor: floor, remembered: remembered),
+                  pin.map({ SourcePinStore.matches(row, addon: group.addon, groupID: group.id, pin: $0) }) != false,
+                  SourceTitleMatch.passes(texts: [row.behaviorHints?.filename, row.description, row.name],
+                                          target: title, threshold: threshold) else { return false }
+            if target.seconds == nil {
+                guard saved?.playedRelease?.repeatsFile(release) != true,
+                      StreamRanking.perFileSeries(row, title: title.title, required: false) else { return false }
+            }
+            return true
+        }
+        if let exact = saved?.resumeMatch(for: card, target: target, in: [group], profile: profile, pin: pin, cached: cached) {
+            return eligible(exact.stream, remembered: true) ? exact.stream : nil
+        }
+        // A missing or ambiguous fingerprint cannot authorise a different cut of the same episode.
+        guard target.episode != nil, let watched, watched.installation == installation,
+              target.seconds == nil || saved?.playedRelease == nil else { return nil }
+        var groups = watched.groups([group], cachedHashes: cached, advancing: target.seconds == nil, report: report,
+                                    matchesTarget: { eligible($0, remembered: false) })
+        if groups.isEmpty, target.seconds == nil, let episode = target.episode, saved?.videoId == card.videoID,
+           let identity = saved?.playedRelease, let previous = identity.nextEpisode,
+           saved?.releaseInstallation == installation {
+            let fresh = watched.directNextGroups([group], title: title.title, season: episode.season,
+                                                 episode: episode.episode) { row in
+                previous.admits(identity.episodeWitness(row, title: title.title, addon: watched.addon,
+                                                       language: watched.language, release: watched.release))
+            }
+            groups = fresh.map { group in
+                .init(id: group.id, addon: group.addon, streams: group.streams.filter { eligible($0, remembered: false) })
+            }
+        }
+        if target.seconds == nil, let prepared, prepared.seriesID == card.id, prepared.originVideoID == card.videoID,
+           prepared.videoID == target.id, prepared.season == target.episode?.season,
+           prepared.episode == target.episode?.episode, prepared.installation == installation,
+           prepared.preparedForKids == ProfileStore.activeIsKids(),
+           let exact = groups.first?.streams.first(where: { prepared.matchesAddress($0.url ?? "") }),
+           StreamRanking.passesUserFilters(exact, debridCachedHashes: cached), exact.isPlaybackCandidate {
+            return exact
+        }
+        return StreamRanking.best(groups, continuity: saved?.qualityText, binge: watched.release,
+                                  pin: pin, debridCachedHashes: cached)
+    }
+}
+
 /// Only an explicit, still-owned local Continue Watching press reaches this resolver.
 /// Private history is never used for auxiliary lookups or source contributions here.
 @MainActor
@@ -268,11 +392,18 @@ enum AppleCWSourceResolver {
         let providers: DebridProviderSnapshot
         let installation: String?
         let isCurrent: @MainActor () -> Bool
+        var isolated = false
+        var successorChoice: SeriesSourceSticky.Snapshot?
 
         @MainActor
         func bind(_ core: CoreBridge) -> String? {
             if !meta.usesSeriesLifecycle {
-                core.loadEnginePlayer(for: stream, sourceGroupID: origin.id)
+                if isolated {
+                    core.loadEnginePlayer(for: stream, videoId: meta.videoId, libraryId: meta.libraryId,
+                                          base: origin.engineBase, resolvedURL: ref?.url, mediaType: "movie")
+                } else {
+                    core.loadEnginePlayer(for: stream, sourceGroupID: origin.id)
+                }
                 return nil
             }
             let base = origin.engineBase ?? (core.usesNativeProfileState ? "vortx://player" : nil)
@@ -282,14 +413,134 @@ enum AppleCWSourceResolver {
         }
     }
 
+    private static func refresh(_ lookup: CWInstalledSource?) async -> CoreStreamSourceGroup? {
+        guard let lookup, !Task.isCancelled else { return nil }
+        return await lookup.fetch { provider, type in
+            if type == "movie" {
+                return await EpisodeSourceCollection.fetchStreams(provider.source, episodeID: provider.videoID,
+                    timeout: 8, refind: true, mediaType: type).group
+            }
+            // Include both declared resources. A conflicting embedded member must
+            // never lose to the stream endpoint merely because it arrived later.
+            let groups = await EpisodeSourceCollection.rawGroups(providers: [provider], episodeID: provider.videoID,
+                wantedAddon: provider.source.name, deadline: ProcessInfo.processInfo.systemUptime + 8,
+                attemptSequence: 2, fetchBudget: 8, wantedAddonReserve: 0)
+            return groups.first
+        }
+    }
+
+    /// One installation, with its own fresh reply and no dependency on the general
+    /// source list, add-on deadline, search index or unrelated cache checks.
+    private static func resolveInstalled(_ lookup: CWInstalledSource, supplied: CoreStreamSourceGroup?,
+                                         card: AppleCWCard, target: AppleCWCard.Target,
+                                         core: CoreBridge, saved: LastStreamStore.Entry?,
+                                         choice: SeriesSourceSticky.Snapshot, proof: WatchedRelease?, pin: ResolvedPin?,
+                                         owns: @escaping @MainActor () -> Bool, stillCurrent: @MainActor () -> Bool) async -> Launch? {
+        guard stillCurrent(), owns(), let details = core.metaDetails,
+              let (title, videos) = card.playbackContext(in: details, core: core),
+              !title.indicatesLive, LiveStationPrivacy.permitsDetail(type: card.type, id: card.id, page: nil,
+                  metadata: title, from: details.selectedEpisodeProvider) else { return nil }
+        let roles = SourceIndexIdentity.Roles(catalogID: card.id, defaultVideoID: title.behaviorHints?.defaultVideoId,
+                                              currentVideoID: target.episode?.id, kind: target.episode == nil ? .movie : .series)
+        guard SourceIndexIdentity.resolve(roles) != .mismatch else { return nil }
+        let metadata = PlaybackMeta(libraryId: card.id, videoId: target.id, type: card.type,
+                                    name: title.name, poster: title.poster,
+                                    season: target.episode?.season, episode: target.episode?.episode)
+        let match = SourceTitleMatch.Target(title: title.name, year: SourceTitleMatch.year(from: title.releaseInfo),
+                                             season: metadata.season, episode: metadata.episode)
+        let prepared = target.seconds == nil
+            ? PreparedEpisodePickStore.pick(for: card.id, profileID: ProfileStore.shared.activeID) : nil
+        let floor = AppleCWCard.minimumHeight(savedRank: saved?.qualityText.flatMap(StreamRanking.knownResolution),
+                                              chosenRank: choice.resolution, measuredHeight: choice.measuredResolution)
+        let privacy = LiveStationPrivacy.shared.revision
+        let serviceRevision = DebridKeys.shared.revision
+        func current() -> Bool {
+            guard owns(), privacy == LiveStationPrivacy.shared.revision, serviceRevision == DebridKeys.shared.revision,
+                  !ProfileStore.shared.isAddonDisabledForActive(base: lookup.transport),
+                  let frame = core.metaDetails, frame.selected?.streamPath == nil,
+                  frame.advisoryMetadata?.name == title.name,
+                  frame.advisoryMetadata?.behaviorHints?.defaultVideoId == title.behaviorHints?.defaultVideoId,
+                  card.target(in: frame, core: core) == target else { return false }
+            return true
+        }
+        guard current(), stillCurrent() else { return nil }
+        VXProbe.log("cw-resume", target.seconds == nil ? "refreshing successor provider" : "refreshing played provider")
+        let reply: CoreStreamSourceGroup?
+        if let supplied { reply = supplied } else { reply = await refresh(lookup) }
+        guard current(), stillCurrent(), let reply,
+              let raw = [reply].excludingUnboundLive(LiveStationPrivacy.membership, id: target.id, titleID: card.id).first
+        else { return nil }
+        var rows = raw.streams
+        if rows.contains(where: { $0.isTorrent || $0.isUsenet }) {
+            let permission = core.installedDebridChoice(for: lookup.transport)?.id ?? InstalledDebridAccess.unresolved
+            for i in rows.indices where rows[i].isTorrent || rows[i].isUsenet { rows[i].installedServiceID = permission }
+        }
+        let group = CoreStreamSourceGroup(id: raw.id, addon: raw.addon, streams: rows)
+        let cache = DebridCacheAwareness()
+        func choose() -> CoreStream? {
+            lookup.select(in: group, card: card, target: target, saved: saved, watched: proof, prepared: prepared,
+                          pin: pin, cached: cache.cachedHashes, title: match,
+                          threshold: SourcePreferences.shared.titleMatchThreshold, floor: floor,
+                          report: { VXProbe.log("cw-resume", "watched release " + $0) })
+        }
+        var selected = choose()
+        if selected == nil || selected?.isTorrent == true || selected?.isUsenet == true {
+            let checks = rows.filter { row in
+                guard row.isTorrent || row.isUsenet, AppleCWCard.acceptsMedia(row, episode: target.episode) else { return false }
+                if target.seconds == nil { return row.behaviorHints?.bingeGroup == proof?.release }
+                guard let key = CWPlayedRelease(stream: row, installation: lookup.installation) else { return false }
+                return saved?.playedRelease?.confirms(key) == true
+            }
+            guard !checks.isEmpty else { return nil }
+            await cache.refreshForContinueWatching(from: [.init(id: group.id, addon: group.addon, streams: checks)])
+            guard current(), stillCurrent() else { return nil }
+            selected = choose()
+        }
+        guard let stream = selected, !stream.isTorrent || (!PlaybackSettings.torrentsDisabled && !PlaybackSettings.directLinksOnly),
+              let origin = SourceOrigin.current(for: stream, clicked: nil, groups: [group]) else { return nil }
+        let providers = cache.providerSnapshot
+        let evidence = providers.evidence(for: stream)
+        func authorised() -> Bool {
+            current() && (stream.installedServiceID.map { InstalledDebridAccess.shared.selection($0) != nil } ?? true)
+        }
+        guard authorised(), stillCurrent() else { return nil }
+        let ref: DebridPlaybackRef?
+        if stream.isTorrent || stream.isUsenet {
+            let episode = target.episode.map { DebridEpisode(season: $0.season, episode: $0.episode) }
+            ref = await DebridCoordinator.shared.resolvedPlaybackRef(for: stream, episode: episode,
+                confirmedCachedHashes: providers.hashes, confirmedUsenetURLs: cache.cachedUsenetURLs,
+                providerEvidence: evidence, permitsProviderCreate: false)
+        } else { ref = nil }
+        let permitsPeer = !choice.keepsInstantSource && saved?.torrent == true && saved?.debridService == nil
+            && evidence == nil && target.seconds != nil
+        guard authorised(), stillCurrent(), ref != nil || !stream.isTorrent || permitsPeer,
+              let url = EpisodePlaybackIdentity.resolvedEpisodeMediaURL(isUsenet: stream.isUsenet, resolvedURL: ref?.url,
+                  fallbackURL: stream.playableURL(isEpisode: target.episode != nil)),
+              AppleCWCard.permitsPlaybackURL(url),
+              AppleCWCard.permitsMediaLocation(url, season: metadata.season, episode: metadata.episode,
+                                               filename: stream.behaviorHints?.filename) else {
+            ref?.nativeUsenetLease?.close()
+            return nil
+        }
+        let name = target.episode.map { "\(title.name)  ·  S\($0.season)E\($0.episode)" } ?? title.name
+        VXProbe.log("cw-resume", "verified single-provider reply")
+        return Launch(meta: metadata, title: name, seconds: target.seconds, videos: videos, stream: stream,
+                      origin: origin, url: url, ref: ref, providers: providers, installation: lookup.installation,
+                      isCurrent: { authorised() && AppleCWCard.permitsPlaybackURL(url) },
+                      isolated: true, successorChoice: target.seconds == nil ? choice : nil)
+    }
+
     static func resolve(_ card: AppleCWCard, core: CoreBridge, stillCurrent: @MainActor () -> Bool) async -> Launch? {
         let profiles = ProfileStore.shared
         let owner = EpisodeSourceOwner(core: core, legacySources: [], legacyIsCurrent: { true })
         guard let profile = profiles.active, profiles.activeID == profile.id,
               let access = RandomPickUIAccess.capture(profiles: profiles, core: core) else { return nil }
         let choice = SeriesSourceSticky.currentSnapshot(for: card.id)
-        let saved = LastStreamStore.entry(for: card.id, profileID: profile.id)
+        let saved = LastStreamStore.entry(for: card.id, videoID: card.videoID, profileID: profile.id)
         let preference = SourcePreferences.shared.rankingSignature
+        let disabled = ProfileStore.activeDisabledAddons()
+        let directOnly = PlaybackSettings.directLinksOnly
+        let torrentsDisabled = PlaybackSettings.torrentsDisabled
         let pinContext = SourcePinContext(metaId: card.id, isSeries: card.type == "series")
         let pin = SourcePinStore.shared.effectivePin(pinContext)
         func admitted() -> Bool {
@@ -297,17 +548,36 @@ enum AppleCWSourceResolver {
                 && !VortXSyncManager.shared.accountReconnectRequired && !FullscreenPlaybackGate.shared.playerActive
                 && !ConnectivityMonitor.shared.hasConfirmedOfflinePath
                 && preference == SourcePreferences.shared.rankingSignature
+                && disabled == ProfileStore.activeDisabledAddons()
+                && directOnly == PlaybackSettings.directLinksOnly && torrentsDisabled == PlaybackSettings.torrentsDisabled
                 && pin == SourcePinStore.shared.effectivePin(pinContext) && SeriesSourceSticky.admits(choice)
-                && LastStreamStore.entry(for: card.id, profileID: profile.id) == saved
+                && LastStreamStore.entry(for: card.id, videoID: card.videoID, profileID: profile.id) == saved
                 && card.isLocalHistoryCurrent(core: core, profiles: profiles)
         }
         guard admitted(), stillCurrent(), card.type == "movie" || card.type == "series" else { return nil }
         let deadline = ContinuousClock.now + .seconds(10)
         let target: AppleCWCard.Target
-        if card.type == "series" {
+        if card.type == "series" || saved?.releaseInstallation != nil {
             // Do not guess E+1 from an identifier or request sources for the completed episode.
             guard let preview = core.beginCWSourceLookup(type: card.type, id: card.id, videoID: nil),
-                  await core.awaitCWPublication(deadline: deadline, isCurrent: { preview() && stillCurrent() && admitted() },
+                  preview(), stillCurrent(), admitted() else { return nil }
+            func installed(_ token: String, videoID: String) -> CWInstalledSource? {
+                let providers = owner.providers(seriesID: card.type == "series" ? card.id : nil, videoID: videoID,
+                                                mediaType: card.type)
+                return CWInstalledSource(installation: token, profile: profile.id.uuidString, type: card.type,
+                    titleID: card.id, videoID: videoID, installed: owner.installed, providers: providers, disabled: disabled)
+            }
+            // An already watched exact file can refresh in parallel with navigation.
+            // A zero offset may advance, so wait for the inventory in that case.
+            let early: CWInstalledSource?
+            if let saved, let token = saved.releaseInstallation, (card.seconds ?? 0) > 0,
+               !ProfileStore.activeIsKids(), !LiveStationPrivacy.restrictsListings,
+               card.matches(type: saved.type, videoID: saved.videoId, season: saved.season, episode: saved.episode) {
+                early = installed(token, videoID: saved.videoId)
+            } else { early = nil }
+            let privacy = LiveStationPrivacy.shared.revision
+            async let earlyReply = refresh(early)
+            guard await core.awaitCWPublication(deadline: deadline, isCurrent: { preview() && stillCurrent() && admitted() },
                       ready: {
                           guard let frame = core.metaDetails, frame.selected?.streamPath == nil else { return false }
                           return card.playbackContext(in: frame, core: core) != nil ||
@@ -316,10 +586,30 @@ enum AppleCWSourceResolver {
                   preview(), stillCurrent(), admitted() else { return nil }
             guard let details = core.metaDetails, details.selected?.streamPath == nil,
                   let exact = card.target(in: details, core: core) else {
-                VXProbe.log("cw-resume", "series metadata did not confirm episode")
+                VXProbe.log("cw-resume", "metadata did not confirm target")
                 return nil
             }
             target = exact
+            let proof = target.episode == nil ? nil : owner.watchedRelease(choice)
+            let token = target.seconds == nil ? proof?.installation : saved?.releaseInstallation ?? proof?.installation
+            // A known release whose continuity proof was lost must not silently pick
+            // a different edition (or provider) from the general Watch list.
+            if target.seconds == nil, proof == nil, saved?.releaseInstallation != nil || choice.installation != nil {
+                VXProbe.log("cw-resume", "successor needs watched release evidence")
+                return nil
+            }
+            if let token {
+                guard let lookup = installed(token, videoID: target.id) else { return nil }
+                let supplied: CoreStreamSourceGroup?
+                if let early {
+                    guard target.seconds != nil, early.installation == lookup.installation, early.provider == lookup.provider,
+                          early.transport == lookup.transport, let reply = await earlyReply,
+                          privacy == LiveStationPrivacy.shared.revision else { return nil }
+                    supplied = reply
+                } else { supplied = nil }
+                return await resolveInstalled(lookup, supplied: supplied, card: card, target: target, core: core, saved: saved,
+                    choice: choice, proof: proof, pin: pin, owns: { preview() && admitted() }, stillCurrent: stillCurrent)
+            }
         } else {
             guard let movie = card.target(in: []) else { return nil }
             target = movie
@@ -333,7 +623,7 @@ enum AppleCWSourceResolver {
             // Movie ranking reads all the resident groups. The whole selection must agree.
             return target.episode != nil || details.allStreamGroups.allSatisfy { $0.request.path.id == target.id }
         }
-        guard await core.awaitCWPublication(deadline: .now + .seconds(10),
+        guard await core.awaitCWPublication(deadline: deadline,
                   isCurrent: { owns() && stillCurrent() && admitted() },
                   ready: {
                       guard let frame = core.metaDetails, frame.selected?.streamPath?.id == target.id else { return false }
@@ -370,7 +660,10 @@ enum AppleCWSourceResolver {
                         title: title.name, year: match.year, publicationTarget: serverTarget)
         list.bind(core: core, torbox: search, singularity: index, mediaServers: servers, debridCache: cache)
         var checkedCache = false
-        for await _ in list.selectionUpdates.observe() {
+        // Synced history may have no local release yet. Use the same admitted Watch
+        // offer as the manual button, with a single shared budget for the entire press.
+        guard ContinuousClock.now < deadline else { return nil }
+        for await _ in list.selectionUpdates.observe(timeout: ContinuousClock.now.duration(to: deadline)) {
             guard stillCurrent(), owns(), admitted(), exactFrame() else { return nil }
             let receipt = list.playbackReceipt(pin: pin)
             let offer = receipt == nil ? list.earlyWatchOffer : nil
@@ -382,8 +675,11 @@ enum AppleCWSourceResolver {
             let immediate = saved?.immediateResume(for: card, target: target, in: list.groups, profile: choice.profile,
                                                    pin: pin, cached: cache.providerSnapshot.hashes,
                                                    requiring: admittedOffer)
-            guard receipt != nil || immediate != nil else { continue }
-            if let receipt, immediate == nil, !checkedCache {
+            let firstOffer = saved?.playedRelease == nil && choice.installation == nil && choice.bingeGroup == nil
+                && admittedOffer?.0.isTorrent == false && admittedOffer?.0.isUsenet == false
+                && admittedOffer?.0.mediaServerSelectionID == nil ? admittedOffer : nil
+            guard receipt != nil || immediate != nil || firstOffer != nil else { continue }
+            if let receipt, immediate == nil, !checkedCache, list.best?.isTorrent == true || list.best?.isUsenet == true {
                 checkedCache = true
                 let raw = core.streamGroups(forStreamId: target.id)
                 await cache.refreshForContinueWatching(from: raw + list.groups)
@@ -399,6 +695,9 @@ enum AppleCWSourceResolver {
                 VXProbe.log("cw-resume", "matched the last played release")
                 selected = match.stream
                 selectedOrigin = match.origin
+            } else if let firstOffer {
+                selected = firstOffer.0
+                selectedOrigin = firstOffer.1
             } else if target.episode != nil, let proof = owner.watchedRelease(choice) {
                 let eligible = proof.groups(groups, cachedHashes: providers.hashes, advancing: target.seconds == nil,
                                             matchesTarget: { AppleCWCard.acceptsMedia($0, episode: target.episode) })
@@ -431,10 +730,11 @@ enum AppleCWSourceResolver {
             guard AppleCWCard.acceptsMedia(stream, episode: target.episode) else { return nil }
             let floor = AppleCWCard.minimumHeight(savedRank: saved?.qualityText.flatMap(StreamRanking.knownResolution),
                                                    chosenRank: choice.resolution, measuredHeight: choice.measuredResolution)
-            guard AppleCWCard.meetsHistoryFloor(stream, floor: floor, remembered: selectedOrigin != nil) else { return nil }
+            guard AppleCWCard.meetsHistoryFloor(stream, floor: floor, remembered: selectedOrigin != nil && firstOffer == nil)
+            else { return nil }
             func publicationIsCurrent() -> Bool {
                 if let receipt { return list.playbackReceiptIsCurrent(receipt, pin: pin) }
-                guard let offer, let immediate, immediate.stream == stream, immediate.origin == origin else { return false }
+                guard let offer, let admittedOffer, admittedOffer.0 == stream, admittedOffer.1 == origin else { return false }
                 return list.admittedEarlyWatchOrigin(stream, offer: offer, pin: pin) == origin
             }
             func current() -> Bool {

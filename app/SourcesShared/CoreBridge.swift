@@ -6157,8 +6157,9 @@ final class CoreBridge: ObservableObject {
     @discardableResult
     @MainActor
     func loadEnginePlayer(for stream: CoreStream, videoId: String, libraryId: String? = nil, base: String?,
-                          resolvedURL: URL? = nil) -> Bool {
+                          resolvedURL: URL? = nil, mediaType: String = "series") -> Bool {
         guard stream.archive == nil else { return false }
+        if mediaType == "movie", !AppleCWCard.isMovieVideo(videoId, season: nil, episode: nil) { return false }
         // An explicit native installation and title fully determine this episode's
         // requests. The resident detail slot may already belong to another title.
         let object = usesNativeProfileState && base != nil ? nil : playerBindingDetails()
@@ -6171,7 +6172,8 @@ final class CoreBridge: ObservableObject {
         let residentBase = object?["streams"]?.array?.lazy.compactMap { $0["request"]?["base"]?.stringValue }.first
         guard let binding = EpisodeEngineBindingRequest.build(libraryID: libraryId,
             native: usesNativeProfileState, sourceBase: base,
-            residentMetaRequest: residentMetaRequest, residentSourceBase: residentBase) else {
+            residentMetaRequest: residentMetaRequest, residentSourceBase: residentBase,
+            mediaType: mediaType, videoID: videoId) else {
             DiagnosticsLog.log("cw", "loadEnginePlayer(videoId:) no-op (exact title request unavailable); engine progress will not re-point")
             return false
         }
@@ -6212,7 +6214,7 @@ final class CoreBridge: ObservableObject {
         // extra: [] matches the shape loadMeta dispatches for a stream path (the engine accepts an empty extra).
         let streamRequest: [String: Any] = [
             "base": effectiveBase,
-            "path": ["resource": "stream", "type": "series", "id": videoId, "extra": []],
+            "path": ["resource": "stream", "type": mediaType, "id": videoId, "extra": []],
         ]
         let selected: [String: Any] = [
             "stream": raw,

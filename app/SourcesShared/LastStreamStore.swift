@@ -15,6 +15,27 @@ struct CWPlayedRelease: Codable, Equatable, Sendable {
     private let selector: Data?
     private let release: Data?
     private let size: Int64?
+    /// Some installations assign a different release token per file. Retain
+    /// only the comparison evidence for one verified, fully identified edition.
+    struct EpisodeWitness: Codable, Equatable, Sendable {
+        let edition: Data
+        let path: Data
+        let videoHash: Data?
+
+        init?(scope: Data, fields: [String], url: URL, hash: String?) {
+            guard let encoded = try? JSONEncoder().encode(fields), encoded.count < 4096 else { return nil }
+            edition = Data(SHA256.hash(data: scope + encoded))
+            let location = (url.host?.lowercased() ?? "") + url.standardized.path
+            path = Data(SHA256.hash(data: scope + Data(location.utf8)))
+            videoHash = hash.flatMap { $0.isEmpty ? nil : Data(SHA256.hash(data: scope + Data($0.lowercased().utf8))) }
+        }
+
+        func admits(_ candidate: Self?) -> Bool {
+            guard let candidate, edition == candidate.edition, path != candidate.path else { return false }
+            return videoHash == nil || videoHash != candidate.videoHash
+        }
+    }
+    var nextEpisode: EpisodeWitness?
 
     init?(installation token: String?, kind: Kind, address: String?, content: String?,
           fileIndex: Int?, filename: String?, group: String?, size: Int64?, selector: String? = nil) {
@@ -59,6 +80,16 @@ struct CWPlayedRelease: Codable, Equatable, Sendable {
     }
 
     func confirms(_ other: Self) -> Bool { score(other) > 0 }
+
+    /// A changed label or size cannot make a completed episode's concrete file
+    /// a successor. A pack may reuse its hash only for a different member.
+    func repeatsFile(_ other: Self) -> Bool {
+        guard installation == other.installation, kind == other.kind else { return false }
+        if kind == .direct, let address, address == other.address { return true }
+        if let member, member == other.member { return true }
+        guard fileIndex == other.fileIndex, selector == other.selector else { return false }
+        return (content != nil && content == other.content) || (address != nil && address == other.address)
+    }
 
     /// Ties have no proven winner. Never resolve them by response order.
     func uniqueMatch<Row>(in rows: [Row], identity: (Row) -> Self?) -> Row? {
@@ -187,11 +218,38 @@ enum LastStreamStore {
     /// Watching cards' render path, and decoding the JSON dict per card per render
     /// was measurable jank on device.
     private static var cache: [UUID: [String: Entry]] = [:]
+    private struct Slot: Hashable {
+        let title: String
+        let video: String
+    }
     private struct CurrentRequest {
+        let entry: Entry
         var lastPlayed: Date
         let isCurrent: @MainActor () -> Bool
     }
-    private static var currentRequests: [UUID: [String: CurrentRequest]] = [:]
+    private static var currentRequests: [UUID: [Slot: CurrentRequest]] = [:]
+
+    // Leave the latest-per-title format intact for existing readers. Older episodes
+    // share that title's purge boundary but never compete for its live request.
+    private static var earlier: [UUID: [String: [String: Entry]]] = [:]
+
+    private static func episodeKey(_ title: String, _ profile: UUID) -> String {
+        key(profile) + ".episodes." + Data(SHA256.hash(data: Data(title.utf8))).base64EncodedString()
+    }
+
+    private static func episodes(_ title: String, _ profile: UUID) -> [String: Entry] {
+        if let history = earlier[profile]?[title] { return history }
+        var history: [String: Entry] = [:]
+        if let data = UserDefaults.standard.data(forKey: episodeKey(title, profile)),
+           let entries = try? JSONDecoder().decode([String: SavedEntry].self, from: data) {
+            for (id, saved) in entries {
+                guard let row = saved.value, row.type == "series", row.videoId == id, hint(id) != nil else { continue }
+                history[id] = durable(row)
+            }
+        }
+        earlier[profile, default: [:]][title] = history
+        return history
+    }
 
     private static func persist(_ entries: [String: Entry], profileID: UUID) {
         let encoder = JSONEncoder()
@@ -229,17 +287,18 @@ enum LastStreamStore {
         return dict
     }
 
-    static func entry(for libraryId: String, profileID: UUID?, at now: Date = Date()) -> Entry? {
-        guard let profileID, let entry = load(profileID)[libraryId] else { return nil }
-        guard let request = currentRequests[profileID]?[libraryId] else { return entry }
+    static func entry(for libraryId: String, videoID: String? = nil, profileID: UUID?, at now: Date = Date()) -> Entry? {
+        guard let profileID, let latest = load(profileID)[libraryId] else { return nil }
+        let video = videoID ?? latest.videoId
+        let slot = Slot(title: libraryId, video: video)
+        let saved = video == latest.videoId ? latest : episodes(libraryId, profileID)[video]
+        guard let request = currentRequests[profileID]?[slot] else { return saved }
         let age = now.timeIntervalSince(request.lastPlayed)
         if age < 0 || age >= 20 * 60 || !request.isCurrent() {
-            currentRequests[profileID]?[libraryId] = nil
-            let checked = durable(entry)
-            cache[profileID]?[libraryId] = checked
-            return checked
+            currentRequests[profileID]?[slot] = nil
+            return saved
         }
-        return entry
+        return request.entry
     }
 
     /// A long episode can outlast the short resume window. Update only the live,
@@ -247,12 +306,13 @@ enum LastStreamStore {
     /// Never change its issue time, persist the address, or revive a discarded request.
     static func notePlayback(libraryId: String, videoId: String, url: URL, profileID: UUID?,
                              at now: Date = Date(), ownsPlayback: () -> Bool) {
-        guard let profileID, let request = currentRequests[profileID]?[libraryId],
+        let slot = Slot(title: libraryId, video: videoId)
+        guard let profileID, let request = currentRequests[profileID]?[slot],
               now.timeIntervalSince(request.lastPlayed) >= 60,
-              let row = cache[profileID]?[libraryId], !row.canRenew, !row.url.isEmpty,
-              row.videoId == videoId, row.url == url.absoluteString, ownsPlayback(),
-              entry(for: libraryId, profileID: profileID, at: now) == row else { return }
-        currentRequests[profileID]?[libraryId]?.lastPlayed = now
+              !request.entry.canRenew, !request.entry.url.isEmpty,
+              request.entry.url == url.absoluteString, ownsPlayback(),
+              entry(for: libraryId, videoID: videoId, profileID: profileID, at: now) == request.entry else { return }
+        currentRequests[profileID]?[slot]?.lastPlayed = now
     }
 
     static func record(libraryId: String, entry: Entry, profileID: UUID?,
@@ -261,9 +321,10 @@ enum LastStreamStore {
         guard let profileID, hint(libraryId) != nil, hint(entry.videoId) != nil else { return }
         var dict = load(profileID)
         var entry = entry
+        let prior = self.entry(for: libraryId, videoID: entry.videoId, profileID: profileID)
         // A resumed movie can present before the source list loads. Only the same durable file
         // in this profile and library slot can supply missing proof. Recheck both transports.
-        if entry.approvedPublicFile == nil, let prior = dict[libraryId], prior.approvedPublicFile == true,
+        if entry.approvedPublicFile == nil, let prior, prior.approvedPublicFile == true,
            prior.savedAt <= entry.savedAt, prior.videoId == entry.videoId, prior.type == entry.type,
            prior.title == entry.title, prior.name == entry.name, prior.season == entry.season,
            prior.episode == entry.episode, prior.url == entry.url, durable(prior).approvedPublicFile == true {
@@ -273,7 +334,7 @@ enum LastStreamStore {
         }
         // A link-only resume can reach first frame before its source list reloads.
         // Preserve the last verified identity only for that exact file and episode.
-        if let resumingInstallation, let prior = dict[libraryId], let previous = prior.playedRelease,
+        if let resumingInstallation, let prior, let previous = prior.playedRelease,
            prior.releaseInstallation == resumingInstallation,
            entry.videoId == prior.videoId, entry.type == prior.type, entry.season == prior.season,
            entry.episode == prior.episode, entry.savedAt >= prior.savedAt {
@@ -284,36 +345,49 @@ enum LastStreamStore {
                 && entry.debridFileId != nil && entry.debridFileId == prior.debridFileId
             if sameLink || sameRenewal { entry.playedRelease = previous }
         }
-        dict[libraryId] = entry
-        currentRequests[profileID, default: [:]][libraryId] = CurrentRequest(
-            lastPlayed: entry.linkSavedAt ?? entry.savedAt, isCurrent: isCurrent)
+        if let previous = dict[libraryId], previous.type == "series", previous.videoId != entry.videoId {
+            var history = episodes(libraryId, profileID)
+            history[previous.videoId] = previous
+            history[entry.videoId] = nil
+            earlier[profileID, default: [:]][libraryId] = history
+            if let data = try? JSONEncoder().encode(history) {
+                UserDefaults.standard.set(data, forKey: episodeKey(libraryId, profileID))
+            }
+        }
+        dict[libraryId] = durable(entry)
+        let slot = Slot(title: libraryId, video: entry.videoId)
+        currentRequests[profileID, default: [:]][slot] = CurrentRequest(
+            entry: entry, lastPlayed: entry.linkSavedAt ?? entry.savedAt, isCurrent: isCurrent)
         // Bound live requests, never evict the release of an older CW title.
         if let requests = currentRequests[profileID], requests.count > 60 {
             for (id, _) in requests.sorted(by: { $0.value.lastPlayed > $1.value.lastPlayed }).dropFirst(50) {
                 currentRequests[profileID]?[id] = nil
-                if let old = dict[id] { dict[id] = durable(old) }
             }
         }
         cache[profileID] = dict
-        persist(dict.mapValues(durable), profileID: profileID)
+        persist(dict, profileID: profileID)
     }
 
     static func forget(_ ids: [String], profileID: UUID?) {
         guard let profileID, !ids.isEmpty else { return }
         var dict = load(profileID)
         let prior = dict.count
-        for id in ids {
-            currentRequests[profileID]?[id] = nil
+        let titles = Set(ids)
+        currentRequests[profileID] = currentRequests[profileID]?.filter { !titles.contains($0.key.title) }
+        for id in titles {
+            earlier[profileID]?[id] = nil
+            UserDefaults.standard.removeObject(forKey: episodeKey(id, profileID))
             dict[id] = nil
         }
         guard dict.count != prior else { return }
         cache[profileID] = dict
-        persist(dict.mapValues(durable), profileID: profileID)
+        persist(dict, profileID: profileID)
     }
 
     /// Account transitions and profile deletion also retire any in-memory requests.
     static func invalidateCache() {
         currentRequests.removeAll()
+        earlier.removeAll()
         cache.removeAll()
     }
 
@@ -326,7 +400,11 @@ enum LastStreamStore {
     /// Deduped because tvOS computes directResume in the card render path (per card, per render),
     /// which would otherwise flood the 512KB log and rotate the useful lines away.
     static func logResume(_ outcome: String, libraryId: String, profileID: UUID?) {
-        let outcome = String(outcome.prefix { $0.isLetter })
+        // The other diagnostics can contain raw episode IDs after the colon.
+        let reasons: Set<String> = ["upNext:noPick", "upNext:series", "upNext:episodeMoved", "upNext:badURL",
+                                    "upNext:torrentDisabled", "upNext:stickyChanged", "upNext:kids",
+                                    "upNext:stale", "upNext:unverified", "upNext:refresh"]
+        let outcome = reasons.contains(outcome) ? outcome : String(outcome.prefix { $0.isLetter })
         guard loggedResume.insert("\(outcome):\(libraryId)").inserted else { return }
         var detail = ""
         if outcome == "noEntry", let profileID {

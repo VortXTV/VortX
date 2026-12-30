@@ -296,9 +296,13 @@ private enum Fixture {
     }
 
     /// True when the owner profile still reads everything `populate()` wrote.
-    static func isIntact() -> Bool {
-        LastStreamStore.entry(for: "tt0001", profileID: owner) == savedEntry("first")
-            && PreparedEpisodePickStore.pick(for: "tt0001", profileID: owner, defaults: defaults) == pick("tt0001")
+    static func isIntact(afterRestart: Bool = false) -> Bool {
+        let next = PreparedEpisodePickStore.pick(for: "tt0001", profileID: owner, defaults: defaults)
+        let expected = pick("tt0001")
+        let kept = afterRestart ? (next?.videoID == expected.videoID && next?.originVideoID == expected.originVideoID
+            && next?.preparedAt == expected.preparedAt && next?.url == "" && next?.headers == nil) : next == expected
+        return LastStreamStore.entry(for: "tt0001", profileID: owner) == savedEntry("first")
+            && kept
             && defaults.data(forKey: InfuseReturnPolicy.storeKey) == handoffs
             && UsenetReleaseMemory.shared.verdict(forNZBURLs: [releaseLink]) == .dead
             && VerifiedTrackFactsStore.shared.facts(for: verifiedFile)?.hasAtmos == true
@@ -760,7 +764,7 @@ struct DevicePlaybackMemoryTests {
         accountMemory()
         DevicePlaybackMemory.purge(defaults: StoppingDefaults(budget: 1))
         LastStreamStore.invalidateCache()
-        expect(Fixture.stamp == DevicePlaybackMemory.unclaimedOwner && Fixture.isIntact(),
+        expect(Fixture.stamp == DevicePlaybackMemory.unclaimedOwner && Fixture.isIntact(afterRestart: true),
                "the first thing a purge writes is the memory recorded as nobody's, before it forgets anything")
         // Stopped after the owner write and after each removal, the next launch restores no session, the account
         // the memory was purged for, or another account. Whatever is left is never adopted as that session's.

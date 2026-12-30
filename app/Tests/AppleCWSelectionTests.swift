@@ -3,7 +3,7 @@ import Foundation
 // Run with bash scripts/test-apple-cw-selection.sh. All provider responses are local fixtures.
 @main
 enum AppleCWSelectionTests {
-    @MainActor static func main() {
+    @MainActor static func main() async {
         UserDefaults.standard.register(defaults: ["vortx.devicePlaybackMemory.owner": "cw-fixture"])
         let profileID = UUID()
         let viewer = profileID.uuidString, primary = "https://addon.invalid/a", other = "https://addon.invalid/b"
@@ -152,6 +152,110 @@ enum AppleCWSelectionTests {
         check(!AppleCWCard.meetsHistoryFloor(received, floor: 1080, remembered: false), "no proof for an unlabelled alternative")
         check(!AppleCWCard.meetsHistoryFloor(fresh, floor: 2160, remembered: true), "explicit resolution downgrade")
         check(AppleCWCard.meetsHistoryFloor(better, floor: 2160, remembered: false), "an eligible labelled alternative")
+        let inventory = [primary + "/manifest.json"] + (1...38).map { other + String($0) }
+        func installed(_ urls: [String], disabled: Set<String> = [], name: String = "Same name") -> CWInstalledSource? {
+            let providers = urls.map { base in
+                EpisodeSourceProvider(source: .init(base: base.replacingOccurrences(of: "/manifest.json", with: ""),
+                                                     name: name), videoID: episode.id, streamID: episode.id,
+                                      metadataID: nil)
+            }
+            return CWInstalledSource(installation: token, profile: viewer, type: "series", titleID: resume.id,
+                                     videoID: episode.id, installed: urls.map { ($0, name) },
+                                     providers: providers, disabled: disabled)
+        }
+        let lookup = installed(inventory)!
+        var contacted: [String] = []
+        let isolated = await lookup.fetch { provider, type in
+            contacted.append(provider.source.base)
+            check(provider.streamID == episode.id && type == "series", "the one request is for the exact episode")
+            return group(provider.source.base, [better, firstPlay, received])
+        }
+        check(contacted == [primary], "the installed source answers without starting the other 38 providers")
+        check(installed([other]) == nil && installed([primary, primary + "/manifest.json"]) == nil &&
+              installed(inventory, disabled: [primary + "/manifest.json"]) == nil &&
+              installed(inventory, disabled: [primary]) == nil, "missing, duplicate or disabled installations are ineligible")
+        let falseOrigin = await lookup.fetch { _, _ in group(other, [received]) }
+        check(falseOrigin == nil, "an answer from a different installation cannot be relabelled")
+        let title = SourceTitleMatch.Target(title: "Example", season: 1, episode: 2)
+        func limited(_ raw: CoreStreamSourceGroup, _ card: AppleCWCard, _ target: AppleCWCard.Target,
+                     _ saved: LastStreamStore.Entry?, _ proof: WatchedRelease? = nil,
+                     pin: ResolvedPin? = nil, floor: Int = 1080) -> CoreStream? {
+            lookup.select(in: raw, card: card, target: target, saved: saved, watched: proof, prepared: nil,
+                          pin: pin, cached: [], title: title, threshold: 0, floor: floor)
+        }
+        check(limited(isolated!, resume, sameEpisode, known) == received,
+              "a rotating saved release starts without winning the all-provider rank")
+        check(limited(group(lookup.transport, [better]), resume, sameEpisode, known) == nil,
+              "a missing saved release cannot silently select a different edition")
+        let previous = AppleCWCard(id: "fixture", type: "series", videoID: "episode-one", seconds: 0, upNext: true)
+        let proof = WatchedRelease(installed: [(primary, "Same name")], profile: viewer, installation: token,
+                                   addon: "Same name", release: "fixture", language: "en", resolution: 1080,
+                                   measured: 1080, instant: true)!
+        let prior = link("sig=old&exp=4102444800", name: "English 1080p", file: "Example.S01E01.1080p.mkv")
+        var previousEntry = known
+        previousEntry.videoId = "episode-one"
+        previousEntry.episode = 1
+        previousEntry.playedRelease = CWPlayedRelease(stream: prior, installation: token)
+        let successor = link("sig=next&exp=4102444800", name: "English 1080p")
+        check(limited(group(lookup.transport, [prior, successor]), previous, noOffset, previousEntry, proof) == successor,
+              "a missing prepared pick renews the confirmed successor from the watched release")
+        check(limited(group(lookup.transport, [prior]), previous, noOffset, previousEntry, proof) == nil &&
+              limited(group(lookup.transport, [successor]), previous, noOffset, previousEntry) == nil &&
+              limited(group(lookup.transport, [successor]), previous, noOffset, previousEntry, proof, floor: 2160) == nil,
+              "Up Next requires proof and cannot replay its predecessor or drop resolution")
+        let reused = link("sig=old&exp=4102444800", name: "English 1080p")
+        check(limited(group(lookup.transport, [reused]), previous, noOffset, previousEntry, proof) == nil,
+              "a new episode label cannot make the previous episode's exact address safe")
+        let wrong = link("sig=next&exp=4102444800", name: "English 1080p", file: "Different.Show.S01E02.1080p.mkv")
+        check(limited(group(lookup.transport, [wrong]), previous, noOffset, previousEntry, proof) == nil,
+              "an explicit title contradiction overrides matching release and episode numbers")
+        func panel(_ scoped: [CoreStreamSourceGroup] = [], episode: Int = 2, service: String = "Same name",
+                   owner: String? = token, address: String? = nil) -> WatchedRelease.Panel? {
+            WatchedRelease.resumeEvidence(titleID: "fixture", videoID: "episode-two", scopedGroups: scoped,
+                stream: successor, url: URL(string: address ?? successor.url!), resolvedHash: nil, profile: viewer,
+                installation: owner, installed: [(primary, "Same name")], suppliedBy: service, season: 1, episode: episode)
+        }
+        check(panel()?.groups.isEmpty == true && panel()?.evidence == [group(primary, [successor])],
+              "the player retains the verified one-provider row before its panel arrives")
+        check(panel(episode: 3) == nil && panel(service: "Other") == nil && panel(owner: nil) == nil &&
+              panel(address: prior.url) == nil && panel([group(primary, [prior])]) == nil,
+              "a missing installation, changed URL, wrong episode or conflicting panel cannot create proof")
+        let hydrated = WatchedRelease.episodePanel(titleID: "fixture", videoID: "episode-two",
+            groups: [group(other, [better])], previous: panel(), stream: successor, url: URL(string: successor.url!),
+            resolvedHash: nil, profile: viewer, installation: token)
+        check(hydrated.groups == [group(other, [better])] && hydrated.evidence.contains(group(primary, [successor])),
+              "a later partial panel leaves exact source attribution intact and exposes only current alternatives")
+        let originalGroup = "torrentio|" + String(repeating: "a", count: 40)
+        let changedGroup = "torrentio|" + String(repeating: "b", count: 40)
+        let direct = WatchedRelease(installed: [(primary, "Torrentio")], profile: viewer, installation: token,
+                                    addon: "Torrentio", release: originalGroup, language: "en",
+                                    resolution: 1080, measured: 2160, instant: true)!
+        func variant(_ number: Int, service: String = "RD", team: String = "Joy", path: String = "play",
+                     name: String = "Test Series") -> CoreStream {
+            stream(["url": "https://cdn.invalid/" + path + ".mkv?sig=private&exp=4102444800",
+                    "name": "[" + service + "+] Torrentio 4K",
+                    "title": name + " S01E0\(number) (2160p x265 10bit " + team + ").mkv",
+                    "behaviorHints": ["bingeGroup": number == 1 ? originalGroup : changedGroup]])
+        }
+        let mounted = variant(1, path: "previous")
+        var witness = CWPlayedRelease(stream: mounted, installation: token)!
+        witness.nextEpisode = witness.episodeWitness(mounted, title: "Test Series", addon: direct.addon,
+                                                    language: direct.language, release: direct.release)
+        let bytes = try! JSONEncoder().encode(witness)
+        previousEntry.playedRelease = try! JSONDecoder().decode(CWPlayedRelease.self, from: bytes)
+        check(witness.nextEpisode != nil && !String(decoding: bytes, as: UTF8.self).contains("private"),
+              "per-file recovery persists only the verified comparison")
+        let perFile = installed(inventory, name: "Torrentio")!
+        func advance(_ rows: [CoreStream]) -> CoreStream? {
+            perFile.select(in: .init(id: perFile.transport, addon: "Torrentio", streams: rows), card: previous,
+                          target: noOffset, saved: previousEntry, watched: direct, prepared: nil, pin: nil, cached: [],
+                          title: .init(title: "Test Series", season: 1, episode: 2), threshold: 0, floor: 2160)
+        }
+        check(advance([variant(2)]) == variant(2), "a changed per-file release token can recover the same service and team")
+        check(advance([variant(2, service: "AD")]) == nil && advance([variant(2, team: "Other")]) == nil &&
+              advance([variant(2, path: "previous")]) == nil && advance([variant(2, name: "Wrong Show")]) == nil &&
+              advance([variant(3)]) == nil && advance([variant(2), variant(3)]) == nil,
+              "per-file recovery rejects another service, team, path collision, title or episode")
         check(resumeSource(next, sameEpisode) == nil && resumeSource(resume, noOffset) == nil, "Up Next cannot reuse the old file")
         known.episode = 3
         check(resumeSource(resume, sameEpisode) == nil, "different episode with the same opaque id")

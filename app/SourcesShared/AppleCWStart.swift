@@ -23,18 +23,7 @@ struct AppleCWCard: Hashable {
     /// Check a known expiry again at presentation. A provider may issue a short-lived
     /// link even while the local request is still in its retention window.
     static func permitsPlaybackURL(_ url: URL, now: Date = Date()) -> Bool {
-        guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
-              ["http", "https"].contains(parts.scheme?.lowercased() ?? ""), parts.host?.isEmpty == false,
-              parts.user == nil, parts.password == nil else { return false }
-        let fields = parts.queryItems ?? []
-        let coordinates = EpisodePlaybackIdentity.DeliveryQuery(fields)
-        if case .invalid = coordinates { return false }
-        for key in fields where ["expires", "expire", "expiry", "exp", "e"].contains(key.name.lowercased()) {
-            guard let value = key.value, let raw = Int64(value), raw > 0 else { return false }
-            if coordinates.isEpisodeField(key) { continue }
-            guard TimeInterval(raw > 10_000_000_000 ? raw / 1000 : raw) > now.timeIntervalSince1970 else { return false }
-        }
-        return true
+        EpisodePlaybackIdentity.DeliveryQuery.permitsPlaybackURL(url, now: now)
     }
 
     static func isMovieVideo(_ video: String, season: Int?, episode: Int?) -> Bool {

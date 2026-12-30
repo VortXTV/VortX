@@ -199,6 +199,7 @@ struct HomeView: View {
                     // fresh on close.
                     HomeHeroTrailerLayer(model: heroTrailer,
                                          enabled: isActive && homeContentVisible && scenePhase == .active
+                                            && continueWatchingRequestID == nil
                                             && autoplayTrailers && !reduceMotion
                                             && RemoteConfig.snapshot.isFeatureOn("trailers", default: true))
                         .trailerAutoplayCovered(interestsPresentation != nil)
@@ -1265,6 +1266,7 @@ struct CoreContinueWatchingRow: View {
     @EnvironmentObject private var profiles: ProfileStore
     private var core: CoreBridge { CoreBridge.shared }   // actions only; not observed, so engine events do not re-render it
     @State private var unavailableContinueWatching: String?
+    @State private var unavailableSource: CWManualSourceRequest?
     @State private var resumeTask: Task<Void, Never>?
     @State private var pendingPlay: AppleCWPendingPlay<HomeContinueWatchingSelection.Intent>?
 
@@ -1281,7 +1283,11 @@ struct CoreContinueWatchingRow: View {
                 rail(group, display: display)
             }
         }
-        .modifier(AppleCWProgress(pending: resumeTask != nil && continueWatchingRequestID != nil) {
+        .modifier(AppleCWProgress(pending: resumeTask != nil && continueWatchingRequestID != nil,
+                                  unavailable: $unavailableSource, choose: { fallback in
+            guard isActive, detailTarget == nil, presenter.request == nil, fallback.intent == intent else { return }
+            manualSource = fallback
+        }) {
             continueWatchingRequestID = nil
             resumeTask?.cancel()
             resumeHoardTask?.cancel()
@@ -1429,7 +1435,7 @@ struct CoreContinueWatchingRow: View {
             if pendingPlay?.matches(continueWatchingRequestID, card: AppleCWCard(item), owner: intent) == true { return }
             resumeTask?.cancel()
             let profileID = profiles.activeID
-            let remembered = LastStreamStore.entry(for: item.id, profileID: profileID)
+            let remembered = LastStreamStore.entry(for: item.id, videoID: item.state.videoId, profileID: profileID)
             let rememberedURL = remembered.flatMap { $0.url.isEmpty ? nil : URL(string: $0.url) }
             if ConnectivityMonitor.shared.hasConfirmedOfflinePath,
                rememberedURL?.isFileURL != true, let target = DownloadedContinueWatchingTarget(item: item) {
@@ -1443,19 +1449,22 @@ struct CoreContinueWatchingRow: View {
     }
 
     private func resolveResume(_ item: CoreCWItem) {
-        guard intent?.source == .local, traktSessionID == nil, !ConnectivityMonitor.shared.hasConfirmedOfflinePath
-        else { openDetails(item); return }
+        guard intent?.source == .local, traktSessionID == nil else { openDetails(item); return }
+        guard !ConnectivityMonitor.shared.hasConfirmedOfflinePath else {
+            unavailableContinueWatching = "Connect to the internet or download this title to watch offline."
+            return
+        }
         let card = AppleCWCard(item)
         let request = UUID(), presentation = presenter.requestGeneration
         guard let lock = currentProfileLock(), upNextStartIsCurrent(lock),
               intent?.isCurrent(core: core, profiles: profiles) == true else { return }
-        let remembered = LastStreamStore.entry(for: item.id, profileID: lock.profileID)
+        let remembered = LastStreamStore.entry(for: item.id, videoID: item.state.videoId, profileID: lock.profileID)
         let current: @MainActor () -> Bool = {
             !Task.isCancelled && continueWatchingRequestID == request && detailTarget == nil
                 && presenter.requestGeneration == presentation && upNextStartIsCurrent(lock)
                 && intent?.isCurrent(core: core, profiles: profiles) == true
                 && card.isLocalHistoryCurrent(core: core, profiles: profiles)
-                && LastStreamStore.entry(for: item.id, profileID: lock.profileID) == remembered
+                && LastStreamStore.entry(for: item.id, videoID: item.state.videoId, profileID: lock.profileID) == remembered
         }
         continueWatchingRequestID = request
         pendingPlay = intent.map { .init(requestID: request, card: card, owner: $0) }
@@ -1472,7 +1481,7 @@ struct CoreContinueWatchingRow: View {
                                                          intent: intent, afterAutomaticLookup: true)
                     guard fallback.isCurrent else { return }
                     VXProbe.log("cw-resume", "no safe automatic match, offering sources")
-                    manualSource = fallback
+                    unavailableSource = fallback
                 }
                 return
             }
@@ -1488,7 +1497,8 @@ struct CoreContinueWatchingRow: View {
                 headers: launch.ref == nil ? stream.requestHeaders : nil, debridRef: launch.ref, sourceStream: stream,
                 sourceAddon: launch.origin.addon, sourceInstallation: launch.installation,
                 debridProviders: launch.providers, enginePlayerVideoId: engineID,
-                wasResume: launch.seconds != nil, startAtSeconds: launch.seconds)
+                wasResume: launch.seconds != nil, preparedUpNext: launch.successorChoice != nil,
+                preparedChoice: launch.successorChoice, startAtSeconds: launch.seconds)
             if let cid = SourceIndexClient.resumeContentID(itemID: item.id, videoID: meta.videoId,
                                                             season: meta.season, episode: meta.episode) {
                 resumeHoardTask = Task(priority: .utility) {
@@ -1508,14 +1518,14 @@ struct CoreContinueWatchingRow: View {
             isActive && detailTarget == nil && presenter.request == nil && profiles.activeID == profileID
                 && intent?.source == .local && traktSessionID == nil
                 && intent?.isCurrent(core: core, profiles: profiles) == true
-                && LastStreamStore.entry(for: item.id, profileID: profileID) == remembered
+                && LastStreamStore.entry(for: item.id, videoID: item.state.videoId, profileID: profileID) == remembered
                 && isCurrentLocalDownloadTarget(target)
         }
         guard ownsRoute() else { return }
         resumeHoardTask?.cancel()
         resumeHoardTask = nil
         guard let candidate = DownloadStore.shared.offlineContinueWatchingDownload(for: target) else {
-            openDetails(item)
+            unavailableContinueWatching = "No matching download is available for offline playback."
             return
         }
         let requestID = UUID()
@@ -1545,14 +1555,21 @@ struct CoreContinueWatchingRow: View {
             guard let entry = preparedUpNextEntry(item, profileID: pid) else { return nil }
             return { startPreparedUpNext(item, entry: entry, profileID: pid) }
         }
-        guard let entry = LastStreamStore.entry(for: item.id, profileID: pid) else {
+        guard let entry = LastStreamStore.entry(for: item.id, videoID: item.state.videoId, profileID: pid) else {
             LastStreamStore.logResume("noEntry", libraryId: item.id, profileID: pid); return nil
         }
-        guard !entry.url.isEmpty || entry.canRenew else { return nil }
+        guard !entry.url.isEmpty || entry.canRenew else {
+            LastStreamStore.logResume("renewLink", libraryId: item.id, profileID: pid)
+            return nil
+        }
         if let url = URL(string: entry.url), url.isFileURL {
             return { resumeDownloaded(item, entry: entry, file: url, profileID: pid) }
         }
-        guard AppleCWCard(item).acceptsRemembered(entry), item.resumeSeconds > 0 else { return nil }
+        guard item.resumeSeconds > 0, AppleCWCard(item).acceptsRemembered(entry) else {
+            LastStreamStore.logResume(item.resumeSeconds > 0 ? "recheckSource" : "zeroOffset",
+                                      libraryId: item.id, profileID: pid)
+            return nil
+        }
         if PlaybackSettings.torrentsDisabled && entry.torrent == true {
             LastStreamStore.logResume("torrentDisabled", libraryId: item.id, profileID: pid); return nil
         }
@@ -1561,7 +1578,7 @@ struct CoreContinueWatchingRow: View {
             videoID: entry.videoId
         )
         if hasEpisodicPhysicalIdentity, let cwVideo = item.state.videoId, cwVideo != entry.videoId {
-            LastStreamStore.logResume("episodeMoved:\(cwVideo)|\(entry.videoId)", libraryId: item.id, profileID: pid); return nil
+            LastStreamStore.logResume("episodeMoved", libraryId: item.id, profileID: pid); return nil
         }
         if entry.debridService == nil,
            EpisodePlaybackIdentity.needsMovieFileSelection(torrent: entry.torrent, fileIdx: entry.fileIdx,
@@ -1573,7 +1590,7 @@ struct CoreContinueWatchingRow: View {
     }
 
     /// The next episode a player prepared for this Up next card, in the remembered-link shape the direct start
-    /// plays. Nil (with one diagnostics line) keeps the detail-page path. The same decision as iPhone: the
+    /// plays. Nil leaves the provider refresh to the shared resolver. Both platforms check the
     /// finished episode, a live web link, the binge keep-source choice the pick was ranked under, torrents
     /// allowed, thirty-minute freshness, plus the Kids setting the ranking ran under.
     private func preparedUpNextEntry(_ item: CoreCWItem, profileID pid: UUID?) -> PreparedEpisodeLaunch? {
@@ -1599,6 +1616,8 @@ struct CoreContinueWatchingRow: View {
               EpisodeSourceOwner(legacySources: [], legacyIsCurrent: { true }).admitsPick(pick, choice: sticky) else {
             if case .fallback(let reason) = decision {
                 LastStreamStore.logResume("upNext:\(reason)", libraryId: item.id, profileID: pid)
+            } else {
+                LastStreamStore.logResume("upNext:unverified", libraryId: item.id, profileID: pid)
             }
             return nil
         }
@@ -1659,7 +1678,7 @@ struct CoreContinueWatchingRow: View {
         let credential = CredentialScopeRegistry.shared.capture()
         // This action may have been captured while rendering a card long before the actual tap.
         func ownsRememberedRequest() -> Bool {
-            startsUpNext || (LastStreamStore.entry(for: item.id, profileID: pid) == entry
+            startsUpNext || (LastStreamStore.entry(for: item.id, videoID: item.state.videoId, profileID: pid) == entry
                 && AppleCWCard(item).acceptsRemembered(entry))
         }
         // The card's offset belongs to the finished episode; the next one starts at its own resume point.
@@ -1782,6 +1801,7 @@ struct CoreContinueWatchingRow: View {
                                 streamType: requestType, streamId: entry.videoId)
                 guard let eps = await launchEpisodes(requirePreparedRow: false),
                       launchIsCurrent(), ownsRememberedRequest() else { return }
+                guard AppleCWCard.permitsPlaybackURL(resolvedURL) else { resolveResume(item); return }
                 let groups = entry.resumeGroups(bridge.streamGroups(forStreamId: entry.videoId), profileID: pid)
                 let source = resumeSource(entry: entry, url: resolvedURL, groups: groups,
                                           forceDirect: true)
@@ -1823,6 +1843,7 @@ struct CoreContinueWatchingRow: View {
             }
             guard let eps = await launchEpisodes(requirePreparedRow: startsUpNext),
                   launchIsCurrent(), ownsRememberedRequest() else { return }
+            guard AppleCWCard.permitsPlaybackURL(resolvedURL) else { resolveResume(item); return }
             var groups = bridge.streamGroups(forStreamId: entry.videoId)
             if startsUpNext {
                 guard isActive, detailTarget == nil, upNextStartIsCurrent(upNextLock) else { return }
@@ -1864,7 +1885,7 @@ struct CoreContinueWatchingRow: View {
                                   file: URL, profileID: UUID?) {
         guard isActive, detailTarget == nil, presenter.request == nil, profiles.activeID == profileID,
               intent?.isCurrent(core: core, profiles: profiles) != false,
-              LastStreamStore.entry(for: item.id, profileID: profileID) == entry,
+              LastStreamStore.entry(for: item.id, videoID: item.state.videoId, profileID: profileID) == entry,
               traktSessionID == nil || TraktAuth.storedSessionID == traktSessionID else { return }
         resumeHoardTask?.cancel()
         resumeHoardTask = nil
@@ -1881,7 +1902,7 @@ struct CoreContinueWatchingRow: View {
                                     onUnavailable: { resolveResume(item) }, stillCurrent: {
             continueWatchingRequestID == requestID && detailTarget == nil && profiles.activeID == profileID
                 && (intent?.source != .local || AppleCWCard(item).isLocalHistoryCurrent(core: core, profiles: profiles))
-                && LastStreamStore.entry(for: item.id, profileID: profileID) == entry
+                && LastStreamStore.entry(for: item.id, videoID: item.state.videoId, profileID: profileID) == entry
                 && candidate.ownsCurrentContext(core: core)
                 && intent?.isCurrent(core: core, profiles: profiles) != false
                 && (traktSessionID == nil || TraktAuth.storedSessionID == traktSessionID)

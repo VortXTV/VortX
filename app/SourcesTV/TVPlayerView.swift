@@ -14884,7 +14884,7 @@ struct TVPlayerView: View {
     /// refresh's exact settled title response. In particular, `core.metaDetails` is a shared slot and may
     /// still contain a covered detail page, so it is never read as authority here.
     private func hydrateDirectResumeMetadataForPlayerUI() {
-        guard startedFromResume, let current = curMeta else { return }
+        guard startedFromResume || startedPreparedUpNext, let current = curMeta else { return }
         if isEpisodePlaybackContext {
             hydrateEpisodeSourcesForPlayerUI(current)
             return
@@ -14908,14 +14908,21 @@ struct TVPlayerView: View {
         let choice = SeriesSourceSticky.snapshot(for: current.libraryId)
         let deadline = ProcessInfo.processInfo.systemUptime + SourceSettlementPolicy.maximumWait
         let resume: WatchedRelease.Panel?
-        if startedFromResume, downloadedPlayback == nil, pendingAdvance == nil,
+        if startedFromResume || startedPreparedUpNext, downloadedPlayback == nil, pendingAdvance == nil,
            curMeta?.libraryId == current.libraryId, curMeta?.videoId == current.videoId,
            curSourceStream == initialSourceStream, isolatedEpisodeSources[current.videoId] == nil,
            owner.isCurrent, playbackMutationTarget.stillOwnsCurrentContext(core: core) {
+            let scoped = core.streamGroups(forStreamId: current.videoId)
             resume = WatchedRelease.resumeEvidence(
-                titleID: current.libraryId, videoID: current.videoId, scopedGroups: core.streamGroups(forStreamId: current.videoId),
+                titleID: current.libraryId, videoID: current.videoId, scopedGroups: scoped,
                 stream: curSourceStream, url: curURL, resolvedHash: curDebridRef?.infoHash ?? currentTorrentHash,
-                profile: ProfileStore.shared.activeID?.uuidString, installation: mountedInstallation, installed: owner.installed)
+                profile: ProfileStore.shared.activeID?.uuidString, installation: mountedInstallation, installed: owner.installed,
+                suppliedBy: initialSourceAddon, season: current.season, episode: current.episode)
+            if scoped.isEmpty, let resume {
+                // First frame can precede the panel. Keep evidence separate from selectable rows.
+                isolatedEpisodeSources = [current.videoId: resume]
+                isolatedEpisodeSourceOwner = owner
+            }
         } else {
             resume = nil
         }
@@ -14944,7 +14951,7 @@ struct TVPlayerView: View {
 
     private func hydrateDirectResumeSeriesInventory(force: Bool = false) {
         guard downloadedPlayback == nil else { return }
-        guard (startedFromResume || force), isEpisodePlaybackContext, let launchMeta = curMeta else { return }
+        guard (startedFromResume || startedPreparedUpNext || force), isEpisodePlaybackContext, let launchMeta = curMeta else { return }
         cancelDirectResumeInventoryRefresh()
         directResumeInventoryRefreshTask = Task { @MainActor in
             // The player surface may appear before its physical load token is published. Wait behind
