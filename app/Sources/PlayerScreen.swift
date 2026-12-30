@@ -7204,6 +7204,7 @@ struct PlayerScreen: View {
                                 preparedRemux: VortXPreparedRemuxAttachment? = nil,
                                 expectedPreparedRemuxOwner: VortXPreparedRemuxOwnerIdentity? = nil,
                                 finalTransport: URL? = nil,
+                                incomingPickWasExplicit: Bool? = nil,
                                 nativeSource: UsenetNodeClient.PlaybackSource = .mounted) -> PlayerLoadToken? {
         guard nativeSource.admits(u, mounted: activeNativeLease) else { return nil }
         #if os(iOS) && !CINEMA_UI_SMOKE_RENDERER
@@ -7317,7 +7318,10 @@ struct PlayerScreen: View {
             reusing: loadToken
         )
         let issuedToken = candidateToken == player.activeLoadToken ? candidateToken : nil
-        if let issuedToken, pendingAdvance != nil, !currentPickWasExplicit, incomingEpisodeChoice?.audioLanguage != nil {
+        // A new pick is published only after loadFile succeeds. Retries keep
+        // the mounted pick. An incoming episode must use its own intent.
+        if let issuedToken, pendingAdvance != nil, !(incomingPickWasExplicit ?? currentPickWasExplicit),
+           incomingEpisodeChoice?.audioLanguage != nil {
             incomingAudioHold.begin(player, loadToken: issuedToken)
         }
         if privatePlayback == nil, issuedToken != nil { RecentPlayback.shared.record(.load, screen: playbackGateToken) }
@@ -10770,9 +10774,13 @@ struct PlayerScreen: View {
             guard pending.loadToken == loadToken else { return false }
             guard !pending.terminal else { return false }
         } else if !decodedQualityGateApplies {
+            incomingAudioHold.finish()
             return true
         }
-        guard !currentPickWasExplicit else { return true }
+        guard !currentPickWasExplicit else {
+            incomingAudioHold.finish()
+            return true
+        }
         guard !playbackExited, playbackMutationTarget.stillOwnsCurrentContext(core: core),
               coordinator.player?.activeLoadToken == loadToken else { return false }
         let sourceOwner = EpisodeSourceOwner(core: core, account: account)
@@ -11206,6 +11214,7 @@ struct PlayerScreen: View {
             preparedRemux: preparedRemux,
             expectedPreparedRemuxOwner: expectedPreparedRemuxOwner,
             finalTransport: finalTransport,
+            incomingPickWasExplicit: explicitPick,
             nativeSource: .incoming(debridRef?.nativeUsenetLease)
         )
         if pendingAdvance != nil {
@@ -13250,6 +13259,7 @@ struct PlayerScreen: View {
                 activeToken: coordinator.player?.activeLoadToken,
                 pendingToken: pending.loadToken
               ) else { return false }
+        incomingAudioHold.finish()
         let acceptedSubtitleTimingScope = pending.subtitleTimingScope
         episodeViewerRetry = nil
         pendingAdvance = nil

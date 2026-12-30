@@ -555,9 +555,13 @@ struct TVPlayerView: View {
             guard pending.loadToken == loadToken else { return false }
             guard !pending.terminal else { return false }
         } else if !decodedQualityGateApplies {
+            incomingAudioHold.finish()
             return true
         }
-        guard !currentPickWasExplicit else { return true }
+        guard !currentPickWasExplicit else {
+            incomingAudioHold.finish()
+            return true
+        }
         guard !leftPlayback, playbackMutationTarget.stillOwnsCurrentContext(core: core),
               coordinator.player?.activeLoadToken == loadToken else { return false }
         let sourceOwner = EpisodeSourceOwner(core: core, account: account)
@@ -7073,6 +7077,7 @@ struct TVPlayerView: View {
                                 preparedRemux: VortXPreparedRemuxAttachment? = nil,
                                 expectedPreparedRemuxOwner: VortXPreparedRemuxOwnerIdentity? = nil,
                                 finalTransport: URL? = nil,
+                                incomingPickWasExplicit: Bool? = nil,
                                 nativeSource: UsenetNodeClient.PlaybackSource = .mounted) -> PlayerLoadToken? {
         guard nativeSource.admits(url, mounted: activeNativeLease) else { return nil }
         // Every accepted source/rebind path funnels through this load command. Retire position telemetry from
@@ -7196,7 +7201,10 @@ struct TVPlayerView: View {
             )
         }
         let issuedToken = candidateToken == player.activeLoadToken ? candidateToken : nil
-        if let issuedToken, pendingAdvance != nil, !currentPickWasExplicit, incomingEpisodeChoice?.audioLanguage != nil {
+        // A new pick is published only after loadFile succeeds. Retries keep
+        // the mounted pick. An incoming episode must use its own intent.
+        if let issuedToken, pendingAdvance != nil, !(incomingPickWasExplicit ?? currentPickWasExplicit),
+           incomingEpisodeChoice?.audioLanguage != nil {
             incomingAudioHold.begin(player, loadToken: issuedToken)
         }
         if privatePlayback == nil, issuedToken != nil { RecentPlayback.shared.record(.load, screen: progressUploadHoldToken) }
@@ -7505,6 +7513,7 @@ struct TVPlayerView: View {
         let issuedToken = loadIntoPlayer(
             newURL, headers: nextHeaders, live: nextIsLive, contentHint: nextHint,
             resumeOrigin: resume,
+            incomingPickWasExplicit: userInitiated,
             nativeSource: .incoming(debridRef?.nativeUsenetLease)
         )
         if pendingAdvance != nil {
@@ -16281,6 +16290,7 @@ struct TVPlayerView: View {
                     preparedRemux: pre.preparedRemux,
                     expectedPreparedRemuxOwner: expectedPreparedRemuxOwner,
                     finalTransport: finalTransport,
+                    incomingPickWasExplicit: false,
                     nativeSource: .incoming(pre.debridRef?.nativeUsenetLease)
                 ) else {
                     nextVideo.discardOpening()
@@ -16510,6 +16520,7 @@ struct TVPlayerView: View {
                     guard let issuedToken = loadIntoPlayer(
                         u, headers: nextHeaders, live: nextIsLive,
                         contentHint: nextHint, resumeOrigin: resolvedResume,
+                        incomingPickWasExplicit: false,
                         nativeSource: .incoming(selected.ref?.nativeUsenetLease)
                     ) else {
                         if episodeSwitchIsCurrent(
@@ -16609,6 +16620,7 @@ struct TVPlayerView: View {
                 activeToken: coordinator.player?.activeLoadToken,
                 pendingToken: pending.loadToken
               ) else { return false }
+        incomingAudioHold.finish()
         let acceptedSubtitleTimingScope = pending.subtitleTimingScope
         episodeViewerRetry = nil
         pendingAdvance = nil

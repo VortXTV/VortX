@@ -73,6 +73,20 @@ typealias PlayerLoadToken = Int
             precondition(start.range(of: "incomingAudioHold.finish()")!.upperBound <
                          start.range(of: "incomingAudioHold.begin(player, loadToken: issuedToken)")!.lowerBound,
                          "retire the previous load before starting the new hold")
+            let admission = shell.components(separatedBy: "private func admitIncomingEpisodeAudio(")[1]
+                .components(separatedBy: "\n    }")[0]
+            let successful = admission.components(separatedBy: "return true").dropLast()
+            precondition(successful.count == 3 && successful.allSatisfy {
+                $0.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix("incomingAudioHold.finish()")
+            }, "every successful path releases the provisional mute, including a new viewer pick")
+            let commit = shell.components(separatedBy: "private func commitPendingAdvanceOnFirstFrame(")[1]
+                .components(separatedBy: "pendingAdvance = nil")[0]
+            precondition(commit.contains("incomingAudioHold.finish()"), "committing an episode never keeps provisional mute")
+            let tv = path.contains("TVPlayerView")
+            precondition(start.contains("incomingPickWasExplicit ?? currentPickWasExplicit") &&
+                         shell.contains("incomingPickWasExplicit: " + (tv ? "userInitiated," : "explicitPick,")) &&
+                         (!tv || shell.components(separatedBy: "incomingPickWasExplicit: false,").count == 3),
+                         "a viewer pick and a fresh episode each use the incoming source's intent")
             for scope in shell.components(separatedBy: "coordinator.player?.invalidateLoadToken()").dropLast() {
                 precondition(scope.suffix(140).contains("incomingAudioHold.finish()"),
                              "a rejected or cancelled episode must release its provisional mute")
