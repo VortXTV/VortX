@@ -434,7 +434,8 @@ final class NextVideoBuffer: Sendable {
     // original URL and every redirect before opening a connection.
     private static let actions: Set<String> = [
         "resolve", "resolver", "play", "playback", "redirect", "proxy", "stream",
-        "unrestrict", "magnet", "torrent", "debrid", "download", "transcode"
+        "unrestrict", "magnet", "torrent", "debrid", "download", "transcode",
+        "usenet", "nzb", "easynews", "realdebrid", "real-debrid", "alldebrid", "all-debrid", "premiumize", "torbox"
     ]
 
     fileprivate static func permitsReadAhead(_ url: URL) -> Bool {
@@ -445,6 +446,7 @@ final class NextVideoBuffer: Sendable {
               !path.contains("\\"), !path.contains("?"), !path.contains("#"),
               !path.lowercased().split(separator: "/").dropLast().contains(where: {
                   actions.contains(String($0)) || $0 == "." || $0 == ".." || $0.contains(":")
+                      || (($0.utf8.count == 40 || $0.utf8.count == 64) && $0.allSatisfy(\.isHexDigit))
               }) else { return false }
         for field in parts.queryItems ?? [] {
             let key = field.name.lowercased()

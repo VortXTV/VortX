@@ -939,6 +939,11 @@ private enum NextVideoBufferTests {
                      "%72esolve%2Fname/video.mkv", "a%252fplayback%252fshow.mkv",
                      "debrid/unrestrict/video.mkv", "route/play/video.mkv", "stream/opaque",
                      "view/episode.mkv?url=https%3A%2F%2Fmedia.example%2Ffile.mkv",
+                     "realdebrid/key/" + String(repeating: "a", count: 40) + "/null/2/Episode.mkv",
+                     "files/" + String(repeating: "A0", count: 32) + "/episode.mp4",
+                     String(repeating: "0", count: 40) + "/episode.mkv", "nzb/my-id/episode.mkv",
+                     "settings/UseNet/file/episode.mkv", "media/TorBox/next.mkv", "AllDebrid/id/next.mp4",
+                     "real-debrid/next.mp4", "easynews/file/episode.mkv", "Premiumize/episode.mp4",
                      "episode.mkv?action=resolve", "magnet/next.mkv", "opaque"] {
             let blocked = URL(string: "https://addon.example/" + path)!
             let key = NextVideoPreloader.Key(episode: "s1e2", generation: 35, source: blocked)
