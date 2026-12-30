@@ -541,9 +541,19 @@ internal class WatchedRelease private constructor(
             if (stable) row.addon.lowercase() + " " + StreamRanking.signature(row) else StreamRanking.signature(row))
         val service = serviceOf(source)
         val played = playedUrl.toHttpUrlOrNull() ?: return emptyList()
+        // A cached Torrentio reply uses the same member twice. Require the original
+        // installation, a live handoff and the mounted route before considering a pair.
+        val torBoxEdition = if (open?.mainAudio?.role == PlaybackAudioIntent.Role.MAIN &&
+            playedContext != null && mountedEpisode(detail) == origin &&
+            numbered?.service == StreamRanking.ServiceProvider.TORBOX && numbered.file.team != null &&
+            numbered.namespace.equals("torrentio", true) && played.cachedTorBoxMember(source) &&
+            group.base.toHttpUrlOrNull()?.let {
+                it.isHttps && it.host == played.host && it.port == played.port &&
+                    it.username.isEmpty() && it.password.isEmpty() && it.fragment == null
+            } == true) previous.torBoxEdition() else null
         if (!source.consistentService(service) || !stablePeerGroup &&
             !played.validFor(source, current, edition, service, series, previous, origin.title, mountedAudio,
-                allowExpired = true, active = open != null)) return emptyList()
+                allowExpired = true, active = open != null, namedTorBox = torBoxEdition != null)) return emptyList()
         val rows = group.streams.filter { it.sourceInstallation === source.sourceInstallation }
         val family = if (stable) source.fileFamily() else null
         val repeatedList = stableDirectGroup && rows.any { row ->
@@ -640,6 +650,10 @@ internal class WatchedRelease private constructor(
             val label = episodeTitle(member)
             if (label in supplemental && label != SourceTitleMatch.normalized(next.title) ||
                 behindScenes.containsMatchIn(member.episodeTags(next.title))) extras.add(row)
+            if (torBoxEdition != null && (!changedFile || !named || row in extras || link == null ||
+                    link.host != played.host || row.numberedFile() != numbered ||
+                    member.torBoxEdition() != torBoxEdition || !link.cachedTorBoxMember(row) ||
+                    link.encodedPathSegments[2] != played.encodedPathSegments[2])) return@filter false
             // Prefer an identical release suffix when neither team's tag is readable.
             // This only orders otherwise eligible deliveries and cannot establish a match.
             if (watchedEnding != null && !changedFile && edition.team == null && file.team == null &&
@@ -707,7 +721,7 @@ internal class WatchedRelease private constructor(
                 (stable || watchedFile.accepts(file, floor, multiple = true)) &&
                 encoderTeam(previous) == encoderTeam(member) &&
                 (link == null || link.validFor(row, expected, file, deliveryService, series, member, next.title, voice,
-                    allowExpired = stable, active = open != null))
+                    allowExpired = stable, active = open != null, namedTorBox = torBoxEdition != null))
         }
         if (candidates.isEmpty() || !stable && candidates.size != 1) return emptyList()
         // My audio (#117) hides positive mismatches only. A missing or mixed tag is not a mismatch.
@@ -850,9 +864,27 @@ internal class WatchedRelease private constructor(
         }
     }
 
+    // Audio labels may vary across otherwise identical editions.
+    private fun String.torBoxEdition() = technicalEnding()?.lowercase()?.split('.', ' ', '-', '_')
+        ?.filterNot { it.isEmpty() || it in languageNames || mixedAudio.matches(it) }
+
+    // numberedFile has already checked a direct HTTPS file, its basename, headers,
+    // service and release tags. Compare the opaque configuration only in memory.
+    private fun HttpUrl.cachedTorBoxMember(row: StreamSource): Boolean {
+        val parts = encodedPathSegments
+        return (row.addon.equals("Torrentio", true) || row.addon == host && host.substringBefore('.') == "torrentio") &&
+            row.title.lineSequence().first() == "[TB+] Torrentio" && row.url == toString() && query == null &&
+            parts.size == 7 && parts[0] == "resolve" && parts[1] == "torbox" &&
+            opaqueParameter.matches(parts[2]) && ".." !in parts[2] && !parts[2].equals("null", true) &&
+            !parts[2].equals("undefined", true) && parts[3] == row.bingeGroup?.substringAfterLast('|') &&
+            pathSegments[4] == row.filename && parts[5].toIntOrNull() != null && parts[5].all { it in '0'..'9' } &&
+            pathSegments[6] == row.filename
+    }
+
     private fun HttpUrl.validFor(row: StreamSource, expected: DebridResolver.Episode, edition: StreamRanking.EpisodeFile,
                                  service: StreamRanking.ServiceProvider, series: String, member: String,
-                                 caption: String, voice: String, allowExpired: Boolean, active: Boolean): Boolean {
+                                 caption: String, voice: String, allowExpired: Boolean, active: Boolean,
+                                 namedTorBox: Boolean): Boolean {
         val name = host.trimEnd('.')
         // A local address is admissible only for the identical mounted origin. The origin
         // check above includes the scheme and port. This never authorizes a preload request.
@@ -878,7 +910,9 @@ internal class WatchedRelease private constructor(
                 !part.agreesWith(service) || part.namesClip(series, caption, row.featureName()) } ||
             labels.any { !it.consistentSeries(series, expected.season) || episodeFileClaim(it, expected) == false } ||
             labels.audioLabels().any { !it.compatibleAudio(stableDirectGroup, voice, caption) } ||
-            pathSegments.dropLast(1).any { it.substringAfterLast('.', "").lowercase() in mediaExtensions } ||
+            pathSegments.dropLast(1).withIndex().any { (index, part) ->
+                !(namedTorBox && index == 4) && part.substringAfterLast('.', "").lowercase() in mediaExtensions
+            } ||
             labels.dropLast(1).any { !edition.accepts(StreamRanking.mediaFileTags(it), floor) }) return false
         val label = if (leaf == delivered) labels.last(String::isNotEmpty) else leaf
         val file = StreamRanking.mediaFileTags(label, direct = true)

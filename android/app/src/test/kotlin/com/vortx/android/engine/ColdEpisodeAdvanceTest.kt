@@ -1553,6 +1553,55 @@ class ColdEpisodeAdvanceTest {
         assertTrue(errors.toString(), errors.isEmpty())
     }
 
+    @Test fun onlyTwoLiveAndCorroboratedCachedTorBoxMembersCanRepeatAnInnerFilename() {
+        val provider = "https://provider.example.org"
+        val context = PlaybackContext(PlaybackContext.Owner("viewer", true), detail.id, first.id, detail.type.id, 1, 1,
+            detail.name, null, PlaybackContext.Provenance(null, null, false, null, null), 8L)
+        val live = EpisodePlaybackAccess(mainAudio = PlaybackAudioIntent("en", PlaybackAudioIntent.Role.MAIN))
+        fun member(n: Int, key: String, audio: String = "", team: String = "-Group", codec: String = "HEVC"): StreamSource {
+            val file = direct(n, "2160p.WEB-DL$audio", badge = "[TB+] Torrentio\n2160p", team = team)
+            val name = requireNotNull(file.filename).replace("HEVC", codec)
+            val hash = key.repeat(40)
+            return file.copy(id = key, nativePlaybackToken = key, bingeGroup = "torrentio|$hash", filename = name, description = name,
+                url = "$provider/resolve/torbox/SYNTHETIC/$hash/$name/3/$name")
+        }
+        val origin = member(1, "a")
+        val second = member(2, "b")
+        val mixed = member(2, "c", ".MULTi")
+        val french = member(2, "d", ".French")
+        fun StreamSource.route(before: String, after: String) = copy(url = requireNotNull(url).replaceFirst(before, after))
+        for (tap in listOf(null, ManualEpisodeTarget(next) { true })) for (only in listOf(false, true)) {
+            val reading = prefs.copy(preferredAudioOnly = only, audioLanguages = listOf("en"))
+            fun select(vararg rows: StreamSource, from: StreamSource = origin, open: EpisodePlaybackAccess? = live,
+                       base: String = provider, heard: String? = "en"): List<StreamSource> {
+                val playback = video.copy(url = from.url!!, playbackContext = context)
+                val proof = WatchedRelease.capture(from, playback, 2160, heard, 2L) ?: return emptyList()
+                val raw = listOf(StreamGroup("Torrentio", rows.toList(), base))
+                return proof.freshEpisode(raw, StreamRanking.applyUserFilters(raw, reading), detail, next, reading,
+                    false, releases, tap, open) { false }.flatMap { it.streams }
+            }
+            assertEquals(listOf(second), select(second, heard = null))
+            assertEquals(listOf(mixed), select(mixed))
+            assertEquals(listOfNotNull(french.takeUnless { only }), select(french))
+            assertSame(second, select(french, second).firstOrNull())
+            assertTrue(select(second, open = null).isEmpty())
+            assertTrue(select(second, base = "https://different.example.org").isEmpty())
+            assertTrue(select(second, from = origin.route("S01E01", "S01E03")).isEmpty())
+            assertTrue(select(second.route("SYNTHETIC", "null"), from = origin.route("SYNTHETIC", "null")).isEmpty())
+            assertTrue(select(second, from = origin.copy(title = "Torrentio\n2160p")).isEmpty())
+            assertTrue(select(second, from = direct(1, badge = "[TB+] Torrentio\n2160p")).isEmpty())
+            for (bad in listOf(second.route("S01E02", "S01E03"), second.route("Test.Series", "Other.Show"),
+                second.route("/3/", "/pick/"), second.route("SYNTHETIC", "DIFFERENT"),
+                second.route("b".repeat(40), "e".repeat(40)), second.route(provider, "https://elsewhere.example.org"),
+                second.route("/resolve/", "/proxy/"), second.route("/torbox/", "/realdebrid/"),
+                second.copy(url = second.url + "?redirect=true"), second.copy(title = "[TB] Torrentio\n2160p"),
+                second.copy(sourceInstallation = SourceInstallation()), member(2, "e", team = "-Other"),
+                member(2, "e", team = ""), member(2, "e", codec = "AV1"), member(2, "e", ".Sample"), member(3, "e"))) {
+                assertTrue(select(bad).isEmpty())
+            }
+        }
+    }
+
     @Test fun aFileHashMayRotateOnlyUnderTheSameVerifiedProviderAndEdition() {
         val third = Episode("series:1:3", "Third", 1, 3)
         val series = detail.copy(videos = listOf(first, next, third))
