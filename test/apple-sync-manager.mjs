@@ -69,8 +69,12 @@ if (process.argv[2] === '--extract') {
     private func authorizedWebsiteAccountAdoption(_ document: [String: Any], plaintext: Data, revision: Int,
         capture: CredentialScopeRegistry.Capture, requiringCheckpoint: Bool) throws -> NativeWebsiteAccountAdoption? { nil }
     private func prepareNativeLegacyMaterial(_ document: [String: Any], capture: CredentialScopeRegistry.Capture,
-        websiteAdoption: NativeWebsiteAccountAdoption?) async throws -> NativeLegacyPreparation {
+        websiteAdoption: NativeWebsiteAccountAdoption?, carriers: VortxNativeOwnerHistoryIngress.Carriers? = nil) async throws -> NativeLegacyPreparation {
         precondition(websiteAdoption == nil)
+        if let carriers {
+            precondition((carriers.native != nil) == (document["nativeSync"] != nil))
+            precondition((carriers.host != nil) == (document["nativeHostPreferences"] != nil))
+        }
         return try await prepareNativeLegacyMaterial(document, capture: capture)
     }`);
   }

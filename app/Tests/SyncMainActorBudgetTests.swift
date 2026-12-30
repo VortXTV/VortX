@@ -76,6 +76,10 @@ struct SyncMainActorBudget {
         let receive = steps.prefix(5).reduce(0) { $0 + $1.milliseconds }
         let upload = steps.suffix(2).reduce(0) { $0 + $1.milliseconds }
         let merge = MergeBudget()
+        try measure("native conversion avoided on main") {
+            let native = try VortxSyncSignpost.carrier(parsed["nativeSync"], as: VortxJSON.self)
+            precondition(native != nil)
+        }
         measure("legacy digest") { precondition(merge.nativeLegacyConversionDigest(parsed) != nil) }
         measure("legacy roster") {
             precondition(MergeBudget.resolveRoster(from: parsed, fullOnly: true)?.profiles.count == profiles.count)

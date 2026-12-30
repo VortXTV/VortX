@@ -16,8 +16,10 @@ check_step() {
 }
 check_step VortXSyncManager.swift 'VortxSyncSignpost.interval("SyncOpen"' 1
 check_step VortXSyncManager.swift 'VortxSyncSignpost.interval("SyncParse"' 1
-# The nativeSync and nativeHostPreferences carriers of the receive, legacy conversion, restore and export merges.
-check_step VortXSyncManager.swift 'VortxSyncSignpost.carrier(' 1
+# Decode each carrier once in the existing response worker. Only initial seeds have no prior read.
+check_step VortXSyncManager.swift 'VortxSyncSignpost.carrier(' 0
+check_step VortXSyncManager.swift 'websiteAdoption: admitted.websiteAdoption, carriers: carriers)' 2
+check_step VortXSyncManager.swift 'websiteAdoption: adoption, carriers: carriers)' 2
 check_step VortxNativeOwnerHistoryIngress.swift 'VortxSyncSignpost.carrier(' 2
 check_step VortXSyncCrypto.swift 'interval("SyncConvert")' 1
 check_step VortXSyncManager.swift 'VortxSyncSignpost.interval("SyncExactParse"' 0

@@ -346,9 +346,18 @@ if bridge.contains("@MainActor var hasOwnerHistorySession: Bool {") {
         + "                              sourceIsCurrent: sourceIsCurrent, nativeDirtySettings: exportedDirtySettings)"
     nativeExportReturn = nativePush.contains(legacyReturn + (guardedMetadata ? "\n    }" : "\n#else"))
 }
+let nativeCommit = section(syncSource, from: "private func commitNativePulledDocument(", until: "func syncDown(")
+check(!ownPreparation.contains("VortxSyncSignpost.carrier(")
+      && ownPreparation.contains("nativeSync: carriers.native, abi: VortxCABI()")
+      && ownPreparation.contains("legacyNativeProjection(ownerHistoryRead.snapshotData)")
+      && [nativeBootstrap, nativePush, nativeCommit].allSatisfy {
+          appearsBefore("let carriers = try read.carriers.get()", "prepareNativeLegacyMaterial(", in: $0)
+          && $0.contains("carriers: carriers)") && $0.contains("read.slices.host")
+      },
+      "restore, upload and receive reuse the authenticated read while typed history stays on its own checkpoint path")
 check(nativePush.contains("let conversion = nativeLegacyConversionDecision(doc, capture: capture)")
                 && nativePush.contains("var prepared: NativeLegacyPreparation?")
-                && nativePush.contains("prepared = try await prepareNativeLegacyMaterial(doc, capture: capture, websiteAdoption: adoption)")
+                && nativePush.contains("prepared = try await prepareNativeLegacyMaterial(doc, capture: capture, websiteAdoption: adoption, carriers: carriers)")
                 && nativePush.contains("legacyMaterial: prepared?.material")
                 && nativePush.contains("sourceAuthority: cloudAuthority.including(prepared?.authority), authenticatedSourceArchive: prepared?.sourceArchive")
                 && nativePush.contains("if prepared != nil { recordNativeLegacyConversion(conversion.digest, capture: capture) }")
