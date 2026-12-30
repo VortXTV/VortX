@@ -935,6 +935,101 @@ extension EpisodeAudioSelectionTests {
                 "url": location ?? "https://cdn.example.org/media/" + item.behaviorHints!.filename!,
                 "behaviorHints": ["bingeGroup": item.behaviorHints!.bingeGroup!, "filename": item.behaviorHints!.filename!]])
         }
+        let prefix = "installed|", pack = prefix + firstHash, separate = prefix + secondHash
+        let packStart = peer(1, hash: firstHash, release: pack)
+        let packNext = peer(2, hash: firstHash, index: 1, release: pack), single = peer(2, release: separate)
+        for language in ["en", nil] {
+            let source = SeriesSourceSticky.Snapshot(seriesKey: "series", profile: profile, addon: addon,
+                bingeGroup: pack, audioLanguage: language, resolution: 2160, watchedClass: .peerToPeer,
+                installation: choice.installation, measuredResolution: 2160, displayedHeight: 2160,
+                sourceGrade: file.grade?.rawValue, releaseTeamKey: file.teamKey, numberedFileKey: file.numberedFileKey)
+            func members(_ rows: [CoreStream]) -> [CoreStream] {
+                ranked(rows, watching: packStart, snapshot: source)
+            }
+            check(members([single]) == [single] && members([packNext]) == [packNext] &&
+                  members([single, packNext]) == [packNext], "prefer the watched pack, otherwise prove the next file separately")
+            let otherTeam = peer(2, release: separate, extra: ["behaviorHints": ["bingeGroup": separate,
+                "filename": "Example.S01E02.2160p.WEB-DL.HEVC-Other.mkv"]])
+            let otherGrade = peer(2, release: separate, extra: ["behaviorHints": ["bingeGroup": separate,
+                "filename": "Example.S01E02.2160p.BluRay.HEVC-Group.mkv"]])
+            for rejected in [peer(2, hash: firstHash, index: 0, release: pack), peer(2, index: nil, release: separate),
+                             peer(2, release: "other|" + secondHash), peer(2, release: pack), peer(3, release: separate),
+                             peer(2, series: "Other", release: separate), peer(2, release: separate, height: 1080),
+                             peer(2, release: separate, extra: ["name": "[RD+] 4K"]), otherTeam, otherGrade] {
+                check(members([rejected]).isEmpty, "a file-specific group must verify its hash, index, series, edition and service")
+            }
+            check(members([single, peer(3, release: separate)]).isEmpty &&
+                  ranked([single], watching: packStart, snapshot: source, prepared: true).isEmpty &&
+                  ranked([single], watching: packStart, snapshot: source, armed: false).isEmpty,
+                  "a distinct torrent never qualifies for early playback or an ambiguous index")
+            if language != nil {
+                check(members([peer(2, label: ".French", release: separate)]).isEmpty,
+                      "a positive audio mismatch cannot use the per-file allowance")
+            }
+            var held = source
+            held.watchedClass = .instant
+            let playing = direct(packStart).playableURL!
+            for manual in [false, true] {
+                func ticket(_ member: CoreStream, url: URL = playing, hash: String? = firstHash,
+                            service: DebridService? = .torBox) -> EpisodeSourceReceipt {
+                    let result = EpisodeSourceReceipt(videoID: after.videoId, owner: owner)
+                    if manual {
+                        result.expectSelectedEpisode(from: before, rows: nav, current: packStart, url: url, exhausted: [],
+                            choice: held, verifiedCurrentHash: hash, currentService: service)
+                    } else {
+                        result.expectDirectNext(from: before, route: .init(after: 0, rows: nav), rows: nav,
+                            current: packStart, url: url, exhausted: [], audio: language,
+                            verifiedCurrentHash: hash, currentService: service)
+                    }
+                    result.acceptWatched(.init(id: base, addon: addon, streams: [member]), seriesID: "series",
+                        provider: .init(source: .init(base: base, name: addon), videoID: after.videoId, streamID: after.videoId,
+                            metadataID: nil, matchesWatchedInstallation: true), deadline: .infinity)
+                    return result
+                }
+                func candidates(_ receipt: EpisodeSourceReceipt, hashes: Set<String>, recording: Bool = true) -> [CoreStream] {
+                    owner.automaticGroups(receipt.groups ?? [], choice: held, season: 1, episode: 2, cachedHashes: hashes,
+                        directOnly: false, cold: receipt, checkingAudioFor: before.name, recordingPeerCache: recording)
+                        .flatMap(\.streams)
+                }
+                check(ticket(single, hash: nil).directNext == nil && ticket(single, service: nil).directNext == nil &&
+                      ticket(single, hash: secondHash).directNext == nil && ticket(single, url: packStart.playableURL!).directNext == nil &&
+                      ticket(single, url: direct(single).playableURL!).directNext == nil,
+                      "a held mount needs the outgoing service, hash and actual member address")
+                let reused = peer(2, hash: firstHash, index: 0, release: pack)
+                let bare = ticket(single, url: packStart.playableURL!, hash: nil, service: nil)
+                check(candidates(ticket(reused), hashes: [firstHash]).isEmpty &&
+                      candidates(bare, hashes: [firstHash, secondHash]).isEmpty &&
+                      candidates(ticket(single), hashes: [firstHash]).isEmpty,
+                      "a reused index, a bare cache lookup or an uncached successor cannot advance a held episode")
+                for member in [single, packNext] {
+                    let receipt = ticket(member), hash = member.infoHash!, address = direct(member).playableURL!
+                    func issue(_ url: URL, verified: String? = hash, service: DebridService? = .torBox,
+                               prepared: Bool = false) -> Bool {
+                        receipt.admitsMemberForPlayback(member, url: url, base: base, meta: after, choice: held,
+                            resolved: true, prepared: prepared, verifiedCachedHash: verified, verifiedCachedService: service)
+                    }
+                    check(candidates(receipt, hashes: [hash], recording: false) == [member] && !issue(address) &&
+                          candidates(receipt, hashes: [hash]) == [member] && !issue(address, prepared: true) &&
+                          !issue(address, service: nil) && !issue(address, verified: nil) && !issue(member.playableURL!) &&
+                          !issue(playing), "a held successor needs a newly resolved member from the same service")
+                    check(issue(address) && !issue(address) && receipt.confirmsIssuedResolution(member, url: address, meta: after),
+                          "both a different file in a pack and a separate held torrent bind one issued address")
+                    guard let retry = receipt.viewerRetry(from: before, choice: held) else {
+                        check(false, "a held member can offer an explicit retry")
+                        continue
+                    }
+                    let restarted = EpisodeSourceReceipt(videoID: after.videoId, owner: owner)
+                    check(!restarted.restartSelection(retry, from: before, rows: nav, choice: held, exhausted: []) &&
+                          !restarted.restartSelection(retry, from: before, rows: nav, choice: held, exhausted: [],
+                            currentURL: playing, verifiedCurrentHash: secondHash, currentService: .torBox) &&
+                          restarted.restartSelection(retry, from: before, rows: nav, choice: held, exhausted: [],
+                            currentURL: playing, verifiedCurrentHash: firstHash, currentService: .torBox) &&
+                          restarted.directNext?.currentCachedService == .torBox &&
+                          restarted.directNext?.peerCachedHashes.isEmpty == true && restarted.directNext?.issuedFreshResolution == nil,
+                          "retry must re-confirm the outgoing reference and discard the incoming cache grant")
+                }
+            }
+        }
         for snapshot in [choice, unknown] {
             for manual in [false, true] {
                 func issueReceipt(_ deadline: TimeInterval, rows: [CoreStream] = [next]) -> EpisodeSourceReceipt {

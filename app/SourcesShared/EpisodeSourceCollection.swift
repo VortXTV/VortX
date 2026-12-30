@@ -160,6 +160,7 @@ struct EpisodeSourceProvider: Equatable, Sendable {
         var issuedFreshResolution: CoreStream?
         var issuedResolutionURL: URL?
         var issuedInstallation: String?
+        var currentCachedService: DebridService?
         // A known hit vetoes raw fallback. Only a verified live reference can authorize it.
         var peerCachedHashes: Set<String> = []
         var selectedByViewer = false
