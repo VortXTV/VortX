@@ -23,7 +23,7 @@ private struct DetailMoveCommandHandler: ViewModifier {
 }
 
 /// The video is pinned behind the scroll view. Follow the title block so reading
-/// sources or later rails cannot start audio or fade away the focused controls.
+/// sources or later rails cannot start audio.
 private struct TVDetailTrailerPosition: ViewModifier {
     @State private var visible = false
 
@@ -1616,7 +1616,6 @@ struct DetailView: View {
                     }
                     .padding(.bottom, Theme.Space.xl)
                 }
-                .trailerChrome()
             }
         }
         .observeDetailTrailerCovers()
@@ -1750,7 +1749,6 @@ struct DetailView: View {
                     }
                     .padding(.bottom, Theme.Space.xl)
                 }
-                .trailerChrome()
             }
         }
         .observeDetailTrailerCovers()
@@ -3668,7 +3666,6 @@ struct CoreEpisodeStreams: View {
                 .padding(.horizontal, Theme.Space.screenEdge)
                 .padding(.bottom, Theme.Space.xl)
             }
-            .trailerChrome()
         }
         }
         .observeDetailTrailerCovers()

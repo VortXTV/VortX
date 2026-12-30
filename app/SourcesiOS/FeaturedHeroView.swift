@@ -57,6 +57,9 @@ struct FeaturedHeroView: View {
     /// Height added to the shared band. Mac Home passes the space it reclaims above its Customize row so the
     /// billboard runs down to just above it; every other hero leaves it 0.
     var extraHeight: CGFloat = 0
+    /// Home and Discover let the hero text recede while its preview plays untouched. Library and
+    /// category pages leave this off, so nothing on them ever dims.
+    var fadesWhenIdle = false
 
     @ObservedObject private var l10n = LocalizedMetadataStore.shared   // localized hero title/logo override
     @ObservedObject private var playbackGate = FullscreenPlaybackGate.shared
@@ -152,7 +155,7 @@ struct FeaturedHeroView: View {
             .onAppear { model.setLightweightBrowsing(rendering.lightweight) }
             .onValueChange(of: rendering.lightweight) { model.setLightweightBrowsing($0) }
             .trailerExpandControl()
-            .trailerIdleScope(onPlaying: model.setAudiblePreview)
+            .trailerIdleScope(fadesPage: fadesWhenIdle, onPlaying: model.setAudiblePreview)
             .cinemaHeroCard()
             .padding(.horizontal, CinemaHeroCardGeometry.inset)
             .padding(.top, Theme.Space.xs)

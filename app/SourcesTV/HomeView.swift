@@ -312,7 +312,7 @@ struct HomeView: View {
                     .ignoresSafeArea()   // absolute top-left, clear of the hero title below
             }
             .trailerExpandControl()
-            .trailerIdleScope()
+            .trailerIdleScope(fadesPage: true)
             .environment(\.homeTrailerFocus, focusModels.liveFocus)
             .background(Theme.Palette.canvas.ignoresSafeArea())
             .background(TVTabStackAnchor(tab: 0))

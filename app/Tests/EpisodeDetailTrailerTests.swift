@@ -47,11 +47,13 @@ import Foundation
             let episode = detail[start..<end]
             let shown = tv ? "currentVideo" : "shownVideo"
             precondition(episode.contains("EpisodeDetailTrailer(parent: meta, video: \(shown), hidden: episodeHidden"))
-            for modifier in [".trailerIdleScope()", ".trailerExpandControl()", ".trailerChrome()"] {
+            for modifier in [".trailerIdleScope()", ".trailerExpandControl()"] {
                 precondition(episode.components(separatedBy: modifier).count - 1 == (tv ? 1 : 2),
                              "the scrolling and Mac banners each need their own preview controls")
             }
             precondition(episode.contains(".observeDetailTrailerCovers()"))
+            precondition(!detail.contains(".trailerChrome()") && !detail.contains("fadesPage"),
+                         "no title or episode page hides its controls or source search behind a trailer")
             if tv {
                 precondition(episode.contains("presenter.request == nil, offeredVideoIsCurrent"))
                 precondition(detail.components(separatedBy: ".modifier(TVDetailTrailerPosition())").count == 4)

@@ -28,7 +28,19 @@ private enum TrailerChromeKey: EnvironmentKey {
     static let defaultValue = false
 }
 
+private enum TrailerIdleKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
 extension EnvironmentValues {
+    /// The viewer has left a moving preview alone for five seconds, so its sound may start.
+    /// This says nothing about the page around it. See `trailerChromeReceded`.
+    var trailerIdle: Bool {
+        get { self[TrailerIdleKey.self] }
+        set { self[TrailerIdleKey.self] = newValue }
+    }
+
+    /// Only a page that opted in with `fadesPage` gives its controls up to an idle preview.
     var trailerChromeReceded: Bool {
         get { self[TrailerChromeKey.self] }
         set { self[TrailerChromeKey.self] = newValue }
@@ -54,12 +66,16 @@ extension View {
     /// Apply only to a foreground element or the gradient above a preview.
     func trailerChrome() -> some View { modifier(TrailerChrome()) }
 
-    func trailerIdleScope(onPlaying: @escaping @MainActor (Bool) -> Void = { _ in }) -> some View {
-        modifier(TrailerIdleScope(onPlaying: onPlaying))
+    /// `fadesPage` is for Home and Discover, where the viewer is only looking around. Every other
+    /// page keeps its controls and source search readable for as long as it is open.
+    func trailerIdleScope(fadesPage: Bool = false,
+                          onPlaying: @escaping @MainActor (Bool) -> Void = { _ in }) -> some View {
+        modifier(TrailerIdleScope(fadesPage: fadesPage, onPlaying: onPlaying))
     }
 }
 
 private struct TrailerIdleScope: ViewModifier {
+    let fadesPage: Bool
     let onPlaying: @MainActor (Bool) -> Void
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
@@ -81,7 +97,8 @@ private struct TrailerIdleScope: ViewModifier {
                                               voiceOver: voiceOver, highContrast: contrast == .increased,
                                               reduceTransparency: reduceTransparency, reduceMotion: reduceMotion)
         content
-            .environment(\.trailerChromeReceded, active && receded)
+            .environment(\.trailerIdle, active && receded)
+            .environment(\.trailerChromeReceded, fadesPage && active && receded)
             .onPreferenceChange(TrailerBackdropMovingKey.self) { [binding = $moving] in
                 binding.wrappedValue = $0
             }

@@ -161,7 +161,7 @@ struct TrailerAutoplayView: View {
     #endif
 
     private struct Preview: View {
-        @Environment(\.trailerChromeReceded) private var receded
+        @Environment(\.trailerIdle) private var idle
         let request: Request
         let height: CGFloat
         let fetchDefault: (@MainActor (TrailerAutoplay) async -> TrailerRequest?)?
@@ -177,10 +177,10 @@ struct TrailerAutoplayView: View {
                     }
                     #if os(tvOS)
                     TVInHeroTrailerView(url: source.url, audioSidecar: source.audio, volume: request.volume,
-                                        allowSound: receded, timing: request.timing, isCurrent: isCurrent, playbackFailed: failed)
+                                        allowSound: idle, timing: request.timing, isCurrent: isCurrent, playbackFailed: failed)
                     #else
                     InHeroTrailerView(url: source.url, height: height, audioSidecar: source.audio, volume: request.volume,
-                                      allowSound: receded, timing: request.timing, isCurrent: isCurrent, playbackFailed: failed)
+                                      allowSound: idle, timing: request.timing, isCurrent: isCurrent, playbackFailed: failed)
                     #endif
                 }
             }

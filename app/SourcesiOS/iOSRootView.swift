@@ -1839,7 +1839,8 @@ struct iOSHomeView: View {
     @ViewBuilder
     private var homeFeaturedHero: some View {
         FeaturedHeroView(model: hero, onOpen: { path.append($0) }, eyebrow: String(localized: "Featured"),
-                         onTintChange: heroOwner.acceptHomeHeroTint, extraHeight: Self.homeHeroExtension)
+                         onTintChange: heroOwner.acceptHomeHeroTint, extraHeight: Self.homeHeroExtension,
+                         fadesWhenIdle: true)
             .trailerAutoplayCovered(!isActive || !path.isEmpty || homeSurpriseRoute != nil || showSignIn
                                     || showCustomizeHome || interestsPresentation != nil || unavailableContinueWatching != nil
                                     || continueWatchingRequestID != nil || player != nil)
@@ -5364,7 +5365,7 @@ struct iOSDiscoverView: View {
                     if mergeDiscoverSearch, hasSearchQuery {
                         mergedSearchResults
                     } else {
-                    FeaturedHeroView(model: hero, onOpen: { path.append($0) })
+                    FeaturedHeroView(model: hero, onOpen: { path.append($0) }, fadesWhenIdle: true)
                         .trailerAutoplayCovered(!isActive || !path.isEmpty || showFilters || showTogether || draws.route != nil)
                     // Below the hero: once this marker scrolls away the back-to-top button appears (#8).
                     // This marker lives only in the browse branch, so `active: isActive` suffices here.

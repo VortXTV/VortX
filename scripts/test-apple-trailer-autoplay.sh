@@ -72,10 +72,22 @@ for path in ['SourcesiOS/InHeroTrailerView.swift', 'SourcesTV/TVInHeroTrailerVie
     assert '.overlay(scrim.trailerChrome())' in source(path), path
 for path in ['SourcesiOS/FeaturedHeroView.swift', 'SourcesiOS/iOSDetailView.swift',
              'SourcesTV/HomeView.swift', 'SourcesTV/DetailView.swift']:
-    assert '.trailerIdleScope(' in source(path) and '.trailerChrome()' in source(path), path
+    assert '.trailerIdleScope(' in source(path), path
+# Only Home and Discover fade. Title, episode, Library and category pages stay readable throughout.
+fading = {path for folder in ['SourcesTV', 'SourcesiOS', 'SourcesShared'] for path in
+          (str(p.relative_to('app')) for p in Path('app', folder).rglob('*.swift'))
+          if 'fadesPage: true' in source(path) or 'fadesPage: fadesWhenIdle' in source(path)}
+assert fading == {'SourcesTV/HomeView.swift', 'SourcesiOS/FeaturedHeroView.swift'}, fading
+for path in ['SourcesiOS/iOSDetailView.swift', 'SourcesTV/DetailView.swift']:
+    assert '.trailerChrome()' not in source(path), path
+assert mobile.count('fadesWhenIdle: true') == 2
+assert 'extraHeight: Self.homeHeroExtension,\n                         fadesWhenIdle: true)' in mobile
+assert 'fadesWhenIdle: true)\n                        .trailerAutoplayCovered(!isActive || !path.isEmpty || showFilters' in mobile
+assert 'fadesWhenIdle' not in source('SourcesiOS/iOSBrowseGridView.swift')
 assert '.trailerChrome()' in source('SourcesTV/SharedUI.swift')
 hero = source('SourcesiOS/FeaturedHeroView.swift')
-assert '.trailerIdleScope(onPlaying: model.setAudiblePreview)' in hero
+assert '.trailerIdleScope(fadesPage: fadesWhenIdle, onPlaying: model.setAudiblePreview)' in hero
+assert 'var fadesWhenIdle = false' in hero
 assert 'content(hero)\n                    .trailerChrome()' not in hero
 assert 'pagingArrows.trailerChrome()' not in hero
 assert 'heroChrome.trailerChrome()' not in source('SourcesiOS/iOSDetailView.swift')
@@ -88,9 +100,9 @@ for part in ['TrailerBackdropPlayingKey.self', 'AmbientActivityProbe', 'UIFocusS
              'TrailerBackdropMovingKey.self', 'let preview = moving', '!update.focusHeading.isEmpty',
              '.opacity(receded ? 0.02 : 1)']:
     assert part in chrome, part
-assert 'allowSound: receded' in layer and r'@Environment(\.trailerChromeReceded)' in layer
-assert 'receded' not in layer[layer.index('private struct Request'):layer.index('private struct Preview')]
-assert layer.count('allowSound: receded') == 2, 'all platforms wait for idle before unmuting'
+assert 'allowSound: idle' in layer and r'@Environment(\.trailerIdle)' in layer
+assert 'idle' not in layer[layer.index('private struct Request'):layer.index('private struct Preview')]
+assert layer.count('allowSound: idle') == 2, 'all platforms wait for idle before unmuting'
 assert 'active || audible || expanded || bufferingHold' in chrome, 'reserve the hero through the idle delay'
 assert 'TrailerBackdropMovingKey.self, value: showClip && volume != nil' in source('SourcesiOS/InHeroTrailerView.swift')
 assert '@AppStorage("stremiox.trailerAutoplaySound") private var sound = true' in layer

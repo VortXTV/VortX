@@ -1766,7 +1766,6 @@ struct iOSDetailView: View {
             .padding(.horizontal, Theme.Space.md)
             .padding(.bottom, Theme.Space.lg + heroActionOverlap(width: width, viewport: height))
             .frame(width: cardWidth, alignment: .leading)
-            .trailerChrome()
         }
         // Chrome stays inside the same rounded bounds; the entire card respects the page's safe area.
         .overlay(alignment: .topLeading) { heroChrome }
@@ -7158,7 +7157,6 @@ struct iOSEpisodeStreams: View {
                 .padding(.horizontal, Theme.Space.md)
                 .padding(.bottom, Theme.Space.lg + overlap)
                 .frame(width: cardWidth, alignment: .leading)
-                .trailerChrome()
             }
             #if os(iOS)
             .overlay(alignment: .topLeading) {
@@ -7443,7 +7441,6 @@ struct iOSEpisodeStreams: View {
             .padding(.horizontal, Theme.Space.md)
             .padding(.bottom, Theme.Space.lg)
             .frame(width: cardWidth, alignment: .leading)
-            .trailerChrome()
         }
         .trailerExpandControl()
         .trailerIdleScope()
