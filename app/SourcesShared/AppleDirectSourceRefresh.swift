@@ -83,6 +83,19 @@ struct AppleDirectSourceRefresh: Sendable {
         self.failedURL = failedURL
     }
 
+    /// Decoder reloads replace a load token without changing the episode or its file.
+    /// This is attribution only. The first-frame callback must still own the new token.
+    struct MountedSource {
+        let episode: Int
+        let source: Int
+        let stream: CoreStream
+        let url: URL
+
+        func matches(episode: Int, source: Int, stream: CoreStream?, url: URL?) -> Bool {
+            self.episode == episode && self.source == source && self.url == url && self.stream == stream
+        }
+    }
+
     /// A rotated URL is not in the original Details list. Only the selected, verified row
     /// from the same installed add-on may identify that mount. Do not offer it in the picker.
     func episodeEvidence(for stream: CoreStream, url: URL, base: String,

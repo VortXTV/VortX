@@ -85,6 +85,16 @@ enum AppleCWSelectionTests {
                                     installed: mounts ?? installedMounts)
         }
         let rotatedEvidence = rotatedProof(rotated)
+        let sourceID = AppleDirectSourceRefresh.MountedSource(episode: 2, source: 4, stream: rotated, url: rotatedURL)
+        for _ in 1...2 {
+            check(sourceID.matches(episode: 2, source: 4, stream: rotated, url: rotatedURL),
+                  "reloads of the same renewed URL retain episode proof independently of the decoder token")
+        }
+        check(!sourceID.matches(episode: 3, source: 4, stream: rotated, url: rotatedURL)
+              && !sourceID.matches(episode: 2, source: 5, stream: rotated, url: rotatedURL)
+              && !sourceID.matches(episode: 2, source: 4, stream: fresh, url: rotatedURL)
+              && !sourceID.matches(episode: 2, source: 4, stream: rotated, url: URL(string: fresh.url!)),
+              "an episode change, source switch, different stream or different link invalidates renewed proof")
         check(rotatedProof(rotated, mounts: [(primary + "/manifest.json", "Same name")])?.resumeInstallation == token,
               "the registry holds the manifest while the player holds its stream base")
         check(rotatedProof(rotated, mounts: [(primary + "/manifest.json", "Other name"), (primary, "Same name")]) == nil,

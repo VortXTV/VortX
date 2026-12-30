@@ -66,6 +66,11 @@ enum SeriesSourceSticky {
         var source: (addon: String?, bingeGroup: String?) { (addon, bingeGroup) }
         /// Automatic resolution requires a non-P2P transport for this series.
         var keepsInstantSource: Bool { watchedClass == .instant }
+
+        func matchesRelease(installation: String?, group: String?) -> Bool {
+            self.installation?.isEmpty == false && self.installation == installation
+                && bingeGroup?.isEmpty == false && bingeGroup == group
+        }
     }
 
     /// The class of the file that just rendered. A raw torrent row the debrid service resolved plays as a

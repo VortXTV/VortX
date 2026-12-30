@@ -14,6 +14,12 @@ import Foundation
         precondition(!P.inventoryLacksDesired(["fre", "und"], desired: "en"))
         precondition(!P.inventoryLacksDesired([], desired: "en"))
         precondition(!P.inventoryLacksDesired([""], desired: "en"))
+        let knownRelease = SeriesSourceSticky.Snapshot(seriesKey: "series", profile: "p",
+            addon: "add", bingeGroup: "release", audioLanguage: nil, resolution: 1080, installation: "install")
+        precondition(knownRelease.matchesRelease(installation: "install", group: "release"))
+        precondition(!knownRelease.matchesRelease(installation: "other", group: "release"))
+        precondition(!knownRelease.matchesRelease(installation: "install", group: nil))
+        precondition(!knownRelease.matchesRelease(installation: "install", group: "different"))
         precondition(P.maximumRejectedSources == 3)
         precondition(P.shouldRetry(newlyRejected: true, rejectedCount: 1))
         precondition(P.shouldRetry(newlyRejected: true, rejectedCount: 2))
@@ -409,6 +415,12 @@ import Foundation
                          "an owned late track receipt must re-enter the held first frame")
             precondition(admission.contains("pendingAdvance?.loadToken == loadToken else { return }"),
                          "inventory timeout must not act on a replacement episode")
+            precondition(source.contains("sameRelease: choice.matchesRelease(installation: mountedInstallation,") &&
+                         !source.contains("sameRelease: pendingAdvance?.loadToken"),
+                         "the same verified crop applies before commit and after an in-place reload")
+            precondition(source.contains("mount.identity.matches(episode: episodeSwitchGeneration, source: sourceSwitchGeneration,") &&
+                         !source.contains("mount.load == coordinator.player?.activeLoadToken"),
+                         "a renewed source belongs to its exact episode and source across decoder retries")
             precondition(!source.contains("if explicit { incomingEpisodeChoice = nil }"))
             precondition(!source.contains("rememberSeriesAudio(selectedSubtitle"))
             precondition(source.contains("rememberWatchedSourceClass(seriesKey: key)\n        refreshTracks()"),

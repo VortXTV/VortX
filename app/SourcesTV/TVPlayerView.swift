@@ -467,8 +467,9 @@ struct TVPlayerView: View {
     // A superseded load may need restoration between panel refresh and first frame.
     // Only its attribution can use retained rows. Source selection still uses the live panel.
     private var mountedSourceEvidence: [CoreStreamSourceGroup] {
-        guard let mount = refreshedMount, mount.load == coordinator.player?.activeLoadToken,
-              pendingAdvance == nil, let meta = curMeta,
+        guard let mount = refreshedMount, pendingAdvance == nil, let meta = curMeta,
+              mount.identity.matches(episode: episodeSwitchGeneration, source: sourceSwitchGeneration,
+                                     stream: curSourceStream, url: curURL),
               mount.panel.titleID == meta.libraryId, mount.panel.videoID == meta.videoId,
               mount.panel.resumeInstallation == mountedInstallation else { return panelSourceEvidence }
         guard mount.owner.isCurrent, playbackMutationTarget.stillOwnsCurrentContext(core: core),
@@ -1210,7 +1211,7 @@ struct TVPlayerView: View {
     @State private var sourceResolutionTask: Task<Void, Never>?
     @State private var resumeRetryGeneration = 0
     @State private var directSourceRefresh = AppleDirectSourceRefresh.Budget()
-    @State private var refreshedMount: (load: PlayerLoadToken, panel: WatchedRelease.Panel, owner: EpisodeSourceOwner)?
+    @State private var refreshedMount: (identity: AppleDirectSourceRefresh.MountedSource, panel: WatchedRelease.Panel, owner: EpisodeSourceOwner)?
     @State private var episodeSwitchGeneration = 0
     /// Retains only the newest manual Next/Previous request while direct-resume metadata is still becoming
     /// an accepted episode inventory. The pure policy fences it to this exact playback before consuming it.
@@ -2979,9 +2980,8 @@ struct TVPlayerView: View {
         guard EpisodicAssetSanityPolicy.qualityVerdict(
             evidence: evidence, floor: floor, automatic: decodedQualityGateApplies,
             minimumHeight: choice.displayedHeight,
-            sameRelease: pendingAdvance?.loadToken == loadToken && choice.installation?.isEmpty == false
-                && choice.installation == mountedInstallation && choice.bingeGroup?.isEmpty == false
-                && choice.bingeGroup == currentStream?.behaviorHints?.bingeGroup
+            sameRelease: choice.matchesRelease(installation: mountedInstallation,
+                                               group: currentStream?.behaviorHints?.bingeGroup)
         ) == .reject else { return false }
         let hasAlternative = !qualityFloorHopUsed && nextUntriedStream() != nil
         let decoded = EpisodicAssetSanityPolicy.decodedResolutionClass(
@@ -12027,12 +12027,16 @@ struct TVPlayerView: View {
                 presentTerminalLoadFailure()
                 return
             }
+            guard coordinator.player?.activeLoadToken == refreshedLoad else { return }
             appliedResume = false; appliedVolume = false; pendingLibmpvResumeSeek = nil
             curURL = fresh.url
             curSourceStream = fresh.stream
             mountedInstallation = installation
             refreshedMount = request.episodeEvidence(for: fresh.stream, url: fresh.url, base: fresh.base,
-                                                      installed: owner.installed).map { (refreshedLoad, $0, owner) }
+                                                      installed: owner.installed).map { panel in
+                (.init(episode: episodeSwitchGeneration, source: sourceSwitchGeneration,
+                       stream: fresh.stream, url: fresh.url), panel, owner)
+            }
             exhaustedURLs.insert(failed)
             // A movie keeps its existing binding. Its replacement URL isn't in the Details snapshot.
             if meta.usesSeriesLifecycle { enginePlayerVideoId = fresh.bindEpisode(core, to: meta) }
