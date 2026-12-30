@@ -2186,6 +2186,37 @@ class ColdEpisodeAdvanceTest {
         }
     }
 
+    @Test fun anIsolatedLanguageOrFlagOutranksAHighBitrateCopyWithNoVoiceLabel() {
+        val from = direct(1)
+        fun delivery(text: String, key: String, sound: String) = direct(2, "2160p.WEB-DL.$sound").let { row ->
+            row.copy(nativePlaybackToken = key, description = text,
+                url = "https://media.invalid/api/v1/debrid/playback/a/$key/c/d/" + row.filename)
+        }
+        for ((language, flag) in listOf("en" to "🇬🇧", "es" to "🇪🇸", "it" to "🇮🇹", "ru" to "🇷🇺",
+            "cs" to "🇨🇿", "tr" to "🇹🇷", "ja" to "🇯🇵", "hi" to "🇮🇳", "de" to "🇩🇪")) {
+            val proof = requireNotNull(WatchedRelease.capture(from, video.copy(url = from.url!!), 2160, language, 2L))
+            val foreign = delivery(if (language == "en") "Italian" else "English", "wrong", "TrueHD.Atmos")
+            val name = java.util.Locale.forLanguageTag(language).getDisplayLanguage(java.util.Locale.ENGLISH)
+            for (only in listOf(false, true)) for (tap in listOf(null, ManualEpisodeTarget(next) { true })) {
+                fun select(vararg rows: StreamSource): List<StreamSource> {
+                    val groups = listOf(group(*rows))
+                    val reading = prefs.copy(preferredAudioOnly = only, audioLanguages = listOf(language))
+                    return proof.freshEpisode(groups, groups, detail, next, reading, false, releases, tap,
+                        EpisodePlaybackAccess()) { false }.flatMap { it.streams }
+                }
+                val neutral = delivery("Unknown", "plain", "TrueHD.Atmos")
+                val mixed = delivery("MULTi", "mixed", "TrueHD.Atmos")
+                for (text in listOf(name, flag)) {
+                    val spoken = delivery(text, "spoken", "DDP5.1")
+                    assertEquals("$language $text", listOf(spoken, neutral, mixed), select(foreign, neutral, mixed, spoken))
+                }
+                assertTrue(select(foreign).isEmpty())
+                val subtitle = delivery("Subs: $name", "subs", "DDP5.1")
+                assertEquals(neutral, select(neutral, subtitle).firstOrNull())
+            }
+        }
+    }
+
     @Test fun theHeardTrackWinsWithinTheWatchedEditionWithoutMakingAnUnknownTrackUnusable() {
         for ((language, word) in listOf("en" to "English", "ja" to "Japanese", "tr" to "Turkish",
             "de" to "German", "hi" to "Hindi", "fr" to "French")) {

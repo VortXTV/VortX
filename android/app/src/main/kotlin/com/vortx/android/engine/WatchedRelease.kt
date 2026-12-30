@@ -500,6 +500,8 @@ internal class WatchedRelease private constructor(
                 !distinctEpisode(row, expected) || !stable && !directFileAgrees(row, expected)) return@filter false
             val declared = StreamRanking.continuityLanguage(row)
             if (stable) languageRanks[row] = when {
+                row.hasSingleLanguageLabel(wantedAudio, series, next.title) &&
+                    !mixedAudio.containsMatchIn(StreamRanking.signature(row)) -> 0
                 row.hasLanguageOption(wantedAudio) -> 1
                 (declared ?: row.memberLanguage()) == wantedAudio && !mixedAudio.containsMatchIn(StreamRanking.signature(row)) -> 0
                 else -> 2
@@ -1165,8 +1167,18 @@ internal class WatchedRelease private constructor(
         private val trackPair = Regex("""(?i)(?<![a-z0-9])([a-z]{2,})\s*[,/+&|.]\s*(?=([a-z]{2,})(?![a-z0-9]))""")
         private val flags = Regex("""[\x{1F1E6}-\x{1F1FF}]{2}""")
         private val flagLanguages = mapOf("🇬🇧" to "en", "🇺🇸" to "en", "🇮🇹" to "it", "🇩🇪" to "de",
-            "🇯🇵" to "ja", "🇫🇷" to "fr", "🇮🇳" to "hi", "🇪🇸" to "es", "🇧🇷" to "pt", "🇰🇷" to "ko")
+            "🇯🇵" to "ja", "🇫🇷" to "fr", "🇮🇳" to "hi", "🇪🇸" to "es", "🇧🇷" to "pt", "🇰🇷" to "ko",
+            "🇷🇺" to "ru", "🇨🇿" to "cs", "🇹🇷" to "tr")
         private fun tagLanguage(raw: String) = languageNames[raw.lowercase()] ?: playbackAudioLanguage(raw)
+
+        // A whole language label can order already admitted choices. It never certifies
+        // a decoded track, or promotes a word inside a subtitle field or episode title.
+        private fun StreamSource.hasSingleLanguageLabel(wanted: String, series: String, caption: String) =
+            listOfNotNull(title, description, quality).any {
+                val label = it.trim()
+                flagLanguages[label] == wanted || languageNames[label.lowercase()] == wanted &&
+                    !label.equals(series, true) && !label.equals(caption, true)
+            }
 
         private fun String.hasLanguageOption(wanted: String): Boolean {
             val badges = audioBadges.find(this)?.value?.trim()?.split(' ')
