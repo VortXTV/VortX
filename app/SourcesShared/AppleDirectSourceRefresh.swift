@@ -22,6 +22,7 @@ struct AppleDirectSourceRefresh: Sendable {
     }
 
     let mediaType: String
+    let libraryID: String
     let videoID: String
     let episode: AppleCWSeriesEpisode?
     let profile: String
@@ -71,6 +72,7 @@ struct AppleDirectSourceRefresh: Sendable {
         }
         directHash = stream.infoHash?.lowercased()
         self.mediaType = type
+        self.libraryID = libraryID
         self.videoID = videoID
         if let season, let episode {
             self.episode = AppleCWSeriesEpisode(id: videoID, season: season, episode: episode)
@@ -79,6 +81,22 @@ struct AppleDirectSourceRefresh: Sendable {
         }
         self.profile = profile
         self.failedURL = failedURL
+    }
+
+    /// A rotated URL is not in the original Details list. Only the selected, verified row
+    /// from the same installed add-on may identify that mount. Do not offer it in the picker.
+    func episodeEvidence(for stream: CoreStream, url: URL, base: String,
+                         installed: [(base: String, name: String)]) -> WatchedRelease.Panel? {
+        let token = release.installation.base64EncodedString()
+        guard let episode, stream.url == url.absoluteString,
+              let source = installed.first(where: { PlaybackInstallation.token(for: $0.base, profile: profile) == token }),
+              !source.name.isEmpty,
+              let group = candidates(in: .init(id: base, addon: source.name, streams: [stream]), excluding: []),
+              WatchedRelease.matchesEpisode(stream, season: episode.season, episode: episode.episode)
+        else { return nil }
+        return WatchedRelease.resumeEvidence(titleID: libraryID, videoID: videoID, scopedGroups: [group],
+            stream: stream, url: url, resolvedHash: nil, profile: profile,
+            installation: token, installed: installed)
     }
 
     // Do the unbounded candidate scan off the player actor. An unchanged address otherwise

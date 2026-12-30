@@ -75,10 +75,45 @@ enum AppleCWSelectionTests {
         check(refresh(stream(["url": "https://cdn.invalid/file.mp4"])) == nil, "no release witness for an address alone")
         check(refresh(stream(["url": "https://cdn.invalid/Example.S01E02.1080p.mkv", "requiresAuth": true])) == nil,
               "do not renew protected media")
+        // Fix 5 renewed a playing release while Details still held its expired address.
+        let beforeRotation = [group(primary, [fresh])]
+        let rotatedURL = URL(string: rotated.url!)!
+        let installedMounts = [(base: primary, name: "Same name"), (base: other, name: "Same name")]
+        func rotatedProof(_ row: CoreStream, base: String = primary, url: URL? = nil,
+                          mounts: [(base: String, name: String)]? = nil) -> WatchedRelease.Panel? {
+            request.episodeEvidence(for: row, url: url ?? URL(string: row.url!)!, base: base,
+                                    installed: mounts ?? installedMounts)
+        }
+        let rotatedEvidence = rotatedProof(rotated)
+        check(rotatedProof(rotated, mounts: [(primary + "/manifest.json", "Same name")])?.resumeInstallation == token,
+              "the registry holds the manifest while the player holds its stream base")
+        check(rotatedProof(rotated, mounts: [(primary + "/manifest.json", "Other name"), (primary, "Same name")]) == nil,
+              "two aliases of one install must not bypass registry ambiguity")
+        check(rotatedEvidence?.groups.isEmpty == true && rotatedEvidence?.titleID == "tt100" && rotatedEvidence?.videoID == "tt100:1:2",
+              "keep a receipt for this episode only, outside the source picker")
+        check(rotatedProof(fresh) == nil && rotatedProof(rotated, url: URL(string: fresh.url!)) == nil,
+              "neither a failed nor a mismatched address is a refreshed row")
+        check(rotatedProof(better) == nil && rotatedProof(rotated, base: other) == nil
+              && rotatedProof(rotated, mounts: []) == nil && rotatedProof(rotated, mounts: installedMounts + installedMounts) == nil,
+              "never attribute another file, different add-on, removed or ambiguous install")
+        let afterRotation = WatchedRelease.refreshingPanel(beforeRotation, previous: rotatedEvidence?.evidence ?? [],
+            stream: rotated, url: rotatedURL, resolvedHash: nil, profile: viewer, installation: token)
+        let collision = WatchedRelease.refreshingPanel([group(primary, [rotated, rotated])],
+            previous: rotatedEvidence?.evidence ?? [], stream: rotated, url: rotatedURL, resolvedHash: nil,
+            profile: viewer, installation: token)
+        check(WatchedRelease.mountedOrigin(stream: rotated, url: rotatedURL, resolvedHash: nil,
+              groups: collision, profile: viewer, selectedInstallation: token) == nil,
+              "a rotation receipt cannot resolve conflicting current replies")
+        check(WatchedRelease.mountedOrigin(stream: rotated, url: rotatedURL, resolvedHash: nil,
+              groups: afterRotation, profile: viewer, selectedInstallation: token)?.installation == token,
+              "a verified link rotation must keep the watched installation for Next")
+
         let movie = link("v=1", file: "Example.2025.1080p.mkv")
         let nextMovie = link("v=2", file: "Example.2025.1080p.mkv")
         let movieRefresh = AppleDirectSourceRefresh(type: "movie", libraryID: "tt100", videoID: "tt100", season: nil,
             episode: nil, profile: viewer, installation: token, stream: movie, failedURL: URL(string: movie.url!)!)!
+        check(movieRefresh.episodeEvidence(for: nextMovie, url: URL(string: nextMovie.url!)!, base: primary,
+              installed: installedMounts) == nil, "movie renewal cannot seed episode history")
         let movieMatches = movieRefresh.candidates(in: group(primary, [movie, rotated, nextMovie]), excluding: [])
         check(movieMatches.flatMap { movieRefresh.select(in: $0, pin: nil) } == nextMovie, "movie-specific replacement")
         check(["HTTP 403 Forbidden", "HTTP 401", "permission denied", "NSURLErrorDomain -1013"].allSatisfy(AppleDirectSourceRefresh.denied)

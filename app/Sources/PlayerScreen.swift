@@ -3333,6 +3333,7 @@ struct PlayerScreen: View {
     @State private var switchingEpisode = false       // a Next/Prev/list switch is resolving its stream
     @State private var resumeRetryGeneration = 0
     @State private var directSourceRefresh = AppleDirectSourceRefresh.Budget()
+    @State private var refreshedMount: (load: PlayerLoadToken, panel: WatchedRelease.Panel, owner: EpisodeSourceOwner)?
     @State private var episodeSwitchGeneration = 0
     @State private var episodeResolveGeneration: Int?
     @State private var episodeResolutionTask: Task<Void, Never>?
@@ -7894,8 +7895,8 @@ struct PlayerScreen: View {
                 presentTerminalLoadFailure()
                 return
             }
-            guard loadRetryIntoPlayer(fresh.url, headers: nil, live: false, resumeTarget: position,
-                                      recoveryOwner: load, audioRecoveryOwner: load) != nil else {
+            guard let refreshedLoad = loadRetryIntoPlayer(fresh.url, headers: nil, live: false, resumeTarget: position,
+                                                          recoveryOwner: load, audioRecoveryOwner: load) else {
                 presentTerminalLoadFailure()
                 return
             }
@@ -7903,6 +7904,8 @@ struct PlayerScreen: View {
             curURL = fresh.url
             curSourceStream = fresh.stream
             mountedInstallation = installation
+            refreshedMount = request.episodeEvidence(for: fresh.stream, url: fresh.url, base: fresh.base,
+                                                      installed: owner.installed).map { (refreshedLoad, $0, owner) }
             exhaustedURLs.insert(failed)
             // A movie keeps its existing binding. Its replacement URL isn't in the Details snapshot.
             if meta.usesSeriesLifecycle { enginePlayerVideoId = fresh.bindEpisode(core, to: meta) }
@@ -10580,6 +10583,17 @@ struct PlayerScreen: View {
     // A superseded load may need restoration between panel refresh and first frame.
     // Only its attribution can use retained rows. Source selection still uses the live panel.
     private var mountedSourceEvidence: [CoreStreamSourceGroup] {
+        guard let mount = refreshedMount, mount.load == coordinator.player?.activeLoadToken,
+              pendingAdvance == nil, let meta = curMeta,
+              mount.panel.titleID == meta.libraryId, mount.panel.videoID == meta.videoId,
+              mount.panel.resumeInstallation == mountedInstallation else { return panelSourceEvidence }
+        guard mount.owner.isCurrent, playbackMutationTarget.stillOwnsCurrentContext(core: core),
+              let profile = ProfileStore.shared.activeID?.uuidString else { return [] }
+        return WatchedRelease.refreshingPanel(panelSourceEvidence, previous: mount.panel.evidence,
+            stream: curSourceStream, url: curURL, resolvedHash: nil, profile: profile, installation: mountedInstallation)
+    }
+
+    private var panelSourceEvidence: [CoreStreamSourceGroup] {
         guard let meta = pendingAdvance?.meta ?? curMeta else { return currentSourceGroups }
         if let panel = isolatedEpisodeSources[meta.videoId] {
             guard panel.titleID == meta.libraryId, isolatedEpisodeSourceOwner?.isCurrent == true else { return [] }
@@ -10619,6 +10633,8 @@ struct PlayerScreen: View {
         guard privatePlayback == nil else { return }
         guard downloadedPlayback == nil else { return }
         let origin = mountedOrigin
+        // A temporary gap in replies is not a source change. A new pick resets this flag.
+        if origin == nil, seriesItemAnchored { return }
         if let origin { mountedInstallation = origin.installation }
         seriesItemAnchored = origin != nil
         let observed = SeriesSourceSticky.watchedClass(
@@ -10958,6 +10974,7 @@ struct PlayerScreen: View {
         deferredResumeAttempt.invalidate()
         currentPickWasExplicit = explicitPick
         seriesItemAnchored = false
+        refreshedMount = nil
         currentPlaybackIsResume = false
         nativeDebridFreshLinkRecovery.reset()
         bufferGraceUsed = 0; lastBufferedAtWatchdog = -1
