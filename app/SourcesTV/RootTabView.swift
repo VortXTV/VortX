@@ -747,6 +747,7 @@ private struct TVSyncSignInNotice: View {
     @Binding var presentedFor: PlaybackMutationTarget?
     @State private var presentingQR = false
     @State private var pendingSignIn: Request?
+    @State private var signInSheet: Request?
 
     private struct Request {
         let id = UUID()
@@ -785,6 +786,7 @@ private struct TVSyncSignInNotice: View {
               eligibleViewer == request.viewer, noOtherPresentation,
               CoreBridge.shared.nativeNavigationTargetIsCurrent(request.owner) else { return }
         presentedFor = request.viewer
+        signInSheet = request
         showQR = true
         presentingQR = true
     }
@@ -795,14 +797,44 @@ private struct TVSyncSignInNotice: View {
         presentedFor = nil
     }
 
-    private func finishSignIn() {
-        // Keep the shell reserved until SwiftUI has fully dismissed the sheet.
+    private func keepsSheet(_ request: Request, eligible: PlaybackMutationTarget?, blocked: Bool) -> Bool {
+        // Home can be covered and a pending merge can briefly hide the playback
+        // binding. The installed viewer still owns the sheet during either.
+        !blocked && (eligible == nil || eligible == request.viewer)
+            && CoreBridge.shared.nativeNavigationTargetIsCurrent(request.owner)
+    }
+
+    private var retainedSheet: Request? {
+        guard let request = signInSheet, sync.shouldPresentSyncSignInNotice,
+              !profiles.needsPicker, profiles.pickerPresentation().pinChallenge == nil,
+              profiles.nativeProfileError == nil, !ProfileStore.activeIsKids() else { return nil }
+        let core = CoreBridge.shared
+        let target = core.captureNativePlaybackTarget()
+        let temporarilyMissing: Bool
+        if case .native(nil) = target { temporarilyMissing = true } else { temporarilyMissing = false }
+        guard keepsSheet(request, eligible: temporarilyMissing ? nil : target,
+                         blocked: !temporarilyMissing && !core.isUnrestrictedActiveAdult(target))
+        else { return nil }
+        return request
+    }
+
+    private func answerSignIn(_ request: Request) {
+        guard presentingQR, signInSheet?.id == request.id else { return }
         dismissNotice()
+        presentingQR = false
+    }
+
+    private func finishSignIn() {
+        // A system dismissal or a profile switch is not an answer. Keep the
+        // shell reserved until the dismissal animation actually completes.
+        signInSheet = nil
+        presentedFor = nil
         showQR = false
     }
 
     var body: some View {
-        let viewer = eligibleViewer
+        let viewer = showQR ? nil : eligibleViewer
+        let sheet = retainedSheet
         VStack(spacing: 0) {
             if let presentedFor, presentedFor == viewer, !showQR, noOtherPresentation,
                let owner = CoreBridge.shared.captureNativeNavigationTarget() {
@@ -819,27 +851,31 @@ private struct TVSyncSignInNotice: View {
             }
         }
         .task(id: viewer) {
-            guard !Task.isCancelled, viewer == eligibleViewer else { return }
-            if presentedFor != viewer { presentedFor = nil; presentingQR = false }
+            guard !Task.isCancelled, !showQR, viewer == eligibleViewer else { return }
+            if presentedFor != viewer { presentedFor = nil }
             guard let viewer, presentedFor == nil else { return }
             // Let a picker or another launch presentation finish dismissing first.
             do { try await Task.sleep(for: .milliseconds(450)) } catch { return }
-            guard !Task.isCancelled, eligibleViewer == viewer, noOtherPresentation else { return }
+            guard !Task.isCancelled, !showQR, eligibleViewer == viewer, noOtherPresentation else { return }
             presentedFor = viewer
         }
         .task(id: pendingSignIn?.id) {
             if let request = pendingSignIn { await presentSignIn(request) }
         }
         .onChange(of: available()) { _, ready in
-            if !ready { pendingSignIn = nil; presentingQR = false }
+            if !ready { pendingSignIn = nil }
+        }
+        .onChange(of: presentingQR && sheet == nil) { _, retired in
+            if retired { presentingQR = false }
         }
         .sheet(isPresented: $presentingQR, onDismiss: finishSignIn) {
-            if let presentedFor, presentedFor == eligibleViewer {
+            if let sheet {
                 VStack(spacing: Theme.Space.lg) {
-                    VortXAccountJoinerView(onSignedIn: { presentingQR = false })
-                    Button("Cancel") { presentingQR = false }
+                    VortXAccountJoinerView(onSignedIn: { answerSignIn(sheet) })
+                    Button("Cancel") { answerSignIn(sheet) }
                 }
                 .vortxDialogSurface()
+                .onExitCommand { answerSignIn(sheet) }
             }
         }
     }

@@ -46,6 +46,7 @@ private struct PlaybackMutationTarget: Equatable {
         return !covered
     }
     private var pendingSignIn: Request?
+    private var signInSheet: Request?
     var presentingQR = false
     var showQR = false
     var noticeAnswered = false
@@ -63,6 +64,8 @@ private struct PlaybackMutationTarget: Equatable {
     /* QUEUE */
     /* PRESENT */
     /* DISMISS */
+    /* KEEP */
+    /* ANSWER */
     /* FINISH */
     /* UPDATE */
     /* RETRY */
@@ -98,7 +101,7 @@ private struct PlaybackMutationTarget: Equatable {
         case "replaced":
             pendingSignIn = nil
             queueSignIn(for: viewer, owner: owner)
-        case "same viewer": break
+        case "same viewer", "system dismissal", "merge during QR", "changed during QR", "restricted during QR": break
         default: preconditionFailure()
         }
         core.facade.finish()
@@ -109,18 +112,41 @@ private struct PlaybackMutationTarget: Equatable {
             print("PASS TV sign-in replaced")
             return
         }
-        let success = scenario == "same viewer"
+        let success = scenario == "same viewer" || scenario.hasSuffix("during QR") || scenario == "system dismissal"
         precondition(showQR == success && presentingQR == success && pendingSignIn == nil, scenario)
         if success {
             precondition(presentedFor == viewer, "only the captured viewer can open sign-in")
             updateAvailable = true
             presentUpdateIfReady()
             precondition(offers == 0, "no concurrent update sheet")
-            presentingQR = false
+            guard let sheet = signInSheet else { preconditionFailure("missing sheet owner") }
+            precondition(keepsSheet(sheet, eligible: viewer, blocked: false))
+            canOfferSyncSignIn = false
+            precondition(keepsSheet(sheet, eligible: nil, blocked: false), "a covered Home or merge must not retire QR")
+            canOfferSyncSignIn = true
+            answerSignIn(Request(viewer: viewer, owner: owner))
+            precondition(!noticeAnswered && presentingQR, "an old callback cannot answer this prompt")
+            let answered = scenario == "same viewer" || scenario == "merge during QR"
+            if scenario == "changed during QR" {
+                let next = PlaybackMutationTarget(profile: 2, credential: 1, installation: 1)
+                precondition(!keepsSheet(sheet, eligible: next, blocked: false))
+                core.epoch += 1
+                precondition(!keepsSheet(sheet, eligible: nil, blocked: false))
+            }
+            if scenario == "restricted during QR" {
+                precondition(!keepsSheet(sheet, eligible: viewer, blocked: true))
+            }
+            if answered {
+                answerSignIn(sheet)
+                precondition(noticeAnswered && !presentingQR && showQR, "wait for onDismiss before updates")
+            } else {
+                presentingQR = false
+            }
             presentUpdateIfReady()
             precondition(offers == 0, "no update during the dismissal animation")
             finishSignIn()
-            precondition(noticeAnswered && !showQR, "dismissal releases the QR presentation")
+            precondition(noticeAnswered == answered && !showQR && signInSheet == nil,
+                         "system dismissal and owner changes leave the notice unanswered")
             canOfferSyncSignIn = false
             retryUpdateAfterSignIn()
             precondition(offers == 0, "wait until Home is available after dismissal")
@@ -134,7 +160,8 @@ private struct PlaybackMutationTarget: Equatable {
 
 @main @MainActor private enum Tests {
     static func main() async {
-        for scenario in ["same viewer", "profile", "credential", "installation", "profile switch back",
+        for scenario in ["same viewer", "merge during QR", "system dismissal", "changed during QR",
+                         "restricted during QR", "profile", "credential", "installation", "profile switch back",
                          "locked", "covered", "left Home", "dismissed", "cancelled", "replaced", "switch at presentation"] {
             await Harness().run(scenario)
         }

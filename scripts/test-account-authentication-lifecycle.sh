@@ -123,7 +123,15 @@ for forbidden in ['.username','.email','DiagnosticsLog','VXProbe','sync.token','
 assert notice.count('showQR = true') == 1 and notice.index('Button("Sign in again")') < notice.index('queueSignIn(for: presentedFor, owner: owner)')
 assert 'let owner = CoreBridge.shared.captureNativeNavigationTarget()' in notice
 assert '.task(id: pendingSignIn?.id)' in notice and 'await presentSignIn(request)' in notice
-assert '.onChange(of: available())' in notice and 'if !ready { pendingSignIn = nil; presentingQR = false }' in notice
+assert '.onChange(of: available())' in notice and 'if !ready { pendingSignIn = nil }' in notice
+assert '.onChange(of: presentingQR && sheet == nil)' in notice and 'if retired { presentingQR = false }' in notice
+assert 'if presentedFor != viewer { presentedFor = nil; presentingQR = false }' not in notice
+assert 'let viewer = showQR ? nil : eligibleViewer' in notice
+assert 'if case .native(nil) = target' in notice and 'core.isUnrestrictedActiveAdult(target)' in notice
+assert 'let sheet = retainedSheet' in notice and 'guard let request = signInSheet' in notice
+for action in ['.onExitCommand { answerSignIn(sheet) }', 'Button("Cancel") { answerSignIn(sheet) }',
+               'VortXAccountJoinerView(onSignedIn: { answerSignIn(sheet) })']:
+    assert action in notice, action
 assert 'Button("Not now", action: dismissNotice)' in notice and 'VortXAccountJoinerView(onSignedIn:' in notice
 assert '.sheet(isPresented: $presentingQR, onDismiss: finishSignIn)' in notice and notice.count('sync.dismissSyncSignInNotice()') == 1
 assert 'dismissNotice' not in notice[notice.index('.task(id: viewer)'):notice.index('.sheet(isPresented: $presentingQR')]
@@ -135,6 +143,8 @@ for label,key,marker in [
     ('QUEUE','tvroot','    private func queueSignIn('),
     ('PRESENT','tvroot','    private func presentSignIn('),
     ('DISMISS','tvroot','    private func dismissNotice() {'),
+    ('KEEP','tvroot','    private func keepsSheet('),
+    ('ANSWER','tvroot','    private func answerSignIn('),
     ('FINISH','tvroot','    private func finishSignIn() {'),
     ('UPDATE','tvroot','    private func presentUpdateIfReady('),
 ]:
