@@ -5576,7 +5576,7 @@ struct PlayerScreen: View {
             sameRelease: choice.matchesRelease(installation: mountedInstallation,
                                                group: currentStream?.behaviorHints?.bingeGroup)
         ) == .reject else { return false }
-        let hasAlternative = !qualityFloorHopUsed && nextUntriedStream() != nil
+        let hasAlternative = !qualityFloorHopUsed && canReplaceRejectedAsset
         let decoded = EpisodicAssetSanityPolicy.decodedResolutionClass(
             width: evidence.actualWidth, height: evidence.actualHeight
         )
@@ -5601,7 +5601,7 @@ struct PlayerScreen: View {
             if hopToNextSource(
                 reason: "decoded picture below the chosen quality",
                 resumeOverride: requestedResume,
-                allowBeyondFailureBudget: true
+                allowBeyondFailureBudget: true, rejectedFile: true
             ) {
                 if viewerWasPaused { coordinator.player?.pause() }
                 return true
@@ -5621,7 +5621,7 @@ struct PlayerScreen: View {
         guard loadToken == coordinator.player?.activeLoadToken,
               assetSanityAttempt.isRejected(owner: loadToken) else { return }
         let originalResume = assetSanityRequestedResume
-        let hasAlternative = nextUntriedStream() != nil
+        let hasAlternative = canReplaceRejectedAsset
         let viewerWasPaused = isPaused
         srcProbe(
             "rejected mismatched asset originalResume=\(Int(originalResume))s alternative=\(hasAlternative)"
@@ -5644,7 +5644,7 @@ struct PlayerScreen: View {
             if hopToNextSource(
                 reason: "source returned a short audio-less preview",
                 resumeOverride: requestedResume,
-                allowBeyondFailureBudget: true
+                allowBeyondFailureBudget: true, rejectedFile: true
             ) {
                 if viewerWasPaused { coordinator.player?.pause() }
                 return
@@ -10920,6 +10920,17 @@ struct PlayerScreen: View {
     /// report). We first try to pick from candidates within one tier of the best cached resolution; only
     /// if that leaves nothing untried do we fall back to the unfiltered ranking, so a title whose only
     /// remaining sources are low-res still plays the best it has rather than dead-ending.
+    // Only the pending episode owns the add-on reply and can revalidate one-use links.
+    // The panel may still describe the previous episode while that file is opening.
+    private var canReplaceRejectedAsset: Bool {
+        if let pending = pendingAdvance, pending.issued, pending.debridRef == nil, !curIsTorrent,
+           let target = pending.selectionReceipt?.directNext {
+            return BadSourceAutoRetrySetting.isEnabled() && !currentPickWasExplicit &&
+                target.currentCachedService == nil && target.failedOpenings < maxSourceHops
+        }
+        return nextUntriedStream() != nil
+    }
+
     private func nextUntriedStream() -> CoreStream? {
         guard BadSourceAutoRetrySetting.isEnabled() else { return nil }
         // This synchronous recovery path never resolves a debrid hash. A cached hash's fallback
@@ -10982,6 +10993,7 @@ struct PlayerScreen: View {
         reason: String,
         resumeOverride: Double? = nil,
         allowBeyondFailureBudget: Bool = false,
+        rejectedFile: Bool = false,
         recordFailure: Bool = true
     ) -> Bool {
         guard privatePlayback == nil else { return false }
@@ -11031,8 +11043,8 @@ struct PlayerScreen: View {
                   let choice = incomingEpisodeChoice, let key = seriesStickyKey,
                   choice == SeriesSourceSticky.currentSnapshot(for: key),
                   let retry = receipt.openingRetry(after: currentStream, url: pending.url,
-                                                   choice: choice, maxHops: maxSourceHops) else { return false }
-            DiagnosticsLog.log("binge", "episode open failed, checking remaining copies")
+                                                   choice: choice, maxHops: maxSourceHops, rejectedFile: rejectedFile) else { return false }
+            DiagnosticsLog.log("binge", rejectedFile ? "episode file rejected, checking remaining files" : "episode open failed, checking remaining copies")
             pendingAdvance?.terminal = true
             uncommittedIdentityBlocked = true
             loadTimeout?.cancel()

@@ -1682,11 +1682,11 @@ extension WatchedRelease {
 }
 
 extension EpisodeSourceReceipt.DirectNext {
-    static func refusal(of row: CoreStream) -> RefusedFile {
+    static func refusal(of row: CoreStream, cause: RefusedFile.Cause = .audio) -> RefusedFile {
         // These identifiers live only for the attempted transition. A match can
         // only exclude a file, never authorize playback or identify the episode.
         let digest = row.behaviorHints?.videoHash?.lowercased()
-        return RefusedFile(unopened: false, location: row.playableURL.map { WatchedRelease.mediaPath($0).hashValue },
+        return RefusedFile(cause: cause, location: row.playableURL.map { WatchedRelease.mediaPath($0).hashValue },
                            filename: WatchedRelease.memberLeaf(row)?.hashValue,
                            videoHash: digest.flatMap { $0.isEmpty ? nil : $0.hashValue })
     }
@@ -1979,20 +1979,20 @@ extension EpisodeSourceReceipt {
     func audioRetry(after row: CoreStream?, url: URL?, choice: SeriesSourceSticky.Snapshot?) -> MemberRetry? {
         guard let target = directNext, BingeAudioContinuityPolicy.shouldRetry(
             newlyRejected: true, rejectedCount: target.rejected.count - target.failedOpenings + 1) else { return nil }
-        return retryMember(row, url: url, choice: choice, unopened: false)
+        return retryMember(row, url: url, choice: choice, cause: .audio)
     }
 
     /// An address that would not open does not condemn every mirror of the
     /// same file. Keep the hop limit across fresh attempts and audio changes.
     func openingRetry(after row: CoreStream?, url: URL?, choice: SeriesSourceSticky.Snapshot?,
-                      maxHops: Int) -> MemberRetry? {
+                      maxHops: Int, rejectedFile: Bool = false) -> MemberRetry? {
         guard let target = directNext, target.failedOpenings < maxHops,
               choice?.watchedClass != .peerToPeer, target.currentCachedService == nil else { return nil }
-        return retryMember(row, url: url, choice: choice, unopened: true)
+        return retryMember(row, url: url, choice: choice, cause: rejectedFile ? .wrongFile : .unavailable)
     }
 
     private func retryMember(_ row: CoreStream?, url: URL?, choice: SeriesSourceSticky.Snapshot?,
-                             unopened: Bool) -> MemberRetry? {
+                             cause: DirectNext.RefusedFile.Cause) -> MemberRetry? {
         guard owner.isCurrent, let target = directNext, let choice, let proof = owner.watchedRelease(choice, watching: target.current),
               target.seriesID == choice.seriesKey, target.current.behaviorHints?.bingeGroup == proof.release,
               proof.observedAudio == target.audio, let row, let url,
@@ -2015,17 +2015,17 @@ extension EpisodeSourceReceipt {
                                              season: target.season, episode: target.episode, title: target.title)
             else { return nil }
         }
-        let refusal = unopened
-            ? DirectNext.RefusedFile(unopened: true, location: WatchedRelease.mediaPath(url).hashValue,
+        let refusal = cause == .unavailable
+            ? DirectNext.RefusedFile(cause: cause, location: WatchedRelease.mediaPath(url).hashValue,
                                      filename: nil, videoHash: nil)
-            : DirectNext.refusal(of: row)
+            : DirectNext.refusal(of: row, cause: cause)
         let next = DirectNext(seriesID: target.seriesID, title: target.title, season: target.season,
                               episode: target.episode, current: target.current, excluded: target.excluded,
                               audio: target.audio, rejected: target.rejected + [refusal],
                               watchedURL: target.watchedURL, currentCachedService: target.currentCachedService,
                               selectedByViewer: target.selectedByViewer)
         let retry = MemberRetry()
-        if unopened { retry.unspent = self }
+        if cause != .audio { retry.unspent = self }
         retry.pending = (videoID, owner, choice, next)
         directNext = nil
         return retry

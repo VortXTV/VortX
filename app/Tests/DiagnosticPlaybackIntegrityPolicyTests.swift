@@ -1039,12 +1039,16 @@ private enum DiagnosticPlaybackIntegrityPolicyTests {
                 .components(separatedBy: "private func recheckParkedAssetAfterTelemetry").first!
             expect(settleScope.contains("awaitingPicture: decodedQualityGateApplies\n"),
                    "\(path): only a gated pick waits for the decoded picture before it commits")
-            expect(gate.contains("let hasAlternative = !qualityFloorHopUsed && nextUntriedStream() != nil")
+            expect(gate.contains("let hasAlternative = !qualityFloorHopUsed && canReplaceRejectedAsset")
                    && gate.contains("qualityFloorHopUsed = true"),
                    "\(path): at most one quality hop per advance")
             expect(gate.contains("EpisodicAssetSanityPolicy.recovery(") && gate.contains("hasAlternative: hasAlternative")
-                   && gate.contains("allowBeyondFailureBudget: true"),
-                   "\(path): the rejection goes through the existing recovery hop")
+                   && gate.contains("allowBeyondFailureBudget: true, rejectedFile: true")
+                   && source.contains("let hasAlternative = canReplaceRejectedAsset")
+                   && source.components(separatedBy: "allowBeyondFailureBudget: true, rejectedFile: true").count == 3
+                   && source.contains("let target = pending.selectionReceipt?.directNext")
+                   && source.contains("maxHops: maxSourceHops, rejectedFile: rejectedFile)"),
+                   "\(path): both decoder rejections can retry the pending reply and exclude the entire file")
             expect(gate.contains("assetSanityAttempt.invalidate()") && gate.contains("presentTerminalLoadFailure()")
                    && gate.contains("pendingAdvance?.terminal = true") && gate.contains("playbackDeadlineClock.isPaused"),
                    "\(path): refused or exhausted quality recovery cannot commit a known downgrade")

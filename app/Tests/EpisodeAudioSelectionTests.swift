@@ -702,13 +702,13 @@ extension EpisodeAudioSelectionTests {
         // A failed open says nothing about the audio of a mirror. Two or more
         // copies can have exactly the same filename and different delivery URLs.
         func openingCopies(_ route: String, label: String, count: Int, manual: Bool) {
-            func copy(_ number: Int, _ index: Int) -> CoreStream {
+            func copy(_ number: Int, _ index: Int, suffix: String = "") -> CoreStream {
                 let key = number == 1 ? keyA : keyB
                 switch route {
-                case "play": return row(number, label: label, path: play + key + "/-/" + key + "\(index)/" + keyA)
-                case "proxy": return row(number, label: label, path: routed + key + "\(index)")
-                case "engine": return row(number, label: label, path: stream, leaf: key + "\(index)")
-                default: return row(number, label: label, path: "media/\(key)\(index)")
+                case "play": return row(number, label: label + suffix, path: play + key + "/-/" + key + "\(index)/" + keyA)
+                case "proxy": return row(number, label: label + suffix, path: routed + key + "\(index)")
+                case "engine": return row(number, label: label + suffix, path: stream, leaf: key + "\(index)")
+                default: return row(number, label: label + suffix, path: "media/\(key)\(index)")
                 }
             }
             let rows = (0..<count).map { copy(2, $0) }
@@ -750,6 +750,21 @@ extension EpisodeAudioSelectionTests {
                   "an unopened mirror stays available \(caseName)")
             guard count > 1 else { return }
             if count == 2 {
+                // A file the decoder has already identified as wrong cannot be tried again on a mirror.
+                let replacement = copy(2, 2, suffix: ".REPACK")
+                let wrong = live(first, watching: mounted, siblings: [rows[1], replacement])
+                wrong.directNext?.selectedByViewer = manual
+                let repaired = EpisodeSourceReceipt(videoID: meta.videoId, owner: owner)
+                check(picked(wrong).contains(first) && opens(first, wrong), "decoder opens first member \(caseName)")
+                let rejected = wrong.openingRetry(after: first, url: first.playableURL, choice: choice,
+                                                  maxHops: 4, rejectedFile: true)
+                check(repaired.resumeDirectNext(rejected, choice: choice) &&
+                      repaired.remainingReply(seriesID: meta.libraryId, provider: provider) != nil &&
+                      repaired.directNext?.failedOpenings == 1 &&
+                      repaired.directNext?.selectedByViewer == manual &&
+                      picked(repaired) == [replacement] &&
+                      !opens(rows[1], repaired) && opens(replacement, repaired),
+                      "a rejected picture skips its mirrors but can open a different matching file \(caseName)")
                 for different in [true, false] {
                     let failed = live(first, watching: mounted, siblings: [rows[1]])
                     guard picked(failed).contains(first), opens(first, failed) else {

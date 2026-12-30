@@ -158,13 +158,14 @@ struct EpisodeSourceProvider: Equatable, Sendable {
         var ranked: [CoreStream] = []
         // Memory-only negative evidence. A retry cannot open or restore the refused link.
         struct RefusedFile {
-            let unopened: Bool
+            enum Cause { case unavailable, wrongFile, audio }
+            let cause: Cause
             let location: Int?
             let filename: Int?
             let videoHash: Int?
         }
         var rejected: [RefusedFile] = []
-        var failedOpenings: Int { rejected.filter(\.unopened).count }
+        var failedOpenings: Int { rejected.filter { $0.cause != .audio }.count }
         var issuedFreshResolution: CoreStream?
         var issuedResolutionURL: URL?
         var issuedInstallation: String?
@@ -193,7 +194,7 @@ struct EpisodeSourceProvider: Equatable, Sendable {
     // Only an unexpired answer to this very advance may save a second network
     // trip. This carries the complete inventory for duplicate checks, never a pick.
     func inheritRemaining(from prior: EpisodeSourceReceipt) {
-        guard let target = directNext, target.rejected.last?.unopened == true,
+        guard let target = directNext, let last = target.rejected.last, last.cause != .audio,
               prior.owner.isCurrent, prior.videoID == videoID, let reply = prior.pending,
               reply.seriesID == target.seriesID, reply.group.streams.count > 1 else { return }
         remaining = reply
