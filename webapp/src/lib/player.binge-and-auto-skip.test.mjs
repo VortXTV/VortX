@@ -81,7 +81,8 @@ function videoElement() {
     buffered: { length: 0, start: () => 0, end: () => 0 },
   });
   video.play = function play() {
-    if (state.blockAutoplay && !this.muted) return Promise.reject(new Error("Autoplay blocked"));
+    if (state.blockAutoplay && !this.muted) return Promise.reject(new DOMException("Playback interrupted",
+      state.blockAutoplay === true ? "NotAllowedError" : state.blockAutoplay));
     this.paused = false;
     this.plays += 1;
     this.dispatchEvent(new FakeEvent("play"));
@@ -1759,6 +1760,14 @@ for (const change of ["host", "viewer", "selection", "video", "none"]) {
   });
 }
 
+test("a loading play interrupted by Pause must not restart muted", async () => {
+  state.blockAutoplay = "AbortError";
+  const v = await playEpisode("A");
+  assert.equal(v.paused, true);
+  assert.equal(v.muted, false);
+  assert.equal(v.plays, 0);
+});
+
 for (const removed of [true, false]) {
   test("the first key restores autoplay audio only for the mounted video, removed " + removed, async () => {
     state.blockAutoplay = true;
@@ -2699,6 +2708,16 @@ test("a retired listing at genuine EOF exits without using a stale Next target",
   assert.deepEqual(events, []);
 });
 
+test("an episode gap without an automatic card keeps the deliberate Next action at EOF", async () => {
+  const { v, events } = await upNextFixture({ upNext: { read: () => null, automatic: () => false } });
+  atCredits(v);
+  end(v);
+  assert.ok(player.isPlayerOpen());
+  assert.deepEqual(events, []);
+  $("pl-next").click();
+  assert.deepEqual(events, ["play"]);
+});
+
 test("Up next counts real playback, clears on seek and stale metadata, and never advances on a timer", async () => {
   const { v, events, retire } = await upNextFixture();
   atCredits(v, 1399);
@@ -3305,15 +3324,16 @@ for (const signal of ["resize", "timeupdate"]) {
       Object.assign(v, { currentSrc: url, videoWidth: 0, videoHeight: 0, audioTracks: [{ enabled: true, language: "eng" }] });
       v.dispatchEvent(new FakeEvent("playing"));
       atCredits(v, 750);
-      assert.deepEqual([seen, outcomes, files, preparations], [[], [], [], []]);
-      assert.deepEqual(state.progress, []);
+      assert.deepEqual([seen, outcomes, files], [[], [], []]);
+      if (minimumHeight) assert.deepEqual([state.progress, preparations], [[], []]);
+      else assert.deepEqual(state.progress, [["show:1:2", 750]], "a manual play can save progress without a size");
       Object.assign(v, { videoWidth: 1920, videoHeight: 1080 });
       v.dispatchEvent(new FakeEvent(signal));
       v.dispatchEvent(new FakeEvent("resize"));
       v.dispatchEvent(new FakeEvent("timeupdate"));
       assert.deepEqual(seen, [[1920, 1080]]);
       assert.deepEqual(files, [url]);
-      assert.deepEqual(preparations, ["en"]);
+      assert.deepEqual(preparations, minimumHeight ? ["en"] : [undefined]);
       assert.equal(outcomes.length, 1);
       const { result, proof } = outcomes[0];
       assert.deepEqual(result, { kind: "played", width: 1920, height: 1080 });
