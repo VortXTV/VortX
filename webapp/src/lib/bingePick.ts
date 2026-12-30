@@ -810,7 +810,7 @@ function episodeMember(row: Stream, episode: Video, incoming: boolean, context?:
       !releaseClassScore({ name: file }))) return;
   // A generic badge saying English beside a French filename does not prove
   // a bilingual release. A MULTi file or multiple file languages still do.
-  const member = facts.mixed && claims?.named && mediaSuffix.test(file) ?
+  const member = facts.mixed && (claims?.named || bareEpisode(file)) && mediaSuffix.test(file) ?
     episodeFileFacts({}, episode, file) : null;
   const audio = member && !member.mixed && member.languages.size === 1 ? member : facts;
   return claims && { ...facts, languages:audio.languages, mixed:audio.mixed, ...address, ...claims, download, marked:!!marked };
@@ -1038,7 +1038,7 @@ export function episodeSource(groups: readonly StreamGroup[], stream: Stream, pr
     const groupLanguage = !candidate.languages.size && suffix?.length === 1 ? suffix[0] : undefined;
     const heard = candidate.languages.has(language) || groupLanguage === language;
     const different = !!language && !candidate.mixed && !!(candidate.languages.size || groupLanguage) && !heard;
-    const unmarkedFile = sameRelease && sameTeam && current.named && candidate.named && grade &&
+    const unmarkedFile = sameRelease && sameTeam && grade &&
       candidate.publicHost && current.origin === candidate.origin && current.namedFile && candidate.namedFile &&
       !candidate.service && candidate.tier === "direct" && !candidate.proxy && !candidate.delivery &&
       !actionPath.test(candidate.path);

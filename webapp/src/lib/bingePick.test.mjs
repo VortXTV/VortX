@@ -192,10 +192,12 @@ for (const prefix of ["torrentio","comet|torbox"]) {
     assert.deepEqual(recheck(first,wrong),[]);
   });
 }
-for (const word of ["French","VFF","Français","German","🇫🇷","Czech","🇮🇹"]) {
-  test("choice review gives the actual member's audio priority over the heading (" + word + ")", () => {
-    const first = chapterFile(1), unknown = chapterFile(2);
-    const labelled = language => ({ ...chapterFile(2,chapterName(2).replace("HEVC",language + ".HEVC")), name:"1080p English" });
+for (const shape of ["named","bare","numbered","episode only"]) for (const word of ["French","VFF","Français","German","🇫🇷","Czech","🇮🇹"]) {
+  test("choice review gives the actual member's audio priority over the heading (" + word + ", " + shape + ")", () => {
+    const filename = n => chapterName(n).replace("Harbour.S01E0" + n,shape === "bare" ? "S01E0" + n :
+      shape === "numbered" ? "0" + n + " - Lost Souls" : shape === "episode only" ? "E0" + n : "Harbour.S01E0" + n);
+    const first = chapterFile(1,filename(1)), unknown = chapterFile(2,filename(2));
+    const labelled = language => ({ ...chapterFile(2,filename(2).replace("HEVC",language + ".HEVC")), name:"1080p English" });
     const foreign = labelled(word), mixed = labelled("MULTi." + word);
     const from = chapter(1), next = chapter(2);
     const select = (rows,allow) => {
