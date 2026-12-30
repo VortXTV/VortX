@@ -332,7 +332,8 @@ internal class WatchedRelease private constructor(
             row.sourceInstallation === source.sourceInstallation && !row.nativePlaybackToken.isNullOrBlank() &&
                 source.bingeGroup == row.bingeGroup && !failed(row) &&
                 StreamRanking.releaseVerdict(row, releases) != UsenetReleaseMemory.Verdict.DEAD &&
-                StreamRanking.knownResolution(row)?.let { quality(it) >= floor } == true &&
+                (StreamRanking.knownResolution(row)?.let { quality(it) >= floor }
+                    ?: (expected == null && stableDirectGroup && row == source)) &&
                 (language != null && language == StreamRanking.continuityLanguage(row) ||
                     expected == null && stableDirectGroup && StreamRanking.continuityLanguage(row) == null &&
                         row.directEpisode(wantedAudio) && row.audioCompatible(true, wantedAudio)) &&
@@ -418,10 +419,11 @@ internal class WatchedRelease private constructor(
         val variants = hashSetOf<StreamSource>()
         val languageRanks = hashMapOf<StreamSource, Int>()
         val alternates = hashSetOf<StreamSource>()
-        val fixed = stableDirectGroup && !fileGroup.matches(source.bingeGroup.orEmpty()) &&
-            !torrentHash.matches(source.bingeGroup.orEmpty())
+        val fixed = stableDirectGroup && source.fixedGroup()
+        val reportedHeight = StreamRanking.knownResolution(source)
         val languageFamily = if (fixed) source.languageFamily(wantedAudio) else null
         val candidates = rows.filter { row ->
+            val height = StreamRanking.knownResolution(row)
             val torrent = stablePeerGroup && row.isTorrent
             val upgrade = stablePeerGroup && !torrent
             val held = torrent && open?.held?.invoke(row) == true
@@ -437,7 +439,7 @@ internal class WatchedRelease private constructor(
                 !row.audioCompatible(stable, wantedAudio, next.title) ||
                 StreamRanking.releaseVerdict(row, releases) == UsenetReleaseMemory.Verdict.DEAD ||
                 serviceOf(row) != deliveryService || !row.consistentService(deliveryService) ||
-                StreamRanking.knownResolution(row)?.let { quality(it) >= floor } != true ||
+                height != null && quality(height) < floor ||
                 !distinctEpisode(row, expected) || !stable && !directFileAgrees(row, expected)) return@filter false
             val declared = StreamRanking.continuityLanguage(row)
             if (stable) languageRanks[row] = when {
@@ -453,6 +455,11 @@ internal class WatchedRelease private constructor(
             val file = StreamRanking.mediaFileTags(member).retaining(StreamRanking.episodeFile(row))
             val link = if (torrent) null else row.url?.toHttpUrlOrNull() ?: return@filter false
             val named = seriesPrefix(member)?.sameSeries(series) == true && episodeFileClaim(member, expected) == true
+            // Missing resolution can defer only to the measured player admission on
+            // the same fixed, explicitly named edition. Never infer a new family or team.
+            if ((height == null || reportedHeight == null) && (!fixed || changedFile || !named || anonymous ||
+                    file.team == null || file.grade == null || file.team != edition.team || file.grade != edition.grade))
+                return@filter false
             // A reply containing the mounted file may be the previous episode's whole list.
             // A new opaque handle in such a reply cannot identify a different episode.
             if (named || link?.namesEpisode(expected) == true ||
@@ -905,6 +912,8 @@ internal class WatchedRelease private constructor(
                 row.isTorrent && row.url == null && row.indexedEpisode(reportedLanguage(row) ?: "en", caption))
 
         private fun StreamSource.stableGroup() = !perFile.matches(bingeGroup.orEmpty())
+        private fun StreamSource.fixedGroup() = !fileGroup.matches(bingeGroup.orEmpty()) &&
+            !torrentHash.matches(bingeGroup.orEmpty())
 
         private fun StreamSource.sharedPackMember(wanted: String, caption: String?) =
             requestHeaders.isEmpty() && provesEdition(wanted, caption, requirePack = true)
@@ -1005,7 +1014,9 @@ internal class WatchedRelease private constructor(
             val series = seriesPrefix(member)
             if (requirePack && (file.team == null || file.height == null || file.grade == null) ||
                 series == null && !opaqueMember(member)) return false
-            val height = file.height ?: StreamRanking.knownResolution(this)?.let(::quality) ?: return false
+            val height = file.height ?: StreamRanking.knownResolution(this)?.let(::quality)
+            if (height == null && (isTorrent || !fixedGroup() || series == null || file.team == null || file.grade == null))
+                return false
             val path = if (isTorrent && url == null) emptyList() else url?.toHttpUrlOrNull()?.episodePathLabels() ?: return false
             return (listOfNotNull(title, description, quality, filename) + path.audioLabels()).all { field ->
                 field.lineSequence().all { line ->
@@ -1178,7 +1189,8 @@ internal class WatchedRelease private constructor(
                 playable.isTorrent && source.isTorrent -> Tier.PEER
                 else -> accessTier(source, cacheRevision) ?: return null
             }
-            val floor = maxOf(height, quality(decodedClass), quality(StreamRanking.knownResolution(source) ?: return null))
+            val label = StreamRanking.knownResolution(source) ?: if (stable) 0 else return null
+            val floor = maxOf(height, quality(decodedClass), quality(label))
             val context = playable.playbackContext?.takeIf { it.videoId == target }
             return WatchedRelease(source, target, height, language, tier, context, playable.providerRenewal, floor, file,
                 declared == null, stable, peer, playable.url, wanted)

@@ -1329,6 +1329,65 @@ class ColdEpisodeAdvanceTest {
     private fun episodeUrl(name: String) = "https://media.invalid/content/" +
         java.net.URLEncoder.encode(name, "UTF-8").replace("+", "%20")
 
+    @Test fun anOmittedHeightCanOnlyDeferToTheMeasuredFloorForTheSameNamedEdition() {
+        fun member(n: Int, label: String, format: String = "WEB-DL", team: String = "-Group") =
+            direct(n, "$format$label", badge = "[RD+]", team = team)
+        for (audio in listOf("", ".English")) {
+            val a = member(1, audio)
+            val b = member(2, audio)
+            assertNull(StreamRanking.knownResolution(a))
+            assertNull(StreamRanking.knownResolution(b))
+            val context = PlaybackContext(PlaybackContext.Owner("p", true), detail.id, first.id, detail.type.id,
+                first.season, first.episode, "Test Series", null, PlaybackContext.Provenance(null, null, false, null, null))
+            val mounted = video.copy(url = a.url!!, playbackContext = context)
+            assertNull(WatchedRelease.capture(a, mounted, 0, null, 2L))
+            val proof = requireNotNull(WatchedRelease.capture(a, mounted, 2160, null, 2L))
+            assertEquals(listOf(a), proof.eligible(listOf(group(a)), null, 2L, releases) { false }.flatMap { it.streams })
+            assertTrue(proof.eligible(listOf(group(b)), null, 2L, releases) { false }.isEmpty())
+            for (pick in listOf(null, ManualEpisodeTarget(next) { true })) for (only in listOf(true, false)) {
+                val reading = prefs.copy(preferredAudioOnly = only, audioLanguages = listOf("en"))
+                fun check(row: StreamSource, origin: StreamSource = a, filters: SourcePrefsSnapshot = reading) =
+                    fresh(row, source = origin, picked = pick, current = false, language = null, reading = filters)
+                assertEquals(listOf(b), check(b))
+                assertEquals(listOf(b), check(b, direct(1)))
+                assertEquals(listOf(direct(2)), check(direct(2)))
+                assertTrue(check(b, filters = reading.copy(hideUnknownResolution = true)).isEmpty())
+                assertTrue(check(b.copy(bingeGroup = "torrentio|" + "b".repeat(40)),
+                    a.copy(bingeGroup = "torrentio|" + "a".repeat(40))).isEmpty())
+                for (bad in listOf(member(3, audio), member(2, audio, "WEBRip"), member(2, audio, "BluRay"),
+                    member(2, audio, team = "-Other"), member(2, audio, team = ""), member(2, ".French"),
+                    member(2, audio, "1080p.WEB-DL"), b.copy(title = "[RD+] 720p"), b.copy(quality = "720p"),
+                    b.copy(description = "720p"), b.copy(url = direct(2, "1080p.WEB-DL").url),
+                    b.copy(url = "https://media.invalid/720p/" + b.filename),
+                    b.copy(bingeGroup = "other"), b.copy(sourceInstallation = SourceInstallation()))) {
+                    assertTrue(bad.filename, check(bad).isEmpty())
+                }
+            }
+        }
+        fun rejected(w: Int, h: Int) = com.vortx.android.player.BingeQualityAdmission.rejects(
+            w, h, 2160, automatic = true, isLive = false, isTrailer = false, measuredHeight = 2160)
+        assertTrue(rejected(0, 0))
+        assertTrue(rejected(1920, 1080))
+        assertFalse(rejected(3840, 2160))
+    }
+
+    @Test fun aParenthesizedAnimeResolutionDoesNotChangeTheAbsoluteEpisode() {
+        for (space in listOf(" ", "_")) for (end in listOf("(2160p)", "(2160p) [HEVC]")) {
+            fun row(n: Int, tail: String = end, team: String = "Crew"): StreamSource {
+                val name = "[$team] Example - 0$n $tail.mkv".replace(" ", space)
+                return direct(n).copy(filename = name, url = episodeUrl(name))
+            }
+            for (pick in listOf(null, ManualEpisodeTarget(next) { true })) {
+                fun offer(b: StreamSource, meta: MetaDetail = detail) = fresh(b, source = row(1), meta = meta,
+                    current = false, language = null, picked = pick)
+                assertEquals(listOf(row(2)), offer(row(2)))
+                for (bad in listOf(row(3), row(2, "(2160p]"), row(2, "(1080p)"), row(2, team = "Other"),
+                    row(2, "(2160p) [03]"), row(2).copy(url = row(3).url))) assertTrue(offer(bad).isEmpty())
+                assertTrue(offer(row(2), detail.copy(videos = detail.videos + Episode("series:2:1", "E", 2, 1))).isEmpty())
+            }
+        }
+    }
+
     @Test fun animeNumbersRequireTheSameCrewAndSeriesAndMayNeverCrossSeasons() {
         fun anime(n: Int, delimiter: String, crew: String = "Crew", name: String = "Test Series"): StreamSource {
             val member = "[$crew] $name - 0$n [2160p][HEVC].mkv".replace(" ", delimiter)
