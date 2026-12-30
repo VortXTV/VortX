@@ -1,5 +1,9 @@
 import Foundation
 
+enum SeriesSourceSticky {
+    struct Snapshot: Equatable, Sendable {}
+}
+
 // Provider/host seams only. The collector, deadline/pool and ordering under test are production source.
 struct CoreStream: Decodable, Equatable, Sendable {
     let id: String

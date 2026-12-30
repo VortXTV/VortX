@@ -177,7 +177,12 @@ struct EpisodeSourceProvider: Equatable, Sendable {
         var peerCachedHashes: Set<String> = []
         var selectedByViewer = false
     }
-    var directNext: DirectNext?
+    // One selection belongs to a single pending reply. Changing the episode,
+    // exclusions, issued file, or accepted groups invalidates its duplicate checks.
+    var directNext: DirectNext? {
+        didSet { checkedMembers = nil }
+    }
+    var checkedMembers: (choice: SeriesSourceSticky.Snapshot, rows: [CoreStream])?
     func watchedReply(seriesID: String, requiringFresh: Bool = false) -> CoreStreamSourceGroup? {
         guard let pending, pending.seriesID == seriesID, pending.provider.streamID == videoID,
               pending.provider.matchesWatchedInstallation == true,

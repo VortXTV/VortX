@@ -336,6 +336,29 @@ import Foundation
             r.admitsMemberForPlayback(file, url: file.playableURL!, base: installation,
                                       meta: destination, choice: choice, resolved: false, prepared: prepared)
         }
+        func rankReply(_ ticket: EpisodeSourceReceipt) -> [CoreStream] {
+            owner.automaticGroups(ticket.groups ?? [], choice: choice, season: 1, episode: 2,
+                                  directOnly: false, cold: ticket, checkingAudioFor: meta.name).flatMap(\.streams)
+        }
+        let checked = receipt([fresh])
+        check(rankReply(checked) == [fresh], "one-use route selected from the original complete reply")
+        DiagnosticsLog.lines = []
+        check(issue(checked, fresh, destination: meta) && !issue(checked, fresh, destination: meta)
+              && !DiagnosticsLog.lines.contains(where: { $0.contains("episode selection directOnly=") }),
+              "issuing a still-current selection checks the file without ranking the whole reply twice")
+        for expired in [true, false] {
+            let changed = receipt([fresh])
+            check(rankReply(changed) == [fresh], "rank before replacing the reply")
+            changed.acceptWatched(.init(id: base, addon: addon, streams: expired ? [fresh] : [fresh, fresh]),
+                seriesID: meta.libraryId, provider: .init(source: .init(base: base, name: addon),
+                    videoID: video.id, streamID: video.id, metadataID: nil, matchesWatchedInstallation: true),
+                deadline: expired ? 0 : .infinity)
+            check(!issue(changed, fresh, destination: meta), "an expired or newly ambiguous reply invalidates prior selection")
+        }
+        let changedTarget = receipt([fresh])
+        check(rankReply(changedTarget) == [fresh], "a selection must belong to the same target")
+        changedTarget.directNext?.rejected.append(EpisodeSourceReceipt.DirectNext.refusal(of: fresh))
+        check(!issue(changedTarget, fresh, destination: meta), "a new rejection invalidates a selected address")
         check(!issue(issued, fresh, destination: meta, prepared: true)
               && !issue(issued, fresh, destination: meta, installation: "https://retired.example")
               && issue(issued, fresh, destination: meta) && !issue(issued, fresh, destination: meta),

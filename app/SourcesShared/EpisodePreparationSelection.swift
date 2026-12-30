@@ -2007,9 +2007,10 @@ extension EpisodeSourceReceipt {
               proof.admitsFreshMember(row, url: url, base: base, watching: target.current,
                                       season: target.season, episode: target.episode, title: target.title),
               target.permitsRetry(row),
-              owner.automaticGroups([group], choice: choice, season: target.season, episode: target.episode,
-                                    directOnly: false, cold: self, checkingAudioFor: target.title)
-                .contains(where: { $0.streams.contains(row) }),
+              (checkedMembers?.choice == choice && checkedMembers?.rows.contains(row) == true)
+                || owner.automaticGroups([group], choice: choice, season: target.season, episode: target.episode,
+                                         directOnly: false, cold: self, checkingAudioFor: target.title)
+                    .contains(where: { $0.streams.contains(row) }),
               StreamRanking.passesUserFilters(row) else { return false }
         if let pin = SourcePinStore.shared.effectivePin(.init(metaId: target.seriesID, isSeries: true)),
            !SourcePinStore.matches(row, addon: proof.addon, groupID: base, pin: pin) { return false }
@@ -2256,12 +2257,18 @@ extension EpisodeSourceOwner {
         }
         let target = title.map { SourceTitleMatch.Target(title: $0, season: numbers.season, episode: numbers.episode) }
         let series = current.flatMap { source in title.map { StreamRanking.WatchedSeries(watching: source, title: $0) } }
+        cold?.checkedMembers = nil
+        var filtered = false
+        func allowed(_ row: CoreStream) -> Bool {
+            guard allowing(row) else { filtered = true; return false }
+            return cold?.directNext?.permitsRetry(row) != false
+        }
         let ordinary = proof.groups(groups, cachedHashes: cachedHashes, directOnly: directOnly, advancing: true, audioCheck: target, report: { counts in
             DiagnosticsLog.log("binge", "episode selection directOnly=\(directOnly) \(counts)")
         }, audioFileHost: SourceIndexContract.isPublicPooledHost) { row in
             // A rejected labelled file must not hide a viable unlabelled sibling.
             // Keep the complete input for duplicate and competing-identity checks.
-            guard allowing(row), cold?.directNext?.permitsRetry(row) != false,
+            guard allowed(row),
                   !proof.hasFileSpecificRelease || !row.isTorrent else { return false }
             if row.url != nil, row.infoHash == nil, consistent?(row) == false { return false }
             if !proof.usesPerFileGroups, let target {
@@ -2291,9 +2298,16 @@ extension EpisodeSourceOwner {
         }
         guard ordinary.isEmpty, let current, let target, !proof.usesPerFileGroups else { return ordinary }
         let fresh = freshReply()
-        return proof.watchedMembers(groups, watching: current, target: target, directOnly: directOnly, fresh: fresh) { row in
-            guard allowing(row), cold?.directNext?.permitsRetry(row) != false else { return false }
+        let selected = proof.watchedMembers(groups, watching: current, target: target, directOnly: directOnly, fresh: fresh) { row in
+            guard allowed(row) else { return false }
             return WatchedRelease.memberLeaf(row) != nil || fresh?.streams.contains(row) == true
         }
+        // Reuse only the full, unfiltered reply's duplicate and ordering work.
+        // Issue still proves ownership, deadline, file, URL, filters and pin.
+        if let cold, let choice, let fresh, !filtered, cachedHashes.isEmpty, groups == [fresh],
+           let rows = selected.first?.streams, !rows.isEmpty {
+            cold.checkedMembers = (choice, rows)
+        }
+        return selected
     }
 }
