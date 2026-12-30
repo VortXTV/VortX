@@ -57,7 +57,7 @@ class ColdEpisodeAdvanceTest {
         reading: SourcePrefsSnapshot = prefs, language: String? = "en", failed: (StreamSource) -> Boolean = { false },
         picked: ManualEpisodeTarget? = null,
     ): List<StreamSource> {
-        val mounted = video.copy(url = source.url ?: return emptyList())
+        val mounted = video.copy(url = source.url ?: return emptyList(), headers = source.requestHeaders)
         val proof = WatchedRelease.capture(source, mounted, 2160, language, 2L, observedEnglish = current)
             ?: return emptyList()
         val allowed = proof.freshEpisode(listOf(group(*raw)), listOf(group(*visible.toTypedArray())),
@@ -1838,6 +1838,107 @@ class ColdEpisodeAdvanceTest {
                     assertTrue(pick(fromHeld, wrong, active).isEmpty())
                     assertTrue(pick(fromPeer, wrong, raw).isEmpty())
                 }
+            }
+        }
+    }
+
+    @Test fun anUnprefixedOrdinalNeedsTheSameSeriesAndAUniqueSingleSeason() {
+        fun row(n: Int, series: String = "Test Series", height: Int = 2160): StreamSource {
+            val file = "$series - 0$n (${height}p).mkv"
+            return direct(n).copy(filename = file, url = episodeUrl(file))
+        }
+        val a = row(1)
+        val b = row(2)
+        for (pick in listOf(null, ManualEpisodeTarget(next) { true })) {
+            fun choose(source: StreamSource, candidate: StreamSource, meta: MetaDetail = detail) =
+                fresh(candidate, source = source, picked = pick, meta = meta, language = null, current = false)
+            assertEquals(listOf(b), choose(a, b))
+            for (wrong in listOf(row(3), row(2, "Other Series"), row(2, height = 1080), direct(2),
+                b.copy(url = row(3).url), b.copy(sourceInstallation = SourceInstallation()),
+                b.copy(filename = "Test Series - 02-03 (2160p).mkv"))) assertTrue(choose(a, wrong).isEmpty())
+            assertTrue(choose(row(1, "Other Series"), row(2, "Other Series")).isEmpty())
+            assertTrue(choose(a, b, detail.copy(videos = detail.videos + Episode("series:2:1", "Next", 2, 1))).isEmpty())
+        }
+    }
+
+    @Test fun onlyTheSameSimpleClientHeadersCanFollowTheFileAtActualAdvance() {
+        val headers = mapOf("User-Agent" to "Player", "Accept" to "*/*")
+        val a = direct(1).copy(requestHeaders = headers)
+        val b = direct(2).copy(requestHeaders = headers)
+        for (pick in listOf(null, ManualEpisodeTarget(next) { true })) {
+            fun choose(source: StreamSource, candidate: StreamSource) =
+                fresh(candidate, source = source, picked = pick, language = null, current = false)
+            assertEquals(listOf(b), choose(a, b))
+            assertTrue(choose(direct(1), b).isEmpty())
+            assertTrue(choose(a, direct(2)).isEmpty())
+            assertTrue(choose(a, b.copy(url = b.url!!.replace("media.", "other."))).isEmpty())
+            assertTrue(choose(a, b.copy(url = b.url.replace("media.invalid", "media.invalid:8443"))).isEmpty())
+            assertTrue(choose(a, b.copy(requestHeaders = headers + ("User-Agent" to "Another"))).isEmpty())
+            for (bad in listOf(headers + ("Cookie" to "a=b"), mapOf("Cookie" to "a=b"),
+                headers + ("Authorization" to "Bearer test"), headers + ("user-agent" to "Player"),
+                headers + ("User-Agent" to "Player\r\nOther"), mapOf("Referer" to "http://media.invalid/"),
+                mapOf("Referer" to "https://media.invalid/watch?id=1"))) {
+                assertTrue(choose(a.copy(requestHeaders = bad), b.copy(requestHeaders = bad)).isEmpty())
+            }
+            fun route(n: Int, inner: Int) = direct(n).let {
+                it.copy(url = "https://proxy.invalid/proxy/stream/" + it.filename +
+                    "?d=https%3A%2F%2Fmedia.invalid%2F" + direct(inner).filename + "&api_password=test")
+            }
+            assertTrue(choose(route(1, 1), route(2, 2)).isEmpty())
+            assertTrue(choose(route(1, 1), route(2, 3)).isEmpty())
+        }
+        assertNull(WatchedRelease.capture(a, video.copy(url = a.url!!), 2160, null, 2L))
+        val proof = requireNotNull(WatchedRelease.capture(a, video.copy(url = a.url, headers = headers), 2160, null, 2L))
+        assertTrue(proof.freshEpisode(listOf(group(b)), listOf(group(b)), detail, next, prefs,
+            false, releases, open = null) { false }.isEmpty())
+    }
+
+    @Test fun aShowAndItsPackCanUseTrailerInTheTitleWithoutAdmittingAClip() {
+        val title = "Trailer Park Boys"
+        fun row(n: Int, more: String = "") = direct(n, series = title.replace(' ', '.')).let {
+            it.copy(description = "$title S01 2160p WEB-DL$more\n" + it.filename)
+        }
+        for (pick in listOf(null, ManualEpisodeTarget(next) { true })) {
+            fun choose(source: StreamSource, candidate: StreamSource, name: String = title) =
+                fresh(candidate, source = source, picked = pick, meta = detail.copy(name = name), current = false, language = null)
+            assertEquals(listOf(row(2)), choose(row(1), row(2)))
+            for (bad in listOf(" Trailer", " Sample", " Audio: French", " S01E03"))
+                assertTrue(choose(row(1), row(2, bad)).isEmpty())
+            val feature = direct(2, "The.Trailer.English.2160p.WEB-DL").copy(videoSize = 3_000_000_000L)
+            assertEquals(listOf(feature), choose(direct(1), feature, detail.name))
+            assertTrue(choose(direct(1), feature.copy(videoSize = 90_000_000L), detail.name).isEmpty())
+            for (clip in listOf("Trailer", "Trailer.English", "The.Trailer.Sample", "Promo.Trailer")) {
+                assertTrue(choose(direct(1), direct(2, "$clip.2160p.WEB-DL").copy(videoSize = feature.videoSize),
+                    detail.name).isEmpty())
+            }
+        }
+    }
+
+    @Test fun aMainEpisodePrecedesShortExtrasAndRetainsTheWatchedEdition() {
+        val a = direct(1)
+        val intended = direct(2)
+        for (pick in listOf(null, ManualEpisodeTarget(next) { true })) {
+            fun select(vararg choices: StreamSource, origin: StreamSource = a, show: String = detail.name,
+                       target: Episode = next): List<StreamSource> {
+                val proof = requireNotNull(WatchedRelease.capture(origin, video.copy(url = origin.url!!), 2160, "en", 2L))
+                val batch = listOf(group(*choices))
+                return proof.freshEpisode(batch, batch, detail.copy(name = show, videos = listOf(first, target)), target,
+                    prefs, false, releases, pick?.let { ManualEpisodeTarget(target) { true } }, EpisodePlaybackAccess()) {
+                    false
+                }.flatMap { it.streams }
+            }
+            for (words in listOf("Behind.the.Scenes", "Recap", "Promo", "Featurette")) {
+                val extra = direct(2, "$words.2160p.WEB-DL").copy(videoSize = 90_000_000L, nativePlaybackToken = "short")
+                assertEquals(intended, select(extra, intended).firstOrNull())
+                if (words == "Recap") assertEquals(extra, select(extra, target = next.copy(title = "Recap")).firstOrNull())
+            }
+            for ((long, short) in listOf("The.Office.US" to "The.Office", "Star.Wars.Andor" to "Andor",
+                "La.Casa.de.Papel" to "Money.Heist", "Doctor.Who.2005" to "Doctor.Who.1963")) {
+                val from = direct(1, series = long)
+                val wanted = direct(2, series = long)
+                val other = direct(2, series = short, team = "").copy(nativePlaybackToken = "other")
+                assertEquals(wanted, select(other, wanted, origin = from, show = short.replace('.', ' ')).firstOrNull())
+                if (long == "Doctor.Who.2005") assertTrue(select(other, origin = from, show = "Doctor Who").isEmpty())
             }
         }
     }

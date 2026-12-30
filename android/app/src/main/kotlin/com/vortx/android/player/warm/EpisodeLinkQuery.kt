@@ -75,10 +75,10 @@ private val numberedFile = Regex("""(?i)(?<![0-9])s(?:eason)?[ ._/\\-]*([0-9]+)[
 private val storageDirectory = Regex("""(?i)(?:^|[/\\])s[0-9]+[/\\]e[0-9]+[a-df][0-9a-f]+(?=[/\\])""")
 internal val namedFileFields = setOf("filename", "file", "path", "name")
 
-// A leading crew, a separate episode ordinal and a resolution tag distinguish these
-// first-season anime members from arbitrary numbers, release years and pack ranges.
+// A separate ordinal and resolution distinguish these first-season members from
+// arbitrary numbers and pack ranges. A crew-less title needs a catalogue match at selection.
 internal val absoluteAnimeFile = Regex(
-    """(?i)^(\[[\p{L}\p{N}][\p{L}\p{N} ._-]{0,47}][ _]+[\p{L}\p{N}][\p{L}\p{N} ._'-]{0,120}?)[ _]+-[ _]+([0-9]{1,4})(?:v[0-9]{1,2})?[ _]+(?:\[(?:2160|1080|720)p]|\((?:2160|1080|720)p\))(?:[ _]*\[(?:[hx]\.?26[45]|hevc|av1|[a-f0-9]{8})]){0,4}\.(?:mkv|mp4|webm)$""",
+    """(?i)^((?:\[[\p{L}\p{N}][\p{L}\p{N} ._-]{0,47}][ _]+)?[\p{L}\p{N}][\p{L}\p{N} ._'-]{0,120}?)[ _]+-[ _]+([0-9]{1,4})(?:v[0-9]{1,2})?[ _]+(?:\[(?:2160|1080|720)p]|\((?:2160|1080|720)p\))(?:[ _]*\[(?:[hx]\.?26[45]|hevc|av1|[a-f0-9]{8})]){0,4}\.(?:mkv|mp4|webm)$""",
 )
 // A spaced dash can introduce a numbered title or a zero-padded absolute number
 // followed by a title. Leave standalone/range continuations for the strict parser.
