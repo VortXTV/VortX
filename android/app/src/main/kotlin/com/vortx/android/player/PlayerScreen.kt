@@ -298,7 +298,7 @@ fun PlayerScreen(
     episodeEnd: EpisodeEndSession? = null,
     onEpisodeHandoffQueued: (sequence: Long) -> Unit = {},
     onAudioIntentChanged: (PlaybackAudioIntent) -> Unit = {},
-    onSourcePresented: (Playable, String, ((Playable) -> Boolean)?) -> Unit = { _, _, _ -> },
+    onSourcePresented: (Playable, String, ((Playable) -> String?)?) -> Unit = { _, _, _ -> },
     onBingeDimensions: (Playable, Int, Int) -> Unit = { _, _, _ -> },
     automaticSwitches: (List<StreamSource>) -> List<StreamSource> = { emptyList() },
     onEpisodeSources: (String) -> Unit = {},
@@ -3871,7 +3871,7 @@ fun PlayerScreen(
                     !admission.canRemember(engine, state.audioTracks, trackSelectionPhases.audio)
                 ) return@withCurrentSubtitleOwnerState false
                 episodeAudio?.observe(state)
-                currentOnSourcePresented(currentPlayable, castOwner, episodeAudio?.let { it::acceptsCurrent })
+                currentOnSourcePresented(currentPlayable, castOwner, episodeAudio?.let { it::heardLanguage })
                 true
             }
         }

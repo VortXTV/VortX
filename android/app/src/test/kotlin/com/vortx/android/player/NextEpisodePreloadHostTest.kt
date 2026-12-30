@@ -60,12 +60,20 @@ class NextEpisodePreloadHostTest {
             .substringBefore("repo.openSourcePreparation("))
     }
 
+    @Test fun theMountedTrackTakesPriorityOverTheFirstSavedLanguage() {
+        val choice = vm.substringAfter("private fun automaticChoice(").substringBefore("private fun automaticChoiceForAdvance(")
+        assertTrue("read the same mounted decoder", "mount.heardLanguage?.invoke(mount.playable)" in choice)
+        assertTrue("manual choice and heard track before saved order", "playbackAudioPreference.language ?: heard" in choice)
+        assertTrue("keep decoder changes fenced", "mount.heardLanguage?.invoke(mount.playable) != heard" in vm)
+        assertTrue("carry the target to the new engine", "inherited(proof.language ?: wantedLanguage" in vm)
+    }
+
     @Test fun decoderEvidenceCanStageAnUnlabelledDirectFileWithoutBecomingAStandingPermission() {
         val player = base.resolve("player/PlayerScreen.kt").readText()
-        assertTrue("presented decoder receipt", "episodeAudio?.let { it::acceptsCurrent }" in player)
+        assertTrue("presented decoder receipt", "episodeAudio?.let { it::heardLanguage }" in player)
         assertTrue("dispose the engine reference", "episodeAudio?.detach()" in player)
         for (path in listOf("ui/VortXApp.kt", "ui/tv/TvApp.kt")) {
-            assertTrue(path, "confirmPresentedSource(video, progressOwner, confirmedEnglish)" in base.resolve(path).readText())
+            assertTrue(path, "confirmPresentedSource(video, progressOwner, heardLanguage)" in base.resolve(path).readText())
         }
         val gate = vm.substringAfter("fun preparationChoice(").substringBefore("fun canPrepareNextEpisode(")
         for (guard in listOf("automaticChoiceForAdvance(", "confirmedEnglish", "episodeAdvance", "progressOwner", "isKids"))

@@ -172,20 +172,28 @@ internal fun PlayerState.acceptsEpisodeMain(mounted: Playable, preferred: String
         .all { it == preferred }
 }
 
+private val englishTag = Regex("""(?i)eng?(?:[-_][a-z]{2}|[-_][0-9]{3})?""")
+
+private fun String?.confirmedTrackLanguage() = playbackAudioLanguage(this)?.takeIf {
+    it != "en" || englishTag.matches(orEmpty())
+}
+
+private fun PlayerState.confirmedEpisodeLanguage(mounted: Playable, outgoing: Playable): String? {
+    if (mounted.mountIdentity !== outgoing.mountIdentity || mounted.url != outgoing.url ||
+        mounted.watchPartyVideoId != outgoing.watchPartyVideoId || outgoing.privateSession != null ||
+        outgoing.audioUrl != null) return null
+    val heard = audioTracks.singleOrNull { it.selected }?.lang.confirmedTrackLanguage() ?: return null
+    return heard.takeIf { metadata.audioLanguage.confirmedTrackLanguage() == it && acceptsEpisodeMain(mounted, it) }
+}
+
 /** Only a positive English decoder receipt can authorise a change of episode-specific release group. */
 internal fun PlayerState.confirmedEpisodeEnglish(mounted: Playable, outgoing: Playable): Boolean =
-    mounted.mountIdentity === outgoing.mountIdentity && mounted.url == outgoing.url &&
-        mounted.watchPartyVideoId == outgoing.watchPartyVideoId && outgoing.privateSession == null &&
-        outgoing.audioUrl == null && acceptsEpisodeMain(mounted, "en") &&
-        englishTag.matches(audioTracks.single { it.selected }.lang.orEmpty()) &&
-        englishTag.matches(metadata.audioLanguage.orEmpty())
-
-private val englishTag = Regex("""(?i)eng?(?:[-_][a-z]{2}|[-_][0-9]{3})?""")
+    confirmedEpisodeLanguage(mounted, outgoing) == "en"
 
 /** One outgoing engine load. At natural EOF a decoder may clear its metadata before
  * announcing the end. An empty terminal snapshot alone can never establish a language. */
 internal class EpisodeAudioReceipt(private val video: Playable) {
-    private data class Confirmation(val load: Long, val revision: Long, val track: Int)
+    private data class Confirmation(val load: Long, val revision: Long, val track: Int, val language: String)
     @Volatile private var confirmed: Confirmation? = null
     @Volatile private var current: (() -> PlayerState?)? = null
 
@@ -193,37 +201,44 @@ internal class EpisodeAudioReceipt(private val video: Playable) {
     // snapshot of a track, and loses access as soon as its decoder leaves composition.
     fun attach(read: () -> PlayerState?) { current = read }
     fun detach() { current = null; clear() }
-    fun acceptsCurrent(mounted: Playable) = current?.invoke()?.let { accepts(mounted, it) } == true
+    fun heardLanguage(mounted: Playable) = current?.invoke()?.let { language(mounted, it) }
+    fun acceptsCurrent(mounted: Playable) = heardLanguage(mounted) == "en"
 
-    private fun PlayerState.retainsTrack(id: Int): Boolean {
+    private fun PlayerState.retainsTrack(receipt: Confirmation): Boolean {
         if (audioTracks.isEmpty()) return true
         val track = audioTracks.singleOrNull { it.selected } ?: return false
-        return track.id == id && audioTracks.count { it.id == id } == 1 && track.fileAudio &&
-            englishTag.matches(track.lang.orEmpty()) && PlaybackAudioIntent.fromTrack(track).role == PlaybackAudioIntent.Role.MAIN
+        return track.id == receipt.track && audioTracks.count { it.id == track.id } == 1 && track.fileAudio &&
+            track.lang.confirmedTrackLanguage() == receipt.language &&
+            PlaybackAudioIntent.fromTrack(track).role == PlaybackAudioIntent.Role.MAIN
     }
 
     fun observe(state: PlayerState) {
         val previous = confirmed
         if (previous != null && previous.load == state.seekLoad && previous.revision == state.seekRevision &&
-            !state.seekPending && state.engineFallbackReason == null && state.retainsTrack(previous.track) &&
-            (state.metadata == PlaybackMetadata() || state.hasError && accepts(video, state))) return
-        confirmed = if (state.hasPlaybackReceipt() && state.confirmedEpisodeEnglish(video, video))
-            Confirmation(state.seekLoad, state.seekRevision, state.audioTracks.single { it.selected }.id) else null
+            !state.seekPending && state.engineFallbackReason == null && state.retainsTrack(previous) &&
+            (state.metadata == PlaybackMetadata() || state.hasError && language(video, state) != null)) return
+        confirmed = if (!state.hasPlaybackReceipt()) null else state.confirmedEpisodeLanguage(video, video)?.let {
+            Confirmation(state.seekLoad, state.seekRevision, state.audioTracks.single { it.selected }.id, it)
+        }
     }
 
     fun clear() { confirmed = null }
 
-    fun accepts(mounted: Playable, state: PlayerState): Boolean {
-        val (load, revision, id) = confirmed ?: return false
-        if (load != state.seekLoad || revision != state.seekRevision || video.mountIdentity !== mounted.mountIdentity ||
-            video.url != mounted.url || video.watchPartyVideoId != mounted.watchPartyVideoId ||
-            state.engineFallbackReason != null || state.seekPending || mounted.privateSession != null) return false
-        if ((state.hasEnded || state.hasError) && state.metadata == PlaybackMetadata()) return state.retainsTrack(id)
+    fun accepts(mounted: Playable, state: PlayerState) = language(mounted, state) == "en"
+
+    private fun language(mounted: Playable, state: PlayerState): String? {
+        val receipt = confirmed ?: return null
+        if (receipt.load != state.seekLoad || receipt.revision != state.seekRevision ||
+            video.mountIdentity !== mounted.mountIdentity || video.url != mounted.url ||
+            video.watchPartyVideoId != mounted.watchPartyVideoId || state.engineFallbackReason != null ||
+            state.seekPending || mounted.privateSession != null || mounted.audioUrl != null || !state.retainsTrack(receipt)) return null
+        if ((state.hasEnded || state.hasError) && state.metadata == PlaybackMetadata()) return receipt.language
         // A transport error may follow a confirmed frame. It cannot establish a new receipt.
-        if (state.hasError) return state.retainsTrack(id) && state.metadata.audioTrackId == id &&
-            englishTag.matches(state.metadata.audioLanguage.orEmpty()) &&
-            (state.audioTracks.isEmpty() || state.matchesDecodedAudio())
-        return state.audioTracks.singleOrNull { it.selected }?.id == id && state.confirmedEpisodeEnglish(mounted, video)
+        if (state.hasError) return receipt.language.takeIf {
+            state.metadata.audioTrackId == receipt.track && state.metadata.audioLanguage.confirmedTrackLanguage() == it &&
+                (state.audioTracks.isEmpty() || state.matchesDecodedAudio())
+        }
+        return receipt.language.takeIf { state.confirmedEpisodeLanguage(mounted, video) == it }
     }
 }
 
@@ -387,6 +402,7 @@ internal class WatchedRelease private constructor(
         val family = if (stable) source.fileFamily() else null
         val exact = hashSetOf<StreamSource>()
         val variants = hashSetOf<StreamSource>()
+        val languageRanks = hashMapOf<StreamSource, Int>()
         val alternates = hashSetOf<StreamSource>()
         val fixed = stableDirectGroup && !fileGroup.matches(source.bingeGroup.orEmpty()) &&
             !torrentHash.matches(source.bingeGroup.orEmpty())
@@ -410,6 +426,11 @@ internal class WatchedRelease private constructor(
                 StreamRanking.knownResolution(row)?.let { quality(it) >= floor } != true ||
                 !distinctEpisode(row, expected) || !stable && !directFileAgrees(row, expected)) return@filter false
             val declared = StreamRanking.continuityLanguage(row)
+            if (stable) languageRanks[row] = when {
+                wantedAudio == "en" && row.hasEnglishOption() -> 1
+                (declared ?: row.memberLanguage()) == wantedAudio && !mixedAudio.containsMatchIn(StreamRanking.signature(row)) -> 0
+                else -> 2
+            }
             if (!stable && (declared == null && prefs.preferredAudioOnly && source.bingeGroup != row.bingeGroup &&
                     !row.hasEnglishOption() || !observedOnly && declared == language && source.bingeGroup == row.bingeGroup))
                 return@filter false
@@ -470,9 +491,17 @@ internal class WatchedRelease private constructor(
         // A failed or repeated delivery of the same episode cannot invalidate its siblings.
         // Check contrary identity claims in the raw batch before deduplicating visible deliveries.
         val verified = candidates.toSet()
+        val order = compareBy<StreamSource> {
+            when (it) {
+                in variants -> 1
+                in exact -> 0
+                in alternates -> 3
+                else -> 2
+            }
+        }.thenBy { languageRanks[it] ?: 2 }
         if (stablePeerGroup && candidates.none { !it.isTorrent && it in shown && !failed(it) }) {
             // Peer identity is the integer-indexed hash, never a delivery URL or a guessed pack ordinal.
-            val chosen = candidates.filter { it.isTorrent }.sortedBy { it !in exact }.firstOrNull { row ->
+            val chosen = candidates.filter { it.isTorrent }.sortedWith(order).firstOrNull { row ->
                 val displayed = row in shown || open?.held?.invoke(row) == true && shown.any {
                     it.accountConfirmedCacheRevision != null && it.copy(accountConfirmedCacheRevision = null) == row
                 }
@@ -490,12 +519,7 @@ internal class WatchedRelease private constructor(
         val tokens = hashSetOf<String>()
         val paths = hashSetOf<Pair<String, List<String>>>()
         val previousPath = played.pathSegments.dropLastWhile(String::isEmpty)
-        val admitted = candidates.sortedBy { when (it) {
-            in variants -> 1
-            in exact -> 0
-            in alternates -> 3
-            else -> 2
-        } }.filter { row ->
+        val admitted = candidates.sortedWith(order).filter { row ->
             if (row in alternates && paths.size >= BingeCandidates.LIMIT || row !in shown || failed(row)) return@filter false
             val link = row.url?.toHttpUrlOrNull() ?: return@filter false
             val token = row.nativePlaybackToken ?: return@filter false
@@ -795,9 +819,23 @@ internal class WatchedRelease private constructor(
         private val ambiguous = Regex("""(?i)(?<![a-z0-9])(?:only|dub(?:bed)?|subs?|subtitles?|cc|sdh|captions?|und|unknown|no[ ._-]+english)(?![a-z0-9])|[\x{1F1E6}-\x{1F1FF}]""")
         private val labels = Regex("""(?<![a-zA-Z0-9])[a-zA-Z]{2,}(?![a-zA-Z0-9'’])""")
         private val legacyLanguageCodes = setOf("in", "iw", "ji")
-        private val foreignNames by lazy {
-            (Locale.getISOLanguages().toSet() - "en").mapTo(hashSetOf()) { Locale.forLanguageTag(it).getDisplayLanguage(Locale.ENGLISH).lowercase() }
+        private val languageNames by lazy {
+            Locale.getISOLanguages().associateBy { Locale.forLanguageTag(it).getDisplayLanguage(Locale.ENGLISH).lowercase() }
         }
+        private val foreignNames by lazy { languageNames.keys - "english" }
+
+        // A single full language name among the release tags can carry a preference.
+        // An episode title, subtitle note or mixed list never establishes one.
+        private fun StreamSource.memberLanguage(): String? {
+            val name = member() ?: return null
+            val tail = name.drop((episodeMarker.find(name) ?: return null).range.last + 1)
+            val technical = tail.substring(releaseStart.find(tail)?.range?.first ?: return null)
+            if (mixedAudio.containsMatchIn(technical)) return null
+            return labels.findAll(StreamRanking.dialogueTags(technical))
+                .mapNotNull { languageNames[it.value.lowercase()] }.distinct().singleOrNull()
+        }
+
+        fun reportedLanguage(row: StreamSource) = StreamRanking.continuityLanguage(row) ?: row.memberLanguage()
         // DV is also the language code for Divehi. Exempt only the video tag between a
         // technical marker and a codec in a media filename, never an audio field or list.
         private val dolbyVisionFileTag = Regex(
@@ -823,7 +861,8 @@ internal class WatchedRelease private constructor(
         }
 
         fun observeEpisodeAudio(row: StreamSource?) = row?.sourceInstallation != null &&
-            !row.nativePlaybackToken.isNullOrBlank() && row.directEpisode()
+            !row.nativePlaybackToken.isNullOrBlank() && (row.directEpisode(reportedLanguage(row) ?: "en") ||
+                row.isTorrent && row.url == null && row.indexedEpisode(reportedLanguage(row) ?: "en"))
 
         private fun StreamSource.stableGroup() = !perFile.matches(bingeGroup.orEmpty())
 
@@ -1037,14 +1076,14 @@ internal class WatchedRelease private constructor(
             val target = playable.watchPartyVideoId?.takeIf(String::isNotBlank) ?: return null
             // A fully named episode can witness the release even when its group ends in a file hash.
             val shared = source.stableGroup() ||
-                source.sharedPackMember(audio ?: StreamRanking.continuityLanguage(source) ?: "en")
+                source.sharedPackMember(audio ?: reportedLanguage(source) ?: "en")
             // A MULTi release may list only one of the available tracks. It cannot prove
             // what was heard or contradict the viewer's explicit choice on the next file.
             val declared = StreamRanking.continuityLanguage(source)?.takeUnless {
                 val tags = StreamRanking.signature(source)
                 shared && (mixedAudio.containsMatchIn(tags) || StreamRanking.dialogueTags(tags) != tags)
             }
-            val wanted = if (shared) audio ?: declared ?: "en" else "en"
+            val wanted = if (shared) audio ?: declared ?: source.memberLanguage() ?: "en" else "en"
             val direct = source.url == playable.url && playable.privateSession == null && playable.mountIdentity != null &&
                 source.directEpisode(wanted) && source.audioCompatible(shared, wanted)
             val stable = direct && shared

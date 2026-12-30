@@ -1533,6 +1533,44 @@ class ColdEpisodeAdvanceTest {
         }
     }
 
+    @Test fun theHeardTrackWinsWithinTheWatchedEditionWithoutMakingAnUnknownTrackUnusable() {
+        for ((language, word) in listOf("en" to "English", "ja" to "Japanese", "tr" to "Turkish",
+            "de" to "German", "hi" to "Hindi", "fr" to "French")) {
+            val from = direct(1)
+            val matched = direct(2, tags = "2160p.WEB-DL.$word").copy(nativePlaybackToken = "labelled")
+            val unknown = direct(2)
+            val multi = direct(2, tags = "2160p.WEB-DL.MULTi").copy(nativePlaybackToken = "multi")
+            val recording = video.copy(url = from.url!!)
+            val proof = requireNotNull(WatchedRelease.capture(from, recording, 2160, language, 2L))
+            val prefs = prefs.copy(audioLanguages = listOf(language), preferredAudioOnly = true)
+            fun choose(vararg candidates: StreamSource): List<StreamSource> {
+                val groups = listOf(group(*candidates))
+                return proof.freshEpisode(groups, groups, detail, next, prefs, false, releases, open = EpisodePlaybackAccess()) {
+                    false
+                }.flatMap { it.streams }
+            }
+            assertEquals(word, listOf(matched, unknown, multi), choose(unknown, multi, matched))
+            assertEquals(word, listOf(multi, unknown), choose(multi, unknown))
+            if (language == "en") {
+                val both = direct(2, "2160p.WEB-DL.English+French").copy(nativePlaybackToken = "both")
+                assertEquals(listOf(matched, both, unknown), choose(unknown, both, matched))
+            }
+        }
+    }
+
+    @Test fun noTrackLanguageCanUseAnExplicitLanguageOnBothEpisodeFiles() {
+        for (word in listOf("Turkish", "German", "Hindi", "Japanese", "French")) {
+            val source = direct(1, "2160p.WEB-DL.$word")
+            val wanted = direct(2, "2160p.WEB-DL.$word")
+            assertTrue(word, WatchedRelease.observeEpisodeAudio(source))
+            for (tap in listOf(null, ManualEpisodeTarget(next) { true })) {
+                assertEquals(word, listOf(wanted), fresh(wanted, source = source, language = null, current = false, picked = tap))
+                assertTrue(fresh(direct(2, "2160p.WEB-DL.English"), source = source,
+                    language = null, current = false, picked = tap).isEmpty())
+            }
+        }
+    }
+
     @Test fun languageWordsInTheSeriesNameAreNotTrackClaims() {
         val origin = watched.copy(description = watched.description!!.replace("Test Series", "Russian Doll"))
         val row = candidate.copy(description = candidate.description!!.replace("Test Series", "Russian Doll"),
@@ -1557,6 +1595,35 @@ class ColdEpisodeAdvanceTest {
         assertEquals(listOf(mixed), fresh(mixed))
         for (tag in listOf("English Subs + French", "French audio / English subtitles", "French only + English", "Dual Audio"))
             assertTrue(tag, fresh(candidate.copy(title = candidate.title + "\n" + tag)).isEmpty())
+    }
+
+    @Test fun onlyTheCurrentMainDecoderMayOverrideTheFirstPreference() {
+        for ((tag, language) in listOf("eng" to "en", "jpn" to "ja", "tur" to "tr")) {
+            val track = PlayerTrack(1, "Main", tag, selected = true, channels = 2, fileAudio = true)
+            val frame = PlayerState(startupEvidence = PlaybackStartupEvidence.MPV_CONFIGURED_SETTLED_CLOCK,
+                metadata = PlaybackMetadata(audioSelected = true, audioTrackId = 1, audioLanguage = language,
+                    audioCodec = "audio/aac", audioChannels = 2), audioTracks = listOf(track), seekLoad = 2L)
+            var state = frame
+            val receipt = EpisodeAudioReceipt(video)
+            receipt.attach { state }
+            assertNull(receipt.heardLanguage(video))
+            receipt.observe(frame)
+            assertEquals(language, receipt.heardLanguage(video))
+            assertEquals(language == "en", receipt.acceptsCurrent(video))
+            assertNull(receipt.heardLanguage(video.copy(mountIdentity = Any())))
+            state = frame.copy(metadata = PlaybackMetadata(), hasEnded = true, audioTracks = emptyList())
+            assertEquals(language, receipt.heardLanguage(video))
+            for (bad in listOf(frame.copy(seekRevision = 3), frame.copy(seekPending = true),
+                frame.copy(audioTracks = listOf(track.copy(title = "Commentary"))),
+                frame.copy(metadata = frame.metadata.copy(audioLanguage = "fr")),
+                frame.copy(audioTracks = listOf(track.copy(fileAudio = false))))) {
+                state = bad
+                assertNull(receipt.heardLanguage(video))
+            }
+            state = frame
+            receipt.detach()
+            assertNull(receipt.heardLanguage(video))
+        }
     }
 
     @Test fun livePresentationCanPrepareButCannotTransferToAnotherDecoderOrTrack() {

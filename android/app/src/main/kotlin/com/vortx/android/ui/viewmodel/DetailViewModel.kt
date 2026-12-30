@@ -1555,8 +1555,9 @@ class DetailViewModel(
         val deliveries: EpisodeDeliveries?,
         var height: Int = 0,
         var decodedClass: Int = 0,
-        var confirmedEnglish: ((Playable) -> Boolean)? = null,
+        var heardLanguage: ((Playable) -> String?)? = null,
     ) {
+        val confirmedEnglish get() = heardLanguage?.let { read -> { video: Playable -> read(video) == "en" } }
         val redirects = EpisodeRedirectConflicts()
     }
     private var acceptedMount: AcceptedMount? = null
@@ -1642,6 +1643,8 @@ class DetailViewModel(
         private val deliberate: Boolean,
         private val observedEnglish: ((Playable) -> Boolean)?,
         private val picked: ManualEpisodeTarget?,
+        private val heard: String?,
+        wantedLanguage: String?,
     ) {
         private val advancePlan = episodeAdvance
         private val sameEpisode = target == proof.target
@@ -1650,7 +1653,7 @@ class DetailViewModel(
             sameEpisode && proof.stableDirectGroup && sourcePresentation?.progressOwner == null
         }
         private val measuredClass = mount.decodedClass
-        val inheritedAudioIntent = playbackAudioPreference.inherited(proof.language ?: access.language,
+        val inheritedAudioIntent = playbackAudioPreference.inherited(proof.language ?: wantedLanguage,
             proof.verifiedEpisodeGroup && (proof.observedOnly || mount.playable.inheritedAudioIntent?.requireDecodedMain == true))
         fun qualityFloor(sticky: Int?): Int = maxOf(measuredClass, sticky ?: 0)
         fun retryFloor() = if (deliveries != null) qualityFloor(continuationFloor()) else continuationFloor()
@@ -1659,6 +1662,7 @@ class DetailViewModel(
             if (acceptedMount !== mount || mount.height != proof.measuredHeight || mount.decodedClass != measuredClass ||
                 inheritedAudioIntent == null || !access.acceptsOnline(automaticAccess(), playbackOnline()) || !isRouteAdmissionCurrent() ||
                 mount.owner != repo.continueWatchingOwner() || !mount.playable.providerIsCurrent()) return false
+            if (heard != null && mount.heardLanguage?.invoke(mount.playable) != heard) return false
             if (deliveries != null && sourcePresentation?.progressOwner != null) return false
             if (proof.observedOnly && (!proof.verifiedEpisodeGroup && observedEnglish?.invoke(mount.playable) != true ||
                     !titleActionsAllowed || episodeAdvance != null || sourcePresentation?.progressOwner == null && deliveries == null ||
@@ -1784,10 +1788,12 @@ class DetailViewModel(
         val access = automaticAccess() ?: return null
         // A deliberate audio selection may change the wanted track. Every subsequent await fences that intent.
         if (!mount.access.sameOwner(access)) return null
-        val proof = WatchedRelease.capture(mount.source, mount.playable, mount.height, access.language,
+        val heard = mount.heardLanguage?.invoke(mount.playable)
+        val wanted = playbackAudioPreference.language ?: heard ?: WatchedRelease.reportedLanguage(mount.source) ?: access.language
+        val proof = WatchedRelease.capture(mount.source, mount.playable, mount.height, wanted,
             DebridKeys.credentialRevision.value, mount.decodedClass, mount.file,
             observedEnglish = observedEnglish?.invoke(mount.playable) == true) ?: return null
-        return AutomaticChoice(mount, proof, access, target, exactRetry, deliberate, observedEnglish, picked)
+        return AutomaticChoice(mount, proof, access, target, exactRetry, deliberate, observedEnglish, picked, heard, wanted)
             .takeIf { it.current() }
     }
 
@@ -3135,7 +3141,7 @@ class DetailViewModel(
         if (previous.restore(restored)) bingeAnchor?.takeIf { it.request === original }?.request = restored
     }
 
-    fun confirmPresentedSource(video: Playable, progressOwner: String, confirmedEnglish: ((Playable) -> Boolean)? = null) {
+    fun confirmPresentedSource(video: Playable, progressOwner: String, heardLanguage: ((Playable) -> String?)? = null) {
         if (!titleActionsAllowed) return
         val presentation = sourcePresentation ?: return
         val first = presentation.progressOwner == null
@@ -3143,7 +3149,7 @@ class DetailViewModel(
             if (!presentation.confirms(video, progressOwner)) return
         } else if (presentation.progressOwner != progressOwner || presentation.failedRow(video) == null) return
         acceptedMount?.takeIf { it.playable.mountIdentity === video.mountIdentity && it.source === presentation.source }
-            ?.confirmedEnglish = confirmedEnglish
+            ?.heardLanguage = heardLanguage
         if (!first) return
         sourceObservations.started(presentation.source)
         val source = presentation.source
