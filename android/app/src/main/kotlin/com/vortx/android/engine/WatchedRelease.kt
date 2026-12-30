@@ -959,12 +959,15 @@ internal class WatchedRelease private constructor(
 
         // Presentation fields often repeat the exact filename behind a glyph or a field name.
         // Apply this only to displayed text, never to a filename hint or a request component.
-        private val fieldPrefix = Regex("""(?i)^[\x{1F4C1}\x{1F4C2}\x{1F4C4}\x{1F3AC}\x{1F39E}➡•›»\uFE0F\s]*(?:(?:file(?:name)?|name)\s*[:=]\s*)?""")
+        private val fieldPrefix = Regex("""(?i)^[\x{1F4C1}\x{1F4C2}\x{1F4C4}\x{1F3AC}\x{1F39E}➡•›»\uFE0F\s]*(?:(?:file(?:name)?|name|folder|title)\s*[:=]\s*)?""")
         private val displayCrew = Regex("""^\[[\p{L}\p{N}_.-]{2,24}]\s+(?=.+\s+[Ss][0-9]+[Ee][0-9]+)""")
-        private val sizeField = Regex("""(?i)(s[0-9]+e[0-9]+) +- +[0-9]{1,4}(?:[.,][0-9]{1,3})? *[kmgt]i?b\s*$""")
+        private const val DISPLAY_SIZE = """[0-9]{1,4}(?:[.,][0-9]{1,3})? *[kmgt]i?b"""
+        private val sizeField = Regex("""(?i)(s[0-9]+e[0-9]+) +- +$DISPLAY_SIZE\s*$""")
+        private val fileSizeLabel = Regex("""(?i)file +(s[0-9]{1,4}e[0-9]{1,4}) +$DISPLAY_SIZE""")
         private fun String.displayLabel(): String {
             val value = fieldPrefix.replaceFirst(this, "").trim().trim('"', '“', '”', '‘', '’', '\'')
             if (value.isVideoMember()) return value
+            fileSizeLabel.matchEntire(value)?.let { return it.groupValues[1] }
             return displayCrew.replaceFirst(sizeField.replace(value, "$1"), "")
         }
 
@@ -1290,6 +1293,18 @@ internal class WatchedRelease private constructor(
                 stem.length >= 4 && stem.any(Char::isUpperCase) && stem.any(Char::isLowerCase))
         }
 
+        // An add-on may repeat the supplied member as "Show.S01.2160p.WEB-DL / exact-file".
+        // Require that same season and technical prefix on the file itself, without any path.
+        private val seasonMember = Regex("""(?i)^([^/\\]+[ ._-]s[0-9]{1,4})e[0-9]{1,4}(\.[^/\\]+)$""")
+        private fun String.repeatsMember(member: String): Boolean {
+            if ('/' !in this || !endsWith(" / $member")) return false
+            val folder = substringBefore(" / ")
+            val (season, tags) = seasonMember.matchEntire(member)?.destructured ?: return false
+            if (!folder.startsWith("$season.", true) || !"$season$tags".startsWith("$folder.", true) ||
+                this != "$folder / $member") return false
+            return StreamRanking.mediaFileTags(folder).let { it.height != null && it.grade != null }
+        }
+
         // A named link can corroborate an extensionless hint or supply the missing basename.
         // Contradictory hints and multiple distinct named members remain ambiguous.
         private fun StreamSource.member(): String? {
@@ -1299,6 +1314,7 @@ internal class WatchedRelease private constructor(
                 linked
             }
             val displayed = listOfNotNull(title, description).distinct().flatMap { it.lines() }.map { it.displayLabel() }
+                .filterNot { supplied != null && it.repeatsMember(supplied) }
             val names = (listOfNotNull(supplied) + displayed).filter { it.isVideoMember() }.distinct()
             if (names.isNotEmpty()) return names.singleOrNull()
             return linked ?: url?.toHttpUrlOrNull()?.pathSegments?.lastOrNull()?.takeIf { opaqueMember(it) }
