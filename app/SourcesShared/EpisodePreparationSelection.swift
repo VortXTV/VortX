@@ -1100,7 +1100,39 @@ extension WatchedRelease {
 
     // A current, mounted file can corroborate an alternate catalogue name or
     // delivery route. It cannot grant a new origin access to a private service.
-    private enum Delivery { case direct, live, formatSibling }
+    private enum Delivery: Int { case direct, live, languageVariant, formatSibling }
+
+    // A format group can gain or lose a language list between episodes. Match
+    // the fixed prefix exactly and require independent evidence from both files.
+    // A release team, an arbitrary suffix or a per-file identifier is not audio.
+    private func changesOnlyAudio(_ row: CoreStream, watching current: CoreStream) -> Bool {
+        guard let group = row.behaviorHints?.bingeGroup, group != release,
+              group.utf8.count <= 512, release.utf8.count <= 512, !hasFileSpecificRelease,
+              let grade, let teamKey else { return false }
+        let earlier = release.split(separator: "|", omittingEmptySubsequences: false)
+        let incoming = group.split(separator: "|", omittingEmptySubsequences: false)
+        guard (3...15).contains(earlier.count), (3...15).contains(incoming.count),
+              !earlier[0].isEmpty, earlier.prefix(3) == incoming.prefix(3),
+              StreamRanking.minimumEpisodeHeight(earlier[1].lowercased()) == floor,
+              StreamRanking.sourceGrade(earlier[2].lowercased()) == grade else { return false }
+        func languageList(_ fields: [Substring], incoming: Bool) -> Bool {
+            let suffix = fields.dropFirst(3)
+            if suffix.isEmpty { return true }
+            if suffix.count == 1, let value = suffix.first,
+               ["unknown", "multi", "dual audio", "und"].contains(value.lowercased()) { return true }
+            let declaration = "Audio: " + suffix.joined(separator: "|")
+            guard let tracks = StreamRanking.declaredAudioTracks(in: declaration[...]) else { return false }
+            guard incoming, let desired = confirmedLanguage else { return true }
+            return tracks.contains(AudioLanguagePolicy.canonical(desired))
+        }
+        guard languageList(earlier, incoming: false), languageList(incoming, incoming: true) else { return false }
+        for member in [current, row] {
+            guard let name = Self.memberLeaf(member), name == member.playableURL?.lastPathComponent.lowercased(),
+                  StreamRanking.sourceGrade(name) == grade, StreamRanking.minimumEpisodeHeight(name) == floor,
+                  StreamRanking.episodeFile(member, basename: name).teamKey == teamKey else { return false }
+        }
+        return true
+    }
 
     // An aggregator may promise a format across several release teams. A
     // matching file from another team is a last resort on the live request.
@@ -1271,15 +1303,17 @@ extension WatchedRelease {
     private func witnessedDelivery(_ row: CoreStream, url: URL, base: String?, watching current: CoreStream?,
                                     season: Int?, episode: Int?, title: String?) -> Delivery? {
         guard installedInstant, sameAddonName, !usesPerFileGroups, let base, let title, !title.isEmpty,
+              let current, current.behaviorHints?.bingeGroup == release else { return nil }
+        let changedAudio = row.behaviorHints?.bingeGroup != release
+        guard !changedAudio || changesOnlyAudio(row, watching: current),
               PlaybackInstallation.token(for: base, profile: profile) == installation,
-              let current, current.behaviorHints?.bingeGroup == release, row.behaviorHints?.bingeGroup == release,
               let previous = EpisodePreparationSelection(current)?.url, EpisodePreparationSelection(row)?.url == url,
-              compatibleService(row, watching: current),
+              compatibleService(row, watching: current, verifiedEdition: changedAudio),
               let target = EpisodePlaybackIdentity.provenEpisodeNumbers(season: season, episode: episode),
               !row.indicatesLive, row.archive == nil, row.mediaServerLinkedFile != true, !row.isYouTubeTrailer,
               !StreamRanking.deniesInstant(row, StreamRanking.signature(row)),
               !Self.confirmsEpisode(current, season: target.season, episode: target.episode),
-              permitsAudio(row, confirmingSelection: true) else { return nil }
+              permitsAudio(row, confirmingSelection: true, verifiedEdition: changedAudio) else { return nil }
         let query: URL
         if Self.mediaPath(previous) == Self.mediaPath(url) {
             guard let checked = Self.packPlaybackQuery(row, watching: current) else { return nil }
@@ -1330,9 +1364,9 @@ extension WatchedRelease {
               url.scheme?.lowercased() == "https" || sameOrigin || continuingHTTP,
               url.port.map({ (1...65535).contains($0) }) != false,
               let parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
-        if !exactEdition {
+        if !exactEdition || changedAudio {
             guard publicHost, sameOrigin, url.scheme == "https", fileProxy || Self.admitsDirectURL(url) else { return nil }
-            return .formatSibling
+            return changedAudio ? .languageVariant : .formatSibling
         }
         if fileProxy { return publicHost ? .live : nil }
         if let proxy {
@@ -1392,18 +1426,20 @@ extension WatchedRelease {
         // Reject contradictions before ranking, including claims on the same URL.
         let paths = Dictionary(grouping: group.streams, by: { $0.url.flatMap(URL.init(string:)).map(Self.mediaPath) })
         var candidates: [(row: CoreStream, delivery: Delivery)] = []
-        for row in group.streams where row.behaviorHints?.bingeGroup == release {
-            guard let url = row.playableURL, allowing(row),
+        for row in group.streams {
+            guard row.behaviorHints?.bingeGroup == release || (!directOnly && fresh != nil),
+                  let url = row.playableURL, allowing(row),
                   let delivery = witnessedDelivery(row, url: url, base: group.id, watching: current,
                       season: target.season, episode: target.episode, title: target.title),
                   !directOnly || delivery == .direct,
-                  delivery != .formatSibling || (fresh?.id == group.id && fresh?.streams.contains(row) == true)
+                  delivery.rawValue < Delivery.languageVariant.rawValue ||
+                    (fresh?.id == group.id && fresh?.streams.contains(row) == true)
             else { continue }
             candidates.append((row, delivery))
         }
         let admittedPaths = Dictionary(grouping: candidates, by: { $0.row.playableURL.map(Self.mediaPath) })
         let names = Dictionary(grouping: candidates, by: { Self.memberLeaf($0.row) })
-        var seen = Set<String?>(), members: [CoreStream] = [], siblings: [CoreStream] = []
+        var seen = Set<String?>(), members: [CoreStream] = [], variants: [CoreStream] = [], siblings: [CoreStream] = []
         for candidate in candidates {
             let name = Self.memberLeaf(candidate.row)
             guard seen.insert(name).inserted, let copies = names[name],
@@ -1451,7 +1487,7 @@ extension WatchedRelease {
                       return Self.memberLeaf(row) != name
                   }) else { continue }
             let best = copies.max { a, b in
-                if a.delivery != b.delivery { return b.delivery == .direct }
+                if a.delivery != b.delivery { return a.delivery.rawValue > b.delivery.rawValue }
                 if sizes.count > 1, let watched = current.behaviorHints?.videoSize, watched > 0,
                    let first = a.row.behaviorHints?.videoSize, let second = b.row.behaviorHints?.videoSize {
                     return abs(first - watched) > abs(second - watched)
@@ -1461,16 +1497,19 @@ extension WatchedRelease {
                 return StreamRanking.score(a.row) < StreamRanking.score(b.row)
             }
             if let best {
-                if best.delivery == .formatSibling { siblings.append(best.row) }
-                else { members.append(best.row) }
+                switch best.delivery {
+                case .direct, .live: members.append(best.row)
+                case .languageVariant: variants.append(best.row)
+                case .formatSibling: siblings.append(best.row)
+                }
             }
         }
-        if members.isEmpty { members = siblings }
+        if members.isEmpty { members = variants.isEmpty ? siblings : variants }
         return members.isEmpty ? [] : [.init(id: group.id, addon: group.addon, streams: members)]
     }
 
-    func compatibleService(_ row: CoreStream, watching current: CoreStream) -> Bool {
-        let same = row.behaviorHints?.bingeGroup == release
+    func compatibleService(_ row: CoreStream, watching current: CoreStream, verifiedEdition: Bool = false) -> Bool {
+        let same = verifiedEdition || row.behaviorHints?.bingeGroup == release
         let mounted = StreamRanking.perFileService(current, addon: addon, includeTorrent: same)
         let next = StreamRanking.perFileService(row, addon: addon, includeTorrent: same)
         if same {

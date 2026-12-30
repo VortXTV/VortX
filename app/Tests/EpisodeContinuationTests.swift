@@ -223,6 +223,32 @@ import Foundation
                       "a matching format sibling can be issued once from a fresh answer")
                 let expired = receipt([sibling], from: watched, deadline: 0)
                 check(selected(expired).isEmpty && !open(expired), "a team fallback needs a fresh answer")
+                let common = "provider.example.org|2160p|" + suffix
+                let revised = language.isEmpty ? common + "|English|French" : common
+                let updated = row(tags, release: revised)
+                let ticket = receipt([updated, sibling], from: watched)
+                func play(_ input: EpisodeSourceReceipt, prepared: Bool = false) -> Bool {
+                    input.admitsMemberForPlayback(updated, url: updated.playableURL!, base: base,
+                        meta: meta, choice: chosen, resolved: false, prepared: prepared)
+                }
+                check(selected(ticket) == [updated] && !play(ticket, prepared: true) && play(ticket),
+                      "a missing language suffix retains the exact release ahead of another team")
+                if let proof = owner.watchedRelease(chosen, watching: watched) {
+                    check(owner.confirmsMember(proof, row: updated, url: updated.playableURL,
+                        meta: meta, ref: nil, providers: nil, receipt: ticket),
+                        "a proven file stays admitted when the decoder also has no language tag")
+                } else { check(false, "the watched release must still be current") }
+                check(selected(receipt([ours, updated], from: watched)).first == ours,
+                      "an intact exact group stays first over a language variant")
+                for bad in [row(tags, release: revised, team: "Another"), row(tags, release: revised, episode: 3),
+                            row(tags, release: revised, title: "Other"), row(tags + ".French", release: revised),
+                            row(tags, release: revised, service: "[TB+]"), row(tags, release: common + "|Other"),
+                            row(tags, release: common + "|French"), row(tags, release: common + "|English|HDR"),
+                            row(tags, release: "different|" + common), row(tags, release: revised + "|"),
+                            row("1080p.WEB-DL", release: revised), row("2160p.WEBRip", release: revised)] {
+                    check(selected(receipt([bad], from: watched)).isEmpty,
+                          "removing a language field cannot override delivery, language, programme or release evidence")
+                }
                 let conflicts = [row(tags, release: release, team: "Other", episode: 3),
                                  row(tags, release: release, team: "Other", title: "Different"),
                                  row(tags + ".French", release: release, team: "Other"),
