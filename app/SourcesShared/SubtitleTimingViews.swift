@@ -384,110 +384,187 @@ struct SubtitleLinePickerView: View {
     }
 }
 
-/// "Time it by ear" (design S3): a compact bar at the top of the picture, outside every panel and sheet, so
-/// the picture and the subtitle stay in full view. Touch and pointer press "I hear it" and "I see it" once
-/// each; Enter on a keyboard marks instead. A remote presses one Mark control twice, then answers "Which came
-/// first?". On Apple TV nothing here takes focus: the player's press handler drives the bar.
+/// The picture and subtitles stay visible below this bar. Apple TV keeps physical and accessibility
+/// focus in RemoteCatcher. Touch, pointer and keyboard input use the same measurement.
 struct SubtitleEarTimingBar: View {
     let tool: SubtitleEarTool
+
+    #if os(tvOS)
+    var body: some View {
+        HStack(spacing: Theme.Space.md) {
+            if !tool.isPaused || tool.awaitsAnswer {
+                HStack(spacing: Theme.Space.xs) {
+                    Image(systemName: tool.isHalfway || tool.awaitsAnswer ? "checkmark.circle.fill" : "1.circle")
+                    Image(systemName: tool.awaitsAnswer ? "checkmark.circle.fill" : "2.circle")
+                }
+                .font(Theme.Typography.sectionTitle)
+                .foregroundStyle(Theme.Palette.textPrimary)
+            }
+            prompt
+            if tool.awaitsAnswer {
+                chip(SubtitleTimingContract.T_EAR_SOUND.text, symbol: "chevron.left", lit: tool.focusedAnswer == .sound)
+                chip(SubtitleTimingContract.T_EAR_SUBTITLE.text, symbol: "chevron.right", lit: tool.focusedAnswer == .subtitle)
+            } else if tool.isPaused {
+                chip(SubtitleTimingContract.T_EAR_PLAY.text, symbol: "play.fill", lit: true)
+            } else {
+                chip(tool.markLabel.text, symbol: "circle.circle.fill", lit: true)
+            }
+        }
+        .padding(.horizontal, Theme.Space.lg)
+        .padding(.vertical, Theme.Space.sm)
+        .vortxPlayerPanel(in: Capsule())
+        .padding(.horizontal, Theme.Space.screenInset)
+        .environment(\.colorScheme, .dark)
+        .accessibilityHidden(true)
+        .transition(.opacity)
+    }
+    #else
     let onPress: @MainActor (SubtitleEarTool.Control) -> Void
     let onAnswer: @MainActor (SubtitleEarTool.Answer) -> Void
+    let onPlay: @MainActor () -> Void
     let onClose: @MainActor () -> Void
 
     var body: some View {
-        HStack(spacing: Theme.Space.sm) {
-            controls
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: Theme.Space.sm) {
+                prompt
+                controls
+                close
+            }
+            .fixedSize(horizontal: true, vertical: false)
+            .padding(.leading, Theme.Space.md)
+            .padding(Theme.Space.xs)
+            .vortxPlayerPanel(in: Capsule())
+
+            VStack(spacing: 4) {
+                HStack(spacing: Theme.Space.xs) {
+                    prompt.frame(maxWidth: .infinity)
+                    close
+                }
+                HStack(spacing: Theme.Space.xs) { controls }
+            }
+            .padding(Theme.Space.xs)
+            .vortxPlayerPanel(in: RoundedRectangle(cornerRadius: 20, style: .continuous))
         }
-        .padding(.horizontal, Theme.Space.md)
-        .padding(.vertical, Theme.Space.sm)
-        .vortxPlayerPanel(in: Capsule())
+        .padding(.horizontal, Theme.Space.sm)
         .environment(\.colorScheme, .dark)
         .transition(.opacity)
-    }
-
-    #if os(tvOS)
-    /// One control takes the remote's select: Mark, then the answer in focus.
-    @ViewBuilder private var controls: some View {
-        if tool.awaitsAnswer {
-            prompt(SubtitleTimingContract.T_EAR_QUESTION.text)
-            SubtitleToolChip(title: SubtitleTimingContract.T_EAR_SOUND.text, lit: tool.focusedAnswer == .sound)
-            SubtitleToolChip(title: SubtitleTimingContract.T_EAR_SUBTITLE.text, lit: tool.focusedAnswer == .subtitle)
-        } else {
-            prompt(SubtitleTimingContract.T_EAR_PROMPT_REMOTE.text)
-            SubtitleToolChip(title: SubtitleTimingContract.T_EAR_MARK.text, lit: true, held: tool.isHalfway)
-        }
-    }
-    #else
-    @ViewBuilder private var controls: some View {
-        if tool.awaitsAnswer {
-            prompt(SubtitleTimingContract.T_EAR_QUESTION.text)
-            answerButton(.sound, SubtitleTimingContract.T_EAR_SOUND.text)
-            answerButton(.subtitle, SubtitleTimingContract.T_EAR_SUBTITLE.text)
-        } else if tool.form == .remote {
-            prompt(SubtitleTimingContract.T_EAR_PROMPT_REMOTE.text)
-            pressButton(.mark, SubtitleTimingContract.T_EAR_MARK.text, lit: true, held: tool.isHalfway)
-        } else {
-            prompt(SubtitleTimingContract.T_EAR_PROMPT_TOUCH.text)
-            pressButton(.hear, SubtitleTimingContract.T_EAR_HEAR.text, lit: tool.heardAtMs != nil)
-            pressButton(.see, SubtitleTimingContract.T_EAR_SEE.text, lit: tool.seenAtMs != nil)
-        }
-        Button(action: onClose) {
-            Image(systemName: "xmark")
-                .font(.system(size: 13, weight: .bold))
-                .foregroundStyle(Theme.Palette.textPrimary)
-                .frame(width: 32, height: 32)
-        }
-        .buttonStyle(.plain)
         .background {
-            // Enter on a keyboard: Mark, or the answer in focus once both marks are made.
             Button(action: enter) { EmptyView() }
                 .keyboardShortcut(.defaultAction)
                 .opacity(0)
                 .accessibilityHidden(true)
         }
+        .onValueChange(of: tool.prompt) { next in
+            #if os(macOS)
+            AccessibilityNotification.Announcement(next.text).post()
+            #else
+            UIAccessibility.post(notification: .announcement, argument: next.text)
+            #endif
+        }
     }
 
-    private func pressButton(_ control: SubtitleEarTool.Control, _ title: String, lit: Bool,
-                             held: Bool = false) -> some View {
-        Button {
-            onPress(control)
-        } label: {
-            SubtitleToolChip(title: title, lit: lit, held: held)
+    @ViewBuilder private var controls: some View {
+        if tool.awaitsAnswer {
+            answerButton(.sound, SubtitleTimingContract.T_EAR_SOUND.text)
+            answerButton(.subtitle, SubtitleTimingContract.T_EAR_SUBTITLE.text)
+        } else if tool.isPaused {
+            Button(action: onPlay) { chip(SubtitleTimingContract.T_EAR_PLAY.text, symbol: "play.fill", lit: true) }
+                .buttonStyle(.plain)
+        } else if tool.form == .remote {
+            Button { onPress(.mark) } label: { chip(tool.markLabel.text, symbol: "return", lit: true) }
+                .buttonStyle(.plain)
+        } else {
+            pressButton(.hear, SubtitleTimingContract.T_EAR_HEAR.text, marked: tool.heardAtMs != nil)
+            pressButton(.see, SubtitleTimingContract.T_EAR_SEE.text, marked: tool.seenAtMs != nil)
+        }
+    }
+
+    private var close: some View {
+        Button(action: onClose) {
+            Image(systemName: "xmark")
+                .font(.system(size: 14, weight: .bold))
+                .foregroundStyle(Theme.Palette.textPrimary)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(Text("Close"))
+    }
+
+    private func pressButton(_ control: SubtitleEarTool.Control, _ title: String, marked: Bool) -> some View {
+        Button { onPress(control) } label: {
+            chip(title, symbol: marked ? "checkmark.circle.fill" : (control == .hear ? "ear" : "captions.bubble"),
+                 lit: !marked && tool.isHalfway)
+        }
+        .buttonStyle(.plain)
+        .disabled(marked)
+        .accessibilityAddTraits(marked ? .isSelected : [])
     }
 
     private func answerButton(_ answer: SubtitleEarTool.Answer, _ title: String) -> some View {
-        Button {
-            onAnswer(answer)
-        } label: {
-            SubtitleToolChip(title: title, lit: tool.focusedAnswer == answer)
+        Button { onAnswer(answer) } label: {
+            chip(title, symbol: answer == .sound ? "chevron.left" : "chevron.right", lit: tool.focusedAnswer == answer)
         }
         .buttonStyle(.plain)
+        .accessibilityAddTraits(tool.focusedAnswer == answer ? .isSelected : [])
     }
 
     private func enter() {
         if tool.awaitsAnswer {
             onAnswer(tool.focusedAnswer)
+        } else if tool.isPaused {
+            onPlay()
         } else {
             onPress(.mark)
         }
     }
     #endif
 
-    private func prompt(_ text: String) -> some View {
-        Text(text)
-            .font(Theme.Typography.label)
-            .foregroundStyle(Theme.Palette.textPrimary)
-            .lineLimit(1)
+    private var prompt: some View {
+        ZStack {
+            // Keep both targets in place when the shorter second instruction appears.
+            if tool.form == .touch && tool.isHalfway {
+                Text(SubtitleTimingContract.T_EAR_PROMPT_TOUCH.text).hidden().accessibilityHidden(true)
+            }
+            Text(tool.prompt.text)
+        }
+        .font(Theme.Typography.body)
+        .foregroundStyle(Theme.Palette.textPrimary)
+        .multilineTextAlignment(.center)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func chip(_ title: String, symbol: String, lit: Bool) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: symbol)
+                #if !os(tvOS)
+                .imageScale(.small)
+                .frame(width: 18)
+                #endif
+                .accessibilityHidden(true)
+            Text(title)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .font(Theme.Typography.body.weight(.semibold))
+        .foregroundStyle(lit ? Theme.Palette.onAccent : Theme.Palette.textPrimary)
+        #if os(tvOS)
+        .padding(.horizontal, Theme.Space.md)
+        .frame(minHeight: 58)
+        #else
+        .padding(.horizontal, 6)
+        .padding(.vertical, 5)
+        .frame(minWidth: 44, maxWidth: .infinity, minHeight: 44)
+        #endif
+        .vortxGlassControl(in: Capsule(), active: lit)
     }
 }
 
-/// A control of the hand tools: lit when in focus or pressed, ringed while a press waits for its pair.
+/// A line tool control, lit when focused.
 private struct SubtitleToolChip: View {
     let title: String
     let lit: Bool
-    var held = false
 
     var body: some View {
         Text(title)
@@ -497,7 +574,6 @@ private struct SubtitleToolChip: View {
             .padding(.horizontal, Theme.Space.md)
             .padding(.vertical, Theme.Space.xs)
             .vortxGlassControl(in: Capsule(), active: lit)
-            .overlay { Capsule().strokeBorder(Theme.Palette.textPrimary, lineWidth: held ? 3 : 0) }
     }
 }
 

@@ -4019,19 +4019,17 @@ struct PlayerScreen: View {
         // The timing notice and the ear bar: over the top of the picture, outside every alert, panel and
         // sheet. The notice is never focusable (design 5.10); the bar takes its own presses (design S3).
         .overlay(alignment: .top) {
-            let earPress: @MainActor (SubtitleEarTool.Control) -> Void = { subtitleTiming.earPress($0) }
-            let earAnswer: @MainActor (SubtitleEarTool.Answer) -> Void = { subtitleTiming.earAnswer($0) }
-            let earClose: @MainActor () -> Void = { subtitleTiming.closeTool(.ear) }
             VStack(spacing: Theme.Space.sm) {
                 if let ear = subtitleTiming.earTool {
-                    SubtitleEarTimingBar(tool: ear, onPress: earPress, onAnswer: earAnswer, onClose: earClose)
+                    SubtitleEarTimingBar(tool: ear, onPress: markForEarTool, onAnswer: answerForEarTool,
+                                         onPlay: playForEarTool, onClose: backFromEarTool)
                         .accessibilityAction(.escape) { backFromEarTool() }
                 }
                 SubtitleTimingNoticeView(notice: subtitleTiming.notice)
             }
             .padding(.top, 72)
             .animation(.easeInOut(duration: 0.2), value: subtitleTiming.notice)
-            .animation(.easeInOut(duration: 0.2), value: subtitleTiming.earTool)
+            .animation(.easeInOut(duration: 0.2), value: subtitleTiming.earTool != nil)
         }
         // A viewer's own subtitle file (design S6): the picker the subtitle list's last row opens, and on Mac a
         // file dropped onto the player window.
@@ -16410,7 +16408,7 @@ struct PlayerScreen: View {
                     subtitleTiming.openLineTool(paused: isPaused, positionMs: subtitleTimingPositionMs)
                 case .tap:
                     suspendPanel(.ear, row: "timing." + row.rawValue)
-                    subtitleTiming.openEarTool(form: .touch)
+                    subtitleTiming.openEarTool(form: .touch, paused: isPaused)
                 default:
                     if let step = row.stepSeconds { adjustSubDelay(step) } else { subtitleTiming.perform(row) }
                 }
@@ -16479,6 +16477,26 @@ struct PlayerScreen: View {
             playbackMutationTarget.stillOwnsCurrentContext(core: core) &&
             (engineSurfaceTransfer != nil ? playbackDeadlineClock.isPaused : isPaused)
         if subtitleTiming.finishComparison(id, apply: allowed) { viewerToggleFromWatchPartyInput() }
+    }
+
+    private var acceptsEarInput: Bool {
+        acceptsPlayerCommand() && !castOwnsPlayback && playbackMutationTarget.stillOwnsCurrentContext(core: core)
+    }
+
+    private func playForEarTool() {
+        guard acceptsEarInput, let ear = subtitleTiming.earTool, ear.isPaused, !ear.awaitsAnswer, isPaused else { return }
+        viewerPlay()
+        publishWatchPartyControl("play", position: currentTime)
+    }
+
+    private func markForEarTool(_ control: SubtitleEarTool.Control) {
+        guard acceptsEarInput, !isPaused, !playbackDeadlineClock.isPaused else { return }
+        subtitleTiming.earPress(control)
+    }
+
+    private func answerForEarTool(_ answer: SubtitleEarTool.Answer) {
+        guard acceptsEarInput else { return }
+        subtitleTiming.earAnswer(answer)
     }
 
     private func backFromEarTool() {
