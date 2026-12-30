@@ -55,7 +55,14 @@ enum SavedLinkVault {
             if fits(), !link.url.isEmpty || link.row != nil { kept.append(link) }
         }
         guard kept != current else { return }
-        write(Array(kept.sorted { $0.presentedAt > $1.presentedAt }.prefix(maximumLinks)), profile: profile)
+        kept.sort { $0.presentedAt > $1.presentedAt }
+        while kept.count > maximumLinks { kept.remove(at: oldestWithoutAddress(kept) ?? kept.count - 1) }
+        write(kept, profile: profile)
+    }
+
+    /// An older play that only holds a description gives up its place before any title gives up its link.
+    private static func oldestWithoutAddress(_ links: [Link]) -> Int? {
+        links.indices.dropFirst(protectedRows).last { links[$0].url.isEmpty }
     }
 
     private static func lasts(_ url: String) -> Bool {
@@ -119,9 +126,11 @@ enum SavedLinkVault {
         let encoder = JSONEncoder()
         while let plain = try? encoder.encode(links), plain.count > maximumBytes {
             // An older title gives up its row before any title gives up its link.
-            if let spare = links.indices.dropFirst(protectedRows).last(where: {
-                links[$0].row != nil && !links[$0].url.isEmpty
-            }) { links[spare].row = nil } else { links.removeLast() }
+            if let empty = oldestWithoutAddress(links) {
+                links.remove(at: empty)
+            } else if let spare = links.indices.dropFirst(protectedRows).last(where: { links[$0].row != nil }) {
+                links[spare].row = nil
+            } else { links.removeLast() }
         }
         guard !links.isEmpty else {
             clear(profile)

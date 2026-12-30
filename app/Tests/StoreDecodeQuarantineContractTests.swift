@@ -604,6 +604,20 @@ func savedLinkContract() {
            "An older title gives up its row before any title gives up its link")
     expect((defaults().data(forKey: SavedLinkVault.storageKey(profile))?.count ?? .max) <= SavedLinkVault.maximumBytes + 64,
            "The rows stay within the same fixed size")
+
+    // Torrents and service files keep only their description here, so they never push out a link that still opens.
+    for index in 0..<55 {
+        var film = played
+        film.videoId = "fixture-\(index)"
+        film.type = "movie"
+        film.savedAt = began.addingTimeInterval(Double(500 + index))
+        film.sourceRow = row
+        if index >= 30 { film.torrent = true; film.infoHash = hash; film.fileIdx = 1 }
+        record(film, film.videoId)
+    }
+    let mixed = (0..<55).map { cold("fixture-\($0)", nil, after: 600) }
+    expect((0..<30).allSatisfy { mixed[$0]?.url.isEmpty == false }, "Later torrents leave every working link in place")
+    expect((45..<55).allSatisfy { mixed[$0]?.sourceRow == row }, "The newest torrents keep their description")
 }
 
 // MARK: - LastStreamStore contract
