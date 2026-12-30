@@ -5560,7 +5560,10 @@ struct PlayerScreen: View {
         let evidence = assetSanityEvidence(loadToken: loadToken, metadata: metadata)
         guard EpisodicAssetSanityPolicy.qualityVerdict(
             evidence: evidence, floor: floor, automatic: decodedQualityGateApplies,
-            minimumHeight: choice.displayedHeight
+            minimumHeight: choice.displayedHeight,
+            sameRelease: pendingAdvance?.loadToken == loadToken && choice.installation?.isEmpty == false
+                && choice.installation == mountedInstallation && choice.bingeGroup?.isEmpty == false
+                && choice.bingeGroup == currentStream?.behaviorHints?.bingeGroup
         ) == .reject else { return false }
         let hasAlternative = !qualityFloorHopUsed && nextUntriedStream() != nil
         let decoded = EpisodicAssetSanityPolicy.decodedResolutionClass(
