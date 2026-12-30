@@ -62,13 +62,25 @@ if (process.argv[2] === '--extract') {
   if (source.includes('    private struct UploadRejection {')) selected.push(block(source, '    private struct UploadRejection {'));
   const observation = xperienceInputs.observationProperty(source);
   if (observation) selected.push(observation);
+  // Keep --baseline-ref able to compile pre-worker managers without making the
+  // validating closure or authenticated input optional in the current fixture.
+  if (source.includes('private func nativeLegacyWatchlists(_ document: [String: Any]) throws')) {
+    selected.push(`    func nativeLegacyWatchlists(_ doc: [String: Any]) throws -> [UUID: [VortxNativeWatchlist.Entry]] { [:] }`);
+  }
   const usesWebsiteAdoption = selected.some(value => value.includes('authorizedWebsiteAccountAdoption('));
   if (usesWebsiteAdoption) {
     selected.push(block(source, '    private struct NativeWebsiteAccountAdoption {'));
     selected.push(`    // Existing upload scenarios have no separately authenticated website-roster checkpoint.
     private func authorizedWebsiteAccountAdoption(_ document: [String: Any], plaintext: Data, revision: Int,
-        capture: CredentialScopeRegistry.Capture, requiringCheckpoint: Bool) throws -> NativeWebsiteAccountAdoption? { nil }
-    private func prepareNativeLegacyMaterial(_ document: [String: Any], capture: CredentialScopeRegistry.Capture,
+        capture: CredentialScopeRegistry.Capture, requiringCheckpoint: Bool) throws -> NativeWebsiteAccountAdoption? { nil }`);
+    if (block(source, '    private func prepareNativeLegacyMaterial(').includes('websiteAdoption: NativeWebsiteAccountAdoption?')) {
+      selected.push(`    private func prepareNativeLegacyMaterial(_ document: [String: Any], capture: CredentialScopeRegistry.Capture,
+        websiteAdoption: NativeWebsiteAccountAdoption?, carriers: VortxNativeOwnerHistoryIngress.Carriers? = nil) async throws -> NativeLegacyPreparation {
+        precondition(websiteAdoption == nil)
+        return try await prepareNativeLegacyMaterial(document, capture: capture)
+    }`);
+    } else {
+      selected.push(`    private func prepareNativeLegacyMaterial(_ document: [String: Any], capture: CredentialScopeRegistry.Capture,
         sourcePlaintext: Data, cloudAuthority: ReceivedProviderCloudAuthority,
         carriers: VortxNativeOwnerHistoryIngress.Carriers?) async throws -> NativeLegacyPreparation {
         try cloudAuthority.withActive {}
@@ -78,6 +90,7 @@ if (process.argv[2] === '--extract') {
         precondition((carriers.host != nil) == (strict["nativeHostPreferences"] != nil))
         return try await prepareNativeLegacyMaterial(document, capture: capture)
     }`);
+    }
   }
   const profiles = await readFile('app/SourcesShared/Profiles.swift', 'utf8');
   const preferenceFixture = await readFile('app/Tests/NativePreferenceAcknowledgementTests.swift', 'utf8');
