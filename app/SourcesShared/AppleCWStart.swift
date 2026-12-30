@@ -51,8 +51,8 @@ struct AppleCWCard: Hashable {
     }
 
     /// An encrypted or signed part of an address spells "2x04" or "S1E7" by chance, more often the longer it is.
-    /// Its letters and digits keep changing kind, which those of a readable name rarely do. Only a complete
-    /// S02E04, or a separate 2x04, still counts inside such a part.
+    /// Its letters and digits keep changing kind, which those of a readable name rarely do. Blank such a part, but
+    /// leave every episode label that stands on its own, or is a complete S02E04, with the separators around it.
     static func withoutCodes(_ path: String) -> String {
         func kind(_ byte: UInt8) -> Int {
             switch byte {
@@ -69,22 +69,29 @@ struct AppleCWCard: Hashable {
             }.count
             return kinds.count >= 20 && changes * 100 >= (kinds.count - 1) * 28
         }
+        func replacing(_ text: Substring, _ pattern: String, with change: (Substring) -> String) -> String {
+            var result = "", rest = text
+            while let match = rest.range(of: pattern, options: .regularExpression) {
+                result += rest[..<match.lowerBound] + change(rest[match])
+                rest = rest[match.upperBound...]
+            }
+            return result + rest
+        }
+        let label = "(?i)^(?:(?:s[0-9]{1,4})?(?:e[0-9]{1,4})*|[0-9]{1,4}(?:x[0-9]{1,4})?|(?:season|episode|ep)[0-9]{0,4})$"
         // Decode each part on its own. An escaped slash belongs to the code, not to the address.
         return path.split(separator: "/", omittingEmptySubsequences: false).map { part -> String in
             let text = part.removingPercentEncoding ?? String(part)
             guard text.utf8.count >= 20 else { return text }
-            var result = "", rest = text[...]
-            while let run = rest.range(of: "[A-Za-z0-9_+/=-]{20,}", options: .regularExpression) {
-                result += rest[..<run.lowerBound]
-                if isCode(rest[run]) {
-                    let label = #"(?i)s[0-9]{2}e[0-9]{2,3}(?:[-_]?e[0-9]{2,3})*|(?<=[-_])[0-9]{1,2}x[0-9]{2,3}(?=[-_])"#
-                    if let named = rest[run].range(of: label, options: .regularExpression) { result += rest[named] }
-                } else {
-                    result += rest[run]
+            return replacing(text[...], "[A-Za-z0-9_+/=-]{20,}") { run in
+                guard isCode(run) else { return String(run) }
+                return replacing(run, "[A-Za-z0-9]+") { piece in
+                    if piece.range(of: label, options: .regularExpression) != nil { return String(piece) }
+                    // "q" stands for the unreadable rest. It cannot complete a label or join two numbers.
+                    var kept = "q"
+                    _ = replacing(piece, "(?i)s[0-9]{2}(?:e[0-9]{2,3})+") { kept += " \($0) q"; return "" }
+                    return kept
                 }
-                rest = rest[run.upperBound...]
             }
-            return result + rest
         }.joined(separator: "/")
     }
 
