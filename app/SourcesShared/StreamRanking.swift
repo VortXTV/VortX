@@ -417,7 +417,21 @@ enum StreamRanking {
             || boundedMatch(prefix, #"audio|[xh][ ._-]?26[45]|hevc|avc|av1|[0-9]{1,2}bit|aac|e-?ac3|ac3|dts|truehd|atmos"#) {
             return suffix
         }
-        return String(suffix[marker...])
+        let technical = String(suffix[marker...])
+        guard !prefix.isEmpty, matches(technical, #"^(?:2160|1080|720|480)p?(?![0-9])"#) else { return technical }
+        // Keep a run of language tags next to the height, including a
+        // trailing REPACK. Earlier words still belong to the episode title.
+        var words = prefix.split(whereSeparator: { " ._-+/".contains($0) })[...]
+        if words.last == "repack" || words.last == "proper" { words = words.dropLast() }
+        var start: String.Index?
+        while let word = words.last, word.count != 2 || word == "cz", sceneAudioLabels.contains(String(word)) {
+            start = word.startIndex
+            words = words.dropLast()
+        }
+        guard let start else { return technical }
+        let labels = String(prefix[start...])
+        guard withoutSubtitleLabels(prefix, pattern: episodeSubtitleLabelPattern).hasSuffix(labels) else { return technical }
+        return labels + "." + technical
     }
 
     static func perFileTags(_ stream: CoreStream) -> String {
