@@ -133,6 +133,8 @@ class NextVideoSlotTest {
             "https://addon.example/config/playback/rd/$media", "https://addon.example/queue/transfer/$media",
             "https://addon.example/one-time/abc/$media", "https://addon.example/opaque2",
             "https://addon.example/m/$media?action=play", "https://addon.example/m/$media?apikey=secret",
+            "https://addon.example/m/$media?redirect=true",
+            "https://addon.example/v1/api/torrents/requestdl?token=k&torrent_id=77&file_id=2",
             "https://addon.example/m/$media?redirect=elsewhere", "https://addon.example/m/%2Fresolve%2F$media",
             "https://addon.example/debrid/$media", "https://real-debrid.example/$media",
             "https://installed.example/m/$media", "https://installed.example:8443/m/$media",

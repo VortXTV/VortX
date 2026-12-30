@@ -800,6 +800,15 @@ internal inline fun selectedProviderPlay(source: StreamSource?, capture: () -> (
     return null
 }
 
+/** Join only a running account observation. Never start a new lookup or cancel its owner. */
+internal suspend fun awaitEpisodeCache(pending: Job?, timeoutMs: Long, current: () -> Boolean): Boolean {
+    if (pending?.isActive != true || timeoutMs <= 0 || !current()) return false
+    return withTimeoutOrNull(timeoutMs) {
+        pending.join()
+        !pending.isCancelled && current()
+    } == true
+}
+
 internal suspend fun <T> resolvePlaybackChoice(
     isCurrent: (() -> Boolean)?,
     resolve: suspend () -> T,
@@ -1715,7 +1724,8 @@ class DetailViewModel(
             }
             val sticky = bingePreference()
             return verified.flatMap { it.streams }.filter {
-                it.isFeatureCandidate && StreamRanking.admitsBingeSource(it, sticky, keepInstantSource = !proof.stablePeerGroup)
+                it.isFeatureCandidate && StreamRanking.admitsBingeSource(it, sticky, keepInstantSource = !proof.stablePeerGroup,
+                    allowDebridResolution = proof.stablePeerGroup && open?.held?.invoke(it) == true)
             }
         }
 
@@ -1729,13 +1739,13 @@ class DetailViewModel(
             ProfileStore.sharedOrNull()?.active?.isKids == false
 
         fun completeCandidates(raw: List<StreamGroup>, ctx: SourceListModel.Context,
-                               detail: MetaDetail, next: Episode): List<StreamSource> {
+                               detail: MetaDetail, next: Episode, live: EpisodePlaybackAccess? = null): List<StreamSource> {
             if (!canCheckComplete || proof.stablePeerGroup) return emptyList()
             val heard = observedEnglish?.invoke(mount.playable) == true
             if (!proof.stableDirectGroup && !heard) return emptyList()
             val shown = SourceListModel.displayGroups(raw, ctx)
             if (eligible(shown).isNotEmpty()) return emptyList()
-            return freshCandidates(raw, shown, detail, next, ctx.prefs, heard)
+            return freshCandidates(raw, shown, detail, next, ctx.prefs, heard, live)
         }
 
         fun acceptsPrepared(prepared: PreparedEpisode): Boolean {
@@ -3989,7 +3999,7 @@ class DetailViewModel(
                 automaticChoiceForAdvance(target.id, deliberate = true) else null)
             ?: return Result.failure(IllegalStateException("Choose a source to continue this episode."))
         else if (switchIsCurrent != null && acceptedMount?.let {
-            WatchedRelease.supportsEpisodePick(it.source, it.playable.isTorrent)
+            WatchedRelease.supportsEpisodePick(it.source, it.playable.isTorrent, held = it.playable.providerRenewal != null)
         } == true)
             automaticChoice(target.id, picked = ManualEpisodeTarget(target, switchIsCurrent))
                 ?: return Result.failure(IllegalStateException("Choose a source to play this episode."))
@@ -4045,6 +4055,9 @@ class DetailViewModel(
         // observation is owner- and request-bound, and is never a grant to create a transfer.
         val open = EpisodePlaybackAccess(peerPlay = playAdmission?.let { tap ->
             { tap() && actionOwner != null && debridKeys.torrentServices(actionOwner)?.second?.isEmpty() == true }
+        }, owns = { receipt ->
+            receipt.owner == actionOwner && receipt.profile == request.profileId &&
+                receipt.revision == debridKeys.currentCredentialRevision() && isActionOwnerCurrent(actionOwner)
         }, held = held@{ row ->
             val hash = row.torrentRouteHash() ?: return@held false
             val evidence = debridCacheEvidence.forOwner(actionOwner, debridKeys.currentCredentialRevision()) ?: return@held false
@@ -4137,16 +4150,24 @@ class DetailViewModel(
                     }
                 }
                 if (!ownsTarget()) return@collectRanked emptyList()
-                val settled = sourceModel.awaitSettledTarget(
+                suspend fun settleRows() = sourceModel.awaitSettledTarget(
                     requestGeneration = request.generation,
                     streamId = target.id,
                     deadlineMs = minOf(EPISODE_SWITCH_ASSEMBLY_DEADLINE_MS, remaining()),
                 )
+                val settled = settleRows()
                 if (!ownsTarget()) return@collectRanked emptyList()
                 // A complete reply from this installation is already authoritative for an exact
                 // stable group. Only a miss needs a second lookup and a new request lease.
                 if (selection?.proof?.verifiedEpisodeGroup == true) {
-                    val verified = freshCandidates()
+                    var verified = freshCandidates()
+                    if (verified.isEmpty() && selection.proof.stablePeerGroup && actionOwner != null &&
+                        debridKeys.torrentServices(actionOwner)?.second?.contains(DebridService.TOR_BOX) == true &&
+                        awaitEpisodeCache(cacheCheckJob, minOf(remaining(), AUTO_NEXT_ASSEMBLY_DEADLINE_MS), ::ownsTarget)) {
+                        settleRows()
+                        if (!ownsTarget()) return@collectRanked emptyList()
+                        verified = freshCandidates()
+                    }
                     if (verified.isNotEmpty()) {
                         recovered = verified
                         return@collectRanked verified
@@ -4181,7 +4202,7 @@ class DetailViewModel(
                     suspend fun resolveCandidate(candidate: StreamSource): Result<Playable> {
                         if (refused(candidate)) return Result.failure(CancellationException("Episode switch superseded"))
                         if (selection?.proof?.stablePeerGroup == true) {
-                            val grant = open.peerGrant(candidate)
+                            val grant = if (selection.proof.requiresHeldTorrent) null else open.peerGrant(candidate)
                             return withBingeTransport(instantOnly || grant == null) {
                                 resolvePlaybackChoice(grant) { resolveForOwner(candidate, target, actionOwner) }
                             }
@@ -4287,6 +4308,15 @@ class DetailViewModel(
             prepared.close()
             return Result.failure(IllegalStateException("Choose a source to continue this episode."))
         }
+        // The opening was prepared from the watched team only. At handoff, fill unused
+        // retry slots from the same publication without replacing a single prepared row.
+        val preparedRows = prepared.verifiedDeliveries
+        val deliveries = if (selection != null && selection.proof.stableDirectGroup &&
+            preparedRows.size in 1 until BingeCandidates.LIMIT && prepared.completePublication != null) {
+            val ctx = preparationDisplay(detail, target, playbackSourcePreferences(), PlaybackBehaviorSettings.directLinksOnly(app))
+            val verified = selection.completeCandidates(prepared.preparation.groups, ctx, detail, target, EpisodePlaybackAccess())
+            if (verified.take(preparedRows.size) == preparedRows) verified.take(BingeCandidates.LIMIT) else preparedRows
+        } else preparedRows
         val previousEpisode = _selectedEpisodeId.value
         val previousSeason = _selectedSeason.value
         val previousStreams = _streams.value
@@ -4335,7 +4365,7 @@ class DetailViewModel(
             },
             onPublished = {
                 installedRequest?.let { followPreparedSources(it, prepared) }
-                acceptedMount = mounted(prepared.source, incoming, prepared.verifiedDeliveries)
+                acceptedMount = mounted(prepared.source, incoming, deliveries)
                 stageSourcePresentation(prepared.source, incoming, if (titleActionsAllowed) sourceSticky.capture(id) else null,
                     explicit = false, continuation = true)
             },
