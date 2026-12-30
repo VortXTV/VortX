@@ -12,8 +12,7 @@ static NSUInteger VXFixtureLength(NSString *name) {
     if ([name isEqualToString:@"provider-trickle"]) return 1048576;
     if ([name isEqualToString:@"provider-unframed"]) return 61439;
     if ([name hasPrefix:@"provider-audio"]) return 602095;
-    if ([name isEqualToString:@"provider-video"] || [name isEqualToString:@"provider-denied"] ||
-        [name hasPrefix:@"provider-refresh"]) return 35823579;
+    if ([name isEqualToString:@"provider-video"] || [name isEqualToString:@"provider-denied"]) return 35823579;
     if ([name isEqualToString:@"track-audio"]) return 2817735;
     if ([name isEqualToString:@"track-audio-short"]) return 719737;
     if ([name isEqualToString:@"track-audio-cut"]) return 1267233;
@@ -41,23 +40,6 @@ static NSString *VXFixtureName(NSURL *url) {
 + (BOOL)canInitWithRequest:(NSURLRequest *)request { return YES; }
 + (NSURLRequest *)canonicalRequestForRequest:(NSURLRequest *)request { return request; }
 - (void)stopLoading {}
-// Two legs share one request counter, so read the interval from the address instead.
-- (void)loadPair:(NSString *)name {
-    NSURL *url = self.request.URL;
-    assert([url.query hasPrefix:VXFixtureQuery(name, NO)]);
-    NSArray<NSString *> *bounds = [[url.query componentsSeparatedByString:@"&range="].lastObject componentsSeparatedByString:@"-"];
-    NSUInteger first = (NSUInteger)bounds.firstObject.integerValue, last = (NSUInteger)bounds.lastObject.integerValue;
-    BOOL renewed = [name hasSuffix:@"-new"];
-    NSHTTPURLResponse *response = [[NSHTTPURLResponse alloc] initWithURL:url statusCode:renewed ? 200 : 403
-        HTTPVersion:@"HTTP/1.1" headerFields:@{@"Content-Type": @"application/octet-stream",
-                                                @"Content-Length": renewed ? @(last - first + 1).stringValue : @"0"}];
-    [self.client URLProtocol:self didReceiveResponse:response cacheStoragePolicy:NSURLCacheStorageNotAllowed];
-    if (!renewed) return;
-    NSMutableData *piece = [NSMutableData dataWithLength:last - first + 1];
-    for (NSUInteger j = 0; j < piece.length; j++) ((uint8_t *)piece.mutableBytes)[j] = (uint8_t)((first + j) % 251);
-    [self.client URLProtocol:self didLoadData:piece];
-    [self.client URLProtocolDidFinishLoading:self];
-}
 - (void)loadProvider:(NSString *)name attempt:(unsigned)attempt {
     NSURL *url = self.request.URL;
     BOOL audio = [name hasPrefix:@"provider-audio"];
@@ -67,10 +49,7 @@ static NSString *VXFixtureName(NSURL *url) {
     BOOL restricted = [name isEqualToString:@"provider-restricted"];
     BOOL seek = [name isEqualToString:@"provider-seek"];
     BOOL video = [name isEqualToString:@"provider-video"];
-    BOOL renewed = [name hasSuffix:@"-new"];
-    BOOL worn = [name hasPrefix:@"provider-refresh-worn"];
-    BOOL denied = worn ? attempt >= 14 : attempt == 14 &&
-        ([name isEqualToString:@"provider-denied"] || ([name hasPrefix:@"provider-refresh"] && !renewed));
+    BOOL denied = [name isEqualToString:@"provider-denied"] && attempt == 14;
     BOOL unframed = [name hasPrefix:@"provider-unframed"];
     BOOL paused = [name hasSuffix:@"-hold"];
     NSUInteger size = VXFixtureLength(name);
@@ -87,11 +66,6 @@ static NSString *VXFixtureName(NSURL *url) {
         first -= window;
         next = MIN(size, first + window);
         if (attempt == 15) first += 65536;
-    }
-    // The replacement address must carry on at the byte where the first one was refused.
-    if (renewed) {
-        first = (worn ? 13 : attempt - 2) * window;
-        next = MIN(size, first + window);
     }
     assert([url.host isEqualToString:@"source.googlevideo.com"] || (redirect && redirected));
     assert([url.path isEqualToString:@"/videoplayback"]);
@@ -156,12 +130,7 @@ static NSString *VXFixtureName(NSURL *url) {
 - (void)startLoading {
     unsigned attempt = atomic_fetch_add(&fixtureRequests, 1) + 1;
     NSString *name = VXFixtureName(self.request.URL);
-    assert([[self.request valueForHTTPHeaderField:@"User-Agent"] isEqualToString:
-        [name hasSuffix:@"-new"] ? @"fixture-new" : @"fixture"]);
-    if ([name hasPrefix:@"provider-pair"] || [name hasPrefix:@"provider-audio-pair"]) {
-        [self loadPair:name];
-        return;
-    }
+    assert([[self.request valueForHTTPHeaderField:@"User-Agent"] isEqualToString:@"fixture"]);
     if ([name hasPrefix:@"provider-"]) {
         [self loadProvider:name attempt:attempt];
         return;
@@ -334,11 +303,9 @@ static NSString *VXFixtureName(NSURL *url) {
     NSString *name = VXFixtureName(state.upstreamURL);
     if ([name hasPrefix:@"provider-"]) {
         assert(data.length > 0 && data.length <= ([name hasPrefix:@"provider-audio"] ? 16384 : 65536));
-        // Several connections can deliver at once, so check each against its own position.
-        NSUInteger start = state.rangeStart;
-        if (![name containsString:@"pair"]) assert(start == ([name isEqualToString:@"provider-seek"] ? 13647 : 0) + self.delivered);
+        NSUInteger start = [name isEqualToString:@"provider-seek"] ? 13647 : 0;
         const uint8_t *bytes = data.bytes;
-        for (NSUInteger i = 0; i < data.length; i++) assert(bytes[i] == (start + i) % 251);
+        for (NSUInteger i = 0; i < data.length; i++) assert(bytes[i] == (start + self.delivered + i) % 251);
     }
     if ([state.upstreamURL.lastPathComponent isEqualToString:@"audio-seek"] ||
         [state.upstreamURL.lastPathComponent isEqualToString:@"slow"] ||
@@ -371,11 +338,6 @@ static NSString *VXFixtureName(NSURL *url) {
 }
 @end
 
-// A second player answer signs a new id for the same track.
-static NSString *VXRenewedURL(NSString *refused) {
-    return [refused stringByReplacingOccurrencesOfString:@"&itag=" withString:@"-new&itag="];
-}
-
 static void VXCheckFixture(NSString *name, NSUInteger delivered, unsigned expectedRequests) {
     atomic_store(&fixtureRequests, 0);
     fixtureBegan = dispatch_semaphore_create(0);
@@ -386,24 +348,6 @@ static void VXCheckFixture(NSString *name, NSUInteger delivered, unsigned expect
         assert(![summary containsString:@"fixture"] && ![summary containsString:@"vxwindow"]);
         [reports addObject:summary];
     }];
-    BOOL refreshed = [name hasPrefix:@"provider-refresh"];
-    BOOL drained = [name hasSuffix:@"-drained"], closed = [name hasSuffix:@"-closed"];
-    BOOL abandoned = drained || closed || [name hasSuffix:@"-stopped"];
-    __block NSUInteger refreshes = 0;
-    __block BOOL refreshCancelled = NO;
-    if (refreshed || [name isEqualToString:@"provider-denied"]) {
-        [owner refreshRefusedURLs:^dispatch_block_t(NSString *refused, VXTrailerRefreshReply reply) {
-            refreshes++;
-            NSString *renewed = VXRenewedURL(refused);
-            if ([name hasSuffix:@"-length"]) {
-                renewed = [renewed stringByReplacingOccurrencesOfString:@"clen=35823579" withString:@"clen=35823580"];
-            }
-            if (abandoned) dispatch_semaphore_signal(fixtureBegan);
-            else if (refreshed) reply(@{refused: renewed}, @"fixture-new", 3);
-            else reply(@{}, nil, 6);
-            return ^{ refreshCancelled = YES; };
-        }];
-    }
     [owner.session invalidateAndCancel];
     NSURLSessionConfiguration *cfg = owner.session.configuration;
     cfg.protocolClasses = @[[VXFixtureProtocol class]];
@@ -451,7 +395,6 @@ static void VXCheckFixture(NSString *name, NSUInteger delivered, unsigned expect
         lease.leaseID = state.leaseID;
         lease.accepting = YES;
         lease.connections[@(state.connectionID)] = state;
-        lease.userAgentsByURL[state.upstreamURL.absoluteString] = @"fixture";
         owner.leases[@(lease.leaseID)] = lease;
         [owner streamWindowsForConnection:state position:start sent:0];
     });
@@ -475,19 +418,6 @@ static void VXCheckFixture(NSString *name, NSUInteger delivered, unsigned expect
             [owner stopLeaseOnQueue:state.leaseID state:owner.leases[@(state.leaseID)]];
         });
     }
-    if (abandoned) {
-        assert(dispatch_semaphore_wait(fixtureBegan, dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC)) == 0);
-        dispatch_sync(owner.queue, ^{
-            VXTrailerLeaseState *lease = owner.leases[@(state.leaseID)];
-            assert(reports.count == 0 && lease.connections.count == 1);
-            lease.readyDelivered = YES;
-            if (closed) [owner cancelConnection:state];
-            else if (drained) [owner drainLeaseOnQueue:state.leaseID state:lease];
-            else [owner stopLeaseOnQueue:state.leaseID state:lease];
-            assert(refreshCancelled && !lease.refreshing && !owner.leases[@(state.leaseID)] == !closed);
-            assert(reports.count == (drained ? 1 : 0));
-        });
-    }
     // The production timeout is eight seconds. Every refusal must happen well before that.
     NSUInteger waitSeconds = [name isEqualToString:@"provider-trickle"] ? 11 : 4;
     if (dispatch_semaphore_wait(owner.done, dispatch_time(DISPATCH_TIME_NOW, waitSeconds * NSEC_PER_SEC))) {
@@ -509,23 +439,10 @@ static void VXCheckFixture(NSString *name, NSUInteger delivered, unsigned expect
         } else if ([name isEqualToString:@"provider-restricted"] || [name hasPrefix:@"provider-audio-redirect-"]) {
             assert(reports.count == 1 && [reports.firstObject containsString:@"retries=0"]);
             assert([owner.leases[@(state.leaseID)].unavailableTracks containsObject:state.upstreamURL.absoluteString]);
-        } else if ([name isEqualToString:@"provider-denied"] || [name isEqualToString:@"provider-refresh-length"]) {
-            // Nothing usable came back. The refusal stays terminal for this lease.
-            assert(refreshes == 1 && reports.count == 2);
-            assert([reports.firstObject isEqualToString:refreshed ? @"proxy refresh exhausted leg=video rolls=3" :
-                @"proxy refresh exhausted leg=video rolls=6"]);
-            assert([reports.lastObject containsString:@"served=13631488/35823579"]);
-            assert([reports.lastObject containsString:@"retries=0 status=403"]);
+        } else if ([name isEqualToString:@"provider-denied"]) {
+            assert(reports.count == 1 && [reports.firstObject containsString:@"served=13631488/35823579"]);
+            assert([reports.firstObject containsString:@"retries=0 status=403"]);
             assert([owner.leases[@(state.leaseID)].unavailableTracks containsObject:state.upstreamURL.absoluteString]);
-        } else if ([name isEqualToString:@"provider-refresh"]) {
-            assert(refreshes == 1 && reports.count == 2);
-            assert([reports.firstObject hasPrefix:@"proxy refreshed leg=video at=13631488 status=403 rolls=3 ms="]);
-            assert([reports.lastObject containsString:@"complete leg=video served=35823579/35823579"]);
-            assert(owner.leases[@(state.leaseID)].unavailableTracks.count == 0);
-        } else if ([name isEqualToString:@"provider-refresh-worn"]) {
-            // Every answer was limited. Two lookups are enough for one lease.
-            assert(refreshes == 2 && reports.count == 3);
-            assert([reports.lastObject containsString:@"served=13631488/35823579"]);
         } else if ([name isEqualToString:@"provider-video"]) {
             assert(reports.count == 1 && [reports.firstObject containsString:@"complete leg=video served=35823579/35823579"]);
             assert([reports.firstObject containsString:@"retries=1"]);
@@ -570,75 +487,6 @@ static void VXCheckFixture(NSString *name, NSUInteger delivered, unsigned expect
     [owner.session invalidateAndCancel];
 }
 
-// Both legs of one player answer are refused together. They share one refresh, and
-// a leg that is refused only later takes the address that refresh already found.
-static void VXCheckSharedRefresh(void) {
-    atomic_store(&fixtureRequests, 0);
-    VXFixtureOwner *owner = [[VXFixtureOwner alloc] initPrivate];
-    owner.done = dispatch_semaphore_create(0);
-    NSMutableArray<NSString *> *reports = [NSMutableArray array];
-    [owner observeTransfers:^(NSString *summary) { [reports addObject:summary]; }];
-    NSURLSessionConfiguration *cfg = owner.session.configuration;
-    cfg.protocolClasses = @[[VXFixtureProtocol class]];
-    owner.session = [NSURLSession sessionWithConfiguration:cfg];
-    NSArray<NSString *> *names = @[@"provider-pair", @"provider-audio-pair"];
-    NSMutableDictionary<NSString *, NSString *> *renewed = [NSMutableDictionary dictionary];
-    NSMutableArray<NSURL *> *urls = [NSMutableArray array];
-    for (NSString *name in names) {
-        NSString *url = [NSString stringWithFormat:@"https://source.googlevideo.com/videoplayback?%@", VXFixtureQuery(name, NO)];
-        [urls addObject:[NSURL URLWithString:url]];
-        renewed[url] = VXRenewedURL(url);
-    }
-    __block NSUInteger refreshes = 0;
-    [owner refreshRefusedURLs:^dispatch_block_t(NSString *refused, VXTrailerRefreshReply reply) {
-        refreshes++;
-        assert(renewed[refused]);
-        // Leave time for the second leg to be refused while this refresh is still open.
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 2), dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-            reply(renewed, @"fixture-new", 1);
-        });
-        return nil;
-    }];
-    void (^open)(NSUInteger, uint64_t) = ^(NSUInteger leg, uint64_t identifier) {
-        dispatch_sync(owner.queue, ^{
-            VXTrailerLeaseState *lease = owner.leases[@5];
-            if (!lease) {
-                lease = [[VXTrailerLeaseState alloc] init];
-                lease.leaseID = 5;
-                lease.accepting = YES;
-                for (NSURL *url in urls) lease.userAgentsByURL[url.absoluteString] = @"fixture";
-                owner.leases[@5] = lease;
-            }
-            VXTrailerConnectionState *state = [[VXTrailerConnectionState alloc] init];
-            state.leaseID = 5;
-            state.connectionID = identifier;
-            state.upstreamURL = urls[leg];
-            state.requestUserAgent = @"fixture";
-            state.mime = leg ? @"audio/mp4" : @"video/mp4";
-            state.fileLength = VXFixtureLength(names[leg]);
-            state.rangeEnd = state.fileLength - 1;
-            state.promisedLength = state.fileLength;
-            lease.connections[@(identifier)] = state;
-            [owner streamWindowsForConnection:state position:0 sent:0];
-        });
-    };
-    open(0, 1);
-    open(1, 2);
-    for (int leg = 0; leg < 2; leg++) {
-        assert(dispatch_semaphore_wait(owner.done, dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC)) == 0);
-    }
-    open(1, 3);
-    assert(dispatch_semaphore_wait(owner.done, dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC)) == 0);
-    dispatch_sync(owner.queue, ^{
-        assert(refreshes == 1 && reports.count == 4 && [reports.firstObject hasPrefix:@"proxy refreshed leg="]);
-        for (NSUInteger i = 1; i < 4; i++) assert([reports[i] hasPrefix:@"proxy complete"]);
-        assert(owner.delivered == VXFixtureLength(names[0]) + 2 * VXFixtureLength(names[1]));
-        // Three refusals, three video windows and two audio reads.
-        assert(atomic_load(&fixtureRequests) == 8);
-    });
-    [owner.session invalidateAndCancel];
-}
-
 int main(void) {
     @autoreleasepool {
         for (NSString *bad in @[@"http://a.googlevideo.com", @"https://googlevideo.com.invalid",
@@ -660,13 +508,6 @@ int main(void) {
         VXCheckFixture(@"provider-video-hold", 65536, 1);
         VXCheckFixture(@"provider-audio-hold", 16384, 1);
         VXCheckFixture(@"provider-denied", 13631488, 14);
-        VXCheckFixture(@"provider-refresh", 35823579, 36);
-        VXCheckFixture(@"provider-refresh-length", 13631488, 14);
-        VXCheckFixture(@"provider-refresh-worn", 13631488, 16);
-        VXCheckFixture(@"provider-refresh-closed", 13631488, 14);
-        VXCheckFixture(@"provider-refresh-stopped", 13631488, 14);
-        VXCheckFixture(@"provider-refresh-drained", 13631488, 14);
-        VXCheckSharedRefresh();
         VXCheckFixture(@"provider-seek", 98765, 1);
         VXCheckFixture(@"provider-unframed", 61439, 1);
         VXCheckFixture(@"provider-unframed-overrun", 0, 1);

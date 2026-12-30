@@ -9,12 +9,6 @@ NS_ASSUME_NONNULL_BEGIN
 typedef void (^VXTrailerNetworkReadyBlock)(uint64_t leaseID, uint16_t port, BOOL success);
 typedef void (^VXTrailerNetworkFailureBlock)(uint64_t leaseID);
 
-/// Current addresses for the tracks of one refused player answer, keyed by the address each one
-/// replaces, with the User-Agent that obtained them and the number of player answers it took.
-/// Empty when no usable answer was found.
-typedef void (^VXTrailerRefreshReply)(NSDictionary<NSString *, NSString *> *replacements,
-                                      NSString *_Nullable userAgent, NSUInteger responses);
-
 /// Internal Objective-C owner for the local trailer range proxy. Network
 /// objects and their callback lifetime stay inside the implementation's one
 /// serial queue; Swift receives only the lease ID, port and prepared URLs.
@@ -24,10 +18,6 @@ typedef void (^VXTrailerRefreshReply)(NSDictionary<NSString *, NSString *> *repl
 
 /// A bounded, structural summary per completed or failed transfer on the transport queue.
 - (void)observeTransfers:(void (^)(NSString *summary))report;
-
-/// Ask for new addresses when the provider refuses a registered one. The block runs on the
-/// transport queue, replies once from any queue and returns a block that cancels the lookup.
-- (void)refreshRefusedURLs:(dispatch_block_t _Nullable (^)(NSString *refusedURL, VXTrailerRefreshReply reply))refresh;
 
 - (void)startLease:(uint64_t)leaseID
          userAgent:(NSString *)userAgent
