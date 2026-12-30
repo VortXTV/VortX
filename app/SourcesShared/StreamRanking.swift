@@ -1155,12 +1155,24 @@ enum StreamRanking {
         return result
     }
 
+    private static let extraLabel = #"behind[ ._-]+the[ ._-]+scenes|deleted[ ._-]+scenes?|featurettes?|recap|teaser|promo|preview|trailers?"#
+
+    // A short episode alone is valid. Reject a supplement before team selection
+    // only when its own numbered title and the watched file's size agree.
+    static func isShortEpisodeExtra(_ stream: CoreStream, watched: Int64) -> Bool {
+        guard let size = stream.behaviorHints?.videoSize, size > 0, size <= watched / 2 else { return false }
+        let name = episodeBasename(stream)
+        let file = name.isEmpty ? perFileURLLabel(stream)?.lowercased() ?? "" : name
+        let tags = perFileTags(file)
+        return tags != file && matches(tags, #"^[ ._-]+(?:the[ ._-]+)?(?:\#(extraLabel))(?![a-z0-9])"#)
+    }
+
     static func isExtra(_ stream: CoreStream, largest: Int64, watched: Int64) -> Bool {
         let size = stream.behaviorHints?.videoSize ?? 0
+        if watched > 0 && size > watched / 2 { return false }
         let file = episodeBasename(stream)
         let tags = perFileTags(file)
-        return (size > 0 && size < largest / 4 && !(watched > 0 && size > watched / 2)) || (tags != file &&
-            boundedMatch(tags, #"behind[ ._-]+the[ ._-]+scenes|deleted[ ._-]+scenes?|featurettes?|recap|teaser|promo|preview|trailers?"#))
+        return (size > 0 && size < largest / 4) || (tags != file && boundedMatch(tags, extraLabel))
     }
 
     // Single-language labels help order continuation copies. They do not

@@ -771,6 +771,7 @@ struct WatchedRelease: Sendable {
         var unchecked: [CoreStream] = []
         var otherAudio = 0
         let ranked = filteredGroups(input, advancing: advancing, report: report) { row in
+            if advancing, StreamRanking.isShortEpisodeExtra(row, watched: current?.behaviorHints?.videoSize ?? 0) { return .file }
             if let reason = rejection(row, cachedHashes: cachedHashes, directOnly: directOnly,
                                       checkingMember: audioFileHost != nil && advancing && audioCheck != nil) {
                 if reason == .foreignAudio { otherAudio += 1 }
@@ -1063,6 +1064,7 @@ struct WatchedRelease: Sendable {
             }) else { return .file }
             if let reason = rejection(row, cachedHashes: [], directOnly: true, perFile: true,
                                       checkingMember: watching.map { matchesFileEdition(row, watching: $0) } == true) { return reason }
+            if StreamRanking.isShortEpisodeExtra(row, watched: watching?.behaviorHints?.videoSize ?? 0) { return .file }
             if let hash = row.behaviorHints?.videoHash, !hash.isEmpty,
                hash.lowercased() == watchingHash?.lowercased() { return .duplicate }
             let text = StreamRanking.perFileTags(row)
@@ -1247,6 +1249,7 @@ extension WatchedRelease {
         let fileSpecific = row.isTorrent && hasFileSpecificRelease
         guard installedPeer || (installedInstant && held && fileSpecific),
               sameAddonName, let base, let current, let title, !title.isEmpty,
+              !StreamRanking.isShortEpisodeExtra(row, watched: current.behaviorHints?.videoSize ?? 0),
               PlaybackInstallation.token(for: base, profile: profile) == installation,
               current.behaviorHints?.bingeGroup == release,
               fileSpecific ? provesTorrentEdition(row, watching: current, title: title) : row.behaviorHints?.bingeGroup == release,
@@ -1597,6 +1600,7 @@ extension WatchedRelease {
     private func witnessedDelivery(_ row: CoreStream, url: URL, base: String?, watching current: CoreStream?,
                                     season: Int?, episode: Int?, title: String?, series: StreamRanking.WatchedSeries? = nil) -> Delivery? {
         guard installedInstant, sameAddonName, !usesPerFileGroups, let base, let title, !title.isEmpty,
+              !StreamRanking.isShortEpisodeExtra(row, watched: current?.behaviorHints?.videoSize ?? 0),
               let current, current.behaviorHints?.bingeGroup == release else { return nil }
         let changedAudio = row.behaviorHints?.bingeGroup != release
         var otherAudio = false
@@ -1917,7 +1921,8 @@ extension WatchedRelease {
                 guard StreamRanking.perFileSeries(row, title: target.title, required: true),
                       SourceTitleMatch.score(texts: [name], target: title) == 100 else { return .title }
             }
-            guard Self.confirmsEpisode(row, season: target.season, episode: target.episode) else { return .episode }
+            guard !StreamRanking.isShortEpisodeExtra(row, watched: current.behaviorHints?.videoSize ?? 0),
+                  Self.confirmsEpisode(row, season: target.season, episode: target.episode) else { return .episode }
             guard permitsAudio(row, confirmingSelection: true) else { return .foreign }
             let advertised = confirmedLanguage.map {
                 StreamRanking.advertisesAudio(row, language: $0) || StreamRanking.declaredEpisodeAudio(row, language: $0) != nil

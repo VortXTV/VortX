@@ -1603,6 +1603,51 @@ extension EpisodeAudioSelectionTests {
         }
         let normal = row(2)
         let right = row(2, label: ".V2")
+        do {
+            let format = "provider.example.org|2160p|WEB-DL"
+            let playing = row(1, release: format)
+            let sibling = row(2, release: format, credit: ".HEVC-Other")
+            let chosen = SeriesSourceSticky.Snapshot(seriesKey: meta.libraryId, profile: profile, addon: addon,
+                bingeGroup: format, audioLanguage: "en", resolution: 2160, watchedClass: .instant,
+                installation: choice.installation, measuredResolution: 2160, displayedHeight: 2160,
+                sourceGrade: file.grade?.rawValue, releaseTeamKey: file.teamKey)
+            func titled(_ title: String, size: Int) -> CoreStream {
+                let name = "Example.S01E02.\(title).2160p.WEB-DL.HEVC-Group.mkv"
+                return row(2, leaf: name, extra: ["behaviorHints": ["filename": name, "bingeGroup": format, "videoSize": size]])
+            }
+            func selected(_ ticket: EpisodeSourceReceipt, prepared: Bool) -> [CoreStream] {
+                owner.automaticGroups(ticket.groups ?? [], choice: chosen, season: 1, episode: 2,
+                    directOnly: prepared, cold: prepared ? nil : ticket, watching: playing,
+                    checkingAudioFor: meta.name).flatMap(\.streams)
+            }
+            for title in ["Behind.the.Scenes", "Deleted.Scenes", "Featurette", "Recap", "The.Promo", "Preview", "Teaser", "The.Trailer"] {
+                let clip = titled(title, size: 300_000_000)
+                let ticket = live(clip, watching: playing, siblings: [sibling])
+                check(selected(ticket, prepared: true).isEmpty && selected(ticket, prepared: false) == [sibling],
+                      "a short numbered \(title) clip cannot displace another team's complete episode")
+                check(!ticket.admitsMemberForPlayback(clip, url: clip.playableURL!, base: base, meta: meta,
+                      choice: chosen, resolved: false, prepared: false),
+                      "a clip cannot be issued as a retained or fresh file \(title)")
+                let refound = live(clip, watching: playing)
+                check(refound.recoverDirectNext(video, choice: chosen) { $0.flatMap(\.streams) } == nil,
+                      "refinding a numbered \(title) clip cannot turn it into a full episode")
+                let full = titled(title, size: 2_600_000_000)
+                let complete = live(full, watching: playing, siblings: [sibling])
+                check(!StreamRanking.isExtra(full, largest: 3_000_000_000, watched: 3_000_000_000) &&
+                      selected(complete, prepared: true) == [full] && selected(complete, prepared: false) == [full],
+                      "a real full-size episode titled \(title) keeps its team")
+            }
+            let show = "Behind.the.Scenes"
+            let short = row(2, series: show, size: 300_000_000)
+            check(select([short], watching: row(1, series: show), title: "Behind the Scenes") == [short],
+                  "words in the series title cannot make a short episode a clip")
+            for label in [".Subs.Preview", ".English.Subs.Behind.the.Scenes", ".PromoCode"] {
+                let episode = row(2, label: label, size: 300_000_000)
+                check(select([episode], watching: previous) == [episode], "a caption or credit is not a clip \(label)")
+            }
+            check(!StreamRanking.isShortEpisodeExtra(row(2, size: 300_000_000, credit: ".HEVC-Preview"), watched: 3_000_000_000),
+                  "a release team isn't the title of a supplement")
+        }
         let digest = String(repeating: "f", count: 40)
         let trailer = "Example.S01E02.Trailer.2160p.WEB-DL.HEVC-Group.mkv"
         var wrong = [
