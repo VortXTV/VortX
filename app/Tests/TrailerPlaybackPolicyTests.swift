@@ -31,6 +31,59 @@ enum YouTubeDirectResolver {
     static func requiredUserAgent(for url: URL) -> String { url.lastPathComponent }
 }
 
+/// Every path a failing trailer can take to a fresh pair of addresses.
+@MainActor func freshPair(_ clip: URL) async {
+    typealias Pair = TrailerReplacement.Pair
+    let fresh = Pair(video: URL(string: "https://media.invalid/fresh.mp4")!, audio: URL(string: "https://media.invalid/fresh.m4a")!)
+    final class Log { var asked = 0, answers: [Pair?] = [] }
+    func settle(_ done: () -> Bool) async {
+        for _ in 0..<400 where !done() { try? await Task.sleep(for: .milliseconds(5)) }
+    }
+
+    // Found while the clip played: the answer is ready and nobody is asked twice.
+    let early = TrailerReplacement(), first = Log()
+    early.prepare(for: clip) { _ in first.asked += 1; return fresh }
+    early.prepare(for: clip) { _ in first.asked += 1; return nil }
+    early.answer(after: clip, find: { _ in first.asked += 1; return nil }) { first.answers.append($0) }
+    precondition(early.isAnswering)
+    early.answer(after: clip, find: { _ in nil }) { _ in preconditionFailure("a second failure of the same clip is ignored") }
+    await settle { !first.answers.isEmpty }
+    precondition(first.answers == [fresh] && first.asked == 1 && !early.isAnswering)
+    precondition(early.audio(for: fresh.video) == nil, "nothing is mounted before the player accepts it")
+    early.mount(fresh)
+    precondition(early.audio(for: fresh.video) == fresh.audio && early.audio(for: clip) == nil,
+                 "a picture only ever gets the sound of its own answer")
+
+    // Nothing found while it looked healthy: the failure itself is a reason to ask again.
+    let late = TrailerReplacement(), second = Log()
+    late.prepare(for: clip) { _ in second.asked += 1; return nil }
+    late.answer(after: clip, find: { _ in second.asked += 1; return fresh }) { second.answers.append($0) }
+    await settle { !second.answers.isEmpty }
+    precondition(second.answers == [fresh] && second.asked == 2)
+
+    // A provider that never answers cannot keep the viewer waiting, and a late answer changes nothing.
+    let slow = TrailerReplacement(), third = Log()
+    slow.answer(after: clip, within: 0.05, find: { _ in
+        try? await Task.sleep(for: .milliseconds(150))
+        third.asked += 1
+        return fresh
+    }) { third.answers.append($0) }
+    await settle { third.asked == 1 }
+    try? await Task.sleep(for: .milliseconds(60))
+    precondition(third.answers == [nil] && !slow.isAnswering)
+
+    // Leaving the player ends the question without an answer.
+    let left = TrailerReplacement()
+    left.answer(after: clip, within: 0.05, find: { _ in
+        try? await Task.sleep(for: .milliseconds(20))
+        return fresh
+    }) { _ in preconditionFailure("a closed player was answered") }
+    left.cancel()
+    precondition(!left.isAnswering)
+    try? await Task.sleep(for: .milliseconds(120))
+    print("A trailer that stops early gets one fresh pair, within a limit and never after the player closes")
+}
+
 @main
 enum TrailerPlaybackPolicyTests {
     @MainActor
@@ -147,6 +200,7 @@ enum TrailerPlaybackPolicyTests {
         var nextPresentation = TrailerRenditionRecovery()
         precondition(nextPresentation.take(current: clip, alternate: master, position: 0)?.position == 0)
         print("A trailer can change rendition once, without restarting a partially watched clip")
+        await freshPair(clip)
         // A visible preview must relinquish the hero even if the engine emits no next event.
         let preview = TrailerVideoProgress<Int>()
         func frame(_ time: Double, _ position: Double, _ count: UInt64,
@@ -155,7 +209,9 @@ enum TrailerPlaybackPolicyTests {
         }
         precondition(frame(0, 0, 100) == .waiting)
         precondition(preview.previewTimeRemaining(owner: 1, uptime: 0) == nil)
+        precondition(preview.reachedPosition(owner: 1) == nil)
         precondition(frame(1, 1, 101) == .moving)
+        precondition(preview.reachedPosition(owner: 1) == 1 && preview.reachedPosition(owner: 2) == nil)
         precondition(preview.previewTimeRemaining(owner: 1, uptime: 2.5) == 0.5)
         precondition(frame(2.5, 2.5, 102) == .moving)
         precondition(preview.previewTimeRemaining(owner: 1, uptime: 3) == 1.5)

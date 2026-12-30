@@ -23,7 +23,9 @@ assert 'network-timeout", "30"' in controller
 for path in ["SourcesTV/TVInHeroTrailerView.swift", "SourcesiOS/InHeroTrailerView.swift"]:
     preview = (root / path).read_text()
     assert "loop: window == nil && volume == nil" in preview
-    assert "MPVProperty.endFileEof" in preview
+    ended = preview.split("case MPVProperty.endFileEof:", 1)[1].split("default:", 1)[0]
+    assert "YouTubeDirectResolver.endedEarly(url, at: reached) { playbackFailed() }" in ended
+    assert ended.index("playbackFailed()") < ended.index("hidePreview(finished: true)")
     assert "TrailerBackdropPlayingKey.self" in preview
     assert "trailerVideoProgress.observe(" in preview
     moving = preview.split("case .moving:", 1)[1].split("case .recover:", 1)[0]
@@ -89,13 +91,22 @@ for path in ["SourcesTV/TVPlayerView.swift", "Sources/PlayerScreen.swift"]:
     ends = "finishUnplayableTrailer()" if player == tv else "presentTerminalLoadFailure()"
     assert "trailerRecovery.take(" in bounded and ends in bounded
     assert "retryLoad(trailerRetry: retry)" in bounded and "hopToNextSource(" not in bounded
+    # One swap per presentation. The provider's own alternative goes first, then a fresh pair, then the end.
+    assert bounded.index("alternate: alternate") < bounded.index("guard !trailerRecovery.attempted") < bounded.index("trailerReplacement.answer(")
+    fresh = bounded.split("trailerReplacement.answer(", 1)[1]
+    assert "(curURL ?? url) == playing" in fresh and "activeLoadToken == load" in fresh and ends in fresh
+    assert fresh.index("trailerReplacement.mount(pair)") < fresh.index("retryLoad(trailerRetry: retry)")
+    assert "!trailerReplacement.isAnswering" in bounded and "trailerReplacement.cancel()" in player
+    assert player.count("audioSidecarURL : nil") == 0, "both legs of a trailer come from trailerAudio(for:)"
+    started = player.split("func trailerStarted()", 1)[1].split("func recoverTrailer(", 1)[0]
+    assert "guard isTrailer else" in started and "trailerReplacement.prepare(" in started
     for event in ["func handleMidPlayFailure(", "func handleLoadFailure(", "func handleStartTimeout(", "func recoverFromStall("]:
         body = player.split(event, 1)[1].split("private func", 1)[0]
         assert "if isTrailer" in body and "recoverTrailer(at:" in body, event
     hard = player.split("func recoverFromStall(", 1)[1].split("recoverTrailer(at:", 1)[0]
     assert "watchPartyScenePhase == .active" in hard and "!isPaused" in hard and "!scrubbing" in hard
     assert "trailerVideoProgress.resumePosition" in hard
-    assert "audio: video == url ? audioSidecarURL : nil" in player
+    assert "video == url ? audioSidecarURL : trailerReplacement.audio(for: video)" in player
 
 WIRING
 

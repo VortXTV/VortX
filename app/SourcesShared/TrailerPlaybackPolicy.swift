@@ -169,6 +169,73 @@ struct TrailerRenditionRecovery {
     }
 }
 
+/// A fresh pair for the trailer on screen. Some addresses refuse everything after about a minute, so the
+/// lookup starts while the clip plays and its answer is usually ready when the picture stops.
+@MainActor final class TrailerReplacement {
+    /// Both legs of one answer. They are only ever replaced together.
+    struct Pair: Equatable, Sendable {
+        let video: URL
+        let audio: URL?
+    }
+    typealias Find = @MainActor (URL) async -> Pair?
+
+    private(set) var mounted: Pair?
+    private var source: URL?
+    private var lookups: [Task<Pair?, Never>] = []
+    private var deadline: DispatchWorkItem?
+    /// The viewer is waiting for an answer, so a second failure of the same clip has nothing to add.
+    var isAnswering: Bool { deadline != nil }
+
+    func audio(for video: URL) -> URL? { mounted?.video == video ? mounted?.audio : nil }
+
+    func mount(_ pair: Pair) { mounted = pair }
+
+    /// Once per clip, while it plays. The result waits here until the clip fails, if it ever does.
+    func prepare(for video: URL, find: @escaping Find) {
+        guard source != video else { return }
+        cancel()
+        source = video
+        lookups = [Task { await find(video) }]
+    }
+
+    /// Answers exactly once, within the limit, or never after `cancel`.
+    func answer(after video: URL, within limit: TimeInterval = 12, find: @escaping Find,
+                then: @escaping @MainActor (Pair?) -> Void) {
+        guard !isAnswering else { return }
+        if source != video { cancel() }
+        source = video
+        let early = lookups.last
+        let lookup = Task { () -> Pair? in
+            if let ready = await early?.value { return ready }
+            return Task.isCancelled ? nil : await find(video)
+        }
+        lookups.append(lookup)
+        // On the main queue, because a suspended task can resume seconds late while a launch is busy.
+        let expiry = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                self?.cancel()
+                then(nil)
+            }
+        }
+        deadline = expiry
+        DispatchQueue.main.asyncAfter(deadline: .now() + limit, execute: expiry)
+        Task { [weak self] in
+            let pair = await lookup.value
+            guard let self, self.deadline === expiry else { return }
+            self.cancel()
+            then(pair)
+        }
+    }
+
+    func cancel() {
+        deadline?.cancel()
+        deadline = nil
+        for lookup in lookups { lookup.cancel() }
+        lookups = []
+        source = nil
+    }
+}
+
 @MainActor
 final class TrailerVideoProgress<Owner: Equatable> {
     enum Action { case waiting, moving, recover, stop }
@@ -178,6 +245,7 @@ final class TrailerVideoProgress<Owner: Equatable> {
     private var baseline: (time: Double, position: Double)?
     private var picturePosition: Double?
     private var lastMovingAt: Double?
+    private var reached: Double?
     private var recovered = false
     private var finished = false
     private var soundSampleAt: Double?
@@ -189,6 +257,9 @@ final class TrailerVideoProgress<Owner: Equatable> {
               seconds - picturePosition >= 1 else { return seconds }
         return picturePosition
     }
+
+    /// Where the clip was last seen moving. Kept through a cache pause, which clears the sample itself.
+    func reachedPosition(owner: Owner) -> Double? { self.owner == owner ? reached : nil }
 
     /// A cache pause breaks the continuity of video observations without spending the recovery budget.
     func interrupted(owner: Owner) {
@@ -229,6 +300,7 @@ final class TrailerVideoProgress<Owner: Equatable> {
             self.owner = owner
             soundSampleAt = nil
             lastMovingAt = nil
+            reached = nil
             last = nil
             recovered = false
             finished = false
@@ -249,6 +321,7 @@ final class TrailerVideoProgress<Owner: Equatable> {
             self.baseline = (uptime, seconds)
             picturePosition = seconds
             lastMovingAt = uptime
+            reached = seconds
             return .moving
         }
         guard uptime - baseline.time >= 6, seconds - baseline.position >= 3 else { return .waiting }

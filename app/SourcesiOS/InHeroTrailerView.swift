@@ -302,6 +302,9 @@ struct InHeroTrailerView: View {
             DiagnosticsLog.log("trailer", "preview returned to artwork reason=engine_error")
             hidePreview(finished: true)
         case MPVProperty.endFileEof:
+            // An address that stops short of its clip must not be offered to the next preview.
+            if isCurrent(), let reached = trailerVideoProgress.reachedPosition(owner: owner),
+               YouTubeDirectResolver.endedEarly(url, at: reached) { playbackFailed() }
             DiagnosticsLog.log("trailer", "preview returned to artwork reason=eof")
             hidePreview(finished: true)
         default:

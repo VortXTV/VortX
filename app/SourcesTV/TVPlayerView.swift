@@ -1355,6 +1355,7 @@ struct TVPlayerView: View {
     // case), bounded so a genuinely dead source still falls through to the overlay.
     @State private var trailerVideoProgress = TrailerVideoProgress<PlayerLoadToken>()
     @State private var trailerRecovery = TrailerRenditionRecovery()
+    @State private var trailerReplacement = TrailerReplacement()
     @State private var stallWatchdog: Task<Void, Never>?
     /// Exact AVPlayer-item ownership captured when the post-first-frame watchdog starts observing. A
     /// same-token fresh-item transaction advances this generation, so a delayed watchdog can never recover a
@@ -2889,6 +2890,7 @@ struct TVPlayerView: View {
         }
         ApplePlaybackLifecycle.shared.unmount(progressUploadHoldToken)
         nextVideo.stop()
+        trailerReplacement.cancel()
         invalidateNextEpisodePreparation(reason: "player view disappeared", keepPersistedPick: true)
         invalidateLocalTrickplayCapture()
         cancelAssetSanityObservationDeadline()
@@ -3319,6 +3321,7 @@ struct TVPlayerView: View {
                     assetSanityDeferredStartPosition = d
                     guard admitIncomingEpisodeAudio(loadToken: event.loadToken) else { return }
                     hasStartedPlaying = true
+                    trailerStarted()
                     rearmAVStallWatchdogItemGenerationIfOwned(by: event.loadToken)
                     cancelAVPostReplacementFirstFrameDeadlineIfOwned(by: event.loadToken)
                     applyIncomingTransportIntentIfOwned(by: event.loadToken)
@@ -7026,9 +7029,9 @@ struct TVPlayerView: View {
         // Commit deferred-resume retirement only after native admission below. Refused loads retain
         // the current seek's deadline; both engines enqueue their callbacks on the main queue, so
         // an accepted load still retires it before any new-token event can reach this view.
-        // Keep the yt-direct audio sidecar ONLY when reloading the launch URL itself (a trailer retry);
-        // any other target (episode/source switch) is a normal content stream and must load sidecar-free.
-        let sidecar = (url == self.url) ? audioSidecarURL : nil
+        // Keep the yt-direct audio sidecar ONLY for the launch URL itself or its replacement pair (a trailer
+        // retry); any other target (episode/source switch) is a normal content stream and must load sidecar-free.
+        let sidecar = trailerAudio(for: url)
         // Tell the libmpv lane whether the stream being loaded is Dolby Vision (same flag the engine router
         // uses) so a DV file that lands on libmpv (a DV torrent, or a DV MKV the remux lane could not run)
         // drives the Apple TV into DV display mode instead of HDR10. Use curHint (the CURRENTLY-playing stream's
@@ -9021,21 +9024,59 @@ struct TVPlayerView: View {
         }
     }
 
-    /// Only switch to another rendition of the current clip. An exhausted or missing
+    /// The sound that belongs to a trailer's picture. Never the sound of another answer.
+    private func trailerAudio(for video: URL) -> URL? {
+        video == url ? audioSidecarURL : trailerReplacement.audio(for: video)
+    }
+
+    private static func freshTrailerPair(_ video: URL) async -> TrailerReplacement.Pair? {
+        await YouTubeDirectResolver.replacement(for: video).map { .init(video: $0.videoURL, audio: $0.audioURL) }
+    }
+
+    /// The clip is on screen. Check now that its address will last, so a fresh one is ready if it does not.
+    private func trailerStarted() {
+        guard isTrailer else { return }
+        let playing = curURL ?? url
+        DiagnosticsLog.log("trailer", "started pair=\(trailerAudio(for: playing) != nil) audioTracks=\(audioTracks.count)"
+            + " replaced=\(trailerRecovery.attempted)")
+        trailerReplacement.prepare(for: playing, find: Self.freshTrailerPair)
+    }
+
+    /// Only switch to another rendition or a fresh pair of the current clip. An exhausted or missing
     /// alternative should never enter the ordinary source or player fallback ladder.
     private func recoverTrailer(at position: Double) {
-        guard isTrailer, !leftPlayback, !loadFailed,
+        guard isTrailer, !leftPlayback, !loadFailed, !trailerReplacement.isAnswering,
               playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return }
         let playing = curURL ?? url
-        YouTubeDirectResolver.playbackFailed(video: playing, audio: playing == url ? audioSidecarURL : nil)
+        YouTubeDirectResolver.playbackFailed(video: playing, audio: trailerAudio(for: playing))
         let alternate = YouTubeDirectResolver.alternateRendition(for: playing)
-        guard let retry = trailerRecovery.take(current: playing, alternate: alternate, position: position) else {
+        if let retry = trailerRecovery.take(current: playing, alternate: alternate, position: position) {
+            DiagnosticsLog.log("trailer", "switching once to the clip's alternate rendition")
+            retryLoad(trailerRetry: retry)
+            return
+        }
+        guard !trailerRecovery.attempted else {
             DiagnosticsLog.log("trailer", "no further rendition, automatic recovery stopped")
             finishUnplayableTrailer()
             return
         }
-        DiagnosticsLog.log("trailer", "switching once to the clip's alternate rendition")
-        retryLoad(trailerRetry: retry)
+        loadTimeout?.cancel(); loadTimeout = nil   // the lookup below has its own limit
+        buffering = true
+        withAnimation { reconnecting = true }
+        let load = coordinator.player?.activeLoadToken
+        trailerReplacement.answer(after: playing, find: Self.freshTrailerPair) { pair in
+            guard !leftPlayback, !loadFailed, (curURL ?? url) == playing, coordinator.player?.activeLoadToken == load,
+                  playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return }
+            withAnimation { reconnecting = false }
+            guard let pair, let retry = trailerRecovery.take(current: playing, alternate: pair.video, position: position) else {
+                DiagnosticsLog.log("trailer", "no fresh pair, automatic recovery stopped")
+                finishUnplayableTrailer()
+                return
+            }
+            DiagnosticsLog.log("trailer", "continuing once with a fresh pair at \(Int(position))s")
+            trailerReplacement.mount(pair)
+            retryLoad(trailerRetry: retry)
+        }
     }
 
     /// A split trailer can advance its audio clock without drawing video.
@@ -9070,7 +9111,7 @@ struct TVPlayerView: View {
     private func deferTrailerRetry(_ retry: @escaping @MainActor () -> Void) -> Bool {
         guard isTrailer, let mpv = coordinator.player as? MPVMetalViewController else { return false }
         let video = curURL ?? url
-        return mpv.deferTrailerRetryIfNeeded(video: video, audio: video == url ? audioSidecarURL : nil) { [weak mpv] ready in
+        return mpv.deferTrailerRetryIfNeeded(video: video, audio: trailerAudio(for: video)) { [weak mpv] ready in
             guard let mpv, coordinator.player === mpv, !leftPlayback,
                   playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return }
             if ready { retry() }
@@ -14369,7 +14410,7 @@ struct TVPlayerView: View {
         return (
             input.url,
             input.headers,
-            activeURL == url ? audioSidecarURL : nil,
+            trailerAudio(for: activeURL),
             useActiveTuple ? curIsLive : initialLiveMode,
             StreamRanking.isDolbyVision(useActiveTuple ? (curHint ?? sourceHint ?? "") : (sourceHint ?? ""))
         )
@@ -17759,6 +17800,7 @@ struct TVPlayerView: View {
         exitAcceptedLoadToken = assetSanityAccepted ? exitLoadToken : nil
         exitAcceptedHistoryDuration = assetSanityAccepted ? exitHistoryDuration : nil
         leftPlayback = true   // FIRST: a pending EOF last-chance backfill must never resurrect a player the user left
+        trailerReplacement.cancel()
         sourceRanking.retire()
         firstFrameCover.retire()
         cancelEmptySourceRecovery()
