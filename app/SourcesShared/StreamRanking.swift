@@ -356,13 +356,21 @@ enum StreamRanking {
     /// Only an explicit picture tag can contradict a measured resolution.
     /// Audio package names such as DTS-HD do not describe video height.
     static func watchedPictureHeight(_ text: String) -> Int? {
-        let tags = text.replacingOccurrences(of: #"(?i)\b(?:dts|true|dolby)[ ._-]*hd\b"#,
+        let text = text.lowercased()
+        if let height = minimumEpisodeHeight(text) { return height }
+        if boundedMatch(text, #"ultra[ ._-]*hd"#) { return 2160 }
+        let tags = text.replacingOccurrences(of: #"\b(?:(?:dts(?::x)?|true|dolby)[ ._-]*hd|hd[ ._-]+(?:audio|ma))\b"#,
                                              with: " ", options: .regularExpression)
-        let numeric = minimumEpisodeHeight(tags)
-        if boundedMatch(tags, "sd") { return min(numeric ?? 480, 480) }
-        if boundedMatch(tags, #"fhd|full[ ._-]?hd|hd[ ._-]?1080[pi]?"#) { return min(numeric ?? 1080, 1080) }
-        if boundedMatch(tags, "hd") { return min(numeric ?? 720, 720) }
-        return numeric
+        if boundedMatch(tags, "sd") { return 480 }
+        if boundedMatch(tags, #"fhd|full[ ._-]?hd|hd[ ._-]?1080[pi]?"#) { return 1080 }
+        return boundedMatch(tags, "hd") ? 720 : nil
+    }
+
+    // A 4K heading cannot override a conflicting member or description.
+    static func watchedPictureHeight(_ stream: CoreStream) -> Int? {
+        [stream.name, stream.description, stream.behaviorHints?.filename, perFileURLLabel(stream)]
+            .compactMap { $0 }.flatMap { $0.split(whereSeparator: \.isNewline) }
+            .compactMap { watchedPictureHeight(perFileTags($0.lowercased())) }.min()
     }
 
     private static func episodeBasename(_ stream: CoreStream) -> String {
@@ -484,7 +492,7 @@ enum StreamRanking {
     /// A translated catalogue title is usable only when both positively numbered
     /// files name the same series, including country and year qualifiers.
     static func witnessedSeries(_ stream: CoreStream, watching current: CoreStream, title: String) -> Bool {
-        if perFileSeries(current, title: title, required: true) && perFileSeries(stream, title: title, required: true) {
+        if perFileSeries(current, title: title, required: false) && perFileSeries(stream, title: title, required: true) {
             return true
         }
         func prefix(_ row: CoreStream) -> String? {
@@ -1303,7 +1311,8 @@ enum StreamRanking {
         // ("The French Dispatch" / "The Italian Job" are English). Conservative: if no year or
         // resolution marker is present, the whole text is treated as tags (current behaviour).
         // streamTechnicalTags also skips the title after an add-on name that carries only the quality.
-        let tags = streamTechnicalTags(s)
+        let sourceTags = streamTechnicalTags(s)
+        let tags = s.behaviorHints?.bingeGroup == nil ? sourceTags : withoutSubtitleLabels(sourceTags)
         let foreign = langTokens.keys.filter { !preferred.contains($0) }
         return foreign.contains(where: { claimsAudioLanguage(tags, $0) }) ? -5000 : 0
     }
@@ -1412,9 +1421,18 @@ enum StreamRanking {
         return #"(?<![\p{L}\p{N}])"# + marker + #"(?s:.*?)(?="# + audio + #"|\z)"#
     }()
 
+    // Keep explicit audio declarations. A store before WEB-DL, an embedded
+    // subtitle label and a commentary credit do not identify the main track.
+    private static let nonAudioLabel: String = {
+        let names = langTokens.values.flatMap { $0 }.map { NSRegularExpression.escapedPattern(for: $0) }
+        let language = "(?:" + (names + Array(audioAliases.values)).sorted().joined(separator: "|") + ")"
+        return #"(?<![\p{L}\p{N}])(?:sub(?:s|titles?)?\#(language)|\#(language)[ ._-]+(?:subbed|commentar(?:y|ies))|(?<!audio[ ._:=\-])it(?=[ ._-]+web(?:[ ._-]?(?:dl|rip))?\b))(?![\p{L}\p{N}])"#
+    }()
+
     private static func withoutSubtitleLabels(_ text: String) -> String {
-        guard let subtitles = regex(subtitleLabelPattern) else { return "" }
-        return subtitles.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text), withTemplate: " ")
+        guard let subtitles = regex(subtitleLabelPattern), let labels = regex(nonAudioLabel) else { return "" }
+        let audio = labels.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text), withTemplate: " ")
+        return subtitles.stringByReplacingMatches(in: audio, range: NSRange(audio.startIndex..., in: audio), withTemplate: " ")
     }
 
     private static func continuityLanguageMismatch(tags text: String, code: String) -> Bool {
