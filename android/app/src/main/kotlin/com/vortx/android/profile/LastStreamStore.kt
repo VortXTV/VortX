@@ -436,8 +436,11 @@ internal class LastStreamStore(
             return MessageDigest.getInstance("SHA-256").digest(framed.toByteArray(Charsets.UTF_8)).toHexString()
         }
 
+        fun installationKey(origin: com.vortx.android.sources.SourcePinOrigin?, profile: String): String? =
+            origin?.token(profile)?.let { digest(it) }
+
         fun installationKey(group: StreamGroup, profile: String): String? =
-            group.pinOrigin?.token(profile)?.takeIf { group.base.isNotBlank() }?.let { digest(it) }
+            installationKey(group.pinOrigin, profile)?.takeIf { group.base.isNotBlank() }
 
         private fun installationFor(groups: List<StreamGroup>, source: StreamSource, profile: String): String? {
             val instance = source.sourceInstallation ?: return null

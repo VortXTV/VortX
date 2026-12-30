@@ -84,6 +84,18 @@ class PreparedUpNextWiringContractTest {
         assertTrue(resolve.substringAfter("withBingeTransport(instantOnly)").contains("!canPublishPlaybackResolve(resolveLease)"))
     }
 
+    @Test fun `ordinary installed add-ons can resume even when the optional source pool is disabled`() {
+        assertFalse("The pool permission only owns pool rows", "sourcePublicationBridge.isRevoked(" in start)
+        assertTrue("sourcePublicationBridge.visibleGroups(" in start)
+        assertTrue("sourcePublicationBridge.currentGroups(" in start)
+        assertTrue("earlyPublication = sourceModel.state" in start)
+        assertTrue("readyForAdvance(" in start)
+        assertTrue("currentRememberedSource(" in start)
+        val retry = model.substringAfter("fun retryDirectSource(").substringBefore("fun retrySameSource(")
+        assertFalse("sourcePublicationBridge.isRevoked(" in retry)
+        assertTrue("sourcePublicationBridge.visibleGroups(" in retry)
+    }
+
     @Test fun `a fresh explicit press uses an admitted current source without authorizing a provider write`() {
         val target = start.indexOf("continueWatchingStart(item, detail, request.targetId)")
         val choice = start.indexOf("continueWatchingSources(remembered, best, ranked, floor, target.episode, debridHash,")

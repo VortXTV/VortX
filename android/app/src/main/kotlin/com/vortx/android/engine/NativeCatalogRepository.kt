@@ -2410,6 +2410,17 @@ internal class NativeCatalogRepository(
             wantedAddon = wantedAddon.takeUnless { forceRefresh }).collect { emit(it) }
     }.flowOn(Dispatchers.IO)
 
+    /** A remembered installation can take the first stream slot. The returned rows must
+     * still pass the same live metadata, installation and release checks as any other play. */
+    internal fun continueEpisodeStreams(
+        id: String, episodeId: String, profile: String, installation: String,
+    ): Flow<StreamLoadUpdate> = flow {
+        focusedMovie.getAndSet(null)?.retire()
+        val context = sourceContext(MediaType.SERIES, id, episodeId, null, prepared = false)
+        check(context.read.owner.profileID == profile) { "Profile changed" }
+        sourceUpdates(context, resumeInstallation = installation).collect { emit(it) }
+    }.flowOn(Dispatchers.IO)
+
     internal fun liveStationStreams(
         type: MediaType, id: String, station: LiveStationSelection, episode: Episode? = null,
     ): Flow<StreamLoadUpdate> = flow {
@@ -2554,7 +2565,7 @@ internal class NativeCatalogRepository(
     }.flowOn(Dispatchers.IO)
 
     private fun sourceUpdates(context: SourceContext, shown: MetaDetail? = null,
-                              opening: SeriesProof? = null,
+                              opening: SeriesProof? = null, resumeInstallation: String? = null,
                               wantedAddon: String? = null, movieDetail: CompletableDeferred<MetaDetail?>? = null,
                               movieReady: MovieReady? = null): Flow<StreamLoadUpdate> = flow {
         synchronized(this@NativeCatalogRepository) {
@@ -2621,7 +2632,14 @@ internal class NativeCatalogRepository(
                 installationOwner == read.owner && (addonRoutes == null || original.serviceRoutes?.current() == true &&
                     serviceSlots.getValue(addon.id).serviceRoutes?.current() == true)
             }
-        val advanceStream = context.advanceInstallation?.takeIf {
+        val resumeStream = resumeInstallation?.takeUnless { parental(read) }?.let { key ->
+            addons.singleOrNull { addon ->
+                com.vortx.android.profile.LastStreamStore.installationKey(
+                    context.pinOrigins[addon.transportUrl], read.owner.profileID) == key &&
+                    serviceSlots.getValue(addon.id).serviceRoutes?.current() != false
+            }
+        }
+        val advanceStream = resumeStream ?: context.advanceInstallation?.takeIf {
             type == MediaType.SERIES && !episodeId.isNullOrBlank() && !parental(read)
         }?.let { installation -> synchronized(this@NativeCatalogRepository) {
             addons.singleOrNull { installations[it.id] === installation }?.takeIf { retainedInstallation(it) === installation }
@@ -2931,8 +2949,9 @@ internal class NativeCatalogRepository(
                 withheld.none { it !in metadataAllowed }
             // Only a watched release can use this narrower signal. Wait for every metadata peer
             // (including embedded files) and a complete stream response from that same installation.
-            val confirmed = if (!allStreams && type == MediaType.SERIES && shown == null && !context.downloadOnly &&
-                !context.partyLookup && linked == null && indexerFinished && context.isPoolRetired() &&
+            val confirmed = if ((!allStreams || resumeStream != null) && type == MediaType.SERIES && shown == null &&
+                !context.downloadOnly && !context.partyLookup && linked == null &&
+                (resumeStream != null || indexerFinished && context.isPoolRetired()) &&
                 !parental(read) && update.resourceSettled(VortxResourceRequest.Resource.META, addons.size))
                 currentDetail?.serverEpisode(episodeId)?.takeIf { it.mayAutoAdvance() } else null
             val settledSources = if (confirmed == null) emptyMap() else {
@@ -2942,7 +2961,8 @@ internal class NativeCatalogRepository(
                     page.sourceUrls[group.addonId]
                 }.toSet()
                 buildMap {
-                    for (group in bound) if (group.base in finished) {
+                    for (group in bound) if (group.base in finished &&
+                        (resumeStream == null || group.base == resumeStream.transportUrl)) {
                         group.streams.firstNotNullOfOrNull { it.sourceInstallation }?.let { put(it, confirmed) }
                     }
                 }
