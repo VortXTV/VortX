@@ -1753,13 +1753,11 @@ extension WatchedRelease {
             if sizes.count > 1 {
                 // Independent uploads may have slightly different sizes. A
                 // single address or content hash cannot claim two byte counts.
-                // Some provider mirrors round the same release to different
-                // sizes. Keep live links live and require distinct addresses.
-                guard let name, hashes.isEmpty, destinations.count == copies.count,
-                      let low = sizes.min(), let high = sizes.max(),
-                      (high - low <= high / 100 || copies.allSatisfy({ $0.delivery.directMember })),
-                      copies.allSatisfy({ ($0.row.behaviorHints?.videoSize ?? 0) > 0 &&
-                          $0.row.playableURL?.lastPathComponent.lowercased() == name }) else { continue }
+                // Add-ons can report a rounded size or the size of the entire pack.
+                // Only rank those copies when the paths independently name the same file.
+                guard let name, destinations.count == copies.count,
+                      copies.allSatisfy({ $0.row.playableURL?.lastPathComponent.lowercased() == name })
+                else { continue }
             }
             guard hashes.count <= 1, services.count <= 1,
                   !hashes.isEmpty || Set(copies.compactMap { $0.row.playableURL?.host }).count == 1,
@@ -1774,7 +1772,8 @@ extension WatchedRelease {
                 if left != right { return left < right }
                 if a.delivery != b.delivery { return a.delivery.rawValue > b.delivery.rawValue }
                 if sizes.count > 1, let watched = current.behaviorHints?.videoSize, watched > 0,
-                   let first = a.row.behaviorHints?.videoSize, let second = b.row.behaviorHints?.videoSize {
+                   let first = a.row.behaviorHints?.videoSize, first > 0,
+                   let second = b.row.behaviorHints?.videoSize, second > 0 {
                     return abs(first - watched) > abs(second - watched)
                 }
                 let sized = (a.row.behaviorHints?.videoSize ?? 0) > 0

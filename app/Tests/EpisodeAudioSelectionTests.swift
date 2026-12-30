@@ -846,9 +846,10 @@ extension EpisodeAudioSelectionTests {
                 }
                 let bonus = member(2, "Behind.the.Scenes." + suffix, "c", size: 18_000_000)
                 check(winner([bonus, other]) == other, "an extra must not defeat the complete episode")
-                if path != "direct" {
-                    check(winner([exact, member(2, suffix, "b", size: 9_000_000_000)]) == nil,
-                          "a different delivery with a grossly different size is not a rounding difference")
+                for reported in [1_360_000_000, 14_000_000_000] {
+                    let mirror = member(2, suffix, "b", size: reported)
+                    check(winner([mirror, other, exact]) == exact && winner([exact, other, mirror]) == exact,
+                          "the same filename can carry a rounded size or the size of the season pack \(path) \(suffix)")
                 }
             }
         }
