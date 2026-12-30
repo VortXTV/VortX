@@ -1124,6 +1124,9 @@ enum DebridPlayAuthorityTests {
         }
         let third = DebridEpisode(season: 3, episode: 5)
         for folder in ["S01-S09", "Season 1-5", "S01, S02, S03", "S01 to S05", "S02 + S03",
+                       "Season 1 2 3 4 5", "Seasons 1 through 5", "S01 thru S05", "S01 ~ S05",
+                       "S01_S05", "S01 bis S05", "S01 (2008) - S05 (2013)", "S01 y S02 y S03",
+                       "Seasons.1.2.3.4.5", "S01 (2008-2013) S01-S05", "S01.02.03.04", "1st to 5th Season", "S1 - 2 - 3 - 4", "S1.1999.S3.2001",
                        "S01.S03", "S01-03", "S02 and 3", "S01 - S03 Episodes", "Season 1, 3", "S01 & 03", "S01 a S04",
                        "S01.to.S08", "S01 - S08", "S1–S3", "S01-S05.COMPLETE/S03", "S01-S02 + S03",
                        "S01-02, S03-S06", "S03", "Season 3 (2024)", "3rd Season"] {
@@ -1142,6 +1145,8 @@ enum DebridPlayAuthorityTests {
         for folder in ["S02", "Season 2 (2004)", "S01-S02", "S01-S08/Season 2", "S01-S02/Season 3",
                        "S01, S02, S04", "S01 and 4", "S01 5.1", "S01.5.1", "S01 - 2024",
                        "S01 - 8 Episodes", "S01.to.10.Eps", "S01 - 3 ep", "S1 - 03Episode", "S01 - 8-episodes",
+                       "S01 03 Episodes", "S01 3-episodes", "S01 3.1", "S01 03.1", "Season 1 1080p",
+                       "S01 (2008) S01", "Season 1 2 4 5", "S1 through 2", "S01 bis S02", "S01_S05/S02",
                        "S01 - 5.1", "S01 - 1080p", "S01-S02 + S04-S07", "2nd Season"] {
             let file = row(7, "Show \(folder)/Show.S03E05.mkv")
             check(DebridResolve.verifiedFile([file], episode: third) == nil &&

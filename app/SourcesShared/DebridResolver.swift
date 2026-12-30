@@ -128,25 +128,50 @@ struct DebridFile: Sendable, Equatable {
     }
 
     private static let firstSeason = try? NSRegularExpression(
-        pattern: #"(?i)(?<![a-z0-9])(?:s(?:easons?)?[ ._-]*([0-9]{1,4})|([0-9]{1,4})(?:st|nd|rd|th)[ ._-]+season)(?![a-z0-9])"#)
+        pattern: #"(?i)(?<![a-z0-9])(?:s(?:easons?)?[ ._-]*([0-9]{1,4})|([0-9]{1,4})(?:st|nd|rd|th)(?:[ ._-]+season|(?=[ ._-]*(?:to[ ._-]+)?[0-9]{1,4}(?:st|nd|rd|th)[ ._-]+season)))(?![a-z0-9])"#)
     private static let nextSeason = try? NSRegularExpression(
-        pattern: #"(?i)[ ._]*(?:(\p{Pd}|to|a)|and|[+&,]|(?=s))[ ._]*(?:s(?:eason)?[ ._-]*|(?![0-9]{1,4}[ ._-]*ep(?:isode)?s?(?![a-z0-9])))([0-9]{1,4})(?![a-z0-9]|\.[0-9](?:[ ._]|$))"#)
+        pattern: #"(?i)[ ._]*(?:(\p{Pd}+|[−~→>]|to|thr(?:ough|u)|till|bis|al|[aà])|and|[+&,;])[ ._]*(?:s(?:easons?)?[ ._-]*|(?![0-9]{1,4}[ ._-]*ep(?:isode)?s?(?![a-z0-9])))([0-9]{1,4})(?:st|nd|rd|th)?(?![a-z0-9]|\.[0-9](?:[ ._]|$))"#)
+    private static let listedSeason = try? NSRegularExpression(
+        pattern: #"(?i)[ ._]+([0-9]{1,2})(?![a-z0-9]|\.[0-9](?:[ ._]|$)|[ ._-]*ep(?:isode)?s?(?![a-z0-9]))"#)
+
+    // A sequence such as "Seasons.1.2.3.4.5" is longer than a speaker
+    // layout. For shorter runs avoid treating "5.1" or "7.1.4" as seasons.
+    private static let dottedSeasons = try? NSRegularExpression(
+        pattern: #"^\.(?:[0-9]{1,2}\.){3,}[0-9]{1,2}(?![a-z0-9])"#, options: .caseInsensitive)
 
     /// A directory can rule a season out, but can never identify an episode.
-    /// Ranges include the seasons between their ends. Lists only name their
-    /// members. A bare year, episode count, picture size or channel layout isn't a season.
+    /// Read explicit lists and ranges first. If a different season is named
+    /// beyond a qualifier or unfamiliar separator, defer to the member.
     static func permitsSeason(_ season: Int, in directory: String) -> Bool {
         let text = directory as NSString
-        guard let first = firstSeason?.firstMatch(in: directory, range: NSRange(location: 0, length: text.length)),
-              var previous = Int(text.substring(with: first.range(at: first.range(at: 1).location == NSNotFound ? 2 : 1)))
-        else { return true }
+        var remaining = NSRange(location: 0, length: text.length)
+        func seasonNumber(_ match: NSTextCheckingResult) -> Int? {
+            let field = match.range(at: 1).location == NSNotFound ? 2 : 1
+            return Int(text.substring(with: match.range(at: field)))
+        }
+        guard let first = firstSeason?.firstMatch(in: directory, range: remaining),
+              var previous = seasonNumber(first) else { return true }
         if previous == season { return true }
         var start = NSMaxRange(first.range)
-        while start < text.length,
-              let next = nextSeason?.firstMatch(in: directory, options: .anchored,
-                  range: NSRange(location: start, length: text.length - start)),
-              let number = Int(text.substring(with: next.range(at: 2))), !(1900...2099).contains(number) {
-            if season == number || (next.range(at: 1).location != NSNotFound && previous < season && season < number) {
+        while start < text.length {
+            remaining = NSRange(location: start, length: text.length - start)
+            let explicit = nextSeason?.firstMatch(in: directory, options: .anchored, range: remaining)
+            guard let next = explicit ?? listedSeason?.firstMatch(in: directory, options: .anchored, range: remaining),
+                  let number = Int(text.substring(with: next.range(at: explicit == nil ? 1 : 2))),
+                  !(1900...2099).contains(number) else {
+                // For example, "S01 (2008) - S05 (2013)" or "S01_S05".
+                if let list = dottedSeasons?.firstMatch(in: directory, options: .anchored, range: remaining),
+                   text.substring(with: list.range).split(separator: ".").contains(where: { Int($0) == season }) {
+                    return true
+                }
+                while let other = firstSeason?.firstMatch(in: directory, range: remaining) {
+                    if seasonNumber(other) != previous { return true }
+                    start = NSMaxRange(other.range)
+                    remaining = NSRange(location: start, length: text.length - start)
+                }
+                return false
+            }
+            if season == number || (explicit != nil && next.range(at: 1).location != NSNotFound && previous < season && season < number) {
                 return true
             }
             previous = number
