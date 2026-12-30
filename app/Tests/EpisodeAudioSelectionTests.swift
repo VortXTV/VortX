@@ -398,6 +398,45 @@ extension EpisodeAudioSelectionTests {
                   "only verified direct members may survive a final cold refind")
         }
         let normal = row(2)
+        let right = row(2, label: ".V2")
+        var wrong = [
+            row(2, path: "files/S01", leaf: "E03.mkv"), row(2, path: "files", leaf: "s01ep03.mkv"),
+            row(2, path: "files", leaf: "Episode_3.mkv"), row(2, path: "files/episode", leaf: "3.mkv"),
+            row(2, label: ".English", extra: ["name": "[RD download] 4K"]),
+            row(2, label: ".English", extra: ["name": "[RD+] Uncached"]),
+            row(2, label: ".English.Upscaled"), row(2, series: "Another.Show", label: ".English"),
+            row(2, label: ".English", server: "http://127.0.0.1:11470")
+        ]
+        for name in ["Example.S01.E03", "Example.S01EP03", "Another.Show.S01E02", "Example.Unnumbered"] {
+            let leaf = name + ".2160p.WEB-DL.English.HEVC-Group.mkv"
+            let hints = ["filename": leaf, "bingeGroup": "watched"]
+            wrong.append(row(2, leaf: leaf, extra: ["behaviorHints": hints]))
+            wrong.append(row(2, extra: ["behaviorHints": hints, "description": normal.behaviorHints!.filename!]))
+        }
+        for label in ["1080p60", "720p50", "1920x1080p25", "FHD", "FullHD", "HD1080", "HD", "SD"] {
+            let leaf = "Example.S01E02.\(label).WEB-DL.HEVC-Group.mkv"
+            let hints = ["filename": leaf, "bingeGroup": "watched"]
+            wrong.append(row(2, leaf: leaf, extra: ["behaviorHints": hints, "name": "[RD+]"]))
+            wrong.append(row(2, label: ".English", extra: ["description": leaf]))
+        }
+        for (i, candidate) in wrong.enumerated() {
+            for prepared in [true, false] {
+                check(select([candidate, right], watching: previous, prepared: prepared) == [right],
+                      "a conflicting row cannot hide the next sibling case \(i) prepared=\(prepared)")
+                check(select([candidate], watching: previous, prepared: prepared).isEmpty,
+                      "a conflicting row cannot open alone case \(i) prepared=\(prepared)")
+            }
+        }
+        for label in ["2160p60", "3840x2160p25", "TrueHD", "DTS-HD.MA", "UHD", "24p"] {
+            check(select([row(2, label: "." + label)], watching: previous).count == 1,
+                  "a valid picture or audio tag is not a lower resolution \(label)")
+        }
+        var failed = EpisodeSourceReceipt.DirectNext(seriesID: "series", title: "Example", season: 1, episode: 2,
+            current: previous, excluded: [previous.playableURL!, normal.playableURL!], audio: "en")
+        check(!failed.permitsRetry(normal) && !failed.permitsRetry(row(2, query: "?exp=4102444800")) && failed.permitsRetry(right),
+              "a failed path stays excluded before an audio refusal")
+        failed.rejected = [normal]
+        check(!failed.permitsRetry(row(2, path: "mirror")), "a rejected member cannot return through a mirror")
         check(select([rip, normal], watching: previous) == [normal], "keep the original grade before considering the web fallback")
         check(select([row(2, grade: "WEBRip", height: 1080)], watching: previous).isEmpty &&
               select([row(2, grade: "WEBRip", release: "other")], watching: previous).isEmpty,

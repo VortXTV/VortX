@@ -347,10 +347,22 @@ enum StreamRanking {
     /// All explicit heights count when deciding whether a file meets a promised minimum.
     static func minimumEpisodeHeight(_ name: String) -> Int? {
         // A lower explicit size in the basename wins over marketing labels such as UHD.
-        let sizes = regex(#"(?<![a-z0-9])(?:[0-9]{3,5}\s*[x×]\s*|(?=[0-9]{3,4}[pi]))(2160|1440|1080|720|576|540|480|360|240)[pi]?(?![a-z0-9])"#)
+        let sizes = regex(#"(?<![a-z0-9])(?:[0-9]{3,5}\s*[x×]\s*|(?=[0-9]{3,4}[pi]))(2160|1440|1080|720|576|540|480|360|240)(?:[pi][0-9]{0,3})?(?![a-z0-9])"#)
         return sizes?.matches(in: name, range: NSRange(name.startIndex..., in: name)).compactMap { match in
             Range(match.range(at: 1), in: name).flatMap { Int(name[$0]) }
         }.min() ?? (boundedMatch(name, "4k|uhd") ? 2160 : nil)
+    }
+
+    /// Only an explicit picture tag can contradict a measured resolution.
+    /// Audio package names such as DTS-HD do not describe video height.
+    static func watchedPictureHeight(_ text: String) -> Int? {
+        let tags = text.replacingOccurrences(of: #"(?i)\b(?:dts|true|dolby)[ ._-]*hd\b"#,
+                                             with: " ", options: .regularExpression)
+        let numeric = minimumEpisodeHeight(tags)
+        if boundedMatch(tags, "sd") { return min(numeric ?? 480, 480) }
+        if boundedMatch(tags, #"fhd|full[ ._-]?hd|hd[ ._-]?1080[pi]?"#) { return min(numeric ?? 1080, 1080) }
+        if boundedMatch(tags, "hd") { return min(numeric ?? 720, 720) }
+        return numeric
     }
 
     private static func episodeBasename(_ stream: CoreStream) -> String {
