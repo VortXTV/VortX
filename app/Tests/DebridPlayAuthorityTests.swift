@@ -1124,7 +1124,7 @@ enum DebridPlayAuthorityTests {
         }
         let third = DebridEpisode(season: 3, episode: 5)
         for folder in ["S01-S09", "Season 1-5", "S01, S02, S03", "S01 to S05", "S02 + S03",
-                       "S01.S03", "S01-03", "S02 and 3", "Season 1, 3", "S01 & 03", "S01 a S04",
+                       "S01.S03", "S01-03", "S02 and 3", "S01 - S03 Episodes", "Season 1, 3", "S01 & 03", "S01 a S04",
                        "S01.to.S08", "S01 - S08", "S1–S3", "S01-S05.COMPLETE/S03", "S01-S02 + S03",
                        "S01-02, S03-S06", "S03", "Season 3 (2024)", "3rd Season"] {
             let label = "Show \(folder) 1080p BluRay x265"
@@ -1141,6 +1141,7 @@ enum DebridPlayAuthorityTests {
         }
         for folder in ["S02", "Season 2 (2004)", "S01-S02", "S01-S08/Season 2", "S01-S02/Season 3",
                        "S01, S02, S04", "S01 and 4", "S01 5.1", "S01.5.1", "S01 - 2024",
+                       "S01 - 8 Episodes", "S01.to.10.Eps", "S01 - 3 ep", "S1 - 03Episode", "S01 - 8-episodes",
                        "S01 - 5.1", "S01 - 1080p", "S01-S02 + S04-S07", "2nd Season"] {
             let file = row(7, "Show \(folder)/Show.S03E05.mkv")
             check(DebridResolve.verifiedFile([file], episode: third) == nil &&
