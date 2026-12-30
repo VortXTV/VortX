@@ -2412,6 +2412,44 @@ class ColdEpisodeAdvanceTest {
             assertFalse(EpisodeDeliveries("batch", listOf(en, bad)).continues(en, bad, "batch"))
     }
 
+    @Test fun aDisplayCopyCanVaryOnlyBesideTheExactNamedEpisodeDelivery() {
+        val before = first.copy(title = "Episode 1")
+        val target = next.copy(title = "Episode 2")
+        for (style in 0..4) {
+            fun row(n: Int): StreamSource {
+                val file = direct(n, series = "Example")
+                val member = requireNotNull(file.filename)
+                val echo = when (style) {
+                    0 -> member.substringBeforeLast('.').replace('.', ' ') + ".mkv"
+                    1 -> "[www.site.org] $member"
+                    2 -> member.replace(".mkv", "[site.org].mkv")
+                    3 -> member.replace(".mkv", ".mp4")
+                    else -> member.replace(".2160p", ".Arrival.2160p")
+                }
+                return file.copy(description = "$echo\n3 GB")
+            }
+            val watching = row(1)
+            val good = row(2)
+            val echo = requireNotNull(good.description)
+            for (manual in listOf(false, true)) for (only in listOf(false, true)) {
+                fun choose(candidate: StreamSource, episode: Episode = target) = fresh(candidate, source = watching,
+                    selected = episode, meta = detail.copy(name = "Example", videos = listOf(before, episode)),
+                    picked = if (manual) ManualEpisodeTarget(episode) { true } else null,
+                    reading = prefs.copy(preferredAudioOnly = only))
+                assertEquals("style $style", listOf(good), choose(good))
+                assertEquals(listOf(good), choose(good, target.copy(title = "Arrival")))
+                for (wrong in listOf(echo.replace("S01E02", "S01E03"), echo.replace("S01E02", "S02E02"),
+                    echo.replace("Example", "Other"), echo.replace("2160p", "1080p"), echo.replace("-Group", "-Other"),
+                    echo.replace("WEB-DL", "BluRay.REMUX"), echo.replace("2160p", "Trailer.2160p"),
+                    "[S01E03.org] $echo", "$echo\n" + watching.filename, "$echo\n" + good.filename)) {
+                    assertTrue("style $style $wrong", choose(good.copy(description = wrong)).isEmpty())
+                }
+                assertTrue(choose(good.copy(url = "https://media.invalid/other")).isEmpty())
+                if (style == 4) assertTrue(choose(good, target.copy(title = "Departure")).isEmpty())
+            }
+        }
+    }
+
     @Test fun repeatedEpisodeLabelsCanAgreeButCannotHideASecondOrdinal() {
         for (style in 0..4) {
             fun title(ep: Int) = "Example S01" + (if (style in listOf(1, 2, 4)) " " else "") + "E0$ep"

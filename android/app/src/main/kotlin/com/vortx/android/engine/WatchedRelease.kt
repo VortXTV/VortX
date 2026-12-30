@@ -1079,7 +1079,7 @@ internal class WatchedRelease private constructor(
         private fun String.consistentSeries(series: String, display: Boolean = false) = lineSequence().all { line ->
             if (episodeLabel.matches(line)) return@all true
             line.split('/', '\\', '|').all { part ->
-                val label = if (display) part.displayLabel() else part
+                val label = if (display) part.displayLabel().withoutDisplaySite() else part
                 seriesPrefix(label)?.sameSeries(series) != false && (episodeMarker.findAll(part).drop(1).none() ||
                     display && packTitle.find(label)?.groups?.get(4) != null)
             }
@@ -1251,7 +1251,7 @@ internal class WatchedRelease private constructor(
 
         /** A shared group is not a file identifier. Require explicit technical evidence on both members. */
         private fun StreamSource.provesEdition(wanted: String, caption: String?, requirePack: Boolean = false): Boolean {
-            val member = member() ?: return false
+            val member = member(caption) ?: return false
             val file = StreamRanking.mediaFileTags(member).retaining(StreamRanking.episodeFile(this))
             val series = seriesPrefix(member)
             if (requirePack && (file.team == null || file.height == null || file.grade == null) ||
@@ -1461,19 +1461,55 @@ internal class WatchedRelease private constructor(
             return StreamRanking.mediaFileTags(folder).let { it.height != null && it.grade != null }
         }
 
+        private val displaySite = Regex("""(?i)(?:^\[(?:www\.)?[a-z][a-z0-9-]{1,47}\.[a-z]{2,12}]\s+|\[[a-z][a-z0-9-]{1,47}\.[a-z]{2,12}](?=\.(?:mkv|mp4)$))""")
+        private fun String.withoutDisplaySite(): String {
+            if ('[' !in this || !isVideoMember()) return this
+            val site = displaySite.find(this) ?: return this
+            return if (episodeMarker.containsMatchIn(site.value)) this else removeRange(site.range)
+        }
+
+        // Accept a formatter's copy only beside two identical, independently supplied names.
+        // Retain every release tag, including the team, and never replace a real episode title.
+        private val displayTitle = Regex("""\p{L}{2,32}(?:[.'_-]\p{L}{1,32}){0,7}""")
+        private fun String.echoesMember(member: String, caption: String?): Boolean {
+            if (substringAfterLast('.') !in setOf("mkv", "mp4") || member.substringAfterLast('.') !in setOf("mkv", "mp4"))
+                return false
+            val tags = StreamRanking.mediaFileTags(member)
+            if (tags.team == null || tags.grade == null || tags.height == null) return false
+            val marker = episodeMarker.findAll(member).singleOrNull() ?: return false
+            val base = member.substringBeforeLast('.').replace(' ', '.')
+            val echo = withoutDisplaySite().substringBeforeLast('.').replace(' ', '.')
+            if (echo == base) return true
+            val start = marker.range.last + 1
+            val tail = base.drop(start)
+            if (releaseStart.find(tail)?.range?.first != 1 || echo.length <= base.length + 1 ||
+                !echo.startsWith(base.take(start) + ".") || !echo.endsWith(tail)) return false
+            val title = echo.substring(start + 1, echo.length - tail.length)
+            if (!displayTitle.matches(title) || releaseStart.containsMatchIn(title) || extra.containsMatchIn(title) ||
+                mixedAudio.containsMatchIn(title) || tagLanguage(title) != null) return false
+            val ordinal = marker.value.takeLastWhile(Char::isDigit).toIntOrNull() ?: return false
+            return caption.isNullOrBlank() || caption == "Episode $ordinal" ||
+                SourceTitleMatch.normalized(title) == SourceTitleMatch.normalized(caption)
+        }
+
         // A named link can corroborate an extensionless hint or supply the missing basename.
         // Contradictory hints and multiple distinct named members remain ambiguous.
-        private fun StreamSource.member(): String? {
-            val linked = url?.toHttpUrlOrNull()?.pathSegments?.lastOrNull()?.takeIf { stableGroup() && it.isVideoMember() }
+        private fun StreamSource.member(caption: String? = null): String? {
+            val link = url?.toHttpUrlOrNull()
+            val linked = link?.pathSegments?.lastOrNull()?.takeIf { stableGroup() && it.isVideoMember() }
             val supplied = if (filename == null || filename.isVideoMember()) filename else {
                 if (linked == null || linked.substringBeforeLast('.') != filename) return null
                 linked
             }
             val displayed = listOfNotNull(title, description).distinct().flatMap { it.lines() }.map { it.displayLabel() }
                 .filterNot { supplied != null && it.repeatsMember(supplied) }
-            val names = (listOfNotNull(supplied) + displayed).filter { it.isVideoMember() }.distinct()
+            val files = displayed.filter { it.isVideoMember() }
+            val names = (listOfNotNull(supplied) + files).distinct()
+            if (names.size == 2 && files.size == 1 && linked != null && linked == filename &&
+                !isTorrent && fixedGroup() && requestHeaders.isEmpty() && link.ordinaryDelivery() &&
+                files.single().echoesMember(linked, caption)) return linked
             if (names.isNotEmpty()) return names.singleOrNull()
-            return linked ?: url?.toHttpUrlOrNull()?.pathSegments?.lastOrNull()?.takeIf { opaqueMember(it) }
+            return linked ?: link?.pathSegments?.lastOrNull()?.takeIf { opaqueMember(it) }
         }
 
         private val pathOrdinal = Regex("""^[/\\]\s*([0-9]{1,4})\s*(?:$|[/\\])""")
