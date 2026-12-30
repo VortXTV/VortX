@@ -40,7 +40,10 @@ export function sourceAnchor(groups: readonly StreamGroup[], stream: Stream, pre
   const current = episodeMember(stream, episode, false, context);
   const series = current?.named?.series || context;
   if (!current?.named && requiresDeliveryMatch(stream)) return null;
-  if (!current || !series) return source;
+  // Retain the current file's retry proof. A rejected episode member
+  // cannot authorize a labelled fallback to another episode.
+  if (!current) return { ...source, matchesDelivery: () => false };
+  if (!series) return source;
   const grade = episodeGrade(stream, current.file);
   return { ...source, otherAudio: allowDifferent && current.named ? (row, next) => {
     const candidate = episodeMember(row, next, true, series, current.edition);
@@ -762,6 +765,7 @@ function episodeHeight(row: Stream, file: string) {
 }
 
 const seasonHeading = /^(?:(.*?)[ ._-]+)?s(?:easons?[ ._-]*)?(\d+)(.*)$/i;
+const seriesPrefix = (text: string) => seriesName(text).replace(/ (?:(?:the )?complete(?: series| \p{L}+ season)?|serie completa)$/u, "");
 
 // A filename can omit a country or a year that still distinguishes the
 // selected show. Check the original heading before stripping a valid pack.
@@ -779,11 +783,18 @@ function seriesEdition(row: Stream, episode: Video, file: string, path: string, 
   const selected = edition.exec(series);
   let known = selected?.[2] || (selected?.[3] && selected[1] === title) ? series : title || series;
   const folder = (value?: string) => value?.endsWith("/" + file) ? value.split("/").slice(-2)[0] : undefined;
-  for (const line of [row.title, row.description, folder(path), folder(row.behaviorHints?.filename)].flatMap(field => field?.split(/[\r\n]/) ?? [])) {
+  const fields = [row.name, row.title, row.description, folder(path), folder(row.behaviorHints?.filename)];
+  for (const line of fields.flatMap(field => field?.split(/[\r\n]/) ?? [])) {
     if (!line || line === file) continue;
-    const text = line.trim().replace(/^(?:\p{Extended_Pictographic}\uFE0F?|folder:|title:|www\.\S+\s+-)\s*/iu, "");
+    const label = line.trim().replace(/^(?:\p{Extended_Pictographic}\uFE0F?\s*)+/u, "");
+    const titled = /^(?:title|series|show)\s*:/i.test(label);
+    const text = label.replace(/^(?:(?:folder|title|series|show)\s*:|www\.\S+\s+-)\s*/i, "");
     const heading = seasonHeading.exec(text);
-    const claim = seriesName(heading ? heading[1] ?? "" : text).replace(/ complete(?: series)?$/, "");
+    // The catalogue edition can be printed before a quality badge even
+    // when the formatter has omitted the season from this line.
+    const prefix = heading ? heading[1] ?? "" : text.split(
+      /(?:^|[ ._[(])(?:\d{3,4}[pi]|[48]k|uhd|web(?:[ ._-]?dl|rip)?|blu[ ._-]?ray|hevc|[hx][ .]?26[45])(?![a-z0-9])/i, 1)[0];
+    const claim = seriesPrefix(prefix);
     if (conflict(claim, series) || conflict(claim, known)) return null;
     const region = edition.exec(claim);
     if (region?.[2] && region[1] === selected?.[1]) {
@@ -792,8 +803,8 @@ function seriesEdition(row: Stream, episode: Video, file: string, path: string, 
       if (incoming && !edition.exec(known)?.[2]) return null;
       known = claim;
     } else if (!incoming && region?.[3] && region[1] === known) known = claim;
-    if (!heading || !claim || /^[ ._-]*e(?:p(?:isode)?)?[ ._-]*\d/i.test(heading[3])) continue;
-    if (/^[\p{L} ]+$/u.test(region?.[1] ?? "") && !/^(?:complete|pack|season|series)$/i.test(claim) &&
+    if ((!heading && !titled) || !claim || (heading && /^[ ._-]*e(?:p(?:isode)?)?[ ._-]*\d/i.test(heading[3]))) continue;
+    if (/^\p{L}/u.test(region?.[1] ?? "") && !/^(?:complete|pack|season|series)$/i.test(claim) &&
         region?.[1] !== selected?.[1] && !(title && sameSeries(claim, title))) return null;
   }
   return known;
@@ -845,7 +856,7 @@ function unpackHeading(field: string | undefined, file: string, episode: Video, 
       .replace(/ - (\d+)\s*([~-])\s*(\d+)(?![a-z0-9])/i, " S" + episode.season + "E$1$2$3");
     const heading = seasonHeading.exec(text);
     if (!heading) return line;
-    const prefix = seriesName(heading[1] ?? "").replace(/ complete(?: series)?$/, "");
+    const prefix = seriesPrefix(heading[1] ?? "");
     if (prefix && !/^(?:19|20)\d\d$/.test(prefix) && !sameSeries(prefix, named.series) &&
         !sameSeries(withoutEdition(prefix), named.series)) return line;
     const start = +heading[2], tail = heading[3].replace(/^\s*\((e[^()]+)\)/i,"$1");

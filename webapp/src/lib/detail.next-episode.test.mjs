@@ -3814,6 +3814,47 @@ function reviewFile(file, path, extra) {
 }
 const reviewTail = "2160p.WEB-DL.HEVC-Group.mkv";
 const reviewName = n => "Harbour.S01E0" + n + "." + reviewTail;
+for (const [field,claim,allowed = false] of [
+  ["name","The Office UK S01 COMPLETE 2160p"], ["name","Other Show S01 2160p"],
+  ["description","The Office UK 2160p"], ["title","The Office UK (2001) 2160p WEB-DL"],
+  ["description","Title: Other Show"], ["title","The Office (UK) WEB-DL HEVC"],
+  ["watched title","Other Show S01"], ["watched title","The Office UK S01 COMPLETE"],
+  ["description","The 100 S01 COMPLETE 2160p"], ["description","Title: The 100"], ["name","Other Show 2 S01 COMPLETE"],
+  ["name","The Office US S01 COMPLETE 2160p",true], ["description","The Office US 2160p",true],
+  ["title","The Office (US) 2160p WEB-DL",true], ["description","Title: The Office",true],
+  ["name","[RD+] Torrentio 2160p",true], ["description","English Audio • 2160p WEB-DL\n120 seeders • 3 GB",true],
+  ["title","WEB-DL HEVC HDR 2160p",true], ["description","Title: 2160p WEB-DL",true],
+  ["description","The Office The Complete First Season S01",true], ["description","The Office Serie Completa S01-S05",true],
+  ["description","(2024) S01",true], ["description","Title: 3 GB",true],
+]) {
+  for (const mode of ["Next","drawer","EOF","My audio"]) {
+    test("edition check reads " + field + " before playback (" + claim.replace("\n"," ") + ", " + mode + ")", async t => {
+      const row = n => reviewFile(reviewName(n).replace("Harbour","The.Office"));
+      const first = row(1), second = row(2);
+      if (field === "watched title") {
+        first.title = claim;
+        Object.assign(second,reviewFile(reviewName(2).replace("Harbour","Unrelated")));
+        first.name = second.name = "[RD+] 2160p English";
+      } else second[field] = claim + (field === "name" ? "" : "\n" + second.behaviorHints.filename);
+      const f = fixture(id => [addon("a",id.endsWith(":1") ? first : second)]);
+      f.meta = async () => ({...series,name:"The Office (US)"});
+      globalThis.detailSettings = { preferredAudioOnly:mode === "My audio",audioLang:"en" };
+      t.after(() => { globalThis.detailSettings = {}; closeDetail(); });
+      await watchEpisode(newHost(),1);
+      const start = episodeFrame(f,0,"en");
+      if (mode === "drawer") start.browse.play(start.browse.episodes()[1]);
+      else if (mode === "Next") start.onNextEpisode();
+      else {
+        start.onPrepareNextEpisode(); await flush();
+        const offer = await start.onPreloadNextEpisode();
+        if (!allowed) assert.equal(offer,null);
+        start.onNextEpisode("eof");
+      }
+      await flush();
+      assert.equal(f.played[1]?.url,allowed ? second.url : undefined);
+    });
+  }
+}
 for (const mode of ["Next","drawer","My audio"]) {
   for (const style of ["Queen.of.Tears.E0#","Queen.of.Tears.EP0#","S01E0# - Lost Souls","S01E0#.Lost.Souls",
     "1x0# - Lost Souls","0# - Lost Souls","S01E0#","La.Casa.de.Papel.S01E0#","[SubsPlease] Sousou no Frieren - 0# (2160p)"]) {
