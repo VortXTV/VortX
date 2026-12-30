@@ -156,6 +156,15 @@ internal data class AutomaticAccess(
     fun carriedLanguage(current: AutomaticAccess, playable: Playable) =
         playable.inheritedAudioIntent?.takeIf { it.mayUseOtherMain && accepts(current) }?.language
 
+    // A stall does not turn a verified one-off main track into the viewer's new
+    // preference. The same viewer and choice must still permit it when reopening.
+    fun reopening(current: AutomaticAccess, previous: PlaybackAudioIntent?, desired: PlaybackAudioIntent?,
+                  preferredAudioOnly: Boolean): PlaybackAudioIntent? {
+        if (previous?.mayUseOtherMain != true || desired == null) return desired
+        return desired.copy(allowOtherMain = !preferredAudioOnly && accepts(current) &&
+            desired.role == PlaybackAudioIntent.Role.MAIN && desired.language == previous.language)
+    }
+
     // Connectivity belongs to this request, never to the mounted file.
     fun acceptsOnline(current: AutomaticAccess?, online: Boolean) = online && accepts(current)
 }
@@ -406,6 +415,7 @@ internal class WatchedRelease private constructor(
         successor: Episode?,
         cacheRevision: Long,
         releases: UsenetReleaseMemory.Snapshot,
+        reopening: PlaybackAudioIntent? = null,
         failed: (StreamSource) -> Boolean,
     ): List<StreamGroup> {
         // A stable direct release needs both complete file claims, including the mounted origin.
@@ -424,7 +434,9 @@ internal class WatchedRelease private constructor(
                 StreamRanking.releaseVerdict(row, releases) != UsenetReleaseMemory.Verdict.DEAD &&
                 (StreamRanking.knownResolution(row)?.let { quality(it) >= floor }
                     ?: (expected == null && stableDirectGroup && row == source)) &&
-                (language != null && language == StreamRanking.continuityLanguage(row) ||
+                (if (expected == null && stableDirectGroup && mountedAudio != wantedAudio && row == source)
+                    reopening?.mayUseOtherMain == true && reopening.language == language
+                else language != null && language == StreamRanking.continuityLanguage(row) ||
                     expected == null && stableDirectGroup && StreamRanking.continuityLanguage(row) == null &&
                         row.directEpisode(wantedAudio) && row.audioCompatible(true, wantedAudio)) &&
                 (if (expected == null) sameFile(row) else distinctEpisode(row, expected)) &&

@@ -1661,9 +1661,8 @@ class DetailViewModel(
         val inheritedAudioIntent = playbackAudioPreference.inherited(proof.language ?: wantedLanguage,
             proof.verifiedEpisodeGroup && (proof.observedOnly || mount.playable.inheritedAudioIntent?.requireDecodedMain == true))
             ?.let { intent ->
-                if (sameEpisode && mount.playable.inheritedAudioIntent?.mayUseOtherMain == true &&
-                    mount.access.accepts(access) && !preferredAudioOnly)
-                    intent.copy(allowOtherMain = true) else intent
+                if (sameEpisode) mount.access.reopening(access, mount.playable.inheritedAudioIntent, intent, preferredAudioOnly)
+                else intent
             }
         fun inheritedAudioIntentFor(row: StreamSource) = if (deliveries == null) inheritedAudioIntent
             else proof.retryIntent(row, inheritedAudioIntent)
@@ -1712,7 +1711,8 @@ class DetailViewModel(
                         !StreamRanking.admitsBingeSource(row, bingePreference(), keepInstantSource = true)
                 }
             }
-            return proof.eligible(groups, next, DebridKeys.credentialRevision.value, releases) { row ->
+            return proof.eligible(groups, next, DebridKeys.credentialRevision.value, releases,
+                reopening = inheritedAudioIntent.takeIf { exactRetry }) { row ->
                 val sameRow = row.nativePlaybackToken == proof.source.nativePlaybackToken
                 (sameEpisode && sameRow != exactRetry) || failedRows.contains(target, row, now)
             }
@@ -5792,8 +5792,9 @@ class DetailViewModel(
         val hint = lastStreamStore.directRetryHint(id, type, video, failed,
             sourcePublicationBridge.currentGroups(request) ?: return false, profile) ?: return false
         val language = playbackAudioPreference.language
-        val audio = if (language == null) video.inheritedAudioIntent
+        val desired = if (language == null) video.inheritedAudioIntent
             else playbackAudioPreference.inherited(language, video.inheritedAudioIntent?.requireDecodedMain == true) ?: return false
+        val audio = mount.access.reopening(access, video.inheritedAudioIntent, desired, playbackSourcePreferences().preferredAudioOnly)
         val floor = listOfNotNull(video.bingeQualityFloor, continuationFloor(), mount.decodedClass.takeIf { it > 0 }).maxOrNull()
         fun current() = acceptedMount === mount && mount.owner == repo.continueWatchingOwner() &&
             moviePartyActive?.invoke() != true && sourceSwitchCommitGate.isValid() &&

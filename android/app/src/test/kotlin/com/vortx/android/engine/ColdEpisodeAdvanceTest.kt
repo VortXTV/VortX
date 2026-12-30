@@ -2767,6 +2767,48 @@ class ColdEpisodeAdvanceTest {
         assertTrue(failures.toString(), failures.isEmpty())
     }
 
+    @Test fun anExactReopenRetainsOnlyTheCurrentOneOffMainTrackAllowance() {
+        val access = AutomaticAccess(Any(), 3L, "en", 7L)
+        val english = PlaybackAudioIntent("en", PlaybackAudioIntent.Role.MAIN, requireDecodedMain = true)
+        val previous = english.copy(allowOtherMain = true)
+        val current = access.reopening(access, previous, english, false)
+        assertEquals(previous, current)
+        assertEquals(previous, access.reopening(access, previous, previous, false))
+        assertEquals(english, access.reopening(access, previous, previous, true))
+        assertEquals(english, access.reopening(access, null, english, false))
+        val changed = english.copy(language = "ja")
+        assertEquals(changed, access.reopening(access, previous, changed, false))
+        val commentary = english.copy(role = PlaybackAudioIntent.Role.COMMENTARY)
+        assertEquals(commentary, access.reopening(access, previous, commentary, false))
+        for (stale in listOf(access.copy(profile = Any()), access.copy(credentialRevision = 8L),
+            access.copy(audioRevision = 4L), access.copy(language = "fr"))) {
+            assertEquals(english, access.reopening(stale, previous, previous, false))
+        }
+        val context = PlaybackContext(PlaybackContext.Owner("viewer", true), detail.id, next.id, detail.type.id, 1, 2,
+            "Series", null, PlaybackContext.Provenance(null, null, false, null, null), 7L)
+        val groupTag = "provider|2160p|WEB-DL|French"
+        for (offered in listOf(direct(2, "2160p.WEB-DL.French"), direct(2).copy(description = "Audio: French"),
+            direct(2).copy(bingeGroup = groupTag), direct(2, "2160p.WEB-DL.French").copy(bingeGroup = groupTag),
+            direct(2, "2160p.WEB-DL.French", badge = "[RD+] 4K English"))) {
+            val opened = video.copy(url = offered.url!!, watchPartyVideoId = next.id, inheritedAudioIntent = previous,
+                playbackContext = context)
+            val proof = requireNotNull(WatchedRelease.capture(offered, opened, 2160, "en", 2L))
+            val unbound = requireNotNull(WatchedRelease.capture(offered, opened.copy(playbackContext = null), 2160, "en", 2L))
+            assertTrue(unbound.eligible(listOf(group(offered)), null, 2L, releases, reopening = current) { false }.isEmpty())
+            fun retry(intent: PlaybackAudioIntent?, row: StreamSource = offered, failed: Boolean = false) =
+                proof.eligible(listOf(group(row)), null, 2L, releases, reopening = intent) { failed }.flatMap { it.streams }
+            assertEquals(listOf(offered), retry(current))
+            for (denied in listOf(null, english, previous.copy(language = "ja"),
+                previous.copy(requireDecodedMain = false), previous.copy(role = PlaybackAudioIntent.Role.COMMENTARY))) {
+                assertTrue(retry(denied).isEmpty())
+            }
+            assertTrue(retry(current, failed = true).isEmpty())
+            for (bad in listOf(offered.copy(sourceInstallation = SourceInstallation()), offered.copy(url = offered.url + "?episode=3"),
+                offered.copy(nativePlaybackToken = "another"), offered.copy(filename = direct(3).filename)))
+                assertTrue(retry(current, bad).isEmpty())
+        }
+    }
+
     @Test fun aKnownDifferentLanguageComesAfterAllViableCopiesOnlyAtActualHandoff() {
         val missed = mutableSetOf<String>()
         val main = PlaybackAudioIntent("en", PlaybackAudioIntent.Role.MAIN)
