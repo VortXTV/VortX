@@ -261,6 +261,21 @@ import Foundation
                         meta: meta, ref: nil, providers: nil, receipt: ticket),
                         "a proven file stays admitted when the decoder also has no language tag")
                 } else { check(false, "the watched release must still be current") }
+                // Once the decoder reports a known mismatch on the issued variant, try another file.
+                check(ticket.audioRetry(after: sibling, url: sibling.playableURL, choice: chosen) == nil &&
+                      ticket.audioRetry(after: updated, url: sibling.playableURL, choice: chosen) == nil,
+                      "an unissued sibling or a different mounted URL cannot consume the audio retry")
+                let rejected = ticket.audioRetry(after: updated, url: updated.playableURL, choice: chosen)
+                let refound = receipt([updated, sibling], from: watched)
+                refound.directNext = nil
+                check(refound.resumeDirectNext(rejected, choice: chosen) && refound.directNext?.current == watched &&
+                      selected(refound) == [sibling] && open(refound),
+                      "a confirmed audio mismatch on an issued variant can advance to the verified sibling")
+                let replaced = receipt([updated], from: watched)
+                _ = play(replaced)
+                replaced.directNext?.issuedInstallation = "different"
+                check(replaced.audioRetry(after: updated, url: updated.playableURL, choice: chosen) == nil,
+                      "a retired installation cannot use the previous decoder's rejection")
                 check(selected(receipt([ours, updated], from: watched)).first == ours,
                       "an intact exact group stays first over a language variant")
                 // The provider can return an opaque delivery handle with the actual filenames in hints.

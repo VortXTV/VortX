@@ -1959,15 +1959,23 @@ extension EpisodeSourceReceipt {
     }
 
     func audioRetry(after row: CoreStream?, url: URL?, choice: SeriesSourceSticky.Snapshot?) -> AudioRetry? {
-        guard let target = directNext, let choice, let proof = owner.watchedRelease(choice),
+        guard owner.isCurrent, let target = directNext, let choice, let proof = owner.watchedRelease(choice, watching: target.current),
               target.seriesID == choice.seriesKey, target.current.behaviorHints?.bingeGroup == proof.release,
               proof.observedAudio == target.audio, let row, let url,
               EpisodePreparationSelection(row)?.url == url, target.permitsRetry(row),
-              proof.compatibleService(row, watching: target.current), WatchedRelease.matchesEpisode(row, season: target.season, episode: target.episode),
+              WatchedRelease.matchesEpisode(row, season: target.season, episode: target.episode),
               !target.excluded.contains(where: { WatchedRelease.mediaPath($0) == WatchedRelease.mediaPath(url) }),
               BingeAudioContinuityPolicy.shouldRetry(newlyRejected: true, rejectedCount: target.rejected.count + 1)
         else { return nil }
-        if !target.ranked.contains(row) {
+        // An issued direct variant may have a different group suffix. Bind
+        // the refusal to its installation and file, never retain a resolver.
+        if let issued = target.issuedFreshResolution {
+            guard issued == row, WatchedRelease.admitsDirectURL(url),
+                  target.issuedInstallation == proof.installation,
+                  target.issuedResolutionURL == nil || target.issuedResolutionURL == url else { return nil }
+        } else if !proof.compatibleService(row, watching: target.current) {
+            return nil
+        } else if !target.ranked.contains(row) {
             guard let groups, let base = WatchedRelease.engineBase(for: row, groups: groups, profile: proof.profile,
                                                                    selectedInstallation: proof.installation),
                   proof.admitsRetainedMember(row, url: url, base: base, watching: target.current,
