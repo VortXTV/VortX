@@ -477,6 +477,10 @@ enum StreamRanking {
         return url.lastPathComponent
     }
 
+    static func withoutReleasePrefix(_ name: String) -> String {
+        name.replacingOccurrences(of: #"^\[[a-zA-Z0-9_-]{2,24}\][ ._-]+"#, with: "", options: .regularExpression)
+    }
+
     /// Compare each release independently. The display filter uses the best
     /// line, which would let a correct filename hide a different show elsewhere.
     static func perFileSeries(_ stream: CoreStream, title: String, required: Bool) -> Bool {
@@ -484,8 +488,13 @@ enum StreamRanking {
         var proven = false
         for case let field? in [stream.behaviorHints?.filename, stream.description, stream.name, perFileURLLabel(stream)] {
             for line in field.split(whereSeparator: \.isNewline) {
-                guard let score = SourceTitleMatch.score(texts: [String(line)], target: target) else { continue }
-                guard score == 100 else { return false }
+                let label = String(line)
+                if label.range(of: #"(?i)^\s*episode\s*:\s*s[0-9]{1,4}e[0-9]{1,4}\s*$"#, options: .regularExpression) != nil {
+                    continue // Coordinates are checked separately from title evidence.
+                }
+                guard let score = SourceTitleMatch.score(texts: [label], target: target) else { continue }
+                guard score == 100 || SourceTitleMatch.score(texts: [withoutReleasePrefix(label)], target: target) == 100
+                else { return false }
                 proven = true
             }
         }
@@ -1457,8 +1466,12 @@ enum StreamRanking {
     private static func permitsWatchedAudio(_ line: String, code: String) -> Bool {
         let text = withoutSubtitleLabels(perFileTags(line, audioOnly: true))
         let raw = withoutSubtitleLabels(perFileTags(line))
+        // Short ISO codes in ordinary prose can be a pronoun or preposition.
+        // Keep explicit track fields, language words, flags and technical labels.
+        let prose = matches(text, #"^\s*[\p{L}’']+(?:\s+[\p{L}’']+){2,}\s*$"#)
+            && !boundedMatch(text, #"audio|dub(?:bed)?|lang(?:uage)?|tracks?|dual|multi|web|blu[ ._-]?ray"#)
         var labels = Set(langTokens.keys.filter {
-            claimsAudioLanguage(text, $0) || boundedMatch(text, audioAliases[$0] ?? $0)
+            claimsAudioLanguage(text, $0) || (!prose && boundedMatch(text, audioAliases[$0] ?? $0))
         })
         if namesFrenchDub(raw) { labels.insert("fr") }
         for (language, pattern) in [("tr", "tr|tur|turkish|türkçe"), ("nl", "nl|nld|dut|dutch|nederlands"),

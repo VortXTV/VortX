@@ -447,6 +447,40 @@ extension EpisodeAudioSelectionTests {
             let receipt = live(bad)
             check(picked(receipt).isEmpty && !opens(bad, receipt), "an opaque link never defeats a positive contradiction")
         }
+        let namedFile = row(2).behaviorHints!.filename!
+        func withHeaders(_ headers: Any, extra: [String: Any] = [:]) -> CoreStream {
+            row(2, extra: ["behaviorHints": ["filename": namedFile, "bingeGroup": "watched",
+                "proxyHeaders": headers] as [String: Any]].merging(extra) { _, new in new })
+        }
+        let blank = withHeaders([String: String]())
+        check(blank.blocksOfflineCopy && blank.requestHeaders == nil && select([blank], watching: previous) == [blank],
+              "an empty playback header object neither blocks a watched member nor authorizes offline use")
+        for restricted in [withHeaders(["cookie": "fixture"]), withHeaders(["response": [:]]),
+                           withHeaders(["request": ["Authorization": "fixture"]]),
+                           withHeaders([String: String](), extra: ["drm": true]), withHeaders(NSNull())] {
+            check(select([restricted], watching: previous).isEmpty, "unsupported and restricted headers remain ineligible")
+        }
+        let decorated = "[Crew] Example S01E02 [E5B2C3D4] 2160p.WEB-DL.HEVC-Group.mkv"
+        func filename(_ value: String) -> CoreStream {
+            row(2, leaf: value, extra: ["behaviorHints": ["filename": value, "bingeGroup": "watched"]])
+        }
+        for text in ["Episode: S01E02", "It's Always Sunny in Philadelphia\n3.1 GB", "La Casa de Papel\n3.1 GB",
+                     "Example.S01E01-E10.2160p.WEB-DL.HEVC-Group\n" + namedFile] {
+            let next = row(2, extra: ["description": text])
+            let ticket = live(next, watching: previous)
+            check(picked(ticket) == [next] && opens(next, ticket), "a matching metadata heading cannot veto an exact member " + text)
+        }
+        check(select([filename(decorated)], watching: previous) == [filename(decorated)],
+              "a bracketed release credit and checksum keep the same verified team")
+        for text in ["Episode: S01E03", "Audio: DE", "Italian", "Example.S01E03-E10.2160p.WEB-DL\n" + namedFile,
+                     "Other.S01E01-E10.2160p.WEB-DL\n" + namedFile, "Example.S01E03.2160p.WEB-DL\n" + namedFile] {
+            let next = row(2, extra: ["description": text])
+            check(picked(live(next, watching: previous)).isEmpty, "contradictory text cannot authorize the requested file")
+        }
+        for text in [decorated.replacingOccurrences(of: "-Group", with: "-Wrong"),
+                     decorated.replacingOccurrences(of: "Example", with: "Other")] {
+            check(select([filename(text)], watching: previous).isEmpty, "decorative credits cannot replace another series or team")
+        }
         let nearest = row(2, path: "one", size: 3_010_000_000)
         let farther = row(2, path: "two", size: 3_100_000_000)
         for preparing in [false, true] {
