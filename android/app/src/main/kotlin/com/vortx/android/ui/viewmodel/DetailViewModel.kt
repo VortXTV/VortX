@@ -1599,17 +1599,18 @@ class DetailViewModel(
         if (context.nativeSessionRevision != owner.revision || context.owner.profileId != owner.profileId ||
             context.videoId != playable.watchPartyVideoId) return null
         val access = automaticAccess() ?: return null
+        val publication = sourcePublicationBridge.publicationId(sourceRequestFence.currentToken())
         val previous = acceptedMount?.takeIf {
             playable.bingeMeasuredHeight != null && it.owner == owner && it.access.accepts(access) &&
                 it.source.sourceInstallation === source.sourceInstallation && !source.bingeGroup.isNullOrBlank() &&
-                it.source.bingeGroup == source.bingeGroup
+                (it.source.bingeGroup == source.bingeGroup || it.playable.watchPartyVideoId == playable.watchPartyVideoId &&
+                    it.deliveries?.continues(it.source, source, publication) == true)
         }
         val file = StreamRanking.episodeFile(source).retaining(previous?.file)
         val deliveries = when {
             playable.inheritedAudioIntent?.requireDecodedMain != true -> null
-            source in verified -> sourcePublicationBridge.publicationId(sourceRequestFence.currentToken())
-                ?.let { EpisodeDeliveries(it, verified) }
-            previous?.playable?.watchPartyVideoId == playable.watchPartyVideoId -> previous?.deliveries
+            source in verified -> publication?.let { EpisodeDeliveries(it, verified) }
+            previous?.playable?.watchPartyVideoId == playable.watchPartyVideoId -> previous.deliveries
             else -> null
         }
         return AcceptedMount(source, playable, owner, access, file, deliveries,
@@ -1792,7 +1793,8 @@ class DetailViewModel(
         // A deliberate audio selection may change the wanted track. Every subsequent await fences that intent.
         if (!mount.access.sameOwner(access)) return null
         val heard = mount.heardLanguage?.invoke(mount.playable)
-        val wanted = playbackAudioPreference.language ?: heard ?: WatchedRelease.reportedLanguage(mount.source) ?: access.language
+        val wanted = playbackAudioPreference.language ?: heard ?: mount.access.retryLanguage(access, target, mount.playable)
+            ?: WatchedRelease.reportedLanguage(mount.source) ?: access.language
         val proof = WatchedRelease.capture(mount.source, mount.playable, mount.height, wanted,
             DebridKeys.credentialRevision.value, mount.decodedClass, mount.file,
             observedEnglish = observedEnglish?.invoke(mount.playable) == true) ?: return null

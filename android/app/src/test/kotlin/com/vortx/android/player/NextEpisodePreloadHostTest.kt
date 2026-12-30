@@ -64,6 +64,8 @@ class NextEpisodePreloadHostTest {
         val choice = vm.substringAfter("private fun automaticChoice(").substringBefore("private fun automaticChoiceForAdvance(")
         assertTrue("read the same mounted decoder", "mount.heardLanguage?.invoke(mount.playable)" in choice)
         assertTrue("manual choice and heard track before saved order", "playbackAudioPreference.language ?: heard" in choice)
+        assertTrue("carry intent across a failed start", "mount.access.retryLanguage(access, target, mount.playable)" in choice)
+        assertTrue("reuse only the remaining verified deliveries", "it.deliveries?.continues(it.source, source, publication)" in vm)
         assertTrue("keep decoder changes fenced", "mount.heardLanguage?.invoke(mount.playable) != heard" in vm)
         assertTrue("carry the target to the new engine", "inherited(proof.language ?: wantedLanguage" in vm)
     }

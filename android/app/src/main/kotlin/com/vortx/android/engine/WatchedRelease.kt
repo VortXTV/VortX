@@ -139,6 +139,14 @@ internal data class AutomaticAccess(
         credentialRevision == current.credentialRevision
     fun accepts(current: AutomaticAccess?) = sameOwner(current) && this == current
 
+    // A failed opening can have no decoder receipt. Preserve the language of this
+    // episode's live handoff until a selected or decoded track can supersede it.
+    fun retryLanguage(current: AutomaticAccess, target: String, playable: Playable) =
+        playable.inheritedAudioIntent?.takeIf {
+            it.requireDecodedMain && it.role == PlaybackAudioIntent.Role.MAIN &&
+                playable.watchPartyVideoId == target && accepts(current)
+        }?.language
+
     // Connectivity belongs to this request, never to the mounted file.
     fun acceptsOnline(current: AutomaticAccess?, online: Boolean) = online && accepts(current)
 }
@@ -164,17 +172,24 @@ internal class EpisodeDeliveries(private val publication: String, verified: List
     private val files = verified.take(BingeCandidates.LIMIT)
     val hasAlternates get() = files.size > 1
 
+    // Every member was verified against the same mounted episode. A different file
+    // hash can be a different group, never a reason to search beyond these rows.
+    fun continues(current: StreamSource, next: StreamSource, active: String?): Boolean {
+        val index = files.indexOf(current)
+        return active == publication && index >= 0 && files.indexOf(next) > index &&
+            current.sourceInstallation != null && next.sourceInstallation === current.sourceInstallation &&
+            next.addon == current.addon && !next.isTorrent && !next.isUsenet && !next.url.isNullOrBlank() &&
+            next.nativePlaybackToken != current.nativePlaybackToken && next.url != current.url &&
+            (next.bingeGroup == current.bingeGroup || WatchedRelease.sameFileFamily(current, next))
+    }
+
     fun next(current: StreamSource, active: String?, visible: List<StreamGroup>,
              failed: (StreamSource) -> Boolean): List<StreamGroup> {
-        val index = files.indexOf(current)
-        if (active != publication || index < 0 || current.sourceInstallation == null) return emptyList()
         val group = visible.singleOrNull { group ->
             group.addon == current.addon && group.streams.any { it.sourceInstallation === current.sourceInstallation }
         } ?: return emptyList()
-        val next = files.drop(index + 1).firstOrNull {
-            it.sourceInstallation === current.sourceInstallation && it.bingeGroup == current.bingeGroup &&
-                it.nativePlaybackToken != current.nativePlaybackToken && it.url != current.url &&
-                it in group.streams && !failed(it)
+        val next = files.firstOrNull {
+            continues(current, it, active) && it in group.streams && !failed(it)
         } ?: return emptyList()
         return listOf(group.copy(streams = listOf(next)))
     }
@@ -869,6 +884,10 @@ internal class WatchedRelease private constructor(
             if (seriesPrefix(name) == null || tags.team == null || tags.grade == null || tags.height == null) return null
             return group.substringBeforeLast('|')
         }
+
+        fun sameFileFamily(a: StreamSource, b: StreamSource) =
+            a.fileFamily()?.let { it == b.fileFamily() } == true
+
         // Some add-ons omit the final language fields when the next episode is unlabelled.
         // A team, service or arbitrary suffix cannot be discarded as a language.
         private val unspecifiedLanguages = setOf("multi", "dual audio", "unknown", "und")

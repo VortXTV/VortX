@@ -1858,6 +1858,73 @@ class ColdEpisodeAdvanceTest {
         assertTrue(pick(second.copy(filename = "Test.Series.S01E01-E03.2160p.WEB-DL.x265-FLUX.mkv")).isEmpty())
     }
 
+    @Test fun aRetryKeepsTheHeardLanguageOnlyOnTheSameEpisodeAndCurrentViewer() {
+        val access = AutomaticAccess(Any(), 0L, "de", 2L)
+        val prefs = com.vortx.android.ui.viewmodel.PlaybackBingeAudioPreference()
+        val intent = requireNotNull(prefs.inherited("en", true))
+        val row = direct(2)
+        val opening = video.copy(url = row.url!!, inheritedAudioIntent = intent, watchPartyVideoId = next.id)
+        for (state in listOf(PlayerState(hasError = true), PlayerState(hasError = true, hasEnded = true),
+            PlayerState(hasEnded = true), PlayerState(isBuffering = true))) {
+            val receipt = EpisodeAudioReceipt(opening)
+            receipt.attach { state }
+            receipt.observe(state)
+            val heard = receipt.heardLanguage(opening)
+            assertNull(heard)
+            val wanted = heard ?: access.retryLanguage(access, next.id, opening) ?: access.language
+            val proof = requireNotNull(WatchedRelease.capture(row, opening, 2160, wanted, 2L))
+            assertEquals(intent, prefs.inherited(proof.language ?: wanted, true))
+            receipt.detach()
+        }
+        for (stale in listOf(access.copy(profile = Any()), access.copy(audioRevision = 1L),
+            access.copy(credentialRevision = 3L), access.copy(language = "ja"))) {
+            assertNull(access.retryLanguage(stale, next.id, opening))
+        }
+        assertNull(access.retryLanguage(access, first.id, opening))
+        assertNull(access.retryLanguage(access, next.id, opening.copy(inheritedAudioIntent = null)))
+        assertNull(access.retryLanguage(access, next.id, opening.copy(inheritedAudioIntent = intent.copy(requireDecodedMain = false))))
+    }
+
+    @Test fun verifiedCopiesCanRetryWithinOnePublicationEvenWhenFileGroupsRotate() {
+        fun member(n: Int, copy: Int, route: String, hash: Boolean, label: String): StreamSource {
+            val row = direct(n, badge = "[TB+] 4K $label")
+            val key = copy.toString(16)
+            val code = "aY2elURIYQa8xZ2J_hGkta4X9-7I4SO3goUfHNnr3yyeLoUyEcXHmT6mJaJBqPwdgE6X5$key"
+            val path = when (route) {
+                "proxy" -> "api/v1/proxy/e.$code.$code/" + row.filename
+                "stream" -> "api/v1/engine/stream/$code"
+                "playback" -> "api/v1/debrid/playback/$code/-/$code/bWV0YQ$key/" + row.filename
+                else -> "files/$key/" + row.filename
+            }
+            return row.copy(id = key, nativePlaybackToken = key, url = "https://aggregate.example.org/$path",
+                bingeGroup = if (hash) "comet|torbox|" + key.repeat(40) else "fixed")
+        }
+        for (route in listOf("plain", "playback", "proxy", "stream")) for (rotate in listOf(false, true))
+            for (language in listOf("", "English", "MULTi")) {
+                val source = member(1, 0, route, rotate, language)
+                for (count in listOf(1, 2, 3, 9)) {
+                    val rows = (1..count).map { member(2, it, route, rotate, language) }
+                    val shown = listOf(group(*rows.toTypedArray()))
+                    val verified = fresh(*rows.toTypedArray(), source = source, language = "en")
+                    assertEquals(rows, verified)
+                    val attempts = EpisodeDeliveries("verified", verified)
+                    val limit = rows.take(3)
+                    for ((i, current) in limit.withIndex()) {
+                        val retry = attempts.next(current, "verified", shown) { false }.flatMap { it.streams }
+                        assertEquals(listOfNotNull(limit.getOrNull(i + 1)), retry)
+                        assertTrue(attempts.next(current, "newer", shown) { false }.isEmpty())
+                        assertTrue(attempts.next(current, "verified", shown) { true }.isEmpty())
+                        for (candidate in rows) {
+                            val later = candidate in limit.drop(i + 1)
+                            assertEquals(later, attempts.continues(current, candidate, "verified"))
+                            assertFalse(attempts.continues(current, candidate, "newer"))
+                            assertFalse(attempts.continues(current, candidate.copy(sourceInstallation = SourceInstallation()), "verified"))
+                        }
+                    }
+                }
+            }
+    }
+
     @Test fun thePlayerCanRetryOnlyTheRemainingFilesOfItsOwnVerifiedEpisode() {
         val source = watched.copy(title = "Easynews 2160p", description = null, bingeGroup = "stable",
             filename = "Test.Series.S01E01.2160p.WEB-DL.x265-FLUX.mkv")
