@@ -1768,6 +1768,11 @@ class ColdEpisodeAdvanceTest {
             for (bad in listOf("S01 E05-E10", "S02 E01-E10", "S01E01-S02E10", "S01E05-01", "S01E01-E05-E10",
                 "S01E01-S01E10 1080p", "S01 E01-E10 2160p.WEBRip", "S01E02 - 3"))
                 assertTrue(bad, offer(direct(1), row(2, "Test Series $bad", stats)).isEmpty())
+            for (suffix in listOf("/03", " / 03", "\\03", " / S01E03", " / 03\n$stats")) {
+                val heading = "Test Series S01 E01-E10$suffix"
+                assertTrue(suffix, offer(direct(1), row(2, heading)).isEmpty())
+                assertTrue(suffix, offer(row(1, heading), direct(2)).isEmpty())
+            }
             assertTrue(offer(direct(1), row(2, first).copy(filename = null)).isEmpty())
         }
         assertTrue(missed.toString(), missed.isEmpty())

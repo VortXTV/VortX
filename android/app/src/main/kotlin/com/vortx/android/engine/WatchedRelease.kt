@@ -810,8 +810,14 @@ internal class WatchedRelease private constructor(
     // A pack can describe a single named episode. The heading cannot identify the
     // member, and extra display lines still veto a conflicting episode or edition.
     private fun displayClaimsAgree(description: String, filename: String?, expected: DebridResolver.Episode): Boolean {
-        val labels = description.lineSequence().map { it.displayLabel() }
-            .filter { !StreamRanking.isEpisodeTrackLine(it) && episodeFileClaim(it, expected) != null }.toList()
+        val lines = description.lines().map { it.displayLabel() }
+        // A heading ending in "/03" is a path, not a pack summary. The basename
+        // parser cannot validate that ordinal against a separate filename.
+        if (lines.any { line ->
+                val folder = line.substringBefore('/').substringBefore('\\')
+                folder != line && packTitle.containsMatchIn(folder)
+            }) return false
+        val labels = lines.filter { !StreamRanking.isEpisodeTrackLine(it) && episodeFileClaim(it, expected) != null }
         if (labels.none { episodeFileClaim(it, expected) == false }) return true
         if (filename == null || episodeFileClaim(filename, expected) != true) return false
         if (labels.size > 2 || labels.size == 2 && labels.last() != filename) return false
