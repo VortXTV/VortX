@@ -579,7 +579,9 @@ struct TVPlayerView: View {
             desired: desired, tracks: tracks, pending: pendingAudioReapply,
             issuedID: issuedAudio?.currentID(owner: loadToken, tracks: tracks))
         let needsConfirmation = currentStream.map {
-            !StreamRanking.advertisesAudio($0, language: desired) && StreamRanking.declaredEpisodeAudio($0, language: desired) == nil
+            $0.behaviorHints?.bingeGroup != choice.bingeGroup
+                || (!StreamRanking.advertisesAudio($0, language: desired)
+                    && StreamRanking.declaredEpisodeAudio($0, language: desired) == nil)
         } ?? false
         let decision = incomingAudioInventory.evaluate(
             owner: loadToken, languages: admission.waitingForMix ? [] : tracks.map(\.lang), desired: desired,
@@ -1236,6 +1238,7 @@ struct TVPlayerView: View {
         var deferredDuration: Double? = nil
         var deferredTrackList = false
         var subtitleTimingScope: SubtitleTimingScope? = nil
+        var selectionReceipt: EpisodeSourceReceipt?
     }
     /// A same-token AVPlayer replacement changes item generation without recreating this SwiftUI view. Its
     /// first-frame deadline therefore needs both identities, or a retired replacement task could hop a later
@@ -15959,7 +15962,19 @@ struct TVPlayerView: View {
             return true
         }
         failedEpisodeResolutionTarget = v
-        let ownsRelease = ownsWatchedRelease
+        let choice = continuityChoice
+        let sourceOwner = EpisodeSourceOwner(core: core, account: account)
+        let handoff = EpisodeSourceReceipt(videoID: v.id, owner: sourceOwner)
+        // Once an incoming file has issued, currentStream belongs to that uncommitted file.
+        // Only a single-use receipt can carry the original watched release across a mismatch.
+        let previous = retryingAudio ? pendingAdvance?.selectionReceipt : nil
+        let ownsRelease: Bool
+        if let previous, previous.directNext != nil {
+            let retry = previous.audioRetry(after: currentStream, url: pendingAdvance?.url, choice: choice)
+            ownsRelease = handoff.resumeDirectNext(retry, choice: choice)
+        } else {
+            ownsRelease = ownsWatchedRelease
+        }
         guard ownsRelease, origin != .automatic || WatchedRelease.isSuccessor(
             v.id, after: m.videoId, route: automaticEpisodeRoute,
             releaseDate: automaticReleaseDate(v.id)
@@ -15969,7 +15984,6 @@ struct TVPlayerView: View {
             presentTerminalLoadFailure()
             return false
         }
-        let choice = continuityChoice
         if languageRejectedEpisodeID != v.id || !retryingAudio {
             languageRejectedEpisodeID = v.id
             languageRejectedStreams = []
@@ -16069,7 +16083,13 @@ struct TVPlayerView: View {
             sourceGeneration: sourceGeneration,
             videoID: v.id
         )
-        let sourceOwner = EpisodeSourceOwner(core: core, account: account)
+        if origin == .automatic, resolutionBudget.origin == .automatic {
+            let selected = coordinator.player?.tracks(ofType: "audio").first { $0.selected && $0.isSelectable }
+            handoff.expectDirectNext(from: m, route: automaticEpisodeRoute,
+                rows: episodeSnapshot.navigation, current: currentStream, url: curURL, exhausted: exhaustedURLs,
+                audio: selected?.lang ?? observedAudioLanguage)
+        }
+        pendingAdvance?.selectionReceipt = handoff
         armEpisodeResolutionDeadline(owner: resolutionOwner, budget: resolutionBudget)
         DiagnosticsLog.log("binge", "episode resolve begin target=\(VXProbeRedaction.identityToken(v.id)) origin=\(resolutionBudget.origin.rawValue) budget=\(Int(Self.episodeResolutionDeadlineSeconds))s prepared=\(preparedEpisode != nil)")
         showInfo = true; selected = .play; flashControls()
@@ -16107,6 +16127,7 @@ struct TVPlayerView: View {
                 let siblings = pre.alternatives.filter { $0.id == baseID }.flatMap(\.streams)
                 let winner = CoreStreamSourceGroup(id: baseID, addon: pre.addon ?? choice?.addon ?? "",
                                                    streams: [pre.stream] + siblings)
+                handoff.accept([winner], videoID: v.id)
                 let preparedGroups = [winner] + pre.alternatives.filter { $0.id != baseID }
                 retainEpisodeSources(preparedGroups, titleID: m.libraryId, videoID: v.id, owner: sourceOwner)
                 // The prepared source must issue immediately. Only device-local resume authorities are read
@@ -16275,13 +16296,6 @@ struct TVPlayerView: View {
                     videoID: v.id, choice: choice
                 )
             }
-            let handoff = EpisodeSourceReceipt(videoID: v.id, owner: sourceOwner)
-            if origin == .automatic, resolutionBudget.origin == .automatic {
-                let selected = coordinator.player?.tracks(ofType: "audio").first { $0.selected && $0.isSelectable }
-                handoff.expectDirectNext(from: m, route: automaticEpisodeRoute,
-                    rows: episodeSnapshot.navigation, current: currentStream, url: curURL, exhausted: exhaustedURLs,
-                    audio: selected?.lang ?? observedAudioLanguage)
-            }
             let wantedAddon = choice?.addon
             let firstDeadline = resolutionBudget.startedAt + NextEpisodePreparationBudget.sourceWindow(wantedAddon: wantedAddon, ordinary: SourceSettlementPolicy.maximumWait)
             let allowEpisode: (CoreStream) -> Bool = { stream in
@@ -16325,7 +16339,8 @@ struct TVPlayerView: View {
             guard let (groups, candidates) = await resolutionBudget.collectRanked(
                 firstDeadline: firstDeadline,
                 refindEnabled: { RemoteConfig.snapshot.isFeatureOn("refindSources", default: RemoteConfigDefaults.featureRefindSources) },
-                isCurrent: admitted, ifExhausted: { handoff.recoverDirectNext(v, choice: choice, rank: rank) },
+                isCurrent: admitted, verifiedAudioRetry: handoff.directNext?.rejected.isEmpty == false,
+                ifExhausted: { handoff.recoverDirectNext(v, choice: choice, rank: rank) },
                 collect: rankedSources
             ) else { return }
             resolution: do {
@@ -16816,7 +16831,7 @@ struct TVPlayerView: View {
             guard admitsPreload() else { return }
             let selected = await Self.resolvePreloadedEpisode(
                 groups: sourceOwner.automaticGroups(completeGroups, choice: choice, season: next.season, episode: next.episode,
-                                                    checkingAudioFor: currentMeta?.name),
+                                                    watching: currentStream, checkingAudioFor: currentMeta?.name),
                 continuityHint: hint,
                 bingeGroup: binge,
                 pin: pin,

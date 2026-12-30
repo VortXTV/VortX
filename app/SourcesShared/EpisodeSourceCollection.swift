@@ -213,6 +213,9 @@ enum EpisodeRefindCompletionPolicy {
 /// Each call owns its auxiliary publishers, so cancellation/ABA cleanup cannot clear another request.
 enum EpisodeSourceCollection {
     @TaskLocal static var receipt: EpisodeSourceReceipt?
+    /// The iOS and Mac preparer lives outside the player. Scope provider comparison
+    /// to this one warm request, without adding the active URL to a saved pick.
+    @TaskLocal static var preparingFrom: CoreStream?
 
     enum Purpose {
         case all

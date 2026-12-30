@@ -224,7 +224,8 @@ func iOSResolveEpisodeStream(videoId: String, in videos: [CoreVideo], seriesId: 
     guard let (groups, candidates) = await resolutionBudget.collectRanked(
         firstDeadline: firstDeadline,
         refindEnabled: { RemoteConfig.snapshot.isFeatureOn("refindSources", default: RemoteConfigDefaults.featureRefindSources) },
-        isCurrent: admitted, ifExhausted: {
+        isCurrent: admitted, verifiedAudioRetry: EpisodeSourceCollection.receipt?.directNext?.rejected.isEmpty == false,
+        ifExhausted: {
             guard preserveChosenRelease else { return nil }
             return EpisodeSourceCollection.receipt?.recoverDirectNext(v, choice: choice, rank: rank)
         }, collect: rankedSources
@@ -8208,7 +8209,8 @@ struct iOSEpisodeStreams: View {
         guard let (groups, candidates) = await resolutionBudget.collectRanked(
             firstDeadline: firstDeadline,
             refindEnabled: { RemoteConfig.snapshot.isFeatureOn("refindSources", default: RemoteConfigDefaults.featureRefindSources) },
-            isCurrent: admitted, ifExhausted: {
+            isCurrent: admitted, verifiedAudioRetry: EpisodeSourceCollection.receipt?.directNext?.rejected.isEmpty == false,
+            ifExhausted: {
                 EpisodeSourceCollection.receipt?.recoverDirectNext(v, choice: choice, rank: rank)
             }, collect: rankedSources
         ) else { return nil }

@@ -269,8 +269,9 @@ struct PreparedEpisodeRefreshWiringTests {
             )
             expect(
                 fallback.contains("strictEpisode: true") && fallback.contains("sticky: choice.source")
-                    && fallback.contains("proof.groups(currentSourceGroups, directOnly: true, advancing: pendingAdvance != nil, matchesTarget: { s in")
-                && fallback.contains("WatchedRelease.matchesEpisode(s, season: target?.season, episode: target?.episode)")
+                    && fallback.contains("proof.groups(currentSourceGroups, directOnly: true, advancing: pendingAdvance != nil,")
+                    && fallback.contains("audioCheck: audioCheck, matchesTarget: { s in")
+                    && fallback.contains("WatchedRelease.matchesEpisode(s, season: target?.season, episode: target?.episode)")
                 && !fallback.contains("StreamRanking.best("),
                 "mid-play failover checks the watched installation, release and episode before ranking"
             )

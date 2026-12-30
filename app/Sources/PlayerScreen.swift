@@ -3413,6 +3413,7 @@ struct PlayerScreen: View {
         var deferredTrackList = false
         var deferredSeekable: Bool? = nil
         var subtitleTimingScope: SubtitleTimingScope? = nil
+        var selectionReceipt: EpisodeSourceReceipt?
     }
     private struct EpisodeSourceSnapshot {
         let url: URL?
@@ -10774,7 +10775,9 @@ struct PlayerScreen: View {
             desired: desired, tracks: tracks, pending: pendingAudioReapply,
             issuedID: issuedAudio?.currentID(owner: loadToken, tracks: tracks))
         let needsConfirmation = currentStream.map {
-            !StreamRanking.advertisesAudio($0, language: desired) && StreamRanking.declaredEpisodeAudio($0, language: desired) == nil
+            $0.behaviorHints?.bingeGroup != choice.bingeGroup
+                || (!StreamRanking.advertisesAudio($0, language: desired)
+                    && StreamRanking.declaredEpisodeAudio($0, language: desired) == nil)
         } ?? false
         let decision = incomingAudioInventory.evaluate(
             owner: loadToken, languages: admission.waitingForMix ? [] : tracks.map(\.lang), desired: desired,
@@ -12307,7 +12310,9 @@ struct PlayerScreen: View {
             } else {
                 result = await SeriesSourceSticky.$resolvingChoice.withValue(choice) {
                     await EpisodeSourceJoin.$current.withValue(sourceJoin) {
-                        await warm(request)
+                        await EpisodeSourceCollection.$preparingFrom.withValue(currentStream) {
+                            await warm(request)
+                        }
                     }
                 }
             }
@@ -12820,7 +12825,18 @@ struct PlayerScreen: View {
             languageRejectedStreams = []
         }
         let choice = seriesStickyKey.map { SeriesSourceSticky.currentSnapshot(for: $0) }
-        let ownsRelease = ownsWatchedRelease
+        let sourceOwner = EpisodeSourceOwner(core: core, account: account)
+        let sourceReceipt = EpisodeSourceReceipt(videoID: videoId, owner: sourceOwner)
+        // Once an incoming file has issued, currentStream belongs to that uncommitted file.
+        // Only a single-use receipt can carry the original watched release across a mismatch.
+        let previous = origin == .languageRecovery && autoAdvance ? pendingAdvance?.selectionReceipt : nil
+        let ownsRelease: Bool
+        if let previous, previous.directNext != nil {
+            let retry = previous.audioRetry(after: currentStream, url: pendingAdvance?.url, choice: choice)
+            ownsRelease = sourceReceipt.resumeDirectNext(retry, choice: choice)
+        } else {
+            ownsRelease = ownsWatchedRelease
+        }
         guard ownsRelease, !autoAdvance || origin == .languageRecovery || WatchedRelease.isSuccessor(
             videoId, after: curMeta?.videoId, route: automaticEpisodeRoute,
             releaseDate: automaticReleaseDate(videoId)
@@ -12863,10 +12879,14 @@ struct PlayerScreen: View {
             sourceGeneration: mediaGeneration,
             videoID: videoId
         )
-        let sourceOwner = EpisodeSourceOwner(core: core, account: account)
         episodeSourceHydrationTask?.cancel()
         deferredEpisodeSourceHydration?.receipt.cancelPanelReads()
-        let sourceReceipt = EpisodeSourceReceipt(videoID: videoId, owner: sourceOwner)
+        if autoAdvance, resolutionBudget.origin == .automatic, let current = curMeta {
+            let selected = coordinator.player?.tracks(ofType: "audio").first { $0.selected && $0.isSelectable }
+            sourceReceipt.expectDirectNext(from: current, route: automaticEpisodeRoute,
+                rows: episodeSnapshot.navigation, current: currentStream, url: curURL, exhausted: exhaustedURLs,
+                audio: selected?.lang ?? observedAudioLanguage)
+        }
         armEpisodeResolutionDeadline(owner: resolutionOwner, budget: resolutionBudget)
         episodeResolutionSourceIsCurrent = { sourceOwner.isCurrent && SeriesSourceSticky.admits(choice) }
         DiagnosticsLog.log("binge", "episode resolve begin target=\(VXProbeRedaction.identityToken(videoId)) origin=\(resolutionBudget.origin.rawValue) budget=\(Int(Self.episodeResolutionDeadlineSeconds))s prepared=\(retainedPreparedEpisode != nil)")
@@ -12929,12 +12949,6 @@ struct PlayerScreen: View {
                     )
                 }
                 if let resolverRoute {
-                    if autoAdvance, resolutionBudget.origin == .automatic, let current = curMeta {
-                        let selected = coordinator.player?.tracks(ofType: "audio").first { $0.selected && $0.isSelectable }
-                        sourceReceipt.expectDirectNext(from: current, route: automaticEpisodeRoute,
-                            rows: episodeSnapshot.navigation, current: currentStream, url: curURL, exhausted: exhaustedURLs,
-                            audio: selected?.lang ?? observedAudioLanguage)
-                    }
                     resolved = await EpisodeSourceCollection.$receipt.withValue(sourceReceipt) {
                         await EpisodeResolutionBudget.$current.withValue(resolutionBudget) {
                             await SeriesSourceSticky.resolveIfCurrent(choice) {
@@ -12973,10 +12987,11 @@ struct PlayerScreen: View {
             guard let es = resolved, resolutionBudget.canAdmit(at: ProcessInfo.processInfo.systemUptime),
                   es.url != conflictingURL,
                   EpisodeRedirectVeto.permits(es.stream.url, excluding: conflictingURL),
-                  es.debridRef != nil || sourceOwner.watchedRelease(choice)?.admitsPrepared(
-                    es.stream, url: es.url, base: es.engineAddonBase
-                  ) == true || sourceReceipt.admitsDirectNext(es.stream, url: es.url, base: es.engineAddonBase,
-                                                            meta: es.meta, choice: choice) else {
+                  sourceReceipt.directNext?.ranked.isEmpty == false
+                    ? es.debridRef == nil && sourceReceipt.admitsDirectNext(
+                        es.stream, url: es.url, base: es.engineAddonBase, meta: es.meta, choice: choice)
+                    : es.debridRef != nil || sourceOwner.watchedRelease(choice)?.admitsPrepared(
+                        es.stream, url: es.url, base: es.engineAddonBase) == true else {
                 invalidateEpisodeResolution()
                 episodeResolveGeneration = nil
                 srcProbe("goToEpisode(\(videoId)) resolve returned nil (autoAdvance=\(autoAdvance ? "Y" : "N"))")
@@ -13052,6 +13067,7 @@ struct PlayerScreen: View {
                                                    requestedResume: es.resume,
                                                    debridRef: es.debridRef,
                                                    url: es.url, issued: false)
+            pendingAdvance?.selectionReceipt = sourceReceipt
             incomingEpisodeChoice = choice
             // External sync starts only after the target's first frame commits its identity. The commit point
             // re-mints the session token, and the normal first-frame hook opens the new episode's scrobble.
@@ -13121,6 +13137,9 @@ struct PlayerScreen: View {
                 // Keep only the admitted set through first-frame validation. Start the rest
                 // of the panel and join any in-flight replies after commit or load failure.
                 deferredEpisodeSourceHydration = sourceReceipt.needsPanel ? (meta: es.meta, receipt: sourceReceipt) : nil
+                if retainedPreparedEpisode != nil, sourceReceipt.groups == nil {
+                    sourceReceipt.accept([winner], videoID: videoId)
+                }
             }
             if issued, resumeAfterLanguageRetry {
                 resumeAfterLanguageRetry = false

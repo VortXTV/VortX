@@ -56,12 +56,12 @@ import Foundation
         // changes the budget, and a successful strict result suppresses recovery entirely.
         var recoveredListings: [Int] = []
         func recovery(_ budget: EpisodeResolutionBudget, enabled: Bool = true, now: TimeInterval = 120,
-                      strict: Int? = nil, retire: Bool = false) async -> Pick? {
+                      strict: Int? = nil, retire: Bool = false, audioRetry: Bool = false) async -> Pick? {
             var listing = 0
             active = true
             recoveredListings = []
             return await budget.collectRanked(firstDeadline: 125, refindEnabled: { enabled },
-                isCurrent: { active }, now: { now }, ifExhausted: {
+                isCurrent: { active }, now: { now }, verifiedAudioRetry: audioRetry, ifExhausted: {
                     recoveredListings.append(listing)
                     return (listing, ["direct"])
                 }) { _, refind in
@@ -83,6 +83,18 @@ import Foundation
             let other = await recovery(.init(episodeID: "episode2", origin: origin, now: 100))
             precondition(other?.candidates.isEmpty == true && recoveredListings.isEmpty)
         }
+        let audio = EpisodeResolutionBudget(episodeID: "episode2", origin: .languageRecovery, now: 100)
+        let retry = await recovery(audio, audioRetry: true)
+        precondition(retry?.candidates == ["direct"] && recoveredListings == [1],
+                     "an authenticated track mismatch checks the new listing exactly once")
+        let strictRetry = await recovery(audio, strict: 1, audioRetry: true)
+        precondition(strictRetry?.candidates == ["strict"] && recoveredListings.isEmpty)
+        for origin in [EpisodeResolutionBudget.Origin.manual, .retry] {
+            let other = await recovery(.init(episodeID: "episode2", origin: origin, now: 100), audioRetry: true)
+            precondition(other?.candidates.isEmpty == true && recoveredListings.isEmpty)
+        }
+        let expiredRetry = await recovery(audio, now: audio.candidateDeadline, audioRetry: true)
+        precondition(expiredRetry?.candidates.isEmpty == true && recoveredListings.isEmpty)
         let retired = await recovery(auto, retire: true)
         precondition(retired == nil && recoveredListings.isEmpty)
         let tooLate = await recovery(auto, now: 155)
@@ -163,6 +175,13 @@ import Foundation
                          && surface.contains("audio: selected?.lang ?? observedAudioLanguage")
                          && surface.contains("exhausted: exhaustedURLs"),
                          "both cold players bind the recovery to watched tracks, blocked media and issue-time admission")
+            precondition(surface.contains("pendingAdvance?.selectionReceipt")
+                         && surface.contains(".audioRetry(after: currentStream, url: pendingAdvance?.url, choice: choice)")
+                         && surface.contains(".resumeDirectNext(")
+                         && surface.contains("currentStream.map {")
+                         && surface.contains("$0.behaviorHints?.bingeGroup != choice.bingeGroup")
+                         && surface.contains(".accept([winner], videoID:"),
+                         "prepared and cold failures must reuse the original verified release and recheck actual audio")
             precondition(surface.contains("episodeResolutionDeadlineSeconds = EpisodeResolutionBudget.maximumDuration"))
             precondition(surface.contains("budget.deadline - ProcessInfo.processInfo.systemUptime"))
             precondition(surface.contains("origin=\\(budget.origin.rawValue)"))

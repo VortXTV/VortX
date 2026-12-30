@@ -41,13 +41,20 @@ struct EpisodeResolutionBudget: Equatable, Sendable {
         refindEnabled: () -> Bool,
         isCurrent: () -> Bool,
         now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+        verifiedAudioRetry: Bool = false,
         ifExhausted: () -> (groups: Groups, candidates: [Candidate])? = { nil },
         collect: (TimeInterval, Bool) async -> (groups: Groups, candidates: [Candidate])?
     ) async -> (groups: Groups, candidates: [Candidate])? {
         guard !Task.isCancelled, isCurrent(),
               let first = await collect(firstDeadline, false),
               !Task.isCancelled, isCurrent() else { return nil }
-        guard origin == .automatic, first.candidates.isEmpty else { return first }
+        guard first.candidates.isEmpty else { return first }
+        // A failed decoder check already caused a fresh lookup. Only a transfer of the
+        // original automatic receipt can use its remaining candidates. Never re-list twice.
+        if origin == .languageRecovery, verifiedAudioRetry, now() < candidateDeadline {
+            return ifExhausted() ?? first
+        }
+        guard origin == .automatic else { return first }
         // The alternate only reads the final listing. Never use the initial reply when
         // a refresh was requested but could not complete inside this attempt's budget.
         guard refindEnabled() else { return now() < candidateDeadline ? ifExhausted() ?? first : first }
