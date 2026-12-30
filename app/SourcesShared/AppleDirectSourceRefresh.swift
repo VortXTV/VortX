@@ -13,16 +13,25 @@ struct AppleDirectSourceRefresh: Sendable {
         enum Action { case start, joined, spent }
         private var episodeGeneration: Int?
         private var pending: PlayerLoadToken?
+        private var unanswered: PlayerLoadToken?
 
         /// Whether `begin` would ask the add-on, or wait for the answer already on its way.
         func isAvailable(episode: Int, load: PlayerLoadToken) -> Bool {
-            episodeGeneration != episode || pending == load
+            pending == load || (episodeGeneration != episode && unanswered != load)
         }
+
+        /// The add-on had nothing fresh while this link was still opening. A start that then fails does not
+        /// ask the same question again.
+        mutating func missed(_ load: PlayerLoadToken) { unanswered = load }
+
+        /// The link plays after all. If it expires later, that is a new reason to ask.
+        mutating func started() { unanswered = nil }
 
         mutating func begin(episode: Int, load: PlayerLoadToken) -> Action {
             if episodeGeneration == episode {
                 return pending == load ? .joined : .spent
             }
+            if unanswered == load { return .spent }
             episodeGeneration = episode
             pending = load
             return .start

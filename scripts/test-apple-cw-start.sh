@@ -50,11 +50,23 @@ assert 'Button("Choose Sources")' in progress and "fallback.isCurrent" in progre
 accepts = resolver.split("func acceptsRemembered(", 1)[1].split("\n    }\n", 1)[0]
 assert "noFiltersActive" not in accepts and "titleMatchThreshold" not in accepts and "activeIsKids()" in accepts
 assert "isAddonDisabledForActive(base: mount.base)" in accepts and "keepsPin(pin" in accepts
+assert resolver.index("return await resolveInstalled(lookup, supplied: supplied") < resolver.index("if let token, CWInstalledSource.isInstalled(")
 assert "needs watched release evidence" not in resolver and "watchedInstallation" in general
 for player in ["app/SourcesTV/TVPlayerView.swift", "app/Sources/PlayerScreen.swift"]:
     refused = Path(player).read_text().split("private func refreshMountedSource(", 1)[1].split("presentTerminalLoadFailure()", 1)[0]
     assert "denied(reason), !savedLink" in refused and "currentPlaybackIsResume" in refused
     whole = Path(player).read_text()
+    # Up Next from Home is judged by the last episode only when its record is complete. Otherwise it plays.
+    mounted = whole.split("if startedPreparedUpNext {", 1)[1].split("currentPlaybackIsResume = startedFromResume", 1)[0]
+    assert ".watchedRelease(initialPreparedChoice) != nil" in mounted and "currentEpisodeIsInPlayerAdvance = proven" in mounted
+    assert "initialPreparedChoice?.audioLanguage != nil ? initialPreparedChoice : nil" in mounted
+    admission = whole.split("private func admitIncomingEpisodeAudio(", 1)[1]
+    assert admission.index("!decodedQualityGateApplies {") < admission.index("return true") < admission.index("presentTerminalLoadFailure()")
+    assert "fresh == nil, !Task.isCancelled { directSourceRefresh.missed(load) }" in whole
+    assert whole.index("trailerStarted()\n") < whole.index("directSourceRefresh.started()")
+    # An older episode is renewed with its own saved proof, not that of the episode played last.
+    lookup = whole.split("private func mountedSourceRequest(", 1)[1].split("return (installation, request)", 1)[0]
+    assert "LastStreamStore.entry(for: meta.libraryId, videoID: meta.videoId," in lookup
     # A silent saved link keeps loading while its add-on is asked. Only a found replacement stops it.
     quiet = whole.split("private func replaceQuietSavedLink(", 1)[1].split("/// Reopen the same release", 1)[0]
     assert quiet.index("await lookup.request.resolve(") < quiet.index("guard let fresh") < quiet.index("return refreshMountedSource(")

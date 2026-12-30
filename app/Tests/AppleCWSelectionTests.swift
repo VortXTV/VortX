@@ -91,6 +91,13 @@ enum AppleCWSelectionTests {
               budget.isAvailable(episode: 2, load: replacementLoad), "an expired saved link gets one lookup")
         budget.finish(originalLoad)
         check(!budget.isAvailable(episode: 1, load: originalLoad), "a second refusal is final")
+        var silent = AppleDirectSourceRefresh.Budget()
+        silent.missed(originalLoad)
+        check(!silent.isAvailable(episode: 1, load: originalLoad) && silent.begin(episode: 1, load: originalLoad) == .spent,
+              "an add-on that had nothing fresh is not asked again when the same start fails")
+        check(silent.isAvailable(episode: 1, load: replacementLoad), "another load may still ask")
+        silent.started()
+        check(silent.begin(episode: 1, load: originalLoad) == .start, "a link that played may be renewed when it expires")
         check(budget.begin(episode: 1, load: replacementLoad) == .spent, "replacement cannot start another lookup")
         check(budget.begin(episode: 2, load: replacementLoad) == .start, "new episode gets a fresh budget")
         budget.finish(originalLoad)
@@ -177,6 +184,12 @@ enum AppleCWSelectionTests {
         check(installed([other]) == nil && installed([primary, primary + "/manifest.json"]) == nil &&
               installed(inventory, disabled: [primary + "/manifest.json"]) == nil &&
               installed(inventory, disabled: [primary]) == nil, "missing, duplicate or disabled installations are ineligible")
+        func present(_ urls: [String], disabled: Set<String> = []) -> Bool {
+            CWInstalledSource.isInstalled(token, profile: viewer, installed: urls.map { (base: $0, name: "Same name") },
+                                          disabled: disabled)
+        }
+        check(present(inventory) && present(inventory + inventory) && !present(inventory, disabled: [primary]) && !present([]),
+              "only a removed or disabled add-on makes room for another one")
         let falseOrigin = await lookup.fetch { _, _ in group(other, [received]) }
         check(falseOrigin == nil, "an answer from a different installation cannot be relabelled")
         let title = SourceTitleMatch.Target(title: "Example", season: 1, episode: 2)

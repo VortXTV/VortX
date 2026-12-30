@@ -367,6 +367,17 @@ struct CWInstalledSource: Sendable {
         self.provider = source
     }
 
+    /// Whether the add-on is still there for this viewer, also when it cannot answer for this title.
+    static func isInstalled(_ token: String, profile: String, installed: [(base: String, name: String)],
+                            disabled: Set<String>) -> Bool {
+        installed.contains { mount in
+            let address = ProfileAddonPreferencesPolicy.identity(mount.base)
+            let source = address.hasSuffix("/manifest.json") ? String(address.dropLast("/manifest.json".count)) : address
+            return PlaybackInstallation.token(for: mount.base, profile: profile) == token
+                && disabled.isDisjoint(with: [address, source])
+        }
+    }
+
     @MainActor
     func fetch(_ read: (EpisodeSourceProvider, String) async -> CoreStreamSourceGroup?) async -> CoreStreamSourceGroup? {
         guard !Task.isCancelled, let reply = await read(provider, type), !Task.isCancelled,
@@ -663,7 +674,7 @@ enum AppleCWSourceResolver {
                 VXProbe.log("cw-resume", "next episode without release proof, watched add-on "
                     + (token == nil ? "unknown" : "known"))
             }
-            // An add-on that has been removed since cannot answer. Only then look further.
+            // Only an add-on that was removed or turned off since lets another one answer in its place.
             if let token, let lookup = installed(token, videoID: target.id) {
                 let supplied: CoreStreamSourceGroup?
                 if let early {
@@ -674,6 +685,11 @@ enum AppleCWSourceResolver {
                 } else { supplied = nil }
                 return await resolveInstalled(lookup, supplied: supplied, card: card, target: target, core: core, saved: saved,
                     choice: choice, proof: proof, pin: pin, owns: { preview() && admitted() }, stillCurrent: stillCurrent)
+            }
+            if let token, CWInstalledSource.isInstalled(token, profile: profile.id.uuidString,
+                                                        installed: owner.installed, disabled: disabled) {
+                VXProbe.log("cw-resume", "watched add-on is installed but cannot answer for this title")
+                return nil
             }
         } else {
             guard let movie = card.target(in: []) else { return nil }

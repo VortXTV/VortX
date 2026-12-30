@@ -1733,8 +1733,11 @@ struct TVPlayerView: View {
                 }
                 mountedInstallation = initialSourceInstallation
                 if startedPreparedUpNext {
-                    currentEpisodeIsInPlayerAdvance = true
-                    incomingEpisodeChoice = initialPreparedChoice
+                    // Only a complete record of the last episode can judge this one. Without it the file its own add-on
+                    // offers simply plays, and what is heard and seen becomes the record for the episode after it.
+                    let proven = EpisodeSourceOwner(core: core, account: account).watchedRelease(initialPreparedChoice) != nil
+                    currentEpisodeIsInPlayerAdvance = proven
+                    incomingEpisodeChoice = proven || initialPreparedChoice?.audioLanguage != nil ? initialPreparedChoice : nil
                 }
                 currentPlaybackIsResume = startedFromResume        // a resume plays exact first but hops on a HARD failure
                 pendingDefaultRoute = externalRouteGeneration
@@ -3322,6 +3325,7 @@ struct TVPlayerView: View {
                     guard admitIncomingEpisodeAudio(loadToken: event.loadToken) else { return }
                     hasStartedPlaying = true
                     trailerStarted()
+                    directSourceRefresh.started()
                     rearmAVStallWatchdogItemGenerationIfOwned(by: event.loadToken)
                     cancelAVPostReplacementFirstFrameDeadlineIfOwned(by: event.loadToken)
                     applyIncomingTransportIntentIfOwned(by: event.loadToken)
@@ -11962,7 +11966,8 @@ struct TVPlayerView: View {
                 type: meta.type, libraryID: meta.libraryId, videoID: meta.videoId, season: meta.season,
                 episode: meta.episode, profile: profile, installation: installation, stream: stream, failedURL: failed,
                 remembered: currentPlaybackIsResume
-                    ? LastStreamStore.entry(for: meta.libraryId, profileID: ProfileStore.shared.activeID) : nil
+                    ? LastStreamStore.entry(for: meta.libraryId, videoID: meta.videoId,
+                                            profileID: ProfileStore.shared.activeID) : nil
               ) else { return nil }
         return (installation, request)
     }
@@ -11984,6 +11989,7 @@ struct TVPlayerView: View {
               episode == episodeSwitchGeneration, source == sourceSwitchGeneration, retry == resumeRetryGeneration,
               coordinator.player?.activeLoadToken == load else {
             DiagnosticsLog.log("player", "keeping the saved link, fresh=\(fresh != nil)")
+            if fresh == nil, !Task.isCancelled { directSourceRefresh.missed(load) }
             return false
         }
         return refreshMountedSource("saved link delivered nothing", prepared: fresh)
