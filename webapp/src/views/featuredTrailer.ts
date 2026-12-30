@@ -41,12 +41,17 @@ const remoteFocus = () => document.documentElement.classList.contains("tv") ||
   document.documentElement.classList.contains("controller-focus");
 
 const choosing = () => !!(document.getElementById("card-menu") || document.getElementById("card-trailer-status"));
-const covered = () => choosing() || !!document.getElementById("detail-host")?.classList.contains("active") ||
-  document.getElementById("player")?.getAttribute("aria-hidden") === "false" ||
-  !!document.getElementById("discover-preview") || !!document.getElementById("source-badge-chooser");
+function covered(host: HTMLElement) {
+  const detail = document.getElementById("detail-host");
+  const inDetail = !!detail?.contains(host);
+  return choosing() || !!detail?.classList.contains("active") !== inDetail ||
+    (inDetail && !!detail?.querySelector(".trailer-overlay, dialog[open], [aria-modal=true]:not([hidden])")) ||
+    document.getElementById("player")?.getAttribute("aria-hidden") === "false" ||
+    !!document.getElementById("discover-preview") || !!document.getElementById("source-badge-chooser");
+}
 
 /** The painted hero and the focused poster share one preview. Neither records watch progress. */
-export function previewFeatured(host: HTMLElement, item: MetaItem, current: () => boolean): () => void {
+export function previewFeatured(host: HTMLElement, item: MetaItem, current: () => boolean, onFinished?: () => void): () => void {
   if (typeof IntersectionObserver === "undefined") return () => {};
   const surface = host.closest<HTMLElement>(".board, .discover");
   let stop: (() => void) | undefined;
@@ -55,7 +60,7 @@ export function previewFeatured(host: HTMLElement, item: MetaItem, current: () =
   let finished = false;
   const motion = window.matchMedia("(prefers-reduced-motion: reduce)");
   const blocked = () => suspended || document.hidden || document.hasFocus?.() === false || motion.matches ||
-    covered() || !!document.pictureInPictureElement || nativePlaybackOwned();
+    covered(host) || !!document.pictureInPictureElement || nativePlaybackOwned();
   const target = (node: EventTarget | null) => (node as HTMLElement | null)?.closest?.<HTMLElement>("a.poster");
   const focused = remoteFocus() && surface?.contains(document.activeElement) ? target(document.activeElement) : null;
   let poster = focused ?? undefined;
@@ -78,9 +83,12 @@ export function previewFeatured(host: HTMLElement, item: MetaItem, current: () =
   const retired = (owner: () => void, terminal: boolean) => {
     if (owner !== stop) return;
     finished = terminal;
+    if (terminal) onFinished?.();
     // Preserve the selection across carousel ticks, without leaving a backdrop behind.
     if (terminal && poster) host.classList.add("preview-settled-on-poster");
     clear();
+    // Reobserve a suspended selection when scrolling back without another focus event.
+    if (!terminal) queueMicrotask(restore);
   };
   const restore = () => {
     if (disposed || finished || stop || blocked() || !host.isConnected || !current() || networkUse().pauseTrailers) return;
@@ -143,9 +151,9 @@ export function previewFeatured(host: HTMLElement, item: MetaItem, current: () =
   const refresh = () => { if (blocked()) release(); else restore(); };
   const suspend = () => { suspended = true; release(); };
   const resume = () => { suspended = false; refresh(); };
-  let wasCovered = covered();
+  let wasCovered = covered(host);
   const overlay = typeof MutationObserver !== "undefined" ? new MutationObserver(() => {
-    const next = covered();
+    const next = covered(host);
     if (wasCovered === next) return;
     wasCovered = next;
     refresh();
@@ -155,7 +163,7 @@ export function previewFeatured(host: HTMLElement, item: MetaItem, current: () =
   const detail = document.getElementById("detail-host");
   if (player) overlay?.observe(player, { attributes: true, attributeFilter: ["aria-hidden"] });
   if (slot) overlay?.observe(slot, { childList: true });
-  if (detail) overlay?.observe(detail, { attributes: true, attributeFilter: ["class"] });
+  if (detail) overlay?.observe(detail, { attributes: true, attributeFilter: ["class"], childList: detail.contains(host) });
   overlay?.observe(document.body, { childList: true });
   const offPermissions = onBrowserPermissionsChange(next => {
     if (next.autoplayTrailers !== true || next.trailerAutoplayAllowed !== true) release();
@@ -210,7 +218,7 @@ function mountPreview(host: HTMLElement, item: MetaItem, current: () => boolean,
   const detail = document.getElementById("detail-host");
   const visible = () => getSettings("permissions").trailerAutoplayAllowed === true && !request.signal.aborted &&
     host.isConnected && !anchor.closest('[hidden], [inert], [aria-hidden="true"]') && !document.hidden &&
-    document.hasFocus?.() !== false && !covered() && !motion.matches &&
+    document.hasFocus?.() !== false && !covered(host) && !motion.matches &&
     !document.pictureInPictureElement && !nativePlaybackOwned() && current();
   let timer: number | undefined;
   let video: HTMLVideoElement | undefined;
@@ -228,7 +236,7 @@ function mountPreview(host: HTMLElement, item: MetaItem, current: () => boolean,
       mostlyVisible = entry.isIntersecting && entry.intersectionRatio >= 0.5;
       if (!mostlyVisible) wakePreview?.();
       if (!entry.isIntersecting || entry.intersectionRatio < 0.25) {
-        if (timer !== undefined) stop();
+        if (timer !== undefined) retire(false);
       } else if (timer === undefined && visible()) {
         host.classList.add("preview-pending");
         timer = window.setTimeout(() => void start(), prefs.trailerDelay * 1000 || (anchor === host ? 500 : 900));
@@ -271,7 +279,7 @@ function mountPreview(host: HTMLElement, item: MetaItem, current: () => boolean,
       const active = document.activeElement;
       // TV navigation automatically seats focus on Play. Ordinary keyboard and accessibility
       // focus must stay visible, including while editing a field on Discover.
-      return (!active || active === document.body || (remoteFocus() && active.matches("a.poster, .featured-actions a"))) &&
+      return (!active || active === document.body || (remoteFocus() && active.matches("a.poster, .featured-actions a, .hero-actions .btn-primary"))) &&
         !contrast.matches && mostlyVisible && !choosing() && document.hasFocus?.() !== false &&
         !host.classList.contains("is-swapping");
     };
@@ -491,7 +499,7 @@ function mountPreview(host: HTMLElement, item: MetaItem, current: () => boolean,
       host.classList.remove("preview-pending");
       clip.classList.add("playing");
       releaseOverlay = followPreview(clip);
-      if (anchor !== host) return; // The poster already has Play Trailer in its title menu.
+      if (anchor !== host || detail?.contains(host)) return; // Posters and Details already have a manual trailer action.
       if (soundAllowed && hasAudio(clip) && clip.volume > 0) {
         mute = document.createElement("button");
         mute.type = "button";

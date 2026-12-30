@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
 import { Storage, deferred } from "./auth-adoption.fixtures.mjs";
 import { createFakeDom, FakeEvent } from "./fixtures/fakeDom.mjs";
 
@@ -147,6 +148,122 @@ async function hero(t, config, play = async () => {}, readOnlyVolume = false) {
   const host = document.getElementById("featured");
   return { open, board, starts, settings, observers, host, tickFor, video: () => host.querySelector("video"),
     scheduled: duration => [...timers.values()].filter(job => job.ms === duration).map(job => job.fn) };
+}
+
+test("scrolling back to an interrupted hero can restart it once, but an ended trailer stays retired", async t => {
+  const f = await hero(t, prefs);
+  await f.open();
+  const first = f.video();
+  f.observers.at(-1)(false);
+  await flush();
+  assert.ok(first.paused);
+  assert.equal(f.video(), null);
+  f.observers.at(-1)(true);
+  f.tickFor(500);
+  await flush();
+  const next = f.video();
+  assert.ok(next && next !== first);
+  next.dispatchEvent(new FakeEvent("ended"));
+  window.dispatchEvent(new Event("focus"));
+  f.tickFor(500);
+  await flush();
+  assert.equal(f.video(), null);
+  assert.deepEqual(f.starts, [true, true]);
+});
+
+async function detailSurface(t, item, config = {}, streams = []) {
+  const f = await hero(t, { ...prefs, ...config });
+  const query = "?auth-fixture=preview" + realm;
+  const original = { fetch: globalThis.fetch, HTMLElement: globalThis.HTMLElement, location: globalThis.location };
+  globalThis.HTMLElement = f.host.constructor;
+  globalThis.location = { hash: "#/detail/" + item.type + "/" + item.id, origin: "https://shell.invalid" };
+  const host = document.body.appendChild(document.createElement("section"));
+  host.id = "detail-host";
+  host.classList.add("active");
+  const addon = { transportUrl: "https://catalog.invalid/manifest.json",
+    manifest: { id: "fixture", name: "Test", resources: ["meta", "stream"], types: [item.type] } };
+  localStorage.setItem("vortx.web.profiles.v1", JSON.stringify([{ id: "one", name: "One", look: {} }]));
+  localStorage.setItem("vortx.web.activeProfile.v1", "one");
+  localStorage.setItem("vortx.web.addons.v1", JSON.stringify([addon.transportUrl]));
+  const { startSessionAuthority } = await import("./vault.ts" + query);
+  startSessionAuthority();
+  const hook = registerHooks({ resolve(name, context, next) {
+    if (name === "../lib/player" && context.parentURL?.endsWith("/views/detail.ts" + query)) {
+      const source = `export const play = async (url,title,opts) => window.manual.push({url,title,opts}),
+        currentPlayToken=()=>1, setSkipSegments=()=>{}, close=()=>{}, isPlayerOpen=()=>false;`;
+      return { url: "data:text/javascript," + encodeURIComponent(source), shortCircuit: true };
+    }
+    return next(name, context);
+  } });
+  const detail = await import("../views/detail.ts" + query);
+  hook.deregister();
+  window.manual = [];
+  t.after(() => { detail.closeDetail(); Object.assign(globalThis, original); });
+  globalThis.fetch = async url => {
+    if (new URL(url).pathname.includes("/meta/")) return Response.json({ meta: item });
+    if (new URL(url).pathname.includes("/stream/")) return Response.json({ streams: await streams });
+    if (new URL(url).hostname === "trailer.vortx.tv") return new Response(null, { status: 302 });
+    throw Error("Unexpected transport");
+  };
+  return { ...f, host, detail, clip: () => host.querySelector(".detail-bg video"),
+    async openDetail() {
+      await detail.openDetail(host, [addon], item.type, item.id);
+      await flush();
+      f.observers.at(-1)?.(true);
+      f.tickFor(500);
+      await flush();
+    } };
+}
+
+for (const type of ["movie", "series"]) {
+  test("Details plays an idle " + type + " preview, then releases it to the manual trailer without progress", async t => {
+    const f = await detailSurface(t, { ...movie, type });
+    await f.openDetail();
+    const clip = f.clip();
+    assert.ok(clip && clip.muted);
+    assert.equal(f.starts.length, 1);
+    clip.currentTime = 5;
+    f.tickFor(5000);
+    assert.ok(f.host.querySelector(".detail-bg").classList.contains("preview-idle"));
+    document.dispatchEvent(new FakeEvent("pointermove"));
+    assert.equal(f.host.querySelector(".detail-bg").classList.contains("preview-idle"), false);
+    const url = clip.src;
+    await f.detail.handleDetailClick(f.host.querySelector('[data-action="play-trailer"]'));
+    assert.ok(clip.paused);
+    assert.equal(f.clip(), null);
+    assert.deepEqual(window.manual, [{ url, title: movie.name + " · Trailer", opts: { trailer: true } }]);
+  });
+}
+
+test("a late source reply updates Details without restarting the trailer and private mode retires its picture", async t => {
+  const pending = deferred();
+  const f = await detailSurface(t, movie, {}, pending.promise);
+  await f.openDetail();
+  const clip = f.clip();
+  assert.ok(clip);
+  clip.currentTime = 12;
+  pending.resolve([{ name: "1080p", url: "https://media.invalid/film.mp4" }]);
+  await flush();
+  assert.ok(f.host.querySelector('[data-action="play-best"]'));
+  assert.equal(f.clip(), clip);
+  assert.equal(clip.currentTime, 12);
+  assert.equal(clip.paused, false);
+  await f.detail.handleDetailClick(f.host.querySelector('[data-action="private-playback"]'));
+  assert.equal(f.clip(), null);
+  assert.ok(clip.paused);
+});
+
+for (const mode of ["Save data", "autoplay off"]) {
+  test(mode + " suppresses only the automatic Details preview", async t => {
+    const f = await detailSurface(t, movie, { trailerAutoplayAllowed: mode !== "autoplay off" });
+    if (mode === "Save data") localStorage.setItem("vortx.network-use.v1", "always");
+    await f.openDetail();
+    assert.equal(f.clip(), null);
+    assert.deepEqual(f.starts, []);
+    await f.detail.handleDetailClick(f.host.querySelector('[data-action="play-trailer"]'));
+    assert.equal(window.manual.length, 1);
+    assert.deepEqual(window.manual[0].opts, { trailer: true });
+  });
 }
 
 test("a clean browser starts muted and permits sound only on the advancing idle picture", async t => {

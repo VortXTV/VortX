@@ -28,6 +28,7 @@ import { rating, relatedTitles, sourceText, type PlayerBrowse } from "../lib/pla
 import { streamSubtitleChoices } from "../lib/streamSubtitles";
 import { fetchMeta, fetchSimilar, type RecommendationPage, type RecommendationRead, fetchStreams, fetchSubtitles, type StreamGroup } from "../lib/addon";
 import { posterCard } from "./board";
+import { previewFeatured } from "./featuredTrailer";
 import {
   applyStreamFilters,
   automaticQualityAllowed,
@@ -273,6 +274,8 @@ interface DetailState {
   ratings: Ratings | null; // MDBList IMDb/RT/TMDB, fetched async when an MDBList key is set
   similar: MetaItem[]; // "More Like This" - keyless Cinemeta genre catalog, fetched async
   trailerUrl: string | null; // resolved backend full-trailer mp4 url (trailer.vortx.tv), null until/if resolved
+  trailerPreview?: { layer: HTMLElement; meta: MetaItem; dispose: () => void };
+  trailerFinished?: boolean;
   // A VortX link's offer on this page: the video it lands on (the film, or an episode) and its time, until Play is
   // first pressed for that video. Null for a plain open, an episode the title does not list, or once used.
   link: { videoId: string; startSeconds: number | null; from: DetailLink } | null;
@@ -333,6 +336,8 @@ export async function openDetail(
   search?: SearchVisit,
   queue?: QueueVisit,
 ): Promise<void> {
+  state?.trailerPreview?.dispose();
+  trailerAbort?.abort();
   state?.comments?.close();
   seasonDialog?.dispose();
   state?.cancelIntro?.();
@@ -953,7 +958,7 @@ async function loadTrailer(meta: MetaItem): Promise<void> {
   // Staleness is title identity only: the trailer is tied to the title, not to a stream fetch, so it must
   // NOT be gated on streamReqToken (a same-title stream refetch - e.g. opening an episode - bumps that and
   // would wrongly drop a valid trailer). Navigating away is covered by the meta.id check plus trailerAbort.
-  if (!state || state !== owner || state.meta?.id !== meta.id) return;
+  if (!state || state !== owner || state.meta?.id !== meta.id || state.metadata.signal.aborted || !state.sourcesCurrent?.()) return;
   if (!url) return; // no backend trailer - keep whatever the iframe fallback offers
   state.trailerUrl = url;
   // An open episode shows neither the trailer nor similar titles. Back renders both.
@@ -1552,6 +1557,7 @@ function withholdStation(host: HTMLElement): void {
 
 /** Tear down the Detail surface (called by the router when leaving the route). */
 export function closeDetail(): void {
+  state?.trailerPreview?.dispose();
   state?.comments?.close();
   state?.cancelIntro?.();
   forgetCastVisit();
@@ -1599,6 +1605,7 @@ function sourcesCurrent(owner: DetailState): boolean {
     hostEl?.querySelector('[data-action="season-chart"]')?.remove();
   }
   if (owner.sourcesCurrent?.()) return true;
+  owner.trailerPreview?.dispose();
   owner.comments?.close();
   if (owner.comments) hostEl?.querySelector('[data-action="trakt-comments"]')?.remove();
   cancelTorrentCheck(owner);
@@ -1930,7 +1937,7 @@ export async function handleDetailClick(target: EventTarget | null): Promise<boo
       closeTrailer();
       if (state.labels && !state.labels.current()) render();
       else refreshChart();
-      if (refresh && state.listingCurrent?.() && (!state.episodeChoice || state.episodeChoice.current())) renderProviderUpdate();
+      if (refresh && (!state.episodeChoice || state.episodeChoice.current())) renderProviderUpdate();
       return true;
     }
     case "toggle-sources":
@@ -2087,8 +2094,31 @@ function renderFocusing(...wishes: ControlData[]): void {
   render();
 }
 
+function bindTrailerPreview(owner: DetailState, host: HTMLElement) {
+  const previous = owner.trailerPreview;
+  const meta = owner.meta;
+  const layer = typeof IntersectionObserver !== "undefined" && owner.presentation && owner.trailerUrl &&
+    !owner.trailerFinished && !owner.onDemand && !owner.mix && !owner.fromQueue && !owner.link && !owner.liveChannel &&
+    !owner.resumeTitleWithheld && !owner.openEpisode && !owner.privatePlayback && !owner.pickerOpen && !owner.sourceListMode &&
+    !owner.episodeChart && host.querySelector<HTMLElement>(".detail-bg");
+  if (previous && previous.layer === layer && previous.meta === meta) return;
+  previous?.dispose();
+  owner.trailerPreview = undefined;
+  if (!meta || !layer) return;
+  const current = () => state === owner && owner.meta === meta && !owner.metadata.signal.aborted &&
+    !owner.privatePlayback && !owner.openEpisode && !!owner.sourcesCurrent?.() && !activeProfile().kids &&
+    !activeProfile().restricted && !isPlayerOpen() && !dismissBadges && !seasonDialog;
+  const dispose = previewFeatured(layer, meta, current, () => { owner.trailerFinished = true; });
+  owner.trailerPreview = { layer, meta, dispose };
+}
+
 function render(focus?: DetailState["renderedFocus"]): void {
   if (!hostEl || state?.resuming || !state?.meta || !sourcesCurrent(state)) return;
+  const trailer = hostEl.querySelector(".trailer-overlay");
+  if (trailer) {
+    trailer.setAttribute("data-provider-refresh", "");
+    return;
+  }
   // Every draw replaces the overlay's buttons, so on the TV the remote's place is carried across it.
   const editing = state.renderedSources ? hostEl.querySelector<HTMLInputElement>(".source-query") : null;
   const caret = editing && editing === document.activeElement ? [editing.selectionStart, editing.selectionEnd] : null;
@@ -2123,6 +2153,7 @@ function render(focus?: DetailState["renderedFocus"]): void {
   state.queueAction = undefined;
   if (isSeries(state.type)) renderSeries(hostEl, state.meta);
   else renderMovie(hostEl, state.meta);
+  bindTrailerPreview(state, hostEl);
   bindTrip(hostEl, state);
   if (state?.queueViewer) hostEl.querySelectorAll<HTMLElement>("[data-queue-action]").forEach(node => node.addEventListener("keydown", blockHeldActivation));
   paintAdvisories(state);
@@ -2132,9 +2163,10 @@ function render(focus?: DetailState["renderedFocus"]): void {
   hostEl.querySelector<HTMLElement>("[data-provider-issues]")?.addEventListener("keydown", blockHeldActivation);
   const surface = hostEl.querySelector<HTMLElement>(".detail");
   if (surface && state.postersCurrent) bindPosterOwner(surface, state.postersCurrent);
-  if (surface && state.prefix && !state.episodeChart) {
+  const body = surface?.querySelector<HTMLElement>(".detail-body");
+  if (body && state.prefix && !state.episodeChart) {
     const owner = state, host = hostEl, open = owner.openEpisode, inventory = state.prefix;
-    bindEpisodeWatch(surface, owner.id, inventory, state.meta.videos ?? [], () =>
+    bindEpisodeWatch(body, owner.id, inventory, state.meta.videos ?? [], () =>
       state === owner && owner.prefix === inventory && owner.openEpisode === open && !!owner.chartCurrent?.() &&
       !owner.privatePlayback && !isPlayerOpen() && !desktop.nativePlaybackOwned() && !host.querySelector(".trailer-overlay") &&
       !activeProfile().kids && !activeProfile().restricted, id => {
@@ -2328,6 +2360,23 @@ function readingSections(owner: DetailState, meta: MetaItem, sources: string, ep
     (open ? "" : creditsRow(meta) + episodes + (owner.castRail?.html ?? "") + related);
 }
 
+// A late rating or provider reply can redraw the controls without detaching
+// the current trailer, restarting the idle delay or losing its playback time.
+function paintTitle(host: HTMLElement, bg: string, body: string) {
+  const preview = state?.trailerPreview;
+  const previous = preview && state?.meta === preview.meta && host.contains(preview.layer) &&
+    !state.castPage.back && !state.episodeChart && host.querySelector<HTMLElement>(".detail-body");
+  if (!previous || !previous.parentNode) {
+    host.innerHTML = detailShell(bg, "", body);
+    return;
+  }
+  const next = document.createElement("div");
+  next.className = "detail-body";
+  next.innerHTML = body;
+  previous.parentNode.insertBefore(next, previous);
+  previous.remove();
+}
+
 function renderMovie(host: HTMLElement, meta: MetaItem): void {
   if (!state) return;
   const guide = canShowOrder(meta) ? filmOrder(meta, state.releaseOrder, completedMovieIds) : null;
@@ -2336,9 +2385,7 @@ function renderMovie(host: HTMLElement, meta: MetaItem): void {
   const bg = art?.background || httpUrl(meta.background) || httpUrl(meta.poster);
   const logo = art?.logo || httpUrl(meta.logo);
   const extra = `${!state.onDemand && hasTrailer(meta) ? trailerButton() : ""}${libraryButton(meta)}${shareButton()}`;
-  host.innerHTML = detailShell(
-    bg,
-    "",
+  paintTitle(host, bg,
     `${titleBlock(meta, logo)}
      ${heroActions(groups, extra)}
      ${streamStatusNote(groups)}${providerIssues()}${preview}
@@ -2476,9 +2523,7 @@ function renderSeries(host: HTMLElement, meta: MetaItem): void {
   const find = choice && (choice.pending || choice.remaining.length)
     ? `<button class="btn-primary" data-action="find-episodes" aria-disabled="${!!choice.pending}">
          <span>Try another add-on</span></button>` : "";
-  host.innerHTML = detailShell(
-    bg,
-    "",
+  paintTitle(host, bg,
     `${titleBlock(meta, logo)}
      ${videos.length ? "" : `<p class="desc t-body" role="status">${choice?.pending ? "Looking for episodes…" : "No episodes listed for this series."}</p>`}
      <div class="hero-actions">${find || seriesPrimaryButton(videos)}${extra}${state.comments?.button() ?? ""}</div>
@@ -2731,6 +2776,7 @@ function setPrivatePlayback(owner: DetailState, enabled: boolean, blocked = fals
   const slot = owner.prefix && hostEl.querySelector<HTMLElement>("[data-episode-watch]");
   const held = owner.privatePlayback?.position;
   owner.privatePlayback = enabled ? owner.privatePlayback ?? {} : undefined;
+  bindTrailerPreview(owner, hostEl);
   if (state?.queueViewer) hostEl.querySelectorAll<HTMLElement>("[data-queue-action]").forEach(node => { node.hidden = enabled; });
   owner.trip?.dispose();
   if (!enabled) bindTrip(hostEl, owner);
@@ -5446,6 +5492,9 @@ async function playStreamRow(node: HTMLElement, reviewed?: ShortlistRow): Promis
 
 async function playTrailer(): Promise<boolean> {
   if (!state?.meta) return true;
+  state.trailerFinished = true;
+  state.trailerPreview?.dispose();
+  state.trailerPreview = undefined;
   // PRIMARY: the backend full trailer (progressive mp4 via trailer.vortx.tv), played in the web player -
   // the same /yt resolver path the native apps use, so web stays consistent. It is NOT HLS, so play() hands
   // it straight to the <video> element (no hls.js). No CW item / subtitles: a trailer must not record
