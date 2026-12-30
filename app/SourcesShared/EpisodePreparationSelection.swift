@@ -158,10 +158,34 @@ struct WatchedRelease: Sendable {
         return token.utf8.dropFirst(prefix.count).allSatisfy { (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0) }
     }
 
+    // A public HTTP address can still be a request to start a peer transfer.
+    // Keep ordinary delivery signatures and resolver paths separate from a
+    // torrent locator paired with an index.
+    private static func requestsPeer(_ url: URL) -> Bool {
+        func isHash(_ value: String) -> Bool { value.utf8.count == 40 && value.allSatisfy(\.isHexDigit) }
+        let path = url.pathComponents
+        if path.count >= 2, isHash(path[path.count - 2]), Int(url.lastPathComponent) != nil { return true }
+        let fields = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        return fields.contains { field in
+            guard let value = field.value else { return false }
+            return value.lowercased().hasPrefix("magnet:") ||
+                (["link", "hash", "infohash", "info_hash", "torrent", "magnet"].contains(field.name.lowercased()) && isHash(value))
+        }
+    }
+
+    private static func permitsEpisodeAsset(_ row: CoreStream) -> Bool {
+        let tags = StreamRanking.perFileTags(row)
+        if tags.range(of: #"(?<![a-z0-9])trailers?(?![a-z0-9])"#, options: .regularExpression) != nil { return false }
+        guard let direct = row.url.flatMap(URL.init(string:)) else { return true }
+        return !requestsPeer(direct) &&
+            tags.range(of: #"(?<![a-z0-9])(?:p2p|peer[ ._-]*to[ ._-]*peer)(?![a-z0-9])"#, options: .regularExpression) == nil
+    }
+
     private func rejection(_ stream: CoreStream, cachedHashes: Set<String>, directOnly: Bool,
                            perFile: Bool = false, checkingMember: Bool = false) -> Rejection? {
         let group = stream.behaviorHints?.bingeGroup
         guard perFile ? Self.perFileGroup(group) : group == release else { return .release }
+        guard Self.permitsEpisodeAsset(stream) else { return .file }
         let signature = StreamRanking.signature(stream)
         if let rank = StreamRanking.knownResolution(signature) {
             guard (rank == 4000 ? 2160 : rank) >= floor else { return .resolution }
@@ -239,7 +263,8 @@ struct WatchedRelease: Sendable {
     }
 
     static func matchesEpisode(_ stream: CoreStream, season: Int?, episode: Int?) -> Bool {
-        guard let numbers = EpisodePlaybackIdentity.provenEpisodeNumbers(season: season, episode: episode) else { return false }
+        guard permitsEpisodeAsset(stream),
+              let numbers = EpisodePlaybackIdentity.provenEpisodeNumbers(season: season, episode: episode) else { return false }
         func matches(_ name: String, corroboratedBy filename: String?, requireMember: Bool = false) -> Bool {
             let expected = DebridEpisode(season: numbers.season, episode: numbers.episode, sourceFilename: filename)
             let file = DebridFile(id: 0, name: name, shortName: "", size: 0, mimetype: nil)
@@ -551,7 +576,7 @@ struct WatchedRelease: Sendable {
     }
 
     fileprivate static func permitsPlaybackQuery(_ url: URL, live: Bool = false) -> Bool {
-        guard EpisodePlaybackIdentity.DeliveryQuery.permitsPlaybackURL(url, now: Date()),
+        guard !requestsPeer(url), EpisodePlaybackIdentity.DeliveryQuery.permitsPlaybackURL(url, now: Date()),
               let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
               !url.pathComponents.contains(where: { [".", ".."].contains($0) }) else { return false }
         // The installed source may change folders, ports, keys or delivery hosts.

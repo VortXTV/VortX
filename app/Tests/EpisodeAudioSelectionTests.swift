@@ -622,7 +622,15 @@ extension EpisodeAudioSelectionTests {
         }
         let normal = row(2)
         let right = row(2, label: ".V2")
+        let digest = String(repeating: "f", count: 40)
+        let trailer = "Example.S01E02.Trailer.2160p.WEB-DL.HEVC-Group.mkv"
         var wrong = [
+            row(2, leaf: trailer, extra: ["behaviorHints": ["filename": trailer, "bingeGroup": "watched", "videoSize": 45_000_000]]),
+            row(2, label: ".English", extra: ["name": "[P2P] 4K"]),
+            row(2, label: ".English", extra: ["name": "Peer-to-peer 4K"]),
+            row(2, leaf: "stream", query: "?link=\(digest)&index=1"),
+            row(2, query: "?infoHash=\(digest)&fileIdx=2"),
+            row(2, path: "gateway/" + digest, leaf: "1"),
             row(2, path: "files/S01", leaf: "E03.mkv"), row(2, path: "files", leaf: "s01ep03.mkv"),
             row(2, path: "files/S01E02", leaf: "E03.mkv"), row(2, path: "files/E03"),
             row(2, extra: ["description": "Example.S01E02\nE03.mkv"]),
