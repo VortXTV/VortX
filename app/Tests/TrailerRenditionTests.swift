@@ -22,20 +22,26 @@ final class Wire: @unchecked Sendable {
         var end: Int? = 200
         /// What a leg's end sends back, for a host that says yes without sending the asked bytes.
         var tail = Tail.asked
+        /// The provider hands out this very address again.
+        var issue: String?
+        /// An address need not say which dub it carries. The listing does.
+        var tagged = true
     }
-    enum Tail: String { case asked, partial, empty, short, page, elsewhere, whole }
+    enum Tail: String { case asked, partial, described, empty, short, page, disguised, elsewhere, whole }
     static let shared = Wire()
     private let lock = NSLock()
     private var answer: (@Sendable (String, Int) -> Answer?) = { _, _ in nil }
     private var asked: [(client: String, at: Date)] = []
     private var ends: [URLRequest] = []
     private var lines: [String] = []
+    /// Addresses are never shared between clips, just like the provider's.
+    private var clip = 0
     /// Runs while a leg's end is being read.
     nonisolated(unsafe) var duringTail: (@Sendable () -> Void)?
 
     /// `answer` gets the client and how often it has been asked. nil refuses the call.
     func script(_ answer: @escaping @Sendable (String, Int) -> Answer?) {
-        lock.withLock { self.answer = answer; asked = []; ends = []; lines = [] }
+        lock.withLock { self.answer = answer; asked = []; ends = []; lines = []; clip += 1 }
     }
     var clients: [String] { lock.withLock { asked.map(\.client) } }
     var times: [Date] { lock.withLock { asked.map(\.at) } }
@@ -49,13 +55,14 @@ final class Wire: @unchecked Sendable {
         if url.path == "/youtubei/v1/player" {
             let agent = request.value(forHTTPHeaderField: "User-Agent") ?? ""
             let client = agent.contains("ios.youtube") ? "IOS" : agent.contains("android.youtube") ? "ANDROID" : "TV"
-            let (answer, turn) = lock.withLock {
+            let (answer, turn, clip) = lock.withLock {
                 asked.append((client, Date()))
-                return (self.answer, asked.filter { $0.client == client }.count)
+                return (self.answer, asked.filter { $0.client == client }.count, self.clip)
             }
             guard let offer = answer(client, turn) else { return (403, Data(), nil, plain) }
-            return (200, Self.body(offer, issue: "\(client)\(turn)"), nil, plain)
+            return (200, Self.body(offer, issue: offer.issue ?? "\(client)\(turn)-\(clip)"), nil, plain)
         }
+        if url.path == "/watch" { return (403, Data(), nil, plain) }
         precondition(url.path == "/videoplayback", "only the player call and a leg's end are ever read")
         lock.withLock { ends.append(request) }
         duringTail?()
@@ -69,9 +76,11 @@ final class Wire: @unchecked Sendable {
             case _ where code != 200: return (code, Data(count: 8), nil, plain)
             case .asked: return (200, asked, nil, plain)
             case .partial: return (206, asked, nil, ["Content-Type": "video/mp4", "Content-Range": "bytes \(range)/\(size)"])
+            case .described: return (200, asked, nil, ["Content-Type": "Application/Octet-Stream ; charset=binary"])
             case .empty: return (200, Data(), nil, plain)
             case .short: return (200, Data(count: 8), nil, plain)
             case .page: return (200, asked, nil, ["Content-Type": "text/html"])
+            case .disguised: return (200, asked, nil, ["Content-Type": "application/octet-stream-error"])
             case .elsewhere: return (206, asked, nil, ["Content-Type": "video/mp4", "Content-Range": "bytes 0-1023/\(size)"])
             case .whole: return (200, Data(count: 4096), nil, plain)
             }
@@ -88,7 +97,7 @@ final class Wire: @unchecked Sendable {
             var fields: [String: Any] = ["itag": itag, "mimeType": mime]
             fields["height"] = height
             if let dub { fields["audioTrack"] = ["id": dub + ".1"] }
-            if offer.urls { fields["url"] = base + "&itag=\(itag)&clen=\(size)" + (dub.map { "&xtags=\($0)" } ?? "") }
+            if offer.urls { fields["url"] = base + "&itag=\(itag)&clen=\(size)" + (dub.map { (offer.tagged ? "&xtags=" : "&voice=") + $0 } ?? "") }
             return fields
         }
         var tracks = [track(137, 35823579, "video/mp4; codecs=\"avc1.64\"", height: offer.height),
@@ -181,6 +190,7 @@ extension YouTubeDirectResolver {
         precondition(alternateRendition(for: URL(string: combined + "2")!) == nil)
         let localized = try select(master, muxed: true, dub: true)
         precondition(localized?.audioURL?.absoluteString == voice + "2" && localized?.alternate == movie.alternate)
+        precondition(localized?.soundTrack == "fr.1" && localized?.isTagged == true && !movie.isTagged)
         let muxOnly = try select(master, muxedOnly: true)
         precondition(muxOnly == nil)
         let original = try select(nil)
@@ -296,17 +306,19 @@ extension YouTubeDirectResolver {
         }
 
         // Saying yes is not enough. Only the exact last bytes of this track prove that it is whole.
-        for tail in [Wire.Tail.empty, .short, .page, .elsewhere, .whole] {
+        for tail in [Wire.Tail.empty, .short, .page, .disguised, .elsewhere, .whole] {
             wire.script { _, _ in .init(tail: tail) }
             let unproven = await started("tail-\(tail)")
             swap = await replacement(for: unproven.videoURL)
             precondition(swap == nil && !isKept("tail-\(tail)", after: 900), "\(tail) was taken as proof")
             precondition(wire.log.last?.hasPrefix("replacement tail=unknown answers=0 found=no") == true)
         }
-        wire.script { _, _ in .init(tail: .partial) }
-        let partial = await started("partial")
-        swap = await replacement(for: partial.videoURL)
-        precondition(swap == nil && isKept("partial", after: 7000), "an exact partial answer is proof")
+        for tail in [Wire.Tail.partial, .described] {
+            wire.script { _, _ in .init(tail: tail) }
+            let exact = await started("tail-\(tail)")
+            swap = await replacement(for: exact.videoURL)
+            precondition(swap == nil && isKept("tail-\(tail)", after: 7000), "an exact answer is proof")
+        }
 
         // The player gives up on the pair while its end is still being read. It is not remembered as good.
         wire.script { _, _ in .init() }
@@ -356,6 +368,18 @@ extension YouTubeDirectResolver {
         precondition(swap?.videoURL.absoluteString.contains("id=IOS3") == true)
         precondition(swap?.audioURL?.absoluteString.contains("xtags=fr") == true)
 
+        // The same when its address does not name the dub. The one that was listed for the viewer counts.
+        wire.script { _, turn in .init(limited: turn == 1, hls: turn == 2, dubs: turn == 2 ? ["de", "es"] : ["de", "fr"], tagged: false) }
+        let unnamed = await started("unnamed", ["fr"])
+        precondition(unnamed.soundTrack == "fr.1" && field("xtags", in: unnamed.audioURL) == nil && unnamed.isTagged)
+        swap = await replacement(for: unnamed.videoURL)
+        precondition(swap?.videoURL.absoluteString.contains("id=IOS3") == true && swap?.soundTrack == "fr.1")
+        precondition(swap?.audioURL?.absoluteString.contains("voice=fr") == true)
+        wire.script { _, _ in .init(hls: true, dubs: ["de", "fr"], tagged: false) }
+        let master = await started("unnamed-master", ["fr"])
+        precondition(master.alternate != nil && master.needsTailCheck && alternateRendition(for: master.videoURL) == nil,
+                     "a master must not quietly change the language")
+
         // A chosen dub is read to its end even when the answer also has a master, and that master comes last.
         wire.script { _, turn in .init(limited: turn == 1, hls: true, dubs: ["de", "fr"]) }
         let chosen = await started("chosen", ["fr"])
@@ -384,6 +408,30 @@ extension YouTubeDirectResolver {
         swap = await replacement(for: failed.videoURL)
         precondition(swap?.videoURL.absoluteString.contains("id=IOS2") == true && wire.tails.count == 2)
         precondition(wire.log.last?.hasPrefix("replacement tail=failed answers=1 found=yes") == true)
+
+        // An address the player gave up on is not played again, wherever it comes back from.
+        wire.script { client, _ in client == "IOS" ? .init(issue: "again") : .init() }
+        let once = await started("reissued")
+        playbackFailed(video: once.videoURL, audio: once.audioURL)
+        cache.set(key("reissued"), once)   // a slower check stores it a moment after it failed
+        let twice = await started("reissued")
+        precondition(once.videoURL.absoluteString.contains("id=again") && twice.videoURL.absoluteString.contains("id=ANDROID1"))
+        precondition(wire.log.contains("resolve client=IOS result=failed-before"))
+        let third = await started("reissued")
+        precondition(third.videoURL == twice.videoURL && wire.clients == ["IOS", "IOS", "ANDROID"])
+        wire.script { _, _ in .init(issue: "again") }
+        let nothing = await resolve(videoID: "reissued-everywhere")
+        precondition(nothing == nil, "every client hands out the address that failed")
+
+        // The second resolver keeps the same promise.
+        UserDefaults.standard.register(defaults: [v2FlagKey: true])
+        wire.script { client, _ in .init(hls: true, issue: client == "ANDROID" ? nil : "stale") }
+        let stale = await started("second-resolver")
+        precondition(stale.isManifest && stale.videoURL.absoluteString.contains("/stale/"))
+        playbackFailed(video: stale.videoURL, audio: nil)
+        let other = await started("second-resolver")
+        precondition(other.videoURL.absoluteString.contains("/ANDROID1-"), "the next client gets its turn")
+        UserDefaults.standard.register(defaults: [v2FlagKey: false])
 
         // Leaving the player ends it.
         wire.script { _, _ in .init(limited: true) }

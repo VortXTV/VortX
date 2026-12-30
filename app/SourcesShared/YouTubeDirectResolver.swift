@@ -52,6 +52,8 @@ enum YouTubeDirectResolver {
         // One self-contained alternative from this exact response. Never reuse a split audio leg.
         let alternate: URL?
         let offer: Offer
+        /// The sound track this answer was picked for, as the provider lists it. Nil for a clip with only one.
+        let soundTrack: String?
         /// Both legs answered a read of their last bytes.
         var isProven = false
 
@@ -63,11 +65,11 @@ enum YouTubeDirectResolver {
             return [videoURL, audioURL].compactMap { $0 }.contains { YouTubeDirectResolver.length(of: $0) ?? .infinity > 60 }
         }
 
-        var isTagged: Bool { YouTubeDirectResolver.field("xtags", in: audioURL) != nil }
+        var isTagged: Bool { audioURL != nil && soundTrack != nil }
 
         init(videoURL: URL, audioURL: URL?, height: Int, isMuxed: Bool,
              requiredUserAgent: String = YouTubeDirectResolver.googlevideoUserAgent,
-             isManifest: Bool = false, alternate: URL? = nil, offer: Offer = Offer()) {
+             isManifest: Bool = false, alternate: URL? = nil, offer: Offer = Offer(), soundTrack: String? = nil) {
             self.videoURL = videoURL
             self.audioURL = audioURL
             self.height = height
@@ -76,6 +78,8 @@ enum YouTubeDirectResolver {
             self.isManifest = isManifest
             self.alternate = alternate
             self.offer = offer
+            // An address does not always name its track, so the listing decides.
+            self.soundTrack = soundTrack ?? YouTubeDirectResolver.field("xtags", in: audioURL)
         }
     }
 
@@ -112,7 +116,7 @@ enum YouTubeDirectResolver {
 
     /// The same clip in one piece from the same answer. Nil when that could change the language.
     static func alternateRendition(for url: URL) -> URL? {
-        uaRegistry.issue(for: url)?.result.isTagged == true ? nil : lastResort(for: url)
+        uaRegistry.issue(for: url)?.issue.result.isTagged == true ? nil : lastResort(for: url)
     }
 
     /// The same clip, perhaps in its first language. For when nothing with the chosen sound is left.
@@ -128,38 +132,42 @@ enum YouTubeDirectResolver {
 
     /// Synchronous for the player and proxy queues. Cache hits renew the bounded entry.
     private final class UARegistry: @unchecked Sendable {
-        typealias Issue = (request: ClipRequest, result: Resolved, failed: Bool)
+        typealias Issue = (request: ClipRequest, result: Resolved)
         private let lock = NSLock()
-        private var entries: [String: (ua: String, stored: Date, alternate: URL?, issue: Issue?)] = [:]
+        private var entries: [String: (ua: String, stored: Date, alternate: URL?, issue: Issue?, failed: Bool)] = [:]
         private let ttl: TimeInterval = 6 * 60 * 60
         private let cap = 128
 
-        /// An address the player gave up on stays failed, and then `store` is not run. Both happen under one
-        /// lock, so a failure reported meanwhile cannot be undone by an older check.
+        /// An address the player gave up on stays failed, and then `store` is not run and the answer must not be
+        /// played again. Both happen under one lock, so a failure reported meanwhile cannot be undone by an
+        /// older check.
         @discardableResult
         func record(_ result: Resolved, for request: ClipRequest? = nil, store: () -> Void = {}) -> Bool {
             lock.lock(); defer { lock.unlock() }
             let now = Date()
-            let failed = entries[result.videoURL.absoluteString]?.issue?.failed ?? false
+            let addresses = [result.audioURL, result.alternate, result.videoURL].compactMap { $0 }
+            let failed = Set(addresses.filter { entries[$0.absoluteString]?.failed == true })
             entries = entries.filter { now.timeIntervalSince($0.value.stored) < ttl }
             if entries.count >= cap { entries.removeAll() }   // tiny map in practice; a hard reset is fine
-            for url in [result.audioURL, result.alternate, result.videoURL].compactMap({ $0 }) {
+            for url in addresses {
                 let isVideo = url == result.videoURL
                 entries[url.absoluteString] = (result.requiredUserAgent, now, isVideo ? result.alternate : nil,
-                                               isVideo ? request.map { ($0, result, failed) } : nil)
+                                               isVideo ? request.map { ($0, result) } : nil, failed.contains(url))
             }
-            if !failed { store() }
-            return !failed
+            guard !failed.contains(result.videoURL) else { return false }
+            store()
+            return true
         }
 
         func markFailed(_ video: URL) {
             lock.lock(); defer { lock.unlock() }
-            entries[video.absoluteString]?.issue?.failed = true
+            entries[video.absoluteString]?.failed = true
         }
 
-        func issue(for video: URL) -> Issue? {
+        func issue(for video: URL) -> (issue: Issue, failed: Bool)? {
             lock.lock(); defer { lock.unlock() }
-            return entries[video.absoluteString]?.issue
+            guard let entry = entries[video.absoluteString], let issue = entry.issue else { return nil }
+            return (issue, entry.failed)
         }
 
         func lookup(_ url: URL) -> (ua: String, alternate: URL?)? {
@@ -199,16 +207,16 @@ enum YouTubeDirectResolver {
                                   languages: prefLangs, cacheKey: cacheKey)
         let started = Date()
         if let hit = cache.get(cacheKey) {
-            uaRegistry.record(hit, for: request)
-            report(hit, cached: true, since: started)
-            NSLog("[yt-direct] id=%@ client=%@ %@ h=%d", videoID, "cache", hit.isMuxed ? "muxed" : "adaptive", hit.height)
-            return hit
+            if uaRegistry.record(hit, for: request) {
+                report(hit, cached: true, since: started)
+                NSLog("[yt-direct] id=%@ client=%@ %@ h=%d", videoID, "cache", hit.isMuxed ? "muxed" : "adaptive", hit.height)
+                return hit
+            }
+            cache.remove(video: hit.videoURL, audio: hit.audioURL)   // it was stored just after the player gave up on it
         }
 
         if v2 {
-            guard let resolved = await resolveV2(videoID: videoID, maxHeight: maxHeight, wantMuxedOnly: wantMuxedOnly,
-                                                 prefLangs: prefLangs, cacheKey: cacheKey) else { return nil }
-            uaRegistry.record(resolved, for: request)
+            guard let resolved = await resolveV2(request) else { return nil }
             report(resolved, cached: false, since: started)
             return resolved
         }
@@ -222,8 +230,10 @@ enum YouTubeDirectResolver {
 
             if let resolved = delivery(from: streaming, maxHeight: maxHeight, wantMuxedOnly: wantMuxedOnly,
                                        preferredLanguages: prefLangs, userAgent: client.ua) {
-                uaRegistry.record(resolved, for: request)
-                cache.set(cacheKey, resolved)
+                guard uaRegistry.record(resolved, for: request, store: { cache.set(cacheKey, resolved) }) else {
+                    DiagnosticsLog.log("trailer", "resolve client=\(client.name) result=failed-before")
+                    continue
+                }
                 report(resolved, cached: false, since: started)
                 NSLog("[yt-direct] id=%@ client=%@ %@ h=%d",
                       videoID, client.name, resolved.isMuxed ? "muxed" : "adaptive", resolved.height)
@@ -267,15 +277,15 @@ enum YouTubeDirectResolver {
     /// dub, a bounded number of times. The result holds both legs of ONE answer, so replace video and audio
     /// together. nil means keep what is playing: it is whole, its end could not be read, or nothing better came.
     static func replacement(for video: URL) async -> Resolved? {
-        guard let (request, current, failed) = uaRegistry.issue(for: video), failed || current.needsTailCheck else { return nil }
+        guard let ((request, current), failed) = uaRegistry.issue(for: video), failed || current.needsTailCheck else { return nil }
         let started = Date()
         var tail = failed ? .failed : await readTail(of: current)
         guard !Task.isCancelled else { return nil }
         if tail == .proven, keep(current, for: request) == nil { tail = .failed }   // it failed while it was read
         // The client that answered. Another one may have refused this clip already.
         let client = v2Clients.first { $0.ua == current.requiredUserAgent } ?? clients[0]
-        // A master cannot be told which dub to play, so a tagged track is only replaced by that same track.
-        let dub = field("xtags", in: current.audioURL)
+        // A master cannot be told which dub to play, so a listed track is only replaced by that same track.
+        let dub = current.soundTrack
         var found: Resolved?
         var answers = 0
         var next = ContinuousClock.now
@@ -287,7 +297,7 @@ enum YouTubeDirectResolver {
             if dub != nil { streaming.hlsManifestUrl = nil }
             guard let fresh = delivery(from: streaming, maxHeight: request.maxHeight, wantMuxedOnly: request.muxedOnly,
                                        preferredLanguages: request.languages, userAgent: client.ua),
-                  fresh.videoURL != video, field("xtags", in: fresh.audioURL) == dub else { continue }
+                  fresh.videoURL != video, fresh.soundTrack == dub else { continue }
             if fresh.needsTailCheck {
                 guard await readTail(of: fresh) == .proven else { continue }
             }
@@ -339,9 +349,10 @@ enum YouTubeDirectResolver {
               let answer = response as? HTTPURLResponse else { return .unknown }
         defer { body.task.cancel() }
         if answer.statusCode == 403 { return .limited }
-        let type = answer.value(forHTTPHeaderField: "Content-Type")?.lowercased() ?? ""
+        let type = answer.value(forHTTPHeaderField: "Content-Type")?.lowercased().split(separator: ";").first?
+            .trimmingCharacters(in: .whitespaces) ?? ""
         let range = answer.value(forHTTPHeaderField: "Content-Range")?.lowercased()
-        guard ["", "video/", "audio/", "application/octet-stream"].contains(where: { $0.isEmpty ? type.isEmpty : type.hasPrefix($0) }),
+        guard type.isEmpty || type.hasPrefix("video/") || type.hasPrefix("audio/") || type == "application/octet-stream",
               range == "bytes \(start)-\(size - 1)/\(size)" && [200, 206].contains(answer.statusCode)
                 || range == nil && answer.statusCode == 200 else { return .unknown }
         var read: Int64 = 0
@@ -640,7 +651,8 @@ enum YouTubeDirectResolver {
         offer.codec = (adaptive + (streaming.formats ?? [])).first { $0.url == selected.videoURL.absoluteString }
             .flatMap(videoCodec) ?? "unknown"
         return Resolved(videoURL: selected.videoURL, audioURL: selected.audioURL, height: selected.height,
-                        isMuxed: selected.isMuxed, requiredUserAgent: userAgent, alternate: master, offer: offer)
+                        isMuxed: selected.isMuxed, requiredUserAgent: userAgent, alternate: master, offer: offer,
+                        soundTrack: selected.soundTrack)
     }
 
     private static func videoCodec(_ format: PlayerResponse.Format) -> String? {
@@ -697,7 +709,8 @@ enum YouTubeDirectResolver {
                   audio.lang ?? "und", audio.display ?? "?",
                   audio.matchedPreferred ? "Y" : "N", audio.isDefault ? "Y" : "N",
                   audioLangs.joined(separator: ","), preferredLanguages.joined(separator: ","), videoLeg.height)
-            return Resolved(videoURL: videoLeg.url, audioURL: audio.url, height: videoLeg.height, isMuxed: false)
+            return Resolved(videoURL: videoLeg.url, audioURL: audio.url, height: videoLeg.height, isMuxed: false,
+                            soundTrack: audio.track)
         }
 
         // Fallback: a muxed default we skipped above for a language override that then had no adaptive video leg.
@@ -760,6 +773,7 @@ enum YouTubeDirectResolver {
     /// The chosen adaptive AUDIO leg plus what it is (for diagnostics + the muxed-override decision).
     private struct AudioChoice {
         let url: URL
+        let track: String?         // the provider's own id for the track, e.g. "en.4"
         let lang: String?          // base ISO code of the picked track, nil for a single-audio video
         let display: String?       // YouTube's human-readable track name
         let matchedPreferred: Bool // the pick matched one of preferredLanguages (a genuine localized hit)
@@ -789,7 +803,7 @@ enum YouTubeDirectResolver {
             let want = code.lowercased()
             let matches = candidates.filter { audioLanguageCode($0.f) == want }
             if let pick = highestBitrate(matches) {
-                return AudioChoice(url: pick.url, lang: audioLanguageCode(pick.f),
+                return AudioChoice(url: pick.url, track: pick.f.audioTrack?.id, lang: audioLanguageCode(pick.f),
                                    display: pick.f.audioTrack?.displayName, matchedPreferred: true,
                                    isDefault: pick.f.audioTrack?.audioIsDefault ?? false)
             }
@@ -798,13 +812,13 @@ enum YouTubeDirectResolver {
         // 2. YouTube's default/original track.
         let defaults = candidates.filter { $0.f.audioTrack?.audioIsDefault == true }
         if let pick = highestBitrate(defaults) {
-            return AudioChoice(url: pick.url, lang: audioLanguageCode(pick.f),
+            return AudioChoice(url: pick.url, track: pick.f.audioTrack?.id, lang: audioLanguageCode(pick.f),
                                display: pick.f.audioTrack?.displayName, matchedPreferred: false, isDefault: true)
         }
 
         // 3. Highest bitrate overall (single-audio video, or a multi-audio video with no default flag).
         guard let pick = highestBitrate(candidates) else { return nil }
-        return AudioChoice(url: pick.url, lang: audioLanguageCode(pick.f),
+        return AudioChoice(url: pick.url, track: pick.f.audioTrack?.id, lang: audioLanguageCode(pick.f),
                            display: pick.f.audioTrack?.displayName, matchedPreferred: false,
                            isDefault: pick.f.audioTrack?.audioIsDefault ?? false)
     }
@@ -822,8 +836,8 @@ enum YouTubeDirectResolver {
     ///      reachable (200/206) host wins; a leg with NO reachable node falls to the HLS master.
     ///   5. Use the same delivery selection for both paths. A supplied HLS master already
     ///      carries its own audio and needs no separate track preparation.
-    private static func resolveV2(videoID: String, maxHeight: Int, wantMuxedOnly: Bool,
-                                  prefLangs: [String], cacheKey: String) async -> Resolved? {
+    private static func resolveV2(_ request: ClipRequest) async -> Resolved? {
+        let videoID = request.videoID, wantMuxedOnly = request.muxedOnly
         var config = await watchConfigStore.config(videoID: videoID, forceRefresh: false)
 
         for pass in 0..<2 {
@@ -848,10 +862,11 @@ enum YouTubeDirectResolver {
                 }
                 guard let streaming else { continue }
 
-                guard let picked = delivery(from: streaming, maxHeight: maxHeight, wantMuxedOnly: wantMuxedOnly,
-                                            preferredLanguages: prefLangs, userAgent: client.ua) else { continue }
+                guard let picked = delivery(from: streaming, maxHeight: request.maxHeight, wantMuxedOnly: wantMuxedOnly,
+                                            preferredLanguages: request.languages, userAgent: client.ua) else { continue }
                 if picked.isManifest {
-                    return await finishV2(picked, cacheKey: cacheKey, videoID: videoID, clientName: client.name)
+                    if let done = finishV2(picked, for: request, clientName: client.name) { return done }
+                    continue
                 }
                 let manifest = picked.alternate
 
@@ -860,13 +875,16 @@ enum YouTubeDirectResolver {
                 if let legs = await probeLegs(video: picked.videoURL, audio: picked.audioURL, userAgent: client.ua) {
                     let resolved = Resolved(videoURL: legs.video, audioURL: legs.audio, height: picked.height,
                                             isMuxed: picked.isMuxed, requiredUserAgent: client.ua, isManifest: false,
-                                            alternate: wantMuxedOnly ? nil : manifest, offer: picked.offer)
-                    return await finishV2(resolved, cacheKey: cacheKey, videoID: videoID, clientName: client.name)
+                                            alternate: wantMuxedOnly ? nil : manifest, offer: picked.offer,
+                                            soundTrack: picked.soundTrack)
+                    if let done = finishV2(resolved, for: request, clientName: client.name) { return done }
+                    continue
                 }
                 if !wantMuxedOnly, let manifest {
                     let resolved = Resolved(videoURL: manifest, audioURL: nil, height: 0, isMuxed: false,
                                             requiredUserAgent: client.ua, isManifest: true, offer: picked.offer)
-                    return await finishV2(resolved, cacheKey: cacheKey, videoID: videoID, clientName: client.name)
+                    if let done = finishV2(resolved, for: request, clientName: client.name) { return done }
+                    continue
                 }
             }
 
@@ -885,13 +903,12 @@ enum YouTubeDirectResolver {
     }
 
     /// Cache + register + log one V2 win. The registry entry is what keeps URL and minting UA in lockstep for
-    /// the player/proxy (including cache hits: the registry TTL outlives the resolve cache TTL).
-    private static func finishV2(_ resolved: Resolved, cacheKey: String, videoID: String,
-                                 clientName: String) async -> Resolved {
-        uaRegistry.record(resolved)
-        cache.set(cacheKey, resolved)
+    /// the player/proxy (including cache hits: the registry TTL outlives the resolve cache TTL). Nil when the
+    /// player gave up on this very address before, so the next rung gets its turn.
+    private static func finishV2(_ resolved: Resolved, for request: ClipRequest, clientName: String) -> Resolved? {
+        guard uaRegistry.record(resolved, for: request, store: { cache.set(request.cacheKey, resolved) }) else { return nil }
         let kind = resolved.isManifest ? "manifest" : (resolved.isMuxed ? "muxed" : "adaptive")
-        NSLog("[yt-direct] id=%@ client=%@ %@ h=%d", videoID, clientName, kind, resolved.height)
+        NSLog("[yt-direct] id=%@ client=%@ %@ h=%d", request.videoID, clientName, kind, resolved.height)
         NSLog("[yt-probe] videoHost=%@ sidecar=%@ requiredUA=%@",
               resolved.videoURL.host ?? "?",
               resolved.audioURL == nil ? "none" : (resolved.audioURL!.host ?? "?"),
