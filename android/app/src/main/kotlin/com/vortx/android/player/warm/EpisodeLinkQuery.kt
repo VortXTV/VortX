@@ -75,8 +75,24 @@ private val numberedFile = Regex("""(?i)(?<![0-9])s(?:eason)?[ ._/\\-]*([0-9]+)[
 private val storageDirectory = Regex("""(?i)(?:^|[/\\])s[0-9]+[/\\]e[0-9]+[a-df][0-9a-f]+(?=[/\\])""")
 internal val namedFileFields = setOf("filename", "file", "path", "name")
 
-internal fun episodeFileClaim(name: String, target: DebridResolver.Episode): Boolean? =
-    DebridFileSelection.episodeClaim(numberedFile.replace(storageDirectory.replace(name, "/"), "S$1E$2"), target)
+// A leading crew, a separate episode ordinal and a resolution tag distinguish these
+// first-season anime members from arbitrary numbers, release years and pack ranges.
+internal val absoluteAnimeFile = Regex(
+    """(?i)^(\[[\p{L}\p{N}][\p{L}\p{N} ._-]{0,47}][ _]+[\p{L}\p{N}][\p{L}\p{N} ._'-]{0,120}?)[ _]+-[ _]+([0-9]{1,4})(?:v[0-9]{1,2})?[ _]+\[(?:2160|1080|720)p](?:[ _]*\[(?:[hx]\.?26[45]|hevc|av1|[a-f0-9]{8})]){0,4}\.(?:mkv|mp4|webm)$""",
+)
+// A spaced dash can introduce a numbered title or a zero-padded absolute number
+// followed by a title. Leave standalone/range continuations for the strict parser.
+private val numberInTitle = Regex(
+    """(?i)(s[0-9]{1,4}e[0-9]{1,4}) +- +(?=(?:[1-9][0-9]? +(?:seconds?|minutes?|hours?|days?|weeks?|months?|years?)(?![a-z0-9])|0[0-9]{2} +- +(?!ep(?:isode)?[ ._-]*[0-9])\p{L}{2}))""",
+)
+
+internal fun episodeFileClaim(name: String, target: DebridResolver.Episode): Boolean? {
+    val normalized = numberedFile.replace(storageDirectory.replace(name, "/"), "S$1E$2")
+    val standard = DebridFileSelection.episodeClaim(numberInTitle.replace(normalized, "$1 "), target)
+    if (standard == false) return false
+    val anime = absoluteAnimeFile.matchEntire(name.substringAfterLast('/').substringAfterLast('\\')) ?: return standard
+    return target.season == 1 && anime.groupValues[2].toInt() == target.episode
+}
 
 internal fun episodeLabelAgrees(name: String, season: Int?, episode: Int?): Boolean =
     episodeFileClaim(name, DebridResolver.Episode(season ?: -1, episode ?: -1)) != false
