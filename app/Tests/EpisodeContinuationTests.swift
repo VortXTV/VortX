@@ -128,6 +128,19 @@ import Foundation
         checkPaths([labelled, labelledCopy], expected: [labelled], name: "matching named and labelled members without sizes")
         let wrapped = row("(2160p.WEB-DL)", release: "watched")
         check(StreamRanking.perFileService(wrapped, addon: addon) == .identified("rd"), "a codec suffix cannot be a service")
+        for marker in ["Half.Loop.FRENCH", "FRENCH.REPACK", "Half.Loop.FRENCH.REPACK", "The.Greek.Wedding.French"] {
+            let foreign = row(marker + ".2160p.WEB-DL", release: "watched")
+            let preferred = row("Half.Loop.ENGLISH.2160p.WEB-DL", release: "watched")
+            for pair in [[foreign, preferred], [preferred, foreign]] {
+                checkPaths(pair, expected: [preferred], name: "the heard language before the height wins \(marker)")
+            }
+            checkPaths([foreign], expected: [foreign], name: "the only watched edition can still play \(marker)")
+            var limited = StubPrefs()
+            limited.preferredAudioOnly = true
+            SourcePreferences.$stub.withValue(limited) {
+                checkPaths([foreign], expected: [], name: "My audio rejects a foreign tag before the height \(marker)")
+            }
+        }
         for marker in ["MULTi.VFF", "MULTi.VFI", "MULTi.TRUEFRENCH", "DUAL.VFF.ENG", "ENG.FRE", "MULTi.SUBS"] {
             let mix = row("2160p.WEB-DL." + marker, release: "watched")
             checkPaths([mix], expected: [mix], name: "a multilingual member is eligible for the selected track")
@@ -272,6 +285,19 @@ import Foundation
                         }
                         check(selected(receipt([banner], from: watched)) == [banner],
                               "a conflicting banner still allows a last matching file")
+                    }
+                }
+                for label in ["Half.Loop.FRENCH", "FRENCH.REPACK", "Half.Loop.French.REPACK"] {
+                    let other = row(label + "." + tags, release: release, team: "Another")
+                    let english = row("Half.Loop.ENGLISH." + tags, release: release, team: "Other")
+                    check(selected(receipt([other], from: watched)).isEmpty,
+                          "a foreign tag before the height cannot authorize an unrelated team \(label)")
+                    for pair in [[other, english], [english, other]] {
+                        let ticket = receipt(pair, from: watched)
+                        check(selected(ticket, preparing: true).isEmpty && selected(ticket) == [english] &&
+                              ticket.admitsMemberForPlayback(english, url: english.playableURL!, base: base, meta: meta,
+                                  choice: chosen, resolved: false, prepared: false),
+                              "a live English sibling beats another team's foreign copy in either order \(label)")
                     }
                 }
                 let both = receipt([sibling, ours], from: watched)
@@ -852,6 +878,23 @@ extension EpisodeContinuationTests {
         initialWatch(beginning + "English.Turkish.H.264-FLUX.mkv", preferred: ["tr"], allowed: true)
         initialWatch(beginning + "Hungarian.H.264.Subs.English-FLUX.mkv", preferred: ["en"], allowed: false, displayed: true)
         initialWatch(beginning + "H.264.Subs.Hungarian-FLUX.mkv", preferred: ["en"], allowed: true, displayed: true)
+        for marker in ["Half.Loop.FRENCH", "FRENCH.REPACK", "Half.Loop.FRENCH.REPACK", "The.Greek.Wedding.French"] {
+            let file = "Example.S01E02." + marker + ".1080p.WEB-DL.H.264-FLUX.mkv"
+            initialWatch(file, preferred: ["en"], allowed: false)
+            initialWatch(file, preferred: ["fr"], allowed: true)
+            check(StreamRanking.episodeAudioPriority(row(file), desired: "en") == -1 &&
+                  StreamRanking.episodeAudioPriority(row(file), desired: "fr") == 1,
+                  "the last language token adjoining the height describes audio \(marker)")
+        }
+        for marker in ["Half.Loop.Subs.French", "Half.Loop.French.Subs", "Half.Loop.French.Commentary",
+                       "The.French.Harbour", "Half.Loop.MULTi.French", "Half.Loop.English.French", "Half.Loop.French.DUAL"] {
+            let file = "Example.S01E02." + marker + tags
+            initialWatch(file, preferred: ["en"], allowed: true)
+            check(StreamRanking.episodeAudioPriority(row(file), desired: "en") == 0 &&
+                  StreamRanking.permitsPerFileAudio(row(file), language: "en", advertised: false,
+                      confirmingSelection: true, watchedMember: true),
+                  "a title, mix or caption before the height cannot declare a single foreign track \(marker)")
+        }
         func continues(_ previous: String, _ next: String, title: String, text: String = "", leaf: String? = nil) -> Bool {
             StreamRanking.witnessedSeries(row(next + tags, text: text, leaf: leaf), watching: row(previous + tags), title: title)
         }
