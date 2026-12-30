@@ -594,6 +594,15 @@ enum AppleCWSelectionTests {
             previousEntry.sourceRow = nil
             check(carryOn([running("03"), running("02")], numbered) == running("02") && carryOn([running("03")], numbered) == nil,
                   "without the watched file's name the first season still goes by its number")
+            // The row that shows the name of the series comes before one under another heading.
+            watchedFile("Example.S01E01.2160p.WEB-DL.HEVC-TeamOne.mkv", size: 4_000_000_000)
+            func headed(_ line: String, _ path: String) -> CoreStream {
+                let name = "Example.S01E02.2160p.WEB-DL.HEVC-TeamOne.mkv"
+                return file(name, path: path, about: "\(line)\n\(name)")
+            }
+            let abroad = headed("Example UK S01E02", "abroad"), home = headed("Example S01E02", "home")
+            check(carryOn([abroad, home], floor: 2160, oneName) == home && carryOn([home, abroad], floor: 2160, oneName) == home,
+                  "the show's own row comes before one that names another country")
             // An upscaled picture and another year are not the watched release.
             watchedFile("Example.S01E01.2160p.WEB-DL.HEVC-TeamOne.mkv", size: 4_000_000_000)
             let real = file("Example.S01E02.2160p.WEB-DL.HEVC-TeamTwo.mkv", path: "real")

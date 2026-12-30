@@ -695,11 +695,11 @@ struct CWInstalledSource: Sendable {
             }
             // One release name can stand for every team, so the watched team goes first: under that name, then under
             // another one in the same picture.
-            let team = offered.filter { row in
-                continuing.isWatchedTeam(row, after: saved?.sourceRow?.filename)
-                    && (eligible(row, remembered: true) || spelled(row))
-            }
-            let own = watchedRow.map { StreamRanking.sameSeriesSpelling(team, watching: $0) } ?? team
+            let team = offered.filter { continuing.isWatchedTeam($0, after: saved?.sourceRow?.filename) }
+            // A row that shows the name of the series is safer than one that only repeats the last file's spelling.
+            let checked = team.filter { eligible($0, remembered: true) }
+            let known = checked.isEmpty ? team.filter(spelled) : checked
+            let own = watchedRow.map { StreamRanking.sameSeriesSpelling(known, watching: $0) } ?? known
             let named = own.filter { $0.behaviorHints?.bingeGroup == continuing.release }
             // Another team's file of the same source and picture follows, in the heard language first. The last choice is
             // the watched release in another language. That is better than no next episode.
