@@ -1,5 +1,6 @@
 import Foundation
 import CoreFoundation
+import CryptoKit
 
 private enum CredentialScopeRegistry {
     struct Capture: Equatable { let namespace: String }
@@ -61,6 +62,7 @@ private enum DiagnosticsLog { static func log(_ category: String, _ message: Str
     func rememberNativeBackup(capture: CredentialScopeRegistry.Capture) -> Bool { true }
     func persistLastSyncedVersion() {}
     func stampSyncSuccess() {}
+    func withRemoteApplySuppressed(_ body: () -> Void) { preconditionFailure("unexpected 401 in provider fixture") }
     static func markSawDocV2(_ accountID: String) { preconditionFailure("v2 disabled") }
     static func documentVersion(_ raw: Any?) -> Int? { raw as? Int }
     func request(_ method: String, _ path: String, body: [String: Any], auth: Bool,

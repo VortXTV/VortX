@@ -48,6 +48,53 @@ class EpisodeEndWiringTest {
         assertTrue(guard.contains("!controlsLocked && !pip.isInPip"))
     }
 
+    @Test fun onlyAProvenLateCreditSpanCanReachTheExistingHandoffWithoutProgress() {
+        val screen = source("player/PlayerScreen")
+        val body = screen.substringAfter("fun BindProgressEffects()").substringBefore("// Periodic progress writeback")
+        assertTrue(body.contains("remember(playbackSessionKey, engine)"))
+        assertTrue(body.contains("skipTimeline.canHandoffLateCredits("))
+        assertTrue(body.contains("recoveryNext() != null"))
+        assertTrue(body.contains("if (!lateCredits) progressTimeline.finish(s.positionMs, s.durationMs)"))
+        assertTrue(body.contains("episodeEnd?.capture(s, engine"))
+        assertTrue(body.contains("currentOnEnded()"))
+    }
+
+    @Test fun aLateFailureRetriesBeforeOfferingAnExplicitChoiceWithoutFinishing() {
+        val screen = source("player/PlayerScreen")
+        val recovery = screen.substringAfter("fun recoveryNext(").substringBefore("var sourceFailureDispatched")
+        assertTrue(recovery.contains("canOfferRecoveryNext("))
+        assertTrue(recovery.contains("episodeEnd?.next()"))
+        assertTrue(recovery.contains("!sourceSwitchCoordinator.ownsOuterSession(outerPlaybackSessionId)"))
+        assertTrue(recovery.contains("engineHolder.get() !== engine"))
+        val ladder = screen.substringAfter("var sourceFailureDispatched").substringBefore("dispatch(admission.position.positionMs)")
+        assertTrue(ladder.indexOf("episodeStopAction(") in 0 until ladder.indexOf("currentOnSourceFailed"))
+        assertTrue(ladder.contains("failed(positionMs, renewable, nearEnd)"))
+        for (path in listOf("ui/VortXApp", "ui/tv/TvApp")) {
+            val host = source(path)
+            assertTrue(path, host.contains("episodeRecoveryPending = retryingSource && recoveringNearEnd"))
+            assertTrue(path, host.contains("recoveringNearEnd = nearEnd"))
+            assertTrue(path, host.contains("else if (recoveringNearEnd)"))
+        }
+        val rejected = screen.substringAfter("engine.disarmNextEpisodePrefetch(\"junk\")").substringBefore("progressTimeline.finish(")
+        assertTrue(rejected.contains("EpisodeStopAction.RETIRE"))
+        assertTrue(rejected.contains("return@LaunchedEffect"))
+        val action = screen.substringAfter("onRecoveryNext = ").substringBefore("onRetryEpisode = ")
+        assertTrue(action.contains("sameEndDestination(recoveryNext())"))
+        assertTrue(action.contains("playManualNext(next)"))
+        val overlay = source("player/PlayerChrome").substringAfter("private fun PlayerErrorOverlay(")
+        assertTrue(overlay.contains("R.string.player_episode_switching"))
+        assertTrue(overlay.contains("CircularProgressIndicator("))
+        assertTrue(overlay.contains("R.string.episode_end_play"))
+        assertTrue(overlay.contains("onRecoveryNext(false)"))
+        assertTrue(overlay.contains("onRecoveryNext(true)"))
+        assertTrue(action.contains("currentOnEpisodeSources(next.id)"))
+        assertTrue(screen.contains("onFailedEpisodeSources = currentOnEpisodeSources"))
+        val menu = source("player/PlayerChrome").substringAfter("failedEpisode?.let { failed ->")
+            .substringBefore("if (episodeChoices.size > 1)")
+        assertTrue(menu.contains("R.string.episode_end_choose_source"))
+        assertTrue(menu.contains("onFailedEpisodeSources(failed.id)"))
+    }
+
     @Test fun displayOnlyUsesTheRedactedModelAndDoesNotFetchAnything() {
         val ui = source("player/EpisodeEndCard")
         assertFalse(ui.contains("episode.title") || ui.contains("episode.thumbnail") || ui.contains("episode.overview"))

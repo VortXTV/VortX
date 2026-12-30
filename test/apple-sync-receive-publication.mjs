@@ -72,7 +72,9 @@ if (process.argv[2] === '--extract') {
     '    private func settleReceivedProviders(', '    private func fileRestoreStatusOwnerIsCurrent(',
     '    private func openSyncDocument(', '    nonisolated private static func decodeDecryptedSyncDocument(', '    private static func documentVersion(',
     '    private func pullDocVersionedResult(', '    private func pullDocVersionedRetrying(',
-    '    private func pushSyncDocAt(', '    private func commitNativePulledDocument(', '    private func applyNativeGlobals(',
+    '    private struct RenewalClaims {', '    private static func decodeCanonicalBase64URL(',
+    '    private static func exactSafeUnsignedInteger(', '    private static func sessionNowMilliseconds()',
+    '    private struct UploadRejection {', '    private func pushSyncDocAt(', '    private func commitNativePulledDocument(', '    private func applyNativeGlobals(',
     '    static func ownedAddons(', '    func syncDown(', '    private func handle(', '    private func startPoll()'];
   let combined = await readFile('app/Tests/AppleSyncReceivePublicationPeer.swift', 'utf8');
   // Keep fileprivate mirror publishers and their exact production namespace in Combined.swift.
@@ -108,8 +110,13 @@ if (process.argv[2] === '--extract') {
     private func authorizedWebsiteAccountAdoption(_ document: [String: Any], plaintext: Data, revision: Int,
         capture: CredentialScopeRegistry.Capture, requiringCheckpoint: Bool) throws -> NativeWebsiteAccountAdoption? { nil }
     private func prepareNativeLegacyMaterial(_ document: [String: Any], capture: CredentialScopeRegistry.Capture,
-        websiteAdoption: NativeWebsiteAccountAdoption?) async throws -> NativeLegacyPreparation {
-        precondition(websiteAdoption == nil)
+        sourcePlaintext: Data, cloudAuthority: ReceivedProviderCloudAuthority,
+        carriers: VortxNativeOwnerHistoryIngress.Carriers?) async throws -> NativeLegacyPreparation {
+        try cloudAuthority.withActive {}
+        guard let carriers else { throw VortxNativeError.invalidSnapshot }
+        let strict = try Self.decodeDecryptedSyncDocument(sourcePlaintext)
+        precondition((carriers.native != nil) == (strict["nativeSync"] != nil))
+        precondition((carriers.host != nil) == (strict["nativeHostPreferences"] != nil))
         return try await prepareNativeLegacyMaterial(document, capture: capture)
     }`);
   }
@@ -192,6 +199,12 @@ if (process.argv[2] === '--extract') {
     receipts.push({path:core.path, marker, sourceSHA256:sha256(core.text), sliceSHA256:sha256(selected)});
     return selected;
   }
+  // The real loadLibrary debouncer belongs to the fixture bridge as stored state.
+  const bridgeDeclaration = 'final class CoreBridge: @unchecked Sendable {';
+  assert.equal(combined.split(bridgeDeclaration).length, 2);
+  combined = combined.replace(bridgeDeclaration, bridgeDeclaration + '\n'
+    + currentMember('private struct LibraryLoadIdentity:') + '\n'
+    + slice(core, '    @MainActor private var libraryLoadInFlight:', '\n'));
   const coreMembers = ['func hasCertifiedNativeSession(', 'func captureNativePlaybackTarget(',
     'func nativePlaybackTargetIsCurrent(', 'private func currentNativePlaybackBinding(',
     'private func nativePlaybackBinding(', 'func mergeNativeAccountDocument(', 'func mergeNativeAccountDocumentReceipt(',
@@ -578,6 +591,20 @@ try {
     const newer = await receiveConditional();
     check(wire.at(-1).validator === '"1"' && wire.at(-1).status === 200 && newer.version === 2
       && newer.selection[0].offset === 678000 && newer.outcome === 'completed', 'newer 200 still decrypts, commits and publishes exact peer progress');
+    const edited = await conditional.send('dirty-appearance');
+    assert(edited.dirty && edited.width === 'comfort');
+    await conditional.send('pause-uploads');
+    await peer('conditional-a-v3', 'upload-sequence', { stage: 3, version: 3 }, 'conditional-a');
+    const changedDuringPause = await receiveConditional();
+    check(changedDuringPause.outcome === 'completed' && changedDuringPause.version === 3
+      && changedDuringPause.pendingPush && changedDuringPause.pendingWidthEdit && changedDuringPause.visiblePosterWidth === 'comfort'
+      && changedDuringPause.visibleHomeLayout === 'rails' && changedDuringPause.selection[0].offset === 345000,
+      'paused uploads allow peer progress and other settings through while retaining the queued local edit');
+    const sameDuringPause = await receiveConditional();
+    check(sameDuringPause.outcome === 'completed' && wire.at(-1).status === 304 && wire.at(-1).validator === '"3"'
+      && sameDuringPause.stamped === changedDuringPause.stamped && sameDuringPause.historyReceipts === changedDuringPause.historyReceipts
+      && sameDuringPause.pendingPush && sameDuringPause.pendingWidthEdit && sameDuringPause.visiblePosterWidth === 'comfort',
+      'a paused upload does not invalidate a complete receive or acknowledge an unsent edit');
     await conditional.close();
   } catch (error) { conditional.abort(); throw error; }
   const baselineChecks = baseline.checks;

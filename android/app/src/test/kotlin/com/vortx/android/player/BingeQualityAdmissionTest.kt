@@ -65,6 +65,14 @@ class BingeQualityAdmissionTest {
             assertTrue(admission.initialMute(muted))
             assertFalse(reveal(engine, frame, false))
             assertEquals(listOf(muted), restored)
+            val explicit = PlayerMountAdmission(video.copy(userForcedSource = true, mountIdentity = Any()), false,
+                androidx.compose.runtime.mutableStateOf(null))
+            assertEquals(muted, explicit.initialMute(muted))
+            assertFalse(explicit.verifyingDecoder)
+            val next = PlayerMountAdmission(video.copy(mountIdentity = Any()), false,
+                androidx.compose.runtime.mutableStateOf(null))
+            assertTrue(next.initialMute(muted))
+            assertTrue(next.verifyingDecoder)
             val ordinary = PlayerMountAdmission(video.copy(inheritedAudioIntent = null), false,
                 androidx.compose.runtime.mutableStateOf(null))
             assertEquals(muted, ordinary.initialMute(muted))
@@ -72,9 +80,49 @@ class BingeQualityAdmissionTest {
         }
     }
 
+    @Test fun missingTrackLanguageCanNeverLeaveAVerifiedNextEpisodeCovered() {
+        for (language in listOf("en", "fr", null)) for (engineFrame in listOf(
+            PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME, PlaybackStartupEvidence.MPV_CONFIGURED_SETTLED_CLOCK)) {
+            val intent = PlaybackAudioIntent(language, PlaybackAudioIntent.Role.MAIN, requireDecodedMain = true)
+            val clip = Playable("https://video.invalid/next", "Next", watchPartyVideoId = "two", mountIdentity = Any(),
+                inheritedAudioIntent = intent, bingeMeasuredHeight = 2160)
+            val engine = Any()
+            val unknown = PlayerTrack(9, "Main", "und", selected = true, fileAudio = true, channels = 2)
+            val tracks = listOf(unknown)
+            val frame = PlayerState(startupEvidence = engineFrame, audioTracks = tracks,
+                metadata = PlaybackMetadata(audioSelected = true, audioTrackId = 9, audioLanguage = null,
+                    audioCodec = "audio/aac", audioChannels = 2))
+            val admission = PlayerMountAdmission(clip, false, androidx.compose.runtime.mutableStateOf(null))
+            assertTrue(admission.initialMute(false))
+            admission.pendingPicture = false
+            admission.audio = inheritedAudioDecision(intent, tracks).verdict
+            assertEquals(MountedAudioVerdict.ACCEPTED, admission.audio)
+            admission.checkedAudio(engine, tracks)
+            assertFalse(admission.decoded(frame.copy(seekPending = true)))
+            assertFalse(admission.decoded(frame.copy(audioTracks = listOf(unknown.copy(title = "Commentary")))))
+            assertTrue(admission.decoded(frame.copy(metadata = PlaybackMetadata())))
+            assertTrue(admission.decoded(frame.copy(metadata = PlaybackMetadata(width = 3840, height = 2160))))
+            assertTrue(admission.decoded(frame.copy(metadata = frame.metadata.copy(audioCodec = null))))
+            assertFalse(admission.decoded(frame.copy(metadata = frame.metadata.copy(audioTrackId = 10))))
+            if (language != null) {
+                val preferred = unknown.copy(id = 10, lang = language, selected = false)
+                val mixed = inheritedAudioDecision(intent, listOf(unknown, preferred))
+                assertEquals(listOf(preferred), mixed.matches)
+                assertEquals(MountedAudioVerdict.ACCEPTED, mixed.verdict)
+            }
+            if (language == "en") {
+                assertFalse(admission.decoded(frame.copy(metadata = frame.metadata.copy(audioLanguage = "fr"))))
+                assertEquals(MountedAudioVerdict.WRONG, inheritedAudioDecision(intent, listOf(unknown.copy(lang = "fr"))).verdict)
+            }
+            assertTrue(admission.decoded(frame))
+            assertTrue(admission.reveal(engine, frame, false, false) { assertFalse(it) })
+            assertFalse(admission.pending.value)
+        }
+    }
+
     @Test fun onlyACompleteOrRefreshedStableGroupArmsTheDecoderCoverOnBothRoutes() {
         val vm = source("ui/viewmodel/DetailViewModel.kt")
-        assertTrue(vm.contains("requireDecodedMain = recovered != null && selection.proof.stableDirectGroup"))
+        assertTrue(vm.contains("requireDecodedMain = recovered != null && selection.proof.verifiedEpisodeGroup"))
         assertTrue(vm.contains("requireDecodedMain = prepared.completePublication != null && selection.proof.stableDirectGroup"))
         val screen = source("player/PlayerScreen.kt")
         assertTrue(screen.contains("target.setMuted(admission.initialMute(playerMuted))"))
@@ -419,7 +467,28 @@ class BingeQualityAdmissionTest {
         assertTrue(discovery.contains("groups = selection?.eligible(groups) ?: groups"))
         assertTrue(discovery.lines().joinToString("\n") { it.trim() }
             .contains("keepInstantSource = instantOnly,\nautomaticBinge = true,"))
-        assertTrue(next.contains("BingeCandidates.firstPlayable(BingeCandidates.ordered(ranked.first(), ranked), instantOnly)"))
+        assertTrue(next.contains("BingeCandidates.firstPlayable(BingeCandidates.ordered(ranked.first(), ranked), instantOnly, ::resolveCandidate)"))
+        assertTrue(next.contains("BingeCandidates.firstVerified(ranked"))
+        assertTrue(next.contains("freshCandidates().none { it === candidate }"))
+        assertTrue(next.contains("val open = EpisodePlaybackAccess(peerPlay = playAdmission?.let"))
+        assertTrue(next.contains("debridKeys.torrentServices(actionOwner)?.second?.isEmpty() == true"))
+        assertTrue(next.contains("evidence.request === request && evidence.eventRevision == DebridKeys.credentialRevision.value"))
+        assertTrue(next.contains("evidence.torrentServices[hash] == service && row.permitsDebrid(service)"))
+        assertTrue(next.contains("held = it.playable.providerRenewal != null"))
+        assertTrue(next.contains("verified.isEmpty() && selection.proof.stablePeerGroup"))
+        assertTrue(next.contains("awaitEpisodeCache(cacheCheckJob, minOf(remaining(), AUTO_NEXT_ASSEMBLY_DEADLINE_MS)"))
+        assertTrue(next.contains("verified = freshCandidates()"))
+        assertTrue(vm.contains("if (verified.take(preparedRows.size) == preparedRows) verified.take(BingeCandidates.LIMIT)"))
+        assertTrue(vm.contains("mounted(prepared.source, incoming, deliveries)"))
+        assertTrue(next.contains("receipt.owner == actionOwner && receipt.profile == request.profileId"))
+        assertTrue(next.contains("receipt.revision == debridKeys.currentCredentialRevision()"))
+        assertTrue(next.contains("val grant = if (selection.proof.requiresHeldTorrent) null else open.peerGrant(candidate)"))
+        assertTrue(vm.contains("allowDebridResolution = proof.stablePeerGroup && open?.held?.invoke(it) == true"))
+        assertTrue(next.contains("withBingeTransport(instantOnly || grant == null)"))
+        assertTrue(next.contains("resolvePlaybackChoice(grant) { resolveForOwner(candidate, target, actionOwner) }"))
+        assertTrue(next.contains("selection.proof.matchesResolvedEpisode(resolved, source, target, detail, selection.mount.owner, open)"))
+        assertTrue(vm.substringAfter("private fun preparationChoice(").substringBefore("internal fun canPrepareNextEpisode(")
+            .contains("takeUnless { it.proof.stablePeerGroup }"))
         // Preload.
         val warm = vm.substringAfter("suspend fun warmNextEpisode(").substringBefore("fun playNextEpisode(")
         assertTrue(warm.contains("keepInstantSource = instantOnly, automaticBinge = true)"))
@@ -427,15 +496,16 @@ class BingeQualityAdmissionTest {
         assertTrue(admit.contains("selection.current() && selection.proof.permits(resolved) && (!instantOnly || !resolved.isTorrent)"))
         val complete = warm.substringAfter("completeChoice =").substringBefore("admitResolved =")
         assertTrue(complete.contains("resolved.matchesDirectEpisode(row, target, detail, selection.mount.owner)"))
-        assertTrue(complete.contains("best(selection.completeGroups(groups, displayContext, detail, target))"))
+        assertTrue(complete.contains("selection.completeCandidates(groups, displayContext, detail, target)"))
         assertTrue(warm.contains("best(selection.preparedGroups(groups, displayContext))"))
         val groups = vm.substringAfter("fun preparedGroups(").substringBefore("fun readyForAdvance(")
         assertTrue(groups.contains("val shown = SourceListModel.displayGroups(raw, ctx)"))
         assertTrue(groups.contains("eligible(SourceListModel.displayGroups(raw, ctx))"))
         assertTrue(groups.contains("if (eligible(shown).isNotEmpty()) return emptyList()"))
         assertTrue(groups.contains("if (publication == null) return !proof.observedOnly && accepts(prepared.source, raw)"))
-        assertTrue(groups.contains("observedEnglish?.invoke(mount.playable) != true"))
-        assertTrue(groups.contains("completeGroups(raw, ctx, detail, next).singleOrNull()?.streams?.singleOrNull() == prepared.source"))
+        assertTrue(groups.contains("val heard = observedEnglish?.invoke(mount.playable) == true"))
+        assertTrue(groups.contains("if (!proof.stableDirectGroup && !heard) return emptyList()"))
+        assertTrue(groups.contains("prepared.source in completeCandidates(raw, ctx, detail, next)"))
         assertTrue(warm.contains(".filter(SourceWarmer::canStageLocally)"))
         assertTrue(next.contains("groups = selection?.eligible(groups) ?: groups,"))
         assertTrue(next.contains("selection?.accepts(candidate) == false"))
@@ -474,7 +544,11 @@ class BingeQualityAdmissionTest {
         // A retry inherits the gate only from a playback that was itself a binge continuation.
         val retries = vm.substringAfter("fun retrySameSource(").substringBefore("fun playerSourceOptions(")
         assertFalse(retries.contains("bingeQualityFloor = bingePreference()?.resolution"))
-        assertEquals(2, Regex("""bingeQualityFloor = continuationFloor\(\)""").findAll(retries).count())
+        assertEquals(2, Regex("""bingeQualityFloor = selection.retryFloor\(\)""").findAll(retries).count())
+        assertTrue(vm.contains("if (deliveries != null) qualityFloor(continuationFloor()) else continuationFloor()"))
+        assertTrue(vm.contains("failedRows.record(selection.target, chosen"))
+        assertTrue(vm.contains("mount.deliveries?.hasAlternates == true && sourcePresentation?.progressOwner == null"))
+        assertTrue(retries.contains("if (selection.deliveries?.hasAlternates == true) return false"))
         val floor = vm.substringAfter("private fun continuationFloor(").substringBefore("\n    }\n")
         assertTrue(floor.contains("it.continuation"))
         val play = vm.substringAfter("private fun play(\n        source: StreamSource,").substringBefore("suspend fun resolveSourceSwitch(")

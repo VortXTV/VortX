@@ -196,8 +196,10 @@ func iOSResolveEpisodeStream(videoId: String, in videos: [CoreVideo], seriesId: 
             refind: refind, isCurrent: admitted), admitted() else { return nil }
         let groups = preserveChosenRelease
             ? sourceOwner.automaticGroups(settledGroups, choice: choice, season: v.season, episode: v.episode,
-                                          cachedHashes: providers?.hashes ?? [], directOnly: false, cold: EpisodeSourceCollection.receipt,
-                                          checkingAudioFor: seriesName, allowing: allowEpisode)
+                                          cachedHashes: EpisodeCacheWitness.eligibleHashes(
+                                              in: providers, service: EpisodeSourceCollection.receipt?.directNext?.currentCachedService),
+                                          directOnly: false, cold: EpisodeSourceCollection.receipt,
+                                          checkingAudioFor: seriesName, recordingPeerCache: true, allowing: allowEpisode)
             : settledGroups
         return (groups, rank(groups))
     }
@@ -224,7 +226,9 @@ func iOSResolveEpisodeStream(videoId: String, in videos: [CoreVideo], seriesId: 
     guard let (groups, candidates) = await resolutionBudget.collectRanked(
         firstDeadline: firstDeadline,
         refindEnabled: { RemoteConfig.snapshot.isFeatureOn("refindSources", default: RemoteConfigDefaults.featureRefindSources) },
-        isCurrent: admitted, ifExhausted: {
+        isCurrent: admitted, verifiedMemberRetry: EpisodeSourceCollection.receipt?.directNext?.rejected.isEmpty == false,
+        verifiedSelection: EpisodeSourceCollection.receipt?.directNext?.selectedByViewer == true,
+        ifExhausted: {
             guard preserveChosenRelease else { return nil }
             return EpisodeSourceCollection.receipt?.recoverDirectNext(v, choice: choice, rank: rank)
         }, collect: rankedSources
@@ -240,6 +244,8 @@ func iOSResolveEpisodeStream(videoId: String, in videos: [CoreVideo], seriesId: 
     guard let selected = await iOSResolveRankedEpisodeCandidate(
         candidates, episode: episodeHint, providers: providers,
         requireInstant: preserveChosenRelease && choice.keepsInstantSource,
+        continuePeer: preserveChosenRelease && choice.watchedClass == .peerToPeer,
+        watchedCacheService: preserveChosenRelease ? EpisodeSourceCollection.receipt?.directNext?.currentCachedService : nil,
         deadline: resolutionBudget.candidateDeadline,
         stillCurrent: admitted
     ) else { return nil }
@@ -273,11 +279,12 @@ func iOSResolveEpisodeStream(videoId: String, in videos: [CoreVideo], seriesId: 
 /// This does not reuse the outgoing episode's URL or alter its saved manual source preference.
 @MainActor func iOSResolveRankedEpisodeCandidate(
     _ candidates: [CoreStream], episode: DebridEpisode?, providers: DebridProviderSnapshot? = nil,
-    requireInstant: Bool = false, waitForLocalUsenetNode: Bool = false,
+    requireInstant: Bool = false, continuePeer: Bool = false, watchedCacheService: DebridService? = nil,
+    waitForLocalUsenetNode: Bool = false,
     allowsRawTorrentFallback: (URL) -> Bool = { _ in true },
     deadline: TimeInterval? = nil, stillCurrent: () -> Bool = { true }
 ) async -> (stream: CoreStream, url: URL, ref: DebridPlaybackRef?, index: Int)? {
-    let permitsNewJob = EpisodeResolutionBudget.current?.origin == .manual
+    let permitsNewJob = !continuePeer && EpisodeResolutionBudget.current?.origin == .manual
     let overallDeadline = deadline ?? EpisodeResolutionBudget.current?.candidateDeadline
         ?? (ProcessInfo.processInfo.systemUptime + 25)
     for (index, stream) in candidates.enumerated() {
@@ -285,6 +292,14 @@ func iOSResolveEpisodeStream(videoId: String, in videos: [CoreVideo], seriesId: 
         let remaining = overallDeadline - ProcessInfo.processInfo.systemUptime
         guard remaining > 0 else { return nil }
         let evidence = providers?.evidence(for: stream)
+        if let watchedCacheService, stream.isTorrent, evidence?.service != watchedCacheService { continue }
+        if continuePeer, evidence == nil {
+            // A direct upgrade and an enabled raw peer need no new provider transfer.
+            let direct = stream.isTorrent ? nil : stream.playableURL(isEpisode: true)
+            guard !requireInstant, let url = direct ?? WatchedRelease.peerMediaURL(stream),
+                  !stream.isTorrent || allowsRawTorrentFallback(url) else { continue }
+            return (stream, url, nil, index)
+        }
         let ref: DebridPlaybackRef?
         if stream.url == nil, episode == nil { ref = nil }
         else {
@@ -296,7 +311,7 @@ func iOSResolveEpisodeStream(videoId: String, in videos: [CoreVideo], seriesId: 
                     for: stream, episode: episode, confirmedCachedHashes: evidence.map { [$0.hash] },
                     waitForLocalUsenetNode: waitForLocalUsenetNode && stream.isUsenet,
                     usenetResolveTimeout: .seconds(max(0, legDeadline - ProcessInfo.processInfo.systemUptime)),
-                    providerEvidence: evidence, permitsProviderCreate: permitsNewJob && index == 0)
+                    providerEvidence: evidence, permitsProviderCreate: permitsNewJob && index == 0 && watchedCacheService == nil)
             } ?? nil
         }
         guard !Task.isCancelled, stillCurrent(), ProcessInfo.processInfo.systemUptime < overallDeadline else {
@@ -8187,8 +8202,10 @@ struct iOSEpisodeStreams: View {
                 refind: refind, isCurrent: admitted), admitted() else { return nil }
             // A source selected automatically for a different episode must still match the watched release.
             let groups = sourceOwner.automaticGroups(settledGroups, choice: choice, season: v.season, episode: v.episode,
-                                                    cachedHashes: providers.hashes, directOnly: false, cold: EpisodeSourceCollection.receipt,
-                                                    checkingAudioFor: meta.name, allowing: allowEpisode)
+                                                    cachedHashes: EpisodeCacheWitness.eligibleHashes(
+                                                        in: providers, service: EpisodeSourceCollection.receipt?.directNext?.currentCachedService),
+                                                    directOnly: false, cold: EpisodeSourceCollection.receipt,
+                                                    checkingAudioFor: meta.name, recordingPeerCache: true, allowing: allowEpisode)
             return (groups, rank(groups))
         }
         @MainActor func rank(_ groups: [CoreStreamSourceGroup]) -> [CoreStream] {
@@ -8205,7 +8222,9 @@ struct iOSEpisodeStreams: View {
         guard let (groups, candidates) = await resolutionBudget.collectRanked(
             firstDeadline: firstDeadline,
             refindEnabled: { RemoteConfig.snapshot.isFeatureOn("refindSources", default: RemoteConfigDefaults.featureRefindSources) },
-            isCurrent: admitted, ifExhausted: {
+            isCurrent: admitted, verifiedMemberRetry: EpisodeSourceCollection.receipt?.directNext?.rejected.isEmpty == false,
+            verifiedSelection: EpisodeSourceCollection.receipt?.directNext?.selectedByViewer == true,
+            ifExhausted: {
                 EpisodeSourceCollection.receipt?.recoverDirectNext(v, choice: choice, rank: rank)
             }, collect: rankedSources
         ) else { return nil }
@@ -8217,6 +8236,8 @@ struct iOSEpisodeStreams: View {
             ? DebridEpisode(season: targetSeason, episode: targetEpisode ?? 0) : nil
         guard let selected = await iOSResolveRankedEpisodeCandidate(
             candidates, episode: episodeHint, providers: providers, requireInstant: choice.keepsInstantSource,
+            continuePeer: choice.watchedClass == .peerToPeer,
+            watchedCacheService: EpisodeSourceCollection.receipt?.directNext?.currentCachedService,
             waitForLocalUsenetNode: true, deadline: resolutionBudget.candidateDeadline,
             stillCurrent: admitted
         ) else { return nil }

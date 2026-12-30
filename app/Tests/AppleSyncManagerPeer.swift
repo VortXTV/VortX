@@ -274,7 +274,10 @@ enum Keychain {
     }
     static func nativeWebsiteEvents(_ doc: [String: Any]) throws -> [Int] { [] }
     static func nativeWebsiteAddonEvents(_ doc: [String: Any]) throws -> [Int] { [] }
-    func nativeLegacyWatchlists(_ doc: [String: Any]) throws -> [UUID: [VortxNativeWatchlist.Entry]] { [:] }
+    func nativeLegacyWatchlists(_ doc: [String: Any], validating: () throws -> Void) async throws -> [UUID: [VortxNativeWatchlist.Entry]] {
+        try validating()
+        return [:]
+    }
     func publishNativeWebsiteOutcome(_ value: VortxJSON, capture: CredentialScopeRegistry.Capture) throws {}
     func persistMergedNativeProviders(_ value: VortxNativeProviderCredentials, capture: CredentialScopeRegistry.Capture) throws -> VortxNativeProviderCredentials {
         guard isCurrent(capture), value.local.document.fields.isEmpty else { throw VortxNativeError.unavailable }

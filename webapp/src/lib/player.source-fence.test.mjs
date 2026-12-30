@@ -10,7 +10,8 @@ const hlsMock = `
   state.importStarted = true; await state.gate.promise;
   export const ErrorTypes = { NETWORK_ERROR: "network", MEDIA_ERROR: "media" };
   export default class Hls {
-    static Events = { MEDIA_ATTACHED: "attached", ERROR: "error", AUDIO_TRACKS_UPDATED: "audio" };
+    static Events = { MEDIA_ATTACHED: "attached", ERROR: "error", AUDIO_TRACKS_UPDATED: "audio",
+      MANIFEST_LOADED: "manifest", KEY_LOADING: "key" };
     static isSupported() { return true; }
     constructor() { this.handlers = new Map(); this.starts = 0; this.recovers = 0; this.destroyed = false; state.instances.push(this); }
     loadSource(url) { this.url = url; }
@@ -536,7 +537,7 @@ test("Escape inside the line picker or the ear bar closes only that surface and 
     row("R_TAP").click();
     assert.equal(menu.hidden, true, "the ear bar replaces the menu");
     assert.equal(bar.hidden, false);
-    assert.equal(dom.document.activeElement?.textContent, TIMING_COPY.T_EAR_MARK, "keyboard: one focused Mark control");
+    assert.equal(dom.document.activeElement?.textContent, TIMING_COPY.T_EAR_PLAY, "a paused video offers Play before the first mark");
     press("j", dom.document.body);
     assert.equal(video.currentTime, 70, "playback shortcuts yield while the ear bar is open");
     const escapeBar = press("Escape");
@@ -898,6 +899,157 @@ for (const via of ["button", "key", "retry", "unknown language", "drawer"]) {
       delete window.setInterval;
       delete window.clearInterval;
     }
+  });
+}
+
+for (const action of ["next", "drawer", "previous"]) {
+  test("an explicit " + action + " during episode startup reaches Detail for the requested target", async () => {
+    const events = [];
+    const previous = { id: "show:1:1" };
+    await player.play("https://media.test/opening.mp4", "Show", {
+      item: { id: "show", name: "Show", type: "series", resumeId: "show:1:2" },
+      continuity: { language: "en", allowUnknownAudio: true, minimumHeight: 1080, minimumFloor: 1080,
+        current: () => true, automatic: () => true, measured() {}, choose: () => events.push("wrong list") },
+      onNextEpisode: () => events.push("next"), browse: { previous: () => previous, play: row => events.push(row.id) },
+    });
+    try {
+      const { ctx } = state.controls.at(-1);
+      if (action === "next") ctx.onNextEpisode();
+      else ctx.browse.play(action === "previous" ? ctx.browse.previous() : { id: "show:3:6" });
+      ctx.onNextEpisode();
+      assert.deepEqual(events, [action === "next" ? "next" : action === "previous" ? "show:1:1" : "show:3:6"]);
+    } finally { player.close(); }
+  });
+}
+
+for (const format of ["m3u8", "mp4"]) {
+  test("a labelled " + format + " episode respects a manual audio change after the first frame", async () => {
+    const events = [];
+    const url = "https://media.test/labelled." + format;
+    await player.play(url, "Show", {
+      item: { id: "show", name: "Show", type: "series", resumeId: "show:1:2" },
+      continuity: { language: "en", minimumHeight: 1080, minimumFloor: 1080, current: () => true,
+        automatic: () => true, measured() {}, audioChanged: () => events.push("changed"), choose: () => events.push("choose") },
+      onNextEpisode: () => events.push("next"),
+    });
+    try {
+      const { ctx, video, hls } = state.controls.at(-1);
+      Object.assign(video, { currentSrc: url, videoWidth: 1920, videoHeight: 1080 });
+      if (hls) Object.assign(hls, { audioTracks: [{ lang: "en" }, { lang: "ja" }], audioTrack: 0 });
+      else video.audioTracks = [{ enabled: true, language: "en" }, { enabled: false, language: "ja" }];
+      video.dispatchEvent(new Event("playing"));
+      ctx.audioMenu().tracks[1].choose();
+      video.dispatchEvent(new Event("timeupdate"));
+      ctx.onNextEpisode();
+      assert.deepEqual(events, ["next"]);
+    } finally { player.close(); }
+  });
+}
+
+for (const mode of ["native", "clear VOD", "missing language", "different URL", "detached", "live", "key", "owner", "redirect", "emptied"]) {
+  test("episode audio proof stays with the confirmed HLS source and viewer: " + mode, async () => {
+    const native = mode === "native";
+    state.gate.resolve();
+    const url = "https://media.test/season/episode-2.m3u8";
+    const support = Video.prototype.canPlayType, browser = navigator.userAgent;
+    let proof, outcome, admitted = true;
+    try {
+      if (native) { navigator.userAgent = "Safari"; Video.prototype.canPlayType = () => "probably"; }
+      await player.play(url, "Episode", {
+        item: { id: "show", name: "Show", type: "series", resumeId: "show:1:2" },
+        continuity: { current: () => admitted, automatic: () => true, measured() {}, choose() {}, allowUnknownAudio: true },
+        onSourceOutcome: (_url, result, active) => { proof = active; outcome = result; },
+      });
+      const { video, hls, ctx } = state.controls.at(-1);
+      const src = native ? url : "blob:episode-playback";
+      Object.assign(video, { src, currentSrc: src, videoWidth: 1920, videoHeight: 1080, readyState: 4 });
+      if (native) video.audioTracks = [{ language: "en", enabled: true }, { language: "ja", enabled: false }];
+      else {
+        Object.assign(hls, { media: mode === "detached" ? null : video, latestLevelDetails: { live: mode === "live" },
+          audioTracks: mode === "missing language" ? [] : [{ lang: "en" }, { lang: "ja" }], audioTrack: 0 });
+        hls.handlers.get("manifest")?.(null, { url, sessionKeys: null, levels: [{ attrs: {} }], iframeVariants: [],
+          networkDetails: { responseText: "#EXTM3U\n#EXT-X-ENDLIST", responseURL: mode === "redirect" ? url + "?other" : url } });
+        if (mode === "different URL") hls.url += "?other";
+      }
+      video.dispatchEvent(new Event("playing"));
+      assert.deepEqual(outcome, { kind: "played" }, "the adaptive level must not be counted as a fixed source size");
+      if (["different URL", "detached", "live", "redirect"].includes(mode)) {
+        assert.equal(proof, null);
+        return;
+      }
+      assert.ok(proof?.current());
+      assert.deepEqual([proof.hls, proof.width, proof.height], [true, 1920, 1080]);
+      if (mode === "missing language") assert.equal(proof.language, "");
+      else {
+        assert.equal(proof.language, "en");
+        ctx.audioMenu().tracks[1].choose();
+        assert.equal(proof.language, "ja");
+      }
+      if (mode === "key") hls.handlers.get("key")();
+      else if (mode === "owner") admitted = false;
+      else if (mode === "emptied") video.dispatchEvent(new Event("emptied"));
+      else video.src = video.currentSrc = "blob:a-different-playback";
+      assert.equal(proof.current(), false);
+      assert.equal(proof.language, "");
+      admitted = true;
+      video.src = video.currentSrc = src;
+      assert.equal(proof.current(), false, "a retired proof cannot be restored by reusing a URL or viewer");
+    } finally {
+      player.close();
+      navigator.userAgent = browser;
+      Video.prototype.canPlayType = support;
+    }
+  });
+}
+
+test("an HLS episode with no expected language keeps its next lookup with named renditions", async () => {
+  state.gate.resolve();
+  const events = [];
+  await player.play("https://media.test/show.m3u8", "Show", {
+    continuity: { allowUnknownAudio: true, language: "", minimumHeight: null, minimumFloor: null,
+      current: () => true, automatic: () => true, measured() {}, audioChanged: () => events.push("changed") },
+    onPrepareNextEpisode: () => events.push("lookup"),
+  });
+  try {
+    const hls = state.instances.at(-1);
+    Object.assign(hls, { audioTracks: [{ lang: "eng" }, { lang: "fr" }], audioTrack: 1 });
+    Object.assign(hls.video, { videoWidth: 1920, videoHeight: 1080, currentTime: 75 });
+    hls.video.dispatchEvent(new Event("playing"));
+    hls.video.dispatchEvent(new Event("timeupdate"));
+    assert.deepEqual(events, ["lookup"]);
+  } finally { player.close(); }
+});
+
+for (const minimumHeight of [null, 1080]) {
+  test("the live audio selection can change language, mix or role without losing the measured file, height " + minimumHeight, async () => {
+    const url = "https://media.test/show.mkv";
+    const events = [];
+    let proof;
+    await player.play(url, "Show", {
+      item: { id: "show", name: "Show", type: "series", resumeId: "show:1:2" },
+      continuity: { language: "en", allowUnknownAudio: true, minimumHeight, minimumFloor: minimumHeight, current: () => true,
+        automatic: () => true, measured() {}, audioChanged: () => events.push("changed"), choose: () => events.push("choose") },
+      onSourceOutcome: (_url, _outcome, audio) => { proof = audio; },
+      onNextEpisode: () => events.push(["next", proof.current(), proof.language]),
+    });
+    try {
+      const { video, ctx } = state.controls.at(-1);
+      Object.assign(video, { videoWidth: 1920, videoHeight: 1080, currentSrc: url, audioTracks: [
+        { enabled: true, language: "eng", label: "English" }, { enabled: false, language: "en", label: "English Stereo" },
+        { enabled: false, language: "eng", kind: "commentary" }, { enabled: false, language: "jpn", label: "Japanese" },
+      ] });
+      video.dispatchEvent(new Event("playing"));
+      for (const [i, language] of [[1, "en"], [2, ""], [3, "ja"]]) {
+        ctx.audioMenu().tracks[i].choose();
+        video.dispatchEvent(new Event("timeupdate"));
+        assert.deepEqual(events, []);
+        assert.equal(proof.current(), true);
+        assert.equal(proof.language, language);
+      }
+      ctx.onNextEpisode();
+      assert.deepEqual(events, [["next", true, "ja"]]);
+    } finally { player.close(); }
+    assert.equal(proof.current(), false);
   });
 }
 

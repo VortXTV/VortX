@@ -56,12 +56,12 @@ import Foundation
         // changes the budget, and a successful strict result suppresses recovery entirely.
         var recoveredListings: [Int] = []
         func recovery(_ budget: EpisodeResolutionBudget, enabled: Bool = true, now: TimeInterval = 120,
-                      strict: Int? = nil, retire: Bool = false) async -> Pick? {
+                      strict: Int? = nil, retire: Bool = false, audioRetry: Bool = false, selected: Bool = false) async -> Pick? {
             var listing = 0
             active = true
             recoveredListings = []
             return await budget.collectRanked(firstDeadline: 125, refindEnabled: { enabled },
-                isCurrent: { active }, now: { now }, ifExhausted: {
+                isCurrent: { active }, now: { now }, verifiedMemberRetry: audioRetry, verifiedSelection: selected, ifExhausted: {
                     recoveredListings.append(listing)
                     return (listing, ["direct"])
                 }) { _, refind in
@@ -79,10 +79,33 @@ import Foundation
             let preferred = await recovery(auto, strict: stage)
             precondition(preferred?.candidates == ["strict"] && preferred?.groups == stage && recoveredListings.isEmpty)
         }
-        for origin in [EpisodeResolutionBudget.Origin.manual, .retry, .languageRecovery] {
+        for origin in [EpisodeResolutionBudget.Origin.manual, .retry, .languageRecovery, .sourceRecovery] {
             let other = await recovery(.init(episodeID: "episode2", origin: origin, now: 100))
             precondition(other?.candidates.isEmpty == true && recoveredListings.isEmpty)
         }
+        let opening = EpisodeResolutionBudget(episodeID: "episode2", origin: .sourceRecovery, now: 100)
+        let sibling = await recovery(opening, audioRetry: true)
+        precondition(sibling?.candidates == ["direct"] && recoveredListings == [1])
+        let expired = await recovery(opening, now: opening.candidateDeadline, audioRetry: true)
+        precondition(expired?.candidates.isEmpty == true && recoveredListings.isEmpty)
+        let audio = EpisodeResolutionBudget(episodeID: "episode2", origin: .languageRecovery, now: 100)
+        let retry = await recovery(audio, audioRetry: true)
+        precondition(retry?.candidates == ["direct"] && recoveredListings == [1],
+                     "an authenticated track mismatch checks the new listing exactly once")
+        let strictRetry = await recovery(audio, strict: 1, audioRetry: true)
+        precondition(strictRetry?.candidates == ["strict"] && recoveredListings.isEmpty)
+        for origin in [EpisodeResolutionBudget.Origin.manual, .retry] {
+            let other = await recovery(.init(episodeID: "episode2", origin: origin, now: 100), audioRetry: true)
+            precondition(other?.candidates.isEmpty == true && recoveredListings.isEmpty)
+        }
+        let requested = await recovery(manual, strict: 2, selected: true)
+        precondition(requested?.groups == 2 && requested?.candidates == ["strict"] && recoveredListings.isEmpty)
+        let direct = await recovery(manual, strict: 1, selected: true)
+        precondition(direct?.groups == 1 && direct?.candidates == ["strict"] && recoveredListings.isEmpty)
+        let dropped = await recovery(manual, retire: true, selected: true)
+        precondition(dropped == nil && recoveredListings.isEmpty)
+        let expiredRetry = await recovery(audio, now: audio.candidateDeadline, audioRetry: true)
+        precondition(expiredRetry?.candidates.isEmpty == true && recoveredListings.isEmpty)
         let retired = await recovery(auto, retire: true)
         precondition(retired == nil && recoveredListings.isEmpty)
         let tooLate = await recovery(auto, now: 155)
@@ -158,16 +181,66 @@ import Foundation
                      && tvAdvance.components(separatedBy: "suspendNextEpisodePreparationForAdmission(")
                          .first!.contains("pending resolution retained"),
                      "Apple TV holds the pending identity before scheduling resolution")
+        let selector = try! String(contentsOfFile: "app/SourcesShared/EpisodePreparationSelection.swift", encoding: .utf8)
         for surface in [ios, tv] {
-            precondition(surface.contains(".expectDirectNext(from:") && surface.contains(".admitsDirectNext(")
-                         && surface.contains("audio: selected?.lang ?? observedAudioLanguage")
+            precondition(surface.contains("let verifiedCurrentHash = EpisodeCacheWitness.hash(for: currentStream, url: curURL,")
+                && surface.components(separatedBy: "verifiedCurrentHash: verifiedCurrentHash, currentService: currentCachedService)").count == 3
+                && surface.contains("EpisodeCacheWitness.watchedHash(for: episodeViewerRetry.source, service: service,")
+                && surface.contains("verifiedCurrentHash: watchedHash, currentService: service)")
+                && selector.contains("current: retry.source, url: retry.watchedURL,")
+                && surface.contains("verifiedCachedService: "),
+                "manual selection, automatic Next and explicit retry must recheck the outgoing and incoming cache service")
+            precondition(surface.contains(".expectSelectedEpisode(from:") && surface.contains(".admitsMemberForPlayback(")
+                         && selector.contains("return !prepared && admitsFreshResolution("),
+                         "the episode browser can open an exact one-use link without broadening automatic Next")
+            precondition(surface.contains(".expectDirectNext(from:") && selector.contains("guard !prepared, !resolved, admitsDirectNext(")
+                         && selector.contains("directNext?.issuedInstallation = proof.installation")
+                         && selector.contains("directNext?.issuedResolutionURL = url")
+                         && surface.contains("audio: choice?.audioLanguage ?? selected?.lang ?? observedAudioLanguage")
                          && surface.contains("exhausted: exhaustedURLs"),
                          "both cold players bind the recovery to watched tracks, blocked media and issue-time admission")
+            // End-file and premature EOF mark the issued mount terminal before handleLoadFailure.
+            // Recovery is still about that same mount until a different command owns the player.
+            let hop = surface.components(separatedBy: "private func hopToNextSource(").last!
+                .components(separatedBy: "let retry = receipt.openingRetry(").first!
+            precondition(hop.contains("if let pending = pendingAdvance, pending.issued, !hasStartedPlaying,") &&
+                         !hop.contains("!pending.terminal") &&
+                         hop.contains("pending.generation == episodeSwitchGeneration, pending.url == curURL") &&
+                         hop.contains("coordinator.player?.activeLoadToken == token") &&
+                         surface.contains("sourceHops = \(surface == tvRoutes ? "handoff" : "sourceReceipt").directNext?.failedOpenings ?? 0"),
+                         "terminal open and ordinary timeout must see the original release and a shared hop limit")
+            precondition(surface.contains("hopToNextSource(reason: \"episode link failed to open\")") &&
+                         surface.contains("receipt.openingRetry(after: currentStream, url: pending.url,") &&
+                         surface.contains("origin: .sourceRecovery, openingRetry: retry)") &&
+                         surface.contains(".resumeDirectNext(openingRetry, choice: choice)") &&
+                         surface.contains("audioCheck: audioCheck, audioFileHost: SourceIndexContract.isPublicPooledHost,"),
+                         "a failed link or a timeout retries the same pending episode and verifies unlabelled siblings")
+            precondition(surface.contains("pendingAdvance?.selectionReceipt")
+                         && surface.contains(".audioRetry(after: currentStream, url: pendingAdvance?.url, choice: choice)")
+                         && surface.contains(".resumeDirectNext(")
+                         && surface.contains("currentStream.map {")
+                         && surface.contains("$0.behaviorHints?.bingeGroup != choice.bingeGroup")
+                         && surface.contains(".accept([winner], videoID:"),
+                         "prepared and cold failures must reuse the original verified release and recheck actual audio")
+            let replacement = surface.components(separatedBy: "let retry = receipt.openingRetry(").last!
+                .components(separatedBy: "\n        }").first!
+            precondition(replacement.contains("resumeAfterLanguageRetry = resumeAfterLanguageRetry || !isPaused\n            coordinator.player?.pause()\n            incomingAudioHold.finish()\n            retireSceneCare()\n            coordinator.player?.invalidateLoadToken()"),
+                         "quiet the rejected file before releasing the audio hold and retiring its token")
+            let terminal = surface.components(separatedBy: "private func presentTerminalLoadFailure()").last!
+                .components(separatedBy: "publish: {").first!
+            precondition(terminal.contains("defer { incomingAudioHold.finish() }") &&
+                         terminal.contains("mpv.parkAfterTerminalFailure(owner: owner)") && terminal.contains("else { mpv.pause() }"),
+                         "a retired token cannot leave the player running behind a terminal overlay")
             precondition(surface.contains("episodeResolutionDeadlineSeconds = EpisodeResolutionBudget.maximumDuration"))
             precondition(surface.contains("budget.deadline - ProcessInfo.processInfo.systemUptime"))
             precondition(surface.contains("origin=\\(budget.origin.rawValue)"))
             precondition(surface.contains("budget: resolutionBudget"))
         }
+        let commit = tvRoutes.components(separatedBy: "private func commitPendingAdvanceOnFirstFrame(").last!
+            .components(separatedBy: "private func ").first!
+        precondition(!tvRoutes.contains("hydrateEpisodeSourcesForPlayerUI(newMeta, remaining: handoff)") &&
+                     commit.contains("hydrateEpisodeSourcesForPlayerUI(pending.meta, remaining: receipt)"),
+                     "the active tvOS handoff keeps its fresh provider reply until the picture commits")
         precondition(ios.contains("EpisodeResolutionBudget.$current.withValue(resolutionBudget)"))
         precondition(detail.components(separatedBy: "deadline: resolutionBudget.candidateDeadline").count == 3,
                      "CW and detail callbacks pass the same deadline into actual candidate helper")

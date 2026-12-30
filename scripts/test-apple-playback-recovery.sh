@@ -35,6 +35,31 @@ xcrun swiftc -parse-as-library -strict-concurrency=complete -warnings-as-errors 
   "$recovery_test_dir/track-publication.swift" \
   app/Tests/NodeListenerRebindAndTVAudioRecoveryTests.swift -o "$recovery_test_dir/tracks"
 "$recovery_test_dir/tracks"
+# Capture the real choices on both hosts before exercising the replacement inventory.
+{
+  echo 'import Foundation'
+  echo 'extension ReloadFixture {'
+  sed -n '/^    private func captureSubtitleChoice()/,/^    }/p' app/Sources/PlayerScreen.swift |
+      sed 's/private func captureSubtitleChoice()/func captureTouch()/'
+  sed -n '/^    private func captureSubtitleChoice()/,/^    }/p' app/SourcesTV/TVPlayerView.swift |
+      sed 's/private func captureSubtitleChoice()/func captureTV()/'
+  for host in Touch TV; do
+    source=app/Sources/PlayerScreen.swift
+    if [[ "$host" == TV ]]; then source=app/SourcesTV/TVPlayerView.swift; fi
+    echo "    func restore$host(applyAutomaticSelections: Bool) {"
+    echo '        let preferences = TrackPreferences.current'
+    awk '/^        var useAutomaticSubtitles = / { copy = 1 }
+         copy { print }
+         /^        if useAutomaticSubtitles/ { automatic = 1 }
+         automatic && /^        }$/ { exit }' "$source"
+    echo '    }'
+  done
+  echo '}'
+} > "$recovery_test_dir/subtitle-capture.swift"
+xcrun swiftc -parse-as-library -swift-version 6 -strict-concurrency=complete -warnings-as-errors \
+  "${shared_sources[@]}" app/SourcesShared/SubtitleTimingContract.swift "$recovery_test_dir/subtitle-capture.swift" \
+  app/Tests/SubtitleReloadChoiceTests.swift -o "$recovery_test_dir/subtitle-reload"
+"$recovery_test_dir/subtitle-reload"
 # Local article-stream buffering and repeated-starvation recovery use the same Apple source gate.
 bash scripts/test-local-nntp-playback.sh
 bash scripts/test-player-first-frame-artwork.sh

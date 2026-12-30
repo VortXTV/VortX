@@ -62,6 +62,7 @@ internal fun subtitleTimingNoticeRes(notice: SubtitleTimingNotice): Int = when (
 internal fun subtitleTimingStatusRes(status: SubtitleTimingStatus): Int = when (status) {
     SubtitleTimingStatus.ST_ORIGINAL -> R.string.subtitle_timing_st_original
     SubtitleTimingStatus.ST_ORIGINAL_NOREF -> R.string.subtitle_timing_st_original_noref
+    SubtitleTimingStatus.ST_ORIGINAL_INELIGIBLE -> R.string.subtitle_timing_st_original_ineligible
     SubtitleTimingStatus.ST_ORIGINAL_UNCHECKED -> R.string.subtitle_timing_st_original_unchecked
     SubtitleTimingStatus.ST_ORIGINAL_PLAYER -> R.string.subtitle_timing_st_original_player
     SubtitleTimingStatus.ST_ORIGINAL_NOMATCH -> R.string.subtitle_timing_st_original_nomatch
@@ -163,6 +164,7 @@ internal class SubtitleTimingToolActions(
     /** A line of the kept list, by its index. */
     val onLinePick: (Int) -> Unit = {},
     val onLineClose: () -> Unit = {},
+    val onEarPlay: () -> Unit = {},
     val onEarPress: (SubtitleEarTool.Control) -> Unit = {},
     val onEarAnswer: (SubtitleEarTool.First) -> Unit = {},
     val onEarClose: () -> Unit = {},

@@ -25,7 +25,7 @@ final class SubtitleTimingCoordinator: ObservableObject {
     @Published private(set) var state: SubtitleTimingState = .original(.none)
     /// The line picker while "Match a line I heard" is open (design S3).
     @Published private(set) var linePicker: SubtitleLinePicker?
-    /// The ear bar while "Time it by ear" is open (design S3).
+    /// The ear bar while "Sync a spoken line" is open (design S3).
     @Published private(set) var earTool: SubtitleEarTool?
     /// The subtitles accepted in this load, by their own attempt or by the quiet check (design S4).
     @Published private(set) var fits: Set<String> = []
@@ -339,6 +339,13 @@ final class SubtitleTimingCoordinator: ObservableObject {
         return (pick.subtitleKey, data)
     }
 
+    /// A delayed community post must still belong to the exact subtitle the viewer adjusted.
+    var communityTimingKey: String? {
+        guard let mount = machine.activeMount, mount.kind != .file,
+              mount.subtitleKey == mounting?.subtitleKey else { return nil }
+        return mount.subtitleKey
+    }
+
     /// A preview may adjust only the same unmodified viewer file on the original timing base.
     /// The presenting player separately checks that its own transfer is still the selected track.
     func viewerCueOffset(_ key: String) -> Int64? {
@@ -411,11 +418,11 @@ final class SubtitleTimingCoordinator: ObservableObject {
         readLines()
     }
 
-    /// "Time it by ear": two buttons on touch and pointer, one Mark control on a remote.
-    func openEarTool(form: SubtitleEarTool.Form) {
+    /// "Sync a spoken line": two buttons on touch and pointer, one Mark control on a remote.
+    func openEarTool(form: SubtitleEarTool.Form, paused: Bool) {
         guard page().rows.contains(.tap) else { return }
         closeTools()
-        earTool = SubtitleEarTool(form: form)
+        earTool = SubtitleEarTool(form: form, paused: paused)
     }
 
     /// Closes one tool with no change.
@@ -431,17 +438,20 @@ final class SubtitleTimingCoordinator: ObservableObject {
     func playbackPaused(atMs positionMs: Int64, byTool: Bool) {
         seekedSincePause = false
         linePicker?.paused(atMs: positionMs, byTool: byTool)
-        interruptEarTool()
+        if let outcome = earTool?.playbackPaused() { earFinished(outcome) }
     }
 
     /// Playback went on: the line tool waits for a new pause.
-    func playbackResumed() { linePicker?.played() }
+    func playbackResumed() {
+        linePicker?.played()
+        earTool?.playbackResumed()
+    }
 
     /// A seek drops the line tool's anchor and cancels the ear tool's presses.
     func playbackSeeked() {
         seekedSincePause = true
         linePicker?.seeked()
-        interruptEarTool()
+        interruptEarMeasurement()
     }
 
     func moveLineFocus(_ step: Int) { linePicker?.moveFocus(step) }
@@ -493,9 +503,9 @@ final class SubtitleTimingCoordinator: ObservableObject {
         return outcome.resumes
     }
 
-    func earPress(_ control: SubtitleEarTool.Control) {
-        guard var tool = earTool else { return }
-        let outcome = tool.press(control, atMs: clock(), currentHandSeconds: toolHandSeconds)
+    func earPress(_ control: SubtitleEarTool.Control, positionMs: Int64) {
+        guard waiting == nil, var tool = earTool else { return }
+        let outcome = tool.press(control, atMs: positionMs, currentHandSeconds: toolHandSeconds, uptimeMs: clock())
         earTool = tool
         if let outcome { earFinished(outcome) }
     }
@@ -517,11 +527,11 @@ final class SubtitleTimingCoordinator: ObservableObject {
         [SubtitleTimingTool.line, .ear].forEach(closeTool)
     }
 
-    private func interruptEarTool() {
-        guard var tool = earTool else { return }
-        let outcome = tool.interrupted()
-        earTool = tool
-        if let outcome { earFinished(outcome) }
+    /// A correction can arrive inside the effect pump. Announce the reset without submitting another event.
+    private func interruptEarMeasurement() {
+        if case .refused(let refusal)? = earTool?.interrupted() {
+            show(SubtitleTimingLine(refusal.copy))
+        }
     }
 
     /// Presses too far apart keep the bar open for another try; any other result closes it.
@@ -639,7 +649,8 @@ final class SubtitleTimingCoordinator: ObservableObject {
     private func refreshContext(for event: SubtitleTimingEvent) {
         let kind: SubtitleMountKind
         if case .mount(let mount) = event { kind = mount.kind } else { kind = machine.activeMount?.kind ?? .embedded }
-        machine.context = SubtitleTimingContext(settingOn: settingOn(), communityGate: communityGate(),
+        // A community shift can wait for a later add-on, but it must never retime a personal file.
+        machine.context = SubtitleTimingContext(settingOn: settingOn(), communityGate: kind != .file && communityGate(),
                                                 playerCanCheck: port.canCheck, delayAvailable: port.delayAvailable(kind),
                                                 postsCommunity: port.postsCommunity)
     }
@@ -936,7 +947,10 @@ final class SubtitleTimingCoordinator: ObservableObject {
     }
 
     private func publish() {
-        if state != machine.state { state = machine.state }
+        if state != machine.state {
+            interruptEarMeasurement()
+            state = machine.state
+        }
         // The file or the hand value under the open line picker moved: its lines are read again.
         if linePicker != nil, lineListState != machine.state { readLines() }
         let line = page().lines.first?.text ?? machine.statusText

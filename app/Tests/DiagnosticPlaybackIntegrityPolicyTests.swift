@@ -976,6 +976,15 @@ private enum DiagnosticPlaybackIntegrityPolicyTests {
                && P.qualityVerdict(evidence: evidence(actualWidth: 1920, actualHeight: 720), floor: 2160,
                                    automatic: false, minimumHeight: 1600) == .accept,
                "the same width class cannot hide a drop from a displayed height of 2160")
+        for (width, height, acceptable) in [(1920, 960, true), (1920, 800, true),
+                                            (1280, 720, false), (0, 960, false), (1920, 0, false), (1920, 480, false)] {
+            let result = P.qualityVerdict(evidence: evidence(actualWidth: width, actualHeight: height),
+                                          floor: 1080, automatic: true, minimumHeight: 1080, sameRelease: true)
+            expect(result == (acceptable ? .accept : .reject), "verified release permits a crop but never a downgrade")
+        }
+        expect(P.qualityVerdict(evidence: evidence(actualWidth: 1920, actualHeight: 960), floor: 1080,
+                                automatic: true, minimumHeight: 1080) == .reject,
+               "an unproven release still requires the original height")
         for (width, height, baseline) in [(3840, 1740, 1744), (3836, 1732, 1744), (1920, 800, 804)] {
             expect(P.qualityVerdict(evidence: evidence(actualWidth: width, actualHeight: height),
                                     floor: width >= 3200 ? 2160 : 1080, automatic: true,
@@ -1030,12 +1039,18 @@ private enum DiagnosticPlaybackIntegrityPolicyTests {
                 .components(separatedBy: "private func recheckParkedAssetAfterTelemetry").first!
             expect(settleScope.contains("awaitingPicture: decodedQualityGateApplies\n"),
                    "\(path): only a gated pick waits for the decoded picture before it commits")
-            expect(gate.contains("let hasAlternative = !qualityFloorHopUsed && nextUntriedStream() != nil")
+            expect(gate.contains("let hasAlternative = !qualityFloorHopUsed && canReplaceRejectedAsset")
                    && gate.contains("qualityFloorHopUsed = true"),
                    "\(path): at most one quality hop per advance")
             expect(gate.contains("EpisodicAssetSanityPolicy.recovery(") && gate.contains("hasAlternative: hasAlternative")
-                   && gate.contains("allowBeyondFailureBudget: true"),
-                   "\(path): the rejection goes through the existing recovery hop")
+                   && gate.contains("allowBeyondFailureBudget: true, rejectedFile: true")
+                   && source.contains("let hasAlternative = canReplaceRejectedAsset")
+                   && source.components(separatedBy: "allowBeyondFailureBudget: true, rejectedFile: true").count == 2
+                   && gate.contains("hasDifferentFile(after: currentStream)")
+                   && source.contains("allowBeyondFailureBudget: true\n            )")
+                   && source.contains("let target = pending.selectionReceipt?.directNext")
+                   && source.contains("maxHops: maxSourceHops, rejectedFile: rejectedFile)"),
+                   "\(path): only a decoded quality failure excludes every mirror, a temporary preview can try another link")
             expect(gate.contains("assetSanityAttempt.invalidate()") && gate.contains("presentTerminalLoadFailure()")
                    && gate.contains("pendingAdvance?.terminal = true") && gate.contains("playbackDeadlineClock.isPaused"),
                    "\(path): refused or exhausted quality recovery cannot commit a known downgrade")

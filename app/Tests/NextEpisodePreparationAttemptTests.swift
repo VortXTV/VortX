@@ -156,6 +156,10 @@ struct DebridEpisode: Sendable {
     let episode: Int
 }
 
+enum EpisodeSourceCollection {
+    @TaskLocal static var preparingFrom: CoreStream?
+}
+
 struct EpisodeSourceOwner: @unchecked Sendable {
     let sources: [StreamSource]
     private let current: () -> Bool
@@ -170,7 +174,8 @@ struct EpisodeSourceOwner: @unchecked Sendable {
 
     // This harness isolates transport ownership after the source policy stage.
     func automaticGroups(_ groups: [CoreStreamSourceGroup], choice: SeriesSourceSticky.Choice?,
-                         season: Int?, episode: Int?, checkingAudioFor title: String? = nil) -> [CoreStreamSourceGroup] {
+                         season: Int?, episode: Int?, watching: CoreStream? = nil,
+                         checkingAudioFor title: String? = nil) -> [CoreStreamSourceGroup] {
         groups
     }
 

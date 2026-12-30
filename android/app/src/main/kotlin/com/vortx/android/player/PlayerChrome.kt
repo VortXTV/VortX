@@ -363,9 +363,12 @@ internal fun PlayerChrome(
     jellyfinVideo: JellyfinVideoChoice? = null,
     sourceSwitching: Boolean = false,
     episodeSwitchPending: Boolean = false,
+    episodeRecoveryPending: Boolean = false,
     sourceSwitchError: String? = null,
     failedEpisode: Episode? = null,
+    onRecoveryNext: ((chooseSource: Boolean) -> Unit)? = null,
     onRetryEpisode: () -> Unit = {},
+    onFailedEpisodeSources: ((String) -> Unit)? = null,
     onSwitchSource: (StreamSource) -> Unit = {},
     onSwitchEpisode: (Episode) -> Unit = {},
     /// Secondary (dual) subtitle state. [secondarySubtitleAvailable] is mpv-only, so the control is hidden
@@ -838,11 +841,13 @@ internal fun PlayerChrome(
             }
         }
 
-        // "Time it by ear" (design S3): its own bar at the top of the picture, away from the subtitle area and
+        // Sync a spoken line at the top of the picture, away from the subtitle area and
         // outside the selection sheets, so the picture and the subtitle stay fully visible.
         SubtitleEarTimingBar(
             bar = subtitleTiming.ear.takeIf { openSheet == ControlSheet.SUBTITLE_EAR },
             emberAccent = emberAccent,
+            paused = state.isPaused,
+            onPlay = subtitleTimingTools.onEarPlay,
             onPress = subtitleTimingTools.onEarPress,
             onAnswer = subtitleTimingTools.onEarAnswer,
             onClose = stepBack,
@@ -1082,6 +1087,10 @@ internal fun PlayerChrome(
                                 spokenLabel = stringResource(R.string.player_episode_retry_spoken, failed.season, failed.episode),
                                 detail = if (navigation.visible(failed)) failed.title.displayLabel() else hidden,
                                 dismissOnPick = false, onPick = onRetryEpisode))
+                            if (onFailedEpisodeSources != null && !sourceSwitching && playable.privateSession == null) {
+                                add(SheetOption(stringResource(R.string.episode_end_choose_source), false,
+                                    onPick = { onFailedEpisodeSources(failed.id) }))
+                            }
                         }
                         if (episodeChoices.size > 1) {
                             add(SheetOption(stringResource(R.string.episode_find), false, showChevron = true,
@@ -2240,6 +2249,9 @@ internal fun PlayerChrome(
                 emberAccent = emberAccent,
                 isTvPlayer = isTvPlayer,
                 privateSession = playable.privateSession != null,
+                onRecoveryNext = onRecoveryNext,
+                episodeSwitchPending = episodeSwitchPending,
+                episodeRecoveryPending = episodeRecoveryPending,
                 onRetry = if (sourceOptions.ranked.size > 1) {
                     { openSheet = ControlSheet.SOURCES }
                 } else {
@@ -3634,6 +3646,20 @@ private fun PlayerLevelSlider(
     }
 }
 
+@Composable
+private fun RecoveryEpisodeAction(label: String, tv: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
+    var focused by remember { mutableStateOf(false) }
+    val shape = RoundedCornerShape(8.dp)
+    Text(label, color = Color.White, fontWeight = FontWeight.SemiBold,
+        modifier = modifier.vortxGlass(shape = shape,
+            fillAlpha = VortXGlass.navigationFillAlpha, shadow = VortXGlass.Shadow.disc)
+            .then(tvOverlayFocusExitModifier(tv))
+            .then(if (focused) Modifier.border(2.dp, Color.White, shape) else Modifier)
+            .onFocusChanged { focused = it.isFocused }
+            .clickable(onClick = onClick).heightIn(min = 48.dp)
+            .padding(horizontal = 16.dp, vertical = 12.dp))
+}
+
 /// The error fallback overlay: a centered message + a "Choose another source" action that returns to the
 /// ranked source list, plus a plain back. Shown when [PlayerState.hasError] is set.
 @Composable
@@ -3643,12 +3669,16 @@ private fun PlayerErrorOverlay(
     isTvPlayer: Boolean,
     onRetry: () -> Unit,
     onBack: () -> Unit,
+    onRecoveryNext: ((chooseSource: Boolean) -> Unit)?,
+    episodeSwitchPending: Boolean,
+    episodeRecoveryPending: Boolean,
     onLiveBackup: (() -> Unit)?,
     detail: String? = null,
     problem: PlaybackProblemUi? = null,
 ) {
     val recoveryFocus = remember { FocusRequester() }
-    LaunchedEffect(Unit) {
+    val panel = episodeRecoveryPanel(episodeSwitchPending, episodeRecoveryPending, onRecoveryNext != null)
+    LaunchedEffect(panel) {
         withFrameNanos { }
         runCatching { recoveryFocus.requestFocus() }
     }
@@ -3664,10 +3694,20 @@ private fun PlayerErrorOverlay(
             modifier = Modifier.padding(24.dp).verticalScroll(rememberScrollState())
                 .then(tvOverlayFocusTrapModifier(isTvPlayer)),
         ) {
-            Text("This source didn't play", style = LocalTextStyle.current.copy(shadow = VortXGlass.inkShadow),
+            if (panel == EpisodeRecoveryPanel.SWITCHING || panel == EpisodeRecoveryPanel.RECONNECTING) {
+                CircularProgressIndicator(color = emberAccent, modifier = Modifier.size(44.dp))
+                Text(stringResource(if (panel == EpisodeRecoveryPanel.SWITCHING) R.string.player_episode_switching
+                    else R.string.episode_end_reconnecting), color = Color.White, fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                RecoveryEpisodeAction(stringResource(R.string.episode_end_return), isTvPlayer,
+                    Modifier.focusRequester(recoveryFocus), onBack)
+                return@Column
+            }
+            Text(if (panel == EpisodeRecoveryPanel.NEXT) stringResource(R.string.episode_end_stopped) else "This source didn't play",
+                style = LocalTextStyle.current.copy(shadow = VortXGlass.inkShadow),
                 color = Color.White, fontWeight = FontWeight.Bold, fontSize = 18.sp)
             Text(
                 if (privateSession) stringResource(R.string.private_play_error)
+                else if (onRecoveryNext != null) stringResource(R.string.episode_end_recovery)
                 else detail ?: "It may be offline or unsupported. Pick another source to keep watching.",
                 style = LocalTextStyle.current.copy(shadow = VortXGlass.inkShadow),
                 color = Color.White.copy(alpha = 0.75f),
@@ -3703,6 +3743,12 @@ private fun PlayerErrorOverlay(
                         .then(tvOverlayFocusExitModifier(isTvPlayer))
                         .padding(horizontal = 16.dp, vertical = 10.dp),
                 )
+            }
+            if (onRecoveryNext != null && !privateSession) {
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    RecoveryEpisodeAction(stringResource(R.string.episode_end_play), isTvPlayer) { onRecoveryNext(false) }
+                    RecoveryEpisodeAction(stringResource(R.string.episode_end_next_sources), isTvPlayer) { onRecoveryNext(true) }
+                }
             }
             if (onLiveBackup != null) {
                 var backupFocused by remember { mutableStateOf(false) }

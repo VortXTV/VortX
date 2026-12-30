@@ -127,8 +127,32 @@ struct DebridFile: Sendable, Equatable {
         }
     }
 
+    // A season range describes the containing pack, never a playable member.
+    // Use the same separators as episodeExpression, including "S01 EP02".
+    static let packExpression = try? NSRegularExpression(
+        pattern: #"(?i)(?<![a-z0-9])s([0-9]{1,4})[ ._-]?ep?([0-9]{1,4})(?:[ \t]*\p{Pd}[ \t]*(?:s([0-9]{1,4})[ ._-]?)?ep?|\p{Pd})([0-9]{1,4})(?![a-z0-9])"#)
+
+    static func packCovers(_ text: String, season: Int, episode: Int, displayOnly: Bool = false) -> Bool {
+        guard let match = packExpression?.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+              let span = Range(match.range, in: text) else { return false }
+        func number(_ index: Int) -> Int? {
+            Range(match.range(at: index), in: text).flatMap { Int(text[$0]) }
+        }
+        guard number(1) == season, (number(3) ?? season) == season,
+              let first = number(2), let last = number(4), first <= episode, episode <= last, first < last
+        else { return false }
+        // A bare pair like "E02-03" may describe a double episode, not a folder.
+        if displayOnly, last == first + 1, let end = Range(match.range(at: 4), in: text),
+           text[text.index(before: end.lowerBound)].isPunctuation { return false }
+        // Removing the range must not hide another season, episode or range endpoint.
+        let rest = text.replacingCharacters(in: span, with: " ")
+        return episodeExpression?.firstMatch(in: rest, range: NSRange(rest.startIndex..., in: rest)) == nil
+            && rest.range(of: #"(?i)(?<![a-z0-9])(?:s(?:eason)?|e(?:p(?:isode)?)?)[ ._-]*[0-9]{1,4}(?![a-z0-9])"#, options: .regularExpression) == nil
+            && text[span.upperBound...].range(of: #"^[ \t]*[\p{Pd}+&/\\][ \t]*[0-9]{1,4}(?![a-zA-Z0-9])"#, options: .regularExpression) == nil
+    }
+
     fileprivate static let episodeExpression = try? NSRegularExpression(
-        pattern: #"(?i)(?<![0-9])(?:s([0-9]{1,4})e([0-9]{1,4})|(?!(?:[0-9]{3,5})x[0-9]{3,5}(?![0-9]))([0-9]{1,4})x([0-9]{1,4})|season[ ._-]+([0-9]{1,4})[ ._-]+episode[ ._-]+([0-9]{1,4}))"#
+        pattern: #"(?i)(?<![0-9])(?:s([0-9]{1,4})[ ._-]?ep?([0-9]{1,4})|(?!(?:[0-9]{3,5})x[0-9]{3,5}(?![0-9]))([0-9]{1,4})x([0-9]{1,4})|season[ ._-]+([0-9]{1,4})[ ._-]+episode[ ._-]+([0-9]{1,4}))"#
     )
     private static let sample = try? NSRegularExpression(
         pattern: #"(?i)(?:^|[^\p{L}\p{N}]|[0-9][pik]?)sample(?:s|clip)?(?:[0-9]+[pik]?)?(?=$|[^\p{L}\p{N}])"#
@@ -732,16 +756,12 @@ enum DebridResolve {
         }
         // Check each directory independently. A season pack may enclose a proven member, but a
         // single conflicting parent or an out-of-range pack cannot confirm the same file.
-        let pack = #"(?i)(?<![0-9])s([0-9]{1,4})e([0-9]{1,4})\s*\p{Pd}\s*e?([0-9]{1,4})(?![a-z0-9])"#
         for directory in Set(paths.flatMap({ $0.dropLast() })) {
             if directory.range(of: #"(?i)^(?:s|season[ ._-]*)[0-9]{1,4}$"#, options: .regularExpression) != nil,
                Int(directory.filter(\.isNumber)) != expected.season { return false }
             guard matchesRecognizableEpisode(in: directory) == false else { continue }
-            guard recognizedBasename, let range = directory.range(of: pack, options: .regularExpression),
-                  matchesRecognizableEpisode(in: directory.replacingCharacters(in: range, with: " ")) == nil else { return false }
-            let numbers = directory[range].split(whereSeparator: { !$0.isNumber }).compactMap { Int($0) }
-            guard numbers.count == 3, numbers[0] == expected.season,
-                  numbers[1] <= expected.episode, expected.episode <= numbers[2] else { return false }
+            guard recognizedBasename, DebridFile.packCovers(directory, season: expected.season, episode: expected.episode)
+            else { return false }
         }
         // A direct stream is already tied to the episode. Its optional label is a veto only.
         // For a provider inventory, neither a directory nor a sole file is positive proof.

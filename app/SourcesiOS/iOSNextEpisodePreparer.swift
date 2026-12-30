@@ -210,6 +210,7 @@ final class iOSNextEpisodePreparer: ObservableObject {
         guard admitted() else { return nil }
         let displayGroups = sourceOwner.automaticGroups(iOSDisplayGroups(groups), choice: choice,
                                                          season: video.season, episode: video.episode,
+                                                         watching: EpisodeSourceCollection.preparingFrom,
                                                          checkingAudioFor: context.seriesName)
         if let rows = BingePickDiagnostics.chosenAddonRows(displayGroups, chosenAddon: sticky.addon,
                                                            desiredAudio: choice.audioLanguage,
@@ -221,7 +222,6 @@ final class iOSNextEpisodePreparer: ObservableObject {
             preserveChosenRelease: true, desiredAudioLanguage: choice.audioLanguage, qualityFloor: choice.resolution,
             keepInstantSource: choice.keepsInstantSource, strictEpisode: true,
             providerPenalty: { ProviderHealth.penaltyActive(addonName: $0) }, debridCachedHashes: context.cachedHashes)
-            .filter { !StreamRanking.continuityLanguageMismatch($0, desired: choice.audioLanguage) }
         // Decide on the first eligible ranked source. Do not skip a denied
         // candidate and silently prepare a lower-ranked release.
         guard let best = candidates.first, admitted(), let selection = EpisodePreparationSelection(best) else { return nil }

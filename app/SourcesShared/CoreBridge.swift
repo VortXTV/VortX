@@ -961,6 +961,7 @@ final class CoreBridge: ObservableObject {
                                     legacyWatchlists: [UUID: [VortxNativeWatchlist.Entry]] = [:],
                                     sourceAuthority: (any VortxMutationAuthority)? = nil, authenticatedSourceArchive: Data? = nil,
                                     hostRemoteRaw: Data? = nil, publicationSource: (any VortxMutationAuthority)? = nil) async throws -> VortxNativeCoreFacade.HostAccountReceipt {
+        let started = DispatchTime.now().uptimeNanoseconds
         try publicationSource?.withActive {}
         guard CredentialScopeRegistry.shared.isCurrent(capture), !enginePublicationBlocked,
               let facade = nativeFacadeLock.withLock({ nativeCredentialCapture == capture ? nativeFacadeStorage : nil }) else { throw VortxNativeError.closed }
@@ -975,11 +976,13 @@ final class CoreBridge: ObservableObject {
         #endif
         let cloudCommit = publicationSource.map { VortxNativeHostFieldCommitLatch(source: sourceAuthority ?? $0) }
         let commitSource: (any VortxMutationAuthority)? = cloudCommit.map { $0 as any VortxMutationAuthority } ?? sourceAuthority
+        let prepared = DispatchTime.now().uptimeNanoseconds
         let document = try await withTaskCancellationHandler {
             try await facade.mergeAccountDocumentReceipt(remote, hostRemote: hostRemote, legacyMaterial: legacyMaterial,
                 hostEdits: hostEdits, websiteEvents: websiteEvents, websiteAddonEvents: websiteAddonEvents, legacyWatchlists: legacyWatchlists, websiteBaseline: baseline,
                 sourceAuthority: commitSource, authenticatedSourceArchive: authenticatedSourceArchive, hostRemoteRaw: hostRemoteRaw)
         } onCancel: { cloudCommit?.cancel() }
+        let committed = DispatchTime.now().uptimeNanoseconds
         try publicationSource?.withActive {}
         guard CredentialScopeRegistry.shared.isCurrent(capture), !enginePublicationBlocked,
               nativeFacadeLock.withLock({ nativeFacadeStorage === facade && nativeCredentialCapture == capture }) else { throw VortxNativeError.superseded }
@@ -988,6 +991,8 @@ final class CoreBridge: ObservableObject {
             DiagnosticsLog.log("sync", "operation=native_account_merge result=failed stage=profile_projection reason=\(VortxNativeError.diagnosticCode(error))")
             throw error
         }
+        let projected = DispatchTime.now().uptimeNanoseconds
+        DiagnosticsLog.log("sync", "operation=native_account_merge stage=timing baselineMs=\((prepared - started) / 1_000_000) facadeMs=\((committed - prepared) / 1_000_000) projectionMs=\((projected - committed) / 1_000_000)")
         return document
     }
     @MainActor
@@ -1220,6 +1225,15 @@ final class CoreBridge: ObservableObject {
     func nativeNavigationTargetIsCurrent(_ target: NativeNavigationTarget) -> Bool {
         nativeWatchlistTargetIsCurrent(target.owner)
     }
+    #if os(tvOS)
+    /// A queued merge hides the normal playback binding. Wait only on the displayed
+    /// viewer's installed session, then require the caller to recheck full adult access.
+    @MainActor func settleSyncSignInViewer(_ target: NativeNavigationTarget) async -> Bool {
+        guard !Task.isCancelled, nativeNavigationTargetIsCurrent(target) else { return false }
+        await target.owner.facade.settleNativeMutations()
+        return !Task.isCancelled && nativeNavigationTargetIsCurrent(target)
+    }
+    #endif
     private struct NativeMetadataDispatchAdmission {
         let navigation: NativeNavigationTarget
         let receipt: VortxNativeCoreFacade.AcceptedNavigationReceipt

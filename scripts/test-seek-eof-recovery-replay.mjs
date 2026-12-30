@@ -41,13 +41,15 @@ function dispatchBefore(marker){const end=controller.indexOf(marker);if(end<0)th
  return block(controller.slice(start),'DispatchQueue.main.async { [weak self] in');}
 // Verify the exact multipart owner notification and diagnostics before the accepted-command guard.
 const loadGuard='        '+block(controller,'loadTokenLock.unlock()\n        multipartPlayback?.didLoad(url, token: issuedToken, on: self)\n        if narratesLoad {')+
- '\n        if commandResult >= 0 {\n            if !preservingSeekEOFRecovery {';
+ '\n        if commandResult >= 0 {';
 const loadGuardAt=controller.indexOf(loadGuard);
 if(loadGuardAt<0)throw Error('Missing exact accepted-load admission boundary');
 const loadGuardStart=controller.indexOf('if commandResult >= 0 {',loadGuardAt);
 const loadGuardEnd=controller.indexOf('            seekEOFReloadSource =',loadGuardStart);
 if(loadGuardEnd<0)throw Error('Missing accepted-load reset boundary');
 const loadAdmission=controller.slice(loadGuardStart,loadGuardEnd).trimEnd()+'\n}';
+if(!loadAdmission.includes('\n            if !preservingSeekEOFRecovery {'))
+ throw Error('Missing recovery guard inside accepted load');
 const nativeReplay=controllerFixture
  .replace('/* __PRODUCTION_SETTLEMENT__ */',[
   block(completion,'struct MPVSeekSettlementEvidence:'),block(completion,'struct MPVSeekSettlementPolicy<'),

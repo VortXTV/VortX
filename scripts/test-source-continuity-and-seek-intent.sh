@@ -51,6 +51,7 @@ xcrun swiftc -parse-as-library -warnings-as-errors "$continuity_test_dir/ChosenR
 {
   printf '%s\n' 'import Foundation'
   sed -n '/^struct DebridProviderEvidence:/,/^}$/p; /^struct DebridProviderSnapshot:/,/^}$/p' app/SourcesShared/DebridResolver.swift
+  sed -n '/^@MainActor enum EpisodeCacheWitness {/,/^}$/p' app/SourcesShared/EpisodeAudioPlayback.swift
   sed -n '/^@MainActor func iOSResolveRankedEpisodeCandidate(/,/^}$/p' app/SourcesiOS/iOSDetailView.swift
 } > "$continuity_test_dir/RankedEpisodeResolver.swift"
 {

@@ -400,6 +400,26 @@ private func startsAttempt(_ effects: [SubtitleTimingEffect]) -> Bool {
             check("notEligible", SubtitleTimingVerdict.notEligible.attemptResult == .notEligible)
         }
 
+        group("mounted subtitles wait only for transient player state") {
+            typealias Failure = SubtitleReferenceProbeFailure
+            for state in [Failure.notReady, .primaryPending] {
+                let waits = (0...8).compactMap { state.waitMilliseconds(after: $0) }
+                check("finite short retry for \(state)", waits.count == 3 && waits.reduce(0, +) <= 1500)
+                check("a cancelled or unowned request cannot retry",
+                      state.waitMilliseconds(after: -1) == nil && state.waitMilliseconds(after: .max) == nil)
+            }
+            for state in [Failure.noEmbeddedTrack, .unsupported, .invalidResponse, .readRejected, .readUnconfirmed,
+                          .readTerminated, .extractionFailed] {
+                check("no second read for \(state)", state.waitMilliseconds(after: 0) == nil)
+            }
+            check("absent player support is distinct from missing subtitles", Failure.unsupported.verdict == .playerCannot)
+            check("a settled empty inventory has no reference", Failure.noEmbeddedTrack.verdict == .noReference)
+            for state in [Failure.notReady, .primaryPending, .invalidResponse, .readRejected,
+                          .readUnconfirmed, .readTerminated, .extractionFailed] {
+                check("unconfirmed reference is not absent", state.verdict == .engineUnavailable)
+            }
+        }
+
         group("a player reports a correction only once it is drawn, and nothing for a replaced attempt") {
             let facts = SubtitleReferenceFacts(cueCount: 41, language: nil, forced: nil)
             let summary = SubtitleCorrectionSummary(shiftMs: 900, ratePpm: 0, spreadMs: 0, foldable: true, confidence: 800)
@@ -409,7 +429,7 @@ private func startsAttempt(_ effects: [SubtitleTimingEffect]) -> Bool {
             check("applied without a correction reports nothing", V.reported(recorded: .rejected(facts), end: .applied) == nil)
             check("found but not drawn", V.reported(recorded: corrected, end: .ended) == .playerCannot)
             check("a rejection ends as recorded", V.reported(recorded: .rejected(facts), end: .ended) == .rejected(facts))
-            check("nothing recorded is noReference", V.reported(recorded: nil, end: .ended) == .noReference)
+            check("no verdict cannot prove a missing track", V.reported(recorded: nil, end: .ended) == .engineUnavailable)
             check("engine unavailable ends as recorded",
                   V.reported(recorded: .engineUnavailable, end: .ended) == .engineUnavailable)
             for recorded in [Optional(corrected), .rejected(facts), .engineUnavailable, nil] {

@@ -122,6 +122,19 @@ struct MPVReferenceAlignmentCapture: Sendable, Equatable {
                      language: facts.language, forced: facts.forced)
     }
 
+    /// A missing property or a partial inventory says nothing about embedded tracks.
+    static func hasEmbeddedSubtitle(_ handle: OpaquePointer) -> Bool? {
+        guard let count = integer("track-list/count", handle), (1...128).contains(count) else { return nil }
+        for row in 0..<count {
+            let prefix = "track-list/\(row)/"
+            guard let type = string(prefix + "type", handle) else { return nil }
+            guard type == "sub" else { continue }
+            guard let external = flag(prefix + "external", handle) else { return nil }
+            if !external { return true }
+        }
+        return false
+    }
+
     /// The language and forced flag of the subtitle track `trackID`, for a reference the player read through
     /// its remote receipt. Unknown values are nil. Call on the MPV serial queue, like `read`.
     static func referenceTrackFacts(_ handle: OpaquePointer, trackID: Int) -> (language: String?, forced: Bool?) {

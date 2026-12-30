@@ -1,5 +1,9 @@
 import Foundation
 
+enum SeriesSourceSticky {
+    struct Snapshot: Equatable, Sendable {}
+}
+
 // Provider/host seams only. The collector, deadline/pool and ordering under test are production source.
 struct CoreStream: Decodable, Equatable, Sendable {
     let id: String
@@ -506,7 +510,20 @@ final class EpisodeFixtureProtocol: URLProtocol, @unchecked Sendable {
         let advanceCommit = region(player, "private func commitPendingAdvanceOnFirstFrame(", "/// FOREGROUND RECONCILE")
         let loadFailure = region(player, "private func handleLoadFailure(", "guard autoRetryCount < maxAutoRetries")
         check(advanceCommit.contains("startDeferredEpisodeSourceHydration(for: pending.meta.videoId)")
-            && loadFailure.contains("startDeferredEpisodeSourceHydration(for: pendingAdvance?.meta.videoId)"), "parked alternative collection starts at the first frame, or at the first load failure for failover")
+            && loadFailure.contains("if pendingAdvance?.selectionReceipt?.directNext == nil {\n            startDeferredEpisodeSourceHydration(")
+            && player.contains("private func presentTerminalLoadFailure() {\n        startDeferredEpisodeSourceHydration("),
+              "a pending retry keeps its fresh provider reply until the first frame or a terminal failure")
+        let tvFailure = region(tv, "private func handleLoadFailure(", "\n    }\n")
+        let tvTerminal = region(tv, "private func presentTerminalLoadFailure()", "\n    }\n")
+        let tvPending = tv.contains("private func hydratePendingEpisodeAfterFailure(")
+            ? region(tv, "private func hydratePendingEpisodeAfterFailure(", "\n    }\n") : ""
+        check(tvFailure.contains("hydratePendingEpisodeAfterFailure(terminal: false)") &&
+              tvTerminal.contains("hydratePendingEpisodeAfterFailure(terminal: true)") &&
+              tvPending.contains("terminal || receipt.directNext == nil") &&
+              tvPending.contains("receipt.owner.isCurrent") &&
+              tvPending.contains("sourcePanelRequest != target || directResumeSourceTask == nil") &&
+              tvPending.contains("hydrateEpisodeSourcesForPlayerUI(pending.meta, remaining: receipt)"),
+              "TV loads choices for an unproven episode and terminal failures without stealing the live retry reply")
         let resumeHydration = region(player, "private func hydrateDirectResumeMetadataForPlayerUI()", "private func hydrateDirectResumeSeriesInventory")
         check(resumeHydration.contains("if isEpisodePlaybackContext {") && resumeHydration.contains("hydrateEpisodeSources(current, owner: owner)\n            return"), "current-series resume sources cannot evict shared detail while movie route remains unchanged")
         let tvResume = region(tv, "private func hydrateDirectResumeMetadataForPlayerUI()", "private func hydrateDirectResumeSeriesInventory")
@@ -542,9 +559,12 @@ final class EpisodeFixtureProtocol: URLProtocol, @unchecked Sendable {
                   && inventory.contains("decodedQualityGateApplies") && inventory.contains("pendingAdvance == nil")
                   && recheck.contains("pendingAdvance == nil") && recheck.contains("incomingAudioInventory.owner == loadToken"),
                   "Home and recovery without a pending episode verify actual tracks and can re-enter a parked first frame")
-            check(inventory.contains("selectedLanguage: admission.id == nil ? tracks.first(where: \\.selected)?.lang : nil")
+            check(inventory.contains("let selected = tracks.first(where: \\.selected)")
+                  && inventory.contains("selectedLanguage: admission.id == nil ? selected?.lang : nil")
+                  && inventory.contains("verifiedMember: canUseUntagged && sourceOwner.confirmsMember(release,")
+                  && inventory.contains("receipt: pendingAdvance?.selectionReceipt")
                   && inventory.contains("incomingAudioInventory.requestSelection(owner: loadToken"),
-                  "unlabelled episodes wait for the actual selected language and issue a track change at most once")
+                  "the player verifies unlabelled members and requests a known track at most once")
             check(host.contains("incomingEpisodeChoice = initialPreparedChoice")
                   && host.contains("incomingEpisodeChoice = recoveryChoice"),
                   "Up next and an admitted replacement carry watched audio to auto-selection")
@@ -760,6 +780,30 @@ final class EpisodeFixtureProtocol: URLProtocol, @unchecked Sendable {
         seed()
         check(retry.takeWatched(seriesID: "TITLE", videoID: "E7", providers: providers) == nil,
               "the same series cannot borrow a different episode reply")
+        let pending = EpisodeSourceReceipt(videoID: "E8", owner: owner)
+        let failedAddress = EpisodeSourceReceipt.DirectNext.RefusedFile(cause: .unavailable, location: 1,
+                                                                       filename: nil, videoHash: nil)
+        func carry(_ deadline: TimeInterval = ProcessInfo.processInfo.systemUptime + 1) {
+            pending.acceptWatched(group, seriesID: "TITLE", provider: providers[1], deadline: deadline)
+            retry.directNext = .init(seriesID: "TITLE", title: "Series", season: 1, episode: 8, current: .init(id: "E7"),
+                                     excluded: [], audio: "en", rejected: [failedAddress])
+            retry.inheritRemaining(from: pending)
+        }
+        let count = await probe.starts.count
+        carry()
+        let siblingRows = await advance(providers, fetch: fetch)
+        check(await probe.starts.count == count && siblingRows == issued && take() == group,
+              "a failed open ranks the remaining exact reply without another request")
+        carry(0)
+        let expired = await advance(providers, fetch: fetch)
+        check(await probe.starts.count > count && expired == issued,
+              "after a slow open expires the player obtains a new answer")
+        let refound = await probe.starts.count
+        carry()
+        let refetch = await advance(providers, refind: true, fetch: fetch)
+        check(await probe.starts.count > refound && refetch == issued,
+              "explicit re-find cannot use another opening's reply")
+        retry.directNext = nil
         seed()
         let unscoped = providers.map { record in
             EpisodeSourceProvider(source: record.source, videoID: record.videoID, streamID: record.streamID,

@@ -304,6 +304,11 @@ final class TraktNextEpisodeConsumer<Owner: Hashable & Sendable>: Sendable {}
     let credentialAuthority = CredentialScopeRegistry.shared
     private var accountReconnectFailureCapture: CredentialScopeRegistry.Capture?
     private var backupUploadReconnectFailureCapture: CredentialScopeRegistry.Capture?
+    func refuseUploadsForFixture() {
+        backupUploadReconnectFailureCapture = credentialAuthority.capture()
+        backupUploadFailure = .authorization
+        hasPendingPush = true
+    }
     private var token: String? = "fixture-bearer"
     private var syncCompletionWaiters: [UUID: [UUID: CheckedContinuation<Void, Never>]] = [:]
     private enum NativeBackupHistory { case seen, confirmedAbsent }
@@ -357,7 +362,10 @@ final class TraktNextEpisodeConsumer<Owner: Hashable & Sendable>: Sendable {}
     }
     static func nativeWebsiteEvents(_ doc: [String: Any]) throws -> [VortxJSON] { [] }
     static func nativeWebsiteAddonEvents(_ doc: [String: Any]) throws -> [VortxJSON] { [] }
-    func nativeLegacyWatchlists(_ doc: [String: Any]) throws -> [UUID: [VortxNativeWatchlist.Entry]] { [:] }
+    func nativeLegacyWatchlists(_ doc: [String: Any], validating: () throws -> Void) async throws -> [UUID: [VortxNativeWatchlist.Entry]] {
+        try validating()
+        return [:]
+    }
     func publishNativeWebsiteOutcome(_ value: VortxJSON, capture: CredentialScopeRegistry.Capture) throws {}
     func nativeMutationDidCommit(credentialCapture: CredentialScopeRegistry.Capture) { hasPendingPush = true }
     func rememberNativeBackup(capture: CredentialScopeRegistry.Capture) -> Bool { isCurrent(capture) }
@@ -649,6 +657,10 @@ final class TraktNextEpisodeConsumer<Owner: Hashable & Sendable>: Sendable {}
                         manager.dirtySettings[CatalogPrefsStore.widthKey] = 4000
                         try emit(["dirty": true, "width": CatalogPreferences.shared.posterWidth.rawValue])
                         continue
+                    }
+                    if instruction == "pause-uploads" {
+                        manager.refuseUploadsForFixture()
+                        try emit(["paused": true]); continue
                     }
                     if instruction == "clear-pending" {
                         manager.hasPendingPush = false; try emit(["cleared": true]); continue

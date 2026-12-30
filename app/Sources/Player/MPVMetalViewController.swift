@@ -636,6 +636,7 @@ private final class MPVNativeState: Sendable {
         var decoderFailureReceipts = Set<String>()
         var audioOutputReceipts = Set<String>()
         var lastTimePosEmit: TimeInterval = 0
+        var episodeFileTail = EpisodeFileTail<PlayerLoadToken>()
         var lastCacheTimeEmit: TimeInterval = 0
         var userSeekedSinceRampSample = false
         var cacheReadaheadRampGeneration: UInt64 = 0
@@ -6120,7 +6121,7 @@ final class MPVMetalViewController: PlatformViewController {
     private func prepareOriginalSubtitleAlignment(remote: URL, url: String, title: String, lang: String,
         owner: PlayerSubtitleAlignmentOwner, original: OriginalSubtitleAlignmentAdmission,
         normalMount: AutomaticSubtitleMountReceipt?, localSnapshot: AutomaticSubtitleSnapshot? = nil,
-        verdict: MPVSubtitleTimingVerdictSlot? = nil,
+        verdict: MPVSubtitleTimingVerdictSlot? = nil, probeAttempt: Int = 0,
         finish: MPVMainCompletion<PlayerSubtitleAlignmentResult>
     ) {
         let context = original.context
@@ -6140,7 +6141,7 @@ final class MPVMetalViewController: PlatformViewController {
                 } ?? false
                 guard matches else { finish.finish(.superseded); return }
             }
-            let original = context.withBorrow { handle -> (MPVReferenceAlignmentCapture, MPVOwnedSubtitleTransport.Snapshot)? in
+            let localReference = context.withBorrow { handle -> (MPVReferenceAlignmentCapture, MPVOwnedSubtitleTransport.Snapshot)? in
                 self.loadTokenLock.lock(); defer { self.loadTokenLock.unlock() }
                 guard self.nativeContext === context, self.callbackLoadToken(requiresLoadedFile: true) == load,
                       self.externalSubtitleRequestGeneration == generation.0,
@@ -6155,19 +6156,50 @@ final class MPVMetalViewController: PlatformViewController {
                 return (capture, snapshot)
             } ?? nil
             guard !cancellation.isCancelled else { finish.finish(.superseded); return }
-            guard let (capture, snapshot) = original else {
-                let remoteCapture = context.withBorrow { handle -> MPVRemoteReferenceTransport.Capture? in
+            guard let (capture, snapshot) = localReference else {
+                let probe = context.withBorrow { handle -> Result<MPVRemoteReferenceTransport.Capture, SubtitleReferenceProbeFailure>? in
                     self.loadTokenLock.lock(); defer { self.loadTokenLock.unlock() }
-                    guard self.nativeContext === context, self.callbackLoadToken(requiresLoadedFile: true) == load,
-                          self.externalSubtitleRequestGeneration == generation.0,
-                          self.native.read({ $0.subtitleAlignmentGeneration }) == generation.1,
+                    guard self.permitsOriginalSubtitleSelection(original),
                           let entry = self.loadProvenance.activeEntryID else { return nil }
-                    guard let capability = MPVRemoteReferenceTransport.capability(handle, expectedEntry: entry),
-                          normalMount.map({ capability.primarySID == $0.trackID && capability.primaryExternal }) ?? true else { return nil }
-                    return capability
+                    let result = MPVRemoteReferenceTransport.probe(handle, expectedEntry: entry)
+                    if case .success(let capability) = result, let normalMount,
+                       capability.primarySID != normalMount.trackID || !capability.primaryExternal {
+                        return .failure(.primaryPending)
+                    }
+                    if case .failure(.notReady) = result,
+                       SubtitleReferenceProbeFailure.notReady.waitMilliseconds(after: probeAttempt) == nil,
+                       MPVReferenceAlignmentCapture.hasEmbeddedSubtitle(handle) == false {
+                        return .failure(.noEmbeddedTrack)
+                    }
+                    return result
                 } ?? nil
-                guard let remoteCapture else { verdict?.record(.noReference); finish.finish(.unavailable); return }
-                // The reference track's language and forced flag, read from the same track list (design 5.5).
+                guard let probe, self.permitsOriginalSubtitleSelection(original) else {
+                    finish.finish(.superseded); return
+                }
+                let remoteCapture: MPVRemoteReferenceTransport.Capture
+                switch probe {
+                case .success(let ready):
+                    remoteCapture = ready
+                    if probeAttempt > 0 {
+                        DiagnosticsLog.log("subtitles", "reference ready retry=\(probeAttempt)")
+                    }
+                case .failure(let reason):
+                    // Keep the original mount visible. Recheck its owner and track after each wait.
+                    if normalMount != nil, let delay = reason.waitMilliseconds(after: probeAttempt) {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(delay)) { [weak self] in
+                            guard let self, self.permitsOriginalSubtitleSelection(original) else {
+                                finish.finish(.superseded); return
+                            }
+                            self.prepareOriginalSubtitleAlignment(remote: remote, url: url, title: title, lang: lang,
+                                owner: owner, original: original, normalMount: normalMount, localSnapshot: localSnapshot,
+                                verdict: verdict, probeAttempt: probeAttempt + 1, finish: finish)
+                        }
+                        return
+                    }
+                    DiagnosticsLog.log("subtitles", "reference check reason=\(reason.rawValue) retries=\(probeAttempt)")
+                    verdict?.record(reason.verdict)
+                    finish.finish(.unavailable); return
+                }
                 let referenceTrack = Int(exactly: remoteCapture.sid).flatMap { sid in
                     context.withBorrow { handle in MPVReferenceAlignmentCapture.referenceTrackFacts(handle, trackID: sid) }
                 }
@@ -6207,7 +6239,8 @@ final class MPVMetalViewController: PlatformViewController {
                         verdict?.record(SubtitleTimingVerdict(outcome, sent: []), reference: reference)
                         finish.finish(.unmatched); return
                     case .failure(.extraction), .failure(.originalExtractionMismatch):
-                        verdict?.record(.noReference)
+                        DiagnosticsLog.log("subtitles", "reference check reason=extractionFailed")
+                        verdict?.record(SubtitleReferenceProbeFailure.extractionFailed.verdict)
                         finish.finish(.unavailable); return
                     case .failure: finish.finish(.unavailable); return
                     }
@@ -6404,8 +6437,16 @@ final class MPVMetalViewController: PlatformViewController {
         let read = await context.referenceCommand(.read(capture), cancellation: remoteCancellation)
         cleanup.receivedRead(read)
         guard case .read(let reference) = read else {
-            verdict?.record(.noReference)
-            return close(cancellation.isCancelled ? .superseded : .unavailable)
+            guard current() else { return close(.superseded) }
+            let reason: SubtitleReferenceProbeFailure = switch read {
+            case .rejected: .readRejected
+            case .unconfirmed: .readUnconfirmed
+            case .terminated: .readTerminated
+            default: .invalidResponse
+            }
+            DiagnosticsLog.log("subtitles", "reference check reason=\(reason.rawValue)")
+            verdict?.record(reason.verdict)
+            return close(.unavailable)
         }
         guard current() else { return close(.superseded) }
         let bytes: Data?
@@ -7858,6 +7899,24 @@ final class MPVMetalViewController: PlatformViewController {
              exhaustion.map { $0 as any Sendable } ?? "Seek recovery failed: \(reason)", loadToken: loadToken)
     }
 
+    /// Use the cached read from the event queue. Never ask the retired player synchronously at EOF.
+    func episodeFileTailReached(owner: PlayerLoadToken, seconds: Double, now: TimeInterval) -> Bool {
+        native.read { $0.episodeFileTail.reached(owner: owner, at: seconds, now: now) }
+    }
+
+    private nonisolated func sampleEpisodeFileTail(_ seconds: Double, owner: PlayerLoadToken,
+                                                  now: TimeInterval, handle: OpaquePointer) {
+        guard native.read({ $0.episodeFileTail.wantsSample(owner: owner, seconds: seconds, now: now) }) else { return }
+        let position = diagnosticInt("stream-pos", handle: handle)
+        let size = diagnosticInt("file-size", handle: handle)
+        let cacheEnd = diagnosticDouble("demuxer-cache-time", handle: handle)
+        native.update { state in
+            guard state.loadProvenance.activeToken == owner else { return }
+            state.episodeFileTail.sample(owner: owner, seconds: seconds, now: now, position: position,
+                                        size: size, cacheEnd: cacheEnd)
+        }
+    }
+
     /// mpv emits time-pos changes far faster than the UI needs (often per decoded
     /// frame), and each one hops to the main actor and re-renders the player's
     /// scrubber. Coalesce to ~4 Hz: smooth for a scrubber, and it stops the playhead
@@ -8260,6 +8319,9 @@ final class MPVMetalViewController: PlatformViewController {
                         case MPVProperty.duration:
                             if let value = UnsafePointer<Double>(OpaquePointer(property.data))?.pointee,
                                let duration = MPVDurationProbePolicy.integerSeconds(value) {
+                                if let owner = rawSeekOwner, !isLoopingPreview {
+                                    self.native.update { $0.episodeFileTail.observeDuration(value, owner: owner) }
+                                }
                                 if self.ownsSharedProbeState { VXProbeState.shared.setPlayer(dur: duration) }
                                 self.emit(propertyName, value)
                             }
@@ -8299,6 +8361,9 @@ final class MPVMetalViewController: PlatformViewController {
                                 ) {
                                     if self.ownsSharedProbeState { VXProbeState.shared.setPlayer(pos: Int(value)) }
                                     if let loadToken = rawSeekOwner {
+                                        if rawSeekEvidence?.settled == true, rawSeekEvidence?.attributed == true, !isLoopingPreview {
+                                            self.sampleEpisodeFileTail(value, owner: loadToken, now: now, handle: handle)
+                                        }
                                         self.emit(
                                             propertyName,
                                             PlayerTimePositionEvent(seconds: value, loadToken: loadToken,
@@ -8566,6 +8631,7 @@ final class MPVMetalViewController: PlatformViewController {
                         }
                         guard let loadToken = self.loadToken(forEntryID: ef.playlist_entry_id) else { break }
                         if ef.reason == MPV_END_FILE_REASON_ERROR {
+                            self.native.update { $0.episodeFileTail.recordFailure(owner: loadToken) }
                             DispatchQueue.main.async { [weak self] in
                                 guard let self, self.mpv != nil,
                                       PlayerLoadProvenanceState.accepts(

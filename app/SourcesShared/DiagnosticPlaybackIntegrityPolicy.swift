@@ -63,6 +63,51 @@ struct FreshPlaybackOriginPolicy<Token: Equatable> {
     func hasFailed(owner: Token) -> Bool { self.owner == owner && phase == .failed }
 }
 
+/// Only the mpv event queue samples byte progress. A demuxer may read ahead, so even
+/// a positive observation can only corroborate an EOF with moving playback.
+struct EpisodeFileTail<Token: Equatable & Sendable>: Sendable {
+    private var owner: Token?
+    private var duration: Double = 0
+    private var last: (seconds: Double, at: TimeInterval, reached: Bool, cacheEnd: Double)?
+    private var failed = false
+
+    mutating func observeDuration(_ seconds: Double, owner: Token) {
+        if self.owner != owner {
+            self.owner = owner
+            last = nil
+            failed = false
+        }
+        duration = seconds.isFinite && seconds > 0 ? seconds : 0
+    }
+
+    mutating func recordFailure(owner: Token) {
+        if self.owner == owner { failed = true }
+    }
+
+    func wantsSample(owner: Token, seconds: Double, now: TimeInterval) -> Bool {
+        self.owner == owner && !failed && duration >= 600 && seconds >= duration - 45 && seconds < duration
+            && now - (last?.at ?? -.infinity) >= 1
+    }
+
+    mutating func sample(owner: Token, seconds: Double, now: TimeInterval, position: Int?, size: Int?, cacheEnd: Double?) {
+        guard wantsSample(owner: owner, seconds: seconds, now: now) else { return }
+        // Never use bytes from a different load, or the demuxer's read-ahead as proof
+        // that the viewer reached the end of the playable portion.
+        guard let size, size > 0, let position, (0...size).contains(position),
+              let cacheEnd, cacheEnd.isFinite, cacheEnd > 0 else {
+            last = (seconds, now, false, 0)
+            return
+        }
+        last = (seconds, now, size - position <= size / 1_000, cacheEnd)
+    }
+
+    func reached(owner: Token, at position: Double, now: TimeInterval) -> Bool {
+        guard self.owner == owner, !failed, let last, (0...2.5).contains(now - last.at),
+              (0...5).contains(position - last.seconds) else { return false }
+        return last.reached && abs(position - last.cacheEnd) <= 2
+    }
+}
+
 /// A decoder EOF is not necessarily content completion: a truncated HTTP/torrent response can end cleanly
 /// after one frame. Only load-owned media telemetry is evidence here, never UI scrub/resume targets or CW
 /// persistence floors. Keep live and unknown-duration semantics unchanged and tolerate a small final tail.
@@ -79,6 +124,7 @@ struct PlaybackCompletionEvidence<Token: Equatable> {
     private var settledPosition: Double?
     private var duration: Double?
     private var rejectedEOF = false
+    private var tailMotion: (start: TimeInterval, latest: TimeInterval)?
 
     // AVPlayer can replace its physical item while retaining a logical load token. Evidence and the
     // duplicate-EOF latch must never survive that replacement. mpv mints a fresh token on every reload.
@@ -90,17 +136,47 @@ struct PlaybackCompletionEvidence<Token: Equatable> {
         settledPosition = nil
         duration = nil
         rejectedEOF = false
+        tailMotion = nil
     }
 
-    mutating func recordPosition(_ seconds: Double, owner: Token, transportSettled: Bool = true) {
+    mutating func recordPosition(_ seconds: Double, owner: Token, transportSettled: Bool = true,
+                                 at now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         guard self.owner == owner, seconds.isFinite, seconds >= 0 else { return }
+        let previous = settledPosition
         position = seconds
         settledPosition = transportSettled ? seconds : nil
+        guard transportSettled, let duration, duration >= 600, seconds >= duration - 45,
+              seconds < duration, now.isFinite else { tailMotion = nil; return }
+        // A jump, pause or stall must earn a new stretch of moving playback.
+        if let previous, let motion = tailMotion {
+            let elapsed = now - motion.latest, delta = seconds - previous
+            if delta == 0 { return }
+            if elapsed > 0, elapsed <= 2, delta >= elapsed * 0.2, delta <= 4 * elapsed + 0.1 {
+                tailMotion = (motion.start, now)
+                return
+            }
+        }
+        tailMotion = (now, now)
+    }
+
+    /// The caller has verified the committed episode, a real EOF, allowed autoplay and a
+    /// released successor. Consume only a slightly short end. Do not credit a completion.
+    mutating func takeClosingEpisode(owner: Token, protectedUntil: Double, fileTail: Bool,
+                                     now: TimeInterval) -> Bool {
+        guard self.owner == owner, !rejectedEOF, let duration, let position = settledPosition,
+              duration >= 600, position >= protectedUntil, fileTail,
+              duration - position <= min(30, duration * 0.02),
+              duration - position > min(30, duration * 0.01),
+              let motion = tailMotion, (0...2).contains(now - motion.latest),
+              motion.latest - motion.start >= 1 else { return false }
+        rejectedEOF = true
+        return true
     }
 
     mutating func invalidateSettledPosition(owner: Token) {
         guard self.owner == owner else { return }
         settledPosition = nil
+        tailMotion = nil
     }
 
     func settledProgress(owner: Token) -> (position: Double, duration: Double)? {
@@ -1028,15 +1104,20 @@ enum EpisodicAssetSanityPolicy {
 
     /// Use the actual decoded picture. Normalize the marketing 4K rank and allow
     /// a small crop while rejecting even a one-tier drop on an automatic pick.
-    static func qualityVerdict(evidence: Evidence, floor: Int?, automatic: Bool, minimumHeight: Int? = nil) -> Verdict {
+    static func qualityVerdict(evidence: Evidence, floor: Int?, automatic: Bool,
+                               minimumHeight: Int? = nil, sameRelease: Bool = false) -> Verdict {
         guard automatic, !evidence.isLive, !evidence.isTrailer else { return .accept }
         if let minimumHeight, minimumHeight > 0 {
             // Encoders can vary the crop by a few lines even across the same 4K
             // release (3840x1744 vs 3840x1740). Keep the independent tier check.
             let tier = floor == 4000 ? 2160 : (floor ?? 0)
             let croppedInTier = minimumHeight < tier && widthClass(evidence.actualWidth) == tier
+            // Two episodes in one verified release can use different aspect ratios.
+            // A full-width scope frame must still resolve to the watched picture tier.
+            let sameTier = sameRelease && tier >= 720 && widthClass(evidence.actualWidth) == tier
+                && evidence.actualHeight >= tier * 3 / 5
             let allowance = croppedInTier ? min(16, minimumHeight / 100) : 0
-            guard evidence.actualWidth > 0, evidence.actualHeight >= minimumHeight - allowance
+            guard evidence.actualWidth > 0, sameTier || evidence.actualHeight >= minimumHeight - allowance
             else { return .reject }
         }
         guard let floor, floor > 0, evidence.actualWidth > 0, evidence.actualHeight > 0 else { return .accept }

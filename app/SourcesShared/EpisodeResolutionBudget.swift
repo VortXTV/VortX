@@ -3,7 +3,7 @@ import Foundation
 /// One monotonic budget, minted before episode discovery and inherited through callback-based
 /// resolvers. A nested local NNTP/cloud wait cannot silently start a new full request window.
 struct EpisodeResolutionBudget: Equatable, Sendable {
-    enum Origin: String, Sendable { case automatic, manual, languageRecovery, retry }
+    enum Origin: String, Sendable { case automatic, manual, languageRecovery, sourceRecovery, retry }
     static let preferredUsenetSeconds: TimeInterval = 35
     static let fallbackSeconds: TimeInterval = 8
     static let admissionSeconds: TimeInterval = 2
@@ -33,7 +33,7 @@ struct EpisodeResolutionBudget: Equatable, Sendable {
         !exited && deadlineScheduled && owner != nil && owner == currentOwner && !admitted
     }
 
-    /// Re-list once when automatic Next has no eligible rows. The same owner, ranking closure
+    /// Re-list once for automatic Next or an exact viewer selection. The same owner, ranking closure
     /// and monotonic budget cover both attempts. No file is opened by this step.
     @MainActor
     func collectRanked<Groups, Candidate>(
@@ -41,13 +41,21 @@ struct EpisodeResolutionBudget: Equatable, Sendable {
         refindEnabled: () -> Bool,
         isCurrent: () -> Bool,
         now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+        verifiedMemberRetry: Bool = false,
+        verifiedSelection: Bool = false,
         ifExhausted: () -> (groups: Groups, candidates: [Candidate])? = { nil },
         collect: (TimeInterval, Bool) async -> (groups: Groups, candidates: [Candidate])?
     ) async -> (groups: Groups, candidates: [Candidate])? {
         guard !Task.isCancelled, isCurrent(),
               let first = await collect(firstDeadline, false),
               !Task.isCancelled, isCurrent() else { return nil }
-        guard origin == .automatic, first.candidates.isEmpty else { return first }
+        guard first.candidates.isEmpty else { return first }
+        // Only the transferred attempt can use the remaining copies. The
+        // failed address/file is already excluded. Never re-list twice here.
+        if (origin == .languageRecovery || origin == .sourceRecovery), verifiedMemberRetry, now() < candidateDeadline {
+            return ifExhausted() ?? first
+        }
+        guard origin == .automatic || (verifiedSelection && (origin == .manual || origin == .retry)) else { return first }
         // The alternate only reads the final listing. Never use the initial reply when
         // a refresh was requested but could not complete inside this attempt's budget.
         guard refindEnabled() else { return now() < candidateDeadline ? ifExhausted() ?? first : first }

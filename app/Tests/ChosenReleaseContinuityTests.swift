@@ -168,7 +168,8 @@ import Foundation
                          && untried.contains("origin.installation == choice.installation")
                          && untried.contains("let audioCheck = pendingAdvance.map")
                          && untried.contains("proof.groups(currentSourceGroups, directOnly: true, advancing: pendingAdvance != nil,")
-                         && untried.contains("audioCheck: audioCheck, matchesTarget: { s in")
+                         && untried.contains("audioCheck: audioCheck, audioFileHost: SourceIndexContract.isPublicPooledHost,")
+                         && untried.contains("matchesTarget: { s in")
                          && untried.contains("!languageRejectedStreams.contains(s.id)")
                          && !failover.contains("StreamRanking.best("),
                          "\(name) requires a current scoped mount even before first frame and never uses an unscoped fallback")

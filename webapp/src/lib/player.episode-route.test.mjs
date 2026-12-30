@@ -1,0 +1,254 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
+import { Storage } from "./auth-adoption.fixtures.mjs";
+import { createFakeDom, FakeEvent } from "./fixtures/fakeDom.mjs";
+
+// Exercise the real Detail -> play -> failure -> sibling -> next episode path.
+// Only the add-on response, account storage and browser media device are simulated.
+const route = globalThis.episodeRoute = {};
+const store = `export const installedUrls=()=>[], captureProgressAdmission=()=>()=>true,
+  recordProgress=()=>{}, cwPosition=()=>0, completedMovieIds=()=>null, completedEpisodeIds=()=>new Set(),
+  cwProgressForEpisodes=ids=>ids.map(()=>0), cwResumeId=()=>null, inLibrary=()=>false, toggleLibrary=()=>{},
+  hasNativeAccountProjection=()=>false, canEditAccountWatchlist=()=>false, inAccountWatchlist=()=>false, setAccountWatchlist=()=>false;`;
+const detailMocks = {
+  "../lib/addon": `export const fetchMeta=async()=>globalThis.episodeRoute.meta, fetchSimilar=async()=>[],
+    fetchStreams=async(_,type,id,opts)=>globalThis.episodeRoute.read(id,opts), fetchSubtitles=async()=>[];`,
+  "../lib/store": store,
+  "../lib/skip": "export const fetchSkipSegments=async()=>[];",
+  "../lib/trailer": "export const resolveBackendTrailer=async()=>null,userTrailerLang=()=>'';",
+  "./board": "export const posterCard=()=>'';",
+};
+const playerMocks = {
+  "./store": store,
+  "./subtitleTimingStore": "export const timingKey=()=>null,loadTiming=()=>null,saveTiming=()=>{};",
+};
+registerHooks({ resolve(specifier, context, next) {
+  const src = context.parentURL?.endsWith("/views/detail.ts") ? detailMocks[specifier] :
+    context.parentURL?.endsWith("/lib/player.ts") ? playerMocks[specifier] : undefined;
+  return src ? { url:"data:text/javascript," + encodeURIComponent(src), shortCircuit:true } : next(specifier, context);
+} });
+globalThis.localStorage = new Storage();
+globalThis.sessionStorage = new Storage();
+globalThis.fetch = async () => { throw new Error("No network in an episode fixture"); };
+globalThis.window = Object.assign(new EventTarget(), {
+  setTimeout: () => 1, clearTimeout() {}, setInterval: () => 1, clearInterval() {},
+});
+globalThis.HTMLElement = class extends EventTarget {};
+const dom = createFakeDom({ Base:HTMLElement, createElement: tag => tag === "video" ? makeVideo() : undefined });
+dom.FakeElement.prototype.append = function (...nodes) { for (const node of nodes) this.appendChild(node); };
+dom.FakeElement.prototype.replaceChildren = function (...nodes) { this.textContent = ""; this.append(...nodes); };
+globalThis.document = dom.document;
+document.documentElement.style = { setProperty() {}, removeProperty() {} };
+function makeVideo() {
+  const v = Object.assign(new dom.FakeElement("video"), {
+    duration:1500, currentTime:0, paused:true, muted:false, volume:1, ended:false, error:null, seeking:false,
+    playbackRate:1, readyState:4, buffered:{ length:0 }, textTracks:[], canPlayType:() => "", load() {},
+    async play() { this.paused = false; this.dispatchEvent(new FakeEvent("play")); },
+    pause() { if (!this.paused) { this.paused = true; this.dispatchEvent(new FakeEvent("pause")); } },
+  });
+  Object.defineProperty(v, "src", {
+    get() { return this.getAttribute("src") ?? ""; },
+    set(url) { this.setAttribute("src", url); this.currentSrc = url; route.opens.push(url); },
+  });
+  return v;
+}
+const host = document.createElement("div"), detail = document.createElement("div");
+host.id = "player";
+host.className = "hidden";
+document.body.appendChild(host);
+document.body.appendChild(detail);
+const player = await import("./player.ts");
+const { openDetail, closeDetail, handleDetailClick } = await import("../views/detail.ts");
+const { getSettings, updateSettings } = await import("./settings.ts");
+const { resetBingeStreak } = await import("./stillWatching.ts");
+const video = () => host.querySelector("video");
+const flush = () => new Promise(resolve => setImmediate(resolve));
+function row(n, version) {
+  const hidden = route.quality === "unstated" || (route.quality === "remaining unstated" && n === 2 && version !== 1);
+  const filename = "Harbour.S01E0" + n + (hidden ? "." : ".2160p.") + "WEB-DL.V" + version + ".x264-Crew.mp4";
+  return { name:hidden ? "[RD+]" : "[RD+] 4K", url:"https://media.invalid/" + filename,
+    behaviorHints:{ filename, bingeGroup:"edition", videoSize:3_000_000_000 } };
+}
+function playing() {
+  const v = video();
+  Object.assign(v, { videoWidth:3840, videoHeight:2160 });
+  v.dispatchEvent(new FakeEvent("playing"));
+  return v;
+}
+async function start(t, member = row, settings = {}) {
+  resetBingeStreak();
+  updateSettings({ audioLang:"en", preferredAudioOnly:true, onlineSkipSuggestions:false, stillWatchingPrompt:false, ...settings });
+  route.opens = [];
+  route.meta = { id:"tt7", type:"series", name:"Harbour", videos:[1, 2, 3].map(n =>
+    ({ id:"tt7:1:" + n, season:1, episode:n, title:"Episode " + n })) };
+  route.read = (id, opts) => {
+    const n = +id.at(-1);
+    const streams = n === 2 ? [1, 2, 3].map(i => member(n, i)) : [member(n, opts.refind ? 2 : 1)];
+    return [{ transportUrl:"a", addonName:"A", streams }, { transportUrl:"b", addonName:"B", streams:[member(n, 9)] }];
+  };
+  t.after(() => { player.close(); closeDetail(); });
+  await openDetail(detail, [], "series", "tt7");
+  const button = document.createElement("button");
+  button.setAttribute("data-action", "open-episode");
+  button.setAttribute("data-video-id", "tt7:1:1");
+  await handleDetailClick(button);
+  await flush();
+  await handleDetailClick(detail.querySelector('[data-action="play-best"]'));
+  await flush();
+  assert.equal(video()?.src, member(1, 1).url);
+  return playing();
+}
+async function next() {
+  host.querySelector("#pl-next").click();
+  await flush();
+}
+async function fail() {
+  const v = video();
+  v.error = { code:3 };
+  v.dispatchEvent(new FakeEvent("error"));
+  await flush();
+}
+function drawer(n) {
+  host.querySelector("#pl-browse").click();
+  const card = host.querySelectorAll(".pb-episode")[n - 1];
+  card.onclick();
+  if (card.isConnected) card.onclick();
+}
+for (const action of ["EOF","Next","drawer"]) for (const mode of ["known","unlabelled","later match","later dead",
+  "use available track","late inventory","unlabelled late inventory","commentary","descriptions","main-desc","Descriptive Audio","Audio-Description",
+  "strict","strict at decoder","low picture"]) {
+  test("episode audio fallback in real Detail and player (" + action + ", " + mode + ")", async t => {
+    route.quality = "";
+    const auxiliary = ["commentary","descriptions","main-desc","Descriptive Audio","Audio-Description"].includes(mode);
+    const member = (episode, copy) => {
+      const item = row(episode,copy);
+      if (episode === 2 && ["known","strict","late inventory","use available track"].includes(mode)) item.description = "Audio: French";
+      if (episode === 2 && mode === "later match" && copy === 3) item.description = "Audio: Italian";
+      return item;
+    };
+    const first = await start(t,member,{ audioLang:auxiliary ? "" : "en", preferredAudioOnly:mode.startsWith("strict") });
+    const third = [row(3,1),row(3,2)];
+    third[0].description = "Audio: French";
+    third[1].description = "Audio: English";
+    const read = route.read;
+    route.read = (id, opts) => id.endsWith(":3") ? [{ transportUrl:"a",addonName:"A",streams:third }] : read(id,opts);
+    if (action === "EOF") {
+      Object.assign(first, { currentTime:first.duration, ended:true });
+      first.dispatchEvent(new FakeEvent("ended"));
+    } else if (action === "drawer") drawer(2);
+    else await next();
+    await flush();
+    const main = (v, language) => {
+      v.audioTracks = mode.endsWith("late inventory") ? [] : [{ enabled:true,language,
+        kind:auxiliary && !mode.includes("Audio") ? mode : "main",label:mode.includes("Audio") ? mode : "" }];
+      if (mode === "use available track") v.audioTracks.push({ enabled:false,language:"en",kind:"main" });
+      Object.assign(v, { videoWidth:3840, videoHeight:mode === "low picture" ? 1080 : 2160 });
+      v.dispatchEvent(new FakeEvent("loadedmetadata"));
+      v.dispatchEvent(new FakeEvent("playing"));
+    };
+    const rejected = auxiliary || mode.startsWith("strict") || mode === "low picture";
+    const attempts = mode === "strict" ? 0 : mode === "later match" ? 2 :
+      ["known","late inventory","unlabelled late inventory","use available track"].includes(mode) ? 1 : mode === "later dead" ? 4 : 3;
+    for (let i = 0; i < attempts; i++) {
+      const copy = i % 3 + 1;
+      assert.equal(video()?.src,member(2,copy).url);
+      if (mode === "later dead" && i > 0 && i < 3) await fail();
+      else main(video(),mode === "later match" && i === 1 ? "en" : "fr");
+      await flush();
+    }
+    assert.equal(route.opens.length,attempts + 1);
+    assert.equal(player.isPlayerOpen(),!rejected);
+    if (rejected) return;
+    assert.equal(video()?.paused,false);
+    if (mode.endsWith("late inventory")) {
+      video().audioTracks = [{enabled:true,language:"fr",kind:"main"}];
+      playing();
+    }
+    if (mode === "use available track") assert.equal(video().audioTracks[1].enabled,true);
+    assert.equal(getSettings().audioLang,"en");
+    await next();
+    assert.equal(video()?.src,third[1].url,"the fallback never changes the series language");
+  });
+}
+for (const action of ["EOF", "Next", "drawer"]) for (const shape of ["anime","query id","file index","proxy","audio","pack"]) {
+  test("episode recheck in real Detail and player skips a misleading first row (" + action + ", " + shape + ")", async t => {
+    route.quality = "";
+    const member = (episode, copy) => {
+      const n = episode === 2 && copy === 1 ? 3 : episode;
+      const item = row(n, copy);
+      if (shape === "anime") {
+        item.behaviorHints.filename = "[Crew] Harbour - 0" + n + " (2160p HEVC).mkv";
+        item.url = "https://media.invalid/" + copy + "/" + encodeURIComponent(item.behaviorHints.filename);
+      }
+      if (shape === "query id") item.url = "https://cdn" + n + ".invalid/dl?id=k" + n + copy + "&sig=sign" + n;
+      if (shape === "file index") item.url = "https://media.invalid/p/" + "a".repeat(40) + "/" + (n * 10 + copy);
+      if (shape === "proxy") item.url = "https://worker.invalid/api/v1/proxy/e.signed.file" + n + copy + "/" + item.behaviorHints.filename;
+      if (shape === "audio") item.description = "WEB-DL DDP5.1 2160p\nAudio: English, Italian";
+      if (shape === "pack") item.title = "Harbour S01 - S05\n📄 " + item.behaviorHints.filename;
+      return item;
+    };
+    const original = await start(t,member);
+    if (action === "EOF") {
+      Object.assign(original, { currentTime:original.duration, ended:true });
+      original.dispatchEvent(new FakeEvent("ended"));
+    } else if (action === "drawer") drawer(2);
+    else await next();
+    await flush();
+    assert.equal(video()?.src,member(2,2).url);
+    await fail();
+    assert.equal(video()?.src,member(2,3).url);
+    assert.deepEqual(route.opens,[member(1,1).url,member(2,2).url,member(2,3).url]);
+  });
+}
+for (const mode of ["EOF", "Next", "all dead", "drawer", "Previous", "Retry", "Next during opening", "drawer during opening",
+  "unstated", "remaining unstated"]) {
+  test("real Detail and player keep the episode selection and its siblings (" + mode + ")", async t => {
+    route.quality = mode;
+    const first = await start(t);
+    if (mode === "Retry") {
+      Object.assign(first, { currentTime:1200, ended:true });
+      first.dispatchEvent(new FakeEvent("ended"));
+      const retry = host.querySelector("#up-next-stay");
+      assert.equal(retry.textContent, "Retry this episode");
+      retry.click(); await flush();
+      assert.equal(video().src, row(1, 2).url);
+      video().dispatchEvent(new FakeEvent("loadedmetadata"));
+      assert.equal(video().currentTime, 1190);
+      return;
+    }
+    if (mode === "EOF") {
+      Object.assign(first, { currentTime:first.duration, ended:true });
+      first.dispatchEvent(new FakeEvent("ended"));
+    } else if (mode === "drawer") drawer(2);
+    else await next();
+    await flush();
+    assert.equal(video()?.src, row(2, 1).url);
+    await fail();
+    assert.equal(video()?.src, row(2, 2).url);
+    if (mode.endsWith("during opening")) {
+      if (mode === "Next during opening") await next();
+      else drawer(3);
+      await flush();
+      assert.equal(video()?.src, row(3, 1).url);
+      return;
+    }
+    if (mode !== "Next") {
+      await fail();
+      assert.equal(video()?.src, row(2, 3).url);
+    }
+    if (mode === "all dead") {
+      await fail();
+      assert.equal(player.isPlayerOpen(), false);
+      assert.ok(detail.querySelector('[data-action="play-stream"]'));
+      assert.deepEqual(route.opens, [row(1, 1).url, ...[1, 2, 3].map(i => row(2, i).url)]);
+      return;
+    }
+    playing();
+    if (mode === "Previous") assert.equal(player.handlePlayerGamepad({ action:"previous" }), true);
+    else await next();
+    await flush();
+    assert.equal(video()?.src, row(mode === "Previous" ? 1 : 3, 1).url);
+    assert.ok(route.opens.every(url => !url.includes(".V9.")));
+  });
+}

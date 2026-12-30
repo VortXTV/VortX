@@ -115,25 +115,28 @@ struct NextEpisodePreloadPolicyTests {
             expect(buffering.contains("AppleCWCard.permitsMediaLocation(") &&
                    buffering.contains("permitsMediaLocation:") && buffering.contains("removePersistedPreparedPick()"),
                    "each player binds redirect checks and retires a contradicted persisted pick")
+            expect(buffering.contains("owner.alternateOpening(") && buffering.contains("nextVideo.allowReplacement(")
+                   && buffering.contains("held.preparedRemux == nil") && buffering.contains("held.transport == nil"),
+                   "retry a direct alternate once without replacing another prepared transport")
             let advance = source.components(separatedBy: path.contains("SourcesTV")
                 ? "private func play(episode" : "private func goToEpisode(").last?
                 .components(separatedBy: "\n    }").first ?? ""
             expect(plan.contains("nextVideo.conflictingSource("),
                    "a refresh cannot republish a known conflicting selection")
             expect(advance.components(separatedBy: "nextVideo.take(").first?.contains("nextVideo.beginAdvance(") == true
-                   && advance.contains(path.contains("SourcesTV") ? "guard url != conflictingURL" : "es.url != conflictingURL"),
+                   && advance.contains(path.contains("SourcesTV") ? "guard !conflictingURLs.contains(url)" : "!conflictingURLs.contains(es.url)"),
                    "cold advance snapshots the conflict before take and rejects the final matching URL")
             let retry = source.components(separatedBy: "private func nextUntriedStream()").last?
                 .components(separatedBy: "\n    }").first ?? ""
-            expect(retry.contains("nextVideo.rejectedSource(") && retry.contains("url != conflictingURL"),
+            expect(retry.contains("nextVideo.rejectedSources(") && retry.contains("!conflictingURLs.contains(url)"),
                    "ordinary hops check the same episode refusal on fresh listings")
             expect(source.contains("nextVideo.clearRejectedSource()"), "a deliberate manual pick clears the refusal")
             if path.contains("SourcesTV") {
-                expect(advance.contains("EpisodeRedirectVeto.permits(stream.url, excluding: conflictingURL)"),
+                expect(advance.contains("EpisodeRedirectVeto.permits(stream.url, excluding: conflictingURLs)"),
                        "Apple TV rejects the original URL in every recovery ranking")
             } else {
                 let detail = (try? String(contentsOfFile: "app/SourcesiOS/iOSDetailView.swift", encoding: .utf8)) ?? ""
-                expect(advance.contains("EpisodeRedirectVeto.$resolving.withValue(conflictingURL)")
+                expect(advance.contains("EpisodeRedirectVeto.$resolving.withValue(conflictingURLs)")
                        && detail.components(separatedBy: "EpisodeRedirectVeto.permits($0.url, excluding: EpisodeRedirectVeto.resolving)").count == 3,
                        "both episode resolvers skip a renamed duplicate and keep looking")
             }

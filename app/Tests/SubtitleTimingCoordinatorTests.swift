@@ -346,6 +346,149 @@ func readOffMain(_ read: @escaping SubtitleTimingCueSource) -> [SubtitleTimedCue
     check(later.status == SubtitleTimingContract.ST_HAND.filled(d: "+1.0"), "the status shows the saved hand value")
 }
 
+@MainActor private func localTimingDistinguishesReleases() {
+    let first = "Show.S01E01.1080p.WEB-DL.x264-AAA"
+    let other = "Show.S01E01.EXTENDED.1080p.WEB-DL.x264-BBB"
+    let poolID = SubtitleReleaseFingerprint.releaseFingerprint(releaseName: first)
+    check(poolID == SubtitleReleaseFingerprint.releaseFingerprint(releaseName: other),
+          "the community identity deliberately groups matching quality words")
+    func scope(_ name: String) -> SubtitleTimingScope? {
+        SubtitleTimingScope(contentKey: "imdb:tt0000001:1:1",
+            releaseFingerprint: SubtitleReleaseFingerprint.localReleaseFingerprint(releaseName: name))
+    }
+    guard let original = scope(first), let alternative = scope(other) else {
+        check(false, "a complete release name gives a device-local scope")
+        return
+    }
+    check(original.releaseFingerprint != poolID, "old quality-only preferences cannot silently become local release IDs")
+    check(original != alternative, "different cuts with the same quality tags have different local scopes")
+    check(original != scope(first.replacingOccurrences(of: "AAA", with: "BBB")), "the release group alone matters")
+    let long = String(repeating: "Show.", count: 20) + first
+    check(scope(long) != scope(long + "-REPACK"), "keep release information after a long title")
+    check(original == scope("  " + first.lowercased() + "  "), "harmless case and whitespace are stable")
+    check(scope("1080p.WEB-DL.x264") == nil, "quality tags alone cannot identify a release")
+    check(scope("unknown") == nil && scope("https://example.invalid/movie") == nil,
+          "a placeholder or a locator cannot scope a hand preference")
+    let torrent = String(repeating: "a", count: 40)
+    let byFile = SubtitleReleaseFingerprint.localReleaseFingerprint(releaseName: first, infoHash: torrent, fileIndex: 1)
+    check(byFile != SubtitleReleaseFingerprint.localReleaseFingerprint(releaseName: first, infoHash: torrent, fileIndex: 2),
+          "two files in the same pack can have different timing")
+    check(SubtitleReleaseFingerprint.localReleaseFingerprint(releaseName: first, videoSize: 1000) !=
+          SubtitleReleaseFingerprint.localReleaseFingerprint(releaseName: first, videoSize: 2000),
+          "a different file size disambiguates identical labels")
+    check(SubtitleReleaseFingerprint.localReleaseFingerprint(releaseName: "1080p", videoHash: "abcd1234abcd1234") != nil,
+          "a known video hash can disambiguate a quality-only label")
+    let defaults = freshDefaults()
+    let player = FakePlayer()
+    let coordinator = makeCoordinator(player, defaults: defaults)
+    func select(_ release: SubtitleTimingScope) {
+        coordinator.didLoad(scope: release, profile: Fixture.profile, resetsDelay: false)
+        player.calls = []
+        mountAndShow(coordinator, player, key: Fixture.keyA, url: Fixture.urlA)
+    }
+    select(original)
+    coordinator.nudge(-3.0)
+    coordinator.flush()
+    select(alternative)
+    check(coordinator.state == .checking && player.mounts.last?.attempt != nil &&
+          !player.calls.contains("applyDelay(-3.0)"), "a different cut starts its own automatic check")
+    select(original)
+    check(coordinator.handSeconds == -3 && player.mounts.last?.attempt == nil,
+          "the original cut still restores its saved delay")
+}
+
+@MainActor private func stableLocalReleaseIdentity() {
+    let file = "Show.S01E01.1080p.WEB-DL.x264-AAA.mkv"
+    let old = "[RD+] Torrentio\n\(file)\n👤 120 💾 1.5 GB ⚙️ Tracker A"
+    let refreshed = "[TB+] Torrentio\n\(file)\n👤 97 💾 1.50 GB ⚙️ Tracker B"
+    let torrent = String(repeating: "a", count: 40)
+    let video = "0123456789abcdef"
+    func identity(_ name: String, _ hash: String? = nil, _ index: Int? = nil, videoHash: String? = nil,
+                  size: Int64? = nil) -> String? {
+        SubtitleReleaseFingerprint.localReleaseFingerprint(releaseName: name, videoHash: videoHash,
+            videoSize: size, infoHash: hash, fileIndex: index)
+    }
+    guard let original = identity(old, torrent, 0), let later = identity(refreshed, torrent.uppercased(), 0),
+          let byVideo = identity(old, videoHash: video) else {
+        check(false, "a complete file identity needs no display metadata")
+        return
+    }
+    check(original == later, "a service, tracker or seeder change cannot lose an indexed torrent preference")
+    check(original == identity("", torrent, 0, size: 1000), "an indexed torrent needs no label or optional size")
+    check(original != identity(old, torrent, 1), "the file index still distinguishes pack members")
+    check(original != identity(old, String(repeating: "b", count: 40), 0), "different torrents stay distinct")
+    check(byVideo == identity(refreshed, torrent, 1, videoHash: video.uppercased(), size: 1000),
+          "the same video hash survives missing or changed transport metadata")
+    check(byVideo == identity("unknown", videoHash: video), "the video hash needs no display name")
+    check(byVideo != identity(old, videoHash: "fedcba9876543210"), "different video hashes stay distinct")
+    check(identity("1080p", torrent) == nil && identity("1080p", torrent, -1) == nil,
+          "an unindexed pack and quality label cannot identify a member")
+    check(identity("1080p", videoHash: String(repeating: "0", count: 16)) == nil,
+          "a placeholder video hash cannot authorize a quality-only restore")
+    check(identity(old, size: 1234) == identity(refreshed, size: 1234),
+          "a filename line excludes the remaining add-on description")
+    check(identity("Show.S01E01.1080p-AAA 👤 120 💾 1.5 GB") == identity("Show.S01E01.1080p-AAA 👤 97 💾 1.50 GB"),
+          "an extensionless release fallback ignores displayed seeders and size")
+    check(identity("Show.S01E01.1080p-AAA Seeders: 120") == identity("Show.S01E01.1080p-AAA Seeders: 97"),
+          "a text seeder label is volatile too")
+    let hinted = SubtitleReleaseFingerprint.localReleaseFingerprint(releaseName: "Provider A", videoSize: 1234,
+        filename: "season/" + file, linkFilename: "Another.File.S01E01.mkv")
+    let linked = SubtitleReleaseFingerprint.localReleaseFingerprint(releaseName: "Provider B", videoSize: 1234,
+        linkFilename: file)
+    check(hinted != nil && hinted == linked && linked == identity(old, size: 1234),
+          "a hint, a listing filename and a file leaf identify the same release")
+    check(hinted != identity(old, size: 5678), "file size still disambiguates the same weak filename")
+    check(SubtitleReleaseFingerprint.localReleaseFingerprint(releaseName: "", linkFilename: "play.mkv") == nil &&
+          SubtitleReleaseFingerprint.localReleaseFingerprint(releaseName: "", linkFilename: "secret?key=example.mkv") == nil &&
+          SubtitleReleaseFingerprint.localReleaseFingerprint(releaseName: "", linkFilename: "Show.S01E01") == nil,
+          "an opaque link, a query and an extensionless transport leaf are not filenames")
+    check(identity("1080p WEB-DL x264 👤 120 💾 1.5 GB") == nil,
+          "listing counters do not turn a quality-only label into a release")
+    check(identity("Show.S01E01.Part.1.1080p 👤 120") != identity("Show.S01E01.Part.2.1080p 👤 97"),
+          "cleaning a listing preserves meaningful release numbers")
+    let defaults = freshDefaults()
+    let player = FakePlayer()
+    let coordinator = makeCoordinator(player, defaults: defaults)
+    func select(_ fingerprint: String) {
+        let scope = SubtitleTimingScope(contentKey: "imdb:tt0000001:1:1", releaseFingerprint: fingerprint)
+        coordinator.didLoad(scope: scope, profile: Fixture.profile, resetsDelay: false)
+        mountAndShow(coordinator, player, key: Fixture.keyA, url: Fixture.urlA)
+    }
+    select(original)
+    coordinator.nudge(-3.0)
+    coordinator.flush()
+    select(later)
+    check(coordinator.handSeconds == -3 && player.mounts.last?.attempt == nil,
+          "reopening the same indexed file after the source list refreshes restores its saved delay")
+}
+
+@MainActor private func privateFileTimingStaysLocal() {
+    for early in [false, true] {
+        let player = FakePlayer()
+        let coordinator = makeCoordinator(player)
+        let key = "file:personal", url = "https://personal.file.invalid/"
+        if early { coordinator.communityShiftArrived(ms: 1500) }
+        coordinator.didMount(subtitleKey: key, kind: .file, url: url, mount: player.action(key))
+        coordinator.didReceive(.mounted(url: url))
+        coordinator.didReceive(.verdict(url: url, .noReference))
+        if !early { coordinator.communityShiftArrived(ms: 1500) }
+        check(coordinator.state == .original(.noReference) && !player.calls.contains("applyDelay(1.5)"),
+              "a community offset never affects a personal file, regardless of arrival order")
+        coordinator.nudge(-0.3)
+        coordinator.subtitleEnded()
+        coordinator.didMount(subtitleKey: key, kind: .file, url: url, eligible: false, mount: nil)
+        check(coordinator.handSeconds == -0.3, "the re-picked personal track restores its own delay")
+        check(coordinator.communityTimingKey == nil, "re-picking a local file revokes pending post authority")
+        coordinator.nudge(0.1)
+        check(!player.calls.contains { $0.hasPrefix("postCommunity") }, "re-picking and adjusting a file never posts")
+        mountAndShow(coordinator, player, key: Fixture.keyA, url: Fixture.urlA)
+        coordinator.didReceive(.verdict(url: Fixture.urlA, .noReference))
+        check(coordinator.communityTimingKey == Fixture.keyA, "only the next add-on can authorize its timing")
+        check(coordinator.state == .corrected(source: .community, shiftMs: 1500, foldable: true),
+              "the community shift remains available to an eligible add-on")
+    }
+}
+
 @MainActor private func plainHandIsPostedFoldedIsNot() {
     let player = FakePlayer()
     let coordinator = makeCoordinator(player)
@@ -883,6 +1026,9 @@ enum SubtitleTimingCoordinatorTests {
         group("effects wait for the confirmed delay reset", effectsWaitForTheDelayReset)
         group("an unconfirmed reset starts no attempt", unconfirmedResetStartsNoAttempt)
         group("a saved hand record restores without an attempt", savedHandRecordRestoresWithoutAttempt)
+        group("hand preferences distinguish complete releases", localTimingDistinguishesReleases)
+        group("stable local timing survives source refresh", stableLocalReleaseIdentity)
+        group("private files neither consume nor post community timing", privateFileTimingStaysLocal)
         group("a plain hand value is posted, a folded one is not", plainHandIsPostedFoldedIsNot)
         group("the attempt budget ends checking", budgetExpiryEndsChecking)
         group("a notice clears after its time", noticeClearsAfterItsTime)

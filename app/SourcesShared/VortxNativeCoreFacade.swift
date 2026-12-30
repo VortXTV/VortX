@@ -1294,7 +1294,9 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
                                  ownerOperation: (@Sendable () async throws -> Void)? = nil,
                                  completion: (@Sendable (Result<VortxJSON, Error>) -> Void)? = nil,
                                  hostRemoteRaw: Data? = nil) -> Bool {
+        let waiting = type == "merge_native_sync" ? DispatchTime.now().uptimeNanoseconds : 0
         lock.lock(); defer { lock.unlock() }; guard !closed else { return false }
+        let acquired = waiting == 0 ? 0 : DispatchTime.now().uptimeNanoseconds
         guard !checkpointReopenRequired else { return fail("checkpoint_uncertain_reopen_required") }
         if flushing == nil, !admitProgress(type: type, raw: raw), completion == nil { return true }
         let sample = flushing == nil ? lastProgressAdmission : flushing?.sample
@@ -1340,8 +1342,9 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
         if profileTransition { pendingProfileTransitions += 1 }
         if syncMerge {
             pendingSyncMerges += 1
-            VXProbe.log("engine", "sync merge enqueued pendingTransitions=\(pendingProfileTransitions) syncMerges=\(pendingSyncMerges)")
+            VXProbe.log("engine", "sync merge enqueued pendingTransitions=\(pendingProfileTransitions) syncMerges=\(pendingSyncMerges) lockWaitMs=\((acquired - waiting) / 1_000_000)")
         }
+        let queued = syncMerge ? DispatchTime.now().uptimeNanoseconds : 0
         // State intents are FIFO, never latest-wins: dropping one would lose progress/profile edits.
         tasks["native_state"] = Task { [weak self] in
             await predecessor?.value
@@ -1373,6 +1376,7 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
                 let priorPoint = edition.flatMap { callback in
                     self.lock.withLock { self.playback?["resumeById"]?[callback.id] }
                 }
+                let admitted = syncMerge ? DispatchTime.now().uptimeNanoseconds : 0
                 if let ownerOperation { try await ownerOperation() }
                 else {
                     _ = try await session.dispatch(actions ?? [raw], now: UInt64(Date().timeIntervalSince1970), legacyMaterial: legacyMaterial,
@@ -1384,6 +1388,10 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
                         reportAccountMergeFailure: type == "merge_native_sync" || hostRemoteRaw != nil || hostRemote != nil)
                 }
                 durableCommitted = true
+                if syncMerge {
+                    let committed = DispatchTime.now().uptimeNanoseconds
+                    VXProbe.log("engine", "sync merge execution queueMs=\((admitted - queued) / 1_000_000) dispatchMs=\((committed - admitted) / 1_000_000)")
+                }
                 let addonSnapshot = try await session.librarySnapshot()
                 let state = addonSnapshot.state
                 let playback = addonSnapshot.playback
@@ -1747,10 +1755,16 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
                               legacyWatchlists: [UUID: [VortxNativeWatchlist.Entry]] = [:],
                               websiteBaseline: VortxNativeProfileEditHost.Baselines = [:],
                               sourceAuthority: (any VortxMutationAuthority)? = nil, authenticatedSourceArchive: Data? = nil, hostRemoteRaw: Data? = nil) async throws -> HostAccountReceipt {
+        let started = DispatchTime.now().uptimeNanoseconds
         let action = remote.map { VortxJSON.object(["type": .string("merge_native_sync"), "document": $0]) }
             ?? .object(["type": .string("get_state")])
         let raw = String(decoding: try JSONEncoder().encode(action), as: UTF8.self)
+        let encoded = DispatchTime.now().uptimeNanoseconds
         return try await withCheckedThrowingContinuation { continuation in
+            defer {
+                let enqueued = DispatchTime.now().uptimeNanoseconds
+                VXProbe.log("engine", "sync merge preparation encodeMs=\((encoded - started) / 1_000_000) enqueueMs=\((enqueued - encoded) / 1_000_000) main=\(Thread.isMainThread ? 1 : 0)")
+            }
             if !enqueueMutation(type: remote == nil ? "get_state" : "merge_native_sync", raw: raw, legacyMaterial: legacyMaterial,
                                 hostRemote: hostRemote, hostEdits: hostEdits, legacyWatchlists: legacyWatchlists, websiteEvents: websiteEvents, websiteAddonEvents: websiteAddonEvents, websiteBaseline: websiteBaseline,
                                 sourceAuthority: sourceAuthority, authenticatedSourceArchive: authenticatedSourceArchive, completion: { [weak self] result in

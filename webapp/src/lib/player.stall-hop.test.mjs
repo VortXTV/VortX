@@ -18,7 +18,7 @@ const mocks = {
       on(event, handler) { this.handlers.set(event, handler); } startLoad() {} recoverMediaError() {} destroy() {}
     }`,
   "./dom": "export const el = () => globalThis.__playerStallHop.host;",
-  "./store": "export const cwPosition = () => 0; export const recordProgress = () => {}; export const captureProgressAdmission = () => () => true;",
+  "./store": "export const cwPosition = () => globalThis.__playerStallHop.saved ?? 0; export const recordProgress = () => {}; export const captureProgressAdmission = () => () => true;",
   "./settings": "export const onBrowserPermissionsChange = () => () => {}; export const getSettings = () => ({ skipStep: 10, subtitlesMode: 'off', subtitleLang: '' });",
   "./desktop": "export const nativePlaybackOwned = () => false;",
   "./nativePlayer": "export const releaseNative = () => {};",
@@ -111,6 +111,7 @@ function withClock(run) {
       await run();
     } finally {
       player.close();
+      delete state.saved;
       mock.timers.reset();
     }
   };
@@ -914,6 +915,667 @@ test("direct renewal waits for Resume, retains the last good position and refres
   assert.equal(current().currentTime, 127.25);
   assert.deepEqual(choices, []);
   assert.deepEqual(state.toasts, [], "a fresh address is still the same source");
+}));
+
+function siblingOptions(fallbacks, overrides = {}) {
+  const { options, choices } = newsSession(undefined, {
+    usenetRecovery: undefined, fallbacks, sourceFacts: facts(fallbacks.map(url => [url, 1080])),
+  });
+  Object.assign(options.continuity, { language: "en", allowUnknownAudio: true, episodeSiblings: true, ...overrides });
+  return { options, choices };
+}
+
+test("a dead start, a false label, a wrong language and silence give way to the first working episode sibling", withClock(async () => {
+  const links = Array.from({ length: 7 }, (_, i) => `https://media.test/episode-${i}.mkv`);
+  const { options, choices } = siblingOptions(links, { minimumHeight: 1088 });
+  const outcomes = [], measured = [];
+  options.onSourceOutcome = (url, outcome) => outcomes.push([url, outcome.kind]);
+  options.continuity.measured = (w, h) => measured.push([w, h]);
+  await player.play(links[0], "Episode", options);
+  const initial = current();
+  initial.duration = NaN;
+  expire();
+  assert.equal(current().src, links[1]);
+  expire(initial);
+  assert.equal(current().src, links[1], "stale errors cannot skip the replacement");
+  loadedNews(current(), 1280, 720);
+  assert.equal(current().src, links[2]);
+  current().audioTracks = [{ enabled: true, language: "fr" }];
+  loadedNews(current());
+  assert.equal(current().src, links[3]);
+  current().webkitAudioDecodedByteCount = 0;
+  loadedNews(current(), 1920, 1088);
+  playFor(3);
+  assert.equal(current().src, links[4]);
+  expire();
+  assert.equal(current().src, links[5]);
+  current().audioTracks = [{ enabled: true, language: "und" }];
+  loadedNews(current());
+  assert.equal(current().currentTime, 3);
+  assert.deepEqual(measured, [[1920, 1088], [1920, 1080]]);
+  assert.deepEqual(outcomes, [[links[0], "failed"], [links[3], "played"], [links[4], "failed"], [links[5], "played"]]);
+  assert.deepEqual(choices, []);
+  playFor(60);
+  assert.equal(current().src, links[5], "keep the first accepted sibling");
+}));
+
+test("an episode opening never exceeds nine distinct direct links and keeps the exact episode's seek through dead starts", withClock(async () => {
+  const links = Array.from({ length: 12 }, (_, i) => `https://media.test/episode-${i}.mkv`);
+  const { options, choices } = siblingOptions([links[0], ...links], { requiredStart: 80 });
+  await player.play(links[0], "Episode", options);
+  for (const link of links.slice(0, 8)) {
+    assert.equal(current().src, link);
+    expire();
+  }
+  assert.equal(current().src, links[8]);
+  loadedNews(current());
+  assert.equal(current().currentTime, 80);
+  expire();
+  assert.equal(current().src, links[8]);
+  assert.deepEqual(choices, [undefined]);
+}));
+
+test("a sibling must retain the direct route and quality gates, including on a local HTTP origin", withClock(async () => {
+  const local = "http://media.test/episode.mkv", good = "http://media.test/another.mkv";
+  const links = [local, "http://other.test/file", "https://viewer@media.test/secret", "blob:unsafe",
+    "https://media.test/a%2em3u8", "https://media.test/entry%2etorrent",
+    "https://media.test/manifest.mpd", "https://media.test/a.m3u8", "https://media.test/a.torrent", ...CHAIN.slice(0, 3), good];
+  const { options, choices } = siblingOptions(links);
+  options.sourceFacts.set(CHAIN[0], { resolution: 1080, p2p: true });
+  options.sourceFacts.set(CHAIN[1], { resolution: 720, p2p: false });
+  options.sourceFacts.delete(CHAIN[2]);
+  await player.play(local, "Episode", options);
+  expire();
+  assert.equal(current().src, good);
+  loadedNews(current());
+  assert.deepEqual(choices, []);
+}));
+
+test("a missing first picture times out even when the browser keeps playing audio", withClock(async () => {
+  const { options, choices } = siblingOptions([CHAIN[0], CHAIN[2], CHAIN[3]]);
+  await player.play(CHAIN[0], "Episode", options);
+  current().dispatchEvent(new Event("playing"));
+  playFor(44);
+  assert.equal(current().src, CHAIN[0]);
+  playFor(1);
+  assert.equal(current().src, CHAIN[2]);
+  stallFor(45);
+  assert.equal(current().src, CHAIN[3]);
+  loadedNews(current());
+  playFor(20);
+  assert.deepEqual(choices, []);
+}));
+
+for (const count of [1, 3]) {
+  test(`a slow episode keeps its normal load grace with ${count} admitted file(s)`, withClock(async () => {
+    const { options, choices } = siblingOptions(CHAIN.slice(0, count), { requiredStart: 1200 });
+    await player.play(CHAIN[0], "Episode", options);
+    const first = current();
+    stallFor(20);
+    assert.equal(current(), first);
+    first.seeking = true;
+    first.dispatchEvent(new Event("loadedmetadata"));
+    first.dispatchEvent(new Event("seeking"));
+    stallFor(26);
+    first.seeking = false;
+    first.dispatchEvent(new Event("seeked"));
+    Object.assign(first, { videoWidth: 1920, videoHeight: 1080, readyState: 4 });
+    first.dispatchEvent(new Event("playing"));
+    assert.equal(current(), first);
+    assert.equal(first.currentTime, 1200);
+    assert.deepEqual(choices, []);
+  }));
+}
+
+test("an automatic picture check without sibling links cannot play a black screen forever", withClock(async () => {
+  const { options, choices } = siblingOptions([CHAIN[0]], { episodeSiblings: false, requireMainEnglish: true });
+  delete options.sourceFacts;
+  await player.play(CHAIN[0], "Episode", options);
+  current().dispatchEvent(new Event("playing"));
+  playFor(44);
+  assert.deepEqual(choices, []);
+  playFor(90);
+  assert.deepEqual(choices, ["stall"]);
+}));
+
+for (const count of [1, 3]) test("a slow first picture stays open after exhausting " + count + " file(s)", withClock(async () => {
+  const { options, choices } = siblingOptions(CHAIN.slice(0, count));
+  await player.play(CHAIN[0], "Episode", options);
+  for (const link of count === 1 ? [] : CHAIN.slice(0, count)) {
+    assert.equal(current().src, link);
+    stallFor(44);
+    assert.deepEqual(choices, []);
+    stallFor(1);
+  }
+  const last = current();
+  stallFor(62);
+  assert.equal(current(), last);
+  assert.deepEqual(choices, []);
+  assert.equal(state.toasts.filter(text => text.includes("Sources")).length, 1);
+  loadedNews(last);
+  playFor(65);
+  expire();
+  assert.deepEqual(choices, [undefined], "a later hard error can still open Sources");
+}));
+
+for (const count of [1, 3]) for (const move of ["saved", "jump"]) {
+  test(move + " seeking without data uses the requested offset after a full grace, with " + count + " file(s)", withClock(async () => {
+    const { options, choices } = siblingOptions(CHAIN.slice(0, count));
+    const offset = move === "saved" ? 1500 : 1800;
+    if (move === "saved") state.saved = offset;
+    let requested = 0;
+    if (count === 1) options.directRecovery = {
+      current: () => true, expired: () => false, next: async () => { requested++; return CHAIN[3]; },
+    };
+    await player.play(CHAIN[0], "Episode", options);
+    const first = current();
+    if (move === "jump") {
+      loadedNews(first);
+      playFor(300);
+      first.currentTime = offset;
+    } else first.dispatchEvent(new Event("loadedmetadata"));
+    assert.equal(first.currentTime, offset);
+    first.seeking = true;
+    first.dispatchEvent(new Event("seeking"));
+    stallFor(44); await settle();
+    assert.equal(current(), first);
+    stallFor(1); await settle();
+    assert.equal(current().src, CHAIN[count === 1 ? 3 : 1]);
+    loadedNews(current());
+    assert.equal(current().currentTime, offset);
+    assert.equal(requested, count === 1 ? 1 : 0);
+    assert.deepEqual(choices, []);
+  }));
+}
+
+for (const move of ["saved", "playing"]) {
+  test("a frozen WebKit playhead with future data is still recoverable while " + move, withClock(async () => {
+    const { options, choices } = siblingOptions(CHAIN);
+    if (move === "saved") state.saved = 1200;
+    await player.play(CHAIN[0], "Episode", options);
+    const first = current();
+    if (move === "playing") {
+      loadedNews(first);
+      playFor(1200);
+    } else {
+      first.dispatchEvent(new Event("loadedmetadata"));
+      first.seeking = true;
+      first.dispatchEvent(new Event("seeking"));
+    }
+    assert.equal(first.currentTime, 1200);
+    first.readyState = 3;
+    mock.timers.tick((move === "playing" ? 29 : 44) * S);
+    assert.equal(current(), first);
+    mock.timers.tick(S);
+    assert.equal(current().src, CHAIN[1]);
+    loadedNews(current());
+    assert.equal(current().currentTime, 1200);
+    assert.deepEqual(choices, []);
+  }));
+}
+
+for (const [code, message, expired] of [[4, "401: Unauthorized", false], [4, "403: Forbidden", false],
+  [2, "403: Forbidden", false], [4, "403: Forbidden", true], [4, "MEDIA_ELEMENT_ERROR: Format error", true]]) {
+  test("episode link error " + code + " " + message + " with expired=" + expired + " keeps eligible alternatives", withClock(async () => {
+    const { options, choices } = siblingOptions(CHAIN.slice(0, 2));
+    let requests = 0;
+    options.directRecovery = {
+      current: () => true, expired: () => expired, next: async () => { requests++; return CHAIN[2]; },
+    };
+    await player.play(CHAIN[0], "Episode", options);
+    if (code === 2 || expired) { loadedNews(current()); playFor(900); }
+    current().error = { code, message };
+    current().dispatchEvent(new Event("error"));
+    await settle();
+    assert.equal(requests, Number(expired));
+    assert.equal(current().src, CHAIN[expired ? 2 : 1]);
+    loadedNews(current());
+    assert.equal(current().currentTime, code === 2 || expired ? 900 : 0);
+    assert.deepEqual(choices, []);
+  }));
+}
+
+test("refusing a paused opening for its decoded size waits for Resume", withClock(async () => {
+  const { options, choices } = siblingOptions(CHAIN.slice(0, 2));
+  await player.play(CHAIN[0], "Episode", options);
+  const first = current();
+  first.pause();
+  first.dispatchEvent(new Event("pause"));
+  Object.assign(first, { videoWidth: 1280, videoHeight: 720 });
+  first.dispatchEvent(new Event("loadedmetadata"));
+  stallFor(80);
+  assert.equal(current(), first);
+  assert.deepEqual(choices, []);
+  assert.equal(state.controls.at(-1).ctx.onResumeFailedSource(), true);
+  assert.equal(current().src, CHAIN[1]);
+  loadedNews(current());
+  assert.deepEqual(choices, []);
+}));
+
+test("a refused address does not become the return target when the remaining sibling is dead", withClock(async () => {
+  const { options, choices } = siblingOptions(CHAIN.slice(0, 2));
+  options.directRecovery = { current: () => true, expired: () => false, next: () => assert.fail("unexpected renewal") };
+  await player.play(CHAIN[0], "Episode", options);
+  loadedNews(current());
+  playFor(900);
+  current().error = { code: 2, message: "403: Forbidden" };
+  current().dispatchEvent(new Event("error"));
+  assert.equal(current().src, CHAIN[1]);
+  expire();
+  assert.equal(current().src, CHAIN[1]);
+  assert.deepEqual(choices, [undefined]);
+}));
+
+test("a measured unlabelled link renews at the observed class and rejects a lower replacement", withClock(async () => {
+  const { options, choices } = siblingOptions([CHAIN[0]]);
+  options.sourceFacts = facts([[CHAIN[0], null], [CHAIN[2], null]]);
+  const floors = [];
+  options.directRecovery = {
+    current: () => true, expired: () => true, next: async floor => { floors.push(floor); return CHAIN[2]; },
+  };
+  await player.play(CHAIN[0], "Episode", options);
+  loadedNews(current(), 3840, 2160);
+  playFor(900);
+  expire(); await settle();
+  assert.deepEqual(floors, [2160]);
+  assert.equal(current().src, CHAIN[2]);
+  loadedNews(current(), 1920, 1080);
+  assert.deepEqual(choices, [undefined]);
+}));
+
+for (const change of ["viewer", "disable", "replace"]) {
+  test("a completed repair waiting for Play cannot outlive " + change, withClock(async () => {
+    let valid = true, enabled = true;
+    const { options, choices } = siblingOptions(CHAIN.slice(0, 2), { current: () => valid });
+    options.directRecovery = { current: () => valid, expired: () => true, next: async () => CHAIN[2] };
+    options.badSourceAutoRetry = () => enabled;
+    await player.play(CHAIN[0], "Episode", options);
+    const first = current(), old = state.controls.at(-1).ctx;
+    loadedNews(first);
+    playFor(30);
+    expire();
+    first.pause(); first.dispatchEvent(new Event("pause"));
+    await settle();
+    assert.equal(current(), first);
+    if (change === "viewer") valid = false;
+    if (change === "disable") enabled = false;
+    if (change === "replace") await player.play(CHAIN[3], "Another episode");
+    old.onResumeFailedSource();
+    await settle();
+    assert.equal(current().src, change === "replace" ? CHAIN[3] : CHAIN[0]);
+    assert.equal(choices.length, Number(change === "disable"));
+  }));
+}
+
+for (const count of [1, 3]) test("Pause during link renewal waits for Resume with " + count + " file(s)", withClock(async () => {
+  const { options, choices } = siblingOptions(CHAIN.slice(0, count));
+  let finish, calls = 0;
+  options.directRecovery = {
+    current: () => true, expired: () => true, next: (_floor, _signal, current) => {
+      calls++;
+      return new Promise(resolve => { finish = () => resolve(current() ? CHAIN[3] : null); });
+    },
+  };
+  await player.play(CHAIN[0], "Episode", options);
+  const first = current();
+  loadedNews(first);
+  playFor(900);
+  first.dispatchEvent(new Event("timeupdate"));
+  first.error = { code: 2 };
+  first.dispatchEvent(new Event("error"));
+  first.pause(); first.dispatchEvent(new Event("pause"));
+  finish(); await settle();
+  stallFor(90);
+  assert.equal(current(), first);
+  assert.equal(calls, 1);
+  assert.deepEqual(choices, []);
+  assert.equal(state.controls.at(-1).ctx.onResumeFailedSource(), true);
+  await settle();
+  assert.equal(current().src, CHAIN[3]);
+  loadedNews(current());
+  assert.equal(current().currentTime, 900);
+  assert.equal(calls, 1);
+  assert.deepEqual(choices, []);
+}));
+
+for (const japaneseDefault of [true, false]) {
+  test("the single main track in the chosen language survives changed labels, default Japanese=" + japaneseDefault, withClock(async () => {
+    const { options, choices } = siblingOptions(CHAIN);
+    await player.play(CHAIN[0], "Episode", options);
+    current().audioTracks = [{ enabled: true, language: "en" }, { enabled: false, language: "ja", label: "Japanese" }];
+    loadedNews(current());
+    state.controls.at(-1).ctx.audioMenu().tracks[1].choose();
+    playFor(600);
+    expire();
+    const replacement = current();
+    replacement.audioTracks = [{ enabled: !japaneseDefault, language: "en" },
+      { enabled: false, language: "jpn", label: "Commentary" },
+      { enabled: japaneseDefault, language: "jpn", label: "JPN 2.0", kind: "main" }];
+    loadedNews(replacement);
+    assert.equal(current(), replacement);
+    assert.deepEqual(current().audioTracks.map(track => track.enabled), [false, false, true]);
+    assert.deepEqual(choices, []);
+  }));
+}
+
+test("a renewed episode can recover again only after a minute of accepted playback", withClock(async () => {
+  const { options, choices } = siblingOptions([CHAIN[0]]);
+  const renewed = [CHAIN[1], CHAIN[2]];
+  let used = false;
+  const armed = [];
+  options.directRecovery = {
+    current: () => true, expired: () => true,
+    next: async () => { if (used) return null; used = true; return renewed.shift(); },
+    rearm: url => { if (used) { armed.push(url); used = false; } },
+  };
+  await player.play(CHAIN[0], "Episode", options);
+  loadedNews(current());
+  playFor(600);
+  expire(); await settle();
+  assert.equal(current().src, CHAIN[1]);
+  loadedNews(current());
+  current().currentTime = 1200;
+  current().dispatchEvent(new Event("seeking"));
+  current().dispatchEvent(new Event("seeked"));
+  playFor(40);
+  current().pause(); current().dispatchEvent(new Event("pause"));
+  mock.timers.tick(120 * S);
+  assert.deepEqual(armed, [], "a seek and a pause do not spend a minute of playback");
+  await current().play(); current().dispatchEvent(new Event("play"));
+  playFor(62);
+  assert.deepEqual(armed, [CHAIN[1]]);
+  expire(); await settle();
+  assert.equal(current().src, CHAIN[2]);
+  loadedNews(current());
+  assert.equal(current().currentTime, 1302);
+  assert.deepEqual(choices, []);
+}));
+
+test("distant stalls get another bounded return but repeated immediate failures cannot loop", withClock(async () => {
+  const { options, choices } = siblingOptions([CHAIN[0]]);
+  await player.play(CHAIN[0], "Episode", options);
+  for (const duration of [600, 1200]) {
+    const first = current();
+    loadedNews(first);
+    playFor(duration);
+    stallFor(30);
+    assert.notEqual(current(), first);
+    assert.equal(current().src, CHAIN[0]);
+    assert.deepEqual(choices, []);
+  }
+  loadedNews(current());
+  assert.equal(current().currentTime, 1800);
+  const last = current();
+  stallFor(45);
+  assert.equal(current(), last);
+  assert.deepEqual(choices, ["stall"]);
+}));
+
+test("known quality is tried before a sibling that will need a decoded picture to prove it", withClock(async () => {
+  const { options, choices } = siblingOptions(CHAIN);
+  options.sourceFacts = facts([[CHAIN[0], 1080], [CHAIN[1], null], [CHAIN[2], 1080], [CHAIN[3], 720]]);
+  await player.play(CHAIN[0], "Episode", options);
+  expire();
+  assert.equal(current().src, CHAIN[2]);
+  expire();
+  assert.equal(current().src, CHAIN[1]);
+  loadedNews(current(), 1280, 720);
+  assert.deepEqual(choices, [undefined]);
+}));
+
+test("later interruptions consume remaining siblings and then give the best proven file one bounded return", withClock(async () => {
+  const { options, choices } = siblingOptions(CHAIN);
+  await player.play(CHAIN[0], "Episode", options);
+  for (const link of CHAIN.slice(0, 2)) {
+    assert.equal(current().src, link);
+    loadedNews(current());
+    playFor(600);
+    stallFor(30);
+  }
+  assert.equal(current().src, CHAIN[2]);
+  expire();
+  assert.equal(current().src, CHAIN[3]);
+  expire();
+  assert.equal(current().src, CHAIN[0]);
+  loadedNews(current());
+  assert.equal(current().currentTime, 1200);
+  assert.deepEqual(choices, []);
+  expire();
+  assert.deepEqual(choices, [undefined], "a failed return cannot loop through the list again");
+}));
+
+test("a transient network break can return once to the playing file at its settled position", withClock(async () => {
+  const { options, choices } = siblingOptions(CHAIN.slice(0, 3));
+  await player.play(CHAIN[0], "Episode", options);
+  loadedNews(current());
+  playFor(600);
+  for (const url of CHAIN.slice(0, 3)) {
+    assert.equal(current().src, url);
+    current().error = { code: 2 };
+    current().dispatchEvent(new Event("error"));
+  }
+  assert.equal(current().src, CHAIN[0]);
+  loadedNews(current());
+  assert.equal(current().currentTime, 600);
+  assert.deepEqual(choices, []);
+}));
+
+test("a return keeps the best measured sibling when an earlier one was a lower class", withClock(async () => {
+  const { options, choices } = siblingOptions(CHAIN.slice(0, 3));
+  options.sourceFacts = facts([[CHAIN[0], 1080], [CHAIN[1], 2160], [CHAIN[2], 2160]]);
+  await player.play(CHAIN[0], "Episode", options);
+  loadedNews(current());
+  playFor(600);
+  stallFor(30);
+  loadedNews(current(), 3840, 2160);
+  playFor(600);
+  stallFor(30);
+  assert.equal(current().src, CHAIN[2]);
+  expire();
+  assert.equal(current().src, CHAIN[1]);
+  loadedNews(current(), 3840, 2160);
+  assert.equal(current().currentTime, 1200);
+  assert.deepEqual(choices, []);
+}));
+
+test("cropped, unlabelled episode siblings still have to prove the decoded class and exact offset", withClock(async () => {
+  const { options, choices } = siblingOptions(CHAIN, { minimumHeight: 1604, minimumFloor: 2160, requiredStart: 1190 });
+  options.sourceFacts = facts(CHAIN.map(url => [url, null]));
+  await player.play(CHAIN[0], "Episode", options);
+  loadedNews(current(), 3840, 1600);
+  assert.equal(current().currentTime, 1190);
+  playFor(10);
+  expire();
+  assert.equal(current().src, CHAIN[1]);
+  loadedNews(current(), 1920, 1080);
+  assert.equal(current().src, CHAIN[2]);
+  loadedNews(current(), 3840, 1600);
+  assert.equal(current().currentTime, 1200);
+  assert.deepEqual(choices, []);
+}));
+
+test("a link start survives metadata on an episode sibling that never delivers a frame", withClock(async () => {
+  const { options, choices } = siblingOptions(CHAIN);
+  options.startSeconds = 600;
+  await player.play(CHAIN[0], "Episode", options);
+  current().dispatchEvent(new Event("loadedmetadata"));
+  assert.equal(current().currentTime, 600);
+  expire();
+  loadedNews(current());
+  assert.equal(current().currentTime, 600);
+  assert.deepEqual(choices, []);
+}));
+
+for (const wait of ["paused", "offline", "hidden"]) {
+  test("a failed episode waits while " + wait + " and only resumes its own play", withClock(async () => {
+    const { options, choices } = siblingOptions(CHAIN);
+    await player.play(CHAIN[0], "Episode", options);
+    const first = current();
+    loadedNews(first);
+    first.currentTime = 645;
+    first.dispatchEvent(new Event("timeupdate"));
+    try {
+      if (wait === "paused") { first.pause(); first.dispatchEvent(new Event("pause")); }
+      if (wait === "offline") navigator.onLine = false;
+      if (wait === "hidden") document.hidden = true;
+      first.currentTime = 0;
+      first.duration = NaN;
+      first.error = { code: 2 };
+      first.dispatchEvent(new Event("error"));
+      stallFor(90);
+      assert.equal(current(), first);
+      assert.deepEqual(choices, []);
+      if (wait === "paused") assert.equal(state.controls.at(-1).ctx.onResumeFailedSource(), true);
+      if (wait === "offline") { navigator.onLine = true; window.dispatchEvent(new Event("online")); }
+      if (wait === "hidden") { document.hidden = false; document.dispatchEvent(new Event("visibilitychange")); }
+      assert.equal(current().src, CHAIN[1]);
+      loadedNews(current());
+      assert.equal(current().currentTime, 645);
+      assert.deepEqual(choices, []);
+    } finally { delete document.hidden; delete navigator.onLine; }
+  }));
+}
+
+test("a delayed reconnect cannot replace a newer episode or request another list", withClock(async () => {
+  const { options, choices } = siblingOptions(CHAIN);
+  await player.play(CHAIN[0], "Episode", options);
+  const failed = current();
+  try {
+    navigator.onLine = false;
+    expire();
+    assert.equal(current(), failed);
+    const following = siblingOptions(CHAIN.slice(2));
+    following.options.item.resumeId = "series:1:3";
+    await player.play(CHAIN[2], "Next episode", following.options);
+    const fresh = current();
+    navigator.onLine = true;
+    window.dispatchEvent(new Event("online"));
+    failed.dispatchEvent(new Event("play"));
+    failed.dispatchEvent(new Event("error"));
+    assert.equal(current(), fresh);
+    assert.deepEqual(choices, []);
+    assert.deepEqual(following.choices, []);
+  } finally { delete navigator.onLine; }
+}));
+
+test("a commentary selection survives a stall and the replacement track list can change order", withClock(async () => {
+  const { options, choices } = siblingOptions(CHAIN);
+  await player.play(CHAIN[0], "Episode", options);
+  const tracks = () => [{ enabled: true, language: "en" }, { enabled: false, language: "en", label: "Commentary" }];
+  current().audioTracks = tracks();
+  loadedNews(current());
+  state.controls.at(-1).ctx.audioMenu().tracks[1].choose();
+  playFor(600);
+  stallFor(30);
+  assert.equal(current().src, CHAIN[1]);
+  current().audioTracks = tracks().reverse();
+  loadedNews(current());
+  assert.equal(current().currentTime, 600);
+  assert.deepEqual(current().audioTracks.map(track => track.enabled), [true, false]);
+  assert.deepEqual(choices, []);
+}));
+
+for (const direct of [true, false]) {
+  test((direct ? "Direct" : "Usenet") + " renewal stays with its own file and does not consume other siblings", withClock(async () => {
+    const { options, choices } = siblingOptions(CHAIN.slice(0, 2));
+    const calls = [];
+    options[direct ? "directRecovery" : "usenetRecovery"] = {
+      current: () => true, expired: () => false, next: async () => { calls.push("original"); return CHAIN[2]; },
+    };
+    options.recoveryForEpisode = url => url === CHAIN[1] ? {
+      current: () => true, expired: () => false, next: async () => { calls.push("sibling"); return CHAIN[3]; },
+    } : undefined;
+    await player.play(CHAIN[0], "Episode", options);
+    const tracks = () => [{ enabled: true, language: "en" }, { enabled: false, language: "ja" }];
+    current().audioTracks = tracks();
+    loadedNews(current());
+    state.controls.at(-1).ctx.audioMenu().tracks[1].choose();
+    playFor(600);
+    for (const [from, target] of [[CHAIN[0], CHAIN[2]], [CHAIN[2], CHAIN[1]], [CHAIN[1], CHAIN[3]]]) {
+      assert.equal(current().src, from);
+      current().error = { code: 2 };
+      current().dispatchEvent(new Event("error"));
+      await settle();
+      assert.equal(current().src, target);
+      current().audioTracks = tracks();
+      loadedNews(current());
+      assert.equal(current().currentTime, 600);
+      assert.deepEqual(current().audioTracks.map(t => t.enabled), [false, true]);
+    }
+    assert.deepEqual(calls, ["original", "original", "sibling"]);
+    assert.deepEqual(choices, []);
+  }));
+}
+
+test("an empty episode ending before a picture keeps the explicit restart at zero on the next file", withClock(async () => {
+  const { options, choices } = siblingOptions([CHAIN[0], CHAIN[2]], { requiredStart: 0 });
+  options.onNextEpisode = () => assert.fail("cannot leave the requested episode");
+  await player.play(CHAIN[0], "Episode", options);
+  const empty = current();
+  empty.dispatchEvent(new Event("loadedmetadata"));
+  empty.currentTime = empty.duration;
+  empty.ended = true;
+  empty.dispatchEvent(new Event("ended"));
+  assert.equal(current().src, CHAIN[2]);
+  current().currentTime = 70;
+  loadedNews(current());
+  assert.equal(current().currentTime, 0);
+  assert.deepEqual(choices, []);
+}));
+
+test("turning off retry before the replacement opens ends the chain before giving it playback credit", withClock(async () => {
+  let enabled = true;
+  const { options, choices } = siblingOptions([CHAIN[0], CHAIN[2], CHAIN[3]], { measured: () => assert.fail("late receipt") });
+  options.badSourceAutoRetry = () => enabled;
+  await player.play(CHAIN[0], "Episode", options);
+  expire();
+  assert.equal(current().src, CHAIN[2]);
+  enabled = false;
+  loadedNews(current());
+  assert.equal(current().src, CHAIN[2]);
+  assert.deepEqual(choices, [undefined]);
+}));
+
+for (const reason of ["paused", "offline", "hidden", "owner", "settings", "opt-out", "viewer selected", "manual sources"]) {
+  test("automatic episode siblings respect " + reason, withClock(async () => {
+    let owner = true, enabled = true;
+    const { options, choices } = siblingOptions([CHAIN[0], CHAIN[2]], { current: () => owner, automatic: () => enabled });
+    options.viewerSelectedSource = reason === "viewer selected";
+    options.badSourceAutoRetry = () => reason !== "opt-out";
+    await player.play(CHAIN[0], "Episode", options);
+    const first = current();
+    try {
+      if (reason === "owner") owner = false;
+      if (reason === "settings") enabled = false;
+      if (reason === "offline") navigator.onLine = false;
+      if (reason === "hidden") document.hidden = true;
+      if (reason === "paused") first.pause();
+      if (reason === "manual sources") state.controls.at(-1).ctx.onTryNextSource();
+      else if (["paused", "offline", "hidden"].includes(reason)) stallFor(75);
+      else expire();
+      assert.equal(current(), first);
+      assert.equal(choices.length, Number(["settings", "opt-out", "viewer selected", "manual sources"].includes(reason)));
+    } finally { delete document.hidden; delete navigator.onLine; }
+  }));
+}
+
+test("a direct renewal keeps the unlabelled track and measured episode position", withClock(async () => {
+  const { choices, options } = newsSession(async () => CHAIN[2]);
+  options.directRecovery = options.usenetRecovery;
+  delete options.usenetRecovery;
+  Object.assign(options.continuity, { allowUnknownAudio: true, language: "en", episodeSiblings: true });
+  await player.play(CHAIN[0], "Episode", options);
+  current().audioTracks = [{ enabled: true, language: "und" }];
+  loadedNews(current());
+  current().currentTime = 53;
+  current().error = { code: 2 };
+  current().dispatchEvent(new Event("error"));
+  await settle();
+  assert.equal(current().src, CHAIN[2]);
+  current().audioTracks = [{ enabled: true, language: "" }];
+  loadedNews(current());
+  assert.equal(current().currentTime, 53);
+  assert.deepEqual(choices, []);
 }));
 
 for (const [code, message, allowed, expired] of [

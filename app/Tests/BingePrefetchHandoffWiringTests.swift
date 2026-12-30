@@ -182,14 +182,16 @@ private enum BingePrefetchHandoffWiringTests {
         expect(count(eof, premature) == 1 && precedes(eof, "defer {", premature),
                "the premature-end guard runs once and returns, after the disarm is in place, so a premature end disarms")
         for effect in ["terminalAction(for: loadToken, kind: .eof)", "core.markPlaybackWatched(",
-                       "ScrobbleCoordinator.shared.playbackStopped(", "BingeHandoff.recorder.armAtEOF()",
-                       "keepsBingePrefetch = goToEpisode(nextID, autoAdvance: true)",
+                       "ScrobbleCoordinator.shared.playbackStopped(",
+                       "keepsBingePrefetch = advanceToAiredEpisode(nextID)",
                        "onNext()"] {
             expect(precedes(eof, premature, effect),
                    "the premature-end guard runs before \(effect) on every end, the kept-open one included")
         }
         expect(eof.contains("var keepsBingePrefetch = false\n"), "an end of file disarms unless it advances")
-        expect(count(eof, "keepsBingePrefetch = goToEpisode(nextID, autoAdvance: true)") == 1
+        let handoff = region(player, from: "private func advanceToAiredEpisode(", to: "\n    }\n")
+        expect(count(eof, "keepsBingePrefetch = advanceToAiredEpisode(nextID)") == 2
+                   && precedes(handoff, "let issued = goToEpisode(nextID, autoAdvance: true)", "return issued")
                    && !eof.contains("keepsBingePrefetch = true"),
                "a refused auto-advance must disarm the outgoing prefetch")
         expect(tv.contains("return playNext()") && tv.contains("return play(episode: allEpisodes[next], origin: .automatic)")
@@ -222,6 +224,22 @@ private enum BingePrefetchHandoffWiringTests {
                            + " reusableURL: (coordinator.player as? MPVMetalViewController)?.bingePrefetchReusableURL,"),
                "the Apple TV advance reuses the frozen URL only while mpv can and it is fresh")
         let tvEOF = region(tv, from: "        case MPVProperty.endFileEof:", to: "        default: break")
+        for (host, route, advance) in [(player, eof, "keepsBingePrefetch = advanceToAiredEpisode(nextID)"),
+                                       (tv, tvEOF, "if !autoAdvanceDecision()")] {
+            let closing = region(host, from: "private func takeClosingEpisode(", to: "\n    }\n")
+            let short = region(route, from: "!(data is SeekEOFRecoveryExhaustion)", to: "if let loadToken, rejectPrematureEOFIfNeeded(")
+            expect(precedes(short, "takeClosingEpisode(loadToken: loadToken)", advance)
+                && precedes(short, advance, "return") && !short.contains("markPlaybackWatched(")
+                && !short.contains("playbackStopped("),
+                "only a claimed short tail may hand off before completion, and it must return")
+            for required in ["allowsWholeEpisodeChoices", "!isPaused", "!sleepAtEpisodeEnd", "!upNextSuppressed",
+                             "episodeEndAutoplay", "kind: .error) == .handleCommitted", "!holdsSeekProgress(loadToken)",
+                             "assetSanityAttempt.isAccepted", "!skipTimeline.holdsAdvance", "episodeHasAired(target)",
+                             "automaticHistoryDuration(owner: loadToken)", "episodeFileTailReached("] {
+                expect(precedes(closing, required, "completionEvidence.takeClosingEpisode("),
+                       "short tail must check \(required) before advancing")
+            }
+        }
         let tvPremature = "if let loadToken, rejectPrematureEOFIfNeeded(loadToken: loadToken,\n"
             + "                seekEOF: data as? SeekEOFRecoveryExhaustion) { return }"
         expect(count(tvEOF, tvPremature) == 1, "Apple TV guards its end of file once and returns on a premature end")

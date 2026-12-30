@@ -12,7 +12,10 @@ paths={
     'profiles':'app/SourcesShared/ProfilesView.swift',
     'touch':'app/SourcesiOS/iOSSignInView.swift',
     'manager':'app/SourcesShared/VortXSyncManager.swift',
+    'bridge':'app/SourcesShared/CoreBridge.swift',
     'tvroot':'app/SourcesTV/RootTabView.swift',
+    'tvsettings':'app/SourcesTV/SettingsView.swift',
+    'touchsettings':'app/SourcesiOS/iOSSettingsView.swift',
     'touchroot':'app/SourcesiOS/iOSRootView.swift',
 }
 sources={key:(root/path).read_text() for key,path in paths.items()}
@@ -60,7 +63,6 @@ assert '/* PRODUCTION_' not in template
 manifest={'sourceSHA256':{paths[key]:hashlib.sha256(text.encode()).hexdigest() for key,text in sources.items()},
           'extractedSHA256':{key:hashlib.sha256(value.encode()).hexdigest() for key,value in extracts.items()},
           'normalizations':0}
-(out/'extraction.json').write_text(json.dumps(manifest,indent=2)+'\n')
 # Wiring assertions complement executable methods; they do not stand in for lifecycle checks.
 settings=sources['settings']; profiles=sources['profiles']; touch=sources['touch']
 assert settings.count('if diagnosticExportIsAllowed { DiagnosticLogExportButton(grant: exportGrant, recoveryOnly: recoveryDiagnosticsOnly) }')==2
@@ -96,9 +98,75 @@ assert 'sync.backupUploadReconnectRequired' in settings
 assert 'resolveConflict(decision) { await sync.useAccountData()' in settings
 assert 'Button("Not now", role: .cancel) { cancelConflict(decision) }' in settings
 assert 'Button("Review sync conflict") { reviewConflict(decision) }' in settings
+# A warning must pre-empt a historic success, and only a deliberate action opens pairing.
+for key in ['tvsettings','touchsettings']:
+    status=method(key,'    @ViewBuilder private var backupStatus: some View {')
+    assert status.index('if let warning = vortxSync.syncWarningMessage') < status.index('vortxSync.hasCompletedFirstSync')
+    assert 'SyncSettingsView()' in status and 'Sign in again' in status
+    assert sources[key].count('vortxSync.syncWarningMessage') == 2
+shell=method('tvroot','    private var canOfferSyncSignIn: Bool {')
+for gate in ['launchReady','presenter.request == nil','scenePhase == .active','selection == 0',
+             '!navigation.homeHasDestination','!navigation.hasDestination(tab: 0)','!shellCovered','updates.prompt == nil',
+             '!showSeedingNag','!homeTrailerMoving','!homeTrailerExpanded']:
+    assert gate in shell, gate
+root=sources['tvroot']
+notice=root[root.index('private struct TVSyncSignInNotice: View {'):root.index('struct RootTabView: View {')]
+assert 'TVSyncSignInNotice(available: { canOfferSyncSignIn }, showQR: $showReconnectQR, presentedFor: $syncNoticeViewer)' in root
+assert '@State private var syncNoticeViewer: PlaybackMutationTarget?' in root
+assert '@Binding var presentedFor: PlaybackMutationTarget?' in notice
+for gate in ['!playback.playerActive','!profiles.needsPicker','profiles.pickerPresentation().pinChallenge == nil',
+             'profiles.nativeProfileError == nil','core.isUnrestrictedActiveAdult(target)','root.presentedViewController == nil',
+             'eligibleViewer == viewer, noOtherPresentation','sync.shouldPresentSyncSignInNotice','eligibleViewer == request.viewer, noOtherPresentation']:
+    assert gate in notice, gate
+for forbidden in ['.username','.email','DiagnosticsLog','VXProbe','sync.token','profiles.active?.name','\\(']:
+    assert forbidden not in notice, forbidden
+assert notice.count('showQR = true') == 1 and notice.index('Button("Sign in again")') < notice.index('queueSignIn(for: presentedFor, owner: owner)')
+assert 'let owner = CoreBridge.shared.captureNativeNavigationTarget()' in notice
+assert '.task(id: pendingSignIn?.id)' in notice and 'await presentSignIn(request)' in notice
+assert '.onChange(of: available())' in notice and 'if !ready { pendingSignIn = nil }' in notice
+assert '.onChange(of: presentingQR && sheet == nil)' in notice and 'if retired { presentingQR = false }' in notice
+assert 'if presentedFor != viewer { presentedFor = nil; presentingQR = false }' not in notice
+assert 'let viewer = showQR ? nil : eligibleViewer' in notice
+assert 'if case .native(nil) = target' in notice and 'core.isUnrestrictedActiveAdult(target)' in notice
+assert 'let sheet = retainedSheet' in notice and 'guard let request = signInSheet' in notice
+for action in ['.onExitCommand { answerSignIn(sheet) }', 'Button("Cancel") { answerSignIn(sheet) }',
+               'VortXAccountJoinerView(onSignedIn: { answerSignIn(sheet) })']:
+    assert action in notice, action
+assert 'Button("Not now", action: dismissNotice)' in notice and 'VortXAccountJoinerView(onSignedIn:' in notice
+assert '.sheet(isPresented: $presentingQR, onDismiss: finishSignIn)' in notice and notice.count('sync.dismissSyncSignInNotice()') == 1
+assert 'dismissNotice' not in notice[notice.index('.task(id: viewer)'):notice.index('.sheet(isPresented: $presentingQR')]
+assert notice.count('showQR = false') == 1 and 'showReconnectQR = false' not in root.replace('@State private var showReconnectQR = false', '')
+fixture=(pathlib.Path.cwd()/'app/Tests/TVSyncSignInNoticeTests.swift').read_text()
+for label,key,marker in [
+    ('FIFO_SETTLEMENT','bridge','    @MainActor func settleSyncSignInViewer('),
+    ('REQUEST','tvroot','    private struct Request {'),
+    ('QUEUE','tvroot','    private func queueSignIn('),
+    ('PRESENT','tvroot','    private func presentSignIn('),
+    ('DISMISS','tvroot','    private func dismissNotice() {'),
+    ('KEEP','tvroot','    private func keepsSheet('),
+    ('ANSWER','tvroot','    private func answerSignIn('),
+    ('FINISH','tvroot','    private func finishSignIn() {'),
+    ('UPDATE','tvroot','    private func presentUpdateIfReady('),
+]:
+    needle='    /* '+label+' */'
+    assert fixture.count(needle)==1
+    declaration=method(key,marker)
+    manifest['extractedSHA256']['TV_SYNC_'+label]=hashlib.sha256(declaration.encode()).hexdigest()
+    fixture=fixture.replace(needle,declaration)
+retry='        .onChange(of: canOfferSyncSignIn && !showReconnectQR) { _, ready in\n'
+assert root.count(retry)==1
+body=root.split(retry)[1].split('\n        }',1)[0]
+manifest['extractedSHA256']['TV_SYNC_RETRY']=hashlib.sha256((retry+body).encode()).hexdigest()
+fixture=fixture.replace('    /* RETRY */','    func retryUpdateAfterSignIn() {\n        let ready = canOfferSyncSignIn && !showReconnectQR\n'+body+'\n    }')
+(out/'ActualTVSyncSignInNotice.swift').write_text(fixture)
+(out/'extraction.json').write_text(json.dumps(manifest,indent=2)+'\n')
+print('PASS suppressed upload notice stays inside an unlocked adult Home with a deliberate pairing action')
 print('PASS auth route diagnostics, code priority, shared parent state and distinct QR/Stremio wiring')
 PY
 swiftc -swift-version 6 -strict-concurrency=complete -warnings-as-errors -j 1 -num-threads 1 \
   -parse-as-library app/SourcesShared/AccountAuthenticationPresentation.swift \
   "$build_dir/ActualAuthenticationActions.swift" -o "$build_dir/checks"
 "$build_dir/checks"
+swiftc -swift-version 6 -strict-concurrency=complete -warnings-as-errors -j 1 -num-threads 1 \
+  -parse-as-library "$build_dir/ActualTVSyncSignInNotice.swift" -o "$build_dir/tv-sync-notice"
+"$build_dir/tv-sync-notice"

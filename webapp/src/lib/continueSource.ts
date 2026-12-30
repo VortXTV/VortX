@@ -88,33 +88,43 @@ export function directFileRecovery(input: {
 }) {
   const { selected, groups, episode } = input;
   const owner = groups.find(group => group.streams.includes(selected));
-  if (!owner?.transportUrl || !selected.url || !resolutionOf(selected)) return;
+  const resolution = resolutionOf(selected);
+  if (!owner?.transportUrl || !selected.url || (!episode && !resolution)) return;
   const base = owner.transportUrl;
   const started = Date.now();
   const key = fileKey(base, selected, episode, started);
   if (!key) return;
-  const original = new URL(selected.url);
-  const address = canonicalAddress(selected.url);
+  let mountedUrl = selected.url;
+  const used = new Set([canonicalAddress(mountedUrl)]);
   const selection = JSON.stringify(selected);
   let replacement: { row: Stream; receipt: string } | undefined;
-  let requested = false;
+  let requested = false, pending = false;
   const current = () => input.current() && groups.includes(owner) && owner.transportUrl === base &&
     owner.streams.includes(selected) && JSON.stringify(selected) === selection &&
     (!replacement || JSON.stringify(replacement.row) === replacement.receipt);
   return {
     current,
-    expired: () => sourceExpired(original, Date.now(), episode),
+    expired: () => sourceExpired(new URL(mountedUrl), Date.now(), episode),
+    // Only the player can confirm sustained playback on the most recent
+    // address. An immediate second failure shares the first attempt's budget.
+    rearm(url: string) {
+      if (episode && !pending && url === mountedUrl && current()) requested = false;
+    },
     confirmed: (row: Stream) => replacement?.row === row && current() ? key : undefined,
     async next(floor: number, signal: AbortSignal, mounted: () => boolean) {
       const active = () => !signal.aborted && mounted() && current();
       if (requested || !active()) return null;
       requested = true;
       // Check uniqueness at the original press. The signed URL may since have expired.
-      if ((resolutionOf(selected) ?? 0) < floor || playedFile(groups, selected, episode, started) !== key) return null;
-      const reply = await input.refresh(base, signal, active);
+      if (!(floor > 0) || !Number.isFinite(floor) || (resolution !== null && resolution < floor) ||
+          playedFile(groups, selected, episode, started) !== key) return null;
+      let reply: StreamGroup[];
+      pending = true;
+      try { reply = await input.refresh(base, signal, active); }
+      finally { pending = false; }
       if (!active() || reply.length !== 1 || reply[0].transportUrl !== base) return null;
       const fresh = [{ ...reply[0], streams: reply[0].streams.filter(row => row.url &&
-        canonicalAddress(row.url) !== address) }];
+        !used.has(canonicalAddress(row.url))) }];
       const row = preferredFile(fresh, key, episode, candidate => input.allowed(fresh, candidate));
       if (!row?.url || !active()) return null;
       // A re-ordered signature must not disguise an address already attributed to a different file.
@@ -122,6 +132,8 @@ export function directFileRecovery(input: {
       if (!target || [...groups, ...reply].some(group => group.streams.some(other =>
           other !== row && other.url && canonicalAddress(other.url) === target))) return null;
       replacement = { row, receipt: JSON.stringify(row) };
+      mountedUrl = row.url;
+      used.add(target);
       input.accept(row, row.url);
       return row.url;
     },

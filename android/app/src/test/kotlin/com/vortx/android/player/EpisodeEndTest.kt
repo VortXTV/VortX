@@ -92,6 +92,86 @@ class EpisodeEndTest {
         }
     }
 
+    @Test fun aLateDropoutCanOfferManualNextWithoutCertifyingCompletion() {
+        val file = Playable("https://video.invalid/file", "Episode", userForcedSource = true)
+        for (frame in listOf(PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME,
+                PlaybackStartupEvidence.MPV_CONFIGURED_SETTLED_CLOCK)) {
+            val stop = end.copy(positionMs = 1_699_531, durationMs = 1_723_723, startupEvidence = frame)
+            assertTrue(stop.isRejectedPlayerEnd(file))
+            fun offer(state: PlayerState, stalled: Boolean = false, admitted: Long = 0L) =
+                state.canOfferRecoveryNext(file, stalled, admitted)
+            assertTrue(offer(stop))
+            val failed = stop.copy(hasEnded = false, hasError = true)
+            assertTrue(offer(failed))
+            assertTrue(offer(failed.copy(positionMs = 0), admitted = stop.positionMs))
+            assertTrue(offer(failed.copy(seekPending = true), admitted = stop.positionMs))
+            assertFalse(offer(failed.copy(seekPending = true, seekTargetMs = stop.durationMs), admitted = 20_000))
+            assertTrue(offer(stop.copy(hasEnded = false), stalled = true))
+            for (other in listOf(stop.copy(hasEnded = false), stop.copy(durationMs = 0),
+                stop.copy(positionMs = stop.durationMs - 30_001), stop.copy(positionMs = 979_999, durationMs = 1_000_000),
+                stop.copy(positionMs = 99_000, durationMs = 100_000), stop.copy(positionMs = stop.durationMs + 1),
+                stop.copy(startupEvidence = PlaybackStartupEvidence.AWAITING),
+                stop.copy(engineFallbackReason = EngineFallbackReason.SURFACE_ATTACH_FAILED))) {
+                assertFalse(offer(other))
+            }
+            assertFalse(stop.canOfferRecoveryNext(file.copy(isLive = true), false, 0))
+            assertFalse(stop.canOfferRecoveryNext(file.copy(isTrailer = true), false, 0))
+        }
+    }
+
+    @Test fun aCleanLateEndNeedsTheSameLiveDecoderAndACompletedStoryBeforeItCanHandOff() {
+        val file = Playable("https://video.invalid/file", "Episode")
+        val marker = SkipSegment(SkipSegment.Kind.CREDITS, 1_650.0, 1_723.723)
+        val safe = SkipTimeline(listOf(marker), 1_640.0)
+        for (frame in listOf(PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME,
+                PlaybackStartupEvidence.MPV_CONFIGURED_SETTLED_CLOCK)) {
+            val stop = end.copy(positionMs = 1_699_531, durationMs = 1_723_723, startupEvidence = frame)
+            val prior = stop.copy(positionMs = 1_699_120, hasEnded = false, isPaused = false)
+            fun allowed(terminal: PlayerState = stop, played: PlayerState? = prior, clip: Playable = file,
+                        markers: SkipTimeline = safe, pending: Boolean = false) =
+                markers.canHandoffLateCredits(terminal, played, clip, pending)
+            assertTrue(allowed())
+            val playing = prior.lastPlayingFrame(null, failed = false)
+            val buffered = prior.copy(isBuffering = true).lastPlayingFrame(playing, failed = false)
+            assertTrue(allowed(played = stop.lastPlayingFrame(buffered, failed = false)))
+            for (change in listOf(prior.copy(isPaused = true), prior.copy(hasError = true),
+                prior.copy(seekPending = true), prior.copy(isBuffering = true, seekRevision = 9),
+                prior.copy(isBuffering = true, seekLoad = 3),
+                prior.copy(engineFallbackReason = EngineFallbackReason.SURFACE_ATTACH_FAILED))) {
+                assertNull(change.lastPlayingFrame(buffered, failed = false))
+            }
+            assertNull(prior.lastPlayingFrame(playing, failed = true))
+            assertFalse(allowed(clip = file.copy(userForcedSource = true)))
+            assertFalse(allowed(pending = true))
+            assertFalse(allowed(markers = safe.copy(segments = emptyList())))
+            assertFalse(allowed(markers = safe.copy(protectedUntil = 1_705.0)))
+            for (other in listOf(marker.copy(end = 1_701.0), marker.copy(manualOnly = true),
+                marker.copy(serverPrompt = true), marker.copy(kind = SkipSegment.Kind.PREVIEW))) {
+                assertFalse(allowed(markers = safe.copy(segments = listOf(other))))
+            }
+            for (other in listOf(stop.copy(hasError = true), stop.copy(hasEnded = false),
+                stop.copy(seekPending = true), stop.copy(isBuffering = true), stop.copy(seekLoad = 3),
+                stop.copy(seekRevision = 9), stop.copy(durationMs = 1_723_700),
+                stop.copy(startupEvidence = PlaybackStartupEvidence.AWAITING))) assertFalse(allowed(other))
+            for (other in listOf(null, prior.copy(isPaused = true), prior.copy(hasError = true),
+                prior.copy(seekPending = true), prior.copy(isBuffering = true), prior.copy(positionMs = 1_675_000),
+                prior.copy(positionMs = 1_700_000))) assertFalse(allowed(played = other))
+        }
+    }
+
+    @Test fun aLateDropoutRetriesOnceThenOffersNextAndTracksTheSwitch() {
+        assertEquals(EpisodeStopAction.REFRESH, episodeStopAction(hasNext = true, cleanStop = false, forced = false))
+        assertEquals(EpisodeStopAction.REFRESH, episodeStopAction(hasNext = true, cleanStop = false, forced = true))
+        assertEquals(EpisodeStopAction.RETIRE, episodeStopAction(hasNext = false, cleanStop = true, forced = true))
+        assertEquals(EpisodeStopAction.NEXT, episodeStopAction(hasNext = true, cleanStop = true, forced = true))
+        assertEquals(EpisodeStopAction.NEXT, episodeStopAction(hasNext = true, cleanStop = true, forced = false))
+        assertEquals(EpisodeRecoveryPanel.RECONNECTING, episodeRecoveryPanel(false, true, false))
+        assertEquals(EpisodeRecoveryPanel.NEXT, episodeRecoveryPanel(false, false, true))
+        assertEquals(EpisodeRecoveryPanel.SWITCHING, episodeRecoveryPanel(true, false, false))
+        assertEquals(EpisodeRecoveryPanel.NEXT, episodeRecoveryPanel(false, false, true))
+        assertEquals(EpisodeRecoveryPanel.SOURCES, episodeRecoveryPanel(false, false, false))
+    }
+
     @Test fun anEndCannotAuthorizeTheNextLoadAnotherSeekOrRecovery() {
         assertTrue(end.stillEnded(end))
         val skipToEnd = end.copy(seekTargetMs = end.durationMs, seekPending = true)

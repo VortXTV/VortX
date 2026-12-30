@@ -1,0 +1,169 @@
+import Foundation
+
+// The runner inserts production admission, settlement, cancellation and dismissal methods.
+// These collaborators model a native FIFO that temporarily withholds the playback binding.
+private struct PlaybackMutationTarget: Equatable {
+    let profile: Int
+    let credential: Int
+    let installation: Int
+}
+
+@MainActor private final class Facade {
+    var waiting: CheckedContinuation<Void, Never>?
+    func settleNativeMutations() async {
+        await withCheckedContinuation { waiting = $0 }
+    }
+    func finish() { waiting?.resume(); waiting = nil }
+}
+
+@MainActor private final class CoreBridge {
+    static let shared = CoreBridge()
+    struct NativeNavigationTarget {
+        struct Owner { let facade: Facade }
+        let owner: Owner
+        let epoch: Int
+    }
+    let facade = Facade()
+    var epoch = 1
+    func captureNativeNavigationTarget() -> NativeNavigationTarget {
+        .init(owner: .init(facade: facade), epoch: epoch)
+    }
+    func nativeNavigationTargetIsCurrent(_ viewer: NativeNavigationTarget) -> Bool { viewer.epoch == epoch }
+    /* FIFO_SETTLEMENT */
+}
+
+@MainActor private final class Harness {
+    let viewer = PlaybackMutationTarget(profile: 1, credential: 1, installation: 1)
+    var eligibleViewer: PlaybackMutationTarget?
+    var presentedFor: PlaybackMutationTarget?
+    var canOfferSyncSignIn = true
+    func available() -> Bool { canOfferSyncSignIn }
+    var covered = false
+    var switchOnPresentationCheck = false
+    var noOtherPresentation: Bool {
+        // An acknowledged A -> B -> A switch can preserve the displayed profile ID.
+        if switchOnPresentationCheck { CoreBridge.shared.epoch += 1 }
+        return !covered
+    }
+    private var pendingSignIn: Request?
+    private var signInSheet: Request?
+    var presentingQR = false
+    var showQR = false
+    var noticeAnswered = false
+    var launchReady = true
+    var selection = 0
+    var showSeedingNag = false
+    var showReconnectQR: Bool { showQR }
+    var sync: Harness { self }
+    var updates: Harness { self }
+    var updateAvailable = false
+    var offers = 0
+    func presentAvailableIfNeeded(force: Bool) { if updateAvailable { offers += 1 } }
+    func dismissSyncSignInNotice() { noticeAnswered = true }
+    /* REQUEST */
+    /* QUEUE */
+    /* PRESENT */
+    /* DISMISS */
+    /* KEEP */
+    /* ANSWER */
+    /* FINISH */
+    /* UPDATE */
+    /* RETRY */
+
+    func run(_ scenario: String) async {
+        let core = CoreBridge.shared
+        let owner = core.captureNativeNavigationTarget()
+        presentedFor = viewer
+        eligibleViewer = nil
+        queueSignIn(for: viewer, owner: owner)
+        guard let first = pendingSignIn else { preconditionFailure("lost Select during pending merge") }
+        queueSignIn(for: viewer, owner: owner)
+        precondition(pendingSignIn?.id == first.id && !showQR, "coalesce repeated Select")
+        let work = Task { await presentSignIn(first) }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while core.facade.waiting == nil && ContinuousClock.now < deadline { await Task.yield() }
+        precondition(core.facade.waiting != nil, "a pending merge must defer Select until settlement")
+        precondition(!presentingQR && !showQR, "do not display QR before FIFO settlement")
+        // A normal view refresh may have cleared the temporarily unacknowledged row.
+        presentedFor = nil
+        eligibleViewer = viewer
+        switch scenario {
+        case "profile": eligibleViewer = .init(profile: 2, credential: 1, installation: 1)
+        case "credential": eligibleViewer = .init(profile: 1, credential: 2, installation: 1)
+        case "installation": eligibleViewer = .init(profile: 1, credential: 1, installation: 2)
+        case "profile switch back": core.epoch += 1
+        case "locked": eligibleViewer = nil
+        case "covered": covered = true
+        case "switch at presentation": switchOnPresentationCheck = true
+        case "left Home": canOfferSyncSignIn = false
+        case "dismissed": dismissNotice()
+        case "cancelled": work.cancel()
+        case "replaced":
+            pendingSignIn = nil
+            queueSignIn(for: viewer, owner: owner)
+        case "same viewer", "system dismissal", "merge during QR", "changed during QR", "restricted during QR": break
+        default: preconditionFailure()
+        }
+        core.facade.finish()
+        await work.value
+        if scenario == "replaced" {
+            precondition(!showQR && !presentingQR && pendingSignIn != nil && pendingSignIn?.id != first.id,
+                         "an old completion cannot consume a later request")
+            print("PASS TV sign-in replaced")
+            return
+        }
+        let success = scenario == "same viewer" || scenario.hasSuffix("during QR") || scenario == "system dismissal"
+        precondition(showQR == success && presentingQR == success && pendingSignIn == nil, scenario)
+        if success {
+            precondition(presentedFor == viewer, "only the captured viewer can open sign-in")
+            updateAvailable = true
+            presentUpdateIfReady()
+            precondition(offers == 0, "no concurrent update sheet")
+            guard let sheet = signInSheet else { preconditionFailure("missing sheet owner") }
+            precondition(keepsSheet(sheet, eligible: viewer, blocked: false))
+            canOfferSyncSignIn = false
+            precondition(keepsSheet(sheet, eligible: nil, blocked: false), "a covered Home or merge must not retire QR")
+            canOfferSyncSignIn = true
+            answerSignIn(Request(viewer: viewer, owner: owner))
+            precondition(!noticeAnswered && presentingQR, "an old callback cannot answer this prompt")
+            let answered = scenario == "same viewer" || scenario == "merge during QR"
+            if scenario == "changed during QR" {
+                let next = PlaybackMutationTarget(profile: 2, credential: 1, installation: 1)
+                precondition(!keepsSheet(sheet, eligible: next, blocked: false))
+                core.epoch += 1
+                precondition(!keepsSheet(sheet, eligible: nil, blocked: false))
+            }
+            if scenario == "restricted during QR" {
+                precondition(!keepsSheet(sheet, eligible: viewer, blocked: true))
+            }
+            if answered {
+                answerSignIn(sheet)
+                precondition(noticeAnswered && !presentingQR && showQR, "wait for onDismiss before updates")
+            } else {
+                presentingQR = false
+            }
+            presentUpdateIfReady()
+            precondition(offers == 0, "no update during the dismissal animation")
+            finishSignIn()
+            precondition(noticeAnswered == answered && !showQR && signInSheet == nil,
+                         "system dismissal and owner changes leave the notice unanswered")
+            canOfferSyncSignIn = false
+            retryUpdateAfterSignIn()
+            precondition(offers == 0, "wait until Home is available after dismissal")
+            canOfferSyncSignIn = true
+            retryUpdateAfterSignIn()
+            precondition(offers == 1, "offer the pending update when QR closes")
+        }
+        print("PASS TV sign-in " + scenario)
+    }
+}
+
+@main @MainActor private enum Tests {
+    static func main() async {
+        for scenario in ["same viewer", "merge during QR", "system dismissal", "changed during QR",
+                         "restricted during QR", "profile", "credential", "installation", "profile switch back",
+                         "locked", "covered", "left Home", "dismissed", "cancelled", "replaced", "switch at presentation"] {
+            await Harness().run(scenario)
+        }
+    }
+}

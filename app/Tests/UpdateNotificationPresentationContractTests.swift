@@ -59,7 +59,15 @@ let checks = [
     (tvSettingsSource.contains("accessibilityValue(updates.manualOutcome.accessibilityText)") && iOSSettingsSource.contains("accessibilityValue(updates.manualOutcome.accessibilityText)"), "manual check state has a dynamic VoiceOver value"),
     (tvSettingsSource.contains("UIAccessibility.post(notification: .announcement") && iOSSettingsSource.contains("UIAccessibility.post(notification: .announcement"), "manual check results announce to assistive technology"),
     (tvSettingsSource.contains(".focused($updateCheckFocused)") && tvSettingsSource.contains("if oldOutcome.isChecking, !outcome.isChecking { updateCheckFocused = true }"), "tvOS restores update-check focus only after a real manual completion"),
-    (source.contains("!showSeedingNag") && source.contains("updates.prompt == nil") && source.contains("guard presenter.request == nil, updates.prompt == nil else { return false }") && source.contains(".sheet(item: updatePromptBinding, onDismiss:") && source.contains("Task { await armSeedingNag() }"), "tvOS gives updates and seeding one symmetric accepted modal slot"),
+    (source.contains("guard presenter.request == nil, updates.prompt == nil, !showReconnectQR,") &&
+        source.contains("!VortXSyncManager.shared.accountSignInAgainRequired else { return false }") &&
+        source.contains("guard launchReady, selection == 0, !showSeedingNag, !showReconnectQR else { return }") &&
+        source.contains("!shellCovered && updates.prompt == nil && !showSeedingNag") &&
+        source.contains(".sheet(item: updatePromptBinding, onDismiss:") &&
+        source.contains("Task { await armSeedingNag() }") &&
+        source.contains(".sheet(isPresented: $presentingQR, onDismiss: finishSignIn)") &&
+        source.contains(".onChange(of: canOfferSyncSignIn && !showReconnectQR)"),
+        "tvOS shares one modal slot across updates, seeding and Home sign-in"),
     (iOSRootSource.contains("!showSeedingNag") && iOSRootSource.contains("updates.prompt == nil") && iOSRootSource.contains("guard !playbackGate.playerActive, updates.prompt == nil else { return false }") && iOSRootSource.contains(".sheet(item: updatePromptBinding, onDismiss:") && iOSRootSource.contains("Task { await armSeedingNag() }"), "iOS and macOS give updates and seeding one symmetric accepted modal slot"),
     (iOSRootSource.contains("UpdateCheckFeedback") && iOSRootSource.contains(".alert(item: $updateCheckFeedback)"), "macOS menu checks have visible current and failure feedback"),
     (promptSource.contains(".accessibilityHidden(true)") && promptSource.contains(".accessibilityAddTraits(.isHeader)"), "update prompt exposes a clean accessibility hierarchy"),

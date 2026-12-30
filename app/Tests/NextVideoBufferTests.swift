@@ -24,6 +24,8 @@ private actor Origin {
     func stall(_ count: Int) { stallCount = count; released = false }
     func release() { released = true }
     var useDate = false
+    private var mediaType: String?
+    func advertise(_ type: String) { mediaType = type }
     var dateAge = 0
     var playlist = false
     var redirected: URL?
@@ -101,7 +103,7 @@ private actor Origin {
         let first = range[0], last = min(range[1], content.count - 1)
         var bytes = content.subdata(in: first..<(last + 1))
         var fields = [
-            "content-type": "video/x-matroska", "content-length": String(bytes.count),
+            "content-type": mediaType ?? "video/x-matroska", "content-length": String(bytes.count),
             "content-range": "bytes \(first)-\(last)/\(content.count)", "etag": tag,
         ]
         if redirected != nil { fields["content-type"] = "video/mp4; codecs=\"avc1, mp4a\"" }
@@ -207,13 +209,28 @@ private enum NextVideoBufferTests {
     }
 
     @MainActor private static func episodeLocations() async throws {
+        for (suffix, reason) in [("/show/movie.mkv", nil), ("/show/movie.mkv?episode=3", "query"),
+                                 ("/wrong/movie.mkv", "folder"), ("/wrong.mkv?episode=3", "filename"),
+                                 ("/show/wrong%2Emkv", "filename"), ("/wrong/movie.mkv?episode=3", "folder")] {
+            let location = URL(string: "https://media.example.org" + suffix)!
+            var checks = 0
+            do {
+                let accepted = try NextVideoReadPolicy.checkEpisode(location) { sample in
+                    checks += 1
+                    return !sample.path.contains("wrong") && sample.query == nil
+                }
+                check(accepted && reason == nil && checks == 1, "only the original location can admit the opening")
+            } catch let refusal as NextVideoReadPolicy.Conflict {
+                check(refusal.rawValue == reason, "only a fixed category is retained for a conflicting address")
+            }
+        }
         let key = NextVideoPreloader.Key(episode: "s1e2", generation: 8, source: source)
         for suffix in ["?s=1&e=3", "?file=Show.S01E03.mkv", "?s=1&e=2", "?opaque=token", "?busy=1", "?s=1&e=3#fragment"] {
             let origin = Origin()
             let destination = URL(string: target.absoluteString + suffix)!
             let disagrees = suffix.contains("e=3") || suffix.contains("S01E03")
             let busy = suffix == "?busy=1"
-            let via = suffix.contains("file=") ? URL(string: "https://cdn.example/opaque") : nil
+            let via = suffix.contains("file=") ? URL(string: "https://cdn.example/opaque.mkv") : nil
             await origin.signed(destination, via: via)
             await origin.busy(busy)
             let slot = NextVideoPreloader(prepare: { _, _, permits, _ in
@@ -258,6 +275,51 @@ private enum NextVideoBufferTests {
         }
     }
 
+    @MainActor private static func anotherVerifiedFileBeforeCredits() async throws {
+        let first = NextVideoPreloader.Key(episode: "s1e2", generation: 8, source: source)
+        let second = NextVideoPreloader.Key(episode: first.episode, generation: first.generation, source: target)
+        let other = URL(string: "https://delivery.example/C.mkv")!
+        for secondConflicts in [false, true] {
+            let viewer = Viewer(), origin = Origin()
+            let wrong = URL(string: target.absoluteString + "?s=1&e=3")!
+            await origin.signed(wrong)
+            let slot = NextVideoPreloader(prepare: { url, _, permits, current in
+                try await NextVideoBuffer.load(source: url, expectedSize: nil, headBytes: headBytes,
+                    tailBytes: tailBytes, stream: await origin.stream, permitsMediaLocation: permits, current: current)
+            })
+            defer { slot.stop() }
+            func warm(_ key: NextVideoPreloader.Key) async throws {
+                slot.update(key, position: 700, duration: 1_000, eligible: true, expectedSize: nil,
+                            permitsMediaLocation: { $0 != wrong && (!secondConflicts || $0 != target) },
+                            allow: { true }, current: { viewer.valid })
+                for _ in 0..<200 where slot.busy { try await Task.sleep(for: .milliseconds(5)) }
+            }
+            try await warm(first)
+            check(!slot.allowReplacement(for: first, with: source) &&
+                  !slot.allowReplacement(for: second, with: other),
+                  "a different or stale pick cannot consume the replacement slot")
+            viewer.valid = false
+            check(!slot.allowReplacement(for: first, with: target), "a profile switch cancels the second read")
+            viewer.valid = true
+            check(slot.allowReplacement(for: first, with: target) && !slot.allowReplacement(for: first, with: other),
+                  "one replacement can be armed for this episode")
+            try await warm(second)
+            check(!slot.allowReplacement(for: second, with: other), "a second conflict cannot fan out")
+            check(!slot.canUseSource(first) && slot.canUseSource(second) != secondConflicts,
+                  "the original and any additional contradictory file stay blocked")
+            let refused: Set<URL> = secondConflicts ? [source, target] : [source]
+            check(slot.beginAdvance(episode: first.episode, generation: first.generation) == refused,
+                  "every conflicting source survives the switch")
+            check((slot.take(second) != nil) != secondConflicts,
+                  "only the verified alternative can supply the opening bytes")
+            check(slot.beginAdvance(episode: first.episode, generation: 9) == refused &&
+                  !refused.contains(other), "audio failover must skip both failures and allow another valid source")
+            check(await origin.calls.allSatisfy { $0.url != wrong }, "no read reaches the wrong episode")
+            slot.stop()
+            check(slot.rejectedSources(episode: first.episode).isEmpty, "a new playback session has no stale refusals")
+        }
+    }
+
     @MainActor private static func automaticRetryAfterConflict() async throws {
         let key = NextVideoPreloader.Key(episode: "s1e2", generation: 12, source: source)
         let other = URL(string: "https://delivery.example/C.mkv")!
@@ -265,14 +327,14 @@ private enum NextVideoBufferTests {
         await origin.signed(URL(string: target.absoluteString + "?s=1&e=3")!)
         let slot = NextVideoPreloader(prepare: { _, _, permits, _ in try await load(origin, permits: permits) })
         defer { slot.stop() }
-        func advance(_ target: String, generation: Int) -> URL? {
+        func advance(_ target: String, generation: Int) -> Set<URL> {
             slot.beginAdvance(episode: target, generation: generation)
         }
         func prepare() async throws {
             slot.update(key, position: 850, duration: 1_000, eligible: true, expectedSize: nil,
                         permitsMediaLocation: { $0 == source }, allow: { true }, current: { viewer.valid })
             for _ in 0..<200 where slot.busy { try await Task.sleep(nanoseconds: 5_000_000) }
-            check(advance(key.episode, generation: key.generation) == source, "A is refused on first advance")
+            check(advance(key.episode, generation: key.generation) == [source], "A is refused on first advance")
             _ = slot.take(nil)
         }
         try await prepare()
@@ -290,28 +352,28 @@ private enum NextVideoBufferTests {
         }
         check(candidates.map { $0.0 } == ["C"] && audioFailures.count == 1,
               "B failing audio cannot re-admit A or consume another audio retry")
-        let ordinary = slot.rejectedSource(episode: key.episode)
+        let ordinary = slot.rejectedSources(episode: key.episode)
         check(rows.filter { EpisodeRedirectVeto.permits($0.1.absoluteString, excluding: ordinary) }
                 .map { $0.0 } == ["B", "C"],
               "ordinary automatic failover excludes a renamed A from a new listing")
-        check(EpisodeRedirectVeto.resolving == nil && slot.rejectedSource(episode: "s1e3") == nil,
+        check(EpisodeRedirectVeto.resolving.isEmpty && slot.rejectedSources(episode: "s1e3").isEmpty,
               "the rejection cannot filter a manual listing or another episode")
         check(!slot.canUseSource(.init(episode: key.episode, generation: 14, source: source)),
               "a new preparation generation cannot be used to reopen A")
         slot.clearRejectedSource()
-        check(advance(key.episode, generation: 14) == nil && slot.canUseSource(key),
+        check(advance(key.episode, generation: 14).isEmpty && slot.canUseSource(key),
               "an accepted manual selection clears the refusal")
         try await prepare()
-        check(advance("s1e3", generation: 14) == nil && advance(key.episode, generation: 15) == nil,
+        check(advance("s1e3", generation: 14).isEmpty && advance(key.episode, generation: 15).isEmpty,
               "changing episode retires a previous refusal for a later visit")
         try await prepare()
         viewer.valid = false
-        check(slot.rejectedSource(episode: key.episode) == nil, "the original source owner retired")
+        check(slot.rejectedSources(episode: key.episode).isEmpty, "the original source owner retired")
         viewer.valid = true
-        check(advance(key.episode, generation: 15) == nil, "a replacement owner cannot inherit a stale refusal")
+        check(advance(key.episode, generation: 15).isEmpty, "a replacement owner cannot inherit a stale refusal")
         try await prepare()
         slot.stop()
-        check(slot.rejectedSource(episode: key.episode) == nil, "leaving playback retires the in-memory refusal")
+        check(slot.rejectedSources(episode: key.episode).isEmpty, "leaving playback retires the in-memory refusal")
     }
 
     @MainActor private static func pauseAfterBuffering() async throws {
@@ -871,6 +933,70 @@ private enum NextVideoBufferTests {
     }
 
     @MainActor private static func edgeCases() async throws {
+        // A URL can be eligible at the actual episode switch without being safe
+        // for a background GET. Check the live slot and every delivery hop.
+        for path in ["resolve/123/show.mkv", "service/PlayBack/folder/Episode.mp4",
+                     "%72esolve%2Fname/video.mkv", "a%252fplayback%252fshow.mkv",
+                     "debrid/unrestrict/video.mkv", "route/play/video.mkv", "stream/opaque",
+                     "view/episode.mkv?url=https%3A%2F%2Fmedia.example%2Ffile.mkv",
+                     "view/episode.mkv?infohash=" + String(repeating: "a0", count: 20),
+                     "view/episode.mkv?link=" + String(repeating: "%42", count: 40),
+                     "view/episode.mkv?key=fixture&h=" + String(repeating: "Ef", count: 32),
+                     "view/episode.mkv?hash=" + String(repeating: "CE", count: 20),
+                     "realdebrid/key/" + String(repeating: "a", count: 40) + "/null/2/Episode.mkv",
+                     "files/" + String(repeating: "A0", count: 32) + "/episode.mp4",
+                     String(repeating: "0", count: 40) + "/episode.mkv", "nzb/my-id/episode.mkv",
+                     "settings/UseNet/file/episode.mkv", "media/TorBox/next.mkv", "AllDebrid/id/next.mp4",
+                     "real-debrid/next.mp4", "easynews/file/episode.mkv", "Premiumize/episode.mp4",
+                     "episode.mkv?action=resolve", "magnet/next.mkv", "opaque"] {
+            let blocked = URL(string: "https://addon.example/" + path)!
+            let key = NextVideoPreloader.Key(episode: "s1e2", generation: 35, source: blocked)
+            let direct = Origin()
+            let slot = NextVideoPreloader(prepare: { url, _, permits, current in
+                try await NextVideoBuffer.load(source: url, expectedSize: nil, headBytes: headBytes,
+                                               tailBytes: tailBytes, stream: await direct.stream,
+                                               permitsMediaLocation: permits, current: current)
+            })
+            slot.update(key, position: 650, duration: 1_000, eligible: true, expectedSize: nil,
+                        permitsMediaLocation: { _ in true }, allow: { true }, current: { true })
+            for _ in 0..<100 where slot.busy { try await Task.sleep(nanoseconds: 3_000_000) }
+            check(await direct.calls.isEmpty, "no early request for provider action \(path)")
+            check(slot.canUseSource(key), "defer to the real advance without rejecting the episode")
+            slot.stop()
+            let redirected = Origin()
+            await redirected.signed(blocked)
+            _ = try? await load(redirected)
+            check(await redirected.calls.map(\.url) == [source], "no early provider action via redirect \(path)")
+        }
+        let base = "https://provider.example/settings123/manifest.json?key=viewer99"
+        let independent: NextVideoLocationCheck = {
+            try NextVideoReadPolicy.requireIndependentDelivery($0, addonBase: base)
+            return true
+        }
+        for path in ["PROVIDER.example./rd/config/next.mkv", "provider.example/different/path/E02.mp4",
+                     "provider.example/streaming_provider/item.mkv", "edge.example/dl/%73ettings123/E02.mkv",
+                     "edge.example/files/viewer99/item.mp4",
+                     "edge.example/files/item.mp4?cfg=%73ettings123", "edge.example/vod/item.mkv?mirror=viewer99",
+                     "edge.example/E02.mkv?cfg=media%2Fsettings123%2FE02.mkv"] {
+            let blocked = URL(string: "https://" + path)!
+            let origin = Origin()
+            await origin.signed(blocked)
+            let key = NextVideoPreloader.Key(episode: "s1e2", generation: 36, source: source)
+            let slot = NextVideoPreloader(prepare: { _, _, permits, _ in
+                try await load(origin, permits: permits)
+            })
+            slot.update(key, position: 650, duration: 1_000, eligible: true, expectedSize: nil,
+                        permitsMediaLocation: independent, allow: { true }, current: { true })
+            for _ in 0..<100 where slot.busy { try await Task.sleep(nanoseconds: 3_000_000) }
+            check(await origin.calls.map(\.url) == [source], "stop before contacting the configured provider")
+            check(slot.canUseSource(key) && slot.take(key) == nil, "deferral preserves the source at the switch")
+            slot.stop()
+            let direct = Origin()
+            _ = try? await NextVideoBuffer.load(source: blocked, expectedSize: nil, stream: await direct.stream,
+                                               permitsMediaLocation: independent, current: { true })
+            check(await direct.calls.isEmpty, "the initial request checks the installed add-on too")
+        }
+        check((try? await load(Origin(), permits: independent)) != nil, "ordinary CDN read remains available")
         for url in ["https://localhost./file", "https://local.media.local./file",
                     "https://delivery.example/file?token=" + String(repeating: "a", count: 32 * 1024)] {
             let origin = Origin()
@@ -925,12 +1051,34 @@ private enum NextVideoBufferTests {
                                               (.nan, 1000, false), (400, 0, false), (800, .infinity, false)] {
             check(NextVideoBuffer.inWindow(position: position, duration: duration) == expect, "at \(position)/\(duration)")
         }
+        check(NextVideoBuffer.failureReason(PinnedHTTPClient.Failure.timedOut) == "timeout",
+              "timeout and file mismatches must be distinguishable")
+        check(NextVideoBuffer.failureReason(URLError(.unknown, userInfo: [NSURLErrorKey: source])) == "transport",
+              "diagnostics never repeat an arbitrary error or signed URL")
+        let mkv = Origin()
+        await mkv.advertise("application/x-matroska")
+        let mkvBytes = try? await load(mkv).byteCount
+        check(mkvBytes == headBytes + tailBytes, "a validated Matroska application response can warm")
         for fault in Origin.Fault.allCases {
             let origin = Origin(fault)
             do {
                 _ = try await load(origin)
                 check(false, "accepted \(fault)")
-            } catch { check(true, "rejected \(fault)") }
+            } catch {
+                let reason = NextVideoBuffer.failureReason(error)
+                switch fault {
+                case .missingRange, .differentRange, .compressed, .conflictingLength:
+                    check(reason == "range", "identify refused ranges")
+                case .noValidator, .weakValidator: check(reason == "validator", "identify unverifiable objects")
+                case .badStatus: check(reason == "status", "identify a server that ignored Range")
+                case .changed: check(reason == "changed", "identify a file change without logging a tag")
+                case .badMedia: check(reason == "container", "identify unsupported bytes")
+                case .html, .ambiguousType, .foldedType, .emptySubtype:
+                    check(reason == "mediaType", "identify unusable MIME responses")
+                case .tooLong, .truncated: check(reason == "body", "identify a byte count mismatch")
+                default: check(["invalid", "destination"].contains(reason), "hide redirect addresses")
+                }
+            }
             if [.insecure, .credentials, .loopback, .loop, .foldedLocation].contains(fault) {
                 check(await origin.calls.count == 1, "contacted a rejected redirect")
             }
@@ -1009,6 +1157,7 @@ private enum NextVideoBufferTests {
         try await competingReads()
         try await episodeExpiry()
         try await episodeLocations()
+        try await anotherVerifiedFileBeforeCredits()
         try await automaticRetryAfterConflict()
         try await pauseAfterBuffering()
         try await sessions()

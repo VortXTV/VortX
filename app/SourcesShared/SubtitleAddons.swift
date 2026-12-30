@@ -189,6 +189,12 @@ enum SubtitleAddonService {
             }
             return owned
         }
+        var isDiscovering: Bool {
+            entries.contains { entry in
+                if case .inFlight = entry.status, currentSources.contains(where: { sameSource($0, entry.source) }) { return true }
+                return false
+            }
+        }
         var failedSourceCount: Int {
             currentSources.filter { source in
                 entries.contains { entry in

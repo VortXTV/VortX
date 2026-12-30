@@ -82,7 +82,7 @@ import { TIME_LABEL_COPY, clockLabel, clockStyleFor, deviceLocalTime, holdPill, 
 //   - volume (mute + slider), remembered across sessions
 //   - a settings menu: Quality (from hls.js levels), Speed, Audio track (from hls.js audio tracks)
 //   - an in-player Subtitles menu (the loaded <track>s, styled by the app's subtitle settings), with the
-//     subtitle Timing group, its frame rate list and line picker, and the "Time it by ear" bar (playerTiming.ts),
+//     subtitle Timing group, its frame rate list and line picker, and the "Sync a spoken line" bar (playerTiming.ts),
 //     and "Add subtitle file" (a hidden file picker, plus a file dropped on the player)
 //   - Picture in Picture, Cast (Remote Playback API), Fullscreen
 //   - a buffering spinner, click-to-toggle, double-click fullscreen, and auto-hide on inactivity (any key shows it)
@@ -166,6 +166,7 @@ export interface PlayerControlsCtx {
   canSeek?: () => boolean;
   shortcutsAllowed?: () => boolean;
   onShowSources?: () => boolean;
+  onRetryEpisode?: () => boolean;
   onResumeFailedSource?: () => boolean;
   speedMemory?: SpeedMemory;
   nightMemory?: NightMemory;
@@ -812,6 +813,12 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       },
       hold: keepWarm => { ctx.autoAdvance?.stay(keepWarm); renderSkip(); },
       restore: () => { if (mounted()) stage.focus({ preventScroll: true }); },
+      sourcesOnly: !ctx.onRetryEpisode,
+      retry: ctx.onRetryEpisode || ctx.onShowSources ? () => {
+        if (ctx.onRetryEpisode?.() || ctx.onShowSources?.()) return true;
+        flash("Sources unavailable.");
+        return false;
+      } : undefined,
       advance: choose => { if (choose) ctx.upNext?.choose(); else requestNextEpisode(); },
     });
   }
@@ -834,6 +841,8 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   };
   const dismissUpcoming = (action: "back" | "stay"): boolean => {
     if (upcoming?.visible()) {
+      // Back leaves an ended file. Hiding its only recovery actions would strand the viewer.
+      if (action === "back" && video.ended) return false;
       if (action === "back" && activeSeg?.kind !== "credits" && cancelCountdown()) return true;
       return upcoming.dismiss();
     }
@@ -1614,6 +1623,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     video,
     menu: subsMenu,
     earBar,
+    resume,
     snapshot: timingSnapshot,
     act: (action, measured) => ctx.onTimingAction?.(action, measured) ?? false,
     notice: (text) => showTimingNotice(text),
@@ -3182,11 +3192,17 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     if (declared && !chapters.length) return false;
     const target = resolveShoulder({
       direction: action, position: video.currentTime, chapters, live: false,
-      hasPreviousEpisode: false, hasNextEpisode: !!ctx.hasNextEpisode && !!ctx.onNextEpisode,
+      hasPreviousEpisode: !!ctx.browse?.previous, hasNextEpisode: !!ctx.hasNextEpisode && !!ctx.onNextEpisode,
     });
     if (target.kind === "none") return false;
     if (target.kind === "chapter") skipTo(target.seconds);
-    else requestNextEpisode();
+    else if (action === "previous") {
+      const browse = ctx.browse;
+      if (!browse?.current() || ctx.privatePlayback || ctx.protectedPlayback || !ownsVideo()) return false;
+      const previous = browse.previous?.();
+      if (!previous || !browse.current() || !ownsVideo()) return false;
+      browse.play(previous);
+    } else requestNextEpisode();
     return true;
   };
 
@@ -3382,8 +3398,8 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       });
     },
     atEpisodeEnd(next: () => void) {
-      renderStay();
       stillWatching.atEpisodeEnd(next);
+      renderStay();
       systemNext?.refresh();
     },
     setSkipSegments(segments: SkipSegment[]) {
