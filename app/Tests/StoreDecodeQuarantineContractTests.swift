@@ -472,8 +472,20 @@ func savedLinkContract() {
     let key = SavedLinkKey.value
     SavedLinkKey.value = nil
     expect(cold()?.url == "", "A locked Keychain gives no link")
+    var meanwhile = played
+    meanwhile.url = signed + "2"
+    record(meanwhile, "tt0002")
     SavedLinkKey.value = key
-    expect(cold()?.url == signed, "The link is still there once the Keychain answers")
+    expect(cold()?.url == signed, "The link is still there once the Keychain answers, whatever played meanwhile")
+    record(meanwhile, "tt0002")
+    expect(cold()?.url == signed && cold("tt0002")?.url == meanwhile.url, "Both are kept from then on")
+    LastStreamStore.invalidateCache()
+    SavedLinkKey.value = nil
+    LastStreamStore.forget(["tt0002"], profileID: profile)
+    SavedLinkKey.value = key
+    expect(cold("tt0002") == nil && defaults().data(forKey: SavedLinkVault.storageKey(profile)) == nil,
+           "A title removed while the Keychain is locked leaves no link behind")
+    record(played)
     SavedLinkKey.value = SymmetricKey(size: .bits256)
     expect(cold()?.url == "", "A replaced device key opens nothing")
     record(played)

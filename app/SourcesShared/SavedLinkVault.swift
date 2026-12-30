@@ -31,7 +31,7 @@ enum SavedLinkVault {
     }
 
     static func link(title: String, video: String, presentedAt: Date, profile: UUID, at now: Date) -> Link? {
-        links(profile).first {
+        links(profile)?.first {
             $0.title == title && $0.video == video && $0.presentedAt == presentedAt
                 && (0..<maximumAge).contains(max(0, now.timeIntervalSince($0.presentedAt)))
         }
@@ -40,7 +40,7 @@ enum SavedLinkVault {
     /// Replaces what this episode had. A play without a lasting address only forgets the earlier one.
     static func save(_ url: String?, headers: [String: String]?, title: String, video: String,
                      presentedAt: Date, profile: UUID) {
-        let current = links(profile)
+        guard let current = links(profile) else { return }
         var kept = current.filter { $0.title != title || $0.video != video }
         if let url, let address = URL(string: url), address.user == nil, address.password == nil,
            ReceiverURLPolicy.permitsExternalHandoff(address) {
@@ -53,21 +53,23 @@ enum SavedLinkVault {
     }
 
     static func forget(titles: Set<String>, profile: UUID) {
-        let current = links(profile)
+        // The viewer asked for these to go. A record that cannot be opened to take them out goes as a whole.
+        guard let current = links(profile) else { write([], profile: profile); return }
         let kept = current.filter { !titles.contains($0.title) }
         if kept.count != current.count { write(kept, profile: profile) }
     }
 
     static func invalidateCache() { opened.removeAll() }
 
-    private static func links(_ profile: UUID) -> [Link] {
+    /// Nil while the Keychain cannot answer, which is not the same as an empty record.
+    private static func links(_ profile: UUID) -> [Link]? {
         if let links = opened[profile] { return links }
         guard let sealed = UserDefaults.standard.data(forKey: storageKey(profile)) else {
             opened[profile] = []
             return []
         }
         // Before the first unlock the Keychain can refuse. Leave the record alone and ask again later.
-        guard let key = SavedLinkKey.current() else { return [] }
+        guard let key = SavedLinkKey.current() else { return nil }
         guard let box = try? AES.GCM.SealedBox(combined: sealed),
               let plain = try? AES.GCM.open(box, using: key, authenticating: Data(profile.uuidString.utf8)),
               let links = try? JSONDecoder().decode([Link].self, from: plain) else {
@@ -83,13 +85,14 @@ enum SavedLinkVault {
         var links = links
         let encoder = JSONEncoder()
         while let plain = try? encoder.encode(links), plain.count > maximumBytes { links.removeLast() }
-        guard !links.isEmpty, let key = SavedLinkKey.current(), let plain = try? encoder.encode(links),
-              let sealed = try? AES.GCM.seal(plain, using: key,
-                                             authenticating: Data(profile.uuidString.utf8)).combined else {
+        guard !links.isEmpty else {
             opened[profile] = []
             UserDefaults.standard.removeObject(forKey: storageKey(profile))
             return
         }
+        guard let key = SavedLinkKey.current(), let plain = try? encoder.encode(links),
+              let sealed = try? AES.GCM.seal(plain, using: key,
+                                             authenticating: Data(profile.uuidString.utf8)).combined else { return }
         opened[profile] = links
         UserDefaults.standard.set(sealed, forKey: storageKey(profile))
     }
