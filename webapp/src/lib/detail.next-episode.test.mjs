@@ -1635,9 +1635,9 @@ function newsFile(id, route, changes = {}) {
     ...changes,
   };
 }
-async function openNews(t, list) {
+async function openNews(t, list, installed = [newsBase, otherBase]) {
   const f = fixture(list);
-  f.installed = [newsBase, otherBase];
+  f.installed = installed;
   localStorage.setItem("vortx.web.addons.v1", JSON.stringify(f.installed));
   t.after(() => { closeDetail(); localStorage.removeItem("vortx.web.addons.v1"); });
   const read = f.fetchStreams;
@@ -3533,4 +3533,227 @@ for (const mode of ["edge folders", "LAN name", "configured opaque", "encoded fi
     assert.deepEqual(f.played[1].options.fallbacks, [next.url]);
     assert.deepEqual(f.refreshes, []);
   });
+}
+
+function labelledMember(shape, n) {
+  const item = releaseMember(n, "English.");
+  if (shape === "EA") item.description = "4K Ultra HD, HDR10";
+  if (shape === "EB") item.description = "2160p, HD Audio 7.1";
+  if (shape === "EC") item.description = "4K | DTS:X HD MA";
+  if (shape === "ED") item.url = item.url.replace("/media/", "/d/3f2a91bc-e123-4c1d-9a7e-0b1c2d3e4f5" + n + "/");
+  if (shape === "EE") item.description = "S01E0" + n + " (E1" + n + ")";
+  if (shape === "EF" || shape === "EG") {
+    item.description = shape === "EF" ? item.behaviorHints.filename : "2160p WEB-DL English";
+    item.url = "https://media.invalid/d/abc" + n + ".mkv";
+    item.behaviorHints = { bingeGroup: "edition" };
+  }
+  return item;
+}
+
+for (const shape of ["EA", "EB", "EC", "ED", "EE", "EF", "EG"]) {
+  for (const mode of ["automatic", "drawer", "My audio"]) {
+    test("the installed release keeps a scoped labelled reply (" + shape + ", " + mode + ")", async t => {
+      globalThis.detailSettings = { preferredAudioOnly: mode === "My audio" };
+      t.after(() => { globalThis.detailSettings = {}; closeDetail(); });
+      const first = labelledMember(shape, 1), next = labelledMember(shape, 2);
+      const f = fixture(id => [addon("a", id.endsWith(":1") ? first : next)]);
+      await watchEpisode(newHost(), 1);
+      const start = episodeFrame(f);
+      if (mode === "drawer") start.browse.play(start.browse.episodes()[1]);
+      else {
+        start.onPrepareNextEpisode(); await flush();
+        start.onNextEpisode("eof");
+      }
+      await flush();
+      assert.equal(f.played[1]?.url, next.url);
+      assert.equal(f.played[1]?.options.item.resumeId, "tt7:1:2");
+      assert.deepEqual(f.refreshes, []);
+    });
+  }
+}
+
+for (const claim of ["S01E02-E03", "S01E02E03", "S01E02 (S01E03)", "S01E02\nE03", "S01E03 (E02)", "E03v2",
+  "Other.S01E02.2160p.English.mkv", "720p Ultra HD", "720p, HD Audio 7.1", "720p | DTS:X HD MA", "HD", "Full HD", "SD"]) {
+  test("contrary evidence still disqualifies a scoped reply (" + claim.replace("\n", " / ") + ")", async t => {
+    const from = labelledMember("EF", 1), next = labelledMember("EF", 2), bad = labelledMember("EG", 3);
+    bad.description = claim;
+    if (["HD", "Full HD", "SD"].includes(claim)) bad.name = "[RD+]";
+    const f = fixture(id => [addon("a", ...(id.endsWith(":1") ? [from] : [bad, next]))]);
+    t.after(() => closeDetail());
+    await watchEpisode(newHost(), 1);
+    episodeFrame(f).onNextEpisode(); await flush();
+    assert.equal(f.played[1]?.url, next.url);
+    assert.deepEqual(f.played[1].options.fallbacks, [next.url]);
+  });
+}
+
+for (const route of ["news.invalid/realdebrid/key/hash/null/0", "news.invalid/stremio/store/cfg/_/strem",
+  "news.invalid/streaming_provider", "news.invalid:9543/dl/cfg", "news.invalid/rd", "other.invalid/something-new",
+  "cdn.invalid/personal-config/something", "cdn.invalid/%70ersonal-config/something", "cdn.invalid/query-config",
+  "cdn.invalid/normal", "cdn.invalid/mirror", "cdn.invalid/compound", "cdn.invalid/parameter"]) {
+  test("the installed host and its configuration stay untouched until Play (" + route + ")", async t => {
+    const base = "https://news.invalid/personal-config/manifest.json";
+    const first = releaseMember(1), next = releaseMember(2);
+    next.url = "https://" + route + "/" + next.behaviorHints.filename;
+    if (route === "cdn.invalid/mirror") next.url += "?cfg=personal-config";
+    if (route === "cdn.invalid/compound") next.url += "?cfg=other%2Fpersonal-config%2Fname";
+    if (route === "cdn.invalid/parameter") next.url += "?personal-config=1";
+    const f = await openNews(t, id => [addon(base, id.endsWith(":1") ? first : next)],
+      [base, otherBase, "https://unrelated.invalid/manifest.json?access=query-config"]);
+    const start = episodeFrame(f);
+    start.onPrepareNextEpisode(); await flush();
+    const offer = await start.onPreloadNextEpisode();
+    if (route === "cdn.invalid/normal") assert.equal(offer?.url, next.url);
+    else assert.equal(offer, null);
+    assert.equal(f.played.length, 1);
+    start.onNextEpisode("eof"); await flush();
+    assert.equal(f.played[1]?.url, next.url);
+    assert.equal(f.calls("tt7:1:2"), 1);
+  });
+}
+
+for (const mode of ["Next", "Previous", "drawer", "failed opening", "lower", "other release", "changed selection",
+  "audio changed", "expired owner", "changed settings", "automatic", "preload"]) {
+  test("an explicit press while a sibling opens keeps the last measured release (" + mode + ")", async t => {
+    const played = releaseMember(1), opening = releaseMember(2, "V1."), mirror = releaseMember(2, "V2.");
+    const target = mode === "Previous" ? played : releaseMember(3, "", mode === "lower"
+      ? { height:"720p.", label:"[RD+] 720p" } : mode === "other release" ? { release:"other" } : undefined);
+    const f = fixture(id => [addon("a", ...(id.endsWith(":1") ? [played] : id.endsWith(":2") ? [opening, mirror] : [target]))]);
+    t.after(() => { globalThis.detailSettings = {}; closeDetail(); });
+    await watchEpisode(newHost(), 1);
+    episodeFrame(f).onNextEpisode("eof"); await flush();
+    const start = f.played[1].options;
+    if (mode === "failed opening") start.onSourceOutcome(opening.url, { kind:"failed", code:2 });
+    if (mode === "audio changed") start.continuity.audioChanged();
+    if (mode === "expired owner") ++f.account;
+    if (mode === "changed settings") globalThis.detailSettings = { hideWords:"Harbour" };
+    if (mode === "changed selection") opening.behaviorHints.filename = "Other.S01E02.2160p.mkv";
+    if (mode === "Previous") start.browse.play(start.browse.previous());
+    else if (mode === "drawer") start.browse.play(start.browse.episodes()[2]);
+    else if (mode === "preload") assert.equal(await start.onPreloadNextEpisode(), null);
+    else start.onNextEpisode(mode === "automatic" ? "eof" : undefined);
+    await flush();
+    const allowed = ["Next", "Previous", "drawer", "failed opening"].includes(mode);
+    assert.equal(f.played[2]?.url, allowed ? target.url : undefined);
+    if (allowed) assert.equal(f.played[2].options.continuity.minimumHeight, 2160);
+  });
+}
+
+for (const mode of ["first", "second", "wrong sibling", "wrong show", "changed settings", "lost viewer", "expired", "duplicate"]) {
+  test("a guarded episode can renew a signed sibling once (" + mode + ")", async t => {
+    const from = releaseMember(1), first = releaseMember(2, "V1."), second = releaseMember(2, "V2."), third = releaseMember(3);
+    const original = mode === "first" ? first : second;
+    first.url += "?token=old1"; second.url += "?token=old2";
+    const fresh = structuredClone(mode === "wrong sibling" ? first : original);
+    fresh.url = fresh.url.replace(/old\d$/, "renewed");
+    if (mode === "wrong show") fresh.description = "Other.S01E02.2160p.WEB-DL.x264-Crew.mkv";
+    if (mode === "expired") fresh.url += "&expires=1000000000";
+    const pending = deferred();
+    const f = await openNews(t, id => id.endsWith(":1") ? [addon(newsBase, from)] : id.endsWith(":3")
+      ? [addon(newsBase, third)] : f.refreshes.length ? pending.promise : [addon(newsBase, first, second)]);
+    t.after(() => { globalThis.detailSettings = {}; });
+    episodeFrame(f).onNextEpisode("eof"); await flush();
+    const options = f.played[1].options;
+    assert.deepEqual(options.fallbacks, [first.url, second.url]);
+    const owned = options.recoveryForEpisode(original.url);
+    assert.ok(owned);
+    assert.equal(options.recoveryForEpisode(original.url), owned);
+    assert.equal(options.recoveryForEpisode(from.url), undefined);
+    assert.equal(options.recoveryForEpisode("https://unlisted.invalid/no.mp4"), undefined);
+    const next = () => owned.next(2160, new AbortController().signal, () => true);
+    const request = next();
+    if (mode === "lost viewer") f.account++;
+    if (mode === "changed settings") globalThis.detailSettings = { directLinksOnly:true };
+    pending.resolve([addon(newsBase, fresh, ...(mode === "duplicate" ? [{...fresh, url:fresh.url + "&sig=another"}] : []))]);
+    const success = ["first", "second"].includes(mode);
+    assert.equal(await request, success ? fresh.url : null);
+    assert.equal(await next(), null);
+    assert.deepEqual(f.providers, [[newsBase]]);
+    if (success) {
+      assert.equal(options.recoveryForEpisode(fresh.url), owned);
+      assert.equal(options.sourceFacts.get(fresh.url).resolution, 2160);
+      options.onSourceOutcome(fresh.url, {kind:"played", width:3840, height:2160}, {language:"en", current:() => true});
+      options.onNextEpisode("eof"); await flush();
+      assert.equal(f.played[2]?.url, third.url);
+    }
+  });
+}
+
+function installedReply(shape, from) {
+  const entry = releaseMember(2);
+  const file = entry.behaviorHints.filename;
+  const cdn = "https://cdn.invalid/";
+  const opaque = "https://addon.invalid/play/abcA";
+  const wrong = file.replace("E02", "E03");
+  entry.url = cdn + "d/A1/" + file;
+  const second = structuredClone(entry);
+  second.url = cdn + "d/B2/" + file;
+  switch (shape) {
+    case "GA": second.name = "[TB+] 4K"; return [entry, second];
+    case "GB": second.url = second.url.replace("cdn.invalid", "second.invalid"); return [entry, second];
+    case "GC": second.behaviorHints.videoSize = 3_100_000_000; return [entry, second];
+    case "GE": entry.url += "?download"; break;
+    case "GF": entry.url += "?name=&key=abc"; break;
+    case "GG": entry.url = "https://addon.invalid/play/98765432"; break;
+    case "GH": entry.url = "https://addon.invalid/resolve/abc/" + file.slice(0, -4); break;
+    case "GK": {
+      delete entry.behaviorHints.filename;
+      entry.url = opaque;
+      return [entry, { ...entry, url:opaque + "B" }];
+    }
+    case "GL": entry.url = opaque + "/"; break;
+    case "GM": entry.url = cdn + "d/A1?name=Harbour%20S01E02.mp4"; break;
+    case "GN": entry.url = cdn + "Harbour.S01.2160p.WEB-DL.x264-Crew/" + file; break;
+    case "GO": entry.url = opaque; entry.description = "Harbour.S01.COMPLETE.2160p.WEB-DL.x264-Crew\n" + file; break;
+    case "storage": entry.url = cdn + "s01/e9f3/" + file; break;
+    case "WA": case "WB": case "WC": case "WD": case "WE": case "WM":
+      delete entry.behaviorHints.filename;
+      entry.url = opaque;
+      if (shape === "WD") entry.name = "[RD download] 4K";
+      entry.description = { WA:"Harbour S01E03 2160p", WB:"Other Show S01E02 2160p",
+        WC:"WEB-DL 1080p", WE:"2160p WEB-DL French", WM:wrong }[shape];
+      break;
+    case "WF": entry.url = "https://addon.invalid/resolve/abc/3?token=1"; break;
+    case "WG": entry.url = cdn + "Harbour.S01E03.2160p/a/b/video.mkv"; break;
+    case "WH": entry.url = cdn + "x/S01E02/E03.mkv"; break;
+    case "WI": entry.url = cdn + "x/sample.mkv"; break;
+    case "WJ": entry.url = cdn + "x/" + file + ".zip"; break;
+    case "WK": entry.url = from.url; break;
+    case "WL": entry.url = cdn + "d/A1/" + wrong; break;
+    case "WN": entry.url = cdn + "x/x.mp4"; entry.behaviorHints.filename = file.replace("x264", "French.Dubbed.x264"); break;
+    case "WO": entry.url = cdn + "x/x.mp4"; entry.behaviorHints.filename = file.replace("E02", "E02E03"); break;
+    case "WP": entry.url = cdn + "Harbour/Season%202/02.mp4"; entry.behaviorHints.filename = "02.mp4"; break;
+    case "WQ": entry.url = cdn + "x/x.mp4"; entry.behaviorHints.filename = file.replace("2160p", "720p"); break;
+    case "WR": entry.url = "https://addon.invalid/go?url=" + encodeURIComponent(cdn + wrong); break;
+    case "WS": entry.url = "https://proxy.invalid/proxy/stream?d=" + encodeURIComponent(cdn + wrong) + "&api_password=abc"; break;
+    default: assert.fail(shape);
+  }
+  return [entry];
+}
+
+for (const shape of ["GA", "GB", "GC", "GE", "GF", "GG", "GH", "GK", "GL", "GM", "GN", "GO", "storage",
+  ..."ABCDEFGHIJKLMNOPQRS".split("").map(letter => "W" + letter)]) {
+  for (const mode of ["Next", "drawer", "My audio"]) {
+    test("a scoped release reply obeys episode and file evidence (" + shape + ", " + mode + ")", async t => {
+      globalThis.detailSettings = { preferredAudioOnly: mode === "My audio" };
+      t.after(() => { globalThis.detailSettings = {}; closeDetail(); });
+      const first = releaseMember(1), matches = installedReply(shape, first);
+      const f = fixture(id => [addon("a", ...(id.endsWith(":1") ? [first] : matches))]);
+      await watchEpisode(newHost(), 1);
+      const start = episodeFrame(f);
+      const blocked = shape.startsWith("W");
+      if (mode === "drawer") start.browse.play(start.browse.episodes()[1]);
+      else {
+        start.onPrepareNextEpisode(); await flush();
+        if (blocked) assert.equal(await start.onPreloadNextEpisode(), null);
+        start.onNextEpisode("eof");
+      }
+      await flush();
+      assert.equal(f.played[1]?.url, blocked ? undefined : matches[0].url);
+      if (!blocked) {
+        assert.deepEqual(f.played[1].options.fallbacks, matches.map(item => item.url));
+        assert.deepEqual(f.refreshes, []);
+      }
+    });
+  }
 }

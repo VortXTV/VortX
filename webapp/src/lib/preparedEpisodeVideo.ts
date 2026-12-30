@@ -24,10 +24,41 @@ function hasHeadroom(video: HTMLVideoElement): boolean {
 interface Staged {
   offer: EpisodeVideoOffer;
   video: HTMLVideoElement;
+  ready: boolean;
   retire: (adopted: boolean) => void;
 }
 
-/** One detached, never-played element. The browser controls how much it will buffer. */
+const openingBytes = 8 * 1024 * 1024;
+
+// A media element follows redirects and can fetch the whole file. Only fetch
+// the opening with redirects disabled, letting the browser cache the range if
+// supported. Keep the full, seekable URL off the element until actual playback.
+async function readOpening(url: string, signal: AbortSignal): Promise<boolean> {
+  const reply = await fetch(url, {
+    headers: { Range: "bytes=0-" + (openingBytes - 1) },
+    signal, redirect: "error", credentials: "omit", referrerPolicy: "no-referrer",
+  });
+  const reader = reply.body?.getReader();
+  if (!reader) return false;
+  try {
+    if (signal.aborted || reply.status !== 206 || reply.redirected ||
+        (reply.url && reply.url !== new URL(url).href)) return false;
+    const size = Number(reply.headers.get("Content-Length"));
+    const range = reply.headers.get("Content-Range");
+    const end = range && /^bytes 0-(\d+)\/(?:\*|\d+)$/i.exec(range);
+    if ((range && !end) || size > openingBytes || (end && +end[1] >= openingBytes)) return false;
+    let bytes = 0;
+    while (!signal.aborted) {
+      const { done, value } = await reader.read();
+      if (done) return bytes > 0 && (!size || bytes === size) && (!end || bytes === +end[1] + 1);
+      bytes += value.byteLength;
+      if (bytes > openingBytes) return false;
+    }
+    return false;
+  } finally { void reader.cancel().catch(() => {}); }
+}
+
+/** One detached, never-played element, owned by one exact listing. */
 export class PreparedEpisodeVideo {
   private pending?: object;
   private staged?: Staged;
@@ -81,6 +112,7 @@ export class PreparedEpisodeVideo {
       if (address.protocol !== "https:" || address.username || address.password ||
           /\.(?:m3u8?|mpd|torrent)(?:$|\/)/i.test(address.pathname)) return;
       const video = document.createElement("video");
+      const controller = new AbortController();
       video.playsInline = true;
       video.autoplay = false;
       video.preload = "auto";
@@ -98,9 +130,12 @@ export class PreparedEpisodeVideo {
       const retire = (adopted: boolean) => {
         if (this.staged?.video !== video) return;
         this.staged = undefined;
+        if (this.pending === request) this.pending = undefined;
         this.offNetwork?.();
         this.offNetwork = undefined;
         window.clearTimeout(timer);
+        window.clearTimeout(deadline);
+        controller.abort();
         for (const event of events) video.removeEventListener(event, reject);
         source.removeEventListener("waiting", interrupted);
         document.removeEventListener("visibilitychange", changed);
@@ -113,12 +148,18 @@ export class PreparedEpisodeVideo {
       };
       const events = ["encrypted", "waitingforkey", "webkitneedkey", "error", "playing"];
       const timer = window.setTimeout(interrupted, 15 * 60_000);
-      this.staged = { offer, video, retire };
+      const deadline = window.setTimeout(reject, 30_000);
+      const staged: Staged = this.staged = { offer, video, retire, ready: false };
       for (const event of events) video.addEventListener(event, reject);
       source.addEventListener("waiting", interrupted);
       document.addEventListener("visibilitychange", changed);
       for (const event of scopeEvents) window.addEventListener(event, changed);
-      video.src = offer.url;
+      this.retried = true;
+      const ready = await readOpening(offer.url, controller.signal);
+      if (this.staged !== staged) return;
+      window.clearTimeout(deadline);
+      if (!ready || networkOffline() || !allowed() || !offer.current()) return reject();
+      staged.ready = true;
     } catch {
       // Declined or failed speculation cannot fail the current session or the next ordinary play.
       if (this.pending === request) this.cancel();
@@ -135,10 +176,11 @@ export class PreparedEpisodeVideo {
     if (!entry) return;
     const { offer, video } = entry;
     try {
-      if (networkOffline() || offer.row !== row || offer.episodeId !== episodeId || offer.url !== url ||
-          video.getAttribute("src") !== url || video.error || video.mediaKeys || !video.paused ||
+      if (!entry.ready || networkOffline() || offer.row !== row || offer.episodeId !== episodeId || offer.url !== url ||
+          video.getAttribute("src") || video.error || video.mediaKeys || !video.paused ||
           video.ended || video.seeking || video.currentTime !== 0 || !offer.current()) return;
       entry.retire(true);
+      video.src = url;
       return video;
     } catch {
       return;

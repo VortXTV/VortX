@@ -1261,8 +1261,26 @@ function withoutSecondaryLanguages(text: string): string {
 export function episodeMemberFacts(stream: Stream, episode: Video, path: string) {
   const tier = instantTier(stream, qualityText(stream));
   if (!tier || !linkAvailability(stream)) return null;
-  const text = reportedText(stream, "\n") + "\n" + path.toLowerCase();
-  if (conflictingEpisode(text, episode)) return null;
+  const file = episodeFileFacts(stream, episode, path);
+  return file && { ...file, tier };
+}
+
+/** Coordinates and audio declarations shared with a separately verified desktop file. */
+export function episodeFileFacts(stream: Stream, episode: Video, path: string) {
+  const parts = path.toLowerCase().split("/");
+  const tail = parts.slice(-2);
+  // A hex storage folder can start with an E. Never strip versioned episode
+  // numbers (e.g. E03v2) from the filename or any add-on declarations.
+  if (tail.length > 1 && /^e\d+[a-df][a-f0-9]+$/.test(tail[0])) tail.shift();
+  const text = reportedText(stream, "\n") + "\n" + tail.join("/");
+  // A deep folder can still name a different episode explicitly. Ignore bare
+  // storage identifiers there, including same-length strings with a digit prefix.
+  const folders = parts.slice(0, -2).filter(part => /s[ ._-]*\d+[ ._-]*e\d+|\b\d{1,3}x\d+/.test(part));
+  // UUID components can look like episode labels. A parenthesized absolute number
+  // after an explicit season/episode is an annotation, never a second file.
+  const coordinates = [text, ...folders].join("\n").replace(/\b[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}\b/g, "")
+    .replace(/(s[ ._-]*\d+[ ._-]*e(?:p(?:isode)?)?[ ._-]*\d+|\b\d{1,3}x\d+)[ \t]*\(e\d+\)/g, "$1");
+  if (conflictingEpisode(coordinates, episode)) return null;
   for (const claim of text.matchAll(/(?<![a-z0-9])(?:season|s)[ ._-]*(\d+)(?![a-z0-9])/g)) {
     if (+claim[1] !== episode.season) return null;
   }
@@ -1282,7 +1300,7 @@ export function episodeMemberFacts(stream: Stream, episode: Video, path: string)
   }
   const mixed = isMultiLanguage(tags) || languages.size > 1;
   const service = DEBRID_TAG_RE.exec(text)?.[1];
-  return { tier, languages, mixed, service };
+  return { languages, mixed, service };
 }
 
 function continuityEvidence(stream: Stream, episode: Video | null | undefined, allowAbsent: boolean,
