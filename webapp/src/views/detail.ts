@@ -126,7 +126,7 @@ import { fetchRatings, ratingsText, type Ratings } from "../lib/mdblist";
 import { resolveBackendTrailer, userTrailerLang } from "../lib/trailer";
 import { hashFor, navigate, parseRoute, replaceRoute, type Route } from "../lib/router";
 import { detailLinkOf, linkLanding, playFromWords, type DetailLink } from "./detailLink";
-import { admittedGroups, allowAutomaticPlayback, bingePick, coldPick, coldSource, expiredEpisodeLink, reanchor, sourceAnchor,
+import { admittedGroups, allowAutomaticPlayback, bingePick, coldPick, coldSource, expiredEpisodeLink, reanchor, sourceAnchor, stableUsenetMember,
   type ColdSource, type WatchedSource } from "../lib/bingePick";
 import { upNextCard, upNextSettings, type UpNext } from "../lib/upNext";
 import { networkOffline, watchOffline } from "../lib/networkUse";
@@ -4437,12 +4437,8 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
   const member = () => JSON.stringify([groupsAtPlay?.find(group => group.streams.includes(stream))?.transportUrl,
     stream.url, stream.name, stream.title, stream.description, stream.behaviorHints]);
   const hints = stream.behaviorHints;
-  const stableUsenetMember = isUsenetDirect(stream) && stream.url?.startsWith("https://") &&
-    typeof hints?.filename === "string" && /\.(?:mp4|m4v|webm)$/i.test(hints.filename) &&
-    typeof hints.videoHash === "string" && /^(?!0+$)[a-f0-9]{16}$/i.test(hints.videoHash) &&
-    Number.isSafeInteger(hints.videoSize) && hints.videoSize > 0;
   const memberAtPlay = target && typeof hints?.bingeGroup === "string" &&
-    (hints.bingeGroup.startsWith("torrentio|") || stableUsenetMember) ? member() : undefined;
+    (hints.bingeGroup.startsWith("torrentio|") || stableUsenetMember(stream)) ? member() : undefined;
   let watched: WatchedSource | null = null;
   let english: { width: number; height: number; current: () => boolean } | undefined;
   // A delayed seek still belongs to the original press. Once a picture is confirmed,

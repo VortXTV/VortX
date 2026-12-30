@@ -165,24 +165,27 @@ function directProvider(row: Stream, file: string) {
   return name;
 }
 
+export function stableUsenetMember(row: Stream): boolean {
+  const hints = row.behaviorHints;
+  return isUsenetDirect(row) && row.url?.startsWith("https://") === true &&
+    typeof hints?.filename === "string" && /\.(?:mp4|m4v|webm)$/i.test(hints.filename) &&
+    typeof hints.videoHash === "string" && /^(?!0+$)[a-f0-9]{16}$/i.test(hints.videoHash) &&
+    typeof hints.videoSize === "number" && Number.isSafeInteger(hints.videoSize) && hints.videoSize > 0;
+}
+
 // A different per-file tag cannot prove the release. Require the same series and
 // full technical suffix (including the team), independently of the episode title.
 function directMember(row: Stream, episode: Video, use: "played" | "incoming", seriesTitle?: string) {
   const hints = row.behaviorHints;
   const usenet = isUsenetDirect(row);
-  const videoHash = hints?.videoHash;
-  const videoSize = hints?.videoSize;
-  const stableUsenetFile = usenet && typeof videoHash === "string" && /^(?!0+$)[a-f0-9]{16}$/i.test(videoHash) &&
-    Number.isSafeInteger(videoSize) && videoSize > 0;
   if (!hints?.bingeGroup || (!usenet && !fileGroup.test(hints.bingeGroup)) || !row.url?.startsWith("https://") ||
-      row.infoHash !== undefined || row.fileIdx !== undefined || (usenet && !stableUsenetFile) || score(row) < 0 ||
+      row.infoHash !== undefined || row.fileIdx !== undefined || (usenet && !stableUsenetMember(row)) || score(row) < 0 ||
       linkAvailability(row) !== "Web link" || !matchesDirectFile(row, episode, use) || !automaticQualityAllowed(row)) return;
   const path = directPath(row);
   if (!path || (!usenet && !/\.(?:mp4|m4v|webm)$/i.test(path)) || /(?:^|\/)(?:redirect|resolve|proxy)(?:[./]|$)/i.test(path)) return;
   const file = hints.filename;
   if (!file || /[\\/\r\n]/.test(file) || file.length > 512 ||
-      (!usenet && !signedMember(row.url, path, file, episode)) ||
-      (usenet && !/\.(?:mp4|m4v|webm)$/i.test(file))) return;
+      (!usenet && !signedMember(row.url, path, file, episode))) return;
   const provider = usenet ? "usenet" : directProvider(row, file);
   if (!provider) return;
   const member = /^(.+?)[ ._-]s(\d{1,3})e(\d{1,4})(?=[ ._(])/i.exec(file);
@@ -226,6 +229,7 @@ export function coldSource(groups: readonly StreamGroup[], stream: Stream, prefe
         lines(resolutionOf(row)) < minimum.floor) return false;
     const candidate = directMember(row, next, "incoming", seriesTitle);
     return !!candidate && candidate.provider === current.provider && candidate.series === current.series &&
+      (current.provider !== "usenet" || row.behaviorHints?.bingeGroup === minimum.release) &&
       candidate.cut === current.cut && candidate.grade >= current.grade &&
       (candidate.audio === "declared" || !!observed);
   } };

@@ -154,6 +154,11 @@ test("an observed English track can admit a stable direct Usenet member without 
     { width: 3840, height: 2160, current: () => true }, true, "Harbour");
   assert.ok(cold, "stable direct Usenet playback should create a cold handoff");
   assert.equal(cold.accepts(candidate), true, "runtime English proof, not the missing label, admits the exact member");
+  for (const change of [{ videoSize: undefined }, { videoSize: "123" }, { videoSize: 0 },
+    { videoHash: "0000000000000000" }, { bingeGroup: "another-edition" },
+    { filename: "Harbour.S01E03.2160p.WEB-DL.x264-Crew.mp4" }]) {
+    assert.equal(cold.accepts({ ...candidate, behaviorHints: { ...candidate.behaviorHints, ...change } }), false);
+  }
 });
 
 test("a standalone track before the pack needs the exact episode file, even with a second matching add-on name", () => {
