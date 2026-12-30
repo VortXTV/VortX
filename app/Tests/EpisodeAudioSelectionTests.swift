@@ -589,6 +589,33 @@ extension EpisodeAudioSelectionTests {
                       select([unknown, plain], watching: previous) == [plain],
                       "an unrelated numbered heading is a last resort on the proven episode \(heading)")
             }
+            for (series, title, label, conflicting) in [
+                ("Severance.2022", "Severance", "Severance (2022-2025)", "Severance (2010-2019)"),
+                ("Severance.2024", "Severance", "Severance (2022–2025)", "Severance (2025–2027)"),
+                ("Battlestar.Galactica.2003", "Battlestar Galactica", "Battlestar Galactica (2004)", "Battlestar Galactica (1978)"),
+                ("Battlestar.Galactica.2004", "Battlestar Galactica", "Battlestar Galactica (2003)", "Battlestar Galactica (1978)"),
+                ("House.of.Cards.2013", "House of Cards", "House of Cards (2014)", "House of Cards (2011)"),
+                ("The.Office.US", "The Office", "The Office USA", "The Office UK"),
+                ("The.Office.USA", "The Office", "The Office US", "The Office UK")
+            ] {
+                let playing = row(1, series: series)
+                let observed = StreamRanking.WatchedSeries(watching: playing, title: title)
+                for marker in ["S01", "S01 E02"] {
+                    func labelled(_ name: String) -> CoreStream {
+                        let file = row(2, series: series).behaviorHints!.filename!
+                        return row(2, series: series, extra: ["description": "\(name) \(marker)\n\(file)"])
+                    }
+                    let next = labelled(label), wrong = labelled(conflicting)
+                    check(observed.hasPlainHeading(next) && select([next], watching: playing, title: title) == [next] &&
+                          select([next], watching: playing, title: title, prepared: true) == [next],
+                          "a compatible edition heading still identifies the watched release \(label) \(marker)")
+                    check(!observed.admits(wrong) && select([wrong], watching: playing, title: title).isEmpty,
+                          "an incompatible year range, remake or country cannot pass \(conflicting) \(marker)")
+                }
+            }
+            check(select([row(2, series: "House.of.Cards.2014")], watching: row(1, series: "House.of.Cards.2013"),
+                         title: "House of Cards").isEmpty,
+                  "one-year tolerance for a display heading cannot change the actual file edition")
             let translated = headed(2, "La Casa de Papel S01E02")
             check(select([translated], watching: headed(1, "La Casa de Papel S01E01")) == [translated],
                   "a repeated translated numbered heading does not change the show")

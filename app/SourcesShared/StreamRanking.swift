@@ -629,9 +629,22 @@ enum StreamRanking {
         let watched: Set<String>
         let year: Int?
 
+        private static func years(_ name: String) -> ClosedRange<Int>? {
+            guard let first = SourceTitleMatch.year(from: name) else { return nil }
+            // Heading punctuation has already been normalized to spaces.
+            if let last = Int(name.suffix(4)), first < last, last <= 2099, name.hasSuffix(" \(first) \(last)") {
+                return first...last
+            }
+            return first...first
+        }
+
         private static func edition(_ name: String) -> String {
-            guard let year = SourceTitleMatch.year(from: name), name.hasSuffix(" \(year)") else { return name }
-            return String(name.dropLast(5))
+            var title = name
+            if let span = years(name), name.hasSuffix(" \(span.upperBound)") {
+                title.removeLast(span.lowerBound == span.upperBound ? 5 : 10)
+            }
+            if title.hasSuffix(" usa") { title.removeLast() }
+            return title
         }
 
         private static let regions = Set(Locale.Region.isoRegions.map { $0.identifier.lowercased() })
@@ -707,7 +720,11 @@ enum StreamRanking {
                 let known = names.contains(edition)
                 if names.contains(where: { Self.base($0) == base }) {
                     if !known && base != edition { return .conflict }
-                    if let year, let stated = SourceTitleMatch.year(from: label), year != stated { return .conflict }
+                    if let year, let stated = Self.years(label), !stated.contains(year) {
+                        // Providers can use a production or premiere year. A
+                        // stated run of seasons must include the known year.
+                        if stated.lowerBound != stated.upperBound || abs(year - stated.lowerBound) > 1 { return .conflict }
+                    }
                 }
                 if !known { unfamiliar = true }
             }
