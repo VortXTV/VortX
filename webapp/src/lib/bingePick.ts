@@ -2,7 +2,7 @@ import type { Stream, Video } from "./types";
 import { networkOffline } from "./networkUse";
 import type { StreamGroup } from "./addon";
 import { additionalEpisode, automaticQualityAllowed, conflictingEpisode, continuityFacts, englishDirectEvidence, episodeFileFacts, episodeGroupLanguage, episodeMemberFacts, isTorrent, linkAvailability, matchesDirectFile, matchesFileQuery,
-  pickPreferred, playbackFallbacks, releaseClassScore, resolutionOf, score, sizeForSort, sourceExpired, type RankedGroup } from "./streamRanking";
+  episodeSizeBytes, isPlayable, pickPreferred, playbackFallbacks, releaseClassScore, resolutionOf, score, sourceExpired, webReadyPool, type RankedGroup } from "./streamRanking";
 import { directPath } from "./sourceShortlist";
 import { isUsenetDirect, type ReleaseSnapshot } from "./usenetReleaseMemory";
 import { decodedFloor, lines } from "./sourceStall";
@@ -25,6 +25,7 @@ export interface WatchedSource {
   /** A labelled-only or cold handoff has no sibling callback. */
   readonly otherAudio?: (row: Stream, episode: Video) => boolean;
   readonly matchesDelivery?: (row: Stream, episode: Video) => boolean;
+  readonly labelledPriority?: (row: Stream, episode: Video) => number;
   readonly peerCurrent?: () => boolean;
 }
 
@@ -45,13 +46,18 @@ export function sourceAnchor(groups: readonly StreamGroup[], stream: Stream, pre
   if (!current) return { ...source, matchesDelivery: () => false };
   if (!series) return source;
   const grade = episodeGrade(stream, current.file);
-  return { ...source, otherAudio: allowDifferent && current.named ? (row, next) => {
-    const candidate = episodeMember(row, next, true, series, current.edition);
+  const incoming = (row: Stream, next: Video) => episodeMember(row, next, true, series, current.edition);
+  return { ...source, labelledPriority: current.named ? (row, next) => {
+    const candidate = incoming(row, next);
+    if (!candidate) return 0;
+    return Number(preferredCut(current, candidate)) - Number(supplemental(row, candidate.file, next)) * 2;
+  } : undefined, otherAudio: allowDifferent && current.named ? (row, next) => {
+    const candidate = incoming(row, next);
     return !!candidate?.named && current.team === candidate.team && current.service === candidate.service &&
       candidate.languages.size === 1 && !candidate.languages.has(source.language) && !candidate.mixed;
   } : undefined, matchesDelivery(row, next) {
     if (!current.named && requiresDeliveryMatch(row)) return false;
-    const candidate = episodeMember(row, next, true, series, current.edition);
+    const candidate = incoming(row, next);
     return !!candidate && (candidate.named ? sameSeries(series, candidate.named.series) : !current.named) &&
       sameNumbering(current.named, candidate.named) &&
       (!row.infoHash || !!stream.infoHash) && (row.fileIdx === undefined || !!row.infoHash || stream.fileIdx !== undefined) &&
@@ -76,7 +82,7 @@ function selectedSource(groups: readonly StreamGroup[], stream: Stream, preferen
   return {
     installedAt: candidate => candidate === base,
     sameMedia: candidate => (!!stream.url && stream.url === candidate.url) || sameFile(stream, candidate),
-    release, ...facts, floor, height: 0, watchedSize: episodeSize(stream),
+    release, ...facts, floor, height: 0, watchedSize: episodeSizeBytes(stream),
   };
 }
 
@@ -140,11 +146,28 @@ export function bingePick(
   }
   const cap = maxRes > 0 ? Math.max(lines(maxRes), watched.floor) : 0;
   const pool = admittedGroups(groups, watched, releases, undefined, episode);
-  if (watched.otherAudio && episode && pool.length) {
-    const preferred = pool[0].streams.filter(row => !watched.otherAudio!(row, episode));
-    if (preferred.length) return pickPreferred([{ ...pool[0], streams:preferred }], cap, sourceOrder, releases, preferKeywords);
+  if (!pool.length) return;
+  let rows = pool[0].streams;
+  if (watched.otherAudio && episode) {
+    const preferred = rows.filter(row => !watched.otherAudio!(row, episode));
+    if (preferred.length) rows = preferred;
   }
-  return pickPreferred(pool, cap, sourceOrder, releases, preferKeywords);
+  // The strict audio route has no sibling callback. Compare only approved,
+  // playable files under the same quality and browser rules as pickPreferred.
+  const rank = watched.labelledPriority;
+  if (rank && episode && rows.length > 1) {
+    const playable = rows.filter(isPlayable);
+    const capped = cap ? playable.filter(row => (resolutionOf(row) ?? 0) <= cap) : playable;
+    const eligible = webReadyPool(capped.length ? capped : playable);
+    const priority = eligible.map(row => rank(row, episode));
+    const best = priority.reduce((highest, value) => Math.max(highest, value), -Infinity);
+    rows = eligible.filter((_, index) => priority[index] === best);
+  }
+  const winner = pickPreferred([{ ...pool[0], streams:rows }], cap, sourceOrder, releases, preferKeywords);
+  if (!winner || !rank || !episode || rows.length < 2) return winner;
+  const copies = [winner, ...rows.filter(row => row !== winner && row.behaviorHints?.filename === winner.behaviorHints?.filename)];
+  preferSimilarCopies(copies, watched, episode);
+  return copies[0];
 }
 
 /** Keep each eligible route once. A malformed or expired sibling cannot retire
@@ -201,7 +224,7 @@ function preferSimilarCopies(rows: Stream[], watched: WatchedSource, episode: Vi
     const group = slots.map(index => rows[index]);
     if (new Set(group.map(row => row.behaviorHints?.videoHash).filter(Boolean)).size > 1 ||
         new Set(group.map(row => row.infoHash).filter(Boolean)).size > 1) continue;
-    const distance = (row: Stream) => Math.abs((episodeSize(row) || Infinity) - size);
+    const distance = (row: Stream) => Math.abs((episodeSizeBytes(row) || Infinity) - size);
     group.sort((a,b) => distance(a) - distance(b));
     slots.forEach((index,i) => { rows[index] = group[i]; });
   }
@@ -1073,16 +1096,10 @@ function preferredCut(current: Edition, candidate: Edition) {
     !!current.named?.cut && current.named.cut === candidate.named?.cut;
 }
 
-function episodeSize(row: Stream) {
-  const bytes = row.behaviorHints?.videoSize;
-  return bytes && Number.isSafeInteger(bytes) && bytes > 0 && bytes <= 10_000 * 1_073_741_824 ?
-    bytes / 1_073_741_824 : sizeForSort(row);
-}
-
 function supplemental(row: Stream, file: string, episode: Video) {
-  const size = episodeSize(row);
+  const size = episodeSizeBytes(row);
   const extra = /(?:^|[ ._-])(behind[ ._-]+the[ ._-]+scenes|featurettes?|recap)(?![a-z0-9])/i.exec(file);
-  return (size > 0 && size < 0.125) ||
+  return (size > 0 && size < 128 * 1024 ** 2) ||
     !!(extra && seriesName(extra[1]) !== seriesName(episode.title || episode.name || ""));
 }
 

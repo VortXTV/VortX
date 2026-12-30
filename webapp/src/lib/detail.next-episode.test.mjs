@@ -4303,6 +4303,45 @@ function formattedEpisode(n, { route = "proxy", team = "Group", grade = "WEB-DL"
     behaviorHints: { filename: file, bingeGroup: group ?? formatGroup + (language ? "|" + language : ""), videoSize: 1_400_000_000 },
   };
 }
+for (const route of ["worker","proxy","playback"]) for (const mode of ["Next","drawer","EOF","My audio"]) {
+  for (const scenario of ["other team","only mirrors","mixed units","unknown audio"]) {
+    test("strict labelled episodes keep the closest watched file (" + route + ", " + mode + ", " + scenario + ")", async t => {
+      const entry = (n,id,team,size) => {
+        const code = route === "proxy" ? "e." + routeCode(id,43) + "." + routeCode(id+90,400) :
+          route === "playback" ? routeCode(id,22) : "a" + id + "b";
+        const row = formattedEpisode(n,{route,team,code});
+        row.name = "[RD+] 1080p English";
+        row.description = row.behaviorHints.filename;
+        if (typeof size === "string") {
+          delete row.behaviorHints.videoSize;
+          row.description += "\n" + size;
+        } else row.behaviorHints.videoSize = size;
+        return row;
+      };
+      const from = entry(1,1,"FLUX",1_400_000_000);
+      const near = entry(2,2,"FLUX",scenario === "mixed units" ? "1.4 GB" : 1_400_000_000);
+      const far = entry(2,3,"FLUX",scenario === "mixed units" ? "1.36 GB" : 14_000_000_000);
+      const rows = [far,near];
+      if (scenario === "other team") rows.unshift(entry(2,4,"CAKES[TGx]",39_000_000_000));
+      if (scenario === "unknown audio") near.name = "[RD+] 1080p";
+      globalThis.detailLocal = {hideUnknownAudio:true};
+      globalThis.detailSettings = {preferredAudioOnly:mode === "My audio",audioLang:"en"};
+      t.after(() => { globalThis.detailSettings = {}; globalThis.detailLocal = {}; });
+      const f = await openNews(t,id => [addon(aggregateBase,...(id.endsWith(":1") ? [from] : rows))],[aggregateBase]);
+      const { url,options } = f.played[0];
+      options.onSourceOutcome(url,{kind:"played",width:1920,height:1080},{language:"en",current:()=>true});
+      if (mode === "drawer") options.browse.play(options.browse.episodes()[1]);
+      else if (mode === "Next") options.onNextEpisode();
+      else {
+        options.onPrepareNextEpisode(); await flush();
+        assert.equal(await options.onPreloadNextEpisode(),null);
+        options.onNextEpisode("eof");
+      }
+      await flush();
+      assert.equal(f.played[1]?.url,scenario === "unknown audio" ? far.url : near.url);
+    });
+  }
+}
 async function fromFormat(t, from, rows, mode = "Next", prepareOnly = true) {
   globalThis.detailSettings = { preferredAudioOnly: mode === "My audio" };
   t.after(() => { globalThis.detailSettings = {}; });

@@ -332,6 +332,22 @@ for (const [before,other] of [[1.4,1.36],[0.3,0.34],[1.4,14],[1.4,0],[1.4,100_00
     assert.deepEqual(recheck(first,[near,far]),[far],"size cannot excuse replaying the same hash");
   });
 }
+for (const [before,near,other] of [
+  [1_400_000_000,"1.4 GB","1.36 GB"], [1_400_000_000,"1400 MB",1_360_000_000],
+  ["1.4 GB",1_400_000_000,"1.36 GB"], ["1.4 GB","1.4 GB","1.36 GiB"],
+  [1_073_741_824,"1024 MiB","1 GB"], [1_048_576_000,"1000 MiB","1 GiB"],
+]) {
+  test("owner selection measures duplicate sizes in matching units (" + [before,near,other].join(", ") + ")", () => {
+    const entry = (n,size,key) => {
+      const row = chapterFile(n,chapterName(n),key + "/" + chapterName(n));
+      if (typeof size === "string") row.description = size;
+      else row.behaviorHints.videoSize = size;
+      return row;
+    };
+    const first = entry(1,before,"first"), right = entry(2,near,"right"), far = entry(2,other,"far");
+    for (const rows of [[far,right],[right,far]]) assert.deepEqual(recheck(first,rows),[right,far]);
+  });
+}
 test("owner selection checks country claims against the watched edition when the catalogue omits it", () => {
   const named = "The Office", first = releaseFile("The.Office","S01E01");
   const next = country => ({ ...releaseFile("The.Office","S01E02"),description:"The Office " + country + " S01 COMPLETE 1080p" });
