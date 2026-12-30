@@ -534,16 +534,29 @@ struct CWInstalledSource: Sendable {
     /// Words that name a bonus clip, unless the episode itself is called that.
     private static let clipWords = #"(?i)(?<![a-z0-9])(?:behind[ ._-]+the[ ._-]+scenes|deleted[ ._-]+scenes?|featurettes?|recap|teaser|promo|preview|trailers?|sneak[ ._-]+peek|making[ ._-]+of|bloopers?)(?![a-z0-9])"#
 
-    private static let namedSeason = #"[ _](?:s[0-9]{1,2}|season[ _][0-9]{1,2}|[0-9]{1,2}(?:st|nd|rd|th)[ _]season)"#
+    private static let namedSeason = #"(?i)(?<![\p{L}\p{N}])(?:s[0-9]{1,2}|season[ ._]{0,3}[0-9]{1,2}|[0-9]{1,2}(?:st|nd|rd|th)[ ._]{1,3}season)[)\]]?"#
 
-    /// The number in "[Group] Example - 02 (1080p).mkv", for a file that has no season and episode label. The episode
-    /// name can follow it, as in "Example - 02 - Title", and after a season the dash can be missing: "Example S2 02".
+    /// The season and the episode number right after it, as in "Example S2 - 02", "Example.S02.02" or "Example S02 [02]".
+    /// Sound ("5.1"), a range ("01-12"), half an episode ("03.5"), a year and a picture size are no episode number.
+    static func seasonNumber(_ filename: String?) -> (season: Int, number: Int)? {
+        let mark = #"[^\p{L}\p{N}\n&+,~/\[(]"#
+        let join = #"(?!\.[0-9](?![0-9.]))(?:(?!\p{Pd}[0-9])"# + mark + #"{1,6}|\p{Pd}(?=.*\.[a-z0-9]{2,4}$)|"#
+            + mark + #"{0,6}[\[(](?=[0-9]{1,3}(?:v[0-9])?[\])]))"#
+        let number = #"(?!(?:480|576|720)(?![0-9]))(?:[0-9]{2,3}|[0-9](?!\.[0-9](?![0-9])))"#
+            + #"(?:(?=v[0-9]|of[0-9])|(?![\p{L}\p{N}]|\p{Pd}[0-9]{1,3}(?![0-9pi])|\.[0-9](?![0-9.])))"#
+        guard let filename, let field = filename.range(of: namedSeason + join + number, options: .regularExpression) else { return nil }
+        let numbers = filename[field].split { !$0.isNumber }.compactMap { Int($0) }
+        return numbers.count == 2 ? (numbers[0], numbers[1]) : nil
+    }
+
+    /// The number in "[Group] Example - 02 (1080p).mkv", for a file that has no season and episode label. A number right
+    /// after the season comes first, and the episode name can follow the number, as in "Example - 02 - Title".
     static func runningNumber(_ filename: String?) -> Int? {
         guard let filename, filename.range(of: #"(?i)(?<![a-z0-9])s[0-9]{1,4}[ ._-]?ep?[0-9]{1,4}(?![a-z0-9])"#, options: .regularExpression) == nil
         else { return nil }
+        if let field = seasonNumber(filename) { return field.number }
         for form in [#"[ _]\p{Pd}[ _]+[0-9]{1,4}(?=v[0-9]|$|\.(?![0-9])|[ _]*[\[(]|[ _]+(?:[0-9]{3,4}[pi]|4k))"#,
-                     #"[ _]\p{Pd}[ _]+[0-9]{1,3}(?=[ _]+\p{Pd}[ _])"#,
-                     "(?i)(?<=" + namedSeason + #"[ _]{1,2}(?:\p{Pd}[ _]{1,2})?)[0-9]{1,3}(?![\p{L}\p{N}]|\.[0-9])"#] {
+                     #"[ _]\p{Pd}[ _]+[0-9]{1,3}(?=[ _]+\p{Pd}[ _])"#] {
             if let field = filename.range(of: form, options: .regularExpression) { return Int(filename[field].filter(\.isNumber)) }
         }
         return nil
@@ -551,10 +564,20 @@ struct CWInstalledSource: Sendable {
 
     /// The season in "Example S2 - 02" or "Example 2nd Season 02".
     static func seasonMark(_ filename: String?) -> Int? {
-        guard runningNumber(filename) != nil, let filename,
-              let field = filename.range(of: "(?i)" + namedSeason + #"(?=[ _]+(?:\p{Pd}|[0-9]{1,3}(?![\p{L}\p{N}])))"#,
-                                         options: .regularExpression) else { return nil }
-        return Int(filename[field].filter(\.isNumber))
+        guard runningNumber(filename) != nil, let filename else { return nil }
+        if let field = seasonNumber(filename) { return field.season }
+        return filename.range(of: namedSeason + #"(?=[ ._]+\p{Pd})"#, options: .regularExpression)
+            .flatMap { Int(filename[$0].filter(\.isNumber)) }
+    }
+
+    /// The text before the number and the number in "Example Season 2 Part 2 - 02" or "Example S2 Chapter 02".
+    static func looseNumber(_ filename: String?) -> (lead: Substring, number: Int)? {
+        guard let filename, let field = filename.range(
+            of: namedSeason + #"[^\n]{1,40}?(?:[ _]\p{Pd}[ _]+|chapter[ ._]+)[0-9]{1,3}(?![\p{L}\p{N}]|\.[0-9](?![0-9.]))"#,
+            options: .regularExpression) else { return nil }
+        let digits = filename[field].reversed().prefix { $0.isNumber }.count
+        let start = filename.index(field.upperBound, offsetBy: -digits)
+        return Int(filename[start..<field.upperBound]).map { (filename[..<start], $0) }
     }
 
     /// The one season that the text above a file names when its own name has none, as in the folder "Example Season 2".
@@ -610,7 +633,13 @@ struct CWInstalledSource: Sendable {
         let count = Self.runningNumber(watchedName), watchedYear = Self.seriesYear(watchedName)
         func continuesCount(_ row: CoreStream) -> Bool {
             let name = row.behaviorHints?.filename
-            guard let episode = target.episode, let number = Self.runningNumber(name) else { return true }
+            guard let episode = target.episode else { return true }
+            // After a season and other words the number can start again. The same name with the right number still wins.
+            if Self.seasonNumber(name) == nil, let loose = Self.looseNumber(name), loose.number != episode.episode,
+               group.streams.contains(where: {
+                   Self.looseNumber($0.behaviorHints?.filename).map { $0.lead == loose.lead && $0.number == episode.episode } == true
+               }) { return false }
+            guard let number = Self.runningNumber(name) else { return true }
             let sameSeason = saved?.season == episode.season, mark = Self.seasonMark(name)
             if let mark, mark != episode.season, !sameSeason || mark != Self.seasonMark(watchedName) { return false }
             if mark == episode.season, number == episode.episode { return true }

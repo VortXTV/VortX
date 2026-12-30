@@ -646,6 +646,30 @@ enum AppleCWSelectionTests {
             let overall = marked("[SubGroup] Example S2 - 14 [1080p].mkv")
             check(inSeasonTwo([third, second]) == second && inSeasonTwo([third]) == nil, "episode 3 of the named season is not the next one")
             check(inSeasonTwo([overall]) == overall && inSeasonTwo([overall, second]) == second, "a number over all seasons still counts")
+            // However the name joins the season and the number, they belong together, and later numbers do not count.
+            for form in ["Example.S02.%@.1080p.mkv", "Example.S02.-.%@.1080p.mkv", "Example S02-%@ 1080p.mkv", "Example_S02_%@_1080p.mkv",
+                         "Example S2   %@ 1080p.mkv", "Example S02 %@ - 2024 [1080p].mkv", "Example S02 - %@ - Part 2 - 45 (1080p).mkv",
+                         "Example S2 - %@ - 03 - War (1080p).mkv", "Example (S2) - %@ [1080p].mkv", "Example [S02] %@ [1080p].mkv",
+                         "Example.S02.%@.DDP.5.1.1080p.mkv", "Example.S02.%@.5.1.1080p.mkv", "Example.S02.%@v2.1080p.mkv",
+                         "Example Season 2 - %@ - 45 (1080p).mkv", "Example.Season.2.%@.1080p.mkv", "Example-S02-%@-1080p.mkv",
+                         "Example S02 [%@] [1080p].mkv", "Example S02 (%@v2) [1080p].mkv", "Example S2 #%@ [1080p].mkv",
+                         "Example S2 · %@ [1080p].mkv", "Example.S02.%@of12.1080p.mkv", "Example S2 - %@ - 02 [1080p].mkv"] {
+                let right = marked(form.replacingOccurrences(of: "%@", with: "02")), wrong = marked(form.replacingOccurrences(of: "%@", with: "03"))
+                check(inSeasonTwo([wrong]) == nil && inSeasonTwo([wrong, second]) == second, "episode 3 is not the next one in " + form)
+                check(inSeasonTwo([right]) == right && inSeasonTwo([wrong, right]) == right, "episode 2 opens in " + form)
+            }
+            // Words between the season and the number: it can start again there, so it only loses to the same name with the right one.
+            for form in ["Example Season 2 Part 2 - %@ (1080p).mkv", "Example S02 Vol. 1 - %@ [1080p].mkv", "Example S2 Chapter %@ [1080p].mkv"] {
+                let right = marked(form.replacingOccurrences(of: "%@", with: "02")), wrong = marked(form.replacingOccurrences(of: "%@", with: "03"))
+                check(inSeasonTwo([wrong, right]) == right && inSeasonTwo([right, wrong]) == right, "episode 2 comes before episode 3 in " + form)
+                check(inSeasonTwo([wrong]) == wrong, "alone it still opens: " + form)
+            }
+            // These numbers are no episode: sound, a range, a half episode, the year, the picture.
+            for name in ["Example.S02.5.1.1080p.mkv", "Example S02 - 01-12 (1080p).mkv", "Example S02 03.5 [1080p].mkv",
+                         "Example.S02.2019.1080p.mkv", "Example.S02.720p.mkv", "Example S02 10bit 1080p.mkv", "Example S01-03 COMPLETE 1080p", "Example S02 720 x265.mkv",
+                         "Example S02 [5.1] 1080p.mkv", "Example S2.5 - 03 [1080p].mkv", "Example S01+02 1080p.mkv", "Example S02 (2019) 1080p.mkv"] {
+                check(CWInstalledSource.seasonNumber(name) == nil, "no episode number in " + name)
+            }
             // A folder of another season above a file that names none comes after every other file.
             for folder in ["Example Season 2", "Example S2", "Example 2nd Season", "Example OVA", "Season 2"] {
                 for form in ["%@\n%@", "📁 %@\n📄 %@", "%@ | %@"] {
