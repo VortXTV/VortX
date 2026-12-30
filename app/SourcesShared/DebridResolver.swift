@@ -130,7 +130,7 @@ struct DebridFile: Sendable, Equatable {
     // A season range describes the containing pack, never a playable member.
     // Use the same separators as episodeExpression, including "S01 EP02".
     static let packExpression = try? NSRegularExpression(
-        pattern: #"(?i)(?<![a-z0-9])s([0-9]{1,4})[ ._-]?ep?([0-9]{1,4})(?:[ \t]*\p{Pd}[ \t]*(?:s([0-9]{1,4})[ ._-]?)?ep?|\p{Pd})([0-9]{1,4})(?![a-z0-9])"#)
+        pattern: #"(?i)(?<![a-z0-9])s([0-9]{1,4})[ ._-]?(?:\(?ep?|ep?[ \t]*\()([0-9]{1,4})(?:(?:[ \t]*\p{Pd}[ \t]*|[ \t]+to[ \t]+)(?:s([0-9]{1,4})[ ._-]?)?ep?|\p{Pd})([0-9]{1,4})(?![a-z0-9])(?:[ \t]*\+[ \t]*ep?([0-9]{1,4})\p{Pd}ep?([0-9]{1,4})(?![a-z0-9]))?"#)
 
     static func packCovers(_ text: String, season: Int, episode: Int, displayOnly: Bool = false) -> Bool {
         guard let match = packExpression?.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
@@ -139,8 +139,14 @@ struct DebridFile: Sendable, Equatable {
             Range(match.range(at: index), in: text).flatMap { Int(text[$0]) }
         }
         guard number(1) == season, (number(3) ?? season) == season,
-              let first = number(2), let last = number(4), first <= episode, episode <= last, first < last
-        else { return false }
+              let first = number(2), let last = number(4), first < last else { return false }
+        // A split season folder can name two runs. An episode in the gap is still absent.
+        var covered = (first...last).contains(episode)
+        if let start = number(5), let end = number(6) {
+            guard !displayOnly, last < start, start < end else { return false }
+            covered = covered || (start...end).contains(episode)
+        }
+        guard covered else { return false }
         // A bare pair like "E02-03" may describe a double episode, not a folder.
         if displayOnly, last == first + 1, let end = Range(match.range(at: 4), in: text),
            text[text.index(before: end.lowerBound)].isPunctuation { return false }
@@ -730,6 +736,11 @@ enum DebridResolve {
                    (48...57).contains(first) || (65...90).contains(first) || (97...122).contains(first) {
                     return false
                 }
+                // Extra coordinates in the filename identify a combined file. Display
+                // labels may also show an absolute episode number in parentheses.
+                if file.isVideo, suffix.range(
+                    of: #"(?i)^(?:[ ._]+0[0-9]{1,2}|[ ._]*(?:[,~][ ._]*|\(\s*)ep?[ ._-]*[0-9]{1,4})(?![a-z0-9])"#,
+                    options: .regularExpression) != nil { return false }
                 if suffix.range(of: continuation, options: .regularExpression) != nil {
                     // An add-on can name both the catalogue episode and an independently supplied
                     // absolute episode. Do not infer an absolute number from an ambiguous range.
@@ -774,9 +785,11 @@ enum DebridResolve {
         // Check each directory independently. A season pack may enclose a proven member, but a
         // single conflicting parent or an out-of-range pack cannot confirm the same file.
         for directory in Set(paths.flatMap({ $0.dropLast() })) {
-            if directory.range(of: #"(?i)^(?:s|season[ ._-]*)[0-9]{1,4}$"#, options: .regularExpression) != nil,
-               Int(directory.filter(\.isNumber)) != expected.season { return false }
-            guard matchesRecognizableEpisode(in: directory) == false else { continue }
+            if let mark = directory.range(
+                of: #"(?i)(?<![a-z0-9])(?:s(?:eason)?[ ._-]*[0-9]{1,4}|[0-9]{1,4}(?:st|nd|rd|th)[ ._-]+season)(?![a-z0-9])"#,
+                options: .regularExpression), Int(directory[mark].filter(\.isNumber)) != expected.season { return false }
+            let pack = DebridFile.packExpression?.firstMatch(in: directory, range: NSRange(directory.startIndex..., in: directory))
+            guard pack != nil || matchesRecognizableEpisode(in: directory) == false else { continue }
             guard recognizedBasename, DebridFile.packCovers(directory, season: expected.season, episode: expected.episode)
             else { return false }
         }
