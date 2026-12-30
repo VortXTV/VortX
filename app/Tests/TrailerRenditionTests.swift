@@ -158,10 +158,10 @@ extension YouTubeDirectResolver {
         let split = "https://m.googlevideo.com/split"
         let voice = "https://m.googlevideo.com/audio"
         func select(_ manifest: String?, muxed: Bool = false, splitPair: Bool = true,
-                    muxedOnly: Bool = false, dub: Bool = false) throws -> Resolved? {
+                    muxedOnly: Bool = false, dub: Bool = false, height: Int = 720) throws -> Resolved? {
             var source: [String: Any] = [:]
             if let manifest { source["hlsManifestUrl"] = manifest }
-            if muxed { source["formats"] = [["itag": 22, "url": combined]] }
+            if muxed { source["formats"] = [["itag": height == 720 ? 22 : 18, "url": combined, "height": height]] }
             if splitPair {
                 var tracks: [[String: Any]] = [
                     ["url": split, "height": 1080, "mimeType": "video/mp4; codecs=avc1"],
@@ -191,6 +191,17 @@ extension YouTubeDirectResolver {
         let localized = try select(master, muxed: true, dub: true)
         precondition(localized?.audioURL?.absoluteString == voice + "2" && localized?.alternate == movie.alternate)
         precondition(localized?.soundTrack == "fr.1" && localized?.isTagged == true && !movie.isTagged)
+        // The master carries every size with its sound. A small combined file must not stand in front of it.
+        for pair in [true, false] {
+            let small = try select(master, muxed: true, splitPair: pair, height: 360)
+            precondition(small?.isManifest == true && small?.videoURL.absoluteString == master, "a 360p file cannot hide the sharp stream")
+        }
+        let smallAlone = try select(master, muxed: true, splitPair: false, height: 360)!
+        precondition(smallAlone.alternate?.absoluteString == combined, "the small file stays the way out when the stream fails")
+        let smallDubbed = try select(master, muxed: true, dub: true, height: 360)
+        precondition(smallDubbed?.audioURL?.absoluteString == voice + "2", "a matched dub still wins")
+        let smallOnly = try select(nil, muxed: true, splitPair: false, height: 360)
+        precondition(smallOnly?.videoURL.absoluteString == combined && smallOnly?.isMuxed == true, "without a master it still plays")
         let muxOnly = try select(master, muxedOnly: true)
         precondition(muxOnly == nil)
         let original = try select(nil)

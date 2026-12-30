@@ -631,8 +631,8 @@ enum YouTubeDirectResolver {
         return url
     }
 
-    /// Keep a combined file or an explicitly matched dub. Otherwise prefer the official
-    /// segmented rendition over two independent downloads that can end at different times.
+    /// Keep an HD combined file or an explicitly matched dub. Otherwise prefer the official segmented
+    /// rendition: it goes up to full size, and two independent downloads can end at different times.
     private static func delivery(from streaming: PlayerResponse.StreamingData,
                                  maxHeight: Int, wantMuxedOnly: Bool,
                                  preferredLanguages: [String], userAgent: String) -> Resolved? {
@@ -647,9 +647,10 @@ enum YouTubeDirectResolver {
             guard let codec = videoCodec(format) else { continue }
             offer.heights[codec] = max(offer.heights[codec] ?? 0, format.height ?? 0)
         }
-        if let master, selected?.isMuxed != true, !matchedDub {
+        let combined = selected?.isMuxed == true ? selected : nil
+        if let master, !matchedDub, combined.map({ $0.height < 720 }) ?? true {
             return Resolved(videoURL: master, audioURL: nil, height: 0, isMuxed: false,
-                            requiredUserAgent: userAgent, isManifest: true, offer: offer)
+                            requiredUserAgent: userAgent, isManifest: true, alternate: combined?.videoURL, offer: offer)
         }
         guard let selected else { return nil }
         offer.codec = (adaptive + (streaming.formats ?? [])).first { $0.url == selected.videoURL.absoluteString }
