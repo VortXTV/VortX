@@ -1695,6 +1695,31 @@ class ColdEpisodeAdvanceTest {
             assertSame(second, select(french, second).firstOrNull())
             assertTrue(select(second, open = null).isEmpty())
             if (!only) assertTrue(select(second, open = EpisodePlaybackAccess()).isEmpty())
+            for (pack in listOf(false, true)) {
+                val group = if (pack) origin.bingeGroup else "torrentio|2160p|WEB-DL|Group"
+                val before = origin.copy(bingeGroup = group)
+                val after = second.copy(bingeGroup = group).let {
+                    if (pack) it.route("b".repeat(40), "a".repeat(40)) else it
+                }
+                // On this named TorBox route the same numeric index can accompany
+                // different members. Only the two identical names identify each one.
+                assertEquals(listOf(after), select(after, from = before))
+                assertTrue(select(after, from = before, open = null).isEmpty())
+                assertTrue(select(after.route("/3/", "/null/"), from = before).isEmpty())
+                assertTrue(select(after.route("SYNTHETIC", "OTHER"), from = before).isEmpty())
+                assertTrue(select(after.route("b".repeat(40), "invalid").route("a".repeat(40), "invalid"),
+                    from = before).isEmpty())
+                for ((label, replacement) in listOf("Test.Series" to "Different.Show",
+                    "Test.Series" to "Other%2EShow", "-Group" to "-Different", "S01E0" to "S01E9")) {
+                    assertTrue(select(after.route(label, replacement), from = before).isEmpty())
+                    assertTrue(select(after, from = before.route(label, replacement)).isEmpty())
+                }
+                for (legacy in listOf("null", "123")) {
+                    val old = before.route(before.filename!!, legacy)
+                    val row = after.route(after.filename!!, legacy)
+                    assertEquals(listOf(row), select(row, from = old))
+                }
+            }
             assertTrue(select(second, base = "https://different.example.org").isEmpty())
             assertTrue(select(second, from = origin.route("S01E01", "S01E03")).isEmpty())
             assertTrue(select(second.route("SYNTHETIC", "null"), from = origin.route("SYNTHETIC", "null")).isEmpty())

@@ -550,15 +550,16 @@ internal class WatchedRelease private constructor(
             return emptyList()
         // A cached Torrentio reply uses the same member twice. Require the original
         // installation, a live handoff and the mounted route before considering a pair.
-        val torBoxEdition = if (open != null &&
+        val torBoxFile = if (stableDirectGroup && !prefs.isKids && open != null &&
             (open.mainAudio?.role == PlaybackAudioIntent.Role.MAIN || prefs.preferredAudioOnly && open.mainAudio == null) &&
             playedContext != null && mountedEpisode(detail) == origin &&
-            numbered?.service == StreamRanking.ServiceProvider.TORBOX && numbered.file.team != null &&
-            numbered.namespace.equals("torrentio", true) && played.cachedTorBoxMember(source) &&
             group.base.toHttpUrlOrNull()?.let {
                 it.isHttps && it.host == played.host && it.port == played.port &&
                     it.username.isEmpty() && it.password.isEmpty() && it.fragment == null
-            } == true) previous.torBoxEdition() else null
+            } == true) played.cachedTorBoxMember(source)?.takeIf {
+                it.series.sameSeries(catalogue) && it.file.team != null && it.file.team == edition.team
+            } else null
+        val torBoxEdition = torBoxFile?.let { previous.torBoxEdition() }
         if (!source.consistentService(service) || !stablePeerGroup &&
             !played.validFor(source, current, edition, service, series, previous, origin.title, mountedAudio,
                 allowExpired = true, active = open != null, namedTorBox = torBoxEdition != null)) return emptyList()
@@ -661,9 +662,9 @@ internal class WatchedRelease private constructor(
             val label = episodeTitle(member)
             if (label in supplemental && label != SourceTitleMatch.normalized(next.title) ||
                 behindScenes.containsMatchIn(member.episodeTags(next.title))) extras.add(row)
-            if (torBoxEdition != null && (!changedFile || !named || row in extras || link == null ||
-                    link.host != played.host || row.numberedFile() != numbered ||
-                    member.torBoxEdition() != torBoxEdition || !link.cachedTorBoxMember(row) ||
+            if (torBoxEdition != null && (!named || member == previous || row in extras || link == null ||
+                    link.host != played.host || changedFile && (fixed || row.fixedGroup()) ||
+                    member.torBoxEdition() != torBoxEdition || link.cachedTorBoxMember(row) != torBoxFile ||
                     link.encodedPathSegments[2] != played.encodedPathSegments[2])) return@filter false
             // Prefer an identical release suffix when neither team's tag is readable.
             // This only orders otherwise eligible deliveries and cannot establish a match.
@@ -879,17 +880,23 @@ internal class WatchedRelease private constructor(
     private fun String.torBoxEdition() = technicalEnding()?.lowercase()?.split('.', ' ', '-', '_')
         ?.filterNot { it.isEmpty() || it in languageNames || mixedAudio.matches(it) }
 
-    // numberedFile has already checked a direct HTTPS file, its basename, headers,
-    // service and release tags. Compare the opaque configuration only in memory.
-    private fun HttpUrl.cachedTorBoxMember(row: StreamSource): Boolean {
+    // Compare the opaque configuration only in memory. A fixed team group
+    // supplies no hash, so both named files must still prove the complete edition.
+    private fun HttpUrl.cachedTorBoxMember(row: StreamSource): NumberedFile? {
         val parts = encodedPathSegments
-        return (row.addon.equals("Torrentio", true) || row.addon == host && host.substringBefore('.') == "torrentio") &&
-            row.title.lineSequence().first() == "[TB+] Torrentio" && row.url == toString() && query == null &&
-            parts.size == 7 && parts[0] == "resolve" && parts[1] == "torbox" &&
-            opaqueParameter.matches(parts[2]) && ".." !in parts[2] && !parts[2].equals("null", true) &&
-            !parts[2].equals("undefined", true) && parts[3] == row.bingeGroup?.substringAfterLast('|') &&
-            pathSegments[4] == row.filename && parts[5].toIntOrNull() != null && parts[5].all { it in '0'..'9' } &&
-            pathSegments[6] == row.filename
+        val group = row.bingeGroup ?: return null
+        if (!(row.addon.equals("Torrentio", true) || row.addon == host && host.substringBefore('.') == "torrentio") ||
+            row.title.lineSequence().first() != "[TB+] Torrentio" || row.url != toString() || query != null ||
+            parts.size != 7 || parts[0] != "resolve" || parts[1] != "torbox" ||
+            !opaqueParameter.matches(parts[2]) || ".." in parts[2] || parts[2].equals("null", true) ||
+            parts[2].equals("undefined", true) || !torrentHash.matches(parts[3]) ||
+            pathSegments[4] != row.filename || parts[5].toIntOrNull() == null || parts[5].any { it !in '0'..'9' } ||
+            pathSegments[6] != row.filename) return null
+        val namespace = if (row.fixedGroup()) group else {
+            if (!group.substringBeforeLast('|').equals("torrentio", true) || group.substringAfterLast('|') != parts[3]) return null
+            group.substringBeforeLast('|')
+        }
+        return row.namedDirectFile(namespace, parts[3])?.takeIf { it.service == StreamRanking.ServiceProvider.TORBOX }
     }
 
     private fun HttpUrl.validFor(row: StreamSource, expected: DebridResolver.Episode, edition: StreamRanking.EpisodeFile,
@@ -1157,8 +1164,12 @@ internal class WatchedRelease private constructor(
         )
         private fun StreamSource.numberedFile(): NumberedFile? {
             val group = bingeGroup?.takeIf(fileGroup::matches) ?: return null
+            return namedDirectFile(group.substringBeforeLast('|'), group.substringAfterLast('|'))
+        }
+
+        private fun StreamSource.namedDirectFile(namespace: String, hash: String): NumberedFile? {
             if (isTorrent || isUsenet || requestHeaders.isNotEmpty() || accessTier(this, -1L) != Tier.DIRECT ||
-                infoHash != null && !infoHash.equals(group.substringAfterLast('|'), true)) return null
+                infoHash != null && !infoHash.equals(hash, true)) return null
             val service = StreamRanking.provider(title.lowercase())
             if (service == StreamRanking.ServiceProvider.UNKNOWN || !serviceMarker.containsMatchIn(title) ||
                 !consistentService(service)) return null
@@ -1174,7 +1185,7 @@ internal class WatchedRelease private constructor(
             }
             val tags = StreamRanking.mediaFileTags(if (credit == null) name else name.removeRange(credit.groups[1]!!.range))
             if (tags.grade == null || tags.height == null) return null
-            return NumberedFile(group.substringBeforeLast('|'), service, series, tags)
+            return NumberedFile(namespace, service, series, tags)
         }
 
         private fun String.technicalEnding(): String? {
