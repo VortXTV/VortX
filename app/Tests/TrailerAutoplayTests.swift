@@ -32,6 +32,30 @@ enum TrailerAutoplayTests {
         func videos(_ rows: [[String: Any]]) -> [TMDBClient.TitleVideo] {
             TMDBClient.rankTitleVideos(rows, preferredLanguages: ["en"], limit: .max)
         }
+        // Between two trailers of the same language and kind, the one below HD comes second. Nothing else moves.
+        func sized(_ id: String, _ size: Int?, _ date: String, type: String = "Trailer", language: String = "en",
+                   official: Bool = true) -> [String: Any] {
+            var row = video(id, "Trailer", date, type: type)
+            row["size"] = size
+            row["iso_639_1"] = language
+            row["official"] = official
+            return row
+        }
+        let small = sized("small000000", 480, "2026-03-01"), tall = sized("tall0000000", 1080, "2026-01-01")
+        func picked(_ rows: [[String: Any]], _ languages: [String] = ["en"]) -> [String?] {
+            [TMDBClient.rankTitleVideos(rows, preferredLanguages: languages, limit: .max).first?.key,
+             TMDBClient.pickTrailerKey(from: rows, preferredLanguages: languages, originalLanguage: nil).key]
+        }
+        precondition(picked([small, tall]) == ["tall0000000", "tall0000000"])
+        precondition(picked([small]) == ["small000000", "small000000"], "a small trailer still beats none")
+        precondition(picked([sized("unknown0000", nil, "2026-04-01"), tall]) == ["unknown0000", "unknown0000"])
+        for other in [sized("french00000", 1080, "2026-05-01", language: "fr"),
+                      sized("teaser11111", 1080, "2026-05-01", type: "Teaser"),
+                      sized("fanmade0000", 1080, "2026-05-01", official: false)] {
+            precondition(picked([other, small]) == ["small000000", "small000000"], "\(other["key"]!)")
+        }
+        precondition(picked([tall, sized("french00000", 480, "2026-01-01", language: "fr")], ["fr"]) == ["french00000", "french00000"])
+
         let old = video("earliest000", "Official TEASER Trailer", "2025-12-31T23:30:00.250Z")
         let new = video("final000000", "Final Trailer", "2025-12-31T20:01:00-04:00")
         let teaser = video("teaser00000", "First look", "2026-01-01T00:00:00Z", type: "Teaser")

@@ -213,9 +213,10 @@ enum TMDBClient {
 
     /// Choose a YouTube video `key` from TMDB /videos results by LANGUAGE then KIND. Language bands, in order:
     /// each of `preferredLanguages` (ISO-639-1), the title's `originalLanguage`, English, then any language.
-    /// Within a band: an official Trailer, then any Trailer, then a Teaser/Clip. This is the single place the
-    /// "prefer the localized trailer" policy lives, so every caller (the language pick + the language-agnostic
-    /// default when `preferredLanguages` is empty) gets a consistent, fail-soft result. `key` is nil when the
+    /// Within a band: an official Trailer, then any Trailer, then a Teaser/Clip, HD before smaller.
+    /// This is the single place the "prefer the localized trailer" policy lives, so every caller (the language
+    /// pick + the language-agnostic default when `preferredLanguages` is empty) gets a consistent, fail-soft
+    /// result. `key` is nil when the
     /// list has no usable YouTube video; `matchedPreferred` is true only when the chosen video was in one of
     /// `preferredLanguages` (not an original-language / English / any fallback), so a caller can decide whether
     /// the pick is a genuine localized hit worth overriding a default trailer.
@@ -229,12 +230,14 @@ enum TMDBClient {
             if t == "Teaser" || t == "Clip" { return 2 }
             return 3
         }
+        // Within one kind, a video TMDB lists below HD comes second. An unlisted size is not held against it.
+        func rank(_ v: [String: Any]) -> (Int, Int) { (kindRank(v), (v["size"] as? Int ?? 720) < 720 ? 1 : 0) }
         // Best (lowest-kind-rank) YouTube video whose language is in `codes`; nil if none match.
         func best(in codes: [String]) -> String? {
             let set = Set(codes.filter { !$0.isEmpty })
             guard !set.isEmpty else { return nil }
             return youtube.filter { set.contains(lang($0)) }
-                .min { kindRank($0) < kindRank($1) }
+                .min { rank($0) < rank($1) }
                 .flatMap { $0["key"] as? String }
         }
         // Preferred language(s) first (a genuine localized hit), then the title's original language, then English.
@@ -244,7 +247,7 @@ enum TMDBClient {
         if let orig = originalLanguage, let k = best(in: [orig]) { return TrailerPick(key: k, matchedPreferred: false) }
         if let k = best(in: ["en"]) { return TrailerPick(key: k, matchedPreferred: false) }
         // No language matched: fall back to the best video regardless of language (old behavior).
-        let k = youtube.min { kindRank($0) < kindRank($1) }.flatMap { $0["key"] as? String }
+        let k = youtube.min { rank($0) < rank($1) }.flatMap { $0["key"] as? String }
         return TrailerPick(key: k, matchedPreferred: false)
     }
 
@@ -1619,6 +1622,9 @@ enum TMDBClient {
         let official: Bool
         let language: String
         let published: String?
+        /// The tallest picture TMDB lists for it: 480, 720, 1080 and so on.
+        var size: Int?
+        var isBelowHD: Bool { (size ?? 720) < 720 }
         var id: String { key }
         var thumbnail: URL? { URL(string: "https://i.ytimg.com/vi/\(key)/hqdefault.jpg") }
     }
@@ -1629,7 +1635,7 @@ enum TMDBClient {
 
     /// A title's trailers, teasers, featurettes, clips and behind-the-scenes videos from /3/{tv|movie}/{id}/videos,
     /// in the viewer's trailer languages first, then English, then everything else; within that, by kind
-    /// (trailers lead), official before unofficial, newest first. Fail-soft: [] on any miss.
+    /// (trailers lead), official before unofficial, HD before smaller, newest first. Fail-soft: [] on any miss.
     static func titleVideos(metaID: String, type: String, limit: Int = 16) async -> [TitleVideo] {
         let media = type == "series" ? "tv" : "movie"
         let tmdbID: Int?
@@ -1658,7 +1664,7 @@ enum TMDBClient {
             return TitleVideo(key: key, name: (name?.isEmpty == false ? name! : kind), kind: kind,
                               official: v["official"] as? Bool ?? false,
                               language: ((v["iso_639_1"] as? String) ?? "").lowercased(),
-                              published: v["published_at"] as? String)
+                              published: v["published_at"] as? String, size: v["size"] as? Int)
         }
         func languageRank(_ video: TitleVideo) -> Int {
             if let index = preferredLanguages.firstIndex(of: video.language) { return index }
@@ -1670,6 +1676,7 @@ enum TMDBClient {
             let ka = videoKindRank[a.kind.lowercased()] ?? 9, kb = videoKindRank[b.kind.lowercased()] ?? 9
             if ka != kb { return ka < kb }
             if a.official != b.official { return a.official }
+            if a.isBelowHD != b.isBelowHD { return b.isBelowHD }
             return (a.published ?? "") > (b.published ?? "")
         }
         .prefix(limit).map { $0 }
