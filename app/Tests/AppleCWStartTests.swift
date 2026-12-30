@@ -36,6 +36,17 @@ enum AppleCWStartTests {
                      "MyShowS02E04MULTi1080pWEBx265-TEAM.mkv"] {
             precondition(!permits(path), path)
         }
+        // Every number inside a code counts, not only the first one, and so do the separators around it.
+        let k = "xZ2JhGkta4X92aY2elURIYQa"
+        for path in ["dl/\(k)-S02E03-\(k)-S02E04-\(k).mkv", "dl/\(k)-S02E04-\(k)-S02E03-\(k).mkv", "dl/\(k)?filename=\(k)-S02E03-\(k)-S02E04.mkv",
+                     "dl/\(k)-S2E4-\(k).mkv", "dl/\(k)-Episode-04-\(k).mkv", "dl/\(k)-ep4-\(k).mkv", "dl/\(k)-2x4-\(k).mkv", "dl/\(k)_S02E03-E04_\(k).mkv",
+                     "dl/\(k)-S02E03-04-\(k).mkv", "dl/\(k)S02E04.mkv", "dl/\(k)-S02E03E04-\(k).mkv"] {
+            precondition(!permits(path), path)
+        }
+        for path in ["dl/\(k)-S02E03-\(k).mkv", "dl/\(k)-S2E3-\(k).mkv", "dl/\(k)-Episode-03-\(k).mkv", "dl/\(k)-2x03-\(k).mkv",
+                     "dl/S02E03-\(k)_04-\(k).mkv", "dl/\(k)?filename=\(k)-S02E03-\(k).mkv"] {
+            precondition(permits(path), path)
+        }
         precondition(!permits("dl/q8Zt3-S02E04-kV7xL2mPw9Rb.mkv", movie: true))
     }
 
