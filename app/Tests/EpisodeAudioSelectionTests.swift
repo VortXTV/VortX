@@ -1658,7 +1658,8 @@ extension EpisodeAudioSelectionTests {
                     directOnly: prepared, cold: prepared ? nil : ticket, watching: playing,
                     checkingAudioFor: meta.name).flatMap(\.streams)
             }
-            for title in ["Behind.the.Scenes", "Deleted.Scenes", "Featurette", "Recap", "The.Promo", "Preview", "Teaser", "The.Trailer"] {
+            for title in ["Behind.the.Scenes", "Bonus.Behind.the.Scenes", "Deleted.Scenes", "Featurette",
+                          "Recap", "The.Promo", "Preview", "Teaser", "The.Trailer"] {
                 let clip = titled(title, size: 300_000_000)
                 let ticket = live(clip, watching: playing, siblings: [sibling])
                 check(selected(ticket, prepared: true).isEmpty && selected(ticket, prepared: false) == [sibling],
@@ -1674,6 +1675,12 @@ extension EpisodeAudioSelectionTests {
                 check(!StreamRanking.isExtra(full, largest: 3_000_000_000, watched: 3_000_000_000) &&
                       selected(complete, prepared: true) == [full] && selected(complete, prepared: false) == [full],
                       "a real full-size episode titled \(title) keeps its team")
+            }
+            for label in [".Behind.the.Scenes", ".Bonus.Behind.the.Scenes", ".Deleted.Scenes", ".Featurette"] {
+                let clip = row(2, label: label, release: format, size: 300_000_000)
+                let ticket = live(clip, watching: playing, siblings: [sibling])
+                check(selected(ticket, prepared: true).isEmpty && selected(ticket, prepared: false) == [sibling],
+                      "post-quality supplement \(label) still yields to the complete episode")
             }
             let show = "Behind.the.Scenes"
             let short = row(2, series: show, size: 300_000_000)

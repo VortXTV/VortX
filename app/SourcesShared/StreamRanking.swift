@@ -1162,6 +1162,7 @@ enum StreamRanking {
     }
 
     private static let extraLabel = #"behind[ ._-]+the[ ._-]+scenes|deleted[ ._-]+scenes?|featurettes?|recap|teaser|promo|preview|trailers?"#
+    private static let extraTitle = #"(?:bonus[ ._-]+)?(?:the[ ._-]+)?(?:\#(extraLabel))(?![a-z0-9])"#
 
     // A short episode alone is valid. Reject a supplement before team selection
     // only when its own numbered title and the watched file's size agree.
@@ -1170,7 +1171,13 @@ enum StreamRanking {
         let name = episodeBasename(stream)
         let file = name.isEmpty ? perFileURLLabel(stream)?.lowercased() ?? "" : name
         let tags = perFileTags(file)
-        return tags != file && matches(tags, #"^[ ._-]+(?:the[ ._-]+)?(?:\#(extraLabel))(?![a-z0-9])"#)
+        guard tags != file, boundedMatch(tags, extraLabel) else { return false }
+        if matches(tags, #"^[ ._-]+\#(extraTitle)"#) { return true }
+        // A provider can put the label after the height. Ignore captions
+        // and preserve a hyphenated team credit such as HEVC-Preview.
+        guard let start = technicalTagsStart(tags) else { return false }
+        let technical = withoutSubtitleLabels(String(tags[start...]), pattern: episodeSubtitleLabelPattern)
+        return matches(technical, #"[ ._]+\#(extraTitle)"#)
     }
 
     static func isExtra(_ stream: CoreStream, largest: Int64, watched: Int64) -> Bool {
