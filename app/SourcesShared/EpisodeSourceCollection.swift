@@ -156,6 +156,7 @@ struct EpisodeSourceProvider: Equatable, Sendable {
         let excluded: Set<URL>
         let audio: String
         var ranked: [CoreStream] = []
+        var rejected: [CoreStream] = []
     }
     var directNext: DirectNext?
     func watchedReply(seriesID: String) -> CoreStreamSourceGroup? {

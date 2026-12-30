@@ -1396,11 +1396,18 @@ enum StreamRanking {
         return true
     }
 
+    static func namesFrenchDub(_ tags: String) -> Bool {
+        boundedMatch(tags, "vff|vfq|vfi|truefrench")
+    }
+
     /// A per-file group gives no cross-episode audio assurance. Check the original
     /// fields too, including complete Audio lines before the first quality tag.
-    static func permitsPerFileAudio(_ stream: CoreStream, language: String, advertised: Bool) -> Bool {
-        guard let code = TrackLanguage(language)?.base, langTokens[code] != nil else { return false }
-        if !advertised && (code != "en" || SourcePreferences.reading.preferredAudioOnly) { return false }
+    static func permitsPerFileAudio(_ stream: CoreStream, language: String, advertised: Bool,
+                                    confirmingSelection: Bool = false) -> Bool {
+        guard let code = TrackLanguage(language)?.base, confirmingSelection || langTokens[code] != nil else { return false }
+        if !advertised && (SourcePreferences.reading.preferredAudioOnly || (!confirmingSelection && code != "en")) {
+            return false
+        }
         for case let field? in [stream.name, stream.description, stream.behaviorHints?.filename,
                                stream.playableURL?.lastPathComponent] {
             for line in field.lowercased().split(whereSeparator: \.isNewline) {
@@ -1412,9 +1419,15 @@ enum StreamRanking {
                 // Each independent claim must support the observed language. An
                 // English/French member does not override a French-only URL.
                 if advertisesTaggedAudio(in: tags, language: code) { continue }
-                if !advertised && (isMultiLanguage(tags) || flagCount(tags) != 0 ||
-                    boundedMatch(tags, #"audio|dub(?:bed)?|sub(?:title)?s?"#)) { return false }
+                if !advertised {
+                    // A known service may omit its track list or say MULTi. Actual
+                    // selection must still be observed. Never infer audio from subtitles.
+                    let pendingMix = confirmingSelection && boundedMatch(tags, #"multi(?:lang|[ ._-]?audio)?|dual(?:[ ._-]?audio)?"#)
+                    if boundedMatch(tags, #"sub(?:title)?s?"#) || flagCount(tags) != 0
+                        || (!pendingMix && (isMultiLanguage(tags) || boundedMatch(tags, #"audio|dub(?:bed)?"#))) { return false }
+                }
                 let text = withoutSubtitleLabels(tags)
+                if confirmingSelection && code != "fr" && namesFrenchDub(perFileTags(String(line))) { return false }
                 // The other common picker languages have no positive ranker aliases.
                 if boundedMatch(text, #"tr|tur|turkish|türkçe|nl|nld|dut|dutch|nederlands|pl|pol|polish|polski|sv|swe|swedish|svenska"#) { return false }
                 if langTokens.keys.contains(where: {
