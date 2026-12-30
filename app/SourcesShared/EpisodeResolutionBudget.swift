@@ -33,7 +33,7 @@ struct EpisodeResolutionBudget: Equatable, Sendable {
         !exited && deadlineScheduled && owner != nil && owner == currentOwner && !admitted
     }
 
-    /// Re-list once when automatic Next has no eligible rows. The same owner, ranking closure
+    /// Re-list once for automatic Next or an exact viewer selection. The same owner, ranking closure
     /// and monotonic budget cover both attempts. No file is opened by this step.
     @MainActor
     func collectRanked<Groups, Candidate>(
@@ -42,6 +42,7 @@ struct EpisodeResolutionBudget: Equatable, Sendable {
         isCurrent: () -> Bool,
         now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
         verifiedAudioRetry: Bool = false,
+        verifiedSelection: Bool = false,
         ifExhausted: () -> (groups: Groups, candidates: [Candidate])? = { nil },
         collect: (TimeInterval, Bool) async -> (groups: Groups, candidates: [Candidate])?
     ) async -> (groups: Groups, candidates: [Candidate])? {
@@ -54,7 +55,7 @@ struct EpisodeResolutionBudget: Equatable, Sendable {
         if origin == .languageRecovery, verifiedAudioRetry, now() < candidateDeadline {
             return ifExhausted() ?? first
         }
-        guard origin == .automatic else { return first }
+        guard origin == .automatic || (verifiedSelection && (origin == .manual || origin == .retry)) else { return first }
         // The alternate only reads the final listing. Never use the initial reply when
         // a refresh was requested but could not complete inside this attempt's budget.
         guard refindEnabled() else { return now() < candidateDeadline ? ifExhausted() ?? first : first }

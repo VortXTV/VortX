@@ -3345,6 +3345,7 @@ struct PlayerScreen: View {
     /// Retain a resolver's target until its player command is accepted. On failure Retry must resolve
     /// that exact episode, not reload the outgoing episode's URL or offer its stale source list.
     @State private var failedEpisodeResolutionID: String?
+    @State private var episodeViewerRetry: EpisodeSourceReceipt.ViewerRetry?
     @Environment(\.chooseEpisodeSources) private var chooseEpisodeSources
     @Environment(\.choosePlayerTitle) private var choosePlayerTitle
     @Environment(\.offerPostPlay) private var offerPostPlay
@@ -12860,6 +12861,10 @@ struct PlayerScreen: View {
         if let previous, previous.directNext != nil {
             let retry = previous.audioRetry(after: currentStream, url: pendingAdvance?.url, choice: choice)
             ownsRelease = sourceReceipt.resumeDirectNext(retry, choice: choice)
+        } else if let episodeViewerRetry, origin == .retry || (origin == .languageRecovery && !autoAdvance) {
+            ownsRelease = sourceReceipt.restartSelection(episodeViewerRetry, from: curMeta,
+                rows: episodeSnapshot.navigation, choice: choice, exhausted: exhaustedURLs,
+                releaseDate: automaticReleaseDate(videoId))
         } else {
             ownsRelease = ownsWatchedRelease
         }
@@ -12912,7 +12917,12 @@ struct PlayerScreen: View {
             sourceReceipt.expectDirectNext(from: current, route: automaticEpisodeRoute,
                 rows: episodeSnapshot.navigation, current: currentStream, url: curURL, exhausted: exhaustedURLs,
                 audio: selected?.lang ?? observedAudioLanguage)
+        } else if sourceReceipt.directNext == nil, let current = curMeta,
+                  resolutionBudget.origin == .manual || resolutionBudget.origin == .retry {
+            sourceReceipt.expectSelectedEpisode(from: current, rows: episodeSnapshot.navigation, current: currentStream,
+                url: curURL, exhausted: exhaustedURLs, choice: choice, releaseDate: automaticReleaseDate(videoId))
         }
+        episodeViewerRetry = sourceReceipt.viewerRetry(from: curMeta, choice: choice)
         armEpisodeResolutionDeadline(owner: resolutionOwner, budget: resolutionBudget)
         episodeResolutionSourceIsCurrent = { sourceOwner.isCurrent && SeriesSourceSticky.admits(choice) }
         DiagnosticsLog.log("binge", "episode resolve begin target=\(VXProbeRedaction.identityToken(videoId)) origin=\(resolutionBudget.origin.rawValue) budget=\(Int(Self.episodeResolutionDeadlineSeconds))s prepared=\(retainedPreparedEpisode != nil)")
@@ -13024,6 +13034,14 @@ struct PlayerScreen: View {
                 episodeResolveGeneration = nil
                 srcProbe("goToEpisode(\(videoId)) resolve returned nil (autoAdvance=\(autoAdvance ? "Y" : "N"))")
                 if restoreSupersededAdvance() { return }
+                if !rejectedStreams.isEmpty {
+                    switchingEpisode = false
+                    reconnecting = false; buffering = false
+                    failedEpisodeResolutionID = videoId
+                    loadErrorMsg = "No source with your selected audio language could be played. Choose another source or audio language."
+                    presentTerminalLoadFailure()
+                    return
+                }
                 if pendingAdvance?.terminal == true {
                     switchingEpisode = false
                     reconnecting = false; buffering = false
@@ -13216,6 +13234,7 @@ struct PlayerScreen: View {
                 pendingToken: pending.loadToken
               ) else { return false }
         let acceptedSubtitleTimingScope = pending.subtitleTimingScope
+        episodeViewerRetry = nil
         pendingAdvance = nil
         supersededAdvance = nil
         committedAdvanceResume = pending.requestedResume

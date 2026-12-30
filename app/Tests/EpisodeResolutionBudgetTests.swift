@@ -56,12 +56,12 @@ import Foundation
         // changes the budget, and a successful strict result suppresses recovery entirely.
         var recoveredListings: [Int] = []
         func recovery(_ budget: EpisodeResolutionBudget, enabled: Bool = true, now: TimeInterval = 120,
-                      strict: Int? = nil, retire: Bool = false, audioRetry: Bool = false) async -> Pick? {
+                      strict: Int? = nil, retire: Bool = false, audioRetry: Bool = false, selected: Bool = false) async -> Pick? {
             var listing = 0
             active = true
             recoveredListings = []
             return await budget.collectRanked(firstDeadline: 125, refindEnabled: { enabled },
-                isCurrent: { active }, now: { now }, verifiedAudioRetry: audioRetry, ifExhausted: {
+                isCurrent: { active }, now: { now }, verifiedAudioRetry: audioRetry, verifiedSelection: selected, ifExhausted: {
                     recoveredListings.append(listing)
                     return (listing, ["direct"])
                 }) { _, refind in
@@ -93,6 +93,12 @@ import Foundation
             let other = await recovery(.init(episodeID: "episode2", origin: origin, now: 100), audioRetry: true)
             precondition(other?.candidates.isEmpty == true && recoveredListings.isEmpty)
         }
+        let requested = await recovery(manual, strict: 2, selected: true)
+        precondition(requested?.groups == 2 && requested?.candidates == ["strict"] && recoveredListings.isEmpty)
+        let direct = await recovery(manual, strict: 1, selected: true)
+        precondition(direct?.groups == 1 && direct?.candidates == ["strict"] && recoveredListings.isEmpty)
+        let dropped = await recovery(manual, retire: true, selected: true)
+        precondition(dropped == nil && recoveredListings.isEmpty)
         let expiredRetry = await recovery(audio, now: audio.candidateDeadline, audioRetry: true)
         precondition(expiredRetry?.candidates.isEmpty == true && recoveredListings.isEmpty)
         let retired = await recovery(auto, retire: true)
@@ -171,6 +177,8 @@ import Foundation
                          .first!.contains("pending resolution retained"),
                      "Apple TV holds the pending identity before scheduling resolution")
         for surface in [ios, tv] {
+            precondition(surface.contains(".expectSelectedEpisode(from:") && surface.contains(".admitsFreshResolution("),
+                         "the episode browser can open an exact one-use link without broadening automatic Next")
             precondition(surface.contains(".expectDirectNext(from:") && surface.contains(".admitsDirectNext(")
                          && surface.contains("audio: selected?.lang ?? observedAudioLanguage")
                          && surface.contains("exhausted: exhaustedURLs"),

@@ -205,6 +205,46 @@ import Foundation
         let sibling = opaque("?token=2")
         let origin = PlaybackMeta(libraryId: meta.libraryId, videoId: "first", type: "series", name: meta.name,
                                   poster: nil, season: 1, episode: 1)
+        // A viewer selection is scoped to the chosen row, including Previous and
+        // jumps across seasons. It cannot authorize a different autoplay target.
+        let navigation: [AppleManualEpisodeNavigationCandidate] = [
+            .init(id: "first", season: 1, episode: 1), .init(id: "next", season: 1, episode: 2),
+            .init(id: "third", season: 1, episode: 3), .init(id: "fourth", season: 1, episode: 4),
+            .init(id: "s2", season: 2, episode: 1)
+        ]
+        func manual(_ id: String, rows: [AppleManualEpisodeNavigationCandidate] = navigation,
+                    from: PlaybackMeta = origin, mounted: CoreStream = current, release: Date? = nil,
+                    active: EpisodeSourceOwner = owner) -> EpisodeSourceReceipt {
+            let r = EpisodeSourceReceipt(videoID: id, owner: active)
+            r.expectSelectedEpisode(from: from, rows: rows, current: mounted, url: mounted.playableURL,
+                                    exhausted: [], choice: choice, releaseDate: release)
+            return r
+        }
+        let picked = manual(video.id)
+        let alreadyPlaying = row("2160p.WEB-DL", release: "watched", episode: 2)
+        check(picked.directNext?.selectedByViewer == true &&
+              picked.directNext?.current == current && picked.directNext?.episode == 2,
+              "selecting the immediate successor keeps the watched file")
+        check(manual("first", from: meta, mounted: alreadyPlaying).directNext?.episode == 1,
+              "Previous can authorize the earlier file")
+        check(manual("fourth").directNext?.episode == 4 && manual("s2").directNext?.season == 2,
+              "a viewer can skip episodes and select another season")
+        let automatic = EpisodeSourceReceipt(videoID: "fourth", owner: owner)
+        automatic.expectDirectNext(from: origin, route: .init(after: 0, rows: navigation), rows: navigation,
+                                   current: current, url: current.playableURL, exhausted: [], audio: "en")
+        check(automatic.directNext == nil, "manual selection never broadens automatic Next")
+        check(manual("missing").directNext == nil && manual("first").directNext == nil &&
+              manual("next", rows: navigation + [navigation[1]]).directNext == nil &&
+              manual("next", rows: navigation + [.init(id: "another", season: 1, episode: 2)]).directNext == nil &&
+              manual("next", release: Date.distantFuture).directNext == nil,
+              "a missing, ambiguous, current or unreleased target cannot grant a fresh link")
+        check(manual("next", mounted: row("2160p.WEB-DL", release: "other", episode: 1)).directNext == nil &&
+              manual("next", active: .init(installed: [(base + "/other", addon)])).directNext == nil,
+              "changing the mounted release or installation loses authority")
+        let group = CoreStreamSourceGroup(id: base, addon: addon, streams: [fresh])
+        picked.acceptWatched(group, seriesID: meta.libraryId, provider: .init(source: .init(base: base, name: addon),
+            videoID: video.id, streamID: video.id, metadataID: nil, matchesWatchedInstallation: true), deadline: .infinity)
+        check(admits(picked, fresh) && !admits(picked, fresh), "a viewer-issued resolver link opens exactly once")
         check(!live.confirmsIssuedResolution(sibling, url: sibling.playableURL!, meta: meta)
               && !live.confirmsIssuedResolution(fresh, url: sibling.playableURL!, meta: meta)
               && !live.confirmsIssuedResolution(fresh, url: fresh.playableURL!, meta: origin),
@@ -332,7 +372,7 @@ import Foundation
         check(recover(receipt([candidate, noTeam])) == [noTeam], "a proven release can lack a team name")
         check(recover(receipt([candidate, same]), excluding: same).isEmpty,
               "a refused same-release file cannot authorize a different release")
-        for refused in ["2160p.WEB-DL.French", "2160p.WEB-DL.VFF", "1080p.WEB-DL", "2160p.WEBRip"] {
+        for refused in ["2160p.WEB-DL.French", "2160p.WEB-DL.VFF", "1080p.WEB-DL", "1080p.WEBRip"] {
             check(recover(receipt([candidate, row(refused, release: "watched")])).isEmpty,
                   "a same-release refusal must leave other editions unavailable")
         }
@@ -410,6 +450,31 @@ import Foundation
         check(recover(request, excluding: candidate).isEmpty &&
               !request.admitsDirectNext(candidate, url: candidate.playableURL!, base: base, meta: meta, choice: choice),
               "a new failed pass clears stale ranking authority")
+        let interrupted = receipt([candidate, second])
+        _ = recover(interrupted)
+        if let retryOrigin = interrupted.viewerRetry(from: origin, choice: choice) {
+            let restart = EpisodeSourceReceipt(videoID: video.id, owner: owner)
+            check(restart.restartSelection(retryOrigin, from: origin, rows: navigation, choice: japanese, exhausted: []),
+                  "the changed audio choice uses the originally watched file")
+            check(restart.directNext?.audio == "ja" && restart.directNext?.current == current &&
+                  restart.directNext?.ranked.isEmpty == true && restart.directNext?.issuedFreshResolution == nil,
+                  "an explicit restart carries neither the rejected fallback nor a stale permission")
+            let same = EpisodeSourceReceipt(videoID: video.id, owner: owner)
+            check(same.restartSelection(retryOrigin, from: origin, rows: navigation, choice: choice, exhausted: []),
+                  "Retry revalidates the same release even if another release failed to open")
+            let bad = EpisodeSourceReceipt(videoID: video.id, owner: owner)
+            let renumbered = [navigation[0], .init(id: "next", season: 1, episode: 4)]
+            var changedInstallation = choice
+            changedInstallation.installation = "retired"
+            check(!bad.restartSelection(retryOrigin, from: origin, rows: renumbered, choice: choice, exhausted: []) &&
+                  !bad.restartSelection(retryOrigin, from: meta, rows: navigation, choice: choice, exhausted: []) &&
+                  !bad.restartSelection(retryOrigin, from: origin, rows: navigation, choice: changedInstallation, exhausted: []) &&
+                  !bad.restartSelection(retryOrigin, from: origin, rows: navigation, choice: choice,
+                                        exhausted: [], releaseDate: .distantFuture),
+                  "Retry refuses an ambiguous, stale, retired, renumbered or future selection")
+        } else {
+            check(false, "the original mounted row must survive until the viewer's decision")
+        }
         let first = receipt([original, mirror])
         _ = recover(first)
         check(first.audioRetry(after: candidate, url: candidate.playableURL, choice: choice) == nil,
@@ -596,7 +661,7 @@ extension EpisodeContinuationTests {
             ("another episode", row("2160p.WEB-DL", episode: 3)),
             ("unknown member", row(filename: false, link: opaque)),
             ("contradictory member", row("2160p.WEB-DL", link: "https://next.example.org/media/Example.S01E03.mkv")),
-            ("lower class", row("720p.WEB-DL")), ("lower grade", row("2160p.WEBRip")),
+            ("lower class", row("720p.WEB-DL")), ("lower resolution WEBRip", row("1080p.WEBRip")),
             ("unverified destination", row("2160p.WEB-DL", host: "127.0.0.1")),
             ("expired address", row("2160p.WEB-DL", link: untagged.url! + "?exp=1")),
             ("unproven lifetime", row("2160p.WEB-DL", link: untagged.url! + "?sig=test")),
