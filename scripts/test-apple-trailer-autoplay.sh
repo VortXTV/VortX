@@ -17,7 +17,10 @@ def member(source, marker):
 text = 'import Foundation\nenum TMDBClient {\n'
 text += member(tmdb, 'struct TitleVideo:') + '\n'
 text += tmdb[tmdb.index('private static let videoKindRank:'):tmdb.index('    ]\n', tmdb.index('private static let videoKindRank:')) + 6]
-text += member(tmdb, 'static func rankTitleVideos(') + '\n}\nenum TrailerRequest {\n'
+text += member(tmdb, 'static func rankTitleVideos(') + '\n'
+pick = 'struct TrailerPick { let key: String?; let matchedPreferred: Bool }'
+assert pick in tmdb
+text += pick + '\n' + member(tmdb, 'static func pickTrailerKey(') + '\n}\nenum TrailerRequest {\n'
 text += member(trailer, 'static func videoID(') + '\n}\n'
 Path(sys.argv[1]).write_text(text)
 SWIFT_INPUTS
