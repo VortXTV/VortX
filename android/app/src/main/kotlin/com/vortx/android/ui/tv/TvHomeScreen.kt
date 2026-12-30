@@ -422,7 +422,7 @@ private fun TvHomeContent(
         // Hook site: the living-backdrop cinematic hero (backdrop crossfade + Ken Burns + ambient trailer +
         // metadata overlay) lives in TvAmbientHero.kt. It follows the enriched focus-driven hero item.
         TvAmbientHero(enrichedHeroItem, modifier = Modifier.fillMaxWidth().height(heroHeight),
-            previewFocus = previewFocus,
+            previewFocus = previewFocus, fadesPage = true,
             trailerVisible = !releaseHero && browseCatalogId == null && heroFocus == focusState.focused &&
                 !columnState.isScrollInProgress && !wallState.isScrollInProgress &&
                 rowStates[heroFocus?.rowId]?.isScrollInProgress != true)

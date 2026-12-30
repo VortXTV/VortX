@@ -485,7 +485,7 @@ private fun PhoneHeroHeader(
     }
     val index = selectedIndex.toInt().coerceIn(0, candidates.lastIndex)
     val selected = candidates[index]
-    val chrome = remember(selected.type, selected.id) { HeroTrailerChrome() }
+    val chrome = remember(selected.type, selected.id) { HeroTrailerChrome(fadesPage = true) }
     var trailerMenu by remember(selected) { mutableStateOf(false) }
     val covered = trailerMenu || !trailerVisible || !LocalWindowInfo.current.isWindowFocused
     val animate = com.vortx.android.ui.prefs.currentVisualEffects().ambientMotion
