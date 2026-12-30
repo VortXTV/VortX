@@ -294,8 +294,41 @@ enum AppleCWSelectionTests {
         check(carryOn([another], .init(release: nil, language: nil)) == another, "an unnamed release still continues")
         let lower = link("sig=low&exp=4102444800", name: "English 720p", file: "Example.S01E02.720p.mkv")
         let dub = link("sig=fr&exp=4102444800", name: "French 1080p", file: "Example.S01E02.1080p.French.mkv")
-        check(carryOn([lower]) == nil && carryOn([successor], floor: 2160) == nil && carryOn([dub]) == nil,
-              "never a lower resolution or another known language")
+        check(carryOn([lower]) == nil && carryOn([successor], floor: 2160) == nil, "never a lower resolution")
+        // The watched release in another language plays when nothing else is left, and only then.
+        check(carryOn([dub]) == dub, "the watched release plays in another language rather than not at all")
+        check(carryOn([dub, quiet]) == quiet && carryOn([dub, successor]) == successor,
+              "a file in the heard language or without a label comes before another language")
+        check(carryOn([dub, another]) == another, "another release in the heard language comes before another language")
+        check(carryOn([dub], floor: 2160) == nil, "another language never lowers the resolution")
+        exactLanguage.noFiltersActive = false   // as the app reports it while this setting is on
+        TrackPreferences.$audioLanguagesOverride.withValue(["en"]) {
+            SourcePreferences.$stub.withValue(exactLanguage) {
+                check(carryOn([dub]) == nil && carryOn([quiet]) == quiet,
+                      "the language-only setting still refuses another language, and only that")
+            }
+        }
+        // An add-on that has one release name for every team and puts the language in it.
+        func fixed(_ tag: String, team: String = "TeamOne", words: String = "", episode: Int = 2, height: Int = 2160) -> CoreStream {
+            stream(["url": "https://cdn.invalid/\(team)\(tag)\(episode)\(height).mkv", "name": "\(height)p",
+                    "behaviorHints": ["filename": "Example.S01E0\(episode).\(height)p.WEB-DL.\(words)HEVC-\(team).mkv",
+                                      "bingeGroup": "addon|\(height)p|WEB-DL\(tag)"]])
+        }
+        let heard = StreamRanking.episodeFile(fixed("|English", words: "English.", episode: 1))
+        check(heard.teamKey != nil && heard.grade != nil, "the watched file names its team and source")
+        let perLanguage = CWInstalledSource.Continuity(release: "addon|2160p|WEB-DL|English", language: "en",
+                                                       team: heard.teamKey, grade: heard.grade?.rawValue)
+        let french = fixed("|French", words: "French.")
+        check(carryOn([french], floor: 2160, perLanguage) == french, "the watched team plays in another language")
+        check(carryOn([french, fixed("", team: "TeamTwo")], floor: 2160, perLanguage) == fixed("", team: "TeamTwo"),
+              "another team without a language label comes before another language")
+        for (reason, row) in [("another team", fixed("|French", team: "TeamTwo", words: "French.")),
+                              ("another episode", fixed("|French", words: "French.", episode: 3)),
+                              ("a lower resolution", fixed("|French", words: "French.", height: 1080))] {
+            check(carryOn([row], floor: 2160, perLanguage) == nil, "another language never brings " + reason)
+        }
+        check(carryOn([fixed("|English", team: "TeamTwo", words: "French.")], floor: 2160, perLanguage) == nil,
+              "the shared release name alone does not make another team the watched one")
         // A complete record must not refuse what an incomplete one plays. The add-on answers the exact episode with
         // 85 other releases and six files of the watched one that name no language.
         let crowd = (0..<85).map { member(2, language: "English.", path: "crowd\($0)", release: "elsewhere\($0)") }
@@ -378,7 +411,7 @@ enum AppleCWSelectionTests {
         for (reason, row) in [
             ("another episode", offer("https://cdn.invalid/a.mkv", file: "Example.S01E03.2160p.WEB-DL.mkv")),
             ("a lower resolution", offer("https://cdn.invalid/a.mkv", name: "1080p", file: "Example.S01E02.1080p.WEB-DL.mkv")),
-            ("another language", offer("https://cdn.invalid/a.mkv", file: "Example.S01E02.2160p.WEB-DL.French.mkv")),
+            ("another release in another language", offer("https://cdn.invalid/a.mkv", file: "Example.S01E02.2160p.WEB-DL.French.mkv", release: "elsewhere")),
             ("a sample", offer("https://cdn.invalid/sample.mkv", file: "Example.S01E02.2160p.sample.mkv")),
             ("a file the service has yet to download", offer("https://cdn.invalid/a.mkv", name: "[RD download] 4K")),
             ("a season folder with another episode file", offer("https://cdn.invalid/S01/E03.mkv")),

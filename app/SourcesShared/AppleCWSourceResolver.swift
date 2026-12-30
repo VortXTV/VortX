@@ -373,13 +373,25 @@ struct CWInstalledSource: Sendable {
     struct Continuity: Sendable {
         let release: String?
         let language: String?
+        /// Team and source of the watched file, for an add-on whose release name also says the language.
+        var team: String? = nil
+        var grade: String? = nil
 
-        /// Never another known language, a peer transfer the viewer did not choose, or a link that only asks
-        /// the service to download the file.
-        func admits(_ row: CoreStream, cached: Set<String>) -> Bool {
-            guard !StreamRanking.continuityLanguageMismatch(row, desired: language) else { return false }
+        /// Never a peer transfer the viewer did not choose, or a link that only asks the service to download
+        /// the file. Another known language only when the caller has nothing better left.
+        func admits(_ row: CoreStream, cached: Set<String>, inAnyLanguage: Bool = false) -> Bool {
+            guard inAnyLanguage || !StreamRanking.continuityLanguageMismatch(row, desired: language) else { return false }
             if row.isTorrent { return row.infoHash.map { cached.contains($0.lowercased()) } == true }
             return row.isUsenet || !StreamRanking.deniesInstant(row, StreamRanking.signature(row))
+        }
+
+        /// The release that was watched, also when its name now says another language. One release name can
+        /// stand for several teams, so two known teams decide.
+        func isWatchedRelease(_ row: CoreStream) -> Bool {
+            let sameName = release != nil && row.behaviorHints?.bingeGroup == release
+            let file = StreamRanking.episodeFile(row)
+            guard let team, let other = file.teamKey else { return sameName }
+            return team == other && (sameName || (grade != nil && file.grade?.rawValue == grade))
         }
     }
 
@@ -473,17 +485,23 @@ struct CWInstalledSource: Sendable {
             // release, and neither does a series name that the last file spelled the same way.
             let offered = group.streams.filter { continuing.admits($0, cached: cached) }
             let same = offered.filter { continuing.release != nil && $0.behaviorHints?.bingeGroup == continuing.release }
-            for rows in [same.filter { eligible($0, remembered: true) },
-                         same.filter {
-                             eligible($0, remembered: true, named: false)
-                                 && Self.spellsSeries($0, as: saved, installation: installation)
-                         },
-                         offered.filter { eligible($0, remembered: false) }] {
-                if let best = StreamRanking.best([.init(id: group.id, addon: group.addon, streams: rows)],
-                                                 continuity: saved?.qualityText, binge: continuing.release,
-                                                 pin: pin, debridCachedHashes: cached) { return best }
+            func best(_ rows: [CoreStream]) -> CoreStream? {
+                StreamRanking.best([.init(id: group.id, addon: group.addon, streams: rows)],
+                                   continuity: saved?.qualityText, binge: continuing.release,
+                                   pin: pin, debridCachedHashes: cached)
             }
-            return nil
+            func bestOfWatched(_ rows: [CoreStream]) -> CoreStream? {
+                best(rows.filter { eligible($0, remembered: true) }) ?? best(rows.filter {
+                    eligible($0, remembered: true, named: false)
+                        && Self.spellsSeries($0, as: saved, installation: installation)
+                })
+            }
+            // The last choice is the watched release in another language. That is better than no next episode.
+            return bestOfWatched(same) ?? best(offered.filter { eligible($0, remembered: false) })
+                ?? bestOfWatched(group.streams.filter {
+                    !continuing.admits($0, cached: cached)
+                        && continuing.admits($0, cached: cached, inAnyLanguage: true) && continuing.isWatchedRelease($0)
+                })
         }
         // A missing or ambiguous fingerprint cannot authorise a different cut of the same episode.
         guard target.episode != nil, let watched, watched.installation == installation,
@@ -620,7 +638,8 @@ enum AppleCWSourceResolver {
         let group = CoreStreamSourceGroup(id: raw.id, addon: raw.addon, streams: rows)
         let cache = DebridCacheAwareness()
         let continuing = target.seconds == nil && target.episode != nil
-            ? CWInstalledSource.Continuity(release: choice.bingeGroup, language: choice.audioLanguage) : nil
+            ? CWInstalledSource.Continuity(release: choice.bingeGroup, language: choice.audioLanguage,
+                                           team: choice.releaseTeamKey, grade: choice.sourceGrade) : nil
         func choose(_ continuing: CWInstalledSource.Continuity?) -> CoreStream? {
             lookup.select(in: group, card: card, target: target, saved: saved, watched: proof, prepared: prepared,
                           pin: pin, cached: cache.cachedHashes, title: match,
