@@ -24,6 +24,8 @@ private actor Origin {
     func stall(_ count: Int) { stallCount = count; released = false }
     func release() { released = true }
     var useDate = false
+    private var mediaType: String?
+    func advertise(_ type: String) { mediaType = type }
     var dateAge = 0
     var playlist = false
     var redirected: URL?
@@ -101,7 +103,7 @@ private actor Origin {
         let first = range[0], last = min(range[1], content.count - 1)
         var bytes = content.subdata(in: first..<(last + 1))
         var fields = [
-            "content-type": "video/x-matroska", "content-length": String(bytes.count),
+            "content-type": mediaType ?? "video/x-matroska", "content-length": String(bytes.count),
             "content-range": "bytes \(first)-\(last)/\(content.count)", "etag": tag,
         ]
         if redirected != nil { fields["content-type"] = "video/mp4; codecs=\"avc1, mp4a\"" }
@@ -980,12 +982,34 @@ private enum NextVideoBufferTests {
                                               (.nan, 1000, false), (400, 0, false), (800, .infinity, false)] {
             check(NextVideoBuffer.inWindow(position: position, duration: duration) == expect, "at \(position)/\(duration)")
         }
+        check(NextVideoBuffer.failureReason(PinnedHTTPClient.Failure.timedOut) == "timeout",
+              "timeout and file mismatches must be distinguishable")
+        check(NextVideoBuffer.failureReason(URLError(.unknown, userInfo: [NSURLErrorKey: source])) == "transport",
+              "diagnostics never repeat an arbitrary error or signed URL")
+        let mkv = Origin()
+        await mkv.advertise("application/x-matroska")
+        let mkvBytes = try? await load(mkv).byteCount
+        check(mkvBytes == headBytes + tailBytes, "a validated Matroska application response can warm")
         for fault in Origin.Fault.allCases {
             let origin = Origin(fault)
             do {
                 _ = try await load(origin)
                 check(false, "accepted \(fault)")
-            } catch { check(true, "rejected \(fault)") }
+            } catch {
+                let reason = NextVideoBuffer.failureReason(error)
+                switch fault {
+                case .missingRange, .differentRange, .compressed, .conflictingLength:
+                    check(reason == "range", "identify refused ranges")
+                case .noValidator, .weakValidator: check(reason == "validator", "identify unverifiable objects")
+                case .badStatus: check(reason == "status", "identify a server that ignored Range")
+                case .changed: check(reason == "changed", "identify a file change without logging a tag")
+                case .badMedia: check(reason == "container", "identify unsupported bytes")
+                case .html, .ambiguousType, .foldedType, .emptySubtype:
+                    check(reason == "mediaType", "identify unusable MIME responses")
+                case .tooLong, .truncated: check(reason == "body", "identify a byte count mismatch")
+                default: check(["invalid", "destination"].contains(reason), "hide redirect addresses")
+                }
+            }
             if [.insecure, .credentials, .loopback, .loop, .foldedLocation].contains(fault) {
                 check(await origin.calls.count == 1, "contacted a rejected redirect")
             }

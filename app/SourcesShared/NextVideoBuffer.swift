@@ -190,6 +190,25 @@ final class NextVideoBuffer: Sendable {
     private typealias Sink = @Sendable (Data) async throws -> Void
     fileprivate struct ConflictingLocation: Error {}
     private enum Refusal: Error { case invalid, expired, redirect(String) }
+    private enum DeliveryFailure: String, Error {
+        case status, mediaType, range, size, validator, changed, body, container, destination
+    }
+
+    // Never log an error description, location, validator, provider or file name.
+    static func failureReason(_ error: Error) -> String {
+        switch error {
+        case let reason as DeliveryFailure: return reason.rawValue
+        case Refusal.expired: return "retired"
+        case Refusal.redirect: return "redirect"
+        case Refusal.invalid: return "invalid"
+        case PinnedHTTPClient.Failure.timedOut: return "timeout"
+        case PinnedHTTPClient.Failure.connectionFailed: return "connection"
+        case PinnedHTTPClient.Failure.malformedResponse: return "response"
+        case PinnedHTTPClient.Failure.responseTooLarge: return "limit"
+        case is NextVideoReadPolicy.Deferred: return "until-play"
+        default: return "transport"
+        }
+    }
     private static let maximumURLBytes = PinnedHTTPClient.Limits().maximumHeaderBytes
 
     // Share the four upstream slots across mounts and preparation. A new seek may
@@ -285,25 +304,28 @@ final class NextVideoBuffer: Sendable {
 
         init(_ head: Head, requested: Range<Int>, expectedSize: Int64?) throws {
             let headers = head.headers
-            guard let media = headers["content-type"], Self.singleMediaType(media) else { throw Refusal.invalid }
+            guard head.statusCode == 206 else { throw DeliveryFailure.status }
+            guard let media = headers["content-type"], Self.singleMediaType(media) else { throw DeliveryFailure.mediaType }
             let type = media.lowercased()
                 .split(separator: ";", maxSplits: 1, omittingEmptySubsequences: false).first?
                 .trimmingCharacters(in: .whitespaces)
-            guard head.statusCode == 206, headers["transfer-encoding"] == nil, let type,
-                  type == "application/octet-stream" ||
-                    (type.hasPrefix("video/") && PinnedHTTPClient.isHTTPToken(String(type.dropFirst(6)))),
+            guard let type, type == "application/octet-stream" || type == "application/x-matroska" ||
+                    (type.hasPrefix("video/") && PinnedHTTPClient.isHTTPToken(String(type.dropFirst(6))))
+            else { throw DeliveryFailure.mediaType }
+            guard headers["transfer-encoding"] == nil,
                   (headers["content-encoding"] ?? "identity").lowercased() == "identity",
                   let field = headers["content-range"], let slash = field.lastIndex(of: "/"),
-                  let size = Int(field[field.index(after: slash)...]), size > requested.lowerBound,
-                  expectedSize == nil || expectedSize == Int64(size) else { throw Refusal.invalid }
+                  let size = Int(field[field.index(after: slash)...]), size > requested.lowerBound
+            else { throw DeliveryFailure.range }
+            guard expectedSize == nil || expectedSize == Int64(size) else { throw DeliveryFailure.size }
             let end = min(size, requested.upperBound)
             guard field == "bytes \(requested.lowerBound)-\(end - 1)/\(size)",
-                  headers["content-length"] == String(end - requested.lowerBound) else { throw Refusal.invalid }
+                  headers["content-length"] == String(end - requested.lowerBound) else { throw DeliveryFailure.range }
             length = size
             mediaType = type
             validator = Self.condition(headers)
             // One complete response never needs to be joined to another.
-            guard validator != nil || (requested.lowerBound == 0 && end == size) else { throw Refusal.invalid }
+            guard validator != nil || (requested.lowerBound == 0 && end == size) else { throw DeliveryFailure.validator }
         }
     }
 
@@ -432,20 +454,20 @@ final class NextVideoBuffer: Sendable {
             if expected == nil, [301, 302, 303, 307, 308].contains(head.statusCode),
                let location = head.headers["location"] { throw Refusal.redirect(location) }
             let parsed = try File(head, requested: range, expectedSize: expectedSize)
-            guard file == nil, expected == nil || expected == parsed else { throw Refusal.invalid }
+            guard file == nil, expected == nil || expected == parsed else { throw DeliveryFailure.changed }
             file = parsed
             remaining = min(parsed.length, range.upperBound) - range.lowerBound
         }
 
         func accept(_ bytes: Data, sink: Sink?) async throws {
-            guard file != nil, bytes.count <= remaining else { throw Refusal.invalid }
+            guard file != nil, bytes.count <= remaining else { throw DeliveryFailure.body }
             remaining -= bytes.count
             if let sink { try await sink(bytes) }
             else { data.append(bytes) }
         }
 
         func finish() throws -> (File, Data) {
-            guard let file, remaining == 0 else { throw Refusal.invalid }
+            guard let file, remaining == 0 else { throw DeliveryFailure.body }
             return (file, data)
         }
     }
@@ -503,7 +525,7 @@ final class NextVideoBuffer: Sendable {
             // could send the same origin to the unbuffered player.
             guard url.absoluteString.utf8.count <= maximumURLBytes else { throw Refusal.invalid }
             guard try permitsMediaLocation(url) else { throw ConflictingLocation() }
-            guard seen.count <= 3, permitsReadAhead(url), seen.insert(url).inserted else { throw Refusal.invalid }
+            guard seen.count <= 3, permitsReadAhead(url), seen.insert(url).inserted else { throw DeliveryFailure.destination }
             let file: File, start: Data
             do {
                 (file, start) = try await read(url, range: 0..<headBytes, expectedSize: expectedSize,
@@ -519,9 +541,9 @@ final class NextVideoBuffer: Sendable {
             }
             // Never hand a playlist, an add-on error page or a JSON reply to a
             // demuxer on the loopback origin.
-            guard start.count >= 12,
-                  start.starts(with: ebmlHeader) || start[4..<8].elementsEqual("ftyp".utf8)
-            else { throw Refusal.invalid }
+            guard start.count >= 12, start.starts(with: ebmlHeader) ||
+                  (file.mediaType != "application/x-matroska" && start[4..<8].elementsEqual("ftyp".utf8))
+            else { throw DeliveryFailure.container }
             let tailOffset = max(start.count, file.length - tailBytes)
             var end = Data()
             if tailOffset < file.length {
@@ -854,7 +876,9 @@ final class NextVideoPreloader {
                 onConflict()
                 DiagnosticsLog.log("binge", "next video rejected conflicting episode")
             } catch {
-                if !Task.isCancelled { DiagnosticsLog.log("binge", "next video unavailable, keeping normal playback") }
+                if !Task.isCancelled {
+                    DiagnosticsLog.log("binge", "next video unavailable, keeping normal playback reason=\(NextVideoBuffer.failureReason(error))")
+                }
             }
         }
     }
