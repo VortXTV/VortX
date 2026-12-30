@@ -93,6 +93,8 @@ class DetailEpisodeTargetPolicyTest {
             preference.select(unknown)
             assertNull(preference.inherited("en"))
             assertNull(preference.inherited("hi"))
+            assertEquals(PlaybackAudioIntent(null, PlaybackAudioIntent.Role.MAIN, requireDecodedMain = true),
+                preference.inherited(null, stableRelease = true))
         }
         preference.reset()
         assertEquals(PlaybackAudioIntent("en", PlaybackAudioIntent.Role.MAIN), preference.inherited("en"))

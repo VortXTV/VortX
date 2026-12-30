@@ -10,7 +10,7 @@ import android.app.Activity
 import com.vortx.android.engine.ArchiveReplayPolicy
 import com.vortx.android.engine.EpisodeAudioReceipt
 import com.vortx.android.engine.WatchedRelease
-import com.vortx.android.engine.confirmedEpisodeEnglish
+import com.vortx.android.engine.acceptsEpisodeMain
 import com.vortx.android.iptv.LivePlayerChannels
 import com.vortx.android.ui.components.rememberLiveBackupAction
 import com.vortx.android.ui.components.rememberLiveRecording
@@ -269,7 +269,8 @@ fun PlayerScreen(
     /// expected to auto-retry the next ranked source (the phone shell's bad-source ladder) WITHOUT
     /// bouncing the viewer out. Null (the default) keeps the pre-existing behavior exactly: the
     /// error overlay with its manual "Choose another source" action (the TV shell today).
-    onSourceFailed: ((positionMs: Long, renewable: Playable?) -> Unit)? = null,
+    onSourceFailed: ((positionMs: Long, renewable: Playable?, nearEnd: Boolean) -> Unit)? = null,
+    episodeRecoveryPending: Boolean = false,
     /// Ranked alternates and best-per-resolution choices for the in-player Sources / Quality sheets.
     /// Leave unset for trailers, downloads and ad-hoc links.
     sourceOptions: PlayerSourceMenu = PlayerSourceMenu.Empty,
@@ -2032,13 +2033,15 @@ fun PlayerScreen(
                 sourceSwitchState.playable === currentPlayable &&
                 sourceSwitchCoordinator.ownsOuterSession(outerPlaybackSessionId) && originalPlaybackOwner?.isActive == true
             if (ownsFailure) sourceOptions.observations?.failed(currentPlayable, runtimeMismatch, stallError)
-            // Retain the recovery panel instead of silently reloading the episode at its last few seconds.
-            if (recoveryNext() != null) return@LaunchedEffect
+            // Try a failed delivery once. A clean early EOF cannot be repaired by renewing its link.
+            val nearEnd = recoveryNext() != null
+            if (episodeStopAction(nearEnd, runtimeMismatch, currentPlayable.userForcedSource) != EpisodeStopAction.REFRESH ||
+                nearEnd && !ownsFailure) return@LaunchedEffect
             // A wrong-length file will still be wrong after a link refresh. Only the failing
             // local decoder can authorize replacing its own delivery, including before first frame.
             val dispatch = currentOnSourceFailed?.let { failed ->
                 val renewable = if (ownsFailure && !runtimeMismatch && (stallError || latestState.hasError)) currentPlayable else null
-                { positionMs: Long -> failed(positionMs, renewable) }
+                { positionMs: Long -> failed(positionMs, renewable, nearEnd) }
             } ?: return@LaunchedEffect
             if (currentPlayable.privateSession != null || pip.isInPip) return@LaunchedEffect
             sourceFailureDispatched = true
@@ -3433,9 +3436,7 @@ fun PlayerScreen(
     @androidx.compose.runtime.NonRestartableComposable
     fun BindProgressEffects() {
         var lastPlaying by remember(playbackSessionKey, engine) { mutableStateOf<PlayerState?>(null) }
-        if (!playerState.hasEnded) SideEffect {
-            lastPlaying = playerState.takeIf { it.hasPlaybackReceipt() && !it.isPaused && !effectiveError }
-        }
+        SideEffect { lastPlaying = playerState.lastPlayingFrame(lastPlaying, effectiveError) }
         BindEpisodeEnd(episodeEnd, playerState, engine, skipTimeline, waitingForMarkers, isTvPlayer,
             remaining = visiblePrompt?.remainingSeconds,
             keep = { visibleSkip?.let { cancelAutomaticSkip(it, skipOwner()) } },
@@ -3499,7 +3500,8 @@ fun PlayerScreen(
                     !progressTimeline.completedCreditsSkip(s, skipTimeline, waitingForMarkers))) {
                     // A forced rejected file offers only manual recovery or a return to details.
                     engine.disarmNextEpisodePrefetch("junk")
-                    if (currentPlayable.userForcedSource && recoveryNext() == null) retirePlayer() else runtimeMismatch = true
+                    if (episodeStopAction(recoveryNext() != null, true, currentPlayable.userForcedSource) ==
+                        EpisodeStopAction.RETIRE) retirePlayer() else runtimeMismatch = true
                     return@LaunchedEffect
                 }
             }
@@ -3858,7 +3860,8 @@ fun PlayerScreen(
         !isJunkDuration(playerState.durationMs, currentPlayable) &&
         admission.canRemember(engine, playerState.audioTracks, trackSelectionPhases.audio)) {
         LaunchedEffect(playbackSessionKey, engine, castOwner,
-            episodeAudio?.let { playerState.audioTracks }, episodeAudio?.let { playerState.metadata }) {
+            episodeAudio?.let { playerState.audioTracks }, episodeAudio?.let { playerState.metadata },
+            episodeAudio?.let { playerState.seekLoad }, episodeAudio?.let { playerState.seekRevision }) {
             withCurrentSubtitleOwnerState {
                 val state = engine.state.value
                 if (!evidenceActive() || admission.pending.value || sourceSwitchState.playable !== currentPlayable ||
@@ -5121,8 +5124,10 @@ fun PlayerScreen(
             currentSource = sourceSwitchState.currentSource,
             sourceSwitching = sourceSwitchState.isSwitching,
             episodeSwitchPending = sourceSwitchState.pendingEpisodeSwitch != null,
+            episodeRecoveryPending = episodeRecoveryPending,
             sourceSwitchError = sourceSwitchState.errorMessage,
             failedEpisode = sourceSwitchState.failedEpisode,
+            onFailedEpisodeSources = currentOnEpisodeSources,
             onRecoveryNext = if (effectiveError) recoveryNext()?.let { next ->
                 { chooseSource: Boolean ->
                     if (next.sameEndDestination(recoveryNext())) {
@@ -6126,7 +6131,7 @@ internal class PlayerMountAdmission(
     }
 
     fun decoded(state: PlayerState) = !verifyingDecoder ||
-        state.hasPlaybackReceipt() && state.confirmedEpisodeEnglish(playable, playable)
+        state.hasPlaybackReceipt() && state.acceptsEpisodeMain(playable, intent?.language)
 
     fun reveal(engine: Any, state: PlayerState, terminal: Boolean, userMuted: Boolean, restore: (Boolean) -> Unit): Boolean {
         if (!verifyingDecoder || pendingPicture || terminal || audio != MountedAudioVerdict.ACCEPTED ||

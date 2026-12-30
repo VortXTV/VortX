@@ -74,40 +74,47 @@ class NextEpisodeArrivalTest {
             val row = direct(1, range = tag)
             assertTrue(StreamRanking.isDolbyVision(row))
             assertTrue(tag, WatchedRelease.observeEpisodeAudio(row))
-            for (claim in listOf("DV", "Audio: dv", "Audio: fr", "Audio: EN/DV", "Dual Audio", "MULTI")) {
+            for (claim in listOf("MULTI", "Dual Audio", "Audio: und", "Audio: EN/FR"))
+                assertTrue(claim, WatchedRelease.observeEpisodeAudio(row.copy(description = claim)))
+            for (claim in listOf("DV", "Audio: dv", "Audio: fr")) {
                 assertFalse(claim, WatchedRelease.observeEpisodeAudio(row.copy(description = claim)))
             }
         }
-        for (tag in listOf("EN.DV", "DV.EN", "DV+ENG", "DV.FR", "Audio.DV", "FR", "MULTI.DV")) {
+        for (tag in listOf("DV+ENG", "MULTI.DV")) {
+            assertTrue(tag, WatchedRelease.observeEpisodeAudio(direct(1, range = tag)))
+        }
+        for (tag in listOf("EN.DV", "DV.EN", "DV.FR", "Audio.DV", "FR")) {
             assertFalse(tag, WatchedRelease.observeEpisodeAudio(direct(1, range = tag)))
         }
     }
 
     @Test fun onlyOneExactUnlabelledEpisodeCanHandOffItsVerifiedOpening() {
-        verifyPreparedOpening(PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME)
-        verifyPreparedOpening(PlaybackStartupEvidence.MPV_CONFIGURED_SETTLED_CLOCK)
+        for (language in listOf("en", null)) {
+            verifyPreparedOpening(PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME, language)
+            verifyPreparedOpening(PlaybackStartupEvidence.MPV_CONFIGURED_SETTLED_CLOCK, language)
+        }
     }
 
-    private fun verifyPreparedOpening(evidence: PlaybackStartupEvidence) = runBlocking {
+    private fun verifyPreparedOpening(evidence: PlaybackStartupEvidence, language: String?) = runBlocking {
         val detail = MetaDetail("series", MediaType.SERIES, "Show", videos = listOf(Episode("one", "First", 1, 1), target))
         val first = direct(1)
         val playing = Playable(requireNotNull(first.url), "First", watchPartyVideoId = "one",
             mountIdentity = Any(), userForcedSource = true)
         val frame = PlayerState(startupEvidence = evidence,
-            metadata = PlaybackMetadata(audioSelected = true, audioTrackId = 1, audioLanguage = "en",
+            metadata = PlaybackMetadata(audioSelected = true, audioTrackId = 1, audioLanguage = language,
                 audioCodec = "audio/aac", audioChannels = 2),
-            audioTracks = listOf(PlayerTrack(1, "Main", "eng", selected = true, channels = 2, fileAudio = true)))
+            audioTracks = listOf(PlayerTrack(1, "Main", language, selected = true, channels = 2, fileAudio = true)))
         val audio = EpisodeAudioReceipt(playing)
         audio.attach { frame }
         audio.observe(frame)
-        val release = requireNotNull(WatchedRelease.capture(first, playing, 2160, "en", 2L,
+        val release = requireNotNull(WatchedRelease.capture(first, playing, 2160, language, 2L,
             observedEnglish = audio.acceptsCurrent(playing)))
         assertTrue(release.observedOnly)
         val context = PlaybackContext(PlaybackContext.Owner("owner", true), detail.id, target.id, detail.type.id,
             target.season, target.episode, detail.name, null, PlaybackContext.Provenance(null, null, false, null, null), 1L)
         val origin = EpisodeOrigin(10 shl 20)
         for ((size, count, difference) in listOf(Triple(22, 1, 0L), Triple(92, 6, 0L),
-            Triple(97, 9, 0L), Triple(97, 9, 1L))) {
+            Triple(97, 9, 0L), Triple(97, 9, 1L), Triple(105, 8, 0L), Triple(101, 6, 0L))) {
             val expected = direct(2).copy(videoSize = origin.data.size + difference)
             val rows = List(size) { index ->
                 when (index) {
@@ -126,16 +133,17 @@ class NextEpisodeArrivalTest {
             }.apply { groups = published }
             val slot = PreparedEpisodeSlot<Int>({ it == 1 })
             val releases = UsenetReleaseMemory.Snapshot.EMPTY
-            assertTrue(release.freshEpisode(published, published, detail, target,
-                SourcePrefsSnapshot.DEFAULT.copy(preferredAudioOnly = true), audio.acceptsCurrent(playing), releases) { false }.isEmpty())
+            val reading = SourcePrefsSnapshot.DEFAULT.copy(preferredAudioOnly = language == null, audioLanguages = listOf("en"))
+            assertEquals(count, release.freshEpisode(published, published, detail, target,
+                reading, audio.acceptsCurrent(playing), releases) { false }.single().streams.size)
             assertTrue(slot.prepare(slot.begin(1), target.id, preparation, choose = { raw ->
                 release.eligible(raw, target, 2L, releases) { false }.singleOrNull()?.streams?.singleOrNull()
             }, completeChoice = PreparedEpisodeSlot.CompleteChoice({ raw ->
-                val admitted = release.freshEpisode(raw, raw, detail, target, SourcePrefsSnapshot.DEFAULT,
+                val admitted = release.freshEpisode(raw, raw, detail, target, reading,
                     audio.acceptsCurrent(playing), releases) { false }
-                assertEquals(listOf(expected), admitted.flatMap { it.streams })
-                StreamRanking.best(admitted, StreamRanking.signature(first), first.bingeGroup,
-                    prefs = SourcePrefsSnapshot.DEFAULT, releases = releases, automaticBinge = true)
+                assertEquals(count, admitted.flatMap { it.streams }.size)
+                assertEquals(expected, admitted.single().streams.first())
+                admitted.flatMap { it.streams }
             }) { row, video -> video.matchesDirectEpisode(row, target, detail, preparation.owner) }))
             requireNotNull(slot.peek(target.id)).use { prepared ->
                 assertEquals("batch", prepared.completePublication)
@@ -144,11 +152,11 @@ class NextEpisodeArrivalTest {
                 assertNull(prepared.source.videoHash)
                 assertEquals(prepared.source.filename, prepared.playable.url.substringAfterLast('/'))
                 // Inject the in-memory HTTP origin at the video slot boundary. No external resolver is opened.
-                NextVideoSlot(prepared.episodeId, prepared.playable, prepared.source.videoSize,
+                NextVideoSlot(prepared.episodeId, prepared.playable, prepared.source.videoSize, group.base,
                     connection = { _, current -> origin.connection(current) }).use { video ->
                     origin.requests.clear()
                     requireNotNull(video.start(this, playing, 180_000, 540_000, "VortX", true) {
-                        audio.acceptsCurrent(playing)
+                        release.stableDirectGroup || audio.acceptsCurrent(playing)
                     }).join()
                     assertEquals(expected.url, origin.requests.first().url.toString())
                     assertSame(prepared, slot.claim(target.id)?.episode)
@@ -169,6 +177,29 @@ class NextEpisodeArrivalTest {
         }
     }
 
+    @Test fun aFailedVerifiedDeliveryTriesTheNextSiblingWithinTheSamePublication() = runTest {
+        val rows = List(5) { n -> direct(2).copy(id = "next#$n", nativePlaybackToken = "file$n",
+            url = "https://video.invalid/$n") }
+        val published = listOf(group.copy(streams = rows))
+        for (success in listOf(2, 3, 4)) {
+            val preparation = Preparation(afterResolve = { row ->
+                if (resolves == success) requireNotNull(row.url) else "https://video.invalid/wrong"
+            }) {
+                emit(partial.copy(groups = published, selectionReady = true, loaded = 4, terminal = true))
+            }.apply { groups = published }
+            val slot = PreparedEpisodeSlot<Int>({ it == 1 })
+            val accepted = slot.prepare(slot.begin(1), target.id, preparation, { null },
+                completeChoice = PreparedEpisodeSlot.CompleteChoice({ it.single().streams }) { row, video ->
+                    row.url == video.url
+                })
+            assertEquals(success <= 3, accepted)
+            assertEquals(minOf(success, 3), preparation.resolves)
+            assertEquals(rows[success - 1].takeIf { accepted }, slot.peek(target.id)?.source)
+            slot.invalidate()
+            assertEquals(1, preparation.closes)
+        }
+    }
+
     @Test fun decodedLanguageOnlyAllowsOneCompleteOwnPublication() = runTest {
         val final = partial.copy(terminal = true, loaded = 4, selectionReady = true)
         for (reply in listOf(final, final.copy(loaded = 3), final.copy(timedOut = true), final.copy(selectionReady = false),
@@ -183,7 +214,7 @@ class NextEpisodeArrivalTest {
             val preparing = async {
                 slot.prepare(slot.begin(1), target.id, preparation, { null },
                     advance = PreparedEpisodeSlot.Advance(this@runTest) { false },
-                    completeChoice = PreparedEpisodeSlot.CompleteChoice(::choose) { row, video -> row.url == video.url })
+                    completeChoice = PreparedEpisodeSlot.CompleteChoice({ listOfNotNull(choose(it)) }) { row, video -> row.url == video.url })
             }
             advanceTimeBy(119)
             assertEquals(0, preparation.resolves)
@@ -221,7 +252,7 @@ class NextEpisodeArrivalTest {
                 slot.prepare(slot.begin(1), target.id, preparation, ::choose,
                     advance = PreparedEpisodeSlot.Advance(this@runTest, ::exact),
                     completeChoice = PreparedEpisodeSlot.CompleteChoice({ raw ->
-                        raw.singleOrNull()?.streams?.singleOrNull()?.takeIf { decoderCurrent }
+                        listOfNotNull(raw.singleOrNull()?.streams?.singleOrNull()?.takeIf { decoderCurrent })
                     }) { row, video -> row.url == video.url })
             }
             advanceTimeBy(119)
@@ -276,6 +307,59 @@ class NextEpisodeArrivalTest {
         }
         override fun close() { closes++ }
         override fun adopt() = null
+    }
+
+    @Test fun onlyTheMatchingServerReceiptOrTheWholeCompletedPublicationCertifiesTheInstallation() {
+        val final = partial.copy(selectionReady = true, loaded = 4, terminal = true, settledEpisodeSources = emptyMap())
+        assertTrue(final.completeEpisodeReply(target, installation))
+        assertTrue(partial.completeEpisodeReply(target, installation))
+        for (bad in listOf(final.copy(selectionOnly = true), final.copy(timedOut = true), final.copy(loaded = 3),
+            final.copy(selectionReady = false), final.copy(groups = emptyList()), final.copy(sourcePublicationId = ""),
+            partial.copy(settledEpisodeSources = emptyMap()), partial.copy(manualMovieRowsOnly = true),
+            partial.copy(settledEpisodeSources = mapOf(SourceInstallation() to target)),
+            partial.copy(settledEpisodeSources = mapOf(installation to target.copy(episode = 4))))) {
+            assertFalse(bad.completeEpisodeReply(target, installation))
+        }
+    }
+
+    @Test fun anExactInstallationReplyCanPrepareSeveralUnlabelledFilesBeforeUnrelatedAddonsFinish() = runTest {
+        val first = direct(2)
+        val second = first.copy(url = "https://video.invalid/m/" + first.filename, nativePlaybackToken = "another")
+        val rows = listOf(group.copy(streams = listOf(first, second)))
+        val early = partial.copy(groups = rows)
+        val preparation = Preparation {
+            delay(30)
+            emit(early.copy(sourcePublicationId = "obsolete"))
+            delay(30)
+            emit(early.copy(settledEpisodeSources = mapOf(SourceInstallation() to target)))
+            delay(30)
+            emit(early.copy(settledEpisodeSources = mapOf(installation to target.copy(episode = 8))))
+            delay(30)
+            emit(early)
+            delay(5_000)
+            emit(early.copy(terminal = true, loaded = 4, selectionReady = true))
+        }.apply { groups = rows }
+        fun accepts(update: StreamLoadUpdate) = update.readyForAdvance(target, installation) { it.single().streams.first() }
+        val slot = PreparedEpisodeSlot<Int>({ it == 1 })
+        val preparing = async {
+            slot.prepare(slot.begin(1), target.id, preparation, { null },
+                advance = PreparedEpisodeSlot.Advance(this@runTest, ::accepts),
+                completeChoice = PreparedEpisodeSlot.CompleteChoice({ it.single().streams }, {
+                    it.completeEpisodeReply(target, installation)
+                }) { row, video ->
+                    row.url == video.url
+                })
+        }
+        advanceTimeBy(119)
+        assertEquals(0, preparation.resolves)
+        runCurrent()
+        assertTrue(preparing.await())
+        assertEquals(120L, testScheduler.currentTime)
+        assertEquals(1, preparation.resolves)
+        assertEquals(listOf(first, second), slot.peek(target.id)?.verifiedDeliveries)
+        assertEquals("batch", slot.peek(target.id)?.completePublication)
+        slot.invalidate()
+        assertEquals(1, preparation.closes)
     }
 
     @Test fun aSettledWatchedReleaseCanBufferBeforeNextEvenWithOtherAddonsOutstanding() = runTest {

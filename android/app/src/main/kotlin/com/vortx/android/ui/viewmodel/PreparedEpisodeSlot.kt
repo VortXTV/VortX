@@ -6,7 +6,9 @@ import com.vortx.android.engine.BingeCandidates
 import com.vortx.android.data.ContinueWatchingOwner
 import com.vortx.android.debrid.DebridOwnerToken
 import com.vortx.android.sources.SourceRequestFence
+import com.vortx.android.model.Episode
 import com.vortx.android.model.Playable
+import com.vortx.android.model.SourceInstallation
 import com.vortx.android.model.StreamGroup
 import com.vortx.android.model.StreamSource
 import com.vortx.android.player.PlayerSourceSwitchCommitGate
@@ -71,6 +73,15 @@ internal class PreparedPlaybackLease(private val resource: AutoCloseable) : Auto
     }
 }
 
+/** The watched installation may have finished while unrelated sources are still arriving. */
+internal fun StreamLoadUpdate.completeEpisodeReply(target: Episode, installation: SourceInstallation?): Boolean {
+    if (installation == null || sourcePublicationId.isNullOrBlank() || selectionOnly || timedOut || manualMovieRowsOnly ||
+        groups.none { group -> group.streams.any { it.sourceInstallation === installation } }) return false
+    val receipt = settledEpisodeSources[installation]
+    return if (receipt == null) terminal && selectionReady && loaded == total
+        else receipt.id == target.id && receipt.season == target.season && receipt.episode == target.episode
+}
+
 internal class PreparedEpisode(
     val episodeId: String,
     val source: StreamSource,
@@ -78,6 +89,7 @@ internal class PreparedEpisode(
     val preparation: SourcePreparation,
     private val remaining: ReceiveChannel<StreamLoadUpdate>? = null,
     val completePublication: String? = null,
+    val verifiedDeliveries: List<StreamSource> = emptyList(),
 ) : AutoCloseable {
     val hasPendingSources get() = remaining != null
     fun stopBackgroundSources() { remaining?.cancel() }
@@ -98,7 +110,9 @@ internal class PreparedEpisode(
     }
 
     val playable = playable.copy(playbackLease = playable.playbackLease?.let(::PreparedPlaybackLease))
-    val nextVideo = NextVideoSlot(episodeId, this.playable, source.videoSize)
+    val nextVideo = NextVideoSlot(episodeId, this.playable, source.videoSize, preparation.groups.singleOrNull { group ->
+        source.sourceInstallation != null && group.streams.any { it === source }
+    }?.base)
     private var closed = false
     override fun close() {
         synchronized(this) { if (closed) return; closed = true }
@@ -159,7 +173,8 @@ internal class PreparedEpisodeSlot<C : Any>(
 
     /** A per-file group can change only after the full batch, with a live decoder check at resolution. */
     class CompleteChoice(
-        val choose: (List<StreamGroup>) -> StreamSource?,
+        val choose: (List<StreamGroup>) -> List<StreamSource>,
+        val verifiedReply: ((StreamLoadUpdate) -> Boolean)? = null,
         val accepts: (StreamSource, Playable) -> Boolean,
     )
 
@@ -361,25 +376,31 @@ internal class PreparedEpisodeSlot<C : Any>(
                 val groups = preparation.groups
                 val ordinary = choose(groups)
                 val complete = completeChoice?.takeIf {
-                    ordinary == null && selected.terminal && selected.selectionReady && !selected.selectionOnly &&
-                        !selected.timedOut && selected.loaded == selected.total && selected.sourcePublicationId != null &&
-                        selected.sourcePublicationId == preparation.sourcePublicationId && selected.groups == groups
+                    ordinary == null && !selected.selectionOnly && !selected.timedOut && selected.sourcePublicationId != null &&
+                        selected.sourcePublicationId == preparation.sourcePublicationId && selected.groups == groups &&
+                        (it.verifiedReply?.invoke(selected) ?: (selected.terminal && selected.selectionReady && selected.loaded == selected.total))
                 }
-                val pick = ordinary ?: complete?.choose?.invoke(groups) ?: return@withTimeoutOrNull false
-                val candidates = if (complete != null) listOf(pick) else BingeCandidates.ordered(pick, alternates(groups))
-                val (source, resolved) = BingeCandidates.firstPlayable(candidates, { candidate, result ->
-                    candidate.isTorrent && result.getOrNull()?.let { !admitResolved(it) } != false
-                }) { candidate ->
+                suspend fun resolve(candidate: StreamSource): Result<Playable> =
                     if (!accepts(ticket) || !preparation.isCurrent()) Result.failure(CancellationException("Preparation expired"))
                     else preparation.resolve(candidate)
-                } ?: return@withTimeoutOrNull false
+                val verified = complete?.choose?.invoke(groups).orEmpty().take(BingeCandidates.LIMIT)
+                val picked = when {
+                    complete != null -> BingeCandidates.firstVerified(verified, { row, video ->
+                        admitResolved(video) && complete.accepts(row, video)
+                    }, ::resolve)
+                    ordinary != null -> BingeCandidates.firstPlayable(BingeCandidates.ordered(ordinary, alternates(groups)),
+                        { candidate, result -> candidate.isTorrent && result.getOrNull()?.let { !admitResolved(it) } != false },
+                        ::resolve)
+                    else -> null
+                }
+                val (source, resolved) = picked ?: return@withTimeoutOrNull false
                 val playable = resolved.getOrNull() ?: return@withTimeoutOrNull false
                 val value = PreparedEpisode(episodeId, source, playable, preparation, remaining,
-                    selected.sourcePublicationId.takeIf { complete != null }).also { produced = it }
+                    selected.sourcePublicationId.takeIf { complete != null }, verified).also { produced = it }
                 currentCoroutineContext().ensureActive()
                 if (!accepts(ticket) || !preparation.isCurrent() || !admitResolved(playable)) return@withTimeoutOrNull false
                 if (complete != null && (selected.sourcePublicationId != preparation.sourcePublicationId ||
-                        complete.choose(preparation.groups) != source || !complete.accepts(source, playable)))
+                        source !in complete.choose(preparation.groups) || !complete.accepts(source, playable)))
                     return@withTimeoutOrNull false
                 if (playable.isTorrent && !warmTorrent(playable)) return@withTimeoutOrNull false
                 currentCoroutineContext().ensureActive()

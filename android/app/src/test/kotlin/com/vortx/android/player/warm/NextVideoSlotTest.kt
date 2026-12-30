@@ -10,14 +10,19 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 class NextVideoSlotTest {
-    private val origin = EpisodeOrigin()
+    private val installed = "https://installed.example/viewer-configuration/manifest.json"
+    private val origin = EpisodeOrigin().apply {
+        redirect = "https://media.example/m/Show.S01E02.mkv?signature=hidden"
+    }
     private val nowPlaying = Playable("https://addon.example/e1", "Episode one", mountIdentity = Any(),
         watchPartyVideoId = "e1")
-    private val selected = Playable(EpisodeOrigin.link, "Two")
+    private val selected = Playable("https://addon.example/Show.S01E02.mkv?token=private", "Two",
+        playbackContext = PlaybackContext(PlaybackContext.Owner("viewer", true), "show", "e2", "series", 1, 2,
+            "Show", null, PlaybackContext.Provenance(null, null, false, null, null)))
     private val incoming = selected.copy(mountIdentity = Any(), watchPartyVideoId = "e2")
     private var clock = 123L
     private var current = true
-    private fun slot(value: Playable = selected) = NextVideoSlot("e2", value, 128, nowMs = { clock },
+    private fun slot(value: Playable = selected) = NextVideoSlot("e2", value, 128, installed, nowMs = { clock },
         connection = { _, valid -> origin.connection(valid) })
     private fun NextVideoSlot.start(scope: CoroutineScope, pos: Long = 180_000, dur: Long = 540_000,
         source: Playable = nowPlaying, enabled: Boolean = true) =
@@ -121,13 +126,56 @@ class NextVideoSlotTest {
         assertEquals(2, origin.requests.size)
     }
 
+    @Test fun unknownOrActionLinksWaitForPlayAtTheFirstHopAndEveryRedirect() = runBlocking {
+        val media = "Show.S01E02.mkv"
+        for (held in listOf("https://addon.example/resolve/abc/2?token=1", "https://addon.example/playback/hash2",
+            "https://addon.example/resolve/realdebrid/key/0/$media", "https://addon.example/play/key/$media",
+            "https://addon.example/config/playback/rd/$media", "https://addon.example/queue/transfer/$media",
+            "https://addon.example/one-time/abc/$media", "https://addon.example/opaque2",
+            "https://addon.example/m/$media?action=play", "https://addon.example/m/$media?apikey=secret",
+            "https://addon.example/m/$media?redirect=elsewhere", "https://addon.example/m/%2Fresolve%2F$media",
+            "https://addon.example/debrid/$media", "https://real-debrid.example/$media",
+            "https://installed.example/m/$media", "https://installed.example:8443/m/$media",
+            "https://installed.example/rd/key/0/$media", "https://installed.example/other/key/$media",
+            "https://addon.example/m/viewer-configuration.$media", "https://cdn.example/$media?token=viewer-configuration",
+            "https://resolve.example/m/$media", "https://playback.example/m/$media",
+            "https://192.168.1.5:3000/$media", "http://nas.local:8096/m/$media")) {
+            val redirects = EpisodeRedirectConflicts()
+            val waiting = incoming.copy(url = held)
+            origin.requests.clear()
+            slot(waiting).use {
+                assertNull(held, it.start(this, nowPlaying, 180_000, 540_000, "VortX", true, redirects = redirects) { true })
+                assertTrue(held, origin.requests.isEmpty())
+                assertTrue(redirects.permits("e2"))
+                assertSame(waiting, it.adopt(waiting, true))
+            }
+            origin.redirect = held
+            slot().use {
+                requireNotNull(it.start(this, nowPlaying, 180_000, 540_000, "VortX", true, redirects = redirects) { true }).join()
+                assertEquals(held, listOf(selected.url), origin.requests.map { r -> r.url.toString() })
+                assertTrue(held, redirects.permits("e2"))
+                assertSame(held, incoming, it.adopt(incoming, true))
+            }
+        }
+    }
+
+    @Test fun withoutTheCurrentInstallationBaseOnlyTheActualAdvanceCanOpenTheLink() = runBlocking {
+        for (base in listOf(null, "", "stored-identity", "unrecognised://origin")) {
+            NextVideoSlot("e2", selected, 128, base, connection = { _, valid -> origin.connection(valid) }).use {
+                assertNull(it.start(this))
+                assertTrue(origin.requests.isEmpty())
+                assertSame(incoming, it.adopt(incoming, true))
+            }
+        }
+    }
+
     @Test fun aContradictoryRedirectBlocksTheOriginalDecoderRouteToo() = runBlocking {
         val context = PlaybackContext(PlaybackContext.Owner("viewer", true), "show", "e2", "series", 1, 2,
             "Show", null, PlaybackContext.Provenance(null, null, false, null, null))
         val target = incoming.copy(url = "https://addon.example/Show.S01E02.mp4?s=1&e=2", playbackContext = context)
         for (destination in listOf("file?s=1&e=3", "file?s=1&e=2&filename=Show.S01E03.mp4",
             "file?file=Show.S01E02.mp4&FILE=Show.S01E03.mp4", "file?path=Show%20Season%201%20Episode%203.mp4",
-            "Show.S01E03.mp4", "file?episode=3")) {
+            "Show.S01E03.mp4", "Show.S01.E03.mp4", "Show.S01EP03.mp4", "S01/E03.mkv", "file?episode=3")) {
             origin.requests.clear()
             origin.redirect = "https://media.example/$destination"
             val pending = slot(target)
@@ -173,7 +221,7 @@ class NextVideoSlotTest {
                 }
             }).build()
         }.build()
-        val pending = NextVideoSlot("e2", target, 128, connection = { _, valid ->
+        val pending = NextVideoSlot("e2", target, 128, installed, connection = { _, valid ->
             NextVideoRequests("test", client, valid)
         })
         val job = requireNotNull(pending.start(this))
@@ -207,7 +255,7 @@ class NextVideoSlotTest {
                 }
             }
         }
-        val slot = NextVideoSlot("e2", selected, 128, connection = { _, valid ->
+        val slot = NextVideoSlot("e2", selected, 128, installed, connection = { _, valid ->
             NextVideoRequests("test", client, valid)
         })
         val job = requireNotNull(slot.start(this))
@@ -225,16 +273,16 @@ class NextVideoSlotTest {
         for (lifetime in listOf(150_000L, 180_000L)) {
             val large = EpisodeOrigin((9 shl 20) + 128)
             var wall = 1_750_000_000_000L
-            val slot = NextVideoSlot("e2", selected, null, nowMs = { clock }, wallMs = { wall },
+            val slot = NextVideoSlot("e2", selected, null, installed, nowMs = { clock }, wallMs = { wall },
                 connection = { _, valid -> large.connection(valid) })
-            large.redirect = "https://media.example/file?expires=${wall + lifetime}"
+            large.redirect = "https://media.example/Show.S01E02.mkv?expires=${wall + lifetime}"
             requireNotNull(slot.start(this)).join()
             wall += 240_000
             clock += 240_000
             assertNull("don't spend the only renewal too early", slot.start(this, pos = 420_000))
             wall += 100_000
             clock += 100_000
-            large.redirect = "https://media.example/file?expires=${wall + lifetime}"
+            large.redirect = "https://media.example/Show.S01E02.mkv?expires=${wall + lifetime}"
             requireNotNull(slot.start(this, pos = 520_000)).join()
             clock += 20_000
             wall += 20_000
@@ -247,7 +295,7 @@ class NextVideoSlotTest {
 
     @Test fun deviceSleepCountsTowardMaximumAgeEvenWhenElapsedClockStandsStill() = runBlocking {
         var wall = 1_750_000_000_000L
-        val slot = NextVideoSlot("e2", selected, null, nowMs = { clock }, wallMs = { wall },
+        val slot = NextVideoSlot("e2", selected, null, installed, nowMs = { clock }, wallMs = { wall },
             connection = { _, valid -> origin.connection(valid) })
         requireNotNull(slot.start(this)).join()
         wall += PreparedTransportPolicy.MAX_AGE_MS
@@ -256,7 +304,7 @@ class NextVideoSlotTest {
 
     @Test fun pendingAccessIsCheckedAcrossTheRedirectAndDetachedAfterAdoption() = runBlocking {
         var pending = true
-        val failed = NextVideoSlot("e2", selected, null, connection = { _, valid ->
+        val failed = NextVideoSlot("e2", selected, null, installed, connection = { _, valid ->
             val client = okhttp3.OkHttpClient.Builder()
             val responder = origin.client.interceptors.single()
             client.addInterceptor { chain ->
@@ -291,10 +339,10 @@ class NextVideoSlotTest {
     @Test fun partialThirtySecondLinkLeavesThePlayerOnItsOriginalRoute() = runBlocking {
         val large = EpisodeOrigin((9 shl 20) + 128)
         var wall = 1_750_000_000_000L
-        val slot = NextVideoSlot("e2", selected, null, nowMs = { clock }, wallMs = { wall },
+        val slot = NextVideoSlot("e2", selected, null, installed, nowMs = { clock }, wallMs = { wall },
             connection = { _, valid -> large.connection(valid) })
         for (remaining in 360_000L downTo 5_000L step 5_000L) {
-            large.redirect = "https://media.example/file?expires=${wall + 30_000L}"
+            large.redirect = "https://media.example/Show.S01E02.mkv?expires=${wall + 30_000L}"
             slot.start(this, pos = 540_000L - remaining)?.join()
             clock += 5_000L
             wall += 5_000L
@@ -313,9 +361,9 @@ class NextVideoSlotTest {
         for (changed in listOf("validator", "prefix", "suffix")) {
             val large = EpisodeOrigin((9 shl 20) + 128)
             var wall = 1_750_000_000_000L
-            val slot = NextVideoSlot("e2", selected, null, nowMs = { clock }, wallMs = { wall },
+            val slot = NextVideoSlot("e2", selected, null, installed, nowMs = { clock }, wallMs = { wall },
                 connection = { _, valid -> large.connection(valid) })
-            large.redirect = "https://media.example/file?expires=${wall + 180_000L}"
+            large.redirect = "https://media.example/Show.S01E02.mkv?expires=${wall + 180_000L}"
             requireNotNull(slot.start(this)).join()
             wall += 340_000
             clock += 340_000
@@ -324,7 +372,7 @@ class NextVideoSlotTest {
                 "prefix" -> large.data[35]++
                 "suffix" -> large.data[large.data.lastIndex]++
             }
-            large.redirect = "https://media.example/file?expires=${wall + 180_000L}"
+            large.redirect = "https://media.example/Show.S01E02.mkv?expires=${wall + 180_000L}"
             requireNotNull(slot.start(this, pos = 520_000)).join()
             val next = requireNotNull(slot.adopt(incoming, true))
             try {

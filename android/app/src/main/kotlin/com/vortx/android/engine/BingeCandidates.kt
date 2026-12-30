@@ -25,6 +25,21 @@ internal object BingeCandidates {
             .toList()
     }
 
+    /** Only the verified next-episode shortlist can retry direct links. Delivery identity is
+     * already checked against the complete batch, so distinct files may share a display handle. */
+    suspend fun firstVerified(
+        candidates: List<StreamSource>,
+        accepts: (StreamSource, Playable) -> Boolean,
+        resolve: suspend (StreamSource) -> Result<Playable>,
+    ): Pair<StreamSource, Result<Playable>>? = firstPlayable(candidates.take(LIMIT), { _, result -> result.isFailure }) { row ->
+        val result = resolve(row)
+        val video = result.getOrNull()
+        if (video == null || accepts(row, video)) result else {
+            runCatching { video.playbackLease?.close() }
+            Result.failure(IllegalStateException("This delivery no longer matches the next episode."))
+        }
+    }
+
     /** Whether the binge transport refused [source]'s class: an instant binge never plays a hash as a raw swarm. */
     fun refusesClass(source: StreamSource, result: Result<Playable>, instantOnly: Boolean): Boolean =
         instantOnly && source.isTorrent && (result.isFailure || result.getOrNull()?.isTorrent == true)

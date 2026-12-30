@@ -106,6 +106,31 @@ internal fun PlayerState.stillEnded(current: PlayerState) =
         current.durationMs > 0 && current.durationMs == durationMs && current.seekLoad == seekLoad &&
         current.seekRevision == seekRevision
 
+internal enum class EpisodeStopAction { REFRESH, NEXT, RETIRE }
+
+internal fun episodeStopAction(hasNext: Boolean, cleanStop: Boolean, forced: Boolean) = when {
+    cleanStop && hasNext -> EpisodeStopAction.NEXT
+    cleanStop && forced -> EpisodeStopAction.RETIRE
+    else -> EpisodeStopAction.REFRESH
+}
+
+internal enum class EpisodeRecoveryPanel { SWITCHING, RECONNECTING, NEXT, SOURCES }
+
+internal fun episodeRecoveryPanel(switching: Boolean, refreshing: Boolean, hasNext: Boolean) = when {
+    switching -> EpisodeRecoveryPanel.SWITCHING
+    refreshing -> EpisodeRecoveryPanel.RECONNECTING
+    hasNext -> EpisodeRecoveryPanel.NEXT
+    else -> EpisodeRecoveryPanel.SOURCES
+}
+
+/** A brief buffer can separate the last presented frame from EOF. It proves no new position. */
+internal fun PlayerState.lastPlayingFrame(previous: PlayerState?, failed: Boolean): PlayerState? = when {
+    failed || hasError || seekPending || engineFallbackReason != null || isPaused && !hasEnded -> null
+    hasEnded || isBuffering -> previous?.takeIf { it.seekLoad == seekLoad && it.seekRevision == seekRevision }
+    hasPlaybackReceipt() -> this
+    else -> null
+}
+
 /** A failed source can offer a deliberate Next near the end. Never use this to confirm progress or autoplay. */
 internal fun PlayerState.canOfferRecoveryNext(playable: Playable, stalled: Boolean, admittedPositionMs: Long): Boolean {
     if ((!hasEnded && !hasError && !stalled) || engineFallbackReason != null ||
