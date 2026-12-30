@@ -175,6 +175,8 @@ export interface PlayOptions {
   sourcePresentation?: (url: string) => SourceRowFacts | null;
   /** Reopen the current title's source list without trying another stream. */
   onShowSources?: (position?: number) => boolean;
+  /** Explicit retry after an early end. Detail rechecks the same episode and refreshes its listing. */
+  onRetryEpisode?: (seconds: number) => boolean;
   browse?: PlayerBrowse;
   /** Detail supplies a pre-filtered chain and the owner of this one selection. */
   continuity?: {
@@ -182,6 +184,8 @@ export interface PlayOptions {
     minimumFloor: number | null;
     language?: string;
     allowUnknownAudio?: boolean;
+    /** The ordered direct links are admitted siblings for this exact episode and release. */
+    episodeSiblings?: boolean;
     requireMainEnglish?: boolean;
     audioChanged: () => void;
     current: () => boolean;
@@ -202,6 +206,9 @@ export interface PlayOptions {
 /** Seconds before the end inside which a start or a saved place is not used, so playback never opens on the
  *  last moments of a title. */
 const START_END_MARGIN_SECONDS = 10;
+// A release can have several direct links. Bound the wait for each first
+// picture, excluding deliberate pauses, a hidden tab and offline time.
+const EPISODE_OPEN_SECONDS = 15;
 
 // The web player sink. The detail page resolves a direct/debrid HTTP(S) url and hands it here. Unlike
 // the desktop player (libmpv via Tauri) the web client plays in a plain HTML5 <video> element:
@@ -305,6 +312,9 @@ function teardownMedia(host: HTMLElement | null): void {
 // can advance to the next source in place (see maybeAdvance). Reset on every play()/close().
 let sessionFallbacks: string[] = [];
 let sessionIndex = 0;
+// Only Detail can admit a set of files for one episode. Keep its original seek
+// through a failed opening, even if a bad file never reported a duration.
+let episodeChain: { start?: number } | undefined;
 let sessionTitle = "";
 let playerLauncher: HTMLElement | null = null;
 let sessionOptions: PlayOptions = {};
@@ -424,12 +434,32 @@ export async function play(url: string, title: string, opts: PlayOptions = {}): 
   const start = opts.startSeconds;
   sessionStartSeconds = start !== undefined && Number.isFinite(start) && start >= 0 ? start : null;
   sessionFallbacks = opts.fallbacks && opts.fallbacks.length ? opts.fallbacks.slice() : [url];
+  episodeChain = undefined;
+  if (opts.continuity?.episodeSiblings && !opts.viewerSelectedSource && !opts.live && !opts.privatePlayback &&
+      opts.protection === undefined && opts.item?.type === "series" && opts.item.resumeId && !isHls(url)) {
+    episodeChain = { start: opts.continuity.requiredStart };
+    const ordered = new Set([url]);
+    for (const candidate of sessionFallbacks) {
+      if (ordered.size >= 9) break;
+      if (!privateDirect(candidate, opts) || isHls(candidate) || !opts.sourceFacts?.has(candidate)) continue;
+      try {
+        const file = new URL(candidate);
+        if ((file.protocol === "https:" || file.origin === new URL(url).origin) && !file.username && !file.password && !file.hash &&
+            !/\.(?:mpd|m3u8|torrent|nzb)$/i.test(file.pathname)) ordered.add(candidate);
+      } catch { /* A malformed row does not invalidate later siblings. */ }
+    }
+    sessionFallbacks = [...ordered];
+  }
   const startAt = sessionFallbacks.indexOf(url);
   sessionIndex = startAt >= 0 ? startAt : 0;
   sessionStallFloor = null;
   lowerOffered = false;
   requiredHeight = opts.continuity?.minimumHeight ?? null;
   requiredFloor = opts.continuity?.minimumFloor ?? 0;
+  // Some decoders report the padded H.264 frame instead of its visible 1080 lines.
+  if (episodeChain && requiredHeight === 1088 && (requiredFloor === 1080 || requiredFloor === 1088)) {
+    requiredHeight = requiredFloor = 1080;
+  }
   sessionPrepareAsked = false;
   sessionCreditsAsked = false;
 
@@ -509,18 +539,21 @@ async function mountAndLoad(
   const guard = opts.continuity;
   playedHeight = null;
   playedFloor = 0;
-  const start = sessionIndex === 0 ? guard?.requiredStart : recoveredPosition;
+  const start = recoveredPosition ?? (episodeChain ? episodeChain.start : sessionIndex === 0 ? guard?.requiredStart : undefined);
   const fileRecovery = opts.usenetRecovery ?? opts.directRecovery;
-  const retryAllowed = () => recoveredPosition === undefined ||
-    (opts.badSourceAutoRetry?.() === true && fileRecovery?.current());
+  const retryAllowed = () => recoveredPosition !== undefined
+    ? opts.badSourceAutoRetry?.() === true && fileRecovery?.current()
+    : !episodeChain || !automaticRetry || opts.badSourceAutoRetry?.() !== false;
   let positioned = start === undefined;
   let refused = false;
   const refuseSwitch = () => {
     if (refused || !isCurrentSource()) return;
     refused = true;
     vid.pause();
-    if (ownsPlay()) guard?.choose();
-    else if (isCurrentSource()) close();
+    if (ownsPlay()) {
+      if (episodeChain && !playedHeight && recoveredPosition === undefined) advanceSource(host, "decode");
+      else guard?.choose();
+    } else if (isCurrentSource()) close();
   };
   if (start !== undefined) {
     const item = opts.item, id = item?.id, resumeId = item?.resumeId;
@@ -528,7 +561,7 @@ async function mountAndLoad(
     const margin = recoveredPosition === undefined ? START_END_MARGIN_SECONDS : 0;
     const valid = () => ownsPlay() && guard?.automatic() && retryAllowed() && !!id && item === opts.item &&
       item.id === id && item.resumeId === resumeId && !vid.error &&
-      Number.isFinite(start) && (start > 0 || recoveredPosition === 0) &&
+      Number.isFinite(start) && (start > 0 || recoveredPosition === 0 || (episodeChain && start === 0)) &&
       Number.isFinite(vid.duration) && start < vid.duration - margin;
     const settled = () => {
       // Browsers can round media times, or clamp a seek to a different part of a shorter file.
@@ -545,7 +578,9 @@ async function mountAndLoad(
       else settled();
     }, { once: true });
   }
-  const credited = () => !refused && (start === undefined || playedHeight !== null);
+  const liveAudio = guard?.allowUnknownAudio && !isHls(url);
+  const waitForPicture = liveAudio || !!episodeChain || (guard?.requireMainEnglish && !isHls(url));
+  const credited = () => !refused && ((!waitForPicture && start === undefined) || playedHeight !== null);
   const acceptPicture = (playing: boolean): boolean => {
     if (!guard) return true;
     if (refused || !positioned) return false;
@@ -555,34 +590,39 @@ async function mountAndLoad(
     }
     const height = vid.videoHeight;
     const measured = Number.isSafeInteger(height) && height > 0 && Number.isSafeInteger(vid.videoWidth) && vid.videoWidth > 0;
-    const floor = measured ? Math.max(decodedFloor(vid.videoWidth, height) ?? 0, height) : 0;
+    const lines = episodeChain && height === 1088 && widthClass(vid.videoWidth) === 1080 ? 1080 : height;
+    const floor = measured ? Math.max(decodedFloor(vid.videoWidth, height) ?? 0, lines) : 0;
+    // Several TV decoders announce playback before the first size. Do not issue an
+    // incomplete receipt or fail the quality check until the picture can be measured.
+    if (playing && !measured && waitForPicture) return false;
+    const checkAudio = !liveAudio || (playedHeight === null && (guard.requireMainEnglish || !audio.viewerChoice()));
     if (playing && start !== undefined && playedHeight === null &&
-        (!measured || !guard.automatic() || !retryAllowed() || (guard.language && !matchesAudio(vid, guard.language)))) {
+        (!measured || !guard.automatic() || !retryAllowed() ||
+          (checkAudio && guard.language && !matchesAudio(vid, guard.language, guard.allowUnknownAudio)))) {
       refuseSwitch();
       return false;
     }
-    if ((guard.language || guard.allowUnknownAudio) && playing && (!matchesAudio(vid, guard.language ?? "", guard.allowUnknownAudio) ||
+    if ((guard.language || guard.allowUnknownAudio) && playing && checkAudio && (!matchesAudio(vid, guard.language ?? "", guard.allowUnknownAudio) ||
         (guard.requireMainEnglish && (vid.currentSrc !== new URL(url).href || !mainEnglishTrack(vid))))) {
       if (requiredHeight !== null) {
-        guard.choose();
+        refuseSwitch();
         return false;
       }
-      guard.audioChanged(); // a manual play stays on the viewer's chosen track
+      if (!liveAudio) guard.audioChanged();
     }
     // Allow small encoding crops across episodes in one proven width class. A
     // full-frame source, a lower class or a same-file recovery gets no allowance.
-    const crop = !automaticRetry && requiredHeight !== null && guard.minimumHeight != null && start === undefined &&
+    const crop = (!automaticRetry || !!episodeChain) && requiredHeight !== null && guard.minimumHeight != null && start === undefined &&
       opts.item?.type === "series" && requiredHeight < requiredFloor && widthClass(vid.videoWidth) === requiredFloor &&
       height >= Math.floor(requiredFloor * 2 / 3) ? Math.min(16, Math.floor(requiredHeight / 100)) : 0;
     if (requiredHeight !== null && ((measured ? height < requiredHeight - crop || floor < requiredFloor : playing) ||
-      (playedHeight === null && !guard.automatic()))) {
-      if (recoveredPosition !== undefined) refuseSwitch();
-      else guard.choose();
+      (playedHeight === null && (!guard.automatic() || !retryAllowed())))) {
+      refuseSwitch();
       return false;
     }
-    if (playing && measured && (height > (playedHeight ?? 0) || floor > playedFloor)) {
+    if (playing && measured && (lines > (playedHeight ?? 0) || floor > playedFloor)) {
       guard.measured(vid.videoWidth, height);
-      playedHeight = Math.max(playedHeight ?? 0, height);
+      playedHeight = Math.max(playedHeight ?? 0, lines);
       playedFloor = Math.max(playedFloor, floor);
     }
     return true;
@@ -786,7 +826,8 @@ async function mountAndLoad(
   const advanceTo = (start: () => void) => {
     if (!ownsPlay() || episodeAdvance === "requested") return;
     if (guard && requiredHeight !== null && playedHeight === null) return guard.choose();
-    if (guard?.language && !matchesAudio(vid, guard.language, guard.allowUnknownAudio)) guard.audioChanged();
+    if (guard?.language && !liveAudio &&
+        !matchesAudio(vid, guard.language, guard.allowUnknownAudio)) guard.audioChanged();
     episodeAdvance = "requested";
     temporary.cancel();
     start();
@@ -827,7 +868,9 @@ async function mountAndLoad(
   let protectedUntil = timingPending ? Infinity : 0;
   let maySkipScene: ((start: number, end: number, preview?: boolean) => boolean) | undefined;
   let refreshTiming: ((force: boolean) => SkipSegment[] | undefined) | undefined;
-  const recovery = !protectedPlay && !opts.live && !isHls(url) && opts.item && guard && fileRecovery && subAbort
+  // Link repair is tied to the original file and cannot authenticate other episode siblings.
+  const recovery = (!episodeChain || sessionFallbacks.length === 1 || recoveredPosition !== undefined) &&
+    !protectedPlay && !opts.live && !isHls(url) && opts.item && guard && fileRecovery && subAbort
     ? wireFileRecovery(host, vid, ownsPlay, opts.item, guard, fileRecovery, subAbort.signal, () => positioned ? undefined : start) : undefined;
   const replayId = item?.id, replayEpisode = item?.resumeId, replayType = item?.type;
   const liveStation = opts.liveChannel && opts.live && item && isLiveType(item.type) && item.id === item.resumeId &&
@@ -918,6 +961,15 @@ async function mountAndLoad(
       opts.privatePlayback && vid.readyState > 0 && !vid.seeking && Number.isFinite(vid.currentTime) &&
         vid.currentTime >= 0 && vid.currentTime < vid.duration - START_END_MARGIN_SECONDS ? vid.currentTime : undefined,
     ) : undefined,
+    onRetryEpisode: !channel && !opts.privatePlayback && !protectedPlay && item?.type === "series" && opts.onRetryEpisode ? () => {
+      if (!ownsPlay() || episodeAdvance === "requested" || !vid.ended || vid.error || vid.seeking ||
+          !(vid.currentTime > 0 && vid.currentTime + 0.25 < vid.duration) || !Number.isFinite(vid.duration)) return false;
+      const previous = episodeAdvance;
+      episodeAdvance = "requested";
+      if (opts.onRetryEpisode?.(vid.currentTime)) return true;
+      if (ownsPlay()) episodeAdvance = previous;
+      return false;
+    } : undefined,
     browse: browse ? { ...browse, play: video => advanceTo(() => browse.play(video)) } : undefined,
     address: url,
     sourcePresentation: () => ownsPlay() ? opts.sourcePresentation?.(url) ?? null : null,
@@ -931,7 +983,8 @@ async function mountAndLoad(
     systemNextAllowed: localTitle && item?.type === "series" && nextEpisode && opts.systemNextAllowed ? confirm =>
       ownsPlay() && positioned && credited() && !dismissLower && episodeAdvance !== "requested" &&
       !nativePlaybackOwned() && (requiredHeight === null || playedHeight !== null) &&
-      (!guard?.language || matchesAudio(vid, guard.language, guard.allowUnknownAudio)) && !!vid.src && vid.currentSrc === vid.src &&
+      (!guard?.language || (liveAudio && playedHeight !== null) ||
+        matchesAudio(vid, guard.language, guard.allowUnknownAudio)) && !!vid.src && vid.currentSrc === vid.src &&
       (hls ? clearStream === hls && hls.media === vid && hls.url === url && hls.latestLevelDetails?.live === false
         : vid.src === new URL(url, globalThis.location?.href).href) && opts.systemNextAllowed?.(url, confirm) === true : undefined,
     upNext: !channel && !opts.privatePlayback && opts.item?.type === "series" && opts.upNext && nextEpisode ? {
@@ -1140,6 +1193,19 @@ async function mountAndLoad(
   }
   let playedSource: string | undefined;
   let awaitingPicture = false;
+  let firstAddress: string | undefined;
+  const firstFrame = () => {
+    if (!outcomeReported && !vid.error && acceptPicture(true)) reportOutcome(playedOutcome(vid, url));
+  };
+  // Collect the frame before the same timeupdate can spend a lookup or write progress.
+  if (waitForPicture) {
+    const lateFrame = () => {
+      if (firstAddress && !outcomeReported && !vid.paused && !vid.ended && !vid.seeking &&
+          vid.currentSrc === firstAddress && firstAddress === new URL(url).href) firstFrame();
+    };
+    vid.addEventListener("resize", lateFrame);
+    vid.addEventListener("timeupdate", lateFrame);
+  }
   const fileForProgress = () => {
     // Some TV browsers dispatch playing before the decoder reports its dimensions.
     if (awaitingPicture && ownsPlay() && !vid.error && !vid.paused && !vid.ended && vid.readyState >= 2 &&
@@ -1152,7 +1218,7 @@ async function mountAndLoad(
   // A sliding live window can have a finite duration. It is never a VOD
   // playhead or completion, even when the listing uses a movie or series ID.
   if (opts.item) {
-    wireResume(vid, channel || opts.providerBound ? undefined : opts.item, ownsPlay, source.prepared);
+    wireResume(vid, channel || opts.providerBound ? undefined : opts.item, ownsPlay, source.prepared, start !== undefined);
     if (!channel && !opts.providerBound && !opts.privatePlayback) controller.finishOnClose = wireProgress(vid, opts.item, ownsPlay,
       () => credited() && (!guard || (playedHeight === null ? requiredHeight === null : acceptPicture(true))),
       () => {
@@ -1205,15 +1271,13 @@ async function mountAndLoad(
     if (outcomeReported || !ownsPlay()) return;
     outcomeReported = true;
     try {
-      const audio = guard?.allowUnknownAudio && outcome.kind === "played" && outcome.width && outcome.height &&
-        !channel && !opts.privatePlayback && !protectedPlay && vid.currentSrc === new URL(url).href && episodeAudio(vid);
-      opts.onSourceOutcome?.(url, outcome, audio ? {
-        language: audio.language,
-        current: () => {
-          const now = episodeAudio(vid);
-          return isCurrentSource() && !vid.error && vid.currentSrc === new URL(url).href &&
-            now?.track === audio.track && now?.language === audio.language;
-        },
+      const current = () => isCurrentSource() && sessionProgressAdmission() && !withdrawn && !vid.error &&
+        !vid.srcObject && !vid.mediaKeys && vid.currentSrc === vid.src && vid.src === new URL(url).href;
+      const direct = liveAudio && outcome.kind === "played" && outcome.width && outcome.height &&
+        !channel && !opts.privatePlayback && !protectedPlay && current();
+      opts.onSourceOutcome?.(url, outcome, direct ? {
+        get language() { return current() ? episodeAudio(vid) ?? "" : ""; },
+        current,
       } : null);
       if (outcome.kind === "played" && opts.continueSource && !channel && !opts.privatePlayback &&
           !opts.providerBound && !protectedPlay && !isHls(url) && ownsPlay() && !vid.error &&
@@ -1248,12 +1312,13 @@ async function mountAndLoad(
     }
   };
   vid.addEventListener("playing", () => {
-    const firstFrame = () => {
-      if (!outcomeReported && acceptPicture(true)) reportOutcome(playedOutcome(vid, url));
-    };
+    firstAddress = vid.currentSrc || vid.src;
     if (!positioned && vid.seeking) vid.addEventListener("seeked", firstFrame, { once: true });
     else firstFrame();
   }, { once: true });
+  if (episodeChain) vid.addEventListener("ended", () => {
+    if (vid.ended && !vid.error && !vid.seeking && playedHeight === null && ownsPlay()) refuseSwitch();
+  });
   vid.addEventListener("error", () => {
     if (protectedPlay) {
       if (isCurrentSource()) {
@@ -1522,8 +1587,12 @@ async function mountAndLoad(
   }
 
   // Mounting controls can synchronously change the viewer or start a different play.
-  if (opts.privatePlayback && !ownsPlay()) {
+  if ((opts.privatePlayback || (episodeChain && automaticRetry)) && !ownsPlay()) {
     if (isCurrentSource()) close();
+    return;
+  }
+  if (episodeChain && automaticRetry && (!guard?.automatic() || opts.badSourceAutoRetry?.() === false || networkOffline())) {
+    guard?.choose();
     return;
   }
   // Never hand an unapproved stream to a key system or a fallback route.
@@ -1780,7 +1849,7 @@ function wireFileRecovery(host: HTMLElement, video: HTMLVideoElement, owns: () =
       video.currentTime === at && (!video.seeking || pendingStart() !== undefined);
     const mounted = () => current() && !paused && !video.ended && (failed || stalled());
     const allowed = () => sessionOptions.badSourceAutoRetry?.() === true && guard.automatic() && recovery.current() &&
-      browserOnline() && (!guard.language || matchesAudio(video, guard.language));
+      browserOnline() && (!guard.language || matchesAudio(video, guard.language, guard.allowUnknownAudio));
     if (!mounted() || !allowed()) {
       if (failed) choose();
       return;
@@ -1851,16 +1920,19 @@ function advanceSource(host: HTMLElement, reason: "decode" | "silent" | "manual"
     return true;
   };
   if (guard && (!sessionProgressAdmission() || !guard.current())) return false;
+  if (episodeChain && episodeAdvance === "requested") return true;
   if (reason !== "manual" && sessionOptions.badSourceAutoRetry?.() === false) {
     // Leave temporary stalls alone and let the audio probe explain silence. A fatal error offers Sources.
     return reason === "decode" && choose();
   }
-  if (guard && (reason === "manual" || !playedHeight || !guard.automatic())) return choose();
+  const opening = !!episodeChain && !playedHeight;
+  if (guard && (reason === "manual" || (!playedHeight && !opening) || !guard.automatic() ||
+      (episodeChain && (document.hidden || networkOffline())))) return choose();
   if (sessionIndex >= sessionFallbacks.length - 1) return choose();
   const old = host.querySelector<HTMLVideoElement>("video");
-  if (guard && (!old || !Number.isFinite(old.currentTime) || old.currentTime < 0 ||
+  if (guard && !opening && (!old || !Number.isFinite(old.currentTime) || old.currentTime < 0 ||
     !Number.isFinite(old.duration) || old.currentTime >= old.duration - 5 ||
-    (guard.language && !matchesAudio(old, guard.language)))) return choose();
+    (guard.language && !matchesAudio(old, guard.language, guard.allowUnknownAudio)))) return choose();
   if (guard || reason === "stall" || (reason !== "manual" && sessionStallFloor !== null)) {
     // A failed hop target must not send a later automatic retry to a source the hop rejected. Keep
     // those sources in order for the viewer's Try Next Source button.
@@ -1868,15 +1940,16 @@ function advanceSource(host: HTMLElement, reason: "decode" | "silent" | "manual"
     if (!facts || !old) return choose();
     const label = facts.get(sessionFallbacks[sessionIndex])?.resolution ?? null;
     const picture = playingFloor(label, old.videoWidth, old.videoHeight);
-    const floor = guard ? Math.max(playedFloor, picture ?? 0) :
+    const floor = opening ? requiredFloor : guard ? Math.max(playedFloor, picture ?? 0) :
       sessionStallFloor === null ? picture : Math.max(sessionStallFloor, picture ?? 0);
     const target = hopTargetIndex(sessionFallbacks, sessionIndex, floor, (url) => facts.get(url));
     if (target < 0) return choose();
-    if (guard) {
+    if (guard && !opening) {
       requiredHeight = playedHeight;
       requiredFloor = playedFloor;
+      if (episodeChain) episodeChain.start = old.currentTime > 0 ? old.currentTime : undefined;
     }
-    if (reason === "stall" || sessionStallFloor !== null) sessionStallFloor = floor;
+    if (!opening && (reason === "stall" || sessionStallFloor !== null)) sessionStallFloor = floor;
     const [chosen] = sessionFallbacks.splice(target, 1);
     sessionFallbacks.splice(sessionIndex + 1, 0, chosen);
   }
@@ -1896,7 +1969,7 @@ function replaceSource(host: HTMLElement, reason: "decode" | "silent" | "manual"
   host.innerHTML = "";
   const source = beginSource(host, myToken, guard);
   const { vid, ownsPlay } = source;
-  if (!recovered && (guard || resumeAt > 1)) {
+  if (!recovered && !episodeChain && (guard || resumeAt > 1)) {
     vid.addEventListener(
       "loadedmetadata",
       () => {
@@ -1969,6 +2042,7 @@ function wireStallHop(host: HTMLElement, vid: HTMLVideoElement, opts: PlayOption
   let starvation = persistentBuffering();
   let warned = false;
   let clock = startStallClock(Date.now());
+  let openingAt = clock.loadAt;
   let repeated = repeatedStalls();
   const restart = () => {
     if (!isCurrentSource()) return;
@@ -1987,7 +2061,7 @@ function wireStallHop(host: HTMLElement, vid: HTMLVideoElement, opts: PlayOption
     Number.isFinite(vid.currentTime) && vid.currentTime > 0 && Number.isFinite(vid.duration) &&
     vid.currentTime < vid.duration - END_HOLD_SECONDS && !playerPopupOpen(host) &&
     !host.querySelector("#pl-still:not([hidden])") && sessionProgressAdmission() && guard?.current() &&
-    guard.automatic() && (!guard.language || matchesAudio(vid, guard.language)) &&
+    guard.automatic() && (!guard.language || matchesAudio(vid, guard.language, guard.allowUnknownAudio)) &&
     !subtitleTiming?.mount?.ratioId && !subtitleTiming?.delaySeconds;
   let expired: (() => boolean) | undefined;
   const watch = window.setInterval(() => {
@@ -2007,6 +2081,14 @@ function wireStallHop(host: HTMLElement, vid: HTMLVideoElement, opts: PlayOption
     const blocked = !!document.hidden || !!vid.error || !!dismissLower ||
       playerPopupOpen(host) || !!host.querySelector("#pl-still:not([hidden])");
     if (blocked) sample.paused = true;
+    if (episodeChain && playedHeight === null) {
+      if (sample.paused || !sample.online || networkOffline() || sample.ended) openingAt = sample.now;
+      else if (sample.now - openingAt >= EPISODE_OPEN_SECONDS * 1000 && opts.badSourceAutoRetry?.() !== false) {
+        if (recovery && sample.readyState < 3) return recovery.stall();
+        if (advanceSource(host, "stall")) window.clearInterval(watch);
+        return;
+      }
+    }
     const step = observeStall(clock, sample, recovery?.resuming());
     clock = step.clock;
     const settledSample = vid.seeking ? { ...sample, paused: true } : sample;
@@ -2166,9 +2248,10 @@ function startAtLinkTime(video: HTMLVideoElement, token: number): boolean {
 }
 
 /** A private session may read a saved place. A live link can only use its explicit start. */
-function wireResume(video: HTMLVideoElement, item: CWItem | undefined, admitted: () => boolean, prepared: boolean): void {
+function wireResume(video: HTMLVideoElement, item: CWItem | undefined, admitted: () => boolean, prepared: boolean,
+  positioned: boolean): void {
   const token = playToken;
-  const requiredResume = !!sessionOptions.continuity && (sessionIndex > 0 || sessionOptions.continuity.requiredStart !== undefined);
+  const requiredResume = positioned || (!!sessionOptions.continuity && !episodeChain && sessionIndex > 0);
   const resume = () => {
     if (!admitted() || requiredResume || startAtLinkTime(video, token) || !item) return;
     // A fallback may already have resumed at this play's actual position, ahead of any saved place.
@@ -2237,7 +2320,12 @@ function advanceAfterEnded(admitted: () => boolean): void {
   if (controller?.host?.classList.contains("pl-mini")) return close();
   const next = sessionOptions.onNextEpisode;
   const current = () => admitted() && episodeAdvance === "ready" && (sessionOptions.upNext?.automatic() ?? true);
-  if (!current()) return;
+  if (!current()) {
+    // The listing can retire independently of the player. At EOF an unreadable
+    // card has no safe target, so return to Detail without dispatching stale Next.
+    if (next && admitted() && episodeAdvance === "ready" && sessionOptions.upNext && !sessionOptions.upNext.read()) close();
+    return;
+  }
   if (!next) return controller?.atFeatureEnd?.();
   const rollOn = (): void => {
     // Continue may arrive after a viewer change, a fallback or an explicit Next.
@@ -2457,9 +2545,10 @@ function primaryLanguage(tag: string): string {
 /** A browser or HLS track can contradict a single advertised language. Browsers
  *  without a track API have only the installation's unambiguous audio tag. */
 function matchesAudio(video: HTMLVideoElement, expected: string, allowUnknown = false): boolean {
-  if (allowUnknown && !hls) {
+  if (allowUnknown) {
+    if (!expected) return true;
     const audio = episodeAudio(video);
-    return !!audio && (!expected || !audio.language || audio.language === expected);
+    return audio === "" || audio === expected;
   }
   const tracks = (video as HTMLVideoElement & {
     audioTracks?: ArrayLike<{ enabled: boolean; language?: string }>;
@@ -2475,22 +2564,20 @@ function nativeAudio(video: HTMLVideoElement) {
   return (video as HTMLVideoElement & { audioTracks?: ArrayLike<NativeAudio> & EventTarget }).audioTracks;
 }
 
-// An absent track API and a genuinely unlabelled track are different from
-// a disabled, conflicting or commentary track. Keep the exact enabled track
-// so an audio change cannot authorize an already-prepared handoff.
+// The enabled main track is a live language hint, not the identity of the file.
+// An ambiguous inventory cannot prove a different language. An explicitly
+// labelled extra is not the main rendition to select automatically.
 function episodeAudio(video: HTMLVideoElement) {
-  if (hls) return;
-  const tracks = Array.from(nativeAudio(video) ?? []);
-  if (!tracks.length) return { track: undefined, language: "" };
-  const enabled = tracks.filter(track => track.enabled);
-  if (enabled.length !== 1) return;
-  const track = enabled[0];
+  const rendition = hls?.audioTracks?.[hls.audioTrack];
+  const enabled = Array.from(nativeAudio(video) ?? []).filter(track => track.enabled);
+  const track = rendition ? { kind: rendition.characteristics, language: rendition.lang, label: rendition.name }
+    : enabled.length === 1 ? enabled[0] : undefined;
+  if (!track) return "";
   if (/commentary|audio description|describes-video|descriptions/i.test([track.kind, track.label].join(" "))) return;
   const tag = baseLanguage(subtitleLanguage(track.language ?? ""));
   const label = baseLanguage(subtitleLanguage("", track.label));
-  const language = tag && tag !== "und" && tag !== "mul" ? tag : label;
-  if (language && label && language !== label) return;
-  return { track, language };
+  if (!tag || /^(?:und|mul|mis|zxx|q[a-t][a-z])$/.test(tag)) return label;
+  return label && tag !== label ? "" : tag;
 }
 
 function mainEnglishTrack(video: HTMLVideoElement): NativeAudio | undefined {
@@ -2591,7 +2678,9 @@ function audioSelection(video: HTMLVideoElement, ownsPlay: () => boolean, requir
       }),
     };
   };
-  return { select, menu };
+  const viewerChoice = () => manualAudio !== null && inventory().some(row =>
+    row.active && row.track === applied?.track && (!manualAudio || row.key === manualAudio));
+  return { select, menu, viewerChoice };
 }
 
 function selectableSubtitleTracks(video: HTMLVideoElement): TextTrack[] {
@@ -3242,6 +3331,7 @@ export function close(): void {
   sourceGen++; // a retired video can still emit errors or finish a silent-audio probe
   sessionFallbacks = [];
   sessionIndex = 0;
+  episodeChain = undefined;
   sessionOptions = {};
   trackOwner = null;
   if (sessionProgressAdmission.movieEnd) delete sessionProgressAdmission.movieEnd;

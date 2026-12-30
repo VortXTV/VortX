@@ -2630,7 +2630,7 @@ for (const [duration, stop, story] of [[1723.7, 1523, false], [2700, 2598, false
     assert.equal($("up-next").hidden, false);
     assert.equal($("up-next-status").textContent, "Source ended early");
     assert.equal($("up-next-time").hidden, true);
-    assert.equal($("up-next-stay").textContent, "Retry this episode");
+    assert.equal($("up-next-stay").textContent, "Sources");
     $("up-next-play").click();
     assert.deepEqual(events, ["play"]);
     assert.deepEqual(state.progress, progressAtEnd, "no progress beyond the actual cutoff");
@@ -2640,7 +2640,10 @@ for (const [duration, stop, story] of [[1723.7, 1523, false], [2700, 2598, false
 
 for (const action of ["stay", "source", "play"]) {
   test(`an uncertain early end offers current and next episode choices (${action})`, async () => {
-    const { v, events } = await upNextFixture({ onShowSources: () => { events.push("retry"); return true; } });
+    const { v, events } = await upNextFixture({
+      onShowSources: () => { events.push("current sources"); return true; },
+      onRetryEpisode: seconds => { events.push(["retry", seconds]); return true; },
+    });
     atCredits(v, 1486);
     earlyEnd(v);
     assert.deepEqual(events, []);
@@ -2653,10 +2656,48 @@ for (const action of ["stay", "source", "play"]) {
     button.dispatchEvent(new FakeEvent("pointerdown", { bubbles: true, isPrimary: true, button: 0 }));
     assert.deepEqual(events, [], "a pointer press alone is not a selection");
     button.click();
-    assert.deepEqual(events, [action === "stay" ? "retry" : action === "source" ? "sources" : "play"]);
+    button.click();
+    assert.deepEqual(events, [action === "stay" ? ["retry", 1486] : action === "source" ? "sources" : "play"]);
     assert.deepEqual(state.progress, []);
   });
 }
+
+test("an unavailable early retry keeps the current episode's explicit source list available", async () => {
+  const { v, events } = await upNextFixture({
+    onRetryEpisode: () => false,
+    onShowSources: () => { events.push("current sources"); return true; },
+  });
+  atCredits(v, 1425);
+  earlyEnd(v);
+  $("up-next-stay").click();
+  assert.deepEqual(events, ["current sources"]);
+  assert.deepEqual(state.progress, []);
+});
+
+for (const back of ["Escape", "Back", "remote"]) {
+  test(back + " exits an early end without leaving a bare player or launching another episode", async () => {
+    const { v, events } = await upNextFixture({ onRetryEpisode: () => assert.fail("unexpected retry") });
+    atCredits(v, 1482);
+    earlyEnd(v);
+    assert.equal($("up-next").hidden, false);
+    if (back === "Escape") press("Escape");
+    else if (back === "Back") host.querySelector(".pl-back").click();
+    else if (!player.dismissPlayerSurface()) player.close();
+    assert.equal(player.isPlayerOpen(), false);
+    assert.deepEqual(events, []);
+    assert.deepEqual(state.progress, []);
+  });
+}
+
+test("a retired listing at genuine EOF exits without using a stale Next target", async () => {
+  const { v, events, retire } = await upNextFixture();
+  atCredits(v);
+  retire();
+  end(v);
+  assert.equal(player.isPlayerOpen(), false);
+  assert.deepEqual(state.progress, [["tt44:1:1", 1500]]);
+  assert.deepEqual(events, []);
+});
 
 test("Up next counts real playback, clears on seek and stale metadata, and never advances on a timer", async () => {
   const { v, events, retire } = await upNextFixture();
@@ -3212,13 +3253,14 @@ test("an automatically matched unlabelled file must confirm its main English aud
   }
 });
 
-test("same-release playback accepts unknown audio but never a known contradiction, disabled or commentary track", async () => {
+test("same-release playback accepts unknown and mixed audio but refuses a known contradiction or commentary at opening", async () => {
   const url = "https://media.test/episode.mp4";
   const main = { enabled: true, kind: "main", language: "en" };
   for (const [tracks, language] of [[undefined, ""], [[], ""], [[{ ...main, language: "" }], ""],
-    [[{ ...main, language: "unknown" }], ""], [[{ ...main, language: "und" }], ""], [[main], "en"],
+    ...["unknown", "und", "mul", "zxx", "mis", "qaa", "qtz"].map(language => [[{ ...main, language }], ""]),
+    [[{ ...main, language: "eng", label: "Japanese" }], ""], [[main, main], ""], [[main], "en"],
     [[{ ...main, language: "fr" }], null], [[{ ...main, language: "", label: "French" }], null],
-    [[{ ...main, kind: "commentary" }], null], [[{ ...main, enabled: false }], null]]) {
+    [[{ ...main, kind: "commentary" }], null], [[{ ...main, enabled: false }], ""]]) {
     let choices = 0, measured = 0, proof;
     await player.play(url, "Title", {
       onSourceOutcome: (_, outcome, audio) => { proof = audio; },
@@ -3233,12 +3275,56 @@ test("same-release playback accepts unknown audio but never a known contradictio
       assert.equal(proof?.language, language);
       assert.equal(proof.current(), true);
       v.audioTracks = [{ ...main, language: "fr" }];
-      assert.equal(proof.current(), false);
+      assert.equal(proof.current(), true);
+      assert.equal(proof.language, "fr");
+      v.src = "https://media.test/replacement.mp4";
+      assert.equal(proof.current(), false, "the next URL is loading");
+      v.src = url;
+      v.currentSrc = "https://media.test/other.mp4";
+      assert.equal(proof.current(), false, "the file itself changed");
     }
     player.close();
     if (proof) assert.equal(proof.current(), false);
   }
 });
+
+for (const signal of ["resize", "timeupdate"]) {
+  for (const minimumHeight of [null, 1080]) {
+    test(`a delayed ${signal} supplies one measured episode proof for minimum height ${minimumHeight}`, async () => {
+      const seen = [], outcomes = [], files = [], preparations = [];
+      const url = "https://media.test/late.mkv";
+      await player.play(url, "Late", {
+        item: { id: "show", type: "series", resumeId: "show:1:2", name: "Show" },
+        continuity: { language: "en", allowUnknownAudio: true, minimumHeight, minimumFloor: minimumHeight,
+          current: () => true, automatic: () => true, measured: (w, h) => seen.push([w, h]), choose: () => seen.push("choose") },
+        onSourceOutcome: (_, result, proof) => outcomes.push({ result, proof }),
+        onPrepareNextEpisode: () => preparations.push(outcomes[0]?.proof?.language),
+        continueSource: source => { files.push(source); return "episode"; },
+      });
+      const v = video();
+      Object.assign(v, { currentSrc: url, videoWidth: 0, videoHeight: 0, audioTracks: [{ enabled: true, language: "eng" }] });
+      v.dispatchEvent(new FakeEvent("playing"));
+      atCredits(v, 750);
+      assert.deepEqual([seen, outcomes, files, preparations], [[], [], [], []]);
+      assert.deepEqual(state.progress, []);
+      Object.assign(v, { videoWidth: 1920, videoHeight: 1080 });
+      v.dispatchEvent(new FakeEvent(signal));
+      v.dispatchEvent(new FakeEvent("resize"));
+      v.dispatchEvent(new FakeEvent("timeupdate"));
+      assert.deepEqual(seen, [[1920, 1080]]);
+      assert.deepEqual(files, [url]);
+      assert.deepEqual(preparations, ["en"]);
+      assert.equal(outcomes.length, 1);
+      const { result, proof } = outcomes[0];
+      assert.deepEqual(result, { kind: "played", width: 1920, height: 1080 });
+      assert.equal(proof.language, "en");
+      assert.equal(proof.current(), true);
+      state.viewer = "B";
+      assert.equal(proof.current(), false);
+      assert.equal(proof.language, "");
+    });
+  }
+}
 
 test("a matching enabled track wins over a different default when an unlabelled release opens", async () => {
   const url = "https://media.test/episode.mp4";
