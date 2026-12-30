@@ -1667,23 +1667,33 @@ class DetailViewModel(
             }
         }
 
-        fun preparedGroups(raw: List<StreamGroup>, ctx: SourceListModel.Context,
+        fun preparedGroups(raw: List<StreamGroup>, ctx: SourceListModel.Context): List<StreamGroup> =
+            eligible(SourceListModel.displayGroups(raw, ctx))
+
+        // A provider may label the watched audio and still use a different group for every file.
+        // Only a live receipt can bridge that gap, under the same restrictions as a cold refresh.
+        val canCheckComplete get() = observedEnglish != null && proof.language == "en" &&
+            episodeAdvance == null && titleActionsAllowed && sourcePresentation?.progressOwner != null &&
+            ProfileStore.sharedOrNull()?.active?.isKids == false
+
+        fun completeGroups(raw: List<StreamGroup>, ctx: SourceListModel.Context,
                            detail: MetaDetail, next: Episode): List<StreamGroup> {
+            if (!canCheckComplete || observedEnglish?.invoke(mount.playable) != true) return emptyList()
             val shown = SourceListModel.displayGroups(raw, ctx)
-            if (!proof.observedOnly) return eligible(shown)
-            return freshCandidates(raw, shown, detail, next, ctx.prefs, observedEnglish?.invoke(mount.playable) == true)
+            if (eligible(shown).isNotEmpty()) return emptyList()
+            return freshCandidates(raw, shown, detail, next, ctx.prefs, heard = true)
         }
 
         fun acceptsPrepared(prepared: PreparedEpisode): Boolean {
             val publication = prepared.completePublication
             val raw = prepared.preparation.groups
-            if (!proof.observedOnly) return publication == null && accepts(prepared.source, raw)
-            if (publication == null || publication != prepared.preparation.sourcePublicationId ||
+            if (publication == null) return !proof.observedOnly && accepts(prepared.source, raw)
+            if (publication != prepared.preparation.sourcePublicationId ||
                 prepared.preparation.owner != mount.owner || !prepared.preparation.isCurrent()) return false
             val detail = (_meta.value as? UiState.Success)?.data ?: return false
             val next = detail.automaticEpisode(target) ?: return false
             val ctx = preparationDisplay(detail, next, playbackSourcePreferences(), PlaybackBehaviorSettings.directLinksOnly(app))
-            return preparedGroups(raw, ctx, detail, next).singleOrNull()?.streams?.singleOrNull() == prepared.source &&
+            return completeGroups(raw, ctx, detail, next).singleOrNull()?.streams?.singleOrNull() == prepared.source &&
                 prepared.playable.matchesDirectEpisode(prepared.source, next, detail, mount.owner)
         }
 
@@ -1710,8 +1720,10 @@ class DetailViewModel(
         return AutomaticChoice(mount, proof, access, target, exactRetry, deliberate, observedEnglish).takeIf { it.current() }
     }
 
-    private fun automaticChoiceForAdvance(target: String?, deliberate: Boolean = false): AutomaticChoice? =
-        target?.let { automaticChoice(it, deliberate = deliberate) }?.takeIf { it.proof.target != target }
+    private fun automaticChoiceForAdvance(target: String?, deliberate: Boolean = false,
+                                          observedEnglish: ((Playable) -> Boolean)? = null): AutomaticChoice? =
+        target?.let { automaticChoice(it, deliberate = deliberate, observedEnglish = observedEnglish) }
+            ?.takeIf { it.proof.target != target }
 
     private fun visiblePlayerGroups(): List<StreamGroup> = sourcePublicationBridge.visibleGroups(
         sourceRequestFence.currentToken(), (_streams.value as? UiState.Success)?.data.orEmpty())
@@ -3909,8 +3921,7 @@ class DetailViewModel(
             automatic && advance && episodeAdvance == null && titleActionsAllowed && nextEpisode() == target &&
                 sourcePresentation?.progressOwner != null && ProfileStore.sharedOrNull()?.active?.isKids == false
         }
-        val selection = if (automatic || advance) automaticChoiceForAdvance(target.id)
-            ?: observedEnglish?.let { automaticChoice(target.id, observedEnglish = it) }?.takeIf { it.proof.target != target.id }
+        val selection = if (automatic || advance) automaticChoiceForAdvance(target.id, observedEnglish = observedEnglish)
             ?: (if (!automatic && episodeAdvance != null && switchIsCurrent != null)
                 automaticChoiceForAdvance(target.id, deliberate = true) else null)
             ?: return Result.failure(IllegalStateException("Choose a source to continue this episode.")) else null
@@ -3933,7 +3944,7 @@ class DetailViewModel(
         // load providers or resolve again; host acceptance alone installs its source-list context.
         preparedEpisodeSlot.claim(target.id)?.let { claimed ->
             // A manual switch has no automatic decoder receipt. Resolve it normally.
-            if (claimed.episode.completePublication == null || selection?.proof?.observedOnly == true)
+            if (claimed.episode.completePublication == null || selection?.canCheckComplete == true)
                 return preparedEpisodeResolution(claimed, target, detail, selection)
             claimed.episode.close()
         }
@@ -5322,12 +5333,11 @@ class DetailViewModel(
 
     /** Decoder-only language evidence is scoped to this mount and the immediate successor. */
     private fun preparationChoice(episodeId: String): AutomaticChoice? {
-        automaticChoiceForAdvance(episodeId)?.let { return it }
-        val confirmedEnglish = acceptedMount?.confirmedEnglish ?: return null
-        if (episodeAdvance != null || !titleActionsAllowed || sourcePresentation?.progressOwner == null ||
-            ProfileStore.sharedOrNull()?.active?.isKids != false || nextEpisode()?.id != episodeId) return null
-        return automaticChoice(episodeId, observedEnglish = confirmedEnglish)
-            ?.takeIf { it.proof.observedOnly && it.proof.target != episodeId }
+        val confirmedEnglish = acceptedMount?.confirmedEnglish?.takeIf {
+            episodeAdvance == null && titleActionsAllowed && sourcePresentation?.progressOwner != null &&
+                ProfileStore.sharedOrNull()?.active?.isKids == false && nextEpisode()?.id == episodeId
+        }
+        return automaticChoiceForAdvance(episodeId, observedEnglish = confirmedEnglish)
     }
 
     /** A moving playhead can precede the decoded picture and the accepted release. */
@@ -5464,29 +5474,28 @@ class DetailViewModel(
         val instantOnly = sticky?.keepsInstantSource == true
         // The ranked rows behind the pick, tried when the binge transport refuses a lead hash.
         fun rankPreparation(groups: List<StreamGroup>): List<StreamSource> =
-            StreamRanking.rankedCandidates(selection.preparedGroups(groups, displayContext, detail, target),
+            StreamRanking.rankedCandidates(selection.preparedGroups(groups, displayContext),
                 continuity = continuity, binge = binge, pin = pin, sticky = sticky,
                 providerPenalty = { it in unhealthy }, prefs = prefs, keepInstantSource = true, automaticBinge = true)
                 .filter(SourceWarmer::canStageLocally)
+        fun best(groups: List<StreamGroup>) = StreamRanking.best(groups,
+            continuity = continuity, binge = binge, pin = pin, sticky = sticky,
+            providerPenalty = { it in unhealthy }, prefs = prefs,
+            keepInstantSource = instantOnly, automaticBinge = true)?.takeIf(SourceWarmer::canStageLocally)
         val prepared = try {
             withBingeTransport(instantOnly) {
                 preparedEpisodeSlot.prepare(ticket, target.id, preparation, choose = { groups ->
                     wantedRows = groups.filter { it.addon.equals(wanted, ignoreCase = true) }.sumOf { it.streams.size }
-                    StreamRanking.best(selection.preparedGroups(groups, displayContext, detail, target),
-                        continuity = continuity, binge = binge, pin = pin, sticky = sticky,
-                        providerPenalty = { it in unhealthy }, prefs = prefs,
-                        keepInstantSource = instantOnly, automaticBinge = true)
-                        ?.takeIf(SourceWarmer::canStageLocally)
+                    best(selection.preparedGroups(groups, displayContext))
                 }, timeoutMs = attemptTimeoutMs,
                     selectionTimeoutMs = NextEpisodePreloadPolicy.selectionWindowMs(attemptTimeoutMs),
                     advance = PreparedEpisodeSlot.Advance(viewModelScope) { selection.readyForAdvance(it, target, displayContext) },
-                    requireComplete = selection.proof.observedOnly,
+                    completeChoice = if (!selection.canCheckComplete) null else PreparedEpisodeSlot.CompleteChoice(
+                        choose = { groups -> best(selection.completeGroups(groups, displayContext, detail, target)) },
+                        accepts = { row, resolved -> resolved.matchesDirectEpisode(row, target, detail, selection.mount.owner) },
+                    ),
                     admitResolved = { resolved ->
-                        selection.current() && selection.proof.permits(resolved) && (!instantOnly || !resolved.isTorrent) &&
-                            (!selection.proof.observedOnly || selection.preparedGroups(preparation.groups, displayContext, detail, target)
-                                .singleOrNull()?.streams?.singleOrNull()?.let { row ->
-                                    resolved.matchesDirectEpisode(row, target, detail, selection.mount.owner)
-                                } == true)
+                        selection.current() && selection.proof.permits(resolved) && (!instantOnly || !resolved.isTorrent)
                     },
                     alternates = { groups -> if (instantOnly) rankPreparation(groups) else emptyList() })
             }
@@ -5496,7 +5505,7 @@ class DetailViewModel(
         }
         logWanted(wantedRows?.let { if (it > 0) "rows:$it" else "empty" } ?: "timeout")
         if (!prepared || !preparedEpisodeSlot.accepts(ticket)) return false
-        if (!selection.proof.observedOnly) recordPreparedPick(target, ticket, prefs.isKids)
+        recordPreparedPick(target, ticket, prefs.isKids)
         return preparedEpisodeSlot.accepts(ticket)
     }
 
@@ -5507,6 +5516,7 @@ class DetailViewModel(
     private fun recordPreparedPick(target: Episode, ticket: PreparedEpisodeSlot.Ticket<PreparedEpisodeAuthority>,
                                    rankedForKids: Boolean) {
         val value = preparedEpisodeSlot.peek(target.id) ?: return
+        if (value.completePublication != null) return // Decoder evidence belongs only to this live mount.
         val sticky = ticket.capture.access.sticky
         val origin = _selectedEpisodeId.value?.takeIf { it != target.id } ?: return
         // Omission belongs to this streaming visit. It must not change a future Home resume target.

@@ -60,8 +60,9 @@ class NextEpisodeArrivalTest {
             }
             val slot = PreparedEpisodeSlot<Int>({ it == 1 })
             val preparing = async {
-                slot.prepare(slot.begin(1), target.id, preparation, ::choose,
-                    advance = PreparedEpisodeSlot.Advance(this@runTest, ::exact), requireComplete = true)
+                slot.prepare(slot.begin(1), target.id, preparation, { null },
+                    advance = PreparedEpisodeSlot.Advance(this@runTest) { false },
+                    completeChoice = PreparedEpisodeSlot.CompleteChoice(::choose) { row, video -> row.url == video.url })
             }
             advanceTimeBy(119)
             assertEquals(0, preparation.resolves)
@@ -70,6 +71,48 @@ class NextEpisodeArrivalTest {
             assertEquals(accepted, preparing.await())
             assertEquals(if (accepted) 1 else 0, preparation.resolves)
             assertEquals(if (accepted) "batch" else null, slot.peek(target.id)?.completePublication)
+            slot.invalidate()
+            assertEquals(1, preparation.closes)
+        }
+    }
+
+    @Test fun aChangedFileGroupNeedsTheSameLiveDecoderAndInstallationAfterResolution() = runTest {
+        val changed = next.copy(bingeGroup = "per-file-next")
+        val rows = listOf(group.copy(streams = listOf(changed)))
+        val complete = partial.copy(groups = rows, terminal = true, loaded = 4, selectionReady = true)
+        for (change in listOf("none", "decoder", "installation", "url", "duplicate", "withdrawn")) {
+            var decoderCurrent = true
+            val preparation = Preparation(afterResolve = { row ->
+                when (change) {
+                    "decoder" -> decoderCurrent = false
+                    "installation" -> groups = listOf(group.copy(streams = listOf(row.copy(sourceInstallation = SourceInstallation()))))
+                    "duplicate" -> groups = listOf(group.copy(streams = listOf(row, row.copy(nativePlaybackToken = "extra"))))
+                    "withdrawn" -> groups = emptyList()
+                }
+                if (change == "url") "https://video.invalid/wrong" else requireNotNull(row.url)
+            }) {
+                emit(complete.copy(terminal = false, loaded = 3))
+                delay(120)
+                emit(complete)
+            }.apply { groups = rows }
+            val slot = PreparedEpisodeSlot<Int>({ it == 1 })
+            val preparing = async {
+                slot.prepare(slot.begin(1), target.id, preparation, ::choose,
+                    advance = PreparedEpisodeSlot.Advance(this@runTest, ::exact),
+                    completeChoice = PreparedEpisodeSlot.CompleteChoice({ raw ->
+                        raw.singleOrNull()?.streams?.singleOrNull()?.takeIf { decoderCurrent }
+                    }) { row, video -> row.url == video.url })
+            }
+            advanceTimeBy(119)
+            assertEquals(0, preparation.resolves)
+            assertFalse(preparing.isCompleted)
+            assertEquals(change, change == "none", preparing.await())
+            assertEquals(1, preparation.requests)
+            assertEquals(1, preparation.resolves)
+            val claimed = slot.claim(target.id)?.episode
+            assertEquals(if (change == "none") changed else null, claimed?.source)
+            assertEquals(if (change == "none") "batch" else null, claimed?.completePublication)
+            claimed?.close()
             slot.invalidate()
             assertEquals(1, preparation.closes)
         }
@@ -93,7 +136,10 @@ class NextEpisodeArrivalTest {
         assertTrue(state.value.settled)
     }
 
-    private inner class Preparation(private val replies: suspend FlowCollector<StreamLoadUpdate>.() -> Unit) : SourcePreparation {
+    private inner class Preparation(
+        private val afterResolve: Preparation.(StreamSource) -> String = { requireNotNull(it.url) },
+        private val replies: suspend FlowCollector<StreamLoadUpdate>.() -> Unit,
+    ) : SourcePreparation {
         override val owner = ContinueWatchingOwner("owner", "account", "viewer", true, 1)
         override val sourcePublicationId = "batch"
         override var groups = partial.groups
@@ -104,7 +150,7 @@ class NextEpisodeArrivalTest {
         override fun updates() = flow<StreamLoadUpdate> { requests++; replies() }
         override suspend fun resolve(source: StreamSource): Result<Playable> {
             resolves++
-            return Result.success(Playable(requireNotNull(source.url), "Second"))
+            return Result.success(Playable(afterResolve(source), "Second"))
         }
         override fun close() { closes++ }
         override fun adopt() = null
@@ -125,7 +171,8 @@ class NextEpisodeArrivalTest {
         val ticket = slot.begin(1)
         val prepared = async {
             slot.prepare(ticket, target.id, preparation, ::choose,
-                advance = PreparedEpisodeSlot.Advance(this@runTest, ::exact))
+                advance = PreparedEpisodeSlot.Advance(this@runTest, ::exact),
+                completeChoice = PreparedEpisodeSlot.CompleteChoice({ error("ordinary match wins early") }) { _, _ -> false })
         }
         advanceTimeBy(119)
         assertNull(slot.peek(target.id))

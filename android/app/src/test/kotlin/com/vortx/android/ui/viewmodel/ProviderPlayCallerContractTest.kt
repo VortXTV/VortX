@@ -43,7 +43,7 @@ class ProviderPlayCallerContractTest {
         val model = source("ui/viewmodel/DetailViewModel")
         val resolver = model.substringAfter("suspend fun resolveEpisodeSwitch(")
             .substringBefore("private fun preparedEpisodeResolution(")
-        val check = resolver.indexOf("if (automatic || advance) automaticChoiceForAdvance(target.id)")
+        val check = resolver.indexOf("if (automatic || advance) automaticChoiceForAdvance(target.id, observedEnglish = observedEnglish)")
         assertTrue("Playback intent must not be the only reason to enforce quality", check >= 0)
         assertTrue(resolver.indexOf("preparedEpisodeSlot.claim(target.id)") > check)
         assertTrue(resolver.indexOf("selection?.eligible(groups)") > check)
