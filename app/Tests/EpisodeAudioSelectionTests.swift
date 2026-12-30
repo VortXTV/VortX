@@ -729,6 +729,15 @@ extension EpisodeAudioSelectionTests {
                           "a stale or superseded per-file reply grants no playback")
                 }
             }
+            for label in ["", ".English"] {
+                let otherCut = row(2, grade: "BluRay.REMUX", label: label, release: following)
+                let rightCut = row(2, label: label, release: following)
+                let reply = CoreStreamSourceGroup(id: base, addon: addon, streams: [otherCut, rightCut])
+                let eligible = watched.directNextGroups([reply], title: meta.name, season: 1, episode: 2,
+                    watching: current, audio: "en", excluding: [current.playableURL!]).flatMap(\.streams)
+                check(perFile(otherCut).isEmpty && eligible == [rightCut],
+                      "a higher grade is a different release when only the group prefix is stable")
+            }
             for bad in [row(2, release: "other|" + following), row(2, release: following + "0"),
                         row(2, release: following, extra: ["name": "[AD+] 4K"]),
                         row(2, label: ".French", release: following), row(3, release: following),
