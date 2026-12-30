@@ -1139,7 +1139,13 @@ export function episodeBonus(row: Stream, episode: Video, checkedFile?: string) 
   const file = path.slice(path.lastIndexOf("/") + 1);
   if (numberedBonus(file, episode)) return true;
   return [row.name, row.title, row.description].some(text => typeof text === "string" &&
-    bonusMarker.test(text) && text.split(/\r?\n/).some(line => numberedBonus(episodeLine(line), episode, file)));
+    bonusMarker.test(text) && text.split(/\r?\n/).some((line, index, lines) => {
+      // Join only a standalone label directly below its chapter, never a
+      // subtitle field, provider note or a label from a different field.
+      const label = line.trim();
+      const heading = index > 0 && bonusMarker.exec(label)?.[0] === label ? lines[index - 1] + " " + label : line;
+      return numberedBonus(episodeLine(heading), episode, file);
+    }));
 }
 
 function supplemental(row: Stream, file: string, episode: Video) {

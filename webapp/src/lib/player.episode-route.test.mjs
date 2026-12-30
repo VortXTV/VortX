@@ -343,13 +343,14 @@ for (const action of ["EOF", "Next", "drawer"]) for (const shape of ["anime","qu
     assert.deepEqual(route.opens,[member(1,1).url,member(2,2).url,member(2,3).url]);
   });
 }
-for (const field of ["filename","description"]) for (const scenario of ["alone","filtered full","other episode","also full","actual title","chosen clip"]) {
+for (const field of ["filename","description","split heading"]) for (const scenario of ["alone","filtered full","other episode","also full","actual title","chosen clip"]) {
   test("Retry distinguishes a full episode from its numbered bonus (" + field + ", " + scenario + ")", async t => {
     route.quality = "";
     const clip = (n, copy) => {
       const item = row(n,copy);
-      if (field === "description") {
-        item.description = "Harbour S01E0" + n + " Behind the Scenes\nAudio: English";
+      if (field !== "filename") {
+        const separator = field === "split heading" ? "\r\n" : " ";
+        item.description = "Harbour S01E0" + n + separator + "Behind the Scenes\nAudio: English";
         return item;
       }
       item.behaviorHints.filename = item.behaviorHints.filename.replace("2160p","Behind.the.Scenes.2160p");

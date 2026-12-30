@@ -379,7 +379,9 @@ for (const route of ["direct","peer"]) {
     if (right.url) clip.url = right.url.replace(fileName,bonus);
     assert.equal(accepts(clip),false);
     for (const field of ["title","description"]) {
-      assert.equal(accepts({...right,[field]:"The Office S01E02 Behind the Scenes"}),false);
+      for (const separator of [" ","\n","\r\n"]) {
+        assert.equal(accepts({...right,[field]:"The Office S01E02" + separator + "Behind the Scenes"}),false);
+      }
     }
     if (route === "peer") assert.equal(accepts(right,bonus),false);
     const heading = prefix => ({...right,description:prefix + " S01 E01-E08\n" + fileName});
@@ -831,6 +833,20 @@ test("a bonus heading must identify this chapter, even next to an ordinary filen
     assert.equal(episodeBonus({...file,description:line},next),false,line);
   }
 });
+for (const separator of ["\n","\r\n"]) {
+  test("a split bonus heading applies only to the adjacent chapter (" + (separator === "\n" ? "LF" : "CRLF") + ")", () => {
+    const row = description => ({...chapterFile(2),description});
+    const file = row("Harbour S01E02" + separator + "Behind the Scenes");
+    assert.deepEqual(recheck(chapterFile(1),[file]),[]);
+    assert.deepEqual(recheck(chapterFile(1),[file],{next:{...chapter(2),title:"Behind the Scenes"}}),[file]);
+    for (const note of ["Subtitles: Behind the Scenes","Includes Behind the Scenes","Behind the Scenes available",
+      separator + "Behind the Scenes","Audio: English" + separator + "Behind the Scenes"]) {
+      const full = row("Harbour S01E02" + separator + note);
+      assert.deepEqual(recheck(chapterFile(1),[full]),[full],note);
+    }
+    assert.equal(episodeBonus(row("Harbour S01E03" + separator + "Behind the Scenes"),chapter(2)),false);
+  });
+}
 test("a series or episode called Behind the Scenes stays a full-length option", () => {
   const episode = releaseFile("Harbour","S01E02","Behind.the.Scenes.");
   const ordinary = chapterFile(2);
