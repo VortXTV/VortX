@@ -26,6 +26,64 @@ import org.junit.Test
  * switch. Manual picks, live and trailers do not acquire an automatic floor.
  */
 class BingeQualityAdmissionTest {
+    @Test fun aStableDirectHandoffStaysCoveredAndMutedUntilItsOwnPictureAndMainDecoderAgree() {
+        val required = PlaybackAudioIntent("en", PlaybackAudioIntent.Role.MAIN, requireDecodedMain = true)
+        val video = Playable("https://media.invalid/next", "Next", watchPartyVideoId = "two", mountIdentity = Any(),
+            inheritedAudioIntent = required, bingeMeasuredHeight = 2160)
+        val track = PlayerTrack(7, "Main", "eng", selected = true, fileAudio = true, channels = 2)
+        val frame = PlayerState(startupEvidence = PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME,
+            metadata = PlaybackMetadata(audioSelected = true, audioTrackId = 7, audioLanguage = "en",
+                audioCodec = "audio/aac", audioChannels = 2), audioTracks = listOf(track))
+        val engine = Any()
+        for (muted in listOf(false, true)) {
+            val admission = PlayerMountAdmission(video, false, androidx.compose.runtime.mutableStateOf(null))
+            val restored = mutableListOf<Boolean>()
+            fun reveal(current: Any, state: PlayerState, terminal: Boolean) =
+                admission.reveal(current, state, terminal, muted) { restored.add(it) }
+            assertTrue(admission.initialMute(!muted))
+            assertTrue(admission.pending.value)
+            admission.audio = MountedAudioVerdict.ACCEPTED
+            admission.checkedAudio(engine, frame.audioTracks)
+            assertFalse(reveal(engine, frame, false))
+            admission.pendingPicture = false
+            assertFalse(reveal(engine, frame, true))
+            assertFalse(reveal(Any(), frame, false))
+            for (bad in listOf(frame.copy(metadata = PlaybackMetadata()), frame.copy(hasError = true), frame.copy(isBuffering = true),
+                frame.copy(metadata = frame.metadata.copy(audioLanguage = "fr")),
+                frame.copy(metadata = frame.metadata.copy(audioTrackId = 8)), frame.copy(seekPending = true),
+                frame.copy(audioTracks = listOf(track.copy(fileAudio = false))),
+                frame.copy(audioTracks = listOf(track.copy(title = "Commentary"))))) {
+                assertFalse(admission.decoded(bad))
+                assertFalse(reveal(engine, bad, false))
+                assertTrue(admission.verifyingDecoder)
+            }
+            assertTrue(restored.isEmpty())
+            assertTrue(reveal(engine, frame, false))
+            assertEquals(listOf(muted), restored)
+            assertFalse(admission.pending.value)
+            assertFalse(reveal(engine, frame, false))
+            assertTrue(admission.initialMute(muted))
+            assertFalse(reveal(engine, frame, false))
+            assertEquals(listOf(muted), restored)
+            val ordinary = PlayerMountAdmission(video.copy(inheritedAudioIntent = null), false,
+                androidx.compose.runtime.mutableStateOf(null))
+            assertEquals(muted, ordinary.initialMute(muted))
+            assertFalse(ordinary.verifyingDecoder)
+        }
+    }
+
+    @Test fun onlyACompleteOrRefreshedStableGroupArmsTheDecoderCoverOnBothRoutes() {
+        val vm = source("ui/viewmodel/DetailViewModel.kt")
+        assertTrue(vm.contains("requireDecodedMain = recovered != null && selection.proof.stableDirectGroup"))
+        assertTrue(vm.contains("requireDecodedMain = prepared.completePublication != null && selection.proof.stableDirectGroup"))
+        val screen = source("player/PlayerScreen.kt")
+        assertTrue(screen.contains("target.setMuted(admission.initialMute(playerMuted))"))
+        assertTrue(screen.contains("showStartupCover || admission.verifyingDecoder"))
+        assertTrue(screen.contains("admission.reveal(engine, engine.state.value, terminal, userMuted, engine::setMuted)"))
+        assertTrue(screen.contains("!admission.decoded(current) -> MountedAudioVerdict.UNVERIFIED"))
+        assertTrue(screen.contains("effectiveError || admission.verifyingDecoder && !evidenceActive()"))
+    }
+
     @Test fun aSlowOpenCannotSpendTheAudioGracePeriodBeforeTheFirstFrame() {
         val entry = Playable("https://example.invalid/movie", "Film")
         val admission = PlayerMountAdmission(entry, false, androidx.compose.runtime.mutableStateOf(null))

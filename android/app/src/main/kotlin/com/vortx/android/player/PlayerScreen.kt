@@ -10,6 +10,7 @@ import android.app.Activity
 import com.vortx.android.engine.ArchiveReplayPolicy
 import com.vortx.android.engine.EpisodeAudioReceipt
 import com.vortx.android.engine.WatchedRelease
+import com.vortx.android.engine.confirmedEpisodeEnglish
 import com.vortx.android.iptv.LivePlayerChannels
 import com.vortx.android.ui.components.rememberLiveBackupAction
 import com.vortx.android.ui.components.rememberLiveRecording
@@ -633,7 +634,7 @@ fun PlayerScreen(
     fun applyInitialSound(target: PlayerEngine) {
         // Before the first possible play, including a carried episode or a fallback engine.
         target.setVolume(playerVolume)
-        target.setMuted(playerMuted)
+        target.setMuted(admission.initialMute(playerMuted))
     }
 
     // STILL WATCHING (Apple `vortx.stillWatchingPrompt` / `vortx.stillWatchingAfterEpisodes`). The prompt is
@@ -1328,7 +1329,7 @@ fun PlayerScreen(
         if (!privateSound) PlayerVolumeSettings.setVolume(context, clamped)
         if (clamped > 0.0 && playerMuted) {
             playerMuted = false
-            engine.setMuted(false)
+            engine.setMuted(admission.verifyingDecoder)
             if (!privateSound) PlayerVolumeSettings.setMuted(context, false)
         }
     }
@@ -1337,7 +1338,7 @@ fun PlayerScreen(
         val next = !playerMuted && !liveSceneGuard.muting
         liveSceneGuard.manualSound()
         playerMuted = next
-        engine.setMuted(next)
+        engine.setMuted(next || admission.verifyingDecoder)
         if (!privateSound) PlayerVolumeSettings.setMuted(context, next)
         if (!next && playerVolume <= 0.0) {
             playerVolume = soundRules.ceiling.toDouble()
@@ -2200,6 +2201,7 @@ fun PlayerScreen(
             id != engine.secondarySubtitleId }) { engine.selectSubtitleTrack(id) }
     }
     fun selectPlaybackAudio(id: Int) {
+        if (admission.verifyingDecoder) return
         val track = engine.state.value.audioTracks.singleOrNull { it.id == id } ?: return
         if (playerState.audioTracks.singleOrNull { it.id == id } != track) return
         showControls()
@@ -2865,7 +2867,8 @@ fun PlayerScreen(
             trackSelectionPhases = trackSelectionPhases.apply(defaults)
         }
 
-        MountedAudioEffect(admission, engine, playerState, trackPreferences, matchAudioSub, effectiveError) { trackSelectionPhases.audio }
+        MountedAudioEffect(admission, engine, playerState, trackPreferences, matchAudioSub,
+            effectiveError || admission.verifyingDecoder && !evidenceActive(), playerMuted) { trackSelectionPhases.audio }
         AutomaticSourceEffects(
             switchHost, sourceSwitchCoordinator, engine, playerState, playbackIntent,
             sourceOptions.ranked, automaticSwitches, currentOnSwitchSource != null,
@@ -4705,7 +4708,7 @@ fun PlayerScreen(
         val dock = mini?.takeIf { controlSheet.value == ControlSheet.BROWSE }
         if (dock != null) Box(Modifier.fillMaxSize().background(Color.Black))
         engine.VideoSurface(modifier = miniVideoSurface(dock), emberArgb = emberAccent.toArgb(), scaleMode = scaleMode)
-        if (showStartupCover) PlayerStartupCover(startupArtwork)
+        if (showStartupCover || admission.verifyingDecoder) PlayerStartupCover(startupArtwork)
 
         // Tap layer: single tap toggles the chrome; double-tap seeks (right half = +10s, left half =
         // -10s, the standard mobile-player gesture) and re-shows the chrome so the seek is visible.
@@ -6047,7 +6050,7 @@ internal object ServerSwitchHistory {
 
 /** Per mounted revision, shared by live, cast, exit and end-of-file consumers. */
 internal class PlayerMountAdmission(
-    playable: Playable,
+    private val playable: Playable,
     localSession: Boolean,
     private val sessionAudio: MutableState<PlaybackAudioIntent?>,
 ) {
@@ -6067,7 +6070,32 @@ internal class PlayerMountAdmission(
         !automatic || phase == DefaultTrackPhase.HELD_BY_EXPLICIT_SELECTION ||
             checked?.let { it.first === engine && it.second == tracks } == true
 
-    val pending = derivedStateOf { pendingPicture || audio != MountedAudioVerdict.ACCEPTED }
+    var verifyingDecoder by mutableStateOf(intent?.requireDecodedMain == true)
+        private set
+
+    /** A replacement engine must prove its own selected track before it can produce visible or audible output. */
+    fun initialMute(userMuted: Boolean): Boolean {
+        if (intent?.requireDecodedMain != true) return userMuted
+        verifyingDecoder = true
+        pendingPicture = true
+        audio = MountedAudioVerdict.PENDING
+        checked = null
+        return true
+    }
+
+    fun decoded(state: PlayerState) = !verifyingDecoder ||
+        state.hasPlaybackReceipt() && state.confirmedEpisodeEnglish(playable, playable)
+
+    fun reveal(engine: Any, state: PlayerState, terminal: Boolean, userMuted: Boolean, restore: (Boolean) -> Unit): Boolean {
+        if (!verifyingDecoder || pendingPicture || terminal || audio != MountedAudioVerdict.ACCEPTED ||
+            checked?.first !== engine || checked?.second != state.audioTracks || !decoded(state) ||
+            !playable.providerIsCurrent()) return false
+        restore(userMuted)
+        verifyingDecoder = false
+        return true
+    }
+
+    val pending = derivedStateOf { pendingPicture || audio != MountedAudioVerdict.ACCEPTED || verifyingDecoder }
     val audioFailure = derivedStateOf { audio == MountedAudioVerdict.WRONG || audio == MountedAudioVerdict.UNVERIFIED }
 
     fun holdAudio(selected: PlaybackAudioIntent) {
@@ -6086,18 +6114,26 @@ private fun MountedAudioEffect(
     preferences: TrackPreferences,
     matchAudioSub: Boolean,
     terminal: Boolean,
+    userMuted: Boolean,
     phase: () -> DefaultTrackPhase,
 ) {
+    val decoded = admission.decoded(playerState)
+    if (admission.verifyingDecoder && !admission.pendingPicture && admission.audio == MountedAudioVerdict.ACCEPTED && decoded) {
+        SideEffect {
+            admission.reveal(engine, engine.state.value, terminal, userMuted, engine::setMuted)
+        }
+    }
     SideEffect {
         admission.position.observe(playerState, admission.pending.value, terminal,
             admission.intent.takeUnless { phase() == DefaultTrackPhase.HELD_BY_EXPLICIT_SELECTION })
     }
     val context = LocalContext.current
     val tracks = playerState.audioTracks
-    val started = playerState.hasEnded || playerState.startupEvidence != PlaybackStartupEvidence.AWAITING &&
-        (playerState.startupEvidence != PlaybackStartupEvidence.UNAVAILABLE || playerState.durationMs > 0L)
+    val started = if (admission.verifyingDecoder) playerState.hasEnded || playerState.hasPlaybackReceipt()
+        else playerState.hasEnded || playerState.startupEvidence != PlaybackStartupEvidence.AWAITING &&
+            (playerState.startupEvidence != PlaybackStartupEvidence.UNAVAILABLE || playerState.durationMs > 0L)
     val intent = admission.intent ?: admission.preferred
-    LaunchedEffect(admission, engine, tracks, phase(), intent, started) {
+    LaunchedEffect(admission, engine, tracks, phase(), intent, started, decoded) {
         if (phase() == DefaultTrackPhase.HELD_BY_EXPLICIT_SELECTION ||
             phase() == DefaultTrackPhase.WAITING_FOR_INVENTORY && tracks.isNotEmpty()) return@LaunchedEffect
         if (engine.state.value.audioTracks != tracks) return@LaunchedEffect
@@ -6110,14 +6146,14 @@ private fun MountedAudioEffect(
             )
             if (target != null && tracks.none { it.id == target && it.selected }) engine.selectAudioTrack(target)
             if (!admission.automatic) return@LaunchedEffect
-            if (decision.verdict == MountedAudioVerdict.ACCEPTED) {
+            if (decision.verdict == MountedAudioVerdict.ACCEPTED && decoded) {
                 admission.checkedAudio(engine, tracks)
                 admission.audio = MountedAudioVerdict.ACCEPTED
                 return@LaunchedEffect
             }
             admission.audio = MountedAudioVerdict.PENDING
         } else if (!admission.automatic) return@LaunchedEffect
-        if (!admission.mayCheckAudio(tracks, started)) return@LaunchedEffect
+        if (!admission.mayCheckAudio(tracks, started) || admission.verifyingDecoder && !started) return@LaunchedEffect
 
         // Both engines may first publish the container default, then add rows or confirm the selection.
         delay(2_000L)
@@ -6125,6 +6161,7 @@ private fun MountedAudioEffect(
         if (phase() == DefaultTrackPhase.HELD_BY_EXPLICIT_SELECTION || current.hasError ||
             current.audioTracks != tracks || admission.intent != intent) return@LaunchedEffect
         admission.audio = when {
+            !admission.decoded(current) -> MountedAudioVerdict.UNVERIFIED
             intent != null -> inheritedAudioDecision(intent, tracks).verdict
             knownWrongAutomaticAudio(tracks, preferences, matchAudioSub) -> MountedAudioVerdict.WRONG
             else -> MountedAudioVerdict.ACCEPTED

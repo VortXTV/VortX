@@ -4121,7 +4121,8 @@ class DetailViewModel(
                 val incoming = resolved.copy(
                         mountIdentity = Any(),
                         bingeMeasuredHeight = selection?.proof?.measuredHeight,
-                        inheritedAudioIntent = selection?.inheritedAudioIntent,
+                        inheritedAudioIntent = selection?.inheritedAudioIntent?.copy(
+                            requireDecodedMain = recovered != null && selection.proof.stableDirectGroup),
                         startPositionMs = 0L,
                         mediaRef = mediaRef,
                         skipIdentity = if (!titleActionsAllowed) null else detail.skipIdentity(metaId, type, target.id, target),
@@ -4198,7 +4199,8 @@ class DetailViewModel(
             finalTransportEnabled(), System.nanoTime() / 1_000_000L)
         val original = prepared.playable.copy(startPositionMs = 0L, mountIdentity = Any(),
                 bingeMeasuredHeight = selection?.proof?.measuredHeight,
-                inheritedAudioIntent = selection?.inheritedAudioIntent,
+                inheritedAudioIntent = selection?.inheritedAudioIntent?.copy(
+                    requireDecodedMain = prepared.completePublication != null && selection.proof.stableDirectGroup),
                 mediaRef = buildMediaRef(type, id, target, detail.name, detail.releaseInfo?.take(4)?.toIntOrNull()),
                 skipIdentity = detail.skipIdentity(metaId, type, target.id, target),
                 contentAdvisories = detail.contentAdvisories,

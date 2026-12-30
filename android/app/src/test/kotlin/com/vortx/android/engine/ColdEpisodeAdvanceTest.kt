@@ -71,6 +71,8 @@ class ColdEpisodeAdvanceTest {
         assertFalse(accepts(resolved.copy(audioUrl = video.url)))
         assertFalse(accepts(resolved.copy(isLive = true)))
         assertFalse(accepts(resolved.copy(isTorrent = true)))
+        assertFalse(accepts(resolved.copy(userForcedSource = true)))
+        assertFalse(accepts(resolved.copy(headers = mapOf("Referer" to "invalid"))))
     }
 
     @Test fun unlabelledWatchedAndNextCanContinueOnlyAfterConfirmedPlaybackAndRefind() = runBlocking {
@@ -116,6 +118,52 @@ class ColdEpisodeAdvanceTest {
         assertTrue(fresh(candidate, reading = prefs.copy(isKids = true)).isEmpty())
         assertTrue(fresh(candidate, reading = prefs.copy(preferredAudioOnly = true)).isEmpty())
         assertTrue(fresh(candidate, reading = prefs.copy(maxResolution = 1080)).isEmpty())
+    }
+
+    @Test fun aStableDirectGroupNeedsOneExactEditionAndLiveAudioFromTheWatchedFile() {
+        val origin = watched.copy(addon = "Fixture", title = "Easynews 2160p", description = null,
+            filename = "Test.Series.S01E01.2160p.WEB-DL.x265-FLUX.mkv", bingeGroup = "stable")
+        val row = candidate.copy(addon = origin.addon, title = origin.title, description = null,
+            filename = "Test.Series.S01E02.2160p.WEB-DL.x265-FLUX.mkv", bingeGroup = origin.bingeGroup)
+        val played = video.copy(userForcedSource = true)
+        assertTrue(WatchedRelease.observeEpisodeAudio(origin))
+        assertNull(WatchedRelease.capture(origin, played, 2160, "en", 2L))
+        assertNull(WatchedRelease.capture(origin, played, 2160, "fr", 2L, observedEnglish = true))
+        fun match(vararg rows: StreamSource, source: StreamSource = origin, heard: Boolean = true,
+                  reading: SourcePrefsSnapshot = prefs, meta: MetaDetail = detail, visible: List<StreamSource> = rows.toList()
+        ): List<StreamSource> {
+            val proof = WatchedRelease.capture(source, played, 2160, "en", 2L, observedEnglish = heard) ?: return emptyList()
+            assertTrue(proof.stableDirectGroup)
+            fun grouped(items: List<StreamSource>) = listOf(StreamGroup(source.addon, items, "https://addon.invalid"))
+            return proof.freshEpisode(grouped(rows.toList()), grouped(visible), meta, next, reading, heard, releases) { false }
+                .flatMap { it.streams }
+        }
+        val file = requireNotNull(row.filename)
+        val otherTeam = row.copy(filename = file.replace("FLUX", "OTHER"), url = "https://media.invalid/other",
+            nativePlaybackToken = "other")
+        assertEquals(listOf(row), match(row, otherTeam))
+        val labelled = origin.copy(title = origin.title + "\nAudio: ENG")
+        assertEquals(listOf(row), match(row, source = labelled))
+        assertTrue(match(row, source = labelled, heard = false).isEmpty())
+        assertTrue(match(row, reading = prefs.copy(preferredAudioOnly = true)).isEmpty())
+        assertTrue(match(row, reading = prefs.copy(isKids = true)).isEmpty())
+        assertTrue(match(row, meta = detail.copy(name = "Other Series")).isEmpty())
+        assertTrue(match(row, visible = emptyList()).isEmpty())
+        assertTrue(match(row, row.copy(nativePlaybackToken = "other", url = "https://media.invalid/duplicate"),
+            visible = listOf(row)).isEmpty())
+        for (refused in listOf(otherTeam, row.copy(sourceInstallation = SourceInstallation()), row.copy(nativePlaybackToken = null),
+            row.copy(bingeGroup = "another"), row.copy(filename = file.replace("2160p", "1080p")),
+            row.copy(filename = file.replace("WEB-DL", "BluRay")), row.copy(filename = file.replace("-FLUX", "")),
+            row.copy(filename = file.replace("S01E02", "S01E03")), row.copy(filename = file.replace("Test", "Other")),
+            row.copy(title = "Easynews 2160p BluRay"), row.copy(title = "Easynews 1080p"),
+            row.copy(title = "Easynews 2160p French"), row.copy(title = "Easynews 2160p English/French"),
+            row.copy(title = "Easynews 2160p English Subs"), row.copy(url = "https://other.invalid/next"),
+            row.copy(url = "https://media.invalid/next?file=other"), row.copy(url = "https://media.invalid/next?exp=1"),
+            row.copy(url = "https://media.invalid/Test.Series.S01E02.French+English.2160p.WEB-DL.x265-FLUX.mkv"),
+            row.copy(url = "https://user@media.invalid/next"), row.copy(requestHeaders = mapOf("Referer" to "invalid")),
+            row.copy(communityJsTransport = true), row.copy(isTorrent = true), row.copy(isMediaServer = true))) {
+            assertTrue(match(refused).isEmpty())
+        }
     }
 
     @Test fun preservesExactEditionAndDeniesContradictionsAcrossRawRows() {

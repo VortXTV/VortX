@@ -9,7 +9,13 @@ internal fun playbackAudioLanguage(value: String?): String? {
 }
 
 /** User intent across files; engine-local track identifiers are deliberately not retained. */
-data class PlaybackAudioIntent(val language: String?, val role: Role, val variant: String? = null) {
+data class PlaybackAudioIntent(
+    val language: String?,
+    val role: Role,
+    val variant: String? = null,
+    /** One automatic handoff whose next file has no independently proven audio label. */
+    @Transient internal val requireDecodedMain: Boolean = false,
+) {
     enum class Role { MAIN, COMMENTARY, DESCRIPTION, HEARING_IMPAIRED }
 
     fun matchingTracks(tracks: List<PlayerTrack>): List<PlayerTrack> {
