@@ -141,6 +141,17 @@ test("episode packs keep a range, a secondary member or an unproved file out", (
   const bare = alternative("Harbour.S01E02");
   assert.deepEqual(recheck(before,[bare]),[bare]);
   assert.equal(preloadEpisodeFile(bare,[]),false);
+  for (const extra of ["/03"," / 03","-11","/E03","-S02E10"," + 11"]) {
+    assert.deepEqual(recheck(before,[{...right,description:heading + extra}]),[],extra);
+  }
+  for (const suffix of [" / 3 GB"," / 1080p"," / HEVC"," / 5.1 AAC"," / 7.1.4 Atmos"," / 10-bit",
+    " / 23.976fps"," / 25 fps"," / 89 seeders"," / 2500 kbps"," - 3.2 GB"]) {
+    for (const title of [heading,"Harbour S01E02"]) {
+      const row = {...right,description:title + suffix};
+      assert.deepEqual(recheck(before,[row]),[row],suffix);
+    }
+  }
+  assert.deepEqual(recheck(before,[{...right,description:member.replace("E02","E02/03")}]),[]);
   for (const bad of ["Harbour S01E02-03","Harbour S01E02 - 3",heading + " 720p",heading + "\nHarbour S01 E05-E10",
     heading + "\nHarbour.S01E03",heading + "\nOther.Show.S01E02"]) {
     assert.deepEqual(recheck(before,[{ ...right,description:bad }]),[],bad);

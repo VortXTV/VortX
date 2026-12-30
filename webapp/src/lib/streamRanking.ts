@@ -1092,13 +1092,23 @@ function episodeAudio(stream: Stream): { language: string; standalone: boolean }
   return declared ? { language: declared, standalone } : undefined;
 }
 
+// A slash can separate two member numbers or just introduce a size or format.
+export function additionalEpisode(text: string): boolean {
+  const more = /^[ ._]*(?:[/+&-]|to)[ ._]*((?:s\d+[ ._-]*)?ep?[ ._-]*)?(\d+)(?![a-z0-9])/i.exec(text);
+  if (!more || more[1]) return !!more;
+  const rest = text.slice(more[0].length);
+  if (/^[1-9]$/.test(more[2]) && /^\.[0-2](?:\.[2468])?(?=\s|$)/.test(rest)) return false;
+  return !/^(?:[.,]\d+)?[ \t-]*(?:[kmgt]i?b(?:ps|\/s)?|bits?|fps|hz|seeders?|peers?)\b/i.test(rest);
+}
+
 // Independently of the audio marker, reject a different episode in the listing
 // or URL. A separately verified pack is handled by exactAudioMember instead.
 export function conflictingEpisode(text: string, episode: Video): boolean {
   for (const claim of text.matchAll(/(?:s[ ._-]*(\d+)[ ._-]*e(?:p(?:isode)?)?[ ._-]*|(?<![a-z0-9])(\d{1,3})x|(?<![a-z0-9])(?:e|ep|episode)[ ._-]*)(\d+)/gi)) {
     const season = claim[1] ?? claim[2];
+    const tail = text.slice(claim.index! + claim[0].length);
     if ((season && +season !== episode.season) || +claim[3] !== episode.episode ||
-        /^(?:e\d|[ ._]*(?:[-+&]|to)[ ._]*(?:e|\d))/i.test(text.slice(claim.index! + claim[0].length))) return true;
+        /^(?:e\d|[ ._]*(?:[-+&]|to)[ ._]*(?:e|\d))/i.test(tail) || additionalEpisode(tail)) return true;
   }
   return false;
 }

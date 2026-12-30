@@ -1,7 +1,7 @@
 import type { Stream, Video } from "./types";
 import { networkOffline } from "./networkUse";
 import type { StreamGroup } from "./addon";
-import { automaticQualityAllowed, conflictingEpisode, continuityFacts, englishDirectEvidence, episodeFileFacts, episodeGroupLanguage, episodeMemberFacts, isTorrent, linkAvailability, matchesDirectFile, matchesFileQuery,
+import { additionalEpisode, automaticQualityAllowed, conflictingEpisode, continuityFacts, englishDirectEvidence, episodeFileFacts, episodeGroupLanguage, episodeMemberFacts, isTorrent, linkAvailability, matchesDirectFile, matchesFileQuery,
   pickPreferred, playbackFallbacks, releaseClassScore, resolutionOf, score, sizeForSort, sourceExpired, type RankedGroup } from "./streamRanking";
 import { directPath } from "./sourceShortlist";
 import { isUsenetDirect, type ReleaseSnapshot } from "./usenetReleaseMemory";
@@ -664,7 +664,7 @@ function unpackHeading(field: string | undefined, file: string, episode: Video, 
       // member is needed to treat it as a heading.
       const suffix = tail.slice(range[0].length);
       const printedFile = mediaSuffix.test(line.trim());
-      if (!first || first >= last || first > episode.episode! || last < episode.episode! ||
+      if (!first || first >= last || first > episode.episode! || last < episode.episode! || additionalEpisode(suffix) ||
           start !== episode.season || (range[2] && +range[2] !== start) ||
           (last === first + 1 && (member < 0 || printedFile)) ||
           (printedFile && (member <= index || !file.endsWith(suffix))) ||
