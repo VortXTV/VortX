@@ -202,7 +202,7 @@ struct WatchedRelease: Sendable {
         if offer.range(of: #"(?<![a-z0-9])(?:p2p|peer[ ._-]*to[ ._-]*peer)(?![a-z0-9])"#,
                        options: .regularExpression) != nil { return false }
         if let description = row.description, description.range(
-            of: #"(?im)^\h*[\[(]?(?:p2p|peer[ ._-]*to[ ._-]*peer)[\])]?\h*$"#,
+            of: #"(?im)^\h*(?:(?:source|type|transport)\h*[:=]\h*)?[\[(]?(?:p2p|peer[ ._-]*to[ ._-]*peer)[\])]?\h*(?:$|[|·,•]|[0-9]+\h+(?:[0-9]|seeds?|seeders?|peers?))"#,
             options: .regularExpression) != nil { return false }
         if let direct = row.url.flatMap(URL.init(string:)), requestsPeer(direct) { return false }
         let trailer = #"(?<![a-z0-9])trailers?(?![a-z0-9])"#
@@ -351,7 +351,12 @@ struct WatchedRelease: Sendable {
                         part = part.dropFirst(2)
                     }
                 }
-                return AppleCWCard.withoutCodes(String(part))
+                let label = AppleCWCard.withoutCodes(String(part))
+                if index == parts.count - 2, DebridFile.packCovers(label, season: season, episode: episode) {
+                    // The member itself and this path are checked independently by episodeMatches.
+                    return ""
+                }
+                return label
             }.joined(separator: "/")
         }
         let description = episodeDescription(row, season: season, episode: episode)
@@ -858,13 +863,14 @@ struct WatchedRelease: Sendable {
         guard rows.count > 1 else { return rows }
         let largest = rows.compactMap { $0.behaviorHints?.videoSize }.max() ?? 0
         let watched = current?.behaviorHints?.videoSize ?? 0
-        let full = rows.filter { !StreamRanking.isExtra($0, largest: largest, watched: watched) }
-        guard !full.isEmpty else { return rows }
+        let features = rows.filter { !StreamRanking.isExtra($0, largest: largest, watched: watched) }
+        guard !features.isEmpty else { return rows }
         if let teamKey {
-            let same = full.filter { StreamRanking.episodeFile($0).teamKey == teamKey }
-            if !same.isEmpty { return same }
+            let same = features.filter { StreamRanking.episodeFile($0).teamKey == teamKey }
+            if !same.isEmpty { return current.map { StreamRanking.sameSeriesSpelling(same, watching: $0) } ?? same }
         }
-        guard let current, let name = Self.memberLeaf(current) else { return full }
+        guard let current, let name = Self.memberLeaf(current) else { return features }
+        let full = StreamRanking.sameSeriesSpelling(features, watching: current)
         let suffix = StreamRanking.perFileTags(name)
         guard suffix != name, StreamRanking.minimumEpisodeHeight(suffix) != nil else { return full }
         let same = full.filter { row in
@@ -1050,7 +1056,15 @@ struct WatchedRelease: Sendable {
     fileprivate static func permitsSourceClass(_ tags: String, watching current: CoreStream?) -> Bool {
         guard let quality = StreamRanking.junkClass(tags) else { return true }
         guard let current, let leaf = memberLeaf(current) else { return false }
-        return StreamRanking.junkClass(StreamRanking.perFileTags(leaf)) == quality
+        let watched = StreamRanking.perFileTags(leaf)
+        guard StreamRanking.junkClass(watched) == quality else { return false }
+        guard quality == "Upscaled" else { return true }
+        // The display badge groups several distinct picture treatments.
+        for kind in [#"re[ ._-]?graded?"#, #"ai[ ._-]?enhanced?"#, #"ai[ ._-]?(?:upscaled?|up[ ._-]?rez)"#,
+                     #"(?<!not[ ._-])(?<!non[ ._-])(?:upscaled?|up[ ._-]?rez)"#] {
+            if StreamRanking.boundedMatch(tags, kind) != StreamRanking.boundedMatch(watched, kind) { return false }
+        }
+        return true
     }
 
     fileprivate static func permitsDirectMember(_ row: CoreStream, url: URL, tags: String, exact: Bool = false,
@@ -1753,13 +1767,11 @@ extension WatchedRelease {
             if sizes.count > 1 {
                 // Independent uploads may have slightly different sizes. A
                 // single address or content hash cannot claim two byte counts.
-                // Some provider mirrors round the same release to different
-                // sizes. Keep live links live and require distinct addresses.
-                guard let name, hashes.isEmpty, destinations.count == copies.count,
-                      let low = sizes.min(), let high = sizes.max(),
-                      (high - low <= high / 100 || copies.allSatisfy({ $0.delivery.directMember })),
-                      copies.allSatisfy({ ($0.row.behaviorHints?.videoSize ?? 0) > 0 &&
-                          $0.row.playableURL?.lastPathComponent.lowercased() == name }) else { continue }
+                // Add-ons can report a rounded size or the size of the entire pack.
+                // Only rank those copies when the paths independently name the same file.
+                guard let name, destinations.count == copies.count,
+                      copies.allSatisfy({ $0.row.playableURL?.lastPathComponent.lowercased() == name })
+                else { continue }
             }
             guard hashes.count <= 1, services.count <= 1,
                   !hashes.isEmpty || Set(copies.compactMap { $0.row.playableURL?.host }).count == 1,
@@ -1774,7 +1786,8 @@ extension WatchedRelease {
                 if left != right { return left < right }
                 if a.delivery != b.delivery { return a.delivery.rawValue > b.delivery.rawValue }
                 if sizes.count > 1, let watched = current.behaviorHints?.videoSize, watched > 0,
-                   let first = a.row.behaviorHints?.videoSize, let second = b.row.behaviorHints?.videoSize {
+                   let first = a.row.behaviorHints?.videoSize, first > 0,
+                   let second = b.row.behaviorHints?.videoSize, second > 0 {
                     return abs(first - watched) > abs(second - watched)
                 }
                 let sized = (a.row.behaviorHints?.videoSize ?? 0) > 0
@@ -2079,7 +2092,8 @@ extension EpisodeSourceReceipt {
         // An unavailable, filtered or previously rejected copy cannot crowd
         // out the only usable file from the watched team.
         let preferred = eligible.filter { proof.permitsAudio($0, confirmingSelection: true, verifiedEdition: true) }
-        let candidates = preferred.isEmpty && !SourcePreferences.reading.preferredAudioOnly ? eligible : preferred
+        let admitted = preferred.isEmpty && !SourcePreferences.reading.preferredAudioOnly ? eligible : preferred
+        let candidates = StreamRanking.sameSeriesSpelling(admitted, watching: target.current)
         guard !candidates.isEmpty else { return nil }
         directNext?.ranked = candidates
         return ([.init(id: group.id, addon: group.addon, streams: candidates)], candidates)

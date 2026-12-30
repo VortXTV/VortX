@@ -506,7 +506,8 @@ extension EpisodeAudioSelectionTests {
             check(picked(receipt) == [next] && opens(next, receipt), "display metadata preserves a numbered file \(detail)")
         }
         for detail in ["Folder: Other S01E02", "Title: Example S01E03", "File S01E01 3 GB",
-                       "File: Other S01E02", "P2P", "[P2P]", "Peer-to-peer", "P2P\n3 GB"] {
+                       "File: Other S01E02", "P2P", "[P2P]", "Peer-to-peer", "P2P\n3 GB",
+                       "Type: P2P", "Source: P2P", "P2P 34 3 GB", "P2P | 34 seeders"] {
             let next = row(2, extra: ["description": detail])
             let receipt = live(next, watching: previous)
             check(picked(receipt).isEmpty && !opens(next, receipt), "contradictory detail \(detail) cannot authorize playback")
@@ -520,6 +521,79 @@ extension EpisodeAudioSelectionTests {
             let receipt = live(wrong, watching: earlier, siblings: [next])
             check(picked(receipt) == [next] && !opens(wrong, receipt) && opens(next, receipt),
                   "a versioned episode with \(marker) must still match its own number")
+        }
+        do {
+            func headed(_ episode: Int, _ heading: String) -> CoreStream {
+                row(episode, extra: ["description": heading + "\n" + row(episode).behaviorHints!.filename!])
+            }
+            let withYear = row(2, series: "Example.2024")
+            let exact = row(2)
+            check(select([withYear], watching: previous) == [withYear] &&
+                  select([withYear, exact], watching: previous) == [exact],
+                  "a single added year is allowed but an exact spelling comes first")
+            let watched = headed(1, "Example US S01 COMPLETE")
+            let right = headed(2, "Example US S01")
+            let good = live(right, watching: watched)
+            check(picked(good) == [right] && opens(right, good), "the observed regional edition can be repeated")
+            for detail in ["Example UK S01 COMPLETE", "📁 Example (UK) (2001) S01 1080p",
+                           "Other Show S01", "Other Show Season 1", "Example UK S01 E01-E08",
+                           "Example UK 2160p", "Example (UK) (2001) 2160p", "Title: Other Show",
+                           "Example.UK.2160p", "9-1-1 S01 COMPLETE", "Example UK (2001) Season One"] {
+                let wrong = headed(2, detail)
+                for old in [previous, watched] {
+                    let receipt = live(wrong, watching: old)
+                    check(picked(receipt).isEmpty && !opens(wrong, receipt) &&
+                          select([wrong], watching: old, prepared: true).isEmpty,
+                          "a matching filename cannot overrule a season heading \(detail)")
+                }
+            }
+            for detail in ["Example S01 E01 to E08", "Example S01 (E01-E08) 2160p", "Example S01 E01-E08"] {
+                let episode = headed(2, detail)
+                let receipt = live(episode, watching: previous)
+                check(picked(receipt) == [episode] && opens(episode, receipt),
+                      "allow a numbered member under a covering pack heading \(detail)")
+            }
+            let run = "Example S01 E01-E03 + E05-E08"
+            check(DebridFile.packCovers(run, season: 1, episode: 2) &&
+                  DebridFile.packCovers(run, season: 1, episode: 8) &&
+                  !DebridFile.packCovers(run, season: 1, episode: 4), "a gap between ranges must stay empty")
+            for detail in ["Example S01 E01 to E08", "Example S01 E01-E08 1080p", run] {
+                let episode = row(2, path: detail.replacingOccurrences(of: " ", with: "%20"))
+                let receipt = live(episode, watching: previous)
+                check(picked(receipt) == [episode] && opens(episode, receipt),
+                      "a covering pack directory is not another episode \(detail)")
+            }
+            func file(_ number: Int, _ stem: String) -> CoreStream {
+                let name = "Example.\(stem).2160p.WEB-DL.HEVC-Group.mkv"
+                return row(number, leaf: name, extra: ["behaviorHints": ["filename": name, "bingeGroup": "watched"]])
+            }
+            for stem in ["S01.E02.03", "S01_E02_03", "S01.E02~E04", "S01.E02,E03", "S01 E02 (E03)", "S01 E02 03"] {
+                let wrong = file(2, stem)
+                let receipt = live(wrong, watching: previous)
+                check(picked(receipt).isEmpty && !opens(wrong, receipt), "a multi-episode file cannot play for just E2 \(stem)")
+            }
+            func numbered(_ n: Int, _ folder: String) -> CoreStream {
+                let name = "Example - 0\(n) (2160p).mkv"
+                return row(n, path: folder.replacingOccurrences(of: " ", with: "%20"), leaf: name,
+                           extra: ["behaviorHints": ["filename": name, "bingeGroup": "watched"]])
+            }
+            let absolute = numbered(1, "Example Season 1")
+            let correct = numbered(2, "Example Season 1")
+            check(WatchedRelease.matchesEpisode(correct, season: 1, episode: 2),
+                  "an absolute episode in the correct season remains eligible")
+            for folder in ["Example Season 2", "Example S2", "Example 2nd Season", "Season 2"] {
+                let wrong = numbered(2, folder)
+                let receipt = live(wrong, watching: absolute)
+                check(!WatchedRelease.matchesEpisode(wrong, season: 1, episode: 2) &&
+                      picked(receipt).isEmpty && !opens(wrong, receipt), "absolute numbers respect the season folder \(folder)")
+            }
+            for (one, two) in [(".Regraded", ".AI.Upscaled"), (".AI.Upscaled", ".AI.Enhanced"),
+                               (".Upscaled", ".AI.Enhanced"), (".AI.Enhanced", ".Regraded")] {
+                let wrong = row(2, label: two)
+                let old = row(1, label: one)
+                let receipt = live(wrong, watching: old)
+                check(picked(receipt).isEmpty && !opens(wrong, receipt), "a different picture treatment is a different cut \(one) \(two)")
+            }
         }
         let priorType = row(1, label: ".Upscaled")
         let sameType = row(2, label: ".Upscaled")
@@ -846,9 +920,10 @@ extension EpisodeAudioSelectionTests {
                 }
                 let bonus = member(2, "Behind.the.Scenes." + suffix, "c", size: 18_000_000)
                 check(winner([bonus, other]) == other, "an extra must not defeat the complete episode")
-                if path != "direct" {
-                    check(winner([exact, member(2, suffix, "b", size: 9_000_000_000)]) == nil,
-                          "a different delivery with a grossly different size is not a rounding difference")
+                for reported in [1_360_000_000, 14_000_000_000] {
+                    let mirror = member(2, suffix, "b", size: reported)
+                    check(winner([mirror, other, exact]) == exact && winner([exact, other, mirror]) == exact,
+                          "the same filename can carry a rounded size or the size of the season pack \(path) \(suffix)")
                 }
             }
         }

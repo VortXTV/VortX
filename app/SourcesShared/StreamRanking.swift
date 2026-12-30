@@ -597,7 +597,90 @@ enum StreamRanking {
 
     /// Compute the watched side once for this reply. A translated name must
     /// be corroborated by both numbered files, including any edition year.
+    // A country or remake year can be stated only on the folder line. Compare
+    // it with the catalogue and observed edition, never with a provider name.
+    private struct EpisodeHeadings {
+        let names: Set<String>
+        let year: Int?
+
+        private static func edition(_ name: String) -> String {
+            guard let year = SourceTitleMatch.year(from: name), name.hasSuffix(" \(year)") else { return name }
+            return String(name.dropLast(5))
+        }
+
+        private static func labels(_ row: CoreStream, for catalogue: String) -> [String] {
+            var titles: [String] = []
+            for case let field? in [row.name, row.description] where field.utf8.count <= 4096 {
+                for line in field.split(whereSeparator: \.isNewline) {
+                    if let filename = row.behaviorHints?.filename, line == filename { continue }
+                    let label = String(line.drop { !$0.isLetter && !$0.isNumber && $0 != "[" })
+                    let season = label.range(
+                        of: #"(?i)(?<![a-z0-9])(?:s(?:eason)?[ ._-]*[0-9]{1,4}|[0-9]{1,4}(?:st|nd|rd|th)[ ._-]+season|season[ ._-]+(?:one|two|three|four|five|six|seven|eight|nine|ten))(?![a-z0-9])"#,
+                        options: .regularExpression)
+                    let explicit = label.range(of: #"(?i)^(?:folder|title)\s*:\s*"#, options: .regularExpression)
+                    if season == nil && explicit == nil &&
+                        !label.contains(where: { $0.isWhitespace || "(._-".contains($0) }) { continue }
+                    var prefix = withoutReleasePrefix(String(label[..<(season?.lowerBound ?? label.endIndex)]))
+                    if season == nil {
+                        // Numbered filenames and headings are already checked by perFileSeries.
+                        if matches(prefix, episodeMarker) { continue }
+                        if let tag = prefix.range(of: #"(?i)(?<![a-z0-9])(?:[0-9]{3,4}[pi]|4k|web[ ._-]?(?:dl|rip)|blu[ ._-]?ray)\b"#,
+                                                  options: .regularExpression) {
+                            prefix = String(prefix[..<tag.lowerBound])
+                        }
+                    }
+                    prefix = prefix.replacingOccurrences(
+                        of: #"(?i)^(?:(?:folder|file|title)\s*:\s*|(?:www\.)?[\w.-]+\.[a-z]{2,}\s+-\s+)"#,
+                        with: "", options: .regularExpression)
+                    let name = SourceTitleMatch.normalized(prefix.replacingOccurrences(
+                        of: #"(?i)\b(?:complete(?:[ ._-]+series)?|serie[ ._-]+completa)[ ._-]*$"#,
+                        with: "", options: .regularExpression))
+                    guard !name.isEmpty, !["file", "episode", "folder", "season"].contains(name),
+                          minimumEpisodeHeight(name) == nil else { continue }
+                    if season == nil && explicit == nil {
+                        guard !catalogue.isEmpty, name.hasPrefix(catalogue + " ") else { continue }
+                        let tail = String(name.dropFirst(catalogue.count + 1))
+                        guard matches(tail, #"^(?:[a-z]{2,3}(?: (?:19|20)[0-9]{2})?|(?:19|20)[0-9]{2})$"#) else { continue }
+                    }
+                    titles.append(name)
+                }
+            }
+            return titles
+        }
+
+        let catalogue: String
+        init(title: String, filename: String?, watching current: CoreStream? = nil) {
+            let name = filename.flatMap(numberedTitle)
+            let title = SourceTitleMatch.normalized(title)
+            let base = Self.edition(title)
+            catalogue = base
+            let labels = current.map { Self.labels($0, for: base) } ?? []
+            year = SourceTitleMatch.year(from: name) ?? SourceTitleMatch.year(from: title)
+                ?? labels.lazy.compactMap { SourceTitleMatch.year(from: $0) }.first
+            names = Set(([title, name].compactMap { $0 } + labels).map(Self.edition))
+        }
+
+        func admits(_ row: CoreStream) -> Bool {
+            for label in Self.labels(row, for: catalogue) {
+                guard names.contains(Self.edition(label)) else { return false }
+                if let year, let stated = SourceTitleMatch.year(from: label), year != stated { return false }
+            }
+            return true
+        }
+    }
+
+    static func permitsEpisodeHeadings(_ row: CoreStream, title: String, watchedFilename: String?) -> Bool {
+        EpisodeHeadings(title: title, filename: watchedFilename).admits(row)
+    }
+
+    static func sameSeriesSpelling(_ rows: [CoreStream], watching current: CoreStream) -> [CoreStream] {
+        guard rows.count > 1, let name = numberedTitle(episodeBasename(current)) else { return rows }
+        let identical = rows.filter { numberedTitle(episodeBasename($0)) == name }
+        return identical.isEmpty ? rows : identical
+    }
+
     struct WatchedSeries {
+        private let headings: EpisodeHeadings
         private let title: String
         private let witnessed: String?
         private let year: Int?
@@ -605,8 +688,10 @@ enum StreamRanking {
 
         init(watching current: CoreStream, title: String) {
             self.title = title
-            let name = numberedTitle(episodeBasename(current))
-            year = SourceTitleMatch.year(from: name ?? perFileURLLabel(current).flatMap(numberedTitle))
+            let file = episodeBasename(current)
+            let name = numberedTitle(file)
+            headings = EpisodeHeadings(title: title, filename: name != nil ? file : perFileURLLabel(current), watching: current)
+            year = headings.year
             matchesCatalogue = perFileSeries(current, title: title, required: false)
             let catalogueYear = SourceTitleMatch.year(from: title)
             if !matchesCatalogue, let name, year == nil || catalogueYear == nil || year == catalogueYear,
@@ -618,6 +703,7 @@ enum StreamRanking {
         }
 
         func admits(_ stream: CoreStream) -> Bool {
+            guard headings.admits(stream) else { return false }
             if let witnessed {
                 return numberedTitle(episodeBasename(stream)) == witnessed &&
                     perFileSeries(stream, title: witnessed, required: true)
