@@ -193,6 +193,8 @@ struct WatchedRelease: Sendable {
         let group = stream.behaviorHints?.bingeGroup
         if perFile {
             guard let source = Self.perFileNamespace(release), source == Self.perFileNamespace(group) else { return .release }
+            // A different grade is a different edition when a token changes per file.
+            if let grade, StreamRanking.episodeFile(stream).grade != grade { return .file }
         } else if group != release { return .release }
         guard Self.permitsEpisodeAsset(stream) else { return .file }
         let signature = StreamRanking.signature(stream)
