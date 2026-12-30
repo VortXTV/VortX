@@ -3805,6 +3805,67 @@ function reviewFile(file, path, extra) {
 }
 const reviewTail = "2160p.WEB-DL.HEVC-Group.mkv";
 const reviewName = n => "Harbour.S01E0" + n + "." + reviewTail;
+for (const [prefix, provider] of [["Z", "torrentio"], ["ZZ", "comet|torbox"]]) {
+  for (const audio of ["", ".English"]) for (const mode of ["prepared", "drawer", "cold", "refreshed"]) {
+    for (const scenario of ["A", "G", "H", "grade first", "grade first mixed", "badge only", "badge only mixed", "URL only", "URL only mixed"]) {
+      const name = scenario.length === 1 ? prefix + scenario : provider + ", " + scenario;
+      test("rotating release " + name + " (" + (audio || "no language") + ", " + mode + ")", async t => {
+        const release = (n, id, changed = false, team = "Group") => {
+          const grade = changed ? "BluRay.REMUX" : "WEB-DL";
+          const tags = scenario.startsWith("badge") ? "2160p" : scenario.length === 1 ? "2160p." + grade : grade + ".2160p";
+          const file = "Harbour.S01E0" + n + "." + tags + audio + ".HEVC-" + team + ".mkv";
+          const row = reviewFile(file, id + "/" + file);
+          row.behaviorHints.bingeGroup = provider + "|" + (id + "a").repeat(20);
+          if (scenario.startsWith("badge")) row.name += " " + grade;
+          if (scenario.startsWith("URL")) delete row.behaviorHints.filename;
+          return row;
+        };
+        const first = release(1, 1), team = release(2, 2, false, "Others"), remux = release(2, 3, true), same = release(2, 4);
+        const mixed = scenario === "H" || scenario.endsWith("mixed");
+        const matches = mixed ? [team, remux, same] : [scenario === "A" ? team : remux];
+        const f = fixture(id => [addon("a", ...(id.endsWith(":1") ? [first] :
+          mode === "refreshed" && !f.refreshes.length ? [] : matches))]);
+        t.after(() => closeDetail());
+        await watchEpisode(newHost(), 1);
+        const start = episodeFrame(f, 0, "en");
+        if (mode === "prepared") {
+          start.onPrepareNextEpisode(); await flush();
+          assert.equal((await start.onPreloadNextEpisode())?.url, mixed ? same.url : undefined);
+        }
+        if (mode === "drawer") start.browse.play(start.browse.episodes()[1]);
+        else start.onNextEpisode("eof");
+        await flush();
+        assert.equal(f.played[1]?.url, mixed ? same.url : undefined);
+        if (mixed) assert.deepEqual(f.played[1].options.fallbacks, [same.url]);
+        else assert.ok(currentHost.querySelector('[data-action="play-stream"]'));
+      });
+    }
+  }
+}
+
+for (const language of ["", "English"]) for (const scenario of ["grade", "team", "mixed"]) {
+  test("rotating release cold direct recheck (" + (language || "no language") + ", " + scenario + ")", async t => {
+    // Files without a trailing team can only use the separately witnessed EOF path.
+    const candidate = (n, hash, grade, team = "Joy") => {
+      const row = episodeLink(n, hash, "file-" + hash, language, "2160p x264 10bit " + team);
+      const filename = row.behaviorHints.filename.replace("(2160p", grade + " (2160p");
+      row.url = "https://media.invalid/" + hash + "/" + encodeURIComponent(filename);
+      row.description = row.behaviorHints.filename = filename;
+      return row;
+    };
+    const from = candidate(1,"a","WEB-DL"), remux = candidate(2,"b","BluRay.REMUX");
+    const other = candidate(2,"c","WEB-DL","Others"), same = candidate(2,"d","WEB-DL");
+    const matches = scenario === "mixed" ? [other, remux, same] : [scenario === "team" ? other : remux];
+    const f = fixture(id => [addon("a", ...(id.endsWith(":1") ? [from] : f.refreshes.length ? matches : []))]);
+    t.after(() => closeDetail());
+    await watchEpisode(newHost(), 1);
+    const start = episodeFrame(f, 0, "en");
+    start.onMainEnglish(from.url, { width:3840, height:2160, current:() => true });
+    start.onNextEpisode("eof"); await flush();
+    assert.deepEqual(f.refreshes, ["tt7:1:2"]);
+    assert.equal(f.played[1]?.url, scenario === "mixed" ? same.url : undefined);
+  });
+}
 for (const style of ["dashed", "tight", "resolution note", "size note", "size unit", "Direct Download", "The Pack", "The Pack unknown", "episode range",
   "new download", "misleading download", "technical conflict", "direct to peer", "explicit foreign audio", "title range"]) {
   test("a filename separator is not an episode range (" + style + ")", async t => {
