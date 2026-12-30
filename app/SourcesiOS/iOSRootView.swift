@@ -1839,7 +1839,8 @@ struct iOSHomeView: View {
     @ViewBuilder
     private var homeFeaturedHero: some View {
         FeaturedHeroView(model: hero, onOpen: { path.append($0) }, eyebrow: String(localized: "Featured"),
-                         onTintChange: heroOwner.acceptHomeHeroTint, extraHeight: Self.homeHeroExtension)
+                         onTintChange: heroOwner.acceptHomeHeroTint, extraHeight: Self.homeHeroExtension,
+                         fadesWhenIdle: true)
             .trailerAutoplayCovered(!isActive || !path.isEmpty || homeSurpriseRoute != nil || showSignIn
                                     || showCustomizeHome || interestsPresentation != nil || unavailableContinueWatching != nil
                                     || continueWatchingRequestID != nil || player != nil)
@@ -5364,7 +5365,7 @@ struct iOSDiscoverView: View {
                     if mergeDiscoverSearch, hasSearchQuery {
                         mergedSearchResults
                     } else {
-                    FeaturedHeroView(model: hero, onOpen: { path.append($0) })
+                    FeaturedHeroView(model: hero, onOpen: { path.append($0) }, fadesWhenIdle: true)
                         .trailerAutoplayCovered(!isActive || !path.isEmpty || showFilters || showTogether || draws.route != nil)
                     // Below the hero: once this marker scrolls away the back-to-top button appears (#8).
                     // This marker lives only in the browse branch, so `active: isActive` suffices here.
@@ -6060,6 +6061,7 @@ struct iOSPlayerLaunch: Identifiable {
     var wasResume: Bool = false
     var preparedUpNext: Bool = false
     var preparedChoice: SeriesSourceSticky.Snapshot? = nil
+    var preparedUnproven: Bool = false
     /// Series only: all-series episodes ordered across every season + a resolver, so a Continue-Watching resume gets the
     /// same in-player Next / Prev / episode-list as the detail page. Empty/nil for movies + paste-a-link.
     var episodes: [PlayerEpisodeRef] = []
@@ -6114,7 +6116,7 @@ extension View {
                 initialEnginePlayerVideoId: item.enginePlayerVideoId,
                 startedFromExplicitPick: item.wasExplicitPick,
                 startedFromResume: item.wasResume, startedPreparedUpNext: item.preparedUpNext,
-                initialPreparedChoice: item.preparedChoice,
+                initialPreparedChoice: item.preparedChoice, initialPreparedUnproven: item.preparedUnproven,
                 audioSidecarURL: item.audioSidecarURL,
                 episodes: item.episodes, loadEpisode: item.loadEpisode,
                 loadEpisodeWithMetadata: item.loadEpisodeWithMetadata,
@@ -6396,7 +6398,7 @@ private func iOSDirectResume(for item: RailItem, core: CoreBridge,
             isTorrent: launch.ref == nil && stream.isTorrent, debridRef: launch.ref,
             sourceStream: stream, sourceAddon: launch.origin.addon, sourceInstallation: launch.installation,
             enginePlayerVideoId: engineID, wasResume: launch.seconds != nil, preparedUpNext: launch.successorChoice != nil,
-            preparedChoice: launch.successorChoice, episodes: nav.episodes,
+            preparedChoice: launch.successorChoice, preparedUnproven: launch.successorUnproven, episodes: nav.episodes,
             loadEpisode: nav.loadEpisode, loadEpisodeWithMetadata: nav.loadEpisodeWithMetadata,
             warmNextEpisode: nav.warmNextEpisode, rewarmNextEpisode: nav.rewarmNextEpisode,
             cancelNextEpisodePreparation: nav.cancelNextEpisodePreparation,
@@ -6568,7 +6570,7 @@ private func iOSDirectResume(for item: RailItem, core: CoreBridge,
     }
     // For a series, give the player the full all-season episode list + a resolver so the CW resume has the same
     // in-player Next / Prev / episode-list as the detail page. The CW item's videos may not be resident,
-    // so wait briefly (~1.5s) for the launch meta; if it doesn't arrive, the recorded stream still resumes
+    // so wait a moment for the launch meta; if it doesn't arrive, the recorded stream still resumes
     // and the exact-metadata resolver remains available for a later request-owned authoritative backfill.
     var navigation = iOSCWNavigation()
     var enginePlayerVideoId: String? = nil
@@ -6590,7 +6592,9 @@ private func iOSDirectResume(for item: RailItem, core: CoreBridge,
         // A resident group can still be loading, or belong to a different provider.
         if needsLaunchMetadata || startsPreparedUpNext {
             let proof = startsPreparedUpNext ? EpisodeSourceOwner(core: core, account: account).watchedRelease(preparedChoice) : nil
-            guard let videos = await core.awaitCWLaunchEpisodes(for: item.id, isCurrent: {
+            // The saved link is ready to play. The player fills in the episode list behind it.
+            let deadline = ContinuousClock.now + .milliseconds(startsPreparedUpNext ? 1_500 : 300)
+            guard let videos = await core.awaitCWLaunchEpisodes(for: item.id, deadline: deadline, isCurrent: {
                 stillCurrent() && ProfileStore.shared.activeID == pid && account.credentialBoundaryGeneration == accountBoundary
                     && (expectedTraktSession == nil || TraktAuth.storedSessionID == expectedTraktSession)
             }, sourceReady: {
@@ -6644,13 +6648,10 @@ private func iOSDirectResume(for item: RailItem, core: CoreBridge,
                    let exact = sameHash.first(where: { $0.fileIdx == fileIdx }) {
                     return exact
                 }
-                if refreshed { return iOSDirectStream(url: playURL, name: entry.title) }
-                return entry.fileIdx.flatMap {
-                    iOSRawTorrentStream(infoHash: hash, fileIdx: $0, name: entry.title)
-                }
+                return entry.replayRow(url: refreshed ? playURL : nil)
             }
             return flattened.first { $0.url == entry.url || $0.url == playURL.absoluteString }
-                ?? iOSDirectStream(url: playURL, name: entry.title)
+                ?? entry.replayRow(url: playURL)
         }()
         launchSource = source
         if let source {
@@ -6687,22 +6688,6 @@ private func iOSDirectResume(for item: RailItem, core: CoreBridge,
                            cancelNextEpisodePreparation: navigation.cancelNextEpisodePreparation,
                            resumeHoardContentID: resumeHoardContentID,
                            resumeHoardStreamID: resumeHoardContentID == nil ? nil : entry.videoId)
-}
-
-private func iOSDirectStream(url: URL, name: String) -> CoreStream? {
-    let json: [String: Any] = ["url": url.absoluteString, "name": name]
-    guard let data = try? JSONSerialization.data(withJSONObject: json) else { return nil }
-    return try? JSONDecoder().decode(CoreStream.self, from: data)
-}
-
-private func iOSRawTorrentStream(infoHash: String, fileIdx: Int, name: String) -> CoreStream? {
-    let json: [String: Any] = [
-        "infoHash": infoHash,
-        "fileIdx": fileIdx,
-        "name": name,
-    ]
-    guard let data = try? JSONSerialization.data(withJSONObject: json) else { return nil }
-    return try? JSONDecoder().decode(CoreStream.self, from: data)
 }
 
 /// Stremio's "paste a link" feature on touch / Mac (#16), the twin of the tvOS `OpenLinkView`. Plays

@@ -11,6 +11,7 @@ trap 'rm -rf "$out"' EXIT
     sed -n '/^    struct EpisodeNumbers:/,/^    }$/p; /^    enum DeliveryQuery /,/^    }$/p; /^    static func provenEpisodeNumbers(/,/^    }$/p; /^    static func isEpisodicContext(/,/^    }$/p' app/SourcesShared/CoreModels.swift
     echo '}'
     sed -n '/^struct DebridFile:/,/^    var isSample:/p; /^    var isSample:/,/^    }$/ { /^    var isSample:/!p; }' app/SourcesShared/DebridResolver.swift
+    sed -n '/^    var isVideo:/,/^    }$/p' app/SourcesShared/DebridResolver.swift
     echo '}'
     sed -n '/^struct DebridEpisode:/,/^}$/p' app/SourcesShared/DebridResolver.swift
     echo 'enum DebridResolve {'
@@ -47,6 +48,43 @@ assert "continueWatchingRequestID != nil || downloadPlayer != nil" in other
 assert general.index("saved?.immediateResume(") < general.index("cache.refreshForContinueWatching(")
 assert "list.admittedEarlyWatchOrigin(" in resolver and "list.playbackReceiptIsCurrent(" in resolver
 assert 'Button("Choose Sources")' in progress and "fallback.isCurrent" in progress and "choose(fallback)" in progress
+accepts = resolver.split("func acceptsRemembered(", 1)[1].split("\n    }\n", 1)[0]
+assert "noFiltersActive" not in accepts and "titleMatchThreshold" not in accepts and "activeIsKids()" in accepts
+assert "isAddonDisabledForActive(base: mount.base)" in accepts and "keepsPin(pin" in accepts
+assert resolver.index("return await resolveInstalled(lookup, supplied: supplied") < resolver.index("if let token, CWInstalledSource.isInstalled(")
+installed = resolver.split("private static func resolveInstalled(", 1)[1].split("return Launch(", 1)[0]
+assert installed.index("refreshForContinueWatching(") < installed.index("if selected == nil, !unproven, let continuing {") \
+    < installed.index("guard let stream = selected"), "the watched release's cached files come before another one"
+assert "guard !checks.isEmpty else { return nil }" not in installed, "nothing to check is no reason to give up"
+for launch in ["app/SourcesTV/HomeView.swift", "app/SourcesiOS/iOSRootView.swift"]:
+    assert "preparedUnproven: launch.successorUnproven" in Path(launch).read_text()
+assert "needs watched release evidence" not in resolver and "watchedInstallation" in general
+for player in ["app/SourcesTV/TVPlayerView.swift", "app/Sources/PlayerScreen.swift"]:
+    refused = Path(player).read_text().split("private func refreshMountedSource(", 1)[1].split("presentTerminalLoadFailure()", 1)[0]
+    assert "denied(reason), !savedLink" in refused and "currentPlaybackIsResume" in refused
+    whole = Path(player).read_text()
+    # Up Next from Home is judged by the last episode only when its record is complete. Otherwise it plays.
+    mounted = whole.split("if startedPreparedUpNext {", 1)[1].split("currentPlaybackIsResume = startedFromResume", 1)[0]
+    assert "let proven = !initialPreparedUnproven" in mounted, "a file chosen without proof is not judged by it"
+    assert ".watchedRelease(initialPreparedChoice) != nil" in mounted and "currentEpisodeIsInPlayerAdvance = proven" in mounted
+    assert "if !proven, initialPreparedChoice?.audioLanguage == nil { incomingEpisodeChoice = nil }" in mounted
+    admission = whole.split("private func admitIncomingEpisodeAudio(", 1)[1]
+    assert admission.index("!decodedQualityGateApplies {") < admission.index("return true") < admission.index("presentTerminalLoadFailure()")
+    assert "fresh == nil, !Task.isCancelled { directSourceRefresh.missed(load) }" in whole
+    assert whole.index("trailerStarted()\n") < whole.index("directSourceRefresh.started()")
+    # An older episode is renewed with its own saved proof, not that of the episode played last.
+    lookup = whole.split("private func mountedSourceRequest(", 1)[1].split("return (installation, request)", 1)[0]
+    assert "LastStreamStore.entry(for: meta.libraryId, videoID: meta.videoId," in lookup
+    # A silent saved link keeps loading while its add-on is asked. Only a found replacement stops it.
+    quiet = whole.split("private func replaceQuietSavedLink(", 1)[1].split("/// Reopen the same release", 1)[0]
+    assert quiet.index("await lookup.request.resolve(") < quiet.index("guard let fresh") < quiet.index("return refreshMountedSource(")
+    assert "loadTimeout?.cancel()" not in quiet and "resumeRetryGeneration &+= 1" not in quiet and "presentTerminal" not in quiet
+    timer = whole.split("AppleDirectSourceRefresh.savedLinkQuietLimit", 1)[1].split("handleStartTimeout()", 1)[0]
+    assert "await replaceQuietSavedLink(since: edge) { return }" in timer and "capturedLoadToken == nil ||" in timer
+    assert "seconds - (playbackDeadlineNow - armed)" in timer, "the ordinary limit still counts from the start"
+    assert "startLoadTimeout(seconds: 30, savedLink: currentPlaybackIsResume" in whole
+for host in [tv, other]:
+    assert "1_500 : 300)" in host
 for host, count in [(tv, 1), (other, 2)]:
     assert host.count("unavailableSource = fallback") == count
     assert host.count("unavailable: $unavailableSource, choose: { fallback in") == count

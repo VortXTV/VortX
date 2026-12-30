@@ -85,6 +85,7 @@ internal fun TvAmbientHero(
     previewFocus: TvPreviewFocus,
     modifier: Modifier = Modifier,
     trailerVisible: Boolean = true,
+    fadesPage: Boolean = false,
 ) {
     val colors = VortXTheme.colors
     val reducedMotion = rememberReducedMotion()
@@ -98,7 +99,7 @@ internal fun TvAmbientHero(
     val heroSpec: FiniteAnimationSpec<Float> =
         if (stillBackdrop) snap() else tween(VortXMotion.HERO_MS, easing = VortXMotion.easing)
 
-    val chrome = remember(previewFocus, item?.type, item?.id) { HeroTrailerChrome() }
+    val chrome = remember(previewFocus, item?.type, item?.id, fadesPage) { HeroTrailerChrome(fadesPage) }
     Box(modifier = modifier.background(colors.canvas).clipToBounds()) {
         // 1) Backdrop layer: the still art (with Ken Burns) plus the base legibility scrims, crossfaded.
         if (backdrop != VisualEffects.Backdrop.OFF) {
@@ -130,7 +131,7 @@ internal fun DetailTrailerLayer(item: MetaItem?, phone: Boolean, visible: () -> 
     if (item == null || !visible()) return
     val effects = currentVisualEffects()
     if (!effects.ambientMotion || effects.backdrop != VisualEffects.Backdrop.ANIMATED) return
-    val chrome = remember(item.type, item.id) { HeroTrailerChrome() }
+    val chrome = remember(item.type, item.id) { HeroTrailerChrome(fadesPage = false) }
     HeroTrailerLayer(item, rememberReducedMotion(), chrome, phone, Modifier.fillMaxSize(), focused = visible)
 }
 

@@ -285,6 +285,7 @@ static NSString *VXFixtureName(NSURL *url) {
 @property(nonatomic, assign) NSUInteger delivered;
 @property(nonatomic, assign) NSUInteger lastTaskID;
 @property(nonatomic, copy) void (^pendingWrite)(BOOL);
+@property(nonatomic, strong) NSMutableArray<NSString *> *answers;
 @end
 @implementation VXFixtureOwner
 - (void)windowResponse:(NSData *)data status:(NSInteger)status errorCode:(NSInteger)errorCode
@@ -300,6 +301,15 @@ static NSString *VXFixtureName(NSURL *url) {
 }
 - (void)sendData:(NSData *)data connection:(VXTrailerConnectionState *)state
       completion:(void (^)(BOOL))completion {
+    if (self.answers && data.length > 9 && memcmp(data.bytes, "HTTP/1.1 ", 9) == 0) {
+        // What the player reads first on this connection, then any track bytes sent along with it.
+        NSData *blank = [@"\r\n\r\n" dataUsingEncoding:NSUTF8StringEncoding];
+        NSUInteger body = NSMaxRange([data rangeOfData:blank options:0 range:NSMakeRange(0, data.length)]);
+        NSString *header = [[NSString alloc] initWithData:[data subdataWithRange:NSMakeRange(0, body)] encoding:NSUTF8StringEncoding];
+        [self.answers addObject:[header componentsSeparatedByString:@"\r\n"].firstObject];
+        data = [data subdataWithRange:NSMakeRange(body, data.length - body)];
+        if (data.length == 0) { completion(YES); return; }
+    }
     NSString *name = VXFixtureName(state.upstreamURL);
     if ([name hasPrefix:@"provider-"]) {
         assert(data.length > 0 && data.length <= ([name hasPrefix:@"provider-audio"] ? 16384 : 65536));
@@ -487,8 +497,61 @@ static void VXCheckFixture(NSString *name, NSUInteger delivered, unsigned expect
     [owner.session invalidateAndCancel];
 }
 
+/// The player is promised a track only once the provider has served some of it. A refusal must read as a
+/// failed request, not as an empty file.
+static void VXCheckAnswer(NSString *name, NSArray<NSString *> *answers, NSUInteger delivered) {
+    atomic_store(&fixtureRequests, 0);
+    VXFixtureOwner *owner = [[VXFixtureOwner alloc] initPrivate];
+    owner.done = dispatch_semaphore_create(0);
+    owner.answers = [NSMutableArray array];
+    NSMutableArray<NSString *> *reports = [NSMutableArray array];
+    [owner observeTransfers:^(NSString *summary) { [reports addObject:summary]; }];
+    NSURLSessionConfiguration *cfg = owner.session.configuration;
+    [owner.session invalidateAndCancel];
+    cfg.protocolClasses = @[[VXFixtureProtocol class]];
+    owner.session = [NSURLSession sessionWithConfiguration:cfg];
+    NSString *upstream = [NSString stringWithFormat:@"https://source.googlevideo.com/videoplayback?%@", VXFixtureQuery(name, NO)];
+    NSString *encoded = [[upstream dataUsingEncoding:NSUTF8StringEncoding] base64EncodedStringWithOptions:0];
+    encoded = [[encoded stringByReplacingOccurrencesOfString:@"+" withString:@"-"] stringByReplacingOccurrencesOfString:@"/" withString:@"_"];
+    NSData *request = [[NSString stringWithFormat:@"GET /yt?u=%@&mime=%@ HTTP/1.1\r\nRange: bytes=0-\r\n",
+        [encoded stringByReplacingOccurrencesOfString:@"=" withString:@""],
+        [name hasPrefix:@"provider-audio"] ? @"audio/mp4" : @"video/mp4"] dataUsingEncoding:NSUTF8StringEncoding];
+    VXTrailerLeaseState *lease = [[VXTrailerLeaseState alloc] init];
+    lease.leaseID = 5;
+    lease.accepting = YES;
+    lease.userAgentsByURL[upstream] = @"fixture";
+    // The player may open a refused leg again and again.
+    for (NSUInteger index = 0; index < answers.count; index++) {
+        dispatch_sync(owner.queue, ^{
+            owner.leases[@(lease.leaseID)] = lease;
+            VXTrailerConnectionState *state = [[VXTrailerConnectionState alloc] init];
+            state.leaseID = lease.leaseID;
+            state.connectionID = index + 1;
+            lease.connections[@(state.connectionID)] = state;
+            [owner serveHeader:request connection:state];
+            assert(index > 0 || owner.answers.count == 0);
+        });
+        assert(dispatch_semaphore_wait(owner.done, dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC)) == 0);
+    }
+    dispatch_sync(owner.queue, ^{
+        assert([owner.answers isEqualToArray:answers] && owner.delivered == delivered);
+        assert(lease.connections.count == 0 && atomic_load(&fixtureRequests) == 1);
+        if (delivered) {
+            assert(reports.count == 1 && [reports.firstObject containsString:@"proxy complete leg=audio"]);
+        } else {
+            // One line for the refusal and one for all the reopens after it.
+            assert(reports.count == 2 && [reports.firstObject containsString:@"proxy failed leg=video served=0/"]);
+            assert([reports.lastObject isEqualToString:@"proxy refused reopen leg=video"]);
+        }
+    });
+    [owner.session invalidateAndCancel];
+}
+
 int main(void) {
     @autoreleasepool {
+        VXCheckAnswer(@"provider-audio-answer", @[@"HTTP/1.1 206 Partial Content"], 602095);
+        VXCheckAnswer(@"provider-restricted", @[@"HTTP/1.1 502 Bad Gateway", @"HTTP/1.1 403 Forbidden",
+                                               @"HTTP/1.1 403 Forbidden"], 0);
         for (NSString *bad in @[@"http://a.googlevideo.com", @"https://googlevideo.com.invalid",
                                 @"https://badgooglevideo.com", @"https://u:p@a.googlevideo.com",
                                 @"https://a.googlevideo.com:8443", @"https://a.googlevideo.com/#fragment"]) {

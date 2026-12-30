@@ -106,9 +106,22 @@ struct AppleCWCard: Hashable {
               path.range(of: #"(?i)(?:^|[\\/._ -])trailers?(?:[ ._-]*(?:[0-9]+p?|official))?(?:\.[a-z0-9]{2,5})?(?=$|[\\/])"#,
                          options: .regularExpression) == nil else { return false }
         guard let season, let episode else { return isMovieLabel(path) }
-        if let field = path.range(of: #"(?i)(?:^|[\\/._ -])ep(?:isode)?[ ._-]*[0-9]{1,4}(?![0-9])"#,
-                                  options: .regularExpression),
-           Int(path[field].filter(\.isNumber)) != episode { return false }
+        // "Example S01 EP01-08/Example.S01E02.mkv" holds the episode. Its folder names the pack, so the file decides.
+        let parts = path.split(separator: "/", omittingEmptySubsequences: false)
+        let labels = (parts.dropLast().map {
+            DebridFile.packCovers(String($0), season: season, episode: episode) ? "" : $0
+        } + parts.suffix(1)).joined(separator: "/")
+        if let field = labels.range(of: #"(?i)(?:^|[\\/._ -])ep(?:isode)?[ ._-]*[0-9]{1,4}(?![0-9])"#,
+                                    options: .regularExpression),
+           Int(labels[field].filter(\.isNumber)) != episode { return false }
+        // "Example.S01.E03" and "S01/E03.mkv" name one episode too. A range is judged with the other labels.
+        let split = #"(?i)(?:^|[^a-z0-9])s(?:eason)?[ ._-]*[0-9]{1,4}(?:[ ._-]{1,3}|[\\/](?=[^\\/]*$))e(?:p(?:isode)?)?[ ._-]*[0-9]{1,4}(?:v[0-9])?(?![a-z0-9])(?![ ._]*[-\u2013&+][ ._]*e?[0-9]{1,3}(?![a-z0-9]))"#
+        var rest = labels[...]
+        while let label = rest.range(of: split, options: .regularExpression) {
+            let numbers = rest[label].split { !$0.isNumber }.compactMap { Int($0) }
+            guard numbers.starts(with: [season, episode]) else { return false }
+            rest = rest[label.upperBound...]
+        }
         let expected = DebridEpisode(season: season, episode: episode, sourceFilename: filename)
         return DebridResolve.episodeMatches(file, episode: expected, directRow: true)
     }

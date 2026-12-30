@@ -278,7 +278,7 @@ extension CoreCWItem {
     /// The text block shows only while focus is in the page's TOP row; deeper rows keep just the
     /// backdrop art, so the details can never collide with content that scrolled up.
     @Published private(set) var detailsVisible = true
-    private var pending: Task<Void, Never>?
+    private var pending: DispatchWorkItem?
     private var pendingHero: FocusedHero?
     private var pendingDetails = true
     // One ordered provider chain per admitted page, grant and exact title. A warm subscriber
@@ -347,6 +347,8 @@ extension CoreCWItem {
 
     // A selected server card can gain or lose its poster without another focus movement.
     private var serverSelection: String?
+    /// The page picked the displayed title itself. Any card, public or private, takes that over.
+    private(set) var showsSeed = false
 
     func focusServer(_ key: String, hero: FocusedHero?) {
         if let hero { focus(hero) } else { resetFocus() }
@@ -365,6 +367,7 @@ extension CoreCWItem {
     func resetFocus() {
         artworkSuspended = false
         serverSelection = nil
+        showsSeed = false
         cancelPending()
         for request in enrichments.values { request.task.cancel() }
         enrichments.removeAll()
@@ -388,6 +391,7 @@ extension CoreCWItem {
 
     func focus(_ hero: FocusedHero, showsDetails: Bool = true) {
         serverSelection = nil
+        showsSeed = false
         guard let access = accessForFocus() else { return }
         if pendingHero == hero {
             pendingDetails = showsDetails
@@ -402,9 +406,8 @@ extension CoreCWItem {
         }
         pendingHero = hero
         pendingDetails = showsDetails
-        pending = Task { [weak self] in
-            do { try await Task.sleep(for: .milliseconds(90)) } catch { return }
-            guard let self, !Task.isCancelled, self.artworkAccess?.id == access.id else { return }
+        pending = MainQueueTimer.start(after: .milliseconds(90)) { [weak self] in
+            guard let self, self.artworkAccess?.id == access.id else { return }
             self.pendingHero = nil
             self.pending = nil
             guard access.isCurrent else { return }
@@ -419,6 +422,7 @@ extension CoreCWItem {
     func seedIfEmpty(_ hero: FocusedHero?) {
         guard serverSelection == nil else { return }
         guard let access = accessForFocus(), self.hero == nil, let hero else { return }
+        showsSeed = true
         self.hero = Self.resolve(hero, access: access)
         detailsVisible = true
         enrichIfNeeded(self.hero ?? hero)
@@ -750,6 +754,26 @@ struct FocusReporter: View {
     }
 }
 
+/// Holds the Home seat for a card that must not preview. It reports no title and starts no lookup.
+private struct WithheldTrailerSeat: View {
+    @Environment(\.isFocused) private var isFocused
+    let seat: TrailerFocus
+    @State private var ticket: UUID?
+
+    var body: some View {
+        Color.clear
+            .onChange(of: isFocused, initial: true) { _, focused in
+                if focused { ticket = seat.enter(nil) } else { leave() }
+            }
+            .onDisappear(perform: leave)
+    }
+
+    private func leave() {
+        seat.leave(ticket)
+        ticket = nil
+    }
+}
+
 extension View {
     /// Cages a browse page's scrolling content in a bottom strip. The focus engine centers focused
     /// rows inside THIS viewport, so they are geometrically incapable of riding up over the hero;
@@ -1073,6 +1097,7 @@ private struct PosterSourcePressStyle: ButtonStyle {
 /// in-progress titles.
 struct PosterCard: View {
     @Environment(\.movieWatchCounts) private var movieCounts
+    @Environment(\.homeTrailerFocus) private var trailerFocus
     let title: String
     let poster: String?
     let type: String
@@ -1126,6 +1151,10 @@ struct PosterCard: View {
     private var landscape: Bool {
         watching?.options.art != .poster && (!privateArtwork || serverTitleOnly)
             && homeCatalogueShape.landscape(default: catalogPrefs.landscapeCards && apiKeys.hasTMDB)
+    }
+    /// Only a public card that drives the backdrop may preview.
+    private var trailerTitle: TrailerFocus.Title? {
+        privateArtwork || serverTitleOnly || onFocus == nil ? nil : .init(id: id, type: type)
     }
     private var hidesLabels: Bool { watching?.hidesLabels(catalogPrefs.hidePosterLabels) ?? catalogPrefs.hidePosterLabels }
     /// A rendered catalog card retains the minimum engine preview needed for a menu action after the
@@ -1261,11 +1290,12 @@ struct PosterCard: View {
             // timecode together, not a stray "1:03" after the title.
             .accessibilityElement(children: .combine)
             .background {
+                if trailerTitle == nil, let trailerFocus { WithheldTrailerSeat(seat: trailerFocus) }
                 if let onFocus {
                     FocusReporter(onFocus: onFocus, lookup: {
                         guard !privateArtwork, !serverTitleOnly else { return nil }
                         return SourceFocus.shared.begin(.navigation, type: type, id: id, videoID: focusedVideoID)
-                    }, trailerTitle: privateArtwork || serverTitleOnly ? nil : .init(id: id, type: type))
+                    }, trailerTitle: trailerTitle)
                     .id([type, id, focusedVideoID ?? ""])
                 }
             }

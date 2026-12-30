@@ -31,6 +31,173 @@ enum YouTubeDirectResolver {
     static func requiredUserAgent(for url: URL) -> String { url.lastPathComponent }
 }
 
+/// Every path a failing trailer can take to a fresh pair of addresses.
+@MainActor func freshPair(_ clip: URL) async {
+    typealias Pair = TrailerReplacement.Pair
+    let fresh = Pair(video: URL(string: "https://media.invalid/fresh.mp4")!, audio: URL(string: "https://media.invalid/fresh.m4a")!)
+    final class Log { var asked = 0, answers: [Pair?] = [] }
+    func settle(_ done: () -> Bool) async {
+        for _ in 0..<400 where !done() { try? await Task.sleep(for: .milliseconds(5)) }
+    }
+
+    // Found while the clip played: the answer is ready and nobody is asked twice.
+    let early = TrailerReplacement(), first = Log()
+    early.prepare(for: clip) { _ in first.asked += 1; return fresh }
+    early.prepare(for: clip) { _ in first.asked += 1; return nil }
+    early.answer(after: clip, find: { _ in first.asked += 1; return nil }) { first.answers.append($0); return .over }
+    precondition(early.isAnswering)
+    early.answer(after: clip, find: { _ in nil }) { _ in preconditionFailure("a second failure of the same clip is ignored") }
+    await settle { !first.answers.isEmpty }
+    precondition(first.answers == [fresh] && first.asked == 1 && !early.isAnswering)
+    precondition(early.audio(for: fresh.video) == nil, "nothing is mounted before the player accepts it")
+    early.mount(fresh)
+    precondition(early.audio(for: fresh.video) == fresh.audio && early.audio(for: clip) == nil,
+                 "a picture only ever gets the sound of its own answer")
+
+    // Nothing found while it looked healthy: the failure itself is a reason to ask again.
+    let late = TrailerReplacement(), second = Log()
+    late.prepare(for: clip) { _ in second.asked += 1; return nil }
+    late.answer(after: clip, find: { _ in second.asked += 1; return fresh }) { second.answers.append($0); return .over }
+    await settle { !second.answers.isEmpty }
+    precondition(second.answers == [fresh] && second.asked == 2)
+
+    // A provider that never answers cannot keep the viewer waiting, and a late answer changes nothing.
+    let slow = TrailerReplacement(), third = Log()
+    slow.answer(after: clip, within: 0.05, find: { _ in
+        try? await Task.sleep(for: .milliseconds(150))
+        third.asked += 1
+        return fresh
+    }) { third.answers.append($0); return .over }
+    await settle { third.asked == 1 }
+    try? await Task.sleep(for: .milliseconds(60))
+    precondition(third.answers == [nil] && !slow.isAnswering)
+
+    // A clip that was only slow and moves again is left alone. One that failed for good is not.
+    let resumed = TrailerReplacement(), kept = Log()
+    resumed.answer(after: clip, within: 0.05, slowAt: .init(seconds: 40, drawables: 900), find: { _ in
+        kept.asked += 1
+        try? await Task.sleep(for: .milliseconds(20))
+        return fresh
+    }) { _ in preconditionFailure("a healthy clip was replaced") }
+    precondition(!resumed.movedOn(to: 40.3, drawables: 901) && resumed.isAnswering, "a repeated clock reading is not movement")
+    precondition(!resumed.movedOn(to: 44, drawables: 900) && resumed.isAnswering, "sound under a frozen picture is not movement")
+    precondition(resumed.movedOn(to: 44, drawables: 901) && !resumed.isAnswering && !resumed.movedOn(to: 45, drawables: 950))
+    try? await Task.sleep(for: .milliseconds(80))
+    // It stops again. What the first search found is still there, so nobody is asked twice.
+    resumed.answer(after: clip, find: { _ in kept.asked += 1; return nil }) { kept.answers.append($0); return .over }
+    await settle { !kept.answers.isEmpty }
+    precondition(kept.answers == [fresh] && kept.asked == 1)
+    // Slow to start: nothing was open. The first picture is enough, and a hidden window leaves only the clock.
+    let opening = TrailerReplacement(), hidden = TrailerReplacement()
+    for replacement in [opening, hidden] {
+        replacement.answer(after: clip, slowAt: .init(seconds: -1, drawables: nil), find: { _ in nil }) { _ in
+            preconditionFailure("a clip that started was given up")
+        }
+    }
+    precondition(!opening.movedOn(to: 0.1, drawables: 0) && opening.movedOn(to: 0.2, drawables: 1))
+    precondition(hidden.movedOn(to: 0.1, drawables: nil))
+    // The same when the window is covered later. Once it is visible, the stall check looks at the picture again.
+    let covered = TrailerReplacement()
+    covered.answer(after: clip, slowAt: .init(seconds: 40, drawables: 900), find: { _ in nil }) { _ in
+        preconditionFailure("a clip was given up because its window was covered")
+    }
+    precondition(!covered.movedOn(to: 44, drawables: 900) && covered.movedOn(to: 44, drawables: nil))
+    // It fails for good while the search runs. Nothing keeps it any more, and the next question starts clean.
+    let lost = TrailerReplacement(), end = Log()
+    lost.lose()
+    precondition(!lost.isLost, "a clip that nobody asked about cannot be lost")
+    lost.answer(after: clip, slowAt: .init(seconds: 40, drawables: 900), find: { _ in fresh }) { pair in
+        precondition(lost.isLost, "the answer must know that the clip is gone")
+        end.answers.append(pair)
+        return .over
+    }
+    lost.lose()
+    precondition(!lost.movedOn(to: 44, drawables: 950) && lost.isAnswering, "a late sample revived a closed clip")
+    await settle { !end.answers.isEmpty }
+    lost.answer(after: fresh.video, slowAt: .init(seconds: 41, drawables: 1), find: { _ in nil }) { end.answers.append($0); return .over }
+    precondition(!lost.isLost)
+    await settle { end.answers.count == 2 }
+    precondition(end.answers == [fresh, nil])
+    // Paused before the answer came: the player puts it back, and the next stall gets it at once.
+    let paused = TrailerReplacement(), sixth = Log()
+    paused.answer(after: clip, slowAt: .init(seconds: 40, drawables: 900), find: { _ in fresh }) { pair in
+        paused.prepare(for: clip) { _ in pair }
+        sixth.answers.append(pair)
+        return .kept
+    }
+    await settle { !sixth.answers.isEmpty }
+    paused.answer(after: clip, find: { _ in preconditionFailure("found already") }) { sixth.answers.append($0); return .over }
+    await settle { sixth.answers.count == 2 }
+    precondition(sixth.answers == [fresh, fresh])
+    let broken = TrailerReplacement(), fourth = Log()
+    broken.answer(after: clip, find: { _ in fresh }) { fourth.answers.append($0); return .over }
+    precondition(!broken.movedOn(to: 90, drawables: 1000) && broken.isAnswering)
+    await settle { !fourth.answers.isEmpty }
+    precondition(fourth.answers == [fresh])
+
+    // Missing sound is looked after quietly, and gives way when the picture fails too.
+    let silent = TrailerReplacement(), fifth = Log()
+    silent.answer(after: clip, quietly: true, find: { _ in
+        fifth.asked += 1
+        try? await Task.sleep(for: .milliseconds(30))
+        return fresh
+    }) { _ in preconditionFailure("the quiet question was answered after a real failure") }
+    precondition(!silent.isAnswering, "nobody is waiting while the picture plays")
+    silent.answer(after: clip, quietly: true, find: { _ in nil }) { _ in preconditionFailure("one quiet question at a time") }
+    silent.answer(after: clip, find: { _ in fifth.asked += 1; return nil }) { fifth.answers.append($0); return .over }
+    precondition(silent.isAnswering)
+    await settle { !fifth.answers.isEmpty }
+    precondition(fifth.answers == [fresh] && fifth.asked == 1)
+
+    // An address is given up with its clip, never because the clip was slow or silent for a moment.
+    final class Fate { var over = 0 }
+    let standstill = TrailerReplacement.Standstill(seconds: 40, drawables: 900)
+    func ask(_ replacement: TrailerReplacement, _ fate: Fate, quietly: Bool = false,
+             then outcome: TrailerReplacement.Outcome = .over) {
+        replacement.answer(after: clip, slowAt: quietly ? nil : standstill, quietly: quietly,
+                           find: { _ in try? await Task.sleep(for: .milliseconds(20)); return fresh },
+                           giveUp: { fate.over += 1 }) { _ in
+            precondition(fate.over == 0 || replacement.isLost, "the answer decides, unless the clip closed before")
+            if outcome == .kept { replacement.prepare(for: clip) { _ in fresh } }
+            return outcome
+        }
+    }
+    let moves = TrailerReplacement(), movesFate = Fate()
+    ask(moves, movesFate)
+    precondition(movesFate.over == 0 && moves.movedOn(to: 44, drawables: 901))
+    let returns = TrailerReplacement(), returnsFate = Fate()   // paused, or its sound came back
+    ask(returns, returnsFate, then: .kept)
+    let sound = TrailerReplacement(), soundFate = Fate()
+    ask(sound, soundFate, quietly: true, then: .kept)
+    let replaced = TrailerReplacement(), replacedFate = Fate()
+    ask(replaced, replacedFate)
+    let mute = TrailerReplacement(), muteFate = Fate()
+    ask(mute, muteFate, quietly: true)
+    let closes = TrailerReplacement(), closesFate = Fate()
+    ask(closes, closesFate)
+    closes.lose()
+    precondition(closesFate.over == 1, "a clip that closed for good is over at once")
+    let leaves = TrailerReplacement(), leavesFate = Fate()     // closed by the viewer while it stood still
+    ask(leaves, leavesFate)
+    leaves.cancel()
+    precondition(leavesFate.over == 1, "a clip that never moved again is not opened from that address next time")
+    try? await Task.sleep(for: .milliseconds(120))
+    for replacement in [moves, returns, sound, replaced, mute, closes, leaves] { replacement.cancel() }
+    precondition([movesFate, returnsFate, soundFate].allSatisfy { $0.over == 0 }, "a clip that plays on keeps its address")
+    precondition([replacedFate, muteFate, closesFate, leavesFate].allSatisfy { $0.over == 1 }, "a clip is given up once")
+
+    // Leaving the player ends the question without an answer.
+    let left = TrailerReplacement()
+    left.answer(after: clip, within: 0.05, find: { _ in
+        try? await Task.sleep(for: .milliseconds(20))
+        return fresh
+    }) { _ in preconditionFailure("a closed player was answered") }
+    left.cancel()
+    precondition(!left.isAnswering)
+    try? await Task.sleep(for: .milliseconds(120))
+    print("A trailer that stops early gets one fresh pair, within a limit and never after the player closes")
+}
+
 @main
 enum TrailerPlaybackPolicyTests {
     @MainActor
@@ -147,6 +314,7 @@ enum TrailerPlaybackPolicyTests {
         var nextPresentation = TrailerRenditionRecovery()
         precondition(nextPresentation.take(current: clip, alternate: master, position: 0)?.position == 0)
         print("A trailer can change rendition once, without restarting a partially watched clip")
+        await freshPair(clip)
         // A visible preview must relinquish the hero even if the engine emits no next event.
         let preview = TrailerVideoProgress<Int>()
         func frame(_ time: Double, _ position: Double, _ count: UInt64,
@@ -155,7 +323,15 @@ enum TrailerPlaybackPolicyTests {
         }
         precondition(frame(0, 0, 100) == .waiting)
         precondition(preview.previewTimeRemaining(owner: 1, uptime: 0) == nil)
+        let quietTrack = TrailerVideoProgress<Int>()
+        var alarms = 0
+        for sample in 1...60 where quietTrack.soundIsGone(true) { alarms += 1; precondition(sample == 4 || sample == 24) }
+        precondition(alarms == 2 && !quietTrack.soundIsGone(false))
+        precondition((1...3).allSatisfy { _ in !quietTrack.soundIsGone(true) } && !quietTrack.soundIsGone(false)
+            && (1...3).allSatisfy { _ in !quietTrack.soundIsGone(true) } && quietTrack.soundIsGone(true), "a short gap is not a failure")
+        precondition(preview.reachedPosition(owner: 1) == nil)
         precondition(frame(1, 1, 101) == .moving)
+        precondition(preview.reachedPosition(owner: 1) == 1 && preview.reachedPosition(owner: 2) == nil)
         precondition(preview.previewTimeRemaining(owner: 1, uptime: 2.5) == 0.5)
         precondition(frame(2.5, 2.5, 102) == .moving)
         precondition(preview.previewTimeRemaining(owner: 1, uptime: 3) == 1.5)

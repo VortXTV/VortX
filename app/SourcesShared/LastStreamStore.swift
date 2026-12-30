@@ -15,6 +15,9 @@ struct CWPlayedRelease: Codable, Equatable, Sendable {
     private let selector: Data?
     private let release: Data?
     private let size: Int64?
+    /// The words in front of the episode number of the file, as a digest. Files often name a series
+    /// differently from its catalogue, so the last file is the witness for the next one.
+    private(set) var series: Data?
     /// Some installations assign a different release token per file. Retain
     /// only the comparison evidence for one verified, fully identified edition.
     struct EpisodeWitness: Codable, Equatable, Sendable {
@@ -55,9 +58,18 @@ struct CWPlayedRelease: Codable, Equatable, Sendable {
         let name = filename?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         // A generic endpoint such as /stream/video.mp4 is not file identity.
         self.member = (name?.count ?? 0) >= 12 ? digest(name) : nil
+        self.series = digest(Self.seriesWords(in: filename)?.joined(separator: " "))
         self.release = digest(group?.trimmingCharacters(in: .whitespacesAndNewlines))
         guard self.address != nil || self.content != nil || member != nil ||
               (release != nil && self.size != nil) else { return nil }
+    }
+
+    static func seriesWords(in filename: String?) -> [String]? {
+        guard let leaf = filename?.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last,
+              let number = leaf.range(of: #"(?i)(?<![a-z0-9])s[0-9]{1,4}[ ._-]{0,3}e[0-9]{1,4}(?![0-9])"#,
+                                      options: .regularExpression) else { return nil }
+        let words = leaf[..<number.lowerBound].lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init)
+        return words.joined().count >= 3 ? words : nil
     }
 
     private func score(_ other: Self) -> Int {
@@ -116,7 +128,8 @@ struct CWPlayedRelease: Codable, Equatable, Sendable {
     }
 }
 
-/// Per-profile release hints and a short, process-only window for exact continuation.
+/// Per-profile release hints, plus the exact link each episode last played. The readable record never
+/// holds an address: a recent one stays in memory and `SavedLinkVault` seals it for later launches.
 /// Playback offsets belong to watch history and survive a lost or expired request.
 @MainActor
 enum LastStreamStore {
@@ -149,6 +162,22 @@ enum LastStreamStore {
         /// A missing row (nil) can only retain an exact approval at presentation time.
         var approvedPublicFile: Bool? = nil
         var playedRelease: CWPlayedRelease? = nil
+        /// Which add-ons were hidden when this played, as a digest. A link whose add-on is not known
+        /// replays only while that is unchanged.
+        var hiddenAddons: String? = nil
+
+        /// What the add-on wrote about the file that played. Next Episode, the saved subtitle timing and the
+        /// subtitle search all compare this text, so a reopened file needs the same one.
+        struct SourceRow: Codable, Equatable {
+            var name: String?
+            var description: String?
+            var filename: String?
+            var bingeGroup: String?
+            var videoHash: String?
+            var videoSize: Int64?
+        }
+        /// In memory and in `SavedLinkVault` only. The readable record never holds an add-on's free text.
+        var sourceRow: SourceRow? = nil
 
         var releaseInstallation: String? { playedRelease?.installation.base64EncodedString() }
 
@@ -183,11 +212,18 @@ enum LastStreamStore {
                            options: .regularExpression) == nil
     }
 
+    static func hiddenAddonsMark(_ hidden: Set<String>) -> String? {
+        guard !hidden.isEmpty else { return nil }
+        let text = Data(hidden.sorted().joined(separator: "\n").utf8)
+        return SHA256.hash(data: text).prefix(16).map { String(format: "%02x", $0) }.joined()
+    }
+
     private static func durable(_ input: Entry) -> Entry {
         var value = input
         value.url = ""
         value.headers = nil
         value.linkSavedAt = nil
+        value.sourceRow = nil
         value.approvedPublicFile = nil
         if input.headers?.isEmpty != false, input.debridService == nil, input.debridOrigin == nil,
            input.torrent != true, input.infoHash == nil, let url = URL(string: input.url) {
@@ -299,13 +335,42 @@ enum LastStreamStore {
         let video = videoID ?? latest.videoId
         let slot = Slot(title: libraryId, video: video)
         let saved = video == latest.videoId ? latest : episodes(libraryId, profileID)[video]
-        guard let request = currentRequests[profileID]?[slot] else { return saved }
-        let age = now.timeIntervalSince(request.lastPlayed)
-        if age < 0 || age >= 20 * 60 || !request.isCurrent() {
+        guard let request = currentRequests[profileID]?[slot] else {
+            return saved.map { reopened($0, title: libraryId, profileID: profileID, at: now) }
+        }
+        guard request.isCurrent() else {
             currentRequests[profileID]?[slot] = nil
+            SavedLinkVault.save(nil, headers: nil, row: nil, title: libraryId, video: video,
+                                presentedAt: request.entry.savedAt, profile: profileID)
             return saved
         }
+        let age = now.timeIntervalSince(request.lastPlayed)
+        if age < 0 || age >= 20 * 60 {
+            currentRequests[profileID]?[slot] = nil
+            return saved.map { reopened($0, title: libraryId, profileID: profileID, at: now) }
+        }
         return request.entry
+    }
+
+    /// The saved record with the row and the address it played, when this device still holds them for that play.
+    private static func reopened(_ saved: Entry, title: String, profileID: UUID, at now: Date) -> Entry {
+        guard let link = SavedLinkVault.link(title: title, video: saved.videoId, presentedAt: saved.savedAt,
+                                             profile: profileID, at: now) else { return saved }
+        var entry = saved
+        entry.sourceRow = link.row
+        if !link.url.isEmpty, saved.url.isEmpty, saved.debridService == nil, saved.torrent != true {
+            entry.url = link.url
+            entry.headers = link.headers
+        }
+        return entry
+    }
+
+    /// A service link is renewed from its file, a torrent is mounted again and a public file is already in
+    /// the readable record. Everything else needs the address itself.
+    private static func lastingLink(_ entry: Entry) -> String? {
+        guard entry.debridService == nil, entry.debridOrigin == nil, entry.infoHash == nil,
+              entry.torrent != true, durable(entry).url.isEmpty, !entry.url.isEmpty else { return nil }
+        return entry.url
     }
 
     /// A long episode can outlast the short resume window. Update only the live,
@@ -370,7 +435,10 @@ enum LastStreamStore {
             let sameRenewal = entry.canRenew && entry.infoHash == prior.infoHash && entry.fileIdx == prior.fileIdx
                 && entry.debridService == prior.debridService && entry.debridOrigin == prior.debridOrigin
                 && entry.debridFileId != nil && entry.debridFileId == prior.debridFileId
-            if sameLink || sameRenewal { entry.playedRelease = previous }
+            if sameLink || sameRenewal {
+                entry.playedRelease = previous
+                entry.sourceRow = entry.sourceRow ?? prior.sourceRow
+            }
         }
         if let previous = dict[libraryId], previous.type == "series", previous.videoId != entry.videoId {
             var history = episodes(libraryId, profileID)
@@ -393,6 +461,8 @@ enum LastStreamStore {
         }
         cache[profileID] = dict
         persist(dict, profileID: profileID)
+        SavedLinkVault.save(lastingLink(entry), headers: entry.headers, row: entry.sourceRow, title: libraryId,
+                            video: entry.videoId, presentedAt: entry.savedAt, profile: profileID)
     }
 
     static func forget(_ ids: [String], profileID: UUID?) {
@@ -406,6 +476,7 @@ enum LastStreamStore {
             UserDefaults.standard.removeObject(forKey: episodeKey(id, profileID))
             dict[id] = nil
         }
+        SavedLinkVault.forget(titles: titles, profile: profileID)
         guard dict.count != prior else { return }
         cache[profileID] = dict
         persist(dict, profileID: profileID)
@@ -416,6 +487,7 @@ enum LastStreamStore {
         currentRequests.removeAll()
         earlier.removeAll()
         cache.removeAll()
+        SavedLinkVault.invalidateCache()
     }
 
     private static var loggedResume: Set<String> = []

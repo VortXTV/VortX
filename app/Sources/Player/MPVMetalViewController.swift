@@ -1079,6 +1079,8 @@ final class MPVMetalViewController: PlatformViewController {
         get { native.read { $0.startMuted } }
         set { native.update { $0.startMuted = newValue } }
     }
+    /// A trailer in the full player. It has sound, unlike a preview, but it also leaves the TV's mode alone.
+    var keepsDisplayMode = false
     nonisolated var loopPlayback: Bool {
         get { native.read { $0.loopPlayback } }
         set { native.update { $0.loopPlayback = newValue } }
@@ -1174,6 +1176,8 @@ final class MPVMetalViewController: PlatformViewController {
     /// buffers freed and its normal budget), and on tvOS cleared by a sustained-headroom restore that reaches
     /// the load budget, at which point this file's state matches a fresh load's.
     private var memoryCacheClamped = false
+    /// When the cache was last emptied to free memory, by a warning or by the sampler.
+    private var lastMemoryFlushUptime: TimeInterval?
     #if os(tvOS)
     /// Nonisolated because the locked helper is the boundary between mpv's event queue and main actor.
     private nonisolated let proactiveMemorySampleThrottle = TVOSMemorySampleThrottle()
@@ -3808,12 +3812,15 @@ final class MPVMetalViewController: PlatformViewController {
             // flush so an advisory warning with ample headroom never quietly costs the viewer their rewind
             // window or a frame-drop burst.
             setString("demuxer-max-back-bytes", "8MiB")
-            if availableBytes < restoreBar {
-                // Advisory-band flush: latch it so the next advisory warning at the same parked headroom
-                // defers instead of stuttering playback again for no durable gain.
-                hasFlushedInBandSinceHeadroomRecovered = true
-            }
             flushDisposition = flushDemuxerCachePreservingPosition(reason: .memoryWarning)
+            if flushDisposition.freesMemory {
+                lastMemoryFlushUptime = ProcessInfo.processInfo.systemUptime
+                if availableBytes < restoreBar {
+                    // Advisory-band flush: latch it so the next advisory warning at the same parked headroom
+                    // defers instead of stuttering playback again for no durable gain.
+                    hasFlushedInBandSinceHeadroomRecovered = true
+                }
+            }
         } else {
             flushDisposition = .skipped
         }
@@ -3928,7 +3935,10 @@ final class MPVMetalViewController: PlatformViewController {
             currentCapBytes: currentReadAheadBudgetBytes,
             floorBytes: shedFloorBytes,
             alreadyClamped: proactiveMemoryCacheClamped
-        ) else { return }
+        ) else {
+            relieveFallingMemory(available: available, physical: physical, now: now)
+            return
+        }
 
         proactiveMemoryCacheClamped = true
         let targetString = String(target)
@@ -3937,6 +3947,7 @@ final class MPVMetalViewController: PlatformViewController {
             writeDemuxerMaxBytes(targetString)
         }
         let flushDisposition = flushDemuxerCachePreservingPosition(reason: .proactiveMemoryPressure)
+        if flushDisposition.freesMemory { lastMemoryFlushUptime = now }
         let targetMiB = target >> 20
         mpvLog.log(
             "proactive memory pressure: demuxer cache clamped to \(targetMiB, privacy: .public)MiB for this file"
@@ -3944,6 +3955,26 @@ final class MPVMetalViewController: PlatformViewController {
         DiagnosticsLog.log(
             "player",
             "proactive memory clamp: available \(available >> 20)MiB below \(threshold >> 20)MiB, mpv cache -> \(targetMiB)MiB + \(cacheFlushDispositionReceipt(flushDisposition))"
+        )
+    }
+
+    /// The clamp works once per file. If memory keeps falling after it, empty the cache again in time
+    /// instead of letting the system end the app mid-episode. A skipped flush retries on the next sample.
+    private func relieveFallingMemory(available: UInt64, physical: UInt64, now: TimeInterval) {
+        lazy var cached = diagnosticInt("demuxer-cache-state/total-bytes") ?? Int.max
+        guard TVOSProactiveMemoryPressurePolicy.shouldRelieveInPlace(
+            availableMemoryBytes: available,
+            physicalMemoryBytes: physical,
+            cachedBytes: cached,
+            secondsSinceLastFlush: lastMemoryFlushUptime.map { now - $0 },
+            flushInFlight: cacheFlushFlight.current != nil
+        ) else { return }
+        let disposition = flushDemuxerCachePreservingPosition(reason: .proactiveMemoryPressure)
+        if disposition.freesMemory { lastMemoryFlushUptime = now }
+        let held = cached == Int.max ? "unknown" : "\(cached >> 20)MiB"
+        DiagnosticsLog.log(
+            "player",
+            "proactive memory relief: available \(available >> 20)MiB, cached \(held), \(cacheFlushDispositionReceipt(disposition))"
         )
     }
     #endif
@@ -4429,6 +4460,7 @@ final class MPVMetalViewController: PlatformViewController {
             }
         }
 #if os(tvOS)
+        if keepsDisplayMode { range = .sdr }   // without a mode switch the picture has to be tone-mapped
         // HONEST OUTPUT: the mpv lane decodes/tone-maps Dolby Vision to PQ pixels, so it requests HDR10 and
         // NEVER the panel's Dolby Vision mode. An earlier build promoted .hdr10 -> .dolbyVision here when the
         // stream was DV-flagged; that flips the TV into real DV mode over tone-mapped PQ pixels ("fake Dolby
@@ -4488,8 +4520,8 @@ final class MPVMetalViewController: PlatformViewController {
         // keeps its layer colorspace tagging above (per-layer compositing, no HDMI effect); only genuine
         // full-screen playback may switch the display. The main player never sets startMuted, so real
         // HDR10/HLG output on the mpv lane is unchanged.
-        if startMuted {
-            DiagnosticsLog.log("hdr", "display switch suppressed: muted hero preview never drives the panel mode")
+        if startMuted || keepsDisplayMode {
+            DiagnosticsLog.log("hdr", "display switch suppressed: \(startMuted ? "muted hero preview" : "trailer") never drives the panel mode")
         } else {
             HDRDisplayMode.claimDisplay(for: self)
             let requested = HDRDisplayMode.request(range,
@@ -7030,6 +7062,16 @@ final class MPVMetalViewController: PlatformViewController {
         return state == .ready
     }
 
+    /// A trailer's separate sound never opened, or ended before its picture. Sound the viewer turned off, a
+    /// mute and an output that is not there are no failure of the clip.
+    func trailerSoundIsMissing(for owner: PlayerLoadToken) -> Bool {
+        guard !startMuted, mpv != nil, activeLoadToken == owner, callbackLoadToken(requiresLoadedFile: true) == owner,
+              let count = diagnosticInt("track-list/count"), (1...64).contains(count) else { return false }
+        guard (0..<count).contains(where: { diagnosticString("track-list/\($0)/type") == "audio" }) else { return true }
+        // The engine has no sound clock once the selected track has run out.
+        return diagnosticString("aid").map { $0 != "no" } == true && diagnosticDouble("audio-pts") == nil
+    }
+
     private func deferPreviewSound() {
         setFlag("mute", true)
         previewSound.activationFailed()
@@ -7947,6 +7989,13 @@ final class MPVMetalViewController: PlatformViewController {
         emit(MPVProperty.endFileError, "Could not start this episode from its opening. Try another source.", loadToken: owner)
     }
 
+    /// Asked on the event queue, before any colour work goes to the main thread. The same event also arrives
+    /// while a file closes, with no picture left to describe, and the core answers slowly then. Waiting for
+    /// that answer on the main thread froze the remote for 1.4 to 2.1 s when a trailer ended.
+    private nonisolated func hasDecodedPicture(_ handle: OpaquePointer) -> Bool {
+        getInt("video-params/w", handle: handle) > 0
+    }
+
     nonisolated func readEvents() {
         // Main-player and non-looping preview scheduling remains one block per notification.
         enqueueEventDrain(previewRelay: nil)
@@ -8148,7 +8197,7 @@ final class MPVMetalViewController: PlatformViewController {
                         case MPVProperty.videoParamsGamma:
                             // Gamma settled (e.g. HLG, or a late pq on an in-place switch). Re-derive the
                             // range from the current params; reapplyDynamicRange reads sig-peak fresh.
-                            guard let loadToken = self.callbackLoadToken() else { break }
+                            guard let loadToken = self.callbackLoadToken(), self.hasDecodedPicture(handle) else { break }
                             DispatchQueue.main.async { [weak self] in
                                 guard let self, self.mpv != nil,
                                       PlayerLoadProvenanceState.accepts(
@@ -8557,7 +8606,7 @@ final class MPVMetalViewController: PlatformViewController {
                     // every in-place episode switch even when two HDR episodes share a mastering peak,
                     // exactly the case that left ~2 of 3 switches dull. Re-derive + re-apply HDR from the
                     // freshly settled params (the nil sentinel set in loadFile guarantees it isn't swallowed).
-                    guard let loadToken = self.callbackLoadToken() else { break }
+                    guard let loadToken = self.callbackLoadToken(), self.hasDecodedPicture(handle) else { break }
                     DispatchQueue.main.async { [weak self] in
                         guard let self, self.mpv != nil,
                               PlayerLoadProvenanceState.accepts(
@@ -8776,7 +8825,7 @@ extension MPVMetalViewController: PlexMultipartDecoder {
 #if os(tvOS)
 extension MPVMetalViewController: TVDisplayPlaybackParticipant {
     func holdForDisplaySwitch(until settled: @escaping @MainActor () -> Bool) {
-        guard !startMuted, !configuredLiveMode, !displayHold.isHolding,
+        guard !startMuted, !keepsDisplayMode, !configuredLiveMode, !displayHold.isHolding,
               let owner = activeLoadToken, nativeMediaAdmission?() != false,
               let handle = mpv else { return }
         let paused = getFlag(MPVProperty.pause)

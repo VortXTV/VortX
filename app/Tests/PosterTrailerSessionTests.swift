@@ -118,6 +118,10 @@ struct PlayerScreen: View {
 }
 #endif
 
+extension View {
+    func trailerAutoplayCovered(_ covered: Bool) -> some View { self }
+}
+
 struct PosterTrailerButtonFixture: View {
     var body: some View {
         VStack {

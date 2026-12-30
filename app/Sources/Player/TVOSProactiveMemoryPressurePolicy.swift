@@ -74,6 +74,28 @@ enum TVOSProactiveMemoryPressurePolicy {
         return target < currentCapBytes ? target : nil
     }
 
+    static let reliefInterval: TimeInterval = 60
+    /// Emptying less than this frees too little to justify the interruption.
+    private static let minimumReliefBytes = 32 << 20
+
+    /// Whether to empty the cache once more although the clamp above has already been used. Free memory can
+    /// keep falling after it until the system ends the app. This is a last resort: one flush stops the picture
+    /// for two to four seconds, so it needs less than a third of the pressure threshold and runs at most once
+    /// a minute. The cache keeps its size and the position is preserved.
+    static func shouldRelieveInPlace(
+        availableMemoryBytes: UInt64,
+        physicalMemoryBytes: UInt64,
+        cachedBytes: @autoclosure () -> Int,
+        secondsSinceLastFlush: TimeInterval?,
+        flushInFlight: Bool
+    ) -> Bool {
+        let bar = pressureThresholdBytes(physicalMemoryBytes: physicalMemoryBytes) / 3
+        guard !flushInFlight, availableMemoryBytes < bar,
+              secondsSinceLastFlush.map({ $0 >= reliefInterval }) ?? true else { return false }
+        // Asking the player costs time on the main thread, so only when memory is really low.
+        return cachedBytes() >= minimumReliefBytes
+    }
+
     /// How much clearer than the clamp threshold headroom must be before a restore is considered. Restore
     /// and clamp must never share a boundary: a raise refills the cache, which lowers headroom, which
     /// would re-trip a clamp whose only tool is drop-buffers plus an exact re-anchor seek.

@@ -169,6 +169,132 @@ struct TrailerRenditionRecovery {
     }
 }
 
+/// A fresh pair for the trailer on screen. Some addresses refuse everything after about a minute, so the
+/// lookup starts while the clip plays and its answer is usually ready when the picture stops.
+@MainActor final class TrailerReplacement {
+    /// Both legs of one answer. They are only ever replaced together.
+    struct Pair: Equatable, Sendable {
+        let video: URL
+        let audio: URL?
+    }
+    typealias Find = @MainActor (URL) async -> Pair?
+    /// What an answer did with the clip it was asked about.
+    enum Outcome { case kept, over }
+
+    private(set) var mounted: Pair?
+    private var source: URL?
+    private var lookups: [Task<Pair?, Never>] = []
+    private var deadline: DispatchWorkItem?
+    /// The picture still plays while this question is open, so nobody waits for its answer.
+    private var quiet = false
+    /// A clip that only went slow: its clock, and how many pictures it had drawn. No count means that nothing
+    /// was open or on screen yet.
+    struct Standstill {
+        let seconds: Double
+        let drawables: UInt64?
+    }
+    /// Nil after a failure the clip cannot come back from.
+    private var slowAt: Standstill?
+    /// Gives up the address of the clip in question. Set until the clip has played on or is over.
+    private var giveUp: (@MainActor () -> Void)?
+    /// The clip closed for good while the question was open. Only its replacement can go on, also when the viewer
+    /// paused meanwhile. Stands until the next question.
+    private(set) var isLost = false
+    /// The viewer is waiting for an answer, so a second failure of the same clip has nothing to add.
+    var isAnswering: Bool { deadline != nil && !quiet }
+
+    func audio(for video: URL) -> URL? { mounted?.video == video ? mounted?.audio : nil }
+
+    func mount(_ pair: Pair) { mounted = pair }
+
+    /// Once per clip, while it plays. The result waits here until the clip fails, if it ever does.
+    func prepare(for video: URL, find: @escaping Find) {
+        guard source != video else { return }
+        cancel()
+        source = video
+        lookups = [Task { await find(video) }]
+    }
+
+    /// Answers exactly once, within the limit, or never after `cancel`. A quiet question gives way when the
+    /// viewer has to wait after all, and its lookup is then used for that. `giveUp` runs once, unless the clip
+    /// moves again or `then` keeps it: a clip that was slow or silent for a moment can be played from its
+    /// address again, one that closed, was replaced or was left standing still can not.
+    func answer(after video: URL, within limit: TimeInterval = 12, slowAt: Standstill? = nil, quietly: Bool = false,
+                find: @escaping Find, giveUp: @escaping @MainActor () -> Void = {},
+                then: @escaping @MainActor (Pair?) -> Outcome) {
+        guard deadline == nil || (quiet && !quietly) else { return }
+        if source != video { cancel() }
+        deadline?.cancel()
+        source = video
+        self.slowAt = slowAt
+        self.giveUp = giveUp
+        isLost = false
+        quiet = quietly
+        let early = lookups.last
+        let lookup = Task { () -> Pair? in
+            if let ready = await early?.value { return ready }
+            return Task.isCancelled ? nil : await find(video)
+        }
+        lookups.append(lookup)
+        // On the main queue, because a suspended task can resume seconds late while a launch is busy.
+        let expiry = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated { self?.finish(nil, then) }
+        }
+        deadline = expiry
+        DispatchQueue.main.asyncAfter(deadline: .now() + limit, execute: expiry)
+        Task { [weak self] in
+            let pair = await lookup.value
+            guard let self, self.deadline === expiry else { return }
+            self.finish(pair, then)
+        }
+    }
+
+    private func finish(_ pair: Pair?, _ then: @MainActor (Pair?) -> Outcome) {
+        let giveUp = giveUp
+        self.giveUp = nil   // the answer decides, also when it starts the next lookup
+        cancel()
+        if then(pair) == .over { giveUp?() }
+    }
+
+    private func endClip() {
+        giveUp?()
+        giveUp = nil
+    }
+
+    /// The slow clip has now failed. It cannot move again, and the open question is asked for good.
+    func lose() {
+        guard isAnswering else { return }
+        slowAt = nil
+        isLost = true
+        endClip()
+    }
+
+    /// A clip that was only slow moves again, by itself or because the viewer sought. It keeps its place, and
+    /// the lookup goes on in case it stops once more. Its separate sound can run on under a frozen picture, so
+    /// the clock alone decides only while no picture can be seen (`drawables` is nil).
+    func movedOn(to seconds: Double, drawables: UInt64?) -> Bool {
+        guard isAnswering, let slowAt, abs(seconds - slowAt.seconds) >= 0.5,
+              drawables == nil || drawables != slowAt.drawables ?? 0 else { return false }
+        deadline?.cancel()
+        deadline = nil
+        self.slowAt = nil
+        giveUp = nil
+        return true
+    }
+
+    /// Also when the viewer leaves. A clip that was still standing then has not come back.
+    func cancel() {
+        endClip()
+        deadline?.cancel()
+        deadline = nil
+        quiet = false
+        slowAt = nil
+        for lookup in lookups { lookup.cancel() }
+        lookups = []
+        source = nil
+    }
+}
+
 @MainActor
 final class TrailerVideoProgress<Owner: Equatable> {
     enum Action { case waiting, moving, recover, stop }
@@ -178,9 +304,18 @@ final class TrailerVideoProgress<Owner: Equatable> {
     private var baseline: (time: Double, position: Double)?
     private var picturePosition: Double?
     private var lastMovingAt: Double?
+    private var reached: Double?
     private var recovered = false
     private var finished = false
     private var soundSampleAt: Double?
+    private var silentSamples = 0
+
+    /// Fed about once a second while the picture moves. A few seconds in a row are a failure, not a seek or a
+    /// route change. Asks for help twice at most.
+    func soundIsGone(_ missing: Bool) -> Bool {
+        silentSamples = missing ? silentSamples + 1 : 0
+        return silentSamples == 4 || silentSamples == 24
+    }
 
     /// The audio sidecar can run past the last picture before an unexpected EOF.
     /// Rewind only a continuous, visible interval on this exact load and sample.
@@ -189,6 +324,9 @@ final class TrailerVideoProgress<Owner: Equatable> {
               seconds - picturePosition >= 1 else { return seconds }
         return picturePosition
     }
+
+    /// Where the clip was last seen moving. Kept through a cache pause, which clears the sample itself.
+    func reachedPosition(owner: Owner) -> Double? { self.owner == owner ? reached : nil }
 
     /// A cache pause breaks the continuity of video observations without spending the recovery budget.
     func interrupted(owner: Owner) {
@@ -228,7 +366,9 @@ final class TrailerVideoProgress<Owner: Equatable> {
         if self.owner != owner {
             self.owner = owner
             soundSampleAt = nil
+            silentSamples = 0
             lastMovingAt = nil
+            reached = nil
             last = nil
             recovered = false
             finished = false
@@ -249,6 +389,7 @@ final class TrailerVideoProgress<Owner: Equatable> {
             self.baseline = (uptime, seconds)
             picturePosition = seconds
             lastMovingAt = uptime
+            reached = seconds
             return .moving
         }
         guard uptime - baseline.time >= 6, seconds - baseline.position >= 3 else { return .waiting }

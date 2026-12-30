@@ -17,7 +17,7 @@ internal enum class PreviewFocal { CENTER, TOP, BOTTOM, LEFT, RIGHT }
 internal enum class PreviewTarget { INLINE, BACKDROP, EXPANDED }
 
 /** A user transition belongs to one prepared player. A muted frame must stay muted after expansion. */
-internal class PreviewExpansion(private val owner: Any) {
+internal class PreviewExpansion(private val owner: Any, private val fadesPage: Boolean) {
     private var initialVolume by mutableStateOf<Float?>(null)
     private var retired = false
 
@@ -27,16 +27,20 @@ internal class PreviewExpansion(private val owner: Any) {
         return true
     }
 
-    // Both phone and TV keep their existing idle backdrop, even when the viewer prefers silence.
+    // Home and Discover give an untouched preview the screen, even when the viewer prefers silence.
+    // Every other page keeps its controls and source search readable, so idling there only adds sound.
     fun target(playing: Boolean, idle: Boolean): PreviewTarget = when {
         retired || !playing -> PreviewTarget.INLINE
         initialVolume != null -> PreviewTarget.EXPANDED
-        idle -> PreviewTarget.BACKDROP
+        idle && fadesPage -> PreviewTarget.BACKDROP
         else -> PreviewTarget.INLINE
     }
 
     fun volume(target: PreviewTarget, presented: Boolean, allowed: Float): Float = when {
-        retired || !presented || !allowed.isFinite() -> 0f
+        retired || !allowed.isFinite() -> 0f
+        // There is no second surface to wait for. `allowed` is silent until the viewer is idle.
+        target == PreviewTarget.INLINE && !fadesPage -> allowed
+        !presented -> 0f
         target == PreviewTarget.EXPANDED -> minOf(initialVolume ?: 0f, allowed)
         target == PreviewTarget.BACKDROP -> allowed
         else -> 0f

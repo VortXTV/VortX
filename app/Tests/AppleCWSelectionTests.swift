@@ -132,7 +132,17 @@ enum AppleCWSelectionTests {
         let originalLoad = PlayerLoadToken(), replacementLoad = PlayerLoadToken()
         check(budget.begin(episode: 1, load: originalLoad) == .start &&
               budget.begin(episode: 1, load: originalLoad) == .joined, "duplicate callbacks share one lookup")
+        check(budget.isAvailable(episode: 1, load: originalLoad) && !budget.isAvailable(episode: 1, load: replacementLoad) &&
+              budget.isAvailable(episode: 2, load: replacementLoad), "an expired saved link gets one lookup")
         budget.finish(originalLoad)
+        check(!budget.isAvailable(episode: 1, load: originalLoad), "a second refusal is final")
+        var silent = AppleDirectSourceRefresh.Budget()
+        silent.missed(originalLoad)
+        check(!silent.isAvailable(episode: 1, load: originalLoad) && silent.begin(episode: 1, load: originalLoad) == .spent,
+              "an add-on that had nothing fresh is not asked again when the same start fails")
+        check(silent.isAvailable(episode: 1, load: replacementLoad), "another load may still ask")
+        silent.started()
+        check(silent.begin(episode: 1, load: originalLoad) == .start, "a link that played may be renewed when it expires")
         check(budget.begin(episode: 1, load: replacementLoad) == .spent, "replacement cannot start another lookup")
         check(budget.begin(episode: 2, load: replacementLoad) == .start, "new episode gets a fresh budget")
         budget.finish(originalLoad)
@@ -219,14 +229,23 @@ enum AppleCWSelectionTests {
         check(installed([other]) == nil && installed([primary, primary + "/manifest.json"]) == nil &&
               installed(inventory, disabled: [primary + "/manifest.json"]) == nil &&
               installed(inventory, disabled: [primary]) == nil, "missing, duplicate or disabled installations are ineligible")
+        func present(_ urls: [String], disabled: Set<String> = []) -> Bool {
+            CWInstalledSource.isInstalled(token, profile: viewer, installed: urls.map { (base: $0, name: "Same name") },
+                                          disabled: disabled)
+        }
+        check(present(inventory) && present(inventory + inventory) && !present(inventory, disabled: [primary]) && !present([]),
+              "only a removed or disabled add-on makes room for another one")
         let falseOrigin = await lookup.fetch { _, _ in group(other, [received]) }
         check(falseOrigin == nil, "an answer from a different installation cannot be relabelled")
         let title = SourceTitleMatch.Target(title: "Example", season: 1, episode: 2)
         func limited(_ raw: CoreStreamSourceGroup, _ card: AppleCWCard, _ target: AppleCWCard.Target,
                      _ saved: LastStreamStore.Entry?, _ proof: WatchedRelease? = nil,
-                     pin: ResolvedPin? = nil, floor: Int = 1080) -> CoreStream? {
+                     pin: ResolvedPin? = nil, floor: Int = 1080, cached: Set<String> = [],
+                     continuing: CWInstalledSource.Continuity? = nil,
+                     edition: CWInstalledSource.Continuity? = nil) -> CoreStream? {
             lookup.select(in: raw, card: card, target: target, saved: saved, watched: proof, prepared: nil,
-                          pin: pin, cached: [], title: title, threshold: 0, floor: floor)
+                          pin: pin, cached: cached, title: title, threshold: 0, floor: floor, continuing: continuing,
+                          edition: edition)
         }
         check(limited(isolated!, resume, sameEpisode, known) == received,
               "a rotating saved release starts without winning the all-provider rank")
@@ -305,6 +324,308 @@ enum AppleCWSelectionTests {
               limited(group(lookup.transport, [successor]), previous, noOffset, previousEntry) == nil &&
               limited(group(lookup.transport, [successor]), previous, noOffset, previousEntry, proof, floor: 2160) == nil,
               "Up Next requires proof and cannot replay its predecessor or drop resolution")
+        // Part of the release proof is gone, for example after an update. The add-on is still known.
+        let watching = CWInstalledSource.Continuity(release: "fixture", language: "en")
+        func carryOn(_ rows: [CoreStream], floor: Int = 1080, cached: Set<String> = [],
+                     _ known: CWInstalledSource.Continuity? = nil) -> CoreStream? {
+            limited(group(lookup.transport, rows), previous, noOffset, previousEntry, floor: floor,
+                    cached: cached, continuing: known ?? watching)
+        }
+        let another = stream(["url": "https://cdn.invalid/another.mkv?sig=a&exp=4102444800", "name": "English 2160p REMUX",
+                              "behaviorHints": ["filename": "Example.S01E02.2160p.REMUX.mkv", "bingeGroup": "elsewhere"]])
+        let quiet = stream(["url": "https://cdn.invalid/quiet.mkv?sig=q&exp=4102444800", "name": "1080p",
+                            "behaviorHints": ["filename": "Example.S01E02.1080p.mkv", "bingeGroup": "fixture"]])
+        check(carryOn([another, successor]) == successor, "the next episode keeps the watched release over a higher-ranked one")
+        check(carryOn([quiet]) == quiet, "a missing language label does not refuse the next episode")
+        check(carryOn([another]) == another, "the same add-on's other release plays when the watched one has no next episode")
+        check(carryOn([another], .init(release: nil, language: nil)) == another, "an unnamed release still continues")
+        let lower = link("sig=low&exp=4102444800", name: "English 720p", file: "Example.S01E02.720p.mkv")
+        let dub = link("sig=fr&exp=4102444800", name: "French 1080p", file: "Example.S01E02.1080p.French.mkv")
+        check(carryOn([lower]) == nil && carryOn([successor], floor: 2160) == nil, "never a lower resolution")
+        // The watched release in another language plays when nothing else is left, and only then.
+        check(carryOn([dub]) == dub, "the watched release plays in another language rather than not at all")
+        check(carryOn([dub, quiet]) == quiet && carryOn([dub, successor]) == successor,
+              "a file in the heard language or without a label comes before another language")
+        check(carryOn([dub, another]) == another, "another release in the heard language comes before another language")
+        check(carryOn([dub], floor: 2160) == nil, "another language never lowers the resolution")
+        // The add-on's own label says English, the file itself says something else.
+        let conflicts = ["French", "VFF", "Français", "German", "🇫🇷", "Czech", "🇮🇹"].map { word in
+            (word, link("sig=c&exp=4102444800", name: "[RD+] 1080p English", file: "Example.S01E02.1080p.WEB-DL.\(word).HEVC-Group.mkv"))
+        }
+        for (word, row) in conflicts {
+            check(carryOn([row, quiet]) == quiet, "a file named \(word) under an English label comes after a file without a label")
+            check(carryOn([row]) == row, "a file named \(word) under an English label is still the last choice")
+        }
+        let mixed = link("sig=m&exp=4102444800", name: "[RD+] 1080p", file: "Example.S01E02.1080p.WEB-DL.MULTi.French.HEVC-Group.mkv")
+        exactLanguage.noFiltersActive = false   // as the app reports it while this setting is on
+        TrackPreferences.$audioLanguagesOverride.withValue(["en"]) {
+            SourcePreferences.$stub.withValue(exactLanguage) {
+                check(carryOn([dub]) == nil && carryOn([quiet]) == quiet,
+                      "the language-only setting still refuses another language, and only that")
+                for (word, row) in conflicts {
+                    check(carryOn([row]) == nil, "the language-only setting refuses a file named \(word) under an English label")
+                }
+                check(carryOn([mixed]) == mixed, "the language-only setting keeps a file with several languages")
+            }
+        }
+        // An add-on that has one release name for every team and puts the language in it.
+        func fixed(_ tag: String, team: String = "TeamOne", words: String = "", episode: Int = 2, height: Int = 2160) -> CoreStream {
+            stream(["url": "https://cdn.invalid/\(team)\(tag)\(episode)\(height).mkv", "name": "\(height)p",
+                    "behaviorHints": ["filename": "Example.S01E0\(episode).\(height)p.WEB-DL.\(words)HEVC-\(team).mkv",
+                                      "bingeGroup": "addon|\(height)p|WEB-DL\(tag)"]])
+        }
+        let heard = StreamRanking.episodeFile(fixed("|English", words: "English.", episode: 1))
+        check(heard.teamKey != nil && heard.grade != nil, "the watched file names its team and source")
+        let perLanguage = CWInstalledSource.Continuity(release: "addon|2160p|WEB-DL|English", language: "en",
+                                                       team: heard.teamKey, grade: heard.grade?.rawValue)
+        // One release name for every team: the watched team comes first, also beside a name the app cannot read.
+        func file(_ name: String, size: Int = 4_000_000_000, path: String = "x", label: String = "2160p", release: String = "addon|2160p|WEB-DL",
+                  about: String? = nil) -> CoreStream {
+            var data: [String: Any] = ["url": "https://cdn.invalid/\(path)/\(name.addingPercentEncoding(withAllowedCharacters: .alphanumerics)!)?sig=\(size)&exp=4102444800",
+                                       "name": label, "behaviorHints": ["filename": name, "bingeGroup": release, "videoSize": size]]
+            data["description"] = about
+            return stream(data)
+        }
+        let oneName = CWInstalledSource.Continuity(release: "addon|2160p|WEB-DL", language: "en", team: heard.teamKey, grade: heard.grade?.rawValue)
+        let own = file("Example.S01E02.2160p.WEB-DL.HEVC-TeamOne.mkv")
+        for (reason, name, size) in [("a site mark", "Example.S01E02.2160p.ATVP.WEB-DL.DDP5.1.H.265-CAKES[TGx].mkv", 5_000_000_000),
+                                     ("the sound last", "Example.S01E02.2160p.ATVP.WEB-DL.H.265.DDP5.1.Atmos.DV-NTb.mkv", 5_000_000_000),
+                                     ("four times the size", "Example.S01E02.2160p.ATVP.WEB-DL.DV.H.265.DDP5.1.Atmos-DEFLATE.mkv", 39_000_000_000)] {
+            let other = file(name, size: size)
+            check(carryOn([other, own], floor: 2160, oneName) == own && carryOn([own, other], floor: 2160, oneName) == own,
+                  "the watched team comes before a file with " + reason)
+        }
+        let twice = file("Example.S01E02.2160p.WEB-DL.HEVC-TeamOne.mkv", size: 4_010_000_000, path: "y")
+        check([own, twice].contains(carryOn([own, twice], floor: 2160, oneName)), "the same file listed twice with two sizes plays")
+        // The watched file had 4 GB. An add-on can round a size, or report that of the whole pack.
+        do {
+            let old = previousEntry
+            defer { previousEntry = old }
+            previousEntry.sourceRow = .init(filename: "Example.S01E01.2160p.WEB-DL.HEVC-TeamOne.mkv", videoSize: 4_000_000_000)
+            let name = "Example.S01E02.2160p.WEB-DL.HEVC-TeamOne.mkv"
+            for size in [4_100_000_000, 14_000_000_000] {
+                let copy = file(name, size: size, path: "z"), near = file(name, size: 4_000_000_000)
+                check(carryOn([copy, near], floor: 2160, oneName) == near && carryOn([near, copy], floor: 2160, oneName) == near,
+                      "the copy nearest to the watched size goes first, not \(size)")
+                check(carryOn([copy], floor: 2160, oneName) == copy, "a copy of \(size) alone still plays")
+            }
+            let near = file(name, size: 4_000_000_000), loading = file(name, size: 4_000_000_000, path: "z", label: "[TB download] 2160p")
+            let ready = file(name, size: 4_100_000_000, label: "[TB+] 2160p")
+            check(carryOn([loading, ready], floor: 2160, oneName) == ready && carryOn([ready, loading], floor: 2160, oneName) == ready,
+                  "a nearer size never prefers a copy the service still has to load")
+            let other = file("Example.S01E02.2160p.WEB-DL.HEVC-TeamTwo.mkv", size: 4_000_000_000)
+            let own = file(name, size: 9_000_000_000)
+            check(carryOn([other, own], floor: 2160, oneName) == own && near != own, "a nearer size never beats the watched team")
+        }
+        // A line above the file name can name another show. The same line above the watched file makes it right.
+        do {
+            let old = previousEntry
+            defer { previousEntry = old }
+            let name = "Example.S01E02.2160p.WEB-DL.HEVC-TeamOne.mkv", first = "Example.S01E01.2160p.WEB-DL.HEVC-TeamOne.mkv"
+            let plainRow = file(name)
+            func headed(_ line: String) -> CoreStream { file(name, path: "h", about: line + "\n" + name) }
+            previousEntry.sourceRow = .init(description: first, filename: first, videoSize: 4_000_000_000)
+            for line in ["Example UK S01 COMPLETE", "Example (UK) (2001) S01 2160p", "Other Show S01", "Title: Other Show"] {
+                check(carryOn([headed(line)], floor: 2160, oneName) == nil, "a file under the heading " + line + " is another show")
+                check(carryOn([headed(line), plainRow], floor: 2160, oneName) == plainRow, "the right file plays beside " + line)
+                previousEntry.sourceRow = .init(description: line + "\n" + first, filename: first, videoSize: 4_000_000_000)
+                check(carryOn([headed(line)], floor: 2160, oneName) == headed(line), "the watched heading goes on: " + line)
+                previousEntry.sourceRow = nil
+                check(carryOn([headed(line)], floor: 2160, oneName) == headed(line)
+                        && carryOn([headed(line), plainRow], floor: 2160, oneName) == plainRow,
+                      "an older record only puts the plain file first: " + line)
+                let spoken = file(name, path: "h", label: "2160p English", about: line + "\n" + name)
+                check(carryOn([spoken, plainRow], floor: 2160, oneName) == plainRow
+                        && carryOn([plainRow, spoken], floor: 2160, oneName) == plainRow
+                        && carryOn([spoken], floor: 2160, oneName) == spoken,
+                      "a language label does not lift a foreign heading: " + line)
+                previousEntry.sourceRow = .init(description: first, filename: first, videoSize: 4_000_000_000)
+            }
+            for line in ["Example S01 COMPLETE 2160p", "4 GB", "34 seeders", "DDP 5.1 | HDR", "Provider"] {
+                check(carryOn([headed(line)], floor: 2160, oneName) == headed(line), "a neutral line never refuses: " + line)
+            }
+            // The heard language comes first, no label second, whether the file or the label names it.
+            let spoken = file("Example.S01E02.2160p.WEB-DL.English.HEVC-TeamOne.mkv"), labelled = file(name, path: "h", label: "2160p English")
+            for row in [spoken, labelled] {
+                check(carryOn([plainRow, row], floor: 2160, oneName) == row && carryOn([row, plainRow], floor: 2160, oneName) == row,
+                      "the watched team in the heard language comes before the same file without a label")
+            }
+            let foreignTeam = file("Example.S01E02.2160p.WEB-DL.English.HEVC-TeamTwo.mkv")
+            check(carryOn([foreignTeam, plainRow], floor: 2160, oneName) == plainRow, "a label never beats the watched team")
+            let year = file("Example.1978.S01E02.2160p.WEB-DL.HEVC-TeamOne.mkv", path: "h")
+            check(carryOn([year, plainRow], floor: 2160, oneName) == plainRow, "the watched spelling of the show goes first")
+        }
+        // A pack folder holds the episode when its range does. The file still has to name the right one.
+        func located(_ folder: String, _ name: String) -> Bool {
+            AppleCWCard.permitsMediaLocation(URL(string: "https://cdn.invalid/")!.appendingPathComponent(folder)
+                .appendingPathComponent(name), season: 1, episode: 2, filename: name)
+        }
+        let packed = "Example.S01E02.2160p.WEB-DL.HEVC-Group.mkv"
+        for folder in ["Example S01 EP01-08", "Example S01 EP01-EP08", "Example S01E01-E08", "Example S01 E01-E08 2160p",
+                       "Example S01 EP01 to EP08", "Example S01"] {
+            check(located(folder, packed), "the episode plays from the folder " + folder)
+            check(!located(folder, "Example.S01E03.2160p.WEB-DL.HEVC-Group.mkv") && !located(folder, "Example.EP03.mkv"),
+                  "another episode does not play from the folder " + folder)
+        }
+        for folder in ["Example S01 EP03-08", "Example S02 EP01-08", "Example S01 EP01", "Example S01E01", "Example S01 EP08-01"] {
+            check(!located(folder, packed), "the folder " + folder + " does not hold the episode")
+        }
+        check(carryOn([file("Example.S01E02.Behind.the.Scenes.2160p.WEB-DL.HEVC-TeamOne.mkv", size: 300_000_000),
+                       file("Example.S01E02.2160p.WEB-DL.HEVC-TeamTwo.mkv")], floor: 2160, oneName)
+                == file("Example.S01E02.2160p.WEB-DL.HEVC-TeamTwo.mkv"), "an extra of the watched team is not the episode")
+        // The watched file shows no team the app can read, for example because the sound comes last.
+        let plain = CWInstalledSource.Continuity(release: "addon|2160p|WEB-DL", language: "en", grade: heard.grade?.rawValue)
+        for ending in ["2160p.WEB-DL.x265.10bit.HDR.DDP5.1-NTb.mkv", "2160p.WEB-DL.H265-ETHEL[EZTVx.to].mkv"] {
+            previousEntry.sourceRow = .init(filename: "Example.S01E01.Arrival." + ending, videoSize: 4_000_000_000)
+            let next = file("Example.S01E02.Departure." + ending)
+            let other = file("Example.S01E02.2160p.WEB-DL.DV.HDR.H.265.DDP5.1.Atmos-Others.mkv", size: 5_000_000_000)
+            check(carryOn([other, next], floor: 2160, plain) == next && carryOn([next, other], floor: 2160, plain) == next,
+                  "the same ending comes first: " + ending)
+            check(carryOn([other], floor: 2160, plain) == other, "another ending of the release still plays")
+            let known = WatchedRelease(installed: [(primary, "Same name")], profile: viewer, installation: token, addon: "Same name",
+                                       release: "fixture", language: "en", resolution: 2160, measured: 2160, instant: true,
+                                       sourceGrade: heard.grade?.rawValue)!
+            let fixture = CWInstalledSource.Continuity(release: "fixture", language: "en", grade: heard.grade?.rawValue)
+            func proven(_ rows: [CoreStream]) -> CoreStream? {
+                limited(group(lookup.transport, rows), previous, noOffset, previousEntry, known, floor: 2160, edition: fixture)
+            }
+            let labelled = [other, next].map {
+                file($0.behaviorHints?.filename ?? "", size: Int($0.behaviorHints?.videoSize ?? 0), label: "2160p English", release: "fixture")
+            }
+            check(proven(labelled) == labelled[1] && proven(labelled.reversed()) == labelled[1] && proven([labelled[0]]) == labelled[0],
+                  "with full proof the same ending comes first too")
+        }
+        previousEntry.sourceRow = nil
+        // The add-on puts the language in the release name: the watched team without a label comes before another team.
+        let englishName = CWInstalledSource.Continuity(release: "addon|2160p|WEB-DL|English", language: "en",
+                                                       team: heard.teamKey, grade: heard.grade?.rawValue)
+        check(carryOn([fixed("|English", team: "TeamTwo", words: "English."), fixed("")], floor: 2160, englishName) == fixed(""),
+              "the watched team without a label comes before another team in the heard language")
+        let french = fixed("|French", words: "French.")
+        check(carryOn([french], floor: 2160, perLanguage) == french, "the watched team plays in another language")
+        check(carryOn([french, fixed("", team: "TeamTwo")], floor: 2160, perLanguage) == fixed("", team: "TeamTwo"),
+              "another team without a language label comes before another language")
+        for (reason, row) in [("another team", fixed("|French", team: "TeamTwo", words: "French.")),
+                              ("another episode", fixed("|French", words: "French.", episode: 3)),
+                              ("a lower resolution", fixed("|French", words: "French.", height: 1080))] {
+            check(carryOn([row], floor: 2160, perLanguage) == nil, "another language never brings " + reason)
+        }
+        check(carryOn([fixed("|English", team: "TeamTwo", words: "French.")], floor: 2160, perLanguage) == nil,
+              "the shared release name alone does not make another team the watched one")
+        // A complete record must not refuse what an incomplete one plays. The add-on answers the exact episode with
+        // 85 other releases and six files of the watched one that name no language.
+        let crowd = (0..<85).map { member(2, language: "English.", path: "crowd\($0)", release: "elsewhere\($0)") }
+        let six = (0..<6).map { member(2, team: "TeamOne", path: "six\($0)") }
+        let reply = group(lookup.transport, crowd + six)
+        check(limited(reply, previous, noOffset, previousEntry, selectedEdition, floor: 2160) == nil,
+              "six unlabelled files prove nothing, so the strict choice stays open")
+        for record in [selectedEdition, nil] {
+            let played = limited(reply, previous, noOffset, previousEntry, record, floor: 2160, continuing: watching)
+            check(played.map(six.contains) == true, "a press on Up Next plays a file of the watched release")
+        }
+        func offer(_ link: String, name: String = "4K", file: String? = "Example.S01E02.2160p.WEB-DL.HEVC-TeamOne.mkv",
+                   release: String = "fixture", about: String? = nil) -> CoreStream {
+            var hints: [String: Any] = ["bingeGroup": release]
+            hints["filename"] = file
+            var row: [String: Any] = ["url": link, "name": name, "behaviorHints": hints]
+            row["description"] = about
+            return stream(row)
+        }
+        let usual = "Example.S01E02.2160p.WEB-DL.HEVC-TeamOne.mkv"
+        for (shape, row) in [
+            ("a text that repeats the release name", offer("https://cdn.invalid/a.mkv", about: "Example.S01E02.2160p.WEB-DL.HEVC-TeamOne\n3 GB")),
+            ("a link without a file name", offer("https://addon.invalid/playback/a1b2c3d4e2f")),
+            ("a long resolve link", offer("https://addon.invalid/resolve/service/KEY/abc/null/0/" + usual)),
+            ("another port", offer("https://cdn.invalid:8443/m/" + usual)),
+            ("a server at home", offer("http://192.168.1.5:3000/m/" + usual)),
+            ("a link with its own keys", offer("https://cdn.invalid/m/" + usual + "?key=abc123&d=77")),
+            ("no resolution anywhere", offer("https://cdn.invalid/a.mkv", name: "WEB", file: "Example.S01E02.WEB-DL.mkv")),
+            ("a file name without its ending", offer("https://cdn.invalid/a.mkv", file: "Example.S01E02.2160p.WEB-DL.HEVC-TeamOne")),
+            ("the file name only in the text", offer("https://cdn.invalid/d/abc2.mkv", file: nil, about: usual)),
+            ("a link that spells the name differently", offer("https://cdn.invalid/m/Example.S01E02.2160p.WEB-DL.x265.TeamOne.mkv", file: "Example S01E02 (2160p WEB-DL x265 TeamOne).mkv")),
+            ("another container", offer("https://cdn.invalid/m/Example.S01E02.2160p.WEB-DL.HEVC-TeamOne.mp4")),
+            ("another rip", offer("https://cdn.invalid/a.mkv", file: "Example.S01E02.2160p.WEBRip.HEVC-TeamOne.mkv")),
+            ("high definition sound", offer("https://cdn.invalid/a.mkv", file: "Example.S01E02.2160p.REMUX.DTS-HD.MA.5.1-TeamOne.mkv")),
+            ("a frame rate behind the watched height", offer("https://cdn.invalid/a.mkv", file: "Example.S01E02.2160p60.WEB-DL.mkv")),
+            ("a season folder and its own episode file", offer("https://cdn.invalid/S01/E02.mkv")),
+            ("a storage key that looks like an episode", offer("https://cdn.invalid/s01/e9f3/" + usual)),
+            ("a spaced episode label", offer("https://cdn.invalid/a.mkv", file: "Example.S01.E02.2160p.WEB-DL.mkv")),
+            ("the list of its season pack", offer("https://cdn.invalid/a.mkv", about: "Example S01 E01-E10 2160p")),
+            ("a mixed language label", offer("https://cdn.invalid/a.mkv", file: "Example.S01E02.2160p.WEB-DL.MULTi.TRUEFRENCH.mkv")),
+        ] {
+            check(limited(group(lookup.transport, crowd + [row]), previous, noOffset, previousEntry, selectedEdition,
+                          floor: 2160, continuing: watching) == row, "the watched release plays with " + shape)
+        }
+        // A series that its files spell differently from the catalogue. The last file is the witness.
+        for (watchedName, nextName, accepted) in [
+            ("The.Example.US.S01E01.2160p.WEB-DL.mkv", "The.Example.US.S01E02.2160p.WEB-DL.mkv", true),
+            ("Das.Beispiel.S01E01.2160p.WEB-DL.mkv", "Das.Beispiel.S01E02.2160p.WEB-DL.mkv", true),
+            ("Das.Beispiel.S01E01.2160p.WEB-DL.mkv", "Beispielhaft.S01E02.2160p.WEB-DL.mkv", false),
+            ("Example.S01E01.2160p.WEB-DL.mkv", "Different.Show.S01E02.2160p.WEB-DL.mkv", false),
+            ("The.Dark.Woods.S01E01.2160p.WEB-DL.mkv", "Woods.S01E02.2160p.WEB-DL.mkv", false),
+            ("Snow.House.Stories.S01E01.2160p.WEB-DL.mkv", "Snow.House.S01E02.2160p.WEB-DL.mkv", false),
+            ("[Team] Das Beispiel S01E01 [2160p].mkv", "[Team] Das Beispiel S01E02 [2160p].mkv", true),
+            ("Das Beispiel (2019) - S01E01 - Anfang.2160p.mkv", "Das Beispiel (2019) - S01E02 - Weiter.2160p.mkv", true),
+        ] {
+            let last = offer("https://cdn.invalid/b.mkv", file: watchedName)
+            let row = offer("https://cdn.invalid/a.mkv", file: nextName)
+            var entry = previousEntry
+            entry.qualityText = StreamRanking.signature(last)
+            entry.playedRelease = CWPlayedRelease(stream: last, installation: token)
+            func plays(_ entry: LastStreamStore.Entry) -> Bool {
+                limited(group(lookup.transport, crowd + [row]), previous, noOffset, entry, selectedEdition,
+                        floor: 2160, continuing: .init(release: "fixture", language: "en")) == row
+            }
+            check(plays(entry) == accepted, "the last file names the series: " + nextName)
+            // A record from an earlier version kept the text alone. A name with spaces has no certain start there.
+            entry.playedRelease = nil
+            check(plays(entry) == (accepted && !nextName.contains(" ")), "an older record names the series: " + nextName)
+            entry.qualityText = "4k\n" + watchedName.lowercased()
+            check(plays(entry) == accepted, "an older record with the name on its own line: " + nextName)
+        }
+        // The same file listed twice is still one file to play.
+        for twins in [
+            [offer("https://cdn.invalid/a.mkv", file: usual), offer("https://cdn.invalid/a.mkv", name: "4K WEB", file: usual)],
+            [offer("https://cdn.invalid/m/" + usual + "?sig=a"), offer("https://cdn.invalid/m/" + usual + "?sig=b")],
+        ] {
+            check(limited(group(lookup.transport, crowd + twins), previous, noOffset, previousEntry, selectedEdition,
+                          floor: 2160, continuing: watching).map(twins.contains) == true, "a file listed twice plays once")
+        }
+        for (reason, row) in [
+            ("another episode", offer("https://cdn.invalid/a.mkv", file: "Example.S01E03.2160p.WEB-DL.mkv")),
+            ("a lower resolution", offer("https://cdn.invalid/a.mkv", name: "1080p", file: "Example.S01E02.1080p.WEB-DL.mkv")),
+            ("another release in another language", offer("https://cdn.invalid/a.mkv", file: "Example.S01E02.2160p.WEB-DL.French.mkv", release: "elsewhere")),
+            ("a sample", offer("https://cdn.invalid/sample.mkv", file: "Example.S01E02.2160p.sample.mkv")),
+            ("a file the service has yet to download", offer("https://cdn.invalid/a.mkv", name: "[RD download] 4K")),
+            ("a season folder with another episode file", offer("https://cdn.invalid/S01/E03.mkv")),
+            ("a spelled out folder with another episode file", offer("https://cdn.invalid/Season%201/Episode%203.mkv")),
+            ("a lower height with a frame rate", offer("https://cdn.invalid/a.mkv", name: "WEB", file: "Example.S01E02.1080p60.WEB-DL.mkv")),
+            ("another episode with a separated label", offer("https://cdn.invalid/a.mkv", file: "Example.S01.E03.2160p.mkv")),
+            ("another season with a separated label", offer("https://cdn.invalid/a.mkv", file: "Example.S02 E02.2160p.mkv")),
+            ("another series from another release", offer("https://cdn.invalid/a.mkv", file: "Elsewhere.S01E02.2160p.WEB-DL.mkv", release: "elsewhere")),
+        ] {
+            check(limited(group(lookup.transport, [row]), previous, noOffset, previousEntry, selectedEdition,
+                          floor: 2160, continuing: watching) == nil, "Up Next never plays " + reason)
+        }
+        let swarmHash = String(repeating: "c", count: 40)
+        let swarm = stream(["infoHash": swarmHash, "fileIdx": 0, "name": "English 1080p",
+                            "behaviorHints": ["filename": "Example.S01E02.1080p.English.mkv", "bingeGroup": "fixture"]])
+        check(carryOn([swarm]) == nil && carryOn([swarm], cached: [swarmHash]) == swarm,
+              "a peer transfer only when the service already holds it")
+        check(carryOn([prior]) == nil && carryOn([link("sig=next&exp=4102444800", name: "English 1080p",
+                                                      file: "Different.Show.S01E02.1080p.mkv")]) == nil,
+              "never the finished episode or another title")
+        check(limited(group(lookup.transport, [better]), resume, sameEpisode, known, continuing: watching) == nil,
+              "a press in the middle of an episode still needs its own file")
+        let pinned = SourcePin(installation: PlaybackInstallation.pinToken(for: primary, profile: viewer),
+                               addon: "Same name", quality: "1080p", flavor: "", bingeGroup: "fixture")
+        func keeps(_ pin: SourcePin, _ scope: SourcePinScope, base: String? = primary, release: String? = "fixture") -> Bool {
+            AppleCWCard.keepsPin(.init(pin: pin, scope: scope, profile: viewer), base: base, release: release)
+        }
+        check(keeps(pinned, .entry) && keeps(pinned, .global, release: nil), "a pin on what was playing keeps its link")
+        check(!keeps(pinned, .entry, release: "other") && !keeps(pinned, .entry, release: nil) &&
+              !keeps(pinned, .global, base: other) && !keeps(pinned, .global, base: nil),
+              "a pin on something else needs a fresh choice")
         let reused = link("sig=old&exp=4102444800", name: "English 1080p")
         check(limited(group(lookup.transport, [reused]), previous, noOffset, previousEntry, proof) == nil,
               "a new episode label cannot make the previous episode's exact address safe")
@@ -339,6 +660,50 @@ enum AppleCWSelectionTests {
               "the same live link recovers its verified group before the list arrives")
         check(replay(immediateEpisode, groups: mountedGroup) == nil && replay(immediateEpisode, viewerID: UUID()) == nil &&
               replay(immediateEpisode, url: prior.url) == nil, "a live panel, different viewer or changed link cannot reuse a synthetic row")
+        // The row that played, exactly as the add-on wrote it. Next Episode, the saved subtitle timing and the
+        // subtitle search compare its text, so a reopened link must give the same one.
+        let listed = stream(["url": successor.url!, "name": "[RD+] 4K", "title": "Example.S01E02.2160p.WEB-DL.HEVC-TeamOne\n3 GB",
+            "behaviorHints": ["filename": "Example.S01E02.2160p.WEB-DL.HEVC-TeamOne.mkv", "bingeGroup": "fixture",
+                              "videoHash": "8e245d9679d31e12", "videoSize": 3_000_000_000]])
+        func same(_ row: CoreStream?) -> Bool {
+            guard let row else { return false }
+            return row.url == listed.url && StreamRanking.signature(row) == StreamRanking.signature(listed)
+                && row.behaviorHints == listed.behaviorHints
+                && StreamRanking.episodeFile(row).teamKey == StreamRanking.episodeFile(listed).teamKey
+        }
+        let address = URL(string: listed.url!)!
+        immediateEpisode.sourceRow = .init(listed)
+        check(same(replay(immediateEpisode)) && same(immediateEpisode.replayRow(url: address)),
+              "a reopened link carries the add-on's own row, so binge, timing and subtitles see the same file")
+        check(panel(address: listed.url)?.groups.isEmpty == true, "the bare row still proves its launch")
+        var contradicting = immediateEpisode
+        contradicting.sourceRow?.filename = "Example.S01E07.2160p.WEB-DL.HEVC-TeamOne.mkv"
+        check(replay(contradicting)?.url == listed.url && replay(contradicting)?.behaviorHints?.filename == nil,
+              "a row that names another episode adds nothing, and the link still opens")
+        contradicting = immediateEpisode
+        contradicting.sourceRow?.bingeGroup = "elsewhere"
+        check(replay(contradicting)?.behaviorHints?.bingeGroup == "fixture" && replay(contradicting)?.name == nil,
+              "a row of another release is not attached to the verified one")
+        let peerHash = String(repeating: "c", count: 40)
+        var peer = immediateEpisode
+        peer.torrent = true; peer.infoHash = peerHash; peer.fileIdx = 3
+        let mountedPeer = peer.replayRow(url: nil)
+        check(mountedPeer?.url == nil && mountedPeer?.infoHash == peerHash && mountedPeer?.fileIdx == 3 &&
+              mountedPeer?.behaviorHints?.filename == listed.behaviorHints?.filename, "a torrent is mounted again with its own row")
+        peer.fileIdx = nil
+        check(peer.replayRow(url: nil) == nil, "a torrent without its file is not guessed")
+        var older = immediateEpisode
+        older.sourceRow = nil
+        older.qualityText = StreamRanking.signature(listed)
+        let reopened = older.replayRow(url: address)
+        func timingKey(_ row: CoreStream?) -> String? {
+            row.map { SubtitleReleaseFingerprint.releaseFingerprint(releaseName: StreamRanking.signature($0)) }
+        }
+        check(reopened?.url == listed.url && reopened?.name == nil && timingKey(reopened) == timingKey(listed),
+              "a record from an earlier version opens its link and finds its saved timing")
+        older.qualityText = nil
+        check(older.replayRow(url: address).map(StreamRanking.signature) == "",
+              "without any description there is no timing key, never one from the title")
         immediateEpisode.bingeGroup = "other"
         check(replay(immediateEpisode) == nil, "a mismatched stored group cannot create a synthetic row")
         let partial = [group(other, [better])]

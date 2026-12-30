@@ -23,7 +23,9 @@ assert 'network-timeout", "30"' in controller
 for path in ["SourcesTV/TVInHeroTrailerView.swift", "SourcesiOS/InHeroTrailerView.swift"]:
     preview = (root / path).read_text()
     assert "loop: window == nil && volume == nil" in preview
-    assert "MPVProperty.endFileEof" in preview
+    ended = preview.split("case MPVProperty.endFileEof:", 1)[1].split("default:", 1)[0]
+    assert "YouTubeDirectResolver.endedEarly(url, at: reached) { playbackFailed() }" in ended
+    assert ended.index("playbackFailed()") < ended.index("hidePreview(finished: true)")
     assert "TrailerBackdropPlayingKey.self" in preview
     assert "trailerVideoProgress.observe(" in preview
     moving = preview.split("case .moving:", 1)[1].split("case .recover:", 1)[0]
@@ -43,7 +45,18 @@ retry = tv.split("func retryLoad(resetAutoRetries:", 1)[1].split("startLoadTimeo
 assert retry.index("guard issuedToken != nil") < retry.index("resumeSeconds = resume")
 assert "resumeIsMidPlayRecovery = true" in retry
 refused = retry.split("guard issuedToken != nil else", 1)[1].split("if isTrailer, resume", 1)[0]
-assert "if isTrailer" in refused and "presentTerminalLoadFailure()" in refused
+assert "if isTrailer" in refused and "finishUnplayableTrailer()" in refused
+
+# Every way a TV trailer can end for good offers the YouTube app first, and only once.
+ending = tv.split("private func finishUnplayableTrailer()", 1)[1].split("\n    }\n", 1)[0]
+assert ending.index("YouTubeAppOpener.openTrailer(") < ending.index('loadErrorMsg = "Trailer unavailable."')
+assert "!triedYouTubeAppRescue" in ending and "triedYouTubeAppRescue = true" in ending
+assert tv.count('loadErrorMsg = "Trailer unavailable."') == ending.count('loadErrorMsg = "Trailer unavailable."')
+for owner, following in [("func hopToNextSource(", "The playing source is being abandoned"),
+                         ("func recoverTrailer(", "func handleTrailerVideoStall("),
+                         ("func handleTrailerVideoStall(", "func deferTrailerRetry("),
+                         ("func stopTrailerResume(", "func recoverFromUnsettledResume(")]:
+    assert "finishUnplayableTrailer()" in tv.split(owner, 1)[1].split(following, 1)[0], owner
 
 phone = (root / "Sources/PlayerScreen.swift").read_text()
 recovery = phone.split("func retryLoad(resetAutoRetries:", 1)[1].split("func presentTerminalLoadFailure", 1)[0]
@@ -75,15 +88,55 @@ for path in ["SourcesTV/TVPlayerView.swift", "Sources/PlayerScreen.swift"]:
         assert "pendingLibmpvResumeSeek = resumeTarget" in issued
         assert "midPlayFailureResume = resumeTarget" in issued
     bounded = player.split("func recoverTrailer(at", 1)[1].split("func handleTrailerVideoStall", 1)[0]
-    assert "trailerRecovery.take(" in bounded and "presentTerminalLoadFailure()" in bounded
+    ends = "finishUnplayableTrailer()" if player == tv else "presentTerminalLoadFailure()"
+    assert "trailerRecovery.take(" in bounded and ends in bounded
     assert "retryLoad(trailerRetry: retry)" in bounded and "hopToNextSource(" not in bounded
+    # One swap per presentation. The provider's own alternative goes first, then a fresh pair, then the end.
+    assert bounded.index("alternate: alternate") < bounded.index("guard !trailerRecovery.attempted") < bounded.index("trailerReplacement.answer(")
+    fresh = bounded.split("trailerReplacement.answer(", 1)[1]
+    assert "(curURL ?? url) == playing" in fresh and "activeLoadToken == load" in fresh and ends in fresh
+    assert fresh.index("trailerReplacement.mount(next)") < fresh.index("retryLoad(trailerRetry: retry)")
+    assert bounded.index("if trailerReplacement.isAnswering {") < bounded.index("trailerRecovery.take(") and "trailerReplacement.cancel()" in player
+    assert "if !slow { trailerReplacement.lose() }" in bounded.split("trailerRecovery.take(", 1)[0], \
+        "a hard failure must not be dropped while a slow clip is looked up"
+    # Only a clip that went slow may take its place back. A pause during that wait is not the end of it.
+    assert "slowAt: slow ? standstill : nil" in bounded and "trailerDrawableCount(for: $0)" in bounded and "YouTubeDirectResolver.lastResort(for: playing)" in fresh
+    assert fresh.index("if slow, !trailerReplacement.isLost, isPaused, hasStartedPlaying") < fresh.index("trailerRecovery.take("), "a pause must not spend the one swap"
+    assert "if event.transportSettled, trailerReplacement.movedOn(" in stall, "a seek must not count as movement"
+    assert stall.index("trailerReplacement.movedOn(to: event.seconds, drawables: drawn)") < stall.index("trailerVideoProgress.observe(")
+    # A slow or silent clip that plays on is opened from the same address again. Only a real failure gives it up at once.
+    assert "if !slow { giveUp() }" in bounded and bounded.count("YouTubeDirectResolver.playbackFailed(") == 1
+    assert bounded.index("if !slow { giveUp() }") < bounded.index("alternateRendition(for: playing)")
+    assert bounded.count("giveUp()") == 3, "a taken alternative and the end of the tries give the clip up too"
+    assert "giveUp: giveUp)" in fresh and "stalled: true" in fresh
+    paused = fresh.split("if slow, !trailerReplacement.isLost, isPaused, hasStartedPlaying", 1)[1].split("let next =", 1)[0]
+    assert "return .kept" in paused and fresh.count("return .kept") == 1
+    # A replacement that needs the local listener waits for it. The old load stays until it can be opened.
+    assert "deferTrailerRetry(of: trailerRetry?.url ?? curURL ?? url," in retry and "trailerRetry: trailerRetry)" in retry
+    assert retry.index("deferTrailerRetry(") < retry.index("IntoPlayer(")
+    silent = player.split("func watchTrailerSound(", 1)[1].split("func deferTrailerRetry(", 1)[0]
+    assert "trailerAudio(for: playing) != nil" in silent and "trailerSoundIsMissing(for:" in silent
+    answered = silent.split("quietly: true", 1)[1]
+    assert answered.index("guard !isPaused, mpv.trailerSoundIsMissing(for: event.loadToken)") < answered.index("trailerRecovery.take("), \
+        "sound that came back while the lookup ran must not be interrupted"
+    assert silent.count("YouTubeDirectResolver.playbackFailed(") == 1 and "stalled: true" in answered
+    assert "giveUp: {" in answered.split("{ [weak mpv]", 1)[0] and answered.count("return .kept") == 1
+    assert "quietly: true" in silent and "finishUnplayableTrailer" not in silent and "presentTerminalLoadFailure" not in silent
+    assert player.count("audioSidecarURL : nil") == 0, "both legs of a trailer come from trailerAudio(for:)"
+    started = player.split("func trailerStarted()", 1)[1].split("func recoverTrailer(", 1)[0]
+    if player == tv:
+        handoff = player.split("private func finishUnplayableTrailer()", 1)[1].split("@discardableResult", 1)[0]
+        assert handoff.index("guard !openingYouTubeApp else { return }") < handoff.index("YouTubeAppOpener.openTrailer(")
+        assert handoff.index("guard !leftPlayback, (coordinator.player?.activeLoadToken ?? load) == load else") < handoff.index("leavePlayback()")
+    assert "guard isTrailer else" in started and "trailerReplacement.prepare(" in started
+    assert "keepTrailer()" not in started, "a running clock is not yet a picture"
     for event in ["func handleMidPlayFailure(", "func handleLoadFailure(", "func handleStartTimeout(", "func recoverFromStall("]:
         body = player.split(event, 1)[1].split("private func", 1)[0]
         assert "if isTrailer" in body and "recoverTrailer(at:" in body, event
     hard = player.split("func recoverFromStall(", 1)[1].split("recoverTrailer(at:", 1)[0]
     assert "watchPartyScenePhase == .active" in hard and "!isPaused" in hard and "!scrubbing" in hard
     assert "trailerVideoProgress.resumePosition" in hard
-    assert "audio: video == url ? audioSidecarURL : nil" in player
+    assert "video == url ? audioSidecarURL : trailerReplacement.audio(for: video)" in player
 
 WIRING
 

@@ -76,9 +76,11 @@ swiftc -j 2 -parse-as-library -swift-version 6 -warnings-as-errors "$dir/Models.
 "$dir/poster"
 
 python3 - <<'PY'
+import re
 from pathlib import Path
 app = Path("app")
 menu = (app / "SourcesShared/PosterTrailerMenu.swift").read_text()
+assert ".trailerAutoplayCovered(session.pending != nil)" in menu, "a manual lookup must hold back the preview"
 for needle in ['Label("Play Trailer"', 'Button("Play Trailer", action: play)',
                'isTrailer: true', 'recordMeta: nil', 'presenter.requestGeneration',
                'presenter.request == nil', 'FullscreenPlaybackGate.shared', 'stillOwnsCurrentContext',
@@ -106,7 +108,7 @@ assert ".disablePosterTrailers(key != nil)" in tv
 assert ".posterTrailerWhile" in (app / "SourcesTV/TVWatchlistView.swift").read_text()
 assert ".posterTrailerWhile" in phone and ".posterTrailerWhile" in tv
 assert "posterTrailerDisabled" in menu and ".onValueChange(of: active)" in menu
-assert ".disablePosterTrailers(updates.prompt != nil || showSeedingNag)" in (app / "SourcesTV/RootTabView.swift").read_text()
+assert re.search(r"\.disablePosterTrailers\(updates\.prompt != nil \|\| showSeedingNag( \|\| \w+)*\)", (app / "SourcesTV/RootTabView.swift").read_text())
 assert "macSearchFocused" in phone.split("private var posterTrailerShellVisible: Bool {")[1].split("\n    }")[0]
 for guard in ["showSignIn", "showAccountRecovery", "showOpenLink", "showFilters"]:
     assert any(guard in line for line in phone.splitlines() if ".disablePosterTrailers(" in line), guard

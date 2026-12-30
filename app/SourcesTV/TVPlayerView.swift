@@ -322,6 +322,8 @@ struct TVPlayerView: View {
     var startedFromResume: Bool = false
     var startedPreparedUpNext: Bool = false
     var initialPreparedChoice: SeriesSourceSticky.Snapshot? = nil
+    /// The start did not prove this file against the last episode's record, so that record cannot refuse it.
+    var initialPreparedUnproven: Bool = false
     /// "Play from start" (backlog E): start at 0:00 regardless of any saved resume position. Skips the
     /// engine/account resume lookup below and pins resumeSeconds to 0, leaving the stored resume untouched.
     var startFromZero: Bool = false
@@ -1078,6 +1080,7 @@ struct TVPlayerView: View {
     @State private var emptySourceRecoveryTask: Task<Void, Never>?
     @State private var emptySourceRecoveryOwner: EmptySourceRecoveryOwner<PlayerLoadToken>?
     @State private var triedYouTubeAppRescue = false   // #95: the YouTube-app trailer hand-off fires at most once per playback
+    @State private var openingYouTubeApp = false
     private let maxSourceHops = 4                      // a fully-dead title still errors out, just later
     // Whether the CURRENTLY loading source was explicitly chosen by the user (seeded from
     // `startedFromExplicitPick`, updated on every in-player source/quality pick and auto-hop). An explicit
@@ -1412,6 +1415,7 @@ struct TVPlayerView: View {
     // case), bounded so a genuinely dead source still falls through to the overlay.
     @State private var trailerVideoProgress = TrailerVideoProgress<PlayerLoadToken>()
     @State private var trailerRecovery = TrailerRenditionRecovery()
+    @State private var trailerReplacement = TrailerReplacement()
     @State private var stallWatchdog: Task<Void, Never>?
     /// Exact AVPlayer-item ownership captured when the post-first-frame watchdog starts observing. A
     /// same-token fresh-item transaction advances this generation, so a delayed watchdog can never recover a
@@ -1789,8 +1793,13 @@ struct TVPlayerView: View {
                 }
                 mountedInstallation = initialSourceInstallation
                 if startedPreparedUpNext {
-                    currentEpisodeIsInPlayerAdvance = true
+                    // Only a complete record of the last episode can judge this one. Without it the file its own add-on
+                    // offers simply plays, and what is heard and seen becomes the record for the episode after it.
+                    let proven = !initialPreparedUnproven
+                        && EpisodeSourceOwner(core: core, account: account).watchedRelease(initialPreparedChoice) != nil
+                    currentEpisodeIsInPlayerAdvance = proven
                     incomingEpisodeChoice = initialPreparedChoice
+                    if !proven, initialPreparedChoice?.audioLanguage == nil { incomingEpisodeChoice = nil }
                 }
                 currentPlaybackIsResume = startedFromResume        // a resume plays exact first but hops on a HARD failure
                 pendingDefaultRoute = externalRouteGeneration
@@ -2408,6 +2417,7 @@ struct TVPlayerView: View {
                 .live(mpvSurfacePlayback.live)
                 .startOrigin(mpvSurfacePlayback.url.scheme == "vortx-plex" ? (avSurfaceResumeOrigin ?? resumeSeconds) : nil)
                 .initiallyPaused(enginePauseForSurface(engine: .libmpv))
+                .keepsDisplayMode(isTrailer)
                 .onPropertyChange { _, name, data, token in handleProperty(name, data, loadToken: token) }
                 .onAppear {
                     coordinator.player?.isFullPlayerPresentation = true
@@ -2951,6 +2961,7 @@ struct TVPlayerView: View {
         }
         ApplePlaybackLifecycle.shared.unmount(progressUploadHoldToken)
         nextVideo.stop()
+        trailerReplacement.cancel()
         invalidateNextEpisodePreparation(reason: "player view disappeared", keepPersistedPick: true)
         invalidateLocalTrickplayCapture()
         cancelAssetSanityObservationDeadline()
@@ -3385,6 +3396,8 @@ struct TVPlayerView: View {
                     assetSanityDeferredStartPosition = d
                     guard admitIncomingEpisodeAudio(loadToken: event.loadToken) else { return }
                     hasStartedPlaying = true
+                    trailerStarted()
+                    directSourceRefresh.started()
                     rearmAVStallWatchdogItemGenerationIfOwned(by: event.loadToken)
                     cancelAVPostReplacementFirstFrameDeadlineIfOwned(by: event.loadToken)
                     applyIncomingTransportIntentIfOwned(by: event.loadToken)
@@ -7104,9 +7117,9 @@ struct TVPlayerView: View {
         // Commit deferred-resume retirement only after native admission below. Refused loads retain
         // the current seek's deadline; both engines enqueue their callbacks on the main queue, so
         // an accepted load still retires it before any new-token event can reach this view.
-        // Keep the yt-direct audio sidecar ONLY when reloading the launch URL itself (a trailer retry);
-        // any other target (episode/source switch) is a normal content stream and must load sidecar-free.
-        let sidecar = (url == self.url) ? audioSidecarURL : nil
+        // Keep the yt-direct audio sidecar ONLY for the launch URL itself or its replacement pair (a trailer
+        // retry); any other target (episode/source switch) is a normal content stream and must load sidecar-free.
+        let sidecar = trailerAudio(for: url)
         // Tell the libmpv lane whether the stream being loaded is Dolby Vision (same flag the engine router
         // uses) so a DV file that lands on libmpv (a DV torrent, or a DV MKV the remux lane could not run)
         // drives the Apple TV into DV display mode instead of HDR10. Use curHint (the CURRENTLY-playing stream's
@@ -7791,6 +7804,39 @@ struct TVPlayerView: View {
         }
     }
 
+    /// #95: before dead-ending, hand the trailer to the YouTube app (the SAME id the in-app path
+    /// played, so the user's trailer-language preference carries over). Attempted at most once per
+    /// playback (a stall watchdog can re-fire this); only when the open fails (no YouTube app
+    /// installed) or no YouTube id exists does the "Trailer unavailable" note show. On a successful
+    /// hand-off the dead player is torn down through leavePlayback() (stop() before dismiss, the
+    /// straddle rule), so returning from the YouTube app lands on the detail page, not a dead player.
+    private func finishUnplayableTrailer() {
+        guard !openingYouTubeApp else { return }   // the answer decides, not a second failure of the same clip
+        if let yt = trailerYouTubeID, !triedYouTubeAppRescue {
+            triedYouTubeAppRescue = true
+            openingYouTubeApp = true
+            let load = coordinator.player?.activeLoadToken
+            YouTubeAppOpener.openTrailer(youTubeID: yt) { opened in
+                openingYouTubeApp = false
+                // Back closed this player meanwhile, or the viewer started the clip again. A late answer, good
+                // or bad, belongs to the clip that failed and never closes a newer one.
+                guard !leftPlayback, (coordinator.player?.activeLoadToken ?? load) == load else { return }
+                if opened {
+                    DiagnosticsLog.log("player", "trailer served by the YouTube app after in-app failure")
+                    leavePlayback()
+                } else {
+                    DiagnosticsLog.log("player", "trailer load failed, YouTube app unavailable")
+                    loadErrorMsg = "Trailer unavailable."
+                    presentTerminalLoadFailure()
+                }
+            }
+            return
+        }
+        DiagnosticsLog.log("player", "trailer load failed, showing the note")
+        loadErrorMsg = "Trailer unavailable."
+        presentTerminalLoadFailure()
+    }
+
     /// The playing source is dead (its retry, stall, or warm-up budget ran out): mark it
     /// exhausted and hop to the next-best untried source automatically. Returns false when the
     /// hop budget is spent or nothing untried remains; the caller then shows the error overlay.
@@ -7810,29 +7856,7 @@ struct TVPlayerView: View {
         // Instead show the load-error overlay ("Trailer unavailable") and stop. Return true so the caller
         // treats the failure as handled and does not also paint its own (content-stream) error message.
         if isTrailer {
-            // #95: before dead-ending, hand the trailer to the YouTube app (the SAME id the in-app path
-            // played, so the user's trailer-language preference carries over). Attempted at most once per
-            // playback (a stall watchdog can re-fire this guard); only when the open fails (no YouTube app
-            // installed) or no YouTube id exists does the "Trailer unavailable" note show. On a successful
-            // hand-off the dead player is torn down through leavePlayback() (stop() before dismiss, the
-            // straddle rule), so returning from the YouTube app lands on the detail page, not a dead player.
-            if let yt = trailerYouTubeID, !triedYouTubeAppRescue {
-                triedYouTubeAppRescue = true
-                YouTubeAppOpener.openTrailer(youTubeID: yt) { opened in
-                    if opened {
-                        DiagnosticsLog.log("player", "trailer served by the YouTube app after in-app failure")
-                        leavePlayback()
-                    } else {
-                        DiagnosticsLog.log("player", "trailer load failed, YouTube app unavailable")
-                        loadErrorMsg = "Trailer unavailable."
-                        presentTerminalLoadFailure()
-                    }
-                }
-                return true
-            }
-            DiagnosticsLog.log("player", "trailer load failed, showing the note")
-            loadErrorMsg = "Trailer unavailable."
-            presentTerminalLoadFailure()
+            finishUnplayableTrailer()
             return true
         }
         // The playing source is being abandoned for FAILURE, whatever the caller's reason: this is the one
@@ -9170,28 +9194,97 @@ struct TVPlayerView: View {
         }
     }
 
-    /// Only switch to another rendition of the current clip. An exhausted or missing
-    /// alternative should never enter the ordinary source or player fallback ladder.
-    private func recoverTrailer(at position: Double) {
-        guard isTrailer, !leftPlayback, !loadFailed,
-              playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return }
+    /// The sound that belongs to a trailer's picture. Never the sound of another answer.
+    private func trailerAudio(for video: URL) -> URL? {
+        video == url ? audioSidecarURL : trailerReplacement.audio(for: video)
+    }
+
+    private static func freshTrailerPair(_ video: URL, stalled: Bool) async -> TrailerReplacement.Pair? {
+        await YouTubeDirectResolver.replacement(for: video, stalled: stalled).map { .init(video: $0.videoURL, audio: $0.audioURL) }
+    }
+
+    /// The clip is on screen. Check now that its address will last, so a fresh one is ready if it does not.
+    private func trailerStarted() {
+        guard isTrailer else { return }
         let playing = curURL ?? url
-        YouTubeDirectResolver.playbackFailed(video: playing, audio: playing == url ? audioSidecarURL : nil)
-        let alternate = YouTubeDirectResolver.alternateRendition(for: playing)
-        guard let retry = trailerRecovery.take(current: playing, alternate: alternate, position: position) else {
-            DiagnosticsLog.log("trailer", "no further rendition, automatic recovery stopped")
-            loadErrorMsg = "Trailer unavailable."
-            presentTerminalLoadFailure()
+        DiagnosticsLog.log("trailer", "started pair=\(trailerAudio(for: playing) != nil) audioTracks=\(audioTracks.count)"
+            + " replaced=\(trailerRecovery.attempted)")
+        // A clip that was only slow to start is kept once it draws, see handleTrailerVideoStall.
+        trailerReplacement.prepare(for: playing) { await Self.freshTrailerPair($0, stalled: false) }
+    }
+
+    /// Only switch to another rendition or a fresh pair of the current clip. An exhausted or missing
+    /// alternative should never enter the ordinary source or player fallback ladder.
+    /// `slow` is a clip that stands still without having failed. It keeps its place if it moves again.
+    private func recoverTrailer(at position: Double, slow: Bool = false) {
+        guard isTrailer, !leftPlayback, !loadFailed, playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return }
+        if trailerReplacement.isAnswering {
+            if !slow { trailerReplacement.lose() }   // a real failure, so a pause no longer keeps the clip
             return
         }
-        DiagnosticsLog.log("trailer", "switching once to the clip's alternate rendition")
-        retryLoad(trailerRetry: retry)
+        let playing = curURL ?? url
+        let sound = trailerAudio(for: playing)
+        let giveUp: @MainActor () -> Void = { YouTubeDirectResolver.playbackFailed(video: playing, audio: sound) }
+        if !slow { giveUp() }
+        let alternate = YouTubeDirectResolver.alternateRendition(for: playing)
+        if let retry = trailerRecovery.take(current: playing, alternate: alternate, position: position) {
+            DiagnosticsLog.log("trailer", "switching once to the clip's alternate rendition")
+            giveUp()
+            retryLoad(trailerRetry: retry)
+            return
+        }
+        guard !trailerRecovery.attempted else {
+            DiagnosticsLog.log("trailer", "no further rendition, automatic recovery stopped")
+            giveUp()
+            finishUnplayableTrailer()
+            return
+        }
+        loadTimeout?.cancel(); loadTimeout = nil   // the lookup below has its own limit
+        buffering = true
+        withAnimation { reconnecting = true }
+        let load = coordinator.player?.activeLoadToken
+        // Before its first picture any movement at all is progress.
+        let drawn = load.flatMap { (coordinator.player as? MPVMetalViewController)?.trailerDrawableCount(for: $0) }
+        let standstill = TrailerReplacement.Standstill(seconds: hasStartedPlaying ? currentTime : -1, drawables: drawn)
+        trailerReplacement.answer(after: playing, slowAt: slow ? standstill : nil,
+                                  find: { await Self.freshTrailerPair($0, stalled: true) }, giveUp: giveUp) { pair in
+            guard !leftPlayback, !loadFailed, (curURL ?? url) == playing, coordinator.player?.activeLoadToken == load,
+                  playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return .over }
+            withAnimation { reconnecting = false }
+            // Paused while it was slow, it has not failed. The stall watchdog looks again once it should play,
+            // and what was found is ready then.
+            if slow, !trailerReplacement.isLost, isPaused, hasStartedPlaying {
+                buffering = false
+                if let pair { trailerReplacement.prepare(for: playing) { _ in pair } }
+                return .kept
+            }
+            let next = pair ?? YouTubeDirectResolver.lastResort(for: playing).map { .init(video: $0, audio: nil) }
+            guard let next, let retry = trailerRecovery.take(current: playing, alternate: next.video, position: position) else {
+                DiagnosticsLog.log("trailer", "no fresh pair, automatic recovery stopped")
+                finishUnplayableTrailer()
+                return .over
+            }
+            DiagnosticsLog.log("trailer", "continuing once at \(Int(position))s pair=\(next.audio != nil)")
+            trailerReplacement.mount(next)
+            retryLoad(trailerRetry: retry)
+            return .over
+        }
+    }
+
+    /// The clip on screen plays after all, so nothing replaces it.
+    private func keepTrailer() {
+        DiagnosticsLog.log("trailer", "the clip moves again, keeping it")
+        buffering = false
+        withAnimation { reconnecting = false }
     }
 
     /// A split trailer can advance its audio clock without drawing video.
     private func handleTrailerVideoStall(_ event: PlayerTimePositionEvent) -> Bool {
-        guard isTrailer, let mpv = coordinator.player as? MPVMetalViewController,
-              let count = mpv.trailerDrawableCount(for: event.loadToken) else { return false }
+        guard isTrailer, let mpv = coordinator.player as? MPVMetalViewController else { return false }
+        let drawn = mpv.trailerDrawableCount(for: event.loadToken)
+        // A jump of the clock during a seek is not yet movement.
+        if event.transportSettled, trailerReplacement.movedOn(to: event.seconds, drawables: drawn) { keepTrailer() }
+        guard let count = drawn else { return false }
         let active = hasStartedPlaying && !leftPlayback && !loadFailed && !reconnecting
             && !isPaused && !playbackDeadlineClock.isPaused && !buffering && !scrubbing
             && !switchingEpisode && !showWatchParty && playerBrowser == nil
@@ -9202,12 +9295,15 @@ struct TVPlayerView: View {
         switch trailerVideoProgress.observe(owner: event.loadToken, seconds: event.seconds,
                                            drawables: count, uptime: ProcessInfo.processInfo.systemUptime,
                                            active: active) {
-        case .waiting, .moving:
+        case .waiting:
+            return false
+        case .moving:
+            watchTrailerSound(event, on: mpv)
             return false
         case .recover, .stop:
             mpv.parkAfterTerminalFailure(owner: event.loadToken)
             guard isSeekable else {
-                presentTerminalLoadFailure()
+                finishUnplayableTrailer()
                 return true
             }
             handleMidPlayFailure("Trailer video stopped", loadToken: event.loadToken,
@@ -9217,15 +9313,50 @@ struct TVPlayerView: View {
         return true
     }
 
-    private func deferTrailerRetry(_ retry: @escaping @MainActor () -> Void) -> Bool {
+    /// The picture moves but its separate sound never opened or ran out. Look for a whole pair behind the
+    /// playing picture, and leave that alone when there is none.
+    private func watchTrailerSound(_ event: PlayerTimePositionEvent, on mpv: MPVMetalViewController) {
+        let playing = curURL ?? url
+        guard trailerAudio(for: playing) != nil, !trailerRecovery.attempted, duration <= 0 || event.seconds < duration - 10,
+              trailerVideoProgress.shouldSampleSound(at: ProcessInfo.processInfo.systemUptime),
+              trailerVideoProgress.soundIsGone(mpv.trailerSoundIsMissing(for: event.loadToken)) else { return }
+        DiagnosticsLog.log("trailer", "the picture plays without its sound at \(Int(event.seconds))s")
+        let sound = trailerAudio(for: playing)
+        trailerReplacement.answer(after: playing, quietly: true, find: { await Self.freshTrailerPair($0, stalled: true) },
+                                  giveUp: { YouTubeDirectResolver.playbackFailed(video: playing, audio: sound) }) { [weak mpv] pair in
+            guard let mpv, coordinator.player === mpv, !leftPlayback, !loadFailed, !scrubbing, (curURL ?? url) == playing,
+                  mpv.activeLoadToken == event.loadToken,
+                  playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return .over }
+            // Never interrupt a clip that has its sound back, or one the viewer paused. Keep the pair for later.
+            guard !isPaused, mpv.trailerSoundIsMissing(for: event.loadToken) else {
+                DiagnosticsLog.log("trailer", "the sound came back or the clip is paused, keeping it")
+                if let pair { trailerReplacement.prepare(for: playing) { _ in pair } }
+                return .kept
+            }
+            guard let pair, let retry = trailerRecovery.take(current: playing, alternate: pair.video, position: currentTime) else {
+                DiagnosticsLog.log("trailer", "no fresh pair with sound, the picture plays on")
+                return .over
+            }
+            DiagnosticsLog.log("trailer", "continuing once with sound at \(Int(currentTime))s")
+            trailerReplacement.mount(pair)
+            retryLoad(trailerRetry: retry)
+            return .over
+        }
+    }
+
+    private func deferTrailerRetry(of video: URL, _ retry: @escaping @MainActor () -> Void) -> Bool {
         guard isTrailer, let mpv = coordinator.player as? MPVMetalViewController else { return false }
-        let video = curURL ?? url
-        return mpv.deferTrailerRetryIfNeeded(video: video, audio: video == url ? audioSidecarURL : nil) { [weak mpv] ready in
+        let waits = mpv.deferTrailerRetryIfNeeded(video: video, audio: trailerAudio(for: video)) { [weak mpv] ready in
             guard let mpv, coordinator.player === mpv, !leftPlayback,
                   playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return }
             if ready { retry() }
-            else { presentTerminalLoadFailure() }
+            else {
+                finishUnplayableTrailer()
+            }
         }
+        // The clip on screen is over. Only the new one, or its own start limit, may end this now.
+        if waits, !loadFailed, video != (curURL ?? url) { hasStartedPlaying = false; startLoadTimeout() }
+        return waits
     }
 
     /// Watch for a hard stall after the first frame. Buffering is deliberately observable: AVPlayer can
@@ -9855,7 +9986,7 @@ struct TVPlayerView: View {
             let position = coordinator.player?.activeLoadToken.map {
                 trailerVideoProgress.resumePosition(owner: $0, at: currentTime)
             } ?? currentTime
-            recoverTrailer(at: position)
+            recoverTrailer(at: position, slow: true)
             return
         }
         if let avPlayer = coordinator.player as? AVPlayerEngineController,
@@ -10240,7 +10371,10 @@ struct TVPlayerView: View {
     }
 
     /// The ordinary 30s start budget. Every caller uses this one except the post-demote mpv leg.
-    private func startLoadTimeout() { startLoadTimeout(seconds: 30) }
+    private func startLoadTimeout() {
+        startLoadTimeout(seconds: 30, savedLink: currentPlaybackIsResume && !isTrailer
+            && curSourceStream?.url == (curURL ?? url).absoluteString)
+    }
 
     /// User transport alone owns this clock; a ready item's initial pause notification does not.
     private var playbackDeadlineNow: Double {
@@ -10328,7 +10462,7 @@ struct TVPlayerView: View {
     /// `seconds` is the ordinary 30s start budget for every caller except the post-demote mpv leg, which passes
     /// the shorter `avPostDemoteStartTimeoutSeconds` (W2-A item 3b). Everything else about the timer - the
     /// generation/token ownership guards and the handleStartTimeout ladder it falls into - is identical.
-    private func startLoadTimeout(seconds: Double) {
+    private func startLoadTimeout(seconds: Double, savedLink: Bool = false) {
         loadTimeout?.cancel()
         startRecoveryDeadline()   // first call arms the overall cap; later calls (hops) leave it running
         startAVStartWatchdog()    // AVPlayer-only fast fallback to libmpv when it mounts but never plays
@@ -10337,8 +10471,16 @@ struct TVPlayerView: View {
         let capturedSourceGeneration = sourceSwitchGeneration
         let capturedResumeGeneration = resumeRetryGeneration
         let capturedLoadToken = coordinator.player?.activeLoadToken
+        let edge = bufferedTime
         loadTimeout = Task { @MainActor in
-            guard await waitForPlaybackTime(seconds) else { return }
+            let armed = playbackDeadlineNow
+            if savedLink {
+                guard await waitForPlaybackTime(AppleDirectSourceRefresh.savedLinkQuietLimit) else { return }
+                if !hasStartedPlaying, !loadFailed,
+                   capturedLoadToken == nil || capturedLoadToken == coordinator.player?.activeLoadToken,
+                   await replaceQuietSavedLink(since: edge) { return }
+            }
+            guard await waitForPlaybackTime(max(0, seconds - (playbackDeadlineNow - armed))) else { return }
             // A cancelled watchdog (superseded by a hop / reload / new load) must NOT fire: Task.sleep throws
             // CancellationError on cancel and `try?` swallows it, so without this guard the cancelled timer runs
             // handleStartTimeout immediately, and each hop arms+cancels the next, cascading through every source
@@ -10369,7 +10511,7 @@ struct TVPlayerView: View {
     ///  - Only the AUTO path (Watch Now / resume) hops to another source.
     private func handleStartTimeout() {
         if isTrailer {
-            if !hasStartedPlaying { recoverTrailer(at: recoveryResumeTarget()) }
+            if !hasStartedPlaying { recoverTrailer(at: recoveryResumeTarget(), slow: true) }
             return
         }
         let directFallbackDecision = TVDirectAVStartRecoveryPolicy.fallbackTimedOut(
@@ -11392,8 +11534,7 @@ struct TVPlayerView: View {
         failedResumeSeekRetry = (owner, target)
         resumeSeconds = target
         resumeIsMidPlayRecovery = true
-        loadErrorMsg = "Trailer unavailable."
-        presentTerminalLoadFailure()
+        finishUnplayableTrailer()
     }
 
     private func recoverFromUnsettledResume(target: Double, owner: PlayerLoadToken) {
@@ -12088,17 +12229,11 @@ struct TVPlayerView: View {
             && playbackMutationTarget.stillOwnsCurrentContext(core: core)
     }
 
-    /// Reopen the same release on the current player. No engine selection, source hop or Details reload.
-    private func refreshMountedSource(_ reason: String) -> Bool {
-        guard mayRefreshMountedSource, let load = coordinator.player?.activeLoadToken,
-              let meta = curMeta, let failed = curURL, let stream = curSourceStream,
-              stream.url == failed.absoluteString else { return false }
-        if AppleDirectSourceRefresh.denied(reason) {
-            loadErrorMsg = "This source denied access. Choose another source."
-            presentTerminalLoadFailure()
-            return true
-        }
+    /// The one lookup that can renew the mounted link. Nil for a source that has no such lookup.
+    private func mountedSourceRequest() -> (installation: String, request: AppleDirectSourceRefresh)? {
         guard BadSourceAutoRetrySetting.isEnabled(), let profile = ProfileStore.shared.activeID?.uuidString,
+              let meta = curMeta, let failed = curURL, let stream = curSourceStream,
+              stream.url == failed.absoluteString,
               let installation = mountedInstallation ?? WatchedRelease.mountedOrigin(
                 stream: stream, url: failed, resolvedHash: nil, groups: mountedSourceEvidence, profile: profile
               )?.installation,
@@ -12106,8 +12241,50 @@ struct TVPlayerView: View {
                 type: meta.type, libraryID: meta.libraryId, videoID: meta.videoId, season: meta.season,
                 episode: meta.episode, profile: profile, installation: installation, stream: stream, failedURL: failed,
                 remembered: currentPlaybackIsResume
-                    ? LastStreamStore.entry(for: meta.libraryId, profileID: ProfileStore.shared.activeID) : nil
-              ) else { return false }
+                    ? LastStreamStore.entry(for: meta.libraryId, videoID: meta.videoId,
+                                            profileID: ProfileStore.shared.activeID) : nil
+              ) else { return nil }
+        return (installation, request)
+    }
+
+    /// Ask for a fresh address while a silent saved link keeps loading. The saved link is left alone
+    /// until a replacement exists, so a slow but working link is never stopped for nothing.
+    private func replaceQuietSavedLink(since edge: Double) async -> Bool {
+        guard bufferedTime <= edge + 0.25, mayRefreshMountedSource, !isAVPlayerActive,
+              let load = coordinator.player?.activeLoadToken,
+              directSourceRefresh.isAvailable(episode: episodeSwitchGeneration, load: load),
+              let lookup = mountedSourceRequest() else { return false }
+        let owner = EpisodeSourceOwner(core: core, legacySources: [], legacyIsCurrent: { true })
+        let pin = sourcePin, stream = curSourceStream
+        let episode = episodeSwitchGeneration, source = sourceSwitchGeneration, retry = resumeRetryGeneration
+        DiagnosticsLog.log("player", "saved link has delivered nothing yet, asking its add-on for a fresh one")
+        let fresh = await lookup.request.resolve(owner: owner, pin: pin, excluding: exhaustedURLs)
+        guard let fresh, !Task.isCancelled, !hasStartedPlaying, !loadFailed, bufferedTime <= edge + 0.25,
+              owner.isCurrent, pin == sourcePin, stream == curSourceStream,
+              episode == episodeSwitchGeneration, source == sourceSwitchGeneration, retry == resumeRetryGeneration,
+              coordinator.player?.activeLoadToken == load else {
+            DiagnosticsLog.log("player", "keeping the saved link, fresh=\(fresh != nil)")
+            if fresh == nil, !Task.isCancelled { directSourceRefresh.missed(load) }
+            return false
+        }
+        return refreshMountedSource("saved link delivered nothing", prepared: fresh)
+    }
+
+    /// Reopen the same release on the current player. No engine selection, source hop or Details reload.
+    private func refreshMountedSource(_ reason: String, prepared: AppleDirectSourceRefresh.Replacement? = nil) -> Bool {
+        guard mayRefreshMountedSource, let load = coordinator.player?.activeLoadToken,
+              let meta = curMeta, let failed = curURL, let stream = curSourceStream,
+              stream.url == failed.absoluteString else { return false }
+        // A saved link can expire between sessions, and a server reports that as a refusal. Ask the same
+        // add-on once for a fresh address before calling it refused.
+        let savedLink = currentPlaybackIsResume
+            && directSourceRefresh.isAvailable(episode: episodeSwitchGeneration, load: load)
+        if AppleDirectSourceRefresh.denied(reason), !savedLink {
+            loadErrorMsg = "This source denied access. Choose another source."
+            presentTerminalLoadFailure()
+            return true
+        }
+        guard let (installation, request) = mountedSourceRequest() else { return false }
         let episode = episodeSwitchGeneration, source = sourceSwitchGeneration
         switch directSourceRefresh.begin(episode: episode, load: load) {
         case .joined: return true
@@ -12144,8 +12321,11 @@ struct TVPlayerView: View {
                     && playbackMutationTarget.stillOwnsCurrentContext(core: core)
             }
             guard ownsFailedLoad() else { return }
-            let fresh = mayRefreshMountedSource
-                ? await request.resolve(owner: owner, pin: pin, excluding: exhaustedURLs) : nil
+            let fresh: AppleDirectSourceRefresh.Replacement?
+            if let prepared { fresh = prepared }
+            else if mayRefreshMountedSource {
+                fresh = await request.resolve(owner: owner, pin: pin, excluding: exhaustedURLs)
+            } else { fresh = nil }
             guard ownsFailedLoad() else { return }
             autoRetryTask = nil
             guard mayRefreshMountedSource, owner.isCurrent, pin == sourcePin,
@@ -12342,7 +12522,9 @@ struct TVPlayerView: View {
     /// auto-retry path passes `false` so its bounded count keeps counting down toward the overlay.
     private func retryLoad(resetAutoRetries: Bool = true, trailerRetry: TrailerRenditionRecovery.Retry? = nil) {
         guard playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return }
-        if isTrailer, trailerRetry == nil, deferTrailerRetry({ retryLoad(resetAutoRetries: resetAutoRetries) }) { return }
+        if isTrailer, deferTrailerRetry(of: trailerRetry?.url ?? curURL ?? url, {
+            retryLoad(resetAutoRetries: resetAutoRetries, trailerRetry: trailerRetry)
+        }) { return }
         let mountedRef = pendingAdvance == nil ? curDebridRef : pendingAdvance?.debridRef
         if !resetAutoRetries, decodedQualityGateApplies, !isCurrentLiveStream, downloadedPlayback == nil,
            mountedRef == nil, !curIsTorrent, !WatchedRelease.admitsDirectURL(curURL ?? url) {
@@ -12375,8 +12557,7 @@ struct TVPlayerView: View {
         guard issuedToken != nil else {
             if isTrailer {
                 // The retired trailer has no further ticks to clear a retry spinner.
-                loadErrorMsg = "Trailer unavailable."
-                presentTerminalLoadFailure()
+                finishUnplayableTrailer()
                 return
             }
             // No new mount owns these resets or a load timeout. The previous surface, position,
@@ -14569,7 +14750,7 @@ struct TVPlayerView: View {
         return (
             input.url,
             input.headers,
-            activeURL == url ? audioSidecarURL : nil,
+            trailerAudio(for: activeURL),
             useActiveTuple ? curIsLive : initialLiveMode,
             StreamRanking.isDolbyVision(useActiveTuple ? (curHint ?? sourceHint ?? "") : (sourceHint ?? ""))
         )
@@ -18039,6 +18220,7 @@ struct TVPlayerView: View {
         exitAcceptedLoadToken = assetSanityAccepted ? exitLoadToken : nil
         exitAcceptedHistoryDuration = assetSanityAccepted ? exitHistoryDuration : nil
         leftPlayback = true   // FIRST: a pending EOF last-chance backfill must never resurrect a player the user left
+        trailerReplacement.cancel()
         sourceRanking.retire()
         firstFrameCover.retire()
         cancelEmptySourceRecovery()

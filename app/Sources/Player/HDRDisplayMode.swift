@@ -63,7 +63,6 @@ enum HDRDisplayMode {
         #if os(tvOS)
         var epoch: UInt64 = 0
         var pendingTimer: SwitchTimerReason?
-        var timeout: Task<Void, Never>?
         #endif
     }
     private static let switchState = OSAllocatedUnfairLock(initialState: SwitchState())
@@ -139,28 +138,19 @@ enum HDRDisplayMode {
     /// the epoch so the HLS master and the renderer see the same state.
     private static func scheduleSwitchTimer(_ reason: SwitchTimerReason, delay: TimeInterval,
                                             assignmentEpoch: UInt64? = nil) {
-        let retired = switchState.withLock { state -> (epoch: UInt64, timeout: Task<Void, Never>?)? in
+        let admitted = switchState.withLock { state -> UInt64? in
             if let assignmentEpoch, state.epoch != assignmentEpoch || state.pendingTimer == .missingEnd {
                 return nil
             }
-            let timeout = state.timeout
-            state.timeout = nil
             state.epoch &+= 1
             state.pendingTimer = reason
             if reason != .dwell { state.settled = false }
-            return (epoch: state.epoch, timeout: timeout)
+            return state.epoch
         }
-        guard let retired else { return }
-        retired.timeout?.cancel()
-        let epoch = retired.epoch
-        // Capture the deadline at the producer event, rather than when the main-actor task first runs.
-        // Like DispatchTime's uptime deadline, SuspendingClock does not advance during system sleep.
-        let deadline = SuspendingClock.now.advanced(by: .seconds(delay))
-        let timer = Task { @MainActor in
-            do {
-                try await Task.sleep(until: deadline, clock: SuspendingClock())
-            } catch { return }
-            guard !Task.isCancelled else { return }
+        guard let epoch = admitted else { return }
+        // A main queue timer, never `Task.sleep`: that wakes through the shared background pool, and a busy
+        // pool fired this one 6.45 s late on device. A superseded timer finds a newer epoch and does nothing.
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
             switch reason {
             case .noSwitch: settleNoSwitchIfCurrent(epoch: epoch)
             case .dwell: settleSwitchEndIfCurrent(epoch: epoch)
@@ -170,33 +160,22 @@ enum HDRDisplayMode {
                 }
             }
         }
-        let admitted = switchState.withLock { state in
-            guard state.epoch == epoch, state.pendingTimer == reason else { return false }
-            state.timeout = timer
-            return true
-        }
-        if !admitted { timer.cancel() }
     }
 
-    /// Cancel and forget any pending timer and advance the epoch. Reset also settles the gate in this same
+    /// Forget any pending timer by advancing the epoch. Reset also settles the gate in this same
     /// transaction, so a background HLS reader never observes half of a reset.
     private static func cancelNoSwitchTimeout(settled: Bool) {
-        let retired = switchState.withLock { state in
-            let timeout = state.timeout
-            state.timeout = nil
+        switchState.withLock { state in
             state.pendingTimer = nil
             state.epoch &+= 1
             state.settled = settled
-            return timeout
         }
-        retired?.cancel()
     }
 
     private static func settleIfCurrent(epoch: UInt64) -> Bool {
         switchState.withLock { state in
             guard state.epoch == epoch, state.pendingTimer != nil else { return false }
             state.settled = true
-            state.timeout = nil
             state.pendingTimer = nil
             return true
         }

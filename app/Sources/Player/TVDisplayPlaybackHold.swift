@@ -11,7 +11,7 @@ import Foundation
     var isHolding: Bool { requestedPause != nil }
     private var settled: (@MainActor () -> Bool)?
     private var release: (@MainActor (Bool) -> Void)?
-    private var timer: Task<Void, Never>?
+    private var turn = 0
 
     func begin(paused: Bool, until settled: @escaping @MainActor () -> Bool,
                release: @escaping @MainActor (Bool) -> Void) {
@@ -21,12 +21,18 @@ import Foundation
         requestedPause = paused
         self.settled = settled
         self.release = release
-        let start = ProcessInfo.processInfo.systemUptime
-        timer = Task { @MainActor [weak self] in
-            while !Task.isCancelled {
-                do { try await Task.sleep(for: .milliseconds(30)) } catch { return }
-                guard !Task.isCancelled, let self else { return }
+        turn += 1
+        poll(turn, since: ProcessInfo.processInfo.systemUptime)
+    }
+
+    /// Main queue timers on purpose. `Task.sleep` wakes through the shared background pool, and a
+    /// busy pool once held a clip for 7.4 s when the display had settled long before.
+    private func poll(_ owner: Int, since start: TimeInterval) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(30)) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.turn == owner, self.isHolding else { return }
                 self.tick(elapsed: ProcessInfo.processInfo.systemUptime - start)
+                if self.isHolding { self.poll(owner, since: start) }
             }
         }
     }
@@ -47,13 +53,10 @@ import Foundation
 
     @discardableResult
     func invalidate() -> Bool? {
-        timer?.cancel()
-        timer = nil
+        turn += 1
         release = nil
         settled = nil
         defer { requestedPause = nil }
         return requestedPause
     }
-
-    deinit { timer?.cancel() }
 }

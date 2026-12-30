@@ -91,6 +91,7 @@ extension LastStreamStore {
             played.approvedPublicFile = true
         }
         if let source, let profileID, !played.url.isEmpty {
+            played.sourceRow = .init(source)
             let origin = installation ?? WatchedRelease.mountedOrigin(
                 stream: source, url: URL(string: played.url), resolvedHash: played.infoHash,
                 groups: groups(), profile: profileID.uuidString)?.installation
@@ -107,23 +108,60 @@ extension LastStreamStore {
                 }
             }
         }
+        if played.releaseInstallation == nil {
+            played.hiddenAddons = hiddenAddonsMark(ProfileStore.activeDisabledAddons())
+        }
         // Even a short pause can cross a sign-out, key replacement or add-on removal.
         // Keep identifiers only, never capture the source row, route or credential snapshot.
-        let owner = CredentialScopeRegistry.shared.capture()
+        // Renewing the same sign-in, or changing a key this link never used, does not retire it.
+        let owner = CredentialScopeRegistry.shared.ownerMark()
         let revision = DebridKeys.shared.revision
+        let usesKey = played.debridService != nil || played.debridOrigin != nil
         let serviceID = source?.installedServiceID
         record(libraryId: libraryId, entry: played, profileID: profileID,
                resumingInstallation: resuming ? installation : nil) {
-            guard CredentialScopeRegistry.shared.isCurrent(owner), DebridKeys.shared.revision == revision else {
-                return false
-            }
+            guard CredentialScopeRegistry.shared.isSameOwner(owner),
+                  !usesKey || DebridKeys.shared.revision == revision else { return false }
             if let serviceID { return InstalledDebridAccess.shared.selection(serviceID) != nil }
             return true
         }
     }
 }
 
+extension LastStreamStore.Entry.SourceRow {
+    init(_ stream: CoreStream) {
+        let hints = stream.behaviorHints
+        self.init(name: stream.name, description: stream.description, filename: hints?.filename,
+                  bingeGroup: hints?.bingeGroup, videoHash: hints?.videoHash, videoSize: hints?.videoSize)
+    }
+
+    func stream(_ address: [String: Any]) -> CoreStream? {
+        var hints: [String: Any] = [:]
+        hints["filename"] = filename
+        hints["bingeGroup"] = bingeGroup
+        hints["videoHash"] = videoHash
+        hints["videoSize"] = videoSize
+        var json = address
+        json["name"] = name
+        json["description"] = description
+        json["behaviorHints"] = hints
+        guard let data = try? JSONSerialization.data(withJSONObject: json) else { return nil }
+        return try? JSONDecoder().decode(CoreStream.self, from: data)
+    }
+}
+
 extension LastStreamStore.Entry {
+    /// The file as its add-on listed it, for a press that is ahead of the list. A direct address, or without one
+    /// the exact file of a torrent. A record from an earlier version knows only its quality and release group.
+    /// Its title is no description of a file: every link of one episode would share a saved subtitle timing.
+    @MainActor
+    func replayRow(url: URL?) -> CoreStream? {
+        let row = sourceRow ?? .init(description: qualityText, bingeGroup: bingeGroup)
+        if let url { return row.stream(["url": url.absoluteString]) }
+        guard let infoHash, let fileIdx, fileIdx >= 0 else { return nil }
+        return row.stream(["infoHash": infoHash, "fileIdx": fileIdx])
+    }
+
     /// On a resume, the same file can return with a new signature and fewer optional tags.
     /// Automatic episode advancement and alternatives still need the series continuity checks.
     @MainActor
@@ -149,8 +187,8 @@ extension LastStreamStore.Entry {
         return match
     }
 
-    /// A still-authorised direct resume may lack its panel. Only reconstruct the
-    /// verified group tag; never put the remembered row in the sources list.
+    /// A still-authorised direct resume may lack its panel. Only reconstruct the row that
+    /// played, with its verified group tag; never put the remembered row in the sources list.
     func directEpisodeOrigin(url: URL, profileID: UUID?, groups: [CoreStreamSourceGroup],
                              installed: [(base: String, name: String)]) -> (stream: CoreStream, addon: String)? {
         guard type == "series", self.url == url.absoluteString, let group = bingeGroup,
@@ -161,12 +199,13 @@ extension LastStreamStore.Entry {
         else { return nil }
         let mounts = installed.filter { PlaybackInstallation.token(for: $0.base, profile: profile) == token }
         guard mounts.count == 1, let mount = mounts.first, !mount.name.isEmpty else { return nil }
-        let json: [String: Any] = ["url": self.url, "behaviorHints": ["bingeGroup": group]]
-        guard let data = try? JSONSerialization.data(withJSONObject: json),
-              let row = try? JSONDecoder().decode(CoreStream.self, from: data),
-              EpisodePreparationSelection(row)?.url == url,
-              WatchedRelease.matchesEpisode(row, season: season, episode: episode) else { return nil }
-        return (row, mount.name)
+        let played = sourceRow.flatMap { $0.bingeGroup == group ? $0 : nil }
+        // What the add-on wrote must not stand in the way of a link that opens without it.
+        for candidate in [played, .init(bingeGroup: group)] {
+            if let row = candidate?.stream(["url": self.url]), EpisodePreparationSelection(row)?.url == url,
+               WatchedRelease.matchesEpisode(row, season: season, episode: episode) { return (row, mount.name) }
+        }
+        return nil
     }
 
     /// Only attach metadata from the installation and member that actually played.
@@ -194,6 +233,18 @@ extension AppleCWCard {
         return items.contains { !$0.isFinished && AppleCWCard($0) == self }
     }
 
+    /// The pinned add-on's own pinned release satisfies the pin. Any other pin needs a fresh choice.
+    static func keepsPin(_ pin: ResolvedPin, base: String?, release: String?) -> Bool {
+        guard let base, let expected = pin.pin.installation,
+              PlaybackInstallation.pinToken(for: base, profile: pin.profile) == expected else { return false }
+        switch pin.scope {
+        case .global: return true
+        case .entry: return pin.pin.bingeGroup?.isEmpty == false && pin.pin.bingeGroup == release
+        }
+    }
+
+    /// Whether a press may reopen this link without asking any add-on. It is the file the viewer chose and
+    /// watched, so filters and the title threshold, which sort a fresh list, never send the press to a search.
     @MainActor
     func acceptsRemembered(_ entry: LastStreamStore.Entry) -> Bool {
         guard matches(type: entry.type, videoID: entry.videoId, season: entry.season, episode: entry.episode),
@@ -203,6 +254,7 @@ extension AppleCWCard {
         guard Self.permitsMedia(entry.title, season: entry.season, episode: entry.episode),
               Self.permitsMediaLocation(URL(string: entry.url), season: entry.season, episode: entry.episode),
               type != "movie" || Self.isMovieLabel(entry.qualityText) else { return false }
+        var base: String?
         if let token = entry.releaseInstallation {
             let owner = EpisodeSourceOwner(legacySources: [], legacyIsCurrent: { true })
             guard owner.isCurrent, let profile = ProfileStore.shared.activeID?.uuidString else { return false }
@@ -212,17 +264,20 @@ extension AppleCWCard {
                   !ProfileStore.activeDisabledAddons().contains(where: {
                       PlaybackInstallation.token(for: $0, profile: profile) == token
                   }) else { return false }
-        } else if !ProfileStore.activeDisabledAddons().isEmpty {
+            base = mount.base
+        } else if !ProfileStore.activeDisabledAddons().isEmpty,
+                  entry.hiddenAddons != LastStreamStore.hiddenAddonsMark(ProfileStore.activeDisabledAddons()) {
+            // It may have come from an add-on that has been hidden since.
             return false
         }
         let context = SourcePinContext(metaId: id, isSeries: type == "series")
-        guard SourcePinStore.shared.effectivePin(context) == nil else { return false }
+        if let pin = SourcePinStore.shared.effectivePin(context),
+           !Self.keepsPin(pin, base: base, release: entry.bingeGroup) { return false }
         if let raw = entry.debridService {
             guard let service = DebridService(rawValue: raw),
                   InstalledDebridAccess.shared.permits(entry.installedServiceID, service) else { return false }
         }
-        // A saved request has no full row with which to re-check newly active source filters.
-        return SourcePreferences.shared.noFiltersActive && SourcePreferences.shared.titleMatchThreshold == 0
+        return true
     }
 
     static func meetsHistoryFloor(_ stream: CoreStream, floor: Int, remembered: Bool) -> Bool {
@@ -231,7 +286,12 @@ extension AppleCWCard {
         let height = StreamRanking.episodeFile(stream).height
         // Missing labels on a previously played file are inconclusive. An explicit downgrade is not.
         if let height, height < floor { return false }
-        guard let label else { return remembered }
+        guard let label else {
+            // "1080p60" is a height with its frame rate, which the shared labels do not read.
+            let text = StreamRanking.signature(stream)
+            let paced = #"(?<![a-z0-9])(?:2160|1440|1080|720|576|540|480|360|240)(?=[pi][0-9]{2,3}(?:fps)?(?![a-z0-9]))"#
+            return text.range(of: paced, options: .regularExpression).flatMap { Int(text[$0]) }.map { $0 >= floor } ?? remembered
+        }
         return (label == 4000 ? 2160 : label) >= floor
     }
 
@@ -281,8 +341,7 @@ extension AppleCWCard {
             guard !videos.isEmpty else { return nil }
             return (meta, videos)
         }
-        guard details.appleCWTerminalFullMeta(for: id) != nil,
-              let meta = details.advisoryMetadata, meta.permitsRelease, meta.id == id, meta.type == type else { return nil }
+        guard type == "movie", let meta = details.appleCWMovieMeta(for: id) else { return nil }
         return (meta, [])
     }
 
@@ -308,6 +367,60 @@ extension AppleCWCard {
 /// Resolve the installed transport and its declared resources independently of the
 /// order in which other providers answer. Keep the original base for engine binding.
 struct CWInstalledSource: Sendable {
+    /// What is known of the series when no file of the next episode is proven, because part of the record is
+    /// missing or the add-on names its files differently. The next episode stays with this add-on, at the
+    /// watched resolution or better.
+    struct Continuity: Sendable {
+        let release: String?
+        let language: String?
+        /// Team and source of the watched file, for an add-on whose release name also says the language.
+        var team: String? = nil
+        var grade: String? = nil
+
+        /// Never a peer transfer the viewer did not choose, or a link that only asks the service to download
+        /// the file. Another known language only when the caller has nothing better left.
+        func admits(_ row: CoreStream, cached: Set<String>, inAnyLanguage: Bool = false) -> Bool {
+            if namesAnotherLanguage(row) {
+                guard inAnyLanguage, !SourcePreferences.reading.preferredAudioOnly else { return false }
+            }
+            if row.isTorrent { return row.infoHash.map { cached.contains($0.lowercased()) } == true }
+            return row.isUsenet || !StreamRanking.deniesInstant(row, StreamRanking.signature(row))
+        }
+
+        /// A file of the watched team and source. A name that shows no team counts when everything after the
+        /// episode and its title is the same as in the watched file.
+        func isWatchedTeam(_ row: CoreStream, after watched: String?) -> Bool {
+            let file = StreamRanking.episodeFile(row)
+            guard (release != nil && row.behaviorHints?.bingeGroup == release)
+                    || (grade != nil && file.grade?.rawValue == grade) else { return false }
+            if let team { return file.teamKey == team }
+            func ending(_ name: String) -> String { StreamRanking.perFileTags(name.lowercased(), audioOnly: true) }
+            guard let watched, let name = row.behaviorHints?.filename else { return false }
+            return ending(name) == ending(watched)
+        }
+
+        /// Every label counts on its own, as it does for Next Episode. A heading in the heard language does not
+        /// make up for a file name in another one. A file without a label or with several languages is fine.
+        private func namesAnotherLanguage(_ row: CoreStream) -> Bool {
+            guard let language else { return false }
+            let named = StreamRanking.advertisesAudio(row, language: language)
+                || StreamRanking.declaredEpisodeAudio(row, language: language) != nil
+            return StreamRanking.continuityLanguageMismatch(row, desired: language)
+                || StreamRanking.episodeAudioPriority(row, desired: language) < 0
+                || !StreamRanking.permitsPerFileAudio(row, language: language, advertised: named,
+                                                      confirmingSelection: true, watchedMember: true)
+        }
+
+        /// The release that was watched, also when its name now says another language. One release name can
+        /// stand for several teams, so two known teams decide.
+        func isWatchedRelease(_ row: CoreStream) -> Bool {
+            let sameName = release != nil && row.behaviorHints?.bingeGroup == release
+            let file = StreamRanking.episodeFile(row)
+            guard let team, let other = file.teamKey else { return sameName }
+            return team == other && (sameName || (grade != nil && file.grade?.rawValue == grade))
+        }
+    }
+
     let installation: String
     let profile: String
     let transport: String
@@ -335,6 +448,17 @@ struct CWInstalledSource: Sendable {
         self.provider = source
     }
 
+    /// Whether the add-on is still there for this viewer, also when it cannot answer for this title.
+    static func isInstalled(_ token: String, profile: String, installed: [(base: String, name: String)],
+                            disabled: Set<String>) -> Bool {
+        installed.contains { mount in
+            let address = ProfileAddonPreferencesPolicy.identity(mount.base)
+            let source = address.hasSuffix("/manifest.json") ? String(address.dropLast("/manifest.json".count)) : address
+            return PlaybackInstallation.token(for: mount.base, profile: profile) == token
+                && disabled.isDisjoint(with: [address, source])
+        }
+    }
+
     @MainActor
     func fetch(_ read: (EpisodeSourceProvider, String) async -> CoreStreamSourceGroup?) async -> CoreStreamSourceGroup? {
         guard !Task.isCancelled, let reply = await read(provider, type), !Task.isCancelled,
@@ -342,15 +466,32 @@ struct CWInstalledSource: Sendable {
         return CoreStreamSourceGroup(id: transport, addon: reply.addon, streams: reply.streams)
     }
 
+    /// Whether this file names its series exactly as the last played file did.
+    /// A catalogue often names a series differently from its files, for example in another language.
+    static func spellsSeries(_ row: CoreStream, as saved: LastStreamStore.Entry?, installation: String) -> Bool {
+        if let played = saved?.playedRelease?.series {
+            return CWPlayedRelease(stream: row, installation: installation)?.series == played
+        }
+        // An older record only kept the text of the last source, its file name behind the other fields.
+        // The name must start there too: "Woods" is not "The Dark Woods".
+        guard let text = saved?.qualityText, let name = row.behaviorHints?.filename,
+              let words = CWPlayedRelease.seriesWords(in: name) else { return false }
+        let dotted = !name.contains(where: \.isWhitespace)
+        let title = words.map(NSRegularExpression.escapedPattern).joined(separator: #"[^\p{L}\p{N}\n]+"#)
+        return text.range(of: (dotted ? #"(?<!\S)"# : "(?m)^") + #"[^\p{L}\p{N}\s]*"# + title
+            + #"[^\p{L}\p{N}\n]+s[0-9]{1,4}[ ._-]{0,3}e[0-9]{1,4}(?![0-9])"#, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
     @MainActor
     func select(in group: CoreStreamSourceGroup, card: AppleCWCard, target: AppleCWCard.Target,
                 saved: LastStreamStore.Entry?, watched: WatchedRelease?, prepared: PreparedEpisodePick?,
                 pin: ResolvedPin?, cached: Set<String>, title: SourceTitleMatch.Target, threshold: Int,
-                floor: Int, report: ((String) -> Void)? = nil) -> CoreStream? {
+                floor: Int, continuing: Continuity? = nil, edition: Continuity? = nil,
+                report: ((String) -> Void)? = nil) -> CoreStream? {
         guard card.id == titleID, card.type == type, target.id == provider.videoID, group.id == transport,
               group.addon == provider.source.name,
               PlaybackInstallation.token(for: group.id, profile: profile) == installation else { return nil }
-        func eligible(_ row: CoreStream, remembered: Bool) -> Bool {
+        func eligible(_ row: CoreStream, remembered: Bool, named: Bool = true) -> Bool {
             guard let release = CWPlayedRelease(stream: row, installation: installation),
                   AppleCWCard.acceptsMedia(row, episode: target.episode),
                   AppleCWCard.meetsHistoryFloor(row, floor: floor, remembered: remembered),
@@ -359,12 +500,91 @@ struct CWInstalledSource: Sendable {
                                           target: title, threshold: threshold) else { return false }
             if target.seconds == nil {
                 guard saved?.playedRelease?.repeatsFile(release) != true,
-                      StreamRanking.perFileSeries(row, title: title.title, required: false) else { return false }
+                      !named || StreamRanking.perFileSeries(row, title: title.title, required: false) else { return false }
             }
             return true
         }
         if let exact = saved?.resumeMatch(for: card, target: target, in: [group], profile: profile, pin: pin, cached: cached) {
             return eligible(exact.stream, remembered: true) ? exact.stream : nil
+        }
+        // A bonus clip or a sample is not the episode while a full file is there. Sizes say so only next to the watched one.
+        let size = saved?.sourceRow?.videoSize ?? 0
+        let largest = size > 0 ? group.streams.compactMap { $0.behaviorHints?.videoSize }.max() ?? 0 : 0
+        func withoutExtras(_ rows: [CoreStream]) -> [CoreStream] {
+            let full = rows.filter { !StreamRanking.isExtra($0, largest: largest, watched: size) }
+            return full.isEmpty ? rows : full
+        }
+        // Copies of one file can report a rounded size, or that of the whole pack. The one nearest to the watched file
+        // goes first. A pin and the add-on's own order are the viewer's choice and stay as they are.
+        func nearestCopy(of chosen: CoreStream?, in rows: [CoreStream], heard: String?) -> CoreStream? {
+            guard let chosen, size > 0, pin == nil, !SourcePreferences.reading.useAddonOrder,
+                  !chosen.isTorrent, !chosen.isUsenet,
+                  let name = chosen.behaviorHints?.filename?.lowercased(), !name.isEmpty else { return chosen }
+            func distance(_ row: CoreStream) -> Int64 {
+                guard let own = row.behaviorHints?.videoSize, own > 0 else { return .max }
+                return abs(own - size)
+            }
+            let copies = rows.filter { row in
+                row.behaviorHints?.filename?.lowercased() == name && row.name == chosen.name
+                    && !row.isTorrent && !row.isUsenet && row.isPlaybackCandidate
+                    && row.behaviorHints?.bingeGroup == chosen.behaviorHints?.bingeGroup
+                    && StreamRanking.episodeAudioPriority(row, desired: heard)
+                        == StreamRanking.episodeAudioPriority(chosen, desired: heard)
+                    && StreamRanking.passesUserFilters(row, debridCachedHashes: cached)
+            }
+            return ([chosen] + copies).min { distance($0) < distance($1) }
+        }
+        // A line above the file name can say that it belongs to another show, country or year. An older record does
+        // not hold the text of the watched file, so there a translated heading only comes after a plain one.
+        let watchedRow = saved.flatMap { $0.replayRow(url: URL(string: "https://watched.invalid/")) }
+        func bestHeaded(_ rows: [CoreStream], _ best: ([CoreStream]) -> CoreStream?) -> CoreStream? {
+            let plain = rows.filter {
+                StreamRanking.permitsEpisodeHeadings($0, title: title.title, watchedFilename: saved?.sourceRow?.filename,
+                                                     watching: watchedRow)
+            }
+            return best(plain) ?? (saved?.sourceRow == nil && plain.count < rows.count ? best(rows) : nil)
+        }
+        // A copy that names the heard language comes before one of the same release that names none.
+        func bestHeard(_ rows: [CoreStream], _ language: String?, _ best: ([CoreStream]) -> CoreStream?) -> CoreStream? {
+            guard pin == nil, language != nil, !SourcePreferences.reading.useAddonOrder else { return best(rows) }
+            return best(rows.filter { StreamRanking.episodeAudioPriority($0, desired: language) > 0 }) ?? best(rows)
+        }
+        if target.seconds == nil, target.episode != nil, let continuing {
+            // The add-on answered for exactly this episode. A missing label never refuses a file of the watched
+            // release, and neither does a series name that the last file spelled the same way.
+            let offered = withoutExtras(group.streams.filter { continuing.admits($0, cached: cached) })
+            let same = offered.filter { continuing.release != nil && $0.behaviorHints?.bingeGroup == continuing.release }
+            func ranked(_ rows: [CoreStream]) -> CoreStream? {
+                nearestCopy(of: StreamRanking.best([.init(id: group.id, addon: group.addon, streams: rows)],
+                                                   continuity: saved?.qualityText, binge: continuing.release,
+                                                   pin: pin, debridCachedHashes: cached),
+                            in: rows, heard: continuing.language)
+            }
+            func spelled(_ row: CoreStream) -> Bool {
+                eligible(row, remembered: true, named: false)
+                    && Self.spellsSeries(row, as: saved, installation: installation)
+            }
+            func heard(_ rows: [CoreStream]) -> CoreStream? {
+                bestHeaded(rows) { bestHeard($0, continuing.language, ranked) }
+            }
+            func bestOfWatched(_ rows: [CoreStream]) -> CoreStream? {
+                heard(rows.filter { eligible($0, remembered: true) }) ?? heard(rows.filter(spelled))
+            }
+            // One release name can stand for every team, so the watched team goes first: under that name, then under
+            // another one in the same picture.
+            let team = offered.filter { row in
+                continuing.isWatchedTeam(row, after: saved?.sourceRow?.filename)
+                    && (eligible(row, remembered: true) || spelled(row))
+            }
+            let own = watchedRow.map { StreamRanking.sameSeriesSpelling(team, watching: $0) } ?? team
+            let named = own.filter { $0.behaviorHints?.bingeGroup == continuing.release }
+            // The last choice is the watched release in another language. That is better than no next episode.
+            return heard(named) ?? heard(own.filter { StreamRanking.episodeFile($0).height == floor })
+                ?? bestOfWatched(same) ?? bestHeaded(offered.filter { eligible($0, remembered: false) }, ranked)
+                ?? bestOfWatched(withoutExtras(group.streams.filter {
+                    !continuing.admits($0, cached: cached)
+                        && continuing.admits($0, cached: cached, inAnyLanguage: true) && continuing.isWatchedRelease($0)
+                }))
         }
         // A missing or ambiguous fingerprint cannot authorise a different cut of the same episode.
         guard target.episode != nil, let watched, watched.installation == installation,
@@ -392,8 +612,28 @@ struct CWInstalledSource: Sendable {
            StreamRanking.passesUserFilters(exact, debridCachedHashes: cached), exact.isPlaybackCandidate {
             return exact
         }
-        return StreamRanking.best(groups, continuity: saved?.qualityText, binge: watched.release,
-                                  pin: pin, debridCachedHashes: cached)
+        func best(_ groups: [CoreStreamSourceGroup]) -> CoreStream? {
+            func ranked(_ groups: [CoreStreamSourceGroup]) -> CoreStream? {
+                StreamRanking.best(groups, continuity: saved?.qualityText, binge: watched.release,
+                                   pin: pin, debridCachedHashes: cached)
+            }
+            guard target.seconds == nil else { return ranked(groups) }
+            // Every group here is the installed add-on's one answer.
+            return bestHeaded(groups.flatMap(\.streams)) { rows in
+                bestHeard(rows, watched.language) { rows in
+                    nearestCopy(of: ranked([.init(id: group.id, addon: group.addon, streams: rows)]),
+                                in: rows, heard: watched.language)
+                }
+            }
+        }
+        guard target.seconds == nil, let edition else { return best(groups) }
+        // The proof can cover several teams under one release name. The watched one still goes first.
+        groups = groups.map { .init(id: $0.id, addon: $0.addon, streams: withoutExtras($0.streams)) }
+        return best(groups.map { group in
+            .init(id: group.id, addon: group.addon, streams: group.streams.filter {
+                edition.isWatchedTeam($0, after: saved?.sourceRow?.filename)
+            })
+        }) ?? best(groups)
     }
 }
 
@@ -415,6 +655,9 @@ enum AppleCWSourceResolver {
         let isCurrent: @MainActor () -> Bool
         var isolated = false
         var successorChoice: SeriesSourceSticky.Snapshot?
+        /// The next episode is what the watched add-on offers for it, not a proven file of the watched release.
+        /// The player starts it as it is and does not judge it by that release.
+        var successorUnproven = false
 
         @MainActor
         func bind(_ core: CoreBridge) -> String? {
@@ -439,12 +682,12 @@ enum AppleCWSourceResolver {
         return await lookup.fetch { provider, type in
             if type == "movie" {
                 return await EpisodeSourceCollection.fetchStreams(provider.source, episodeID: provider.videoID,
-                    timeout: 8, refind: true, mediaType: type).group
+                    timeout: AppleDirectSourceRefresh.answerLimit, refind: true, mediaType: type).group
             }
             // Include both declared resources. A conflicting embedded member must
             // never lose to the stream endpoint merely because it arrived later.
             let groups = await EpisodeSourceCollection.rawGroups(providers: [provider], episodeID: provider.videoID,
-                wantedAddon: provider.source.name, deadline: ProcessInfo.processInfo.systemUptime + 8,
+                wantedAddon: provider.source.name, deadline: ProcessInfo.processInfo.systemUptime + AppleDirectSourceRefresh.answerLimit,
                 attemptSequence: 2, fetchBudget: 8, wantedAddonReserve: 0)
             return groups.first
         }
@@ -479,8 +722,7 @@ enum AppleCWSourceResolver {
             guard owns(), privacy == LiveStationPrivacy.shared.revision, serviceRevision == DebridKeys.shared.revision,
                   !ProfileStore.shared.isAddonDisabledForActive(base: lookup.transport),
                   let frame = core.metaDetails, frame.selected?.streamPath == nil,
-                  frame.advisoryMetadata?.name == title.name,
-                  frame.advisoryMetadata?.behaviorHints?.defaultVideoId == title.behaviorHints?.defaultVideoId,
+                  CoreMetaDetails.isSameCWTitle(frame.advisoryMetadata, as: title),
                   card.target(in: frame, core: core) == target else { return false }
             return true
         }
@@ -498,24 +740,38 @@ enum AppleCWSourceResolver {
         }
         let group = CoreStreamSourceGroup(id: raw.id, addon: raw.addon, streams: rows)
         let cache = DebridCacheAwareness()
-        func choose() -> CoreStream? {
+        let continuing = target.seconds == nil && target.episode != nil
+            ? CWInstalledSource.Continuity(release: choice.bingeGroup, language: choice.audioLanguage,
+                                           team: choice.releaseTeamKey, grade: choice.sourceGrade) : nil
+        let edition = continuing
+        func choose(_ continuing: CWInstalledSource.Continuity?) -> CoreStream? {
             lookup.select(in: group, card: card, target: target, saved: saved, watched: proof, prepared: prepared,
                           pin: pin, cached: cache.cachedHashes, title: match,
-                          threshold: SourcePreferences.shared.titleMatchThreshold, floor: floor,
-                          report: { VXProbe.log("cw-resume", "watched release " + $0) })
+                          threshold: SourcePreferences.shared.titleMatchThreshold, floor: floor, continuing: continuing,
+                          edition: edition, report: { VXProbe.log("cw-resume", "watched release " + $0) })
         }
-        var selected = choose()
+        var unproven = continuing != nil && proof == nil
+        var selected = choose(unproven ? continuing : nil)
         if selected == nil || selected?.isTorrent == true || selected?.isUsenet == true {
             let checks = rows.filter { row in
                 guard row.isTorrent || row.isUsenet, AppleCWCard.acceptsMedia(row, episode: target.episode) else { return false }
+                if unproven { return true }
                 if target.seconds == nil { return row.behaviorHints?.bingeGroup == proof?.release }
                 guard let key = CWPlayedRelease(stream: row, installation: lookup.installation) else { return false }
                 return saved?.playedRelease?.confirms(key) == true
             }
-            guard !checks.isEmpty else { return nil }
-            await cache.refreshForContinueWatching(from: [.init(id: group.id, addon: group.addon, streams: checks)])
-            guard current(), stillCurrent() else { return nil }
-            selected = choose()
+            if !checks.isEmpty {
+                await cache.refreshForContinueWatching(from: [.init(id: group.id, addon: group.addon, streams: checks)])
+                guard current(), stillCurrent() else { return nil }
+                selected = choose(unproven ? continuing : nil)
+            }
+        }
+        // A press plays the episode. Knowing the last file well must never refuse more than knowing nothing of it.
+        if selected == nil, !unproven, let continuing {
+            unproven = true
+            selected = choose(continuing)
+            VXProbe.log("cw-resume", "next episode carried on by its add-on rows=\(rows.count) found=\(selected != nil) "
+                + "release=\(selected.map { $0.behaviorHints?.bingeGroup == continuing.release ? "same" : "other" } ?? "none")")
         }
         guard let stream = selected, !stream.isTorrent || (!PlaybackSettings.torrentsDisabled && !PlaybackSettings.directLinksOnly),
               let origin = SourceOrigin.current(for: stream, clicked: nil, groups: [group]) else { return nil }
@@ -548,7 +804,7 @@ enum AppleCWSourceResolver {
         return Launch(meta: metadata, title: name, seconds: target.seconds, videos: videos, stream: stream,
                       origin: origin, url: url, ref: ref, providers: providers, installation: lookup.installation,
                       isCurrent: { authorised() && AppleCWCard.permitsPlaybackURL(url) },
-                      isolated: true, successorChoice: target.seconds == nil ? choice : nil)
+                      isolated: true, successorChoice: target.seconds == nil ? choice : nil, successorUnproven: unproven)
     }
 
     static func resolve(_ card: AppleCWCard, core: CoreBridge, stillCurrent: @MainActor () -> Bool) async -> Launch? {
@@ -558,6 +814,8 @@ enum AppleCWSourceResolver {
               let access = RandomPickUIAccess.capture(profiles: profiles, core: core) else { return nil }
         let choice = SeriesSourceSticky.currentSnapshot(for: card.id)
         let saved = LastStreamStore.entry(for: card.id, videoID: card.videoID, profileID: profile.id)
+        let watchedInstallation = [choice.installation, saved?.releaseInstallation]
+            .compactMap { $0 }.first { !$0.isEmpty }
         let preference = SourcePreferences.shared.rankingSignature
         let disabled = ProfileStore.activeDisabledAddons()
         let directOnly = PlaybackSettings.directLinksOnly
@@ -612,15 +870,16 @@ enum AppleCWSourceResolver {
             }
             target = exact
             let proof = target.episode == nil ? nil : owner.watchedRelease(choice)
-            let token = target.seconds == nil ? proof?.installation : saved?.releaseInstallation ?? proof?.installation
-            // A known release whose continuity proof was lost must not silently pick
-            // a different edition (or provider) from the general Watch list.
-            if target.seconds == nil, proof == nil, saved?.releaseInstallation != nil || choice.installation != nil {
-                VXProbe.log("cw-resume", "successor needs watched release evidence")
-                return nil
+            // The add-on that played the last episode answers for the next one, also when some of the
+            // release proof is missing. A different add-on is only for a series whose add-on is unknown.
+            let token = target.seconds == nil
+                ? proof?.installation ?? watchedInstallation : saved?.releaseInstallation ?? proof?.installation
+            if target.seconds == nil, proof == nil {
+                VXProbe.log("cw-resume", "next episode without release proof, watched add-on "
+                    + (token == nil ? "unknown" : "known"))
             }
-            if let token {
-                guard let lookup = installed(token, videoID: target.id) else { return nil }
+            // Only an add-on that was removed or turned off since lets another one answer in its place.
+            if let token, let lookup = installed(token, videoID: target.id) {
                 let supplied: CoreStreamSourceGroup?
                 if let early {
                     guard target.seconds != nil, early.installation == lookup.installation, early.provider == lookup.provider,
@@ -630,6 +889,11 @@ enum AppleCWSourceResolver {
                 } else { supplied = nil }
                 return await resolveInstalled(lookup, supplied: supplied, card: card, target: target, core: core, saved: saved,
                     choice: choice, proof: proof, pin: pin, owns: { preview() && admitted() }, stillCurrent: stillCurrent)
+            }
+            if let token, CWInstalledSource.isInstalled(token, profile: profile.id.uuidString,
+                                                        installed: owner.installed, disabled: disabled) {
+                VXProbe.log("cw-resume", "watched add-on is installed but cannot answer for this title")
+                return nil
             }
         } else {
             guard let movie = card.target(in: []) else { return nil }

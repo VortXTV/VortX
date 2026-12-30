@@ -167,6 +167,8 @@ struct PosterTrailerHost: ViewModifier {
     func body(content: Content) -> some View {
         let available = enabled && scenePhase == .active && PosterTrailerSession.permitted(profiles)
         content
+            // A lookup the viewer asked for must not compete with a preview starting underneath it.
+            .trailerAutoplayCovered(session.pending != nil)
             .environment(\.posterTrailerSession, available ? session : nil)
             .overlay(alignment: .bottom) {
                 if session.pending != nil {

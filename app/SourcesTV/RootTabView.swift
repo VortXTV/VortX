@@ -65,6 +65,7 @@ struct PlaybackRequest: Identifiable {
     var wasResume: Bool = false
     var preparedUpNext: Bool = false
     var preparedChoice: SeriesSourceSticky.Snapshot? = nil
+    var preparedUnproven: Bool = false
     /// "Play from start" (backlog E): start this playback at 0:00 even when a saved resume position exists,
     /// WITHOUT re-running source selection. It rides the SAME source-resolution path as Watch Now / Resume
     /// (so the source is identical, per the play-from-start invariant); only the start position differs. The
@@ -371,7 +372,7 @@ struct RootView: View {
                              initialEnginePlayerVideoId: req.enginePlayerVideoId,
                              debridProviders: req.debridProviders,
                              startedFromExplicitPick: req.wasExplicitPick, startedFromResume: req.wasResume, startedPreparedUpNext: req.preparedUpNext,
-                             initialPreparedChoice: req.preparedChoice,
+                             initialPreparedChoice: req.preparedChoice, initialPreparedUnproven: req.preparedUnproven,
                              startFromZero: req.startFromZero, startAtSeconds: req.startAtSeconds,
                              trackerResume: req.trackerResume,
                              privatePlayback: req.privatePlayback,

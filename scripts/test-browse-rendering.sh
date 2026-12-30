@@ -36,16 +36,24 @@ for path in ["SourcesTV/SharedUI", "SourcesiOS/iOSRootView"]:
     check(path, "readyForArtwork()", "rendering.posterPixels", "rendering.landscapePixels")
 check("SourcesShared/TrailerAutoplayView", "stillOwnsCurrentContext", "PosterTrailerSession.permitted",
       "beforeRequest(homeTV: false)", "guard appeared, onScreen, isEnabled, !covered")
-check("SourcesTV/HomeView", "liveFocus", "beforeRequest(homeTV: true)")
+check("SourcesTV/HomeView", "liveFocus", "beforeRequest(homeTV: true)", "liveFocus.onChange", "trailer.showsSeed", "trailer.dialogIsOpen",
+      "UIFocusSystem.didUpdateNotification", "model.focusMoved()", "focus.withhold(", "model.noteReveal(")
 check("SourcesTV/SharedUI", "homeTrailerFocus", "privateArtwork", "trailerFocus?.leave")
+# Private, title-only and unreported cards hold the seat without a title and never reach a source lookup.
+card = read("SourcesTV/SharedUI").split("private struct WithheldTrailerSeat: View {")[-1].split("\n}\n")[0]
+if "seat.enter(nil)" not in card or "SourceFocus" in card or "onFocus" in card: missing.append("withheld card seat")
+check("SourcesTV/SharedUI", "if trailerTitle == nil, let trailerFocus { WithheldTrailerSeat(seat: trailerFocus) }")
+# These Home rows draw their own cards, so the row reports them.
+home = read("SourcesTV/HomeView")
+for row in ["TraktNextEpisodeHomeRow(offers: renderedNextEpisodes)", "LiveStationShelf(source: .home",
+            "homeSection(section, watchHistory: watchHistory)"]:
+    if ".withholdsHomeTrailer()" not in "\n".join(home.split(row)[1].split("\n")[:5]): missing.append("withheld row " + row)
 if missing: raise SystemExit("\n".join(missing))
 print("Apple presentation, account guards, local preferences and four hero surfaces connected")
 PY
 {
     echo 'import SwiftUI'
-    sed -n '/^final class ManualClock:/,/^}$/p' app/Tests/FeaturedHeroPlaybackQuietTests.swift
     sed -n '/^@MainActor final class ProfileStore:/,/^struct PosterTrailer:/{ /^struct PosterTrailer:/!p; }' app/Tests/PosterTrailerSessionTests.swift
-    sed -n '/^enum VXProbe {/,/^}$/p' app/Tests/PosterTrailerSessionTests.swift
     sed -n '/^@MainActor enum TMDBClient {/,/^}$/p' app/Tests/PosterTrailerTests.swift
     sed -n '/^struct PosterTrailer:/,/^    @MainActor func resolve(/{ /@MainActor func resolve(/!p; }' app/SourcesShared/PosterTrailer.swift
     echo '}'
@@ -56,5 +64,5 @@ PY
 } > "$dir/PreviewClock.swift"
 swiftc -j 2 -parse-as-library -swift-version 6 -warnings-as-errors \
     app/SourcesShared/{BrowseRendering,ProfileAddonPreferences,TrailerAutoplay}.swift "$dir/PreviewClock.swift" \
-    app/Tests/TVPreviewFocusTests.swift -o "$dir/preview-clock"
+    app/Tests/{BusyTaskPool,TVPreviewFocusTests}.swift -o "$dir/preview-clock"
 "$dir/preview-clock"

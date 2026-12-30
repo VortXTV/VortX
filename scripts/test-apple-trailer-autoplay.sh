@@ -17,7 +17,10 @@ def member(source, marker):
 text = 'import Foundation\nenum TMDBClient {\n'
 text += member(tmdb, 'struct TitleVideo:') + '\n'
 text += tmdb[tmdb.index('private static let videoKindRank:'):tmdb.index('    ]\n', tmdb.index('private static let videoKindRank:')) + 6]
-text += member(tmdb, 'static func rankTitleVideos(') + '\n}\nenum TrailerRequest {\n'
+text += member(tmdb, 'static func rankTitleVideos(') + '\n'
+pick = 'struct TrailerPick { let key: String?; let matchedPreferred: Bool }'
+assert pick in tmdb
+text += pick + '\n' + member(tmdb, 'static func pickTrailerKey(') + '\n}\nenum TrailerRequest {\n'
 text += member(trailer, 'static func videoID(') + '\n}\n'
 Path(sys.argv[1]).write_text(text)
 SWIFT_INPUTS
@@ -26,6 +29,7 @@ swiftc -j 2 -parse-as-library -swift-version 6 -warnings-as-errors "$dir/Inputs.
 "$dir/fixture"
 
 python3 - <<'WIRING'
+import re
 from pathlib import Path
 root = Path('app')
 def source(path):
@@ -60,7 +64,7 @@ assert mobile.count('.trailerAutoplayCovered(!isActive || !path.isEmpty') == 3
 tv = source('SourcesTV/RootTabView.swift')
 shell = tv[tv.index('RootTabView(launchReady: shellVisible)'):tv.index('.fullScreenCover(item: shellCoverBinding')]
 assert '.trailerAutoplayCovered(!shellVisible || presentedShellCover != nil || shellCoverDismissing)' in shell
-assert '.trailerAutoplayCovered(updates.prompt != nil || showSeedingNag)' in tv
+assert re.search(r'\.trailerAutoplayCovered\(updates\.prompt != nil \|\| showSeedingNag( \|\| \w+)*\)', tv)
 assert '.trailerAutoplayCovered(interestsPresentation != nil)' in source('SourcesTV/HomeView.swift')
 for path in ['SourcesiOS/InHeroTrailerView.swift', 'SourcesTV/TVInHeroTrailerView.swift']:
     view = source(path)
@@ -72,10 +76,22 @@ for path in ['SourcesiOS/InHeroTrailerView.swift', 'SourcesTV/TVInHeroTrailerVie
     assert '.overlay(scrim.trailerChrome())' in source(path), path
 for path in ['SourcesiOS/FeaturedHeroView.swift', 'SourcesiOS/iOSDetailView.swift',
              'SourcesTV/HomeView.swift', 'SourcesTV/DetailView.swift']:
-    assert '.trailerIdleScope(' in source(path) and '.trailerChrome()' in source(path), path
+    assert '.trailerIdleScope(' in source(path), path
+# Only Home and Discover fade. Title, episode, Library and category pages stay readable throughout.
+fading = {path for folder in ['SourcesTV', 'SourcesiOS', 'SourcesShared'] for path in
+          (str(p.relative_to('app')) for p in Path('app', folder).rglob('*.swift'))
+          if 'fadesPage: true' in source(path) or 'fadesPage: fadesWhenIdle' in source(path)}
+assert fading == {'SourcesTV/HomeView.swift', 'SourcesiOS/FeaturedHeroView.swift'}, fading
+for path in ['SourcesiOS/iOSDetailView.swift', 'SourcesTV/DetailView.swift']:
+    assert '.trailerChrome()' not in source(path), path
+assert mobile.count('fadesWhenIdle: true') == 2
+assert 'extraHeight: Self.homeHeroExtension,\n                         fadesWhenIdle: true)' in mobile
+assert 'fadesWhenIdle: true)\n                        .trailerAutoplayCovered(!isActive || !path.isEmpty || showFilters' in mobile
+assert 'fadesWhenIdle' not in source('SourcesiOS/iOSBrowseGridView.swift')
 assert '.trailerChrome()' in source('SourcesTV/SharedUI.swift')
 hero = source('SourcesiOS/FeaturedHeroView.swift')
-assert '.trailerIdleScope(onPlaying: model.setAudiblePreview)' in hero
+assert '.trailerIdleScope(fadesPage: fadesWhenIdle, onPlaying: model.setAudiblePreview)' in hero
+assert 'var fadesWhenIdle = false' in hero
 assert 'content(hero)\n                    .trailerChrome()' not in hero
 assert 'pagingArrows.trailerChrome()' not in hero
 assert 'heroChrome.trailerChrome()' not in source('SourcesiOS/iOSDetailView.swift')
@@ -88,9 +104,9 @@ for part in ['TrailerBackdropPlayingKey.self', 'AmbientActivityProbe', 'UIFocusS
              'TrailerBackdropMovingKey.self', 'let preview = moving', '!update.focusHeading.isEmpty',
              '.opacity(receded ? 0.02 : 1)']:
     assert part in chrome, part
-assert 'allowSound: receded' in layer and r'@Environment(\.trailerChromeReceded)' in layer
-assert 'receded' not in layer[layer.index('private struct Request'):layer.index('private struct Preview')]
-assert layer.count('allowSound: receded') == 2, 'all platforms wait for idle before unmuting'
+assert 'allowSound: idle' in layer and r'@Environment(\.trailerIdle)' in layer
+assert 'idle' not in layer[layer.index('private struct Request'):layer.index('private struct Preview')]
+assert layer.count('allowSound: idle') == 2, 'all platforms wait for idle before unmuting'
 assert 'active || audible || expanded || bufferingHold' in chrome, 'reserve the hero through the idle delay'
 assert 'TrailerBackdropMovingKey.self, value: showClip && volume != nil' in source('SourcesiOS/InHeroTrailerView.swift')
 assert '@AppStorage("stremiox.trailerAutoplaySound") private var sound = true' in layer

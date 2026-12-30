@@ -31,14 +31,14 @@ src=app/SourcesShared
     sed -n '/^    static func releaseName(/,/^    }$/p' "$src/WatchPartyWire.swift"
     echo '}'
     echo 'extension AppleCWCard {'
-    sed -n '/^    static func meetsHistoryFloor(/,/^    }$/p; /^    static func acceptsMedia(/,/^    }$/p' "$src/AppleCWSourceResolver.swift"
+    sed -n '/^    static func meetsHistoryFloor(/,/^    }$/p; /^    static func acceptsMedia(/,/^    }$/p; /^    static func keepsPin(/,/^    }$/p' "$src/AppleCWSourceResolver.swift"
     echo '}'
     echo 'import CryptoKit'
     sed -n '/^struct CWPlayedRelease:/,/^}$/p' "$src/LastStreamStore.swift"
     echo '@MainActor enum LastStreamStore {'
     sed -n '/^    struct Entry: Codable, Equatable {/,/^    }$/p' "$src/LastStreamStore.swift"
     echo '}'
-    sed -n '/^extension CWPlayedRelease {/,/^}$/p; /^extension LastStreamStore.Entry {/,/^}$/p' "$src/AppleCWSourceResolver.swift"
+    sed -n '/^extension CWPlayedRelease {/,/^}$/p; /^extension LastStreamStore.Entry.SourceRow {/,/^}$/p; /^extension LastStreamStore.Entry {/,/^}$/p' "$src/AppleCWSourceResolver.swift"
     sed -n '/^struct CWInstalledSource: /,/^}$/p' "$src/AppleCWSourceResolver.swift"
     sed -n '/^struct AppleDirectSourceRefresh:/,/^}$/p' "$src/AppleDirectSourceRefresh.swift"
 } > "$out/Selection.swift"

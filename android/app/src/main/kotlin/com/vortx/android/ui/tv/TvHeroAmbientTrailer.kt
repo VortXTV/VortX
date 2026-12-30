@@ -83,7 +83,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
 
-internal class HeroTrailerChrome {
+/** Only Home and Discover fade their page behind an idle preview. */
+internal class HeroTrailerChrome(val fadesPage: Boolean) {
     var preparing by mutableStateOf(false)
     var playing by mutableStateOf(false)
     var idle by mutableStateOf(false)
@@ -344,7 +345,7 @@ internal fun TvHeroAmbientTrailer(
     val player = remember(playable.url, playable.audioUrl, playable.userAgent, lifecycle, chrome, host) {
         buildAmbientTrailerPlayer(context, playable)
     }
-    val expansion = remember(player) { PreviewExpansion(player) }
+    val expansion = remember(player) { PreviewExpansion(player, chrome.fadesPage) }
     val viewport = remember(player) { PreviewViewport(context) }
     val inline = viewport.video
     var video by remember(player) { mutableStateOf(VideoSize.UNKNOWN) }
