@@ -1598,6 +1598,69 @@ class ColdEpisodeAdvanceTest {
         assertTrue(errors.toString(), errors.isEmpty())
     }
 
+    @Test fun plainHttpNeedsAnAdmittedPublicFileOnTheSameOriginAndCanNeverBeWarmed() {
+        val base = "http://cdn.example.org"
+        val live = EpisodePlaybackAccess(permitsCleartext = { it == "cdn.example.org" })
+        for (audio in listOf("", ".English")) for (only in listOf(true, false)) {
+            val reading = prefs.copy(preferredAudioOnly = only, audioLanguages = listOf("en"))
+            fun member(n: Int) = direct(n, "2160p.WEB-DL$audio", host = base)
+            val origin = member(1)
+            val wanted = member(2)
+            for (pick in listOf(null, ManualEpisodeTarget(next) { true })) {
+                fun offered(row: StreamSource, from: StreamSource = origin, access: EpisodePlaybackAccess? = live,
+                            headers: Map<String, String> = emptyMap()): List<StreamSource> {
+                    val proof = WatchedRelease.capture(from, video.copy(url = from.url!!, headers = headers), 2160, "en", 2L)
+                        ?: return emptyList()
+                    val shown = listOf(group(row))
+                    return proof.freshEpisode(shown, shown, detail, next, reading, false, releases, pick, access) { false }
+                        .flatMap { it.streams }
+                }
+                assertEquals(listOf(wanted), offered(wanted))
+                assertTrue(offered(wanted, access = null).isEmpty())
+                assertTrue(offered(wanted, access = EpisodePlaybackAccess()).isEmpty())
+                assertTrue(offered(wanted, from = direct(1)).isEmpty())
+                val header = mapOf("Authorization" to "SYNTHETIC")
+                assertTrue(offered(wanted, headers = header).isEmpty())
+                assertTrue(offered(wanted, from = origin.copy(requestHeaders = header)).isEmpty())
+                for (bad in listOf(member(3), direct(2, team = "-Other", host = base),
+                    direct(2, tags = "1080p.WEB-DL", host = base), direct(2, tags = "2160p.WEBRip", host = base),
+                    wanted.copy(url = wanted.url + "?key=SYNTHETIC"), wanted.copy(url = "$base/resolve/" + wanted.filename),
+                    wanted.copy(url = "http://test@cdn.example.org/m/" + wanted.filename),
+                    wanted.copy(requestHeaders = header), wanted.copy(sourceInstallation = SourceInstallation()),
+                    wanted.copy(bingeGroup = "different"), wanted.copy(url = "$base:8080/m/" + wanted.filename),
+                    wanted.copy(url = "http://other.example.org/m/" + wanted.filename),
+                    wanted.copy(url = "http://127.0.0.1/m/" + wanted.filename))) assertTrue(offered(bad).isEmpty())
+                for (host in listOf("http://localhost", "http://127.0.0.1", "http://169.254.1.1", "http://0.0.0.0")) {
+                    assertTrue(offered(direct(2, host = host), from = direct(1, host = host),
+                        access = EpisodePlaybackAccess(permitsCleartext = { true })).isEmpty())
+                }
+            }
+        }
+    }
+
+    @Test fun aHomeProxyNeedsTheExactPlayingOriginAndAnUnambiguousMember() {
+        val hosts = listOf("http://192.168.178.40:3000", "http://10.0.0.9:3000", "http://nas.local:3000",
+            "https://192.168.178.40:8443")
+        fun member(n: Int, host: String) = direct(n).let {
+            it.copy(url = "$host/api/v1/proxy/e.SYNTHETIC$n/" + it.filename)
+        }
+        for (host in hosts) for (pick in listOf(null, ManualEpisodeTarget(next) { true })) for (only in listOf(false, true)) {
+            val origin = member(1, host)
+            val wanted = member(2, host)
+            fun offer(row: StreamSource, from: StreamSource = origin) = fresh(row, source = from, picked = pick,
+                reading = prefs.copy(preferredAudioOnly = only, audioLanguages = listOf("en")))
+            assertEquals(listOf(wanted), offer(wanted))
+            assertTrue(offer(member(3, host)).isEmpty())
+            assertTrue(offer(wanted.copy(url = wanted.url + "?file=3")).isEmpty())
+            assertTrue(offer(wanted.copy(filename = wanted.filename!!.replace("Test.Series", "Other.Show"))).isEmpty())
+            assertTrue(offer(wanted.copy(requestHeaders = mapOf("Authorization" to "SYNTHETIC"))).isEmpty())
+            for (other in hosts + listOf(host.substringBeforeLast(':') + ":9000", "https://cdn.example.org",
+                "http://127.0.0.1:3000", "http://localhost:3000")) {
+                if (other != host) assertTrue(offer(member(2, other)).isEmpty())
+            }
+        }
+    }
+
     @Test fun onlyTwoLiveAndCorroboratedCachedTorBoxMembersCanRepeatAnInnerFilename() {
         val provider = "https://provider.example.org"
         val context = PlaybackContext(PlaybackContext.Owner("viewer", true), detail.id, first.id, detail.type.id, 1, 1,
@@ -1617,7 +1680,8 @@ class ColdEpisodeAdvanceTest {
         fun StreamSource.route(before: String, after: String) = copy(url = requireNotNull(url).replaceFirst(before, after))
         for (tap in listOf(null, ManualEpisodeTarget(next) { true })) for (only in listOf(false, true)) {
             val reading = prefs.copy(preferredAudioOnly = only, audioLanguages = listOf("en"))
-            fun select(vararg rows: StreamSource, from: StreamSource = origin, open: EpisodePlaybackAccess? = live,
+            fun select(vararg rows: StreamSource, from: StreamSource = origin,
+                       open: EpisodePlaybackAccess? = if (only) EpisodePlaybackAccess() else live,
                        base: String = provider, heard: String? = "en"): List<StreamSource> {
                 val playback = video.copy(url = from.url!!, playbackContext = context)
                 val proof = WatchedRelease.capture(from, playback, 2160, heard, 2L) ?: return emptyList()
@@ -1630,6 +1694,7 @@ class ColdEpisodeAdvanceTest {
             assertEquals(listOfNotNull(french.takeUnless { only }), select(french))
             assertSame(second, select(french, second).firstOrNull())
             assertTrue(select(second, open = null).isEmpty())
+            if (!only) assertTrue(select(second, open = EpisodePlaybackAccess()).isEmpty())
             assertTrue(select(second, base = "https://different.example.org").isEmpty())
             assertTrue(select(second, from = origin.route("S01E01", "S01E03")).isEmpty())
             assertTrue(select(second.route("SYNTHETIC", "null"), from = origin.route("SYNTHETIC", "null")).isEmpty())

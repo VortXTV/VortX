@@ -4088,7 +4088,9 @@ class DetailViewModel(
         }, owns = { receipt ->
             receipt.owner == actionOwner && receipt.profile == request.profileId &&
                 receipt.revision == debridKeys.currentCredentialRevision() && isActionOwnerCurrent(actionOwner)
-        }, mainAudio = selection?.inheritedAudioIntent?.takeUnless { prefs.preferredAudioOnly }, held = held@{ row ->
+        }, mainAudio = selection?.inheritedAudioIntent?.takeUnless { prefs.preferredAudioOnly }, permitsCleartext = { host ->
+            android.security.NetworkSecurityPolicy.getInstance().isCleartextTrafficPermitted(host)
+        }, held = held@{ row ->
             val hash = row.torrentRouteHash() ?: return@held false
             val evidence = debridCacheEvidence.forOwner(actionOwner, debridKeys.currentCredentialRevision()) ?: return@held false
             val service = DebridService.TOR_BOX

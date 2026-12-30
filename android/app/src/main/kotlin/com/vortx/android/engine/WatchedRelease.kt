@@ -124,6 +124,7 @@ internal class EpisodePlaybackAccess(
     private val peerPlay: (() -> Boolean)? = null,
     val owns: (ProviderRenewal) -> Boolean = { false },
     val mainAudio: PlaybackAudioIntent? = null,
+    val permitsCleartext: (String) -> Boolean = { false },
     val held: (StreamSource) -> Boolean = { false },
 ) {
     fun peerGrant(row: StreamSource) = peerPlay?.takeIf { row.isTorrent && !held(row) && it() }
@@ -541,9 +542,16 @@ internal class WatchedRelease private constructor(
             if (stable) row.addon.lowercase() + " " + StreamRanking.signature(row) else StreamRanking.signature(row))
         val service = serviceOf(source)
         val played = playedUrl.toHttpUrlOrNull() ?: return emptyList()
+        // An installed add-on may already be playing a public HTTP file. Require
+        // explicit platform permission at live playback, never for preparation.
+        val plain = stableDirectGroup && !played.isHttps && !played.homeAddress()
+        if (plain && (!played.plainFile(source) || open?.permitsCleartext?.invoke(played.host) != true ||
+                source.filename != previous || edition.height == null || edition.grade == null || edition.team == null))
+            return emptyList()
         // A cached Torrentio reply uses the same member twice. Require the original
         // installation, a live handoff and the mounted route before considering a pair.
-        val torBoxEdition = if (open?.mainAudio?.role == PlaybackAudioIntent.Role.MAIN &&
+        val torBoxEdition = if (open != null &&
+            (open.mainAudio?.role == PlaybackAudioIntent.Role.MAIN || prefs.preferredAudioOnly && open.mainAudio == null) &&
             playedContext != null && mountedEpisode(detail) == origin &&
             numbered?.service == StreamRanking.ServiceProvider.TORBOX && numbered.file.team != null &&
             numbered.namespace.equals("torrentio", true) && played.cachedTorBoxMember(source) &&
@@ -639,6 +647,9 @@ internal class WatchedRelease private constructor(
             }
             val link = if (torrent) null else row.url?.toHttpUrlOrNull() ?: return@filter false
             val named = seriesPrefix(member)?.sameSeries(qualifiedSeries) == true && episodeFileClaim(member, expected) == true
+            if (plain && (!named || changedFile || file != edition || member != row.filename || link == null ||
+                    !link.plainFile(row) || link.host != played.host ||
+                    link.pathSegments.dropLast(1) != played.pathSegments.dropLast(1))) return@filter false
             if (wrapped && (!named || file.height != edition.height)) return@filter false
             if (voice != wantedAudio) {
                 if (!named) return@filter false
@@ -890,7 +901,8 @@ internal class WatchedRelease private constructor(
         // check above includes the scheme and port. This never authorizes a preload request.
         val home = stableDirectGroup && homeAddress()
         val labels = episodePathLabels()
-        if (!isHttps && !home || username.isNotEmpty() || password.isNotEmpty() || fragment != null ||
+        if (!isHttps && !home && !(active && stableDirectGroup && plainFile(row)) ||
+            username.isNotEmpty() || password.isNotEmpty() || fragment != null ||
             name.isEmpty() || name == "localhost" || name.endsWith(".localhost") || !home && name.endsWith(".local") ||
             name.split('.').any { it.startsWith("0x") && it.drop(2).all { c -> c.digitToIntOrNull(16) != null } } ||
             !home && runCatching { PublicAddressPolicy.requireLiteralPublicOrHostname(name) }.isFailure ||
@@ -936,7 +948,7 @@ internal class WatchedRelease private constructor(
         }
         if (pathSegments.take(3) == listOf("api", "v1", "proxy")) {
             val from = playedUrl.toHttpUrlOrNull() ?: return false
-            if (!active || !stableDirectGroup || !ordinaryDelivery() || from.host != host ||
+            if (!active || !stableDirectGroup || !ordinaryDelivery() && !home || from.host != host ||
                 from.scheme != scheme || from.port != port || from.pathSegments.take(3) != pathSegments.take(3) ||
                 query != null || pathSegments.size != 5 || !opaqueParameter.matches(pathSegments[3]) ||
                 !named || leaf != member) return false
@@ -1380,10 +1392,18 @@ internal class WatchedRelease private constructor(
         private fun StreamSource.sharedPackMember(wanted: String, caption: String?) =
             requestHeaders.isEmpty() && provesEdition(wanted, caption, requirePack = true)
 
-        private fun HttpUrl.ordinaryDelivery(): Boolean {
+        private fun HttpUrl.ordinaryDelivery() = isHttps && publicDeliveryName()
+
+        private fun HttpUrl.plainFile(row: StreamSource) =
+            scheme == "http" && port == 80 && publicDeliveryName() && !host.endsWith('.') &&
+                username.isEmpty() && password.isEmpty() && fragment == null && query == null && row.url == toString() &&
+                row.fixedGroup() && row.requestHeaders.isEmpty() && pathSegments.last() == row.filename &&
+                (pathSegments.size == 1 || pathSegments.size == 2 && pathSegments.first() in setOf("m", "media", "files", "video", "videos"))
+
+        private fun HttpUrl.publicDeliveryName(): Boolean {
             val name = host.trimEnd('.')
             val suffix = name.substringAfterLast('.')
-            return isHttps && '.' in name && suffix.length >= 2 && suffix.all { it in 'a'..'z' } &&
+            return '.' in name && suffix.length >= 2 && suffix.all { it in 'a'..'z' } &&
                 suffix !in setOf("localhost", "local", "lan", "internal", "home", "arpa") && !homeAddress()
         }
 
@@ -1463,7 +1483,8 @@ internal class WatchedRelease private constructor(
         private fun StreamSource.directEpisode(wanted: String = "en", caption: String? = null): Boolean {
             if (addon.isBlank() || bingeGroup.isNullOrBlank() || isMediaServer || vortxProvider != null ||
                 liveEvidence || url == null || !url.startsWith("https://") &&
-                    !(stableGroup() && url.toHttpUrlOrNull()?.homeAddress() == true) || !SourceWarmer.canStageLocally(this) ||
+                    !(stableGroup() && url.toHttpUrlOrNull()?.let { it.homeAddress() || it.plainFile(this) } == true) ||
+                !SourceWarmer.canStageLocally(this) ||
                 advertisesPeers() || !StreamRanking.isCachedSource(this)) return false
             if (stableGroup()) return plainHeaders() && provesEdition(wanted, caption)
             if (!wrappedPerFile()) return true
@@ -1865,6 +1886,8 @@ internal class WatchedRelease private constructor(
             val direct = source.url == playable.url && playable.privateSession == null && playable.mountIdentity != null &&
                 evidence.directEpisode(mounted, playable.episodeTitle) && evidence.audioCompatible(shared, mounted, playable.episodeTitle)
             val stable = direct && shared
+            if (source.url?.startsWith("http://") == true && source.url.toHttpUrlOrNull()?.homeAddress() != true &&
+                (!stable || playable.headers.isNotEmpty() || playable.transportUrl != null)) return null
             val peer = shared && playable.mountIdentity != null && source.indexedEpisode(mounted, playable.episodeTitle) &&
                 (source.plainPeer() && playable.peerServer(source) != null || playable.heldTorrent(source, target)) &&
                 source.audioCompatible(true, mounted, playable.episodeTitle)
