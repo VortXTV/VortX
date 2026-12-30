@@ -478,12 +478,12 @@ enum AppleCWSourceResolver {
         return await lookup.fetch { provider, type in
             if type == "movie" {
                 return await EpisodeSourceCollection.fetchStreams(provider.source, episodeID: provider.videoID,
-                    timeout: 8, refind: true, mediaType: type).group
+                    timeout: AppleDirectSourceRefresh.answerLimit, refind: true, mediaType: type).group
             }
             // Include both declared resources. A conflicting embedded member must
             // never lose to the stream endpoint merely because it arrived later.
             let groups = await EpisodeSourceCollection.rawGroups(providers: [provider], episodeID: provider.videoID,
-                wantedAddon: provider.source.name, deadline: ProcessInfo.processInfo.systemUptime + 8,
+                wantedAddon: provider.source.name, deadline: ProcessInfo.processInfo.systemUptime + AppleDirectSourceRefresh.answerLimit,
                 attemptSequence: 2, fetchBudget: 8, wantedAddonReserve: 0)
             return groups.first
         }

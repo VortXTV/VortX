@@ -10073,7 +10073,10 @@ struct TVPlayerView: View {
     }
 
     /// The ordinary 30s start budget. Every caller uses this one except the post-demote mpv leg.
-    private func startLoadTimeout() { startLoadTimeout(seconds: 30) }
+    private func startLoadTimeout() {
+        startLoadTimeout(seconds: 30, savedLink: currentPlaybackIsResume && !isTrailer
+            && curSourceStream?.url == (curURL ?? url).absoluteString)
+    }
 
     /// User transport alone owns this clock; a ready item's initial pause notification does not.
     private var playbackDeadlineNow: Double {
@@ -10161,7 +10164,7 @@ struct TVPlayerView: View {
     /// `seconds` is the ordinary 30s start budget for every caller except the post-demote mpv leg, which passes
     /// the shorter `avPostDemoteStartTimeoutSeconds` (W2-A item 3b). Everything else about the timer - the
     /// generation/token ownership guards and the handleStartTimeout ladder it falls into - is identical.
-    private func startLoadTimeout(seconds: Double) {
+    private func startLoadTimeout(seconds: Double, savedLink: Bool = false) {
         loadTimeout?.cancel()
         startRecoveryDeadline()   // first call arms the overall cap; later calls (hops) leave it running
         startAVStartWatchdog()    // AVPlayer-only fast fallback to libmpv when it mounts but never plays
@@ -10170,8 +10173,16 @@ struct TVPlayerView: View {
         let capturedSourceGeneration = sourceSwitchGeneration
         let capturedResumeGeneration = resumeRetryGeneration
         let capturedLoadToken = coordinator.player?.activeLoadToken
+        let edge = bufferedTime
         loadTimeout = Task { @MainActor in
-            guard await waitForPlaybackTime(seconds) else { return }
+            let armed = playbackDeadlineNow
+            if savedLink {
+                guard await waitForPlaybackTime(AppleDirectSourceRefresh.savedLinkQuietLimit) else { return }
+                if !hasStartedPlaying, !loadFailed,
+                   capturedLoadToken == nil || capturedLoadToken == coordinator.player?.activeLoadToken,
+                   await replaceQuietSavedLink(since: edge) { return }
+            }
+            guard await waitForPlaybackTime(max(0, seconds - (playbackDeadlineNow - armed))) else { return }
             // A cancelled watchdog (superseded by a hop / reload / new load) must NOT fire: Task.sleep throws
             // CancellationError on cancel and `try?` swallows it, so without this guard the cancelled timer runs
             // handleStartTimeout immediately, and each hop arms+cancels the next, cascading through every source
@@ -11896,8 +11907,47 @@ struct TVPlayerView: View {
             && playbackMutationTarget.stillOwnsCurrentContext(core: core)
     }
 
+    /// The one lookup that can renew the mounted link. Nil for a source that has no such lookup.
+    private func mountedSourceRequest() -> (installation: String, request: AppleDirectSourceRefresh)? {
+        guard BadSourceAutoRetrySetting.isEnabled(), let profile = ProfileStore.shared.activeID?.uuidString,
+              let meta = curMeta, let failed = curURL, let stream = curSourceStream,
+              stream.url == failed.absoluteString,
+              let installation = mountedInstallation ?? WatchedRelease.mountedOrigin(
+                stream: stream, url: failed, resolvedHash: nil, groups: mountedSourceEvidence, profile: profile
+              )?.installation,
+              let request = AppleDirectSourceRefresh(
+                type: meta.type, libraryID: meta.libraryId, videoID: meta.videoId, season: meta.season,
+                episode: meta.episode, profile: profile, installation: installation, stream: stream, failedURL: failed,
+                remembered: currentPlaybackIsResume
+                    ? LastStreamStore.entry(for: meta.libraryId, profileID: ProfileStore.shared.activeID) : nil
+              ) else { return nil }
+        return (installation, request)
+    }
+
+    /// Ask for a fresh address while a silent saved link keeps loading. The saved link is left alone
+    /// until a replacement exists, so a slow but working link is never stopped for nothing.
+    private func replaceQuietSavedLink(since edge: Double) async -> Bool {
+        guard bufferedTime <= edge + 0.25, mayRefreshMountedSource, !isAVPlayerActive,
+              let load = coordinator.player?.activeLoadToken,
+              directSourceRefresh.isAvailable(episode: episodeSwitchGeneration, load: load),
+              let lookup = mountedSourceRequest() else { return false }
+        let owner = EpisodeSourceOwner(core: core, legacySources: [], legacyIsCurrent: { true })
+        let pin = sourcePin, stream = curSourceStream
+        let episode = episodeSwitchGeneration, source = sourceSwitchGeneration, retry = resumeRetryGeneration
+        DiagnosticsLog.log("player", "saved link has delivered nothing yet, asking its add-on for a fresh one")
+        let fresh = await lookup.request.resolve(owner: owner, pin: pin, excluding: exhaustedURLs)
+        guard let fresh, !Task.isCancelled, !hasStartedPlaying, !loadFailed, bufferedTime <= edge + 0.25,
+              owner.isCurrent, pin == sourcePin, stream == curSourceStream,
+              episode == episodeSwitchGeneration, source == sourceSwitchGeneration, retry == resumeRetryGeneration,
+              coordinator.player?.activeLoadToken == load else {
+            DiagnosticsLog.log("player", "keeping the saved link, fresh=\(fresh != nil)")
+            return false
+        }
+        return refreshMountedSource("saved link delivered nothing", prepared: fresh)
+    }
+
     /// Reopen the same release on the current player. No engine selection, source hop or Details reload.
-    private func refreshMountedSource(_ reason: String) -> Bool {
+    private func refreshMountedSource(_ reason: String, prepared: AppleDirectSourceRefresh.Replacement? = nil) -> Bool {
         guard mayRefreshMountedSource, let load = coordinator.player?.activeLoadToken,
               let meta = curMeta, let failed = curURL, let stream = curSourceStream,
               stream.url == failed.absoluteString else { return false }
@@ -11910,16 +11960,7 @@ struct TVPlayerView: View {
             presentTerminalLoadFailure()
             return true
         }
-        guard BadSourceAutoRetrySetting.isEnabled(), let profile = ProfileStore.shared.activeID?.uuidString,
-              let installation = mountedInstallation ?? WatchedRelease.mountedOrigin(
-                stream: stream, url: failed, resolvedHash: nil, groups: mountedSourceEvidence, profile: profile
-              )?.installation,
-              let request = AppleDirectSourceRefresh(
-                type: meta.type, libraryID: meta.libraryId, videoID: meta.videoId, season: meta.season,
-                episode: meta.episode, profile: profile, installation: installation, stream: stream, failedURL: failed,
-                remembered: currentPlaybackIsResume
-                    ? LastStreamStore.entry(for: meta.libraryId, profileID: ProfileStore.shared.activeID) : nil
-              ) else { return false }
+        guard let (installation, request) = mountedSourceRequest() else { return false }
         let episode = episodeSwitchGeneration, source = sourceSwitchGeneration
         switch directSourceRefresh.begin(episode: episode, load: load) {
         case .joined: return true
@@ -11956,8 +11997,11 @@ struct TVPlayerView: View {
                     && playbackMutationTarget.stillOwnsCurrentContext(core: core)
             }
             guard ownsFailedLoad() else { return }
-            let fresh = mayRefreshMountedSource
-                ? await request.resolve(owner: owner, pin: pin, excluding: exhaustedURLs) : nil
+            let fresh: AppleDirectSourceRefresh.Replacement?
+            if let prepared { fresh = prepared }
+            else if mayRefreshMountedSource {
+                fresh = await request.resolve(owner: owner, pin: pin, excluding: exhaustedURLs)
+            } else { fresh = nil }
             guard ownsFailedLoad() else { return }
             autoRetryTask = nil
             guard mayRefreshMountedSource, owner.isCurrent, pin == sourcePin,

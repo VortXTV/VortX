@@ -2,6 +2,13 @@ import Foundation
 
 /// One request per mounted source, independent of engine handoffs and replacement load tokens.
 struct AppleDirectSourceRefresh: Sendable {
+    /// How long the one watched add-on may take. On a real Apple TV 6 of its 17 replies needed more than
+    /// 8 seconds and most of those arrived within 11, so a shorter limit dropped links that were on their way.
+    static let answerLimit: TimeInterval = 15
+    /// A saved link that has delivered nothing after this long may be dead without saying so. Its add-on is
+    /// then asked for a fresh one while the saved link keeps loading. Whichever is ready first is used.
+    static let savedLinkQuietLimit: TimeInterval = 10
+
     struct Budget {
         enum Action { case start, joined, spent }
         private var episodeGeneration: Int?
@@ -146,7 +153,7 @@ extension AppleDirectSourceRefresh {
         let query = Task.detached(priority: .userInitiated) {
             guard !Task.isCancelled,
                   let group = await EpisodeSourceCollection.fetchStreams(
-                    source, episodeID: videoID, timeout: 8, refind: true, mediaType: mediaType
+                    source, episodeID: videoID, timeout: Self.answerLimit, refind: true, mediaType: mediaType
                   ).group else { return nil as CoreStreamSourceGroup? }
             return candidates(in: group, excluding: exhausted)
         }

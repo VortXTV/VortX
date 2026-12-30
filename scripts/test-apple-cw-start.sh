@@ -54,6 +54,15 @@ assert "needs watched release evidence" not in resolver and "watchedInstallation
 for player in ["app/SourcesTV/TVPlayerView.swift", "app/Sources/PlayerScreen.swift"]:
     refused = Path(player).read_text().split("private func refreshMountedSource(", 1)[1].split("presentTerminalLoadFailure()", 1)[0]
     assert "denied(reason), !savedLink" in refused and "currentPlaybackIsResume" in refused
+    whole = Path(player).read_text()
+    # A silent saved link keeps loading while its add-on is asked. Only a found replacement stops it.
+    quiet = whole.split("private func replaceQuietSavedLink(", 1)[1].split("/// Reopen the same release", 1)[0]
+    assert quiet.index("await lookup.request.resolve(") < quiet.index("guard let fresh") < quiet.index("return refreshMountedSource(")
+    assert "loadTimeout?.cancel()" not in quiet and "resumeRetryGeneration &+= 1" not in quiet and "presentTerminal" not in quiet
+    timer = whole.split("AppleDirectSourceRefresh.savedLinkQuietLimit", 1)[1].split("handleStartTimeout()", 1)[0]
+    assert "await replaceQuietSavedLink(since: edge) { return }" in timer and "capturedLoadToken == nil ||" in timer
+    assert "seconds - (playbackDeadlineNow - armed)" in timer, "the ordinary limit still counts from the start"
+    assert "startLoadTimeout(seconds: 30, savedLink: currentPlaybackIsResume" in whole
 for host in [tv, other]:
     assert "1_500 : 300)" in host
 for host, count in [(tv, 1), (other, 2)]:
