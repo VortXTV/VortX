@@ -670,6 +670,58 @@ extension EpisodeAudioSelectionTests {
                   active.confirmsIssuedResolution(next, url: next.playableURL!, meta: meta),
                   "a mounted file proxy can issue the exact successor once, never from preparation")
         }
+        let keyA = "Avb9Xh9zR2caHlzL0TrgVb", keyB = "Zn0yuH16izMCGF3GMgYeSQ"
+        let mountedFile = row(1, path: routed + "e." + keyA + "." + keyB)
+        let nextFile = row(2, path: routed + "e." + keyB + "." + keyA)
+        check(onePlay(nextFile, watching: mountedFile),
+              "a sealed path handle leaves the verified last filename intact for one live playback")
+        for prefix in ["", "e.", "u."] {
+            let prior = row(1, path: routed + prefix + keyA + "." + keyB)
+            let next = row(2, path: routed + prefix + keyB + "-E7a-" + keyA + "." + keyA)
+            let conflict = row(2, path: routed + prefix + keyB + "-E7-" + keyA + "." + keyA)
+            check(onePlay(next, watching: prior), "changing a sealed delivery key cannot change the numbered episode")
+            check(picked(live(conflict, watching: prior)).isEmpty && !opens(conflict, live(conflict, watching: prior)),
+                  "a separate episode label inside a sealed key remains a contradiction")
+        }
+        let directory = row(2, path: "media/3f2a91bc-e123-4c1d-9a7e-0b1c2d3e4f52")
+        let identified = live(directory, watching: previous)
+        check(picked(identified) == [directory] && opens(directory, identified),
+              "a UUID folder stays opaque even when one field spells an episode label")
+        let numericAuth = row(2, path: routed + "e.4-aaaaaaaaaaaaaaaaaaaab." + keyB)
+        check(onePlay(numericAuth, watching: mountedFile), "the envelope prefix is not an episode marker")
+        for key in ["e..data", "e.auth.", "other.auth.data", "e.a.b.c", "e.bad%2Ftoken.member", "e.S01E03." + keyA,
+                    "proxy", "resolve", "e." + keyA + "-S01E03-" + keyB + "." + keyB, String(repeating: "z", count: 4097)] {
+            let item = row(2, path: routed + key)
+            let ticket = live(item, watching: mountedFile)
+            check(picked(ticket).isEmpty && !opens(item, ticket), "a malformed handle or conflicting coordinate is not a proxy file")
+        }
+        let play = "api/v1/debrid/playback/"
+        let stream = "api/v1/engine/stream"
+        for label in ["", ".English"] {
+            let source = row(1, label: label, path: play + keyA + "/-/" + keyA + "/" + keyB)
+            let member = row(2, label: label, path: play + keyB + "/-/" + keyB + "/" + keyA)
+            check(onePlay(member, watching: source), "opening a provider request is never a preparation step")
+            let engine = row(2, label: label, path: stream, leaf: keyB)
+            check(onePlay(engine, watching: row(1, label: label, path: stream, leaf: keyA)),
+                  "a matching redirected media handle is live only")
+            let leaf = row(2, label: label, path: stream, leaf: keyB + ".mkv")
+            check(onePlay(leaf, watching: row(1, label: label, path: stream, leaf: keyA + ".mkv")),
+                  "a media extension never converts a playback action to a preparable link")
+        }
+        for value in [keyA + "-E7a-" + keyB, keyB + "_2x" + keyA, keyB + "-04" + keyA] {
+            let link = row(2, path: stream, leaf: value + ".mkv")
+            check(StreamRanking.perFileURLLabel(link) == nil, "random locator characters are not an episode name")
+        }
+        for value in [keyA + "-S01E03-" + keyB, keyA + "-E7-" + keyB, keyA + "-French-" + keyB,
+                      "Example.Season.1.Episode.03.2160p.WEB-DL.mkv", "Example.2x03.mkv"] {
+            let item = row(2, path: stream, leaf: value)
+            check(StreamRanking.perFileURLLabel(item) != nil && !opens(item, live(item, watching: previous)),
+                  "an explicit episode or readable filename inside a delivery path retains its meaning")
+        }
+        let explicitAudio = row(2, path: stream, leaf: keyB + ".French")
+        let wrongAudio = live(explicitAudio, watching: row(1, path: stream, leaf: keyA))
+        check(picked(wrongAudio).isEmpty && !opens(explicitAudio, wrongAudio),
+              "a language suffix after a handle still names the audio")
         let priorProxy = row(1, path: routed + "old")
         for bad in [row(2, path: routed + "old"), row(2, path: "changed/proxy/new"), row(2, path: routed + "new/other"),
                     row(2, path: routed + "new", leaf: "another.mkv"), row(3, path: routed + "new"),

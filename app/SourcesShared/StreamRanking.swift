@@ -463,12 +463,31 @@ enum StreamRanking {
         return claims.first.map(PerFileService.identified) ?? .unlabelled
     }
 
+    // The engine stream endpoint names an opaque handle, not a release.
+    // A plainly numbered file or an explicit quality claim still has weight.
+    private static func isStreamHandle(_ url: URL) -> Bool {
+        guard url.pathComponents.suffix(3).dropLast().elementsEqual(["engine", "stream"]),
+              ["", "mkv", "mp4", "m4v", "webm", "mov", "avi", "ts", "m2ts", "m3u8", "mpd"]
+                .contains(url.pathExtension.lowercased()) else { return false }
+        let token = url.deletingPathExtension().lastPathComponent
+        guard (20...4096).contains(token.utf8.count),
+              token.utf8.contains(where: { (65...90).contains($0) }),
+              token.utf8.contains(where: { (97...122).contains($0) }),
+              token.utf8.contains(where: { (48...57).contains($0) }) else { return false }
+        let key = token.lowercased()
+        return matches(key, #"^[a-z0-9_-]+$"#) && !matches(key, #"s[0-9]{1,4}[_-]*e[0-9]{1,4}"#) &&
+            !boundedMatch(key, #"season|episode|(?:s|ep?)?[0-9]{1,4}|[0-9]{1,3}x[0-9]{1,4}|sample|trailer|audio"#) &&
+            !namesFrenchDub(key) && !langTokens.keys.contains(where: { claimsAudioLanguage(key, $0) }) &&
+            minimumEpisodeHeight(key) == nil && sourceGrade(key) == nil
+    }
+
     static func perFileURLLabel(_ stream: CoreStream) -> String? {
         stream.playableURL.flatMap { perFileURLLabel($0) }
     }
 
     static func perFileURLLabel(_ url: URL) -> String? {
         // A simple opaque transport key such as play.mkv supplies no title.
+        if isStreamHandle(url) { return nil }
         let key = url.deletingPathExtension().lastPathComponent.lowercased()
         if matches(key, #"^[a-z0-9]+$"#) || UUID(uuidString: key) != nil { return nil }
         if key.contains("-"), key.contains("_"), matches(key, #"^[a-z0-9]+(?:[-_][a-z0-9]+)+$"#),
@@ -1505,8 +1524,8 @@ enum StreamRanking {
             if !confirmingSelection && code != "en" { return false }
             if SourcePreferences.reading.preferredAudioOnly && !(confirmingSelection && watchedMember) { return false }
         }
-        for case let field? in [stream.name, stream.description, stream.behaviorHints?.filename,
-                               stream.playableURL?.lastPathComponent] {
+        let leaf = stream.playableURL.flatMap { isStreamHandle($0) ? nil : $0.lastPathComponent }
+        for case let field? in [stream.name, stream.description, stream.behaviorHints?.filename, leaf] {
             for line in field.lowercased().split(whereSeparator: \.isNewline) {
                 if let tracks = declaredAudioTracks(in: line) {
                     guard tracks.contains(code) else { return false }

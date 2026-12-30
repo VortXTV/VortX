@@ -115,12 +115,22 @@ struct WatchedRelease: Sendable {
         return next.season - 1 == start.season && next.episode == 1
     }
 
+    // A provider may put the filename after a playback request. A GET on
+    // that route can start work even when the path ends in a media extension.
+    private static func requiresLiveRequest(_ url: URL) -> Bool {
+        let path = url.pathComponents
+        return zip(path, path.dropFirst()).contains { first, second in
+            (first.lowercased() == "debrid" && second.lowercased() == "playback") ||
+                (first.lowercased() == "engine" && second.lowercased() == "stream")
+        }
+    }
+
     /// Only a media path can automatically replace playback. Expiring or redirect-shaped rows with
     /// unknown lifetime remain available for an explicit choice in the full source list.
     static func admitsDirectURL(_ url: URL, now: Date = Date(), signedQueryOnly: Bool = false) -> Bool {
         guard ["http", "https"].contains(url.scheme?.lowercased() ?? ""), url.host?.isEmpty == false,
               url.user == nil, url.password == nil, url.fragment == nil,
-              !url.pathComponents.contains(where: { $0.lowercased() == "proxy" }),
+              !requiresLiveRequest(url), !url.pathComponents.contains(where: { $0.lowercased() == "proxy" }),
               ["mkv", "mp4", "m4v", "webm", "mov", "avi", "ts", "m2ts", "m3u8", "mpd"].contains(url.pathExtension.lowercased()),
               let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return false }
         var hasSignature = false
@@ -260,7 +270,24 @@ struct WatchedRelease: Sendable {
 
     private static func permitsCoordinates(_ row: CoreStream, season: Int, episode: Int, location: URL? = nil) -> Bool {
         guard let pattern = extraCoordinates else { return false }
-        let path = (location ?? row.playableURL)?.pathComponents.suffix(2).filter { UUID(uuidString: $0) == nil }.joined(separator: "/")
+        let path = (location ?? row.playableURL).flatMap { url in
+            URLComponents(url: url, resolvingAgainstBaseURL: false)?.percentEncodedPath
+        }.map { raw in
+            let parts = raw.split(separator: "/")
+            return parts.indices.suffix(2).map { index in
+                var part = parts[index]
+                if UUID(uuidString: part.removingPercentEncoding ?? String(part)) != nil { return "" }
+                // The proxy's "e." prefix precedes a key that can begin with
+                // digits. It is never a short episode label in this envelope.
+                if index > 0, index == parts.count - 2, parts[index - 1] == "proxy", part.hasPrefix("e.") {
+                    let fields = part.split(separator: ".", omittingEmptySubsequences: false)
+                    if fields.count == 3, fields[1].utf8.count >= 20, fields[2].utf8.count >= 20 {
+                        part = part.dropFirst(2)
+                    }
+                }
+                return AppleCWCard.withoutCodes(String(part))
+            }.joined(separator: "/")
+        }
         let description = describesPack(row, season: season, episode: episode) ? nil : row.description
         let fields = [row.name, description, row.behaviorHints?.filename, path]
         for case let text? in fields {
@@ -1231,10 +1258,15 @@ extension WatchedRelease {
             let parts = path.split(separator: "/", omittingEmptySubsequences: false)
             let prefix = parts.dropLast(2)
             guard prefix.last == "proxy", let key = parts.dropLast().last, (1...4096).contains(key.utf8.count),
-                  key.utf8.allSatisfy({ (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) ||
-                      $0 == 45 || $0 == 95 }),
+                  !["proxy", "redirect", "resolve", "unrestrict"].contains(key.lowercased()),
                   prefix.dropFirst().dropLast().allSatisfy({ !$0.isEmpty && !$0.contains("%") &&
                       ![".", "..", "proxy", "redirect", "resolve", "unrestrict"].contains($0.lowercased()) }) else { return nil }
+            let fields = key.split(separator: ".", omittingEmptySubsequences: false)
+            guard fields.count <= 2 || (fields.count == 3 && ["e", "u"].contains(fields[0])),
+                  fields.allSatisfy({ !$0.isEmpty && $0.utf8.allSatisfy { byte in
+                      (65...90).contains(byte) || (97...122).contains(byte) || (48...57).contains(byte) ||
+                          byte == 45 || byte == 95
+                  } }) else { return nil }
             return (prefix.joined(separator: "/"), key)
         }
         guard let old = route(previous), let new = route(url) else { return false }
@@ -1369,6 +1401,11 @@ extension WatchedRelease {
             return changedAudio ? .languageVariant : .formatSibling
         }
         if fileProxy { return publicHost ? .live : nil }
+        if Self.requiresLiveRequest(url) {
+            guard proxy == nil, publicHost, sameOrigin, url.scheme == "https", Self.requiresLiveRequest(previous)
+            else { return nil }
+            return .live
+        }
         if let proxy {
             let file = proxy.file
             guard publicHost, let mounted = Self.proxyMedia(previous), mounted.configuration == proxy.configuration,
