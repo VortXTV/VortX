@@ -5,6 +5,39 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class Media3EmbeddedReferenceCaptureTest {
+    @Test fun theFileEndRequiresTheSameFullResponseAndExactInputLengthWithoutAnyTextTracks() {
+        val load = Any()
+        val live = AtomicBoolean(true)
+        val reader = Any()
+        val source = Any()
+        fun read(size: Long = 5_000_000_000L, initial: Long = 0, seek: Boolean = false,
+                 start: Long = 0, ended: Boolean = true): Media3EmbeddedReferenceCapture {
+            val receipt = Media3EmbeddedReferenceCapture(load, live)
+            receipt.dataSourceCreationStarted()
+            receipt.dataSourceCreated(source)
+            receipt.responseOpened(source, initial, Media3EmbeddedReferenceCapture.UNBOUNDED_LENGTH)
+            receipt.responseOpenSucceeded(source)
+            receipt.initialize(reader)
+            receipt.beginRead(reader, start)
+            receipt.endRead(reader, 100L, Media3EmbeddedReferenceCapture.ReadResult.CONTINUE)
+            if (seek) receipt.seek(reader, 100L, 1_000_000L)
+            receipt.beginRead(reader, 100L)
+            receipt.endRead(reader, 5_000_000_000L, if (ended) Media3EmbeddedReferenceCapture.ReadResult.END_OF_INPUT
+                else Media3EmbeddedReferenceCapture.ReadResult.CONTINUE, size)
+            receipt.responseClosed(source)
+            return receipt
+        }
+        for (size in listOf(-1L, 0L, 4_999_999_999L, 5_000_000_001L)) assertFalse(read(size).readToEnd(load))
+        for (incomplete in listOf(read(initial = 100), read(start = 100), read(seek = true), read(ended = false),
+            read().also { it.retire() }, read().also { it.fail() }, read().also { it.dataSourceCreationStarted() }))
+            assertFalse(incomplete.readToEnd(load))
+        val file = read()
+        assertTrue(file.readToEnd(load))
+        assertFalse(file.readToEnd(Any()))
+        live.set(false)
+        assertFalse(file.readToEnd(load))
+    }
+
     private class Fixture {
         val load = Any()
         val extractor = Any()

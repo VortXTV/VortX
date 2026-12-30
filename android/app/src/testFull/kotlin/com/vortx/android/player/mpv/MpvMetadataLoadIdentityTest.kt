@@ -5,6 +5,57 @@ import org.junit.Test
 
 /** Calls the actual production correlation primitive. Authored, UNRUN; no native playback claim. */
 class MpvMetadataLoadIdentityTest {
+    @Test fun onlyExactNativeFileBytesOnThisEntryCanSurviveACleanEnd() {
+        fun loaded() = MpvMetadataLoadIdentity().apply {
+            begin(1); commandReturned(1, 41L); started(41L); this.loaded()
+        }
+        fun probe(gate: MpvMetadataLoadIdentity, offset: String? = "5000000000", size: String? = "5000000000",
+                  format: String = "matroska,webm", playing: () -> Long? = { 41L }) {
+            gate.observeFileEnd(1L, playing) { key ->
+                when (key) {
+                    "file-size" -> size
+                    "stream-pos" -> offset
+                    "file-format" -> format
+                    else -> throw AssertionError(key)
+                }
+            }
+        }
+        for (value in listOf(null, "0", "-1", "4999999999", "5000000001", "5000000000.0", "unknown")) {
+            val gate = loaded()
+            probe(gate, value)
+            probe(gate, size = value)
+            assertFalse(gate.readToEnd(1))
+        }
+        for (type in listOf("hls", "dash", "unknown", "")) {
+            val gate = loaded(); probe(gate, format = type)
+            assertFalse(gate.readToEnd(1))
+        }
+        val interrupted = loaded()
+        probe(interrupted)
+        interrupted.seek()
+        probe(interrupted)
+        interrupted.ended(eof = true)
+        assertFalse(interrupted.readToEnd(1))
+        val replaced = loaded()
+        var entry = 41L
+        probe(replaced) { entry++ }
+        assertFalse(replaced.readToEnd(1))
+        val ended = loaded()
+        probe(ended)
+        assertTrue(ended.readToEnd(1))
+        assertFalse(ended.readToEnd(2))
+        ended.ended(eof = true)
+        assertTrue(ended.readToEnd(1))
+        ended.begin(2)
+        assertFalse(ended.readToEnd(1))
+        assertFalse(ended.readToEnd(2))
+        for (stop in listOf<(MpvMetadataLoadIdentity) -> Unit>({ it.ended() }, { it.started(42) },
+            { it.retire() }, { it.seek() }, { it.queueOverflow() }, { it.redirected(41, 42, 1) })) {
+            val gate = loaded(); probe(gate); stop(gate)
+            assertFalse(gate.readToEnd(1))
+        }
+    }
+
     @Test fun startAndLoadedBeforeReturnStillAdmitExactLongID() {
         val gate = MpvMetadataLoadIdentity()
         val id = Int.MAX_VALUE.toLong() + 100L

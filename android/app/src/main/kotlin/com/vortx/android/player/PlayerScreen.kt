@@ -3436,8 +3436,9 @@ fun PlayerScreen(
     @Composable
     @androidx.compose.runtime.NonRestartableComposable
     fun BindProgressEffects() {
-        var lastPlaying by remember(playbackSessionKey, engine) { mutableStateOf<PlayerState?>(null) }
-        SideEffect { lastPlaying = playerState.lastPlayingFrame(lastPlaying, effectiveError) }
+        val closing = remember(playbackSessionKey, engine) { EpisodeClosingFrames() }
+        val autoplay = episodeEnd != null && episodeEndOptions(captionSettings.viewer).first.autoplay
+        SideEffect { closing.observe(playerState, effectiveError, SystemClock.elapsedRealtime()) }
         BindEpisodeEnd(episodeEnd, playerState, engine, skipTimeline, waitingForMarkers, isTvPlayer,
             remaining = visiblePrompt?.remainingSeconds,
             keep = { visibleSkip?.let { cancelAutomaticSkip(it, skipOwner()) } },
@@ -3494,12 +3495,15 @@ fun PlayerScreen(
             ) return@LaunchedEffect
             if (currentPlayable.serverAccessEnded() || !progressTimeline.admitsEnd(s)) return@LaunchedEffect
             val lateCredits = queueCount == 0 && episodeEnd?.watchingCredits == false &&
-                skipTimeline.canHandoffLateCredits(s, lastPlaying, currentPlayable, waitingForMarkers) && recoveryNext() != null
+                (skipTimeline.canHandoffLateCredits(s, closing.last, currentPlayable, waitingForMarkers) ||
+                    !episodeEnd.holdsCredits && closing.canHandoff(s, currentPlayable, skipTimeline, waitingForMarkers,
+                        autoplay, SystemClock.elapsedRealtime()) { engine.completedEpisodeInput(currentPlayable, s) }) &&
+                recoveryNext() != null
             if (isJunkDuration(s.durationMs, currentPlayable) || isJunkEof(s.positionMs, s.durationMs, currentPlayable) ||
                 skipTimeline.endsBeforeStory(s.positionMs, s.durationMs, pending = waitingForMarkers)) {
                 if (!lateCredits && (isJunkDuration(s.durationMs, currentPlayable) ||
                     !progressTimeline.completedCreditsSkip(s, skipTimeline, waitingForMarkers))) {
-                    // A forced rejected file offers only manual recovery or a return to details.
+                    // Without proof, a forced rejected file offers manual recovery or a return to details.
                     engine.disarmNextEpisodePrefetch("junk")
                     if (episodeStopAction(recoveryNext() != null, true, currentPlayable.userForcedSource) ==
                         EpisodeStopAction.RETIRE) retirePlayer() else runtimeMismatch = true

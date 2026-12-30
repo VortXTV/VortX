@@ -61,6 +61,7 @@ internal class Media3EmbeddedReferenceCapture(
     private var expectedPosition = 0L
     private var readStartPosition = 0L
     private var reachedEnd = false
+    private var wholeFile = false
     private var sourceCreationRequested = false
     private var originalDataSource: Any? = null
     private var responseOpenRequested = false
@@ -152,7 +153,8 @@ internal class Media3EmbeddedReferenceCapture(
     }
 
     /** Must be called only after that same real read returns; exceptions call fail instead. */
-    fun endRead(actualExtractor: Any, absolutePosition: Long, result: ReadResult) = synchronized(lock) {
+    fun endRead(actualExtractor: Any, absolutePosition: Long, result: ReadResult,
+                inputLength: Long = UNBOUNDED_LENGTH) = synchronized(lock) {
         if (!admitted() || !hasResponse() || responseClosed || extractor !== actualExtractor || !insideRead || absolutePosition < readStartPosition) {
             rejectAll()
             return@synchronized
@@ -162,7 +164,10 @@ internal class Media3EmbeddedReferenceCapture(
         when (result) {
             ReadResult.CONTINUE -> Unit
             ReadResult.SEEK_REQUIRED -> rejectAll()
-            ReadResult.END_OF_INPUT -> reachedEnd = true
+            ReadResult.END_OF_INPUT -> {
+                reachedEnd = true
+                wholeFile = inputLength > 0L && absolutePosition == inputLength
+            }
         }
     }
 
@@ -204,6 +209,9 @@ internal class Media3EmbeddedReferenceCapture(
         selected.issuedSnapshot ?: Snapshot(loadIdentity, format, selected.occurrences.sortedBy { it.startUs }, originalResponse)
             .also { selected.issuedSnapshot = it }
     }
+
+    // Independent of subtitle tracks. A normal extractor EOF alone can follow a short read.
+    fun readToEnd(load: Any): Boolean = synchronized(lock) { load === loadIdentity && wholeFile && isComplete }
 
     /** Scalar readiness only. It does not assert that a requested track has enough valid occurrences. */
     val isComplete: Boolean get() = synchronized(lock) { admitted() && hasResponse() && reachedEnd && !insideRead && readStarted }

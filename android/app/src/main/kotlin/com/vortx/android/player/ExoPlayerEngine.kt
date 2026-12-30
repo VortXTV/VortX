@@ -1186,6 +1186,17 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
         )
     }
 
+    override fun completedEpisodeInput(playable: Playable, end: PlayerState): Boolean {
+        val mounted = lastPlayable ?: return false
+        val load = embeddedReferenceLoad ?: return false
+        return !subtitleReleased && Looper.myLooper() === player.applicationLooper && canControlPlayback() &&
+            playable.mountIdentity != null && mounted.mountIdentity === playable.mountIdentity && mounted.url == playable.url &&
+            end.stillEnded(_state.value) && player.playbackState == Player.STATE_ENDED &&
+            player.currentMediaItem?.localConfiguration?.tag === load && !player.isPlayingAd &&
+            !player.isCurrentMediaItemLive && !player.isCurrentMediaItemDynamic && player.currentTimeline.periodCount == 1 &&
+            embeddedReference?.readToEnd(load) == true
+    }
+
     override fun opensFinalTransport(playable: Playable): Boolean =
         media3TransportTarget(playable, MpvEngineFactory.transportUserAgent) != null
 

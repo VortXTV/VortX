@@ -119,7 +119,10 @@ internal class Media3ReferenceExtractor(
             }
             else -> { capture.fail(); Media3EmbeddedReferenceCapture.ReadResult.CONTINUE }
         }
-        capture.endRead(extractorIdentity, input.position, capturedResult)
+        val length = if (result == Extractor.RESULT_END_OF_INPUT) {
+            runCatching { input.length }.getOrDefault(C.LENGTH_UNSET.toLong())
+        } else C.LENGTH_UNSET.toLong()
+        capture.endRead(extractorIdentity, input.position, capturedResult, length)
         return result
     }
 

@@ -12,15 +12,20 @@ internal class MpvMetadataLoadIdentity {
     private var loaded: Long? = null
     private var uncertain = false
     private var clockUncertain = false
+    private var readThrough = false
+    private var discontinuity = false
 
     fun begin(generation: Long) {
         this.generation = generation
+        readThrough = false
+        discontinuity = false
         expected = null; expectClock(null); started = null; loaded = null; uncertain = false
         clockUncertain = false
     }
 
     fun commandReturned(generation: Long, entryID: Long?, clockFallback: Long? = null) {
         if (this.generation != generation) return
+        readThrough = false
         expected = entryID?.takeIf { it >= 0L }
         expectClock(expected ?: clockFallback?.takeIf { it >= 0L })
     }
@@ -47,6 +52,7 @@ internal class MpvMetadataLoadIdentity {
     }
 
     fun started(entryID: Long) {
+        readThrough = false
         started = entryID.takeIf { generation != null && it >= 0L }
         loaded = null
         if (started != null && started == pendingClockStart) {
@@ -74,7 +80,27 @@ internal class MpvMetadataLoadIdentity {
         clockUncertain = needsNativeCheck
     }
 
-    fun ended() {
+    // Read only scalar properties on the clock's own entry. A demuxer cursor
+    // cannot establish an HTTP range, playlist completion or an unknown size.
+    fun observeFileEnd(generation: Long, playing: () -> Long?, property: (String) -> String?) {
+        if (readThrough || discontinuity) return
+        val read = capture(generation, playing()) ?: return
+        val size = property("file-size")?.toLongOrNull() ?: return
+        if (size <= 0L || property("stream-pos")?.toLongOrNull() != size) return
+        val format = property("file-format")?.substringBefore(',') ?: return
+        if (format !in listOf("matroska", "webm", "mov", "mp4", "avi")) return
+        readThrough = accepts(read, generation, playing())
+    }
+
+    fun readToEnd(generation: Long) = this.generation == generation && !uncertain && readThrough
+
+    fun seek() {
+        if (loaded != null) discontinuity = true
+        readThrough = false
+    }
+
+    fun ended(eof: Boolean = false) {
+        readThrough = eof && readThrough && !uncertain && expected != null && started == expected && loaded == expected
         if (clockUncertain || (started != null && started == clockEntryID)) {
             clockEntryID = null
             expected = null
@@ -85,6 +111,7 @@ internal class MpvMetadataLoadIdentity {
     }
 
     fun queueOverflow() {
+        readThrough = false
         uncertain = true
         clockUncertain = true
         started = null
