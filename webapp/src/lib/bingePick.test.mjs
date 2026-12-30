@@ -62,6 +62,57 @@ function recheck(first, rows, { previous = [first], from = chapter(1), next = ch
 }
 
 const packHash = "b".repeat(40);
+
+for (const heading of ["S01 E02","S1 E2","S01.E02","S01 EP02","S01 • E02","S01 | E02","[S01 E02]",
+  "📁 Harbour (2022) S01 • E02","🎬 Harbour (2022) 🍂 S01 🎞️ E02","S01-S02 • E02","S01 of 3 • E02",
+  "Harbour (Apple TV+) S01","Harbour TV Series S01","Harbour MULTi S01","Harbour.iNTERNAL.S01",
+  "{TGx} Harbour S01","Title: Half Loop","1.44 GB of 14 GB, Season 1","Episode 2 · Season 1",
+  "💾 1.44 GB • S01 E02","⏱ 52m · S01 E02","🗣️ English · S01 E02","⚡ TorBox · Harbour S01 E02",
+  "Harbour - Half Loop - S01 E02","Half Loop - S01E02","💾 1.4 GB (S01 pack)","📦 14.2 GB Season 1 Pack",
+  "S01 pack","Cached S01 pack","Season pack S01 · file 2 of 9","Harbour Season Pack","Pack","Complete Pack",
+  "📂 Harbour S01 1080p WEB-DL ┈➤ #","📁 Harbour.S01.1080p.WEB-DL-Crew/#","Harbour S01 1080p > #",
+  "Harbour S01 1080p | #","Harbour S01 1080p - #","Harbour S01 1080p → #","Harbour S01 1080p » #",
+  "Filename: #","Torrent: #","Release: #"]) {
+  test("verified episode survives provider formatting (" + heading + ")", () => {
+    const next = {...chapter(2),title:"Half Loop"};
+    const file = chapterFile(2), other = chapterFile(2,chapterName(2).replace("Crew","Other"));
+    file.description = heading.replace("#",chapterName(2));
+    assert.equal(recheck(chapterFile(1),[other,file],{next,title:"Harbour"})?.[0],file);
+    file.description += "\n" + chapterName(2);
+    assert.equal(recheck(chapterFile(1),[file],{next,title:"Harbour"})?.[0],file);
+  });
+}
+test("verified episode preserves independent heading and member conflicts", () => {
+  for (const heading of ["S01 E03","S02 • E02","S01 E02-E03","S1 E22","S02 pack","Trailer > #",
+    "Harbour S02 > #","Bonus","Other.Show.S01E02.1080p","Other.Show.S01E02.1080p.mkv / #", "Harbour S01E03 > #",
+    "Harbour (1980) S01E02","Harbour UK S01 E02"]) {
+    const item = {...chapterFile(2),description:heading.replaceAll("#",chapterName(2))};
+    assert.deepEqual(recheck(chapterFile(1),[item],{title:"Harbour (2022)"}),[],heading);
+  }
+});
+for (const line of ["Kitchen Show S01","Title: The 100","9-1-1 S01 COMPLETE","Best Match · Season 1","OVA","OVA 2","Movie",
+  "Special","ONA","OAD","NCOP","Creditless"]) {
+  test("an incidental heading stays behind the clean version of a verified episode (" + line + ")", () => {
+    const anime = n => "[SubsPlease] Harbour - 0" + n + " (1080p) [ABCD123" + n + "].mkv";
+    const name = /S01|Season|Title/.test(line) ? chapterName : anime;
+    const first = chapterFile(1,name(1)), clean = chapterFile(2,name(2));
+    const tagged = {...clean,url:clean.url.replace("invalid/","invalid/b/"),description:line + "\n" + name(2)};
+    assert.deepEqual(recheck(first,[tagged,clean]),[clean,tagged]);
+    assert.deepEqual(recheck(first,[tagged]),[tagged]);
+  });
+}
+test("the local catalogue title can supply a year but cannot change the country's edition", () => {
+  const file = n => chapterFile(n,chapterName(n).replace("Harbour","La.Casa.de.Papel"));
+  const title = "Money Heist", first = file(1);
+  const next = heading => ({...file(2),description:heading + " S01E02"});
+  for (const heading of ["Money Heist","Money Heist (2017)","Money Heist 2017"]) {
+    assert.equal(recheck(first,[next(heading)],{title})?.length,1);
+  }
+  for (const heading of ["Money Heist US","Money Heist UK"]) assert.deepEqual(recheck(first,[next(heading)],{title}),[]);
+  first.description = "Money Heist (2017) S01E01";
+  assert.deepEqual(recheck(first,[next("Money Heist (2021)")],{title}),[]);
+});
+
 for (const decoration of ["Server - 2","Runtime - 58 min","Audio - 6 ch","Grabs - 120","Age - 12 days",
   "Season - 1 Episode - #","Added 2026-12-30","alt.binaries.teevee - 2026-12-30","S01E0# • 1080p",
   "S01E0# • WEB-DL • 7.1 GB","S01E0# • Verlorene Seelen"]) {
@@ -336,8 +387,9 @@ for (const [wrong,correct] of [["The Office UK S01 COMPLETE","The Office US S01 
       return row;
     };
     const right = file(correct,"right"), other = file(wrong,"wrong");
-    assert.deepEqual(recheck(first,[other,right],{title}),[right]);
-    assert.deepEqual(recheck(first,[other],{title}),[]);
+    const fallback = wrong === "Other Show S01" ? [other] : [];
+    assert.deepEqual(recheck(first,[other,right],{title}),[right,...fallback]);
+    assert.deepEqual(recheck(first,[other],{title}),fallback);
   });
 }
 for (const mark of ["S01.E02.03","S01_E02_03","S01.E02~E04","S01.E02,E03","S01 E02 (E03)","S01 E02 03","S01E02.03"]) {

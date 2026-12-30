@@ -3965,13 +3965,13 @@ for (const label of ["Hungarian","Ukrainian","Danish","Greek","Romanian","Thai",
 }
 
 for (const [field,claim,allowed = false] of [
-  ["name","The Office UK S01 COMPLETE 2160p"], ["name","Other Show S01 2160p"],
+  ["name","The Office UK S01 COMPLETE 2160p"], ["name","Other Show S01 2160p",true],
   ["description","The Office UK 2160p"], ["title","The Office UK (2001) 2160p WEB-DL"],
-  ["description","Title: Other Show"], ["title","The Office (UK) WEB-DL HEVC"],
+  ["description","Title: Other Show",true], ["title","The Office (UK) WEB-DL HEVC"],
   ["watched title","Other Show S01"], ["watched title","The Office UK S01 COMPLETE"],
-  ["description","The 100 S01 COMPLETE 2160p"], ["description","Title: The 100"], ["name","Other Show 2 S01 COMPLETE"],
-  ["description","9-1-1 S01 COMPLETE"], ["title","Title: 9-1-1"], ["description","The Office UK (2001) Season One"],
-  ["description","3 Body Problem S01 COMPLETE"], ["description","The Office US (2005) Season One",true],
+  ["description","The 100 S01 COMPLETE 2160p",true], ["description","Title: The 100",true], ["name","Other Show 2 S01 COMPLETE",true],
+  ["description","9-1-1 S01 COMPLETE",true], ["title","Title: 9-1-1",true], ["description","The Office UK (2001) Season One"],
+  ["description","3 Body Problem S01 COMPLETE",true], ["description","The Office US (2005) Season One",true],
   ["name","The Office US S01 COMPLETE 2160p",true], ["description","The Office US 2160p",true],
   ["title","The Office (US) 2160p WEB-DL",true], ["description","Title: The Office",true],
   ["name","[RD+] Torrentio 2160p",true], ["description","English Audio • 2160p WEB-DL\n120 seeders • 3 GB",true],
@@ -4492,6 +4492,23 @@ for (const route of ["worker","proxy","playback"]) for (const mode of ["Next","d
     });
   }
 }
+for (const route of ["proxy","playback"]) for (const mode of ["Next","drawer","My audio"]) {
+  for (const heading of ["S01 • E0#","🎬 Harbour (2022) 🍂 S01 🎞️ E0#","1.4 GB (S01 pack)",
+    "Harbour MULTi S01","📂 Harbour S01 1080p WEB-DL ┈➤ @","📁 Harbour.S01.1080p.WEB-DL-Group/@"]) {
+    test("watched team survives provider headings (" + route + ", " + mode + ", " + heading + ")", async t => {
+      const file = n => {
+        const item = formattedEpisode(n,{route});
+        const line = heading.replace("#",n).replace("@",item.behaviorHints.filename);
+        item.description = line + "\n" + item.description;
+        return item;
+      };
+      const right = file(2), other = formattedEpisode(2,{route,team:"Other"});
+      const play = await fromFormat(t,file(1),[other,right],mode);
+      assert.equal(play?.url,right.url);
+    });
+  }
+}
+
 async function fromFormat(t, from, rows, mode = "Next", prepareOnly = true) {
   globalThis.detailSettings = { preferredAudioOnly: mode === "My audio" };
   t.after(() => { globalThis.detailSettings = {}; });
