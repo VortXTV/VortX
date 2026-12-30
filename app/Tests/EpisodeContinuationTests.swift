@@ -222,6 +222,51 @@ import Foundation
             row("2160p.WEB-DL", release: "watched", extra: ["url": path + query])
         }
         let fresh = opaque("?token=1")
+        // The last episode was only available dubbed. Its group must not
+        // overrule the language the viewer heard before that fallback.
+        for prefix in ["media", "api/v1/proxy", "api/v1/debrid/playback"] {
+            func grouped(_ language: String, _ handle: String, episode: Int = 2) -> CoreStream {
+                let path = prefix + "/" + handle + (prefix.hasSuffix("playback") ? "/-/" + handle : "")
+                return row("2160p.WEB-DL", release: "provider.example.org|2160p|WEB-DL|" + language,
+                           episode: episode, path: path)
+            }
+            let previous = grouped("French", "Avb9Xh9zR2caHlzL0TrgVb", episode: 1)
+            let french = grouped("French", "Zn0yuH16izMCGF3GMgYeSQ")
+            let english = grouped("English", "Avb9Xh9zR2caHlzL0TrgVc")
+            let prior = SeriesSourceSticky.Snapshot(seriesKey: choice.seriesKey, profile: profile, addon: addon,
+                bingeGroup: previous.behaviorHints!.bingeGroup!, audioLanguage: "en", resolution: 2160, watchedClass: .instant,
+                installation: choice.installation, measuredResolution: 2160, displayedHeight: 1744,
+                sourceGrade: choice.sourceGrade, releaseTeamKey: choice.releaseTeamKey)
+            for manual in [true, false] {
+                func selected(_ rows: [CoreStream], expected: CoreStream?) -> Bool {
+                    let input = receipt(rows, from: previous)
+                    input.directNext?.selectedByViewer = manual
+                    let result = owner.automaticGroups(input.groups ?? [], choice: prior, season: 1, episode: 2,
+                        directOnly: false, cold: input, watching: previous, checkingAudioFor: meta.name).flatMap(\.streams)
+                    guard let expected else { return result.isEmpty }
+                    return result == [expected] && input.admitsMemberForPlayback(expected, url: expected.playableURL!,
+                        base: base, meta: meta, choice: prior, resolved: false, prepared: false)
+                }
+                for rows in [[english, french], [french, english]] {
+                    check(selected(rows, expected: english), "return to the preferred group after a one-off dub \(prefix)")
+                }
+                check(selected([french], expected: french), "another sole dub stays playable \(prefix)")
+                for field in ["English|French", "English", "MULTi", "unknown"] {
+                    let alternate = grouped(field, "Zn0yuH16izMCGF3GMgYeSR")
+                    check(selected([french, alternate], expected: alternate),
+                          "a compatible or unlabelled group beats a known dub \(prefix) \(field)")
+                }
+                let possible = receipt([french, english], from: previous)
+                check(owner.automaticGroups(possible.groups ?? [], choice: prior, season: 1, episode: 2,
+                    directOnly: true, watching: previous, checkingAudioFor: meta.name).flatMap(\.streams).isEmpty,
+                      "preparation cannot lock in the dub before a better live delivery \(prefix)")
+                var limited = StubPrefs()
+                limited.preferredAudioOnly = true
+                SourcePreferences.$stub.withValue(limited) {
+                    check(selected([french], expected: nil), "group-only mismatch respects language-only \(prefix)")
+                }
+            }
+        }
         // Some aggregators group by format rather than release team. Prefer our
         // team first and spend a fresh, exact sibling only when it runs out.
         for (tags, suffix) in [("2160p.WEB-DL", "WEB-DL"), ("2160p.BluRay.REMUX", "BluRay REMUX")] {

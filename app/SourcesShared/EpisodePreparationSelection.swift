@@ -42,6 +42,7 @@ struct WatchedRelease: Sendable {
     private let installedInstant: Bool
     private let installedPeer: Bool
     private let sameAddonName: Bool
+    private let groupAudioMismatch: Bool
 
     init?(installed: [(base: String, name: String)], profile: String, installation: String?, addon: String?,
           release: String?, language: String?, resolution: Int?, measured: Int?, instant: Bool?,
@@ -73,6 +74,7 @@ struct WatchedRelease: Sendable {
         self.addon = match.1
         self.release = release
         self.language = known ?? "und"
+        groupAudioMismatch = Self.groupNamesOtherAudio(release, language: known)
         self.floor = floor
         self.grade = sourceGrade.flatMap(StreamRanking.SourceGrade.init(rawValue:))
         self.teamKey = releaseTeamKey
@@ -644,11 +646,24 @@ struct WatchedRelease: Sendable {
         return true
     }
 
+    // A one-episode dub can change the remembered group without changing
+    // the viewer's preference. Only read a complete provider format group.
+    private static func groupNamesOtherAudio(_ release: String, language: String?) -> Bool {
+        guard let language, release.utf8.count <= 512 else { return false }
+        let fields = release.lowercased().split(separator: "|", omittingEmptySubsequences: false)
+        guard (4...15).contains(fields.count), !fields[0].isEmpty,
+              StreamRanking.minimumEpisodeHeight(String(fields[1])) != nil,
+              StreamRanking.sourceGrade(String(fields[2])) != nil,
+              let tracks = StreamRanking.groupAudioTracks(fields.dropFirst(3)) else { return false }
+        return !tracks.contains(AudioLanguagePolicy.canonical(language))
+    }
+
     // A missing language does not authorize another release, a saved pick, or a
     // profile override. The actual file still has to match the pending episode.
     fileprivate func permitsAudio(_ row: CoreStream, confirmingSelection: Bool, verifiedEdition: Bool = false) -> Bool {
         let same = verifiedEdition || row.behaviorHints?.bingeGroup == release
         guard let language = confirmedLanguage else { return confirmingSelection && same }
+        if groupAudioMismatch && row.behaviorHints?.bingeGroup == release { return false }
         let advertised = StreamRanking.advertisesAudio(row, language: language)
             || StreamRanking.declaredEpisodeAudio(row, language: language) != nil
         return !StreamRanking.continuityLanguageMismatch(row, desired: language) &&
@@ -1327,8 +1342,7 @@ extension WatchedRelease {
             if suffix.isEmpty { return true }
             if suffix.count == 1, let value = suffix.first,
                ["unknown", "multi", "dual audio", "und"].contains(value.lowercased()) { return true }
-            let declaration = "Audio: " + suffix.joined(separator: "|")
-            guard let tracks = StreamRanking.declaredAudioTracks(in: declaration[...]) else { return false }
+            guard let tracks = StreamRanking.groupAudioTracks(suffix) else { return false }
             guard incoming, let desired = confirmedLanguage else { return true }
             if !tracks.contains(AudioLanguagePolicy.canonical(desired)) { otherAudio = true }
             return true

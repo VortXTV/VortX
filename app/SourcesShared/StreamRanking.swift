@@ -1695,6 +1695,17 @@ enum StreamRanking {
         return tracks.count == fields.count ? tracks : nil
     }
 
+    static func groupAudioTracks(_ fields: ArraySlice<Substring>) -> [String]? {
+        guard !fields.isEmpty, fields.count <= 12 else { return nil }
+        let line = "Audio: " + fields.joined(separator: "|")
+        if let tracks = declaredAudioTracks(in: line[...]) { return tracks }
+        let tracks = fields.compactMap { field -> String? in
+            let word = field.trimmingCharacters(in: .whitespaces).lowercased()
+            return declaredAudioCodes[word] ?? episodeAudioLabels[word]
+        }
+        return tracks.count == fields.count ? tracks : nil
+    }
+
     private static let declaredAudioCodes: [String: String] = {
         var codes: [String: String] = [:]
         for (code, tokens) in langTokens {
