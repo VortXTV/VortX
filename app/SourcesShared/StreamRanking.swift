@@ -559,6 +559,13 @@ enum StreamRanking {
                 var label = String(line)
                 if !direct && numberedFile {
                     if label.hasPrefix("["), isEpisodeDisplayName(label.lowercased(), of: file) { continue }
+                    // A display heading ending in the member's own number may
+                    // be translated. EpisodeHeadings compares its edition.
+                    if let marker = firstMatch(label, episodeMarker), label.hasSuffix(marker),
+                       label.dropLast(marker.count).last?.isWhitespace == true || field.lowercased().contains(file),
+                       !matches(label, #"(?i)^\s*(?:file|folder)\s*:|[/\\]"#),
+                       let member = firstMatch(file, episodeMarker),
+                       marker.lowercased() == member { continue }
                     // Strip only presentation labels. The series and episode after
                     // them still veto the file when either conflicts.
                     if let tag = label.range(of: #"(?i)^\s*(?:folder|file|title)\s*:\s*"#, options: .regularExpression) {
@@ -624,16 +631,16 @@ enum StreamRanking {
                 for line in field.split(whereSeparator: \.isNewline) {
                     if let filename = row.behaviorHints?.filename, line == filename { continue }
                     let label = String(line.drop { !$0.isLetter && !$0.isNumber && $0 != "[" })
+                    let number = label.range(of: episodeMarker, options: .regularExpression)
                     let season = label.range(
                         of: #"(?i)(?<![a-z0-9])(?:s(?:eason)?[ ._-]*[0-9]{1,4}|[0-9]{1,4}(?:st|nd|rd|th)[ ._-]+season|season[ ._-]+(?:one|two|three|four|five|six|seven|eight|nine|ten))(?![a-z0-9])"#,
                         options: .regularExpression)
+                    let marker = [season?.lowerBound, number?.lowerBound].compactMap { $0 }.min()
                     let explicit = label.range(of: #"(?i)^(?:folder|title)\s*:\s*"#, options: .regularExpression)
-                    if season == nil && explicit == nil &&
+                    if marker == nil && explicit == nil &&
                         !label.contains(where: { $0.isWhitespace || "(._-".contains($0) }) { continue }
-                    var prefix = withoutReleasePrefix(String(label[..<(season?.lowerBound ?? label.endIndex)]))
-                    if season == nil {
-                        // Numbered filenames and headings are already checked by perFileSeries.
-                        if matches(prefix, episodeMarker) { continue }
+                    var prefix = withoutReleasePrefix(String(label[..<(marker ?? label.endIndex)]))
+                    if marker == nil {
                         if let tag = prefix.range(of: #"(?i)(?<![a-z0-9])(?:[0-9]{3,4}[pi]|4k|web[ ._-]?(?:dl|rip)|blu[ ._-]?ray)\b"#,
                                                   options: .regularExpression) {
                             prefix = String(prefix[..<tag.lowerBound])
@@ -647,7 +654,7 @@ enum StreamRanking {
                         with: "", options: .regularExpression))
                     guard !name.isEmpty, !["file", "episode", "folder", "season"].contains(name),
                           minimumEpisodeHeight(name) == nil else { continue }
-                    if season == nil && explicit == nil {
+                    if marker == nil && explicit == nil {
                         guard !catalogue.isEmpty, name.hasPrefix(catalogue + " ") else { continue }
                         let tail = String(name.dropFirst(catalogue.count + 1))
                         guard matches(tail, #"^(?:[a-z]{2,3}(?: (?:19|20)[0-9]{2})?|(?:19|20)[0-9]{2})$"#) else { continue }

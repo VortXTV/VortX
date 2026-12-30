@@ -547,6 +547,33 @@ extension EpisodeAudioSelectionTests {
                 }
             }
             let plain = headed(2, "Example S01", path: "plain")
+            for (series, label, wrong) in [("The.Office", "The Office", "The Office UK"),
+                                           ("Battlestar.Galactica", "Battlestar Galactica (2004)", "Battlestar Galactica (1978)"),
+                                           ("Doctor.Who", "Doctor Who (2005)", "Doctor Who (1963)")] {
+                let title = series.replacingOccurrences(of: ".", with: " ")
+                func labelled(_ n: Int, _ name: String, path: String = "media") -> CoreStream {
+                    let file = row(n, series: series).behaviorHints!.filename!
+                    return row(n, series: series, path: path,
+                               extra: ["description": "\(name) S01E0\(n)\n3 GB\n\(file)"])
+                }
+                let mounted = labelled(1, label), good = labelled(2, label), bad = labelled(2, wrong, path: "wrong")
+                check(!StreamRanking.permitsEpisodeHeadings(bad, title: title,
+                          watchedFilename: mounted.behaviorHints?.filename, watching: mounted) &&
+                      select([bad], watching: mounted, title: title).isEmpty &&
+                      select([bad, good], watching: mounted, title: title, prepared: true) == [good],
+                      "the numbered heading preserves the watched country and remake year \(wrong)")
+                check(select([good], watching: mounted, title: title) == [good],
+                      "the witnessed numbered edition remains available \(label)")
+            }
+            for heading in ["Ted Lasso S01E02", "Another Show S01E02", "Another.Show.S01E02"] {
+                let unknown = headed(2, heading)
+                check(select([unknown], watching: previous) == [unknown] &&
+                      select([unknown, plain], watching: previous) == [plain],
+                      "an unrelated numbered heading is a last resort on the proven episode \(heading)")
+            }
+            let translated = headed(2, "La Casa de Papel S01E02")
+            check(select([translated], watching: headed(1, "La Casa de Papel S01E01")) == [translated],
+                  "a repeated translated numbered heading does not change the show")
             for heading in ["1.44 GB (S01 pack)", "1.2 GB | Season 1", "42 min | S01 | 2160p",
                             "Half Loop - Season 1, Episode 2", "E02 S01", "Title: Half Loop",
                             "Example The Complete Season 1", "Example MULTi S01", "Example (Apple TV+) S01",
