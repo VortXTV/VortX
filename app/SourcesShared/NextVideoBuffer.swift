@@ -114,6 +114,22 @@ typealias NextVideoLocationCheck = @Sendable (URL) throws -> Bool
 /// play is different from finding a redirect to another episode.
 enum NextVideoReadPolicy {
     struct Deferred: Error {}
+    enum Conflict: String, Error { case query, folder, filename, unknown }
+
+    /// Only the original address can pass. After a refusal, identify the
+    /// conflicting field locally without recording any part of the address.
+    static func checkEpisode(_ url: URL, permits: (URL) -> Bool) throws -> Bool {
+        if permits(url) { return true }
+        guard var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else { throw Conflict.unknown }
+        if parts.query != nil {
+            parts.query = nil
+            if let pathOnly = parts.url, permits(pathOnly) { throw Conflict.query }
+        }
+        guard let leaf = parts.percentEncodedPath.split(separator: "/").last else { throw Conflict.unknown }
+        parts.percentEncodedPath = "/" + leaf
+        guard let file = parts.url else { throw Conflict.unknown }
+        throw permits(file) ? Conflict.folder : Conflict.filename
+    }
 
     static func requireIndependentDelivery(_ destination: URL, addonBase: String?) throws {
         func host(_ url: URL) -> String? {
@@ -189,7 +205,6 @@ final class NextVideoBuffer: Sendable {
     typealias Current = @Sendable () async -> Bool
     private typealias Head = PinnedHTTPClient.ResponseHead
     private typealias Sink = @Sendable (Data) async throws -> Void
-    fileprivate struct ConflictingLocation: Error {}
     private enum Refusal: Error { case invalid, expired, redirect(String) }
     private enum DeliveryFailure: String, Error {
         case status, mediaType, range, size, validator, changed, body, container, destination
@@ -525,7 +540,7 @@ final class NextVideoBuffer: Sendable {
             // Classify a contradictory member before an ordinary transport rejection
             // could send the same origin to the unbuffered player.
             guard url.absoluteString.utf8.count <= maximumURLBytes else { throw Refusal.invalid }
-            guard try permitsMediaLocation(url) else { throw ConflictingLocation() }
+            guard try permitsMediaLocation(url) else { throw NextVideoReadPolicy.Conflict.unknown }
             guard seen.count <= 3, permitsReadAhead(url), seen.insert(url).inserted else { throw DeliveryFailure.destination }
             let file: File, start: Data
             do {
@@ -888,13 +903,13 @@ final class NextVideoPreloader {
                 self.ready = Ready(key: key, issued: started, checked: started, video: video, current: current,
                                    renewed: previous != nil)
                 DiagnosticsLog.log("binge", "next video ready bytes=\(video.byteCount)")
-            } catch is NextVideoBuffer.ConflictingLocation {
+            } catch let reason as NextVideoReadPolicy.Conflict {
                 guard !Task.isCancelled, let self, self.attempt == key, permitted() else { return }
                 self.ready = nil
                 let refused = (self.conflict?.sources ?? []).union([key.source])
                 self.conflict = Conflict(key: key, current: current, sources: refused)
                 onConflict()
-                DiagnosticsLog.log("binge", "next video rejected conflicting episode")
+                DiagnosticsLog.log("binge", "next video rejected conflicting episode reason=\(reason.rawValue)")
             } catch {
                 if !Task.isCancelled {
                     DiagnosticsLog.log("binge", "next video unavailable, keeping normal playback reason=\(NextVideoBuffer.failureReason(error))")

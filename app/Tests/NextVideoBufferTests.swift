@@ -209,6 +209,21 @@ private enum NextVideoBufferTests {
     }
 
     @MainActor private static func episodeLocations() async throws {
+        for (suffix, reason) in [("/show/movie.mkv", nil), ("/show/movie.mkv?episode=3", "query"),
+                                 ("/wrong/movie.mkv", "folder"), ("/wrong.mkv?episode=3", "filename"),
+                                 ("/show/wrong%2Emkv", "filename"), ("/wrong/movie.mkv?episode=3", "folder")] {
+            let location = URL(string: "https://media.example.org" + suffix)!
+            var checks = 0
+            do {
+                let accepted = try NextVideoReadPolicy.checkEpisode(location) { sample in
+                    checks += 1
+                    return !sample.path.contains("wrong") && sample.query == nil
+                }
+                check(accepted && reason == nil && checks == 1, "only the original location can admit the opening")
+            } catch let refusal as NextVideoReadPolicy.Conflict {
+                check(refusal.rawValue == reason, "only a fixed category is retained for a conflicting address")
+            }
+        }
         let key = NextVideoPreloader.Key(episode: "s1e2", generation: 8, source: source)
         for suffix in ["?s=1&e=3", "?file=Show.S01E03.mkv", "?s=1&e=2", "?opaque=token", "?busy=1", "?s=1&e=3#fragment"] {
             let origin = Origin()

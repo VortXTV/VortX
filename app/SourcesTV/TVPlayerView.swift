@@ -17608,7 +17608,9 @@ struct TVPlayerView: View {
         nextVideo.update(key, position: position, duration: duration, eligible: eligible,
                          expectedSize: held.stream.behaviorHints?.videoSize, permitsMediaLocation: {
             try NextVideoReadPolicy.requireIndependentDelivery($0, addonBase: addonBase)
-            return AppleCWCard.permitsMediaLocation($0, season: season, episode: episode)
+            return try NextVideoReadPolicy.checkEpisode($0) { location in
+                AppleCWCard.permitsMediaLocation(location, season: season, episode: episode)
+            }
         }, onConflict: {
             guard preloadGeneration == key.generation,
                   preloaded?.episodeID == key.episode, preloaded?.url == key.source else { return }

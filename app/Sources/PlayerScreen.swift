@@ -12047,7 +12047,9 @@ struct PlayerScreen: View {
         nextVideo.update(key, position: position, duration: duration, eligible: eligible,
                          expectedSize: held.stream.behaviorHints?.videoSize, permitsMediaLocation: {
             try NextVideoReadPolicy.requireIndependentDelivery($0, addonBase: addonBase)
-            return AppleCWCard.permitsMediaLocation($0, season: season, episode: episode)
+            return try NextVideoReadPolicy.checkEpisode($0) { location in
+                AppleCWCard.permitsMediaLocation(location, season: season, episode: episode)
+            }
         }, onConflict: {
             guard nextEpisodePreparationGeneration == key.generation,
                   preparedEpisode?.meta.videoId == key.episode, preparedEpisode?.url == key.source else { return }
