@@ -15,6 +15,9 @@ struct CWPlayedRelease: Codable, Equatable, Sendable {
     private let selector: Data?
     private let release: Data?
     private let size: Int64?
+    /// The words in front of the episode number of the file, as a digest. Files often name a series
+    /// differently from its catalogue, so the last file is the witness for the next one.
+    private(set) var series: Data?
     /// Some installations assign a different release token per file. Retain
     /// only the comparison evidence for one verified, fully identified edition.
     struct EpisodeWitness: Codable, Equatable, Sendable {
@@ -55,9 +58,18 @@ struct CWPlayedRelease: Codable, Equatable, Sendable {
         let name = filename?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         // A generic endpoint such as /stream/video.mp4 is not file identity.
         self.member = (name?.count ?? 0) >= 12 ? digest(name) : nil
+        self.series = digest(Self.seriesWords(in: filename)?.joined(separator: " "))
         self.release = digest(group?.trimmingCharacters(in: .whitespacesAndNewlines))
         guard self.address != nil || self.content != nil || member != nil ||
               (release != nil && self.size != nil) else { return nil }
+    }
+
+    static func seriesWords(in filename: String?) -> [String]? {
+        guard let leaf = filename?.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last,
+              let number = leaf.range(of: #"(?i)(?<![a-z0-9])s[0-9]{1,4}[ ._-]{0,3}e[0-9]{1,4}(?![0-9])"#,
+                                      options: .regularExpression) else { return nil }
+        let words = leaf[..<number.lowerBound].lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init)
+        return words.joined().count >= 3 ? words : nil
     }
 
     private func score(_ other: Self) -> Int {

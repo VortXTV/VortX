@@ -329,6 +329,12 @@ enum AppleCWSelectionTests {
             ("a link that spells the name differently", offer("https://cdn.invalid/m/Example.S01E02.2160p.WEB-DL.x265.TeamOne.mkv", file: "Example S01E02 (2160p WEB-DL x265 TeamOne).mkv")),
             ("another container", offer("https://cdn.invalid/m/Example.S01E02.2160p.WEB-DL.HEVC-TeamOne.mp4")),
             ("another rip", offer("https://cdn.invalid/a.mkv", file: "Example.S01E02.2160p.WEBRip.HEVC-TeamOne.mkv")),
+            ("high definition sound", offer("https://cdn.invalid/a.mkv", file: "Example.S01E02.2160p.REMUX.DTS-HD.MA.5.1-TeamOne.mkv")),
+            ("a frame rate behind the watched height", offer("https://cdn.invalid/a.mkv", file: "Example.S01E02.2160p60.WEB-DL.mkv")),
+            ("a season folder and its own episode file", offer("https://cdn.invalid/S01/E02.mkv")),
+            ("a storage key that looks like an episode", offer("https://cdn.invalid/s01/e9f3/" + usual)),
+            ("a spaced episode label", offer("https://cdn.invalid/a.mkv", file: "Example.S01.E02.2160p.WEB-DL.mkv")),
+            ("the list of its season pack", offer("https://cdn.invalid/a.mkv", about: "Example S01 E01-E10 2160p")),
             ("a mixed language label", offer("https://cdn.invalid/a.mkv", file: "Example.S01E02.2160p.WEB-DL.MULTi.TRUEFRENCH.mkv")),
         ] {
             check(limited(group(lookup.transport, crowd + [row]), previous, noOffset, previousEntry, selectedEdition,
@@ -340,13 +346,26 @@ enum AppleCWSelectionTests {
             ("Das.Beispiel.S01E01.2160p.WEB-DL.mkv", "Das.Beispiel.S01E02.2160p.WEB-DL.mkv", true),
             ("Das.Beispiel.S01E01.2160p.WEB-DL.mkv", "Beispielhaft.S01E02.2160p.WEB-DL.mkv", false),
             ("Example.S01E01.2160p.WEB-DL.mkv", "Different.Show.S01E02.2160p.WEB-DL.mkv", false),
+            ("The.Dark.Woods.S01E01.2160p.WEB-DL.mkv", "Woods.S01E02.2160p.WEB-DL.mkv", false),
+            ("Snow.House.Stories.S01E01.2160p.WEB-DL.mkv", "Snow.House.S01E02.2160p.WEB-DL.mkv", false),
+            ("[Team] Das Beispiel S01E01 [2160p].mkv", "[Team] Das Beispiel S01E02 [2160p].mkv", true),
+            ("Das Beispiel (2019) - S01E01 - Anfang.2160p.mkv", "Das Beispiel (2019) - S01E02 - Weiter.2160p.mkv", true),
         ] {
-            var entry = previousEntry
-            entry.qualityText = StreamRanking.signature(offer("https://cdn.invalid/b.mkv", file: watchedName))
+            let last = offer("https://cdn.invalid/b.mkv", file: watchedName)
             let row = offer("https://cdn.invalid/a.mkv", file: nextName)
-            check((limited(group(lookup.transport, crowd + [row]), previous, noOffset, entry, selectedEdition,
-                           floor: 2160, continuing: .init(release: "fixture", language: "en")) == row) == accepted,
-                  "the last file names the series: " + nextName)
+            var entry = previousEntry
+            entry.qualityText = StreamRanking.signature(last)
+            entry.playedRelease = CWPlayedRelease(stream: last, installation: token)
+            func plays(_ entry: LastStreamStore.Entry) -> Bool {
+                limited(group(lookup.transport, crowd + [row]), previous, noOffset, entry, selectedEdition,
+                        floor: 2160, continuing: .init(release: "fixture", language: "en")) == row
+            }
+            check(plays(entry) == accepted, "the last file names the series: " + nextName)
+            // A record from an earlier version kept the text alone. A name with spaces has no certain start there.
+            entry.playedRelease = nil
+            check(plays(entry) == (accepted && !nextName.contains(" ")), "an older record names the series: " + nextName)
+            entry.qualityText = "4k\n" + watchedName.lowercased()
+            check(plays(entry) == accepted, "an older record with the name on its own line: " + nextName)
         }
         // The same file listed twice is still one file to play.
         for twins in [
@@ -361,6 +380,12 @@ enum AppleCWSelectionTests {
             ("a lower resolution", offer("https://cdn.invalid/a.mkv", name: "1080p", file: "Example.S01E02.1080p.WEB-DL.mkv")),
             ("another language", offer("https://cdn.invalid/a.mkv", file: "Example.S01E02.2160p.WEB-DL.French.mkv")),
             ("a sample", offer("https://cdn.invalid/sample.mkv", file: "Example.S01E02.2160p.sample.mkv")),
+            ("a file the service has yet to download", offer("https://cdn.invalid/a.mkv", name: "[RD download] 4K")),
+            ("a season folder with another episode file", offer("https://cdn.invalid/S01/E03.mkv")),
+            ("a spelled out folder with another episode file", offer("https://cdn.invalid/Season%201/Episode%203.mkv")),
+            ("a lower height with a frame rate", offer("https://cdn.invalid/a.mkv", name: "WEB", file: "Example.S01E02.1080p60.WEB-DL.mkv")),
+            ("another episode with a separated label", offer("https://cdn.invalid/a.mkv", file: "Example.S01.E03.2160p.mkv")),
+            ("another season with a separated label", offer("https://cdn.invalid/a.mkv", file: "Example.S02 E02.2160p.mkv")),
             ("another series from another release", offer("https://cdn.invalid/a.mkv", file: "Elsewhere.S01E02.2160p.WEB-DL.mkv", release: "elsewhere")),
         ] {
             check(limited(group(lookup.transport, [row]), previous, noOffset, previousEntry, selectedEdition,

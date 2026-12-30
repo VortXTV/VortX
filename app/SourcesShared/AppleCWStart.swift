@@ -63,6 +63,14 @@ struct AppleCWCard: Hashable {
         if let field = path.range(of: #"(?i)(?:^|[\\/._ -])ep(?:isode)?[ ._-]*[0-9]{1,4}(?![0-9])"#,
                                   options: .regularExpression),
            Int(path[field].filter(\.isNumber)) != episode { return false }
+        // "Example.S01.E03" and "S01/E03.mkv" name one episode too. A range is judged with the other labels.
+        let split = #"(?i)(?:^|[^a-z0-9])s(?:eason)?[ ._-]*[0-9]{1,4}(?:[ ._-]{1,3}|[\\/](?=[^\\/]*$))e(?:p(?:isode)?)?[ ._-]*[0-9]{1,4}(?:v[0-9])?(?![a-z0-9])(?![ ._]*[-\u2013&+][ ._]*e?[0-9]{1,3}(?![a-z0-9]))"#
+        var rest = path[...]
+        while let label = rest.range(of: split, options: .regularExpression) {
+            let numbers = rest[label].split { !$0.isNumber }.compactMap { Int($0) }
+            guard numbers.starts(with: [season, episode]) else { return false }
+            rest = rest[label.upperBound...]
+        }
         let expected = DebridEpisode(season: season, episode: episode, sourceFilename: filename)
         return DebridResolve.episodeMatches(file, episode: expected, directRow: true)
     }

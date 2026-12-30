@@ -251,7 +251,12 @@ extension AppleCWCard {
         let height = StreamRanking.episodeFile(stream).height
         // Missing labels on a previously played file are inconclusive. An explicit downgrade is not.
         if let height, height < floor { return false }
-        guard let label else { return remembered }
+        guard let label else {
+            // "1080p60" is a height with its frame rate, which the shared labels do not read.
+            let text = StreamRanking.signature(stream)
+            let paced = #"(?<![a-z0-9])(?:2160|1440|1080|720|576|540|480|360|240)(?=[pi][0-9]{2,3}(?:fps)?(?![a-z0-9]))"#
+            return text.range(of: paced, options: .regularExpression).flatMap { Int(text[$0]) }.map { $0 >= floor } ?? remembered
+        }
         return (label == 4000 ? 2160 : label) >= floor
     }
 
@@ -334,10 +339,12 @@ struct CWInstalledSource: Sendable {
         let release: String?
         let language: String?
 
-        /// Never another known language, and never a peer transfer the viewer did not choose.
+        /// Never another known language, a peer transfer the viewer did not choose, or a link that only asks
+        /// the service to download the file.
         func admits(_ row: CoreStream, cached: Set<String>) -> Bool {
             guard !StreamRanking.continuityLanguageMismatch(row, desired: language) else { return false }
-            return !row.isTorrent || row.infoHash.map { cached.contains($0.lowercased()) } == true
+            if row.isTorrent { return row.infoHash.map { cached.contains($0.lowercased()) } == true }
+            return row.isUsenet || !StreamRanking.deniesInstant(row, StreamRanking.signature(row))
         }
     }
 
@@ -386,17 +393,20 @@ struct CWInstalledSource: Sendable {
         return CoreStreamSourceGroup(id: transport, addon: reply.addon, streams: reply.streams)
     }
 
-    /// Whether the words in front of the episode number of this file name also stood in the file played before it.
+    /// Whether this file names its series exactly as the last played file did.
     /// A catalogue often names a series differently from its files, for example in another language.
-    static func spellsSeries(_ row: CoreStream, as played: String?) -> Bool {
-        func words(_ text: String) -> String {
-            text.lowercased().split { !$0.isLetter && !$0.isNumber }.joined(separator: " ")
+    static func spellsSeries(_ row: CoreStream, as saved: LastStreamStore.Entry?, installation: String) -> Bool {
+        if let played = saved?.playedRelease?.series {
+            return CWPlayedRelease(stream: row, installation: installation)?.series == played
         }
-        guard let played, let name = row.behaviorHints?.filename,
-              let number = name.range(of: #"(?i)(?<![a-z0-9])s[0-9]{1,4}[ ._-]?e[0-9]{1,4}(?![0-9])"#, options: .regularExpression)
-        else { return false }
-        let series = words(String(name[..<number.lowerBound]))
-        return series.count >= 3 && " \(words(played)) ".contains(" \(series) s")
+        // An older record only kept the text of the last source, its file name behind the other fields.
+        // The name must start there too: "Woods" is not "The Dark Woods".
+        guard let text = saved?.qualityText, let name = row.behaviorHints?.filename,
+              let words = CWPlayedRelease.seriesWords(in: name) else { return false }
+        let dotted = !name.contains(where: \.isWhitespace)
+        let title = words.map(NSRegularExpression.escapedPattern).joined(separator: #"[^\p{L}\p{N}\n]+"#)
+        return text.range(of: (dotted ? #"(?<!\S)"# : "(?m)^") + #"[^\p{L}\p{N}\s]*"# + title
+            + #"[^\p{L}\p{N}\n]+s[0-9]{1,4}[ ._-]{0,3}e[0-9]{1,4}(?![0-9])"#, options: [.regularExpression, .caseInsensitive]) != nil
     }
 
     @MainActor
@@ -429,7 +439,10 @@ struct CWInstalledSource: Sendable {
             let offered = group.streams.filter { continuing.admits($0, cached: cached) }
             let same = offered.filter { continuing.release != nil && $0.behaviorHints?.bingeGroup == continuing.release }
             for rows in [same.filter { eligible($0, remembered: true) },
-                         same.filter { eligible($0, remembered: true, named: false) && Self.spellsSeries($0, as: saved?.qualityText) },
+                         same.filter {
+                             eligible($0, remembered: true, named: false)
+                                 && Self.spellsSeries($0, as: saved, installation: installation)
+                         },
                          offered.filter { eligible($0, remembered: false) }] {
                 if let best = StreamRanking.best([.init(id: group.id, addon: group.addon, streams: rows)],
                                                  continuity: saved?.qualityText, binge: continuing.release,
