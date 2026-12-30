@@ -764,7 +764,7 @@ final class EpisodeFixtureProtocol: URLProtocol, @unchecked Sendable {
         check(retry.takeWatched(seriesID: "TITLE", videoID: "E7", providers: providers) == nil,
               "the same series cannot borrow a different episode reply")
         let pending = EpisodeSourceReceipt(videoID: "E8", owner: owner)
-        let failedAddress = EpisodeSourceReceipt.DirectNext.RefusedFile(unopened: true, location: 1,
+        let failedAddress = EpisodeSourceReceipt.DirectNext.RefusedFile(cause: .unavailable, location: 1,
                                                                        filename: nil, videoHash: nil)
         func carry(_ deadline: TimeInterval = ProcessInfo.processInfo.systemUptime + 1) {
             pending.acceptWatched(group, seriesID: "TITLE", provider: providers[1], deadline: deadline)
