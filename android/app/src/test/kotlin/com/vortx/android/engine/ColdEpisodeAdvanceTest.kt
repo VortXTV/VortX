@@ -1338,6 +1338,59 @@ class ColdEpisodeAdvanceTest {
             "3 Days S01E03", "012 - S01E03", "3 and 4", "3+4")) assertFalse(bad, pick(bad))
     }
 
+    @Test fun aDecoratedFilenameEchoCannotOverrideAnotherMemberOrItsIdentity() {
+        val from = direct(1)
+        val to = direct(2)
+        val missed = mutableSetOf<String>()
+        for (prefix in listOf("📄 ", "📁 ", "🎞️ ", "➡️ ", "Name: ", "File: ", "Filename: ", "• File: ")) {
+            for (hint in listOf(false, true)) for (pick in listOf(null, ManualEpisodeTarget(next) { true })) {
+                fun display(row: StreamSource) = row.copy(description = "$prefix“${row.filename}”\n👤 17 💾 3 GB",
+                    filename = row.filename.takeIf { hint })
+                val a = display(from)
+                val b = display(to)
+                if (fresh(b, source = a, language = null, current = false, picked = pick) != listOf(b))
+                    missed.add("$prefix $hint")
+                for (bad in listOf("${b.description}\nFile: ${from.filename}", "Name: ${direct(3).filename}",
+                    "Other.Series.S01E02.2160p.WEB-DL.HEVC-Group.mkv", "${b.description}\nFile: ${direct(2, team = "-Other").filename}"))
+                    assertTrue(bad, fresh(b.copy(description = bad), source = from, picked = pick).isEmpty())
+            }
+        }
+        val alias = to.copy(title = "[RD+] 4K WEB", nativePlaybackToken = "alias", description = "📄 " + to.filename)
+        assertEquals(listOf(to), fresh(to, alias, source = from))
+        val hashed = to.copy(videoHash = "a".repeat(16), videoSize = 1_234_567L)
+        assertTrue(fresh(hashed, alias.copy(videoHash = hashed.videoHash, videoSize = 1_234_568L), source = from).isEmpty())
+        assertTrue(missed.toString(), missed.isEmpty())
+    }
+
+    @Test fun matchingShowVariantsStillRequireAnUncontradictedSeriesAndEpisode() {
+        val missed = mutableSetOf<String>()
+        val from = direct(1)
+        val to = direct(2)
+        fun offer(origin: StreamSource, row: StreamSource, label: String) {
+            for (pick in listOf(null, ManualEpisodeTarget(next) { true })) {
+                if (fresh(row, source = origin, picked = pick, language = null, current = false) != listOf(row))
+                    missed.add(label)
+            }
+        }
+        for (text in listOf("Test Series (2019) S01E02", "[Crew] Test Series S01E02", "Episode: S01E02",
+            "Test.Series.S01E01-E10", "S01E02 - 3.1 GB", "S01E02 [E5B2C3D4]")) {
+            offer(from, to.copy(description = text), text)
+            offer(from, to.copy(title = to.title + "\n" + text), "title $text")
+        }
+        for ((left, right) in listOf("Test.Series" to "Test.Series.2019", "The.Office" to "The.Office.US",
+            "Law.&.Order" to "Law.and.Order", "S.W.A.T.2017" to "S.W.A.T")) {
+            offer(direct(1, series = left), direct(2, series = right), left)
+            offer(direct(1, series = right), direct(2, series = left), right)
+        }
+        for (bad in listOf("Other Series (2019) S01E02", "Test Series S01E03", "Test.Series.S01E03-E10",
+            "Test.Series.S01E01-E10\nTest.Series.S01E03", "S01E02 - 3", "[Other] Another S01E02"))
+            assertTrue(bad, fresh(to.copy(description = bad), source = from).isEmpty())
+        for ((left, right) in listOf("Test.Series.2019" to "Test.Series.2020", "The.Office.US" to "The.Office.UK",
+            "First.Name" to "Second.Name"))
+            assertTrue(fresh(direct(2, series = right), source = direct(1, series = left)).isEmpty())
+        assertTrue(missed.toString(), missed.isEmpty())
+    }
+
     @Test fun aTechnicalPackHeadingMayDescribeButNeverReplaceACorrectMember() {
         val origin = direct(1)
         val chosen = direct(2)

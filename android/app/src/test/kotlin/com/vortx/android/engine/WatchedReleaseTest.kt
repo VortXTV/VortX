@@ -125,7 +125,14 @@ class WatchedReleaseTest {
         assertEquals(1, eligible("Series.S01E02.x265.1080p.BluRay.mkv").size)
         assertTrue("a generic name alone is no reason to veto the add-on", ranked(listOf(
             group.copy(streams = listOf(next.copy(filename = "video.mkv"))))).isNotEmpty())
-        assertEquals(1, eligible("Series - 720 [1080p.BluRay].mkv").size)
+        val absolute = "Series - 720 [1080p.BluRay].mkv"
+        assertTrue(eligible(absolute).isEmpty())
+        assertEquals(1, eligible("Series - 02 [1080p.BluRay].mkv").size)
+        assertTrue(eligible("Series - 02 [720p.BluRay].mkv").isEmpty())
+        val longSeries = next.copy(title = "Series S01E720 1080p BluRay English", filename = absolute,
+            url = "https://cdn.invalid/720", nativePlaybackToken = "720")
+        assertEquals(listOf(longSeries), seen.eligible(listOf(group.copy(streams = listOf(longSeries))),
+            Episode("720", "Episode 720", 1, 720), 2L, UsenetReleaseMemory.Snapshot.EMPTY) { false }.flatMap { it.streams })
         for (bad in listOf("Show.S01E02.UHD.BluRay.720p.x265-TEAM.mkv", "Show.S01E02.1280x720.BluRay.x265-TEAM.mkv",
             "Show.S01E02.1080p.BluRay.720p.x265-TEAM.mkv", "Show.S01E02.BluRay.x265-OTHER.mkv",
             "[Other] Show - 02 [1080p.BluRay].x265-Else.mkv", origin.filename!!)) assertTrue(bad, eligible(bad).isEmpty())
