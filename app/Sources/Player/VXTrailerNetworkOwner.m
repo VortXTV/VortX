@@ -316,6 +316,8 @@ typedef BOOL (^VXTrailerOutput)(NSData *data);
 @property(nonatomic, strong, nullable) NSURLSessionDataTask *windowTask;
 @property(nonatomic, strong, nullable) NSURLSession *trackSession;
 @property(nonatomic, strong, nullable) dispatch_semaphore_t pendingSend;
+/// The 206 this connection gets with its first accepted bytes. nil once it is sent.
+@property(nonatomic, strong, nullable) NSData *responseHeader;
 @property(nonatomic, assign) uint64_t headerGeneration;
 @end
 
@@ -331,6 +333,7 @@ typedef BOOL (^VXTrailerOutput)(NSData *data);
 @property(nonatomic, strong) NSMutableArray *failureCompletions;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *userAgentsByURL;
 @property(nonatomic, strong) NSMutableSet<NSString *> *unavailableTracks;
+@property(nonatomic, assign) BOOL reportedReopen;
 @property(nonatomic, assign) uint64_t readinessGeneration;
 @property(nonatomic, assign) NSUInteger completedReports;
 @property(nonatomic, assign) NSUInteger failureReports;
@@ -849,6 +852,11 @@ typedef BOOL (^VXTrailerOutput)(NSData *data);
     }
     VXTrailerLeaseState *lease = self.leases[@(state.leaseID)];
     NSString *requestUserAgent = lease.userAgentsByURL[upstream.absoluteString];
+    if (!lease.reportedReopen && self.transferReport && [lease.unavailableTracks containsObject:upstream.absoluteString]) {
+        lease.reportedReopen = YES;
+        self.transferReport([@"proxy refused reopen leg=" stringByAppendingString:
+            [mime isEqualToString:@"audio/mp4"] ? @"audio" : @"video"]);
+    }
     if (requestUserAgent.length == 0 || [lease.unavailableTracks containsObject:upstream.absoluteString]) {
         // Only resolver-registered exact upstream identities may be fetched;
         // an arbitrary loopback query must not become an upstream header.
@@ -937,13 +945,9 @@ typedef BOOL (^VXTrailerOutput)(NSData *data);
     state.promisedLength = length;
     state.fileLength = (NSUInteger)clen;
     state.bytesSent = 0;
-    [self sendData:[response dataUsingEncoding:NSUTF8StringEncoding] connection:state completion:^(BOOL success) {
-        if (!success) {
-            [self cancelConnection:state];
-            return;
-        }
-        [self streamWindowsForConnection:state position:state.rangeStart sent:0];
-    }];
+    // The provider may refuse the first window. The retry limits answer well inside the player's 30 seconds.
+    state.responseHeader = [response dataUsingEncoding:NSUTF8StringEncoding];
+    [self streamWindowsForConnection:state position:state.rangeStart sent:0];
 }
 
 - (void)streamWindowsForConnection:(VXTrailerConnectionState *)state
@@ -977,7 +981,7 @@ typedef BOOL (^VXTrailerOutput)(NSData *data);
                            attempt:(NSUInteger)attempt {
     if (![self connectionIsLive:state] || state.upstreamURL == nil) { return; }
     if ([self.leases[@(state.leaseID)].unavailableTracks containsObject:state.upstreamURL.absoluteString]) {
-        [self cancelConnection:state];
+        [self failConnection:state];
         return;
     }
     NSMutableURLRequest *request;
@@ -989,7 +993,7 @@ typedef BOOL (^VXTrailerOutput)(NSData *data);
         NSString *range = [NSString stringWithFormat:@"%lu-%lu", (unsigned long)position, (unsigned long)stop];
         NSURL *windowURL = VXTrailerWindowURL(state.upstreamURL, range, NO);
         if (windowURL == nil) {
-            [self cancelConnection:state];
+            [self failConnection:state];
             return;
         }
 
@@ -1066,7 +1070,7 @@ typedef BOOL (^VXTrailerOutput)(NSData *data);
                     return;
                 }
                 current.pendingSend = acknowledged;
-                [owner sendData:chunk connection:current completion:^(BOOL success) {
+                [owner sendTrack:chunk connection:current completion:^(BOOL success) {
                     // A late write cannot resume a replacement or acknowledge after cancellation.
                     if (current.pendingSend != acknowledged) return;
                     current.pendingSend = nil;
@@ -1139,7 +1143,7 @@ typedef BOOL (^VXTrailerOutput)(NSData *data);
             });
         } else {
             [self reportTransfer:state served:sent status:status errorCode:errorCode];
-            [self cancelConnection:state];
+            [self failConnection:state];
         }
         return;
     }
@@ -1149,13 +1153,36 @@ typedef BOOL (^VXTrailerOutput)(NSData *data);
         NSLog(@"[trailer] proxy short read window=%lu-%lu requested=%lu got=%lu (resuming from actual)",
               (unsigned long)position, (unsigned long)stop, (unsigned long)requested, (unsigned long)payload.length);
     }
-    [self sendData:payload connection:state completion:^(BOOL success) {
+    [self sendTrack:payload connection:state completion:^(BOOL success) {
         if (!success) {
             [self cancelConnection:state];
             return;
         }
         [self streamWindowsForConnection:state position:position + payload.length sent:sent + payload.length];
     }];
+}
+
+/// Accepted track bytes, led by the held 206 the first time.
+- (void)sendTrack:(NSData *)data
+       connection:(VXTrailerConnectionState *)state
+       completion:(void (^)(BOOL success))completion {
+    if (state.responseHeader) {
+        NSMutableData *first = [state.responseHeader mutableCopy];
+        [first appendData:data];
+        state.responseHeader = nil;
+        data = first;
+    }
+    [self sendData:data connection:state completion:completion];
+}
+
+/// A player still waiting for its answer gets a real error. One already reading sees the track stop.
+- (void)failConnection:(VXTrailerConnectionState *)state {
+    if (state.responseHeader) {
+        state.responseHeader = nil;
+        [self closeConnection:state status:@"502 Bad Gateway"];
+    } else {
+        [self cancelConnection:state];
+    }
 }
 
 - (void)sendData:(NSData *)data
