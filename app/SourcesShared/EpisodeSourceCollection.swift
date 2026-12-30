@@ -157,11 +157,14 @@ struct EpisodeSourceProvider: Equatable, Sendable {
         let audio: String
         var ranked: [CoreStream] = []
         var rejected: [CoreStream] = []
+        var issuedFreshResolution = false
     }
     var directNext: DirectNext?
-    func watchedReply(seriesID: String) -> CoreStreamSourceGroup? {
+    func watchedReply(seriesID: String, requiringFresh: Bool = false) -> CoreStreamSourceGroup? {
         guard let pending, pending.seriesID == seriesID, pending.provider.streamID == videoID,
-              pending.provider.matchesWatchedInstallation == true else { return nil }
+              pending.provider.matchesWatchedInstallation == true,
+              !requiringFresh || (pending.provider.source.base == pending.group.id &&
+                  ProcessInfo.processInfo.systemUptime < pending.deadline) else { return nil }
         return pending.group
     }
     private(set) var groups: [CoreStreamSourceGroup]?
