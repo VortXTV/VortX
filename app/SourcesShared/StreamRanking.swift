@@ -1631,8 +1631,8 @@ enum StreamRanking {
     // Only the exact watched release can rely on its upcoming track inventory.
     // A caption list or a codec is not an assertion about available dubs.
     private static func permitsWatchedAudio(_ line: String, code: String) -> Bool {
-        let text = withoutSubtitleLabels(perFileTags(line, audioOnly: true))
-        let raw = withoutSubtitleLabels(perFileTags(line))
+        let text = withoutSubtitleLabels(perFileTags(line, audioOnly: true), pattern: episodeSubtitleLabelPattern)
+        let raw = withoutSubtitleLabels(perFileTags(line), pattern: episodeSubtitleLabelPattern)
         // Short ISO codes in ordinary prose can be a pronoun or preposition.
         // Keep explicit track fields, language words, flags and technical labels.
         let prose = matches(text, #"^\s*[\p{L}’']+(?:\s+[\p{L}’']+){2,}\s*$"#)
@@ -1645,8 +1645,8 @@ enum StreamRanking {
                                     ("pl", "pl|pol|polish|polski"), ("sv", "sv|swe|swedish|svenska")] {
             if boundedMatch(text, pattern) { labels.insert(language) }
         }
-        for (flag, language) in [("🇫🇷", "fr"), ("🇹🇷", "tr"), ("🇳🇱", "nl"), ("🇵🇱", "pl"), ("🇸🇪", "sv")] {
-            if text.contains(flag) { labels.insert(language) }
+        for (label, language) in episodeAudioLabels {
+            if label.count == 1 ? text.contains(label) : boundedMatch(text, label) { labels.insert(language) }
         }
         if labels.isEmpty || labels.contains(code) { return true }
         return labels.count == 1 && boundedMatch(raw, #"multi(?:lang|[ ._-]?audio)?|dual(?:[ ._-]?audio)?"#)
