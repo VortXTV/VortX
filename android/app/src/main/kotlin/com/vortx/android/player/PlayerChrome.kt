@@ -1062,7 +1062,7 @@ internal fun PlayerChrome(
                         revealed = setOfNotNull(episodeChoices.singleOrNull { it.selected }?.episode?.id))
                 }
                 var finding by remember(visit) { mutableStateOf(false) }
-                var target by remember(visit) { mutableStateOf<EpisodeMenuTarget?>(null) }
+                var target by remember(visit, failedEpisode, sourceSwitching) { mutableStateOf<EpisodeMenuTarget?>(null) }
                 var order by remember(visit) { mutableStateOf(EpisodeOrder.ASCENDING) }
                 val orderedChoices = remember(navigation, order) {
                     val choices = episodeChoices.associateBy { it.episode }
@@ -1086,7 +1086,7 @@ internal fun PlayerChrome(
                             add(SheetOption(stringResource(R.string.player_episode_retry, failed.season, failed.episode), false,
                                 spokenLabel = stringResource(R.string.player_episode_retry_spoken, failed.season, failed.episode),
                                 detail = if (navigation.visible(failed)) failed.title.displayLabel() else hidden,
-                                dismissOnPick = false, onPick = onRetryEpisode))
+                                enabled = !sourceSwitching, dismissOnPick = false, onPick = onRetryEpisode))
                             if (onFailedEpisodeSources != null && !sourceSwitching && playable.privateSession == null) {
                                 add(SheetOption(stringResource(R.string.episode_end_choose_source), false,
                                     onPick = { onFailedEpisodeSources(failed.id) }))

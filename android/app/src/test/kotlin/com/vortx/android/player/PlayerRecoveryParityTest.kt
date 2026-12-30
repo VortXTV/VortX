@@ -36,6 +36,51 @@ class PlayerRecoveryParityTest {
         assertNull(accepted.failedEpisode); assertEquals(1L, accepted.revision)
     }
 
+    @Test fun remoteRetryRetainsOnlyTheFailedEpisodeDecisionAndNeverThePlayGrant() {
+        for (destination in listOf(Episode("show:1:5", "Five", 1, 5), Episode("show:1:1", "One", 1, 1))) {
+            for (action in listOf("pick", "automatic", "advance")) {
+                val coordinator = PlayerSourceSwitchCoordinator()
+                val original = PlayerSourceSwitchState(coordinator.replaceOuterSession(), outgoing, source)
+                var state = original
+                val pick = action == "pick"
+                repeat(3) { attempt ->
+                    val request = requireNotNull(coordinator.beginEpisodeRequest(state, destination))
+                    val resolving = if (attempt == 0)
+                        beginPlayerEpisodeSwitch(state, destination, request, automatic = action == "automatic",
+                            advance = action == "advance", providerGesture = { true })
+                    else beginPlayerEpisodeSwitch(state, requireNotNull(state.failedEpisode), request, retry = true)
+                    val pending = requireNotNull(resolving.pendingEpisodeSwitch)
+                    assertNull(coordinator.beginEpisodeRequest(resolving, destination))
+                    assertEquals(destination, pending.episode)
+                    if (attempt > 0 || action == "automatic") assertNull(pending.providerGesture)
+                    assertEquals(pick, pending.manualPick)
+                    if (attempt > 0) assertEquals(!pick, pending.automaticResolution)
+                    val result = when (attempt) {
+                        0 -> Result.failure(IllegalStateException("offline"))
+                        1 -> Result.success(resolved(PlayerSourceSwitchCommitGate().also { it.invalidate() }))
+                        else -> Result.success(resolved())
+                    }
+                    val ready = completePlayerEpisodeSwitch(resolving, pending, result)
+                    state = applyPlayerEpisodeSwitchCompletion(resolving, pending, ready) { coordinator.isCurrent(request) }
+                    if (attempt < 2) {
+                        assertEquals("$action $attempt", !pick, pending.deniedAdvance(resolving, state))
+                        assertEquals(destination, state.failedEpisode)
+                        assertSame(original.playable, state.playable)
+                        assertEquals(original.revision, state.revision)
+                        val another = beginPlayerEpisodeSwitch(state, destination.copy(id = "stale"), request,
+                            retry = true, providerGesture = { true })
+                        assertNull(another.pendingEpisodeSwitch?.providerGesture)
+                        assertTrue(requireNotNull(another.pendingEpisodeSwitch).automaticResolution)
+                    } else {
+                        assertNull(state.failedEpisode)
+                        assertFalse(pending.deniedAdvance(resolving, state))
+                        assertEquals(1L, state.revision)
+                    }
+                }
+            }
+        }
+    }
+
     @Test fun `A B A failed completion cannot restore old target or publish into newer request`() {
         val original = PlayerSourceSwitchState(1, outgoing, source)
         val first = beginPlayerEpisodeSwitch(original, target, PlayerSourceSwitchAuthority(1, 1))

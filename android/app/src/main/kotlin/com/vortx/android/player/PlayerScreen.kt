@@ -1446,7 +1446,7 @@ fun PlayerScreen(
                         sourceSwitchState.pendingEpisodeSwitch === pending && engineHolder.get() === engine &&
                         sourceSwitchState.playable === currentPlayable && episodeAudio?.acceptsCurrent(mounted) == true
                 } else null
-                resolver?.invoke(episode.id, playAdmission, pending.automatic || pending.retry, pending.advance, confirmedEnglish) {
+                resolver?.invoke(episode.id, playAdmission, pending.automaticResolution, pending.advance, confirmedEnglish) {
                     !playerExitRequested && !sourceSwitchState.playable.serverAccessEnded() &&
                         sourceSwitchCoordinator.isCurrent(pending.authority) &&
                         sourceSwitchState.pendingEpisodeSwitch === pending && sourceSwitchState.revision == outgoingRevision
@@ -5138,10 +5138,10 @@ fun PlayerScreen(
             } else null,
             onRetryEpisode = {
                 sourceSwitchState.failedEpisode?.let { failed ->
-                    if (currentOnSwitchEpisode != null) {
-                        cancelAddonSubtitlePreparation()
-                        sourceTerminalFence.reopenManualRetry(sourceSwitchState.revision)
-                        sourceSwitchCoordinator.beginRequest(outerPlaybackSessionId)?.let { authority ->
+                    if (currentOnSwitchEpisode != null && !sourceSwitchState.isSwitching && !playerExitRequested) {
+                        sourceSwitchCoordinator.beginEpisodeRequest(sourceSwitchState, failed)?.let { authority ->
+                            cancelAddonSubtitlePreparation()
+                            sourceTerminalFence.reopenManualRetry(sourceSwitchState.revision)
                             sourceSwitchState = beginPlayerEpisodeSwitch(sourceSwitchState, failed, authority, retry = true)
                         }
                     }
