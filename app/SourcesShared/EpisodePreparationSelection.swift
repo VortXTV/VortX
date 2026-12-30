@@ -120,6 +120,7 @@ struct WatchedRelease: Sendable {
     static func admitsDirectURL(_ url: URL, now: Date = Date(), signedQueryOnly: Bool = false) -> Bool {
         guard ["http", "https"].contains(url.scheme?.lowercased() ?? ""), url.host?.isEmpty == false,
               url.user == nil, url.password == nil, url.fragment == nil,
+              !url.pathComponents.contains(where: { $0.lowercased() == "proxy" }),
               ["mkv", "mp4", "m4v", "webm", "mov", "avi", "ts", "m2ts", "m3u8", "mpd"].contains(url.pathExtension.lowercased()),
               let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return false }
         var hasSignature = false
@@ -1116,29 +1117,92 @@ extension WatchedRelease {
         return delivery != .direct
     }
 
-    // Within an already watched pack a server may address each file by a
-    // separate identifier on a single path. No other change to the request
-    // (including a rotated signature) can prove a different file here.
-    fileprivate static func distinctPackMember(_ row: CoreStream, watching current: CoreStream) -> Bool {
+    // A stable request can name a different member of the same pack, or
+    // the same index in another episode's pack. Never infer two changes at
+    // once, or treat a credential change as a new file.
+    private static func packPlaybackQuery(_ row: CoreStream, watching current: CoreStream) -> URL? {
         guard let before = EpisodePreparationSelection(current)?.url, let next = EpisodePreparationSelection(row)?.url,
               let host = next.host, next.scheme == "https", SourceIndexContract.isPublicPooledHost(host),
               next.pathExtension.isEmpty, let first = current.behaviorHints?.filename?.lowercased(),
               let second = row.behaviorHints?.filename?.lowercased(), first != second,
               StreamRanking.perFileTags(first) != first, StreamRanking.perFileTags(second) != second,
-              let group = current.behaviorHints?.bingeGroup, group == row.behaviorHints?.bingeGroup else { return false }
-        func pack(_ url: URL) -> (endpoint: URL, member: Int)? {
-            guard var parts = URLComponents(url: url, resolvingAgainstBaseURL: false), var fields = parts.queryItems,
-                  fields.filter({ $0.name == "torrent_id" }).count == 1,
-                  let id = fields.first(where: { $0.name == "torrent_id" })?.value, let pack = Int(id),
-                  pack > 0, String(pack) == id, fields.filter({ $0.name == "file_id" }).count == 1,
-                  let index = fields.firstIndex(where: { $0.name == "file_id" }), let raw = fields[index].value,
-                  let member = Int(raw), member >= 0, String(member) == raw else { return nil }
-            fields.remove(at: index)
+              let group = current.behaviorHints?.bingeGroup, group == row.behaviorHints?.bingeGroup else { return nil }
+        func pack(_ url: URL) -> (endpoint: URL, collection: Int, member: Int, checked: URL)? {
+            guard var parts = URLComponents(url: url, resolvingAgainstBaseURL: false), var fields = parts.queryItems else { return nil }
+            let locators = fields.indices.filter { ["torrent_id", "usenet_id"].contains(fields[$0].name.lowercased()) }
+            guard locators.count == 1, let locator = locators.first, fields[locator].name == fields[locator].name.lowercased(),
+                  let raw = fields[locator].value, let collection = Int(raw), collection > 0, String(collection) == raw,
+                  let index = fields.firstIndex(where: { $0.name == "file_id" }), let value = fields[index].value,
+                  let member = Int(value), member >= 0, String(member) == value else { return nil }
+            // Only an unchanged boolean option on this exact file request.
+            // Include it in endpoint equality and never forward this exception
+            // to generic delivery, saved links or a new destination.
+            var checked = url
+            if let flag = fields.firstIndex(where: { $0.name == "redirect" }) {
+                let kind = fields[locator].name == "torrent_id" ? "torrents" : "usenet"
+                guard parts.percentEncodedPath == "/v1/api/\(kind)/requestdl", parts.port == nil || parts.port == 443,
+                      fields.count == 4, fields.contains(where: { $0.name == "token" }),
+                      parts.percentEncodedQuery?.split(separator: "&").contains("redirect=true") == true else { return nil }
+                var query = parts
+                var items = fields
+                items.remove(at: flag)
+                query.queryItems = items
+                guard let validated = query.url else { return nil }
+                checked = validated
+            }
+            guard permitsPlaybackQuery(checked, live: true) else { return nil }
+            fields[locator].value = nil
+            fields[index].value = nil
             parts.queryItems = fields
-            return parts.url.map { ($0, member) }
+            return parts.url.map { ($0, collection, member, checked) }
         }
-        guard let old = pack(before), let new = pack(next) else { return false }
-        return old.endpoint == new.endpoint && old.member != new.member
+        guard let old = pack(before), let new = pack(next), old.endpoint == new.endpoint else { return nil }
+        if old.collection == new.collection { return old.member != new.member ? new.checked : nil }
+        let source = StreamRanking.episodeFile(current), candidate = StreamRanking.episodeFile(row)
+        guard old.member == new.member, source.grade != nil, source.grade == candidate.grade,
+              source.teamKey != nil, source.teamKey == candidate.teamKey else { return nil }
+        return new.checked
+    }
+
+    fileprivate static func distinctPackMember(_ row: CoreStream, watching current: CoreStream) -> Bool {
+        packPlaybackQuery(row, watching: current) != nil
+    }
+
+    // A proxy path can carry a changing opaque handle followed by the actual
+    // filename. Trust only the same mounted route, never a URL or a new host.
+    private static func mountedFileProxy(_ row: CoreStream, url: URL, watching current: CoreStream, previous: URL) -> Bool {
+        guard url.scheme == "https", previous.scheme == url.scheme, url.host == previous.host, url.port == previous.port,
+              url.query == nil, previous.query == nil, previous.fragment == nil,
+              let filename = row.behaviorHints?.filename, filename == url.lastPathComponent,
+              let prior = current.behaviorHints?.filename, prior == previous.lastPathComponent, prior != filename,
+              let grade = StreamRanking.episodeFile(current).grade, let next = StreamRanking.episodeFile(row).grade,
+              next.bonus >= grade.bonus else { return false }
+        func route(_ link: URL) -> (path: String, key: Substring)? {
+            guard let path = URLComponents(url: link, resolvingAgainstBaseURL: false)?.percentEncodedPath else { return nil }
+            let parts = path.split(separator: "/", omittingEmptySubsequences: false)
+            let prefix = parts.dropLast(2)
+            guard prefix.last == "proxy", let key = parts.dropLast().last, (1...4096).contains(key.utf8.count),
+                  key.utf8.allSatisfy({ (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) ||
+                      $0 == 45 || $0 == 95 }),
+                  prefix.dropFirst().dropLast().allSatisfy({ !$0.isEmpty && !$0.contains("%") &&
+                      ![".", "..", "proxy", "redirect", "resolve", "unrestrict"].contains($0.lowercased()) }) else { return nil }
+            return (prefix.joined(separator: "/"), key)
+        }
+        guard let old = route(previous), let new = route(url) else { return false }
+        return old.path == new.path && old.key != new.key
+    }
+
+    // A repeated filename and a bounded transfer summary carry no independent
+    // episode number. Any other text still requires ordinary member validation.
+    private static func onlyMemberSummary(_ description: String?, filename: String) -> Bool {
+        guard let description else { return true }
+        guard description.utf8.count <= 4096 else { return false }
+        var lines = description.split(maxSplits: 2, whereSeparator: \.isNewline)
+        if lines.first == Substring(filename) { lines.removeFirst() }
+        guard !lines.isEmpty else { return true }
+        return lines.count == 1 && lines[0].replacingOccurrences(of: "\u{FE0F}", with: "", options: .literal).range(
+            of: #"(?i)^(?:👤\h*[0-9]{1,8}\h+)?💾\h*[0-9]{1,6}(?:[.,][0-9]{1,3})?\h*[kmgt]i?b(?:\h+⚙\h*[\p{L}]{1,32})?$"#,
+            options: .regularExpression) != nil
     }
 
     // Additional numbering is useful only on the mounted release. The exact
@@ -1147,7 +1211,8 @@ extension WatchedRelease {
     private func witnessedNumbering(_ row: CoreStream, url: URL, watching current: CoreStream,
                                      season: Int, episode: Int, title: String) -> Bool {
         guard let name = row.behaviorHints?.filename, name == url.lastPathComponent,
-              row.description == nil, Self.permitsEpisodeAsset(row), Self.admitsDirectURL(url),
+              Self.onlyMemberSummary(row.description, filename: name),
+              Self.permitsEpisodeAsset(row), Self.admitsDirectURL(url),
               Self.permitsCoordinates(row, season: season, episode: episode),
               SourceTitleMatch.score(texts: [row.name], target: .init(title: title)) == nil,
               let host = url.host, SourceIndexContract.isPublicPooledHost(host), url.scheme == "https",
@@ -1192,13 +1257,17 @@ extension WatchedRelease {
               PlaybackInstallation.token(for: base, profile: profile) == installation,
               let current, current.behaviorHints?.bingeGroup == release, row.behaviorHints?.bingeGroup == release,
               let previous = EpisodePreparationSelection(current)?.url, EpisodePreparationSelection(row)?.url == url,
-              Self.mediaPath(previous) != Self.mediaPath(url) || Self.distinctPackMember(row, watching: current),
               compatibleService(row, watching: current),
               let target = EpisodePlaybackIdentity.provenEpisodeNumbers(season: season, episode: episode),
               !row.indicatesLive, row.archive == nil, row.mediaServerLinkedFile != true, !row.isYouTubeTrailer,
               !StreamRanking.deniesInstant(row, StreamRanking.signature(row)),
               !Self.confirmsEpisode(current, season: target.season, episode: target.episode),
               permitsAudio(row, confirmingSelection: true) else { return nil }
+        let query: URL
+        if Self.mediaPath(previous) == Self.mediaPath(url) {
+            guard let checked = Self.packPlaybackQuery(row, watching: current) else { return nil }
+            query = checked
+        } else { query = url }
         let name = Self.memberLeaf(row)
         guard meetsPictureFloor(row, member: name ?? "", displayed: floor) else { return nil }
         var requiresLiveNumbering = false
@@ -1221,6 +1290,8 @@ extension WatchedRelease {
            hash == row.behaviorHints?.videoHash?.lowercased() { return nil }
         let web = grade == .webDL && StreamRanking.episodeFile(current).grade == .webDL
         let proxy = Self.proxyMedia(url)
+        let fileProxy = url.pathComponents.contains("proxy") &&
+            Self.mountedFileProxy(row, url: url, watching: current, previous: previous)
         func sameEdition(_ leaf: String) -> Bool {
             if admits(file: StreamRanking.episodeFile(row, basename: leaf), allowWebRip: web) { return true }
             // An extra bracketed credit cannot override a verified terminal team.
@@ -1230,8 +1301,8 @@ extension WatchedRelease {
         }
         guard sameEdition(name ?? ""), sameEdition(url.lastPathComponent.lowercased()),
               Self.permitsDirectMember(row, url: url, tags: StreamRanking.perFileTags(row),
-                                       exact: true, witnessedProxy: proxy != nil),
-              let host = url.host, Self.permitsPlaybackQuery(proxy?.configuration ?? url, live: true) else { return nil }
+                                       exact: true, witnessedProxy: proxy != nil || fileProxy),
+              let host = url.host, Self.permitsPlaybackQuery(proxy?.configuration ?? query, live: true) else { return nil }
         let sameOrigin = previous.scheme?.lowercased() == url.scheme?.lowercased()
             && previous.host?.lowercased() == host.lowercased() && previous.port == url.port
         let publicHost = SourceIndexContract.isPublicPooledHost(host)
@@ -1241,6 +1312,7 @@ extension WatchedRelease {
               url.scheme?.lowercased() == "https" || sameOrigin || continuingHTTP,
               url.port.map({ (1...65535).contains($0) }) != false,
               let parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
+        if fileProxy { return publicHost ? .live : nil }
         if let proxy {
             let file = proxy.file
             guard publicHost, let mounted = Self.proxyMedia(previous), mounted.configuration == proxy.configuration,

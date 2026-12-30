@@ -1338,8 +1338,17 @@ enum StreamRanking {
         guard let desired else { return false }
         let code = AudioLanguagePolicy.canonical(desired)
         guard langTokens[code] != nil else { return false }
-        return continuityLanguageMismatch(tags: technicalTags(qualityText(stream)), code: code)
-            && continuityLanguageMismatch(tags: streamTechnicalTags(stream), code: code)
+        guard continuityLanguageMismatch(tags: technicalTags(qualityText(stream)), code: code),
+              continuityLanguageMismatch(tags: streamTechnicalTags(stream), code: code) else { return false }
+        // A filename echoed in the description puts a second copy of the
+        // episode title after the first resolution. Read its technical tags
+        // once, keeping every independent audio declaration.
+        if let name = stream.behaviorHints?.filename, let description = stream.description,
+           description.utf8.count <= 4096, description.split(whereSeparator: \.isNewline).contains(Substring(name)) {
+            let tags = technicalTags(cleanedText([stream.name])) + " " + technicalTags(cleanedText([description]))
+            return continuityLanguageMismatch(tags: tags, code: code)
+        }
+        return true
     }
 
     /// Positive audio evidence for automatic playback, independent of source score bonuses.
