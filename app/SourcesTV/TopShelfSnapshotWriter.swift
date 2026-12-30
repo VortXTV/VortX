@@ -84,6 +84,7 @@ enum TopShelfSnapshotWriter {
     @MainActor private static var selectedIntent: HomeContinueWatchingSelection.Intent?
     @MainActor private static var lastEmptyIntent: HomeContinueWatchingSelection.Intent?
     @MainActor private static var lastPublicationID: TopShelfSnapshot.PublicationID?
+    @MainActor private static var publishedSpotlight = false
     @MainActor private static var verifiedLocalSettings: ShelfSettings?
     static let statusDidChange = Notification.Name("TopShelfSnapshotWriter.statusDidChange")
     @MainActor private static var needsProfileRefresh = false
@@ -1003,6 +1004,21 @@ enum TopShelfSnapshotWriter {
         ProfileStore.shared.activeID == parts.profileID && currentGate() == parts.gate && !parts.gate.isClosed
             && selectedIntent?.isCurrent() == true && !CoreBridge.shared.hasUnappliedTopShelfProfile
             && parts.catalogAccess?.isCurrent != false && parts.recommendationsCurrent
+    }
+
+    /// Only a current local composition with a real wide still can accept a trailer. Neither a shared
+    /// signing-service group nor a private service row may receive a copy, even if its id is also on Home.
+    @MainActor
+    static func previewItem(for title: PosterTrailer) -> TopShelfSnapshot.Item? {
+        guard publishedSpotlight, isPrivateGroup, requestedLayout == .spotlight, remoteSpotlightOn,
+              let parts = lastComposition, parts.continueWatchingIsLocal, ownsComposition(parts),
+              let container = TopShelfSnapshot.containerURL,
+              let item = (parts.continueWatching + parts.recommended).first(where: {
+                  $0.id == title.id && $0.type == title.type
+              }), let slot = parts.slots.first(where: { $0.id == item.id && $0.type == item.type }),
+              let wide = storedWide(for: slot, in: TopShelfSnapshot.wideArtworkDirectoryURL(inContainer: container))
+        else { return nil }
+        return item.replacingWide(wide)
     }
 
     /// The recommended titles of one publication, exactly as `TopShelfPlan.select` returned them. This is the
@@ -2044,9 +2060,11 @@ enum TopShelfSnapshotWriter {
     /// an overflow can make smaller than `content`, or nil when the write failed and the file is as it was.
     @MainActor @discardableResult
     private static func publish(_ content: TopShelfSnapshot.Content, reason: String) -> TopShelfSnapshot.Content? {
+        let content = TopShelfPreviews.attaching(to: content)
         let outcome = TopShelfSnapshot.writeOutcome(content)
         let result = outcome.result
         recordTrailerLedger(outcome.content?.recommended ?? content.recommended, after: result)
+        publishedSpotlight = outcome.content?.layout == .spotlight
         lastPublicationID = outcome.publicationID
         lastAttemptResult = result
         if result != .written, reportedWriteResults.insert(result).inserted {

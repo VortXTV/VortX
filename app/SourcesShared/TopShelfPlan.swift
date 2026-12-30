@@ -136,6 +136,14 @@ enum TopShelfPlan {
         return Gate(continueWatching: input.showContinueWatching, recommendations: scope)
     }
 
+    /// Only the app can check the viewer, local preferences and active provider. A movie outlives the
+    /// current network path, so either Save Data choice conservatively keeps the system shelf on artwork.
+    static func permitsPreview(_ input: GateInput, autoplay: Bool, savesData: Bool, systemAllows: Bool,
+                               requiresSelection: Bool) -> Bool {
+        !gate(input).isClosed && !input.isKids && (input.group == .canonical || input.group == .dedicated)
+            && autoplay && !savesData && systemAllows && !requiresSelection
+    }
+
     // MARK: Default of the recommended setting
 
     /// Whether recommended titles are shown, from the two stored settings (nil means never stored).

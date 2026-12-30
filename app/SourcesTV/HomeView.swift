@@ -1089,7 +1089,7 @@ private struct HomeHeroTrailerLayer: View {
     private var focusedHero: FocusedHero?
     private weak var presenter: PlayerPresenter?
     private var presentationGeneration: UUID?
-    private var resolvedSources: (title: PosterTrailer, endpoints: [URL], revision: UUID)?
+    private var resolvedSources: (title: PosterTrailer, endpoints: [URL], revision: UUID, shelfTicket: UUID?)?
 
     func sourceStillCurrent() -> Bool {
         guard let resolvedSources else { return true }
@@ -1127,6 +1127,7 @@ private struct HomeHeroTrailerLayer: View {
     }
 
     private func restartPreview() {
+        if let ticket = resolvedSources?.shelfTicket { TopShelfPreviews.cancel(ticket) }
         resolvedSources = nil
         pending?.cancel()
         pending = nil
@@ -1170,7 +1171,8 @@ private struct HomeHeroTrailerLayer: View {
             if !Task.isCancelled { VXProbe.log("trailer", "home lookup result=\(current() ? "unavailable" : "retired")") }
             return nil
         }
-        resolvedSources = (title, sources, revision)
+        let ticket = TopShelfPreviews.offer(trailer, for: title, sources: sources, stillFocused: current)
+        resolvedSources = (title, sources, revision, ticket)
         return trailer
     }
 }

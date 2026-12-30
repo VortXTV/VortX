@@ -14,6 +14,7 @@ struct CoreMetaItem: Decodable {
     let id, type: String
     let indicatesLive: Bool
     let hasTrailer: Bool
+    let direct: Bool
     struct Stream { let indicatesLive: Bool; let declaredType: String? }
     var trailerStreams: [Stream]? { nil }
 }
@@ -28,7 +29,30 @@ struct TrailerRequest {
     static func videoID(_ key: String?) -> String? { key }
     static func from(meta: CoreMetaItem, explicit: Bool) -> TrailerRequest? {
         precondition(!explicit, "Home must not enable manual-only trailer links")
+        if meta.direct {
+            return .init(title: "Demo", youTubeID: nil, directURL: URL(string: "https://media.fixture.invalid/trailer.mp4"))
+        }
         return meta.hasTrailer ? .init(title: "Demo", youTubeID: "abcdefghijk", directURL: nil) : nil
+    }
+}
+
+/// Capture Home's real offer without a group, a file or a transfer.
+@MainActor enum TopShelfPreviews {
+    static var offers: [PosterTrailer] = []
+    static var latestTicket: UUID?
+    static var media: URL?
+    static func cancel(_ ticket: UUID) {
+        precondition(latestTicket == ticket)
+        latestTicket = nil
+    }
+    static func offer(_ trailer: TrailerRequest, for title: PosterTrailer, sources: [URL],
+                      stillFocused: @escaping @MainActor @Sendable () -> Bool) -> UUID? {
+        precondition(stillFocused() && sources == PosterTrailerSession.sources(title) && !sources.isEmpty)
+        offers.append(title)
+        guard let direct = trailer.directURL else { return nil }
+        media = direct
+        latestTicket = UUID()
+        return latestTicket
     }
 }
 
@@ -42,6 +66,7 @@ struct TrailerRequest {
     static var id = "tt1234567"
     static var live = false
     static var hasTrailer = true
+    static var direct = false
     static func fetch(_ url: URL, context: Context, timeout: TimeInterval, followRedirects: Bool,
                       beforeSend: @MainActor @Sendable () -> Bool) async throws -> Response {
         precondition(url.host?.hasSuffix(".invalid") == true && !followRedirects && beforeSend())
@@ -49,7 +74,7 @@ struct TrailerRequest {
         calls.append(url)
         await Task.yield()
         suspended()
-        let payload = #"{"meta":{"type":"movie","id":"\#(id)","indicatesLive":\#(live),"hasTrailer":\#(hasTrailer)}}"#
+        let payload = #"{"meta":{"type":"movie","id":"\#(id)","indicatesLive":\#(live),"hasTrailer":\#(hasTrailer),"direct":\#(direct)}}"#
         return Response(data: Data(payload.utf8), finalURL: url)
     }
     static func validate(_ url: URL, access: Scope) async -> String? { nil }
@@ -88,7 +113,9 @@ struct TrailerRequest {
         let swapped = await lookup()
         precondition(!swapped && mock.calls.count == 2, "same-count replacement invalidates an old response")
         mock.suspended = {}
+        precondition(TopShelfPreviews.offers.isEmpty, "disabled, mismatched and revoked responses never reach the shelf")
         let accepted = await lookup()
+        precondition(TopShelfPreviews.offers.map(\.id) == [hero.id], "the accepted title is offered once")
         precondition(accepted && mock.calls.last?.host == "second.invalid" && model.sourceStillCurrent())
         LiveStationPrivacy.shared.revision = UUID()
         precondition(!model.sourceStillCurrent(), "a new locked member revokes a resolved preview")
@@ -128,7 +155,14 @@ struct TrailerRequest {
         let changedViewer = await lookup()
         precondition(!changedViewer, "a response must not follow the next viewer")
         mock.suspended = {}
+        precondition(TopShelfPreviews.latestTicket == nil, "a YouTube offer never yields a local movie")
+        mock.direct = true
+        let direct = await model.fetchTrailer(for: hero, generation: generation)
+        precondition(direct?.directURL != nil && direct?.directURL == TopShelfPreviews.media &&
+                     TopShelfPreviews.latestTicket != nil, "the exact admitted movie reaches the shelf")
+        mock.direct = false
         model.privacyChanged()
+        precondition(TopShelfPreviews.latestTicket == nil, "a retired focus immediately cancels its own staging ticket")
         await settle()
         precondition(model.settledHero(for: generation) == nil)
         clock.advance(by: .seconds(3))

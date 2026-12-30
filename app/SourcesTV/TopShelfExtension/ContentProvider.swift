@@ -144,9 +144,7 @@ final class ContentProvider: TVTopShelfContentProvider {
     /// One slot of the spotlight: a title over its wide image, with why it is shown, what it is about and
     /// two buttons.
     ///
-    /// Only still art and text are set. Nothing here plays on the Home screen or states a fact the shelf
-    /// cannot vouch for, so every property of the item that this function does not name keeps the value
-    /// the system gave it.
+    /// tvOS owns focus, timing and audio. Keep the branded image even when a local preview is available.
     private func carouselItem(_ entry: TopShelfSnapshot.SpotlightEntry) -> TVTopShelfCarouselItem {
         let item = entry.item
         let shelf = TVTopShelfCarouselItem(identifier: item.shelfIdentifier)
@@ -163,6 +161,10 @@ final class ContentProvider: TVTopShelfContentProvider {
         if let wide = item.wide, let url = URL(string: wide) {
             shelf.setImageURL(url, for: .screenScale1x)
             shelf.setImageURL(url, for: .screenScale2x)
+        }
+
+        if item.preview != nil {
+            shelf.previewVideoURL = TopShelfSnapshot.previewVideoURL(for: item)
         }
 
         // The second button of every slot opens the title's page. The first button follows the part the

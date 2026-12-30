@@ -173,6 +173,27 @@ check(usableGroups.allSatisfy { shows(gate(pin: true, optIn: true, kids: true, g
 check(everyGroup.allSatisfy { gate(pin: false, optIn: true, group: $0) == gate(pin: false, optIn: false, group: $0) },
       "an opt-in left behind on a profile that has no PIN changes nothing")
 
+section("only private, enabled and unfiltered shelves may stage an automatic preview")
+
+func permitsPreview(group: Group = .canonical, cw: Bool = true, rec: Bool = true, pin: Bool = false,
+                    optedIn: Bool = false, kids: Bool = false, autoplay: Bool = true, savesData: Bool = false,
+                    systemAllows: Bool = true, filtered: Bool = false) -> Bool {
+    let input = TopShelfPlan.GateInput(showContinueWatching: cw, showRecommended: rec, profileHasPIN: pin,
+                                      pinOptInOn: optedIn, isKids: kids, group: group)
+    return TopShelfPlan.permitsPreview(input, autoplay: autoplay, savesData: savesData,
+                                       systemAllows: systemAllows, requiresSelection: filtered)
+}
+check(permitsPreview() && permitsPreview(group: .dedicated, cw: false) && permitsPreview(rec: false),
+      "each permitted part of a private shelf can carry its own preview")
+check(!permitsPreview(group: .signer) && !permitsPreview(group: .none) && !permitsPreview(cw: false, rec: false),
+      "shared signers, missing containers and hidden rows never stage a clip")
+check(!permitsPreview(pin: true) && permitsPreview(pin: true, optedIn: true) &&
+      !permitsPreview(pin: true, optedIn: true, kids: true) && !permitsPreview(kids: true),
+      "the current PIN opt-in is required and never overrides a Kids restriction")
+check(!permitsPreview(autoplay: false) && !permitsPreview(savesData: true) &&
+      !permitsPreview(systemAllows: false) && !permitsPreview(filtered: true),
+      "manual trailers, Save Data, accessibility and selection filters each suppress preview playback")
+
 section("gate: the two show settings")
 
 check(shows(gate(continueWatching: false, group: .canonical), continueWatching: false, .all)

@@ -273,6 +273,7 @@ READER = (
     "private static func inspectPayload(from",
     DISPLAYABLE,
     WIDE_CHECK,
+    "static func previewVideoURL(",
     "private static func entryType(",
     "private static func isRealDirectory(",
     "private static func isDirectChild(",
@@ -972,7 +973,7 @@ HOPS = ("Task", "DispatchQueue", "OperationQueue", "Thread", "RunLoop", "Timer",
         "detached", "asyncAfter", "DispatchGroup", "DispatchSemaphore", "DispatchWorkItem", "NotificationCenter",
         "withCheckedContinuation", "withUnsafeContinuation", "performSelector")
 EARLY_EXITS = ("return", "throw", "try", "guard", "fatalError", "preconditionFailure", "exit", "abort")
-NEVER_SET = ("previewVideoURL", "cinemagraphURL", "mediaOptions", "namedAttributes", "duration", "creationDate",
+NEVER_SET = ("cinemagraphURL", "mediaOptions", "namedAttributes", "duration", "creationDate",
              "expirationDate")
 NEVER_USED = ("URLSession", "UserDefaults")
 CAROUSEL = re.compile(r"TVTopShelfCarouselContent\(")
@@ -1046,9 +1047,9 @@ def callback_contract(provider: str) -> None:
 def rendering_contract(provider: str) -> None:
     """A spotlight is the actions carousel over still art, and rows are sectioned content.
 
-    Nothing that plays or claims a fact the shelf cannot vouch for is set: no video, media option, named
-    attribute, duration or date. The provider reads no preference and opens no connection. A spotlight item
-    shows only wide images. Rows keep posters first and fit validated fallback art to its own shape.
+    Each carousel item keeps its wide art. Only the private, local preview reader can supply video.
+    The provider reads no preference and opens no connection. Rows keep posters first and fit validated
+    fallback art to its own shape.
     """
     code = scan(provider, keep_literals=False)
     for name in NEVER_SET + NEVER_USED:
@@ -1060,6 +1061,9 @@ def rendering_contract(provider: str) -> None:
         raise ValueError("the provider does not build exactly one sectioned content")
     slot = block(code, CAROUSEL_ITEM)
     poster = block(code, SECTIONED_ITEM)
+    expected = "if item.preview != nil { shelf.previewVideoURL = TopShelfSnapshot.previewVideoURL(for: item) }"
+    if squeeze(slot).count(expected) != 1 or uses(code, "previewVideoURL") != 2:
+        raise ValueError("only one local, checked preview may be handed to the carousel item")
     if not mentions(slot, "setImageURL") or not mentions(slot, "wide") or mentions(slot, "poster"):
         raise ValueError("a spotlight item does not take its image from the wide file alone")
     for mapping in ("switch item.rowArtwork",
@@ -1212,15 +1216,18 @@ def _() -> None:
     rejects(callback_contract, changed(read(PROVIDER), LOAD_END, after))
 
 
-@check("the provider sets no video, media option, named attribute, duration or date and uses the actions style")
+@check("the actions carousel uses only verified previews and keeps branded stills and row posters")
 def _() -> None:
     rendering_contract(read(PROVIDER))
 
 
-@check("a provider that sets a preview, a media option, a duration or a date is refused")
+@check("a missing, unchecked or duplicate preview and unsupported carousel claims are refused")
 def _() -> None:
     provider = read(PROVIDER)
-    values = {"previewVideoURL": "nil", "cinemagraphURL": "nil", "mediaOptions": "[.videoResolutionHD]",
+    preview = "            shelf.previewVideoURL = TopShelfSnapshot.previewVideoURL(for: item)\n"
+    for bad in ("", preview * 2, "            shelf.previewVideoURL = URL(string: item.wide ?? \"\")\n"):
+        rejects(rendering_contract, changed(provider, preview, bad))
+    values = {"cinemagraphURL": "nil", "mediaOptions": "[.videoResolutionHD]",
               "namedAttributes": "[]", "duration": "0", "creationDate": "nil", "expirationDate": "nil"}
     if sorted(values) != sorted(NEVER_SET):
         raise ValueError("the broken copies no longer cover every field the provider must not set")
@@ -1352,6 +1359,62 @@ def _() -> None:
     rejects(provider_log_contract, changed(provider, LOAD_END, second + LOAD_END))
     printed = "        print(result.items)\n"
     rejects(provider_log_contract, changed(provider, LOAD_END, printed + LOAD_END))
+
+
+PREVIEWS = ROOT / "app/SourcesTV/TopShelfPreviews.swift"
+PREVIEW_FETCHER = ROOT / "app/SourcesTV/TopShelfPreviewFetcher.swift"
+
+
+def preview_handoff_contract(home: str, writer: str, store: str, fetcher: str) -> None:
+    """Only the admitted Home poster can trigger a transfer. The current shelf and permissions guard every handoff."""
+    def requires(source: str, anchor: str, *checks: str) -> None:
+        body = squeeze(block(scan(source, keep_literals=True), anchor))
+        for part in checks:
+            if part not in body:
+                raise ValueError(f"{anchor} no longer checks {part}")
+            body = body.split(part, 1)[1]
+
+    requires(home, "func fetchTrailer(for hero:", "title.request(sources: sources, explicit: false", "current() else",
+             "TopShelfPreviews.offer(trailer, for: title, sources: sources, stillFocused: current)")
+    requires(home, "private func restartPreview()", "TopShelfPreviews.cancel(ticket)", "resolvedSources = nil")
+    requires(writer, "static func previewItem(", "publishedSpotlight, isPrivateGroup, requestedLayout == .spotlight",
+             "remoteSpotlightOn", "parts.continueWatchingIsLocal, ownsComposition(parts)", "$0.id == title.id",
+             "$0.type == title.type", "storedWide(")
+    requires(writer, "private static func publish(_ content:", "TopShelfPreviews.attaching(to: content)",
+             "TopShelfSnapshot.writeOutcome(content)")
+    requires(store, "private static var enabled:", "TopShelfPlan.permitsPreview(", '"stremiox.autoplayTrailers"',
+             "networkUse.mode != .usual", "isVideoAutoplayEnabled", "!UIAccessibility.isReduceMotionEnabled")
+    requires(store, "var valid:", "access.isCurrent", "PosterTrailerSession.permitted(.shared)",
+             "!LiveStationPrivacy.membership.withholds(title.id)", "PosterTrailerSession.sources(title) == sources")
+    requires(store, "static func offer(", "trailer.directURL, trailer.playableURL == direct",
+             "TopShelfSnapshotWriter.previewItem(for: title)", "Task.sleep(", "pending?.ticket == ticket",
+             "stillFocused() && mayTransfer && grant.valid", "current(), await AddonURLGuard.validate(direct,",
+             "access: .publicNetwork) == nil, current()", "TopShelfPreviewFetcher.fetch(direct, to: temporary), current()",
+             "commit(temporary", "ready.append", "TopShelfSnapshotWriter.publishCurrent()")
+    requires(fetcher, "static func playable(", "file.isFileURL", "AVAssetReferenceRestrictions.forbidAll",
+             ".isPlayable, .hasProtectedContent", ".video", ".audio")
+    requires(fetcher, "static func fetch(", "URLSessionConfiguration.ephemeral", "config.httpCookieStorage = nil",
+             "config.urlCredentialStorage = nil", "config.allowsExpensiveNetworkAccess = false",
+             "config.allowsConstrainedNetworkAccess = false", "await playable(temporary)")
+    requires(fetcher, "willPerformHTTPRedirection response:", "completionHandler(nil)")
+
+
+@check("only the verified, still-focused, public direct movie can reach a private spotlight")
+def _() -> None:
+    preview_handoff_contract(read(HOME), read(WRITER), read(PREVIEWS), read(PREVIEW_FETCHER))
+
+
+@check("dropping current ownership, Save Data, provider admission or AV validation is refused")
+def _() -> None:
+    home, writer, store, fetcher = read(HOME), read(WRITER), read(PREVIEWS), read(PREVIEW_FETCHER)
+    for gate in ("networkUse.mode != .usual", "PosterTrailerSession.sources(title) == sources",
+                 "stillFocused() && mayTransfer && grant.valid", "trailer.playableURL == direct",
+                 "AddonURLGuard.validate(direct, access: .publicNetwork) == nil",
+                 "TopShelfPreviewFetcher.fetch(direct, to: temporary), current()"):
+        rejects(preview_handoff_contract, home, writer, changed(store, gate, "true"), fetcher)
+    rejects(preview_handoff_contract, home, changed(writer, "publishedSpotlight, isPrivateGroup,", ""), store, fetcher)
+    rejects(preview_handoff_contract, home, writer, store, changed(fetcher, "await playable(temporary)", "true"))
+    rejects(preview_handoff_contract, home, writer, store, changed(fetcher, "completionHandler(nil)", "completionHandler(request)"))
 
 
 # The wide-art fetcher: one session, one temporary file, nothing else
