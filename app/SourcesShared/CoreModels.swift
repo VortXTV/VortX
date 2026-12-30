@@ -1522,6 +1522,28 @@ struct CoreMetaDetails: Decodable, Sendable {
         return item
     }
 
+    /// A movie needs one exact answer, not every installed add-on's. The preferred ready row names the
+    /// title, and a row for another title cannot bring its embedded streams along.
+    func appleCWMovieMeta(for requestedID: String) -> CoreMetaItem? {
+        guard let item = advisoryMetadata, item.type == "movie", item.permitsRelease,
+              item.id.utf8.elementsEqual(requestedID.utf8) else { return nil }
+        let conflicts = metaItems.contains { entry in
+            guard let other = entry.content?.ready, !other.id.utf8.elementsEqual(requestedID.utf8) else { return false }
+            return metaStreams?.contains(where: { $0.request.base == entry.request.base }) == true
+        }
+        return conflicts ? nil : item
+    }
+
+    /// Whether a later answer still describes the title a press started with. Add-ons word a movie
+    /// differently, so only its identity counts there.
+    static func isSameCWTitle(_ later: CoreMetaItem?, as started: CoreMetaItem) -> Bool {
+        guard let later, later.id.utf8.elementsEqual(started.id.utf8), later.type == started.type else { return false }
+        if started.type == "movie" {
+            return (later.behaviorHints?.defaultVideoId ?? later.id) == (started.behaviorHints?.defaultVideoId ?? started.id)
+        }
+        return later.name == started.name && later.behaviorHints?.defaultVideoId == started.behaviorHints?.defaultVideoId
+    }
+
     /// End the wait on a conclusive miss only for the exact request. An empty bridge
     /// slot, an older episode or a provider still loading cannot resolve this press.
     func appleCWLookupSettled(type: String, id: String, videoID: String?) -> Bool {

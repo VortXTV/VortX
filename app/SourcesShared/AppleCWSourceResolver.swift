@@ -301,8 +301,7 @@ extension AppleCWCard {
             guard !videos.isEmpty else { return nil }
             return (meta, videos)
         }
-        guard details.appleCWTerminalFullMeta(for: id) != nil,
-              let meta = details.advisoryMetadata, meta.permitsRelease, meta.id == id, meta.type == type else { return nil }
+        guard type == "movie", let meta = details.appleCWMovieMeta(for: id) else { return nil }
         return (meta, [])
     }
 
@@ -519,8 +518,7 @@ enum AppleCWSourceResolver {
             guard owns(), privacy == LiveStationPrivacy.shared.revision, serviceRevision == DebridKeys.shared.revision,
                   !ProfileStore.shared.isAddonDisabledForActive(base: lookup.transport),
                   let frame = core.metaDetails, frame.selected?.streamPath == nil,
-                  frame.advisoryMetadata?.name == title.name,
-                  frame.advisoryMetadata?.behaviorHints?.defaultVideoId == title.behaviorHints?.defaultVideoId,
+                  CoreMetaDetails.isSameCWTitle(frame.advisoryMetadata, as: title),
                   card.target(in: frame, core: core) == target else { return false }
             return true
         }

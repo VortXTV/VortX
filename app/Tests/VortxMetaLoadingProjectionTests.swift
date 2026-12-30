@@ -87,6 +87,36 @@ enum VortxMetaLoadingProjectionTests {
             expect(try! denied.decode(CoreMetaDetails.self).appleCWResumeMeta(for: "title") == nil,
                    "retain exact preferred title, request and settlement fences when resuming")
         }
+        // A movie press plays from the first exact answer. One slow add-on used to hold it back.
+        let moviePath = replacing(metaPath, "type", .string("movie"))
+        func movie(_ name: String, id: String = "title", video: String? = nil, live: Bool = false) -> VortxJSON {
+            var fields: [String: VortxJSON] = ["id": .string(id), "type": .string("movie"), "name": .string(name)]
+            if let video { fields["behaviorHints"] = .object(["defaultVideoId": .string(video)]) }
+            return .object(["type": .string("Ready"), "content": .object(fields)])
+        }
+        func film(_ rows: [VortxJSON], inline: [VortxJSON] = [], requested: String = "title") -> CoreMetaItem? {
+            let frame = replacing(projection(rows, episode: "title", meta: moviePath), "metaStreams", .array(inline))
+            return try! frame.decode(CoreMetaDetails.self).appleCWMovieMeta(for: requested)
+        }
+        let answered = row("addon-a", movie("Film"), path: moviePath)
+        let slow = row("addon-b", loading, path: moviePath), renamed = row("addon-b", movie("Le Film", video: "title"), path: moviePath)
+        expect(film([answered, slow])?.name == "Film" && film([slow, answered])?.name == "Film"
+            && film([answered, row("addon-b", error, path: moviePath)])?.name == "Film",
+            "a movie press does not wait for the slowest add-on")
+        expect(film([slow]) == nil && film([row("addon-a", error, path: moviePath)]) == nil
+            && film([answered], requested: "other") == nil && film([row("addon-a", ready)]) == nil
+            && film([row("addon-a", movie("Film", id: "other"), path: moviePath)]) == nil,
+            "no answer, another title or a series is never played as the movie")
+        let strange = row("addon-b", movie("Other", id: "other"), path: moviePath)
+        let embedded = row("addon-b", .object(["type": .string("Ready"), "content": .array([.object([:])])]), path: moviePath)
+        expect(film([answered, strange])?.name == "Film" && film([answered, strange], inline: [embedded]) == nil,
+            "a mismatched title cannot introduce embedded movie streams")
+        let firstName = film([answered, slow])!, laterName = film([renamed])!
+        expect(CoreMetaDetails.isSameCWTitle(laterName, as: firstName), "a later add-on may word the same movie differently")
+        expect(!CoreMetaDetails.isSameCWTitle(film([row("addon-a", movie("Film", video: "another-video"), path: moviePath)]), as: firstName)
+            && !CoreMetaDetails.isSameCWTitle(resume.advisoryMetadata, as: firstName)
+            && !CoreMetaDetails.isSameCWTitle(nil, as: firstName),
+            "another file or another kind of title still ends the press")
         // The foreground queue press needs a verified episode, never a full-series completion proof.
         func press(_ rows: [VortxJSON], anchor: String = "episode-two",
                    intent: CoreMetaDetails.CWPlayIntent = .current) -> [CoreVideo] {
