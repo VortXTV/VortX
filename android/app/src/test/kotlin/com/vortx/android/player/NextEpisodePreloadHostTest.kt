@@ -60,12 +60,33 @@ class NextEpisodePreloadHostTest {
             .substringBefore("repo.openSourcePreparation("))
     }
 
+    @Test fun theMountedTrackTakesPriorityOverTheFirstSavedLanguage() {
+        val choice = vm.substringAfter("private fun automaticChoice(").substringBefore("private fun automaticChoiceForAdvance(")
+        assertTrue("read the same mounted decoder", "mount.heardLanguage?.invoke(mount.playable)" in choice)
+        assertTrue("manual choice and heard track before saved order", "playbackAudioPreference.language ?: heard" in choice)
+        assertTrue("carry intent across a failed start", "mount.access.retryLanguage(access, target, mount.playable)" in choice)
+        assertTrue("reuse only the remaining verified deliveries", "it.deliveries?.continues(it.source, source, publication)" in vm)
+        assertTrue("keep decoder changes fenced", "mount.heardLanguage?.invoke(mount.playable) != heard" in vm)
+        assertTrue("carry the target to the new engine", "inherited(proof.language ?: wantedLanguage" in vm)
+    }
+
+    @Test fun onlyTheLiveSkipPlanCanReplaceTheNormalSuccessorAndTheBrowserKeepsItsOwnTarget() {
+        val selection = vm.substringAfter("private inner class AutomaticChoice(").substringBefore("private fun automaticChoice(")
+        assertTrue("a plan cannot alter a viewer pick", "if (picked != null) return proof.verifiedEpisodeGroup" in selection)
+        assertTrue("retired plans cannot authorise", "episodeAdvance === advancePlan" in selection)
+        assertTrue("same plan for the complete candidate", "plan = advancePlan" in selection)
+        assertTrue("Kids retain the same direct release only", "proof.stableDirectGroup && picked == null" in selection)
+        assertTrue("explicit parental profile still required", "active?.let" in selection)
+        val cold = vm.substringAfter("fun freshCandidates(): List<StreamSource>").substringBefore("val ranked = budget.collectRanked(")
+        assertFalse("a valid plan can reach the fresh response", "episodeAdvance != null" in cold)
+    }
+
     @Test fun decoderEvidenceCanStageAnUnlabelledDirectFileWithoutBecomingAStandingPermission() {
         val player = base.resolve("player/PlayerScreen.kt").readText()
-        assertTrue("presented decoder receipt", "episodeAudio?.let { it::acceptsCurrent }" in player)
+        assertTrue("presented decoder receipt", "episodeAudio?.let { it::heardLanguage }" in player)
         assertTrue("dispose the engine reference", "episodeAudio?.detach()" in player)
         for (path in listOf("ui/VortXApp.kt", "ui/tv/TvApp.kt")) {
-            assertTrue(path, "confirmPresentedSource(video, progressOwner, confirmedEnglish)" in base.resolve(path).readText())
+            assertTrue(path, "confirmPresentedSource(video, progressOwner, heardLanguage)" in base.resolve(path).readText())
         }
         val gate = vm.substringAfter("fun preparationChoice(").substringBefore("fun canPrepareNextEpisode(")
         for (guard in listOf("automaticChoiceForAdvance(", "confirmedEnglish", "episodeAdvance", "progressOwner", "isKids"))

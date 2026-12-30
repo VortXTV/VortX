@@ -291,8 +291,8 @@ extension EpisodeAudioSelectionTests {
         func row(_ episode: Int, series: String = "Example", grade: String = "WEB-DL", height: Int = 2160,
                  label: String = "", server: String = standard, path: String = "media", leaf: String? = nil,
                  query: String = "", release: String = "watched", size: Int = 3_000_000_000,
-                 extra: [String: Any] = [:]) -> CoreStream {
-            let name = "\(series).S01E0\(episode).\(height)p.\(grade)\(label).HEVC-Group.mkv"
+                 extra: [String: Any] = [:], credit: String = ".HEVC-Group") -> CoreStream {
+            let name = "\(series).S01E0\(episode).\(height)p.\(grade)\(label)\(credit).mkv"
             let data: [String: Any] = [
                 "url": "\(server)/\(path)/\(leaf ?? name)\(query)", "name": "[RD+] 4K",
                 "behaviorHints": ["filename": name, "bingeGroup": release, "videoSize": size] as [String: Any]
@@ -1421,13 +1421,18 @@ extension EpisodeAudioSelectionTests {
                       "a verified series edition may use a new file-specific token")
             }
             func runRequest(_ language: String?, manual: Bool, label: String = "", deadline: TimeInterval = .infinity,
-                            mismatch: Bool = false) -> Bool {
+                            mismatch: Bool = false, noTeam: Bool = false, offer: CoreStream? = nil,
+                            before: [CoreStream] = []) -> Bool {
+                let credit = noTeam ? "" : ".HEVC-Group"
+                let current = row(1, release: playing, credit: credit)
+                let file = StreamRanking.episodeFile(current)
                 let snapshot = SeriesSourceSticky.Snapshot(seriesKey: meta.libraryId, profile: profile, addon: addon,
                     bingeGroup: playing, audioLanguage: language, resolution: 2160, watchedClass: .instant,
                     installation: choice.installation, measuredResolution: 2160, displayedHeight: 2160,
                     sourceGrade: file.grade?.rawValue, releaseTeamKey: file.teamKey)
-                let next = row(2, label: label, release: following)
-                let ticket = live(next, deadline: deadline, watching: current)
+                let next = offer ?? row(2, label: label, release: following, credit: credit)
+                let ticket = live(before.first ?? next, deadline: deadline, watching: current,
+                                  siblings: before.isEmpty ? [] : Array(before.dropFirst()) + [next])
                 ticket.directNext = .init(seriesID: meta.libraryId, title: meta.name, season: 1, episode: 2, current: current,
                     excluded: [current.playableURL!], audio: language ?? "und", selectedByViewer: manual)
                 let result = ticket.recoverDirectNext(video, choice: snapshot) { $0.flatMap(\.streams) }
@@ -1468,6 +1473,32 @@ extension EpisodeAudioSelectionTests {
                 return opened
             }
             for manual in [false, true] {
+                check(runRequest(nil, manual: manual, noTeam: true),
+                      "a missing player language and team credit do not veto a numbered per-file match")
+                let alternative = row(2, label: ".English", release: namespace + "|" + String(repeating: "c", count: 40), credit: "")
+                check(runRequest("en", manual: manual, noTeam: true, before: [alternative]),
+                      "an uncredited file with the same technical ending precedes one with an added language")
+                check(!runRequest("en", manual: manual, label: ".French", noTeam: true),
+                      "a changed filename without a team cannot establish a different-language fallback")
+                let otherTrack = row(2, release: following, extra: ["description": "Audio: French"], credit: "")
+                check(runRequest("en", manual: manual, noTeam: true, offer: otherTrack),
+                      "a confirmed different track remains playable on the matching uncredited filename")
+                SourcePreferences.$stub.withValue(languageOnly) {
+                    check(!runRequest("en", manual: manual, noTeam: true, offer: otherTrack),
+                          "language-only still declines a confirmed different track")
+                }
+                check(!runRequest(nil, manual: manual, deadline: 0, noTeam: true),
+                      "an expired reply cannot identify an uncredited per-file match")
+                for conflict in [row(2, series: "Other", release: following, credit: ""),
+                                 row(3, release: following, credit: ""),
+                                 row(2, grade: "WEBRip", release: following, credit: ""),
+                                 row(2, height: 1080, release: following, credit: ""),
+                                 row(2, release: following, extra: ["name": "[AD+] 4K"], credit: ""),
+                                 row(2, release: "other|" + following, credit: ""),
+                                 row(2, release: following)] {
+                    check(!runRequest(nil, manual: manual, noTeam: true, offer: conflict),
+                          "unknown audio never establishes the identity of a conflicting per-file member")
+                }
                 check(runRequest("en", manual: manual, label: ".French"),
                       "unattended and drawer switches both admit the final same-team dub")
                 for language in ["en", nil] {
@@ -1527,6 +1558,26 @@ extension EpisodeAudioSelectionTests {
                       "an unlabelled matching member stays ahead of a per-file dub")
             }
             let foreign = dubbed
+            for offers in [[unwritten, english], [english, unwritten]] {
+                check(recover(offers[0], watching: current, siblings: [offers[1], foreign]).first == english,
+                      "the heard language beats an unlabelled upload even when each file has a separate ID")
+            }
+            var addonOrder = StubPrefs()
+            addonOrder.useAddonOrder = true
+            SourcePreferences.$stub.withValue(addonOrder) {
+                check(recover(unwritten, watching: current, siblings: [english]).first == unwritten,
+                      "per-file audio ranking respects explicit add-on order")
+            }
+            do {
+                defer { SourcePinStore.pin = nil }
+                let pinned = SourcePin(installation: PlaybackInstallation.pinToken(for: base, profile: profile),
+                                       addon: addon, quality: "4K", flavor: "", bingeGroup: following)
+                SourcePinStore.pin = ResolvedPin(pin: pinned, scope: .entry, profile: profile)
+                check(recover(english, watching: current, siblings: [unwritten]) == [unwritten],
+                      "an exact file pin is applied before comparing languages across groups")
+                check(recover(english, watching: current, siblings: []).isEmpty,
+                      "the language label cannot bypass a file pin")
+            }
             check(recover(english, watching: current, siblings: [foreign]) == [english],
                   "a playable preferred per-file member wins")
             check(recover(english, watching: current, siblings: [foreign], rejected: true) == [foreign],

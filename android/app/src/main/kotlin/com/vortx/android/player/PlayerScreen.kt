@@ -298,7 +298,7 @@ fun PlayerScreen(
     episodeEnd: EpisodeEndSession? = null,
     onEpisodeHandoffQueued: (sequence: Long) -> Unit = {},
     onAudioIntentChanged: (PlaybackAudioIntent) -> Unit = {},
-    onSourcePresented: (Playable, String, ((Playable) -> Boolean)?) -> Unit = { _, _, _ -> },
+    onSourcePresented: (Playable, String, ((Playable) -> String?)?) -> Unit = { _, _, _ -> },
     onBingeDimensions: (Playable, Int, Int) -> Unit = { _, _, _ -> },
     automaticSwitches: (List<StreamSource>) -> List<StreamSource> = { emptyList() },
     onEpisodeSources: (String) -> Unit = {},
@@ -1424,7 +1424,8 @@ fun PlayerScreen(
     }
     val episodeAudio = remember(playbackSessionKey, engine) {
         if (!isLocalSession && currentPlayable.privateSession == null && currentPlayable.watchPartyVideoId != null &&
-            currentPlayable.playbackContext?.isSeriesEpisode == true && WatchedRelease.observeEpisodeAudio(sourceSwitchState.currentSource))
+            currentPlayable.playbackContext?.isSeriesEpisode == true &&
+            WatchedRelease.observeEpisodeAudio(sourceSwitchState.currentSource, currentPlayable.episodeTitle))
             EpisodeAudioReceipt(currentPlayable) else null
     }
     val pendingEpisodeSwitch = sourceSwitchState.pendingEpisodeSwitch
@@ -1445,7 +1446,7 @@ fun PlayerScreen(
                         sourceSwitchState.pendingEpisodeSwitch === pending && engineHolder.get() === engine &&
                         sourceSwitchState.playable === currentPlayable && episodeAudio?.acceptsCurrent(mounted) == true
                 } else null
-                resolver?.invoke(episode.id, playAdmission, pending.automatic || pending.retry, pending.advance, confirmedEnglish) {
+                resolver?.invoke(episode.id, playAdmission, pending.automaticResolution, pending.advance, confirmedEnglish) {
                     !playerExitRequested && !sourceSwitchState.playable.serverAccessEnded() &&
                         sourceSwitchCoordinator.isCurrent(pending.authority) &&
                         sourceSwitchState.pendingEpisodeSwitch === pending && sourceSwitchState.revision == outgoingRevision
@@ -3871,7 +3872,7 @@ fun PlayerScreen(
                     !admission.canRemember(engine, state.audioTracks, trackSelectionPhases.audio)
                 ) return@withCurrentSubtitleOwnerState false
                 episodeAudio?.observe(state)
-                currentOnSourcePresented(currentPlayable, castOwner, episodeAudio?.let { it::acceptsCurrent })
+                currentOnSourcePresented(currentPlayable, castOwner, episodeAudio?.let { it::heardLanguage })
                 true
             }
         }
@@ -5137,10 +5138,10 @@ fun PlayerScreen(
             } else null,
             onRetryEpisode = {
                 sourceSwitchState.failedEpisode?.let { failed ->
-                    if (currentOnSwitchEpisode != null) {
-                        cancelAddonSubtitlePreparation()
-                        sourceTerminalFence.reopenManualRetry(sourceSwitchState.revision)
-                        sourceSwitchCoordinator.beginRequest(outerPlaybackSessionId)?.let { authority ->
+                    if (currentOnSwitchEpisode != null && !sourceSwitchState.isSwitching && !playerExitRequested) {
+                        sourceSwitchCoordinator.beginEpisodeRequest(sourceSwitchState, failed)?.let { authority ->
+                            cancelAddonSubtitlePreparation()
+                            sourceTerminalFence.reopenManualRetry(sourceSwitchState.revision)
                             sourceSwitchState = beginPlayerEpisodeSwitch(sourceSwitchState, failed, authority, retry = true)
                         }
                     }
@@ -5923,6 +5924,24 @@ private const val WATCHDOG_START_TIMEOUT_MS = 30_000L
 /// dead connection, and the verdict self-clears if the stream recovers.
 private const val WATCHDOG_STALL_TIMEOUT_MS = 20_000L
 
+private const val WATCHDOG_EPISODE_OPEN_MS = 45_000L
+
+/** A verified episode already exposing media data can need longer to render its first picture.
+ * This changes the fixed limit only. A buffering event never resets or extends the deadline. */
+internal fun PlayerState.watchdogLimitMs(playable: Playable, everAdvanced: Boolean): Long {
+    if (everAdvanced) return WATCHDOG_STALL_TIMEOUT_MS
+    val context = playable.playbackContext
+    if (playable.mountIdentity == null || (playable.bingeMeasuredHeight ?: 0) <= 0 ||
+        playable.isLive || playable.isTrailer || playable.privateSession != null || playable.userForcedSource ||
+        context?.isSeriesEpisode != true || context.videoId != playable.watchPartyVideoId ||
+        !context.hasExplicitSeason || !context.hasExplicitEpisode || !isBuffering || isPaused ||
+        hasError || hasEnded || engineFallbackReason != null || seekPending ||
+        startupEvidence != PlaybackStartupEvidence.AWAITING) return WATCHDOG_START_TIMEOUT_MS
+    val opening = bufferedPositionMs > maxOf(0L, positionMs) || metadata.width > 0 && metadata.height > 0 ||
+        durationMs > 0 && audioTracks.any { it.fileAudio }
+    return if (opening) WATCHDOG_EPISODE_OPEN_MS else WATCHDOG_START_TIMEOUT_MS
+}
+
 /// The scrubber band colour for a skippable segment kind. Cool cyan for the intro, amber for a recap,
 /// violet for the credits, and orange for a next-episode preview, so a glance at the bar reads what each
 /// coloured stretch is. Kept next to the player because [PlayerChrome]'s scrubber is colour-agnostic.
@@ -5969,7 +5988,7 @@ private fun rememberPlaybackStall(
     // samples the transport once a second and trips [stallError] -- rendered through the chrome as the
     // SAME error overlay + retry path the engines' own hasError drives -- when either bound passes with
     // no position advance:
-    //   - [WATCHDOG_START_TIMEOUT_MS] before playback ever advanced (the source never produced data);
+    //   - [WATCHDOG_START_TIMEOUT_MS] for a cold start, or [WATCHDOG_EPISODE_OPEN_MS] for an opening episode
     //   - the tighter [WATCHDOG_STALL_TIMEOUT_MS] once it had (a mid-stream stall that never recovers).
     // A user pause resets the clock (holding position is then intent, not failure), a terminal
     // error/ended state suspends it, and any position advance both re-arms the clock AND clears a
@@ -6013,7 +6032,7 @@ private fun rememberPlaybackStall(
                 if (stallError) stallError = false
                 continue
             }
-            val bound = if (everAdvanced) WATCHDOG_STALL_TIMEOUT_MS else WATCHDOG_START_TIMEOUT_MS
+            val bound = s.watchdogLimitMs(playbackSessionKey.playable, everAdvanced)
             if (now - lastProgressAt >= bound) stallError = true
         }
     }
@@ -6131,7 +6150,7 @@ internal class PlayerMountAdmission(
     }
 
     fun decoded(state: PlayerState) = !verifyingDecoder ||
-        state.hasPlaybackReceipt() && state.acceptsEpisodeMain(playable, intent?.language)
+        state.hasPlaybackReceipt() && state.acceptsEpisodeMain(playable, intent?.language, intent?.mayUseOtherMain == true)
 
     fun reveal(engine: Any, state: PlayerState, terminal: Boolean, userMuted: Boolean, restore: (Boolean) -> Unit): Boolean {
         if (!verifyingDecoder || pendingPicture || terminal || audio != MountedAudioVerdict.ACCEPTED ||
@@ -6180,12 +6199,15 @@ private fun MountedAudioEffect(
         else playerState.hasEnded || playerState.startupEvidence != PlaybackStartupEvidence.AWAITING &&
             (playerState.startupEvidence != PlaybackStartupEvidence.UNAVAILABLE || playerState.durationMs > 0L)
     val intent = admission.intent ?: admission.preferred
-    LaunchedEffect(admission, engine, tracks, phase(), intent, started, decoded) {
+    val decodedLanguage = playerState.metadata.audioLanguage?.takeIf {
+        intent?.mayUseOtherMain == true && playerState.matchesDecodedAudio()
+    }
+    LaunchedEffect(admission, engine, tracks, phase(), intent, started, decoded, decodedLanguage) {
         if (phase() == DefaultTrackPhase.HELD_BY_EXPLICIT_SELECTION ||
             phase() == DefaultTrackPhase.WAITING_FOR_INVENTORY && tracks.isNotEmpty()) return@LaunchedEffect
         if (engine.state.value.audioTracks != tracks) return@LaunchedEffect
         if (intent != null) {
-            val decision = inheritedAudioDecision(intent, tracks)
+            val decision = inheritedAudioDecision(intent, tracks, decodedLanguage)
             val matching = decision.matches
             val target = com.vortx.android.player.audio.AudioTrackFidelity.refine(
                 matching, matching.firstOrNull()?.id, emptyList(),
@@ -6193,7 +6215,8 @@ private fun MountedAudioEffect(
             )
             if (target != null && tracks.none { it.id == target && it.selected }) engine.selectAudioTrack(target)
             if (!admission.automatic) return@LaunchedEffect
-            if (decision.verdict == MountedAudioVerdict.ACCEPTED && decoded) {
+            // Let the inventory settle before revealing a different main track.
+            if (decision.verdict == MountedAudioVerdict.ACCEPTED && decoded && !decision.differentMain) {
                 admission.checkedAudio(engine, tracks)
                 admission.audio = MountedAudioVerdict.ACCEPTED
                 return@LaunchedEffect

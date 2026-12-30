@@ -1062,7 +1062,7 @@ internal fun PlayerChrome(
                         revealed = setOfNotNull(episodeChoices.singleOrNull { it.selected }?.episode?.id))
                 }
                 var finding by remember(visit) { mutableStateOf(false) }
-                var target by remember(visit) { mutableStateOf<EpisodeMenuTarget?>(null) }
+                var target by remember(visit, failedEpisode, sourceSwitching) { mutableStateOf<EpisodeMenuTarget?>(null) }
                 var order by remember(visit) { mutableStateOf(EpisodeOrder.ASCENDING) }
                 val orderedChoices = remember(navigation, order) {
                     val choices = episodeChoices.associateBy { it.episode }
@@ -1086,7 +1086,7 @@ internal fun PlayerChrome(
                             add(SheetOption(stringResource(R.string.player_episode_retry, failed.season, failed.episode), false,
                                 spokenLabel = stringResource(R.string.player_episode_retry_spoken, failed.season, failed.episode),
                                 detail = if (navigation.visible(failed)) failed.title.displayLabel() else hidden,
-                                dismissOnPick = false, onPick = onRetryEpisode))
+                                enabled = !sourceSwitching, dismissOnPick = false, onPick = onRetryEpisode))
                             if (onFailedEpisodeSources != null && !sourceSwitching && playable.privateSession == null) {
                                 add(SheetOption(stringResource(R.string.episode_end_choose_source), false,
                                     onPick = { onFailedEpisodeSources(failed.id) }))
@@ -3678,7 +3678,9 @@ private fun PlayerErrorOverlay(
 ) {
     val recoveryFocus = remember { FocusRequester() }
     val panel = episodeRecoveryPanel(episodeSwitchPending, episodeRecoveryPending, onRecoveryNext != null)
-    LaunchedEffect(panel) {
+    val focusNext = isTvPlayer && !privateSession && panel == EpisodeRecoveryPanel.NEXT
+    val initialFocus = Modifier.focusRequester(recoveryFocus)
+    LaunchedEffect(panel, focusNext) {
         withFrameNanos { }
         runCatching { recoveryFocus.requestFocus() }
     }
@@ -3723,7 +3725,7 @@ private fun PlayerErrorOverlay(
                     fontSize = 15.sp,
                     modifier = Modifier
                         .vortxGlassProminent(shape = RoundedCornerShape(8.dp), tint = emberAccent)
-                        .focusRequester(recoveryFocus)
+                        .then(if (focusNext) Modifier else initialFocus)
                         .then(tvOverlayFocusExitModifier(isTvPlayer))
                         .clickable(onClick = if (privateSession) onBack else onRetry)
                         .padding(horizontal = 16.dp, vertical = 10.dp),
@@ -3746,7 +3748,8 @@ private fun PlayerErrorOverlay(
             }
             if (onRecoveryNext != null && !privateSession) {
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    RecoveryEpisodeAction(stringResource(R.string.episode_end_play), isTvPlayer) { onRecoveryNext(false) }
+                    RecoveryEpisodeAction(stringResource(R.string.episode_end_play), isTvPlayer,
+                        if (focusNext) initialFocus else Modifier) { onRecoveryNext(false) }
                     RecoveryEpisodeAction(stringResource(R.string.episode_end_next_sources), isTvPlayer) { onRecoveryNext(true) }
                 }
             }

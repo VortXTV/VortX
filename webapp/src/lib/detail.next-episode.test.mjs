@@ -3814,6 +3814,49 @@ function reviewFile(file, path, extra) {
 }
 const reviewTail = "2160p.WEB-DL.HEVC-Group.mkv";
 const reviewName = n => "Harbour.S01E0" + n + "." + reviewTail;
+for (const [field,claim,allowed = false] of [
+  ["name","The Office UK S01 COMPLETE 2160p"], ["name","Other Show S01 2160p"],
+  ["description","The Office UK 2160p"], ["title","The Office UK (2001) 2160p WEB-DL"],
+  ["description","Title: Other Show"], ["title","The Office (UK) WEB-DL HEVC"],
+  ["watched title","Other Show S01"], ["watched title","The Office UK S01 COMPLETE"],
+  ["description","The 100 S01 COMPLETE 2160p"], ["description","Title: The 100"], ["name","Other Show 2 S01 COMPLETE"],
+  ["description","9-1-1 S01 COMPLETE"], ["title","Title: 9-1-1"], ["description","The Office UK (2001) Season One"],
+  ["description","3 Body Problem S01 COMPLETE"], ["description","The Office US (2005) Season One",true],
+  ["name","The Office US S01 COMPLETE 2160p",true], ["description","The Office US 2160p",true],
+  ["title","The Office (US) 2160p WEB-DL",true], ["description","Title: The Office",true],
+  ["name","[RD+] Torrentio 2160p",true], ["description","English Audio • 2160p WEB-DL\n120 seeders • 3 GB",true],
+  ["title","WEB-DL HEVC HDR 2160p",true], ["description","Title: 2160p WEB-DL",true],
+  ["description","The Office The Complete First Season S01",true], ["description","The Office Serie Completa S01-S05",true],
+  ["description","(2024) S01",true], ["description","Title: 3 GB",true],
+]) {
+  for (const mode of ["Next","drawer","EOF","My audio"]) {
+    test("edition check reads " + field + " before playback (" + claim.replace("\n"," ") + ", " + mode + ")", async t => {
+      const row = n => reviewFile(reviewName(n).replace("Harbour","The.Office"));
+      const first = row(1), second = row(2);
+      if (field === "watched title") {
+        first.title = claim;
+        Object.assign(second,reviewFile(reviewName(2).replace("Harbour","Unrelated")));
+        first.name = second.name = "[RD+] 2160p English";
+      } else second[field] = claim + (field === "name" ? "" : "\n" + second.behaviorHints.filename);
+      const f = fixture(id => [addon("a",id.endsWith(":1") ? first : second)]);
+      f.meta = async () => ({...series,name:"The Office (US)"});
+      globalThis.detailSettings = { preferredAudioOnly:mode === "My audio",audioLang:"en" };
+      t.after(() => { globalThis.detailSettings = {}; closeDetail(); });
+      await watchEpisode(newHost(),1);
+      const start = episodeFrame(f,0,"en");
+      if (mode === "drawer") start.browse.play(start.browse.episodes()[1]);
+      else if (mode === "Next") start.onNextEpisode();
+      else {
+        start.onPrepareNextEpisode(); await flush();
+        const offer = await start.onPreloadNextEpisode();
+        if (!allowed) assert.equal(offer,null);
+        start.onNextEpisode("eof");
+      }
+      await flush();
+      assert.equal(f.played[1]?.url,allowed ? second.url : undefined);
+    });
+  }
+}
 for (const mode of ["Next","drawer","My audio"]) {
   for (const style of ["Queen.of.Tears.E0#","Queen.of.Tears.EP0#","S01E0# - Lost Souls","S01E0#.Lost.Souls",
     "1x0# - Lost Souls","0# - Lost Souls","S01E0#","La.Casa.de.Papel.S01E0#","[SubsPlease] Sousou no Frieren - 0# (2160p)"]) {
@@ -4259,6 +4302,45 @@ function formattedEpisode(n, { route = "proxy", team = "Group", grade = "WEB-DL"
     description: file + "\n👤 21 💾 1.4 GB ⚙️ Index",
     behaviorHints: { filename: file, bingeGroup: group ?? formatGroup + (language ? "|" + language : ""), videoSize: 1_400_000_000 },
   };
+}
+for (const route of ["worker","proxy","playback"]) for (const mode of ["Next","drawer","EOF","My audio"]) {
+  for (const scenario of ["other team","only mirrors","mixed units","unknown audio"]) {
+    test("strict labelled episodes keep the closest watched file (" + route + ", " + mode + ", " + scenario + ")", async t => {
+      const entry = (n,id,team,size) => {
+        const code = route === "proxy" ? "e." + routeCode(id,43) + "." + routeCode(id+90,400) :
+          route === "playback" ? routeCode(id,22) : "a" + id + "b";
+        const row = formattedEpisode(n,{route,team,code});
+        row.name = "[RD+] 1080p English";
+        row.description = row.behaviorHints.filename;
+        if (typeof size === "string") {
+          delete row.behaviorHints.videoSize;
+          row.description += "\n" + size;
+        } else row.behaviorHints.videoSize = size;
+        return row;
+      };
+      const from = entry(1,1,"FLUX",1_400_000_000);
+      const near = entry(2,2,"FLUX",scenario === "mixed units" ? "1.4 GB" : 1_400_000_000);
+      const far = entry(2,3,"FLUX",scenario === "mixed units" ? "1.36 GB" : 14_000_000_000);
+      const rows = [far,near];
+      if (scenario === "other team") rows.unshift(entry(2,4,"CAKES[TGx]",39_000_000_000));
+      if (scenario === "unknown audio") near.name = "[RD+] 1080p";
+      globalThis.detailLocal = {hideUnknownAudio:true};
+      globalThis.detailSettings = {preferredAudioOnly:mode === "My audio",audioLang:"en"};
+      t.after(() => { globalThis.detailSettings = {}; globalThis.detailLocal = {}; });
+      const f = await openNews(t,id => [addon(aggregateBase,...(id.endsWith(":1") ? [from] : rows))],[aggregateBase]);
+      const { url,options } = f.played[0];
+      options.onSourceOutcome(url,{kind:"played",width:1920,height:1080},{language:"en",current:()=>true});
+      if (mode === "drawer") options.browse.play(options.browse.episodes()[1]);
+      else if (mode === "Next") options.onNextEpisode();
+      else {
+        options.onPrepareNextEpisode(); await flush();
+        assert.equal(await options.onPreloadNextEpisode(),null);
+        options.onNextEpisode("eof");
+      }
+      await flush();
+      assert.equal(f.played[1]?.url,scenario === "unknown audio" ? far.url : near.url);
+    });
+  }
 }
 async function fromFormat(t, from, rows, mode = "Next", prepareOnly = true) {
   globalThis.detailSettings = { preferredAudioOnly: mode === "My audio" };

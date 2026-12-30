@@ -15,8 +15,12 @@ data class PlaybackAudioIntent(
     val variant: String? = null,
     /** One automatic handoff whose next file has no independently proven audio label. */
     @Transient internal val requireDecodedMain: Boolean = false,
+    /** A verified episode may use another internal main track when this preference is unavailable. */
+    @Transient internal val allowOtherMain: Boolean = false,
 ) {
     enum class Role { MAIN, COMMENTARY, DESCRIPTION, HEARING_IMPAIRED }
+
+    internal val mayUseOtherMain get() = requireDecodedMain && allowOtherMain && role == Role.MAIN
 
     fun matchingTracks(tracks: List<PlayerTrack>): List<PlayerTrack> {
         val preferred = playbackAudioLanguage(language) ?: return emptyList()
