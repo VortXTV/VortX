@@ -1848,6 +1848,8 @@ class DetailViewModel(
     // Manual options have already been deduplicated and capped. Neither operation can hide an eligible sibling.
     fun admittedAutomaticSwitches(): List<StreamSource> {
         val choice = automaticChoice(_selectedEpisodeId.value ?: id) ?: return emptyList()
+        if (choice.mount.playable.inheritedAudioIntent?.requireDecodedMain == true && choice.deliveries == null)
+            return emptyList()
         return choice.eligible(visiblePlayerGroups()).singleOrNull()?.streams.orEmpty()
     }
 

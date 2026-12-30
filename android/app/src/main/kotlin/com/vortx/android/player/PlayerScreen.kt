@@ -6152,6 +6152,18 @@ internal class PlayerMountAdmission(
     fun decoded(state: PlayerState) = !verifyingDecoder ||
         state.hasPlaybackReceipt() && state.acceptsEpisodeMain(playable, intent?.language, intent?.mayUseOtherMain == true)
 
+    fun hasDecodedMain(state: PlayerState) = verifyingDecoder && state.hasPlaybackReceipt() &&
+        state.acceptsEpisodeMain(playable, preferred = null)
+
+    // A confirmed foreign main with no matching track can spend a held copy. An
+    // unfinished decoder or a selectable alternative in this file cannot.
+    fun settledAudio(state: PlayerState, decision: InheritedAudioDecision) = when {
+        decoded(state) -> decision.verdict
+        decision.verdict == MountedAudioVerdict.WRONG && decision.matches.isEmpty() &&
+            hasDecodedMain(state) -> MountedAudioVerdict.WRONG
+        else -> MountedAudioVerdict.UNVERIFIED
+    }
+
     fun reveal(engine: Any, state: PlayerState, terminal: Boolean, userMuted: Boolean, restore: (Boolean) -> Unit): Boolean {
         if (!verifyingDecoder || pendingPicture || terminal || audio != MountedAudioVerdict.ACCEPTED ||
             checked?.first !== engine || checked?.second != state.audioTracks || !decoded(state) ||
@@ -6202,7 +6214,8 @@ private fun MountedAudioEffect(
     val decodedLanguage = playerState.metadata.audioLanguage?.takeIf {
         intent?.mayUseOtherMain == true && playerState.matchesDecodedAudio()
     }
-    LaunchedEffect(admission, engine, tracks, phase(), intent, started, decoded, decodedLanguage) {
+    val decodedMain = !decoded && admission.hasDecodedMain(playerState)
+    LaunchedEffect(admission, engine, tracks, phase(), intent, started, decoded, decodedLanguage, decodedMain) {
         if (phase() == DefaultTrackPhase.HELD_BY_EXPLICIT_SELECTION ||
             phase() == DefaultTrackPhase.WAITING_FOR_INVENTORY && tracks.isNotEmpty()) return@LaunchedEffect
         if (engine.state.value.audioTracks != tracks) return@LaunchedEffect
@@ -6231,8 +6244,8 @@ private fun MountedAudioEffect(
         if (phase() == DefaultTrackPhase.HELD_BY_EXPLICIT_SELECTION || current.hasError ||
             current.audioTracks != tracks || admission.intent != intent) return@LaunchedEffect
         admission.audio = when {
+            intent != null -> admission.settledAudio(current, inheritedAudioDecision(intent, tracks))
             !admission.decoded(current) -> MountedAudioVerdict.UNVERIFIED
-            intent != null -> inheritedAudioDecision(intent, tracks).verdict
             knownWrongAutomaticAudio(tracks, preferences, matchAudioSub) -> MountedAudioVerdict.WRONG
             else -> MountedAudioVerdict.ACCEPTED
         }
@@ -6264,7 +6277,7 @@ private fun AutomaticSourceEffects(
     val currentPlayable = sourceSwitchState.playable
     val inherited = currentPlayable.inheritedAudioIntent != null
     val audioAlternates = remember(outerPlaybackSessionId, currentPlayable.playbackContext?.identityKey ?: currentPlayable.mediaRef, inherited) {
-        AutomaticAudioAlternates(maxAlternates = if (inherited) 1 else 2)
+        AutomaticAudioAlternates(currentPlayable.inheritedAudioIntent)
     }
     LaunchedEffect(playbackSessionKey, admission.audio, sourceSwitchState.pendingSwitch, sourceOptions, playerExitRequested) {
         val audioVerdict = admission.audio
