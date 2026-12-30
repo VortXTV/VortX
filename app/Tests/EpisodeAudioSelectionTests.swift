@@ -481,6 +481,61 @@ extension EpisodeAudioSelectionTests {
                      decorated.replacingOccurrences(of: "Example", with: "Other")] {
             check(select([filename(text)], watching: previous).isEmpty, "decorative credits cannot replace another series or team")
         }
+        func pack(_ episode: Int, id: String, collection: String = "133", token: String = "fixture") -> CoreStream {
+            row(episode, path: "media/bundle", leaf: "member",
+                query: "?token=\(token)&torrent_id=\(collection)&file_id=\(id)")
+        }
+        let oldPack = pack(1, id: "32"), nextPack = pack(2, id: "37")
+        let packGrant = live(nextPack, watching: oldPack)
+        check(picked(packGrant) == [nextPack] && !opens(nextPack, packGrant, prepared: true) &&
+              opens(nextPack, packGrant) && !opens(nextPack, packGrant),
+              "one witnessed pack can serve a different verified episode by its explicit file ID")
+        for bad in [pack(2, id: "32"), pack(2, id: "032"), pack(2, id: "37", collection: "134"),
+                    pack(2, id: "37&file_id=38"), pack(2, id: "-2"), pack(3, id: "37"), pack(2, id: "37", token: "new"),
+                    row(2, path: "media/bundle", leaf: "member", query: "?token=new&file_id=37")] {
+            check(picked(live(bad, watching: oldPack)).isEmpty, "credential rotation or a conflicting pack is not a distinct file")
+        }
+        func labelled(_ name: String, _ episode: Int, about: String? = nil) -> CoreStream {
+            var extra: [String: Any] = ["behaviorHints": ["filename": name, "bingeGroup": "watched"]]
+            extra["description"] = about
+            return row(episode, leaf: name, extra: extra)
+        }
+        for text in ["3 Days", "012 - The Storm"] {
+            let next = labelled("Example - S01E02 - " + text + ".2160p.WEB-DL.HEVC-Group.mkv", 2)
+            let grant = live(next, watching: previous)
+            check(picked(grant) == [next] && opens(next, grant), "a number in an episode title is not a second episode")
+        }
+        for text in ["03", "E03", "3 WEB-DL", "3", "03 - Other", "3 Days S01E03"] {
+            let bad = labelled("Example - S01E02 - " + text + ".2160p.WEB-DL.HEVC-Group.mkv", 2)
+            check(picked(live(bad, watching: previous)).isEmpty, "a real range or contradictory number stays closed")
+        }
+        for separator in [" ", "_"] {
+            func numbered(_ number: Int, series: String = "Example", crew: String = "Crew") -> CoreStream {
+                let text = "[\(crew)] \(series) - 0\(number) [2160p][HEVC].mkv"
+                return labelled(text.replacingOccurrences(of: " ", with: separator), number)
+            }
+            let current = numbered(1), next = numbered(2), third = numbered(3)
+            let profileFile = StreamRanking.episodeFile(current)
+            let snapshot = SeriesSourceSticky.Snapshot(seriesKey: meta.libraryId, profile: profile, addon: addon,
+                bingeGroup: "watched", audioLanguage: "en", resolution: 2160, watchedClass: .instant,
+                installation: choice.installation, measuredResolution: 2160, displayedHeight: 2160,
+                sourceGrade: profileFile.grade?.rawValue, releaseTeamKey: profileFile.teamKey,
+                numberedFileKey: profileFile.numberedFileKey)
+            func numberedPick(_ rows: [CoreStream], season: Int = 1) -> [CoreStream] {
+                let receipt = live(rows[0], watching: current, siblings: Array(rows.dropFirst()))
+                let picked = owner.automaticGroups(receipt.groups ?? [], choice: snapshot, season: season, episode: 2,
+                    directOnly: false, cold: receipt, checkingAudioFor: meta.name).flatMap(\.streams)
+                if let first = picked.first {
+                    check(receipt.admitsMemberForPlayback(first, url: first.playableURL!, base: base, meta: meta,
+                        choice: snapshot, resolved: false, prepared: false), "the witnessed numbered file passes the one-shot issue")
+                }
+                return picked
+            }
+            check(numberedPick([third, next]) == [next], "direct first-season absolute numbering selects only the requested member")
+            for bad in [current, third, numbered(2, series: "Other"), numbered(2, crew: "Wrong")] {
+                check(numberedPick([bad]).isEmpty, "an absolute filename cannot override the title, team or episode")
+            }
+        }
         let nearest = row(2, path: "one", size: 3_010_000_000)
         let farther = row(2, path: "two", size: 3_100_000_000)
         for preparing in [false, true] {
