@@ -692,8 +692,7 @@ export function noteEpisodeNumbers(series: string, rows: readonly Video[], video
   videos.forEach((video, index) => catalogue.set(video, { series, index, days, numbers:numbered }));
 }
 
-function namedEpisode(text: string, episode: Video, context?: string) {
-  if (/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(text)) return;
+function chapterClaims(text: string) {
   const explicit = /^(?:(.*?)[ ._-]+)?(?:s(?:eason)?[ ._-]*(\d{1,3})[ ._-]*e(?:p(?:isode)?)?[ ._-]*|(\d{1,3})x|ep?)(\d{1,5})(?:v\d+)?(?![a-z0-9])/i.exec(text);
   // A bare chapter is evidence in a file name or a description of this show.
   // A badge, folder, audio layout or encoder version is not another chapter.
@@ -703,6 +702,12 @@ function namedEpisode(text: string, episode: Video, context?: string) {
   const numbered = /^(?:(.*?)[ ._-]+)?(?:folge|part)[ ._-]+(\d{1,4})(?![a-z0-9])/i;
   const leading = /^(\d{1,4})(?:v\d+)?[ ._]+-[ ._]+/i;
   const match = explicit ?? dated ?? dashed ?? numbered.exec(text) ?? leading.exec(text) ?? tagged.exec(text);
+  return { match, explicit, dated, dashed };
+}
+
+function namedEpisode(text: string, episode: Video, context?: string) {
+  if (/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(text)) return;
+  const { match, explicit, dated, dashed } = chapterClaims(text);
   if (!match) return;
   const digits = match[match.length - 1];
   if (explicit) {
@@ -1104,7 +1109,8 @@ function preferredCut(current: Edition, candidate: Edition) {
 }
 
 function numberedBonus(file: string, episode: Video) {
-  const chapter = /(?:^|[ ._-])(?:s\d+[ ._-]*ep?\d+|\d+x\d+|ep?\d+)(?![a-z0-9])/i.exec(file);
+  if (!/behind/i.test(file)) return false;
+  const chapter = chapterClaims(file).match;
   if (!chapter) return false;
   return /(?<![\p{L}\p{N}])behind[ ._-]+the[ ._-]+scenes(?![\p{L}\p{N}])/iu.test(file.slice(chapter.index + chapter[0].length)) &&
     ![episode.title, episode.name].some(title => title && seriesName(title).includes("behind the scenes"));

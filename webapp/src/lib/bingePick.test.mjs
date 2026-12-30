@@ -802,6 +802,15 @@ for (const route of ["peer","direct","Usenet"]) {
     if (route === "peer") assert.equal(proof(true).member(other,next,make(3,"French").behaviorHints.filename),undefined);
   });
 }
+for (const mark of ["S01E02v2","S01.Episode.02","Season.1.Episode.2","S01.E.02","1x02","Part.02","- 02"]) {
+  test("numbered bonus uses the same chapter spelling as the admitted file (" + mark + ")", () => {
+    const clip = releaseFile("Harbour",mark,"Behind.the.Scenes.");
+    const full = chapterFile(2,chapterName(2).replace("-Crew","-Other"));
+    clip.description = full.description = "Audio: English";
+    assert.deepEqual(recheck(chapterFile(1),[clip,full]),[full]);
+    assert.deepEqual(recheck(chapterFile(1),[clip]),[clip]);
+  });
+}
 test("a series or episode called Behind the Scenes stays a full-length option", () => {
   const episode = releaseFile("Harbour","S01E02","Behind.the.Scenes.");
   const ordinary = chapterFile(2);
