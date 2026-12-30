@@ -120,9 +120,9 @@ function reportedText(s: Stream, separator = " "): string {
 
 /** A stream's add-on name, then the rest of its text (title, description, file name), each read as qualityText
  *  reads the whole, so the two joined are qualityText. */
-function nameAndRest(s: Stream): readonly [string, string] {
-  return [withoutTemplates(lowerText([s.name])),
-    withoutTemplates(lowerText([s.title, s.description, s.behaviorHints?.filename], "\0")).replaceAll("\0", " ")];
+function nameAndRest(s: Stream, clean: (text: string) => string): readonly [string, string] {
+  return [clean(withoutTemplates(lowerText([s.name]))),
+    withoutTemplates(lowerText([s.title, s.description, s.behaviorHints?.filename], "\0")).split("\0").map(clean).join(" ")];
 }
 
 /** A token matched only at delimiter boundaries (no alphanumeric either side). */
@@ -1000,7 +1000,10 @@ function technicalTags(t: string): string {
  *  words between the two are skipped too, and "The.French.Dispatch.2021" claims no French. Tags in the name
  *  after its quality still count. Otherwise it reads the joined text as technicalTags does. */
 function streamTechnicalTags(s: Stream, clean: (text: string) => string = (text) => text): string {
-  const [name, rest] = nameAndRest(s).map(clean);
+  return releaseTags(...nameAndRest(s, clean));
+}
+
+function releaseTags(name: string, rest: string): string {
   const nameStart = TECHNICAL_TAGS_START_RE.exec(name)?.index;
   const restStart = TECHNICAL_TAGS_START_RE.exec(rest)?.index;
   if (nameStart !== undefined && restStart !== undefined) return `${name.slice(nameStart)} ${rest.slice(restStart)}`;
@@ -1287,8 +1290,8 @@ function withoutSecondaryLanguages(text: string): string {
     .replace(/(?:\b(?:subs?|subtitles?|captions?)|💬)\s+[a-z]{2,12}(?![a-z0-9])/gu, "")
     .replace(/(?<![a-z0-9])(?:subs?|subtitles?|captions?)[._-]+([a-z]{2,12})(?![a-z0-9])/g,
       (match, token) => episodeGroupLanguage(token) ? "" : match)
-    .replace(/(?<![a-z0-9])(?:sub(?:s|titles?)?|captions?)\s*[:=][^\r\n]*/g, "")
-    .replace(/(?<![a-z0-9])(?:sub(?:bed)?[ ._-]*[a-z]{2,12}|[a-z]{2,12}[ ._-]+(?:subbed|subs?|subtitles?|commentary))(?![a-z0-9])/g, "");
+    .replace(/(?<![a-z0-9])(?:sub(?:s|titles?)?|captions?)\s*[:=][^\r\n]*?(?=[\r\n]|[·•|]\s*(?:audio|languages?)\s*[:=]|$)/g, "")
+    .replace(/(?<![a-z0-9])(?:sub(?:bed)?[ ._-]*[a-z]{2,12}|[a-z]{2,12}[ ._-]+(?:subbed|subs?|subtitles?|captions?|commentary))(?![a-z0-9])/g, "");
 }
 
 // This release has already played. Read only technical tags and explicit audio fields:
@@ -1611,10 +1614,20 @@ function isMultiLanguage(t: string): boolean {
  *  release naming the viewer's language, several languages or none is kept, and so is everything when the
  *  viewer's language is one the parser cannot read. Only the technical tags count (streamTechnicalTags, as the
  *  row facts read them), so a title word is no claim. */
-function singleForeignAudio(s: Stream, t: string, viewerLang: string): boolean {
+function singleForeignAudio(s: Stream, viewerLang: string): boolean {
   const viewer = ANY_LANGUAGE_MATCHERS.find(([code]) => code === viewerLang);
-  if (!viewer || claimed(viewer[1], t) || isMultiLanguage(t)) return false;
-  const tags = streamTechnicalTags(s, withoutSecondaryLanguages);
+  // Check for the viewer's language and multilingual audio only after
+  // removing subtitle claims from each independently supplied field.
+  const labels: string[] = [];
+  const [name, rest] = nameAndRest(s, text => {
+    const field = withoutSecondaryLanguages(text);
+    // A separate audio list may precede the filename and its resolution.
+    for (const label of field.matchAll(/(?<![a-z0-9])(?:audio|languages?)\s*[:=]([^\r\n·•]*)/g)) labels.push(label[1]);
+    return field;
+  });
+  const audio = name + " " + rest;
+  if (!viewer || claimed(viewer[1], audio) || isMultiLanguage(audio)) return false;
+  const tags = [releaseTags(name, rest), ...labels].join(" ");
   if (!UNSUPPORTED_LANGUAGE.test(tags)) {
     return AUDIO_LANGUAGE_MATCHERS.some(([code, matchers]) => code !== viewerLang && claimed(matchers, tags));
   }
@@ -1760,7 +1773,7 @@ export function applyStreamFilters(groups: StreamGroup[], s: Settings,
     const languages = local?.hideUnknownAudio ? statedAudio(stream) : null;
     if (supportedLanguage && (languages
       ? languages.size === 1 && !languages.has(viewerLang)
-      : singleForeignAudio(stream, t, viewerLang))) return exclude(stream, "Only another audio language reported");
+      : singleForeignAudio(stream, viewerLang))) return exclude(stream, "Only another audio language reported");
     if (hide.length && hide.some((w) => t.includes(w))) return exclude(stream, "Matches a Hide rule");
     if (need.length && !need.some((w) => t.includes(w))) return exclude(stream, "No required term found");
     if (hidePattern?.test(t)) return exclude(stream, "Matches a Hide rule");

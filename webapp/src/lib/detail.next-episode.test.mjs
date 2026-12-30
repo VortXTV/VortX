@@ -3814,6 +3814,30 @@ function reviewFile(file, path, extra) {
 }
 const reviewTail = "2160p.WEB-DL.HEVC-Group.mkv";
 const reviewName = n => "Harbour.S01E0" + n + "." + reviewTail;
+for (const label of ["Hungarian","Ukrainian","Danish","Greek","Romanian","Thai","Tamil","CZ","French"]) {
+  for (const [tag, description, allowed] of [
+    [label + ".H.264.Subs.English", "", false],
+    [label + ".H.264.Captions.English", "", false],
+    [label + ".H.264.English.Captions", "", false],
+    [label, "Audio: " + label + "\nSubtitles: English", false],
+    ["H.264", "Subtitles: English | Audio: " + label, false],
+    ["H.264.DDP", "Subtitles: English | Audio: " + label + ", Japanese", true],
+    ["Subs." + label, "", true],
+    [label + ".English", "", true],
+    ["English.Subs." + label, "", true],
+  ]) {
+    test("Watch keeps subtitle labels separate from audio (" + label + ", " + tag + ")", async t => {
+      const item = reviewFile("Harbour.S01E01.2160p.WEB-DL." + tag + "-FLUX.mkv");
+      if (description) item.description = description;
+      const f = fixture(() => [addon("a",item)]);
+      globalThis.detailSettings = { preferredAudioOnly:true, audioLang:"en", safetyFilter:"off" };
+      t.after(() => { globalThis.detailSettings = {}; closeDetail(); });
+      await watchEpisode(newHost(),1);
+      assert.equal(f.played[0]?.url,allowed ? item.url : undefined);
+    });
+  }
+}
+
 for (const label of ["Hungarian","Ukrainian","Danish","Greek","Romanian","Thai","Tamil","CZ"]) {
   for (const mode of ["EOF","drawer","Next"]) {
     test("My audio checks the file when the badge is silent (" + label + ", " + mode + ")", async t => {
