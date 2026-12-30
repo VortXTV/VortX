@@ -296,6 +296,63 @@ enum AppleCWSelectionTests {
         let dub = link("sig=fr&exp=4102444800", name: "French 1080p", file: "Example.S01E02.1080p.French.mkv")
         check(carryOn([lower]) == nil && carryOn([successor], floor: 2160) == nil && carryOn([dub]) == nil,
               "never a lower resolution or another known language")
+        // A complete record must not refuse what an incomplete one plays. The add-on answers the exact episode with
+        // 85 other releases and six files of the watched one that name no language.
+        let crowd = (0..<85).map { member(2, language: "English.", path: "crowd\($0)", release: "elsewhere\($0)") }
+        let six = (0..<6).map { member(2, team: "TeamOne", path: "six\($0)") }
+        let reply = group(lookup.transport, crowd + six)
+        check(limited(reply, previous, noOffset, previousEntry, selectedEdition, floor: 2160) == nil,
+              "six unlabelled files prove nothing, so the strict choice stays open")
+        for record in [selectedEdition, nil] {
+            let played = limited(reply, previous, noOffset, previousEntry, record, floor: 2160, continuing: watching)
+            check(played.map(six.contains) == true, "a press on Up Next plays a file of the watched release")
+        }
+        func offer(_ link: String, name: String = "4K", file: String? = "Example.S01E02.2160p.WEB-DL.HEVC-TeamOne.mkv",
+                   release: String = "fixture", about: String? = nil) -> CoreStream {
+            var hints: [String: Any] = ["bingeGroup": release]
+            hints["filename"] = file
+            var row: [String: Any] = ["url": link, "name": name, "behaviorHints": hints]
+            row["description"] = about
+            return stream(row)
+        }
+        let usual = "Example.S01E02.2160p.WEB-DL.HEVC-TeamOne.mkv"
+        for (shape, row) in [
+            ("a text that repeats the release name", offer("https://cdn.invalid/a.mkv", about: "Example.S01E02.2160p.WEB-DL.HEVC-TeamOne\n3 GB")),
+            ("a link without a file name", offer("https://addon.invalid/playback/a1b2c3d4e2f")),
+            ("a long resolve link", offer("https://addon.invalid/resolve/service/KEY/abc/null/0/" + usual)),
+            ("another port", offer("https://cdn.invalid:8443/m/" + usual)),
+            ("a server at home", offer("http://192.168.1.5:3000/m/" + usual)),
+            ("a link with its own keys", offer("https://cdn.invalid/m/" + usual + "?key=abc123&d=77")),
+            ("no resolution anywhere", offer("https://cdn.invalid/a.mkv", name: "WEB", file: "Example.S01E02.WEB-DL.mkv")),
+            ("a mixed language label", offer("https://cdn.invalid/a.mkv", file: "Example.S01E02.2160p.WEB-DL.MULTi.TRUEFRENCH.mkv")),
+        ] {
+            check(limited(group(lookup.transport, crowd + [row]), previous, noOffset, previousEntry, selectedEdition,
+                          floor: 2160, continuing: watching) == row, "the watched release plays with " + shape)
+        }
+        // A series that its files spell differently from the catalogue. The last file is the witness.
+        for (watchedName, nextName, accepted) in [
+            ("The.Example.US.S01E01.2160p.WEB-DL.mkv", "The.Example.US.S01E02.2160p.WEB-DL.mkv", true),
+            ("Das.Beispiel.S01E01.2160p.WEB-DL.mkv", "Das.Beispiel.S01E02.2160p.WEB-DL.mkv", true),
+            ("Das.Beispiel.S01E01.2160p.WEB-DL.mkv", "Beispielhaft.S01E02.2160p.WEB-DL.mkv", false),
+            ("Example.S01E01.2160p.WEB-DL.mkv", "Different.Show.S01E02.2160p.WEB-DL.mkv", false),
+        ] {
+            var entry = previousEntry
+            entry.qualityText = StreamRanking.signature(offer("https://cdn.invalid/b.mkv", file: watchedName))
+            let row = offer("https://cdn.invalid/a.mkv", file: nextName)
+            check((limited(group(lookup.transport, crowd + [row]), previous, noOffset, entry, selectedEdition,
+                           floor: 2160, continuing: .init(release: "fixture", language: "en")) == row) == accepted,
+                  "the last file names the series: " + nextName)
+        }
+        for (reason, row) in [
+            ("another episode", offer("https://cdn.invalid/a.mkv", file: "Example.S01E03.2160p.WEB-DL.mkv")),
+            ("a lower resolution", offer("https://cdn.invalid/a.mkv", name: "1080p", file: "Example.S01E02.1080p.WEB-DL.mkv")),
+            ("another language", offer("https://cdn.invalid/a.mkv", file: "Example.S01E02.2160p.WEB-DL.French.mkv")),
+            ("a sample", offer("https://cdn.invalid/sample.mkv", file: "Example.S01E02.2160p.sample.mkv")),
+            ("another series from another release", offer("https://cdn.invalid/a.mkv", file: "Elsewhere.S01E02.2160p.WEB-DL.mkv", release: "elsewhere")),
+        ] {
+            check(limited(group(lookup.transport, [row]), previous, noOffset, previousEntry, selectedEdition,
+                          floor: 2160, continuing: watching) == nil, "Up Next never plays " + reason)
+        }
         let swarmHash = String(repeating: "c", count: 40)
         let swarm = stream(["infoHash": swarmHash, "fileIdx": 0, "name": "English 1080p",
                             "behaviorHints": ["filename": "Example.S01E02.1080p.English.mkv", "bingeGroup": "fixture"]])

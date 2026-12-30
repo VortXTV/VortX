@@ -1607,7 +1607,8 @@ struct CoreContinueWatchingRow: View {
                 sourceAddon: launch.origin.addon, sourceInstallation: launch.installation,
                 debridProviders: launch.providers, enginePlayerVideoId: engineID,
                 wasResume: launch.seconds != nil, preparedUpNext: launch.successorChoice != nil,
-                preparedChoice: launch.successorChoice, startAtSeconds: launch.seconds)
+                preparedChoice: launch.successorChoice, preparedUnproven: launch.successorUnproven,
+                startAtSeconds: launch.seconds)
             if let cid = SourceIndexClient.resumeContentID(itemID: item.id, videoID: meta.videoId,
                                                             season: meta.season, episode: meta.episode) {
                 resumeHoardTask = Task(priority: .utility) {

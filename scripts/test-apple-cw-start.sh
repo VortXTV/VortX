@@ -51,6 +51,12 @@ accepts = resolver.split("func acceptsRemembered(", 1)[1].split("\n    }\n", 1)[
 assert "noFiltersActive" not in accepts and "titleMatchThreshold" not in accepts and "activeIsKids()" in accepts
 assert "isAddonDisabledForActive(base: mount.base)" in accepts and "keepsPin(pin" in accepts
 assert resolver.index("return await resolveInstalled(lookup, supplied: supplied") < resolver.index("if let token, CWInstalledSource.isInstalled(")
+installed = resolver.split("private static func resolveInstalled(", 1)[1].split("return Launch(", 1)[0]
+assert installed.index("refreshForContinueWatching(") < installed.index("if selected == nil, !unproven, let continuing {") \
+    < installed.index("guard let stream = selected"), "the watched release's cached files come before another one"
+assert "guard !checks.isEmpty else { return nil }" not in installed, "nothing to check is no reason to give up"
+for launch in ["app/SourcesTV/HomeView.swift", "app/SourcesiOS/iOSRootView.swift"]:
+    assert "preparedUnproven: launch.successorUnproven" in Path(launch).read_text()
 assert "needs watched release evidence" not in resolver and "watchedInstallation" in general
 for player in ["app/SourcesTV/TVPlayerView.swift", "app/Sources/PlayerScreen.swift"]:
     refused = Path(player).read_text().split("private func refreshMountedSource(", 1)[1].split("presentTerminalLoadFailure()", 1)[0]
@@ -58,6 +64,7 @@ for player in ["app/SourcesTV/TVPlayerView.swift", "app/Sources/PlayerScreen.swi
     whole = Path(player).read_text()
     # Up Next from Home is judged by the last episode only when its record is complete. Otherwise it plays.
     mounted = whole.split("if startedPreparedUpNext {", 1)[1].split("currentPlaybackIsResume = startedFromResume", 1)[0]
+    assert "let proven = !initialPreparedUnproven" in mounted, "a file chosen without proof is not judged by it"
     assert ".watchedRelease(initialPreparedChoice) != nil" in mounted and "currentEpisodeIsInPlayerAdvance = proven" in mounted
     assert "if !proven, initialPreparedChoice?.audioLanguage == nil { incomingEpisodeChoice = nil }" in mounted
     admission = whole.split("private func admitIncomingEpisodeAudio(", 1)[1]

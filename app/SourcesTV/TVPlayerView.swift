@@ -322,6 +322,8 @@ struct TVPlayerView: View {
     var startedFromResume: Bool = false
     var startedPreparedUpNext: Bool = false
     var initialPreparedChoice: SeriesSourceSticky.Snapshot? = nil
+    /// The start did not prove this file against the last episode's record, so that record cannot refuse it.
+    var initialPreparedUnproven: Bool = false
     /// "Play from start" (backlog E): start at 0:00 regardless of any saved resume position. Skips the
     /// engine/account resume lookup below and pins resumeSeconds to 0, leaving the stored resume untouched.
     var startFromZero: Bool = false
@@ -1736,7 +1738,8 @@ struct TVPlayerView: View {
                 if startedPreparedUpNext {
                     // Only a complete record of the last episode can judge this one. Without it the file its own add-on
                     // offers simply plays, and what is heard and seen becomes the record for the episode after it.
-                    let proven = EpisodeSourceOwner(core: core, account: account).watchedRelease(initialPreparedChoice) != nil
+                    let proven = !initialPreparedUnproven
+                        && EpisodeSourceOwner(core: core, account: account).watchedRelease(initialPreparedChoice) != nil
                     currentEpisodeIsInPlayerAdvance = proven
                     incomingEpisodeChoice = initialPreparedChoice
                     if !proven, initialPreparedChoice?.audioLanguage == nil { incomingEpisodeChoice = nil }

@@ -2613,6 +2613,8 @@ struct PlayerScreen: View {
     var startedFromResume: Bool = false
     var startedPreparedUpNext: Bool = false
     var initialPreparedChoice: SeriesSourceSticky.Snapshot? = nil
+    /// The start did not prove this file against the last episode's record, so that record cannot refuse it.
+    var initialPreparedUnproven: Bool = false
     /// yt-direct adaptive pair (trailers): the separate AUDIO stream mpv mounts alongside the video-only
     /// `url` (`--audio-files`). Forces the libmpv engine (AVPlayer can't merge a second remote file).
     var audioSidecarURL: URL? = nil
@@ -4776,7 +4778,8 @@ struct PlayerScreen: View {
             if startedPreparedUpNext {
                 // Only a complete record of the last episode can judge this one. Without it the file its own add-on
                 // offers simply plays, and what is heard and seen becomes the record for the episode after it.
-                let proven = EpisodeSourceOwner(core: core, account: account).watchedRelease(initialPreparedChoice) != nil
+                let proven = !initialPreparedUnproven
+                    && EpisodeSourceOwner(core: core, account: account).watchedRelease(initialPreparedChoice) != nil
                 currentEpisodeIsInPlayerAdvance = proven
                 incomingEpisodeChoice = initialPreparedChoice
                 if !proven, initialPreparedChoice?.audioLanguage == nil { incomingEpisodeChoice = nil }

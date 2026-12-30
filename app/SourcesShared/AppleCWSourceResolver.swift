@@ -327,8 +327,9 @@ extension AppleCWCard {
 /// Resolve the installed transport and its declared resources independently of the
 /// order in which other providers answer. Keep the original base for engine binding.
 struct CWInstalledSource: Sendable {
-    /// What is still known of the series when some of its release proof is missing, for example after an
-    /// update. The next episode stays with this add-on, at the watched resolution or better.
+    /// What is known of the series when no file of the next episode is proven, because part of the record is
+    /// missing or the add-on names its files differently. The next episode stays with this add-on, at the
+    /// watched resolution or better.
     struct Continuity: Sendable {
         let release: String?
         let language: String?
@@ -385,6 +386,19 @@ struct CWInstalledSource: Sendable {
         return CoreStreamSourceGroup(id: transport, addon: reply.addon, streams: reply.streams)
     }
 
+    /// Whether the words in front of the episode number of this file name also stood in the file played before it.
+    /// A catalogue often names a series differently from its files, for example in another language.
+    static func spellsSeries(_ row: CoreStream, as played: String?) -> Bool {
+        func words(_ text: String) -> String {
+            text.lowercased().split { !$0.isLetter && !$0.isNumber }.joined(separator: " ")
+        }
+        guard let played, let name = row.behaviorHints?.filename,
+              let number = name.range(of: #"(?i)(?<![a-z0-9])s[0-9]{1,4}[ ._-]?e[0-9]{1,4}(?![0-9])"#, options: .regularExpression)
+        else { return false }
+        let series = words(String(name[..<number.lowerBound]))
+        return series.count >= 3 && " \(words(played)) ".contains(" \(series) s")
+    }
+
     @MainActor
     func select(in group: CoreStreamSourceGroup, card: AppleCWCard, target: AppleCWCard.Target,
                 saved: LastStreamStore.Entry?, watched: WatchedRelease?, prepared: PreparedEpisodePick?,
@@ -393,7 +407,7 @@ struct CWInstalledSource: Sendable {
         guard card.id == titleID, card.type == type, target.id == provider.videoID, group.id == transport,
               group.addon == provider.source.name,
               PlaybackInstallation.token(for: group.id, profile: profile) == installation else { return nil }
-        func eligible(_ row: CoreStream, remembered: Bool) -> Bool {
+        func eligible(_ row: CoreStream, remembered: Bool, named: Bool = true) -> Bool {
             guard let release = CWPlayedRelease(stream: row, installation: installation),
                   AppleCWCard.acceptsMedia(row, episode: target.episode),
                   AppleCWCard.meetsHistoryFloor(row, floor: floor, remembered: remembered),
@@ -402,19 +416,26 @@ struct CWInstalledSource: Sendable {
                                           target: title, threshold: threshold) else { return false }
             if target.seconds == nil {
                 guard saved?.playedRelease?.repeatsFile(release) != true,
-                      StreamRanking.perFileSeries(row, title: title.title, required: false) else { return false }
+                      !named || StreamRanking.perFileSeries(row, title: title.title, required: false) else { return false }
             }
             return true
         }
         if let exact = saved?.resumeMatch(for: card, target: target, in: [group], profile: profile, pin: pin, cached: cached) {
             return eligible(exact.stream, remembered: true) ? exact.stream : nil
         }
-        if target.seconds == nil, target.episode != nil, watched == nil, let continuing {
-            let rows = group.streams.filter { eligible($0, remembered: false) && continuing.admits($0, cached: cached) }
-            let same = rows.filter { continuing.release != nil && $0.behaviorHints?.bingeGroup == continuing.release }
-            return StreamRanking.best([.init(id: group.id, addon: group.addon, streams: same.isEmpty ? rows : same)],
-                                      continuity: saved?.qualityText, binge: continuing.release,
-                                      pin: pin, debridCachedHashes: cached)
+        if target.seconds == nil, target.episode != nil, let continuing {
+            // The add-on answered for exactly this episode. A missing label never refuses a file of the watched
+            // release, and neither does a series name that the last file spelled the same way.
+            let offered = group.streams.filter { continuing.admits($0, cached: cached) }
+            let same = offered.filter { continuing.release != nil && $0.behaviorHints?.bingeGroup == continuing.release }
+            for rows in [same.filter { eligible($0, remembered: true) },
+                         same.filter { eligible($0, remembered: true, named: false) && Self.spellsSeries($0, as: saved?.qualityText) },
+                         offered.filter { eligible($0, remembered: false) }] {
+                if let best = StreamRanking.best([.init(id: group.id, addon: group.addon, streams: rows)],
+                                                 continuity: saved?.qualityText, binge: continuing.release,
+                                                 pin: pin, debridCachedHashes: cached) { return best }
+            }
+            return nil
         }
         // A missing or ambiguous fingerprint cannot authorise a different cut of the same episode.
         guard target.episode != nil, let watched, watched.installation == installation,
@@ -465,6 +486,9 @@ enum AppleCWSourceResolver {
         let isCurrent: @MainActor () -> Bool
         var isolated = false
         var successorChoice: SeriesSourceSticky.Snapshot?
+        /// The next episode is what the watched add-on offers for it, not a proven file of the watched release.
+        /// The player starts it as it is and does not judge it by that release.
+        var successorUnproven = false
 
         @MainActor
         func bind(_ core: CoreBridge) -> String? {
@@ -547,27 +571,36 @@ enum AppleCWSourceResolver {
         }
         let group = CoreStreamSourceGroup(id: raw.id, addon: raw.addon, streams: rows)
         let cache = DebridCacheAwareness()
-        let continuing = target.seconds == nil && proof == nil
+        let continuing = target.seconds == nil && target.episode != nil
             ? CWInstalledSource.Continuity(release: choice.bingeGroup, language: choice.audioLanguage) : nil
-        func choose() -> CoreStream? {
+        func choose(_ continuing: CWInstalledSource.Continuity?) -> CoreStream? {
             lookup.select(in: group, card: card, target: target, saved: saved, watched: proof, prepared: prepared,
                           pin: pin, cached: cache.cachedHashes, title: match,
                           threshold: SourcePreferences.shared.titleMatchThreshold, floor: floor, continuing: continuing,
                           report: { VXProbe.log("cw-resume", "watched release " + $0) })
         }
-        var selected = choose()
+        var unproven = continuing != nil && proof == nil
+        var selected = choose(unproven ? continuing : nil)
         if selected == nil || selected?.isTorrent == true || selected?.isUsenet == true {
             let checks = rows.filter { row in
                 guard row.isTorrent || row.isUsenet, AppleCWCard.acceptsMedia(row, episode: target.episode) else { return false }
-                if continuing != nil { return true }
+                if unproven { return true }
                 if target.seconds == nil { return row.behaviorHints?.bingeGroup == proof?.release }
                 guard let key = CWPlayedRelease(stream: row, installation: lookup.installation) else { return false }
                 return saved?.playedRelease?.confirms(key) == true
             }
-            guard !checks.isEmpty else { return nil }
-            await cache.refreshForContinueWatching(from: [.init(id: group.id, addon: group.addon, streams: checks)])
-            guard current(), stillCurrent() else { return nil }
-            selected = choose()
+            if !checks.isEmpty {
+                await cache.refreshForContinueWatching(from: [.init(id: group.id, addon: group.addon, streams: checks)])
+                guard current(), stillCurrent() else { return nil }
+                selected = choose(unproven ? continuing : nil)
+            }
+        }
+        // A press plays the episode. Knowing the last file well must never refuse more than knowing nothing of it.
+        if selected == nil, !unproven, let continuing {
+            unproven = true
+            selected = choose(continuing)
+            VXProbe.log("cw-resume", "next episode carried on by its add-on rows=\(rows.count) found=\(selected != nil) "
+                + "release=\(selected.map { $0.behaviorHints?.bingeGroup == continuing.release ? "same" : "other" } ?? "none")")
         }
         guard let stream = selected, !stream.isTorrent || (!PlaybackSettings.torrentsDisabled && !PlaybackSettings.directLinksOnly),
               let origin = SourceOrigin.current(for: stream, clicked: nil, groups: [group]) else { return nil }
@@ -600,7 +633,7 @@ enum AppleCWSourceResolver {
         return Launch(meta: metadata, title: name, seconds: target.seconds, videos: videos, stream: stream,
                       origin: origin, url: url, ref: ref, providers: providers, installation: lookup.installation,
                       isCurrent: { authorised() && AppleCWCard.permitsPlaybackURL(url) },
-                      isolated: true, successorChoice: target.seconds == nil ? choice : nil)
+                      isolated: true, successorChoice: target.seconds == nil ? choice : nil, successorUnproven: unproven)
     }
 
     static func resolve(_ card: AppleCWCard, core: CoreBridge, stillCurrent: @MainActor () -> Bool) async -> Launch? {

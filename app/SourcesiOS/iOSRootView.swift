@@ -6061,6 +6061,7 @@ struct iOSPlayerLaunch: Identifiable {
     var wasResume: Bool = false
     var preparedUpNext: Bool = false
     var preparedChoice: SeriesSourceSticky.Snapshot? = nil
+    var preparedUnproven: Bool = false
     /// Series only: all-series episodes ordered across every season + a resolver, so a Continue-Watching resume gets the
     /// same in-player Next / Prev / episode-list as the detail page. Empty/nil for movies + paste-a-link.
     var episodes: [PlayerEpisodeRef] = []
@@ -6115,7 +6116,7 @@ extension View {
                 initialEnginePlayerVideoId: item.enginePlayerVideoId,
                 startedFromExplicitPick: item.wasExplicitPick,
                 startedFromResume: item.wasResume, startedPreparedUpNext: item.preparedUpNext,
-                initialPreparedChoice: item.preparedChoice,
+                initialPreparedChoice: item.preparedChoice, initialPreparedUnproven: item.preparedUnproven,
                 audioSidecarURL: item.audioSidecarURL,
                 episodes: item.episodes, loadEpisode: item.loadEpisode,
                 loadEpisodeWithMetadata: item.loadEpisodeWithMetadata,
@@ -6397,7 +6398,7 @@ private func iOSDirectResume(for item: RailItem, core: CoreBridge,
             isTorrent: launch.ref == nil && stream.isTorrent, debridRef: launch.ref,
             sourceStream: stream, sourceAddon: launch.origin.addon, sourceInstallation: launch.installation,
             enginePlayerVideoId: engineID, wasResume: launch.seconds != nil, preparedUpNext: launch.successorChoice != nil,
-            preparedChoice: launch.successorChoice, episodes: nav.episodes,
+            preparedChoice: launch.successorChoice, preparedUnproven: launch.successorUnproven, episodes: nav.episodes,
             loadEpisode: nav.loadEpisode, loadEpisodeWithMetadata: nav.loadEpisodeWithMetadata,
             warmNextEpisode: nav.warmNextEpisode, rewarmNextEpisode: nav.rewarmNextEpisode,
             cancelNextEpisodePreparation: nav.cancelNextEpisodePreparation,
