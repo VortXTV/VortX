@@ -11,6 +11,7 @@ trap 'rm -rf "$out"' EXIT
     sed -n '/^    struct EpisodeNumbers:/,/^    }$/p; /^    enum DeliveryQuery /,/^    }$/p; /^    static func provenEpisodeNumbers(/,/^    }$/p; /^    static func isEpisodicContext(/,/^    }$/p' app/SourcesShared/CoreModels.swift
     echo '}'
     sed -n '/^struct DebridFile:/,/^    var isSample:/p; /^    var isSample:/,/^    }$/ { /^    var isSample:/!p; }' app/SourcesShared/DebridResolver.swift
+    sed -n '/^    var isVideo:/,/^    }$/p' app/SourcesShared/DebridResolver.swift
     echo '}'
     sed -n '/^struct DebridEpisode:/,/^}$/p' app/SourcesShared/DebridResolver.swift
     echo 'enum DebridResolve {'
