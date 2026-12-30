@@ -742,11 +742,20 @@ private struct TVSyncSignInNotice: View {
     @EnvironmentObject private var profiles: ProfileStore
     @EnvironmentObject private var presenter: PlayerPresenter
     @ObservedObject private var playback = FullscreenPlaybackGate.shared
+    let available: () -> Bool
     @Binding var showQR: Bool
     @Binding var presentedFor: PlaybackMutationTarget?
+    @State private var presentingQR = false
+    @State private var pendingSignIn: Request?
+
+    private struct Request {
+        let id = UUID()
+        let viewer: PlaybackMutationTarget
+        let owner: CoreBridge.NativeNavigationTarget
+    }
 
     private var eligibleViewer: PlaybackMutationTarget? {
-        guard sync.shouldPresentSyncSignInNotice, presenter.request == nil, !playback.playerActive,
+        guard available(), sync.shouldPresentSyncSignInNotice, presenter.request == nil, !playback.playerActive,
               !profiles.needsPicker, profiles.pickerPresentation().pinChallenge == nil,
               profiles.nativeProfileError == nil else { return nil }
         let core = CoreBridge.shared
@@ -764,21 +773,44 @@ private struct TVSyncSignInNotice: View {
         return root.presentedViewController == nil && !root.isBeingDismissed
     }
 
+    private func queueSignIn(for viewer: PlaybackMutationTarget, owner: CoreBridge.NativeNavigationTarget) {
+        guard pendingSignIn == nil, available(), !showQR, noOtherPresentation else { return }
+        pendingSignIn = Request(viewer: viewer, owner: owner)
+    }
+
+    private func presentSignIn(_ request: Request) async {
+        defer { if pendingSignIn?.id == request.id { pendingSignIn = nil } }
+        guard await CoreBridge.shared.settleSyncSignInViewer(request.owner),
+              !Task.isCancelled, pendingSignIn?.id == request.id, available(), !showQR,
+              eligibleViewer == request.viewer, noOtherPresentation,
+              CoreBridge.shared.nativeNavigationTargetIsCurrent(request.owner) else { return }
+        presentedFor = request.viewer
+        showQR = true
+        presentingQR = true
+    }
+
     private func dismissNotice() {
+        pendingSignIn = nil
         sync.dismissSyncSignInNotice()
         presentedFor = nil
+    }
+
+    private func finishSignIn() {
+        // Keep the shell reserved until SwiftUI has fully dismissed the sheet.
+        dismissNotice()
+        showQR = false
     }
 
     var body: some View {
         let viewer = eligibleViewer
         VStack(spacing: 0) {
-            if let presentedFor, presentedFor == viewer, !showQR, noOtherPresentation {
+            if let presentedFor, presentedFor == viewer, !showQR, noOtherPresentation,
+               let owner = CoreBridge.shared.captureNativeNavigationTarget() {
                 HStack(spacing: Theme.Space.md) {
                     Label("This TV isn’t saving changes to your account.", systemImage: "exclamationmark.icloud.fill")
                         .frame(maxWidth: .infinity, alignment: .leading)
                     Button("Sign in again") {
-                        guard eligibleViewer == presentedFor, noOtherPresentation else { return }
-                        showQR = true
+                        queueSignIn(for: presentedFor, owner: owner)
                     }
                     Button("Not now", action: dismissNotice)
                 }
@@ -787,18 +819,25 @@ private struct TVSyncSignInNotice: View {
             }
         }
         .task(id: viewer) {
-            if presentedFor != viewer { presentedFor = nil; showQR = false }
+            guard !Task.isCancelled, viewer == eligibleViewer else { return }
+            if presentedFor != viewer { presentedFor = nil; presentingQR = false }
             guard let viewer, presentedFor == nil else { return }
             // Let a picker or another launch presentation finish dismissing first.
             do { try await Task.sleep(for: .milliseconds(450)) } catch { return }
             guard !Task.isCancelled, eligibleViewer == viewer, noOtherPresentation else { return }
             presentedFor = viewer
         }
-        .sheet(isPresented: $showQR, onDismiss: dismissNotice) {
+        .task(id: pendingSignIn?.id) {
+            if let request = pendingSignIn { await presentSignIn(request) }
+        }
+        .onChange(of: available()) { _, ready in
+            if !ready { pendingSignIn = nil; presentingQR = false }
+        }
+        .sheet(isPresented: $presentingQR, onDismiss: finishSignIn) {
             if let presentedFor, presentedFor == eligibleViewer {
                 VStack(spacing: Theme.Space.lg) {
-                    VortXAccountJoinerView(onSignedIn: { showQR = false })
-                    Button("Cancel") { showQR = false }
+                    VortXAccountJoinerView(onSignedIn: { presentingQR = false })
+                    Button("Cancel") { presentingQR = false }
                 }
                 .vortxDialogSurface()
             }
@@ -991,11 +1030,12 @@ struct RootTabView: View {
                 .disablePosterTrailers(updates.prompt != nil || showSeedingNag || showReconnectQR)
                 .trailerAutoplayCovered(updates.prompt != nil || showSeedingNag || showReconnectQR)
             offlineBanner
+            // The presenter stays mounted through dismissal, even if Home becomes covered.
+            TVSyncSignInNotice(available: { canOfferSyncSignIn }, showQR: $showReconnectQR, presentedFor: $syncNoticeViewer)
+                .fixedSize(horizontal: false, vertical: true)
+                .background(Theme.Palette.canvas)
             if launchReady, presenter.request == nil {
                 VStack(spacing: 0) {
-                    if canOfferSyncSignIn {
-                        TVSyncSignInNotice(showQR: $showReconnectQR, presentedFor: $syncNoticeViewer)
-                    }
                     NativeWatchedMigrationNotice()
                     // The room tab reviews invites itself. Other tabs retain one invisible presenter.
                     if selection != 7 {
@@ -1062,8 +1102,8 @@ struct RootTabView: View {
             VXProbeState.shared.setRoute(name)
             VXProbe.event("nav", "tab \(name)")
         }
-        .onChange(of: canOfferSyncSignIn) { _, available in
-            if !available { showReconnectQR = false }
+        .onChange(of: canOfferSyncSignIn && !showReconnectQR) { _, ready in
+            if ready { presentUpdateIfReady() }
         }
         .onChange(of: launchReady) { _, _ in presentUpdateIfReady() }
         .onChange(of: showsPartyTab) { _, visible in
