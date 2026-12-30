@@ -198,6 +198,23 @@ private enum NativeServerAndTVAudioRecoveryTests {
               AppleTrackRecoveryPolicy.admissionAudio(
                 desired: "en", tracks: [american, british], pending: english).waitingForMix)
         let selectedDub = MPVTrack(id: 66, type: "audio", title: "Dub", lang: "ja", selected: true)
+        let extra = MPVTrack(id: 67, type: "audio", title: "Commentary", lang: "ja", selected: true)
+        let otherDub = MPVTrack(id: 68, type: "audio", title: "Main", lang: "ja", selected: false)
+        check("use an already playing main track only when authorized",
+              AppleTrackRecoveryPolicy.admissionAudio(desired: "en", tracks: [selectedDub],
+                pending: nil, allowOtherMain: true) == .init(otherMain: true) &&
+              AppleTrackRecoveryPolicy.admissionAudio(desired: "en", tracks: [selectedDub],
+                pending: nil) == .init())
+        check("the foreign commentary is never a last-resort main",
+              AppleTrackRecoveryPolicy.admissionAudio(desired: "en", tracks: [extra],
+                pending: nil, allowOtherMain: true) == .init() &&
+              AppleTrackRecoveryPolicy.admissionAudio(desired: "en", tracks: [extra, otherDub],
+                pending: nil, allowOtherMain: true) == .init(id: otherDub.id, otherMain: true))
+        check("the requested mix and a real English track always win",
+              AppleTrackRecoveryPolicy.admissionAudio(desired: "en", tracks: [selectedDub],
+                pending: english, allowOtherMain: true) == .init() &&
+              AppleTrackRecoveryPolicy.admissionAudio(desired: "en", tracks: [selectedDub, british],
+                pending: nil, allowOtherMain: true).id == british.id)
         check("a pending English selection cannot silently accept the Japanese default",
               AppleTrackRecoveryPolicy.admissionAudio(
                 desired: "en", tracks: [selectedDub, american, british], pending: english).waitingForMix)

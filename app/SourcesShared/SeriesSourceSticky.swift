@@ -408,7 +408,7 @@ struct BingeAudioInventoryAdmission<Owner: Equatable> {
 
     mutating func evaluate(owner: Owner, languages: [String], desired: String, now: TimeInterval,
                            requireKnownMatch: Bool = false, selectedLanguage: String? = nil,
-                           verifiedMember: Bool = false) -> Decision {
+                           verifiedMember: Bool = false, otherMain: Bool = false) -> Decision {
         if self.owner != owner {
             self.owner = owner
             startedAt = now
@@ -426,7 +426,13 @@ struct BingeAudioInventoryAdmission<Owner: Equatable> {
         if unknown {
             decision = .accepted
         } else if BingeAudioContinuityPolicy.inventoryLacksDesired(languages, desired: desired) {
-            decision = .mismatch
+            if !otherMain {
+                decision = .mismatch
+            } else if let selected = BingeAudioContinuityPolicy.canonical(selectedLanguage), available.contains(selected) {
+                decision = .accepted
+            } else {
+                decision = now - startedAt >= Self.observationGraceSeconds ? .unavailable : .waiting
+            }
         } else if languages.isEmpty || (requireKnownMatch && (!hasDesired ||
             BingeAudioContinuityPolicy.canonical(selectedLanguage) != wanted)) {
             decision = now - startedAt >= Self.observationGraceSeconds ? .unavailable : .waiting

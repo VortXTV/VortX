@@ -332,7 +332,38 @@ import Foundation
                               "a changed language field cannot override contradictory filename, address or series evidence")
                     }
                 }
+                func otherMain(_ row: CoreStream, receipt: EpisodeSourceReceipt, retry: Bool = true) -> Bool {
+                    guard let proof = owner.watchedRelease(chosen, watching: watched) else { return false }
+                    return owner.canPlayOtherMain(proof, row: row, url: row.playableURL, meta: meta, ref: nil,
+                        providers: nil, receipt: receipt, canRetry: retry)
+                }
+                let unknown = row(tags, release: release)
+                let englishCopy = row(tags + ".English", release: release)
+                let alternate = receipt([unknown, englishCopy], from: watched)
+                alternate.checkAudioAlternatives([unknown, englishCopy], after: unknown)
+                check(!otherMain(unknown, receipt: alternate) && otherMain(unknown, receipt: alternate, retry: false),
+                      "a mislabelled file defers only to a viable untried copy with preferred audio")
+                alternate.checkAudioAlternatives([englishCopy, unknown], after: unknown)
+                check(otherMain(unknown, receipt: alternate) && !otherMain(sibling, receipt: only),
+                      "a failed earlier copy and a different team do not claim the last audio fallback")
+                let mirror = row(tags, release: release, path: "mirror", extra: ["name": "[RD+] 2160p English"])
+                alternate.checkAudioAlternatives([unknown, mirror], after: unknown)
+                check(otherMain(unknown, receipt: alternate), "a second address for this file cannot force a retry")
                 for dubbed in [row(tags + ".French", release: revised), row(tags, release: common + "|French")] {
+                    let chosenDub = receipt([dubbed], from: watched)
+                    check(!otherMain(dubbed, receipt: chosenDub) &&
+                          chosenDub.admitsMemberForPlayback(dubbed, url: dubbed.playableURL!, base: base,
+                              meta: meta, choice: chosen, resolved: false, prepared: false) &&
+                          otherMain(dubbed, receipt: chosenDub),
+                          "a changed language suffix needs an issued file before using its only main track")
+                    var required = StubPrefs()
+                    required.preferredAudioOnly = true
+                    SourcePreferences.$stub.withValue(required) {
+                        check(!otherMain(dubbed, receipt: chosenDub) && !otherMain(unknown, receipt: alternate),
+                              "enabling My audio after selection also blocks foreign decoder fallback")
+                    }
+                    chosenDub.directNext?.issuedInstallation = "retired"
+                    check(!otherMain(dubbed, receipt: chosenDub), "an old decoder cannot commit a revoked answer")
                     check(selected(receipt([dubbed], from: watched)) == [dubbed] &&
                           selected(receipt([dubbed, sibling], from: watched)) == [sibling],
                           "the last matching dub stays behind the other team's usable copy")

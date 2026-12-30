@@ -33,6 +33,20 @@ import Foundation
 /// Use an unlabelled track only for an installed release at the exact episode
 /// already admitted by the source picker. A display name cannot prove ownership.
 @MainActor extension EpisodeSourceOwner {
+    func canPlayOtherMain(_ release: WatchedRelease, row: CoreStream?, url: URL?,
+                          meta: PlaybackMeta?, ref: DebridPlaybackRef?, providers: DebridProviderSnapshot?,
+                          receipt: EpisodeSourceReceipt?, canRetry: Bool) -> Bool {
+        guard let row, let meta, let receipt, let target = receipt.directNext,
+              receipt.owner.isCurrent, receipt.videoID == meta.videoId,
+              target.seriesID == meta.libraryId, target.season == meta.season, target.episode == meta.episode,
+              target.current.behaviorHints?.bingeGroup == release.release,
+              BingeAudioContinuityPolicy.canonical(target.audio) == BingeAudioContinuityPolicy.canonical(release.confirmedLanguage),
+              release.matchesAudioFallback(row, watching: target.current),
+              confirmsMember(release, row: row, url: url, meta: meta, ref: ref, providers: providers, receipt: receipt)
+        else { return false }
+        return !canRetry || !target.hasPreferredAudioAlternative
+    }
+
     func confirmsMember(_ release: WatchedRelease, row: CoreStream?, url: URL?,
                         meta: PlaybackMeta?, ref: DebridPlaybackRef?, providers: DebridProviderSnapshot?,
                         receipt: EpisodeSourceReceipt?) -> Bool {

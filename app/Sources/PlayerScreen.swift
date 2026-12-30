@@ -10827,9 +10827,15 @@ struct PlayerScreen: View {
             pendingAudioReapply = explicitEpisodeAudio?.matchingChoice(
                 series: pending.meta.libraryId, desired: desired, tracks: tracks)
         }
+        let otherMain = BingeAudioContinuityPolicy.inventoryLacksDesired(tracks.map(\.lang), desired: desired) &&
+            sourceOwner.canPlayOtherMain(release, row: currentStream, url: curURL,
+                meta: pendingAdvance?.meta, ref: pendingAdvance?.debridRef, providers: sourceCache?.providerSnapshot,
+                receipt: pendingAdvance?.selectionReceipt,
+                canRetry: BadSourceAutoRetrySetting.isEnabled() && BingeAudioContinuityPolicy.shouldRetry(
+                    newlyRejected: true, rejectedCount: languageRejectedStreams.count + 1))
         let admission = AppleTrackRecoveryPolicy.admissionAudio(
             desired: desired, tracks: tracks, pending: pendingAudioReapply,
-            issuedID: issuedAudio?.currentID(owner: loadToken, tracks: tracks))
+            issuedID: issuedAudio?.currentID(owner: loadToken, tracks: tracks), allowOtherMain: otherMain)
         let needsConfirmation = release.confirmedLanguage == nil || (currentStream.map {
             $0.behaviorHints?.bingeGroup != choice.bingeGroup
                 || (!StreamRanking.advertisesAudio($0, language: desired)
@@ -10845,11 +10851,12 @@ struct PlayerScreen: View {
             verifiedMember: canUseUntagged && sourceOwner.confirmsMember(release,
                 row: currentStream, url: curURL, meta: pendingAdvance?.meta ?? curMeta,
                 ref: pendingAdvance == nil ? curDebridRef : pendingAdvance?.debridRef,
-                providers: sourceCache?.providerSnapshot, receipt: pendingAdvance?.selectionReceipt)
+                providers: sourceCache?.providerSnapshot, receipt: pendingAdvance?.selectionReceipt),
+            otherMain: admission.otherMain
         )
         if decision == .waiting {
             incomingAudioHold.begin(coordinator.player, loadToken: loadToken)
-            if needsConfirmation, let id = admission.id,
+            if needsConfirmation || admission.otherMain, let id = admission.id,
                incomingAudioInventory.requestSelection(owner: loadToken, id: id) {
                 coordinator.player?.setAudioTrack(id)
                 guard coordinator.player?.activeLoadToken == loadToken,

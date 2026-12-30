@@ -313,18 +313,27 @@ enum AppleTrackRecoveryPolicy {
         var id: Int?
         var restoredID: Int?
         var waitingForMix = false
+        var otherMain = false
     }
 
     /// The first-frame callback must not replace a restored mix with row zero.
     /// An unresolved manual choice uses the inventory's existing grace period
     /// rather than admitting a different language or guessing between dubs.
     static func admissionAudio(
-        desired: String, tracks: [MPVTrack], pending: PlayerRecoveryAudioChoice?, issuedID: Int? = nil
+        desired: String, tracks: [MPVTrack], pending: PlayerRecoveryAudioChoice?, issuedID: Int? = nil,
+        allowOtherMain: Bool = false
     ) -> AdmissionAudioAction {
         let language = PlayerRecoveryAudioChoice.identity(desired)
         guard !language.isEmpty else { return .init() }
         let matches = tracks.filter { $0.isSelectable && PlayerRecoveryAudioChoice.identity($0.lang) == language }
-        guard !matches.isEmpty else { return .init() } // The language gate owns missing and untagged inventories.
+        if matches.isEmpty {
+            guard allowOtherMain, pending == nil, issuedID == nil else { return .init() }
+            let main = tracks.filter { $0.type == "audio" && $0.isSelectable && $0.id >= 0 &&
+                !PlayerRecoveryAudioChoice.requiresTitle($0.title) }
+            guard let track = main.first(where: \.selected) ?? main.first else { return .init() }
+            let settled = track.selected && tracks.filter(\.selected).count == 1
+            return .init(id: settled ? nil : track.id, otherMain: true)
+        }
         if let pending {
             guard case let .reapply(id) = audioAction(choice: pending, tracks: matches, automaticID: nil)
             else { return .init(waitingForMix: true) }

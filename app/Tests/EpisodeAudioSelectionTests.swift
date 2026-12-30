@@ -260,6 +260,21 @@ extension SourcePreferences {
         check(inventory.evaluate(owner: "b", languages: ["fra", "eng"], desired: proof.language, now: 2,
             requireKnownMatch: true, selectedLanguage: "eng") == .accepted && inventory.permitsCommit(owner: "b")
             && !inventory.permitsCommit(owner: "a"), "only the confirmed replacement can commit")
+        check(inventory.evaluate(owner: "fallback", languages: ["fra"], desired: "en", now: 4,
+            selectedLanguage: nil, otherMain: true) == .waiting &&
+            inventory.evaluate(owner: "fallback", languages: ["fra"], desired: "en", now: 5,
+            selectedLanguage: "de", otherMain: true) == .waiting,
+            "no fallback until the selected main track is in this inventory")
+        check(inventory.evaluate(owner: "fallback", languages: ["fra"], desired: "en", now: 6,
+            selectedLanguage: "fr", otherMain: true) == .accepted && inventory.permitsCommit(owner: "fallback"),
+            "a verified main track may be the only language on the matching release")
+        check(inventory.evaluate(owner: "unavailable", languages: [], desired: "en", now: 7,
+            selectedLanguage: "fr", otherMain: true) == .waiting &&
+            inventory.evaluate(owner: "unavailable", languages: [], desired: "en", now: 11,
+            selectedLanguage: "fr", otherMain: true) == .unavailable && !inventory.permitsCommit(owner: "fallback"),
+            "a stale selection or empty inventory cannot reveal a silent file")
+        check(inventory.evaluate(owner: "new", languages: ["fra"], desired: "en", now: 12,
+            selectedLanguage: "fr") == .mismatch, "last resort is never carried to the next file")
         witnessedDeliveryChecks(check)
         watchedPeerChecks(check)
         EpisodeContinuationTests.run(check)

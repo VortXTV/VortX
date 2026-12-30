@@ -1262,6 +1262,19 @@ extension WatchedRelease {
         return true
     }
 
+    // The decoder may discover that even an advertised match is a dub.
+    // Never extend that fallback to a different team in a broad format group.
+    func matchesAudioFallback(_ row: CoreStream, watching current: CoreStream?) -> Bool {
+        guard confirmedLanguage != nil, !usesPerFileGroups, !SourcePreferences.reading.preferredAudioOnly else { return false }
+        if row.behaviorHints?.bingeGroup == release {
+            guard let leaf = Self.memberLeaf(row) else { return false }
+            return admits(file: StreamRanking.episodeFile(row, basename: StreamRanking.withoutReleasePrefix(leaf)))
+        }
+        var otherAudio = false
+        guard let current else { return false }
+        return changesOnlyAudio(row, watching: current, otherAudio: &otherAudio)
+    }
+
     func admitsWatchedMember(_ row: CoreStream, url: URL, base: String?, watching current: CoreStream?,
                              season: Int?, episode: Int?, title: String?) -> Bool {
         witnessedDelivery(row, url: url, base: base, watching: current,
@@ -2089,6 +2102,21 @@ extension EpisodeSourceReceipt {
 
     // A complete reply can sometimes prove that a quality hop would only
     // reopen the exact same picture. A prepared subset cannot prove that.
+    /// Only a different file still in the filtered resolution order can justify
+    /// leaving a working main track for another attempt. Mirrors and speculative
+    /// provider results do not count. This flag never grants permission to open.
+    func checkAudioAlternatives(_ candidates: [CoreStream], after row: CoreStream) {
+        directNext?.hasPreferredAudioAlternative = false
+        guard var target = directNext, let index = candidates.firstIndex(of: row),
+              target.currentCachedService == nil, !row.isTorrent, !row.isUsenet,
+              target.audio != "und" else { return }
+        target.rejected.append(DirectNext.refusal(of: row, cause: .audio))
+        directNext?.hasPreferredAudioAlternative = candidates.dropFirst(index + 1).contains { candidate in
+            guard target.permitsRetry(candidate), EpisodePreparationSelection(candidate) != nil else { return false }
+            return StreamRanking.episodeAudioPriority(candidate, desired: target.audio) > 0
+        }
+    }
+
     func hasDifferentFile(after row: CoreStream?) -> Bool {
         guard let row, let target = directNext,
               let reply = watchedReply(seriesID: target.seriesID, requiringFresh: true),
