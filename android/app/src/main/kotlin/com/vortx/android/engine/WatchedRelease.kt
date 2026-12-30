@@ -596,7 +596,8 @@ internal class WatchedRelease private constructor(
                 row.hasSingleLanguageLabel(wantedAudio, series, next.title) &&
                     !mixedAudio.containsMatchIn(StreamRanking.signature(row)) -> 0
                 row.hasLanguageOption(wantedAudio) -> 1
-                (declared ?: row.memberLanguage()) == wantedAudio && !mixedAudio.containsMatchIn(StreamRanking.signature(row)) -> 0
+                (declared ?: row.memberLanguage() ?: row.groupLanguage()) == wantedAudio &&
+                    !mixedAudio.containsMatchIn(StreamRanking.signature(row)) -> 0
                 else -> 2
             }
             if (!stable && (declared == null && prefs.preferredAudioOnly && source.bingeGroup != row.bingeGroup &&
@@ -1165,6 +1166,14 @@ internal class WatchedRelease private constructor(
             return parts.take(3).joinToString("|")
         }
 
+        // Only an established provider, format and named edition can make a trailing
+        // language authoritative. A file hash, team name or arbitrary suffix cannot.
+        private fun StreamSource.groupLanguage(): String? {
+            val label = bingeGroup?.split('|')?.drop(3)?.singleOrNull() ?: return null
+            val code = languageNames[label.lowercase()] ?: return null
+            return code.takeIf { languageFamily(it) != null }
+        }
+
         private val perFile = Regex("""torrentio\|[a-fA-F0-9]{40}""")
         private val extra = Regex("""(?i)(?<![\p{L}\p{N}])(?:samples?|trailers?|previews?|featurettes?)\d*(?![\p{L}\p{N}])""")
         private val encoder = Regex("""(?i)\b(?:x26[45]|hevc|av1)[ ._-]+\d{1,2}bit[ ._-]+([a-z][a-z0-9_-]{1,23})(?=\)|\.[a-z0-9]{2,4}$)""")
@@ -1250,7 +1259,8 @@ internal class WatchedRelease private constructor(
                 .mapNotNull { languageNames[it.value.lowercase()] }.distinct().singleOrNull()
         }
 
-        fun reportedLanguage(row: StreamSource) = StreamRanking.continuityLanguage(row) ?: row.memberLanguage()
+        fun reportedLanguage(row: StreamSource) =
+            StreamRanking.continuityLanguage(row) ?: row.memberLanguage() ?: row.groupLanguage()
         // These short technical tags are also ISO language codes. Require picture or
         // codec context on both sides so e.g. Audio: DV and EN.DV stay language claims.
         private const val FORMAT = """(?:[0-9]{3,4}p|uhd|4k|web[ ._-]?(?:dl|rip)|blu[ ._-]?ray|remux|atmos|hdr(?:10(?:\+|plus)?)?|[xh]\.?26[45]|hevc|av1|(?:ddp?|e?ac3|aac)?[257]\.1)"""
@@ -1604,6 +1614,7 @@ internal class WatchedRelease private constructor(
         }
 
         private fun StreamSource.audioCompatible(stable: Boolean, wanted: String, caption: String? = null): Boolean {
+            if (stable && groupLanguage()?.let { it != wanted } == true) return false
             val signature = StreamRanking.signature(this)
             val text = if (stable) hdAudio.replace(unknownAudio.replace(channelLayout.replace(signature, ""), ""), "") else signature
             val member = member() ?: return false
@@ -1743,7 +1754,7 @@ internal class WatchedRelease private constructor(
                 val tags = StreamRanking.signature(source)
                 shared && (mixedAudio.containsMatchIn(tags) || StreamRanking.dialogueTags(tags) != tags)
             }
-            val wanted = if (shared) audio ?: declared ?: source.memberLanguage() ?: "en" else "en"
+            val wanted = if (shared) audio ?: declared ?: source.memberLanguage() ?: source.groupLanguage() ?: "en" else "en"
             val mounted = if (continued && shared) observed else wanted
             val direct = source.url == playable.url && playable.privateSession == null && playable.mountIdentity != null &&
                 evidence.directEpisode(mounted, playable.episodeTitle) && evidence.audioCompatible(shared, mounted, playable.episodeTitle)

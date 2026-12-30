@@ -2711,6 +2711,62 @@ class ColdEpisodeAdvanceTest {
         assertTrue(problems.toString(), problems.isEmpty())
     }
 
+    @Test fun aSingleDubPreservesTheWatchedLanguageIncludingWhenOnlyTheGroupNamesIt() {
+        val third = Episode("series:1:3", "Third", 1, 3)
+        val show = detail.copy(videos = listOf(first, next, third))
+        val failures = mutableSetOf<String>()
+        for (placement in listOf("group", "file", "both", "description")) {
+            fun row(n: Int, key: String, spoken: String): StreamSource {
+                val name = if (placement == "group" || placement == "description") "" else ".$spoken"
+                val tag = if (placement == "group" || placement == "both") "|$spoken" else ""
+                val file = direct(n, "2160p.WEB-DL$name")
+                return file.copy(id = key, nativePlaybackToken = key, url = "https://media.invalid/$key/" + file.filename,
+                    description = if (placement == "description") "Audio: $spoken" else null,
+                    bingeGroup = "provider|2160p|WEB-DL$tag")
+            }
+            val from = row(1, "a", "English")
+            val dubbed = row(2, "b", "French")
+            val preferred = row(3, "c", "English")
+            val other = row(3, "d", "French")
+            val main = PlaybackAudioIntent("en", PlaybackAudioIntent.Role.MAIN, requireDecodedMain = true, allowOtherMain = true)
+            val choice = EpisodePlaybackAccess(mainAudio = main)
+            val locked = prefs.copy(preferredAudioOnly = true, audioLanguages = listOf("en"))
+            for (manual in listOf(false, true)) {
+                fun choose(prior: WatchedRelease, target: Episode, reading: SourcePrefsSnapshot,
+                           vararg rows: StreamSource): List<StreamSource> {
+                    val raw = listOf(group(*rows))
+                    return prior.freshEpisode(raw, StreamRanking.applyUserFilters(raw, reading), show, target,
+                        reading, false, releases, if (manual) ManualEpisodeTarget(target) { true } else null,
+                        choice) { false }.flatMap { it.streams }
+                }
+                val before = requireNotNull(WatchedRelease.capture(from, video.copy(url = from.url!!), 2160, "en", 2L))
+                if (choose(before, next, prefs, dubbed) != listOf(dubbed)) failures += "handoff $placement"
+                if (choose(before, next, locked, dubbed).isNotEmpty()) failures += "filter $placement"
+                val current = video.copy(url = dubbed.url!!, watchPartyVideoId = next.id, inheritedAudioIntent = main)
+                val proof = WatchedRelease.capture(dubbed, current, 2160, "en", 2L)
+                if (proof == null) {
+                    failures += "capture $placement"
+                    continue
+                }
+                if (proof.language != "en") failures += "preference $placement"
+                if (proof.permitsRetryAudio(dubbed, next.title, locked, main)) failures += "locked retry $placement"
+                if (placement == "group") {
+                    if (WatchedRelease.reportedLanguage(dubbed) != "fr") failures += "missing group language"
+                    for (bad in listOf(dubbed.copy(description = "Audio: English"),
+                        dubbed.copy(bingeGroup = "other|2160p|WEB-DL|French"),
+                        dubbed.copy(bingeGroup = "provider|2160p|WEB-DL|Group"),
+                        dubbed.copy(bingeGroup = "provider|1080p|WEB-DL|French"),
+                        dubbed.copy(bingeGroup = "provider|2160p|WEBRip|French"))) {
+                        if (choose(before, next, prefs, bad).isNotEmpty()) failures += "false group"
+                    }
+                }
+                if (choose(proof, third, prefs, other, preferred).firstOrNull() != preferred) failures += "return $placement"
+                if (choose(proof, third, locked, other, preferred) != listOf(preferred)) failures += "return filtered $placement"
+            }
+        }
+        assertTrue(failures.toString(), failures.isEmpty())
+    }
+
     @Test fun aKnownDifferentLanguageComesAfterAllViableCopiesOnlyAtActualHandoff() {
         val missed = mutableSetOf<String>()
         val main = PlaybackAudioIntent("en", PlaybackAudioIntent.Role.MAIN)
