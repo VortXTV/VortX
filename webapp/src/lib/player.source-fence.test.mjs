@@ -536,7 +536,7 @@ test("Escape inside the line picker or the ear bar closes only that surface and 
     row("R_TAP").click();
     assert.equal(menu.hidden, true, "the ear bar replaces the menu");
     assert.equal(bar.hidden, false);
-    assert.equal(dom.document.activeElement?.textContent, TIMING_COPY.T_EAR_MARK, "keyboard: one focused Mark control");
+    assert.equal(dom.document.activeElement?.textContent, TIMING_COPY.T_EAR_PLAY, "a paused video offers Play before the first mark");
     press("j", dom.document.body);
     assert.equal(video.currentTime, 70, "playback shortcuts yield while the ear bar is open");
     const escapeBar = press("Escape");

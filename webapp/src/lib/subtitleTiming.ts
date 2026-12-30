@@ -78,7 +78,7 @@ export function lineAnchorHand(
   return boundedHand(handTenths(currentHandSeconds) + toTenths(pausedAtMs - LINE_REACTION_MS - cueShownStartMs));
 }
 
-/** "Time it by ear": heard and seen moments of one line. Reaction time is in both presses and cancels. */
+/** "Sync a spoken line": compare the heard and seen moments of the same line. */
 export function earHand(heardAtMs: number, seenAtMs: number, currentHandSeconds: number): ToolResult {
   if (!(Math.abs(heardAtMs - seenAtMs) <= TWO_TAP_MAX_GAP_S * 1000)) return { refused: "N_TAPS_APART" };
   return boundedHand(handTenths(currentHandSeconds) + toTenths(heardAtMs - seenAtMs));
@@ -117,7 +117,7 @@ export function linePick(state: LineToolState, cueShownStartMs: number, currentH
   return "refused" in result ? result : { handSeconds: result.handSeconds, resumes: state.pausedByTool };
 }
 
-/** Touch and pointer: "I hear it" and "I see it", once each in either order. Remote and keyboard: one Mark
+/** Touch and pointer: mark the dialogue and words once each in either order. Remote and keyboard: one
  *  control pressed twice, then "Which came first?". */
 export type EarToolState =
   | { readonly form: "touch"; readonly heardAtMs: number | null; readonly seenAtMs: number | null }
@@ -761,7 +761,7 @@ const ORIGINAL_STATUS: Readonly<Record<OriginalReason, TimingCopyId>> = Object.f
   none: "ST_ORIGINAL",
   settingOff: "ST_ORIGINAL_OFF",
   noReference: "ST_ORIGINAL_NOREF",
-  notEligible: "ST_ORIGINAL_NOREF",
+  notEligible: "ST_ORIGINAL_INELIGIBLE",
   playerCannot: "ST_ORIGINAL_PLAYER",
   engineUnavailable: "ST_ORIGINAL_UNCHECKED",
   restoreFailed: "ST_RESTORE_FAILED",

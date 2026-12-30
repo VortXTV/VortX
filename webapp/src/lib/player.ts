@@ -64,7 +64,7 @@ import {
 import { loadTiming, saveTiming, timingKey } from "./subtitleTimingStore";
 import { readSubtitleFile, type OwnSubtitleFile, type SubtitleFileInput, type SubtitleFileResult } from "./subtitleFile";
 import { END_HOLD_SECONDS, LOAD_GRACE_SECONDS, STALL_POLL_MS, decodedFloor, hopTargetIndex, observeStall, playingFloor, repeatedStalls, persistentBuffering, startStallClock, widthClass, type HopFacts } from "./sourceStall";
-import { nearCredits, preparationDue } from "./nextEpisodeTiming";
+import { movingEpisodeEnd, nearCredits, preparationDue } from "./nextEpisodeTiming";
 import { networkOffline } from "./networkUse";
 import { PreparedEpisodeVideo, type EpisodeVideoOffer } from "./preparedEpisodeVideo";
 import { browserOnline } from "./usenetReleaseMemory";
@@ -2177,6 +2177,8 @@ function wireProgress(video: HTMLVideoElement, item: CWItem, admitted: () => boo
   let offered = false;
   let completed = false;
   let atCredits = false;
+  const movingEnd = item.type === "series" && sessionOptions.onNextEpisode && !sessionOptions.protection
+    ? movingEpisodeEnd(video) : undefined;
   const settled = () => !video.error && !video.seeking && Number.isFinite(video.duration) && video.duration > 0 &&
     Number.isFinite(video.currentTime) && video.currentTime >= 0 && video.currentTime <= video.duration + 0.25;
 
@@ -2193,8 +2195,15 @@ function wireProgress(video: HTMLVideoElement, item: CWItem, admitted: () => boo
     recordProgress(item, video.currentTime, video.duration, admitted, source?.());
   });
   video.addEventListener("ended", () => {
-    // A truncated stream can end early even without chapter markers.
-    if (!admitted() || !canRecord() || completed || !video.ended || !settled() || video.currentTime + 0.25 < video.duration) return;
+    if (!admitted() || !canRecord() || completed || !video.ended || !settled()) return;
+    if (video.currentTime + 0.25 < video.duration) {
+      // A corroborated end during credits can hand off, but never invent progress.
+      if (!offered && movingEnd?.() && !storyAhead()) {
+        offered = true;
+        advanceAfterEnded(admitted);
+      }
+      return;
+    }
     completed = true;
     if (movieEnd && !offered && playedMovie(video)) movieEnd();
     recordProgress(item, video.duration, video.duration, admitted);

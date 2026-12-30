@@ -16,6 +16,7 @@ interface Actions {
   hold(keepWarm?: boolean): void;
   restore(): void;
   advance(choose: boolean): void;
+  retry?(): void;
   desktop?: boolean;
 }
 
@@ -47,7 +48,7 @@ export function mountUpNext(host: HTMLElement, model: UpNext, actions: Actions) 
   const art = el("art"), code = el("code"), title = el("title"), description = el("description");
   const status = el("status"), time = el("time"), stay = el("stay"), source = el("source"), play = el("play");
   const buttons = [stay, source, play];
-  let held = false, dismissed = false, disposed = false;
+  let held = false, dismissed = false, disposed = false, retry = false;
 
   function clear() {
     if (root.hidden) return false;
@@ -65,11 +66,11 @@ export function mountUpNext(host: HTMLElement, model: UpNext, actions: Actions) 
     const clock = !disposed && !dismissed && root.isConnected && actions.clock(confirm);
     if (!clock || !Number.isFinite(clock.position) || !Number.isFinite(clock.duration) || clock.duration <= 0 ||
         clock.position <= 0 || clock.position > clock.duration + 0.25 ||
-        (!clock.credits && !nearCredits(clock.position, clock.duration)) ||
-        (clock.ended && clock.position + 0.25 < clock.duration)) return clear();
+        (!clock.credits && !nearCredits(clock.position, clock.duration))) return clear();
+    const early = clock.ended && clock.position + 0.25 < clock.duration;
     const card = model.read();
-    if (!card || (clock.ended && card.autoplay && !held)) return clear();
-    const auto = card.autoplay && !held;
+    if (!card || (clock.ended && !early && card.autoplay && !held)) return clear();
+    const auto = card.autoplay && !held && !early;
     const rate = clock.rate && Number.isFinite(clock.rate) && clock.rate > 0 ? clock.rate : 1;
     const remaining = Math.ceil((clock.duration - clock.position) / rate);
     root.classList.toggle("compact", card.compact);
@@ -83,11 +84,15 @@ export function mountUpNext(host: HTMLElement, model: UpNext, actions: Actions) 
       if (card.artwork) art.setAttribute("src", card.artwork);
       else art.removeAttribute("src");
     }
-    setText(stay, clock.ended ? "Dismiss" : "Watch credits");
+    retry = !!early && !!actions.retry;
+    setText(stay, retry ? "Retry this episode" : clock.ended ? "Dismiss" : "Watch credits");
+    if (retry) stay.removeAttribute("aria-keyshortcuts");
+    else if (!stay.hasAttribute("aria-keyshortcuts")) stay.setAttribute("aria-keyshortcuts", "Escape");
+    setText(source, early ? "Next sources" : "Choose source");
     setText(time, auto && card.countdown && remaining > 0 ? remaining + "s" : "");
     time.hidden = !time.textContent;
     root.hidden = false;
-    setText(status, !auto ? "Autoplay off" : clock.paused ? "Autoplay paused" :
+    setText(status, early ? "Source ended early" : !auto ? "Autoplay off" : clock.paused ? "Autoplay paused" :
       actions.desktop ? "Sources open at end" : "Autoplay at end");
     return true;
   }
@@ -108,8 +113,13 @@ export function mountUpNext(host: HTMLElement, model: UpNext, actions: Actions) 
     refresh();
   }
   function activate(button: HTMLElement) {
-    if (button === stay) return dismiss();
+    if (button === stay && !retry) return dismiss();
     if (root.hidden || !refresh(true)) return false;
+    if (button === stay) {
+      if (!retry) return false;
+      actions.retry?.();
+      return true;
+    }
     dismissed = true;
     actions.advance(button === source);
     clear();
@@ -119,7 +129,7 @@ export function mountUpNext(host: HTMLElement, model: UpNext, actions: Actions) 
     button.addEventListener("pointerdown", event => {
       if (!event.isPrimary || event.button !== 0) return;
       if (button !== stay) hold(button === play);
-      else if (dismiss()) event.preventDefault();
+      else if (!retry && dismiss()) event.preventDefault();
     });
     button.addEventListener("click", () => activate(button));
   }

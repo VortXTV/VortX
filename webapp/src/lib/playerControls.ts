@@ -82,7 +82,7 @@ import { TIME_LABEL_COPY, clockLabel, clockStyleFor, deviceLocalTime, holdPill, 
 //   - volume (mute + slider), remembered across sessions
 //   - a settings menu: Quality (from hls.js levels), Speed, Audio track (from hls.js audio tracks)
 //   - an in-player Subtitles menu (the loaded <track>s, styled by the app's subtitle settings), with the
-//     subtitle Timing group, its frame rate list and line picker, and the "Time it by ear" bar (playerTiming.ts),
+//     subtitle Timing group, its frame rate list and line picker, and the "Sync a spoken line" bar (playerTiming.ts),
 //     and "Add subtitle file" (a hidden file picker, plus a file dropped on the player)
 //   - Picture in Picture, Cast (Remote Playback API), Fullscreen
 //   - a buffering spinner, click-to-toggle, double-click fullscreen, and auto-hide on inactivity (any key shows it)
@@ -812,6 +812,9 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       },
       hold: keepWarm => { ctx.autoAdvance?.stay(keepWarm); renderSkip(); },
       restore: () => { if (mounted()) stage.focus({ preventScroll: true }); },
+      retry: ctx.onShowSources ? () => {
+        if (!ctx.onShowSources?.()) flash("Sources unavailable.");
+      } : undefined,
       advance: choose => { if (choose) ctx.upNext?.choose(); else requestNextEpisode(); },
     });
   }
@@ -1614,6 +1617,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     video,
     menu: subsMenu,
     earBar,
+    resume,
     snapshot: timingSnapshot,
     act: (action, measured) => ctx.onTimingAction?.(action, measured) ?? false,
     notice: (text) => showTimingNotice(text),
@@ -3382,8 +3386,8 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       });
     },
     atEpisodeEnd(next: () => void) {
-      renderStay();
       stillWatching.atEpisodeEnd(next);
+      renderStay();
       systemNext?.refresh();
     },
     setSkipSegments(segments: SkipSegment[]) {
