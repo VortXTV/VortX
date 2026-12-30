@@ -7832,7 +7832,11 @@ struct PlayerScreen: View {
         guard mayRefreshMountedSource, let load = coordinator.player?.activeLoadToken,
               let meta = curMeta, let failed = curURL, let stream = curSourceStream,
               stream.url == failed.absoluteString else { return false }
-        if AppleDirectSourceRefresh.denied(reason) {
+        // A saved link can expire between sessions, and a server reports that as a refusal. Ask the same
+        // add-on once for a fresh address before calling it refused.
+        let savedLink = currentPlaybackIsResume
+            && directSourceRefresh.isAvailable(episode: episodeSwitchGeneration, load: load)
+        if AppleDirectSourceRefresh.denied(reason), !savedLink {
             loadErrorMsg = "This source denied access. Choose another source."
             presentTerminalLoadFailure()
             return true

@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 // The saved hand timings (`vortx.subtitleTiming.v3.<profile id>`, design 5.9) are device playback memory: the
@@ -37,6 +38,7 @@ struct PlaybackMeta: Hashable {
 }
 
 /// The active profile the per-series subtitle memory, another family of the same purge, keys its value by.
+@MainActor enum SavedLinkKey { static func current() -> SymmetricKey? { nil } }
 @MainActor final class ProfileStore {
     static let shared = ProfileStore()
     var activeID: UUID?

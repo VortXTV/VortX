@@ -87,7 +87,10 @@ enum AppleCWSelectionTests {
         let originalLoad = PlayerLoadToken(), replacementLoad = PlayerLoadToken()
         check(budget.begin(episode: 1, load: originalLoad) == .start &&
               budget.begin(episode: 1, load: originalLoad) == .joined, "duplicate callbacks share one lookup")
+        check(budget.isAvailable(episode: 1, load: originalLoad) && !budget.isAvailable(episode: 1, load: replacementLoad) &&
+              budget.isAvailable(episode: 2, load: replacementLoad), "an expired saved link gets one lookup")
         budget.finish(originalLoad)
+        check(!budget.isAvailable(episode: 1, load: originalLoad), "a second refusal is final")
         check(budget.begin(episode: 1, load: replacementLoad) == .spent, "replacement cannot start another lookup")
         check(budget.begin(episode: 2, load: replacementLoad) == .start, "new episode gets a fresh budget")
         budget.finish(originalLoad)
@@ -179,9 +182,10 @@ enum AppleCWSelectionTests {
         let title = SourceTitleMatch.Target(title: "Example", season: 1, episode: 2)
         func limited(_ raw: CoreStreamSourceGroup, _ card: AppleCWCard, _ target: AppleCWCard.Target,
                      _ saved: LastStreamStore.Entry?, _ proof: WatchedRelease? = nil,
-                     pin: ResolvedPin? = nil, floor: Int = 1080) -> CoreStream? {
+                     pin: ResolvedPin? = nil, floor: Int = 1080, cached: Set<String> = [],
+                     continuing: CWInstalledSource.Continuity? = nil) -> CoreStream? {
             lookup.select(in: raw, card: card, target: target, saved: saved, watched: proof, prepared: nil,
-                          pin: pin, cached: [], title: title, threshold: 0, floor: floor)
+                          pin: pin, cached: cached, title: title, threshold: 0, floor: floor, continuing: continuing)
         }
         check(limited(isolated!, resume, sameEpisode, known) == received,
               "a rotating saved release starts without winning the all-provider rank")
@@ -260,6 +264,44 @@ enum AppleCWSelectionTests {
               limited(group(lookup.transport, [successor]), previous, noOffset, previousEntry) == nil &&
               limited(group(lookup.transport, [successor]), previous, noOffset, previousEntry, proof, floor: 2160) == nil,
               "Up Next requires proof and cannot replay its predecessor or drop resolution")
+        // Part of the release proof is gone, for example after an update. The add-on is still known.
+        let watching = CWInstalledSource.Continuity(release: "fixture", language: "en")
+        func carryOn(_ rows: [CoreStream], floor: Int = 1080, cached: Set<String> = [],
+                     _ known: CWInstalledSource.Continuity? = nil) -> CoreStream? {
+            limited(group(lookup.transport, rows), previous, noOffset, previousEntry, floor: floor,
+                    cached: cached, continuing: known ?? watching)
+        }
+        let another = stream(["url": "https://cdn.invalid/another.mkv?sig=a&exp=4102444800", "name": "English 2160p REMUX",
+                              "behaviorHints": ["filename": "Example.S01E02.2160p.REMUX.mkv", "bingeGroup": "elsewhere"]])
+        let quiet = stream(["url": "https://cdn.invalid/quiet.mkv?sig=q&exp=4102444800", "name": "1080p",
+                            "behaviorHints": ["filename": "Example.S01E02.1080p.mkv", "bingeGroup": "fixture"]])
+        check(carryOn([another, successor]) == successor, "the next episode keeps the watched release over a higher-ranked one")
+        check(carryOn([quiet]) == quiet, "a missing language label does not refuse the next episode")
+        check(carryOn([another]) == another, "the same add-on's other release plays when the watched one has no next episode")
+        check(carryOn([another], .init(release: nil, language: nil)) == another, "an unnamed release still continues")
+        let lower = link("sig=low&exp=4102444800", name: "English 720p", file: "Example.S01E02.720p.mkv")
+        let dub = link("sig=fr&exp=4102444800", name: "French 1080p", file: "Example.S01E02.1080p.French.mkv")
+        check(carryOn([lower]) == nil && carryOn([successor], floor: 2160) == nil && carryOn([dub]) == nil,
+              "never a lower resolution or another known language")
+        let swarmHash = String(repeating: "c", count: 40)
+        let swarm = stream(["infoHash": swarmHash, "fileIdx": 0, "name": "English 1080p",
+                            "behaviorHints": ["filename": "Example.S01E02.1080p.English.mkv", "bingeGroup": "fixture"]])
+        check(carryOn([swarm]) == nil && carryOn([swarm], cached: [swarmHash]) == swarm,
+              "a peer transfer only when the service already holds it")
+        check(carryOn([prior]) == nil && carryOn([link("sig=next&exp=4102444800", name: "English 1080p",
+                                                      file: "Different.Show.S01E02.1080p.mkv")]) == nil,
+              "never the finished episode or another title")
+        check(limited(group(lookup.transport, [better]), resume, sameEpisode, known, continuing: watching) == nil,
+              "a press in the middle of an episode still needs its own file")
+        let pinned = SourcePin(installation: PlaybackInstallation.pinToken(for: primary, profile: viewer),
+                               addon: "Same name", quality: "1080p", flavor: "", bingeGroup: "fixture")
+        func keeps(_ pin: SourcePin, _ scope: SourcePinScope, base: String? = primary, release: String? = "fixture") -> Bool {
+            AppleCWCard.keepsPin(.init(pin: pin, scope: scope, profile: viewer), base: base, release: release)
+        }
+        check(keeps(pinned, .entry) && keeps(pinned, .global, release: nil), "a pin on what was playing keeps its link")
+        check(!keeps(pinned, .entry, release: "other") && !keeps(pinned, .entry, release: nil) &&
+              !keeps(pinned, .global, base: other) && !keeps(pinned, .global, base: nil),
+              "a pin on something else needs a fresh choice")
         let reused = link("sig=old&exp=4102444800", name: "English 1080p")
         check(limited(group(lookup.transport, [reused]), previous, noOffset, previousEntry, proof) == nil,
               "a new episode label cannot make the previous episode's exact address safe")

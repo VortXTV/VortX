@@ -1781,7 +1781,9 @@ struct CoreContinueWatchingRow: View {
                 guard usesSeriesLifecycle else { return [] }
                 let proof = requirePreparedRow
                     ? EpisodeSourceOwner(legacySources: [], legacyIsCurrent: { true }).watchedRelease(preparedChoice) : nil
-                return await bridge.awaitCWLaunchEpisodes(for: item.id, isCurrent: launchIsCurrent, sourceReady: {
+                // The saved link is ready to play. The player fills in the episode list behind it.
+                let deadline = ContinuousClock.now + .milliseconds(requirePreparedRow ? 1_500 : 300)
+                return await bridge.awaitCWLaunchEpisodes(for: item.id, deadline: deadline, isCurrent: launchIsCurrent, sourceReady: {
                     guard requirePreparedRow else { return true }
                     let groups = bridge.streamGroups(forStreamId: entry.videoId)
                     guard let exact = proof?.preparedRow(in: groups, url: resolvedURL, season: entry.season, episode: entry.episode)

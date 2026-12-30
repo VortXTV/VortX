@@ -47,6 +47,15 @@ assert "continueWatchingRequestID != nil || downloadPlayer != nil" in other
 assert general.index("saved?.immediateResume(") < general.index("cache.refreshForContinueWatching(")
 assert "list.admittedEarlyWatchOrigin(" in resolver and "list.playbackReceiptIsCurrent(" in resolver
 assert 'Button("Choose Sources")' in progress and "fallback.isCurrent" in progress and "choose(fallback)" in progress
+accepts = resolver.split("func acceptsRemembered(", 1)[1].split("\n    }\n", 1)[0]
+assert "noFiltersActive" not in accepts and "titleMatchThreshold" not in accepts and "activeIsKids()" in accepts
+assert "isAddonDisabledForActive(base: mount.base)" in accepts and "keepsPin(pin" in accepts
+assert "needs watched release evidence" not in resolver and "watchedInstallation" in general
+for player in ["app/SourcesTV/TVPlayerView.swift", "app/Sources/PlayerScreen.swift"]:
+    refused = Path(player).read_text().split("private func refreshMountedSource(", 1)[1].split("presentTerminalLoadFailure()", 1)[0]
+    assert "denied(reason), !savedLink" in refused and "currentPlaybackIsResume" in refused
+for host in [tv, other]:
+    assert "1_500 : 300)" in host
 for host, count in [(tv, 1), (other, 2)]:
     assert host.count("unavailableSource = fallback") == count
     assert host.count("unavailable: $unavailableSource, choose: { fallback in") == count

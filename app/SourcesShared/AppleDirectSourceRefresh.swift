@@ -7,6 +7,11 @@ struct AppleDirectSourceRefresh: Sendable {
         private var episodeGeneration: Int?
         private var pending: PlayerLoadToken?
 
+        /// Whether `begin` would ask the add-on, or wait for the answer already on its way.
+        func isAvailable(episode: Int, load: PlayerLoadToken) -> Bool {
+            episodeGeneration != episode || pending == load
+        }
+
         mutating func begin(episode: Int, load: PlayerLoadToken) -> Action {
             if episodeGeneration == episode {
                 return pending == load ? .joined : .spent

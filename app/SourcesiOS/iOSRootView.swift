@@ -6569,7 +6569,7 @@ private func iOSDirectResume(for item: RailItem, core: CoreBridge,
     }
     // For a series, give the player the full all-season episode list + a resolver so the CW resume has the same
     // in-player Next / Prev / episode-list as the detail page. The CW item's videos may not be resident,
-    // so wait briefly (~1.5s) for the launch meta; if it doesn't arrive, the recorded stream still resumes
+    // so wait a moment for the launch meta; if it doesn't arrive, the recorded stream still resumes
     // and the exact-metadata resolver remains available for a later request-owned authoritative backfill.
     var navigation = iOSCWNavigation()
     var enginePlayerVideoId: String? = nil
@@ -6591,7 +6591,9 @@ private func iOSDirectResume(for item: RailItem, core: CoreBridge,
         // A resident group can still be loading, or belong to a different provider.
         if needsLaunchMetadata || startsPreparedUpNext {
             let proof = startsPreparedUpNext ? EpisodeSourceOwner(core: core, account: account).watchedRelease(preparedChoice) : nil
-            guard let videos = await core.awaitCWLaunchEpisodes(for: item.id, isCurrent: {
+            // The saved link is ready to play. The player fills in the episode list behind it.
+            let deadline = ContinuousClock.now + .milliseconds(startsPreparedUpNext ? 1_500 : 300)
+            guard let videos = await core.awaitCWLaunchEpisodes(for: item.id, deadline: deadline, isCurrent: {
                 stillCurrent() && ProfileStore.shared.activeID == pid && account.credentialBoundaryGeneration == accountBoundary
                     && (expectedTraktSession == nil || TraktAuth.storedSessionID == expectedTraktSession)
             }, sourceReady: {

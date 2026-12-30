@@ -1,13 +1,6 @@
-// Standalone executable for the decode-failure quarantine shared by the three profile-scoped source stores.
-// VortX has no Xcode test bundle, so compile the REAL production store files with minimal dependency stubs:
-//
-//   xcrun swiftc -parse-as-library -o "$OUT/last-stream-tests" \
-//     app/SourcesShared/ReceiverURLPolicy.swift \
-//     app/SourcesShared/LastStreamStore.swift \
-//     app/SourcesShared/SourcePin.swift \
-//     app/SourcesShared/SavedLinksStore.swift \
-//     app/Tests/StoreDecodeQuarantineContractTests.swift && \
-//     "$OUT/last-stream-tests"
+// Standalone executable for the decode-failure quarantine shared by the three profile-scoped source stores,
+// and for the sealed link that lets Continue Watching reopen what was playing.
+// Run scripts/test-apple-last-stream-store.sh. It compiles the REAL production store files with minimal stubs.
 //
 // Source pins and saved links preserve a one-time quarantine copy. Last-stream records may
 // contain obsolete authenticated playback requests, so they preserve only a diagnostic marker.
@@ -15,8 +8,15 @@
 
 import Foundation
 import Combine
+import CryptoKit
 
 // MARK: - Minimal dependency stubs (the real symbols live in other files not compiled into this test)
+
+/// The device key. Nil is a device whose Keychain cannot answer.
+@MainActor enum SavedLinkKey {
+    static var value: SymmetricKey?
+    static func current() -> SymmetricKey? { value }
+}
 
 /// Records every durable line so the test can assert exactly one line per quarantine and that it names no id.
 enum DiagnosticsLog {
@@ -82,6 +82,7 @@ let corruptB = Data("a different unreadable blob ]]]".utf8)
 
 func defaults() -> UserDefaults { UserDefaults.standard }
 
+/// The readable record and the short in-memory window, on a device whose Keychain gives no key.
 @MainActor
 func lastStreamPrivacy() {
     let profile = UUID()
@@ -370,6 +371,152 @@ func lastStreamPrivacy() {
     expect(coldRead() == migrated, "Migration is stable across another restart")
 }
 
+// MARK: - The link Continue Watching reopens
+
+@MainActor
+func savedLinkContract() {
+    let profile = UUID(), other = UUID()
+    let title = "tt0001", video = "tt0001:2:3"
+    let prefixes = [profile, other].map { LastStreamStore.keyPrefix + $0.uuidString }
+    SavedLinkKey.value = SymmetricKey(size: .bits256)
+    func stored() -> [String] {
+        defaults().dictionaryRepresentation().keys.filter { key in prefixes.contains(where: key.hasPrefix) }
+    }
+    defer {
+        stored().forEach { defaults().removeObject(forKey: $0) }
+        LastStreamStore.invalidateCache()
+        SavedLinkKey.value = nil
+    }
+    let began = Date()
+    let signed = "https://cdn.example.invalid/fixture/title.mkv?token=fixture-secret"
+    let played = LastStreamStore.Entry(
+        videoId: video, url: signed, title: "S02E03", season: 2, episode: 3, name: "Series", poster: nil,
+        type: "series", qualityText: "2160p", bingeGroup: "release-a", torrent: false, savedAt: began,
+        headers: ["Authorization": "Bearer fixture-key"])
+    func cold(_ id: String = title, _ episode: String? = video, _ viewer: UUID? = nil,
+              after seconds: TimeInterval = 0) -> LastStreamStore.Entry? {
+        LastStreamStore.invalidateCache()
+        return LastStreamStore.entry(for: id, videoID: episode, profileID: viewer ?? profile,
+                                     at: began.addingTimeInterval(seconds))
+    }
+    func record(_ entry: LastStreamStore.Entry, _ id: String = title, _ viewer: UUID? = nil,
+                isCurrent: @escaping @MainActor () -> Bool = { true }) {
+        LastStreamStore.record(libraryId: id, entry: entry, profileID: viewer ?? profile, isCurrent: isCurrent)
+    }
+
+    record(played)
+    expect(cold()?.url == signed && cold()?.headers == played.headers && cold()?.playedRelease == played.playedRelease,
+           "A press after a relaunch gets the exact link and headers that were playing")
+    record(played)
+    expect(LastStreamStore.entry(for: title, videoID: video, profileID: profile,
+                                 at: began.addingTimeInterval(3 * 24 * 3600))?.url == signed,
+           "A press days later in the same launch still gets the exact link")
+    let raw = stored().map { String(decoding: defaults().data(forKey: $0) ?? Data(), as: UTF8.self) }.joined()
+    expect(!raw.contains("fixture") && !raw.contains("cdn.example") && !raw.contains("Authorization"),
+           "Saved preferences never hold a readable address or header")
+    expect(cold(after: 31 * 24 * 3600)?.url == "" && cold()?.url == signed, "A link no one opened for a month is not tried")
+    expect(cold(title, "tt0001:2:4") == nil && cold(title, video, other) == nil,
+           "No other episode or profile gets the link")
+    record(played, title, other)
+    defaults().set(defaults().data(forKey: SavedLinkVault.storageKey(profile)), forKey: SavedLinkVault.storageKey(other))
+    expect(cold(title, video, other)?.url == "", "A sealed record moved to another profile does not open")
+
+    var next = played
+    next.videoId = "tt0001:2:4"
+    next.episode = 4
+    next.url = "https://cdn.example.invalid/fixture/next.mkv?token=fixture-next"
+    next.savedAt = began.addingTimeInterval(5)
+    record(played)
+    record(next)
+    expect(cold(title, video)?.url == signed && cold(title, next.videoId)?.url == next.url,
+           "Each episode keeps its own link")
+
+    // A later play whose address cannot last must not leave the older address behind.
+    func replaces(_ what: String, _ change: (inout LastStreamStore.Entry) -> Void) {
+        record(played)
+        var later = played
+        later.savedAt = began.addingTimeInterval(10)
+        change(&later)
+        record(later)
+        expect(cold()?.url == "" && SavedLinkVault.link(title: title, video: video, presentedAt: played.savedAt,
+                                                        profile: profile, at: began) == nil, what)
+    }
+    let hash = String(repeating: "a", count: 40)
+    replaces("A service link is renewed, not kept") { $0.debridService = "torbox"; $0.infoHash = hash; $0.linkSavedAt = began }
+    replaces("A torrent is mounted again, not kept") { $0.torrent = true; $0.infoHash = hash; $0.fileIdx = 1 }
+    replaces("This device's own server address is not kept") { $0.url = "http://127.0.0.1:11470/fixture/1" }
+    replaces("An address with a password in it is not kept") { $0.url = "https://user:fixture-key@cdn.example.invalid/a.mkv" }
+    replaces("An address without a web scheme is not kept") { $0.url = "vortx-server://media/fixture-key" }
+    replaces("An oversized address is not kept") { $0.url = signed + String(repeating: "x", count: 9_000) }
+
+    // Permission lost while the app runs removes the link for good.
+    final class Viewer { var present = true }
+    let viewer = Viewer()
+    record(played) { viewer.present }
+    viewer.present = false
+    expect(LastStreamStore.entry(for: title, videoID: video, profileID: profile)?.url == "", "A changed viewer cannot reopen it")
+    viewer.present = true
+    expect(cold()?.url == "", "The removed link does not come back after a relaunch")
+
+    record(played)
+    LastStreamStore.forget([title], profileID: profile)
+    expect(cold() == nil && defaults().data(forKey: SavedLinkVault.storageKey(profile)) == nil,
+           "Removing the title from Continue Watching removes its link")
+    record(played)
+    stored().filter { $0.hasPrefix(prefixes[0]) }.forEach { defaults().removeObject(forKey: $0) }
+    expect(cold() == nil && SavedLinkVault.link(title: title, video: video, presentedAt: began,
+                                                profile: profile, at: began) == nil,
+           "The sign-out purge of the profile's record takes the sealed link with it")
+
+    record(played)
+    let key = SavedLinkKey.value
+    SavedLinkKey.value = nil
+    expect(cold()?.url == "", "A locked Keychain gives no link")
+    SavedLinkKey.value = key
+    expect(cold()?.url == signed, "The link is still there once the Keychain answers")
+    SavedLinkKey.value = SymmetricKey(size: .bits256)
+    expect(cold()?.url == "", "A replaced device key opens nothing")
+    record(played)
+    expect(cold()?.url == signed, "The next play is kept under the new key")
+
+    // Resuming the same link keeps the proof of what it is, also after a relaunch.
+    let install = Data(repeating: 1, count: 32).base64EncodedString()
+    var proven = played
+    proven.playedRelease = CWPlayedRelease(installation: install, kind: .direct, address: signed, content: nil,
+        fileIndex: nil, filename: "Example.S02E03.2160p-Team.mkv", group: "release-a", size: 456)
+    record(proven)
+    _ = cold()
+    var again = proven
+    again.playedRelease = nil
+    again.savedAt = began.addingTimeInterval(60)
+    LastStreamStore.record(libraryId: title, entry: again, profileID: profile, resumingInstallation: install)
+    expect(cold(after: 60)?.playedRelease == proven.playedRelease && cold(after: 60)?.url == signed,
+           "A resumed link keeps its release proof after a relaunch")
+
+    let hidden: Set<String> = ["https://a.invalid/key-one", "https://b.invalid/key-two"]
+    let mark = LastStreamStore.hiddenAddonsMark(hidden)
+    expect(LastStreamStore.hiddenAddonsMark([]) == nil && mark == LastStreamStore.hiddenAddonsMark(Set(hidden.reversed()))
+           && mark != LastStreamStore.hiddenAddonsMark(["https://a.invalid/key-one"]) && mark?.contains("invalid") == false,
+           "Hidden add-ons are compared without naming them")
+    var unattributed = played
+    unattributed.hiddenAddons = mark
+    record(unattributed)
+    expect(cold()?.hiddenAddons == mark, "The hidden add-ons at that play survive a relaunch")
+
+    for index in 0..<55 {
+        var film = played
+        film.videoId = "fixture-\(index)"
+        film.type = "movie"
+        film.savedAt = began.addingTimeInterval(Double(100 + index))
+        film.url = signed + String(repeating: "p", count: 1_500)
+        record(film, film.videoId)
+    }
+    let kept = (0..<55).filter { cold("fixture-\($0)", nil, after: 200)?.url.isEmpty == false }
+    let size = defaults().data(forKey: SavedLinkVault.storageKey(profile))?.count ?? .max
+    expect(kept.contains(54) && !kept.contains(0) && kept.count >= 30 && kept.count <= SavedLinkVault.maximumLinks
+           && size <= SavedLinkVault.maximumBytes + 64, "The newest links are kept within a small, fixed size")
+}
+
 // MARK: - LastStreamStore contract
 
 @MainActor
@@ -645,6 +792,7 @@ struct StoreDecodeQuarantineContract {
     static func main() {
         lastStreamContract()
         lastStreamPrivacy()
+        savedLinkContract()
         sourcePinContract()
         legacyPinChoices()
         savedLinksContract()
