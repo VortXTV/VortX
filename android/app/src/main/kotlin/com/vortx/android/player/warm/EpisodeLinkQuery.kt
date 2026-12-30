@@ -87,6 +87,12 @@ private val numberInTitle = Regex(
     """(?i)(s[0-9]{1,4}e[0-9]{1,4}) +- +(?=(?:[1-9][0-9]? +(?:seconds?|minutes?|hours?|days?|weeks?|months?|years?)(?![a-z0-9])|0[0-9]{2} +- +(?!ep(?:isode)?[ ._-]*[0-9])\p{L}{2}))""",
 )
 
+// A second ordinal may be separated from the first by punctuation instead of
+// a range dash. Require a standalone number and leave picture tags and title prose alone.
+private val additionalOrdinal = Regex(
+    """(?i)s[0-9]+e([0-9]+)(?:[ ._]+([0-9]{2})(?=[ ._]+(?:[0-9]{3,4}[pi]|4k|uhd|web|blu|hevc|[xh]26[45]|mkv|mp4))|[ ._]*[,~(][ ._]*e(?:p(?:isode)?)?[ ._]*([0-9]{1,4})(?![a-z0-9]))""",
+)
+
 private val shortEpisode = Regex("""(?i)(?<![a-z0-9])ep(?:isode)?[ ._-]*([0-9]{1,4})(?![a-z0-9])""")
 
 // Older add-ons put an episode ordinal immediately before a release tag or at the
@@ -112,6 +118,11 @@ private fun String.ordinalDisagrees(target: DebridResolver.Episode): Boolean {
 
 internal fun episodeFileClaim(name: String, target: DebridResolver.Episode): Boolean? {
     val normalized = numberedFile.replace(storageDirectory.replace(name, "/"), "S$1E$2")
+    // A metadata-only “S01E02 (E12)” can report an absolute number. A second
+    // coordinate in the selected media filename is a conflicting member claim.
+    if (name.substringAfterLast('.', "").lowercase() in mediaExtensions && additionalOrdinal.findAll(normalized).any {
+            it.groupValues[1].toIntOrNull() != (it.groups[2] ?: it.groups[3])?.value?.toIntOrNull()
+        }) return false
     if (target.episode > 0 && shortEpisode.findAll(normalized).any { it.groupValues[1].toInt() != target.episode })
         return false
     val standard = DebridFileSelection.episodeClaim(numberInTitle.replace(normalized, "$1 "), target)
