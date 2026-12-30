@@ -904,7 +904,9 @@ private enum NextVideoBufferTests {
         }
         for path in ["PROVIDER.example./rd/config/next.mkv", "provider.example/different/path/E02.mp4",
                      "provider.example/streaming_provider/item.mkv", "edge.example/dl/%73ettings123/E02.mkv",
-                     "edge.example/files/viewer99/item.mp4"] {
+                     "edge.example/files/viewer99/item.mp4",
+                     "edge.example/files/item.mp4?cfg=%73ettings123", "edge.example/vod/item.mkv?mirror=viewer99",
+                     "edge.example/E02.mkv?cfg=media%2Fsettings123%2FE02.mkv"] {
             let blocked = URL(string: "https://" + path)!
             let origin = Origin()
             await origin.signed(blocked)

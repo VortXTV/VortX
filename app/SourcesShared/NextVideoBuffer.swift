@@ -122,12 +122,18 @@ enum NextVideoReadPolicy {
         guard let addonBase, let base = URL(string: addonBase),
               let installed = host(base), !installed.isEmpty,
               let delivery = host(destination), !delivery.isEmpty, installed != delivery,
-              let path = URLComponents(url: destination, resolvingAgainstBaseURL: false)?.path,
+              let target = URLComponents(url: destination, resolvingAgainstBaseURL: false),
               let baseParts = URLComponents(url: base, resolvingAgainstBaseURL: false)
         else { throw Deferred() }
         // A configured route can also be mirrored on a second host. Never log
         // or retain the configured URL or its components in the buffered file.
-        let parts = Set(path.split(separator: "/"))
+        var parts = Set(target.path.split(separator: "/"))
+        for item in target.queryItems ?? [] {
+            if let value = item.value {
+                parts.insert(Substring(value))
+                parts.formUnion(value.split(separator: "/"))
+            }
+        }
         for segment in baseParts.path.split(separator: "/") where segment != "manifest.json" {
             if parts.contains(segment) { throw Deferred() }
         }
