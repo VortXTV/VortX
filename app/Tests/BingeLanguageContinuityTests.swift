@@ -29,6 +29,22 @@ import Foundation
         // Production first-frame gate: a frame can beat the asynchronous audio topology by 9 ms.
         // Empty discovery may never publish progress/watch, and an actual untagged row is different.
         var inventory = BingeAudioInventoryAdmission<String>()
+        precondition(inventory.evaluate(owner: "mix", languages: [], desired: "en", now: 0) == .waiting)
+        precondition(!inventory.mixWaitElapsed(owner: "mix", now: 2.9))
+        precondition(inventory.mixWaitElapsed(owner: "mix", now: 3))
+        precondition(inventory.evaluate(owner: "mix", languages: ["en", "eng"], desired: "en", now: 3,
+            requireKnownMatch: true, selectingMix: true) == .waiting)
+        precondition(inventory.requestSelection(owner: "mix", id: 2))
+        precondition(inventory.mixWaitElapsed(owner: "mix", now: 3.01))
+        precondition(!inventory.mixWaitElapsed(owner: "replacement", now: 3.01))
+        var stalled = inventory
+        precondition(stalled.evaluate(owner: "mix", languages: ["en", "eng"], desired: "en", now: 6,
+            requireKnownMatch: true, selectingMix: true) == .unavailable)
+        precondition(inventory.evaluate(owner: "mix", languages: ["en", "eng"], desired: "en", now: 3.1,
+            requireKnownMatch: true, selectedLanguage: "eng") == .accepted)
+        precondition(inventory.evaluate(owner: "replacement", languages: [], desired: "en", now: 9) == .waiting)
+        precondition(!inventory.mixWaitElapsed(owner: "replacement", now: 9.1))
+
         precondition(inventory.evaluate(owner: "E27-old", languages: [], desired: "en", now: 100) == .waiting)
         precondition(!inventory.permitsCommit(owner: "E27-old"))
         precondition(inventory.evaluate(owner: "E27-old", languages: ["fre", "jpn"], desired: "en", now: 100.009) == .mismatch)

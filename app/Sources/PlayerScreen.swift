@@ -11008,9 +11008,11 @@ struct PlayerScreen: View {
                 ref: pendingAdvance == nil ? curDebridRef : pendingAdvance?.debridRef, providers: sourceCache?.providerSnapshot,
                 receipt: pendingAdvance?.selectionReceipt,
                 preparedLaunch: preparedLaunch)
+        let audioNow = ProcessInfo.processInfo.systemUptime
         let admission = AppleTrackRecoveryPolicy.admissionAudio(
             desired: desired, tracks: tracks, pending: pendingAudioReapply,
-            issuedID: issuedAudio?.currentID(owner: loadToken, tracks: tracks), allowOtherMain: otherMain)
+            issuedID: issuedAudio?.currentID(owner: loadToken, tracks: tracks), allowOtherMain: otherMain,
+            mixWaitElapsed: incomingAudioInventory.mixWaitElapsed(owner: loadToken, now: audioNow))
         let needsConfirmation = release.confirmedLanguage == nil || (currentStream.map {
             $0.behaviorHints?.bingeGroup != choice.bingeGroup
                 || (!StreamRanking.advertisesAudio($0, language: desired)
@@ -11021,13 +11023,14 @@ struct PlayerScreen: View {
             (release.confirmedLanguage == nil || tracks.contains { BingeAudioContinuityPolicy.canonical($0.lang) == nil })
         let decision = incomingAudioInventory.evaluate(
             owner: loadToken, languages: admission.waitingForMix ? [] : tracks.map(\.lang), desired: desired,
-            now: ProcessInfo.processInfo.systemUptime, requireKnownMatch: needsConfirmation,
+            now: audioNow, requireKnownMatch: needsConfirmation,
             selectedLanguage: admission.id == nil ? selected?.lang : nil,
             verifiedMember: canUseUntagged && sourceOwner.confirmsMember(release,
                 row: currentStream, url: curURL, meta: pendingAdvance?.meta ?? curMeta,
                 ref: pendingAdvance == nil ? curDebridRef : pendingAdvance?.debridRef,
                 providers: sourceCache?.providerSnapshot, receipt: pendingAdvance?.selectionReceipt, preparedLaunch: preparedLaunch),
-            otherMain: admission.otherMain
+            otherMain: admission.otherMain,
+            selectingMix: needsConfirmation && admission.id != nil && admission.restoredID != nil
         )
         if decision == .waiting {
             incomingAudioHold.begin(coordinator.player, loadToken: loadToken)

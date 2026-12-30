@@ -399,6 +399,11 @@ struct BingeAudioInventoryAdmission<Owner: Equatable> {
     private var startedAt: TimeInterval = 0
     private var decision: Decision = .waiting
     private var requestedID: Int?
+    private var resolvingMix = false
+
+    func mixWaitElapsed(owner: Owner, now: TimeInterval) -> Bool {
+        self.owner == owner && (resolvingMix || now - startedAt >= Self.observationGraceSeconds)
+    }
 
     mutating func requestSelection(owner: Owner, id: Int) -> Bool {
         guard owner == self.owner, decision == .waiting, requestedID != id else { return false }
@@ -408,11 +413,18 @@ struct BingeAudioInventoryAdmission<Owner: Equatable> {
 
     mutating func evaluate(owner: Owner, languages: [String], desired: String, now: TimeInterval,
                            requireKnownMatch: Bool = false, selectedLanguage: String? = nil,
-                           verifiedMember: Bool = false, otherMain: Bool = false) -> Decision {
+                           verifiedMember: Bool = false, otherMain: Bool = false,
+                           selectingMix: Bool = false) -> Decision {
         if self.owner != owner {
             self.owner = owner
             startedAt = now
             requestedID = nil
+            resolvingMix = false
+        } else if selectingMix, !resolvingMix, requestedID == nil, mixWaitElapsed(owner: owner, now: now) {
+            // A selection issued at the discovery deadline needs its own bounded
+            // confirmation period. Repeated track callbacks cannot restart it.
+            resolvingMix = true
+            startedAt = now
         }
         // For a provisional file, a language in the inventory or a dispatched
         // selection command is insufficient. Wait for the decoder to select it.

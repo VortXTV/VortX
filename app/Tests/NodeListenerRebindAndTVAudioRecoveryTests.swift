@@ -209,6 +209,25 @@ private enum NativeServerAndTVAudioRecoveryTests {
         check("admission does not guess between regional variants of a pending manual pick",
               AppleTrackRecoveryPolicy.admissionAudio(
                 desired: "en", tracks: [american, british], pending: english).waitingForMix)
+        for name in ["", "Main mix"] {
+            let pick = PlayerRecoveryAudioChoice(language: "eng", title: name)
+            let a = MPVTrack(id: 49, type: "audio", title: name, lang: "en", selected: false)
+            let b = MPVTrack(id: 50, type: "audio", title: name, lang: "eng", selected: true)
+            check("two ordinary tracks named '\(name)' retain the one playing",
+                  AppleTrackRecoveryPolicy.admissionAudio(desired: "en", tracks: [a, b], pending: pick)
+                    == .init(restoredID: b.id))
+            let c = MPVTrack(id: 51, type: "audio", title: name, lang: "en", selected: false)
+            check("two inactive tracks named '\(name)' can be recovered without taking commentary",
+                  AppleTrackRecoveryPolicy.admissionAudio(desired: "en", tracks: [commentary, a, c], pending: pick)
+                    == .init(id: a.id, restoredID: a.id))
+        }
+        check("after the mix grace period, use an ordinary track in the heard language",
+              AppleTrackRecoveryPolicy.admissionAudio(
+                desired: "en", tracks: [commentary, american, british], pending: english, mixWaitElapsed: true)
+                == .init(id: american.id, restoredID: american.id))
+        check("the mix deadline preserves a request for commentary",
+              AppleTrackRecoveryPolicy.admissionAudio(
+                desired: "en", tracks: [american, british], pending: special, mixWaitElapsed: true).waitingForMix)
         let selectedDub = MPVTrack(id: 66, type: "audio", title: "Dub", lang: "ja", selected: true)
         let extra = MPVTrack(id: 67, type: "audio", title: "Commentary", lang: "ja", selected: true)
         let otherDub = MPVTrack(id: 68, type: "audio", title: "Main", lang: "ja", selected: false)
