@@ -62,6 +62,22 @@ function recheck(first, rows, { previous = [first], from = chapter(1), next = ch
 }
 
 const packHash = "b".repeat(40);
+for (const prefix of ["Kitchen Show •","Kitchen Show |","Kitchen Show • Harbour","Kitchen Show | 1080p · Harbour",
+  "1.44 GB •","52m ·","English ·","TorBox · Harbour","1080p • Harbour"]) {
+  test("a provider separator preserves the title before the chapter (" + prefix + ")", () => {
+    const item = {...chapterFile(2),description:prefix + " S01E02"};
+    assert.deepEqual(recheck(chapterFile(1),[item]), prefix.startsWith("Kitchen") ? [] : [item]);
+  });
+}
+for (const heading of ["Folder FRENCH > ","Audio: French > ","Audio: French · ","Folder: FRENCH → "]) {
+  test("a provider separator preserves an audio claim before the member (" + heading + ")", () => {
+    const first = chapterFile(1), item = {...chapterFile(2),description:heading + chapterName(2)};
+    const clean = chapterFile(2,chapterName(2),"d/b/" + chapterName(2));
+    assert.deepEqual(recheck(first,[item,clean]),[clean,item]);
+    assert.deepEqual(recheck(first,[clean,item],{language:"fr"}),[item,clean]);
+  });
+}
+
 for (const [service,url] of [["tb","https://store-002.wnam.tb-cdn.io/dld/23?token=synthetic"],
   ["comet","https://comet.invalid/cfg/playback/" + "b".repeat(40) + "/0/1/1/2"]]) {
   test("provider handoff verifies the file behind an opaque " + service + " address", () => {

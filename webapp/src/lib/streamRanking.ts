@@ -1302,23 +1302,32 @@ function titleWords(title?: string): RegExp | undefined {
   if (words?.length) return new RegExp("(?<![\\p{L}\\p{N}])" + words.join("[^\\p{L}\\p{N}]+") + "(?![\\p{L}\\p{N}])", "u");
 }
 
+function episodeAudioLabel(word: string) {
+  const code = /^(?:vff|vfi|vfq|vf2)$/.test(word) ? "fr" : episodeGroupLanguage(word);
+  if (code !== undefined) return LANGUAGE_TOKENS.find(([id]) => id === code)?.[1][0] ?? word;
+}
+
 // A language immediately before the picture label can be a release tag.
 // Ignore earlier words (The French Connection) and the actual chapter title.
-function episodeAudioSuffix(suffix: string, title?: RegExp): string {
+function episodeAudioSuffix(prefix: string, suffix: string, title?: RegExp): string {
   const named = title?.exec(suffix);
   if (named && !/[\p{L}\p{N}]/u.test(suffix.slice(0, named.index))) suffix = suffix.slice(named.index + named[0].length);
   const height = /(?<![a-z0-9])(?:2160|1080|720|480)[pi]?(?![a-z0-9])/.exec(suffix);
-  if (!height) return suffix;
-  const words = suffix.slice(0, height.index).match(/[\p{L}\p{N}]+/gu) ?? [];
+  const words = height ? suffix.slice(0, height.index).match(/[\p{L}\p{N}]+/gu) ?? [] : [];
   const labels: string[] = [];
+  // Only an explicit, separated field may contribute a language from
+  // ahead of the series name, as in "Audio: French > Show.S01E02...".
+  const leading = /^[\s\p{Extended_Pictographic}\uFE0F]*(?:folder|audio|languages?)\b[\s:=]*([\p{L}\p{N}]+)\s*[>»→|•·]/u.exec(prefix);
+  const field = leading && episodeAudioLabel(leading[1]);
+  if (field) labels.push(field);
   for (const word of words.reverse()) {
     if (/^(?:proper|repack|hdr(?:10)?)$/.test(word)) continue;
     if (word.length < 3) break;
-    const code = /^(?:vff|vfi|vfq|vf2)$/.test(word) ? "fr" : episodeGroupLanguage(word);
-    if (code === undefined) break;
-    labels.push(LANGUAGE_TOKENS.find(([id]) => id === code)?.[1][0] ?? word);
+    const label = episodeAudioLabel(word);
+    if (!label) break;
+    labels.push(label);
   }
-  return [suffix.slice(height.index), ...labels].join(" ");
+  return [height ? suffix.slice(height.index) : suffix, ...labels].join(" ");
 }
 
 type EpisodeContext = { video: Video; series?: string };
@@ -1333,7 +1342,7 @@ function episodeAudioFields(context: EpisodeContext) {
     if (!chapter) return line;
     const prefix = line.slice(0, chapter.index);
     const suffix = line.slice(chapter.index + chapter[0].length);
-    return [series ? prefix.replace(series, "") : prefix, chapter[0], episodeAudioSuffix(suffix, title)].join(" ");
+    return [series ? prefix.replace(series, "") : prefix, chapter[0], episodeAudioSuffix(prefix, suffix, title)].join(" ");
   }).join("\n");
 }
 
@@ -1395,7 +1404,7 @@ export function episodeFileFacts(stream: Stream, episode: Video, path: string) {
       suffix = suffix.slice(heading[0].length);
       if (standalone.test(suffix) && title !== heading[1]) bonus = true;
     }
-    if (numbered) suffix = episodeAudioSuffix(suffix, episodeTitle);
+    if (numbered) suffix = episodeAudioSuffix(audio.slice(0, numbered.index), suffix, episodeTitle);
     // Unpunctuated prose may contain "It" or "de". A full language name
     // still counts unless it belongs to a distinct episode title.
     if (!/\b(?:audio|lang(?:uage)?|dub(?:bed)?|multi|dual|only|subs?|commentary)\b/.test(suffix)) {

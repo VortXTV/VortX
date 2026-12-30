@@ -2,7 +2,7 @@ import type { Stream, Video } from "./types";
 import { networkOffline } from "./networkUse";
 import type { StreamGroup } from "./addon";
 import { additionalEpisode, automaticQualityAllowed, conflictingEpisode, continuityFacts, englishDirectEvidence, episodeFileFacts, episodeGroupLanguage, episodeMemberFacts, isTorrent, linkAvailability, matchesDirectFile, matchesFileQuery,
-  episodeSizeBytes, isPlayable, pickPreferred, playbackFallbacks, releaseClassScore, resolutionOf, score, sourceExpired, webReadyPool, type RankedGroup } from "./streamRanking";
+  episodeSizeBytes, isPlayable, pickPreferred, playbackFallbacks, releaseClassScore, resolutionOf, score, sourceExpired, sourceTypeOf, webReadyPool, type RankedGroup } from "./streamRanking";
 import { directPath } from "./sourceShortlist";
 import { isUsenetDirect, type ReleaseSnapshot } from "./usenetReleaseMemory";
 import { decodedFloor, lines } from "./sourceStall";
@@ -1048,6 +1048,16 @@ function episodeLine(line: string) {
     .replace(/^file\s+(?=s\d+e\d+\s+\d+(?:[.,]\d+)?\s*[kmgt]i?b$)/i, "");
 }
 
+// A separator can introduce a provider fact or divide a title from its
+// episode number. Do not discard an independently named show as a badge.
+function episodeFact(field: string) {
+  const label = episodeLine(field);
+  if (!label || episodeGroupLanguage(label) !== undefined ||
+      /^\d+(?:[.,]\d+)?\s*(?:[kmgt]i?b|[pi]|k|[hms]|min(?:utes?)?)$/i.test(label)) return true;
+  const type = sourceTypeOf({ name: label });
+  return type === "debrid" || type === "usenet";
+}
+
 function episodeClaims(row: Stream, episode: Video, file: string, parts: string[], context?: string, title?: string) {
   let named = namedEpisode(file, episode);
   if (named === null) return;
@@ -1091,8 +1101,9 @@ function episodeClaims(row: Stream, episode: Video, file: string, parts: string[
       const subtitle = seriesName(episode.title || episode.name || "");
       const labelled = subtitle && (claim.series === subtitle || claim.series === named.series + " " + subtitle);
       const prefix = chapterClaims(text).match?.[1] ?? "";
-      const tail = prefix.split(/[•·|]/).pop()?.trim();
-      const facts = tail !== prefix && (!tail || sameSeries(seriesName(tail), named.series));
+      const fields = prefix.split(/[•·|]/);
+      const tail = fields.pop()?.trim();
+      const facts = fields.length && fields.every(episodeFact) && (!tail || sameSeries(seriesName(tail), named.series));
       if (!catalogue && !labelled && !facts) return;
     }
     named ??= claim;

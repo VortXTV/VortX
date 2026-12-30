@@ -4622,6 +4622,19 @@ for (const provider of ["Comet","Comet by number","MediaFusion","TorBox","AllDeb
   }
 }
 
+for (const mode of ["Next","drawer","My audio"]) for (const prefix of ["Other Show • S01E02","52m · S01E02",
+  "Folder FRENCH > ","Audio: French > ","Audio: RUS > ","Folder VFF > ","Subtitle: French > "]) {
+  test("Detail preserves independent heading facts (" + mode + ", " + prefix + ")", async t => {
+    const item = formattedEpisode(2);
+    item.description = prefix + (prefix.endsWith(" ") ? "" : "\n") + item.behaviorHints.filename;
+    const foreign = /^(Folder|Audio)/.test(prefix);
+    const clean = formattedEpisode(2,{code:"mirror2"});
+    const choices = foreign && mode !== "My audio" ? [item,clean] : [item];
+    const expected = prefix.startsWith("Other") ? undefined : foreign ? choices[1]?.url : item.url;
+    assert.equal((await fromFormat(t,formattedEpisode(1),choices,mode))?.url,expected);
+  });
+}
+
 async function fromFormat(t, from, rows, mode = "Next", prepareOnly = true) {
   globalThis.detailSettings = { preferredAudioOnly: mode === "My audio" };
   t.after(() => { globalThis.detailSettings = {}; });
