@@ -467,10 +467,19 @@ struct TVPlayerView: View {
     // A superseded load may need restoration between panel refresh and first frame.
     // Only its attribution can use retained rows. Source selection still uses the live panel.
     private var mountedSourceEvidence: [CoreStreamSourceGroup] {
-        guard let meta = pendingAdvance?.meta ?? curMeta,
-              let panel = isolatedEpisodeSources[meta.videoId] else { return currentSourceGroups }
-        guard panel.titleID == meta.libraryId, isolatedEpisodeSourceOwner?.isCurrent == true else { return [] }
-        return panel.evidence
+        guard let meta = pendingAdvance?.meta ?? curMeta else { return currentSourceGroups }
+        if let panel = isolatedEpisodeSources[meta.videoId] {
+            guard panel.titleID == meta.libraryId, isolatedEpisodeSourceOwner?.isCurrent == true else { return [] }
+            return panel.evidence
+        }
+        // Details can disappear before first frame, taking the shared source list with it.
+        // Keep the launch receipt out of the selectable list and out of later loads.
+        guard let launchEvidence, pendingAdvance == nil, episodeSwitchGeneration == 0, sourceSwitchGeneration == 0,
+              launchEvidence.panel.titleID == meta.libraryId, launchEvidence.panel.videoID == meta.videoId,
+              curSourceStream == initialSourceStream, mountedInstallation == launchEvidence.panel.resumeInstallation
+        else { return currentSourceGroups }
+        guard launchEvidence.owner.isCurrent, playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return [] }
+        return launchEvidence.panel.evidence
     }
 
     private var ownsWatchedRelease: Bool {
@@ -479,6 +488,18 @@ struct TVPlayerView: View {
         guard origin.installation == choice.installation, currentStream?.behaviorHints?.bingeGroup == choice.bingeGroup,
               choice.bingeGroup?.isEmpty == false else { return false }
         return EpisodeSourceOwner(core: core, account: account).watchedRelease(choice) != nil
+    }
+
+    private var missingReleaseEvidence: String {
+        guard let key = seriesStickyKey else { return "series" }
+        guard let stream = currentStream else { return "stream" }
+        guard let origin = mountedOrigin else { return "origin" }
+        let choice = SeriesSourceSticky.currentSnapshot(for: key)
+        guard origin.installation == choice.installation else { return "installation" }
+        guard choice.bingeGroup?.isEmpty == false, stream.behaviorHints?.bingeGroup == choice.bingeGroup else { return "group" }
+        guard (choice.measuredResolution ?? 0) > 0, (choice.displayedHeight ?? 0) > 0 else { return "height" }
+        guard choice.audioLanguage?.isEmpty == false else { return "audio" }
+        return "eligibility"
     }
 
     private func rememberWatchedSourceClass(seriesKey key: String) {
@@ -1001,6 +1022,7 @@ struct TVPlayerView: View {
     /// The playing item reached its first frame and anchored the series (`rememberWatchedSourceClass`).
     @State private var seriesItemAnchored = false
     @State private var mountedInstallation: String?
+    @State private var launchEvidence: (panel: WatchedRelease.Panel, owner: EpisodeSourceOwner)?
     @State private var sourceNoteViewer = SourcePlaybackNotes.Viewer.current
     @State private var sourceNoteStarted: PlayerLoadToken?
     @State private var recoveringWatchedRelease = false
@@ -14884,7 +14906,22 @@ struct TVPlayerView: View {
     /// refresh's exact settled title response. In particular, `core.metaDetails` is a shared slot and may
     /// still contain a covered detail page, so it is never read as authority here.
     private func hydrateDirectResumeMetadataForPlayerUI() {
-        guard startedFromResume || startedPreparedUpNext, let current = curMeta else { return }
+        guard let current = curMeta else { return }
+        guard startedFromResume || startedPreparedUpNext else {
+            guard privatePlayback == nil, isEpisodePlaybackContext, pendingAdvance == nil,
+                  sourceSwitchGeneration == 0, episodeSwitchGeneration == 0,
+                  curSourceStream == initialSourceStream, initialSourceInstallation != nil,
+                  playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return }
+            let owner = EpisodeSourceOwner(core: core, account: account)
+            if owner.isCurrent, let evidence = WatchedRelease.resumeEvidence(
+                titleID: current.libraryId, videoID: current.videoId, scopedGroups: core.streamGroups(forStreamId: current.videoId),
+                stream: curSourceStream, url: curURL, resolvedHash: curDebridRef?.infoHash ?? currentTorrentHash,
+                profile: ProfileStore.shared.activeID?.uuidString, installation: mountedInstallation, installed: owner.installed,
+                suppliedBy: initialSourceAddon, season: current.season, episode: current.episode) {
+                launchEvidence = (evidence, owner)
+            }
+            return
+        }
         if isEpisodePlaybackContext {
             hydrateEpisodeSourcesForPlayerUI(current)
             return
@@ -14918,11 +14955,7 @@ struct TVPlayerView: View {
                 stream: curSourceStream, url: curURL, resolvedHash: curDebridRef?.infoHash ?? currentTorrentHash,
                 profile: ProfileStore.shared.activeID?.uuidString, installation: mountedInstallation, installed: owner.installed,
                 suppliedBy: initialSourceAddon, season: current.season, episode: current.episode)
-            if scoped.isEmpty, let resume {
-                // First frame can precede the panel. Keep evidence separate from selectable rows.
-                isolatedEpisodeSources = [current.videoId: resume]
-                isolatedEpisodeSourceOwner = owner
-            }
+            if let resume { launchEvidence = (resume, owner) }
         } else {
             resume = nil
         }
@@ -14936,7 +14969,10 @@ struct TVPlayerView: View {
             @MainActor func admitted() -> Bool {
                 owner.isCurrent && !leftPlayback && directResumeSourceGeneration == generation
                     && sourceSwitchGeneration == mediaGeneration && episodeSwitchGeneration == episodeGeneration
-                    && sourceTargetMeta?.videoId == current.videoId && SeriesSourceSticky.admits(choice)
+                    && sourceTargetMeta?.videoId == current.videoId
+                    && (SeriesSourceSticky.admits(choice) || (resume != nil && seriesItemAnchored
+                        && curSourceStream == initialSourceStream && mountedInstallation == resume?.resumeInstallation
+                        && playbackMutationTarget.stillOwnsCurrentContext(core: core) && ownsWatchedRelease))
             }
             guard let groups = await EpisodeSourceCollection.collect(seriesID: current.libraryId, videoID: current.videoId,
                 season: current.season, episode: current.episode, title: current.name,
@@ -15842,7 +15878,7 @@ struct TVPlayerView: View {
             v.id, after: m.videoId, route: automaticEpisodeRoute,
             releaseDate: automaticReleaseDate(v.id)
         ) else {
-            DiagnosticsLog.log("binge", "episode advance declined reason=" + (ownsRelease ? "successor" : "release"))
+            DiagnosticsLog.log("binge", "episode advance declined reason=" + (ownsRelease ? "successor" : "release missing=\(missingReleaseEvidence)"))
             loadErrorMsg = "Choose a source for this episode."
             presentTerminalLoadFailure()
             return false
@@ -16524,7 +16560,8 @@ struct TVPlayerView: View {
 
     private func reportPreparationHold(_ block: NextEpisodePreparationClock.Block) {
         guard preparationClock.first(block, generation: preloadGeneration) else { return }
-        DiagnosticsLog.log("binge", "next prepare deferred reason=\(block.rawValue)")
+        let detail = block == .release ? " missing=\(missingReleaseEvidence)" : ""
+        DiagnosticsLog.log("binge", "next prepare deferred reason=\(block.rawValue)\(detail)")
     }
 
     /// Both clocks share one source lookup and its bounded retries. An accepted value can

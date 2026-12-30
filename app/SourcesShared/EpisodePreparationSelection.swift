@@ -264,10 +264,12 @@ struct WatchedRelease: Sendable {
                                installation: String?, installed: [(base: String, name: String)],
                                suppliedBy addon: String? = nil, season: Int? = nil, episode: Int? = nil) -> Panel? {
         guard !titleID.isEmpty, !videoID.isEmpty, let stream, let profile else { return nil }
-        // A targeted CW lookup has no resident list. Only its original, exact mounted row
-        // can provide evidence while the player independently fetches the other sources.
+        // The engine can unload Details or publish other providers before the mounted one.
+        // Only its verified launch row may fill that gap. A reply from the same installation,
+        // including a contradictory or ambiguous one, always takes precedence.
         var groups = scopedGroups
-        if groups.isEmpty, let addon, !addon.isEmpty, let installation {
+        if let addon, !addon.isEmpty, let installation,
+           !groups.contains(where: { PlaybackInstallation.token(for: $0.id, profile: profile) == installation }) {
             let mounts = installed.filter { PlaybackInstallation.token(for: $0.base, profile: profile) == installation }
             guard mounts.count == 1, let mount = mounts.first, mount.name == addon,
                   titleID != videoID, !stream.indicatesLive, !stream.isYouTubeTrailer, stream.archive == nil,

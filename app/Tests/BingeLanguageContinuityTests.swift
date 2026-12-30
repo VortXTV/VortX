@@ -406,7 +406,10 @@ import Foundation
         precondition(tv.contains("let wantedAddon = choice?.addon"))
         let detailTV = try String(contentsOfFile: "app/SourcesTV/DetailView.swift", encoding: .utf8)
         precondition(!detailTV.contains("SeriesSourceSticky.record("))
-        precondition(detailTV.components(separatedBy: "sourceAddon: sourceOrigin?.addon").count >= 3)
+        precondition(detailTV.components(separatedBy: "sourceAddon: launchOrigin?.addon").count >= 5
+                     && detailTV.components(separatedBy: "sourceInstallation: launchOrigin.flatMap").count >= 5
+                     && detailTV.contains("launchOrigin = admittedSourceOrigin(for: stream, clicked: sourceOrigin)"),
+                     "Save the verified provider on automatic, selected, resolved and renewed launches")
         let rootTV = try String(contentsOfFile: "app/SourcesTV/RootTabView.swift", encoding: .utf8)
         precondition(rootTV.contains("initialSourceAddon: req.sourceAddon"))
         print("PASS actual/delayed/empty audio inventory, bounded retry, manual-source admission, profiles, migration, delayed resolver/audio-change admission, exact-episode restart, player wiring")

@@ -4612,8 +4612,8 @@ struct iOSDetailView: View {
                                             bingeGroup: stream.behaviorHints?.bingeGroup,
                                             isTorrent: prime && stream.isTorrent, debridRef: ref,
                                             sourceStream: ServerEditionPlayback.shared.launch(playbackStream, meta: pm),
-                                            sourceAddon: sourceOrigin?.addon,
-                                            sourceInstallation: sourceOrigin.flatMap { PlaybackInstallation.token(for: $0.id, profile: ProfileStore.shared.activeID?.uuidString ?? "") },
+                                            sourceAddon: launchOrigin?.addon,
+                                            sourceInstallation: launchOrigin.flatMap { PlaybackInstallation.token(for: $0.id, profile: ProfileStore.shared.activeID?.uuidString ?? "") },
                                             enginePreference: enginePreference ?? launchEnginePreference,
                                             wasExplicitPick: true,
                                             playbackQueueToken: playbackQueueToken))
@@ -7682,6 +7682,7 @@ struct iOSEpisodeStreams: View {
             episodePlaybackMessage = ServerEditionPlayback.retryMessage
             return
         }
+        let launchOrigin = SourceOrigin.current(for: stream, clicked: sourceOrigin, groups: sourceList.groups)
         let bindingBase = iOSEngineAddonBase(for: stream, in: sourceList.groups, clicked: sourceOrigin,
                                             native: core.usesNativeProfileState)
         let bindingSucceeded = bindingBase.map { base in core.loadEnginePlayer(
@@ -7709,8 +7710,8 @@ struct iOSEpisodeStreams: View {
                                             bingeGroup: stream.behaviorHints?.bingeGroup,
                                             isTorrent: isTorrent, debridRef: ref,
                                             sourceStream: ServerEditionPlayback.shared.launch(stream, meta: pm),
-                                            sourceAddon: sourceOrigin?.addon,
-                                            sourceInstallation: sourceOrigin.flatMap { PlaybackInstallation.token(for: $0.id, profile: ProfileStore.shared.activeID?.uuidString ?? "") },
+                                            sourceAddon: launchOrigin?.addon,
+                                            sourceInstallation: launchOrigin.flatMap { PlaybackInstallation.token(for: $0.id, profile: ProfileStore.shared.activeID?.uuidString ?? "") },
                                             enginePlayerVideoId: engineVideoID,
                                             enginePreference: enginePreference ?? launchEnginePreference,
                                             wasExplicitPick: explicit,
@@ -7783,6 +7784,7 @@ struct iOSEpisodeStreams: View {
             guard let resumeProposal = await proposedResume(pm) else { return }
             guard !Task.isCancelled, await playbackOwner.isCurrent(), presentation == nil,
                   episodeTargetIsCurrent(target, generation: targetGeneration, quickWatchScope: quickWatchScope) else { return }
+            let launchOrigin = SourceOrigin.current(for: win.stream, clicked: nil, groups: sourceList.groups)
             let bindingBase = iOSEngineAddonBase(for: win.stream, in: sourceList.groups,
                                                 native: core.usesNativeProfileState)
             let bindingSucceeded = bindingBase.map { base in core.loadEnginePlayer(
@@ -7806,6 +7808,8 @@ struct iOSEpisodeStreams: View {
                                                 bingeGroup: win.stream.behaviorHints?.bingeGroup,
                                                 isTorrent: false, debridRef: win.ref,
                                                 sourceStream: win.stream,
+                                                sourceAddon: launchOrigin?.addon,
+                                                sourceInstallation: launchOrigin.flatMap { PlaybackInstallation.token(for: $0.id, profile: ProfileStore.shared.activeID?.uuidString ?? "") },
                                                 enginePlayerVideoId: engineVideoID,
                                                 enginePreference: launchEnginePreference,
                                                 playbackQueueToken: playbackQueueToken,

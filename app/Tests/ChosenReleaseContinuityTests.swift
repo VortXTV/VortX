@@ -111,7 +111,10 @@ import Foundation
         }
         let detail = try String(contentsOfFile: "app/SourcesiOS/iOSDetailView.swift", encoding: .utf8)
         precondition(detail.contains("playWithAddon:") && detail.contains("downloadWithAddon:"))
-        precondition(detail.components(separatedBy: "sourceAddon: sourceOrigin?.addon").count >= 3 && detail.contains("initialSourceAddon: launch.sourceAddon"))
+        precondition(detail.components(separatedBy: "sourceAddon: launchOrigin?.addon").count >= 4
+                     && detail.components(separatedBy: "sourceInstallation: launchOrigin.flatMap").count >= 4
+                     && detail.contains("launchOrigin = SourceOrigin.current(for: stream, clicked: sourceOrigin, groups: sourceList.groups)")
+                     && detail.contains("initialSourceAddon: launch.sourceAddon"))
         let playPath = detail.components(separatedBy: "struct iOSEpisodeStreams:").last!
             .components(separatedBy: "private func play(").last!
             .components(separatedBy: "private func downloadStream").first!

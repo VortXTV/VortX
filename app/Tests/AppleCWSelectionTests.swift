@@ -220,6 +220,13 @@ enum AppleCWSelectionTests {
         check(panel(episode: 3) == nil && panel(service: "Other") == nil && panel(owner: nil) == nil &&
               panel(address: prior.url) == nil && panel([group(primary, [prior])]) == nil,
               "a missing installation, changed URL, wrong episode or conflicting panel cannot create proof")
+        let partial = [group(other, [better])]
+        check(panel(partial)?.evidence == [group(primary, [successor])],
+              "a faster unrelated provider cannot displace the launch row before first frame")
+        check(panel([group(primary, [successor, successor])]) == nil,
+              "a duplicate mounted identity on the chosen installation cannot be repaired by attribution")
+        check(panel(partial, episode: 1) == nil && panel(partial, owner: nil) == nil,
+              "a partial list must not admit a mismatched episode or an unowned row")
         let hydrated = WatchedRelease.episodePanel(titleID: "fixture", videoID: "episode-two",
             groups: [group(other, [better])], previous: panel(), stream: successor, url: URL(string: successor.url!),
             resolvedHash: nil, profile: viewer, installation: token)

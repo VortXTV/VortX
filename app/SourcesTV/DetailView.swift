@@ -5677,6 +5677,7 @@ struct CoreStreamList: View {
                 ) else { return }
                 guard stationRevision == LiveStationPrivacy.shared.revision else { return }
                 guard trackerChoiceIsCurrent(trackerResume) else { return }
+                let launchOrigin = admittedSourceOrigin(for: resumeSource, clicked: nil, in: groups)
                 let engineVideoID = bindEngine(to: resumeSource, resolvedURL: url, in: groups)
                 guard targetIsCurrent(
                     videoID: targetVideoID, generation: targetGeneration, randomAttempt: randomAttempt
@@ -5694,6 +5695,8 @@ struct CoreStreamList: View {
                                                     bingeGroup: entry.bingeGroup, headers: entry.headers,
                                                     initialEnginePreference: launchEnginePreference,
                                                     debridRef: ref, sourceStream: resumeSource,
+                                                    sourceAddon: launchOrigin?.addon,
+                                                    sourceInstallation: launchOrigin.flatMap { PlaybackInstallation.token(for: $0.id, profile: ProfileStore.shared.activeID?.uuidString ?? "") },
                                                     debridProviders: providers,
                                                     enginePlayerVideoId: engineVideoID,
                                                     wasExplicitPick: true, wasResume: true, startFromZero: fromStart,
@@ -5726,6 +5729,7 @@ struct CoreStreamList: View {
             // debrid branch does (engine wired for state, torrent:false, no /create, no closeTorrent).
             guard stationRevision == LiveStationPrivacy.shared.revision else { return }
             guard trackerChoiceIsCurrent(trackerResume) else { return }
+            let launchOrigin = admittedSourceOrigin(for: win.stream, clicked: nil, in: groups)
             let engineVideoID = bindEngine(to: win.stream, resolvedURL: win.ref.url, in: groups)
             guard targetIsCurrent(
                 videoID: targetVideoID, generation: targetGeneration, randomAttempt: randomAttempt
@@ -5746,6 +5750,8 @@ struct CoreStreamList: View {
                                                 initialEnginePreference: launchEnginePreference,
                                                 debridRef: win.ref,
                                                 sourceStream: win.stream,
+                                                sourceAddon: launchOrigin?.addon,
+                                                sourceInstallation: launchOrigin.flatMap { PlaybackInstallation.token(for: $0.id, profile: ProfileStore.shared.activeID?.uuidString ?? "") },
                                                 debridProviders: providers,
                                                 enginePlayerVideoId: engineVideoID, startFromZero: fromStart,
                                                 startAtSeconds: admittedStart.seconds, trackerResume: trackerResume,
@@ -5880,6 +5886,7 @@ struct CoreStreamList: View {
                 videoID: targetVideoID, generation: targetGeneration, randomAttempt: randomAttempt
             ) else { return }
             guard partyLaunchIsCurrent, trackerChoiceIsCurrent(trackerResume) else { return }
+            let launchOrigin = admittedSourceOrigin(for: stream, clicked: sourceOrigin)
             let engineVideoID = bindEngine(to: stream, resolvedURL: ref.url, sourceOrigin: sourceOrigin)
             guard targetIsCurrent(
                 videoID: targetVideoID, generation: targetGeneration, randomAttempt: randomAttempt
@@ -5902,8 +5909,8 @@ struct CoreStreamList: View {
                                                 initialEnginePreference: enginePreference ?? launchEnginePreference,
                                                 debridRef: ref,
                                                 sourceStream: stream,
-                                                sourceAddon: sourceOrigin?.addon,
-                                                sourceInstallation: sourceOrigin.flatMap { PlaybackInstallation.token(for: $0.id, profile: ProfileStore.shared.activeID?.uuidString ?? "") },
+                                                sourceAddon: launchOrigin?.addon,
+                                                sourceInstallation: launchOrigin.flatMap { PlaybackInstallation.token(for: $0.id, profile: ProfileStore.shared.activeID?.uuidString ?? "") },
                                             debridProviders: providers,
                                             enginePlayerVideoId: engineVideoID, wasExplicitPick: explicit,
                                             startFromZero: fromStart,
@@ -5971,6 +5978,7 @@ struct CoreStreamList: View {
             }
         }
         guard partyLaunchIsCurrent, trackerChoiceIsCurrent(trackerResume) else { return }
+        let launchOrigin = admittedSourceOrigin(for: stream, clicked: sourceOrigin)
         let engineVideoID = bindEngine(to: stream, sourceOrigin: sourceOrigin)
         guard partyLaunchIsCurrent, trackerChoiceIsCurrent(trackerResume) else { return }
         if movieAttempt == nil { prepareTorrent(stream) }
@@ -5994,8 +6002,8 @@ struct CoreStreamList: View {
                                             headers: stream.requestHeaders,
                                             initialEnginePreference: enginePreference ?? launchEnginePreference,
                                             sourceStream: ServerEditionPlayback.shared.launch(playbackStream, meta: meta),
-                                            sourceAddon: sourceOrigin?.addon,
-                                            sourceInstallation: sourceOrigin.flatMap { PlaybackInstallation.token(for: $0.id, profile: ProfileStore.shared.activeID?.uuidString ?? "") },
+                                            sourceAddon: launchOrigin?.addon,
+                                            sourceInstallation: launchOrigin.flatMap { PlaybackInstallation.token(for: $0.id, profile: ProfileStore.shared.activeID?.uuidString ?? "") },
                                             debridProviders: providers,
                                             enginePlayerVideoId: engineVideoID,
                                             wasExplicitPick: explicit,
