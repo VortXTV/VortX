@@ -4573,6 +4573,55 @@ for (const mode of ["Next","EOF","drawer","labelled"]) for (const shape of ["day
   });
 }
 
+function suppliedEpisode(provider, n, patch = {}) {
+  const row = formattedEpisode(n,{route:"direct",...patch});
+  const file = encodeURIComponent(row.behaviorHints.filename);
+  const hash = String(n).repeat(40), id = "Synthetic" + n + "87";
+  row.url = {
+    "Comet": "https://comet.invalid/cfg/playback/" + hash + "/0/1/1/" + n + "/" + file,
+    "Comet by number": "https://comet.invalid/cfg/playback/" + hash + "/0/1/1/" + n,
+    "MediaFusion": "https://fusion.invalid/streaming_provider/cfg/playback/realdebrid/" + hash + "/1/" + n + "/" + file,
+    "TorBox": "https://store-00" + n + ".wnam.tb-cdn.io/dld/" + id + "?token=synthetic" + n,
+    "AllDebrid": "https://ab" + n + "c.debrid.it/dl/" + id + "/" + file,
+    "Premiumize": "https://cdn" + n + ".energycdn.com/dl/" + id + "/999/0/code.01/" + file,
+    "Easynews": "https://members.easynews.com/dl/auto/auto/" + hash + n + ".mkv/" + file,
+    "signed Easynews": "https://members.easynews.com/dl/" + id + "/" + file + "?sig=synthetic" + n,
+  }[provider];
+  return row;
+}
+for (const provider of ["Comet","Comet by number","MediaFusion","TorBox","AllDebrid","Premiumize","Easynews","signed Easynews"]) {
+  for (const route of ["playback","proxy"]) for (const mode of ["EOF","Next","drawer","My audio"]) {
+    test("provider handoff keeps the returned member of the watched team (" + provider + ", " + route + ", " + mode + ")", async t => {
+      const first = formattedEpisode(1,{route}), right = suppliedEpisode(provider,2);
+      const rows = [formattedEpisode(2,{route,team:"Other"}),suppliedEpisode(provider,3),
+        suppliedEpisode(provider,2,{grade:"WEBRip"}),suppliedEpisode(provider,2,{team:"Other"}),right];
+      globalThis.detailSettings = { preferredAudioOnly:mode === "My audio", audioLang:"en" };
+      t.after(() => { globalThis.detailSettings = {}; });
+      const f = await openNews(t,id => [addon(aggregateBase,...(id.endsWith(":1") ? [first] : rows))],[aggregateBase]);
+      const { url,options } = f.played[0];
+      options.onSourceOutcome(url,{kind:"played",width:1920,height:1080},{language:"en",current:()=>true});
+      if (mode === "drawer") options.browse.play(options.browse.episodes()[1]);
+      else if (mode === "Next") options.onNextEpisode();
+      else {
+        options.onPrepareNextEpisode(); await flush();
+        assert.equal(await options.onPreloadNextEpisode(),null);
+        assert.equal(f.played.length,1);
+        options.onNextEpisode("eof");
+      }
+      await flush();
+      assert.equal(f.played[1]?.url,right.url);
+      assert.equal(f.played[1].options.fallbacks[0],right.url);
+    });
+  }
+  for (const direction of ["return","same route","alone"]) {
+    test("provider handoff works with a single matching response (" + provider + ", " + direction + ")", async t => {
+      const before = direction === "alone" ? formattedEpisode(1) : suppliedEpisode(provider,1);
+      const right = direction === "return" ? formattedEpisode(2) : suppliedEpisode(provider,2);
+      assert.equal((await fromFormat(t,before,[right]))?.url,right.url);
+    });
+  }
+}
+
 async function fromFormat(t, from, rows, mode = "Next", prepareOnly = true) {
   globalThis.detailSettings = { preferredAudioOnly: mode === "My audio" };
   t.after(() => { globalThis.detailSettings = {}; });

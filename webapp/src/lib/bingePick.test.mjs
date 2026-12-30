@@ -62,6 +62,60 @@ function recheck(first, rows, { previous = [first], from = chapter(1), next = ch
 }
 
 const packHash = "b".repeat(40);
+for (const [service,url] of [["tb","https://store-002.wnam.tb-cdn.io/dld/23?token=synthetic"],
+  ["comet","https://comet.invalid/cfg/playback/" + "b".repeat(40) + "/0/1/1/2"]]) {
+  test("provider handoff verifies the file behind an opaque " + service + " address", () => {
+    const first = chapterFile(1,chapterName(1),"api/v1/proxy/e.data.sign/" + chapterName(1));
+    const file = filename => ({ ...chapterFile(2,filename),url,name:"1080p WEB-DL" });
+    first.name = "1080p WEB-DL";
+    const right = file(chapterName(2));
+    assert.deepEqual(recheck(first,[right]),[right]);
+    for (const item of ["Harbour.S01E02-Crew.mkv","Harbour.S01E02.1080p-Crew.mkv",
+      "Harbour.S01E02.WEB-DL-Crew.mkv","Harbour.S01E02.720p.WEB-DL-Crew.mkv",
+      "Harbour.S01E02.1080p.WEB-DL-Other.mkv","Harbour.S02E02.1080p.WEB-DL-Crew.mkv"]) {
+      assert.deepEqual(recheck(first,[file(item)]),[],item);
+    }
+  });
+}
+
+for (const service of ["comet","fusion","tb","ad","pm","easynews"]) {
+  test("provider handoff requires the existing checks on a matched member (" + service + ")", () => {
+    const base = "api/v1/proxy/e.data.sign/";
+    const first = chapterFile(1,chapterName(1),base + chapterName(1));
+    const file = chapterName(2);
+    const hash = "b".repeat(40);
+    const address = {
+      comet: "https://comet.invalid/cfg/playback/" + hash + "/0/1/1/2/" + file,
+      fusion: "https://fusion.invalid/streaming_provider/cfg/playback/realdebrid/" + hash + "/1/2/" + file,
+      tb: "https://store-002.wnam.tb-cdn.io/dld/SyntheticB?token=synthetic",
+      ad: "https://ab2c.debrid.it/dl/Code234/" + file,
+      pm: "https://cdn2.energycdn.com/dl/Code234/2/1/Key.35/" + file,
+      easynews: "https://members.easynews.com/dl/auto/auto/" + hash + ".mkv/" + file,
+    }[service];
+    const tag = ({ easynews:"",comet:"rd",fusion:"rd" })[service] ?? service;
+    const right = { ...chapterFile(2),url:address };
+    first.name = right.name = tag ? "[" + tag.toUpperCase() + "+] 1080p" : "1080p";
+    assert.equal(preloadEpisodeFile(right,[]),false);
+    const urls = [address.replace("https:","http:"),address.replace("https://","https://name@"),
+      address.replace(/https:\/\/[^/]+/,"https://127.0.0.1"),address.replace(/https:\/\/[^/]+/,"https://media.invalid:9090"),
+      address.replace(/^https:\/\/([^/]+)/,"https://$1:9443"),address + (address.includes("?") ? "&" : "?") + "redirect=true",
+      address + (address.includes("?") ? "&" : "?") + "url=https://other.invalid",
+      address.replace(/\/(playback|dl|dld)\//,"/resolve/other/"),address.replace(/\/(playback|dl|dld)\//,"/dl/arbitrary/")];
+    if (service === "comet" || service === "fusion") {
+      urls.push(address.replace("/1/2/","/1/3/"),address.replace("/1/2/","/2/2/"));
+    } else urls.push(address.replace(/^https:\/\/([^/]+)/,"https://$1.invalid"));
+    if (service !== "tb") urls.push(address.replace(file,chapterName(3)),address.replace("Crew","Other"));
+    if (service === "tb") urls.push(address.split("?")[0],address + "&token=duplicate");
+    if (service === "easynews") urls.push(address.replace(".mkv/",".mp4/"));
+    const wrong = [...urls.map(url => ({...right,url})),{...right,sources:["tracker"]},{...right,name:"[ED+] 1080p"},
+      {...right,behaviorHints:{...right.behaviorHints,filename:chapterName(3)}},
+      {...right,behaviorHints:{...right.behaviorHints,bingeGroup:"somewhere else"}},
+      {...right,behaviorHints:{...right.behaviorHints,proxyHeaders:{request:{Cookie:"test"}}}}];
+    assert.deepEqual(recheck(first,wrong),[]);
+    assert.deepEqual(recheck(first,[...wrong,right]),[right]);
+  });
+}
+
 test("undated daily chapters prefer exact coordinates and then the nearest inferred day", () => {
   const from = chapter(1), next = chapter(2);
   noteEpisodeNumbers("tt7",[from,next],[from,next]);

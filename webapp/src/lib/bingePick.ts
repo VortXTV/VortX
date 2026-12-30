@@ -314,7 +314,7 @@ function publicMediaName(url: URL): boolean {
     !/\.(?:localhost|local|internal|lan|home|onion|arpa|stremio\.rocks)$/i.test(url.hostname);
 }
 const publicMediaHost = (url: URL) => url.protocol === "https:" && publicMediaName(url);
-const actionPath = /(?:^|\/)(?:resolve|redirect|proxy|play(?:back)?|unrestrict|debrid|stream|strem|api\/link|download|requestdl|dl)(?:[./_-]|$)/i;
+const actionPath = /(?:^|\/)(?:resolve|redirect|proxy|play(?:back)?|unrestrict|debrid|stream|strem|api\/link|download|requestdl|dld|dl)(?:[./_-]|$)/i;
 const directDownload = (row: Stream) => /^direct download$/i.test(row.description?.trim() ?? "");
 
 // An instant link can retain its original torrent identity. This never
@@ -492,6 +492,32 @@ function episodeDelivery(url: URL, path: string, namedFile: boolean, namedHint: 
   return { delivery: url.origin + prefix + parts.length + (unknown ? "/unknown" : ""), opaqueLeaf: unknown || engine, labels, evidence };
 }
 
+// Some installations return the selected file through their own playback
+// endpoint one day and a public service URL the next. Recognize only the
+// provider's returned shapes. Never synthesize a URL or follow a redirect.
+function returnedService(url: URL, path: string, exactFile: boolean, hint: string | undefined, episode: Video) {
+  if (!hint || !publicMediaHost(url) || url.port || /%2f|%5c|%23|%3f/i.test(url.pathname)) return;
+  const host = url.hostname;
+  if (/^store-[a-z0-9-]+\.[a-z0-9-]+\.tb-cdn\.io$/.test(host) && /^\/dld\/[\w-]{1,512}$/.test(path) &&
+      url.searchParams.size === 1 && /^[\w-]{1,2048}={0,2}$/.test(url.searchParams.get("token") ?? "")) return "tb";
+
+  // Season and episode in these paths were checked against the request.
+  // Comet may end on that number, with the file named in the hint instead.
+  const comet = /^\/[\w.=-]+\/playback\/[a-f0-9]{40}\/\d+\/\d+\/\d+\/\d+(\/[^/]+)?$/i.exec(path);
+  if (!url.search && comet && (!comet[1] || exactFile)) return "comet";
+  if (!exactFile) return;
+  if (!url.search && /^\/streaming_provider\/[\w.=-]+\/playback\/realdebrid\/[a-f0-9]{40}\/\d+\/\d+\/[^/]+$/i.test(path)) return "rd";
+  if (!url.search && /^[a-z0-9-]+\.debrid\.it$/.test(host) && /^\/dl\/[\w-]{1,512}\/[^/]+$/.test(path)) return "ad";
+  if (!url.search && /^[a-z0-9-]+\.(?:energycdn\.com|premiumize\.me)$/.test(host) &&
+      /^\/dl\/[\w-]+\/\d+\/\d+\/[\w-]+\.\d+\/[^/]+$/.test(path)) return "pm";
+  if (host === "members.easynews.com") {
+    const member = /^\/dl\/[\w-]+\/(?:auto|\d{1,5})\/[\w-]+(\.\w+)\/[^/]+$/.exec(path);
+    if (!url.search && member && hint.endsWith(member[1])) return "easynews";
+    if (/^\/dl\/[\w-]+\/[^/]+$/.test(path) && url.searchParams.has("sig") &&
+        matchesFileQuery(url, episode, "signed")) return "easynews";
+  }
+}
+
 // A release may use several CDN hosts. Never take a new private destination,
 // downgrade HTTPS, forward a target or credentials, or change a file selector.
 function episodeAddress(row: Stream, episode: Video, incoming: boolean) {
@@ -566,11 +592,14 @@ function episodeAddress(row: Stream, episode: Video, incoming: boolean) {
     // selector. An ordinary hash/index path has no such interpretation.
     const coordinates = /\/(?:playback\/[a-f0-9]{40}\/\d+\/\d+|play(?:back)?\/[\w-]+\/(?:[^/]+\/)?[a-f0-9]{40})\/(\d+)\/(\d+)(?:\/[^/]+)?$/i.exec(path);
     if (coordinates && (+coordinates[1] !== episode.season || +coordinates[2] !== episode.episode)) return;
-    if (/^\d{1,4}$/.test(leaf) && (!namedHint || (actionPath.test(path) && !hashRoute))) {
+    const returned = returnedService(url, path, namedFile, namedHint, episode);
+    if (returned !== "tb" && /^\d{1,4}$/.test(leaf) && (!namedHint || (actionPath.test(path) && !hashRoute))) {
       const season = /\/(\d{1,3})\/\d+$/.exec(path)?.[1];
       if (+leaf !== episode.episode || (season && +season !== episode.season)) return;
     }
-    const delivery = episodeDelivery(url, path, namedFile, namedHint, episode);
+    const delivery = returned && path.startsWith("/dl/")
+      ? { delivery: url.origin + "/dl/" + returned, evidence:path }
+      : episodeDelivery(url, path, namedFile, namedHint, episode);
     if (!delivery) return;
     if (hashRoute) {
       if (!namedHint || !publicMediaHost(url) || delivery.delivery) return;
@@ -650,7 +679,7 @@ function episodeAddress(row: Stream, episode: Video, incoming: boolean) {
     if (proxy && !namedFile) return;
     const publicHttpFile = url.protocol === "http:" && publicMediaName(url) && namedFile && !actionPath.test(path);
     if (headers && (!publicMediaHost(url) || !named?.series || proxy || endpoint)) return;
-    return { file, path, namedFile, namedTorbox, ...delivery, publicHost: publicMediaHost(url), publicHttpFile, proxy, endpoint, headers, origin: url.origin,
+    return { file, path, namedFile, namedTorbox, returned, ...delivery, publicHost: publicMediaHost(url), publicHttpFile, proxy, endpoint, headers, origin: url.origin,
       playlist, hashIndex:hashRoute || url.searchParams.has("idx"), route: url.origin + path + (selector && !namedFile ? "?" + selector : "") };
   } catch { return; }
 }
@@ -1003,8 +1032,8 @@ function episodeMember(row: Stream, episode: Video, incoming: boolean, context?:
   if (!facts || (address.hashIndex && facts.tier !== "cached") ||
       (address.namedTorbox && (facts.tier !== "cached" || facts.service !== "tb"))) return;
   const claims = episodeClaims(row, episode, file, parts, context, title);
-  if (address.opaqueLeaf && (!claims?.team || !claims.label || resolutionOf({ name: file }) !== claims.label ||
-      !releaseClassScore({ name: file }))) return;
+  if ((address.opaqueLeaf || (address.returned && !address.namedFile)) &&
+      (!claims?.team || !claims.label || resolutionOf({ name: file }) !== claims.label || !releaseClassScore({ name: file }))) return;
   // A generic badge saying English beside a French filename does not prove
   // a bilingual release. A MULTi file or multiple file languages still do.
   const member = facts.mixed && (claims?.named || bareEpisode(file)) && mediaSuffix.test(file) ?
@@ -1270,6 +1299,13 @@ function sameDelivery(a: EpisodeMember, b: EpisodeMember, fixed: boolean, grade:
   const plain = (m: EpisodeMember) => !m.delivery && (m.namedFile || m.playlist) && !actionPath.test(m.path);
   if (a.playlist !== b.playlist) return plain(a) && plain(b);
   if (provider(a) && provider(b)) return a.origin === b.origin;
+  if (a.returned || b.returned) {
+    if (!a.label || a.label !== b.label || !a.named.explicit || !b.named.explicit) return false;
+    const matches = (m: EpisodeMember) => !m.service || !m.returned || m.returned === "comet" || m.service === m.returned;
+    if (!matches(a) || !matches(b)) return false;
+    return (a.returned && provider(b)) || (b.returned && provider(a)) ||
+      (!!a.returned && a.returned === b.returned);
+  }
   const supplied = (m: EpisodeMember) => plain(m) || !m.delivery && m.namedFile &&
     /^\/(?:resolve\/[\w-]+\/(?:[\w.=-]+\/)*[0-9a-f]{40}\/(?:null|\d+)\/\d+|nzb\/play\/[\w.=-]+)\/[^/]+$/i.test(m.path);
   return (provider(a) && supplied(b)) || (provider(b) && supplied(a));
