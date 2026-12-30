@@ -230,10 +230,14 @@ private func stepContract(_ value: String) -> Bool {
 /// The post keeps its release and generation fences and sends the value the machine allowed (H2).
 private func postContract(_ value: String) -> Bool {
     let capture = functionSection(value, "private func captureSubOffset(")
-    return containsInOrder(capture, [
+    let key = functionSection(value, "private var shareableSubtitleTimingKey")
+    return key.contains("CaptionOffers.communityTimingKey(subtitleTiming.communityTimingKey") &&
+        containsInOrder(capture, [
+        "let capturedSubtitleKey = shareableSubtitleTimingKey",
         "let capturedTimingScope = SubtitleTimingScope(",
         "let capturedTimingGeneration = subtitleTimingGeneration",
         "capturedTimingGeneration == subtitleTimingGeneration",
+        "capturedSubtitleKey == shareableSubtitleTimingKey",
         "capturedTimingScope == SubtitleTimingScope(",
         "let offsetMs = Int((seconds * 1000).rounded())",
         "postOffset(contentKey: capturedContentKey",
@@ -315,12 +319,27 @@ enum SubtitleTimingSurfaceContractTests {
         check(memorySource.contains("static func legacyValue(for scope: SubtitleTimingScope,"),
               "the older store is read through legacyValue")
 
+        let ownPick = functionSection(iOSSource, "private func selectPrimarySubtitleTrack(")
+        let ownMount = functionSection(iOSSource, "private func mountViewerSubtitleFile(")
+        check(containsInOrder(ownMount, ["offlineLanguage == nil, player === coordinator.player",
+                                        "mountedViewerCaptions.remember(file, player: player, load: load)"]) &&
+              containsInOrder(ownPick, ["mountedViewerCaptions.file(track, on: player)",
+                                      "subtitleTiming.didMount(subtitleKey: file.subtitleKey, kind: .file",
+                                      "cues: file.source.subtitleTimingCues", "file.source.permitsUse()",
+                                      "player.setSubtitleTrack(id)", "return", "rememberSeriesSubtitle("]),
+              "a re-picked viewer file keeps its private key, cue access and timing before any embedded fallback")
+        check(functionSection(iOSSource, "private func captureSubtitleChoice(")
+                  .contains("mountedViewerCaptions.file(primary, on: player) != nil { return .off }"),
+              "the private file identity cannot become an external URL during player replacement")
         for (surfaceName, surface) in [("tvOS", tvSource), ("iOS/Mac", iOSSource)] {
             check(replacementContract(surface), "\(surfaceName) a replacement starts a new timing load")
             check(pendingContract(surface), "\(surfaceName) a pending advance carries its staged scope")
             check(preservationContract(surface), "\(surfaceName) preservation paths keep the timing load")
             check(handlerContract(surface), "\(surfaceName) one effect handler owns every delay write")
             check(mountContract(surface), "\(surfaceName) every external mount goes through the coordinator")
+            check(functionSection(surface, "private func rememberSeriesSubtitle(").contains("!track.isAddedSubtitle")
+                  && functionSection(surface, "private func noteEmbeddedSubtitleTiming(").contains("!track.isAddedSubtitle"),
+                  "\(surfaceName) unidentified Added tracks cannot become embedded choices or timing mounts")
             check(embeddedContract(surface), "\(surfaceName) embedded picks and Off reach the coordinator")
             check(embeddedSelectionSitesContract(surface),
                   "\(surfaceName) recovery, re-applied and automatic embedded choices reach the coordinator before selecting")
@@ -418,6 +437,10 @@ enum SubtitleTimingSurfaceContractTests {
                 replaceFirstAfter($0, marker: "private func reapplySubtitleChoice(",
                                   old: "noteEmbeddedSubtitleTiming(id)\n            coordinator.player?.setSubtitleTrack(id)",
                                   with: "coordinator.player?.setSubtitleTrack(id)\n            noteEmbeddedSubtitleTiming(id)")
+            }
+            requireRejectedMutant("21 \(surfaceName) post-after-personal-repick", original: surface) {
+                replaceFirstAfter($0, marker: "private func captureSubOffset(",
+                                  old: "capturedSubtitleKey == shareableSubtitleTimingKey", with: "true")
             }
             requireRejectedMutant("22 \(surfaceName) local-release-uses-pool-fingerprint", original: surface) {
                 replaceFirstAfter($0, marker: "private func subtitleTimingScope(",

@@ -397,6 +397,33 @@ func readOffMain(_ read: @escaping SubtitleTimingCueSource) -> [SubtitleTimedCue
           "the original cut still restores its saved delay")
 }
 
+@MainActor private func privateFileTimingStaysLocal() {
+    for early in [false, true] {
+        let player = FakePlayer()
+        let coordinator = makeCoordinator(player)
+        let key = "file:personal", url = "https://personal.file.invalid/"
+        if early { coordinator.communityShiftArrived(ms: 1500) }
+        coordinator.didMount(subtitleKey: key, kind: .file, url: url, mount: player.action(key))
+        coordinator.didReceive(.mounted(url: url))
+        coordinator.didReceive(.verdict(url: url, .noReference))
+        if !early { coordinator.communityShiftArrived(ms: 1500) }
+        check(coordinator.state == .original(.noReference) && !player.calls.contains("applyDelay(1.5)"),
+              "a community offset never affects a personal file, regardless of arrival order")
+        coordinator.nudge(-0.3)
+        coordinator.subtitleEnded()
+        coordinator.didMount(subtitleKey: key, kind: .file, url: url, eligible: false, mount: nil)
+        check(coordinator.handSeconds == -0.3, "the re-picked personal track restores its own delay")
+        check(coordinator.communityTimingKey == nil, "re-picking a local file revokes pending post authority")
+        coordinator.nudge(0.1)
+        check(!player.calls.contains { $0.hasPrefix("postCommunity") }, "re-picking and adjusting a file never posts")
+        mountAndShow(coordinator, player, key: Fixture.keyA, url: Fixture.urlA)
+        coordinator.didReceive(.verdict(url: Fixture.urlA, .noReference))
+        check(coordinator.communityTimingKey == Fixture.keyA, "only the next add-on can authorize its timing")
+        check(coordinator.state == .corrected(source: .community, shiftMs: 1500, foldable: true),
+              "the community shift remains available to an eligible add-on")
+    }
+}
+
 @MainActor private func plainHandIsPostedFoldedIsNot() {
     let player = FakePlayer()
     let coordinator = makeCoordinator(player)
@@ -935,6 +962,7 @@ enum SubtitleTimingCoordinatorTests {
         group("an unconfirmed reset starts no attempt", unconfirmedResetStartsNoAttempt)
         group("a saved hand record restores without an attempt", savedHandRecordRestoresWithoutAttempt)
         group("hand preferences distinguish complete releases", localTimingDistinguishesReleases)
+        group("private files neither consume nor post community timing", privateFileTimingStaysLocal)
         group("a plain hand value is posted, a folded one is not", plainHandIsPostedFoldedIsNot)
         group("the attempt budget ends checking", budgetExpiryEndsChecking)
         group("a notice clears after its time", noticeClearsAfterItsTime)

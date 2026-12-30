@@ -120,6 +120,14 @@ private enum NativeServerAndTVAudioRecoveryTests {
             choice: manualAudio, tracks: audioTracks, automaticID: nil) == .reapply(8))
         check("later subtitle arrival restores exact embedded selection", AppleTrackRecoveryPolicy.subtitleAction(
             choice: .embedded(lang: "en", title: "English"), tracks: subtitleTracks, pooledChoiceAvailable: false) == .selectEmbedded(17))
+        let personal = MPVTrack(id: 2, type: "sub", title: "English", lang: "en", selected: false,
+                                isAddedSubtitle: true)
+        check("an added file with the right title cannot satisfy embedded recovery",
+              AppleTrackRecoveryPolicy.subtitleAction(choice: .embedded(lang: "en", title: "English"),
+                  tracks: [personal], pooledChoiceAvailable: false) == .retain)
+        check("the real embedded row wins even when a matching personal file appeared first",
+              AppleTrackRecoveryPolicy.subtitleAction(choice: .embedded(lang: "en", title: "English"),
+                  tracks: [personal] + subtitleTracks, pooledChoiceAvailable: false) == .selectEmbedded(17))
         check("subtitle-first staged arrival retains pending manual audio", AppleTrackRecoveryPolicy.audioAction(
             choice: manualAudio, tracks: [], automaticID: nil) == .retain)
         check("subtitle-first staged arrival restores subtitle", AppleTrackRecoveryPolicy.subtitleAction(

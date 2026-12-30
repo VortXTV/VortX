@@ -347,7 +347,7 @@ enum AppleTrackRecoveryPolicy {
         case let .embedded(lang, title):
             let language = TrackLanguage.resolve(lang, title: title)?.code ?? lang.lowercased()
             let matches = tracks.filter {
-                $0.isSelectable && $0.id >= 0 &&
+                $0.isSelectable && !$0.isAddedSubtitle && $0.id >= 0 &&
                     (TrackLanguage.resolve($0.lang, title: $0.title)?.code ?? $0.lang.lowercased()) == language
             }
             if let match = matches.first(where: { $0.title.lowercased() == title.lowercased() }) ?? matches.first {
