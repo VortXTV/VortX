@@ -1705,9 +1705,9 @@ extension EpisodeAudioSelectionTests {
                 let name = "Example.\(marker).\(title).2160p.WEB-DL.HEVC-Group.mkv"
                 return row(2, leaf: name, extra: ["behaviorHints": ["filename": name, "bingeGroup": format, "videoSize": size]])
             }
-            func selected(_ ticket: EpisodeSourceReceipt, prepared: Bool) -> [CoreStream] {
+            func selected(_ ticket: EpisodeSourceReceipt, prepared: Bool, episodeTitle: String? = nil) -> [CoreStream] {
                 owner.automaticGroups(ticket.groups ?? [], choice: chosen, season: 1, episode: 2,
-                    directOnly: prepared, cold: prepared ? nil : ticket, watching: playing,
+                    episodeTitle: episodeTitle, directOnly: prepared, cold: prepared ? nil : ticket, watching: playing,
                     checkingAudioFor: meta.name).flatMap(\.streams)
             }
             let unexpected = row(2, release: format, extra: ["description": "Other Series S01"])
@@ -1716,9 +1716,10 @@ extension EpisodeAudioSelectionTests {
                   "a plain eligible sibling takes precedence over a mismatched heading on the watched team")
             check(selected(live(unexpected, watching: playing), prepared: false) == [unexpected],
                   "an unfamiliar heading can still play its verified file when it is alone")
-            for title in ["Behind.the.Scenes", "Bonus.Behind.the.Scenes", "(Behind.the.Scenes)", "[Behind.the.Scenes]",
-                          "Deleted.Scenes", "Featurette",
-                          "Recap", "The.Promo", "Preview", "Teaser", "The.Trailer"] {
+            let supplements = ["Behind.the.Scenes", "Bonus.Behind.the.Scenes", "(Behind.the.Scenes)", "[Behind.the.Scenes]",
+                               "Deleted.Scenes", "Featurette"]
+            let ambiguous = ["Recap", "The.Promo", "Preview", "Teaser", "The.Trailer", "Sneak.Peek", "Making.Of", "Bloopers"]
+            for title in supplements + ambiguous {
                 let clip = titled(title, size: 300_000_000)
                 let ticket = live(clip, watching: playing, siblings: [sibling])
                 check(selected(ticket, prepared: true).isEmpty && selected(ticket, prepared: false) == [sibling],
@@ -1729,11 +1730,48 @@ extension EpisodeAudioSelectionTests {
                 let refound = live(clip, watching: playing)
                 check(refound.recoverDirectNext(video, choice: chosen) { $0.flatMap(\.streams) } == nil,
                       "refinding a numbered \(title) clip cannot turn it into a full episode")
-                let full = titled(title, size: 2_600_000_000)
+                let full = titled(title, size: 2_400_000_000)
                 let complete = live(full, watching: playing, siblings: [sibling])
-                check(!StreamRanking.isExtra(full, largest: 3_000_000_000, watched: 3_000_000_000) &&
-                      selected(complete, prepared: true) == [full] && selected(complete, prepared: false) == [full],
-                      "a real full-size episode titled \(title) keeps its team")
+                let catalogue = SourceTitleMatch.normalized(title)
+                let known = live(full, watching: playing, siblings: [sibling])
+                check(!StreamRanking.isExtra(full, largest: 3_000_000_000, watched: 3_000_000_000, episodeTitle: catalogue) &&
+                      selected(known, prepared: true, episodeTitle: catalogue) == [full] &&
+                      selected(known, prepared: false, episodeTitle: catalogue) == [full] &&
+                      known.admitsMemberForPlayback(full, url: full.playableURL!, base: base, meta: meta,
+                          choice: chosen, resolved: false, prepared: false),
+                      "an episode named \(title) in the catalogue keeps its team through admission")
+                let namedVideo = CoreVideo(id: video.id, title: catalogue, released: nil, overview: nil,
+                                           thumbnail: nil, season: 1, episode: 2)
+                let namedTicket = live(full, watching: playing)
+                check(namedTicket.recoverDirectNext(namedVideo, choice: chosen) { $0.flatMap(\.streams) }?.candidates == [full] &&
+                      namedTicket.admitsMemberForPlayback(full, url: full.playableURL!, base: base, meta: meta,
+                          choice: chosen, resolved: false, prepared: false),
+                      "a catalogue title can distinguish a real episode from an extra during recovery \(title)")
+                if supplements.contains(title) {
+                    check(StreamRanking.isExtra(full, largest: 4_000_000_000, watched: 4_000_000_000) &&
+                          selected(complete, prepared: true, episodeTitle: "Half Loop").isEmpty &&
+                          selected(complete, prepared: false) == [sibling],
+                          "a large explicitly labelled \(title) cannot displace a complete episode")
+                    let unknown = titled(title, size: 0)
+                    check(StreamRanking.isEpisodeSupplement(unknown, watched: 0) &&
+                          selected(live(unknown, watching: playing), prepared: false).isEmpty,
+                          "an explicit \(title) is still a supplement without size data")
+                } else {
+                    check(!StreamRanking.isExtra(full, largest: 3_000_000_000, watched: 3_000_000_000) &&
+                          selected(complete, prepared: true) == [full] && selected(complete, prepared: false) == [full],
+                          "a real full-size episode titled \(title) keeps its team")
+                    check(!StreamRanking.isEpisodeSupplement(clip, watched: 0) &&
+                          StreamRanking.isEpisodeSupplement(clip, watched: 600_000_000) &&
+                          !StreamRanking.isEpisodeSupplement(clip, watched: 599_999_999),
+                          "an ambiguous \(title) needs a known size at most half the watched episode")
+                }
+            }
+            let partial = titled("Behind.the.Scenes.Bonus", size: 2_400_000_000)
+            let wrong = titled("Behind.the.Scenes", size: 2_400_000_000, marker: "S01E03")
+            for candidate in [partial, wrong] {
+                let ticket = live(candidate, watching: playing)
+                check(selected(ticket, prepared: false, episodeTitle: "Behind the Scenes").isEmpty,
+                      "a catalogue title cannot excuse an additional bonus tag or another episode")
             }
             for title in ["(Behind.the.Scenes)", "[Behind.the.Scenes]"] {
                 let clip = titled(title, size: 300_000_000)
@@ -1751,7 +1789,7 @@ extension EpisodeAudioSelectionTests {
                       "a supplement cannot authorize a manual switch to another release")
             }
             for label in [".Behind.the.Scenes", ".Bonus.Behind.the.Scenes", ".Deleted.Scenes", ".Featurette"] {
-                let clip = row(2, label: label, release: format, size: 300_000_000)
+                let clip = row(2, label: label, release: format, size: 2_400_000_000)
                 let ticket = live(clip, watching: playing, siblings: [sibling])
                 check(selected(ticket, prepared: true).isEmpty && selected(ticket, prepared: false) == [sibling],
                       "post-quality supplement \(label) still yields to the complete episode")
@@ -1773,7 +1811,7 @@ extension EpisodeAudioSelectionTests {
                 let episode = row(2, label: label, size: 300_000_000)
                 check(select([episode], watching: previous) == [episode], "a caption or credit is not a clip \(label)")
             }
-            check(!StreamRanking.isShortEpisodeExtra(row(2, size: 300_000_000, credit: ".HEVC-Preview"), watched: 3_000_000_000),
+            check(!StreamRanking.isEpisodeSupplement(row(2, size: 300_000_000, credit: ".HEVC-Preview"), watched: 3_000_000_000),
                   "a release team isn't the title of a supplement")
         }
         let digest = String(repeating: "f", count: 40)

@@ -1204,21 +1204,28 @@ enum StreamRanking {
         return result
     }
 
-    private static let extraLabel = #"behind[ ._-]+the[ ._-]+scenes|deleted[ ._-]+scenes?|featurettes?|recap|teaser|promo|preview|trailers?"#
-    private static let extraTitle = #"(?:[\[(]\s*)?(?:bonus[ ._-]+)?(?:the[ ._-]+)?(?:\#(extraLabel))(?![a-z0-9])"#
+    private static let supplementLabel = #"behind[ ._-]+the[ ._-]+scenes|deleted[ ._-]+scenes?|featurettes?"#
+    private static let shortLabel = #"recap|teaser|promo|preview|trailers?|sneak[ ._-]+peek|making[ ._-]+of|bloopers?"#
 
-    // A short episode alone is valid. Reject a supplement before team selection
-    // only when its own numbered title and the watched file's size agree.
-    static func isShortEpisodeExtra(_ stream: CoreStream, watched: Int64) -> Bool {
-        guard let size = stream.behaviorHints?.videoSize, size > 0, size <= watched / 2 else { return false }
+    // Explicit supplements can be as large as an ordinary episode. Ambiguous
+    // labels need a size comparison, and the catalogue can name a real episode.
+    static func isEpisodeSupplement(_ stream: CoreStream, watched: Int64, episodeTitle: String? = nil) -> Bool {
+        let size = stream.behaviorHints?.videoSize ?? 0
+        let short = size > 0 && size <= watched / 2
+        let labels = short ? supplementLabel + "|" + shortLabel : supplementLabel
         let name = episodeBasename(stream)
         let file = name.isEmpty ? perFileURLLabel(stream)?.lowercased() ?? "" : name
-        guard boundedMatch(file, extraLabel) else { return false }
+        guard boundedMatch(file, labels) else { return false }
         let longForm = #"(?<![a-z0-9])season[ ._-]+[0-9]{1,4}[ ._-]+episode[ ._-]+[0-9]{1,4}(?![a-z0-9])"#
         guard let marker = firstMatch(file, episodeMarker) ?? firstMatch(file, longForm),
               let end = file.range(of: marker)?.upperBound else { return false }
         let tags = String(file[end...])
-        if matches(tags, #"^[ ._-]+\#(extraTitle)"#) { return true }
+        let extraTitle = #"(?:[\[(]\s*)?(?:bonus[ ._-]+)?(?:the[ ._-]+)?(?:\#(labels))(?![a-z0-9])"#
+        if matches(tags, #"^[ ._-]+\#(extraTitle)"#) {
+            guard let episodeTitle else { return true }
+            let title = String(tags[..<(technicalTagsStart(tags) ?? tags.endIndex)])
+            return SourceTitleMatch.normalized(episodeTitle) != SourceTitleMatch.normalized(title)
+        }
         // A provider can put the label after the height. Ignore captions
         // and preserve a hyphenated team credit such as HEVC-Preview.
         guard let start = technicalTagsStart(tags) else { return false }
@@ -1226,12 +1233,11 @@ enum StreamRanking {
         return matches(technical, #"[ ._]+\#(extraTitle)"#)
     }
 
-    static func isExtra(_ stream: CoreStream, largest: Int64, watched: Int64) -> Bool {
+    static func isExtra(_ stream: CoreStream, largest: Int64, watched: Int64, episodeTitle: String? = nil) -> Bool {
+        if isEpisodeSupplement(stream, watched: watched, episodeTitle: episodeTitle) { return true }
         let size = stream.behaviorHints?.videoSize ?? 0
         if watched > 0 && size > watched / 2 { return false }
-        let file = episodeBasename(stream)
-        let tags = perFileTags(file)
-        return (size > 0 && size < largest / 4) || (tags != file && boundedMatch(tags, extraLabel))
+        return size > 0 && size < largest / 4
     }
 
     // Single-language labels help order continuation copies and enforce the
