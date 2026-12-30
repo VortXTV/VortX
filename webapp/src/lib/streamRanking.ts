@@ -1060,7 +1060,8 @@ const episodeLanguages: Readonly<Record<string, string>> = {
   tamil: "ta", telugu: "te", malayalam: "ml", kannada: "kn", marathi: "mr", punjabi: "pa", bengali: "bn",
   urdu: "ur", gujarati: "gu", dutch: "nl", polish: "pl", turkish: "tr", thai: "th", vietnamese: "vi",
   indonesian: "id", swedish: "sv", danish: "da", finnish: "fi", norwegian: "no",
-  czech: "cs", cze: "cs", ces: "cs", cs: "cs",
+  czech: "cs", cze: "cs", ces: "cs", cs: "cs", cz: "cs",
+  hungarian: "hu", ukrainian: "uk", greek: "el", romanian: "ro",
 };
 
 // A configurable episode group can omit its language column entirely. Only
@@ -1284,6 +1285,8 @@ export function englishDirectEvidence(stream: Stream, episode: Video, path: stri
 function withoutSecondaryLanguages(text: string): string {
   return text.replace(/(?<![a-z0-9])it(?=[ ._-]+web[ ._-]*(?:dl|rip|[hx]26[45]|hevc|avc))/g, "")
     .replace(/(?:\b(?:subs?|subtitles?|captions?)|💬)\s+[a-z]{2,12}(?![a-z0-9])/gu, "")
+    .replace(/(?<![a-z0-9])(?:subs?|subtitles?|captions?)[._-]+([a-z]{2,12})(?![a-z0-9])/g,
+      (match, token) => episodeGroupLanguage(token) ? "" : match)
     .replace(/(?<![a-z0-9])(?:sub(?:s|titles?)?|captions?)\s*[:=][^\r\n]*/g, "")
     .replace(/(?<![a-z0-9])(?:sub(?:bed)?[ ._-]*[a-z]{2,12}|[a-z]{2,12}[ ._-]+(?:subbed|subs?|subtitles?|commentary))(?![a-z0-9])/g, "");
 }
@@ -1612,7 +1615,14 @@ function singleForeignAudio(s: Stream, t: string, viewerLang: string): boolean {
   const viewer = ANY_LANGUAGE_MATCHERS.find(([code]) => code === viewerLang);
   if (!viewer || claimed(viewer[1], t) || isMultiLanguage(t)) return false;
   const tags = streamTechnicalTags(s, withoutSecondaryLanguages);
-  return AUDIO_LANGUAGE_MATCHERS.some(([code, matchers]) => code !== viewerLang && claimed(matchers, tags));
+  if (!UNSUPPORTED_LANGUAGE.test(tags)) {
+    return AUDIO_LANGUAGE_MATCHERS.some(([code, matchers]) => code !== viewerLang && claimed(matchers, tags));
+  }
+  const languages = new Set(audioLanguageCodes(tags));
+  for (const [token] of tags.matchAll(/(?<![a-z0-9])[a-z]{2,12}(?![a-z0-9])/g)) {
+    if (Object.prototype.hasOwnProperty.call(episodeLanguages, token)) languages.add(episodeLanguages[token]);
+  }
+  return languages.size === 1 && !languages.has(viewerLang);
 }
 
 /** The Hide or Require field as one case-insensitive pattern, or null when it is empty or does not compile (a

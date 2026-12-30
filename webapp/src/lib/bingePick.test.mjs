@@ -249,6 +249,19 @@ for (const prefix of ["torrentio","comet|torbox"]) {
     assert.deepEqual(recheck(first,wrong),[]);
   });
 }
+for (const label of ["Hungarian","Ukrainian","Danish","Greek","Romanian","Thai","Tamil","CZ"]) {
+  test("My audio distinguishes a named file track from subtitles and multilingual files (" + label + ")", () => {
+    const make = tag => chapterFile(2,chapterName(2).replace("HEVC",tag + ".HEVC"));
+    const foreign = make(label), unknown = chapterFile(2), mixed = make("MULTi." + label);
+    const subs = [make(label + ".Subs"),make("Subs." + label),make("Subtitles." + label)];
+    const rows = [foreign,mixed,...subs,unknown];
+    const [allowed] = applyStreamFilters([{ transportUrl:"a",addonName:"A",streams:rows }],
+      { hideWords:"", requireWords:"", safetyFilter:"off", preferredAudioOnly:true, audioLang:"en" });
+    assert.deepEqual(allowed?.streams,rows.slice(1));
+    assert.deepEqual(recheck(chapterFile(1),[foreign,unknown]),[unknown,foreign]);
+    for (const subtitle of subs) assert.deepEqual(recheck(chapterFile(1),[subtitle,foreign]),[subtitle,foreign]);
+  });
+}
 for (const shape of ["named","bare","numbered","episode only"]) for (const word of ["French","VFF","Français","German","🇫🇷","Czech","🇮🇹"]) {
   test("choice review gives the actual member's audio priority over the heading (" + word + ", " + shape + ")", () => {
     const filename = n => chapterName(n).replace("Harbour.S01E0" + n,shape === "bare" ? "S01E0" + n :

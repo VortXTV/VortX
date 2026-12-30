@@ -3814,6 +3814,26 @@ function reviewFile(file, path, extra) {
 }
 const reviewTail = "2160p.WEB-DL.HEVC-Group.mkv";
 const reviewName = n => "Harbour.S01E0" + n + "." + reviewTail;
+for (const label of ["Hungarian","Ukrainian","Danish","Greek","Romanian","Thai","Tamil","CZ"]) {
+  for (const mode of ["EOF","drawer","Next"]) {
+    test("My audio checks the file when the badge is silent (" + label + ", " + mode + ")", async t => {
+      const first = reviewFile(reviewName(1));
+      const other = reviewFile(reviewName(2).replace("HEVC",label + ".HEVC"));
+      const right = reviewFile(reviewName(2).replace("HEVC","Subs." + label + ".HEVC"));
+      const f = fixture(id => [addon("a", ...(id.endsWith(":1") ? [first] : [other,right]))]);
+      globalThis.detailSettings = { preferredAudioOnly:true, audioLang:"en" };
+      t.after(() => { globalThis.detailSettings = {}; closeDetail(); });
+      await watchEpisode(newHost(),1);
+      const start = episodeFrame(f);
+      if (mode === "drawer") start.browse.play(start.browse.episodes()[1]);
+      else start.onNextEpisode(mode === "EOF" ? "eof" : undefined);
+      await flush();
+      assert.equal(f.played[1]?.url,right.url);
+      assert.deepEqual(f.played[1].options.fallbacks,[right.url]);
+    });
+  }
+}
+
 for (const [field,claim,allowed = false] of [
   ["name","The Office UK S01 COMPLETE 2160p"], ["name","Other Show S01 2160p"],
   ["description","The Office UK 2160p"], ["title","The Office UK (2001) 2160p WEB-DL"],
