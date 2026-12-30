@@ -1122,6 +1122,21 @@ enum DebridPlayAuthorityTests {
         func row(_ id: Int, _ name: String, _ short: String = "") -> DebridFile {
             DebridFile(id: id, name: name, shortName: short, size: 100 + Int64(id), mimetype: nil)
         }
+        for pack in ["S01 E01-E10", "S01.E01-E10", "S01 E01 - E10", "S01EP01-EP10",
+                     "S01E01-E10", "S01E01-10", "S01E01-S01E10", "S01 E02–S01 E10", "S01E01-E02"] {
+            let parent = "Show.\(pack).2160p"
+            check(DebridResolve.verifiedFile([row(1, parent + "/Show.S01E02.mkv")], episode: target)?.id == 1,
+                  "a pack includes the requested single episode \(pack)")
+            for file in [parent + ".mkv", parent + "/Show.S01E03.mkv", parent + "/file.mkv"] {
+                check(DebridResolve.verifiedFile([row(1, file)], episode: target) == nil,
+                      "a range is not the member \(file)")
+            }
+        }
+        for pack in ["S01 E05-E10", "S01E01-S02E10", "S01E02-S02E10", "S01E02-E10 E03",
+                     "S01E01-E10 S01E03", "S01E01-10-E11", "S01E01-E10 E04", "S01E01-E10 S02"] {
+            check(DebridResolve.verifiedFile([row(1, "Show.\(pack)/Show.S01E02.mkv")], episode: target) == nil,
+                  "a conflicting pack vetoes even the right member \(pack)")
+        }
         let real = row(1, "Sample Pack/Show.S01E02.mkv", "Show.S01E02.mkv")
         for name in ["Show.S01E02/opaque.mkv", "Show.S01E01-E40/opaque.mkv", "Season 2/Show.S01E02.mkv",
                      "Show.S01E02.sAmPlE.mkv", "Show.S01E02.sample02.mkv", "Show.S01E02.01sample.mkv",

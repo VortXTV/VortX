@@ -503,6 +503,34 @@ extension EpisodeAudioSelectionTests {
             check(picked(ticket).isEmpty && !opens(next, ticket),
                   "unverified request identity cannot displace a playable file")
         }
+        for range in ["S01 E01-E10", "S01.E01-E10", "S01 E01 - E10", "S01EP01-EP10",
+                      "S01E01-E10", "S01E01-10", "S01E01-S01E10", "S01 E02–S01 E10", "S01E01-E02"] {
+            let pack = "Example \(range) 2160p"
+            for text in [pack, pack + "\n" + namedFile, pack + "\n" + namedFile + "\n3 GB",
+                         pack + "\n" + namedFile + "\n👥 23\n💾 3.6 GB",
+                         namedFile + "\n" + pack + "\n3 GB · 14 seeders"] {
+                let next = row(2, extra: ["description": text])
+                let ticket = live(next, watching: previous)
+                check(select([next], watching: previous) == [next] && picked(ticket) == [next] && opens(next, ticket),
+                      "the proven member inside a season pack plays \(text)")
+                let sibling = row(3, extra: ["description": text])
+                check(picked(live(sibling, watching: previous)).isEmpty,
+                      "a pack heading never proves an adjacent file \(text)")
+            }
+            let combined = "Example.\(range).2160p.WEB-DL.HEVC-Group.mkv"
+            let ranged = row(2, leaf: combined, extra: ["description": pack,
+                "behaviorHints": ["filename": combined, "bingeGroup": "watched"]])
+            check(picked(live(ranged, watching: previous)).isEmpty, "never open a range as a member \(range)")
+        }
+        for heading in ["Example S01E02-03", "Example S01 E02 - 3", "Example S01E01-10 2160p S02",
+                        "Example S01 E05-E10", "Example S01 E03-E01", "Example S02 E01-E10",
+                        "Example S01E01-S02E10", "Other S01 E01-E10", "Example S01 E01-E10 S01E03",
+                        "Example S01 E01-E10 E03", "Example S01 E01-E10\nE03",
+                        "Example S01 E01-E10\nExample.S01E03.mkv", "Example S01 E01-E10\nSeason 2",
+                        "Example S01 E01-E10\nExample S01E05-E09", "Example S01 E01-E10-E11"] {
+            let next = row(2, extra: ["description": heading + "\n" + namedFile + "\n3 GB"])
+            check(picked(live(next, watching: previous)).isEmpty, "a range cannot mask a conflict \(heading)")
+        }
         let decorated = "[Crew] Example S01E02 [E5B2C3D4] 2160p.WEB-DL.HEVC-Group.mkv"
         func filename(_ value: String) -> CoreStream {
             row(2, leaf: value, extra: ["behaviorHints": ["filename": value, "bingeGroup": "watched"]])

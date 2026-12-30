@@ -277,18 +277,30 @@ struct WatchedRelease: Sendable {
     private static let extraCoordinates = try? NSRegularExpression(
         pattern: #"(?i)(?<![a-z0-9])(?:s(?:eason)?[ ._-]*([0-9]{1,4})[ ./_\-]*)?e(?:p(?:isode)?)?[ ./_\-]*([0-9]{1,4})(?:v[0-9]{1,2})?(?![a-z0-9])"#)
 
-    // A season pack can describe a range above the one concrete file it
-    // contains. Reuse the provider's parent/member validation for that pair.
+    private static let packDetail = try? NSRegularExpression(
+        pattern: #"(?i)^\s*(?:(?:📦|💾)?\s*[0-9]{1,4}(?:[.,][0-9]{1,3})?\s*[kmgt]i?b|👥\s*[0-9]+|[0-9]+\s+seeders?)\s*$"#)
+
+    // A pack heading is metadata only when a single, independently numbered
+    // filename proves the episode. Do not discard other claims in the listing.
     private static func describesPack(_ row: CoreStream, season: Int, episode: Int) -> Bool {
-        guard let filename = row.behaviorHints?.filename, let lines = row.description?.split(whereSeparator: \.isNewline),
-              lines.count == 2, lines[1] == filename, !filename.contains("/"), !filename.contains("\\"),
-              let range = lines[0].range(of: #"(?i)\bs[0-9]{1,4}e[0-9]{1,4}\s*\p{Pd}\s*e?[0-9]{1,4}(?![a-z0-9])"#,
-                                       options: .regularExpression),
-              !lines[0].contains("/"), !lines[0].contains("\\"),
-              lines[0][range.upperBound...].range(of: #"(?i)(?:^|[^a-z0-9])(?:s|e|ep|episode)[ ._-]*[0-9]"#,
-                                                 options: .regularExpression) == nil else { return false }
-        let file = DebridFile(id: 0, name: lines.joined(separator: "/"), shortName: "", size: 0, mimetype: nil)
-        return DebridResolve.episodeMatches(file, episode: .init(season: season, episode: episode))
+        guard let filename = row.behaviorHints?.filename, let text = row.description,
+              text.utf8.count <= 4096, !filename.contains("/"), !filename.contains("\\"),
+              DebridFile.packExpression?.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil
+        else { return false }
+        var heading = false, member = false, audio = false
+        for line in text.split(whereSeparator: \.isNewline) {
+            if !member && line == filename { member = true; continue }
+            if !audio && StreamRanking.declaredAudioTracks(in: line) != nil { audio = true; continue }
+            if line.split(omittingEmptySubsequences: false, whereSeparator: { $0 == "·" || $0 == "|" }).allSatisfy({
+                packDetail?.firstMatch(in: String($0), range: NSRange(location: 0, length: $0.utf16.count)) != nil
+            }) { continue }
+            guard !heading, !line.contains("/"), !line.contains("\\"), !line.contains("%"),
+                  DebridFile.packCovers(String(line), season: season, episode: episode, displayOnly: true) else { return false }
+            heading = true
+        }
+        guard heading else { return false }
+        let file = DebridFile(id: 0, name: filename, shortName: "", size: 0, mimetype: nil)
+        return file.isVideo && !file.isSample && DebridResolve.episodeMatches(file, episode: .init(season: season, episode: episode))
     }
 
     private static func permitsCoordinates(_ row: CoreStream, season: Int, episode: Int, location: URL? = nil) -> Bool {
