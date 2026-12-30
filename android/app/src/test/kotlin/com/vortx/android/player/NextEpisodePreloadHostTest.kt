@@ -75,7 +75,10 @@ class NextEpisodePreloadHostTest {
         assertTrue("a plan cannot alter a viewer pick", "if (picked != null) return proof.verifiedEpisodeGroup" in selection)
         assertTrue("retired plans cannot authorise", "episodeAdvance === advancePlan" in selection)
         assertTrue("same plan for the complete candidate", "plan = advancePlan" in selection)
-        assertTrue("Kids retain the same direct release only", "proof.stableDirectGroup && picked == null" in selection)
+        assertTrue("Kids keep only the admitted direct release or its held copies",
+            "proof.stableDirectGroup && (!sameEpisode || deliveries != null)" in selection)
+        assertTrue("recheck parental filters on the live source", "prefs.isKids && !StreamRanking.passesUserFilters(proof.source, prefs)" in selection)
+        assertTrue("recheck each candidate", "StreamRanking.applyUserFilters(groups, prefs)" in selection)
         assertTrue("explicit parental profile still required", "active?.let" in selection)
         val cold = vm.substringAfter("fun freshCandidates(): List<StreamSource>").substringBefore("val ranked = budget.collectRanked(")
         assertFalse("a valid plan can reach the fresh response", "episodeAdvance != null" in cold)

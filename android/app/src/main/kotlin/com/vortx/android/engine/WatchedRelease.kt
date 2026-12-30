@@ -72,7 +72,7 @@ private fun MetaDetail.episodeForPick(videoId: String): Episode? {
     return row
 }
 
-/** Only a live episode-browser gesture can select a non-adjacent destination. */
+/** A live episode-browser pick or its retry can select a non-adjacent destination. */
 internal class ManualEpisodeTarget(private val episode: Episode, private val current: () -> Boolean) {
     fun accepts(detail: MetaDetail, from: String, target: String): Boolean {
         if (episode.id != target || target == from || detail.episodeForPick(target) != episode ||
@@ -494,9 +494,9 @@ internal class WatchedRelease private constructor(
             playedUrl != source.url || !mounted.directEpisode(mountedAudio, origin.title)) return emptyList()
         if (!mounted.audioCompatible(stable, mountedAudio, origin.title)) return emptyList()
         if (picked == null && detail.automaticEpisode(next.id) != next) return emptyList()
-        // Keep Kids on the mounted, filtered direct release at actual advance. No general
-        // picker, peer grant, account upgrade, pre-read or wider sibling search is implied.
-        if (prefs.isKids && (!stableDirectGroup || open == null || picked != null ||
+        // Keep Kids on the mounted, filtered direct release at actual playback.
+        // Picking a different episode never permits other teams, hosts, peers or pre-reads.
+        if (prefs.isKids && (!stableDirectGroup || open == null ||
                 !StreamRanking.passesUserFilters(source, prefs))) return emptyList()
         if (picked != null) {
             if (!stable || !picked.accepts(detail, target, next.id) || detail.episodeForPick(next.id) != next ||

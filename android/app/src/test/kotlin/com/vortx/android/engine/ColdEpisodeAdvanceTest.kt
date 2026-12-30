@@ -1088,7 +1088,7 @@ class ColdEpisodeAdvanceTest {
             assertTrue(load(null, reading).isEmpty())
             assertTrue(load(ManualEpisodeTarget(next) { true }, reading).isEmpty())
             assertTrue(load(pick, reading, target = next).isEmpty())
-            assertTrue(load(pick, reading.copy(isKids = true)).isEmpty())
+            assertEquals(rows.takeLast(6), load(pick, reading.copy(isKids = true)))
             assertTrue(load(pick, reading.copy(maxResolution = 1080)).isEmpty())
             assertTrue(load(pick, reading, series.copy(videos = series.videos + selected.copy(id = "alias"))).isEmpty())
             assertTrue(load(pick, reading, series.copy(id = "other")).isEmpty())
@@ -1190,13 +1190,52 @@ class ColdEpisodeAdvanceTest {
         assertEquals(listOf(direct(4)), offer(4, pick))
     }
 
+    @Test fun aFailedEpisodePickKeepsItsReleaseAndCurrentRequestWithoutGrantingAnotherPlay() {
+        val from = direct(1)
+        val wanted = direct(2)
+        val coordinator = PlayerSourceSwitchCoordinator()
+        val session = coordinator.replaceOuterSession()
+        val original = PlayerSourceSwitchState(session, video.copy(url = from.url!!), from)
+        val ticket = requireNotNull(coordinator.beginEpisodeRequest(original, next))
+        val request = beginPlayerEpisodeSwitch(original, next, ticket, providerGesture = { true })
+        val pick = requireNotNull(request.pendingEpisodeSwitch)
+        val failure = com.vortx.android.player.completePlayerEpisodeSwitch(request, pick,
+            Result.failure(IllegalStateException()))
+        val failed = com.vortx.android.player.applyPlayerEpisodeSwitchCompletion(request, pick, failure) { true }
+        val again = requireNotNull(coordinator.beginEpisodeRequest(failed, next))
+        val retry = beginPlayerEpisodeSwitch(failed, next, again, retry = true, providerGesture = { true })
+        val pending = requireNotNull(retry.pendingEpisodeSwitch)
+        assertTrue(pending.manualPick)
+        assertNull(pending.providerGesture)
+        val current = { coordinator.isCurrent(again) && retry.pendingEpisodeSwitch === pending }
+        val target = ManualEpisodeTarget(pending.episode, current)
+        fun offer(vararg rows: StreamSource, kids: Boolean) = fresh(*rows, source = from,
+            reading = prefs.copy(isKids = kids), picked = target)
+        for (kids in listOf(false, true)) {
+            for (other in listOf(direct(3), direct(2, series = "Other.Show"), direct(2, tags = "720p.WEB-DL"))) {
+                val wrong = other.copy(nativePlaybackToken = "other")
+                assertTrue(offer(wrong, kids = kids).isEmpty())
+                assertSame(wanted, offer(wrong, wanted, kids = kids).firstOrNull())
+            }
+            val alternate = direct(2, team = "-Other").copy(nativePlaybackToken = "other")
+            assertSame(wanted, offer(alternate, wanted, kids = kids).firstOrNull())
+            if (kids) assertTrue(offer(alternate, kids = true).isEmpty())
+        }
+        assertNotNull(coordinator.beginRequest(session))
+        assertTrue(offer(wanted, kids = false).isEmpty())
+        coordinator.replaceOuterSession()
+        assertTrue(offer(wanted, kids = true).isEmpty())
+    }
+
     @Test fun aChildCanContinueOnlyTheSameAdmittedDirectReleaseAtPlay() {
         for (suffix in listOf(".English", "")) {
             val origin = direct(1, "2160p.WEB-DL$suffix")
             val wanted = direct(2, "2160p.WEB-DL$suffix")
             val kids = prefs.copy(isKids = true)
-            fun offer(item: StreamSource, reading: SourcePrefsSnapshot = kids) = fresh(item,
-                source = origin, reading = reading, language = "en", current = true)
+            fun offer(item: StreamSource, reading: SourcePrefsSnapshot = kids): List<StreamSource> {
+                val manual = fresh(item, source = origin, reading = reading, picked = ManualEpisodeTarget(next) { true })
+                return fresh(item, source = origin, reading = reading).also { assertEquals(it, manual) }
+            }
             assertEquals(listOf(wanted), offer(wanted))
             assertTrue(offer(wanted.copy(title = "4K NSFW")).isEmpty())
             assertTrue(offer(wanted.copy(title = "4K CAM")).isEmpty())
@@ -1207,7 +1246,7 @@ class ColdEpisodeAdvanceTest {
             assertTrue(offer(direct(2, host = "https://other.invalid")).isEmpty())
             assertTrue(offer(direct(3)).isEmpty())
             assertTrue(fresh(wanted, source = origin, reading = kids, visible = emptyList()).isEmpty())
-            assertTrue(fresh(wanted, source = origin, reading = kids, picked = ManualEpisodeTarget(next) { true }).isEmpty())
+            assertTrue(fresh(wanted, source = origin, reading = kids, picked = ManualEpisodeTarget(next) { false }).isEmpty())
         }
     }
 
@@ -1224,8 +1263,14 @@ class ColdEpisodeAdvanceTest {
             val groups = listOf(group(row))
             fun match(pick: ManualEpisodeTarget?) = proof.freshEpisode(groups, groups, series, target,
                 prefs, false, releases, pick) { false }.flatMap { it.streams }
-            assertEquals(listOf(row), match(ManualEpisodeTarget(target) { true }))
+            val pick = ManualEpisodeTarget(target) { true }
+            assertEquals(listOf(row), match(pick))
             assertEquals(if (target == third) listOf(row) else emptyList(), match(null))
+            for (open in listOf(null, EpisodePlaybackAccess())) {
+                val kids = proof.freshEpisode(groups, groups, series, target, prefs.copy(isKids = true),
+                    false, releases, pick, open) { false }.flatMap { it.streams }
+                assertEquals(if (open == null) emptyList() else listOf(row), kids)
+            }
         }
     }
 

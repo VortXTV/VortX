@@ -1650,7 +1650,7 @@ class DetailViewModel(
         private val advancePlan = episodeAdvance
         private val sameEpisode = target == proof.target
         private val allowsCompleteRelease get() = ProfileStore.sharedOrNull()?.active?.let { profile ->
-            !profile.isKids || proof.stableDirectGroup && picked == null && !sameEpisode
+            !profile.isKids || proof.stableDirectGroup && (!sameEpisode || deliveries != null)
         } == true
         // Once this episode starts, a retry must preserve its exact cut and resume position.
         val deliveries = mount.deliveries.takeIf {
@@ -1702,7 +1702,8 @@ class DetailViewModel(
                 val request = sourceRequestFence.currentToken() ?: return emptyList()
                 val prefs = playbackSourcePreferences()
                 if (request.targetId != target || !sourceRequestFence.accepts(request, sourceSticky.currentProfileId()) ||
-                    sourcePublicationBridge.isRevoked(request) || prefs.isKids) return emptyList()
+                    sourcePublicationBridge.isRevoked(request) ||
+                    prefs.isKids && !StreamRanking.passesUserFilters(proof.source, prefs)) return emptyList()
                 val visible = StreamRanking.applyUserFilters(groups, prefs)
                 return deliveries.next(proof.source, sourcePublicationBridge.publicationId(request), visible, pin = currentPin()) { row ->
                     !proof.permitsRetryAudio(row, mount.playable.episodeTitle, prefs, inheritedAudioIntent) ||
@@ -4002,6 +4003,7 @@ class DetailViewModel(
         automatic: Boolean = false,
         advance: Boolean = false,
         confirmedEnglish: ((Playable) -> Boolean)? = null,
+        requestCurrent: () -> Boolean,
         settleWarm: (suspend (Long, Deferred<Unit>?, () -> Boolean) -> Boolean)? = null,
     ): Result<PlayerSourceSwitchResolution> {
         if (type != MediaType.SERIES || _playback.value is Playback.Resolving) {
@@ -4020,12 +4022,16 @@ class DetailViewModel(
             ?: (if (!automatic && episodeAdvance != null && switchIsCurrent != null)
                 automaticChoiceForAdvance(target.id, deliberate = true) else null)
             ?: return Result.failure(IllegalStateException("Choose a source to continue this episode."))
-        else if (switchIsCurrent != null && acceptedMount?.let {
+        else if (acceptedMount?.let {
             WatchedRelease.supportsEpisodePick(it.source, it.playable.isTorrent, held = it.playable.providerRenewal != null)
-        } == true)
-            automaticChoice(target.id, picked = ManualEpisodeTarget(target, switchIsCurrent))
+        } == true) {
+            // A retried pick still owns its exact episode, never the original provider gesture.
+            val picked = ManualEpisodeTarget(target) { requestCurrent() && switchIsCurrent?.invoke() != false }
+            automaticChoice(target.id, picked = picked)
                 ?: return Result.failure(IllegalStateException("Choose a source to play this episode."))
-        else null
+        } else if (switchIsCurrent == null) {
+            return Result.failure(IllegalStateException("Choose a source to play this episode."))
+        } else null
         val budget = episodeBudget()
         if (settleWarm != null) {
             val outgoing = _selectedEpisodeId.value

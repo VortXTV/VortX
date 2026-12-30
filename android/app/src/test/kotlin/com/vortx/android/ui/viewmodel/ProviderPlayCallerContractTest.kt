@@ -87,10 +87,15 @@ class ProviderPlayCallerContractTest {
         for (shell in listOf("ui/VortXApp", "ui/tv/TvApp")) {
             val app = source(shell)
             assertTrue(app.contains("vm.resolveSourceSwitch(source, playAdmission, automatic)"))
-            assertTrue(app.contains("vm.resolveEpisodeSwitch(episodeId, playAdmission, automatic, advance, confirmedEnglish)"))
+            assertTrue(app.contains("vm.resolveEpisodeSwitch(episodeId, playAdmission, automatic, advance, confirmedEnglish, requestCurrent)"))
         }
         val vm = source("ui/viewmodel/DetailViewModel")
         val switches = vm.substringAfter("suspend fun resolveSourceSwitch(").substringBefore("private fun preparedEpisodeResolution(")
+        val episode = switches.substringAfter("suspend fun resolveEpisodeSwitch(")
+        assertTrue(episode.contains("ManualEpisodeTarget(target) { requestCurrent() && switchIsCurrent?.invoke() != false }"))
+        assertTrue(episode.contains("else if (switchIsCurrent == null) {"))
+        assertFalse(episode.contains("switchIsCurrent != null && acceptedMount"))
+        assertTrue(episode.contains("providerPlayAdmission(!automatic && switchIsCurrent != null, actionOwner)"))
         assertTrue(switches.contains("resolvePlaybackChoice(playAdmission.takeIf { candidate === ranked.first() })"))
         assertTrue(switches.split("sourceRequestFence.accepts(request, sourceSticky.currentProfileId())").size >= 3)
         assertTrue(switches.split("switchIsCurrent?.invoke() == true").size >= 3)
