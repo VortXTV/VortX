@@ -42,6 +42,7 @@ struct WatchedRelease: Sendable {
     private let installedInstant: Bool
     private let installedPeer: Bool
     private let sameAddonName: Bool
+    private let groupAudioMismatch: Bool
 
     init?(installed: [(base: String, name: String)], profile: String, installation: String?, addon: String?,
           release: String?, language: String?, resolution: Int?, measured: Int?, instant: Bool?,
@@ -73,6 +74,7 @@ struct WatchedRelease: Sendable {
         self.addon = match.1
         self.release = release
         self.language = known ?? "und"
+        groupAudioMismatch = Self.groupNamesOtherAudio(release, language: known)
         self.floor = floor
         self.grade = sourceGrade.flatMap(StreamRanking.SourceGrade.init(rawValue:))
         self.teamKey = releaseTeamKey
@@ -644,11 +646,24 @@ struct WatchedRelease: Sendable {
         return true
     }
 
+    // A one-episode dub can change the remembered group without changing
+    // the viewer's preference. Only read a complete provider format group.
+    private static func groupNamesOtherAudio(_ release: String, language: String?) -> Bool {
+        guard let language, release.utf8.count <= 512 else { return false }
+        let fields = release.lowercased().split(separator: "|", omittingEmptySubsequences: false)
+        guard (4...15).contains(fields.count), !fields[0].isEmpty,
+              StreamRanking.minimumEpisodeHeight(String(fields[1])) != nil,
+              StreamRanking.sourceGrade(String(fields[2])) != nil,
+              let tracks = StreamRanking.groupAudioTracks(fields.dropFirst(3)) else { return false }
+        return !tracks.contains(AudioLanguagePolicy.canonical(language))
+    }
+
     // A missing language does not authorize another release, a saved pick, or a
     // profile override. The actual file still has to match the pending episode.
     fileprivate func permitsAudio(_ row: CoreStream, confirmingSelection: Bool, verifiedEdition: Bool = false) -> Bool {
         let same = verifiedEdition || row.behaviorHints?.bingeGroup == release
         guard let language = confirmedLanguage else { return confirmingSelection && same }
+        if groupAudioMismatch && row.behaviorHints?.bingeGroup == release { return false }
         let advertised = StreamRanking.advertisesAudio(row, language: language)
             || StreamRanking.declaredEpisodeAudio(row, language: language) != nil
         return !StreamRanking.continuityLanguageMismatch(row, desired: language) &&
@@ -1277,7 +1292,7 @@ extension WatchedRelease {
 
     // A provider reference can resolve a pack to a different URL. Reject any
     // explicit disagreement with the exact member before accepting that URL.
-    fileprivate static func permitsPeerUpgradeURL(_ row: CoreStream, url: URL, season: Int, episode: Int) -> Bool {
+    static func permitsPeerUpgradeURL(_ row: CoreStream, url: URL, season: Int, episode: Int) -> Bool {
         guard url.scheme?.lowercased() == "https", let host = url.host, SourceIndexContract.isPublicPooledHost(host),
               url.port == nil || url.port == 443, Self.admitsDirectURL(url), Self.permitsPlaybackQuery(url),
               !url.pathComponents.contains(where: { ["redirect", "proxy", "unrestrict"].contains($0.lowercased()) }),
@@ -1327,8 +1342,7 @@ extension WatchedRelease {
             if suffix.isEmpty { return true }
             if suffix.count == 1, let value = suffix.first,
                ["unknown", "multi", "dual audio", "und"].contains(value.lowercased()) { return true }
-            let declaration = "Audio: " + suffix.joined(separator: "|")
-            guard let tracks = StreamRanking.declaredAudioTracks(in: declaration[...]) else { return false }
+            guard let tracks = StreamRanking.groupAudioTracks(suffix) else { return false }
             guard incoming, let desired = confirmedLanguage else { return true }
             if !tracks.contains(AudioLanguagePolicy.canonical(desired)) { otherAudio = true }
             return true
@@ -1522,6 +1536,29 @@ extension WatchedRelease {
             options: .regularExpression) != nil
     }
 
+    // An add-on can put each piece of metadata on a separate line after
+    // an absolute episode number. Recognize complete fields only. Titles,
+    // another episode and a different edition are never summary data.
+    private static func numberedSummary(_ description: String?, filename: String) -> Bool {
+        guard let description else { return true }
+        guard description.utf8.count <= 4096 else { return false }
+        let lines = description.split(maxSplits: 8, whereSeparator: \.isNewline)
+        guard lines.count <= 8 else { return false }
+        return lines.allSatisfy { line in
+            let value = line.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "\u{FE0F}", with: "")
+            if value == filename || onlyMemberSummary(value, filename: filename) { return true }
+            let audio = value.replacingOccurrences(of: #"(?i)^(?:🔊|🌐|audio\s*[:=])\h*"#, with: "",
+                                                  options: .regularExpression)
+            let tracks = "Audio: " + audio
+            if StreamRanking.declaredAudioTracks(in: tracks[...]) != nil ||
+                StreamRanking.matches(audio, #"(?i)^(?:multi(?: audio)?|dual audio|(?:[\x{1F1E6}-\x{1F1FF}]{2}[\h/,|]*){1,12})$"#) { return true }
+            if StreamRanking.matches(value, #"(?i)^(?:👤\h*[0-9]{1,8}|[0-9]{1,6}(?:[.,][0-9]{1,3})?\h*[kmgt]i?b)$"#) { return true }
+            if StreamRanking.matches(value, #"(?i)^(?:📺\h*)?(?:2160p|1080p|720p|480p|4k|hevc|av1|[hx]\.?26[45]|web[ .-]?dl|hdr(?:10\+?)?|10bit|8bit)(?:\h+10bit)?$"#) { return true }
+            return StreamRanking.matches(value, #"(?i)^(?:(?:⚙|🔍)\h*[\p{L}]{2,32}(?:\.(?:si|org|net|com|io|to))?|nyaa\.si)$"#)
+                && !StreamRanking.matches(value, #"(?i)\b(?:ova|oad|specials?|movies?|extras?|recap|trailer|sample)\b"#)
+        }
+    }
+
     private static func bareFilename(_ name: String) -> Bool {
         name.range(of: #"(?i)^s[0-9]{1,4}[ ._-]?ep?[0-9]{1,4}[ ._-]+(?:[0-9]{3,4}[pi]|4k)\b"#,
                    options: .regularExpression) != nil
@@ -1544,7 +1581,7 @@ extension WatchedRelease {
     private func witnessedNumbering(_ row: CoreStream, url: URL, watching current: CoreStream,
                                      season: Int, episode: Int, title: String) -> Bool {
         guard let name = row.behaviorHints?.filename, name == url.lastPathComponent,
-              Self.onlyMemberSummary(row.description, filename: name),
+              Self.numberedSummary(row.description, filename: name),
               Self.permitsEpisodeAsset(row),
               Self.permitsCoordinates(row, season: season, episode: episode),
               SourceTitleMatch.score(texts: [row.name], target: .init(title: title)) == nil,

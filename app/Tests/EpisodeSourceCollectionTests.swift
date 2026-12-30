@@ -561,7 +561,12 @@ final class EpisodeFixtureProtocol: URLProtocol, @unchecked Sendable {
                   "Home and recovery without a pending episode verify actual tracks and can re-enter a parked first frame")
             check(inventory.contains("let selected = tracks.first(where: \\.selected)")
                   && inventory.contains("selectedLanguage: admission.id == nil ? selected?.lang : nil")
-                  && inventory.contains("verifiedMember: canUseUntagged && sourceOwner.confirmsMember(release,")
+                  && inventory.contains("verifiedMember: canUseUntagged && admittedFile != nil")
+                  && inventory.contains("sourceOwner.audioAdmission(release,")
+                  && inventory.contains("committed: pendingAdvance == nil ? committedEpisodeAudio : nil")
+                  && host.contains("pendingAdvance?.audioAdmission = admittedFile")
+                  && host.contains("committedEpisodeAudio = pending.audioAdmission")
+                  && host.contains("committedEpisodeAudio?.renewed(from: stream, at: failed,")
                   && inventory.contains("receipt: pendingAdvance?.selectionReceipt")
                   && inventory.contains("incomingAudioInventory.requestSelection(owner: loadToken"),
                   "the player verifies unlabelled members and requests a known track at most once")

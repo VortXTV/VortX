@@ -5,6 +5,14 @@ import Foundation
 @MainActor struct EpisodeSourceOwner {
     let installed: [(base: String, name: String)]
     var isCurrent = true
+
+    func canPlayOtherMain(_ release: WatchedRelease, row: CoreStream?, url: URL?,
+                          meta: PlaybackMeta?, ref: DebridPlaybackRef?, providers: DebridProviderSnapshot?,
+                          receipt: EpisodeSourceReceipt?, preparedLaunch: Bool = false) -> Bool {
+        audioAdmission(release, row: row, url: url, meta: meta, ref: ref, providers: providers,
+                       receipt: receipt, preparedLaunch: preparedLaunch, episode: 0, source: 0,
+                       committed: nil)?.permitsOtherMain == true
+    }
 }
 
 extension SeriesSourceSticky {
@@ -878,6 +886,33 @@ extension EpisodeAudioSelectionTests {
             }
             check(numberedPick([third, next]) == [next], "direct first-season absolute numbering selects only the requested member")
             let name = next.behaviorHints!.filename!
+            let japanese = SeriesSourceSticky.Snapshot(seriesKey: meta.libraryId, profile: profile, addon: addon,
+                bingeGroup: "watched", audioLanguage: "ja", resolution: 2160, watchedClass: .instant,
+                installation: choice.installation, measuredResolution: 2160, displayedHeight: 2160,
+                sourceGrade: profileFile.grade?.rawValue, releaseTeamKey: profileFile.teamKey)
+            func opensNumbered(_ text: String, manual: Bool) -> Bool {
+                let item = labelled(name, 2, about: text)
+                let input = live(item, watching: current)
+                input.directNext = .init(seriesID: meta.libraryId, title: meta.name, season: 1, episode: 2,
+                    current: current, excluded: [current.playableURL!], audio: "ja", selectedByViewer: manual)
+                let selected = owner.automaticGroups(input.groups ?? [], choice: japanese, season: 1, episode: 2,
+                    directOnly: false, cold: input, checkingAudioFor: meta.name).flatMap(\.streams)
+                return selected == [item] && input.admitsMemberForPlayback(item, url: item.playableURL!, base: base,
+                    meta: meta, choice: japanese, resolved: false, prepared: false)
+            }
+            for manual in [true, false] {
+                for detail in ["Japanese", "Audio: Japanese", "🇯🇵", "🔊 Japanese", "Dual Audio", "MULTi",
+                               "👤 47", "⚙️ Tracker", "🔍 Nyaa.si", "📺 2160p", "HEVC 10bit", "3.1 GB", "HDR", "Nyaa.si"] {
+                    check(opensNumbered(name + "\n" + stats + "\n" + detail, manual: manual) &&
+                          opensNumbered(detail, manual: manual),
+                          "a numbered episode tolerates a separate metadata line \(detail)")
+                }
+                for detail in ["OVA", "Movie", "Special", "Example - 03", "S01E03", "Another Show",
+                               "⚙️ OVA", "👤 2 - 03", "Other.Show.mkv", "Movie.mkv", "Japanese (E03)", "💾 3 GB\n03"] {
+                    check(!opensNumbered(name + "\n" + stats + "\n" + detail, manual: manual),
+                          "a conflicting edition or number cannot hide in the metadata \(detail)")
+                }
+            }
             for about in [stats, name + "\n" + stats, name + "\n💾 3 GB"] {
                 let item = labelled(name, 2, about: about)
                 check(numberedPick([item]) == [item], "season-one numbering survives a transfer summary")
@@ -1040,6 +1075,28 @@ extension EpisodeAudioSelectionTests {
         }
         let play = "api/v1/debrid/playback/"
         let stream = "api/v1/engine/stream"
+        // Some providers print the folder and the exact filename on a single line.
+        for (earlier, later) in [("media", "media"), (routed + keyA, routed + keyB),
+                               (play + keyA + "/-/" + keyA, play + keyB + "/-/" + keyB)] {
+            for manual in [false, true] {
+                func accepts(_ prefix: String) -> Bool {
+                    let watching = row(1, path: earlier, extra: ["description": prefix + previous.behaviorHints!.filename! + "\n3 GB"])
+                    let next = row(2, path: later, extra: ["description": prefix + namedFile + "\n3 GB"])
+                    let reply = live(next, watching: watching)
+                    reply.directNext?.selectedByViewer = manual
+                    return picked(reply) == [next] && opens(next, reply)
+                }
+                for delimiter in [">", "→", "➜", "|", "»", "—", "-"] {
+                    check(accepts("Example S01 2160p WEB-DL \(delimiter) "),
+                          "an exact member can follow the folder on the same line \(delimiter)")
+                }
+                check(accepts("Name: "), "a file label may name the same episode")
+                for prefix in ["Example.S01E03 > ", "Example.1x03 | ", "Example.S01E02.mkv → ",
+                               "Other.mp4 — ", "Name: Other.Show."] {
+                    check(!accepts(prefix), "the preceding text cannot conceal another file or episode \(prefix)")
+                }
+            }
+        }
         // The decoder is the first place we may learn the file has only the wrong language.
         // Only a new reply may issue a sibling, even when all six use the same provider.
         // A failed open says nothing about the audio of a mirror. Two or more
@@ -1463,6 +1520,42 @@ extension EpisodeAudioSelectionTests {
                     check(ticket.owner.canPlayOtherMain(proof, row: next, url: next.playableURL, meta: meta,
                         ref: nil, providers: nil, receipt: ticket) == (language != nil),
                         "a proven per-file release can play its only real main track")
+                    let granted = ticket.owner.audioAdmission(proof, row: next, url: next.playableURL,
+                        meta: meta, ref: nil, providers: nil, receipt: ticket, preparedLaunch: false,
+                        episode: 3, source: 5, committed: nil)
+                    func reopen(_ saved: EpisodeSourceOwner.AudioAdmission?, _ stream: CoreStream,
+                                episode: Int = 3, source: Int = 5, url: URL? = nil,
+                                target: PlaybackMeta? = nil) -> EpisodeSourceOwner.AudioAdmission? {
+                        ticket.owner.audioAdmission(proof, row: stream, url: url ?? stream.playableURL,
+                            meta: target ?? meta, ref: nil, providers: nil, receipt: nil, preparedLaunch: false,
+                            episode: episode, source: source, committed: saved)
+                    }
+                    check(reopen(granted, next)?.permitsOtherMain == (language != nil),
+                          "the exact committed episode reopens without retaining its source collection")
+                    check(reopen(nil, next) == nil && reopen(granted, next, episode: 4) == nil &&
+                          reopen(granted, next, source: 6) == nil && reopen(granted, next, url: current.playableURL) == nil &&
+                          reopen(granted, current, url: next.playableURL) == nil &&
+                          reopen(granted, next, target: PlaybackMeta(libraryId: meta.libraryId, videoId: "off-target",
+                              type: meta.type, name: meta.name, poster: nil, season: 1, episode: 3)) == nil,
+                          "admission cannot cross episode, file, address or selection generations")
+                    SourcePreferences.$stub.withValue(languageOnly) {
+                        check(reopen(granted, next)?.permitsOtherMain != true,
+                              "enabling a language-only filter supersedes the stored permission")
+                    }
+                    let rotated = row(2, label: label, query: "?sig=renewed", release: following, credit: credit)
+                    let panel = WatchedRelease.Panel(titleID: meta.libraryId, videoID: meta.videoId, groups: [],
+                        evidence: [.init(id: base, addon: addon, streams: [rotated])],
+                        resumeInstallation: proof.installation)
+                    func renew(_ old: CoreStream, _ replacement: CoreStream, _ evidence: WatchedRelease.Panel?)
+                        -> EpisodeSourceOwner.AudioAdmission? {
+                        granted?.renewed(from: old, at: next.playableURL!, to: replacement,
+                                         url: replacement.playableURL!, evidence: evidence)
+                    }
+                    let renewed = renew(next, rotated, panel)
+                    check(reopen(renewed, rotated)?.permitsOtherMain == (language != nil) &&
+                          reopen(renewed, next) == nil && renew(next, rotated, nil) == nil &&
+                          renew(current, rotated, panel) == nil && renew(next, current, panel) == nil,
+                          "only fresh evidence of the same installed file updates its address")
                     let installation = ticket.directNext?.issuedInstallation
                     ticket.directNext?.issuedInstallation = "another"
                     check(!confirms(next, at: next.playableURL!), "a different installation cannot grant a decoder track")
@@ -1819,6 +1912,23 @@ extension EpisodeAudioSelectionTests {
                         check(false, "the decoder needs the original held release")
                         continue
                     }
+                    let cached = owner.audioAdmission(proof, row: member, url: address, meta: after,
+                        ref: .init(service: .torBox, hash: hash), providers: nil, receipt: receipt,
+                        preparedLaunch: false, episode: 3, source: 5, committed: nil)
+                    func reopens(_ at: URL, hash actual: String?) -> Bool {
+                        owner.audioAdmission(proof, row: member, url: at, meta: after,
+                            ref: actual.map { DebridPlaybackRef(service: .torBox, hash: $0) }, providers: nil,
+                            receipt: nil, preparedLaunch: false, episode: 3, source: 5, committed: cached) != nil
+                    }
+                    let rotated = URL(string: address.absoluteString + "?sig=rotated&exp=4102444800")!
+                    check(!reopens(URL(string: address.absoluteString + "?sig=rotated&exp=1")!, hash: hash),
+                          "a renewed provider address cannot already be expired")
+                    check(cached != nil && reopens(address, hash: hash), "the admitted cached file reopens")
+                    check(reopens(rotated, hash: hash), "the new provider address reopens the exact file")
+                    check(!reopens(playing, hash: hash), "a new provider address cannot name the outgoing episode")
+                    check(!reopens(rotated, hash: nil), "a provider address still needs an active account")
+                    check(!reopens(rotated, hash: String(repeating: "8", count: 40)),
+                          "a refresh from a different provider file is refused")
                     func confirms(_ confirmed: String?, at url: URL = address) -> Bool {
                         owner.confirmsMember(proof, row: member, url: url, meta: after,
                             ref: confirmed.map { DebridPlaybackRef(service: .torBox, hash: $0) },

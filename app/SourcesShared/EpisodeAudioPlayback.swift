@@ -33,15 +33,79 @@ import Foundation
 /// Use an unlabelled track only for an installed release at the exact episode
 /// already admitted by the source picker. A display name cannot prove ownership.
 @MainActor extension EpisodeSourceOwner {
+    /// The resolving receipt is discarded at first frame. Retain only the
+    /// proven file for engine and transport retries of this same selection.
+    @MainActor struct AudioAdmission {
+        fileprivate let owner: EpisodeSourceOwner
+        fileprivate let episode: Int
+        fileprivate let source: Int
+        fileprivate let meta: PlaybackMeta
+        fileprivate let profile: String
+        fileprivate let installation: String
+        fileprivate let desired: String?
+        fileprivate let service: DebridService?
+        fileprivate var row: CoreStream
+        fileprivate var url: URL
+        fileprivate let otherMain: Bool
+
+        var permitsOtherMain: Bool { otherMain && !SourcePreferences.reading.preferredAudioOnly }
+
+        // Only the installed add-on's verified refresh may replace the URL.
+        // A different source, episode or service must earn its own admission.
+        func renewed(from old: CoreStream, at failed: URL, to fresh: CoreStream, url: URL,
+                     evidence: WatchedRelease.Panel?) -> Self? {
+            guard owner.isCurrent, service == nil, row == old, self.url == failed,
+                  let evidence, evidence.titleID == meta.libraryId, evidence.videoID == meta.videoId,
+                  evidence.resumeInstallation == installation, fresh.url == url.absoluteString,
+                  evidence.evidence.contains(where: {
+                      PlaybackInstallation.token(for: $0.id, profile: profile) == installation &&
+                          $0.streams.contains(fresh)
+                  }) else { return nil }
+            var updated = self
+            updated.row = fresh
+            updated.url = url
+            return updated
+        }
+    }
+
+    func audioAdmission(_ release: WatchedRelease, row: CoreStream?, url: URL?, meta: PlaybackMeta?,
+                        ref: DebridPlaybackRef?, providers: DebridProviderSnapshot?,
+                        receipt: EpisodeSourceReceipt?, preparedLaunch: Bool,
+                        episode: Int, source: Int, committed: AudioAdmission?) -> AudioAdmission? {
+        guard isCurrent, let row, let meta, let url else { return nil }
+        if let saved = committed, saved.owner.isCurrent, saved.episode == episode, saved.source == source,
+           saved.meta == meta, saved.profile == release.profile, saved.installation == release.installation,
+           saved.desired == release.confirmedLanguage, saved.row == row, (saved.url == url || ref != nil),
+           saved.service == ref?.service {
+            var hashes: Set<String> = []
+            if let ref {
+                guard let hash = EpisodeCacheWitness.hash(for: row, url: url, ref: ref, providers: providers),
+                      hash == row.infoHash?.lowercased() else { return nil }
+                if saved.url != url {
+                    guard let season = meta.season, let episode = meta.episode,
+                          WatchedRelease.permitsPeerUpgradeURL(row, url: url, season: season, episode: episode)
+                    else { return nil }
+                }
+                hashes.insert(hash)
+            }
+            guard StreamRanking.passesUserFilters(row, debridCachedHashes: hashes) else { return nil }
+            return saved
+        }
+        guard confirmsMember(release, row: row, url: url, meta: meta, ref: ref, providers: providers,
+                             receipt: receipt, preparedLaunch: preparedLaunch) else { return nil }
+        let otherMain = permitsAlternateAudio(release, row: row, url: url, meta: meta,
+                                              receipt: receipt, preparedLaunch: preparedLaunch)
+        return .init(owner: self, episode: episode, source: source, meta: meta, profile: release.profile,
+                     installation: release.installation, desired: release.confirmedLanguage, service: ref?.service,
+                     row: row, url: url, otherMain: otherMain)
+    }
+
     // Selection has already put real matches and unlabelled copies first.
     // Once a file is playing, another label alone cannot justify abandoning it.
-    func canPlayOtherMain(_ release: WatchedRelease, row: CoreStream?, url: URL?,
-                          meta: PlaybackMeta?, ref: DebridPlaybackRef?, providers: DebridProviderSnapshot?,
-                          receipt: EpisodeSourceReceipt?, preparedLaunch: Bool = false) -> Bool {
-        guard let row, let meta, let url,
-              confirmsMember(release, row: row, url: url, meta: meta, ref: ref, providers: providers,
-                              receipt: receipt, preparedLaunch: preparedLaunch),
-              release.matchesAudioFallback(row, watching: receipt?.directNext?.current,
+    private func permitsAlternateAudio(_ release: WatchedRelease, row: CoreStream, url: URL,
+                                       meta: PlaybackMeta, receipt: EpisodeSourceReceipt?,
+                                       preparedLaunch: Bool) -> Bool {
+        guard release.matchesAudioFallback(row, watching: receipt?.directNext?.current,
                   issued: receipt?.confirmsIssuedResolution(row, url: url, meta: meta) == true) else { return false }
         guard let receipt else { return preparedLaunch }
         guard receipt.owner.isCurrent, receipt.videoID == meta.videoId else { return false }

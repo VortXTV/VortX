@@ -143,6 +143,7 @@ for label,key,marker in [
     ('QUEUE','tvroot','    private func queueSignIn('),
     ('PRESENT','tvroot','    private func presentSignIn('),
     ('DISMISS','tvroot','    private func dismissNotice() {'),
+    ('YIELD_SCREEN','tvroot','    private var mustYieldScreen: Bool {'),
     ('KEEP','tvroot','    private func keepsSheet('),
     ('ANSWER','tvroot','    private func answerSignIn('),
     ('FINISH','tvroot','    private func finishSignIn() {'),

@@ -380,6 +380,7 @@ struct TVPlayerView: View {
     @State private var incomingAudioInventory = BingeAudioInventoryAdmission<PlayerLoadToken>()
     @State private var incomingAudioInventoryWaitTask: Task<Void, Never>?
     @State private var incomingAudioHold = EpisodeAudioHold()
+    @State private var committedEpisodeAudio: EpisodeSourceOwner.AudioAdmission?
     @State private var languageRejectedEpisodeID: String?
     @State private var languageRejectedStreams: Set<String> = []
     @State private var resumeAfterLanguageRetry = false
@@ -591,15 +592,19 @@ struct TVPlayerView: View {
         let preparedLaunch = pendingAdvance == nil && startedPreparedUpNext && choice == initialPreparedChoice &&
             currentStream == initialSourceStream && mountedInstallation == initialSourceInstallation &&
             curURL == url && curMeta?.videoId == meta?.videoId && choice.seriesKey == curMeta?.libraryId
+        let admittedFile = sourceOwner.audioAdmission(release, row: currentStream, url: curURL,
+            meta: pendingAdvance?.meta ?? curMeta,
+            ref: pendingAdvance == nil ? curDebridRef : pendingAdvance?.debridRef, providers: debridProviders,
+            receipt: pendingAdvance?.selectionReceipt, preparedLaunch: preparedLaunch,
+            episode: episodeSwitchGeneration, source: sourceSwitchGeneration,
+            committed: pendingAdvance == nil ? committedEpisodeAudio : nil)
         let otherMain = BingeAudioContinuityPolicy.inventoryLacksDesired(tracks.map(\.lang), desired: desired) &&
-            sourceOwner.canPlayOtherMain(release, row: currentStream, url: curURL,
-                meta: pendingAdvance?.meta ?? curMeta,
-                ref: pendingAdvance == nil ? curDebridRef : pendingAdvance?.debridRef, providers: debridProviders,
-                receipt: pendingAdvance?.selectionReceipt,
-                preparedLaunch: preparedLaunch)
+            admittedFile?.permitsOtherMain == true
+        let audioNow = ProcessInfo.processInfo.systemUptime
         let admission = AppleTrackRecoveryPolicy.admissionAudio(
             desired: desired, tracks: tracks, pending: pendingAudioReapply,
-            issuedID: issuedAudio?.currentID(owner: loadToken, tracks: tracks), allowOtherMain: otherMain)
+            issuedID: issuedAudio?.currentID(owner: loadToken, tracks: tracks), allowOtherMain: otherMain,
+            mixWaitElapsed: incomingAudioInventory.mixWaitElapsed(owner: loadToken, now: audioNow))
         let needsConfirmation = release.confirmedLanguage == nil || (currentStream.map {
             $0.behaviorHints?.bingeGroup != choice.bingeGroup
                 || (!StreamRanking.advertisesAudio($0, language: desired)
@@ -610,13 +615,11 @@ struct TVPlayerView: View {
             (release.confirmedLanguage == nil || tracks.contains { BingeAudioContinuityPolicy.canonical($0.lang) == nil })
         let decision = incomingAudioInventory.evaluate(
             owner: loadToken, languages: admission.waitingForMix ? [] : tracks.map(\.lang), desired: desired,
-            now: ProcessInfo.processInfo.systemUptime, requireKnownMatch: needsConfirmation,
+            now: audioNow, requireKnownMatch: needsConfirmation,
             selectedLanguage: admission.id == nil ? selected?.lang : nil,
-            verifiedMember: canUseUntagged && sourceOwner.confirmsMember(release,
-                row: currentStream, url: curURL, meta: pendingAdvance?.meta ?? curMeta,
-                ref: pendingAdvance == nil ? curDebridRef : pendingAdvance?.debridRef,
-                providers: debridProviders, receipt: pendingAdvance?.selectionReceipt, preparedLaunch: preparedLaunch),
-            otherMain: admission.otherMain
+            verifiedMember: canUseUntagged && admittedFile != nil,
+            otherMain: admission.otherMain,
+            selectingMix: needsConfirmation && admission.id != nil && admission.restoredID != nil
         )
         if decision == .waiting {
             incomingAudioHold.begin(coordinator.player, loadToken: loadToken)
@@ -642,6 +645,11 @@ struct TVPlayerView: View {
         }
         incomingAudioInventoryWaitTask?.cancel(); incomingAudioInventoryWaitTask = nil
         if decision == .accepted {
+            if pendingAdvance != nil {
+                pendingAdvance?.audioAdmission = admittedFile
+            } else if preparedLaunch {
+                committedEpisodeAudio = admittedFile
+            }
             if let id = admission.restoredID {
                 issuedAudio = .init(owner: loadToken, track: tracks.first { $0.id == id })
                 pendingAudioReapply = nil
@@ -1281,6 +1289,7 @@ struct TVPlayerView: View {
         var deferredTrackList = false
         var subtitleTimingScope: SubtitleTimingScope? = nil
         var selectionReceipt: EpisodeSourceReceipt?
+        var audioAdmission: EpisodeSourceOwner.AudioAdmission?
     }
     /// A same-token AVPlayer replacement changes item generation without recreating this SwiftUI view. Its
     /// first-frame deadline therefore needs both identities, or a retired replacement task could hop a later
@@ -8892,6 +8901,8 @@ struct TVPlayerView: View {
     /// carried across a recovery because each engine rebuild assigns its own id space.
     private func captureSelectedAudioChoice() -> PlayerRecoveryAudioChoice? {
         if let pendingAudioReapply { return pendingAudioReapply }
+        // Until first frame the published tracks still belong to the outgoing episode.
+        guard pendingAdvance == nil else { return nil }
         guard let selected = audioTracks.first(where: { $0.selected && $0.isSelectable }) else { return nil }
         return PlayerRecoveryAudioChoice(language: selected.lang, title: selected.title)
     }
@@ -12350,6 +12361,8 @@ struct TVPlayerView: View {
                 (.init(episode: episodeSwitchGeneration, source: sourceSwitchGeneration,
                        stream: fresh.stream, url: fresh.url), panel, owner)
             }
+            committedEpisodeAudio = committedEpisodeAudio?.renewed(from: stream, at: failed,
+                to: fresh.stream, url: fresh.url, evidence: refreshedMount?.panel)
             exhaustedURLs.insert(failed)
             // A movie keeps its existing binding. Its replacement URL isn't in the Details snapshot.
             if meta.usesSeriesLifecycle { enginePlayerVideoId = fresh.bindEpisode(core, to: meta) }
@@ -16939,6 +16952,7 @@ struct TVPlayerView: View {
               ) else { return false }
         incomingAudioHold.finish()
         let acceptedSubtitleTimingScope = pending.subtitleTimingScope
+        committedEpisodeAudio = pending.audioAdmission
         episodeViewerRetry = nil
         pendingAdvance = nil
         supersededAdvance = nil

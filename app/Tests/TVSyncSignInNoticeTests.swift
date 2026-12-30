@@ -39,6 +39,11 @@ private struct PlaybackMutationTarget: Equatable {
     var canOfferSyncSignIn = true
     func available() -> Bool { canOfferSyncSignIn }
     var covered = false
+    var shellCovered = false
+    var request: Int?
+    var presenter: Harness { self }
+    var playback: Harness { self }
+    var playerActive = false
     var switchOnPresentationCheck = false
     var noOtherPresentation: Bool {
         // An acknowledged A -> B -> A switch can preserve the displayed profile ID.
@@ -64,6 +69,7 @@ private struct PlaybackMutationTarget: Equatable {
     /* QUEUE */
     /* PRESENT */
     /* DISMISS */
+    /* YIELD_SCREEN */
     /* KEEP */
     /* ANSWER */
     /* FINISH */
@@ -101,7 +107,8 @@ private struct PlaybackMutationTarget: Equatable {
         case "replaced":
             pendingSignIn = nil
             queueSignIn(for: viewer, owner: owner)
-        case "same viewer", "system dismissal", "merge during QR", "changed during QR", "restricted during QR": break
+        case "same viewer", "system dismissal", "merge during QR", "changed during QR", "restricted during QR",
+             "link during QR", "play during QR", "player during QR": break
         default: preconditionFailure()
         }
         core.facade.finish()
@@ -122,7 +129,7 @@ private struct PlaybackMutationTarget: Equatable {
             guard let sheet = signInSheet else { preconditionFailure("missing sheet owner") }
             precondition(keepsSheet(sheet, eligible: viewer, blocked: false))
             canOfferSyncSignIn = false
-            precondition(keepsSheet(sheet, eligible: nil, blocked: false), "a covered Home or merge must not retire QR")
+            precondition(keepsSheet(sheet, eligible: nil, blocked: false), "a pause or merge must not retire QR")
             canOfferSyncSignIn = true
             answerSignIn(Request(viewer: viewer, owner: owner))
             precondition(!noticeAnswered && presentingQR, "an old callback cannot answer this prompt")
@@ -135,6 +142,14 @@ private struct PlaybackMutationTarget: Equatable {
             }
             if scenario == "restricted during QR" {
                 precondition(!keepsSheet(sheet, eligible: viewer, blocked: true))
+            }
+            shellCovered = scenario == "link during QR"
+            request = scenario == "play during QR" ? 1 : nil
+            playerActive = scenario == "player during QR"
+            if shellCovered || request != nil || playerActive {
+                precondition(!keepsSheet(sheet, eligible: viewer, blocked: false), "yield QR to an incoming title or player")
+                answerSignIn(sheet)
+                precondition(!noticeAnswered, "an old sheet callback cannot answer while yielding to playback")
             }
             if answered {
                 answerSignIn(sheet)
@@ -161,6 +176,7 @@ private struct PlaybackMutationTarget: Equatable {
 @main @MainActor private enum Tests {
     static func main() async {
         for scenario in ["same viewer", "merge during QR", "system dismissal", "changed during QR",
+                         "link during QR", "play during QR", "player during QR",
                          "restricted during QR", "profile", "credential", "installation", "profile switch back",
                          "locked", "covered", "left Home", "dismissed", "cancelled", "replaced", "switch at presentation"] {
             await Harness().run(scenario)

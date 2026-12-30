@@ -743,6 +743,7 @@ private struct TVSyncSignInNotice: View {
     @EnvironmentObject private var profiles: ProfileStore
     @EnvironmentObject private var presenter: PlayerPresenter
     @ObservedObject private var playback = FullscreenPlaybackGate.shared
+    @Environment(\.tvShellCovered) private var shellCovered
     let available: () -> Bool
     @Binding var showQR: Bool
     @Binding var presentedFor: PlaybackMutationTarget?
@@ -798,10 +799,14 @@ private struct TVSyncSignInNotice: View {
         presentedFor = nil
     }
 
+    private var mustYieldScreen: Bool {
+        shellCovered || presenter.request != nil || playback.playerActive
+    }
+
     private func keepsSheet(_ request: Request, eligible: PlaybackMutationTarget?, blocked: Bool) -> Bool {
-        // Home can be covered and a pending merge can briefly hide the playback
-        // binding. The installed viewer still owns the sheet during either.
-        !blocked && (eligible == nil || eligible == request.viewer)
+        // A scene pause or an account merge can temporarily hide the binding.
+        // A Top Shelf link or incoming player needs the presentation slot.
+        !mustYieldScreen && !blocked && (eligible == nil || eligible == request.viewer)
             && CoreBridge.shared.nativeNavigationTargetIsCurrent(request.owner)
     }
 
@@ -820,7 +825,7 @@ private struct TVSyncSignInNotice: View {
     }
 
     private func answerSignIn(_ request: Request) {
-        guard presentingQR, signInSheet?.id == request.id else { return }
+        guard presentingQR, !mustYieldScreen, signInSheet?.id == request.id else { return }
         dismissNotice()
         presentingQR = false
     }
