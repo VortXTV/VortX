@@ -1383,7 +1383,9 @@ def preview_handoff_contract(home: str, writer: str, store: str, fetcher: str) -
     requires(writer, "private static func publish(_ content:", "TopShelfPreviews.attaching(to: content)",
              "TopShelfSnapshot.writeOutcome(content)")
     requires(store, "private static var enabled:", "TopShelfPlan.permitsPreview(", '"stremiox.autoplayTrailers"',
-             "networkUse.mode != .usual", "isVideoAutoplayEnabled", "!UIAccessibility.isReduceMotionEnabled")
+             "savesData: networkUse.pausesAutomaticTrailers", "isVideoAutoplayEnabled", "!UIAccessibility.isReduceMotionEnabled")
+    requires(store, "private static var mayTransfer:", "guard !networkUse.pausesAutomaticTrailers",
+             "case .offline, .unknown: return false")
     requires(store, "var valid:", "access.isCurrent", "PosterTrailerSession.permitted(.shared)",
              "!LiveStationPrivacy.membership.withholds(title.id)", "PosterTrailerSession.sources(title) == sources")
     requires(store, "static func offer(", "trailer.directURL, trailer.playableURL == direct",
@@ -1394,8 +1396,10 @@ def preview_handoff_contract(home: str, writer: str, store: str, fetcher: str) -
     requires(fetcher, "static func playable(", "file.isFileURL", "AVAssetReferenceRestrictions.forbidAll",
              ".isPlayable, .hasProtectedContent", ".video", ".audio")
     requires(fetcher, "static func fetch(", "URLSessionConfiguration.ephemeral", "config.httpCookieStorage = nil",
-             "config.urlCredentialStorage = nil", "config.allowsExpensiveNetworkAccess = false",
-             "config.allowsConstrainedNetworkAccess = false", "await playable(temporary)")
+             "config.urlCredentialStorage = nil", "config.networkServiceType = .background",
+             "withTaskCancellationHandler", "await playable(temporary)", "onCancel:")
+    if re.search(r"allows(?:Expensive|Constrained)NetworkAccess\s*=\s*false", scan(fetcher, keep_literals=False)):
+        raise ValueError("network cost bypasses the active Save Data choice")
     requires(fetcher, "willPerformHTTPRedirection response:", "completionHandler(nil)")
 
 
@@ -1407,12 +1411,16 @@ def _() -> None:
 @check("dropping current ownership, Save Data, provider admission or AV validation is refused")
 def _() -> None:
     home, writer, store, fetcher = read(HOME), read(WRITER), read(PREVIEWS), read(PREVIEW_FETCHER)
-    for gate in ("networkUse.mode != .usual", "PosterTrailerSession.sources(title) == sources",
+    for gate in ("savesData: networkUse.pausesAutomaticTrailers", "guard !networkUse.pausesAutomaticTrailers",
+                 "PosterTrailerSession.sources(title) == sources",
                  "stillFocused() && mayTransfer && grant.valid", "trailer.playableURL == direct",
                  "AddonURLGuard.validate(direct, access: .publicNetwork) == nil",
                  "TopShelfPreviewFetcher.fetch(direct, to: temporary), current()"):
         rejects(preview_handoff_contract, home, writer, changed(store, gate, "true"), fetcher)
     rejects(preview_handoff_contract, home, changed(writer, "publishedSpotlight, isPrivateGroup,", ""), store, fetcher)
+    for cost in ("Expensive", "Constrained"):
+        rejects(preview_handoff_contract, home, writer, store, changed(fetcher, "config.urlCache = nil",
+                f"config.urlCache = nil\n        config.allows{cost}NetworkAccess = false"))
     rejects(preview_handoff_contract, home, writer, store, changed(fetcher, "await playable(temporary)", "true"))
     rejects(preview_handoff_contract, home, writer, store, changed(fetcher, "completionHandler(nil)", "completionHandler(request)"))
 
