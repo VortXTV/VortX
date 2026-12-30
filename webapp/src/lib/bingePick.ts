@@ -1106,7 +1106,7 @@ function preferredCut(current: Edition, candidate: Edition) {
 function numberedBonus(file: string, episode: Video) {
   const chapter = /(?:^|[ ._-])(?:s\d+[ ._-]*ep?\d+|\d+x\d+|ep?\d+)(?![a-z0-9])/i.exec(file);
   if (!chapter) return false;
-  return /[ ._-]+behind[ ._-]+the[ ._-]+scenes(?![a-z0-9])/i.test(file.slice(chapter.index + chapter[0].length)) &&
+  return /(?<![\p{L}\p{N}])behind[ ._-]+the[ ._-]+scenes(?![\p{L}\p{N}])/iu.test(file.slice(chapter.index + chapter[0].length)) &&
     ![episode.title, episode.name].some(title => title && seriesName(title).includes("behind the scenes"));
 }
 
@@ -1265,13 +1265,15 @@ export function episodeSource(groups: readonly StreamGroup[], stream: Stream, pr
     // Keep a compatible short title and likely extras as alternatives, behind
     // the complete edition actually watched. Neither signal alone is a veto.
     const short = current.named && candidate.named && current.named.series !== candidate.named.series;
+    const bonus = numberedBonus(candidate.file, episode);
+    if (action === "retry" && bonus !== numberedBonus(current.file, from)) return;
     const supplement = supplemental(row, candidate.file, episode);
     const preferred = sameUpload && !current.team ? current.named?.ending === candidate.named?.ending :
       preferredCut(current, candidate);
     const priority = Number(preferred) * 64 + Number(!!(sameRelease || changedLanguage)) * 32 +
       Number(action === "retry" && row.url !== stream.url) * 16 + matching * 4 + Number(candidate.service === current.service) * 2 + Number(candidate.tier === current.tier) -
       (short ? 128 : 0) - (supplement ? 256 : 0);
-    return { priority, route: candidate.route, opaque: action !== "retry" && !candidate.named, audio, bonus: numberedBonus(candidate.file, episode) };
+    return { priority, route: candidate.route, opaque: action !== "retry" && !candidate.named, audio, bonus };
   } };
 }
 

@@ -76,12 +76,12 @@ function playing() {
   v.dispatchEvent(new FakeEvent("playing"));
   return v;
 }
-async function start(t, member = row, settings = {}) {
+async function start(t, member = row, settings = {}, firstTitle = "Episode 1") {
   resetBingeStreak();
   updateSettings({ audioLang:"en", preferredAudioOnly:true, onlineSkipSuggestions:false, stillWatchingPrompt:false, ...settings });
   route.opens = [];
   route.meta = { id:"tt7", type:"series", name:"Harbour", videos:[1, 2, 3].map(n =>
-    ({ id:"tt7:1:" + n, season:1, episode:n, title:"Episode " + n })) };
+    ({ id:"tt7:1:" + n, season:1, episode:n, title:n === 1 ? firstTitle : "Episode " + n })) };
   route.read = (id, opts) => {
     const n = +id.at(-1);
     const streams = n === 2 ? [1, 2, 3].map(i => member(n, i)) : [member(n, opts.refind ? 2 : 1)];
@@ -115,15 +115,22 @@ function drawer(n) {
   card.onclick();
   if (card.isConnected) card.onclick();
 }
-for (const action of ["EOF","Next","drawer"]) for(const known of [false,true]) {
-  test("a numbered bonus never replaces the full episode (" + action + ", listed language=" + known + ")", async t => {
+for (const action of ["EOF","Next","drawer"]) for (const [label, language] of [
+  ["Behind.the.Scenes",""], ["Behind.the.Scenes","French"],
+  ["(Behind.the.Scenes)","English"], ["[Behind.the.Scenes]","English"],
+]) {
+  test("a numbered bonus never replaces the full episode (" + action + ", " + label + ", " + language + ")", async t => {
     route.quality = "";
     const first = await start(t,row,{preferredAudioOnly:false});
     const bonus = row(2,1), full = row(2,2);
-    bonus.behaviorHints.filename = bonus.behaviorHints.filename.replace("2160p","Behind.the.Scenes.2160p");
+    bonus.behaviorHints.filename = bonus.behaviorHints.filename.replace("2160p",label + ".2160p");
     bonus.url = "https://media.invalid/" + bonus.behaviorHints.filename;
     bonus.description = "Audio: English";
-    if (known) full.description = "Audio: French";
+    if (language) full.description = "Audio: " + language;
+    if (language === "English") {
+      full.behaviorHints.filename = full.behaviorHints.filename.replace("-Crew","-Other");
+      full.url = "https://media.invalid/" + full.behaviorHints.filename;
+    }
     route.read = () => [{transportUrl:"a",addonName:"A",streams:[bonus,full]}];
     if (action === "EOF") {
       Object.assign(first,{currentTime:first.duration,ended:true});
@@ -132,7 +139,7 @@ for (const action of ["EOF","Next","drawer"]) for(const known of [false,true]) {
     else await next();
     await flush();
     assert.equal(video()?.src,full.url);
-    video().audioTracks = [{enabled:true,language:"fr",kind:"main"}];
+    video().audioTracks = [{enabled:true,language:language === "English" ? "en" : "fr",kind:"main"}];
     playing(); await flush();
     assert.equal(video()?.src,full.url);
     assert.equal(video()?.paused,false);
@@ -329,6 +336,32 @@ for (const action of ["EOF", "Next", "drawer"]) for (const shape of ["anime","qu
     await fail();
     assert.equal(video()?.src,member(2,3).url);
     assert.deepEqual(route.opens,[member(1,1).url,member(2,2).url,member(2,3).url]);
+  });
+}
+for (const scenario of ["alone","filtered full","other episode","also full","actual title","chosen clip"]) {
+  test("Retry distinguishes a full episode from its numbered bonus (" + scenario + ")", async t => {
+    route.quality = "";
+    const clip = (n, copy) => {
+      const item = row(n,copy);
+      item.behaviorHints.filename = item.behaviorHints.filename.replace("2160p","Behind.the.Scenes.2160p");
+      item.url = "https://media.invalid/" + item.behaviorHints.filename;
+      item.description = "Audio: English";
+      return item;
+    };
+    const first = await start(t,scenario === "chosen clip" ? clip : row,{},
+      scenario === "actual title" ? "Behind the Scenes" : undefined);
+    const bonus = clip(1,4), full = row(1,5);
+    if (scenario === "filtered full") full.description = "Audio: French";
+    const rows = [bonus];
+    if (scenario === "other episode") rows.push(row(2,1));
+    if (scenario === "also full" || scenario === "filtered full") rows.push(full);
+    route.read = () => [{transportUrl:"a",addonName:"A",streams:rows}];
+    Object.assign(first, { currentTime:1200, ended:true });
+    first.dispatchEvent(new FakeEvent("ended"));
+    host.querySelector("#up-next-stay").click(); await flush();
+    const expected = scenario === "chosen clip" || scenario === "actual title" ? bonus :
+      scenario === "also full" ? full : undefined;
+    assert.deepEqual(route.opens.slice(1),expected ? [expected.url] : []);
   });
 }
 for (const mode of ["EOF", "Next", "all dead", "drawer", "Previous", "Retry", "Next during opening", "drawer during opening",
