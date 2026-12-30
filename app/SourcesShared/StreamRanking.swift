@@ -505,7 +505,7 @@ enum StreamRanking {
     // A year before the episode belongs to the series. The catalogue's display
     // scorer instead treats a year as the end of the title. Keep that distinction
     // local to continuation. The caller still has to prove the actual coordinates.
-    private static func numberedTitle(_ label: String) -> String? {
+    static func numberedTitle(_ label: String) -> String? {
         let range = NSRange(label.startIndex..., in: label)
         // An absolute number can end the title or lead into file tags. A
         // decimal size or a channel count after a dash is not an episode.
