@@ -753,7 +753,7 @@ enum DebridResolve {
         if directRow {
             for label in [file.name, file.shortName] where label.contains("/") || label.contains("%") || label.contains("\\") {
                 let decoded = label.removingPercentEncoding ?? label
-                if decoded.range(of: #"(?i)(?<![a-z0-9])(?:s(?:eason)?[ ._-]*[0-9]{1,4}[ ._-]*e(?:p(?:isode)?)?[ ._-]*|[0-9]{1,4}x)[0-9]{1,4}(?:v[0-9]{1,2})?[ \t]*[/\\][ \t]*[0-9]{1,4}(?:v[0-9]{1,2})?[ \t]*(?:$|[\r\n/\x5c]|\.(?:mkv|mp4)\b)"#, options: .regularExpression) != nil {
+                if decoded.range(of: #"(?i)(?<![a-z0-9])(?:s(?:eason)?[ ._-]*[0-9]{1,4}[ ._-]*e(?:p(?:isode)?)?[ ._-]*|[0-9]{1,4}x)[0-9]{1,4}(?:v[0-9]{1,2})?[ \t]*[/\\][ \t]*[0-9]{1,4}(?:v[0-9]{1,2})?(?![a-z0-9]|(?:[.,][0-9]+)?[ \t]*[kmgt]i?b\b)"#, options: .regularExpression) != nil {
                     return false
                 }
             }
