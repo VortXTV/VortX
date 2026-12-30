@@ -37,8 +37,10 @@ src=app/SourcesShared
     sed -n '/^enum BingeAudioContinuityPolicy /,/^}$/p; /^struct BingeAudioInventoryAdmission</,/^}$/p' "$src/SeriesSourceSticky.swift"
     sed '/^\/\/ MARK: - Episode source owner/,$d' "$src/EpisodePreparationSelection.swift"
     sed -n '/^extension WatchedRelease {/,/^}$/p; /^extension EpisodeSourceReceipt.DirectNext {/,/^}$/p' "$src/EpisodePreparationSelection.swift"
+    sed -n '/^struct AppleManualEpisodeNavigationCandidate:/,/^}$/p' "$src/ManualEpisodeNavigationPolicy.swift"
+    sed -n '/^struct WholeEpisodeRoute {/,$p' "$src/WholeEpisodeChoices.swift"
     echo 'extension EpisodeSourceReceipt {'
-    sed -n '/^    func recoverDirectNext(/,/^}$/p' "$src/EpisodePreparationSelection.swift"
+    sed -n '/^    func expectDirectNext(/,/^}$/p' "$src/EpisodePreparationSelection.swift"
     echo 'extension EpisodeSourceOwner {'
     sed -n '/^    func watchedRelease(_ choice:/,$p' "$src/EpisodePreparationSelection.swift"
 } >"$out/Selection.swift"

@@ -3859,6 +3859,7 @@ struct CoreStream: Decodable, Identifiable, Equatable, Sendable {
 
     /// Preserve only the refusal, never unknown license or authorization values.
     private(set) var blocksOfflineCopy = false
+    private(set) var hasNonProxyPlaybackRestrictions = false
 
     /// VortX provenance marker: the server UUID string on a synthetic MEDIA-SERVER stream (Plex/Jellyfin/Emby),
     /// nil on every engine-decoded stream. This is the STRUCTURAL, text-independent classification hook the
@@ -4168,9 +4169,10 @@ extension CoreStream {
         let restricted: [CodingKeys] = [.headers, .requestHeaders, .proxyHeaders, .drm, .drmInfo, .license,
             .licenseUrl, .licenseURL, .drmLicenseUrl, .keySystem, .protectedContent, .encrypted, .requiresAuth,
             .auth, .token, .authorization, .cookie, .cookies, .authorizationHeader, .cookieHeader]
-        blocksOfflineCopy = restricted.contains {
-            container.contains($0) || hints?.contains($0) == true || provider?.contains($0) == true
+        hasNonProxyPlaybackRestrictions = restricted.contains {
+            container.contains($0) || ($0 != .proxyHeaders && hints?.contains($0) == true) || provider?.contains($0) == true
         }
+        blocksOfflineCopy = hasNonProxyPlaybackRestrictions || hints?.contains(.proxyHeaders) == true
         if container.contains(.subtitles), let url, ytId == nil, externalUrl == nil, vortxProvider == nil,
            infoHash == nil, nzbUrl == nil, nzbUrls == nil, servers == nil,
            let rows = try? container.superDecoder(forKey: .subtitles) {

@@ -3,6 +3,7 @@ import Foundation
 // Exercise the actual cold receipt after the strict pass and any refind have settled.
 @MainActor enum EpisodeContinuationTests {
     static func run(_ check: (Bool, String) -> Void) {
+        exerciseMissingAudio(check)
         let base = "https://provider.example.org/configuration", addon = "Provider", profile = UUID().uuidString
         let owner = EpisodeSourceOwner(installed: [(base, addon)])
         let video = CoreVideo(id: "next", title: nil, released: nil, overview: nil, thumbnail: nil, season: 1, episode: 2)
@@ -10,11 +11,14 @@ import Foundation
                                 poster: nil, season: video.season, episode: video.episode)
         func row(_ tags: String, release: String = "new", team: String = "Group", service: String = "[RD+]",
                  episode: Int = 2, title: String = "Example", path: String = "media", query: String = "",
-                 hash: String? = nil, size: Int64 = 3_000_000_000, extra: [String: Any] = [:]) -> CoreStream {
+                 hash: String? = nil, size: Int64? = 3_000_000_000, headers: [String: String]? = nil,
+                 extra: [String: Any] = [:]) -> CoreStream {
             let suffix = team.isEmpty ? "" : "-\(team)"
             let name = "\(title).S01E0\(episode).\(tags).HEVC\(suffix).mkv"
-            var hints: [String: Any] = ["filename": name, "bingeGroup": release, "videoSize": size]
+            var hints: [String: Any] = ["filename": name, "bingeGroup": release]
+            hints["videoSize"] = size
             hints["videoHash"] = hash
+            if let headers { hints["proxyHeaders"] = ["request": headers] }
             let data: [String: Any] = ["url": "https://cdn.example.org/\(path)/\(name)\(query)",
                                        "name": "\(service) 4K", "behaviorHints": hints]
             return try! JSONDecoder().decode(CoreStream.self, from: JSONSerialization.data(withJSONObject:
@@ -27,13 +31,13 @@ import Foundation
             installation: PlaybackInstallation.token(for: base, profile: profile), measuredResolution: 2160,
             displayedHeight: 1744, sourceGrade: file.grade?.rawValue, releaseTeamKey: file.teamKey)
         func receipt(_ rows: [CoreStream], from mounted: CoreStream = current, source: String = base,
-                     audio: String = "en", active: EpisodeSourceOwner = owner) -> EpisodeSourceReceipt {
+                     audio: String = "en", active: EpisodeSourceOwner = owner, deadline: TimeInterval = .infinity) -> EpisodeSourceReceipt {
             let receipt = EpisodeSourceReceipt(videoID: video.id, owner: active)
             receipt.directNext = .init(seriesID: meta.libraryId, title: meta.name, season: 1, episode: 2,
                                        current: mounted, excluded: [mounted.playableURL!], audio: audio)
             receipt.acceptWatched(.init(id: source, addon: addon, streams: rows), seriesID: meta.libraryId,
                 provider: .init(source: .init(base: source, name: addon), videoID: video.id, streamID: video.id,
-                                metadataID: nil, matchesWatchedInstallation: true), deadline: .infinity)
+                                metadataID: nil, matchesWatchedInstallation: true), deadline: deadline)
             return receipt
         }
         func recover(_ input: EpisodeSourceReceipt, snapshot: SeriesSourceSticky.Snapshot = choice,
@@ -46,6 +50,189 @@ import Foundation
                     keepInstantSource: snapshot.keepsInstantSource, strictEpisode: true).filter { $0 != excluding }
             }?.candidates ?? []
         }
+        // Run real selection before the end, at the end, and after the final refind.
+        func checkPaths(_ rows: [CoreStream], expected: [CoreStream], name: String, from mounted: CoreStream = current,
+                        snapshot: SeriesSourceSticky.Snapshot = choice) {
+            let input = receipt(rows, from: mounted, audio: TrackLanguage(snapshot.audioLanguage ?? "")?.base ?? "und")
+            for prepared in [true, false] {
+                let selected = owner.automaticGroups(input.groups ?? [], choice: snapshot, season: 1, episode: 2,
+                    directOnly: prepared, cold: prepared ? nil : input, watching: mounted, checkingAudioFor: meta.name)
+                let files = StreamRanking.rankedCandidates(selected, continuity: StreamRanking.signature(mounted),
+                    binge: snapshot.bingeGroup, sticky: snapshot.source, stickyAuthoritative: false, preserveChosenRelease: true,
+                    desiredAudioLanguage: snapshot.audioLanguage, qualityFloor: snapshot.resolution,
+                    keepInstantSource: true, strictEpisode: true)
+                check(files.count == expected.count && expected.allSatisfy(files.contains),
+                      "\(name) prepared=\(prepared)")
+            }
+            let files = recover(input, snapshot: snapshot)
+            check(files.count == expected.count && expected.allSatisfy(files.contains),
+                  "\(name) after refind")
+        }
+        for language in ["", ".English"] {
+            let tags = "2160p.WEB-DL" + language
+            let kept = row(tags, release: "watched", size: nil)
+            let copy = row(tags, release: "watched", path: "mirror", size: nil)
+            let alternate = row(tags, release: "other", service: "[TB+]", path: "another")
+            let foreignService = row(tags, release: "watched", service: "[AD+]", path: "another")
+            let unrelatedTorrent = row(tags, release: "watched", extra: ["url": NSNull(), "infoHash": String(repeating: "a", count: 40)])
+            for other in [copy, alternate, foreignService, unrelatedTorrent] {
+                checkPaths([kept, other], expected: [kept], name: "same file name cannot erase the watched member")
+            }
+            let small = row(tags, release: "watched", size: 600 * 1024 * 1024)
+            checkPaths([small], expected: [small], name: "a short 4K episode is still a 4K episode")
+            let shortTags = "1080p.WEB-DL" + language
+            let short = row(shortTags, release: "watched", size: 110 * 1024 * 1024, extra: ["name": "[RD+] 1080p"])
+            let shortWatch = row(shortTags, release: "watched", episode: 1, size: 110 * 1024 * 1024, extra: ["name": "[RD+] 1080p"])
+            let shortChoice = SeriesSourceSticky.Snapshot(seriesKey: choice.seriesKey, profile: profile, addon: addon,
+                bingeGroup: "watched", audioLanguage: "en", resolution: 1080, watchedClass: .instant,
+                installation: choice.installation, measuredResolution: 1080, displayedHeight: 1080,
+                sourceGrade: choice.sourceGrade, releaseTeamKey: choice.releaseTeamKey)
+            checkPaths([short], expected: [short], name: "a short 1080p episode keeps its measured class",
+                       from: shortWatch, snapshot: shortChoice)
+            for marker in ["[PKP+]", "[ND+]", "[EN+]", "[PKP⚡]", "RD+ TorBox"] {
+                let same = row(tags, release: "watched", service: marker)
+                let previous = row(tags, release: "watched", service: marker, episode: 1)
+                checkPaths([same], expected: [same], name: "a service alias is not a contradiction", from: previous)
+            }
+            for fps in [24, 25, 50, 60, 100, 120] {
+                let next = row("\(tags).\(fps)p", release: "watched")
+                checkPaths([next], expected: [next], name: "frame rate is not a picture height")
+            }
+        }
+        let labelled = row("2160p.WEB-DL.English", release: "watched", service: "", size: nil)
+        let labelledCopy = row("2160p.WEB-DL.English", release: "watched", service: "", path: "mirror", size: nil)
+        checkPaths([labelled, labelledCopy], expected: [labelled], name: "matching named and labelled members without sizes")
+        let wrapped = row("(2160p.WEB-DL)", release: "watched")
+        check(StreamRanking.perFileService(wrapped, addon: addon) == .identified("rd"), "a codec suffix cannot be a service")
+        for marker in ["MULTi.VFF", "MULTi.VFI", "MULTi.TRUEFRENCH", "DUAL.VFF.ENG", "ENG.FRE", "MULTi.SUBS"] {
+            let mix = row("2160p.WEB-DL." + marker, release: "watched")
+            checkPaths([mix], expected: [mix], name: "a multilingual member is eligible for the selected track")
+        }
+        for field in ["Subs: English", "Subtitles: English, French", "Audio: Atmos", "Dolby Digital Plus Audio 5.1"] {
+            let mix = row("2160p.WEB-DL", release: "watched", extra: ["title": field])
+            checkPaths([mix], expected: [mix], name: "caption and codec labels do not declare a foreign dub")
+        }
+        for (code, tag) in [("tr","Turkish"), ("tr","TR"), ("nl","Dutch"), ("pl","Polish"), ("pl","PL"),
+                            ("sv","Swedish"), ("fr","🇫🇷")] {
+            let language = SeriesSourceSticky.Snapshot(seriesKey: choice.seriesKey, profile: profile, addon: addon,
+                bingeGroup: "watched", audioLanguage: code, resolution: 2160, watchedClass: .instant,
+                installation: choice.installation, measuredResolution: 2160, displayedHeight: 1744,
+                sourceGrade: choice.sourceGrade, releaseTeamKey: choice.releaseTeamKey)
+            let named = row("2160p.WEB-DL." + tag, release: "watched")
+            checkPaths([named], expected: [named], name: "the selected language matches its own label", snapshot: language)
+            checkPaths([named], expected: [], name: "a sole other language cannot assert English")
+        }
+        let teamMember = row("2160p.WEB-DL", release: "watched")
+        let remux = row("2160p.BluRay.REMUX", release: "watched", team: "")
+        checkPaths([remux, teamMember], expected: [teamMember], name: "the known team wins over a teamless upgrade")
+        checkPaths([row("2160p.WEB-DL", release: "watched", team: "Different")], expected: [],
+                   name: "a conflicting named team cannot pass after refind")
+        var missingGrade = choice
+        missingGrade.sourceGrade = nil
+        check(recover(receipt([row("2160p.HDTV.English")], from: row("2160p", release: "watched", episode: 1)),
+                      snapshot: missingGrade).isEmpty, "both grades are required before changing the release")
+        for playable in [row("2160p.WEB-DL", release: "watched", path: "resolve"),
+                         row("2160p.WEB-DL", release: "watched", query: "?download=1"),
+                         row("2160p.WEB-DL", release: "watched", headers: ["User-Agent": "Example/1"])] {
+            checkPaths([playable], expected: [playable], name: "a verified exact match keeps its playback address")
+            check(owner.watchedRelease(choice)?.admitsPrepared(playable, url: playable.playableURL!, base: base) == true
+                  && EpisodePreparationSelection(playable)?.speculativeURL == nil, "resolve only on real playback")
+        }
+        for unsafe in [row("2160p.WEB-DL", release: "watched", headers: ["Host": "other.example.org"]),
+                       row("2160p.WEB-DL", release: "watched", headers: ["Cookie": "fixture"]),
+                       row("2160p.WEB-DL", release: "watched", headers: ["User-Agent": "Example"], extra: ["token": "fixture"]),
+                       row("2160p.WEB-DL", release: "watched", headers: ["User-Agent": "Example"], extra: ["cookies": "fixture"]),
+                       row("2160p.WEB-DL", release: "watched", headers: ["Referer": "https://example.org/?token=fixture"]),
+                       row("2160p.WEB-DL", release: "watched", headers: ["User-Agent": "Example\nHost: other"]),
+                       row("2160p.WEB-DL", release: "watched", headers: ["User-Agent": "Example"], extra: ["requiresAuth": true]),
+                       row("2160p.WEB-DL", release: "watched", headers: ["User-Agent": "Example"], extra: ["drm": true]),
+                       row("2160p.WEB-DL", release: "watched", path: "redirect"),
+                       row("2160p.WEB-DL", release: "watched", query: "?download=1&target=other")] {
+            checkPaths([unsafe], expected: [], name: "additional transport restrictions stay binding")
+        }
+        let good = (0..<8).map { row("2160p.WEB-DL.V\($0)", release: "watched") }
+        let duplicate = row("2160p.WEB-DL", release: "watched", query: "?exp=4102444800")
+        checkPaths(good + [teamMember, duplicate], expected: good, name: "one disputed path cannot veto eight other files")
+        let invalid = row("2160p.WEB-DL.A", release: "watched", extra: ["url": "https://cdn.example.org/video/Other.S01E02.mkv"])
+        checkPaths(good + [invalid], expected: good, name: "a mismatching path loses only its own member")
+        let neutral = (0..<9).map { index in
+            row("2160p.WEB-DL.N\(index)", release: "watched", extra: ["url": "https://cdn.example.org/m\(index)/video.mkv"])
+        }
+        checkPaths(neutral, expected: neutral, name: "distinct exact members may have neutral delivery paths")
+        let cachedHash = String(repeating: "c", count: 40)
+        let cachedMember = row("2160p.WEB-DL", release: "watched", extra: ["url": NSNull(), "infoHash": cachedHash, "fileIdx": 2])
+        for (prepared, cached) in [(true, true), (false, false), (false, true)] {
+            let hashes: Set<String> = cached ? [cachedHash] : []
+            let groups = owner.automaticGroups([.init(id: base, addon: addon, streams: [cachedMember])], choice: choice,
+                season: 1, episode: 2, cachedHashes: hashes, directOnly: prepared, watching: current, checkingAudioFor: meta.name)
+            check(groups.flatMap(\.streams) == (!prepared && cached ? [cachedMember] : []),
+                  "only a confirmed cached member can reach the cold resolver")
+            let files = StreamRanking.rankedCandidates(groups, continuity: StreamRanking.signature(current),
+                binge: choice.bingeGroup, sticky: choice.source, stickyAuthoritative: false, preserveChosenRelease: true,
+                desiredAudioLanguage: choice.audioLanguage, qualityFloor: choice.resolution,
+                keepInstantSource: true, strictEpisode: true, debridCachedHashes: hashes)
+            check(files == (!prepared && cached ? [cachedMember] : []), "cache proof survives actual cold ranking")
+        }
+        let proof = owner.watchedRelease(choice)!
+        check(proof.permitsUnlabelledCachedAudio(cachedMember, base: base, season: 1, episode: 2, cachedHashes: [cachedHash]) &&
+              !proof.permitsUnlabelledCachedAudio(cachedMember, base: base, season: 1, episode: 3, cachedHashes: [cachedHash]) &&
+              !proof.permitsUnlabelledCachedAudio(cachedMember, base: base, season: 1, episode: 2, cachedHashes: []),
+              "the mounted cached exception requires current cache and episode proof")
+        for conflict in [row("2160p.WEB-DL.French", release: "watched", extra: ["url": NSNull(), "infoHash": cachedHash]),
+                         row("2160p.WEB-DL", release: "watched", service: "[AD+]", extra: ["url": NSNull(), "infoHash": cachedHash]),
+                         row("2160p.WEB-DL", release: "watched", hash: "1111111111111111", extra: ["url": NSNull(), "infoHash": cachedHash]),
+                         row("2160p.WEB-DL", release: "watched", episode: 3, extra: ["url": NSNull(), "infoHash": cachedHash]),
+                         row("2160p.WEB-DL", release: "watched", extra: ["infoHash": cachedHash]),
+                         row("2160p.WEB-DL", release: "watched", extra: ["url": NSNull(), "infoHash": cachedHash, "requiresAuth": true])] {
+            let groups = owner.automaticGroups([.init(id: base, addon: addon, streams: [conflict])], choice: choice,
+                season: 1, episode: 2, cachedHashes: [cachedHash], directOnly: false, watching: current, checkingAudioFor: meta.name)
+            check(groups.isEmpty, "cache confirmation cannot hide an unsafe or mismatched member")
+        }
+        let address = "https://cdn.example.org/resolve/abc/2"
+        func opaque(_ query: String, path: String = address) -> CoreStream {
+            row("2160p.WEB-DL", release: "watched", extra: ["url": path + query])
+        }
+        let fresh = opaque("?token=1")
+        let live = receipt([fresh])
+        func admits(_ r: EpisodeSourceReceipt, _ file: CoreStream) -> Bool {
+            r.admitsFreshResolution(file, url: file.playableURL!, base: base, meta: meta, choice: choice)
+        }
+        check(recover(live).isEmpty && live.directNext?.ranked.isEmpty == true, "a resolver cannot enter the media retry list")
+        check(admits(live, fresh), "a verified current reply authorizes a one-load resolution address")
+        check(!admits(live, fresh), "one live grant cannot be spent twice")
+        check(live.audioRetry(after: fresh, url: fresh.playableURL, choice: choice) == nil,
+              "a fresh resolver cannot be retained for retry")
+        let dated = opaque("?token=1&exp=4102444800")
+        check(admits(receipt([dated]), dated), "a fresh unexpired resolver remains a one-play grant")
+        let mismatched = receipt([fresh])
+        mismatched.directNext?.ranked = [teamMember]
+        check(!admits(mismatched, fresh), "an existing ranked handoff cannot authorize a fresh resolver")
+        check(!admits(receipt([fresh], from: row("2160p.WEB-DL", release: "watched", service: "[AD+]", episode: 1)), fresh),
+              "a resolver cannot transfer service ownership")
+        check(!admits(receipt([fresh], from: row("2160p.WEB-DL", release: "alternate", episode: 1)), fresh),
+              "a resolver cannot transfer release ownership")
+        check(!WatchedRelease.admitsDirectURL(fresh.playableURL!) &&
+              !proof.admitsPrepared(fresh, url: fresh.playableURL!, base: base) &&
+              EpisodePreparationSelection(fresh)?.speculativeURL == nil, "no storage or prefetch permission for a fresh resolver")
+        check(!admits(receipt([fresh], deadline: 0), fresh) && !admits(receipt([teamMember]), fresh),
+              "old and unrelated provider results cannot authorize a resolver")
+        check(!admits(receipt([fresh, fresh]), fresh), "a disputed resolver is never issued")
+        for bad in [opaque("?token=1&exp=1"), opaque("?token=1&exp=bad"), opaque("?token=1&target=x"),
+                    opaque("?token="), opaque("?token=1&token=2"), opaque("?token=1&url=other"),
+                    opaque("?token=1#other"), opaque("?token=1&exp="), opaque("?token=1&exp=+4102444800"),
+                    opaque("?token=1&redirect=other"), opaque("?token=1&%74arget=x"), opaque("?token=1%0A"),
+                    opaque("?token=1", path: "https://cdn.example.org/resolve/abc/+2"),
+                    opaque("?token=1", path: "https://cdn.example.org/resolve/abc/2/"),
+                    opaque("?token=1", path: "http://cdn.example.org/resolve/abc/2"),
+                    opaque("?token=1", path: "https://cdn.example.org/resolve/abc/3"),
+                    opaque("?token=1", path: "https://127.0.0.1/resolve/abc/2"),
+                    opaque("?token=1", path: "https://cdn.example.org/proxy/abc/2"),
+                    opaque("?token=1", path: "https://cdn.example.org/file.mkv")] {
+            check(!admits(receipt([bad]), bad), "reject a stale, malformed, foreign or unrelated resolver")
+        }
+        let replaced = receipt([fresh])
+        replaced.accept([.init(id: base, addon: addon, streams: [fresh])], videoID: video.id)
+        check(!admits(replaced, fresh), "display inventory cannot replace the original watched resolution receipt")
         // A–K. One installation returns 88 other releases and nine named
         // members. Both the early and end-of-episode paths see the same reply.
         let filler = (0..<88).map { row("2160p.WEB-DL.English.V\($0)", release: "alternative\($0)") }
@@ -264,5 +451,177 @@ import Foundation
         check(strictRetry.flatMap(\.streams) == [untouched],
               "a refused hash cannot hide an eligible provisional member on the first strict retry")
 
+    }
+}
+
+extension EpisodeContinuationTests {
+    /// Aggregate replies only. No provider payload, delivery address or title was retained.
+    private static func exerciseMissingAudio(_ check: (Bool, String) -> Void) {
+        let profile = UUID().uuidString, addon = "Provider", base = "https://provider.example.org/config"
+        let owner = EpisodeSourceOwner(installed: [(base, addon)])
+        let token = PlaybackInstallation.token(for: base, profile: profile)
+        let origin = PlaybackMeta(libraryId: "series", videoId: "first", type: "series", name: "Example",
+                                  poster: nil, season: 1, episode: 1)
+        let meta = PlaybackMeta(libraryId: origin.libraryId, videoId: "second", type: "series", name: origin.name,
+                                poster: nil, season: 1, episode: 2)
+        let route = [AppleManualEpisodeNavigationCandidate(id: origin.videoId, season: 1, episode: 1),
+                     AppleManualEpisodeNavigationCandidate(id: meta.videoId, season: 1, episode: 2)]
+        let video = CoreVideo(id: meta.videoId, title: nil, released: nil, overview: nil, thumbnail: nil, season: 1, episode: 2)
+        func snapshot(_ language: String?) -> SeriesSourceSticky.Snapshot {
+            .init(seriesKey: meta.libraryId, profile: profile, addon: addon, bingeGroup: "kept",
+                  audioLanguage: language, resolution: 2160, watchedClass: .instant, installation: token,
+                  measuredResolution: 2160, displayedHeight: 1744, sourceGrade: "webDL")
+        }
+        func row(_ tags: String = "", episode: Int = 2, release: String = "kept",
+                 host: String = "next.example.org", filename: Bool = true, series: String = "Example",
+                 link: String? = nil, fields: [String: Any] = [:]) -> CoreStream {
+            let suffix = tags.isEmpty ? "" : "." + tags
+            let name = "\(series).S01E0\(episode)\(suffix).mkv"
+            var hints = ["bingeGroup": release]
+            if filename { hints["filename"] = name }
+            let data: [String: Any] = ["url": link ?? "https://\(host)/media/\(name)", "behaviorHints": hints]
+            return try! JSONDecoder().decode(CoreStream.self, from: JSONSerialization.data(withJSONObject:
+                data.merging(fields) { _, new in new }))
+        }
+        let playing = row("2160p.WEB-DL", episode: 1, host: "initial.example.org")
+        func receipt(_ response: [CoreStream], audio: String?, mounted: CoreStream = playing,
+                     source: String = base) -> EpisodeSourceReceipt {
+            let r = EpisodeSourceReceipt(videoID: video.id, owner: owner)
+            r.expectDirectNext(from: origin, route: .init(after: 0, rows: route), rows: route,
+                current: mounted, url: mounted.playableURL, exhausted: [], audio: audio)
+            r.acceptWatched(.init(id: source, addon: addon, streams: response), seriesID: meta.libraryId,
+                provider: .init(source: .init(base: source, name: addon), videoID: video.id, streamID: video.id,
+                                metadataID: nil, matchesWatchedInstallation: true), deadline: .infinity)
+            return r
+        }
+        func rank(_ groups: [CoreStreamSourceGroup], _ choice: SeriesSourceSticky.Snapshot) -> [CoreStream] {
+            StreamRanking.rankedCandidates(groups, continuity: nil, binge: choice.bingeGroup, sticky: choice.source,
+                stickyAuthoritative: false, preserveChosenRelease: true, desiredAudioLanguage: choice.audioLanguage,
+                qualityFloor: choice.resolution, keepInstantSource: true, strictEpisode: true)
+        }
+        func offered(_ r: EpisodeSourceReceipt, _ choice: SeriesSourceSticky.Snapshot, prepared: Bool,
+                     mounted: CoreStream? = playing) -> [CoreStream] {
+            let result = owner.automaticGroups(r.groups ?? [], choice: choice, season: 1, episode: 2,
+                directOnly: prepared, cold: prepared ? nil : r, watching: mounted, checkingAudioFor: meta.name)
+            return rank(result, choice)
+        }
+        let untagged = row("2160p.WEB-DL")
+        for audio: String? in [nil, "", "und", "unknown", "mul", "en"] {
+            let choice = snapshot(audio)
+            let proof = owner.watchedRelease(choice)
+            let r = receipt([untagged], audio: audio)
+            check(proof?.language == (audio == "en" ? "en" : "und") &&
+                  proof?.confirmedLanguage == (audio == "en" ? "en" : nil), "the active witnessed release may lack audio metadata")
+            check(r.directNext?.audio == (audio == "en" ? "en" : "und"), "arm a real immediate successor without inventing a language")
+            check(proof?.admitsPrepared(untagged, url: untagged.playableURL!, base: base) == true,
+                  "prepared issue does not require a previous language tag")
+            for prepared in [true, false] {
+                check(offered(r, choice, prepared: prepared) == [untagged], "missing audio is playable on the same release")
+            }
+            let recovered = r.recoverDirectNext(video, choice: choice) { rank($0, choice) }
+            check(recovered?.candidates == [untagged] && r.admitsDirectNext(untagged,
+                url: untagged.playableURL!, base: base, meta: meta, choice: choice),
+                "cold proof and its issue-time check permit the exact same release")
+        }
+        for (total, pending) in [(105, 8), (101, 6), (92, 6)] {
+            let background = (0..<(total - pending)).map { row("2160p.WEB-DL.Alt\($0)", release: "other\($0)") }
+            for tag in ["", "MULTi."] {
+                let members = (0..<pending).map { row("2160p.WEB-DL.\(tag)V\($0)") }
+                for audio: String? in ["en", nil] {
+                    let r = receipt(background + members, audio: audio)
+                    for prepared in [true, false] {
+                        DiagnosticsLog.lines = []
+                        let picked = offered(r, snapshot(audio), prepared: prepared)
+                        check(picked.count == pending && members.allSatisfy(picked.contains),
+                              "\(total) rows preserve each witnessed member with no team, service or size")
+                        check(DiagnosticsLog.lines.first?.hasSuffix("input=\(total) installation=\(total) eligible=0 release=\(total - pending) unprovenAudio=\(pending)") == true,
+                              "\(total) candidate distribution matches the observed counts")
+                    }
+                }
+            }
+        }
+        let unknown = snapshot(nil)
+        let basic = row()
+        let urlOnly = row(filename: false)
+        let explicitUnknown = row("2160p.WEB-DL", fields: ["title": "Audio: unknown"])
+        for (label, member) in [("plain", basic), ("URL only", urlOnly), ("unknown audio field", explicitUnknown)] {
+            for audio: String? in ["en", nil] {
+                let r = receipt([member], audio: audio), choice = snapshot(audio)
+                check(offered(r, choice, prepared: true) == [member] && offered(r, choice, prepared: false) == [member],
+                      "an exact episode on another delivery host needs no extra labels (\(label))")
+                check(owner.watchedRelease(choice)?.admitsPrepared(member, url: member.playableURL!, base: base) == true,
+                      "the witnessed member survives the prepared issue check (\(label))")
+                check(owner.watchedRelease(choice)?.permitsUnlabelledAudio(member, url: member.playableURL!,
+                      base: base, season: 1, episode: 2) == true, "accept the blank selected track on \(label)")
+                check(r.recoverDirectNext(video, choice: choice, rank: { rank($0, choice) })?.candidates == [member],
+                      "the final provider reply can also serve \(label)")
+            }
+        }
+        let actualProof = owner.watchedRelease(unknown)
+        for bad in [row(episode: 3), row(release: "other"), row(host: "127.0.0.1"),
+                    row(link: "https://next.example.org/media/ambiguous.mkv", fields: ["behaviorHints": ["bingeGroup": "kept"]])] {
+            check(actualProof?.permitsUnlabelledAudio(bad, url: bad.playableURL!, base: base, season: 1, episode: 2) == false,
+                  "a blank selected track cannot loosen the release, link or exact member check")
+        }
+        let french = row("2160p.WEB-DL.French")
+        check(owner.watchedRelease(snapshot("en"))?.permitsUnlabelledAudio(
+            french, url: french.playableURL!, base: base, season: 1, episode: 2) == false,
+            "a known English choice still refuses explicit French-only audio")
+        check(actualProof?.permitsUnlabelledAudio(untagged, url: untagged.playableURL!,
+            base: base + "/other", season: 1, episode: 2) == false, "a different installation cannot inherit audio permission")
+        var unmeasured = unknown
+        unmeasured.measuredResolution = nil
+        var unowned = unknown
+        unowned.installation = nil
+        var rawPeer = unknown
+        rawPeer.watchedClass = .peerToPeer
+        check(owner.watchedRelease(unmeasured) == nil && owner.watchedRelease(unowned) == nil &&
+              owner.watchedRelease(rawPeer) == nil, "an unknown label requires the measured, installed instant source")
+        let opaque = "https://next.example.org/media/opaque.mkv"
+        let duplicate = row("2160p.WEB-DL", host: "second.example.org")
+        let candidates = [
+            ("another release", row("2160p.WEB-DL", release: "other")),
+            ("another series", row("2160p.WEB-DL", series: "Foreign")),
+            ("another episode", row("2160p.WEB-DL", episode: 3)),
+            ("unknown member", row(filename: false, link: opaque)),
+            ("contradictory member", row("2160p.WEB-DL", link: "https://next.example.org/media/Example.S01E03.mkv")),
+            ("lower class", row("720p.WEB-DL")), ("lower grade", row("2160p.WEBRip")),
+            ("unverified destination", row("2160p.WEB-DL", host: "127.0.0.1")),
+            ("expired address", row("2160p.WEB-DL", link: untagged.url! + "?exp=1")),
+            ("unproven lifetime", row("2160p.WEB-DL", link: untagged.url! + "?sig=test")),
+            ("mixed torrent", row("2160p.WEB-DL", fields: ["infoHash": String(repeating: "a", count: 40)]))
+        ]
+        for (reason, candidate) in candidates {
+            let r = receipt([candidate], audio: nil)
+            check(offered(r, unknown, prepared: true).isEmpty && offered(r, unknown, prepared: false).isEmpty
+                && r.recoverDirectNext(video, choice: unknown, rank: { rank($0, unknown) }) == nil,
+                "missing audio cannot admit \(reason)")
+        }
+        check(offered(receipt([untagged, duplicate], audio: nil), unknown, prepared: true).isEmpty,
+              "two unverified addresses cannot disambiguate a file")
+        let sameAddress = row("2160p.WEB-DL", link: opaque)
+        let oldAddress = row("2160p.WEB-DL", episode: 1, link: opaque)
+        let identical = receipt([sameAddress], audio: nil, mounted: oldAddress)
+        check(offered(identical, unknown, prepared: true, mounted: oldAddress).isEmpty
+              && offered(identical, unknown, prepared: false, mounted: oldAddress).isEmpty,
+              "a different filename alone cannot turn the outgoing URL into another episode")
+        let otherProvider = receipt([untagged], audio: nil, source: base + "/another")
+        check(offered(otherProvider, unknown, prepared: true).isEmpty &&
+              otherProvider.recoverDirectNext(video, choice: unknown, rank: { rank($0, unknown) }) == nil,
+              "missing language cannot grant another provider")
+        let only = receipt([untagged], audio: nil)
+        check(offered(only, unknown, prepared: true, mounted: nil) == [untagged],
+              "a measured live installation can prepare before receiving a current row")
+        check(offered(only, unknown, prepared: true, mounted: row(episode: 1, release: "different")).isEmpty,
+              "a contradictory active member cannot vouch for a missing language")
+        var filtered = StubPrefs()
+        filtered.preferredAudioOnly = true
+        SourcePreferences.$stub.withValue(filtered) {
+            check(actualProof?.permitsUnlabelledAudio(untagged, url: untagged.playableURL!,
+                  base: base, season: 1, episode: 2) == false, "the selected language filter also applies at issue")
+            check(offered(only, unknown, prepared: true).isEmpty &&
+                  only.recoverDirectNext(video, choice: unknown, rank: { rank($0, unknown) }) == nil,
+                  "an explicit language-only choice is still enforced")
+        }
     }
 }

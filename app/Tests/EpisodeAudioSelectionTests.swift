@@ -145,14 +145,18 @@ extension SourcePreferences {
                           "the second check permits opening this file for decoder confirmation")
                 }
             }
-            for marker in ["VFF", "French", "French.MULTi", "VFF.MULTi"] {
+            for marker in ["VFF", "French"] {
                 let foreign = (0..<9).map { member(marker + ".V\($0)") }
                 check(ranked(otherEditions + foreign, prepared: prepared).isEmpty,
                       "nine tracks with a conflicting foreign claim cannot confirm English")
-                if !marker.contains("MULTi") {
-                    check(DiagnosticsLog.lines.contains(where: { $0.hasSuffix("pending audio unlabelled=0 multi=0 other=9") }),
-                          "count conflicting labels without exposing names")
-                }
+                check(DiagnosticsLog.lines.contains(where: { $0.hasSuffix("pending audio unlabelled=0 multi=0 other=9") }),
+                      "count conflicting labels without exposing names")
+            }
+            for marker in ["French.MULTi", "VFF.MULTi", "MULTi.TRUEFRENCH", "DUAL.VFF.ENG"] {
+                let mixed = (0..<9).map { member(marker + ".V\($0)") }
+                check(ranked(otherEditions + mixed, prepared: prepared).count == mixed.count,
+                      "a mix can still contain the selected language")
+                check(!proof.admits(mixed[0]), "a mixed marker does not become a confirmed language")
             }
             let evidence = ["name": "[RD+] 4K"]
             let original = member("MULTi", hash: "0123456789abcdef", extra: evidence)
@@ -192,7 +196,7 @@ extension SourcePreferences {
                 ("episode", member("HDR", episode: 3)), ("low resolution", member("HDR", height: 1080)),
                 ("contradictory size", member("1712p")), ("unknown resolution", member("HDR", height: 0)), ("language", member("French")),
                 ("cache", member("Uncached")), ("VFF before quality", member("HDR", extra: ["title": "Example.S01E02.VFF.2160p.WEB-DL"])),
-                ("incompatible mixed audio", member("Multi.French.Japanese")), ("subtitles", member("ENG.SUBS")),
+                ("incompatible mixed audio", member("Multi.French.Japanese")),
                 ("local host", member("HDR", host: "127.0.0.1")), ("redirect", member("HDR", folder: "redirect")),
                 ("delivery target", member("HDR", query: "?target=other")), ("protected", member("HDR", extra: ["requiresAuth": true])),
                 ("mixed torrent", member("HDR", extra: ["infoHash": String(repeating: "a", count: 40)]))
@@ -202,10 +206,14 @@ extension SourcePreferences {
                 check(ranked([unsafe, other, best], prepared: prepared) == [best, other],
                       "ignore \(reason) when two valid files remain")
             }
-            check(ranked([best, member("HDR", leaf: "opaque.mkv")], prepared: prepared).isEmpty,
-                  "multiple members require independent evidence in each delivery path")
+            let neutral = member("HDR", leaf: "opaque.mkv")
+            check(ranked([best, neutral], prepared: prepared) == [best, neutral],
+                  "the named member can prove an episode when its delivery path is neutral")
+            let subs = member("ENG.SUBS")
+            check(ranked([subs], prepared: prepared) == [subs] && !proof.admits(subs),
+                  "a subtitle tag cannot confirm or deny the selected audio")
             check(ranked([best, other, member("SDR", release: "other", query: "?exp=4102444800")],
-                         prepared: prepared).isEmpty, "a rejected claim still disputes a delivery path")
+                         prepared: prepared) == [best], "only the disputed delivery path is excluded")
             check(ranked([best, member("HDR.Atmos", folder: "mirror")], prepared: prepared).isEmpty,
                   "two addresses for one member remain ambiguous")
             check(ranked([best, member("HDR.Atmos", query: "?exp=4102444800")], prepared: prepared).isEmpty,
