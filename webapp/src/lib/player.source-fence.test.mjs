@@ -901,6 +901,50 @@ for (const via of ["button", "key", "retry", "unknown language", "drawer"]) {
   });
 }
 
+for (const action of ["next", "drawer", "previous"]) {
+  test("an explicit " + action + " during episode startup reaches Detail for the requested target", async () => {
+    const events = [];
+    const previous = { id: "show:1:1" };
+    await player.play("https://media.test/opening.mp4", "Show", {
+      item: { id: "show", name: "Show", type: "series", resumeId: "show:1:2" },
+      continuity: { language: "en", allowUnknownAudio: true, minimumHeight: 1080, minimumFloor: 1080,
+        current: () => true, automatic: () => true, measured() {}, choose: () => events.push("wrong list") },
+      onNextEpisode: () => events.push("next"), browse: { previous: () => previous, play: row => events.push(row.id) },
+    });
+    try {
+      const { ctx } = state.controls.at(-1);
+      if (action === "next") ctx.onNextEpisode();
+      else ctx.browse.play(action === "previous" ? ctx.browse.previous() : { id: "show:3:6" });
+      ctx.onNextEpisode();
+      assert.deepEqual(events, [action === "next" ? "next" : action === "previous" ? "show:1:1" : "show:3:6"]);
+    } finally { player.close(); }
+  });
+}
+
+for (const format of ["m3u8", "mp4"]) {
+  test("a labelled " + format + " episode respects a manual audio change after the first frame", async () => {
+    const events = [];
+    const url = "https://media.test/labelled." + format;
+    await player.play(url, "Show", {
+      item: { id: "show", name: "Show", type: "series", resumeId: "show:1:2" },
+      continuity: { language: "en", minimumHeight: 1080, minimumFloor: 1080, current: () => true,
+        automatic: () => true, measured() {}, audioChanged: () => events.push("changed"), choose: () => events.push("choose") },
+      onNextEpisode: () => events.push("next"),
+    });
+    try {
+      const { ctx, video, hls } = state.controls.at(-1);
+      Object.assign(video, { currentSrc: url, videoWidth: 1920, videoHeight: 1080 });
+      if (hls) Object.assign(hls, { audioTracks: [{ lang: "en" }, { lang: "ja" }], audioTrack: 0 });
+      else video.audioTracks = [{ enabled: true, language: "en" }, { enabled: false, language: "ja" }];
+      video.dispatchEvent(new Event("playing"));
+      ctx.audioMenu().tracks[1].choose();
+      video.dispatchEvent(new Event("timeupdate"));
+      ctx.onNextEpisode();
+      assert.deepEqual(events, ["next"]);
+    } finally { player.close(); }
+  });
+}
+
 test("an HLS episode with no expected language keeps its next lookup with named renditions", async () => {
   state.gate.resolve();
   const events = [];
