@@ -22,6 +22,21 @@ private struct DetailMoveCommandHandler: ViewModifier {
     }
 }
 
+/// The video is pinned behind the scroll view. Follow the title block so reading
+/// sources or later rails cannot start audio or fade away the focused controls.
+private struct TVDetailTrailerPosition: ViewModifier {
+    @State private var visible = false
+
+    func body(content: Content) -> some View {
+        content
+            .onGeometryChange(for: Bool.self) { proxy in
+                let frame = proxy.frame(in: .global)
+                return !frame.isEmpty && frame.midY > 0
+            } action: { visible = $0 }
+            .preference(key: DetailTrailerCoverKey.self, value: !visible)
+    }
+}
+
 /// As in the TV player, build each large subtree in its own SwiftUI body. Otherwise
 /// navigating to a series constructs the whole page and its modifiers on one stack.
 struct TVDetailLayer: View {
@@ -1601,8 +1616,10 @@ struct DetailView: View {
                     }
                     .padding(.bottom, Theme.Space.xl)
                 }
+                .trailerChrome()
             }
         }
+        .observeDetailTrailerCovers()
         .trailerExpandControl()
         .trailerIdleScope()
         .tvDetailEntryFocus($detailFocusTarget, .primary, slot: .series)
@@ -1681,7 +1698,7 @@ struct DetailView: View {
                                         .frame(maxWidth: 1000, alignment: .leading)
                                 }
                             }
-                            .trailerChrome()
+                            .modifier(TVDetailTrailerPosition())
                             .focusable()
                             .focused($detailFocusTarget, equals: .top)
                             .accessibilityElement(children: .combine)
@@ -1733,8 +1750,10 @@ struct DetailView: View {
                     }
                     .padding(.bottom, Theme.Space.xl)
                 }
+                .trailerChrome()
             }
         }
+        .observeDetailTrailerCovers()
         .trailerExpandControl()
         .trailerIdleScope()
     }
@@ -1951,7 +1970,7 @@ struct DetailView: View {
                             .frame(maxWidth: 1000, alignment: .leading)
                     }
                 }
-                .trailerChrome()
+                .modifier(TVDetailTrailerPosition())
                 .focusable()
                 .focused($detailFocusTarget, equals: .top)
                 .accessibilityElement(children: .combine)
@@ -2060,8 +2079,8 @@ struct DetailView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    /// The shared layer can fetch a filtered TMDB trailer even when the add-on
-    /// supplied no trailer. A new full-screen presentation retires the whole attempt.
+    /// Keep the still beneath the preview while the shared resolver looks for a trailer.
+    /// A new full-screen presentation retires the whole attempt.
     @ViewBuilder private func heroTrailerLayer(_ m: CoreMetaItem) -> some View {
         if let target = heroTrailerTarget(m) {
             TrailerAutoplayView(metaID: m.id, type: m.type, defaultURL: target.fallbackURL,
@@ -2071,7 +2090,10 @@ struct DetailView: View {
     }
 
     private func heroTrailerTarget(_ m: CoreMetaItem) -> HeroTrailerTarget? {
-        guard autoplayTrailers, !reduceMotion, !LiveTypes.contains(type), presenter.request == nil,
+        guard autoplayTrailers, !reduceMotion, !LiveTypes.contains(type), liveChannelPage == nil, presenter.request == nil,
+              !trailerUnavailable, !randomEpisodeUnavailable, randomEpisodePreview == nil,
+              randomEpisodeRoute == nil, randomSeriesPlayRoute == nil, supplementalChoice == nil,
+              castMatchRoute == nil, recommendationNotice == nil,
               LiveStationPrivacy.permitsTrailer(m) else { return nil }
         let trailer = TrailerRequest.from(meta: m)
         return HeroTrailerTarget(fallbackURL: trailer?.playableURL,
@@ -2905,6 +2927,7 @@ struct CoreSeasonedEpisodes: View {
                 }
             }
         }
+        .preference(key: DetailTrailerCoverKey.self, value: showBulkMenu || episodeWatchReview != nil)
         .modifier(EpisodeWatchPrefixConfirmation(core: core, title: meta.id,
             available: presenter.request == nil && initialTraktNextEpisodeOffer == nil,
             review: $episodeWatchReview, action: manualWatchedAction))
@@ -3545,6 +3568,11 @@ struct CoreEpisodeStreams: View {
             FullBleedBackdrop(url: episodeHidden ? nil : currentVideo.thumbnail,
                               fallbackURLs: [meta.background, meta.poster],
                               allowsUltraHD: currentVideo.thumbnail != nil || meta.background != nil)
+            if presenter.request == nil, offeredVideoIsCurrent {
+                EpisodeDetailTrailer(parent: meta, video: currentVideo, hidden: episodeHidden)
+                    .id(presenter.requestGeneration)
+                    .ignoresSafeArea()
+            }
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(alignment: .leading, spacing: Theme.Space.lg) {
@@ -3568,6 +3596,7 @@ struct CoreEpisodeStreams: View {
                                     .frame(maxWidth: 1000, alignment: .leading)
                             }
                         }
+                        .modifier(TVDetailTrailerPosition())
                         .focusable()
                         .focused($episodeFocusTarget, equals: .top)
                         .accessibilityElement(children: .combine)
@@ -3639,8 +3668,12 @@ struct CoreEpisodeStreams: View {
                 .padding(.horizontal, Theme.Space.screenEdge)
                 .padding(.bottom, Theme.Space.xl)
             }
+            .trailerChrome()
         }
         }
+        .observeDetailTrailerCovers()
+        .trailerExpandControl()
+        .trailerIdleScope()
         .environment(\.tvDetailEntry, entryFocus)
         .background(Theme.Palette.canvas.viewerBackground().ignoresSafeArea())
         .onAppear {
@@ -4001,6 +4034,13 @@ struct CoreStreamList: View {
     @State private var didAutoPick = false
     @State private var initialStartGate = OneShotResumeAdmissionGate<TraktSessionID>()
     @State private var trackerPlaybackTask: Task<Void, Never>?
+
+    private var coversDetailTrailer: Bool {
+        showAllSources || watchPreparation.isActive || usenetResolutionInFlight
+            || showQualityPicker || qualityTier != nil || showAudioLanguagePicker || showPlayerPicker
+            || privateOffer != nil || sourcePlaybackMessage != nil || pendingDownload != nil
+            || movieFiles.question != nil || movieFiles.message != nil
+    }
 
     /// Pin context derived from the title being shown - a movie pin or a show pin, both keyed by the
     /// library (meta) id. A series episode list passes a `type: "series"` PlaybackMeta, so every episode
@@ -4699,6 +4739,7 @@ struct CoreStreamList: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .tvDetailEntryFocus($watchFocused, true, slot: best != nil || earlyWatch != nil
             ? .watch : (loadingAddons ? .finding : .empty))
+        .preference(key: DetailTrailerCoverKey.self, value: coversDetailTrailer)
         .movieFileDialog(movieFiles)
         .privatePlaybackPrompt($privateOffer)
         .alert("Playback", isPresented: Binding(
@@ -6543,6 +6584,7 @@ private struct TVTitleShareChip: View {
             Label("Share", systemImage: "square.and.arrow.up")
         }
         .buttonStyle(ChipButtonStyle())
+        .preference(key: DetailTrailerCoverKey.self, value: sharing)
         .sheet(isPresented: $sharing) {
             StreamLinkQRView(title: String(localized: "Share title"), link: url.absoluteString,
                 onClose: { sharing = false }, closeHighlighted: false,

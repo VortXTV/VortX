@@ -776,18 +776,16 @@ struct iOSDetailView: View {
     @State private var financials: (id: String, values: TMDBClient.Financials)?
     @State private var releaseDates: TMDBClient.ReleaseDates?   // theatrical + digital, TMDB-fetched (movies only)
     @AppStorage("vortx.detail.showFinancials") private var showFinancials = true   // budget + box office on movie detail (movies only, needs a TMDB key)
-    /// #37: a trailer id fetched from Cinemeta when the engine's detail meta carries none. Some catalog
-    /// add-ons (e.g. a TMDB catalog) return a meta WITHOUT trailerStreams, so the in-hero trailer never
-    /// mounted on the detail page even though the Home hero (which enriches via Cinemeta) had one. This
-    /// is the detail page's own fallback, used only when `meta.trailerYouTubeID` is nil.
-    @State private var resolvedTrailerID: String?
-    /// The user-language-PREFERRED YouTube trailer id from TMDB /videos, when one resolves. Used for the
-    /// WITH-SOUND "watch trailer" action so a viewer whose preferred language is e.g. Portuguese gets the
-    /// Portuguese trailer instead of the default (usually English) one. Resolved fail-soft and only when a
-    /// TMDB key / edge is reachable; nil keeps today's default trailer, so there is never a regression.
-    /// tvOS does not read this (no web view) but the seam is populated the same way there for a later VPS
-    /// resolve; see `resolvePreferredTrailerIfNeeded`.
-    @State private var resolvedPreferredTrailerID: String?
+    /// A detail page can survive a title or viewer change. Never display a late
+    /// manual-button lookup under the next route, even for one render.
+    private struct TrailerLookup: Equatable {
+        let id: String
+        let type: String
+        let profile: UUID?
+        let account: UInt64
+    }
+    @State private var fallbackTrailer: (lookup: TrailerLookup, id: String)?
+    @State private var preferredTrailer: (lookup: TrailerLookup, id: String)?
     /// A6: transient "trailer is preparing" notice for the rare both-paths-out case (no full YouTube trailer
     /// AND no /clip): a small auto-dismissing capsule over the hero, never the full source-error screen.
     @State private var trailerNotice = false
@@ -1100,6 +1098,7 @@ struct iOSDetailView: View {
         // BELOW the hero band. Extracted to helpers (dominantColorBackground / tintArtURL / recomputeTint)
         // so the addition costs this huge body's type-checker almost nothing (the b183 gate finding).
         .background(dominantColorBackground)
+        .observeDetailTrailerCovers()
         // Compute the tint from the SAME art fallback chain the hero backdrop paints, so tint and art
         // always agree; recomputes when meta hydrates (background/poster can arrive after the seed art).
         .task(id: tintArtURL) { await recomputeTint() }
@@ -1236,7 +1235,7 @@ struct iOSDetailView: View {
                 // Catalog IDs need the provider's defaultVideoId before requesting streams.
                 core.loadMeta(type: effectiveType, id: metaRequestID)
             }
-            if let m = meta { loadSimilar(m); loadRatings(); loadWatchProviders(); loadReleaseDates(); resolveTrailerIfNeeded(m); resolvePreferredTrailerIfNeeded(m) }
+            if let m = meta { loadSimilar(m); loadRatings(); loadWatchProviders(); loadReleaseDates() }
             // These resolve from the tt id alone, so a hub-seeded title whose Cinemeta meta never
             // arrives still gets its cast, synopsis fallback, and a More-Like-This rail (#7/#29).
             loadCredits()
@@ -1262,10 +1261,8 @@ struct iOSDetailView: View {
         .onValueChange(of: currentRatingsRequest) { _ in loadRatings() }
         .onValueChange(of: meta?.id) { _ in
             if effectiveType != "series" { loadMovieStreamsIfNeeded() }
-            resolvedTrailerID = nil   // new title: drop the previous fallback before re-resolving
-            resolvedPreferredTrailerID = nil   // new title: drop the previous language-preferred pick too
             langChips = []; langChipsKey = nil   // new title: reset the language chips before recomputing
-            if let m = meta { loadSimilar(m); loadRatings(); loadWatchProviders(); loadReleaseDates(); resolveTrailerIfNeeded(m); resolvePreferredTrailerIfNeeded(m) }
+            if let m = meta { loadSimilar(m); loadRatings(); loadWatchProviders(); loadReleaseDates() }
             loadCredits()   // meta may have surfaced the imdb defaultVideoId for a tmdb:/kitsu: catalog id
             loadCollection()   // ditto: the imdb id may only now be known for a tmdb:/kitsu: catalog id
             refreshLanguageChips()
@@ -1739,11 +1736,12 @@ struct iOSDetailView: View {
         let cardWidth = CinemaHeroCardGeometry.innerWidth(viewport: width)
         return AnyView(ZStack(alignment: .bottomLeading) {
             backdrop(height: band)
-                // #44: cross-fade a muted, looping trailer clip over the still backdrop a beat after it
-                // shows. Mounted ONLY for VOD with a resolved YouTube id and when motion is allowed; the
-                // still backdrop underneath is the permanent fallback. Live channels never get a trailer.
+                // The still stays in place until the shared player has moving frames.
+                // A missing add-on trailer can still resolve from the title identity.
                 .overlay { heroTrailerClip(height: band) }
                 .task(id: detailTrailerGateKey) { logDetailTrailerGate() }
+                .task(id: trailerLookupTaskID) { await resolveTrailerIfNeeded() }
+                .task(id: trailerLookupTaskID) { await resolvePreferredTrailerIfNeeded() }
             VStack(alignment: .leading, spacing: Theme.Space.sm) {
                 titleOrLogo
                 metaRow
@@ -2106,9 +2104,9 @@ struct iOSDetailView: View {
         }
     }
 
-    /// Re-logged when the title or its trailer resolution changes, never per render.
+    /// Record changes in eligibility without repeatedly parsing add-on stream URLs during source refreshes.
     private var detailTrailerGateKey: String {
-        "\(id)|\(detailNativeTrailerURL != nil)|\(detailTrailerYouTubeID != nil)|\(detailTrailerClipURL != nil)|\(detailTrailerBlockReason ?? "allowed")"
+        "\(metaRequestID)|\(effectiveType)|\(detailTrailerBlockReason ?? "allowed")"
     }
     /// A player (from this page or anywhere else) or this page's trailer cover hides the page: hold the episode
     /// section still behind it instead of re-rendering every card on each engine bump (`PlaybackCoveredFreeze`).
@@ -2119,120 +2117,112 @@ struct iOSDetailView: View {
         if playbackGate.playerActive || presentation != nil { return "playback_active" }
         if !autoplayTrailers { return "autoplay_off" }
         if reduceMotion { return "reduce_motion" }
-        if LiveTypes.contains(type) { return "live" }
-        guard let meta else { return "metadata_pending" }
-        return LiveStationPrivacy.permitsTrailer(meta) ? nil : "live"
+        if LiveTypes.contains(type) || liveChannelPage != nil { return "live" }
+        if preparing || quickWatchTask != nil || moviePlaybackMessage != nil || movieFiles.question != nil
+            || movieFiles.message != nil || downloadPicker != nil || autoPlayEpisode != nil
+            || randomEpisodePreview != nil || randomEpisodeRoute != nil || randomEpisodeUnavailable
+            || supplementalChoice != nil || castMatchRoute != nil || recommendationNotice != nil
+            || episodeWatchReview != nil || selectingEpisodes {
+            return "covered"
+        }
+        if let meta { return LiveStationPrivacy.permitsTrailer(meta) ? nil : "live" }
+        // A terminal IMDb route can still render its seeded VOD card and sources without Cinemeta.
+        guard metaIsTerminalOrStalled, core.metaDetails?.selected?.liveProvider == nil,
+              effectiveType == "movie" || effectiveType == "series",
+              SourceIndexIdentity.imdbTitleID(metaRequestID) == metaRequestID else { return "metadata_pending" }
+        return nil
     }
 
     /// Log trailer eligibility without claiming that a decoder started. No title identity is logged.
     private func logDetailTrailerGate() {
         let reason = detailTrailerBlockReason
-            ?? ((detailNativeTrailerURL == nil && detailTrailerYouTubeID == nil && detailTrailerClipURL == nil) ? "no_trailer" : nil)
         DiagnosticsLog.log("trailer", "hero surface=detail result=" + (reason.map { "skip reason=\($0)" } ?? "eligible"))
     }
 
     @ViewBuilder private func heroTrailerClip(height: CGFloat) -> some View {
         if detailTrailerBlockReason == nil, let m = meta {
-            TrailerAutoplayView(metaID: m.id, type: m.type, defaultURL: detailNativeTrailerURL ?? detailTrailerClipURL,
+            TrailerAutoplayView(metaID: m.id, type: m.type, defaultURL: detailNativeTrailerURL,
                                 defaultYouTubeID: detailAmbientYouTubeID, height: height)
+        } else if detailTrailerBlockReason == nil {
+            TrailerAutoplayView(metaID: metaRequestID, type: effectiveType, height: height)
         }
     }
 
-    /// The NATIVE full-trailer URL for the detail hero (owner FINAL architecture): a direct (non-YouTube)
-    /// trailer stream from the meta, else the embedded/remote server's `/yt/{id}` resolver URL built from the
-    /// language-preferred id (D11) when one resolved, else the meta's own / Cinemeta-TMDB-fallback default id.
-    /// Server-gated: nil on the Lite build (no embedded server) for a YouTube-only trailer, so the IFrame-embed
-    /// fallback (iOS/Mac) or the /clip ambient takes over. `?lang=` carries the resolved base language so the
-    /// resolver's fallback chain matches the client pick.
+    /// The ambient and manual paths share the language choice, but only the
+    /// explicit action can open a link classified as manual by TrailerRequest.
     private var detailNativeTrailerURL: URL? {
         guard let m = meta else { return nil }
-        let req = TrailerRequest.from(meta: m)
-        if let direct = req?.directURL { return direct }
-        let yt = (resolvedPreferredTrailerID?.isEmpty == false ? resolvedPreferredTrailerID : nil)
-            ?? detailTrailerYouTubeID
-        guard let yt, !yt.isEmpty else { return nil }
+        let request = TrailerRequest.from(meta: m)
+        if let direct = request?.directURL { return direct }
+        guard let yt = resolvedPreferredTrailerID ?? request?.youTubeID ?? resolvedTrailerID else { return nil }
         return TrailerRequest(title: m.name, youTubeID: yt, directURL: nil)
             .nativeFullTrailerURL(languageCode: TMDBClient.trailerLanguageBaseCode)
     }
 
-    /// The YouTube id the ambient detail-hero clip resolves (yt-direct): the same D11 language-preferred /
-    /// default id `detailNativeTrailerURL` builds its `/yt` URL from, and nil when the meta carries a real
-    /// direct (non-YouTube) trailer stream (that plays as-is, no resolver of any kind).
     private var detailAmbientYouTubeID: String? {
-        guard let m = meta, TrailerRequest.from(meta: m)?.directURL == nil else { return nil }
-        return (resolvedPreferredTrailerID?.isEmpty == false ? resolvedPreferredTrailerID : nil)
-            ?? detailTrailerYouTubeID
-    }
-
-    /// The detail hero's last-resort ambient trailer URL. `playableURL` now yields the meta's own trailer via
-    /// the native `/yt` resolver (or a direct stream), NOT the retired R2 `/clip` snippet (owner directive), so
-    /// this is a raw-meta `/yt` fallback used only when `detailNativeTrailerURL` (which layers the D11
-    /// language-preferred id on top) has not resolved. Fail-soft: nil -> the still backdrop + Ken Burns stay.
-    private var detailTrailerClipURL: URL? {
         guard let m = meta else { return nil }
-        return TrailerRequest.from(meta: m)?.playableURL
+        let request = TrailerRequest.from(meta: m)
+        guard request?.directURL == nil else { return nil }
+        return resolvedPreferredTrailerID ?? request?.youTubeID ?? resolvedTrailerID
     }
 
-    /// The YouTube trailer id (engine meta's, else the Cinemeta/TMDB fallback) for the WKWebView IFrame clip
-    /// fallback (iOS/Mac, no server).
-    private var detailTrailerYouTubeID: String? {
-        if let m = meta, let yt = TrailerRequest.from(meta: m)?.youTubeID, !yt.isEmpty { return yt }
-        if let yt = resolvedTrailerID, !yt.isEmpty { return yt }
-        return nil
+    private var trailerLookup: TrailerLookup? {
+        guard let m = meta else { return nil }
+        return TrailerLookup(id: m.id, type: m.type, profile: profiles.activeID,
+                             account: account.credentialBoundaryGeneration)
     }
 
-    /// #37 fallback: when the engine's detail meta has no trailer (`trailerYouTubeID == nil`), fetch the
-    /// title's meta from Cinemeta and pull the first trailer's YouTube id, so the in-hero trailer mounts
-    /// on the detail page just like the Home hero does. IMDB ids only (Cinemeta is keyed by `tt`); a
-    /// non-`tt` catalog id simply gets no fallback. Applied only if the title is still on screen.
-    private func resolveTrailerIfNeeded(_ m: CoreMetaItem) {
-        guard m.trailerYouTubeID == nil, resolvedTrailerID == nil else { return }
-        Task {
-            // 1) Cinemeta (keyless) for IMDb ids covers most popular titles.
-            if m.id.hasPrefix("tt"), let url = URL(string: "https://v3-cinemeta.strem.io/meta/\(m.type)/\(m.id).json") {
-                var req = URLRequest(url: url); req.timeoutInterval = 6; req.cachePolicy = .returnCacheDataElseLoad
-                if let (data, resp) = try? await URLSession.shared.data(for: req),
-                   (resp as? HTTPURLResponse)?.statusCode == 200,
-                   let decoded = try? JSONDecoder().decode(AddonMetaResponse.self, from: data),
-                   let yt = decoded.meta?.trailerYouTubeID, !yt.isEmpty {
-                    await MainActor.run { if ResidentMeta.fenced(core.metaDetails?.meta, pageID: m.id, id: { $0.id }) != nil { resolvedTrailerID = yt } }
-                    return
-                }
-            }
-            // 2) TMDB /videos (when a TMDB key is set) fills Cinemeta's gaps and covers tmdb: catalog ids
-            //    with no IMDb id (the same source Stremio trailer add-ons use).
-            if let yt = await TMDBClient.trailerYouTubeID(metaID: m.id, type: m.type), !yt.isEmpty {
-                await MainActor.run { if ResidentMeta.fenced(core.metaDetails?.meta, pageID: m.id, id: { $0.id }) != nil { resolvedTrailerID = yt } }
+    private var resolvedTrailerID: String? {
+        fallbackTrailer?.lookup == trailerLookup ? fallbackTrailer?.id : nil
+    }
+
+    private var resolvedPreferredTrailerID: String? {
+        preferredTrailer?.lookup == trailerLookup ? preferredTrailer?.id : nil
+    }
+
+    /// These tasks discover the Trailer button independently of autoplay. The
+    /// shared preview owns the media request and enforces Save Data and visibility.
+    private var trailerLookupTaskID: TrailerLookup? {
+        guard !playbackGate.playerActive, presentation == nil, liveChannelPage == nil,
+              !LiveTypes.contains(type), let m = meta, LiveStationPrivacy.permitsTrailer(m) else { return nil }
+        return trailerLookup
+    }
+
+    private func resolveTrailerIfNeeded() async {
+        guard let lookup = trailerLookupTaskID, let m = meta,
+              PosterTrailer(type: m.type, id: m.id, title: m.name) != nil,
+              TrailerRequest.from(meta: m)?.youTubeID == nil, resolvedTrailerID == nil else { return }
+        if lookup.id.hasPrefix("tt"),
+           let url = URL(string: "https://v3-cinemeta.strem.io/meta/\(lookup.type)/\(lookup.id).json") {
+            var request = URLRequest(url: url)
+            request.timeoutInterval = 6
+            request.cachePolicy = .returnCacheDataElseLoad
+            if let (data, response) = try? await URLSession.shared.data(for: request),
+               !Task.isCancelled, lookup == trailerLookupTaskID,
+               (response as? HTTPURLResponse)?.statusCode == 200,
+               let result = try? JSONDecoder().decode(AddonMetaResponse.self, from: data).meta,
+               result.id == lookup.id, result.type == lookup.type,
+               let yt = TrailerRequest.videoID(result.trailerYouTubeID) {
+                fallbackTrailer = (lookup, yt)
+                return
             }
         }
+        guard !Task.isCancelled, lookup == trailerLookupTaskID else { return }
+        let fallback = await TMDBClient.trailerYouTubeID(metaID: lookup.id, type: lookup.type)
+        guard !Task.isCancelled, lookup == trailerLookupTaskID, let yt = TrailerRequest.videoID(fallback) else { return }
+        fallbackTrailer = (lookup, yt)
     }
 
-    /// Resolve the user-LANGUAGE-preferred trailer id from TMDB /videos for the WITH-SOUND "watch trailer"
-    /// action, independently of `resolveTrailerIfNeeded` (which only fires when the meta carries NO trailer).
-    /// This runs even when the meta already has a default trailer, because the point is to prefer a trailer in
-    /// the viewer's language over that (usually English) default. TMDB tags videos by `iso_639_1`, so the pick
-    /// is language > original-language > English > first. Fail-soft: no TMDB data / no localized trailer leaves
-    /// `resolvedPreferredTrailerID` nil and `playTrailer` uses today's default, so there is no regression.
-    ///
-    /// tvOS SEAM: this same id is what a future tvOS build would hand to a VPS resolve endpoint (tvOS has no
-    /// web view to play a YouTube id, so it keeps playing the default warmed /clip today). The resolver lives
-    /// in SourcesShared (`TMDBClient`), so tvOS can populate the same seam without new plumbing; the VPS side
-    /// is intentionally NOT built here.
-    private func resolvePreferredTrailerIfNeeded(_ m: CoreMetaItem) {
-        guard resolvedPreferredTrailerID == nil else { return }
-        // Only NON-English preferred languages are worth overriding the default (/clip) trailer for: the
-        // default trailer is already the English one, so an English-preferred viewer keeps today's reliable
-        // /clip path (no regression), while a viewer who prefers e.g. Portuguese gets the Portuguese trailer.
+    private func resolvePreferredTrailerIfNeeded() async {
+        guard let lookup = trailerLookupTaskID, let m = meta,
+              PosterTrailer(type: m.type, id: m.id, title: m.name) != nil,
+              resolvedPreferredTrailerID == nil else { return }
         let languages = TMDBClient.preferredTrailerLanguages.filter { $0 != "en" }
         guard !languages.isEmpty else { return }
-        Task {
-            // Require a GENUINE preferred-language hit (matchedPreferred): a fallback to original/English/first
-            // is what the default path already plays, so overriding for that would needlessly swap the reliable
-            // /clip mp4 for a YouTube embed. Fail-soft: no localized trailer leaves the id nil and the default plays.
-            let pick = await TMDBClient.preferredTrailerPick(metaID: m.id, type: m.type, preferredLanguages: languages)
-            guard pick.matchedPreferred, let yt = pick.key, !yt.isEmpty else { return }
-            await MainActor.run { if ResidentMeta.fenced(core.metaDetails?.meta, pageID: m.id, id: { $0.id }) != nil { resolvedPreferredTrailerID = yt } }
-        }
+        let pick = await TMDBClient.preferredTrailerPick(metaID: lookup.id, type: lookup.type, preferredLanguages: languages)
+        guard !Task.isCancelled, lookup == trailerLookupTaskID, pick.matchedPreferred,
+              let yt = TrailerRequest.videoID(pick.key) else { return }
+        preferredTrailer = (lookup, yt)
     }
 
     private var originalDetailLogo: String? {
@@ -6740,6 +6730,7 @@ struct iOSEpisodeStreams: View {
         }
         }
         .background(Theme.Palette.canvas.viewerBackground().ignoresSafeArea())
+        .observeDetailTrailerCovers()
         // iOS-only: a macOS navigationTitle on this pushed episode-streams view crashes the shared NSToolbar.
         #if os(iOS)
         .navigationTitle(shownTitle.addonDisplayText)
@@ -7162,6 +7153,7 @@ struct iOSEpisodeStreams: View {
                 .padding(.horizontal, Theme.Space.md)
                 .padding(.bottom, Theme.Space.lg + overlap)
                 .frame(width: cardWidth, alignment: .leading)
+                .trailerChrome()
             }
             #if os(iOS)
             .overlay(alignment: .topLeading) {
@@ -7170,6 +7162,8 @@ struct iOSEpisodeStreams: View {
                     .padding(Theme.Space.md)
             }
             #endif
+            .trailerExpandControl()
+            .trailerIdleScope()
             .frame(width: cardWidth, alignment: .leading)
             .cinemaHeroCard()
             .padding(.horizontal, CinemaHeroCardGeometry.inset)
@@ -7444,7 +7438,10 @@ struct iOSEpisodeStreams: View {
             .padding(.horizontal, Theme.Space.md)
             .padding(.bottom, Theme.Space.lg)
             .frame(width: cardWidth, alignment: .leading)
+            .trailerChrome()
         }
+        .trailerExpandControl()
+        .trailerIdleScope()
         .frame(width: cardWidth, alignment: .leading)
         .cinemaHeroCard()
         .padding(.horizontal, CinemaHeroCardGeometry.inset)
@@ -7482,6 +7479,12 @@ struct iOSEpisodeStreams: View {
             LinearGradient(colors: [Theme.Palette.canvas.opacity(0.6), .clear],
                            startPoint: .leading, endPoint: .center)
         )
+        .overlay {
+            if presentation == nil, !preparing, autoPickTask == nil, episodePlaybackMessage == nil,
+               episodeTargetIsCurrent(shownVideo, generation: episodeTargetGeneration) {
+                EpisodeDetailTrailer(parent: meta, video: shownVideo, hidden: episodeHidden, height: height)
+            }
+        }
     }
 
     private var metaRow: some View {
@@ -9174,7 +9177,16 @@ struct iOSSourceList: View {
         if isSuspended {
             return AnyView(Color.clear.frame(height: 1))
         }
-        return AnyView(sourceListBody.privatePlaybackPrompt($privateOffer))
+        return AnyView(sourceListBody
+            .preference(key: DetailTrailerCoverKey.self, value: coversDetailTrailer)
+            .privatePlaybackPrompt($privateOffer))
+    }
+
+    private var coversDetailTrailer: Bool {
+        #if (os(iOS) && VORTX_ENGINE_SERVER) || (os(macOS) && !VORTX_NO_EMBEDDED_SERVER)
+        if repairChoice != nil { return true }
+        #endif
+        return privateOffer != nil || showExternalPlayerError
     }
 
     /// "Re-find sources" control: re-query the add-ons fresh so expired sources are replaced. Rendered by
