@@ -49,12 +49,36 @@ internal fun MetaDetail.automaticEpisode(videoId: String?): Episode? {
         videos.count { peer -> peer.season == 1 && peer.episode == it.episode } == 1 }
 }
 
+private val videoCoordinates = Regex("""(.+):([0-9]+):([0-9]+)""")
+
+// A viewer can open a uniquely listed special, a provider-specific video ID or a row
+// whose date is incomplete. None of these grants an unattended successor or a server lookup.
+private fun MetaDetail.episodeForPick(videoId: String): Episode? {
+    if (type != com.vortx.android.model.MediaType.SERIES || hasEpisodeChoices || id.isBlank() ||
+        videoId.isBlank() || videoId == id || videoId.trim() != videoId || videoId.any(Char::isISOControl)) return null
+    val row = videos.singleOrNull { it.id == videoId } ?: return null
+    if (row.shuffleBlocked || row.queueBlocked || !row.hasExplicitSeason || !row.hasExplicitEpisode ||
+        row.season < 0 || row.episode <= 0 ||
+        videos.count { it.season == row.season && it.episode == row.episode } != 1) return null
+    if (automaticEpisode(videoId) == row) return row
+    val coordinates = videoCoordinates.matchEntire(videoId)
+    if (coordinates != null) return row.takeIf {
+        coordinates.groupValues[2].toIntOrNull() == row.season && coordinates.groupValues[3].toIntOrNull() == row.episode
+    }
+    // Reject a malformed tuple or a conflicting absolute number under the show's own ID.
+    val suffix = videoId.removePrefix("$id:")
+    if (suffix != videoId && suffix.split(':').any { it.isEmpty() || it.all(Char::isDigit) }) return null
+    return row
+}
+
 /** Only a live episode-browser gesture can select a non-adjacent destination. */
 internal class ManualEpisodeTarget(private val episode: Episode, private val current: () -> Boolean) {
-    fun accepts(detail: MetaDetail, from: String, target: String) =
-        episode.id == target && target != from && episode.season > 0 && episode.episode > 0 &&
-            episode.mayAutoAdvance() && detail.automaticEpisode(target) == episode &&
-            detail.automaticEpisode(from) != null && current()
+    fun accepts(detail: MetaDetail, from: String, target: String): Boolean {
+        if (episode.id != target || target == from || detail.episodeForPick(target) != episode ||
+            detail.episodeForPick(from) == null) return false
+        fun namespace(value: String) = videoCoordinates.matchEntire(value)?.groupValues?.get(1)
+        return namespace(from) == namespace(target) && current()
+    }
 }
 
 /** A title's successor comes from episode coordinates, never the order of history writes. */
@@ -88,7 +112,8 @@ private fun Playable.matchesEpisodeOwner(next: Episode, detail: MetaDetail, owne
     return !isTrailer && !isLive && !userForcedSource && privateSession == null && providerIsCurrent() &&
         transportUrl == null && (held || providerRenewal == null) && audioUrl == null &&
         context.videoId == next.id && context.contentId == detail.id &&
-        context.type == detail.type.id && context.season == next.season && context.episode == next.episode &&
+        context.type == detail.type.id && context.hasExplicitSeason && context.hasExplicitEpisode &&
+        context.season == next.season && context.episode == next.episode &&
         context.owner.profileId == owner.profileId && context.owner.usesEngineHistory == owner.usesEngineHistory &&
         context.nativeSessionRevision == owner.revision
 }
@@ -358,6 +383,17 @@ internal class WatchedRelease private constructor(
         return listOf(group.copy(streams = listOf(candidate)))
     }
 
+    // A noncanonical video ID needs an actual player-owned catalogue binding. The same
+    // check is used when retrying another delivery for that already selected episode.
+    fun mountedEpisode(detail: MetaDetail): Episode? {
+        val context = playedContext ?: return detail.automaticEpisode(target)
+        return detail.episodeForPick(target)?.takeIf {
+            context.videoId == target && context.contentId == detail.id && context.type == detail.type.id &&
+                context.hasExplicitSeason && context.hasExplicitEpisode &&
+                context.season == it.season && context.episode == it.episode
+        }
+    }
+
     /** A complete refreshed publication is the only place an episode-specific group can change.
      * Inspect the unfiltered rows before intersecting with the viewer's admitted display rows. */
     fun freshEpisode(
@@ -367,21 +403,23 @@ internal class WatchedRelease private constructor(
         plan: EpisodeAdvance? = null, deliberate: Boolean = false, failed: (StreamSource) -> Boolean,
     ): List<StreamGroup> {
         val stable = verifiedEpisodeGroup
-        val origin = detail.automaticEpisode(target) ?: return emptyList()
+        val origin = if (picked == null) detail.automaticEpisode(target) else mountedEpisode(detail)
+        if (origin == null) return emptyList()
         if (stablePeerGroup) {
             // A verified direct or already held file can upgrade a peer. None is resolved early.
             if (open == null || requiresHeldTorrent &&
                     (renewal?.let(open.owns) != true || !playedUrl.currentDelivery(playedContext))) return emptyList()
         } else if (tier != Tier.DIRECT || !stable && (language != "en" || !observedEnglish) ||
             playedUrl != source.url || !source.directEpisode(wantedAudio, origin.title)) return emptyList()
-        if (!source.audioCompatible(stable, wantedAudio, origin.title) || detail.automaticEpisode(next.id) != next)
-            return emptyList()
+        if (!source.audioCompatible(stable, wantedAudio, origin.title)) return emptyList()
+        if (picked == null && detail.automaticEpisode(next.id) != next) return emptyList()
         // Keep Kids on the mounted, filtered direct release at actual advance. No general
         // picker, peer grant, account upgrade, pre-read or wider sibling search is implied.
         if (prefs.isKids && (!stableDirectGroup || open == null || picked != null ||
                 !StreamRanking.passesUserFilters(source, prefs))) return emptyList()
         if (picked != null) {
-            if (!stable || !picked.accepts(detail, target, next.id)) return emptyList()
+            if (!stable || !picked.accepts(detail, target, next.id) || detail.episodeForPick(next.id) != next ||
+                playedContext == null && detail.automaticEpisode(next.id) != next) return emptyList()
         } else if (plan != null) {
             if (!stable || !plan.accepts(detail.videos, target, next.id, deliberate)) return emptyList()
         } else if (automaticSuccessor(detail.videos, target) != next) return emptyList()
@@ -1191,7 +1229,8 @@ internal class WatchedRelease private constructor(
             }
             val label = StreamRanking.knownResolution(source) ?: if (stable) 0 else return null
             val floor = maxOf(height, quality(decodedClass), quality(label))
-            val context = playable.playbackContext?.takeIf { it.videoId == target }
+            val context = playable.playbackContext
+            if (context != null && context.videoId != target) return null
             return WatchedRelease(source, target, height, language, tier, context, playable.providerRenewal, floor, file,
                 declared == null, stable, peer, playable.url, wanted)
         }

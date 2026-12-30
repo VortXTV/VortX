@@ -985,6 +985,63 @@ class ColdEpisodeAdvanceTest {
         assertTrue(load(pick).isEmpty())
     }
 
+    @Test fun aLivePickCanUseUniqueSpecialsAndAliasedCatalogueIdsWithoutChangingAutoplay() {
+        val misses = mutableSetOf<String>()
+        for ((show, originId, episodeId) in listOf(
+            Triple("series", "series:0:1", "series:0:2"),
+            Triple("tmdb:99", "tt7:1:1", "tt7:1:2"),
+            Triple("tv:program:9", "provider:program:4:1:1", "provider:program:4:1:2"),
+            Triple("tv:program:9", "provider:part-alpha", "provider:part-beta"),
+            Triple("kitsu:123", "kitsu:123:1", "kitsu:123:2"),
+            Triple("series", first.id, next.id),
+        )) {
+            val season = if (":0:" in originId) 0 else 1
+            val origin = first.copy(id = originId, season = season)
+            val source = direct(1).let { it.copy(filename = it.filename!!.replace("S01", "S0$season"),
+                url = it.url!!.replace("S01", "S0$season")) }
+            val row = direct(2).let { it.copy(filename = it.filename!!.replace("S01", "S0$season"),
+                url = it.url!!.replace("S01", "S0$season")) }
+            val context = PlaybackContext(PlaybackContext.Owner("p", true), show, origin.id, detail.type.id,
+                season, 1, detail.name, null, PlaybackContext.Provenance(null, null, false, null, null),
+                hasExplicitSeason = true)
+            for (release in listOf("2999-01-01", "2020", null)) {
+                val target = next.copy(id = episodeId, season = season, released = release)
+                val showDetail = detail.copy(id = show, videos = listOf(origin, target))
+                var current = true
+                val pick = ManualEpisodeTarget(target) { current }
+                fun choose(gesture: ManualEpisodeTarget?, mount: PlaybackContext? = context,
+                           meta: MetaDetail = showDetail, item: StreamSource = row): List<StreamSource> {
+                    val media = video.copy(url = source.url!!, playbackContext = mount, watchPartyVideoId = origin.id)
+                    val proof = requireNotNull(WatchedRelease.capture(source, media, 2160, null, 2L))
+                    val rows = listOf(group(item))
+                    return proof.freshEpisode(rows, rows, meta, target, prefs, false, releases,
+                        gesture, EpisodePlaybackAccess()) { false }.flatMap { it.streams }
+                }
+                if (!pick.accepts(showDetail, origin.id, target.id) || choose(pick) != listOf(row)) misses.add("$episodeId/$release")
+                if (season == 0 || release != null || showDetail.automaticEpisode(episodeId) == null)
+                    assertTrue(choose(null).isEmpty())
+                val stale = video.copy(url = source.url!!, watchPartyVideoId = origin.id,
+                    playbackContext = context.copy(videoId = target.id))
+                assertNull(WatchedRelease.capture(source, stale, 2160, null, 2L))
+                assertTrue(choose(pick, context.copy(contentId = "other")).isEmpty())
+                assertTrue(choose(pick, context.copy(episode = 3)).isEmpty())
+                assertTrue(choose(pick, context.copy(hasExplicitSeason = false)).isEmpty())
+                assertTrue(choose(pick, item = row.copy(filename = source.filename)).isEmpty())
+                if (showDetail.automaticEpisode(episodeId) == null) assertTrue(choose(pick, null).isEmpty())
+                for (wrong in listOf(target.copy(id = "different:1:3"), target.copy(hasExplicitSeason = false),
+                    target.copy(hasExplicitEpisode = false), target.copy(queueBlocked = true), target.copy(shuffleBlocked = true))) {
+                    val listing = showDetail.copy(videos = listOf(origin, wrong))
+                    assertFalse(ManualEpisodeTarget(wrong) { true }.accepts(listing, origin.id, wrong.id))
+                }
+                val duplicate = showDetail.copy(videos = showDetail.videos + target.copy(id = "another"))
+                assertTrue(choose(pick, meta = duplicate).isEmpty())
+                current = false
+                assertTrue(choose(pick).isEmpty())
+            }
+        }
+        assertTrue(misses.toString(), misses.isEmpty())
+    }
+
     @Test fun aLiveSkipPlanAuthorizesOnlyItsSelectedTargetAndNeverChangesAManualPick() {
         val series = "tt9100021"
         val rows = (1..4).map { Episode("$series:1:$it", "Episode $it", 1, it) }

@@ -1714,7 +1714,7 @@ class DetailViewModel(
             if (!proof.permits(video)) return false
             if (deliveries == null) return true
             val detail = (_meta.value as? UiState.Success)?.data ?: return false
-            val episode = detail.automaticEpisode(target) ?: return false
+            val episode = proof.mountedEpisode(detail) ?: return false
             return video.matchesDirectEpisode(row, episode, detail, mount.owner)
         }
 
