@@ -82,8 +82,8 @@ struct UserProfile {
 }
 
 extension FocusedItemModel {
-    func settle() async { await pending?.value }
-    var focusWork: Task<Void, Never>? { pending }
+    func settle() async { while pending != nil { try? await Task.sleep(for: .milliseconds(5)) } }
+    var focusWork: DispatchWorkItem? { pending }
     var metadataCompletion: Task<Void, Never>? { pendingEnrichment }
     static func addresses(_ hero: FocusedHero, access: TVArtworkAccess) -> [String] {
         metaURLs(for: hero, access: access).compactMap(\.host)
@@ -214,6 +214,19 @@ extension FocusedItemModel {
                          "both grids must wait for the selected card and cancel on user movement")
         }
         print("PASS typed poster return, page growth, removal, duplicate, interrupted layout, tab reset and viewer change")
+    }
+
+    /// The backdrop title comes before Home's own wait, so a busy launch must not hold it back either.
+    @MainActor static func busyPool() async {
+        let pool = await BusyTaskPool()
+        let model = FocusedItemModel()
+        await pool.wait(for: { model.hero != nil }) {
+            model.focus(FocusedHero(id: "busy", type: "movie", title: "busy", backdrop: "https://art.invalid/busy", metaLine: "", overview: "current"))
+        }
+        precondition(pool.isFull)
+        precondition(model.hero?.id == "busy", "a full task pool cannot delay the focused title")
+        pool.release()
+        print("PASS the focused title shows on time while the shared task pool is full")
     }
 
     @MainActor static func sharedHeroRequests() async throws {
@@ -376,6 +389,9 @@ extension FocusedItemModel {
         try JSONEncoder().encode([oldHero.id: oldHero]).write(to: disk)
         model.seedIfEmpty(hero("same"))
         precondition(model.hero == hero("same"), "legacy disk art, logo and synopsis have no current grant")
+        precondition(model.showsSeed)
+        model.focus(hero("same"))
+        precondition(!model.showsSeed, "a card that takes focus owns even the title Home picked")
         precondition(FocusedItemModel.cachedHero(for: "same") == nil)
         model.resetFocus()
         let registry = CoreBridge.shared
@@ -436,6 +452,7 @@ extension FocusedItemModel {
         URLSession.shared.response = nil
         URLSession.shared.identity = ""
         try await sharedHeroRequests()
+        await busyPool()
         model.seedIfEmpty(hero("same"))
         precondition(model.hero == hero("same"))
         note(replacement, "B")
@@ -497,7 +514,7 @@ extension FocusedItemModel {
         model.focus(hero("B"))
         let pendingB = model.focusWork
         model.focus(hero("B"))
-        guard pendingB != nil, pendingB == model.focusWork else {
+        guard pendingB != nil, pendingB === model.focusWork else {
             print("FAIL repeated focus restarted the dwell for the very same card")
             exit(1)
         }
