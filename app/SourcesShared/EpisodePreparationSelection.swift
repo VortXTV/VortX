@@ -1895,8 +1895,11 @@ extension WatchedRelease {
         let blocked = Set(target.excluded.map(Self.mediaPath))
         let title = SourceTitleMatch.Target(title: target.title, season: target.season, episode: target.episode)
         let pin = SourcePinStore.shared.effectivePin(.init(metaId: target.seriesID, isSeries: true))
-        // A rejected member is still evidence that the chosen release exists.
-        let hasRelease = group.streams.contains { $0.behaviorHints?.bingeGroup == release }
+        // A refused episode still proves the release exists. A bonus clip does not.
+        let hasRelease = group.streams.contains {
+            $0.behaviorHints?.bingeGroup == release &&
+                !StreamRanking.isShortEpisodeExtra($0, watched: current.behaviorHints?.videoSize ?? 0)
+        }
         let matchesCatalogue = StreamRanking.perFileSeries(current, title: target.title, required: true)
         let series = StreamRanking.WatchedSeries(watching: current, title: target.title)
         var paths: [String: Int] = [:]

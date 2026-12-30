@@ -1658,7 +1658,8 @@ extension EpisodeAudioSelectionTests {
                     directOnly: prepared, cold: prepared ? nil : ticket, watching: playing,
                     checkingAudioFor: meta.name).flatMap(\.streams)
             }
-            for title in ["Behind.the.Scenes", "Bonus.Behind.the.Scenes", "Deleted.Scenes", "Featurette",
+            for title in ["Behind.the.Scenes", "Bonus.Behind.the.Scenes", "(Behind.the.Scenes)", "[Behind.the.Scenes]",
+                          "Deleted.Scenes", "Featurette",
                           "Recap", "The.Promo", "Preview", "Teaser", "The.Trailer"] {
                 let clip = titled(title, size: 300_000_000)
                 let ticket = live(clip, watching: playing, siblings: [sibling])
@@ -1675,6 +1676,21 @@ extension EpisodeAudioSelectionTests {
                 check(!StreamRanking.isExtra(full, largest: 3_000_000_000, watched: 3_000_000_000) &&
                       selected(complete, prepared: true) == [full] && selected(complete, prepared: false) == [full],
                       "a real full-size episode titled \(title) keeps its team")
+            }
+            for title in ["(Behind.the.Scenes)", "[Behind.the.Scenes]"] {
+                let clip = titled(title, size: 300_000_000)
+                let full = row(2, release: "alternate", credit: ".HEVC-Other")
+                let ticket = live(clip, watching: playing, siblings: [full])
+                let result = ticket.recoverDirectNext(video, choice: chosen) { $0.flatMap(\.streams) }
+                check(result?.candidates == [full] &&
+                      ticket.admitsMemberForPlayback(full, url: full.playableURL!, base: base, meta: meta,
+                          choice: chosen, resolved: false, prepared: false),
+                      "a \(title) supplement alone cannot hide a verified full episode in the final same-service reply")
+                let manual = live(clip, watching: playing, siblings: [full])
+                manual.directNext = .init(seriesID: meta.libraryId, title: meta.name, season: 1, episode: 2,
+                    current: playing, excluded: [playing.playableURL!], audio: "en", selectedByViewer: true)
+                check(manual.recoverDirectNext(video, choice: chosen) { $0.flatMap(\.streams) } == nil,
+                      "a supplement cannot authorize a manual switch to another release")
             }
             for label in [".Behind.the.Scenes", ".Bonus.Behind.the.Scenes", ".Deleted.Scenes", ".Featurette"] {
                 let clip = row(2, label: label, release: format, size: 300_000_000)

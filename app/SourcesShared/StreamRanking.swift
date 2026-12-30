@@ -1162,7 +1162,7 @@ enum StreamRanking {
     }
 
     private static let extraLabel = #"behind[ ._-]+the[ ._-]+scenes|deleted[ ._-]+scenes?|featurettes?|recap|teaser|promo|preview|trailers?"#
-    private static let extraTitle = #"(?:bonus[ ._-]+)?(?:the[ ._-]+)?(?:\#(extraLabel))(?![a-z0-9])"#
+    private static let extraTitle = #"(?:[\[(]\s*)?(?:bonus[ ._-]+)?(?:the[ ._-]+)?(?:\#(extraLabel))(?![a-z0-9])"#
 
     // A short episode alone is valid. Reject a supplement before team selection
     // only when its own numbered title and the watched file's size agree.
