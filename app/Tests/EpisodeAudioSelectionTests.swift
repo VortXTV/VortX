@@ -731,6 +731,9 @@ extension EpisodeAudioSelectionTests {
         let bareNext = labelled("S01E02.2160p.WEB-DL.HEVC-Group.mkv", 2)
         let bareOther = labelled("S01E02.2160p.WEB-DL.French.HEVC-Group.mkv", 2)
         for item in [bareNext, bareOther] {
+            let stale = live(item, armed: false, watching: bareStart)
+            check(!opens(item, stale, prepared: true) && !opens(item, stale),
+                  "an unarmed receipt cannot reuse a bare release after losing its live witness")
             let grant = live(item, watching: bareStart)
             check(picked(grant) == [item] && !opens(item, grant, prepared: true) &&
                   opens(item, grant) && !opens(item, grant),

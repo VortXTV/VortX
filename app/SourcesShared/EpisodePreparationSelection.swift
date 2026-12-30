@@ -1450,21 +1450,25 @@ extension WatchedRelease {
             options: .regularExpression) != nil
     }
 
-    // Additional numbering is useful only on the mounted release. The exact
-    // filename must also be the actual URL leaf. Never relax the shared
-    // provider inventory parser or retain one of these unconfirmed spellings.
+    private static func bareFilename(_ name: String) -> Bool {
+        name.range(of: #"(?i)^s[0-9]{1,4}[ ._-]?ep?[0-9]{1,4}[ ._-]+(?:[0-9]{3,4}[pi]|4k)\b"#,
+                   options: .regularExpression) != nil
+    }
+
     // A season pack can omit the series name on every member. Only a live
     // reply for the same edition with two literal, numbered files may do so.
     private func bareMember(_ row: CoreStream, at url: URL, title: String) -> Bool {
         guard let name = row.behaviorHints?.filename, name == url.lastPathComponent,
-              name.range(of: #"(?i)^s[0-9]{1,4}[ ._-]?ep?[0-9]{1,4}[ ._-]+(?:[0-9]{3,4}[pi]|4k)\b"#,
-                         options: .regularExpression) != nil,
+              Self.bareFilename(name),
               Self.onlyMemberSummary(row.description, filename: name),
               SourceTitleMatch.score(texts: [row.name], target: .init(title: title)) == nil
         else { return false }
         return exactEdition(row)
     }
 
+    // Additional numbering is useful only on the mounted release. The exact
+    // filename must also be the actual URL leaf. Never relax the shared
+    // provider inventory parser or retain one of these unconfirmed spellings.
     private func witnessedNumbering(_ row: CoreStream, url: URL, watching current: CoreStream,
                                      season: Int, episode: Int, title: String) -> Bool {
         guard let name = row.behaviorHints?.filename, name == url.lastPathComponent,
@@ -1923,6 +1927,7 @@ extension WatchedRelease {
             return admitsWatchedMember(row, url: url, base: base, watching: current,
                                        season: season, episode: episode, title: title)
         }
+        if let name = Self.memberLeaf(row), Self.bareFilename(name) { return false }
         return admitsPrepared(row, url: url, base: base)
     }
 }
