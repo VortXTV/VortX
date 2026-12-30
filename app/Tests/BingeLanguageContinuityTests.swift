@@ -51,7 +51,25 @@ import Foundation
         precondition(inventory.evaluate(owner: "untagged", languages: [""], desired: "en", now: 102) == .accepted)
         precondition(inventory.evaluate(owner: "unlabelled", languages: ["und"], desired: "en", now: 103, requireKnownMatch: true) == .waiting)
         precondition(!inventory.permitsCommit(owner: "unlabelled"))
-        precondition(inventory.evaluate(owner: "unlabelled", languages: ["eng"], desired: "en", now: 104, requireKnownMatch: true) == .accepted)
+        precondition(inventory.evaluate(owner: "unlabelled", languages: ["eng"], desired: "en", now: 104,
+                                        requireKnownMatch: true, selectedLanguage: "eng") == .accepted)
+        // A valid track list is not confirmation of the playing track. A delayed/no-op
+        // engine switch must never admit the wrong dub or dispatch the same request twice.
+        precondition(inventory.evaluate(owner: "dual", languages: ["spa", "eng"], desired: "en", now: 104,
+                                        requireKnownMatch: true, selectedLanguage: "spa") == .waiting)
+        precondition(!inventory.permitsCommit(owner: "dual"))
+        precondition(inventory.requestSelection(owner: "dual", id: 7))
+        precondition(!inventory.requestSelection(owner: "dual", id: 7))
+        precondition(inventory.evaluate(owner: "dual", languages: ["spa", "eng"], desired: "en", now: 104.1,
+                                        requireKnownMatch: true, selectedLanguage: "eng") == .accepted)
+        precondition(inventory.permitsCommit(owner: "dual"))
+        precondition(inventory.evaluate(owner: "no-op", languages: ["spa", "eng"], desired: "en", now: 104,
+                                        requireKnownMatch: true, selectedLanguage: "spa") == .waiting)
+        precondition(!inventory.requestSelection(owner: "dual", id: 7))
+        precondition(inventory.requestSelection(owner: "no-op", id: 7))
+        precondition(inventory.evaluate(owner: "no-op", languages: ["spa", "eng"], desired: "en", now: 107,
+                                        requireKnownMatch: true, selectedLanguage: "spa") == .unavailable)
+        precondition(!inventory.permitsCommit(owner: "no-op"))
         precondition(inventory.evaluate(owner: "wrong", languages: ["fra"], desired: "en", now: 105, requireKnownMatch: true) == .mismatch)
         precondition(inventory.evaluate(owner: "missing", languages: ["fra", "und"], desired: "en", now: 106, requireKnownMatch: true) == .waiting)
         precondition(inventory.evaluate(owner: "missing", languages: ["und"], desired: "en", now: 109, requireKnownMatch: true) == .unavailable)

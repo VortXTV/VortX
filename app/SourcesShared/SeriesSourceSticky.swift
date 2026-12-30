@@ -393,24 +393,32 @@ struct BingeAudioInventoryAdmission<Owner: Equatable> {
     private(set) var owner: Owner?
     private var startedAt: TimeInterval = 0
     private var decision: Decision = .waiting
+    private var requestedID: Int?
+
+    mutating func requestSelection(owner: Owner, id: Int) -> Bool {
+        guard owner == self.owner, decision == .waiting, requestedID != id else { return false }
+        requestedID = id
+        return true
+    }
 
     mutating func evaluate(owner: Owner, languages: [String], desired: String, now: TimeInterval,
-                           requireKnownMatch: Bool = false) -> Decision {
+                           requireKnownMatch: Bool = false, selectedLanguage: String? = nil) -> Decision {
         if self.owner != owner {
             self.owner = owner
             startedAt = now
+            requestedID = nil
         }
-        // A provisional row without an audio label cannot be confirmed by an
-        // equally unlabelled track. Allow the player time to publish its tags.
-        let pending = requireKnownMatch && !BingeAudioContinuityPolicy.inventoryLacksDesired(languages, desired: desired)
-            && !languages.compactMap(BingeAudioContinuityPolicy.canonical).contains(where: {
-                $0 == BingeAudioContinuityPolicy.canonical(desired)
-            })
-        if languages.isEmpty || pending {
+        // For a provisional file, a language in the inventory or a dispatched
+        // selection command is insufficient. Wait for the decoder to select it.
+        let wanted = BingeAudioContinuityPolicy.canonical(desired)
+        if BingeAudioContinuityPolicy.inventoryLacksDesired(languages, desired: desired) {
+            decision = .mismatch
+        } else if languages.isEmpty || (requireKnownMatch && (wanted == nil ||
+            BingeAudioContinuityPolicy.canonical(selectedLanguage) != wanted ||
+            !languages.contains { BingeAudioContinuityPolicy.canonical($0) == wanted })) {
             decision = now - startedAt >= Self.observationGraceSeconds ? .unavailable : .waiting
         } else {
-            decision = BingeAudioContinuityPolicy.inventoryLacksDesired(languages, desired: desired)
-                ? .mismatch : .accepted
+            decision = .accepted
         }
         return decision
     }

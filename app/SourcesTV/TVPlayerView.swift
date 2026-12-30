@@ -570,9 +570,16 @@ struct TVPlayerView: View {
         } ?? false
         let decision = incomingAudioInventory.evaluate(
             owner: loadToken, languages: admission.waitingForMix ? [] : tracks.map(\.lang), desired: desired,
-            now: ProcessInfo.processInfo.systemUptime, requireKnownMatch: needsConfirmation
+            now: ProcessInfo.processInfo.systemUptime, requireKnownMatch: needsConfirmation,
+            selectedLanguage: admission.id == nil ? tracks.first(where: \.selected)?.lang : nil
         )
         if decision == .waiting {
+            if needsConfirmation, let id = admission.id,
+               incomingAudioInventory.requestSelection(owner: loadToken, id: id) {
+                coordinator.player?.setAudioTrack(id)
+                guard coordinator.player?.activeLoadToken == loadToken,
+                      !incomingAudioInventory.permitsCommit(owner: loadToken) else { return false }
+            }
             if incomingAudioInventoryWaitTask == nil {
                 DiagnosticsLog.log("binge", "audio inventory pending; holding exact episode admission")
                 incomingAudioInventoryWaitTask = Task { @MainActor in
