@@ -3439,6 +3439,9 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       endHold();
       resetZoom();
       titleSkips?.dispose();
+      // The scene editor clears mounted previews on teardown. Hand the
+      // verified local sheet back before that final invalidation.
+      frames?.dispose();
       scenes?.dispose();
       replay?.dispose();
       together?.dispose();
@@ -3459,7 +3462,6 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       offSettings();
       offReceiver();
       receiver.dispose();
-      frames?.dispose();
       frameSave?.dispose();
       stopOffline?.();
       renderer.dispose();

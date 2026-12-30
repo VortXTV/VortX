@@ -587,6 +587,7 @@ test("a re-opened file reuses only its verified sheet, without drifting or fetch
   first.frames.dispose();
   assert.ok(first.bitmap.closed, "release decoded pixels between plays");
   const second = fixture({ duration: 22.499, row: { ...media, url: media.url.replace("secret", "rotated") } });
+  second.video.seeking = true;
   second.frames.show(3);
   await until(() => !second.canvas.hidden);
   assert.deepEqual(second.calls, []);
@@ -599,6 +600,21 @@ test("a re-opened file reuses only its verified sheet, without drifting or fetch
     assert.equal(third.calls.length, 1, "compare with the server sheet, not the previous mount");
     assert.equal(third.canvas.hidden, true);
   } finally { third.frames.dispose(); }
+});
+
+test("a new hover during a seek waits for settlement only when it needs a network read", async () => {
+  const f = fixture({ captureLocal: false });
+  try {
+    f.video.seeking = true;
+    f.frames.show(14);
+    await tick();
+    assert.deepEqual(f.calls, []);
+    f.video.seeking = false;
+    f.video.dispatchEvent(new Event("seeked"));
+    await until(() => !f.canvas.hidden);
+    assert.equal(f.calls.length, 2);
+    assert.equal(f.draws.at(-1)[1], 160);
+  } finally { f.frames.dispose(); }
 });
 
 test("same-tab local previews survive normal exit and natural end, without a new picture or timeline drift", () => {

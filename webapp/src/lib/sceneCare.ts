@@ -86,6 +86,7 @@ type Controls = {
 export function mountSceneCare(video: HTMLVideoElement, menu: HTMLElement, identity: SceneIdentity, controls: Controls) {
   const mask = maskCaptions(video);
   let plan: ScenePlan | undefined, duration = 0;
+  let hadRanges = false;
   let entered: SceneRange | undefined, seeking = false;
   let disposed = false, retired = false;
   const message = document.createElement("div");
@@ -120,7 +121,11 @@ export function mountSceneCare(video: HTMLVideoElement, menu: HTMLElement, ident
     captions: true, current: local,
     now: () => video.seeking ? undefined : Math.floor(video.currentTime * 1000),
     changed(next, ms) {
-      controls.changed?.();
+      // A duration correction reloads the editor even on a file with no
+      // personal ranges. Leave the original sheet's duration check in charge
+      // there. Edits, lost authority and either set of ranges still erase it.
+      if (!ms || ms === duration || hadRanges || next.ranges.length) controls.changed?.();
+      hadRanges = next.ranges.length > 0;
       const same = ms && ms === duration && next.enabled && entered && next.ranges.find(row =>
         row.kind === entered?.kind && row.startMs === entered.startMs && row.endMs === entered.endMs);
       if (same) entered = same;

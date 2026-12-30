@@ -227,7 +227,8 @@ export function scrubFrames(video: HTMLVideoElement, frame: HTMLCanvasElement, s
         reopen = false;
         hosted = hostedFrames(source.preview, duration, current,
           () => { if (active !== undefined && timer === undefined) paint(active); },
-          () => { if (showingHosted) conceal(); }, () => active, (start, end) => allow(start, end, true), key, () => video.duration, attempted);
+          () => { if (showingHosted) conceal(); }, () => active, (start, end) => allow(start, end, true), key, () => video.duration,
+          attempted || video.seeking);
         attempted ||= !!hosted;
       } catch { hosted?.dispose(); }
     });
@@ -241,7 +242,7 @@ export function scrubFrames(video: HTMLVideoElement, frame: HTMLCanvasElement, s
       originalDuration ??= video.duration;
       if (source.preview && allow(time, time + 0.001, true)) {
         try {
-          if (!video.seeking && (!attempted || reopen)) request(time);
+          if (!attempted || reopen) request(time);
           const tile = hosted?.tile(time);
           if (tile) {
             if (showingHosted?.x === tile.x && showingHosted.y === tile.y) return;
@@ -291,11 +292,13 @@ export function scrubFrames(video: HTMLVideoElement, frame: HTMLCanvasElement, s
     if (timer === undefined) paint(time);
   }
   const reset = ["emptied", "loadstart", "error", "enterpictureinpicture"];
+  const settled = () => { if (active !== undefined && timer === undefined) paint(active); };
   video.addEventListener("ended", finish);
   video.addEventListener("durationchange", changeDuration);
   window.addEventListener?.("vortx:addons-changed", clear);
   for (const event of reset) video.addEventListener(event, clear);
   video.addEventListener("seeking", hide);
+  video.addEventListener("seeked", settled);
   video.addEventListener("timeupdate", capture);
   const output = pictureOutput(video, clear);
   document.addEventListener("visibilitychange", clear);
@@ -308,6 +311,7 @@ export function scrubFrames(video: HTMLVideoElement, frame: HTMLCanvasElement, s
     window.removeEventListener?.("vortx:addons-changed", clear);
     for (const event of reset) video.removeEventListener(event, clear);
     video.removeEventListener("seeking", hide);
+    video.removeEventListener("seeked", settled);
     video.removeEventListener("timeupdate", capture);
     output.dispose();
     document.removeEventListener("visibilitychange", clear);
