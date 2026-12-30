@@ -471,6 +471,7 @@ struct SubtitleEarTool: Hashable, Sendable {
     private(set) var heardAtMs: Int64?
     private(set) var seenAtMs: Int64?
     private(set) var marksMs: [Int64] = []
+    private var firstPressUptimeMs: Int64?
     private(set) var focusedAnswer: Answer = .sound
 
     init(form: Form, paused: Bool = false) {
@@ -509,30 +510,33 @@ struct SubtitleEarTool: Hashable, Sendable {
     /// Both marks made on a remote: the bar asks which came first.
     var awaitsAnswer: Bool { form == .remote && marksMs.count == 2 }
 
-    /// A press at `atMs` (any steady clock). A keyboard "Mark" on the touch bar before any press switches to
-    /// the remote form, as on the web and the Mac.
-    mutating func press(_ control: Control, atMs: Int64, currentHandSeconds: Double) -> SubtitleToolOutcome? {
-        guard !isPaused else { return nil }
+    /// Measure the shift on the video timeline. Uptime only bounds how long the same line can be pending.
+    mutating func press(_ control: Control, atMs: Int64, currentHandSeconds: Double,
+                        uptimeMs: Int64? = nil) -> SubtitleToolOutcome? {
+        guard !isPaused, !awaitsAnswer else { return nil }
         switch (form, control) {
         case (.touch, .mark):
-            guard heardAtMs == nil, seenAtMs == nil else { return nil }
+            guard !isHalfway else { return nil }
             form = .remote
-            marksMs = [atMs]
-            return nil
-        case (.touch, .hear):
-            guard heardAtMs == nil else { return nil }
-            heardAtMs = atMs
-        case (.touch, .see):
-            guard seenAtMs == nil else { return nil }
-            seenAtMs = atMs
-        case (.remote, .mark):
-            guard marksMs.count < 2 else { return nil }
-            if let first = marksMs.first, SubtitleTimingMath.earTapsTooFarApart(heardAtMs: atMs, seenAtMs: first) {
-                return finish(.refused(.tapsApart))
-            }
+        case (.touch, .hear): guard heardAtMs == nil else { return nil }
+        case (.touch, .see): guard seenAtMs == nil else { return nil }
+        case (.remote, .mark): break
+        case (.remote, .hear), (.remote, .see): return nil
+        }
+        let now = uptimeMs ?? atMs
+        if let first = firstPressUptimeMs, let previous = marksMs.first ?? seenAtMs ?? heardAtMs {
+            guard atMs > previous, now >= first,
+                  !SubtitleTimingMath.earTapsTooFarApart(heardAtMs: now, seenAtMs: first),
+                  !SubtitleTimingMath.earTapsTooFarApart(heardAtMs: atMs, seenAtMs: previous)
+            else { return finish(.refused(.tapsApart)) }
+        } else {
+            firstPressUptimeMs = now
+        }
+        switch control {
+        case .hear: heardAtMs = atMs
+        case .see: seenAtMs = atMs
+        case .mark:
             marksMs.append(atMs)
-            return nil
-        case (.remote, .hear), (.remote, .see):
             return nil
         }
         guard let heard = heardAtMs, let seen = seenAtMs else { return nil }
@@ -560,11 +564,10 @@ struct SubtitleEarTool: Hashable, Sendable {
 
     mutating func playbackResumed() { isPaused = false }
 
-    /// The question also belongs to the old scene. Discard both marks before accepting another answer.
-    mutating func seeked() -> SubtitleToolOutcome? {
-        let halfway = isHalfway
-        self = SubtitleEarTool(form: form, paused: isPaused)
-        return halfway ? .refused(.tapsApart) : nil
+    /// A seek or a replacement timing invalidates the question as well as a single mark.
+    mutating func interrupted() -> SubtitleToolOutcome? {
+        guard isHalfway || awaitsAnswer else { return nil }
+        return finish(.refused(.tapsApart))
     }
 
     private mutating func finish(_ outcome: SubtitleToolOutcome) -> SubtitleToolOutcome {
