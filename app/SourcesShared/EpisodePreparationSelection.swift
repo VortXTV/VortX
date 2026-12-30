@@ -193,6 +193,32 @@ struct WatchedRelease: Sendable {
                 && pick.fileEvidence?.declaredAudioLanguage == AudioLanguagePolicy.canonical(language))
     }
 
+    // A playable label is not proof of the episode. Inspect split and abbreviated
+    // coordinates in all visible fields before treating any delivery key as neutral.
+    private static let extraCoordinates = try? NSRegularExpression(
+        pattern: #"(?i)(?<![a-z0-9])(?:s(?:eason)?[ ._-]*([0-9]{1,4})[ ./_\-]*)?e(?:p(?:isode)?)?[ ./_\-]*([0-9]{1,4})(?![a-z0-9])"#)
+
+    private static func permitsCoordinates(_ row: CoreStream, season: Int, episode: Int) -> Bool {
+        guard let pattern = extraCoordinates else { return false }
+        let fields = [row.name, row.description, row.behaviorHints?.filename, row.url.flatMap { URL(string: $0)?.path }]
+        for case let text? in fields {
+            guard text.utf8.count <= 4096 else { return false }
+            for match in pattern.matches(in: text, range: NSRange(text.startIndex..., in: text)) {
+                if let s = Range(match.range(at: 1), in: text), Int(text[s]) != season { return false }
+                if let e = Range(match.range(at: 2), in: text), Int(text[e]) != episode { return false }
+            }
+        }
+        return true
+    }
+
+    fileprivate static func confirmsEpisode(_ row: CoreStream, season: Int, episode: Int) -> Bool {
+        guard let name = memberLeaf(row), permitsCoordinates(row, season: season, episode: episode),
+              matchesEpisode(row, season: season, episode: episode) else { return false }
+        let member = DebridFile(id: 0, name: name, shortName: "", size: 0, mimetype: nil)
+        return member.isVideo && !member.isSample &&
+            DebridResolve.episodeMatches(member, episode: .init(season: season, episode: episode))
+    }
+
     static func matchesEpisode(_ stream: CoreStream, season: Int?, episode: Int?) -> Bool {
         guard let numbers = EpisodePlaybackIdentity.provenEpisodeNumbers(season: season, episode: episode) else { return false }
         func matches(_ name: String, corroboratedBy filename: String?, requireMember: Bool = false) -> Bool {
@@ -401,7 +427,8 @@ struct WatchedRelease: Sendable {
         let sameRelease = row.behaviorHints?.bingeGroup == release
         let label = StreamRanking.knownResolution(StreamRanking.signature(row)) ?? StreamRanking.knownResolution(member)
         guard label != nil || sameRelease, (label == 4000 ? 2160 : label ?? floor) >= floor, let pattern = Self.dimensions,
-              (StreamRanking.minimumEpisodeHeight(StreamRanking.perFileTags(row)) ?? floor) >= floor,
+              (StreamRanking.watchedPictureHeight(StreamRanking.perFileTags(row)) ?? floor) >= floor,
+              (StreamRanking.watchedPictureHeight(member) ?? floor) >= floor,
               sameRelease || !StreamRanking.implausibleForResolution(StreamRanking.signature(row)) else { return false }
         if !sameRelease, let bytes = row.behaviorHints?.videoSize,
            StreamRanking.implausibleForResolution(height: label ?? floor, megabytes: Double(bytes) / 1_048_576, isEpisode: true) {
@@ -901,17 +928,14 @@ extension WatchedRelease {
               !StreamRanking.deniesInstant(row, StreamRanking.signature(row)),
               Self.permitsDirectMember(row, url: url, tags: StreamRanking.perFileTags(row), exact: exactEdition(row)),
               StreamRanking.witnessedSeries(row, watching: current, title: title),
-              Self.matchesEpisode(row, season: target.season, episode: target.episode),
+              Self.confirmsEpisode(row, season: target.season, episode: target.episode),
               !Self.matchesEpisode(current, season: target.season, episode: target.episode),
               meetsPictureFloor(row, member: name, displayed: floor), permitsAudio(row, confirmingSelection: true)
         else { return nil }
         if let hash = current.behaviorHints?.videoHash?.lowercased(), !hash.isEmpty,
            hash == row.behaviorHints?.videoHash?.lowercased() { return nil }
-        let member = DebridFile(id: 0, name: name, shortName: "", size: 0, mimetype: nil)
         let web = grade == .webDL && StreamRanking.episodeFile(current).grade == .webDL
-        guard member.isVideo, !member.isSample,
-              DebridResolve.episodeMatches(member, episode: .init(season: target.season, episode: target.episode)),
-              admits(file: StreamRanking.episodeFile(row), allowWebRip: web),
+        guard admits(file: StreamRanking.episodeFile(row), allowWebRip: web),
               admits(file: StreamRanking.episodeFile(row, basename: url.lastPathComponent.lowercased()), allowWebRip: web),
               let host = url.host, EpisodePlaybackIdentity.DeliveryQuery.permitsPlaybackURL(url, now: Date()) else { return nil }
         let publicHost = SourceIndexContract.isPublicPooledHost(host)
@@ -1029,7 +1053,6 @@ extension WatchedRelease {
             return nil
         }
         let blocked = Set(target.excluded.map(Self.mediaPath))
-        let episode = DebridEpisode(season: target.season, episode: target.episode)
         let title = SourceTitleMatch.Target(title: target.title, season: target.season, episode: target.episode)
         let pin = SourcePinStore.shared.effectivePin(.init(metaId: target.seriesID, isSeries: true))
         // A rejected member is still evidence that the chosen release exists.
@@ -1061,9 +1084,7 @@ extension WatchedRelease {
             guard meetsPictureFloor(row, member: name, displayed: displayed) else { return .height }
             guard StreamRanking.perFileSeries(row, title: target.title, required: true),
                   SourceTitleMatch.score(texts: [name], target: title) == 100 else { return .title }
-            let file = DebridFile(id: 0, name: name, shortName: "", size: 0, mimetype: nil)
-            guard file.isVideo, !file.isSample, DebridResolve.episodeMatches(file, episode: episode),
-                  Self.matchesEpisode(row, season: episode.season, episode: episode.episode) else { return .episode }
+            guard Self.confirmsEpisode(row, season: target.season, episode: target.episode) else { return .episode }
             guard permitsAudio(row, confirmingSelection: true) else { return .foreign }
             let advertised = confirmedLanguage.map {
                 StreamRanking.advertisesAudio(row, language: $0) || StreamRanking.declaredEpisodeAudio(row, language: $0) != nil
@@ -1120,9 +1141,10 @@ extension EpisodeSourceReceipt.DirectNext {
     // URL signatures can rotate between attempts. A second delivery address can
     // also describe exactly the file whose decoded audio was already refused.
     func permitsRetry(_ row: CoreStream) -> Bool {
+        if let url = EpisodePreparationSelection(row)?.url {
+            guard !excluded.contains(where: { WatchedRelease.mediaPath($0) == WatchedRelease.mediaPath(url) }) else { return false }
+        } else if !rejected.isEmpty { return false }
         guard !rejected.isEmpty else { return true }
-        guard let url = EpisodePreparationSelection(row)?.url,
-              !excluded.contains(where: { WatchedRelease.mediaPath($0) == WatchedRelease.mediaPath(url) }) else { return false }
         let name = WatchedRelease.memberLeaf(row)
         let hash = row.behaviorHints?.videoHash?.lowercased()
         return !rejected.contains { previous in
@@ -1394,9 +1416,16 @@ extension EpisodeSourceOwner {
             // Keep the complete input for duplicate and competing-identity checks.
             guard allowing(row), cold?.directNext?.permitsRetry(row) != false else { return false }
             if row.url != nil, row.infoHash == nil, consistent?(row) == false { return false }
-            if !proof.usesPerFileGroups, let url = EpisodePreparationSelection(row)?.url {
-                guard let host = url.host, SourceIndexContract.isPublicPooledHost(host),
-                      url.scheme?.lowercased() == "https", url.port == nil || url.port == 443 else { return false }
+            if !proof.usesPerFileGroups, let target {
+                guard !StreamRanking.deniesInstant(row, StreamRanking.signature(row)),
+                      StreamRanking.junkClass(StreamRanking.perFileTags(row)) == nil,
+                      StreamRanking.perFileSeries(row, title: target.title, required: true),
+                      WatchedRelease.confirmsEpisode(row, season: numbers.season, episode: numbers.episode)
+                else { return false }
+                if let url = EpisodePreparationSelection(row)?.url {
+                    guard let host = url.host, SourceIndexContract.isPublicPooledHost(host),
+                          url.scheme?.lowercased() == "https", url.port == nil || url.port == 443 else { return false }
+                }
             }
             if !proof.usesPerFileGroups, let current {
                 guard proof.compatibleService(row, watching: current) else { return false }
