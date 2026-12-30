@@ -4778,7 +4778,8 @@ struct PlayerScreen: View {
                 // offers simply plays, and what is heard and seen becomes the record for the episode after it.
                 let proven = EpisodeSourceOwner(core: core, account: account).watchedRelease(initialPreparedChoice) != nil
                 currentEpisodeIsInPlayerAdvance = proven
-                incomingEpisodeChoice = proven || initialPreparedChoice?.audioLanguage != nil ? initialPreparedChoice : nil
+                incomingEpisodeChoice = initialPreparedChoice
+                if !proven, initialPreparedChoice?.audioLanguage == nil { incomingEpisodeChoice = nil }
             }
             currentPlaybackIsResume = startedFromResume        // a resume plays exact first but hops on a HARD failure
             #if os(iOS) || os(macOS)

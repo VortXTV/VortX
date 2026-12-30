@@ -59,7 +59,7 @@ for player in ["app/SourcesTV/TVPlayerView.swift", "app/Sources/PlayerScreen.swi
     # Up Next from Home is judged by the last episode only when its record is complete. Otherwise it plays.
     mounted = whole.split("if startedPreparedUpNext {", 1)[1].split("currentPlaybackIsResume = startedFromResume", 1)[0]
     assert ".watchedRelease(initialPreparedChoice) != nil" in mounted and "currentEpisodeIsInPlayerAdvance = proven" in mounted
-    assert "initialPreparedChoice?.audioLanguage != nil ? initialPreparedChoice : nil" in mounted
+    assert "if !proven, initialPreparedChoice?.audioLanguage == nil { incomingEpisodeChoice = nil }" in mounted
     admission = whole.split("private func admitIncomingEpisodeAudio(", 1)[1]
     assert admission.index("!decodedQualityGateApplies {") < admission.index("return true") < admission.index("presentTerminalLoadFailure()")
     assert "fresh == nil, !Task.isCancelled { directSourceRefresh.missed(load) }" in whole
