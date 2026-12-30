@@ -197,6 +197,8 @@ export interface PlayOptions {
     requireMainEnglish?: boolean;
     audioChanged: () => void;
     current: () => boolean;
+    /** The viewer requested another episode while this mount was still current. */
+    changingEpisode?: () => boolean;
     automatic: () => boolean;
     measured: (width: number, height: number) => void;
     choose: (reason?: "stall") => void;
@@ -1315,15 +1317,17 @@ async function mountAndLoad(
     try {
       const engine = hls, attached = vid.src;
       let retired = false;
-      const matches = () => isCurrentSource() && sessionProgressAdmission() && !withdrawn &&
+      const ownsEpisode = (explicit: boolean) => guard?.current() === true ||
+        (explicit && episodeAdvance === "requested" && guard?.changingEpisode?.() === true);
+      const matches = (explicit: boolean) => isCurrentSource() && sessionProgressAdmission() && !withdrawn &&
         !vid.srcObject && !vid.mediaKeys && !!attached && vid.currentSrc === attached && vid.src === attached &&
-        (!playlist || (episode && guard?.current() === true && Number.isFinite(vid.duration) && vid.duration > 0)) &&
+        (!playlist || (episode && ownsEpisode(explicit) && Number.isFinite(vid.duration) && vid.duration > 0)) &&
         (engine ? engine === hls && engine === episodeManifest && engine.media === vid &&
           engine.url === url && engine.latestLevelDetails?.live === false : attached === new URL(url).href);
       const current = (explicit = false) => {
         // A viewer can leave a broken file using the picture already witnessed
         // on this exact mount. A failure is never an automatic episode end.
-        if (!retired && matches()) return !vid.error || (explicit === true && episode && guard?.current() === true);
+        if (!retired && matches(explicit)) return !vid.error || (explicit === true && episode && ownsEpisode(true));
         if (playlist) retired = true;
         return false;
       };

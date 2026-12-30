@@ -3624,6 +3624,7 @@ for (const mode of ["EOF","manual","checked path","unlabelled","direct"]) {
   });
 }
 for (const mode of ["FA labelled", "FB no language", "My audio", "manual Next", "drawer jump", "same pack",
+  "rotating hash", "rotating hash wrong team", "rotating hash wrong grade", "rotating hash wrong id",
   "FC cache", "FD direct", "FE direct unlabelled", "direct drawer", "direct My audio", "direct preferred",
   "direct unavailable", "direct wrong episode", "direct foreign", "direct lower", "direct private", "direct other group",
   "checked then direct", "checked then direct My audio", "checked then lower",
@@ -3644,6 +3645,12 @@ for (const mode of ["FA labelled", "FB no language", "My audio", "manual Next", 
     if (mode === "server AV1") f.episodeSettings = { hideAV1:true };
     if (mode === "server French My audio") next.name += " English";
     if (mode === "same pack") { next.infoHash = first.infoHash; next.fileIdx = 1; }
+    if (mode.startsWith("rotating hash")) {
+      for (const item of [first,next]) item.behaviorHints.bingeGroup = "torrentio|" + item.infoHash;
+      if (mode.endsWith("id")) next.behaviorHints.bingeGroup = "torrentio|" + "e".repeat(40);
+      if (mode.endsWith("team")) next.behaviorHints.filename = fileName(target).replace("Crew","Other");
+      if (mode.endsWith("grade")) next.behaviorHints.filename = fileName(target).replace("WEB-DL","BD.Remux");
+    }
     if (mode === "earlier exact file") next.infoHash = first.infoHash;
     if (mode === "other group") next.behaviorHints.bingeGroup = "unrelated";
     if (mode === "new trackers") next.sources = ["tracker:https://new.invalid/announce"];
@@ -3721,7 +3728,7 @@ for (const mode of ["FA labelled", "FB no language", "My audio", "manual Next", 
       await pollStatus();
     }
     await flush(); await flush();
-    const allowed = ["FA labelled","FB no language","My audio","manual Next","drawer jump","same pack","foreign",
+    const allowed = ["FA labelled","FB no language","My audio","manual Next","drawer jump","same pack","rotating hash","foreign",
       "server language","checked then lower"].includes(mode);
     const checked = allowed || mode.startsWith("server ") || mode.startsWith("checked then") ||
       ["ambiguous file", "lost viewer", "retired session"].includes(mode);

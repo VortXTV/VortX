@@ -62,6 +62,136 @@ function recheck(first, rows, { previous = [first], from = chapter(1), next = ch
 }
 
 const packHash = "b".repeat(40);
+for (const decoration of ["Server - 2","Runtime - 58 min","Audio - 6 ch","Grabs - 120","Age - 12 days",
+  "Season - 1 Episode - #","Added 2026-12-30","alt.binaries.teevee - 2026-12-30","S01E0# • 1080p",
+  "S01E0# • WEB-DL • 7.1 GB","S01E0# • Verlorene Seelen"]) {
+  test("choice review keeps the verified filename beside " + decoration, () => {
+    const file = n => ({ ...chapterFile(n), description:decoration.replace("#",n) });
+    const right = file(2);
+    assert.deepEqual(recheck(file(1),[file(3),right]),[right]);
+  });
+}
+for (const style of ["📄 ","📁 ","📡 Nyaa • ","📦 "]) {
+  test("choice review recognises the exact file after " + style, () => {
+    const file = n => {
+      const name = "[SubsPlease] Harbour - 0" + n + " (1080p) [ABCD123" + n + "].mkv";
+      return { ...chapterFile(n,name),description:style + name };
+    };
+    const right = file(2);
+    assert.deepEqual(recheck(file(1),[file(3),{...right,title:"[Other] Another.Show - 02 (1080p).mkv"},right]),[right]);
+  });
+}
+for (const heading of ["Harbour S01E01~E10","Harbour S01E01 to E10","Harbour 1x01-1x10","Harbour Season 1 Episode 1-10",
+  "[Crew] Harbour - 01-12 [1080p]","[Crew] Harbour - 01 ~ 12","Harbour S01+S02","Harbour S01-S03"]) {
+  test("choice review splits a season heading from the single file (" + heading + ")", () => {
+    const file = n => ({...chapterFile(n),description:heading + "\n" + chapterName(n)});
+    const right = file(2), extra = {...right,description:heading + "\n" + chapterName(3)};
+    assert.deepEqual(recheck(file(1),[file(3),extra,right]),[right]);
+  });
+}
+for (const pattern of ["[GROUP] Harbour - 0# (1080p) [ABCD1234].mkv","Harbour.S01E0#.1080p.WEB-DL-GROUP[rartv].mkv",
+  "Harbour.S01E0#.1080p.WEB-DL-GROUP[eztv.re].mkv","Harbour.S01E0#.1080p.WEB-DL-GROUP[TGx].mkv",
+  "Harbour S01E0# (1080p WEB-DL x265 GROUP).mkv","Harbour.S01E0#.1080p.WEB-DL.x265 GROUP.mkv",
+  "Harbour.S01E0#.1080p.WEB-DL-GROUP (1).mkv"]) {
+  test("choice review ranks the witnessed team before capping siblings (" + pattern + ")", () => {
+    const file = (n,team) => chapterFile(n,pattern.replace("#",n).replace("GROUP",team));
+    const right = file(2,"NTb"), others = Array.from({length:11},(_,i) => file(2,"Others" + i));
+    assert.equal(recheck(file(1,"NTb"),[...others,right])?.[0],right);
+  });
+}
+for (const pattern of ["cfg/playback/HASH/0/I/1/N/FILE","playback/realdebrid/HASH/1/N/FILE","realdebrid/HASH/1/FILE",
+  "HASH/12/1/FILE","play/realdebrid/KEY/HASH/1/N","a%2Fb/playback/kN/FILE","_token_a1b2c3N/proxy/stream/FILE",
+  "proxy/stream/FILE?d=https://dl.invalid/KEYN/FILE","api/v1/proxy/e.a2V5NQ==.ZGF0YQ==/FILE"]) {
+  test("choice review uses the actual service link only at play (" + pattern + ")", () => {
+    const file = n => chapterFile(n,chapterName(n),pattern.replaceAll("FILE",chapterName(n)).replace("HASH",packHash)
+      .replace("I",n-1).replace(/N(?=\/|$)/,n));
+    const right = file(2);
+    assert.equal(preloadEpisodeFile(right,[]),false);
+    assert.deepEqual(recheck(file(1),[file(3),right]),[right]);
+    if (pattern.startsWith("a%")) assert.deepEqual(recheck(file(1),[{...right,url:right.url.replace("a%2Fb","b%2Fa")}]),[]);
+  });
+}
+for (const style of ["User-Agent","Accept","empty headers","index"]) {
+  test("choice review retains benign file data only (" + style + ")", () => {
+    const file = n => {
+      const row = chapterFile(n);
+      if (style === "index") row.fileIdx = n-1;
+      else if (style === "empty headers") row.headers = {};
+      else row.behaviorHints.proxyHeaders = {request:{[style]:style === "Accept" ? "*/*" : "Mozilla/5.0"}};
+      return row;
+    };
+    const right = file(2);
+    assert.deepEqual(recheck(file(1),[file(3),right]),[right]);
+    assert.equal(preloadEpisodeFile(right,[]),false);
+    const forged = file(2);
+    forged.behaviorHints.proxyHeaders = {request:{"Accept":"*/*\r\nX-Other: forged"}};
+    assert.deepEqual(recheck(file(1),[forged]),[]);
+  });
+}
+for (const [firstValue,secondValue] of [[13,14],[1100,1101]]) {
+  test("choice review compares the running chapters of this same release (" + firstValue + ")", () => {
+    const make = n => chapterFile(n,"[Crew] Harbour - " + n + " (1080p).mkv");
+    const from = firstValue === 13 ? chapter(1,2) : chapter(9,21);
+    const next = chapter(from.episode+1,from.season);
+    noteEpisodeNumbers("tt7",[from,next],[from,next]);
+    const right = make(secondValue);
+    assert.deepEqual(recheck(make(firstValue),[make(firstValue),make(secondValue+1),make(next.episode),right],{from,next}),[right]);
+  });
+}
+for (const withUTC of [true,false]) {
+  test("choice review compares the air day of a daily show (UTC=" + withUTC + ")", () => {
+    const release = day => releaseFile("Night.Harbour","2026.03." + day + ".Guest");
+    const video = n => ({ ...chapter(n), released:withUTC ? "2026-03-" + (10+n) + "T03:35:00Z" : undefined });
+    const from = video(1), next = video(2);
+    noteEpisodeNumbers("tt7",[from,next],[from,next]);
+    const right = release(11);
+    assert.deepEqual(recheck(release(10),[release(9),release(10),right],{from,next}),[right]);
+    if (withUTC) assert.deepEqual(recheck(release(10),[release(12)],{from,next}),[]);
+  });
+}
+test("choice review keeps direct playback and a witnessed HLS rendition on the same release", () => {
+  const right = chapterFile(2,chapterName(2),"v/abc/master.m3u8");
+  const other = chapterFile(2,chapterName(2).replace("Crew","Other"),"v/abc/master.m3u8");
+  assert.deepEqual(recheck(chapterFile(1),[other,right]),[right]);
+  assert.deepEqual(recheck(chapterFile(1),[other]),[]);
+});
+test("choice review holds private, encoded and ambiguous provider actions until actual playback", () => {
+  for (const folder of ["eyJhIjoxfQ/files/v2","a%2Fb/files","resolve/realdebrid","nzb/play","v0/store/link",packHash + "/123"]) {
+    assert.equal(preloadEpisodeFile(chapterFile(2,chapterName(2),folder + "/" + chapterName(2)),[]),false,folder);
+  }
+});
+
+for (const own of ["api/v1/proxy/e.data.sign","api/v1/debrid/playback/cfg/-/data"]) {
+  for (const outside of ["resolve/realdebrid/cfg/" + packHash + "/null/0","cdn","v0/store/link/k","nzb/play/k"]) {
+    for (const reverse of [false,true]) test("choice review accepts a named passthrough member (" +
+        own + ", " + outside.slice(0,10) + ", reverse=" + reverse + ")", () => {
+      const file = (folder,n,name=chapterName(n)) => chapterFile(n,name,folder + "/" + name);
+      const a = reverse ? outside : own, b = reverse ? own : outside;
+      const first = file(a,1), right = file(b,2);
+      if (outside !== "cdn") assert.equal(preloadEpisodeFile(file(outside,2),[]),false);
+      const unsafe = [file(b,3),file(b,2,chapterName(2).replace("Crew","Other")),
+        file(b,2,chapterName(2).replace("WEB-DL","WEBRip")), { ...right,url:right.url+"?url=https://other.invalid" },
+        { ...right,url:right.url.replace("media.invalid","127.0.0.1") }];
+      assert.deepEqual(recheck(first,[...unsafe,right]),[right]);
+      assert.deepEqual(recheck(first,unsafe),[]);
+    });
+  }
+}
+for (const prefix of ["torrentio","comet|torbox"]) {
+  test("choice review keeps a language variant on a per-file release last (" + prefix + ")", () => {
+    const make = (n,language,team="Crew",grade="WEB-DL",height="1080p") => {
+      const file = "Harbour.S01E0" + n + "." + height + "." + grade + "." + (language ? language + "." : "") + "HEVC-" + team + ".mkv";
+      const row = chapterFile(n,file);
+      row.behaviorHints.bingeGroup = prefix + "|" + (n === 1 ? "a" : "b").repeat(40);
+      return row;
+    };
+    const first = make(1,"English"), french = make(2,"French"), unknown = make(2,""), right = make(2,"English");
+    const wrong = [make(3,"French"),make(2,"French","Other"),make(2,"French","Crew","Remux"),
+      make(2,"French","Crew","WEB-DL","720p"),{ ...french, name:"[AD+] 1080p" }];
+    assert.deepEqual(recheck(first,[...wrong,french,unknown,right]),[right,unknown,french]);
+    assert.deepEqual(recheck(first,wrong),[]);
+  });
+}
 const releaseFile = (name, coordinate, tag = "") => {
   const file = name + "." + coordinate + "." + tag + "1080p.WEB-DL.HEVC-Crew.mkv";
   return chapterFile(1,file);

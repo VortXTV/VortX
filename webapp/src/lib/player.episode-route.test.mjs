@@ -171,7 +171,26 @@ for (const action of ["EOF","Next","drawer"]) for (const mode of ["known","unlab
     assert.equal(video()?.src,third[1].url,"the fallback never changes the series language");
   });
 }
-for (const action of ["EOF", "Next", "drawer"]) for (const shape of ["anime","query id","file index","proxy","audio","pack"]) {
+for (const action of ["Next","drawer","wait"]) {
+  test("episode choice uses an accepted file after a decoder error only on request (" + action + ")", async t => {
+    route.quality = "";
+    const original = await start(t);
+    original.paused = true;
+    original.dispatchEvent(new FakeEvent("pause"));
+    original.error = {code:3};
+    original.dispatchEvent(new FakeEvent("error"));
+    original.dispatchEvent(new FakeEvent("pause"));
+    await flush();
+    assert.deepEqual(route.opens,[row(1,1).url]);
+    if (action === "drawer") drawer(2);
+    else if (action === "Next") await next();
+    else original.dispatchEvent(new FakeEvent("ended"));
+    await flush();
+    assert.equal(video()?.src,action === "wait" ? row(1,1).url : row(2,1).url);
+  });
+}
+for (const action of ["EOF", "Next", "drawer"]) for (const shape of ["anime","query id","file index","proxy","audio","pack",
+  "Comet","MediaFusion","StremThru","headings","switch"]) {
   test("episode recheck in real Detail and player skips a misleading first row (" + action + ", " + shape + ")", async t => {
     route.quality = "";
     const member = (episode, copy) => {
@@ -184,6 +203,11 @@ for (const action of ["EOF", "Next", "drawer"]) for (const shape of ["anime","qu
       if (shape === "query id") item.url = "https://cdn" + n + ".invalid/dl?id=k" + n + copy + "&sig=sign" + n;
       if (shape === "file index") item.url = "https://media.invalid/p/" + "a".repeat(40) + "/" + (n * 10 + copy);
       if (shape === "proxy") item.url = "https://worker.invalid/api/v1/proxy/e.signed.file" + n + copy + "/" + item.behaviorHints.filename;
+      if (shape === "Comet") item.url = "https://media.invalid/cfg/playback/" + "a".repeat(40) + "/0/" + copy + "/1/" + n + "/" + item.behaviorHints.filename;
+      if (shape === "MediaFusion") item.url = "https://media.invalid/play/realdebrid/KEY" + copy + "/" + "b".repeat(40) + "/1/" + n;
+      if (shape === "StremThru") item.url = "https://media.invalid/realdebrid/" + "a".repeat(40) + "/" + copy + "/" + item.behaviorHints.filename;
+      if (shape === "headings") item.description = "📄 " + item.behaviorHints.filename + "\nServer - 2\nRuntime - 58 min\nAdded 2026-12-30";
+      if (shape === "switch") item.url = "https://media.invalid/api/v1/" + (n === 1 ? "proxy/e.part.code" : "debrid/playback/cfg/-/link" + copy) + "/" + item.behaviorHints.filename;
       if (shape === "audio") item.description = "WEB-DL DDP5.1 2160p\nAudio: English, Italian";
       if (shape === "pack") item.title = "Harbour S01 - S05\n📄 " + item.behaviorHints.filename;
       return item;
