@@ -2653,13 +2653,14 @@ test("the cold match follows a scene release when the filename drops only an Eng
   } finally { closeDetail(); }
 });
 
-test("Easynews cold Next uses the observed main English track for a stable direct file", async t => {
+for (const named of [false, true]) test(`Easynews cold Next uses observed main English for a ${named ? "named" : "hash-backed"} file`, async t => {
   const easyNewsFile = (number, route, english) => {
-    const filename = `Harbour S01E0${number} 2160p WEB-DL x264-Crew.mp4`;
+    const filename = `Harbour S01E0${number} 2160p WEB-DL x264-Crew.${named ? "webm" : "mp4"}`;
     return {
-      url: `https://media.invalid/${route}`, name: "Easynews 2160p" + (english ? " English" : ""), description: "",
+      url: `https://media.invalid/${named ? encodeURIComponent(filename) : route}`, name: "Easynews 2160p" + (english ? " English" : ""), description: "",
       behaviorHints: {
-        filename, bingeGroup: "edition", videoHash: `abcdef012345678${number}`, videoSize: 4_000_000_000,
+        filename, bingeGroup: "edition", videoSize: 4_000_000_000,
+        ...(!named && { videoHash: `abcdef012345678${number}` }),
       },
     };
   };

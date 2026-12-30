@@ -15,7 +15,7 @@ registerHooks({ resolve(specifier, context, next) {
   return next(specifier, context);
 } });
 
-const { admittedGroups, bingePick, coldSource, reanchor, sourceAnchor } = await import("./bingePick.ts");
+const { admittedGroups, bingePick, coldPick, coldSource, reanchor, sourceAnchor } = await import("./bingePick.ts");
 const { pickPreferred, applyStreamFilters } = await import("./streamRanking.ts");
 const { EMPTY_RELEASES } = await import("./usenetReleaseMemory.ts");
 const timing = await import("./nextEpisodeTiming.ts");
@@ -158,6 +158,50 @@ test("an observed English track can admit a stable direct Usenet member without 
     { videoHash: "0000000000000000" }, { bingeGroup: "another-edition" },
     { filename: "Harbour.S01E03.2160p.WEB-DL.x264-Crew.mp4" }]) {
     assert.equal(cold.accepts({ ...candidate, behaviorHints: { ...candidate.behaviorHints, ...change } }), false);
+  }
+});
+
+const directNews = (episode, ext) => {
+  const filename = `Harbour.S01E0${episode}.2160p.WEB-DL.x264-Crew.${ext}`;
+  return row("Easynews 2160p", {
+    description: "",
+    url: `https://media.invalid/files/${filename}`,
+    behaviorHints: { filename, bingeGroup: "edition", videoSize: 4_000_000_000 },
+  });
+};
+
+test("a unique HTTPS Usenet file can use its exact episode filename without a video hash", () => {
+  const from = { id: "from", season: 1, episode: 1 }, next = { id: "next", season: 1, episode: 2 };
+  for (const ext of ["mp4", "webm"]) {
+    const current = directNews(1, ext), candidate = directNews(2, ext);
+    const publication = (...streams) => [{ transportUrl: "a", addonName: "Easynews", streams }];
+    const cold = (observed, ...extra) => coldSource(publication(current, ...extra), current, "en", from, next, null,
+      observed && { width: 3840, height: 2160 }, true, "Harbour");
+    const proof = cold(true);
+    assert.ok(proof?.accepts(candidate), ext);
+    assert.equal(cold(false), null);
+    const noTeam = JSON.parse(JSON.stringify(current).replaceAll(".x264-Crew.", "."));
+    assert.equal(coldSource(publication(noTeam), noTeam, "en", from, next, null,
+      { width: 3840, height: 2160 }, true, "Harbour"), null);
+    assert.equal(cold(true, { ...current, url: current.url + "?signature=2" }), null);
+    const pick = (...items) => coldPick(publication(...items), [group("a", candidate)], proof, 0, undefined, EMPTY_RELEASES, "");
+    assert.equal(pick(candidate), candidate);
+    assert.equal(pick(candidate, { ...candidate, url: candidate.url + "?file=other" }), undefined);
+    assert.equal(pick(candidate, { ...candidate, url: candidate.url.replace("/files/", "/mirror/") }), undefined);
+    for (const url of [
+      candidate.url.replace("media.invalid", "other.invalid"), candidate.url.replace("Crew", "Else"),
+      candidate.url.replace("/files/", "/proxy/"), candidate.url.replace("https:", "http:"),
+      candidate.url + "?file=other", candidate.url + "#segment", "https://media.invalid/stream",
+    ]) assert.equal(proof.accepts({ ...candidate, url }), false, url);
+    for (const hint of [{ videoSize: 0 }, { videoHash: "invalid" }, { bingeGroup: "different" }]) {
+      assert.equal(proof.accepts({ ...candidate, behaviorHints: { ...candidate.behaviorHints, ...hint } }), false);
+    }
+    assert.equal(proof.accepts(directNews(3, ext)), false);
+    assert.equal(proof.accepts(directNews(2, "mkv")), false);
+    const alternative = JSON.parse(JSON.stringify(candidate).replaceAll("S01E02.", "S01E02.Other."));
+    assert.equal(proof.accepts(alternative), true);
+    assert.equal(coldPick(publication(candidate, alternative), [group("a", candidate, alternative)], proof,
+      0, undefined, EMPTY_RELEASES, ""), undefined);
   }
 });
 

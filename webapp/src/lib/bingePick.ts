@@ -119,6 +119,8 @@ function physicalKeys(row: Stream): string[] {
   }
   const video = row.behaviorHints?.videoHash;
   if (typeof video === "string" && video) keys.push("video:" + video.toLowerCase());
+  const file = row.behaviorHints?.filename;
+  if (typeof file === "string" && file && isUsenetDirect(row)) keys.push("usenet-file:" + file.toLowerCase());
   const release = row.behaviorHints?.bingeGroup;
   if (release && fileGroup.test(release)) keys.push(release.toLowerCase());
   if (typeof row.infoHash === "string") keys.push("torrentio|" + row.infoHash.toLowerCase());
@@ -167,10 +169,17 @@ function directProvider(row: Stream, file: string) {
 
 export function stableUsenetMember(row: Stream): boolean {
   const hints = row.behaviorHints;
-  return isUsenetDirect(row) && row.url?.startsWith("https://") === true &&
-    typeof hints?.filename === "string" && /\.(?:mp4|m4v|webm)$/i.test(hints.filename) &&
-    typeof hints.videoHash === "string" && /^(?!0+$)[a-f0-9]{16}$/i.test(hints.videoHash) &&
-    typeof hints.videoSize === "number" && Number.isSafeInteger(hints.videoSize) && hints.videoSize > 0;
+  if (!isUsenetDirect(row) || !row.url?.startsWith("https://") || row.infoHash !== undefined || row.fileIdx !== undefined ||
+      typeof hints?.filename !== "string" || !/\.(?:mp4|m4v|webm)$/i.test(hints.filename) ||
+      typeof hints.videoSize !== "number" || !Number.isSafeInteger(hints.videoSize) || hints.videoSize <= 0) return false;
+  if (hints.videoHash !== undefined) {
+    return typeof hints.videoHash === "string" && /^(?!0+$)[a-f0-9]{16}$/i.test(hints.videoHash);
+  }
+  // Some direct listings give only a size and the complete file name. Never
+  // infer a file identity from an opaque route, query selector or mirror.
+  const path = directPath(row);
+  return !!path && !new URL(row.url).port && !/[?#]|%(?:25|2f|5c|23|3f)/i.test(row.url) &&
+    path.slice(path.lastIndexOf("/") + 1) === hints.filename;
 }
 
 // A different per-file tag cannot prove the release. Require the same series and
@@ -196,11 +205,13 @@ function directMember(row: Stream, episode: Video, use: "played" | "incoming", s
   const normalize = (title: string) => title.trim().toLowerCase().replace(/[ ._-]+/g, " ");
   const verifiedTitle = !!seriesTitle && normalize(member[1]) === normalize(seriesTitle);
   if (usenet && !verifiedTitle) return;
+  const named = usenet && hints.videoHash === undefined;
+  if (named && !/-(?!(?:dl|rip|ray|hdr|sdr|uhd|avc|hevc|av1|atmos|aac|h26[45]|x26[45])\.)[a-z0-9][a-z0-9_]{1,39}\.[a-z0-9]+$/i.test(suffix[0])) return;
   const audio = englishDirectEvidence(row, episode, path, verifiedTitle ? member[1] : undefined);
   if (!audio) return;
   const cut = suffix[0].slice(1).toLowerCase().replace(/[ ._](?:english|eng)(?=[ ._][a-z0-9]+[ ._-])/g, "");
   return { series: verifiedTitle ? normalize(member[1]) : member[1].toLowerCase(), verifiedTitle,
-    provider, cut, audio, grade: releaseClassScore(row) };
+    provider, cut, audio, named, origin: new URL(row.url).origin, grade: releaseClassScore(row) };
 }
 
 export interface ColdSource {
@@ -230,6 +241,7 @@ export function coldSource(groups: readonly StreamGroup[], stream: Stream, prefe
     const candidate = directMember(row, next, "incoming", seriesTitle);
     return !!candidate && candidate.provider === current.provider && candidate.series === current.series &&
       (current.provider !== "usenet" || row.behaviorHints?.bingeGroup === minimum.release) &&
+      (!(current.named || candidate.named) || (!!observed && candidate.origin === current.origin)) &&
       candidate.cut === current.cut && candidate.grade >= current.grade &&
       (candidate.audio === "declared" || !!observed);
   } };
@@ -242,6 +254,7 @@ export function coldPick(raw: readonly StreamGroup[], filtered: readonly RankedG
   const unique = uniqueFiles(raw);
   const group = installed[0];
   const streams = group.streams.filter(row => unique(row) && releases.verdict(row) !== "dead" && cold.accepts(row));
+  if (streams.length > 1 && streams.some(row => isUsenetDirect(row) && row.behaviorHints?.videoHash === undefined)) return;
   const cap = maxRes > 0 ? Math.max(lines(maxRes), cold.minimum.floor) : 0;
   return pickPreferred([{ ...group, streams }], cap, sourceOrder, releases, preferKeywords);
 }
