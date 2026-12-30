@@ -1137,10 +1137,11 @@ private struct HomeHeroTrailerLayer: View {
 
     func updateFocus(_ next: TrailerFocus.Seat) {
         guard seat != next else { return }
-        if case .poster(let title) = seat, next == .resting, presenter?.request != nil {
-            playedPoster = title
-        } else {
+        // A poster in a row that reports itself leaves in two steps while the player opens: first the row, then nothing.
+        if presenter?.request == nil {
             playedPoster = nil
+        } else if case .poster(let title) = seat {
+            playedPoster = title
         }
         seat = next
         if case .poster = next { VXProbe.log("trailer", "home poster focused enabled=\(presentationGeneration != nil)") }

@@ -285,6 +285,24 @@ struct TrailerRequest {
         wait(60)
         precondition(!previews(), "the next card ends that permission")
 
+        // The same from a poster inside a row that reports itself: the row still names the remote for a moment.
+        seat.withhold(true)
+        let shelved = seat.enter(poster)
+        presenter.request = UUID()
+        model.updatePresentation(presenter, generation: nil)
+        seat.leave(shelved)
+        precondition(seat.seat == .withheld)
+        seat.withhold(false)
+        presenter.request = nil
+        presenter.requestGeneration = UUID()
+        model.updatePresentation(presenter, generation: presenter.requestGeneration)
+        wait(3)
+        precondition(previews(), "a trailer opened from a poster in a catalogue row gives the preview back")
+        seat.withhold(true)
+        seat.withhold(false)
+        wait(60)
+        precondition(!previews(), "a row focused afterwards ends that permission")
+
         // Another title was put under a focused poster.
         _ = log()
         let other = seat.enter(.init(id: "b", type: "movie"))
