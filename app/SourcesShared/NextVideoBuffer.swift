@@ -439,6 +439,9 @@ final class NextVideoBuffer: Sendable {
     ]
 
     fileprivate static func permitsReadAhead(_ url: URL) -> Bool {
+        func isHash(_ text: some StringProtocol) -> Bool {
+            (text.utf8.count == 40 || text.utf8.count == 64) && text.allSatisfy(\.isHexDigit)
+        }
         guard url.absoluteString.utf8.count <= maximumURLBytes, url.port == nil || url.port == 443,
               ["mkv", "mp4", "m4v", "mov", "webm"].contains(url.pathExtension.lowercased()),
               let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
@@ -446,12 +449,13 @@ final class NextVideoBuffer: Sendable {
               !path.contains("\\"), !path.contains("?"), !path.contains("#"),
               !path.lowercased().split(separator: "/").dropLast().contains(where: {
                   actions.contains(String($0)) || $0 == "." || $0 == ".." || $0.contains(":")
-                      || (($0.utf8.count == 40 || $0.utf8.count == 64) && $0.allSatisfy(\.isHexDigit))
+                      || isHash($0)
               }) else { return false }
         for field in parts.queryItems ?? [] {
             let key = field.name.lowercased()
             guard !actions.contains(key), !["action", "url", "target", "redirect_uri", "destination", "uri"].contains(key),
-                  !key.contains("%"), field.value?.contains("://") != true else { return false }
+                  !key.contains("%"), field.value?.contains("://") != true,
+                  field.value.map(isHash) != true else { return false }
         }
         guard let host = url.host?.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".")),
               !host.isEmpty, host != "localhost", !host.hasSuffix(".localhost"), !host.hasSuffix(".local")
