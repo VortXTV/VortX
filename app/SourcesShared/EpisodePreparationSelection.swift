@@ -1822,6 +1822,10 @@ extension WatchedRelease {
         var candidates: [(row: CoreStream, delivery: Delivery)] = []
         var betterLiveMember = false
         var plainLiveMember = false
+        var plainLiveTeam = false
+        func watchedTeam(_ row: CoreStream) -> Bool {
+            teamKey != nil && StreamRanking.episodeFile(row).teamKey == teamKey
+        }
         for row in group.streams {
             guard row.behaviorHints?.bingeGroup == release || fresh != nil || directOnly,
                   let url = row.playableURL, allowing(row),
@@ -1831,7 +1835,10 @@ extension WatchedRelease {
             if directOnly && !delivery.directMember {
                 if !delivery.otherAudio {
                     betterLiveMember = true
-                    if series.hasPlainHeading(row) { plainLiveMember = true }
+                    if series.hasPlainHeading(row) {
+                        plainLiveMember = true
+                        if watchedTeam(row) { plainLiveTeam = true }
+                    }
                 }
                 continue
             }
@@ -1912,6 +1919,15 @@ extension WatchedRelease {
             if let best { verified.append(best) }
         }
         if verified.count > 1 || plainLiveMember {
+            // A provider's display heading only breaks ties inside the
+            // watched team. Apply it after verifying each candidate.
+            if teamKey != nil {
+                let own = verified.filter { !$0.delivery.otherAudio && watchedTeam($0.row) }
+                if !own.isEmpty || plainLiveTeam {
+                    verified = own
+                    plainLiveMember = plainLiveTeam
+                }
+            }
             let plain = verified.filter { series.hasPlainHeading($0.row) }
             if !plain.isEmpty || plainLiveMember { verified = plain }
         }
@@ -2041,9 +2057,8 @@ extension WatchedRelease {
             return (direct, selected)
         }
         guard !eligible.isEmpty else { return nil }
-        let headed = StreamRanking.preferringPlainHeadings(eligible, watching: current, title: target.title)
-        let members = uniqueMembers(headed, in: group.streams)
-        if members.count < headed.count { refused[.duplicate, default: 0] += headed.count - members.count }
+        let members = uniqueMembers(eligible, in: group.streams)
+        if members.count < eligible.count { refused[.duplicate, default: 0] += eligible.count - members.count }
         guard !members.isEmpty else { return nil }
         func provider(_ rows: [CoreStream]) -> CoreStreamSourceGroup {
             .init(id: group.id, addon: group.addon, streams: rows)
@@ -2051,7 +2066,10 @@ extension WatchedRelease {
         let ranked = rank([provider(members)])
         if ranked.count < members.count { refused[.filter, default: 0] += members.count - ranked.count }
         guard let tier = ranked.compactMap({ $0.playableURL.flatMap { tiers[$0] } }).min() else { return nil }
-        let selected = ranked.filter { $0.playableURL.flatMap { tiers[$0] } == tier }
+        // A tag in an add-on heading never outranks the watched release.
+        // Choose the best tier left by live filters, then compare headings.
+        let peers = ranked.filter { $0.playableURL.flatMap { tiers[$0] } == tier }
+        let selected = StreamRanking.preferringPlainHeadings(peers, watching: current, title: target.title)
         guard Set(selected.compactMap { $0.behaviorHints?.bingeGroup }).count == 1 else {
             refused[.duplicate, default: 0] += selected.count
             return nil

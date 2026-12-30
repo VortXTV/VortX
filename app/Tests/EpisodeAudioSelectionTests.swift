@@ -1805,8 +1805,26 @@ extension EpisodeAudioSelectionTests {
             }
             let unexpected = row(2, release: format, extra: ["description": "Other Series S01"])
             let plainSibling = live(unexpected, watching: playing, siblings: [sibling])
-            check(selected(plainSibling, prepared: true).isEmpty && selected(plainSibling, prepared: false) == [sibling],
-                  "a plain eligible sibling takes precedence over a mismatched heading on the watched team")
+            check(selected(plainSibling, prepared: true) == [unexpected] && selected(plainSibling, prepared: false) == [unexpected],
+                  "a plain heading on another team cannot displace the watched release")
+            let plainTeam = row(2, label: ".V2", release: format)
+            for text in ["1.2 GB | Season 1", "Example MULTi S01", "Half Loop (S1:E2)", "Other Series S01"] {
+                let ours = row(2, release: format, extra: ["description": text])
+                for manual in [true, false] {
+                    for order in [[ours, sibling], [sibling, ours]] {
+                        let input = live(order[0], watching: playing, siblings: [order[1]])
+                        input.directNext?.selectedByViewer = manual
+                        check(selected(input, prepared: false) == [ours] &&
+                              input.admitsMemberForPlayback(ours, url: ours.playableURL!, base: base,
+                                  meta: meta, choice: chosen, resolved: false, prepared: false),
+                              "prefer the watched team under a display heading \(text)")
+                    }
+                    let copies = live(ours, watching: playing, siblings: [sibling, plainTeam])
+                    copies.directNext?.selectedByViewer = manual
+                    check(selected(copies, prepared: false) == [plainTeam],
+                          "the plain copy wins within the watched team \(text)")
+                }
+            }
             check(selected(live(unexpected, watching: playing), prepared: false) == [unexpected],
                   "an unfamiliar heading can still play its verified file when it is alone")
             let supplements = ["Behind.the.Scenes", "Bonus.Behind.the.Scenes", "(Behind.the.Scenes)", "[Behind.the.Scenes]",
