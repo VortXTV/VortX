@@ -16270,7 +16270,7 @@ struct TVPlayerView: View {
             let selected = coordinator.player?.tracks(ofType: "audio").first { $0.selected && $0.isSelectable }
             handoff.expectDirectNext(from: m, route: automaticEpisodeRoute,
                 rows: episodeSnapshot.navigation, current: currentStream, url: curURL, exhausted: exhaustedURLs,
-                audio: selected?.lang ?? observedAudioLanguage,
+                audio: choice?.audioLanguage ?? selected?.lang ?? observedAudioLanguage,
                 verifiedCurrentHash: verifiedCurrentHash, currentService: currentCachedService)
         } else if handoff.directNext == nil, resolutionBudget.origin == .manual || resolutionBudget.origin == .retry {
             handoff.expectSelectedEpisode(from: m, rows: episodeSnapshot.navigation, current: currentStream, url: curURL,
@@ -17179,7 +17179,7 @@ struct TVPlayerView: View {
             debridCachedHashes: debridCachedHashes
         )
 
-        for candidate in candidates where !StreamRanking.continuityLanguageMismatch(candidate, desired: desiredAudioLanguage) {
+        for candidate in candidates {
             guard !Task.isCancelled, ProcessInfo.processInfo.systemUptime < attemptDeadline else { return nil }
             // A blocked winner defers to playback. Do not prepare another release.
             guard let selection = EpisodePreparationSelection(candidate) else { return nil }

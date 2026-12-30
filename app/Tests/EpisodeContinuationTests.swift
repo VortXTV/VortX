@@ -144,7 +144,12 @@ import Foundation
                 sourceGrade: choice.sourceGrade, releaseTeamKey: choice.releaseTeamKey)
             let named = row("2160p.WEB-DL." + tag, release: "watched")
             checkPaths([named], expected: [named], name: "the selected language matches its own label", snapshot: language)
-            checkPaths([named], expected: [], name: "a sole other language cannot assert English")
+            checkPaths([named], expected: [named], name: "an intact watched release may use the only available language")
+            var limited = StubPrefs()
+            limited.preferredAudioOnly = true
+            SourcePreferences.$stub.withValue(limited) {
+                checkPaths([named], expected: [], name: "an explicit language filter still excludes other languages")
+            }
         }
         let teamMember = row("2160p.WEB-DL", release: "watched")
         let remux = row("2160p.BluRay.REMUX", release: "watched", team: "")
@@ -300,18 +305,32 @@ import Foundation
                           fresh.admitsMemberForPlayback(advance, url: advance.playableURL!, base: base, meta: meta,
                               choice: chosen, resolved: false, prepared: false),
                           "a delivery handle with verified filenames and a changed audio suffix opens once at play")
+                    let dubbed = link(2, group: common + "|French")
+                    check(matches(receipt([dubbed], from: active)) == [dubbed],
+                          "a known alternate language may use a witnessed handle with exact member identity")
                     for bad in [link(2, team: "Different"), link(3), link(2, host: "elsewhere.example.org"),
                                 link(2, route: "dl/1"), link(2, route: "dl/Example.S01E03.2160p.WEB-DL.HEVC-Group.mkv"),
                                 link(2, route: "dl/redirect/#"), link(2, route: "api/v2/engine/stream/\(key)#"),
-                                link(2, route: "api/v2/debrid/playback/\(key)#"), link(2, group: common + "|French")] {
+                                link(2, route: "api/v2/debrid/playback/\(key)#"), link(2, team: "Other", group: common + "|French")] {
                         check(matches(receipt([bad], from: active)).isEmpty,
                               "a changed language field cannot override contradictory filename, address or series evidence")
                     }
                 }
+                for dubbed in [row(tags + ".French", release: revised), row(tags, release: common + "|French")] {
+                    check(selected(receipt([dubbed], from: watched)) == [dubbed] &&
+                          selected(receipt([dubbed, sibling], from: watched)) == [sibling],
+                          "the last matching dub stays behind the other team's usable copy")
+                    var limited = StubPrefs()
+                    limited.preferredAudioOnly = true
+                    SourcePreferences.$stub.withValue(limited) {
+                        check(selected(receipt([dubbed], from: watched)).isEmpty,
+                              "My audio recognizes a language in a verified group suffix or member")
+                    }
+                }
                 for bad in [row(tags, release: revised, team: "Another"), row(tags, release: revised, episode: 3),
-                            row(tags, release: revised, title: "Other"), row(tags + ".French", release: revised),
+                            row(tags, release: revised, title: "Other"), row(tags + ".French", release: revised, episode: 3),
                             row(tags, release: revised, service: "[TB+]"), row(tags, release: common + "|Other"),
-                            row(tags, release: common + "|French"), row(tags, release: common + "|English|HDR"),
+                            row(tags, release: common + "|French", team: "Other"), row(tags, release: common + "|English|HDR"),
                             row(tags, release: "different|" + common), row(tags, release: revised + "|"),
                             row("1080p.WEB-DL", release: revised), row("2160p.WEBRip", release: revised)] {
                     check(selected(receipt([bad], from: watched)).isEmpty,
@@ -476,7 +495,7 @@ import Foundation
             let distinct = (0..<9).map { variant($0) }
             let response = filler + distinct + (["D", "E"].contains(shape) ? [variant(0, path: "mirror")] : [])
             let input = receipt(response, from: outgoing, audio: audio)
-            let expected = shape == "C" ? [] : distinct
+            let expected = distinct
             for prepared in [true, false] {
                 let groups = owner.automaticGroups(input.groups ?? [], choice: snapshot, season: 1, episode: 2,
                     directOnly: prepared, cold: prepared ? nil : input, watching: outgoing, checkingAudioFor: meta.name)
@@ -486,7 +505,8 @@ import Foundation
                 check(files.count == expected.count && expected.allSatisfy(files.contains),
                       "shape \(shape), prepared=\(prepared), retain exactly the verified files")
                 check(files.allSatisfy {
-                    owner.watchedRelease(snapshot)?.admitsPrepared($0, url: $0.playableURL!, base: base) == true
+                    owner.watchedRelease(snapshot)?.admitsRetainedMember($0, url: $0.playableURL!, base: base,
+                        watching: outgoing, season: 1, episode: 2, title: meta.name) == true
                 }, "shape \(shape) also passes the actual handoff")
             }
             let fallback = recover(input, snapshot: snapshot)
@@ -546,7 +566,25 @@ import Foundation
         check(recover(receipt([candidate, noTeam])) == [noTeam], "a proven release can lack a team name")
         check(recover(receipt([candidate, same]), excluding: same).isEmpty,
               "a refused same-release file cannot authorize a different release")
-        for refused in ["2160p.WEB-DL.French", "2160p.WEB-DL.VFF", "1080p.WEB-DL", "1080p.WEBRip"] {
+        for marker in ["French", "VFF", "🇪🇸"] {
+            let alternate = row("2160p.WEB-DL." + marker, release: "watched")
+            let request = receipt([candidate, alternate])
+            check(recover(request) == [alternate] && issue(request, alternate, destination: meta),
+                  "only the mounted release can continue in another language \(marker)")
+            let unknown = row("2160p.WEB-DL", release: "watched")
+            check(rankReply(receipt([alternate, unknown])) == [unknown] && rankReply(receipt([same, alternate])) == [same],
+                  "unknown and mixed inside the release beat confirmed other audio \(marker)")
+            let warmed = receipt([alternate])
+            check(issue(warmed, alternate, destination: meta, prepared: true), "the prepared decision can be issued")
+            var limited = StubPrefs()
+            limited.preferredAudioOnly = true
+            SourcePreferences.$stub.withValue(limited) {
+                check(rankReply(receipt([alternate])).isEmpty && !issue(warmed, alternate, destination: meta, prepared: true)
+                      && !issue(request, alternate, destination: meta),
+                      "My audio wins even when enabled between selection and issue \(marker)")
+            }
+        }
+        for refused in ["1080p.WEB-DL", "1080p.WEBRip"] {
             check(recover(receipt([candidate, row(refused, release: "watched")])).isEmpty,
                   "a same-release refusal must leave other editions unavailable")
         }

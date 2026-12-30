@@ -147,8 +147,9 @@ extension SourcePreferences {
             }
             for marker in ["VFF", "French"] {
                 let foreign = (0..<9).map { member(marker + ".V\($0)") }
-                check(ranked(otherEditions + foreign, prepared: prepared).isEmpty,
-                      "nine tracks with a conflicting foreign claim cannot confirm English")
+                let remaining = ranked(otherEditions + foreign, prepared: prepared)
+                check(prepared ? remaining.isEmpty : remaining.count == foreign.count && foreign.allSatisfy(remaining.contains),
+                      "only a witnessed transition can play a conflicting language as a last resort")
                 check(DiagnosticsLog.lines.contains(where: { $0.hasSuffix("pending audio unlabelled=0 multi=0 other=9") }),
                       "count conflicting labels without exposing names")
             }
@@ -198,9 +199,8 @@ extension SourcePreferences {
             }
             let unsafeRows = [
                 ("episode", member("HDR", episode: 3)), ("low resolution", member("HDR", height: 1080)),
-                ("contradictory size", member("1712p")), ("unknown resolution", member("HDR", height: 0)), ("language", member("French")),
-                ("cache", member("Uncached")), ("VFF before quality", member("HDR", extra: ["title": "Example.S01E02.VFF.2160p.WEB-DL"])),
-                ("incompatible mixed audio", member("Multi.French.Japanese")),
+                ("contradictory size", member("1712p")), ("unknown resolution", member("HDR", height: 0)),
+                ("cache", member("Uncached")), ("foreign wrong team", member("French", team: "Other")),
                 ("local host", member("HDR", host: "127.0.0.1")), ("redirect", member("HDR", folder: "redirect")),
                 ("delivery target", member("HDR", query: "?target=other")), ("protected", member("HDR", extra: ["requiresAuth": true])),
                 ("mixed torrent", member("HDR", extra: ["infoHash": String(repeating: "a", count: 40)]))
@@ -441,8 +441,18 @@ extension EpisodeAudioSelectionTests {
                   !opens(next, live(next, deadline: 0)) && !opens(next, live(next, armed: false)),
                   "an unnumbered file needs a live installation reply and the exact target")
         }
+        var languageOnly = StubPrefs()
+        languageOnly.preferredAudioOnly = true
+        let otherAudio = anonymous(2, description: "2160p French")
+        let otherReply = live(otherAudio)
+        check(picked(otherReply) == [otherAudio] && !opens(otherAudio, otherReply, prepared: true)
+              && opens(otherAudio, otherReply) && !opens(otherAudio, otherReply),
+              "an anonymous last choice remains bound to one fresh playback")
+        SourcePreferences.$stub.withValue(languageOnly) {
+            check(picked(live(otherAudio)).isEmpty, "anonymous audio still respects an explicit language restriction")
+        }
         for bad in [anonymousPrevious, anonymous(2, description: "Another.Show.S01E02.2160p.WEB-DL.mkv"),
-                    anonymous(2, description: "Example.S01E03.2160p.WEB-DL.mkv"), anonymous(2, description: "2160p French"),
+                    anonymous(2, description: "Example.S01E03.2160p.WEB-DL.mkv"), anonymous(2, description: "720p French"),
                     anonymous(2, description: "720p WEB-DL"), anonymous(2, description: "English", service: "[AD+]")] {
             let receipt = live(bad)
             check(picked(receipt).isEmpty && !opens(bad, receipt), "an opaque link never defeats a positive contradiction")
@@ -555,7 +565,14 @@ extension EpisodeAudioSelectionTests {
         }
         check(select([filename(decorated)], watching: previous) == [filename(decorated)],
               "a bracketed release credit and checksum keep the same verified team")
-        for text in ["Episode: S01E03", "Audio: DE", "Italian", "Example.S01E03-E10.2160p.WEB-DL\n" + namedFile,
+        for audio in ["Audio: DE", "Italian"] {
+            let other = row(2, extra: ["description": audio])
+            check(picked(live(other, watching: previous)) == [other], "a description can label the last available dub")
+            SourcePreferences.$stub.withValue(languageOnly) {
+                check(picked(live(other, watching: previous)).isEmpty, "My audio enforces the language in a description")
+            }
+        }
+        for text in ["Episode: S01E03", "Example.S01E03-E10.2160p.WEB-DL\n" + namedFile,
                      "Other.S01E01-E10.2160p.WEB-DL\n" + namedFile, "Example.S01E03.2160p.WEB-DL\n" + namedFile] {
             let next = row(2, extra: ["description": text])
             check(picked(live(next, watching: previous)).isEmpty, "contradictory text cannot authorize the requested file")
@@ -626,7 +643,13 @@ extension EpisodeAudioSelectionTests {
             for suffix in ["Audio: IT", "French", "Example.S01E03.2160p.WEB-DL.HEVC-Group.mkv",
                            "Other.S01E02.2160p.WEB-DL.HEVC-Group.mkv", stats + " S01E03", "💾 3 GB French"] {
                 let bad = labelled(name, 2, about: name + "\n" + suffix)
-                check(picked(live(bad, watching: previous)).isEmpty, "an echoed filename never hides conflicting evidence")
+                if suffix.contains("S01E0") || suffix.hasSuffix("S01E03") {
+                    check(picked(live(bad, watching: previous)).isEmpty, "an echoed filename never hides conflicting media")
+                } else {
+                    SourcePreferences.$stub.withValue(languageOnly) {
+                        check(picked(live(bad, watching: previous)).isEmpty, "an echoed filename never hides conflicting audio")
+                    }
+                }
             }
         }
         for text in ["03", "E03", "3 WEB-DL", "3", "03 - Other", "3 Days S01E03"] {
@@ -969,9 +992,17 @@ extension EpisodeAudioSelectionTests {
         }
         let explicitAudio = row(2, path: stream, leaf: keyB + ".French")
         let wrongAudio = live(explicitAudio, watching: row(1, path: stream, leaf: keyA))
-        check(picked(wrongAudio).isEmpty && !opens(explicitAudio, wrongAudio),
-              "a language suffix after a handle still names the audio")
+        SourcePreferences.$stub.withValue(languageOnly) {
+            check(picked(wrongAudio).isEmpty && !opens(explicitAudio, wrongAudio),
+                  "a language suffix after a handle still names the audio")
+        }
+        check(picked(wrongAudio) == [explicitAudio] && opens(explicitAudio, wrongAudio),
+              "a verified language suffix is allowed when nothing else is available")
         let priorProxy = row(1, path: routed + "old")
+        let dubbedProxy = row(2, label: ".French", path: routed + "new")
+        let dubbedTicket = live(dubbedProxy, watching: priorProxy)
+        check(picked(dubbedTicket) == [dubbedProxy] && opens(dubbedProxy, dubbedTicket),
+              "the same verified proxy is usable when the only member is dubbed")
         for bad in [row(2, path: routed + "old"), row(2, path: "changed/proxy/new"), row(2, path: routed + "new/other"),
                     row(2, path: routed + "new", leaf: "another.mkv"), row(3, path: routed + "new"),
                     row(2, server: "https://other.example.org", path: routed + "new"),
@@ -982,7 +1013,7 @@ extension EpisodeAudioSelectionTests {
                     row(2, path: routed + "new", query: "?redirect=true"), row(2, path: routed + "https%3A%2F%2Fexample.org"),
                     row(2, path: routed + "new", extra: ["requiresAuth": true]),
                     row(2, grade: "WEBRip", path: routed + "new"), row(2, height: 720, path: routed + "new"),
-                    row(2, label: ".French", path: routed + "new"), row(2, path: routed + "new", release: "other")] {
+                    row(3, label: ".French", path: routed + "new"), row(2, path: routed + "new", release: "other")] {
             let ticket = live(bad, watching: priorProxy)
             check(picked(ticket).isEmpty && !opens(bad, ticket), "a proxy route, authority, opaque ID or member conflict fails closed")
         }
@@ -1525,8 +1556,17 @@ extension EpisodeAudioSelectionTests {
                       "a cached upgrade binds the exact open and decoder address")
             }
         }
+        let dubbedPeer = peer(2, label: ".French")
+        var limited = StubPrefs()
+        limited.preferredAudioOnly = true
+        for dubbed in [dubbedPeer, direct(dubbedPeer)] {
+            check(ranked([dubbed]) == [dubbed], "only the exact watched release can relax peer audio")
+            SourcePreferences.$stub.withValue(limited) {
+                check(ranked([dubbed]).isEmpty, "a peer cannot relax My audio")
+            }
+        }
         for bad in [direct(peer(3)), direct(peer(2, height: 720)), direct(peer(2, release: "unrelated")),
-                    direct(peer(2, series: "Other")), direct(peer(2, label: ".French")),
+                    direct(peer(2, series: "Other")), direct(peer(3, label: ".French")),
                     direct(next, location: "https://127.0.0.1/file.mkv"), direct(next, location: "https://cdn.example.org/redirect/file.mkv")] {
             check(ranked([bad]).isEmpty, "direct upgrades cannot widen peer identity, language or transport")
         }
@@ -1542,7 +1582,7 @@ extension EpisodeAudioSelectionTests {
               "one pack cannot assign two unverified indices to the same named episode")
         for bad in [peer(2, hash: firstHash), peer(2, hash: "abc"), peer(2, hash: String(repeating: "z", count: 40)),
                     peer(2, index: nil), peer(2, index: -1), peer(3), peer(2, series: "Another.Show"),
-                    peer(2, release: "other"), peer(2, height: 720), peer(2, label: ".French"),
+                    peer(2, release: "other"), peer(2, height: 720), peer(3, label: ".French"),
                     peer(2, extra: ["behaviorHints": ["bingeGroup": "watched"]]), peer(2, extra: ["token": "fixture"]),
                     peer(2, extra: ["url": "http://127.0.0.1:11470/fixture/0"]),
                     peer(2, extra: ["externalUrl": "https://example.org/other"]),

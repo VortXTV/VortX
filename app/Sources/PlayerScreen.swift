@@ -13022,7 +13022,7 @@ struct PlayerScreen: View {
             let selected = coordinator.player?.tracks(ofType: "audio").first { $0.selected && $0.isSelectable }
             sourceReceipt.expectDirectNext(from: current, route: automaticEpisodeRoute,
                 rows: episodeSnapshot.navigation, current: currentStream, url: curURL, exhausted: exhaustedURLs,
-                audio: selected?.lang ?? observedAudioLanguage,
+                audio: choice?.audioLanguage ?? selected?.lang ?? observedAudioLanguage,
                 verifiedCurrentHash: verifiedCurrentHash, currentService: currentCachedService)
         } else if sourceReceipt.directNext == nil, let current = curMeta,
                   resolutionBudget.origin == .manual || resolutionBudget.origin == .retry {
