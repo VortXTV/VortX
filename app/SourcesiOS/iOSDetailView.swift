@@ -276,7 +276,8 @@ func iOSResolveEpisodeStream(videoId: String, in videos: [CoreVideo], seriesId: 
 /// This does not reuse the outgoing episode's URL or alter its saved manual source preference.
 @MainActor func iOSResolveRankedEpisodeCandidate(
     _ candidates: [CoreStream], episode: DebridEpisode?, providers: DebridProviderSnapshot? = nil,
-    requireInstant: Bool = false, continuePeer: Bool = false, waitForLocalUsenetNode: Bool = false,
+    requireInstant: Bool = false, continuePeer: Bool = false, watchedCacheService: DebridService? = nil,
+    waitForLocalUsenetNode: Bool = false,
     allowsRawTorrentFallback: (URL) -> Bool = { _ in true },
     deadline: TimeInterval? = nil, stillCurrent: () -> Bool = { true }
 ) async -> (stream: CoreStream, url: URL, ref: DebridPlaybackRef?, index: Int)? {
@@ -288,6 +289,7 @@ func iOSResolveEpisodeStream(videoId: String, in videos: [CoreVideo], seriesId: 
         let remaining = overallDeadline - ProcessInfo.processInfo.systemUptime
         guard remaining > 0 else { return nil }
         let evidence = providers?.evidence(for: stream)
+        if let watchedCacheService, stream.isTorrent, evidence?.service != watchedCacheService { continue }
         if continuePeer, evidence == nil {
             // A direct upgrade and an enabled raw peer need no new provider transfer.
             let direct = stream.isTorrent ? nil : stream.playableURL(isEpisode: true)
@@ -306,7 +308,7 @@ func iOSResolveEpisodeStream(videoId: String, in videos: [CoreVideo], seriesId: 
                     for: stream, episode: episode, confirmedCachedHashes: evidence.map { [$0.hash] },
                     waitForLocalUsenetNode: waitForLocalUsenetNode && stream.isUsenet,
                     usenetResolveTimeout: .seconds(max(0, legDeadline - ProcessInfo.processInfo.systemUptime)),
-                    providerEvidence: evidence, permitsProviderCreate: permitsNewJob && index == 0)
+                    providerEvidence: evidence, permitsProviderCreate: permitsNewJob && index == 0 && watchedCacheService == nil)
             } ?? nil
         }
         guard !Task.isCancelled, stillCurrent(), ProcessInfo.processInfo.systemUptime < overallDeadline else {

@@ -2,14 +2,21 @@ import Foundation
 
 /// A provider result is usable only while the original cache owner and the selected file agree.
 @MainActor enum EpisodeCacheWitness {
-    static func hash(for row: CoreStream, url: URL, ref: DebridPlaybackRef?,
+    static func hash(for row: CoreStream?, url: URL?, ref: DebridPlaybackRef?,
                      providers: DebridProviderSnapshot?) -> String? {
-        guard let ref, ref.url == url, ref.usenetRoute == nil,
+        guard let row, let url, let ref, ref.url == url, ref.usenetRoute == nil,
               ref.fileIdx == row.fileIdx, ref.installedServiceID == row.installedServiceID,
               let evidence = providers?.evidence(for: row), evidence.hash == ref.infoHash.lowercased(),
               evidence.service == ref.service, evidence.owner.displayCurrent?() == true,
               evidence.admits(row, revision: DebridKeys.shared.revision) else { return nil }
         return evidence.hash
+    }
+
+    static func eligibleHashes(in providers: DebridProviderSnapshot?, service: DebridService?) -> Set<String> {
+        guard let providers else { return [] }
+        guard let service else { return providers.hashes }
+        guard providers.owner.displayCurrent?() == true, providers.revision == DebridKeys.shared.revision else { return [] }
+        return providers.hashes.filter { providers.tags[$0] == service.poolProviderTag }
     }
 }
 
