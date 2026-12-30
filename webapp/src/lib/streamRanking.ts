@@ -1346,6 +1346,13 @@ export function episodeMemberFacts(stream: Stream, episode: Video, path: string)
   return file && { ...file, tier };
 }
 
+// When the full named-member check isn't available, keep the neighbouring
+// number visible as a potential double episode.
+function withoutChapterAnnotation(text: string, episode?: Video) {
+  return text.replace(/(s[ ._-]*\d+[ ._-]*e(?:p(?:isode)?)?[ ._-]*\d+|\b\d{1,3}x\d+)[ ._\t-]*\(e(\d+)\)/gi,
+    (match, chapter, extra) => episode && +extra === episode.episode! + 1 ? match : chapter);
+}
+
 /** Coordinates and audio declarations shared with a separately verified desktop file. */
 export function episodeFileFacts(stream: Stream, episode: Video, path: string) {
   const parts = path.toLowerCase().split("/");
@@ -1364,12 +1371,11 @@ export function episodeFileFacts(stream: Stream, episode: Video, path: string) {
   const folders = parts.slice(0, -2).filter(part => /s[ ._-]*\d+[ ._-]*e\d+|\b\d{1,3}x\d+|^(?:season|s)[ ._-]*\d+(?![a-z0-9])/.test(part));
   // UUID components can look like episode labels. A parenthesized absolute number
   // after an explicit season/episode is an annotation, never a second file.
-  const coordinates = [text, ...folders].join("\n").replace(/\b[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}\b/g, "")
+  const coordinates = withoutChapterAnnotation([text, ...folders].join("\n").replace(/\b[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}\b/g, "")
     .replace(/\[[a-f0-9]{8}\]/g, "")
     // Between a chapter number and a title, "-" and "To" need not be
     // range markers. Leave other chapter numbers and bare ranges visible.
-    .replace(/(s[ ._-]*\d+[ ._-]*e\d+|\b\d{1,3}x\d+)[ ._]*(?:-|to)[ ._]*(?=e(?!\d)|\d{3,4}[pi]|\d+(?:[.,]\d+)?[ \t]*[kmgt]i?b\b|\d[ \t]+\p{L}|\d{3,5}[ \t]+-[ \t]+\p{L})/gu, "$1 ")
-    .replace(/(s[ ._-]*\d+[ ._-]*e(?:p(?:isode)?)?[ ._-]*\d+|\b\d{1,3}x\d+)[ \t]*\(e\d+\)/g, "$1");
+    .replace(/(s[ ._-]*\d+[ ._-]*e\d+|\b\d{1,3}x\d+)[ ._]*(?:-|to)[ ._]*(?=e(?!\d)|\d{3,4}[pi]|\d+(?:[.,]\d+)?[ \t]*[kmgt]i?b\b|\d[ \t]+\p{L}|\d{3,5}[ \t]+-[ \t]+\p{L})/gu, "$1 "));
   if (conflictingEpisode(coordinates, episode)) return null;
   for (const claim of coordinates.matchAll(/(?<![a-z0-9])(?:(\d+)(?:st|nd|rd|th)[ ._-]+season|(?:season|s)[ ._-]*(\d+))(?![a-z0-9])/g)) {
     if (+(claim[1] ?? claim[2]) !== episode.season) return null;
@@ -1455,7 +1461,8 @@ function continuityEvidence(stream: Stream, episode: Video | null | undefined, a
     if (track?.standalone && (!languages.length || EPISODE_LABEL.test(text))) {
       if (!exactAudioMember(stream, episode, track.language, path)) return null;
       if (!languages.length) languages.push(track.language);
-    } else if (conflictingEpisode(text, episode) || conflictingEpisode(path, episode)) return null;
+    } else if (conflictingEpisode(withoutChapterAnnotation(text, episode), episode) ||
+        conflictingEpisode(withoutChapterAnnotation(path, episode), episode)) return null;
   }
   if (allowAbsent && !languages.length) {
     return { language: "", tier };

@@ -50,7 +50,9 @@ export function sourceAnchor(groups: readonly StreamGroup[], stream: Stream, pre
   return { ...source, labelledPriority: current.named ? (row, next) => {
     const candidate = incoming(row, next);
     if (!candidate) return 0;
-    return Number(preferredCut(current, candidate)) * 2 - Number(candidate.unusual) - Number(supplemental(row, candidate.file, next)) * 4;
+    const short = current.named?.series !== candidate.named?.series;
+    return Number(preferredCut(current, candidate)) * 2 - Number(candidate.unusual) - Number(supplemental(row, candidate.file, next)) * 4 -
+      Number(short) * 3 + dayPreference(current.named, candidate.named);
   } : undefined, otherAudio: allowDifferent && current.named ? (row, next) => {
     const candidate = incoming(row, next);
     return !!candidate?.named && current.team === candidate.team && current.service === candidate.service &&
@@ -718,12 +720,13 @@ function namedEpisode(text: string, episode: Video, context?: string) {
   const digits = match[match.length - 1];
   if (explicit) {
     const rest = text.slice(explicit[0].length);
-    // A second two-digit member can also be joined by a space, dot or
-    // underscore. A title such as "24 Hours" can still follow a chapter.
-    if (/^[ ._]+\d\d(?:[ ._]+(?:\d{3,4}[pi]|4k|uhd|web|blu[ ._-]?ray|[hx]26[45]|hevc|mp4|mkv|avi)(?![a-z0-9])|$)/i.test(rest)) return null;
+    // A number such as "24" can be the chapter title. A neighbouring
+    // two-digit number joined by a space, dot or underscore can be a pair.
+    const extra = /^[ ._]+(\d\d)(?:[ ._]+(?:\d{3,4}[pi]|4k|uhd|web|blu[ ._-]?ray|[hx]26[45]|hevc|mp4|mkv|avi)(?![a-z0-9])|$)/i.exec(rest);
+    if (extra && +extra[1] === episode.episode! + 1) return null;
     // A parenthesized absolute number can coexist with a local chapter.
     // A neighbouring member needs the series inventory to prove that.
-    const annotation = /^\s*\(e(\d+)\)/i.exec(rest);
+    const annotation = /^[ ._\t-]*\(e(\d+)\)/i.exec(rest);
     if (annotation && +annotation[1] === episode.episode! + 1 && +annotation[1] !== episodeNumbers.get(episode)?.number) return null;
   }
   let series = match.length > 2 ? seriesName(match[1] ?? "") : "";
@@ -780,8 +783,18 @@ function namedEpisode(text: string, episode: Video, context?: string) {
 // Season one's final chapter can be both the local and the running number.
 // A rollover must have a common interpretation proved by both members.
 type Chapter = ReturnType<typeof namedEpisode>;
+// Break ties on undated shows without assuming a maximum gap between
+// broadcasts. A verified episode number is stronger than any inferred day.
+function dayPreference(a: Chapter, b: Chapter) {
+  if (a?.day === undefined || a.offset !== undefined || !b) return 0;
+  if (b.explicit) return 1;
+  return b.day === undefined ? 0 : 1 / (1 + Math.abs(b.day - a.day) / 86400000);
+}
+
 function sameNumbering(a: Chapter, b: Chapter) {
   if (a?.day !== undefined || b?.day !== undefined) {
+    if (a?.day !== undefined && a.offset === undefined && b?.explicit && catalogue.has(a.episode) &&
+        catalogue.get(a.episode)?.series === catalogue.get(b.episode)?.series) return true;
     if (a?.day === undefined || b?.day === undefined) return !!a && !!b && a.episode === b.episode;
     // An evening broadcast may be dated the following day in UTC. Both
     // files must use the same convention. Never reuse the same air date.
@@ -1135,7 +1148,8 @@ export function peerEpisodeSource(groups: readonly StreamGroup[], stream: Stream
     if (different && !eligible) return;
     const audio = eligible ? different ? "last" as const : "eligible" as const : undefined;
     const priority = Number(preferredCut(current, candidate)) * 8 + Number(candidate.languages.has(language) && !candidate.mixed) * 4
-      - Number(candidate.unusual) * 5 - Number(supplemental(row, candidate.file, episode)) * 16;
+      - Number(candidate.unusual) * 5 - Number(supplemental(row, candidate.file, episode)) * 16
+      + dayPreference(current.named, candidate.named);
     if (direct) {
       if (!direct.publicHost || direct.proxy || direct.delivery || direct.endpoint || direct.download ||
           direct.playlist || direct.marked || !direct.named?.series) return;
@@ -1365,7 +1379,7 @@ export function episodeSource(groups: readonly StreamGroup[], stream: Stream, pr
       preferredCut(current, candidate);
     const priority = Number(preferred) * 64 + Number(!!(sameRelease || changedLanguage)) * 32 +
       Number(action === "retry" && row.url !== stream.url) * 16 + matching * 4 + Number(candidate.service === current.service) * 2 + Number(candidate.tier === current.tier) -
-      Number(candidate.unusual) * 16 - (short ? 128 : 0) - (supplement ? 256 : 0);
+      Number(candidate.unusual) * 16 - (short ? 128 : 0) - (supplement ? 256 : 0) + dayPreference(current.named, candidate.named);
     return { priority, route: candidate.route, opaque: action !== "retry" && !candidate.named, audio };
   } };
 }

@@ -62,6 +62,44 @@ function recheck(first, rows, { previous = [first], from = chapter(1), next = ch
 }
 
 const packHash = "b".repeat(40);
+test("undated daily chapters prefer exact coordinates and then the nearest inferred day", () => {
+  const from = chapter(1), next = chapter(2);
+  noteEpisodeNumbers("tt7",[from,next],[from,next]);
+  const daily = day => releaseFile("Night.Harbour","2026.03." + String(day).padStart(2,"0") + ".Guest");
+  const near = daily(11), far = daily(27), exact = releaseFile("Night.Harbour","S01E02");
+  const select = rows => recheck(daily(10),rows,{from,next});
+  assert.deepEqual(select([far]),[far]);
+  assert.deepEqual(select([far,near,exact]),[exact,near,far]);
+  assert.deepEqual(select([near,far]),[near,far]);
+  assert.deepEqual(select([daily(9),daily(10),releaseFile("Night.Harbour","S01E03")]),[]);
+  const previous = episodeSource([{ transportUrl:"a", addonName:"Installed", streams:[far] }], far, "en",
+    next, from, { width:1920, height:1080, language:"en" }, null, "drawer");
+  assert.deepEqual(episodeSiblings([group("a",daily(9),near)],previous,from,0,[],EMPTY_RELEASES,""),[near,daily(9)]);
+});
+for (const separator of [" ",".","_","-"]) {
+  test("episode annotation allows a distant running number but not an adjacent member (" + separator + ")", () => {
+    const release = label => releaseFile("Harbour","S01E02" + separator + label);
+    const first = chapterFile(1), running = release("(E12)");
+    assert.deepEqual(recheck(first,[release("(E03)"),running]),[running]);
+    if (separator === "-") return;
+    const title = release("24");
+    for (const next of [chapter(2),{...chapter(2),title:"24"}]) {
+      assert.deepEqual(recheck(first,[release("03"),title],{next}),[title]);
+    }
+    assert.equal(recheck(releaseFile("Harbour","S01E01" + separator + "24"),[chapterFile(2)])?.length,1);
+  });
+}
+for (const name of ["The.Office","Ghosts","Shameless","Being.Human"]) {
+  test("a country suffix absent from the catalogue stays behind the exact edition (" + name + ")", () => {
+    const title = name.replaceAll("."," "), neutral = releaseFile(name,"S01E01"), clean = releaseFile(name,"S01E02");
+    const alternate = releaseFile(name + ".UK","S01E02");
+    assert.deepEqual(recheck(neutral,[alternate,clean],{title}),[clean,alternate]);
+    assert.deepEqual(recheck(neutral,[alternate],{title}),[alternate]);
+    assert.deepEqual(recheck(neutral,[alternate],{title:title + " (US)"}),[]);
+    assert.deepEqual(recheck(releaseFile(name+".UK","S01E01"),[clean],{title}),[clean]);
+  });
+}
+
 for (const token of ["FRENCH","GERMAN","iTALiAN","SPANISH","HINDI","RUS","ITA","VFF","TRUEFRENCH","LATINO",
   "DUBBED.FRENCH","FRENCH.REPACK","Half.Loop.FRENCH.PROPER","JAPANESE.HDR"]) {
   test("episode language immediately before the resolution yields to unlabelled audio (" + token + ")", () => {

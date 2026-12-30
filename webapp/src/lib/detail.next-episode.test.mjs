@@ -4547,6 +4547,32 @@ for (const name of ["Russian Doll","The Spanish Princess","The Italian Job Show"
   });
 }
 
+for (const mode of ["Next","EOF","drawer","labelled"]) for (const shape of ["day","number","country","country alone","title","annotation"]) {
+  test("chapter evidence chooses the closest matching file (" + mode + ", " + shape + ")", async t => {
+    t.after(() => { closeDetail(); delete globalThis.detailLocal; });
+    const make = text => reviewFile("Harbour" + text + "." + reviewTail);
+    const dated = shape === "day" || shape === "number", country = shape.startsWith("country");
+    const first = make(dated ? ".2026.03.10.Guest" : ".S01E01");
+    const right = make(shape === "day" ? ".2026.03.11.Guest" : shape === "title" ? ".S01E02.24" :
+      shape === "annotation" ? ".S01E02.(E12)" : shape === "country alone" ? ".UK.S01E02" : ".S01E02");
+    const extra = make(dated ? ".2026.03.27.Guest" : country ? ".UK.S01E02" : ".S01E02.(E03)");
+    if (mode === "labelled") {
+      globalThis.detailLocal = {hideUnknownAudio:true};
+      for (const item of [first,right,extra]) item.name = "[RD+] 2160p English";
+    }
+    const f = fixture(id => [addon("a",...(id.endsWith(":1") ? [first] : shape === "country alone" ? [right] : [extra,right]))]);
+    await watchEpisode(newHost(),1);
+    const start = episodeFrame(f,0,"en");
+    if (mode === "drawer") start.browse.play(start.browse.episodes()[1]);
+    else {
+      if (mode === "EOF") { start.onPrepareNextEpisode(); await flush(); }
+      start.onNextEpisode(mode === "EOF" ? "eof" : undefined);
+    }
+    await flush();
+    assert.equal(f.played[1]?.url,right.url);
+  });
+}
+
 async function fromFormat(t, from, rows, mode = "Next", prepareOnly = true) {
   globalThis.detailSettings = { preferredAudioOnly: mode === "My audio" };
   t.after(() => { globalThis.detailSettings = {}; });
