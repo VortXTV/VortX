@@ -2037,6 +2037,33 @@ extension EpisodeSourceOwner {
         watchedRelease(choice)?.admits(saved: pick) == true
     }
 
+    // Reuse only a direct alternate from the same ranked reply. A redirect
+    // conflict cannot authorize a different installation or another resolver.
+    func alternateOpening(in groups: [CoreStreamSourceGroup], after rejected: URL, base: String?,
+                          choice: SeriesSourceSticky.Snapshot, watching current: CoreStream?,
+                          season: Int, episode: Int, title: String) -> (stream: CoreStream, selection: EpisodePreparationSelection)? {
+        guard !Task.isCancelled, isCurrent, !groups.isEmpty, let base, let current,
+              let proof = watchedRelease(choice, watching: current),
+              let group = groups.first(where: { $0.id == base && $0.addon == proof.addon }),
+              group.streams.count <= 12 else { return nil }
+        let blocked = WatchedRelease.mediaPath(rejected)
+        let pin = SourcePinStore.shared.effectivePin(.init(metaId: choice.seriesKey, isSeries: true))
+        let offered = automaticGroups([group], choice: choice, season: season, episode: episode,
+                                      directOnly: true, watching: current, checkingAudioFor: title)
+        for row in offered.first?.streams ?? [] {
+            guard let selection = EpisodePreparationSelection(row),
+                  row.requestHeaders?.isEmpty ?? true,
+                  selection.url != current.playableURL, WatchedRelease.mediaPath(selection.url) != blocked,
+                  ["mkv", "webm", "mp4", "m4v", "mov"].contains(selection.url.pathExtension.lowercased()),
+                  WatchedRelease.admitsDirectURL(selection.url), StreamRanking.passesUserFilters(row),
+                  pin.map({ SourcePinStore.matches(row, addon: group.addon, groupID: base, pin: $0) }) ?? true,
+                  proof.admitsRetainedMember(row, url: selection.url, base: base, watching: current,
+                                             season: season, episode: episode, title: title) else { continue }
+            return (row, selection)
+        }
+        return nil
+    }
+
     func automaticGroups(_ groups: [CoreStreamSourceGroup], choice: SeriesSourceSticky.Snapshot?,
                          season: Int?, episode: Int?, cachedHashes: Set<String> = [],
                          directOnly: Bool = true, cold: EpisodeSourceReceipt? = nil,

@@ -7643,7 +7643,7 @@ struct TVPlayerView: View {
               let proof = EpisodeSourceOwner(core: core, account: account).watchedRelease(choice) else { return nil }
         let keepInstant = choice.keepsInstantSource || mountedInstant
         let target = pendingAdvance?.meta ?? curMeta
-        let conflictingURL = nextVideo.rejectedSource(episode: target?.videoId)
+        let conflictingURLs = nextVideo.rejectedSources(episode: target?.videoId)
         let audioCheck = pendingAdvance.map {
             SourceTitleMatch.Target(title: $0.meta.name, season: $0.meta.season, episode: $0.meta.episode)
         }
@@ -7653,8 +7653,8 @@ struct TVPlayerView: View {
                   WatchedRelease.matchesEpisode(s, season: target?.season, episode: target?.episode),
                   !StreamRanking.continuityLanguageMismatch(s, desired: choice.audioLanguage),
                   let url = playableURL(for: s) else { return false }
-            return url != curURL && !exhaustedURLs.contains(url) && url != conflictingURL
-                && EpisodeRedirectVeto.permits(s.url, excluding: conflictingURL)
+            return url != curURL && !exhaustedURLs.contains(url) && !conflictingURLs.contains(url)
+                && EpisodeRedirectVeto.permits(s.url, excluding: conflictingURLs)
         })
         let remaining = StreamRanking.automaticEpisodeGroups(
             eligible, qualityFloor: choice.resolution, keepInstantSource: keepInstant, allowDebridResolution: false
@@ -16093,7 +16093,7 @@ struct TVPlayerView: View {
             languageRejectedStreams = []
         }
         let rejectedStreams = languageRejectedStreams
-        let conflictingURL = nextVideo.beginAdvance(episode: v.id, generation: preloadGeneration)
+        let conflictingURLs = nextVideo.beginAdvance(episode: v.id, generation: preloadGeneration)
         incomingEpisodeChoice = choice
         manualSourceToRemember = nil
         let preserveQualityHop = retryingAudio && qualityFloorHopUsed
@@ -16414,7 +16414,7 @@ struct TVPlayerView: View {
             let firstDeadline = resolutionBudget.startedAt + NextEpisodePreparationBudget.sourceWindow(wantedAddon: wantedAddon, ordinary: SourceSettlementPolicy.maximumWait)
             let allowEpisode: (CoreStream) -> Bool = { stream in
                 !rejectedStreams.contains(stream.id)
-                    && EpisodeRedirectVeto.permits(stream.url, excluding: conflictingURL)
+                    && EpisodeRedirectVeto.permits(stream.url, excluding: conflictingURLs)
             }
             @MainActor func rankedSources(deadline: TimeInterval, refind: Bool) async
                 -> (groups: [CoreStreamSourceGroup], candidates: [CoreStream])? {
@@ -16477,7 +16477,7 @@ struct TVPlayerView: View {
                             // Never turn a failed cache lookup into a transfer or a raw fallback.
                             let direct = candidate.isTorrent ? nil : candidate.playableURL(isEpisode: true)
                             guard confirmed == nil, let url = direct ?? WatchedRelease.peerMediaURL(candidate),
-                                  url != conflictingURL else { continue }
+                                  !conflictingURLs.contains(url) else { continue }
                             selected = (candidate, url, nil)
                             break
                         }
@@ -16506,7 +16506,7 @@ struct TVPlayerView: View {
                             isUsenet: candidate.isUsenet, resolvedURL: ref?.url,
                             fallbackURL: candidate.playableURL(isEpisode: true)
                         ) {
-                            guard url != conflictingURL else {
+                            guard !conflictingURLs.contains(url) else {
                                 ref?.nativeUsenetLease?.close()
                                 continue
                             }
@@ -17613,6 +17613,18 @@ struct TVPlayerView: View {
             guard preloadGeneration == key.generation,
                   preloaded?.episodeID == key.episode, preloaded?.url == key.source else { return }
             removePersistedPreparedPick()
+            guard let held = preloaded, held.generation == key.generation, held.choice == continuityChoice,
+                  held.preparedRemux == nil, held.transport == nil, !held.transportRefreshInFlight,
+                  held.debridRef == nil, held.warmIssuedAt == nil, ownsWatchedRelease,
+                  let alternate = owner.alternateOpening(in: held.alternatives, after: key.source, base: held.addonBase,
+                      choice: choice, watching: currentStream, season: season, episode: episode, title: meta.name),
+                  nextVideo.allowReplacement(for: key, with: alternate.selection.url) else { return }
+            preloaded = PreloadedEpisode(episodeID: held.episodeID, season: season, episode: episode,
+                generation: key.generation, stream: alternate.stream, selection: alternate.selection, debridRef: nil,
+                signature: StreamRanking.signature(alternate.stream), bingeGroup: alternate.stream.behaviorHints?.bingeGroup,
+                addonBase: held.addonBase, preparedResumeOrigin: held.preparedResumeOrigin, addon: held.addon,
+                alternatives: [], choice: choice, preparedRemux: nil, preparedAt: held.preparedAt)
+            DiagnosticsLog.log("binge", "next video retained another verified delivery")
         }, authorized: {
             !loadFailed && !leftPlayback && !isCurrentLiveStream && !switchingEpisode && pendingAdvance == nil
                 && nextSourceJoin?.isWaiting != true

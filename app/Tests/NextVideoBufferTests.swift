@@ -260,6 +260,51 @@ private enum NextVideoBufferTests {
         }
     }
 
+    @MainActor private static func anotherVerifiedFileBeforeCredits() async throws {
+        let first = NextVideoPreloader.Key(episode: "s1e2", generation: 8, source: source)
+        let second = NextVideoPreloader.Key(episode: first.episode, generation: first.generation, source: target)
+        let other = URL(string: "https://delivery.example/C.mkv")!
+        for secondConflicts in [false, true] {
+            let viewer = Viewer(), origin = Origin()
+            let wrong = URL(string: target.absoluteString + "?s=1&e=3")!
+            await origin.signed(wrong)
+            let slot = NextVideoPreloader(prepare: { url, _, permits, current in
+                try await NextVideoBuffer.load(source: url, expectedSize: nil, headBytes: headBytes,
+                    tailBytes: tailBytes, stream: await origin.stream, permitsMediaLocation: permits, current: current)
+            })
+            defer { slot.stop() }
+            func warm(_ key: NextVideoPreloader.Key) async throws {
+                slot.update(key, position: 700, duration: 1_000, eligible: true, expectedSize: nil,
+                            permitsMediaLocation: { $0 != wrong && (!secondConflicts || $0 != target) },
+                            allow: { true }, current: { viewer.valid })
+                for _ in 0..<200 where slot.busy { try await Task.sleep(for: .milliseconds(5)) }
+            }
+            try await warm(first)
+            check(!slot.allowReplacement(for: first, with: source) &&
+                  !slot.allowReplacement(for: second, with: other),
+                  "a different or stale pick cannot consume the replacement slot")
+            viewer.valid = false
+            check(!slot.allowReplacement(for: first, with: target), "a profile switch cancels the second read")
+            viewer.valid = true
+            check(slot.allowReplacement(for: first, with: target) && !slot.allowReplacement(for: first, with: other),
+                  "one replacement can be armed for this episode")
+            try await warm(second)
+            check(!slot.allowReplacement(for: second, with: other), "a second conflict cannot fan out")
+            check(!slot.canUseSource(first) && slot.canUseSource(second) != secondConflicts,
+                  "the original and any additional contradictory file stay blocked")
+            let refused: Set<URL> = secondConflicts ? [source, target] : [source]
+            check(slot.beginAdvance(episode: first.episode, generation: first.generation) == refused,
+                  "every conflicting source survives the switch")
+            check((slot.take(second) != nil) != secondConflicts,
+                  "only the verified alternative can supply the opening bytes")
+            check(slot.beginAdvance(episode: first.episode, generation: 9) == refused &&
+                  !refused.contains(other), "audio failover must skip both failures and allow another valid source")
+            check(await origin.calls.allSatisfy { $0.url != wrong }, "no read reaches the wrong episode")
+            slot.stop()
+            check(slot.rejectedSources(episode: first.episode).isEmpty, "a new playback session has no stale refusals")
+        }
+    }
+
     @MainActor private static func automaticRetryAfterConflict() async throws {
         let key = NextVideoPreloader.Key(episode: "s1e2", generation: 12, source: source)
         let other = URL(string: "https://delivery.example/C.mkv")!
@@ -267,14 +312,14 @@ private enum NextVideoBufferTests {
         await origin.signed(URL(string: target.absoluteString + "?s=1&e=3")!)
         let slot = NextVideoPreloader(prepare: { _, _, permits, _ in try await load(origin, permits: permits) })
         defer { slot.stop() }
-        func advance(_ target: String, generation: Int) -> URL? {
+        func advance(_ target: String, generation: Int) -> Set<URL> {
             slot.beginAdvance(episode: target, generation: generation)
         }
         func prepare() async throws {
             slot.update(key, position: 850, duration: 1_000, eligible: true, expectedSize: nil,
                         permitsMediaLocation: { $0 == source }, allow: { true }, current: { viewer.valid })
             for _ in 0..<200 where slot.busy { try await Task.sleep(nanoseconds: 5_000_000) }
-            check(advance(key.episode, generation: key.generation) == source, "A is refused on first advance")
+            check(advance(key.episode, generation: key.generation) == [source], "A is refused on first advance")
             _ = slot.take(nil)
         }
         try await prepare()
@@ -292,28 +337,28 @@ private enum NextVideoBufferTests {
         }
         check(candidates.map { $0.0 } == ["C"] && audioFailures.count == 1,
               "B failing audio cannot re-admit A or consume another audio retry")
-        let ordinary = slot.rejectedSource(episode: key.episode)
+        let ordinary = slot.rejectedSources(episode: key.episode)
         check(rows.filter { EpisodeRedirectVeto.permits($0.1.absoluteString, excluding: ordinary) }
                 .map { $0.0 } == ["B", "C"],
               "ordinary automatic failover excludes a renamed A from a new listing")
-        check(EpisodeRedirectVeto.resolving == nil && slot.rejectedSource(episode: "s1e3") == nil,
+        check(EpisodeRedirectVeto.resolving.isEmpty && slot.rejectedSources(episode: "s1e3").isEmpty,
               "the rejection cannot filter a manual listing or another episode")
         check(!slot.canUseSource(.init(episode: key.episode, generation: 14, source: source)),
               "a new preparation generation cannot be used to reopen A")
         slot.clearRejectedSource()
-        check(advance(key.episode, generation: 14) == nil && slot.canUseSource(key),
+        check(advance(key.episode, generation: 14).isEmpty && slot.canUseSource(key),
               "an accepted manual selection clears the refusal")
         try await prepare()
-        check(advance("s1e3", generation: 14) == nil && advance(key.episode, generation: 15) == nil,
+        check(advance("s1e3", generation: 14).isEmpty && advance(key.episode, generation: 15).isEmpty,
               "changing episode retires a previous refusal for a later visit")
         try await prepare()
         viewer.valid = false
-        check(slot.rejectedSource(episode: key.episode) == nil, "the original source owner retired")
+        check(slot.rejectedSources(episode: key.episode).isEmpty, "the original source owner retired")
         viewer.valid = true
-        check(advance(key.episode, generation: 15) == nil, "a replacement owner cannot inherit a stale refusal")
+        check(advance(key.episode, generation: 15).isEmpty, "a replacement owner cannot inherit a stale refusal")
         try await prepare()
         slot.stop()
-        check(slot.rejectedSource(episode: key.episode) == nil, "leaving playback retires the in-memory refusal")
+        check(slot.rejectedSources(episode: key.episode).isEmpty, "leaving playback retires the in-memory refusal")
     }
 
     @MainActor private static func pauseAfterBuffering() async throws {
@@ -1088,6 +1133,7 @@ private enum NextVideoBufferTests {
         try await competingReads()
         try await episodeExpiry()
         try await episodeLocations()
+        try await anotherVerifiedFileBeforeCredits()
         try await automaticRetryAfterConflict()
         try await pauseAfterBuffering()
         try await sessions()

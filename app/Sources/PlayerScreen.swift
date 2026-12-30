@@ -10917,7 +10917,7 @@ struct PlayerScreen: View {
               let proof = EpisodeSourceOwner(core: core, account: account).watchedRelease(choice) else { return nil }
         let keepInstant = choice.keepsInstantSource || mountedInstant
         let target = pendingAdvance?.meta ?? curMeta
-        let conflictingURL = nextVideo.rejectedSource(episode: target?.videoId)
+        let conflictingURLs = nextVideo.rejectedSources(episode: target?.videoId)
         let audioCheck = pendingAdvance.map {
             SourceTitleMatch.Target(title: $0.meta.name, season: $0.meta.season, episode: $0.meta.episode)
         }
@@ -10927,8 +10927,8 @@ struct PlayerScreen: View {
                   WatchedRelease.matchesEpisode(s, season: target?.season, episode: target?.episode),
                   !StreamRanking.continuityLanguageMismatch(s, desired: choice.audioLanguage),
                   let url = playableURL(for: s) else { return false }
-            return url != curURL && !exhaustedURLs.contains(url) && url != conflictingURL
-                && EpisodeRedirectVeto.permits(s.url, excluding: conflictingURL)
+            return url != curURL && !exhaustedURLs.contains(url) && !conflictingURLs.contains(url)
+                && EpisodeRedirectVeto.permits(s.url, excluding: conflictingURLs)
         })
         let remaining = StreamRanking.automaticEpisodeGroups(
             eligible, qualityFloor: choice.resolution, keepInstantSource: keepInstant, allowDebridResolution: false
@@ -12052,6 +12052,18 @@ struct PlayerScreen: View {
             guard nextEpisodePreparationGeneration == key.generation,
                   preparedEpisode?.meta.videoId == key.episode, preparedEpisode?.url == key.source else { return }
             removePersistedPreparedPick()
+            guard let held = preparedEpisode, preparedEpisodeChoice == choice,
+                  choice == seriesStickyKey.map({ SeriesSourceSticky.currentSnapshot(for: $0) }),
+                  held.preparedRemux == nil, held.transport == nil, held.torrentPreparationLease == nil,
+                  held.debridRef == nil, ownsWatchedRelease,
+                  let alternate = owner.alternateOpening(in: held.preparedAlternatives, after: key.source,
+                      base: held.engineAddonBase, choice: choice, watching: currentStream,
+                      season: season, episode: episode, title: meta.name),
+                  nextVideo.allowReplacement(for: key, with: alternate.selection.url) else { return }
+            preparedEpisode = PlayerEpisodeStream(stream: alternate.stream, url: alternate.selection.url,
+                meta: held.meta, title: held.title, resume: held.resume, engineAddonBase: held.engineAddonBase,
+                preparationRequest: held.preparationRequest, supplyingAddon: held.supplyingAddon)
+            DiagnosticsLog.log("binge", "next video retained another verified delivery")
         }, authorized: {
             !loadFailed && !playbackExited && !effectivelyLive && !skipEditActive && !castOwnsPlayback && episodeAdvanceInFlightTarget == nil
                 && !sleepAtEpisodeEnd && !upNextSuppressed && episodeEndAutoplay && downloadedPlayback == nil
@@ -12913,7 +12925,7 @@ struct PlayerScreen: View {
             return false
         }
         let heldGeneration = nextEpisodePreparationGeneration
-        let conflictingURL = nextVideo.beginAdvance(episode: videoId, generation: heldGeneration)
+        let conflictingURLs = nextVideo.beginAdvance(episode: videoId, generation: heldGeneration)
         let rejectedStreams = languageRejectedStreams
         let retainedPreparedEpisode = takePreparedEpisode(for: videoId)
         let buffered = nextVideo.take(retainedPreparedEpisode.map {
@@ -13027,7 +13039,7 @@ struct PlayerScreen: View {
                             await SeriesSourceSticky.resolveIfCurrent(choice) {
                                 await SeriesSourceSticky.$resolvingChoice.withValue(choice) {
                                     await SeriesSourceSticky.$rejectedStreams.withValue(rejectedStreams) {
-                                        await EpisodeRedirectVeto.$resolving.withValue(conflictingURL) {
+                                        await EpisodeRedirectVeto.$resolving.withValue(conflictingURLs) {
                                             await AppleEpisodeResolverAdmission.resolve(resolverRoute)
                                         }
                                     }
@@ -13058,8 +13070,8 @@ struct PlayerScreen: View {
                 return
             }
             guard let es = resolved, resolutionBudget.canAdmit(at: ProcessInfo.processInfo.systemUptime),
-                  es.url != conflictingURL,
-                  EpisodeRedirectVeto.permits(es.stream.url, excluding: conflictingURL),
+                  !conflictingURLs.contains(es.url),
+                  EpisodeRedirectVeto.permits(es.stream.url, excluding: conflictingURLs),
                   sourceReceipt.admitsMemberForPlayback(es.stream, url: es.url, base: es.engineAddonBase,
                       meta: es.meta, choice: choice, resolved: es.debridRef != nil,
                       prepared: retainedPreparedEpisode != nil,

@@ -30,6 +30,29 @@ import Foundation
             bingeGroup: "watched", audioLanguage: "en", resolution: 2160, watchedClass: .instant,
             installation: PlaybackInstallation.token(for: base, profile: profile), measuredResolution: 2160,
             displayedHeight: 1744, sourceGrade: file.grade?.rawValue, releaseTeamKey: file.teamKey)
+        do {
+            let failed = row("2160p.WEB-DL", release: "watched", path: "old")
+            let alternate = row("2160p.WEB-DL", release: "watched", path: "new")
+            func second(_ candidates: [CoreStream], from route: String = base,
+                        sourceOwner: EpisodeSourceOwner = owner) -> CoreStream? {
+                sourceOwner.alternateOpening(in: [.init(id: route, addon: addon, streams: candidates)],
+                    after: failed.playableURL!, base: base, choice: choice, watching: current,
+                    season: 1, episode: 2, title: "Example")?.stream
+            }
+            check(second([alternate]) == alternate, "read another verified direct delivery before credits")
+            var retired = owner
+            retired.isCurrent = false
+            check(second([alternate], sourceOwner: retired) == nil && second([alternate], from: base + "/new") == nil,
+                  "a second opening belongs to one profile and installed provider")
+            for invalid in [failed, current, row("2160p.WEB-DL", release: "watched", path: "old", query: "?token=fresh"),
+                            row("2160p.WEB-DL", release: "watched", episode: 3),
+                            row("1080p.WEB-DL", release: "watched"), row("2160p.WEB-DL", release: "different"),
+                            row("2160p.WEB-DL", release: "watched", path: "api/v1/debrid/playback/abc"),
+                            row("2160p.WEB-DL.French", release: "watched"),
+                            row("2160p.WEB-DL", release: "watched", headers: ["User-Agent": "Example/1"])] {
+                check(second([invalid]) == nil, "no replacement from a stale, conflicting or request-only link")
+            }
+        }
         func receipt(_ rows: [CoreStream], from mounted: CoreStream = current, source: String = base,
                      audio: String = "en", active: EpisodeSourceOwner = owner, deadline: TimeInterval = .infinity) -> EpisodeSourceReceipt {
             let receipt = EpisodeSourceReceipt(videoID: video.id, owner: active)

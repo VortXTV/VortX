@@ -146,11 +146,11 @@ enum NextVideoReadPolicy {
 /// An add-on can rename a row without changing its URL. Scope the exclusion to
 /// one in-player resolver task so a manual selection keeps the complete list.
 enum EpisodeRedirectVeto {
-    @TaskLocal static var resolving: URL?
+    @TaskLocal static var resolving: Set<URL> = []
 
-    static func permits(_ raw: String?, excluding conflict: URL?) -> Bool {
-        guard let conflict, let raw else { return true }
-        return URL(string: raw) != conflict
+    static func permits(_ raw: String?, excluding conflicts: Set<URL>) -> Bool {
+        guard !conflicts.isEmpty, let raw, let url = URL(string: raw) else { return true }
+        return !conflicts.contains(url)
     }
 }
 
@@ -164,8 +164,9 @@ final class NextVideoPreloader {
     func needsSignedRenewal(_ key: Key, preparedAt: Date?, position: Double, duration: Double) -> Bool { false }
     func canUseSource(_ key: Key) -> Bool { true }
     func conflictingSource(episode: String, generation: Int) -> URL? { nil }
-    func beginAdvance(episode: String, generation: Int) -> URL? { nil }
-    func rejectedSource(episode: String?) -> URL? { nil }
+    func allowReplacement(for key: Key, with source: URL) -> Bool { false }
+    func beginAdvance(episode: String, generation: Int) -> Set<URL> { [] }
+    func rejectedSources(episode: String?) -> Set<URL> { [] }
     func clearRejectedSource() {}
     func update(_ key: Key, position: Double, duration: Double, eligible: Bool, expectedSize: Int64?,
                 permitsMediaLocation: NextVideoLocationCheck, onConflict: () -> Void,
@@ -698,6 +699,8 @@ final class NextVideoPreloader {
     private struct Conflict {
         let key: Key
         let current: Owner
+        let sources: Set<URL>
+        var replacement: Key?
     }
     private var conflict: Conflict?
     private var playbackConflict: Conflict?
@@ -727,28 +730,40 @@ final class NextVideoPreloader {
         return conflict.key.source
     }
 
+    /// Reserve one already verified alternate for the next eligible tick. This
+    /// never starts a lookup or a read, and cannot reopen the refused member.
+    func allowReplacement(for key: Key, with source: URL) -> Bool {
+        guard !Task.isCancelled, attempt == key, let denied = conflict, denied.key == key,
+              denied.current(), denied.sources.count == 1, denied.replacement == nil,
+              !denied.sources.contains(source), NextVideoBuffer.permitsReadAhead(source) else { return false }
+        conflict?.replacement = Key(episode: key.episode, generation: key.generation, source: source)
+        return true
+    }
+
     /// Transfer the refusal before take retires the preparation. A replacement
     /// decoder or audio retry can retire many preparations for this same episode.
-    func beginAdvance(episode: String, generation: Int) -> URL? {
-        guard !Task.isCancelled else { return nil }
+    func beginAdvance(episode: String, generation: Int) -> Set<URL> {
+        guard !Task.isCancelled else { return [] }
         if conflictingSource(episode: episode, generation: generation) != nil {
             playbackConflict = conflict
         } else if playbackConflict?.key.episode != episode {
             clearRejectedSource()
         }
-        return rejectedSource(episode: episode)
+        return rejectedSources(episode: episode)
     }
 
-    func rejectedSource(episode: String?) -> URL? {
-        guard !Task.isCancelled, let playbackConflict, playbackConflict.key.episode == episode else { return nil }
-        guard playbackConflict.current() else { clearRejectedSource(); return nil }
-        return playbackConflict.key.source
+    func rejectedSources(episode: String?) -> Set<URL> {
+        guard !Task.isCancelled, let playbackConflict, playbackConflict.key.episode == episode else { return [] }
+        guard playbackConflict.current() else { clearRejectedSource(); return [] }
+        return playbackConflict.sources
     }
 
     func clearRejectedSource() { playbackConflict = nil }
 
     func canUseSource(_ key: Key) -> Bool {
-        guard conflict?.key != key, rejectedSource(episode: key.episode) != key.source else { return false }
+        if let conflict, conflict.key.episode == key.episode, conflict.key.generation == key.generation,
+           conflict.sources.contains(key.source) { return false }
+        guard !rejectedSources(episode: key.episode).contains(key.source) else { return false }
         guard let expires = sourceExpiry(key.source), expires <= now() else { return true }
         return ready.map { $0.key == key && fresh($0) } ?? false
     }
@@ -774,6 +789,10 @@ final class NextVideoPreloader {
                 return
             }
             self.handoff = nil
+        }
+        if let conflict, conflict.key.episode == key.episode, conflict.key.generation == key.generation {
+            guard conflict.current(), conflict.replacement == key else { return }
+            if attempt == conflict.key { attempt = nil }
         }
         if attempt != nil && attempt != key { invalidate() }
         guard attempt == nil || (authorized() && current()) else {
@@ -872,7 +891,8 @@ final class NextVideoPreloader {
             } catch is NextVideoBuffer.ConflictingLocation {
                 guard !Task.isCancelled, let self, self.attempt == key, permitted() else { return }
                 self.ready = nil
-                self.conflict = Conflict(key: key, current: current)
+                let refused = (self.conflict?.sources ?? []).union([key.source])
+                self.conflict = Conflict(key: key, current: current, sources: refused)
                 onConflict()
                 DiagnosticsLog.log("binge", "next video rejected conflicting episode")
             } catch {
