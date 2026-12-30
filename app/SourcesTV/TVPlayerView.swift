@@ -7692,6 +7692,32 @@ struct TVPlayerView: View {
         }
     }
 
+    /// #95: before dead-ending, hand the trailer to the YouTube app (the SAME id the in-app path
+    /// played, so the user's trailer-language preference carries over). Attempted at most once per
+    /// playback (a stall watchdog can re-fire this); only when the open fails (no YouTube app
+    /// installed) or no YouTube id exists does the "Trailer unavailable" note show. On a successful
+    /// hand-off the dead player is torn down through leavePlayback() (stop() before dismiss, the
+    /// straddle rule), so returning from the YouTube app lands on the detail page, not a dead player.
+    private func finishUnplayableTrailer() {
+        if let yt = trailerYouTubeID, !triedYouTubeAppRescue {
+            triedYouTubeAppRescue = true
+            YouTubeAppOpener.openTrailer(youTubeID: yt) { opened in
+                if opened {
+                    DiagnosticsLog.log("player", "trailer served by the YouTube app after in-app failure")
+                    leavePlayback()
+                } else {
+                    DiagnosticsLog.log("player", "trailer load failed, YouTube app unavailable")
+                    loadErrorMsg = "Trailer unavailable."
+                    presentTerminalLoadFailure()
+                }
+            }
+            return
+        }
+        DiagnosticsLog.log("player", "trailer load failed, showing the note")
+        loadErrorMsg = "Trailer unavailable."
+        presentTerminalLoadFailure()
+    }
+
     /// The playing source is dead (its retry, stall, or warm-up budget ran out): mark it
     /// exhausted and hop to the next-best untried source automatically. Returns false when the
     /// hop budget is spent or nothing untried remains; the caller then shows the error overlay.
@@ -7710,29 +7736,7 @@ struct TVPlayerView: View {
         // Instead show the load-error overlay ("Trailer unavailable") and stop. Return true so the caller
         // treats the failure as handled and does not also paint its own (content-stream) error message.
         if isTrailer {
-            // #95: before dead-ending, hand the trailer to the YouTube app (the SAME id the in-app path
-            // played, so the user's trailer-language preference carries over). Attempted at most once per
-            // playback (a stall watchdog can re-fire this guard); only when the open fails (no YouTube app
-            // installed) or no YouTube id exists does the "Trailer unavailable" note show. On a successful
-            // hand-off the dead player is torn down through leavePlayback() (stop() before dismiss, the
-            // straddle rule), so returning from the YouTube app lands on the detail page, not a dead player.
-            if let yt = trailerYouTubeID, !triedYouTubeAppRescue {
-                triedYouTubeAppRescue = true
-                YouTubeAppOpener.openTrailer(youTubeID: yt) { opened in
-                    if opened {
-                        DiagnosticsLog.log("player", "trailer served by the YouTube app after in-app failure")
-                        leavePlayback()
-                    } else {
-                        DiagnosticsLog.log("player", "trailer load failed, YouTube app unavailable")
-                        loadErrorMsg = "Trailer unavailable."
-                        presentTerminalLoadFailure()
-                    }
-                }
-                return true
-            }
-            DiagnosticsLog.log("player", "trailer load failed, showing the note")
-            loadErrorMsg = "Trailer unavailable."
-            presentTerminalLoadFailure()
+            finishUnplayableTrailer()
             return true
         }
         // The playing source is being abandoned for FAILURE, whatever the caller's reason: this is the one
@@ -9027,8 +9031,7 @@ struct TVPlayerView: View {
         let alternate = YouTubeDirectResolver.alternateRendition(for: playing)
         guard let retry = trailerRecovery.take(current: playing, alternate: alternate, position: position) else {
             DiagnosticsLog.log("trailer", "no further rendition, automatic recovery stopped")
-            loadErrorMsg = "Trailer unavailable."
-            presentTerminalLoadFailure()
+            finishUnplayableTrailer()
             return
         }
         DiagnosticsLog.log("trailer", "switching once to the clip's alternate rendition")
@@ -9054,7 +9057,7 @@ struct TVPlayerView: View {
         case .recover, .stop:
             mpv.parkAfterTerminalFailure(owner: event.loadToken)
             guard isSeekable else {
-                presentTerminalLoadFailure()
+                finishUnplayableTrailer()
                 return true
             }
             handleMidPlayFailure("Trailer video stopped", loadToken: event.loadToken,
@@ -11236,8 +11239,7 @@ struct TVPlayerView: View {
         failedResumeSeekRetry = (owner, target)
         resumeSeconds = target
         resumeIsMidPlayRecovery = true
-        loadErrorMsg = "Trailer unavailable."
-        presentTerminalLoadFailure()
+        finishUnplayableTrailer()
     }
 
     private func recoverFromUnsettledResume(target: Double, owner: PlayerLoadToken) {
@@ -12214,8 +12216,7 @@ struct TVPlayerView: View {
         guard issuedToken != nil else {
             if isTrailer {
                 // The retired trailer has no further ticks to clear a retry spinner.
-                loadErrorMsg = "Trailer unavailable."
-                presentTerminalLoadFailure()
+                finishUnplayableTrailer()
                 return
             }
             // No new mount owns these resets or a load timeout. The previous surface, position,

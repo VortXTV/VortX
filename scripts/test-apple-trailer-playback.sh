@@ -43,7 +43,18 @@ retry = tv.split("func retryLoad(resetAutoRetries:", 1)[1].split("startLoadTimeo
 assert retry.index("guard issuedToken != nil") < retry.index("resumeSeconds = resume")
 assert "resumeIsMidPlayRecovery = true" in retry
 refused = retry.split("guard issuedToken != nil else", 1)[1].split("if isTrailer, resume", 1)[0]
-assert "if isTrailer" in refused and "presentTerminalLoadFailure()" in refused
+assert "if isTrailer" in refused and "finishUnplayableTrailer()" in refused
+
+# Every way a TV trailer can end for good offers the YouTube app first, and only once.
+ending = tv.split("private func finishUnplayableTrailer()", 1)[1].split("\n    }\n", 1)[0]
+assert ending.index("YouTubeAppOpener.openTrailer(") < ending.index('loadErrorMsg = "Trailer unavailable."')
+assert "!triedYouTubeAppRescue" in ending and "triedYouTubeAppRescue = true" in ending
+assert tv.count('loadErrorMsg = "Trailer unavailable."') == ending.count('loadErrorMsg = "Trailer unavailable."')
+for owner, following in [("func hopToNextSource(", "The playing source is being abandoned"),
+                         ("func recoverTrailer(", "func handleTrailerVideoStall("),
+                         ("func handleTrailerVideoStall(", "func deferTrailerRetry("),
+                         ("func stopTrailerResume(", "func recoverFromUnsettledResume(")]:
+    assert "finishUnplayableTrailer()" in tv.split(owner, 1)[1].split(following, 1)[0], owner
 
 phone = (root / "Sources/PlayerScreen.swift").read_text()
 recovery = phone.split("func retryLoad(resetAutoRetries:", 1)[1].split("func presentTerminalLoadFailure", 1)[0]
@@ -75,7 +86,8 @@ for path in ["SourcesTV/TVPlayerView.swift", "Sources/PlayerScreen.swift"]:
         assert "pendingLibmpvResumeSeek = resumeTarget" in issued
         assert "midPlayFailureResume = resumeTarget" in issued
     bounded = player.split("func recoverTrailer(at", 1)[1].split("func handleTrailerVideoStall", 1)[0]
-    assert "trailerRecovery.take(" in bounded and "presentTerminalLoadFailure()" in bounded
+    ends = "finishUnplayableTrailer()" if player == tv else "presentTerminalLoadFailure()"
+    assert "trailerRecovery.take(" in bounded and ends in bounded
     assert "retryLoad(trailerRetry: retry)" in bounded and "hopToNextSource(" not in bounded
     for event in ["func handleMidPlayFailure(", "func handleLoadFailure(", "func handleStartTimeout(", "func recoverFromStall("]:
         body = player.split(event, 1)[1].split("private func", 1)[0]
