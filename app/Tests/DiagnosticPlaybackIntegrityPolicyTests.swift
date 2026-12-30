@@ -1045,10 +1045,12 @@ private enum DiagnosticPlaybackIntegrityPolicyTests {
             expect(gate.contains("EpisodicAssetSanityPolicy.recovery(") && gate.contains("hasAlternative: hasAlternative")
                    && gate.contains("allowBeyondFailureBudget: true, rejectedFile: true")
                    && source.contains("let hasAlternative = canReplaceRejectedAsset")
-                   && source.components(separatedBy: "allowBeyondFailureBudget: true, rejectedFile: true").count == 3
+                   && source.components(separatedBy: "allowBeyondFailureBudget: true, rejectedFile: true").count == 2
+                   && gate.contains("hasDifferentFile(after: currentStream)")
+                   && source.contains("allowBeyondFailureBudget: true\n            )")
                    && source.contains("let target = pending.selectionReceipt?.directNext")
                    && source.contains("maxHops: maxSourceHops, rejectedFile: rejectedFile)"),
-                   "\(path): both decoder rejections can retry the pending reply and exclude the entire file")
+                   "\(path): only a decoded quality failure excludes every mirror, a temporary preview can try another link")
             expect(gate.contains("assetSanityAttempt.invalidate()") && gate.contains("presentTerminalLoadFailure()")
                    && gate.contains("pendingAdvance?.terminal = true") && gate.contains("playbackDeadlineClock.isPaused"),
                    "\(path): refused or exhausted quality recovery cannot commit a known downgrade")

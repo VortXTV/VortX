@@ -3020,7 +3020,8 @@ struct TVPlayerView: View {
             sameRelease: choice.matchesRelease(installation: mountedInstallation,
                                                group: currentStream?.behaviorHints?.bingeGroup)
         ) == .reject else { return false }
-        let hasAlternative = !qualityFloorHopUsed && canReplaceRejectedAsset
+        let hasAlternative = !qualityFloorHopUsed && canReplaceRejectedAsset &&
+            pendingAdvance?.selectionReceipt?.hasDifferentFile(after: currentStream) != false
         let decoded = EpisodicAssetSanityPolicy.decodedResolutionClass(
             width: evidence.actualWidth, height: evidence.actualHeight
         )
@@ -3091,9 +3092,10 @@ struct TVPlayerView: View {
             resumeSeconds = requestedResume
             resumeIsMidPlayRecovery = false   // the ORIGINAL stored resume, not a play head: keep the near-end guard
             if hopToNextSource(
+                // A provider's temporary placeholder condemns this address only.
                 reason: "source returned a short audio-less preview",
                 resumeOverride: requestedResume,
-                allowBeyondFailureBudget: true, rejectedFile: true
+                allowBeyondFailureBudget: true
             ) {
                 // AVPlayer resets a new logical URL to play. Restore only a genuine viewer pause,
                 // after admission, so both engines preserve intent without pausing a playing replacement.
@@ -7860,6 +7862,8 @@ struct TVPlayerView: View {
             uncommittedIdentityBlocked = true
             loadTimeout?.cancel()
             recoveryDeadline?.cancel(); recoveryDeadline = nil
+            resumeAfterLanguageRetry = resumeAfterLanguageRetry || !isPaused
+            coordinator.player?.pause()
             incomingAudioHold.finish()
             retireSceneCare()
             coordinator.player?.invalidateLoadToken()
@@ -10166,7 +10170,6 @@ struct TVPlayerView: View {
     /// later dismissal can each call this. Same shape as the debrid-crash straddle root cause
     /// (stop-before-dismiss): engine down first, then the surface state change.
     private func presentTerminalLoadFailure() {
-        incomingAudioHold.finish()
         // A retry can reach this point on the very task we retire below.
         observeSourceFailure()
         failedEpisodeSources = captureEpisodeSourceRecovery()
@@ -10183,8 +10186,10 @@ struct TVPlayerView: View {
         reconnecting = false
         TerminalLoadFailurePolicy.presentTerminal(
             retire: {
-                if let mpv = coordinator.player as? MPVMetalViewController, let owner = mpv.activeLoadToken {
-                    mpv.parkAfterTerminalFailure(owner: owner)
+                defer { incomingAudioHold.finish() }
+                if let mpv = coordinator.player as? MPVMetalViewController {
+                    if let owner = mpv.activeLoadToken { mpv.parkAfterTerminalFailure(owner: owner) }
+                    else { mpv.pause() } // A retired callback token does not stop the decoder.
                     return
                 }
                 guard TerminalLoadFailurePolicy.shouldRetireBeforePublish(
@@ -15872,7 +15877,8 @@ struct TVPlayerView: View {
             currentOwner: currentEpisodeResolutionOwner, admitted: episodeResolutionAdmitted, exited: leftPlayback)
     }
 
-    private func armEpisodeResolutionDeadline(owner: EpisodeResolutionOwner, budget suppliedBudget: EpisodeResolutionBudget? = nil) {
+    private func armEpisodeResolutionDeadline(owner: EpisodeResolutionOwner, budget suppliedBudget: EpisodeResolutionBudget? = nil,
+                                              qualityFailure: String? = nil) {
         let budget = suppliedBudget ?? EpisodeResolutionBudget(episodeID: owner.videoID,
             origin: .manual, now: ProcessInfo.processInfo.systemUptime)
         episodeResolutionTask?.cancel()
@@ -15902,7 +15908,7 @@ struct TVPlayerView: View {
             switchingEpisode = false
             reconnecting = false
             buffering = false
-            loadErrorMsg = "No playable source resolved within \(Int(Self.episodeResolutionDeadlineSeconds)) seconds."
+            loadErrorMsg = qualityFailure ?? "No playable source resolved within \(Int(Self.episodeResolutionDeadlineSeconds)) seconds."
             DiagnosticsLog.log(
                 "binge",
                 "episode resolve deadline reached before player admission for \(VXProbeRedaction.identityToken(owner.videoID)) origin=\(budget.origin.rawValue) elapsed=\(Int(budget.elapsed(at: ProcessInfo.processInfo.systemUptime)))s"
@@ -16279,7 +16285,8 @@ struct TVPlayerView: View {
         }
         pendingAdvance?.selectionReceipt = handoff
         episodeViewerRetry = handoff.viewerRetry(from: curMeta, choice: choice)
-        armEpisodeResolutionDeadline(owner: resolutionOwner, budget: resolutionBudget)
+        armEpisodeResolutionDeadline(owner: resolutionOwner, budget: resolutionBudget,
+                                     qualityFailure: handoff.qualityFailure)
         DiagnosticsLog.log("binge", "episode resolve begin target=\(VXProbeRedaction.identityToken(v.id)) origin=\(resolutionBudget.origin.rawValue) budget=\(Int(Self.episodeResolutionDeadlineSeconds))s prepared=\(preparedEpisode != nil)")
         showInfo = true; selected = .play; flashControls()
 
@@ -16688,7 +16695,6 @@ struct TVPlayerView: View {
                         coordinator.player?.play()
                     }
                     startLoadTimeout()
-                    if handoff.needsPanel { hydrateEpisodeSourcesForPlayerUI(newMeta, remaining: handoff) }
                     return
             }
             guard episodeSwitchIsCurrent(
@@ -16697,8 +16703,8 @@ struct TVPlayerView: View {
             ) else { return }
             pendingAdvance = nil
             if restoreSupersededAdvance() { return }
-            loadErrorMsg = rejectedStreams.isEmpty ? "No playable source found for this episode."
-            : "No source with your selected audio language could be played. Choose another source or audio language."
+            loadErrorMsg = handoff.qualityFailure ?? (rejectedStreams.isEmpty ? "No playable source found for this episode."
+                : "No source with your selected audio language could be played. Choose another source or audio language.")
             // The advance never ISSUED a load (no source resolved), so the player still coherently holds
             // the OUTGOING episode and every pointer still names it: cancel the pending advance outright.
             // (An advance whose ISSUED load then fails keeps its pendingAdvance, so the error overlay's
@@ -16738,6 +16744,11 @@ struct TVPlayerView: View {
         curTitle = pending.title
         curDebridRef = pending.debridRef
         acceptSubtitleTimingReplacement(scope: acceptedSubtitleTimingScope, clearNewEngineDelay: false)
+        // Leave the provider reply with the pending load until the first frame.
+        // A dead address can then try the next mirror without asking the add-on again.
+        if let receipt = pending.selectionReceipt, receipt.needsPanel {
+            hydrateEpisodeSourcesForPlayerUI(pending.meta, remaining: receipt)
+        }
         // The caller replays deferredTrackList only after this scope is accepted.
         switchingEpisode = false
         playbackSessionID = UUID().uuidString

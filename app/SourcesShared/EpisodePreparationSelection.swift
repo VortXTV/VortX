@@ -2081,6 +2081,22 @@ extension EpisodeSourceReceipt {
                                   choice: SeriesSourceSticky.Snapshot, target: DirectNext)?
     }
 
+    // A complete reply can sometimes prove that a quality hop would only
+    // reopen the exact same picture. A prepared subset cannot prove that.
+    func hasDifferentFile(after row: CoreStream?) -> Bool {
+        guard let row, let target = directNext,
+              let reply = watchedReply(seriesID: target.seriesID, requiringFresh: true),
+              reply.streams.contains(row) else { return true }
+        var remaining = target
+        remaining.rejected.append(DirectNext.refusal(of: row, cause: .wrongFile))
+        return reply.streams.contains(where: remaining.permitsRetry)
+    }
+
+    var qualityFailure: String? {
+        guard directNext?.rejected.contains(where: { $0.cause == .wrongFile }) == true else { return nil }
+        return "This stream plays below the previous episode’s resolution. Choose another source."
+    }
+
     func audioRetry(after row: CoreStream?, url: URL?, choice: SeriesSourceSticky.Snapshot?) -> MemberRetry? {
         guard let target = directNext, BingeAudioContinuityPolicy.shouldRetry(
             newlyRejected: true, rejectedCount: target.rejected.count - target.failedOpenings + 1) else { return nil }

@@ -196,7 +196,7 @@ import Foundation
             precondition(surface.contains(".expectDirectNext(from:") && selector.contains("guard !prepared, !resolved, admitsDirectNext(")
                          && selector.contains("directNext?.issuedInstallation = proof.installation")
                          && selector.contains("directNext?.issuedResolutionURL = url")
-                         && surface.contains("audio: selected?.lang ?? observedAudioLanguage")
+                         && surface.contains("audio: choice?.audioLanguage ?? selected?.lang ?? observedAudioLanguage")
                          && surface.contains("exhausted: exhaustedURLs"),
                          "both cold players bind the recovery to watched tracks, blocked media and issue-time admission")
             // End-file and premature EOF mark the issued mount terminal before handleLoadFailure.
@@ -222,11 +222,25 @@ import Foundation
                          && surface.contains("$0.behaviorHints?.bingeGroup != choice.bingeGroup")
                          && surface.contains(".accept([winner], videoID:"),
                          "prepared and cold failures must reuse the original verified release and recheck actual audio")
+            let replacement = surface.components(separatedBy: "let retry = receipt.openingRetry(").last!
+                .components(separatedBy: "\n        }").first!
+            precondition(replacement.contains("resumeAfterLanguageRetry = resumeAfterLanguageRetry || !isPaused\n            coordinator.player?.pause()\n            incomingAudioHold.finish()\n            retireSceneCare()\n            coordinator.player?.invalidateLoadToken()"),
+                         "quiet the rejected file before releasing the audio hold and retiring its token")
+            let terminal = surface.components(separatedBy: "private func presentTerminalLoadFailure()").last!
+                .components(separatedBy: "publish: {").first!
+            precondition(terminal.contains("defer { incomingAudioHold.finish() }") &&
+                         terminal.contains("mpv.parkAfterTerminalFailure(owner: owner)") && terminal.contains("else { mpv.pause() }"),
+                         "a retired token cannot leave the player running behind a terminal overlay")
             precondition(surface.contains("episodeResolutionDeadlineSeconds = EpisodeResolutionBudget.maximumDuration"))
             precondition(surface.contains("budget.deadline - ProcessInfo.processInfo.systemUptime"))
             precondition(surface.contains("origin=\\(budget.origin.rawValue)"))
             precondition(surface.contains("budget: resolutionBudget"))
         }
+        let commit = tvRoutes.components(separatedBy: "private func commitPendingAdvanceOnFirstFrame(").last!
+            .components(separatedBy: "private func ").first!
+        precondition(!tvRoutes.contains("hydrateEpisodeSourcesForPlayerUI(newMeta, remaining: handoff)") &&
+                     commit.contains("hydrateEpisodeSourcesForPlayerUI(pending.meta, remaining: receipt)"),
+                     "the active tvOS handoff keeps its fresh provider reply until the picture commits")
         precondition(ios.contains("EpisodeResolutionBudget.$current.withValue(resolutionBudget)"))
         precondition(detail.components(separatedBy: "deadline: resolutionBudget.candidateDeadline").count == 3,
                      "CW and detail callbacks pass the same deadline into actual candidate helper")

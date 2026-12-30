@@ -857,16 +857,19 @@ extension EpisodeAudioSelectionTests {
             guard count > 1 else { return }
             if count == 2 {
                 // A file the decoder has already identified as wrong cannot be tried again on a mirror.
+                let mirrors = live(first, watching: mounted, siblings: [rows[1]])
+                check(!mirrors.hasDifferentFile(after: first), "another address cannot repair the same low-resolution file")
                 let replacement = copy(2, 2, suffix: ".REPACK")
                 let wrong = live(first, watching: mounted, siblings: [rows[1], replacement])
                 wrong.directNext?.selectedByViewer = manual
                 let repaired = EpisodeSourceReceipt(videoID: meta.videoId, owner: owner)
                 check(picked(wrong).contains(first) && opens(first, wrong), "decoder opens first member \(caseName)")
+                check(wrong.hasDifferentFile(after: first), "an actual alternative can repair a decoded quality failure")
                 let rejected = wrong.openingRetry(after: first, url: first.playableURL, choice: choice,
                                                   maxHops: 4, rejectedFile: true)
                 check(repaired.resumeDirectNext(rejected, choice: choice) &&
                       repaired.remainingReply(seriesID: meta.libraryId, provider: provider) != nil &&
-                      repaired.directNext?.failedOpenings == 1 &&
+                      repaired.qualityFailure?.contains("resolution") == true && repaired.directNext?.failedOpenings == 1 &&
                       repaired.directNext?.selectedByViewer == manual &&
                       picked(repaired) == [replacement] &&
                       !opens(rows[1], repaired) && opens(replacement, repaired),

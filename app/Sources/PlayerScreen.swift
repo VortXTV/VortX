@@ -5576,7 +5576,8 @@ struct PlayerScreen: View {
             sameRelease: choice.matchesRelease(installation: mountedInstallation,
                                                group: currentStream?.behaviorHints?.bingeGroup)
         ) == .reject else { return false }
-        let hasAlternative = !qualityFloorHopUsed && canReplaceRejectedAsset
+        let hasAlternative = !qualityFloorHopUsed && canReplaceRejectedAsset &&
+            pendingAdvance?.selectionReceipt?.hasDifferentFile(after: currentStream) != false
         let decoded = EpisodicAssetSanityPolicy.decodedResolutionClass(
             width: evidence.actualWidth, height: evidence.actualHeight
         )
@@ -5642,9 +5643,10 @@ struct PlayerScreen: View {
             hasStartedPlaying = false
             currentTime = 0
             if hopToNextSource(
+                // A provider's temporary placeholder condemns this address only.
                 reason: "source returned a short audio-less preview",
                 resumeOverride: requestedResume,
-                allowBeyondFailureBudget: true, rejectedFile: true
+                allowBeyondFailureBudget: true
             ) {
                 if viewerWasPaused { coordinator.player?.pause() }
                 return
@@ -8032,7 +8034,9 @@ struct PlayerScreen: View {
         if isTrailer { recoverTrailer(at: retryResumeTarget()); return }
         srcProbe("handleLoadFailure ENTER msg=\(msg.isEmpty ? "-" : msg)")
         // A prepared advance that fails before its first frame needs alternates for the failover hop below.
-        startDeferredEpisodeSourceHydration(for: pendingAdvance?.meta.videoId)
+        if pendingAdvance?.selectionReceipt?.directNext == nil {
+            startDeferredEpisodeSourceHydration(for: pendingAdvance?.meta.videoId)
+        }
         loadErrorMsg = msg
         loadTimeout?.cancel()
         if curIsTorrent {
@@ -8234,7 +8238,7 @@ struct PlayerScreen: View {
     /// later dismissal can each call this. Same shape as the debrid-crash straddle root cause
     /// (stop-before-dismiss): engine down first, then the surface state change.
     private func presentTerminalLoadFailure() {
-        incomingAudioHold.finish()
+        startDeferredEpisodeSourceHydration(for: pendingAdvance?.meta.videoId)
         // A retry can reach this point on the very task we retire below.
         observeSourceFailure()
         failedEpisodeSources = captureEpisodeSourceRecovery()
@@ -8252,8 +8256,10 @@ struct PlayerScreen: View {
         buffering = false
         TerminalLoadFailurePolicy.presentTerminal(
             retire: {
-                if let mpv = coordinator.player as? MPVMetalViewController, let owner = mpv.activeLoadToken {
-                    mpv.parkAfterTerminalFailure(owner: owner)
+                defer { incomingAudioHold.finish() }
+                if let mpv = coordinator.player as? MPVMetalViewController {
+                    if let owner = mpv.activeLoadToken { mpv.parkAfterTerminalFailure(owner: owner) }
+                    else { mpv.pause() } // A retired callback token does not stop the decoder.
                     return
                 }
                 guard TerminalLoadFailurePolicy.shouldRetireBeforePublish(
@@ -11049,6 +11055,8 @@ struct PlayerScreen: View {
             uncommittedIdentityBlocked = true
             loadTimeout?.cancel()
             recoveryDeadline?.cancel(); recoveryDeadline = nil
+            resumeAfterLanguageRetry = resumeAfterLanguageRetry || !isPaused
+            coordinator.player?.pause()
             incomingAudioHold.finish()
             retireSceneCare()
             coordinator.player?.invalidateLoadToken()
@@ -12715,7 +12723,8 @@ struct PlayerScreen: View {
         )
     }
 
-    private func armEpisodeResolutionDeadline(owner: EpisodeResolutionOwner, budget: EpisodeResolutionBudget) {
+    private func armEpisodeResolutionDeadline(owner: EpisodeResolutionOwner, budget: EpisodeResolutionBudget,
+                                              qualityFailure: String? = nil) {
         episodeResolutionTask?.cancel()
         episodeResolutionDeadlineTask?.cancel()
         episodeResolutionOwner = owner
@@ -12746,7 +12755,7 @@ struct PlayerScreen: View {
             reconnecting = false
             buffering = false
             failedEpisodeResolutionID = owner.videoID
-            loadErrorMsg = "No playable source resolved within \(Int(Self.episodeResolutionDeadlineSeconds)) seconds."
+            loadErrorMsg = qualityFailure ?? "No playable source resolved within \(Int(Self.episodeResolutionDeadlineSeconds)) seconds."
             DiagnosticsLog.log(
                 "binge",
                 "episode resolve deadline reached before player admission for \(VXProbeRedaction.identityToken(owner.videoID)) origin=\(budget.origin.rawValue) elapsed=\(Int(budget.elapsed(at: ProcessInfo.processInfo.systemUptime)))s"
@@ -13031,7 +13040,8 @@ struct PlayerScreen: View {
                 verifiedCurrentHash: verifiedCurrentHash, currentService: currentCachedService)
         }
         episodeViewerRetry = sourceReceipt.viewerRetry(from: curMeta, choice: choice)
-        armEpisodeResolutionDeadline(owner: resolutionOwner, budget: resolutionBudget)
+        armEpisodeResolutionDeadline(owner: resolutionOwner, budget: resolutionBudget,
+                                     qualityFailure: sourceReceipt.qualityFailure)
         episodeResolutionSourceIsCurrent = { sourceOwner.isCurrent && SeriesSourceSticky.admits(choice) }
         DiagnosticsLog.log("binge", "episode resolve begin target=\(VXProbeRedaction.identityToken(videoId)) origin=\(resolutionBudget.origin.rawValue) budget=\(Int(Self.episodeResolutionDeadlineSeconds))s prepared=\(retainedPreparedEpisode != nil)")
         autoRetryTask?.cancel()
@@ -13152,7 +13162,7 @@ struct PlayerScreen: View {
                 if pendingAdvance?.terminal == true {
                     switchingEpisode = false
                     reconnecting = false; buffering = false
-                    loadErrorMsg = "The pending episode ended before it could start."
+                    loadErrorMsg = sourceReceipt.qualityFailure ?? "The pending episode ended before it could start."
                     presentTerminalLoadFailure()
                     return
                 }
@@ -13168,7 +13178,7 @@ struct PlayerScreen: View {
                 switchingEpisode = false
                 reconnecting = false; buffering = false
                 failedEpisodeResolutionID = videoId
-                loadErrorMsg = "Couldn't load that episode. Retry to find its sources again."
+                loadErrorMsg = sourceReceipt.qualityFailure ?? "Couldn't load that episode. Retry to find its sources again."
                 presentTerminalLoadFailure()
                 return
             }
@@ -13183,7 +13193,7 @@ struct PlayerScreen: View {
                 if pendingAdvance?.terminal == true {
                     switchingEpisode = false
                     reconnecting = false; buffering = false
-                    loadErrorMsg = "The pending episode ended before it could start."
+                    loadErrorMsg = sourceReceipt.qualityFailure ?? "The pending episode ended before it could start."
                     presentTerminalLoadFailure()
                     return
                 }

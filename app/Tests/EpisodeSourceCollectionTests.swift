@@ -510,7 +510,9 @@ final class EpisodeFixtureProtocol: URLProtocol, @unchecked Sendable {
         let advanceCommit = region(player, "private func commitPendingAdvanceOnFirstFrame(", "/// FOREGROUND RECONCILE")
         let loadFailure = region(player, "private func handleLoadFailure(", "guard autoRetryCount < maxAutoRetries")
         check(advanceCommit.contains("startDeferredEpisodeSourceHydration(for: pending.meta.videoId)")
-            && loadFailure.contains("startDeferredEpisodeSourceHydration(for: pendingAdvance?.meta.videoId)"), "parked alternative collection starts at the first frame, or at the first load failure for failover")
+            && loadFailure.contains("if pendingAdvance?.selectionReceipt?.directNext == nil {\n            startDeferredEpisodeSourceHydration(")
+            && player.contains("private func presentTerminalLoadFailure() {\n        startDeferredEpisodeSourceHydration("),
+              "a pending retry keeps its fresh provider reply until the first frame or a terminal failure")
         let resumeHydration = region(player, "private func hydrateDirectResumeMetadataForPlayerUI()", "private func hydrateDirectResumeSeriesInventory")
         check(resumeHydration.contains("if isEpisodePlaybackContext {") && resumeHydration.contains("hydrateEpisodeSources(current, owner: owner)\n            return"), "current-series resume sources cannot evict shared detail while movie route remains unchanged")
         let tvResume = region(tv, "private func hydrateDirectResumeMetadataForPlayerUI()", "private func hydrateDirectResumeSeriesInventory")
