@@ -261,6 +261,7 @@ extension SourcePreferences {
             requireKnownMatch: true, selectedLanguage: "eng") == .accepted && inventory.permitsCommit(owner: "b")
             && !inventory.permitsCommit(owner: "a"), "only the confirmed replacement can commit")
         witnessedDeliveryChecks(check)
+        watchedPeerChecks(check)
         EpisodeContinuationTests.run(check)
         if failures > 0 { print("FAIL \(failures) assertions"); exit(1) }
         print("PASS \(checks) checks for prepared and cold audio selection, unique member checks, ranking, retry and decoder admission")
@@ -517,6 +518,8 @@ extension EpisodeAudioSelectionTests {
         let right = row(2, label: ".V2")
         var wrong = [
             row(2, path: "files/S01", leaf: "E03.mkv"), row(2, path: "files", leaf: "s01ep03.mkv"),
+            row(2, path: "files/S01E02", leaf: "E03.mkv"), row(2, path: "files/E03"),
+            row(2, extra: ["description": "Example.S01E02\nE03.mkv"]),
             row(2, path: "files", leaf: "Episode_3.mkv"), row(2, path: "files/episode", leaf: "3.mkv"),
             row(2, label: ".English", extra: ["name": "[RD download] 4K"]),
             row(2, label: ".English", extra: ["name": "[RD+] Uncached"]),
@@ -557,5 +560,104 @@ extension EpisodeAudioSelectionTests {
         check(select([row(2, grade: "WEBRip", height: 1080)], watching: previous).isEmpty &&
               select([row(2, grade: "WEBRip", release: "other")], watching: previous).isEmpty,
               "the web fallback does not change quality class or release")
+    }
+}
+
+extension EpisodeAudioSelectionTests {
+    @MainActor private static func watchedPeerChecks(_ check: (Bool, String) -> Void) {
+        let base = "https://provider.example.org", addon = "Provider", profile = UUID().uuidString
+        let owner = EpisodeSourceOwner(installed: [(base, addon)])
+        let firstHash = String(repeating: "a", count: 40), secondHash = String(repeating: "b", count: 40)
+        func peer(_ episode: Int, label: String = "", hash: String = secondHash, index: Int? = 0,
+                  series: String = "Example", release: String = "watched", height: Int = 2160,
+                  extra: [String: Any] = [:]) -> CoreStream {
+            let name = "\(series).S01E0\(episode).\(height)p.WEB-DL\(label).HEVC-Group.mkv"
+            var data: [String: Any] = ["name": "4K", "infoHash": hash,
+                "behaviorHints": ["filename": name, "bingeGroup": release]]
+            data["fileIdx"] = index
+            return try! JSONDecoder().decode(CoreStream.self, from: JSONSerialization.data(withJSONObject:
+                data.merging(extra) { _, value in value }))
+        }
+        let previous = peer(1, hash: firstHash), next = peer(2), named = peer(2, label: ".English")
+        let file = StreamRanking.episodeFile(previous)
+        let choice = SeriesSourceSticky.Snapshot(seriesKey: "series", profile: profile, addon: addon,
+            bingeGroup: "watched", audioLanguage: "en", resolution: 2160, watchedClass: .peerToPeer,
+            installation: PlaybackInstallation.token(for: base, profile: profile), measuredResolution: 2160,
+            displayedHeight: 2160, sourceGrade: file.grade?.rawValue, releaseTeamKey: file.teamKey)
+        func ranked(_ rows: [CoreStream], watching: CoreStream = previous,
+                    snapshot: SeriesSourceSticky.Snapshot = choice, origin: String = base,
+                    prepared: Bool = false, deadline: TimeInterval = .infinity, viewer: Bool = false,
+                    armed: Bool = true, active: Bool = true, cached: Set<String> = [],
+                    refused: Set<URL> = [], allow: Bool = true) -> [CoreStream] {
+            let reply = CoreStreamSourceGroup(id: origin, addon: addon, streams: rows)
+            let receipt = EpisodeSourceReceipt(videoID: "next", owner: owner)
+            if armed {
+                receipt.directNext = .init(seriesID: "series", title: "Example", season: 1, episode: 2, current: watching,
+                    excluded: Set([watching.playableURL].compactMap { $0 }).union(refused), audio: snapshot.audioLanguage ?? "und",
+                    selectedByViewer: viewer)
+            }
+            if active {
+                receipt.acceptWatched(reply, seriesID: "series", provider: .init(source: .init(base: origin, name: addon),
+                    videoID: "next", streamID: "next", metadataID: nil, matchesWatchedInstallation: true), deadline: deadline)
+            }
+            let groups = owner.automaticGroups([reply], choice: snapshot, season: 1, episode: 2, cachedHashes: cached,
+                directOnly: prepared, cold: prepared ? nil : receipt, watching: watching, checkingAudioFor: "Example",
+                allowing: { _ in allow })
+            return StreamRanking.rankedCandidates(groups, continuity: nil, binge: snapshot.bingeGroup, sticky: snapshot.source,
+                stickyAuthoritative: false, preserveChosenRelease: true, desiredAudioLanguage: snapshot.audioLanguage,
+                qualityFloor: 2160, keepInstantSource: snapshot.keepsInstantSource, strictEpisode: true)
+        }
+        var instant = choice
+        instant.watchedClass = .instant
+        for member in [named, next, peer(2, hash: firstHash, index: 1)] {
+            check(ranked([member]) == [member] && ranked([member], viewer: true) == [member],
+                  "a watched peer advances only to the proven next file, including a different index in one pack")
+            check(ranked([member], prepared: true).isEmpty && EpisodePreparationSelection(member) == nil &&
+                  ranked([member], snapshot: instant).isEmpty, "no peer preparation or downgrade from instant")
+            check(ranked([member], deadline: 0).isEmpty && ranked([member], armed: false).isEmpty &&
+                  ranked([member], active: false).isEmpty && ranked([member], origin: base + "/other").isEmpty &&
+                  ranked([member], allow: false).isEmpty, "a peer needs the current installed reply and authorization")
+            check(ranked([member], refused: [member.playableURL!]).isEmpty,
+                  "an excluded peer member cannot repeat in a retry")
+        }
+        let unknown = SeriesSourceSticky.Snapshot(seriesKey: "series", profile: profile, addon: addon,
+            bingeGroup: "watched", audioLanguage: nil, resolution: 2160, watchedClass: .peerToPeer,
+            installation: choice.installation, measuredResolution: 2160, displayedHeight: 2160,
+            sourceGrade: choice.sourceGrade, releaseTeamKey: choice.releaseTeamKey)
+        let noMember = peer(1, hash: firstHash, extra: ["behaviorHints": ["bingeGroup": "watched"]])
+        check(ranked([next], snapshot: unknown) == [next] && ranked([next], watching: noMember, snapshot: unknown).isEmpty &&
+              ranked([next], snapshot: unknown, armed: false).isEmpty && owner.watchedRelease(unknown) == nil,
+              "a blank previous audio label needs a real playing peer and a numbered successor")
+        let digest = "1234567812345678"
+        let sameHash = [1, 2].map { episode in
+            peer(episode, hash: episode == 1 ? firstHash : secondHash, index: episode,
+                extra: ["behaviorHints": ["filename": peer(episode).behaviorHints!.filename!,
+                                           "bingeGroup": "watched", "videoHash": digest]])
+        }
+        check(ranked([sameHash[1]], watching: sameHash[0]).isEmpty,
+              "a different link and file index do not supersede the same media hash")
+        check(ranked([peer(2, hash: firstHash, index: 1), peer(2, hash: firstHash, index: 2)]).isEmpty,
+              "one pack cannot assign two unverified indices to the same named episode")
+        for bad in [peer(2, hash: firstHash), peer(2, hash: "abc"), peer(2, hash: String(repeating: "z", count: 40)),
+                    peer(2, index: nil), peer(2, index: -1), peer(3), peer(2, series: "Another.Show"),
+                    peer(2, release: "other"), peer(2, height: 720), peer(2, label: ".French"),
+                    peer(2, extra: ["behaviorHints": ["bingeGroup": "watched"]]), peer(2, extra: ["token": "fixture"]),
+                    peer(2, extra: ["url": "http://127.0.0.1:11470/fixture/0"]),
+                    peer(2, extra: ["externalUrl": "https://example.org/other"]),
+                    peer(2, extra: ["name": "[RD+] 4K"]), peer(2, extra: ["drm": true])] {
+            check(ranked([bad]).isEmpty, "a peer still needs an exact, unprotected, distinct member and matching class")
+        }
+        check(ranked([next, peer(3)]).isEmpty && ranked([next, next]).isEmpty,
+              "a duplicate hash and index cannot authorize two peer rows")
+        var instantOnly = StubPrefs()
+        instantOnly.noFiltersActive = false
+        instantOnly.instantOnly = true
+        check(SourcePreferences.$stub.withValue(instantOnly) { ranked([next]).isEmpty },
+              "the explicit instant-only filter remains binding on a peer continuation")
+        var preferred = StubPrefs()
+        preferred.noFiltersActive = false
+        preferred.preferredAudioOnly = true
+        check(SourcePreferences.$stub.withValue(preferred) { ranked([next]) == [next] },
+              "My audio admits the unlabelled peer on the watched release")
     }
 }
