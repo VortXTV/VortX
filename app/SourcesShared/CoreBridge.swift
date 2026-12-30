@@ -1225,6 +1225,15 @@ final class CoreBridge: ObservableObject {
     func nativeNavigationTargetIsCurrent(_ target: NativeNavigationTarget) -> Bool {
         nativeWatchlistTargetIsCurrent(target.owner)
     }
+    #if os(tvOS)
+    /// A queued merge hides the normal playback binding. Wait only on the displayed
+    /// viewer's installed session, then require the caller to recheck full adult access.
+    @MainActor func settleSyncSignInViewer(_ target: NativeNavigationTarget) async -> Bool {
+        guard !Task.isCancelled, nativeNavigationTargetIsCurrent(target) else { return false }
+        await target.owner.facade.settleNativeMutations()
+        return !Task.isCancelled && nativeNavigationTargetIsCurrent(target)
+    }
+    #endif
     private struct NativeMetadataDispatchAdmission {
         let navigation: NativeNavigationTarget
         let receipt: VortxNativeCoreFacade.AcceptedNavigationReceipt
