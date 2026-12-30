@@ -197,7 +197,7 @@ struct HomeView: View {
                     // decoding its looping 1080p trailer under the whole movie (micro stutter + audio crackle
                     // on every stream). Unmounting tears it down the moment the player presents; it remounts
                     // fresh on close.
-                    HomeHeroTrailerLayer(model: heroTrailer,
+                    HomeHeroTrailerLayer(model: heroTrailer, focus: focusModels.liveFocus,
                                          enabled: isActive && homeContentVisible && scenePhase == .active
                                             && continueWatchingRequestID == nil
                                             && autoplayTrailers && !reduceMotion
@@ -261,7 +261,9 @@ struct HomeView: View {
                             guard TraktNextEpisodeHomeRow.permitsOpening(offer) else { return }
                             traktNextEpisodeTarget = TraktNextEpisodeHomeRoute(offer: offer)
                         }
+                        .withholdsHomeTrailer()
                         LiveStationShelf(source: .home, active: isActive) { liveStation = $0 }
+                            .withholdsHomeTrailer()
                         if let snapshot = homeWatchSnapshot, !watchHistory.recent.isEmpty {
                             recentlyWatchedRail(watchHistory.recent, snapshot: snapshot)
                         }
@@ -271,6 +273,7 @@ struct HomeView: View {
                         ForEach(railPrefs.arrange(HomeRail.tvDefaultOrder)) { section in
                             if !railPrefs.isHidden(section) {
                                 homeSection(section, watchHistory: watchHistory)
+                                    .withholdsHomeTrailer()
                             }
                         }
                         if renderedContinueWatching.selection.items.isEmpty && renderedNextEpisodes.isEmpty && watchHistory.recent.isEmpty && core.boardRows.isEmpty && core.homeCatalogueDemand == nil {
@@ -1018,8 +1021,40 @@ private struct TopShelfHandoff: ViewModifier {
         // Drive the focus-settled hero trailer (#44): every hero change re-arms the focus debounce and tears
         // down the current trailer, so scrolling catalog-to-catalog never loads a clip.
         focus.onHeroIDChange = { [weak trailer] hero in trailer?.focusChanged(to: hero) }
-        liveFocus.onChange = { [weak trailer] title in trailer?.updateFocus(title) }
+        liveFocus.onChange = { [weak trailer] seat in trailer?.updateFocus(seat) }
+        trailer.showsSeed = { [weak focus] in focus?.showsSeed == true }
+        // The expanded preview is itself a presented screen.
+        trailer.dialogIsOpen = { [weak liveFocus] in liveFocus?.held != true && Self.dialogIsOpen() }
     }
+
+    /// A sheet, alert or menu over Home. A pushed page is not one, and already stops the preview by itself.
+    private static func dialogIsOpen() -> Bool {
+        let windows = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap(\.windows)
+        func covered(_ controller: UIViewController) -> Bool {
+            controller.presentedViewController != nil
+                || controller.children.contains { $0.viewIfLoaded?.window != nil && covered($0) }
+        }
+        return windows.first(where: \.isKeyWindow)?.rootViewController.map(covered) ?? false
+    }
+}
+
+private struct HomeTrailerWithheldKey: FocusedValueKey {
+    typealias Value = Bool
+}
+
+private extension FocusedValues {
+    var homeTrailerWithheld: Bool? {
+        get { self[HomeTrailerWithheldKey.self] }
+        set { self[HomeTrailerWithheldKey.self] = newValue }
+    }
+}
+
+private extension View {
+    /// For rows that draw their own cards (live, tracker, releases, collections): nothing previews while the
+    /// remote is on one. A public poster inside such a row still reports its own title.
+    func withholdsHomeTrailer() -> some View { focusedValue(\.homeTrailerWithheld, true) }
 }
 
 /// The hero's ambient trailer, observing the trailer model itself so a resolved or cleared clip re-renders
@@ -1030,6 +1065,10 @@ private struct HomeHeroTrailerLayer: View {
     @ObservedObject private var stationPrivacy = LiveStationPrivacy.shared
     @AppStorage(BrowseRendering.delayKey) private var delay = "auto"
     @EnvironmentObject private var presenter: PlayerPresenter
+    @FocusedValue(\.homeTrailerWithheld) private var rowWithholds
+    @State private var moving = false
+    @State private var audible = false
+    let focus: TrailerFocus
     let enabled: Bool
 
     private var presentation: UUID? {
@@ -1057,6 +1096,13 @@ private struct HomeHeroTrailerLayer: View {
         }
         .onChange(of: stationPrivacy.revision) { _, _ in model.privacyChanged() }
         .onChange(of: delay) { _, choice in model.updateTiming(TrailerTiming(choice)) }
+        .onChange(of: rowWithholds == true, initial: true) { _, active in focus.withhold(active) }
+        .onReceive(NotificationCenter.default.publisher(for: UIFocusSystem.didUpdateNotification)) { _ in
+            model.focusMoved()
+        }
+        .onPreferenceChange(TrailerBackdropMovingKey.self) { [binding = $moving] in binding.wrappedValue = $0 }
+        .onPreferenceChange(TrailerBackdropPlayingKey.self) { [binding = $audible] in binding.wrappedValue = $0 }
+        .onChange(of: [moving, audible]) { model.noteReveal(moving: moving, audible: audible) }
         .onDisappear { model.updatePresentation(presenter, generation: nil) }
     }
 }
@@ -1065,12 +1111,22 @@ private struct HomeHeroTrailerLayer: View {
     /// The settled item owns the entire preview, including the metadata lookup.
     @Published private var settled: FocusedHero?
 
-    private var liveFocus: TrailerFocus.Title?
-    private var timing = TrailerTiming("auto")
-    private let clock: any Clock<Duration>
+    enum Block: String {
+        case noTitle = "no-title", noFocus = "no-focus", mismatch, hidden = "private", covered, presenter
+    }
 
-    init(clock: any Clock<Duration> = ContinuousClock()) {
-        self.clock = clock
+    /// Home fills these in. Without a focused card, only the title Home picked itself may preview.
+    var showsSeed: () -> Bool = { false }
+    var dialogIsOpen: () -> Bool = { false }
+    private var seat = TrailerFocus.Seat.resting
+    /// The player takes the remote from a public poster and nothing hands it back, so that title may rest too.
+    private var playedPoster: TrailerFocus.Title?
+    private var lastNote: String?
+    private var timing = TrailerTiming("auto")
+    private let timer: MainQueueTimer.Start
+
+    init(timer: @escaping MainQueueTimer.Start = MainQueueTimer.start) {
+        self.timer = timer
     }
 
     func updateTiming(_ choice: TrailerTiming) {
@@ -1079,14 +1135,38 @@ private struct HomeHeroTrailerLayer: View {
         restartPreview()
     }
 
-    func updateFocus(_ title: TrailerFocus.Title?) {
-        guard liveFocus != title else { return }
-        liveFocus = title
-        if title != nil { VXProbe.log("trailer", "home poster focused enabled=\(presentationGeneration != nil)") }
+    func updateFocus(_ next: TrailerFocus.Seat) {
+        guard seat != next else { return }
+        if case .poster(let title) = seat, next == .resting, presenter?.request != nil {
+            playedPoster = title
+        } else {
+            playedPoster = nil
+        }
+        seat = next
+        if case .poster = next { VXProbe.log("trailer", "home poster focused enabled=\(presentationGeneration != nil)") }
         restartPreview()
     }
 
-    private var pending: Task<Void, Never>?
+    /// A dialog takes the remote without telling a card, so a resting preview checks again when focus moves.
+    func focusMoved() {
+        if seat == .resting, settled != nil, dialogIsOpen() { restartPreview() }
+    }
+
+    /// Names no title, and only a change.
+    private func note(_ line: String) {
+        guard line != lastNote else { return }
+        lastNote = line
+        VXProbe.log("trailer", line)
+    }
+
+    private func note(blocked reason: Block) { note("home preview blocked reason=\(reason.rawValue)") }
+
+    /// A settled title is not yet a picture. This follows the moving clip itself, and whether it is audible.
+    func noteReveal(moving: Bool, audible: Bool) {
+        if moving { note("home preview revealed sound=\(audible)") }
+    }
+
+    private var pending: DispatchWorkItem?
     private var focusedHero: FocusedHero?
     private weak var presenter: PlayerPresenter?
     private var presentationGeneration: UUID?
@@ -1133,22 +1213,51 @@ private struct HomeHeroTrailerLayer: View {
         pending?.cancel()
         pending = nil
         if settled != nil { settled = nil }
-        guard let hero = focusedHero, let generation = presentationGeneration,
-              mayResolve(hero, generation: generation) else { return }
-        let delay = timing.beforeRequest(homeTV: true)
-        pending = Task { [weak self, clock] in
-            do { try await clock.sleep(for: delay) } catch { return }
-            guard let self, self.mayResolve(hero, generation: generation) else { return }
-            VXProbe.log("trailer", "home poster settled")
+        guard let generation = presentationGeneration else {
+            note(blocked: presenter?.request == nil ? .covered : .presenter)
+            return
+        }
+        guard let hero = focusedHero else { return note(blocked: .noTitle) }
+        if block(hero, generation: generation) == nil {
+            note("home preview armed origin=\(origin) delay=\(timing.beforeRequest(homeTV: true).components.seconds)")
+        }
+        wait(for: hero, generation: generation)
+    }
+
+    private func wait(for hero: FocusedHero, generation: UUID) {
+        let started = ContinuousClock.now
+        pending = timer(timing.beforeRequest(homeTV: true)) { [weak self] in
+            guard let self else { return }
+            if let block = self.block(hero, generation: generation) {
+                self.note(blocked: block)
+                // Closing a dialog reports nothing, so look again after another full delay.
+                if block == .covered { self.wait(for: hero, generation: generation) }
+                return
+            }
+            let waited = String(format: "%.2f", (ContinuousClock.now - started) / .seconds(1))
+            self.note("home poster settled origin=\(self.origin) waited=\(waited)")
             self.settled = hero
         }
     }
 
+    private var origin: String { seat == .resting ? "resting" : "poster" }
+
+    private func block(_ hero: FocusedHero, generation: UUID) -> Block? {
+        guard focusedHero?.id == hero.id, focusedHero?.type == hero.type else { return .noTitle }
+        guard presentationGeneration == generation,
+              presenter?.request == nil && presenter?.requestGeneration == generation else { return .presenter }
+        let title = TrailerFocus.Title(id: hero.id, type: hero.type)
+        switch seat {
+        case .poster(let focused): return focused == title ? nil : .mismatch
+        case .withheld: return .hidden
+        case .resting:
+            guard showsSeed() || playedPoster == title else { return .noFocus }
+            return dialogIsOpen() ? .covered : nil
+        }
+    }
+
     private func mayResolve(_ hero: FocusedHero, generation: UUID) -> Bool {
-        !Task.isCancelled && liveFocus == .init(id: hero.id, type: hero.type) &&
-            focusedHero?.id == hero.id && focusedHero?.type == hero.type &&
-            presentationGeneration == generation &&
-            presenter?.request == nil && presenter?.requestGeneration == generation
+        !Task.isCancelled && block(hero, generation: generation) == nil
     }
 
     /// Use the same live registry and title admission as the explicit poster action. An IMDb id

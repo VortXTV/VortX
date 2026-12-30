@@ -389,6 +389,9 @@ extension FocusedItemModel {
         try JSONEncoder().encode([oldHero.id: oldHero]).write(to: disk)
         model.seedIfEmpty(hero("same"))
         precondition(model.hero == hero("same"), "legacy disk art, logo and synopsis have no current grant")
+        precondition(model.showsSeed)
+        model.focus(hero("same"))
+        precondition(!model.showsSeed, "a card that takes focus owns even the title Home picked")
         precondition(FocusedItemModel.cachedHero(for: "same") == nil)
         model.resetFocus()
         let registry = CoreBridge.shared

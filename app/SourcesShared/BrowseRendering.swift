@@ -69,7 +69,7 @@ struct TrailerTiming: Hashable, Sendable {
     }
 }
 
-/// The seeded backdrop is not a focus grant. An old cell's departure cannot clear the new cell.
+/// Which Home card holds the remote. An old cell's departure cannot clear the new cell.
 /// A full-window preview temporarily owns focus while its original remote seat is underneath.
 @MainActor final class TrailerFocus {
     struct Title: Equatable {
@@ -77,18 +77,38 @@ struct TrailerTiming: Hashable, Sendable {
         let type: String
     }
 
-    var onChange: ((Title?) -> Void)?
-    private var ticket: UUID?
-    private var held = false
-    private(set) var current: Title? {
-        didSet { if current != oldValue { onChange?(current) } }
+    enum Seat: Equatable {
+        /// The tab bar, a Home action or nothing yet. Only a title Home picked itself may preview.
+        case resting
+        case poster(Title)
+        /// A private, tracker, live, server or title-only card. Nothing may preview.
+        case withheld
     }
 
-    func enter(_ title: Title) -> UUID {
+    var onChange: ((Seat) -> Void)?
+    private var ticket: UUID?
+    private var rowWithholds = false
+    private(set) var held = false
+    private(set) var seat = Seat.resting {
+        didSet { if seat != oldValue { onChange?(seat) } }
+    }
+
+    var current: Title? {
+        if case .poster(let title) = seat { title } else { nil }
+    }
+
+    /// A card that must not preview enters without a title.
+    func enter(_ title: Title?) -> UUID {
         let next = UUID()
         ticket = next
-        current = title
+        seat = title.map(Seat.poster) ?? .withheld
         return next
+    }
+
+    /// Some rows draw their own cards, so the row reports the remote for them. A poster outranks its row.
+    func withhold(_ active: Bool) {
+        rowWithholds = active
+        vacate()
     }
 
     func owns(_ token: UUID, title: Title) -> Bool {
@@ -98,14 +118,18 @@ struct TrailerTiming: Hashable, Sendable {
     func leave(_ token: UUID?) {
         guard let token, ticket == token else { return }
         ticket = nil
-        if !held { current = nil }
+        vacate()
     }
 
     func hold() { held = true }
 
     func release() {
         held = false
-        if ticket == nil { current = nil }
+        vacate()
+    }
+
+    private func vacate() {
+        if ticket == nil, !held { seat = rowWithholds ? .withheld : .resting }
     }
 }
 
