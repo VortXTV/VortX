@@ -643,7 +643,7 @@ extension EpisodeAudioSelectionTests {
             for suffix in ["Audio: IT", "French", "Example.S01E03.2160p.WEB-DL.HEVC-Group.mkv",
                            "Other.S01E02.2160p.WEB-DL.HEVC-Group.mkv", stats + " S01E03", "💾 3 GB French"] {
                 let bad = labelled(name, 2, about: name + "\n" + suffix)
-                if suffix.contains("S01E0") || suffix.hasSuffix("S01E03") {
+                if suffix.contains("S01E0") {
                     check(picked(live(bad, watching: previous)).isEmpty, "an echoed filename never hides conflicting media")
                 } else {
                     SourcePreferences.$stub.withValue(languageOnly) {

@@ -244,6 +244,22 @@ import Foundation
                     input.admitsMemberForPlayback(sibling, url: sibling.playableURL!, base: base,
                         meta: meta, choice: chosen, resolved: false, prepared: prepared)
                 }
+                for heading in [["name": "[RD+] 2160p English"], ["title": "Audio: English"],
+                                ["name": "[RD+] 2160p\nAudio: English"]] {
+                    let banner = row(tags + ".French", release: release, extra: heading)
+                    let mixed = row(tags + ".MULTi", release: release)
+                    let known = row(tags + ".English", release: release, team: "Other")
+                    for reversed in [true, false] {
+                        let sameTeam = receipt(reversed ? [banner, mixed] : [mixed, banner], from: watched)
+                        check(selected(sameTeam, preparing: true) == [mixed] && selected(sameTeam) == [mixed],
+                              "an English heading cannot rank a French file over an unconfirmed same-team file")
+                        let anotherTeam = receipt(reversed ? [banner, known] : [known, banner], from: watched)
+                        check(selected(anotherTeam, preparing: true).isEmpty && selected(anotherTeam) == [known],
+                              "defer autoplay for a matching English sibling before a confirmed dub")
+                    }
+                    check(selected(receipt([banner], from: watched)) == [banner],
+                          "a conflicting banner still allows a last matching file")
+                }
                 let both = receipt([sibling, ours], from: watched)
                 check(selected(both) == [ours] && !open(both), "the watched team always wins within a format group")
                 let only = receipt([sibling], from: watched)

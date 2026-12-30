@@ -242,7 +242,13 @@ struct WatchedRelease: Sendable {
             if perFile {
                 guard StreamRanking.permitsPerFileAudio(stream, language: language, advertised: advertised,
                     confirmingSelection: checkingMember, watchedMember: checkingMember) else { return .unprovenAudio }
-            } else if !advertised || StreamRanking.knownResolution(signature) == nil { return .unprovenAudio }
+            } else if !advertised || StreamRanking.knownResolution(signature) == nil {
+                return .unprovenAudio
+            } else if checkingMember && !usesPerFileGroups && !permitsAudio(stream, confirmingSelection: true) {
+                // A general add-on heading can disagree with the named file.
+                // Leave this copy for the watched release's last-resort pass.
+                return .foreignAudio
+            }
         } else if !perFile || !checkingMember { return .unprovenAudio }
         if stream.isTorrent {
             guard !directOnly, let hash = stream.infoHash?.lowercased(), !hash.isEmpty else { return .torrent }

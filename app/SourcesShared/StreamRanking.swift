@@ -1047,8 +1047,8 @@ enum StreamRanking {
         return result
     }
 
-    // These additional labels inform ordering only. They cannot establish
-    // a track, exclude a row, or change the source list or explicit filters.
+    // Single-language labels help order continuation copies. They do not
+    // establish a decoded track or change the source list.
     private static let episodeAudioLabels = [
         "🇮🇹": "it", "🇪🇸": "es", "🇷🇺": "ru", "🇨🇿": "cs", "🇫🇷": "fr", "🇩🇪": "de",
         "🇹🇷": "tr", "🇳🇱": "nl", "🇵🇱": "pl", "🇸🇪": "sv", "🇵🇹": "pt", "🇧🇷": "pt",
