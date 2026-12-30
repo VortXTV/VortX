@@ -3481,6 +3481,7 @@ struct PlayerScreen: View {
     @State private var addonSubs: [AddonSubtitle] = []
     @State private var addedSubURLs: Set<String> = []
     @State private var mountedForcedFiles = PlayerAutomaticCaptionChoice.MountedFiles()
+    @State private var mountedAddonCaptions = CaptionOffers.MountedAddons()
     @State private var addonSubsKey = ""
     private struct AddonSubtitleFetchOwner: Equatable {
         let player: ObjectIdentifier
@@ -15626,6 +15627,7 @@ struct PlayerScreen: View {
         guard !sources.isEmpty else {
             addonSubsRequests.updateSources([]); addonSubs = []
             refreshAddonSubtitleRows()
+            if case .external? = pendingSubtitleReapply { autoSelectTracks(applyAutomaticSelections: false) }
             return
         }
         guard addonSubsResolution.pending == nil else { return }
@@ -15677,6 +15679,7 @@ struct PlayerScreen: View {
             addonSubs = addonSubsRequests.subtitles
             VXProbe.log("subs", "add-on subtitles listed count=\(addonSubs.count) sources=\(currentSources.count) failed_sources=\(addonSubsRequests.failedSourceCount)")
             refreshAddonSubtitleRows()
+            if case .external? = pendingSubtitleReapply { autoSelectTracks(applyAutomaticSelections: false) }
             autoSelectAddonSubtitleIfNeeded()
             // A roster that completed while this request ran may introduce a NEW source. Ordinary
             // reconciliation never retries failed sources and stops once all current sources are known.
@@ -15933,6 +15936,14 @@ struct PlayerScreen: View {
 
     private func selectPrimarySubtitleTrack(_ id: Int) {
         if id < 0 { replayTools.rememberPrimary(replayInput) }
+        if id >= 0, let player = coordinator.player, let track = subtitleTracks.first(where: { $0.id == id }),
+           let file = CaptionOffers.mountedChoice(player: player, track: track, addons: subtitleMenuFiles, pooled: pooledSubs) {
+            switch file {
+            case .addon(let sub): selectAddonSubtitle(sub); return
+            case .community(let sub): selectPrimaryPooledSubtitle(sub); return
+            case .track, .folder: break
+            }
+        }
         invalidateSubtitleAlignmentPresentation()
         if let player = coordinator.player, let local = infusePreviewTracks.file(id, on: player) {
             userPickedSubtitle = true
@@ -16269,6 +16280,7 @@ struct PlayerScreen: View {
         retireSeasonSubtitles()
         subtitleTimingGeneration &+= 1
         subtitleTimingScope = scope
+        mountedAddonCaptions = .init()
         bindSubtitleTiming()
         subtitleTiming.didLoad(scope: scope, profile: subtitleTimingProfile, resetsDelay: clearNewEngineDelay)
     }
@@ -16277,6 +16289,7 @@ struct PlayerScreen: View {
     /// returns to zero now; the staged scope arrives with the commit.
     private func startPendingSubtitleTimingLoad() {
         retireSeasonSubtitles()
+        mountedAddonCaptions = .init()
         bindSubtitleTiming()
         subtitleTiming.didLoad(scope: nil, profile: subtitleTimingProfile, resetsDelay: true)
     }
@@ -16368,6 +16381,7 @@ struct PlayerScreen: View {
         load: PlayerLoadToken,
         player: any PlayerEngine,
         attempt: Int?,
+        reuseOriginal: Bool = false,
         completion: @escaping (PlayerExternalSubtitleSelectionResult) -> Void
     ) -> UInt64? {
         let alignmentOwner: PlayerSubtitleAlignmentOwner? = attempt == nil && player is AVPlayerEngineController
@@ -16385,6 +16399,11 @@ struct PlayerScreen: View {
                 expectedLoad: load, expectedRevision: revision, completion: completion)
             subtitleTimingAttemptRequest = attempt == nil ? nil : request
             return request
+        }
+        if reuseOriginal, source.permitsUse(), player.activeLoadToken == load,
+           player.reselectMountedSubtitle(SubtitleMountID(subtitleKey: subtitleKey, base: .original)) {
+            completion(.selectedWithoutAlignment)
+            return nil
         }
         guard source.permitsUse(), let prepared = source.preparedNativeSubtitle(),
               let file = subtitleTiming.makeLocalFile(prepared.data, format: prepared.format) else {
@@ -16409,7 +16428,7 @@ struct PlayerScreen: View {
     /// An embedded pick, an automatic embedded choice or Off reaches the timing coordinator (rules 1 and 6).
     private func noteEmbeddedSubtitleTiming(_ id: Int) {
         bindSubtitleTiming()
-        guard id >= 0, let track = subtitleTracks.first(where: { $0.id == id }) else {
+        guard id >= 0, let track = subtitleTracks.first(where: { $0.id == id }), !track.isAddedSubtitle else {
             subtitleTiming.subtitleEnded()
             return
         }
@@ -16664,7 +16683,13 @@ struct PlayerScreen: View {
         let task = Task { @MainActor in
             do {
                 guard ownsStreamSubtitle(subtitle) else { throw CancellationError() }
-                let file = try await AddonSubtitleFileClient.fetch(subtitle, permit: permit)
+                let prepared: PlayerLocalSubtitleSource?
+                if let kept = mountedAddonCaptions.source(for: subtitle, player: player, load: load) {
+                    prepared = kept
+                } else {
+                    let file = try await AddonSubtitleFileClient.fetch(subtitle, permit: permit)
+                    prepared = PlayerLocalSubtitleSource.installedAddon(file)
+                }
                 let current = !cancellation.isCancelled && ownsStreamSubtitle(subtitle)
                     && subtitleAlignmentPresentation?.id == presentation.id
                     && subtitlePresentationEpoch == presentation.id
@@ -16685,7 +16710,7 @@ struct PlayerScreen: View {
                     }
                     return
                 }
-                guard let source = PlayerLocalSubtitleSource.installedAddon(file) else {
+                guard let source = prepared, source.permitsUse() else {
                     presentation.preparationCancellation.cancel()
                     guard clearAddonSubtitlePreparation(presentationID: presentation.id, url: subtitle.url) else { return }
                     failure?()
@@ -16835,7 +16860,9 @@ struct PlayerScreen: View {
                     }
                     let request = self.mountTimedLocalSubtitle(source, subtitleKey: subtitleKey,
                         title: sub.captionMenuTitle, lang: sub.lang, owner: owner, load: load,
-                        player: player, attempt: attempt) { result in
+                        player: player, attempt: attempt,
+                        reuseOriginal: self.mountedAddonCaptions.source(for: sub, player: player, load: load)?.data == source.data
+                    ) { result in
                         let firstRun = self.subtitleAlignmentPresentation?.id == presentation.id
                         let mayPublish = !cancellation.isCancelled && self.ownsStreamSubtitle(sub)
                             && player === self.coordinator.player
@@ -16872,6 +16899,7 @@ struct PlayerScreen: View {
                 }
                 let mounted: @MainActor () -> Void = {
                     if sub.streamSession == nil, player === self.coordinator.player, loadLifetime.isCurrent {
+                        self.mountedAddonCaptions.remember(sub, source: source, player: player, load: load)
                         self.mountedForcedFiles.record(sub, identity: source.identityURL, key: subtitleKey,
                             series: self.seriesSubtitleMemoryKey, player: player, lifetime: loadLifetime)
                     }
@@ -19629,6 +19657,12 @@ struct PlayerScreen: View {
                     coordinator.player?.setSubtitleTrack(id)
                     pendingSubtitleReapply = nil
                 case .applyImmediately:
+                    if case let .external(url, _, _) = choice, subtitleLoadDecision(TrackPreferences.current).forcedFile == nil,
+                       !subtitleMenuFiles.contains(where: { $0.url == url && $0.streamSession == nil }),
+                       addonSubsOwner?.load != coordinator.player?.activeLoadToken ||
+                       addonSubsResolution.pending != nil || addonSubsRequests.isDiscovering {
+                        break
+                    }
                     reapplySubtitleChoice(choice)
                     pendingSubtitleReapply = nil
                 }
@@ -19811,18 +19845,18 @@ struct PlayerScreen: View {
         guard let sel = primary else { return .off }
         // A previously added file in the same language cannot identify an embedded choice.
         guard sel.isAddedSubtitle else { return .embedded(lang: sel.lang, title: sel.title) }
-        let selLang = sel.lang.lowercased()
-        // A completed forced file in this series is eligible only through the exact mount above.
-        if let ext = addonSubs.first(where: {
-            addedSubURLs.contains($0.url) && $0.lang.lowercased() == selLang &&
-                (series == nil || !AutomaticCaptionChoice.isForced($0.releaseName, explicit: $0.forced))
-        }) {
-            return .external(url: ext.url, title: ext.captionMenuTitle, lang: ext.lang)
+        guard let player = coordinator.player,
+              let exact = CaptionOffers.mountedChoice(player: player, track: sel, addons: subtitleMenuFiles, pooled: pooledSubs)
+        else { return .off }
+        switch exact {
+        case .addon(let sub):
+            // Forced roles require the scoped installation receipt above. A per-stream file cannot follow a new load.
+            guard sub.streamSession == nil,
+                  series == nil || !AutomaticCaptionChoice.isForced(sub.releaseName, explicit: sub.forced) else { return .off }
+            return .external(url: sub.url, title: sub.captionMenuTitle, lang: sub.lang)
+        case .community(let item): return .pooled(id: item.id)
+        case .track, .folder: return .off
         }
-        if let p = pooledSubs.first(where: { addedPooledIDs.contains($0.id) && $0.lang.lowercased() == selLang }) {
-            return .pooled(id: p.id)
-        }
-        return .embedded(lang: sel.lang, title: sel.title)
     }
 
     private func captureSelectedAudioChoice() -> PlayerRecoveryAudioChoice? {
@@ -19864,7 +19898,7 @@ struct PlayerScreen: View {
                 return
             }
             // Re-enter the installed-source guarded-byte route, so the timing coordinator mounts it again.
-            if let source = addonSubs.first(where: { $0.url == urlStr }) {
+            if let source = subtitleMenuFiles.first(where: { $0.streamSession == nil && $0.url == urlStr }) {
                 selectAddonSubtitle(source)
             } else {
                 bindSubtitleTiming()

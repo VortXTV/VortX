@@ -58,6 +58,11 @@ struct PlayerSubtitleAlignmentOwner: Sendable {
         sourcePermit: (@Sendable () -> Bool)?,
         completion: @escaping @MainActor @Sendable (Int?) -> Void) -> UInt64?
 }
+extension PlayerEngine {
+    func reselectMountedSubtitle(_ id: SubtitleMountID) -> Bool {
+        preconditionFailure("A fresh community download cannot reuse an add-on mount")
+    }
+}
 // INSERT_PRESENTATION
 // INSERT_COMPLETION
 
@@ -246,6 +251,7 @@ enum SubtitlePoolClient {
 }
 @MainActor final class Coordinator { var player: (any PlayerEngine)? = MPVMetalViewController() }
 @MainActor class HarnessState {
+    let replayTools = ReplayTools()
     let coordinator = Coordinator()
     let core = CoreBridge()
     let playbackMutationTarget = MutationTarget()
@@ -287,6 +293,9 @@ enum SubtitlePoolClient {
 @MainActor protocol PooledPicking {
     var state: HarnessState { get }
     func selectPooledSubtitle(_ sub: SubtitlePoolClient.PooledSubtitle, auto: Bool)
+}
+struct ReplayTools {
+    func subtitleChoiceChanged() {}
 }
 extension PooledPicking {
     var coordinator: Coordinator { state.coordinator }

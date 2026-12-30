@@ -659,7 +659,9 @@ private func prefs(_ policy: TrackPreferences.ForcedPolicy, subtitles: [String] 
                   capture.contains("return .external(url: file.identity.absoluteString, title: primary.title, lang: file.language)") &&
                   (capture.contains("let primary = primarySubtitleTrack") || capture.contains("track.id == $0 } ?? track.selected")))
             check("\(name) requires exact forced-file evidence before replacing a series' embedded primary",
-                  source.contains("series == nil || !AutomaticCaptionChoice.isForced($0.releaseName, explicit: $0.forced)"))
+                  source.contains("series == nil || !AutomaticCaptionChoice.isForced(sub.releaseName, explicit: sub.forced)") &&
+                  source.contains("CaptionOffers.mountedChoice(player: player, track: sel, addons: subtitleMenuFiles, pooled: pooledSubs)") &&
+                  !source.contains("addedSubURLs.contains($0.url) && $0.lang.lowercased() == selLang"))
             let memoryUses = lines.filter { $0.contains("SeriesSubtitleMemory.") }
             check("\(name) never reaches the subtitle memory through the unfenced series key",
                   !memoryUses.isEmpty && memoryUses.allSatisfy { line in
