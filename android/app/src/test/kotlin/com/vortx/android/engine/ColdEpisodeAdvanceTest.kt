@@ -796,6 +796,90 @@ class ColdEpisodeAdvanceTest {
         assertTrue(errors.distinct().toString(), errors.isEmpty())
     }
 
+    @Test fun repeatedDeliveryNamesNeedTheWitnessedRouteAndIndependentFileEvidence() {
+        val errors = mutableListOf<String>()
+        fun check(label: String, a: StreamSource, b: StreamSource, allowed: Boolean = true) {
+            for (picked in listOf(null, ManualEpisodeTarget(next) { true })) for (myAudio in listOf(false, true)) {
+                val rows = fresh(b, source = a, language = null, current = false, picked = picked,
+                    reading = prefs.copy(preferredAudioOnly = myAudio))
+                if (rows != (if (allowed) listOf(b) else emptyList())) errors += label
+            }
+        }
+        fun field(row: StreamSource, key: String, value: String) =
+            row.copy(url = row.url + "?" + key + "=" + java.net.URLEncoder.encode(value, "UTF-8").replace("+", "%20"))
+        val disposition = "response-content-disposition"
+        fun attachment(row: StreamSource) = "attachment; filename=\"" + row.filename + "\""
+        for (suffix in listOf("", ".English")) {
+            val a = direct(1, "2160p.WEB-DL$suffix")
+            val b = direct(2, "2160p.WEB-DL$suffix")
+            for ((key, before, after) in listOf(
+                Triple("name", "Test Series", "Test Series"),
+                Triple(disposition, attachment(a), attachment(b)),
+                Triple("fileIdx", "1", "2"),
+            )) {
+                val mounted = field(a, key, before)
+                val current = field(b, key, after)
+                check(key, mounted, current)
+                check("unwitnessed $key", a, current, false)
+                check("different host $key", mounted, current.copy(url = current.url!!.replace("media.", "another.")), false)
+                check("duplicate $key", mounted, current.copy(url = current.url + "&" + key.uppercase() + "=b"), false)
+                check("link alone $key", mounted, current.copy(filename = null), false)
+                check("different $key", mounted, field(b, key, if (key == disposition) before else "Another Series"), false)
+                for (extra in listOf(";action", "/file", "?id", "&id=2", "\r\n", "%3F", "#part")) {
+                    check("nested $key", mounted, field(b, key, after + extra), false)
+                }
+                val proof = requireNotNull(WatchedRelease.capture(mounted, video.copy(url = mounted.url!!), 2160, null, 2L))
+                assertTrue(proof.freshEpisode(listOf(group(current)), listOf(group(current)), detail, next, prefs,
+                    false, releases, open = null) { false }.isEmpty())
+            }
+            val from = field(a, "fileIdx", "1")
+            val to = field(b, "fileIdx", "2")
+            for (wrong in listOf("1", "3", "02", "+2", "-2", "2.0", "2?file=other")) {
+                check("other index", from, field(b, "fileIdx", wrong), false)
+            }
+            check("opposing typed index", from, to.copy(fileIdx = 7), false)
+            check("unverified prior index", field(a, "fileIdx", "4"), to, false)
+            check("other team", from, field(direct(2, team = "-Sibling"), "fileIdx", "2"), false)
+            check("other selector", from, to.copy(url = to.url + "&sig=3"), false)
+            for (key in listOf("id", "redirect", "source", "audio", "target", "url", "file", "path", "track", "action")) {
+                check(key, field(a, key, "1"), field(b, key, "2"), false)
+            }
+        }
+        assertTrue(errors.distinct().toString(), errors.isEmpty())
+    }
+
+    @Test fun aNamedMemberCanHavePunctuationAndMoveBetweenServersOfItsService() {
+        val errors = mutableListOf<String>()
+        fun check(label: String, a: StreamSource, b: StreamSource, allowed: Boolean = true) {
+            for (picked in listOf(null, ManualEpisodeTarget(next) { true })) {
+                val rows = fresh(b, source = a, current = false, language = null, picked = picked)
+                if (rows != (if (allowed) listOf(b) else emptyList())) errors += label
+            }
+        }
+        fun titled(n: Int, text: String) = direct(n, "$text.2160p.WEB-DL").let {
+            it.copy(url = episodeUrl(it.filename!!))
+        }
+        for (text in listOf("What?", "Hit #1", "100%", "Who; Me", "Rock & Roll")) {
+            val a = titled(1, text)
+            val b = titled(2, text)
+            check(text, a, b)
+            check("wrong member", a, b.copy(url = titled(2, "Another?").url), false)
+            check("wrong episode", a, b.copy(url = titled(3, text).url), false)
+        }
+        val a = direct(1)
+        for (text in listOf("A/B", "A\\B", "Who?url=next", "Matter#t=1", "Other;url=next", "file%2Fpath",
+            "Before?https:after", "Before?x%20y", "Before?\r\nAfter", "Before..%2e", "First?S01E03")) {
+            check("route $text", a, titled(2, text), false)
+        }
+        val rd = direct(1, host = "https://sgp1-4.download.real-debrid.com")
+        val tb = direct(1, badge = "[TB+] 4K", host = "https://store-01.tb-cdn.st")
+        check("RD server", rd, direct(2, host = "https://fra2-4.download.real-debrid.com"))
+        check("TB server", tb, direct(2, badge = "[TB+] 4K", host = "https://store-02.tb-cdn.st"))
+        check("wrong TB", rd, direct(2, host = "https://store-02.tb-cdn.st"), false)
+        check("wrong RD", tb, direct(2, badge = "[TB+] 4K", host = "https://fra2-4.download.real-debrid.com"), false)
+        assertTrue(errors.distinct().toString(), errors.isEmpty())
+    }
+
     @Test fun witnessedLinksDoNotDependOnOneRouteSpelling() {
         val missed = mutableListOf<String>()
         fun check(case: String, a: StreamSource, b: StreamSource) {

@@ -444,7 +444,7 @@ internal class WatchedRelease private constructor(
         val service = serviceOf(source)
         val played = playedUrl.toHttpUrlOrNull() ?: return emptyList()
         if (!source.consistentService(service) || !stablePeerGroup &&
-            !played.validFor(current, edition, service, series, previous, origin.title, allowExpired = true, active = open != null)) return emptyList()
+            !played.validFor(source, current, edition, service, series, previous, origin.title, allowExpired = true, active = open != null)) return emptyList()
         val rows = group.streams.filter { it.sourceInstallation === source.sourceInstallation }
         val family = if (stable) source.fileFamily() else null
         val repeatedList = stableDirectGroup && rows.any { row ->
@@ -551,7 +551,7 @@ internal class WatchedRelease private constructor(
                 expectedFile.accepts(file, floor, multiple = !stable) &&
                 (stable || watchedFile.accepts(file, floor, multiple = true)) &&
                 encoderTeam(previous) == encoderTeam(member) &&
-                (link == null || link.validFor(expected, file, deliveryService, series, member, next.title, allowExpired = stable, active = open != null))
+                (link == null || link.validFor(row, expected, file, deliveryService, series, member, next.title, allowExpired = stable, active = open != null))
         }
         if (candidates.isEmpty() || !stable && candidates.size != 1) return emptyList()
         // My audio (#117) hides positive mismatches only. A missing or mixed tag is not a mismatch.
@@ -638,7 +638,33 @@ internal class WatchedRelease private constructor(
         return id to file
     }
 
-    private fun HttpUrl.validFor(expected: DebridResolver.Episode, edition: StreamRanking.EpisodeFile,
+    // A delivery field can repeat facts about a fully identified file. Require the exact
+    // same field on the mounted delivery. Never use one to select a member of a pack.
+    private fun HttpUrl.echoesMember(row: StreamSource, member: String, series: String, episode: Int): Boolean {
+        val prior = playedUrl.toHttpUrlOrNull() ?: return false
+        if (querySize != 1 || prior.querySize != 1 || !ordinaryDelivery() || host != prior.host ||
+            port != prior.port || scheme != prior.scheme || row.filename != member || pathSegments.last() != member ||
+            source.filename == null || prior.pathSegments.last() != source.filename ||
+            row.bingeGroup != source.bingeGroup || queryParameterName(0) != prior.queryParameterName(0)) return false
+        val value = queryParameterValue(0) ?: return false
+        return when (queryParameterName(0).lowercase()) {
+            "name" -> value == prior.queryParameterValue(0) && value.none { it in "/\\?#%;&:=" || it.isISOControl() } &&
+                SourceTitleMatch.normalized(value) == series
+            "response-content-disposition" -> member.none { it in "/\\?#%;&:=\"" || it.isISOControl() } &&
+                value == "attachment; filename=\"$member\""
+            "fileidx" -> {
+                val before = StreamRanking.mediaFileTags(source.filename)
+                val after = StreamRanking.mediaFileTags(member)
+                value == episode.toString() && (row.fileIdx == null || row.fileIdx == episode) &&
+                    (this == prior || prior.queryParameterValue(0) != value) &&
+                    before.team != null && before.team == after.team && before.grade != null && before.grade == after.grade &&
+                    before.height != null && before.height == after.height
+            }
+            else -> false
+        }
+    }
+
+    private fun HttpUrl.validFor(row: StreamSource, expected: DebridResolver.Episode, edition: StreamRanking.EpisodeFile,
                                  service: StreamRanking.ServiceProvider, series: String, member: String,
                                  caption: String, allowExpired: Boolean, active: Boolean): Boolean {
         val name = host.trimEnd('.')
@@ -653,12 +679,15 @@ internal class WatchedRelease private constructor(
             !episodeLinkAgrees(expected.season, expected.episode) ||
             episodeFileClaim(labels.joinToString("/"), expected) == false ||
             NextVideoBuffer.expiresAt(this)?.let { it <= 0 || !allowExpired && it <= System.currentTimeMillis() } == true ||
-            !name.agreesWith(service)) return false
+            !name.agreesWith(service) || (name == "tb-cdn.st" || name.endsWith(".tb-cdn.st")) &&
+                service != StreamRanking.ServiceProvider.TORBOX) return false
         // HttpUrl has decoded the components once. A named file supplies independent
         // evidence, so it cannot silently select a different movie, edition or track.
         val delivered = pathSegments.lastOrNull(String::isNotEmpty) ?: return false
         val leaf = if (stableDirectGroup && delivered == member.substringBeforeLast('.')) member else delivered
-        if (pathSegments.any { part -> part.any { it in "/\\?#%;" || it.isISOControl() } ||
+        if (pathSegments.any { part -> part.any { it in "/\\" || it.isISOControl() } ||
+                part.any { it in "?#%;" } && !(active && stableDirectGroup && part == delivered && part == row.filename &&
+                    part == member && part.hasOnlyTitlePunctuation()) ||
                 '&' in part && (part != delivered || part != member || '=' in part) ||
                 !part.agreesWith(service) || part.namesClip(series, caption) } ||
             labels.any { !it.consistentSeries(series) || episodeFileClaim(it, expected) == false } ||
@@ -707,7 +736,8 @@ internal class WatchedRelease private constructor(
             return prior.second == 0 && request.second == 0 && before.team != null && after.team == before.team &&
                 before.grade != null && after.grade == before.grade
         }
-        // Beyond the exact pair checked above, only opaque delivery credentials and expiry fields are valid.
+        if (active && stableDirectGroup && named && querySize == 1 && echoesMember(row, member, series, expected.episode))
+            return true
         val numbered = episodeQuery() is EpisodeLinkQuery.Numbered
         val seen = hashSetOf<String>()
         return (0 until querySize).all { index ->
@@ -862,6 +892,20 @@ internal class WatchedRelease private constructor(
         private val encoder = Regex("""(?i)\b(?:x26[45]|hevc|av1)[ ._-]+\d{1,2}bit[ ._-]+([a-z][a-z0-9_-]{1,23})(?=\)|\.[a-z0-9]{2,4}$)""")
         private fun encoderTeam(name: String) = encoder.find(name)?.groupValues?.get(1)?.lowercase()
         private val episodeMarker = Regex("""(?i)(?<![a-z0-9])(?:s[0-9]+[ ._-]*ep?[ ._-]*[0-9]+|[0-9]{1,2}x[0-9]{1,3}|season[ ._-]+[0-9]+[ ._-]+episode[ ._-]+[0-9]+)""")
+        // Punctuation is safe only inside a named episode title. Encoded separators,
+        // extra selectors, fragments and further escapes remain disallowed.
+        private fun String.hasOnlyTitlePunctuation(): Boolean {
+            val start = episodeMarker.find(this)?.range?.last?.plus(1) ?: return false
+            val end = releaseStart.find(this, start)?.range?.first ?: return false
+            return none { it == '=' || it == ':' } && indices.all { i ->
+                this[i] !in "?#%;" || i in start until end && when (this[i]) {
+                    '#' -> this[i + 1].isDigit()
+                    '%' -> this[i - 1].isDigit() && this[i + 1] in " ._-"
+                    else -> this[i + 1] in " ._-"
+                }
+            }
+        }
+
         private fun seriesPrefix(member: String): String? {
             val name = member.substringAfterLast('/').substringAfterLast('\\')
             val marker = episodeMarker.find(name) ?: return absoluteAnimeFile.matchEntire(name)
