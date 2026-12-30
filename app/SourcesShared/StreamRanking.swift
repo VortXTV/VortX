@@ -573,13 +573,17 @@ enum StreamRanking {
                 var label = String(line)
                 if !direct && numberedFile {
                     if label.hasPrefix("["), isEpisodeDisplayName(label.lowercased(), of: file) { continue }
-                    // A display heading ending in the member's own number may
-                    // be translated. EpisodeHeadings compares its edition.
-                    if let marker = firstMatch(label, episodeMarker), label.hasSuffix(marker),
-                       label.dropLast(marker.count).last?.isWhitespace == true || field.lowercased().contains(file),
-                       !matches(label, #"(?i)^\s*(?:file|folder)\s*:|[/\\]"#),
-                       let member = firstMatch(file, episodeMarker),
-                       marker.lowercased() == member { continue }
+                    // A display heading can surround the number with an episode
+                    // title or a size. EpisodeHeadings compares the edition.
+                    func coordinates(_ marker: String) -> [Int] {
+                        marker.split(whereSeparator: { !$0.isNumber }).prefix(2).compactMap { Int($0) }
+                    }
+                    if let marker = firstMatch(label, episodeMarker), let member = firstMatch(file, episodeMarker),
+                       coordinates(marker) == coordinates(member),
+                       label.contains(where: \.isWhitespace) || field.lowercased().contains(file),
+                       !matches(label, #"(?i)^\s*(?:file|folder)\s*:|[/\\]|\.(?:mkv|mp4|avi|mov|ts|m2ts|webm|wmv|flv|m4v)(?![a-z0-9])"#) {
+                        continue
+                    }
                     // Strip only presentation labels. The series and episode after
                     // them still veto the file when either conflicts.
                     if let tag = label.range(of: #"(?i)^\s*(?:folder|file|title)\s*:\s*"#, options: .regularExpression) {

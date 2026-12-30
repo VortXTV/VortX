@@ -547,6 +547,24 @@ extension EpisodeAudioSelectionTests {
                 }
             }
             let plain = headed(2, "Example S01", path: "plain")
+            let severance = row(1, series: "Severance")
+            let member = row(2, series: "Severance").behaviorHints!.filename!
+            for heading in ["1.44 GB . S01 E02", "Half Loop (S01 E02)", "Severance - Half Loop - S01 E02",
+                            "English . S01 E02", "52m . S01 E02", "Title: Half Loop (S1 E2) 52m", "Half Loop · 1x02 · 52m"] {
+                for detail in [heading, heading + "\n" + member] {
+                    let next = row(2, series: "Severance", extra: ["description": detail])
+                    check(StreamRanking.perFileSeries(next, title: "Severance", required: true) &&
+                          select([next], watching: severance, title: "Severance") == [next] &&
+                          select([next], watching: severance, title: "Severance", prepared: true) == [next],
+                          "a display line can spell the member's episode number differently \(heading)")
+                }
+            }
+            for heading in ["Half Loop (S01 E03)", "Half Loop (S02 E02)", "English . S01 E02 . S01 E03",
+                            "Other Show S01 E02 2160p.mkv", "Another.Show.S01E02.mp4", "File: Other S01 E02"] {
+                let wrong = row(2, series: "Severance", extra: ["description": heading + "\n" + member])
+                check(select([wrong], watching: severance, title: "Severance").isEmpty,
+                      "a heading cannot conceal another episode or a second video's name \(heading)")
+            }
             for (series, label, wrong) in [("The.Office", "The Office", "The Office UK"),
                                            ("Battlestar.Galactica", "Battlestar Galactica (2004)", "Battlestar Galactica (1978)"),
                                            ("Doctor.Who", "Doctor Who (2005)", "Doctor Who (1963)")] {
