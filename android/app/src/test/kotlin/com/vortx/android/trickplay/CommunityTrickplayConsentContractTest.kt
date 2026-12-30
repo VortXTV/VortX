@@ -109,7 +109,7 @@ class CommunityTrickplayConsentContractTest {
         assertTrue(host.contains("PreviewShield(anchor.durationMs, timeline, scenes, waiting, spoilerSafe = false)"))
         assertTrue(host.contains("DisposableEffect(session, shield, network?.online)"))
         assertTrue(session.contains("!budget.admit(expected.key)"))
-        assertTrue(session.contains("newerThan = memory?.timeMs ?: -1L"))
+        assertTrue(session.contains("closerThan = memory?.timeMs"))
         assertTrue(session.contains("decode(closer) ?: decode(memory?.jpeg)"))
         val finish = session.substringAfter("fun finishAndFlush()").substringBefore("private fun uploadDecision")
         assertFalse(finish.contains("readObserver.close()"))

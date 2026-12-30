@@ -64,6 +64,8 @@ class TrickplaySession internal constructor(
 
     private val localCache = LocalTrickplayFrameCache()
     private val decoder = Mutex()
+    // A long scrub through a sparse interval can select the same JPEG on every gesture tick.
+    private var decodedFrame: Pair<ByteArray, Bitmap>? = null
     @Volatile private var stopped = false
     @Volatile private var intervalSeconds = CAPTURE_INTERVAL_S
 
@@ -192,6 +194,7 @@ class TrickplaySession internal constructor(
         durationBucket = 0
         srcHeight = 0
         localCache.clear()
+        decodedFrame = null
         frames.clear()
         lastUploadUptimeMs = 0L
     }
@@ -371,7 +374,7 @@ class TrickplaySession internal constructor(
         val expected = publication.snapshot() ?: return false
         if (!permissions.local()) return false
         val existing = localCache.previewAt(positionMs, shield, shield.duration, density)
-        if (existing != null && positionMs - existing.timeMs <= 1_000L) return publication.isCurrent(expected)
+        if (existing != null && kotlin.math.abs(positionMs - existing.timeMs) <= 1_000L) return publication.isCurrent(expected)
         val saved = publication.withState { savedFrames } ?: return false
         return withContext(Dispatchers.IO) {
             if (!permissions.local() || !publication.isCurrent(expected)) return@withContext false
@@ -391,11 +394,19 @@ class TrickplaySession internal constructor(
             val saved = publication.withState { savedFrames?.takeIf { publication.isCurrent(expected) } }
             val memory = localCache.previewAt(targetMs, shield, playedMs, density)
             val closer = if (saved == null || memory?.timeMs == targetMs) null else withContext(Dispatchers.IO) {
-                saved.value?.read(targetMs, shield, playedMs, density, newerThan = memory?.timeMs ?: -1L)
+                saved.value?.read(targetMs, shield, playedMs, density, closerThan = memory?.timeMs)
             }
             if (!current()) return@withLock null
-            fun decode(jpeg: ByteArray?) = jpeg?.takeIf { validFrameSize(it) }
-                ?.let { BitmapFactory.decodeByteArray(it, 0, it.size) }
+            fun decode(jpeg: ByteArray?): Bitmap? {
+                jpeg ?: return null
+                publication.withState { decodedFrame }?.let { (previous, bitmap) ->
+                    if (previous.contentEquals(jpeg)) return bitmap
+                }
+                if (!validFrameSize(jpeg)) return null
+                val bitmap = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size) ?: return null
+                publication.withState { if (publication.isCurrent(expected)) decodedFrame = jpeg to bitmap }
+                return bitmap
+            }
             val local = decode(closer) ?: decode(memory?.jpeg)
             if (local != null) return@withLock local.takeIf { current() }
             val sheet = expected.sheet ?: return@withLock null
@@ -537,6 +548,7 @@ class TrickplaySession internal constructor(
         val teardown = publication.withState {
             val source = publication.close()
             localCache.clear()
+            decodedFrame = null
             previewChanged()
             admissionQueue.closeAndEnqueue {
                 val push = publication.withState {

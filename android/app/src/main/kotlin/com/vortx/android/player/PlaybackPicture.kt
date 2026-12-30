@@ -24,7 +24,7 @@ internal class PlaybackPicture(
     val source: ScrubSource?,
 )
 
-/** One immutable request owner per seek revision, visit, protection plan and preview setting. */
+/** Read-only images belong to the load. Only a new capture depends on the current seek revision. */
 internal class ScrubSource(
     private val session: TrickplaySession, private val currentShield: () -> PreviewShield,
     private val settings: SeekPreviewSettings, private val current: () -> Long?,
@@ -32,7 +32,10 @@ internal class ScrubSource(
     val revision = session.previewRevision
 
     fun isCurrent() = current() != null
-    fun permits(target: Long): Boolean = current()?.let { currentShield().allows(target, target, it) } == true
+    val delayed get() = settings.delayMs > 0
+    fun permits(from: Long, target: Long): Boolean = current()?.let {
+        (!delayed || from == target) && currentShield().allows(minOf(from, target), maxOf(from, target), it)
+    } == true
 
     suspend fun read(target: Long): Bitmap? {
         val shield = currentShield()
@@ -131,10 +134,10 @@ internal fun rememberPlaybackPicture(
     DisposableEffect(visit) { onDispose { visit.close() } }
 
     fun clearVideo() = engine !is ExoPlayerEngine || engine.permitsStoredPreview(load)
-    fun active() = ownsLoad() && engine.state.value.let { it.seekRevision == revision && it.hasPlaybackReceipt() } &&
-        liveShield == shield && engine.canReplay(load) && clearVideo()
-    val source = if (session == null || !state.hasPlaybackReceipt() || waiting || scenes == null || !clearVideo()) null else
-        remember(visit, session, shield, settings, revision) {
+    fun active() = ownsLoad() && liveShield == shield && engine.canReplay(load) && clearVideo()
+    // While the renderer buffers a D-pad seek, its previously verified frames remain readable.
+    val source = if (session == null || waiting || scenes == null || !clearVideo()) null else
+        remember(visit, session, shield, settings) {
             val option = settings
             ScrubSource(session, ::preciseShield, option) {
                 if (settings == option && active()) engine.currentPositionMs else null
@@ -150,18 +153,21 @@ internal fun rememberPlaybackPicture(
             onDispose { download?.close() }
         }
     }
-    if (source != null && session != null && !state.isPaused) {
-        LaunchedEffect(source) {
+    if (source != null && session != null && !state.isPaused && state.hasPlaybackReceipt()) {
+        LaunchedEffect(source, revision) {
             fun sample(): CaptureStamp? {
-                if (!active() || engine.state.value.isPaused) return null
+                val live = engine.state.value
+                if (!active() || live.isPaused || live.seekRevision != revision || !live.hasPlaybackReceipt()) return null
                 val position = engine.currentPositionMs
                 // A coarse renderer tick may lag the actual frame. Guard the capture on both sides.
                 val current = preciseShield()
                 if (!current.allows(maxOf(0L, position - 1_000), position + 1_000, current.duration)) return null
                 return CaptureStamp(load, revision, anchor.durationMs, position)
             }
+            var firstSample = true
             while (!breaker.isDisabled() && !budget.exhausted) {
-                delay(density.everyMs)
+                if (!firstSample) delay(density.everyMs)
+                firstSample = false
                 val position = sample()?.position ?: continue
                 if (session.hasSavedCapture(position, preciseShield(), density)) continue
                 val before = sample() ?: continue

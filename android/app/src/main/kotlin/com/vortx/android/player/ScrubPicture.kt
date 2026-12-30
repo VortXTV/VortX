@@ -25,18 +25,27 @@ import com.vortx.android.ui.theme.GlassButton
 import com.vortx.android.ui.theme.VortXShapes
 import com.vortx.android.ui.theme.VortXTheme
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.conflate
 
 @Composable
 internal fun ScrubPicture(source: ScrubSource?, target: Long, modifier: Modifier = Modifier) {
     source ?: return
     val revision by source.revision.collectAsState()
-    // Clear synchronously on any change, including sub-second drag movements and source retirement.
-    var frame by remember(source, target, revision) { mutableStateOf<Bitmap?>(null) }
-    LaunchedEffect(source, target, revision) {
-        frame = source.read(target)
+    val latest by rememberUpdatedState(target)
+    var frame by remember(source, revision) { mutableStateOf<Pair<Long, Bitmap>?>(null) }
+    LaunchedEffect(source, revision) {
+        // Finish one in-flight decode while the finger keeps moving, then jump straight to
+        // the newest target. An explicit dwell still cancels when the viewer moves again.
+        val positions = snapshotFlow { latest }
+        suspend fun show(at: Long) {
+            frame = source.read(at)?.let { at to it }
+        }
+        if (source.delayed) positions.collectLatest { show(it) }
+        else positions.conflate().collect { show(it) }
     }
-    val bitmap = frame ?: return
-    if (source.permits(target)) Image(bitmap.asImageBitmap(), null,
+    val (at, bitmap) = frame ?: return
+    if (source.permits(at, target)) Image(bitmap.asImageBitmap(), null,
         modifier.size(160.dp, 90.dp).clip(VortXShapes.control))
 }
 
@@ -93,7 +102,7 @@ internal fun previewInspection(
                     }
                     true
                 }, horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                ScrubPicture(source, at)
+                ScrubPicture(source, at.coerceAtMost(duration - 1L))
                 Text(stringResource(R.string.picture_preview_arrows), color = VortXTheme.colors.textPrimary)
                 GlassButton(onClick = {
                     val target = cursor.commit()

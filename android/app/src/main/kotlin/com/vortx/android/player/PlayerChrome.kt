@@ -3763,6 +3763,13 @@ internal fun TransportBar(
         onDispose { replayScrub?.value = false }
     }
     var scrubValue by remember(scrubOwner) { mutableStateOf(0f) }
+    var remotePreview by remember(scrubOwner) { mutableStateOf<Long?>(null) }
+    LaunchedEffect(remotePreview) {
+        if (remotePreview != null) {
+            kotlinx.coroutines.delay(1_500L)
+            remotePreview = null
+        }
+    }
     // On TV the scrubber's Left and Right seek, so the time label after it is reached with Down.
     val tvTimeLabelFocus = remember { FocusRequester() }
     val toggleLabel = stringResource(R.string.player_transport_toggle)
@@ -3797,8 +3804,9 @@ internal fun TransportBar(
                 }
             },
     ) {
-        if (scrubbing && duration > 0L) {
-            ScrubPicture(scrubSource, (scrubValue * duration).toLong(), Modifier.padding(start = 64.dp, bottom = 8.dp))
+        val destination = if (scrubbing) (scrubValue * duration).toLong() else remotePreview
+        if (destination != null && duration > 0L) {
+            ScrubPicture(scrubSource, destination.coerceIn(0L, duration - 1L), Modifier.padding(start = 64.dp, bottom = 8.dp))
         }
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -3928,6 +3936,7 @@ internal fun TransportBar(
                     { direction ->
                         onInteraction()
                         val delta = if (direction < 0L) -backStepMs else seekStepMs
+                        if (scrubSource != null) remotePreview = (position + delta).coerceIn(0L, duration)
                         onSeekBy(delta)
                     }
                 } else {

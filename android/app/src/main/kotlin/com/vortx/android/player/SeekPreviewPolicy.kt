@@ -29,7 +29,7 @@ internal data class SeekPreviewSettings(val density: PreviewDensity = PreviewDen
         } catch (_: Exception) { null }
         currentCoroutineContext().ensureActive()
         val now = current() ?: return null
-        return frame?.takeIf { now >= position && shield.allows(target, target, now) }
+        return frame?.takeIf { (!shield.spoilerSafe || now >= position) && shield.allows(target, target, now) }
     }
 
     companion object {

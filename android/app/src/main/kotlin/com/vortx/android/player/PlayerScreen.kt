@@ -5664,28 +5664,24 @@ internal fun videoHeightOf(engine: PlayerEngine): Int {
     return resolution.substringAfter('x', "").toIntOrNull() ?: 0
 }
 
-/// Session-local circuit breaker for optional trickplay screenshot capture. A capture is not part of video
-/// playback's correctness contract, so the first absent frame or ordinary failure closes this lane while the
-/// engine continues playing. Cancellation is propagated so leaving the player still cancels promptly.
+/** A surface can be briefly unavailable after startup or a seek. Retry at the normal cadence,
+ * with a hard cap for permanently unsupported renderers. */
 internal class TrickplayCaptureCircuitBreaker {
-    private var disabled = false
+    private var misses = 0
 
     suspend fun attempt(capture: suspend () -> ByteArray?): ByteArray? {
-        if (disabled) return null
+        if (isDisabled()) return null
         return try {
-            capture() ?: run {
-                disabled = true
-                null
-            }
+            capture().also { misses = if (it == null) misses + 1 else 0 }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
-            disabled = true
+            misses = 3
             null
         }
     }
 
-    internal fun isDisabled(): Boolean = disabled
+    internal fun isDisabled(): Boolean = misses >= 3
 }
 
 /**

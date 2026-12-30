@@ -24,8 +24,13 @@ internal class LocalTrickplayFrameCache {
     @Synchronized
     fun previewAt(targetMs: Long, shield: PreviewShield, playedMs: Long, density: PreviewDensity): Frame? {
         if (density == PreviewDensity.OFF || targetMs !in 0 until shield.duration) return null
-        val frame = frames.floorEntry(targetMs) ?: return null
-        if (!permitsFrame(frame.key, targetMs, shield, playedMs, density)) return null
+        val earlier = frames.floorEntry(targetMs)?.takeIf { permitsFrame(it.key, targetMs, shield, playedMs, density) }
+        val later = frames.higherEntry(targetMs)?.takeIf { permitsFrame(it.key, targetMs, shield, playedMs, density) }
+        val frame = when {
+            later == null -> earlier ?: return null
+            earlier == null || later.key - targetMs < targetMs - earlier.key -> later
+            else -> earlier
+        }
         return Frame(frame.key, frame.value)
     }
 
@@ -44,7 +49,10 @@ internal class LocalTrickplayFrameCache {
 
 // Check the whole interval on every read. A fresh scene plan can hide a previously safe capture.
 internal fun permitsFrame(time: Long, target: Long, shield: PreviewShield, played: Long, density: PreviewDensity): Boolean {
-    if (density == PreviewDensity.OFF || time !in 0..target || target !in 0 until shield.duration ||
-        target - time > density.everyMs + 2_000L || time > Long.MAX_VALUE - 1_000L) return false
-    return shield.allows(maxOf(0L, time - 1_000L), maxOf(target, time + 1_000L), played)
+    if (density == PreviewDensity.OFF || time !in 0 until shield.duration || target !in 0 until shield.duration ||
+        time > Long.MAX_VALUE - 1_000L) return false
+    // A deliberate drag may look on either side of a gap. Sampling density controls
+    // capture frequency only. Keep the full interval and both capture margins protected.
+    if (shield.spoilerSafe && (time > target || target - time > density.everyMs + 2_000L)) return false
+    return shield.allows(minOf(target, maxOf(0L, time - 1_000L)), maxOf(target, time + 1_000L), played)
 }

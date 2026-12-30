@@ -10,6 +10,8 @@ import java.io.DataOutputStream
 import java.io.File
 import java.io.IOException
 import java.security.MessageDigest
+import java.util.TreeMap
+import kotlin.math.abs
 
 private val imdb = Regex("tt[0-9]{6,12}")
 private val videoHash = Regex("[0-9a-fA-F]{16}")
@@ -92,33 +94,41 @@ internal fun coveredPreview(
 internal class SavedScrubFrames(
     private val directory: File,
     private val key: String,
-    private val neighbours: Map<Long, List<String>> = emptyMap(),
+    private val slots: TreeMap<Long, Set<String>> = index(directory.list().orEmpty().asList(), setOf(key)),
 ) {
+    /** Probe the occupied slot under the cursor and the first occupied slot on either side.
+     * Sparse recordings may be minutes apart. Never walk every empty five-second slot. */
     fun read(
         target: Long, shield: PreviewShield, played: Long, density: PreviewDensity, sameInstant: Boolean = false,
-        newerThan: Long = -1L,
+        closerThan: Long? = null,
     ): ByteArray? {
         if (density == PreviewDensity.OFF || target !in 0 until shield.duration) return null
-        if (newerThan >= target) return null
-        val window = if (sameInstant) 1_000L else density.everyMs + 2_000L
-        val earliest = maxOf(0L, newerThan + 1L, target - window)
-        // Newest safe frame wins across all matching durations, not just the current key.
-        for (bucket in target / SLOT_MS downTo earliest / SLOT_MS) {
-            var bestTime = earliest - 1
-            var best: ByteArray? = null
-            fun probe(candidate: String) {
-                if (bestTime == target) return
+        val slot = target / SLOT_MS
+        val candidates = synchronized(slots) {
+            listOfNotNull(slots[slot]?.let { slot to it }, slots.lowerEntry(slot)?.toPair(), slots.higherEntry(slot)?.toPair())
+        }
+        var bestTime = closerThan
+        var best: ByteArray? = null
+        for ((bucket, keys) in candidates) {
+            val start = bucket * SLOT_MS
+            val distance = maxOf(0L, start - target, target - start - (SLOT_MS - 1))
+            if (sameInstant && distance > 1_000L || bestTime?.let { distance > abs(it - target) } == true) continue
+            for (candidate in keys) {
                 val file = File(directory, "$candidate-$bucket.frame")
                 val length = file.length()
-                if (length !in 9L..(8L + LocalTrickplayFrameCache.MAX_FRAME_BYTES)) return
+                if (length !in 9L..(8L + LocalTrickplayFrameCache.MAX_FRAME_BYTES)) continue
                 try {
                     DataInputStream(file.inputStream().buffered()).use { input ->
                         val time = input.readLong()
-                        if (time <= bestTime || time / SLOT_MS != bucket ||
-                            !permitsFrame(time, target, shield, played, density)) return
+                        if (time < 0 || time / SLOT_MS != bucket || sameInstant && abs(time - target) > 1_000L ||
+                            !permitsFrame(time, target, shield, played, density)) return@use
+                        val existing = bestTime
+                        if (existing != null && (abs(time - target) > abs(existing - target) ||
+                            abs(time - target) == abs(existing - target) && time >= existing)) return@use
                         val bytes = ByteArray((length - 8).toInt())
                         input.readFully(bytes)
                         if (input.read() == -1) {
+                            if (time == target) return bytes
                             bestTime = time
                             best = bytes
                         }
@@ -127,11 +137,8 @@ internal class SavedScrubFrames(
                     // Evicted, replaced or truncated between the stat and the read.
                 }
             }
-            probe(key)
-            neighbours[bucket]?.forEach(::probe)
-            if (best != null) return best
         }
-        return null
+        return best
     }
 
     fun save(time: Long, bytes: ByteArray, current: () -> Boolean) {
@@ -145,7 +152,11 @@ internal class SavedScrubFrames(
                     it.writeLong(time)
                     it.write(bytes)
                 }
-                if (current() && scratch.renameTo(destination)) account(directory, bytes.size + 8)
+                if (current() && scratch.renameTo(destination)) {
+                    val slot = time / SLOT_MS
+                    synchronized(slots) { slots[slot] = slots[slot].orEmpty() + key }
+                    account(directory, bytes.size + 8)
+                }
             } finally {
                 scratch.delete()
             }
@@ -166,7 +177,7 @@ internal class SavedScrubFrames(
             val key = "s" + keyAt(rounded)
             val entries = directory.list()?.filter { it.endsWith(".frame") } ?: return SavedScrubFrames(directory, key)
             val keys = entries.mapTo(mutableSetOf()) { it.substringBefore('-') }
-            val matches = mutableSetOf<String>()
+            val matches = mutableSetOf(key)
             for (delta in listOf(-1_000L, 1_000L, -2_000L, 2_000L)) {
                 if (rounded + delta <= 0) continue
                 val neighbour = keyAt(rounded + delta)
@@ -183,14 +194,18 @@ internal class SavedScrubFrames(
                     if (legacy.isEmpty()) break
                 }
             }
-            val bySlot = mutableMapOf<Long, MutableList<String>>()
+            return SavedScrubFrames(directory, key, index(entries, matches))
+        }
+
+        private fun index(entries: List<String>, matches: Set<String>): TreeMap<Long, Set<String>> {
+            val bySlot = TreeMap<Long, Set<String>>()
             for (entry in entries) {
                 val candidate = entry.substringBefore('-')
-                if (candidate !in matches) continue
+                if (candidate !in matches || !entry.endsWith(".frame")) continue
                 val slot = entry.substringAfter('-').removeSuffix(".frame").toLongOrNull() ?: continue
-                bySlot.getOrPut(slot) { mutableListOf() }.add(candidate)
+                if (slot in 0..Long.MAX_VALUE / SLOT_MS) bySlot[slot] = bySlot[slot].orEmpty() + candidate
             }
-            return SavedScrubFrames(directory, key, bySlot)
+            return bySlot
         }
 
         private const val SLOT_MS = 5_000L

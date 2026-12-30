@@ -76,11 +76,11 @@ class SavedScrubFramesTest {
         assertArrayEquals(exact, disk.read(110_000, shield, 0, density, sameInstant = true))
         val candidate = requireNotNull(memory.previewAt(110_000, shield, 0, density))
         assertEquals(100_000L, candidate.timeMs)
-        assertArrayEquals(exact, disk.read(110_000, shield, 0, density, newerThan = candidate.timeMs))
-        assertNull(disk.read(112_000, shield, 0, density, newerThan = 111_000L))
-        assertNull(disk.read(110_000, shield, 0, density, newerThan = 110_000L))
+        assertArrayEquals(exact, disk.read(110_000, shield, 0, density, closerThan = candidate.timeMs))
+        assertNull(disk.read(112_000, shield, 0, density, closerThan = 111_000L))
+        assertNull(disk.read(110_000, shield, 0, density, closerThan = 110_000L))
         val hidden = listOf(SceneRange(109_000, 111_000, SceneAction.SKIP))
-        assertNull(disk.read(110_000, shield.copy(scenes = hidden), 0, density, newerThan = candidate.timeMs))
+        assertNull(disk.read(110_000, shield.copy(scenes = hidden), 0, density, closerThan = candidate.timeMs))
     }
 
     @Test fun localReplaysRequireTheSameViewerEpisodeMeasuredDurationAndFile() {
@@ -110,7 +110,7 @@ class SavedScrubFramesTest {
             val now = shield.copy(duration = duration)
             assertArrayEquals("duration $duration", still, disk.read(30_050, now, 0, density))
             assertArrayEquals(still, disk.read(29_999, now, 0, density, sameInstant = true))
-            assertNull(disk.read(29_998, now, 0, density))
+            assertArrayEquals(still, disk.read(29_998, now, 0, density))
         }
         assertEquals(1, dir.listFiles()!!.size)
         // Reads of a neighbour never stamp an old frame with a new duration.
@@ -147,10 +147,11 @@ class SavedScrubFramesTest {
         mount(200_000).save(30_000, older) { true }
         mount(202_000).save(30_730, nearer) { true }
         val disk = mount(200_000)
-        assertArrayEquals(older, disk.read(30_729, shield, 0, density))
+        assertArrayEquals(older, disk.read(30_365, shield, 0, density))
+        assertArrayEquals(nearer, disk.read(30_729, shield, 0, density))
         assertArrayEquals(nearer, disk.read(30_750, shield, 0, density))
-        assertArrayEquals(nearer, disk.read(30_750, shield, 0, density, newerThan = 30_729))
-        assertNull(disk.read(30_750, shield, 0, density, newerThan = 30_730))
+        assertArrayEquals(nearer, disk.read(30_750, shield, 0, density, closerThan = 30_729))
+        assertNull(disk.read(30_750, shield, 0, density, closerThan = 30_730))
         assertNull(disk.read(30_750, shield, 0, PreviewDensity.OFF))
     }
 
@@ -164,8 +165,8 @@ class SavedScrubFramesTest {
         assertArrayEquals(original, remount.read(30_500, shield, 0, density, sameInstant = true))
         assertNull(remount.read(34_000, shield, 0, density, sameInstant = true))
         assertNull(SavedScrubFrames(dir, "other").read(34_000, shield, 0, density))
-        assertNull(remount.read(29_999, shield, 0, density))
-        assertNull(remount.read(42_001, shield, 0, density))
+        assertArrayEquals(original, remount.read(29_999, shield, 0, density))
+        assertArrayEquals(original, remount.read(42_001, shield, 0, density))
         assertNull(remount.read(34_000, shield, 0, PreviewDensity.OFF))
         assertNull(remount.read(34_000, shield.copy(waiting = true), 0, density))
         assertNull(remount.read(34_000, shield.copy(scenes = null), 0, density))
