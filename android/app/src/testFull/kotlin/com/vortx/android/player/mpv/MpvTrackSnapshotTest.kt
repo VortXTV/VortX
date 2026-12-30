@@ -1,5 +1,11 @@
 package com.vortx.android.player.mpv
 
+import com.vortx.android.model.Playable
+import com.vortx.android.player.MountedAudioVerdict
+import com.vortx.android.player.PlayerMountAdmission
+import com.vortx.android.player.PlayerState
+import com.vortx.android.player.PlaybackStartupEvidence
+import com.vortx.android.player.inheritedAudioDecision
 import com.vortx.android.player.DolbyVisionInput
 import com.vortx.android.player.PlaybackAudioIntent
 import org.junit.Assert.*
@@ -17,6 +23,33 @@ class MpvTrackSnapshotTest {
         ]"""))
         assertEquals(listOf(true, false, false, false, false), tracks.audio.map { it.fileAudio })
         assertFalse(tracks.subtitles.single().fileAudio)
+    }
+
+    @Test fun aSelectedInternalMainTrackWithoutALanguageCanOpenAVerifiedEpisode() {
+        fun audio(fields: String) = requireNotNull(parseMpvTrackSnapshot(
+            """[{"id":1,"type":"audio","selected":true,"external":false$fields}]""")).audio
+        val intent = PlaybackAudioIntent("en", PlaybackAudioIntent.Role.MAIN, requireDecodedMain = true)
+        val clip = Playable("https://media.invalid/episode", "Example", watchPartyVideoId = "series:1:2",
+            mountIdentity = Any(), inheritedAudioIntent = intent, bingeMeasuredHeight = 1080)
+        for (fields in listOf("", ",\"lang\":null", ",\"lang\":\"\"", ",\"lang\":\"und\"")) {
+            val tracks = audio(fields)
+            assertTrue(tracks.single().fileAudio)
+            val decision = inheritedAudioDecision(intent, tracks)
+            assertEquals(MountedAudioVerdict.ACCEPTED, decision.verdict)
+            val frame = PlayerState(audioTracks = tracks, startupEvidence = PlaybackStartupEvidence.MPV_CONFIGURED_SETTLED_CLOCK)
+            val admission = PlayerMountAdmission(clip, false, androidx.compose.runtime.mutableStateOf(null))
+            val engine = Any()
+            assertTrue(admission.initialMute(false))
+            admission.pendingPicture = false
+            admission.audio = decision.verdict
+            admission.checkedAudio(engine, tracks)
+            assertTrue(admission.decoded(frame))
+            assertTrue(admission.reveal(engine, frame, false, false) { assertFalse(it) })
+            assertFalse(admission.pending.value)
+        }
+        assertFalse(audio(""","lang":42""").single().fileAudio)
+        assertEquals(MountedAudioVerdict.WRONG, inheritedAudioDecision(intent, audio(""","lang":"fr"""")).verdict)
+        assertEquals(MountedAudioVerdict.UNVERIFIED, inheritedAudioDecision(intent, audio(""","commentary":true""")).verdict)
     }
 
     @Test fun onlyUniqueSelectedVideoCanReportThePublicDolbyVisionProfileAndLevel() {
