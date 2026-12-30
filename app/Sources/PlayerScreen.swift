@@ -5287,6 +5287,11 @@ struct PlayerScreen: View {
             }
             localTrickplayCaptureBreaker.reset()
             attachDownloadSubtitle(load: loadToken)
+            if case .label? = pendingSubtitleReapply, appliedAutoTracks, hasStartedPlaying,
+               pendingAdvance == nil, coordinator.player?.activeLoadToken == loadToken,
+               !playbackExited, playbackMutationTarget.stillOwnsCurrentContext(core: core) {
+                autoSelectTracks(applyAutomaticSelections: false)
+            }
             _ = restoreSeasonSubtitle()
         }
         // A visible frame is enough to reveal the player. Durable title effects also need the exact
@@ -19730,10 +19735,9 @@ struct PlayerScreen: View {
             pendingAutomaticAudioLanguage = audioTracks.first(where: { $0.id == automaticAudio })?.lang
             coordinator.player?.setAudioTrack(automaticAudio)
         }
-        // Mandated check 8: an explicit in-session subtitle pick captured before an engine switch must SURVIVE
-        // the switch. Re-apply it here instead of the preference-derived auto pick, which would otherwise
-        // override an explicit Off / language choice on the fresh mount. Only fall back to TrackSelector when
-        // there was no explicit pick.
+        // An explicit Off or embedded choice survives a reload. Only a nonportable file with
+        // no equivalent embedded row releases the new load's normal subtitle decision.
+        var useAutomaticSubtitles = applyAutomaticSelections && !userPickedSubtitle
         if userPickedSubtitle {
             if let choice = pendingSubtitleReapply {
                 let pooledChoiceAvailable: Bool
@@ -19747,8 +19751,16 @@ struct PlayerScreen: View {
                     pooledChoiceAvailable = false
                 }
                 switch AppleTrackRecoveryPolicy.subtitleAction(
-                    choice: choice, tracks: subtitleTracks, pooledChoiceAvailable: pooledChoiceAvailable
+                    choice: choice, tracks: subtitleTracks, pooledChoiceAvailable: pooledChoiceAvailable,
+                    playbackStarted: hasStartedPlaying
                 ) {
+                case .automatic:
+                    pendingSubtitleReapply = nil
+                    userPickedSubtitle = false
+                    autoAddonSubTried = false
+                    useAutomaticSubtitles = true
+                    bindSubtitleTiming()
+                    subtitleTiming.subtitleEnded()
                 case .retain:
                     break
                 case let .selectEmbedded(id):
@@ -19767,9 +19779,8 @@ struct PlayerScreen: View {
                     pendingSubtitleReapply = nil
                 }
             }
-            // else: an explicit pick with no snapshot to restore; leave the engine's current selection, never
-            // auto-override it.
-        } else if applyAutomaticSelections, !hasDownloadSubtitle {
+        }
+        if useAutomaticSubtitles, !hasDownloadSubtitle {
             // Decided once, as the track list arrives and before the forward cache fills. The series memory (the
             // viewer's last explicit On/Off for this show) wins over the global policy; libmpv holds the chosen
             // track selected and only switches visibility, so a later On never reselects a demuxer stream.
@@ -19923,6 +19934,8 @@ struct PlayerScreen: View {
         #endif
     }
     private func captureSubtitleChoice() -> SubtitleChoice {
+        if pendingSubtitleReapply == .off { return .off }
+        if let pendingSubtitleReapply, case .label = pendingSubtitleReapply { return pendingSubtitleReapply }
         if replayTools.ownsTemporarySubtitle(on: coordinator.player) { return .off }
         if infusePreviewTracks.selected(in: coordinator.player) { return .off }
         let primaryID = coordinator.player.flatMap { $0.supportsSecondarySubtitles ? $0.primarySubtitleID : nil }
@@ -19937,27 +19950,39 @@ struct PlayerScreen: View {
            let file = mountedForcedFiles.forcedFile(track: primary.id, series: series, player: player) {
             return .external(url: file.identity.absoluteString, title: primary.title, lang: file.language)
         }
-        if let selected = selectedAetherExternalSubtitle {
-            if let pooled = pooledSubs.first(where: { $0.url.absoluteString == selected.url }) { return .pooled(id: pooled.id) }
-            return .external(url: selected.url, title: selected.title, lang: selected.lang)
+        // The decoder may report an aligned file before it publishes an Added row. Its URL
+        // identifies a current offer only. A stream-specific URL cannot authorize another load.
+        let exact: CaptionOffers.Choice?
+        let label: SubtitleChoice
+        if let selected = selectedAetherExternalSubtitle ?? coordinator.player?.alignedExternalSubtitle.map({
+            (url: $0.url, title: $0.title, lang: $0.lang)
+        }) {
+            // The private marker can arrive before its numeric track and ownership receipt.
+            let privateSuffix = ".file" + SubtitleTimingContract.VIEWER_FILE_IDENTITY_HOST_SUFFIX
+            if URL(string: selected.url)?.host?.lowercased().hasSuffix(privateSuffix) == true { return .off }
+            label = .label(lang: selected.lang, title: selected.title)
+            let matches = subtitleMenuFiles.filter { $0.url == selected.url }
+            let pooled = pooledSubs.filter { $0.url.absoluteString == selected.url }
+            guard matches.count + pooled.count == 1 else { return label }
+            if let item = pooled.first { return .pooled(id: item.id) }
+            exact = matches.first.map(CaptionOffers.Choice.addon)
+        } else {
+            guard let sel = primary else { return .off }
+            guard sel.isAddedSubtitle else { return .embedded(lang: sel.lang, title: sel.title) }
+            label = .label(lang: sel.lang, title: sel.title)
+            guard let player = coordinator.player else { return label }
+            exact = CaptionOffers.mountedChoice(player: player, track: sel, addons: subtitleMenuFiles, pooled: pooledSubs)
         }
-        if let aligned = coordinator.player?.alignedExternalSubtitle {
-            return .external(url: aligned.url, title: aligned.title, lang: aligned.lang)
-        }
-        guard let sel = primary else { return .off }
-        // A previously added file in the same language cannot identify an embedded choice.
-        guard sel.isAddedSubtitle else { return .embedded(lang: sel.lang, title: sel.title) }
-        guard let player = coordinator.player,
-              let exact = CaptionOffers.mountedChoice(player: player, track: sel, addons: subtitleMenuFiles, pooled: pooledSubs)
-        else { return .off }
         switch exact {
         case .addon(let sub):
-            // Forced roles require the scoped installation receipt above. A per-stream file cannot follow a new load.
+            // Forced roles require the installation receipt above. Only the language and title travel otherwise.
             guard sub.streamSession == nil,
-                  series == nil || !AutomaticCaptionChoice.isForced(sub.releaseName, explicit: sub.forced) else { return .off }
+                  series == nil || !AutomaticCaptionChoice.isForced(sub.releaseName, explicit: sub.forced) else {
+                return label
+            }
             return .external(url: sub.url, title: sub.captionMenuTitle, lang: sub.lang)
         case .community(let item): return .pooled(id: item.id)
-        case .track, .folder: return .off
+        case .track, .folder, nil: return label
         }
     }
 
@@ -19973,6 +19998,8 @@ struct PlayerScreen: View {
     /// an embedded pick reach the timing coordinator before the player selects, as a viewer's pick does.
     private func reapplySubtitleChoice(_ choice: SubtitleChoice) {
         switch choice {
+        case .label:
+            return  // Resolved by subtitleAction against the replacement inventory.
         case .off:
             noteEmbeddedSubtitleTiming(-1)
             coordinator.player?.setSubtitleTrack(-1)

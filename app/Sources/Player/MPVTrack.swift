@@ -61,6 +61,8 @@ enum SubtitleChoice: Equatable {
     case off
     /// An embedded container track, matched on the new engine by language + title.
     case embedded(lang: String, title: String)
+    /// An added file whose identity cannot follow a reload. Restore the label or use the new load's defaults.
+    case label(lang: String, title: String)
     /// An add-on external subtitle, re-added on the new engine via `addExternalSubtitle`.
     case external(url: String, title: String, lang: String)
     /// A community-pooled subtitle, re-added on the new engine via `selectPooledSubtitle`.
