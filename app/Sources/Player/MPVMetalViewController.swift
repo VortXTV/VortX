@@ -2217,10 +2217,6 @@ final class MPVMetalViewController: PlatformViewController {
         if !ApplePlaybackLifecycle.shared.manages(self) {
             pause()
         }
-        // `vid` is toggled at RUNTIME here, so it must go through the PROPERTY setter: mpv_set_option_string
-        // is a silent no-op after mpv_initialize (see applyChannelPolicy), so the option-string form left the
-        // background "drop video decode" doing nothing.
-        checkError(mpv_set_property_string(mpv, "vid", "no"))
         // Clamp the read-ahead NOW rather than after the 60s grace. The grace exists for a FOREGROUND pause,
         // where the viewer may resume at any second and a refill would be visible; a backgrounded pause has no
         // picture to buffer for, and the timer could not fire there anyway: `pausedStateChanged` arms it on the
@@ -2234,6 +2230,22 @@ final class MPVMetalViewController: PlatformViewController {
         // viewer) is clamped.
         pausedCacheClampWork?.cancel(); pausedCacheClampWork = nil
         applyPausedCacheClamp(reason: "backgrounded while paused")
+        holdPausedFrame()
+        // `vid` is toggled at RUNTIME here, so it must go through the PROPERTY setter: mpv_set_option_string
+        // is a silent no-op after mpv_initialize (see applyChannelPolicy), so the option-string form left the
+        // background "drop video decode" doing nothing.
+        checkError(mpv_set_property_string(mpv, "vid", "no"))
+    }
+
+    /// Keep the frame the viewer paused on. With the picture off mpv reports how far it decoded the audio,
+    /// which was four seconds ahead on an Apple TV and became both the trim's seek target and the saved
+    /// position. The trim's exact seek prevents that when it is issued while the picture still owns the
+    /// position, and the frame then stays put until playback resumes. A buffer that is already small is
+    /// not trimmed and needs the seek on its own.
+    private func holdPausedFrame() {
+        guard !pausedCacheClamped, cacheFlushFlight.current == nil, !startMuted, !configuredLiveMode,
+              getFlag(MPVProperty.pause) else { return }
+        _ = flushDemuxerCachePreservingPosition(reason: .pausedCacheClamp)
     }
 
     @objc public func enterForeground() {
