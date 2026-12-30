@@ -412,6 +412,19 @@ extension YouTubeDirectResolver {
         precondition(swap?.videoURL.absoluteString.contains("id=IOS2") == true && wire.tails.count == 2)
         precondition(wire.log.last?.hasPrefix("replacement tail=failed answers=1 found=yes") == true)
 
+        // A clip that only stands still is looked up the same way, but its address is not given up for that.
+        wire.script { _, turn in .init(limited: turn == 1) }
+        let standing = await started("standing")
+        swap = await replacement(for: standing.videoURL, stalled: true)
+        precondition(swap?.videoURL.absoluteString.contains("id=IOS2") == true && wire.tails.count == 2,
+                     "a stall is reason enough to ask, without reading the old end first")
+        wire.script { _, turn in turn == 1 ? .init() : nil }
+        let resumed = await started("resumed")
+        swap = await replacement(for: resumed.videoURL, stalled: true)
+        let again = await started("resumed")
+        precondition(swap == nil && again.videoURL == resumed.videoURL && wire.log.last?.contains("cache=hit") == true,
+                     "a clip that plays on is opened from the same address next time")
+
         // An address the player gave up on is not played again, wherever it comes back from.
         wire.script { client, _ in client == "IOS" ? .init(issue: "again") : .init() }
         let once = await started("reissued")

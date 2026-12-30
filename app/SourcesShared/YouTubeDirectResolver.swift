@@ -277,8 +277,11 @@ enum YouTubeDirectResolver {
     /// Reads the end of both legs. When it is refused, asks the same client again for the same clip, height and
     /// dub, a bounded number of times. The result holds both legs of ONE answer, so replace video and audio
     /// together. nil means keep what is playing: it is whole, its end could not be read, or nothing better came.
-    static func replacement(for video: URL) async -> Resolved? {
-        guard let ((request, current), failed) = uaRegistry.issue(for: video), failed || current.needsTailCheck else { return nil }
+    /// `stalled` asks for the same as after a failure, while the clip may still play on from its address.
+    static func replacement(for video: URL, stalled: Bool = false) async -> Resolved? {
+        guard let ((request, current), gaveUp) = uaRegistry.issue(for: video) else { return nil }
+        let failed = gaveUp || stalled
+        guard failed || current.needsTailCheck else { return nil }
         let started = Date()
         var tail = failed ? .failed : await readTail(of: current)
         guard !Task.isCancelled else { return nil }

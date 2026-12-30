@@ -104,6 +104,13 @@ for path in ["SourcesTV/TVPlayerView.swift", "Sources/PlayerScreen.swift"]:
     assert fresh.index("if slow, !trailerReplacement.isLost, isPaused, hasStartedPlaying") < fresh.index("trailerRecovery.take("), "a pause must not spend the one swap"
     assert "if event.transportSettled, trailerReplacement.movedOn(" in stall, "a seek must not count as movement"
     assert stall.index("trailerReplacement.movedOn(to: event.seconds, drawables: drawn)") < stall.index("trailerVideoProgress.observe(")
+    # A slow or silent clip that plays on is opened from the same address again. Only a real failure gives it up at once.
+    assert "if !slow { giveUp() }" in bounded and bounded.count("YouTubeDirectResolver.playbackFailed(") == 1
+    assert bounded.index("if !slow { giveUp() }") < bounded.index("alternateRendition(for: playing)")
+    assert bounded.count("giveUp()") == 3, "a taken alternative and the end of the tries give the clip up too"
+    assert "giveUp: giveUp)" in fresh and "stalled: true" in fresh
+    paused = fresh.split("if slow, !trailerReplacement.isLost, isPaused, hasStartedPlaying", 1)[1].split("let next =", 1)[0]
+    assert "return .kept" in paused and fresh.count("return .kept") == 1
     # A replacement that needs the local listener waits for it. The old load stays until it can be opened.
     assert "deferTrailerRetry(of: trailerRetry?.url ?? curURL ?? url," in retry and "trailerRetry: trailerRetry)" in retry
     assert retry.index("deferTrailerRetry(") < retry.index("IntoPlayer(")
@@ -112,6 +119,8 @@ for path in ["SourcesTV/TVPlayerView.swift", "Sources/PlayerScreen.swift"]:
     answered = silent.split("quietly: true", 1)[1]
     assert answered.index("guard !isPaused, mpv.trailerSoundIsMissing(for: event.loadToken)") < answered.index("trailerRecovery.take("), \
         "sound that came back while the lookup ran must not be interrupted"
+    assert silent.count("YouTubeDirectResolver.playbackFailed(") == 1 and "stalled: true" in answered
+    assert "giveUp: {" in answered.split("{ [weak mpv]", 1)[0] and answered.count("return .kept") == 1
     assert "quietly: true" in silent and "finishUnplayableTrailer" not in silent and "presentTerminalLoadFailure" not in silent
     assert player.count("audioSidecarURL : nil") == 0, "both legs of a trailer come from trailerAudio(for:)"
     started = player.split("func trailerStarted()", 1)[1].split("func recoverTrailer(", 1)[0]

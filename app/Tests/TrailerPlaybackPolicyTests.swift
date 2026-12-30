@@ -44,7 +44,7 @@ enum YouTubeDirectResolver {
     let early = TrailerReplacement(), first = Log()
     early.prepare(for: clip) { _ in first.asked += 1; return fresh }
     early.prepare(for: clip) { _ in first.asked += 1; return nil }
-    early.answer(after: clip, find: { _ in first.asked += 1; return nil }) { first.answers.append($0) }
+    early.answer(after: clip, find: { _ in first.asked += 1; return nil }) { first.answers.append($0); return .over }
     precondition(early.isAnswering)
     early.answer(after: clip, find: { _ in nil }) { _ in preconditionFailure("a second failure of the same clip is ignored") }
     await settle { !first.answers.isEmpty }
@@ -57,7 +57,7 @@ enum YouTubeDirectResolver {
     // Nothing found while it looked healthy: the failure itself is a reason to ask again.
     let late = TrailerReplacement(), second = Log()
     late.prepare(for: clip) { _ in second.asked += 1; return nil }
-    late.answer(after: clip, find: { _ in second.asked += 1; return fresh }) { second.answers.append($0) }
+    late.answer(after: clip, find: { _ in second.asked += 1; return fresh }) { second.answers.append($0); return .over }
     await settle { !second.answers.isEmpty }
     precondition(second.answers == [fresh] && second.asked == 2)
 
@@ -67,7 +67,7 @@ enum YouTubeDirectResolver {
         try? await Task.sleep(for: .milliseconds(150))
         third.asked += 1
         return fresh
-    }) { third.answers.append($0) }
+    }) { third.answers.append($0); return .over }
     await settle { third.asked == 1 }
     try? await Task.sleep(for: .milliseconds(60))
     precondition(third.answers == [nil] && !slow.isAnswering)
@@ -84,7 +84,7 @@ enum YouTubeDirectResolver {
     precondition(resumed.movedOn(to: 44, drawables: 901) && !resumed.isAnswering && !resumed.movedOn(to: 45, drawables: 950))
     try? await Task.sleep(for: .milliseconds(80))
     // It stops again. What the first search found is still there, so nobody is asked twice.
-    resumed.answer(after: clip, find: { _ in kept.asked += 1; return nil }) { kept.answers.append($0) }
+    resumed.answer(after: clip, find: { _ in kept.asked += 1; return nil }) { kept.answers.append($0); return .over }
     await settle { !kept.answers.isEmpty }
     precondition(kept.answers == [fresh] && kept.asked == 1)
     // Slow to start: nothing was open. The first picture is enough, and a hidden window leaves only the clock.
@@ -109,11 +109,12 @@ enum YouTubeDirectResolver {
     lost.answer(after: clip, slowAt: .init(seconds: 40, drawables: 900), find: { _ in fresh }) { pair in
         precondition(lost.isLost, "the answer must know that the clip is gone")
         end.answers.append(pair)
+        return .over
     }
     lost.lose()
     precondition(!lost.movedOn(to: 44, drawables: 950) && lost.isAnswering, "a late sample revived a closed clip")
     await settle { !end.answers.isEmpty }
-    lost.answer(after: fresh.video, slowAt: .init(seconds: 41, drawables: 1), find: { _ in nil }) { end.answers.append($0) }
+    lost.answer(after: fresh.video, slowAt: .init(seconds: 41, drawables: 1), find: { _ in nil }) { end.answers.append($0); return .over }
     precondition(!lost.isLost)
     await settle { end.answers.count == 2 }
     precondition(end.answers == [fresh, nil])
@@ -122,13 +123,14 @@ enum YouTubeDirectResolver {
     paused.answer(after: clip, slowAt: .init(seconds: 40, drawables: 900), find: { _ in fresh }) { pair in
         paused.prepare(for: clip) { _ in pair }
         sixth.answers.append(pair)
+        return .kept
     }
     await settle { !sixth.answers.isEmpty }
-    paused.answer(after: clip, find: { _ in preconditionFailure("found already") }) { sixth.answers.append($0) }
+    paused.answer(after: clip, find: { _ in preconditionFailure("found already") }) { sixth.answers.append($0); return .over }
     await settle { sixth.answers.count == 2 }
     precondition(sixth.answers == [fresh, fresh])
     let broken = TrailerReplacement(), fourth = Log()
-    broken.answer(after: clip, find: { _ in fresh }) { fourth.answers.append($0) }
+    broken.answer(after: clip, find: { _ in fresh }) { fourth.answers.append($0); return .over }
     precondition(!broken.movedOn(to: 90, drawables: 1000) && broken.isAnswering)
     await settle { !fourth.answers.isEmpty }
     precondition(fourth.answers == [fresh])
@@ -142,10 +144,47 @@ enum YouTubeDirectResolver {
     }) { _ in preconditionFailure("the quiet question was answered after a real failure") }
     precondition(!silent.isAnswering, "nobody is waiting while the picture plays")
     silent.answer(after: clip, quietly: true, find: { _ in nil }) { _ in preconditionFailure("one quiet question at a time") }
-    silent.answer(after: clip, find: { _ in fifth.asked += 1; return nil }) { fifth.answers.append($0) }
+    silent.answer(after: clip, find: { _ in fifth.asked += 1; return nil }) { fifth.answers.append($0); return .over }
     precondition(silent.isAnswering)
     await settle { !fifth.answers.isEmpty }
     precondition(fifth.answers == [fresh] && fifth.asked == 1)
+
+    // An address is given up with its clip, never because the clip was slow or silent for a moment.
+    final class Fate { var over = 0 }
+    let standstill = TrailerReplacement.Standstill(seconds: 40, drawables: 900)
+    func ask(_ replacement: TrailerReplacement, _ fate: Fate, quietly: Bool = false,
+             then outcome: TrailerReplacement.Outcome = .over) {
+        replacement.answer(after: clip, slowAt: quietly ? nil : standstill, quietly: quietly,
+                           find: { _ in try? await Task.sleep(for: .milliseconds(20)); return fresh },
+                           giveUp: { fate.over += 1 }) { _ in
+            precondition(fate.over == 0 || replacement.isLost, "the answer decides, unless the clip closed before")
+            if outcome == .kept { replacement.prepare(for: clip) { _ in fresh } }
+            return outcome
+        }
+    }
+    let moves = TrailerReplacement(), movesFate = Fate()
+    ask(moves, movesFate)
+    precondition(movesFate.over == 0 && moves.movedOn(to: 44, drawables: 901))
+    let returns = TrailerReplacement(), returnsFate = Fate()   // paused, or its sound came back
+    ask(returns, returnsFate, then: .kept)
+    let sound = TrailerReplacement(), soundFate = Fate()
+    ask(sound, soundFate, quietly: true, then: .kept)
+    let replaced = TrailerReplacement(), replacedFate = Fate()
+    ask(replaced, replacedFate)
+    let mute = TrailerReplacement(), muteFate = Fate()
+    ask(mute, muteFate, quietly: true)
+    let closes = TrailerReplacement(), closesFate = Fate()
+    ask(closes, closesFate)
+    closes.lose()
+    precondition(closesFate.over == 1, "a clip that closed for good is over at once")
+    let leaves = TrailerReplacement(), leavesFate = Fate()     // closed by the viewer while it stood still
+    ask(leaves, leavesFate)
+    leaves.cancel()
+    precondition(leavesFate.over == 1, "a clip that never moved again is not opened from that address next time")
+    try? await Task.sleep(for: .milliseconds(120))
+    for replacement in [moves, returns, sound, replaced, mute, closes, leaves] { replacement.cancel() }
+    precondition([movesFate, returnsFate, soundFate].allSatisfy { $0.over == 0 }, "a clip that plays on keeps its address")
+    precondition([replacedFate, muteFate, closesFate, leavesFate].allSatisfy { $0.over == 1 }, "a clip is given up once")
 
     // Leaving the player ends the question without an answer.
     let left = TrailerReplacement()

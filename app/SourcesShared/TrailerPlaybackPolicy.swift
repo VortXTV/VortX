@@ -178,6 +178,8 @@ struct TrailerRenditionRecovery {
         let audio: URL?
     }
     typealias Find = @MainActor (URL) async -> Pair?
+    /// What an answer did with the clip it was asked about.
+    enum Outcome { case kept, over }
 
     private(set) var mounted: Pair?
     private var source: URL?
@@ -193,6 +195,8 @@ struct TrailerRenditionRecovery {
     }
     /// Nil after a failure the clip cannot come back from.
     private var slowAt: Standstill?
+    /// Gives up the address of the clip in question. Set until the clip has played on or is over.
+    private var giveUp: (@MainActor () -> Void)?
     /// The clip closed for good while the question was open. Only its replacement can go on, also when the viewer
     /// paused meanwhile. Stands until the next question.
     private(set) var isLost = false
@@ -212,14 +216,18 @@ struct TrailerRenditionRecovery {
     }
 
     /// Answers exactly once, within the limit, or never after `cancel`. A quiet question gives way when the
-    /// viewer has to wait after all, and its lookup is then used for that.
+    /// viewer has to wait after all, and its lookup is then used for that. `giveUp` runs once, unless the clip
+    /// moves again or `then` keeps it: a clip that was slow or silent for a moment can be played from its
+    /// address again, one that closed, was replaced or was left standing still can not.
     func answer(after video: URL, within limit: TimeInterval = 12, slowAt: Standstill? = nil, quietly: Bool = false,
-                find: @escaping Find, then: @escaping @MainActor (Pair?) -> Void) {
+                find: @escaping Find, giveUp: @escaping @MainActor () -> Void = {},
+                then: @escaping @MainActor (Pair?) -> Outcome) {
         guard deadline == nil || (quiet && !quietly) else { return }
         if source != video { cancel() }
         deadline?.cancel()
         source = video
         self.slowAt = slowAt
+        self.giveUp = giveUp
         isLost = false
         quiet = quietly
         let early = lookups.last
@@ -230,19 +238,27 @@ struct TrailerRenditionRecovery {
         lookups.append(lookup)
         // On the main queue, because a suspended task can resume seconds late while a launch is busy.
         let expiry = DispatchWorkItem { [weak self] in
-            MainActor.assumeIsolated {
-                self?.cancel()
-                then(nil)
-            }
+            MainActor.assumeIsolated { self?.finish(nil, then) }
         }
         deadline = expiry
         DispatchQueue.main.asyncAfter(deadline: .now() + limit, execute: expiry)
         Task { [weak self] in
             let pair = await lookup.value
             guard let self, self.deadline === expiry else { return }
-            self.cancel()
-            then(pair)
+            self.finish(pair, then)
         }
+    }
+
+    private func finish(_ pair: Pair?, _ then: @MainActor (Pair?) -> Outcome) {
+        let giveUp = giveUp
+        self.giveUp = nil   // the answer decides, also when it starts the next lookup
+        cancel()
+        if then(pair) == .over { giveUp?() }
+    }
+
+    private func endClip() {
+        giveUp?()
+        giveUp = nil
     }
 
     /// The slow clip has now failed. It cannot move again, and the open question is asked for good.
@@ -250,6 +266,7 @@ struct TrailerRenditionRecovery {
         guard isAnswering else { return }
         slowAt = nil
         isLost = true
+        endClip()
     }
 
     /// A clip that was only slow moves again, by itself or because the viewer sought. It keeps its place, and
@@ -261,10 +278,13 @@ struct TrailerRenditionRecovery {
         deadline?.cancel()
         deadline = nil
         self.slowAt = nil
+        giveUp = nil
         return true
     }
 
+    /// Also when the viewer leaves. A clip that was still standing then has not come back.
     func cancel() {
+        endClip()
         deadline?.cancel()
         deadline = nil
         quiet = false

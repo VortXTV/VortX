@@ -9286,8 +9286,8 @@ struct PlayerScreen: View {
         video == url ? audioSidecarURL : trailerReplacement.audio(for: video)
     }
 
-    private static func freshTrailerPair(_ video: URL) async -> TrailerReplacement.Pair? {
-        await YouTubeDirectResolver.replacement(for: video).map { .init(video: $0.videoURL, audio: $0.audioURL) }
+    private static func freshTrailerPair(_ video: URL, stalled: Bool) async -> TrailerReplacement.Pair? {
+        await YouTubeDirectResolver.replacement(for: video, stalled: stalled).map { .init(video: $0.videoURL, audio: $0.audioURL) }
     }
 
     /// The clip is on screen. Check now that its address will last, so a fresh one is ready if it does not.
@@ -9297,7 +9297,7 @@ struct PlayerScreen: View {
         DiagnosticsLog.log("trailer", "started pair=\(trailerAudio(for: playing) != nil) audioTracks=\(audioTracks.count)"
             + " replaced=\(trailerRecovery.attempted)")
         // A clip that was only slow to start is kept once it draws, see handleTrailerVideoStall.
-        trailerReplacement.prepare(for: playing, find: Self.freshTrailerPair)
+        trailerReplacement.prepare(for: playing) { await Self.freshTrailerPair($0, stalled: false) }
     }
 
     /// Only switch to another rendition or a fresh pair of the current clip. An exhausted or missing
@@ -9310,15 +9310,19 @@ struct PlayerScreen: View {
             return
         }
         let playing = curURL ?? url
-        YouTubeDirectResolver.playbackFailed(video: playing, audio: trailerAudio(for: playing))
+        let sound = trailerAudio(for: playing)
+        let giveUp: @MainActor () -> Void = { YouTubeDirectResolver.playbackFailed(video: playing, audio: sound) }
+        if !slow { giveUp() }
         let alternate = YouTubeDirectResolver.alternateRendition(for: playing)
         if let retry = trailerRecovery.take(current: playing, alternate: alternate, position: position) {
             DiagnosticsLog.log("trailer", "switching once to the clip's alternate rendition")
+            giveUp()
             retryLoad(trailerRetry: retry)
             return
         }
         guard !trailerRecovery.attempted else {
             DiagnosticsLog.log("trailer", "no further rendition, automatic recovery stopped")
+            giveUp()
             loadErrorMsg = "Trailer unavailable."
             presentTerminalLoadFailure()
             return
@@ -9330,27 +9334,29 @@ struct PlayerScreen: View {
         // Before its first picture any movement at all is progress.
         let drawn = load.flatMap { (coordinator.player as? MPVMetalViewController)?.trailerDrawableCount(for: $0) }
         let standstill = TrailerReplacement.Standstill(seconds: hasStartedPlaying ? currentTime : -1, drawables: drawn)
-        trailerReplacement.answer(after: playing, slowAt: slow ? standstill : nil, find: Self.freshTrailerPair) { pair in
+        trailerReplacement.answer(after: playing, slowAt: slow ? standstill : nil,
+                                  find: { await Self.freshTrailerPair($0, stalled: true) }, giveUp: giveUp) { pair in
             guard !playbackExited, !loadFailed, (curURL ?? url) == playing, coordinator.player?.activeLoadToken == load,
-                  playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return }
+                  playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return .over }
             withAnimation { reconnecting = false }
             // Paused while it was slow, it has not failed. The stall watchdog looks again once it should play,
             // and what was found is ready then.
             if slow, !trailerReplacement.isLost, isPaused, hasStartedPlaying {
                 buffering = false
                 if let pair { trailerReplacement.prepare(for: playing) { _ in pair } }
-                return
+                return .kept
             }
             let next = pair ?? YouTubeDirectResolver.lastResort(for: playing).map { .init(video: $0, audio: nil) }
             guard let next, let retry = trailerRecovery.take(current: playing, alternate: next.video, position: position) else {
                 DiagnosticsLog.log("trailer", "no fresh pair, automatic recovery stopped")
                 loadErrorMsg = "Trailer unavailable."
                 presentTerminalLoadFailure()
-                return
+                return .over
             }
             DiagnosticsLog.log("trailer", "continuing once at \(Int(position))s pair=\(next.audio != nil)")
             trailerReplacement.mount(next)
             retryLoad(trailerRetry: retry)
+            return .over
         }
     }
 
@@ -9404,24 +9410,26 @@ struct PlayerScreen: View {
               trailerVideoProgress.shouldSampleSound(at: ProcessInfo.processInfo.systemUptime),
               trailerVideoProgress.soundIsGone(mpv.trailerSoundIsMissing(for: event.loadToken)) else { return }
         DiagnosticsLog.log("trailer", "the picture plays without its sound at \(Int(event.seconds))s")
-        YouTubeDirectResolver.playbackFailed(video: playing, audio: trailerAudio(for: playing))
-        trailerReplacement.answer(after: playing, quietly: true, find: Self.freshTrailerPair) { [weak mpv] pair in
+        let sound = trailerAudio(for: playing)
+        trailerReplacement.answer(after: playing, quietly: true, find: { await Self.freshTrailerPair($0, stalled: true) },
+                                  giveUp: { YouTubeDirectResolver.playbackFailed(video: playing, audio: sound) }) { [weak mpv] pair in
             guard let mpv, coordinator.player === mpv, !playbackExited, !loadFailed, !scrubbing, (curURL ?? url) == playing,
                   mpv.activeLoadToken == event.loadToken,
-                  playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return }
+                  playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return .over }
             // Never interrupt a clip that has its sound back, or one the viewer paused. Keep the pair for later.
             guard !isPaused, mpv.trailerSoundIsMissing(for: event.loadToken) else {
                 DiagnosticsLog.log("trailer", "the sound came back or the clip is paused, keeping it")
                 if let pair { trailerReplacement.prepare(for: playing) { _ in pair } }
-                return
+                return .kept
             }
             guard let pair, let retry = trailerRecovery.take(current: playing, alternate: pair.video, position: currentTime) else {
                 DiagnosticsLog.log("trailer", "no fresh pair with sound, the picture plays on")
-                return
+                return .over
             }
             DiagnosticsLog.log("trailer", "continuing once with sound at \(Int(currentTime))s")
             trailerReplacement.mount(pair)
             retryLoad(trailerRetry: retry)
+            return .over
         }
     }
 
