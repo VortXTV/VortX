@@ -367,16 +367,59 @@ struct WatchedRelease: Sendable {
     func admitsPrepared(_ stream: CoreStream, url: URL, base: String?) -> Bool {
         guard let base, PlaybackInstallation.token(for: base, profile: profile) == installation,
               let selection = EpisodePreparationSelection(stream), selection.url == url else { return false }
-        return admits(stream, directOnly: true)
+        if admits(stream, directOnly: true) { return true }
+        return rejection(stream, cachedHashes: [], directOnly: true) == .unprovenAudio
+            && canCheckAudioOnOpen(stream)
+    }
+
+    // A missing audio label is common on direct files. Only defer the decision to the
+    // player's track inventory for the same measured, named edition. This is not a
+    // positive language claim and cannot be used as a saved, ready-to-play pick.
+    private func canCheckAudioOnOpen(_ row: CoreStream) -> Bool {
+        guard installedInstant, sameAddonName, let grade, let teamKey,
+              let direct = EpisodePreparationSelection(row), direct.url.scheme?.lowercased() == "https",
+              direct.url.port == nil || direct.url.port == 443, Self.admitsDirectURL(direct.url),
+              row.playableURL(isEpisode: true) == direct.url, !row.indicatesLive, row.archive == nil,
+              row.vortxProvider == nil, row.installedServiceID == nil, row.communityPlaybackGrant == nil,
+              row.mediaServerPlaybackURL == nil, row.mediaServerSelectionID == nil, row.mediaServerLinkedFile != true,
+              !StreamRanking.deniesInstant(row, StreamRanking.signature(row)),
+              StreamRanking.permitsPerFileAudio(row, language: language, advertised: false) else { return false }
+        let file = StreamRanking.episodeFile(row)
+        guard file.teamKey == teamKey, file.grade == grade, let height = file.height, height >= floor,
+              admits(file: file), admits(file: StreamRanking.episodeFile(row, basename: direct.url.lastPathComponent.lowercased()))
+        else { return false }
+        return true
     }
 
     func groups(_ input: [CoreStreamSourceGroup], cachedHashes: Set<String> = [],
                 directOnly: Bool = false, advancing: Bool = false,
-                report: ((String) -> Void)? = nil,
+                audioCheck: SourceTitleMatch.Target? = nil, report: ((String) -> Void)? = nil,
                 matchesTarget: (CoreStream) -> Bool = { _ in true }) -> [CoreStreamSourceGroup] {
-        filteredGroups(input, advancing: advancing, report: report) { row in
-            rejection(row, cachedHashes: cachedHashes, directOnly: directOnly) ?? (matchesTarget(row) ? nil : .episode)
+        var unchecked: [CoreStream] = []
+        let ranked = filteredGroups(input, advancing: advancing, report: report) { row in
+            if let reason = rejection(row, cachedHashes: cachedHashes, directOnly: directOnly) {
+                if reason == .unprovenAudio, advancing, audioCheck != nil { unchecked.append(row) }
+                return reason
+            }
+            return matchesTarget(row) ? nil : .episode
         }
+        guard ranked.isEmpty, !unchecked.isEmpty, let target = audioCheck,
+              let season = target.season, let episode = target.episode else { return ranked }
+        let selected = input.filter { PlaybackInstallation.token(for: $0.id, profile: profile) == installation }
+        guard selected.count == 1, let group = selected.first, group.addon == addon else { return [] }
+        let candidates = unchecked.filter { row in
+            guard canCheckAudioOnOpen(row), let name = row.behaviorHints?.filename,
+                  StreamRanking.perFileSeries(row, title: target.title, required: true),
+                  Self.matchesEpisode(row, season: season, episode: episode), matchesTarget(row) else { return false }
+            let member = DebridFile(id: 0, name: name, shortName: "", size: 0, mimetype: nil)
+            return member.isVideo && !member.isSample
+                && DebridResolve.episodeMatches(member, episode: .init(season: season, episode: episode))
+        }
+        guard candidates.count == 1, let row = candidates.first, let url = row.playableURL,
+              group.streams.lazy.compactMap({ $0.url.flatMap(URL.init(string:)) })
+                .filter({ Self.mediaPath($0) == Self.mediaPath(url) }).prefix(2).count == 1 else { return [] }
+        report?("pending audio inventory=1")
+        return [.init(id: group.id, addon: group.addon, streams: [row])]
     }
 
     fileprivate var usesPerFileGroups: Bool {
@@ -647,7 +690,8 @@ extension EpisodeSourceOwner {
 
     func automaticGroups(_ groups: [CoreStreamSourceGroup], choice: SeriesSourceSticky.Snapshot?,
                          season: Int?, episode: Int?, cachedHashes: Set<String> = [],
-                         directOnly: Bool = true, cold: EpisodeSourceReceipt? = nil) -> [CoreStreamSourceGroup] {
+                         directOnly: Bool = true, cold: EpisodeSourceReceipt? = nil,
+                         checkingAudioFor title: String? = nil) -> [CoreStreamSourceGroup] {
         guard let proof = watchedRelease(choice) else {
             DiagnosticsLog.log("binge", "episode selection declined reason=watchedRelease")
             return []
@@ -663,7 +707,8 @@ extension EpisodeSourceOwner {
             consistent = proof.directClaims(raw, title: target.title, target: episode, watching: target.current,
                                             excluding: target.excluded, recovering: false)
         }
-        return proof.groups(groups, cachedHashes: cachedHashes, directOnly: directOnly, advancing: true, report: { counts in
+        let target = title.map { SourceTitleMatch.Target(title: $0, season: numbers.season, episode: numbers.episode) }
+        return proof.groups(groups, cachedHashes: cachedHashes, directOnly: directOnly, advancing: true, audioCheck: target, report: { counts in
             DiagnosticsLog.log("binge", "episode selection directOnly=\(directOnly) \(counts)")
         }) { row in
             if row.url != nil, row.infoHash == nil, consistent?(row) == false { return false }

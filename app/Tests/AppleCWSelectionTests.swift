@@ -192,6 +192,54 @@ enum AppleCWSelectionTests {
                                    addon: "Same name", release: "fixture", language: "en", resolution: 1080,
                                    measured: 1080, instant: true)!
         let prior = link("sig=old&exp=4102444800", name: "English 1080p", file: "Example.S01E01.1080p.mkv")
+        // The watched file had English audio. The provider omitted language labels on all
+        // matching 4K members of the next episode. Keep the actual track check at first frame.
+        func member(_ n: Int, team: String = "TeamOne", language: String = "", series: String = "Example",
+                    path: String = "member", release: String = "fixture") -> CoreStream {
+            let filename = "\(series).S01E0\(n).2160p.WEB-DL.\(language)HEVC-\(team).mkv"
+            return stream(["url": "https://cdn.invalid/\(path)\(n).mkv", "name": "4K",
+                           "behaviorHints": ["filename": filename, "bingeGroup": release]])
+        }
+        let watchedFile = StreamRanking.episodeFile(member(1))
+        let selectedEdition = WatchedRelease(installed: [(primary, "Same name")], profile: viewer,
+            installation: token, addon: "Same name", release: "fixture", language: "en", resolution: 2160,
+            measured: 2160, instant: true, sourceGrade: watchedFile.grade?.rawValue, releaseTeamKey: watchedFile.teamKey)!
+        let expectedMember = member(2)
+        let newer = SourceTitleMatch.Target(title: "Example", season: 1, episode: 2)
+        func following(_ rows: [CoreStream]) -> [CoreStream] {
+            selectedEdition.groups([group(primary, rows)], directOnly: true, advancing: true, audioCheck: newer)
+                .flatMap(\.streams)
+        }
+        let others = (0..<13).map { member(2, path: "alt\($0)", release: "other") }
+        let unlabelled = (0..<7).map { member(2, team: "Elsewhere", path: "silent\($0)") }
+        let unsuitable = link("token=expired", name: "English 2160p", file: "Example.S01E02.2160p.WEB-DL.HEVC-TeamOne.mkv")
+        check(following(others + unlabelled + [expectedMember, unsuitable]) == [expectedMember],
+              "the matching edition survives 22 rows with 8 missing language labels")
+        check(selectedEdition.admitsPrepared(expectedMember, url: expectedMember.playableURL!, base: primary),
+              "matching same-release row can reach the actual audio inventory check")
+        check(following([member(2, language: "French.")]).isEmpty && following([member(3)]).isEmpty &&
+              following([member(2, series: "AnotherSeries")]).isEmpty && following([member(2, team: "Elsewhere")]).isEmpty,
+              "a different dub, episode, title or release team never gets the unlabelled exception")
+        check(following([expectedMember, member(2, path: "another")]).isEmpty &&
+              following([expectedMember, expectedMember]).isEmpty,
+              "an ambiguous or duplicated unlabelled edition does not advance")
+        check(selectedEdition.groups([group(primary, [expectedMember])], advancing: true).isEmpty &&
+              !selectedEdition.admits(expectedMember), "generic ranking still requires affirmative language proof")
+        let preparedGroups = selectedEdition.groups([group(primary, others + unlabelled + [expectedMember, unsuitable])],
+            directOnly: true, advancing: true, audioCheck: newer)
+        check(StreamRanking.rankedCandidates(preparedGroups, continuity: nil, binge: "fixture",
+            sticky: ("Same name", "fixture"), preserveChosenRelease: true, desiredAudioLanguage: "en",
+            qualityFloor: 2160, keepInstantSource: true, strictEpisode: true) == [expectedMember],
+            "the player ranking and filters preserve the candidate for track confirmation")
+        check(following([expectedMember, member(2, language: "English.", path: "selected")])
+            == [member(2, language: "English.", path: "selected")], "prefer an affirmatively labelled match")
+        check(following([member(2, language: "MULTI.")]).isEmpty &&
+              following([member(2, language: "ENG.SUBS.")]).isEmpty, "ambiguous language claims cannot supply proof")
+        var exactLanguage = StubPrefs()
+        exactLanguage.preferredAudioOnly = true
+        SourcePreferences.$stub.withValue(exactLanguage) {
+            check(following([expectedMember]).isEmpty, "explicit language-only filters exclude unlabelled rows")
+        }
         var previousEntry = known
         previousEntry.videoId = "episode-one"
         previousEntry.episode = 1

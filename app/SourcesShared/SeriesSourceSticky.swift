@@ -394,12 +394,19 @@ struct BingeAudioInventoryAdmission<Owner: Equatable> {
     private var startedAt: TimeInterval = 0
     private var decision: Decision = .waiting
 
-    mutating func evaluate(owner: Owner, languages: [String], desired: String, now: TimeInterval) -> Decision {
+    mutating func evaluate(owner: Owner, languages: [String], desired: String, now: TimeInterval,
+                           requireKnownMatch: Bool = false) -> Decision {
         if self.owner != owner {
             self.owner = owner
             startedAt = now
         }
-        if languages.isEmpty {
+        // A provisional row without an audio label cannot be confirmed by an
+        // equally unlabelled track. Allow the player time to publish its tags.
+        let pending = requireKnownMatch && !BingeAudioContinuityPolicy.inventoryLacksDesired(languages, desired: desired)
+            && !languages.compactMap(BingeAudioContinuityPolicy.canonical).contains(where: {
+                $0 == BingeAudioContinuityPolicy.canonical(desired)
+            })
+        if languages.isEmpty || pending {
             decision = now - startedAt >= Self.observationGraceSeconds ? .unavailable : .waiting
         } else {
             decision = BingeAudioContinuityPolicy.inventoryLacksDesired(languages, desired: desired)

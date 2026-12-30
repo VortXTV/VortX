@@ -565,9 +565,12 @@ struct TVPlayerView: View {
         let admission = AppleTrackRecoveryPolicy.admissionAudio(
             desired: desired, tracks: tracks, pending: pendingAudioReapply,
             issuedID: issuedAudio?.currentID(owner: loadToken, tracks: tracks))
+        let needsConfirmation = currentStream.map {
+            !StreamRanking.advertisesAudio($0, language: desired) && StreamRanking.declaredEpisodeAudio($0, language: desired) == nil
+        } ?? false
         let decision = incomingAudioInventory.evaluate(
             owner: loadToken, languages: admission.waitingForMix ? [] : tracks.map(\.lang), desired: desired,
-            now: ProcessInfo.processInfo.systemUptime
+            now: ProcessInfo.processInfo.systemUptime, requireKnownMatch: needsConfirmation
         )
         if decision == .waiting {
             if incomingAudioInventoryWaitTask == nil {
@@ -16217,7 +16220,8 @@ struct TVPlayerView: View {
                 retainEpisodeSources(settledGroups, titleID: m.libraryId, videoID: v.id, owner: sourceOwner)
                 let groups = sourceOwner.automaticGroups(settledGroups, choice: choice,
                                                          season: v.season, episode: v.episode,
-                                                         cachedHashes: debridCachedHashes, directOnly: false, cold: handoff)
+                                                         cachedHashes: debridCachedHashes, directOnly: false, cold: handoff,
+                                                         checkingAudioFor: m.name)
                 return (groups, rank(groups))
             }
             @MainActor func rank(_ groups: [CoreStreamSourceGroup]) -> [CoreStream] {
@@ -16703,7 +16707,8 @@ struct TVPlayerView: View {
             )
             guard admitsPreload() else { return }
             let selected = await Self.resolvePreloadedEpisode(
-                groups: sourceOwner.automaticGroups(completeGroups, choice: choice, season: next.season, episode: next.episode),
+                groups: sourceOwner.automaticGroups(completeGroups, choice: choice, season: next.season, episode: next.episode,
+                                                    checkingAudioFor: currentMeta?.name),
                 continuityHint: hint,
                 bingeGroup: binge,
                 pin: pin,

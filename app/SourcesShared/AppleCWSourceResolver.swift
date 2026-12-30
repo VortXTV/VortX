@@ -349,7 +349,8 @@ struct CWInstalledSource: Sendable {
         // A missing or ambiguous fingerprint cannot authorise a different cut of the same episode.
         guard target.episode != nil, let watched, watched.installation == installation,
               target.seconds == nil || saved?.playedRelease == nil else { return nil }
-        var groups = watched.groups([group], cachedHashes: cached, advancing: target.seconds == nil, report: report,
+        var groups = watched.groups([group], cachedHashes: cached, advancing: target.seconds == nil,
+                                    audioCheck: target.seconds == nil ? title : nil, report: report,
                                     matchesTarget: { eligible($0, remembered: false) })
         if groups.isEmpty, target.seconds == nil, let episode = target.episode, saved?.videoId == card.videoID,
            let identity = saved?.playedRelease, let previous = identity.nextEpisode,

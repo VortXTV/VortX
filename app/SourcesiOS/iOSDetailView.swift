@@ -192,7 +192,8 @@ func iOSResolveEpisodeStream(videoId: String, in videos: [CoreVideo], seriesId: 
             refind: refind, isCurrent: admitted), admitted() else { return nil }
         let groups = preserveChosenRelease
             ? sourceOwner.automaticGroups(settledGroups, choice: choice, season: v.season, episode: v.episode,
-                                          cachedHashes: providers?.hashes ?? [], directOnly: false, cold: EpisodeSourceCollection.receipt)
+                                          cachedHashes: providers?.hashes ?? [], directOnly: false, cold: EpisodeSourceCollection.receipt,
+                                          checkingAudioFor: seriesName)
             : settledGroups
         return (groups, rank(groups))
     }
@@ -8182,7 +8183,8 @@ struct iOSEpisodeStreams: View {
                 refind: refind, isCurrent: admitted), admitted() else { return nil }
             // A source selected automatically for a different episode must still match the watched release.
             let groups = sourceOwner.automaticGroups(settledGroups, choice: choice, season: v.season, episode: v.episode,
-                                                    cachedHashes: providers.hashes, directOnly: false, cold: EpisodeSourceCollection.receipt)
+                                                    cachedHashes: providers.hashes, directOnly: false, cold: EpisodeSourceCollection.receipt,
+                                                    checkingAudioFor: meta.name)
             return (groups, rank(groups))
         }
         @MainActor func rank(_ groups: [CoreStreamSourceGroup]) -> [CoreStream] {

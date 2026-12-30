@@ -49,6 +49,13 @@ import Foundation
             precondition(inventory.permitsCommit(owner: parked + "-good") && !inventory.permitsCommit(owner: parked))
         }
         precondition(inventory.evaluate(owner: "untagged", languages: [""], desired: "en", now: 102) == .accepted)
+        precondition(inventory.evaluate(owner: "unlabelled", languages: ["und"], desired: "en", now: 103, requireKnownMatch: true) == .waiting)
+        precondition(!inventory.permitsCommit(owner: "unlabelled"))
+        precondition(inventory.evaluate(owner: "unlabelled", languages: ["eng"], desired: "en", now: 104, requireKnownMatch: true) == .accepted)
+        precondition(inventory.evaluate(owner: "wrong", languages: ["fra"], desired: "en", now: 105, requireKnownMatch: true) == .mismatch)
+        precondition(inventory.evaluate(owner: "missing", languages: ["fra", "und"], desired: "en", now: 106, requireKnownMatch: true) == .waiting)
+        precondition(inventory.evaluate(owner: "missing", languages: ["und"], desired: "en", now: 109, requireKnownMatch: true) == .unavailable)
+        precondition(!inventory.permitsCommit(owner: "missing"))
         precondition(inventory.evaluate(owner: "no-inventory", languages: [], desired: "en", now: 103) == .waiting)
         precondition(inventory.evaluate(owner: "no-inventory", languages: [], desired: "en", now: 105.999) == .waiting)
         precondition(inventory.evaluate(owner: "no-inventory", languages: [], desired: "en", now: 106) == .unavailable)

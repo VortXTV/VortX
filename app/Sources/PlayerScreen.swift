@@ -10716,9 +10716,12 @@ struct PlayerScreen: View {
         let admission = AppleTrackRecoveryPolicy.admissionAudio(
             desired: desired, tracks: tracks, pending: pendingAudioReapply,
             issuedID: issuedAudio?.currentID(owner: loadToken, tracks: tracks))
+        let needsConfirmation = currentStream.map {
+            !StreamRanking.advertisesAudio($0, language: desired) && StreamRanking.declaredEpisodeAudio($0, language: desired) == nil
+        } ?? false
         let decision = incomingAudioInventory.evaluate(
             owner: loadToken, languages: admission.waitingForMix ? [] : tracks.map(\.lang), desired: desired,
-            now: ProcessInfo.processInfo.systemUptime
+            now: ProcessInfo.processInfo.systemUptime, requireKnownMatch: needsConfirmation
         )
         if decision == .waiting {
             if incomingAudioInventoryWaitTask == nil {
