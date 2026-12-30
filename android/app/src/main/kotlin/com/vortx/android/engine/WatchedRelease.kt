@@ -1166,27 +1166,33 @@ internal class WatchedRelease private constructor(
 
         // Some add-ons omit the final language fields when the next episode is unlabelled.
         // A team, service or arbitrary suffix cannot be discarded as a language.
-        private val unspecifiedLanguages = setOf("multi", "dual audio", "unknown", "und")
-        private data class LanguageGroup(val family: String, val codes: Set<String>, val uncertain: Boolean) {
-            fun permits(wanted: String) = codes.isEmpty() || wanted in codes
+        private data class LanguageGroup(
+            val family: String, val codes: Set<String>, val mixed: Boolean, val unknown: Boolean,
+        ) {
+            // MULTi and DUAL can list only some of their tracks. An unknown field
+            // alone says nothing about extra tracks beside a single named language.
+            fun permits(wanted: String) = mixed || codes.isEmpty() || wanted in codes
         }
 
         private fun StreamSource.languageGroup(): LanguageGroup? {
             val parts = bingeGroup?.split('|') ?: return null
             if (isTorrent || requestHeaders.isNotEmpty() || parts.size < 3 || parts.first().isBlank()) return null
             val codes = linkedSetOf<String>()
-            var uncertain = false
-            for (field in parts.drop(3)) for (name in field.split(',', '/')) {
-                val label = name.trim().lowercase()
-                if (label in unspecifiedLanguages) uncertain = true
-                else codes.add(languageNames[label] ?: return null)
+            var mixed = false
+            var unknown = false
+            for (field in parts.drop(3)) for (name in field.split(',', '/', '+', '&')) {
+                when (val label = name.trim().lowercase()) {
+                    "multi", "dual", "multi audio", "dual audio" -> mixed = true
+                    "unknown", "und" -> unknown = true
+                    else -> codes.add(languageNames[label] ?: return null)
+                }
             }
             val name = member() ?: return null
             val file = StreamRanking.mediaFileTags(name)
             if (seriesPrefix(name) == null || file.team == null || file.grade == null || file.height == null ||
                 StreamRanking.mediaFileTags(parts[1]).height != file.height ||
                 StreamRanking.mediaFileTags(parts[2]).grade != file.grade) return null
-            return LanguageGroup(parts.take(3).joinToString("|"), codes, uncertain)
+            return LanguageGroup(parts.take(3).joinToString("|"), codes, mixed, unknown)
         }
 
         private fun StreamSource.languageFamily(wanted: String) = languageGroup()?.takeIf { it.permits(wanted) }?.family
@@ -1194,14 +1200,13 @@ internal class WatchedRelease private constructor(
         // A language heard on the previous episode may no longer be in the viewer's filter.
         private fun StreamSource.groupAllows(prefs: SourcePrefsSnapshot): Boolean {
             if (!prefs.preferredAudioOnly || prefs.audioLanguages.isEmpty()) return true
-            val offered = languageGroup()?.codes.orEmpty()
-            if (offered.isEmpty()) return true
+            val offered = languageGroup() ?: return true
             val selected = prefs.audioLanguages.mapNotNull(::playbackAudioLanguage)
-            return selected.isEmpty() || selected.any { it in offered }
+            return selected.isEmpty() || selected.any(offered::permits)
         }
 
         // Lists describe options. Only a single unambiguous language is evidence for a preference.
-        private fun StreamSource.groupLanguage() = languageGroup()?.takeUnless { it.uncertain }?.codes?.singleOrNull()
+        private fun StreamSource.groupLanguage() = languageGroup()?.takeUnless { it.mixed || it.unknown }?.codes?.singleOrNull()
 
         private val perFile = Regex("""torrentio\|[a-fA-F0-9]{40}""")
         private val extra = Regex("""(?i)(?<![\p{L}\p{N}])(?:samples?|trailers?|previews?|featurettes?)\d*(?![\p{L}\p{N}])""")

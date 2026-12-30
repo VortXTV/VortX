@@ -2831,7 +2831,23 @@ class ColdEpisodeAdvanceTest {
                 return from.freshEpisode(raw, StreamRanking.applyUserFilters(raw, reading), detail, next,
                     reading, false, releases, pick, open) { it in dead }.flatMap { it.streams }
             }
-            for (separator in listOf("|", ", ", " / ")) {
+            for (label in listOf("Multi|French", "French & MULTi", "DUAL Audio / French", "Dual|Hungarian",
+                "Hungarian+French|MULTi", "French|German|Multi Audio")) {
+                val possible = member(2, "mixed", label)
+                val prior = member(1, "a", label)
+                val watched = WatchedRelease.capture(prior, video.copy(url = prior.url!!), 2160, "en", 2L)
+                if (watched == null || select(known, from = watched) != listOf(known) ||
+                    select(possible) != listOf(possible) || select(possible, known).firstOrNull() != known ||
+                    !proof.permitsRetryAudio(possible, next.title, reading, main) ||
+                    WatchedRelease.reportedLanguage(possible) != null) problems += "uncertain $label $only"
+                val french = direct(2, "2160p.WEB-DL.French").copy(bingeGroup = possible.bingeGroup)
+                if (only && (select(french).isNotEmpty() || proof.permitsRetryAudio(french, next.title, reading, main)))
+                    problems += "foreign member $label"
+                if (select(possible.copy(description = "S01E03")).isNotEmpty() ||
+                    select(possible.copy(bingeGroup = possible.bingeGroup + "|OtherTeam")).isNotEmpty())
+                    problems += "identity $label"
+            }
+            for (separator in listOf("|", ", ", " / ", "+", " & ")) {
                 val different = member(2, "e", "Hungarian" + separator + "French")
                 val available = member(2, "f", "French" + separator + "English")
                 val listed = member(2, "g", "French" + separator + "German")
