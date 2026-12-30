@@ -2350,6 +2350,7 @@ struct TVPlayerView: View {
                 .live(mpvSurfacePlayback.live)
                 .startOrigin(mpvSurfacePlayback.url.scheme == "vortx-plex" ? (avSurfaceResumeOrigin ?? resumeSeconds) : nil)
                 .initiallyPaused(enginePauseForSurface(engine: .libmpv))
+                .keepsDisplayMode(isTrailer)
                 .onPropertyChange { _, name, data, token in handleProperty(name, data, loadToken: token) }
                 .onAppear {
                     coordinator.player?.isFullPlayerPresentation = true

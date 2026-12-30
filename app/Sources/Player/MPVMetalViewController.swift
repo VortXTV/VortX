@@ -1078,6 +1078,8 @@ final class MPVMetalViewController: PlatformViewController {
         get { native.read { $0.startMuted } }
         set { native.update { $0.startMuted = newValue } }
     }
+    /// A trailer in the full player. It has sound, unlike a preview, but it also leaves the TV's mode alone.
+    var keepsDisplayMode = false
     nonisolated var loopPlayback: Bool {
         get { native.read { $0.loopPlayback } }
         set { native.update { $0.loopPlayback = newValue } }
@@ -4428,6 +4430,7 @@ final class MPVMetalViewController: PlatformViewController {
             }
         }
 #if os(tvOS)
+        if keepsDisplayMode { range = .sdr }   // without a mode switch the picture has to be tone-mapped
         // HONEST OUTPUT: the mpv lane decodes/tone-maps Dolby Vision to PQ pixels, so it requests HDR10 and
         // NEVER the panel's Dolby Vision mode. An earlier build promoted .hdr10 -> .dolbyVision here when the
         // stream was DV-flagged; that flips the TV into real DV mode over tone-mapped PQ pixels ("fake Dolby
@@ -4487,8 +4490,8 @@ final class MPVMetalViewController: PlatformViewController {
         // keeps its layer colorspace tagging above (per-layer compositing, no HDMI effect); only genuine
         // full-screen playback may switch the display. The main player never sets startMuted, so real
         // HDR10/HLG output on the mpv lane is unchanged.
-        if startMuted {
-            DiagnosticsLog.log("hdr", "display switch suppressed: muted hero preview never drives the panel mode")
+        if startMuted || keepsDisplayMode {
+            DiagnosticsLog.log("hdr", "display switch suppressed: \(startMuted ? "muted hero preview" : "trailer") never drives the panel mode")
         } else {
             HDRDisplayMode.claimDisplay(for: self)
             let requested = HDRDisplayMode.request(range,
@@ -8710,7 +8713,7 @@ extension MPVMetalViewController: PlexMultipartDecoder {
 #if os(tvOS)
 extension MPVMetalViewController: TVDisplayPlaybackParticipant {
     func holdForDisplaySwitch(until settled: @escaping @MainActor () -> Bool) {
-        guard !startMuted, !configuredLiveMode, !displayHold.isHolding,
+        guard !startMuted, !keepsDisplayMode, !configuredLiveMode, !displayHold.isHolding,
               let owner = activeLoadToken, nativeMediaAdmission?() != false,
               let handle = mpv else { return }
         let paused = getFlag(MPVProperty.pause)

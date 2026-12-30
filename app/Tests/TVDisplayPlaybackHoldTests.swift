@@ -68,7 +68,29 @@ struct TVDisplayPlaybackHoldTests {
         gate.begin(paused: false, until: { true }, release: { releases.append($0) })
         for _ in 0..<100 where gate.isHolding { try! await Task.sleep(for: .milliseconds(10)) }
         precondition(!gate.isHolding && releases.count == 4)
+        // Bedroom, 12:59:43. The hold ended 7.4 s in because its timers waited for a busy
+        // background pool. Occupy every pool thread and require the release on time.
+        let busy = DispatchSemaphore(value: 0)
+        let workers = ProcessInfo.processInfo.activeProcessorCount * 2
+        for _ in 0..<workers { Task.detached { occupy(busy) } }
+        let started = ProcessInfo.processInfo.systemUptime
+        gate.begin(paused: false, until: { true }, release: { _ in
+            releases.append(false)
+            for _ in 0..<workers { busy.signal() }
+        })
+        DispatchQueue.global().asyncAfter(deadline: .now() + 2) { for _ in 0..<workers { busy.signal() } }
+        while gate.isHolding { await nextMainTurn() }
+        precondition(ProcessInfo.processInfo.systemUptime - started < 1, "busy background work cannot extend the hold")
+        precondition(releases.count == 5)
         print("PASS display hold, fresh and resumed opening, bounded fallback, user intent and retirement")
+    }
+}
+
+private func occupy(_ semaphore: DispatchSemaphore) { semaphore.wait() }
+
+@MainActor private func nextMainTurn() async {
+    await withCheckedContinuation { turn in
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(10)) { turn.resume() }
     }
 }
 
@@ -122,7 +144,7 @@ private extension Notification.Name {
     var activeLoadToken: Int? = 1
     var nativeMediaAdmission: (() -> Bool)?
     var mpv = OpaquePointer(bitPattern: 1)
-    var configuredLiveMode = false, startMuted = false, restoreDisplayPlayOnLoad = false
+    var configuredLiveMode = false, startMuted = false, keepsDisplayMode = false, restoreDisplayPlayOnLoad = false
     var hardwarePause = false, refusesWrites = false
     var events: [Bool] = []
     let MPV_FORMAT_FLAG = 1
@@ -223,6 +245,11 @@ private extension Notification.Name {
     mpv.holdForDisplaySwitch { false }
     precondition(!mpv.hardwarePause)
     mpv.startMuted = false
+    // A trailer opened with its button plays with sound and never waits for the TV.
+    mpv.keepsDisplayMode = true
+    mpv.holdForDisplaySwitch { false }
+    precondition(!mpv.hardwarePause && !mpv.displayHold.isHolding, "a trailer starts at once")
+    mpv.keepsDisplayMode = false
     mpv.holdForDisplaySwitch { true }
     mpv.activeLoadToken = 2
     mpv.displayHold.tick(elapsed: 0.3)

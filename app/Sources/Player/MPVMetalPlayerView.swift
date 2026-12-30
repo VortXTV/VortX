@@ -18,6 +18,7 @@ struct MPVMetalPlayerView: PlatformViewControllerRepresentable {
     @ObservedObject var coordinator: Coordinator
     private var startsPaused = false
     private var startOriginSeconds: Double?
+    private var holdsDisplayMode = false
 
     init(coordinator: Coordinator) {
         self.coordinator = coordinator
@@ -38,6 +39,7 @@ struct MPVMetalPlayerView: PlatformViewControllerRepresentable {
         mpv.previewAudio = coordinator.previewAudio
         mpv.previewSoundProfile = context.environment.playerPreviewSound
         mpv.startPaused = startsPaused
+        mpv.keepsDisplayMode = holdsDisplayMode
         mpv.playStartOrigin = startOriginSeconds
         mpv.loopPlayback = coordinator.loops
         mpv.probeChannel = coordinator.probeChannel
@@ -93,6 +95,14 @@ struct MPVMetalPlayerView: PlatformViewControllerRepresentable {
     func startOrigin(_ seconds: Double?) -> Self {
         var copy = self
         copy.startOriginSeconds = seconds
+        return copy
+    }
+
+    /// A trailer in the full player: play it in whatever mode the TV already shows. A short clip never
+    /// renegotiates HDMI, which blanks the picture and cuts the sound.
+    func keepsDisplayMode(_ keeps: Bool) -> Self {
+        var copy = self
+        copy.holdsDisplayMode = keeps
         return copy
     }
 
