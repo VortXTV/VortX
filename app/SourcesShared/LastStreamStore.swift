@@ -74,6 +74,13 @@ struct CWPlayedRelease: Codable, Equatable, Sendable {
         return 0
     }
 
+    func confirmsDirectEpisode(url: String, group: String) -> Bool {
+        guard kind == .direct, let address, let release, !url.isEmpty, !group.isEmpty,
+              url.utf8.count <= 16_384, group.utf8.count <= 16_384 else { return false }
+        return address == Data(SHA256.hash(data: installation + Data(url.utf8)))
+            && release == Data(SHA256.hash(data: installation + Data(group.utf8)))
+    }
+
     /// A reconstructed URL-only row on a hot resume adds no new evidence.
     var canMatchNewDirectAddress: Bool {
         kind == .direct && (content != nil || member != nil || (release != nil && size != nil))
@@ -223,7 +230,7 @@ enum LastStreamStore {
         let video: String
     }
     private struct CurrentRequest {
-        let entry: Entry
+        var entry: Entry
         var lastPlayed: Date
         let isCurrent: @MainActor () -> Bool
     }
@@ -313,6 +320,26 @@ enum LastStreamStore {
               request.entry.url == url.absoluteString, ownsPlayback(),
               entry(for: libraryId, videoID: videoId, profileID: profileID, at: now) == request.entry else { return }
         currentRequests[profileID]?[slot]?.lastPlayed = now
+    }
+
+    /// First frame can precede the exact installed row. Complete that one receipt
+    /// without extending its authority, adding a play or reviving a forgotten URL.
+    @discardableResult
+    static func completeRelease(_ release: CWPlayedRelease, libraryId: String, videoId: String,
+                                profileID: UUID?, url: URL, presentedAt: Date) -> Bool {
+        let slot = Slot(title: libraryId, video: videoId)
+        guard let profileID, var request = currentRequests[profileID]?[slot],
+              request.entry.type == "series", request.entry.savedAt == presentedAt,
+              request.entry.url == url.absoluteString, request.entry.playedRelease == nil,
+              self.entry(for: libraryId, videoID: videoId, profileID: profileID) == request.entry,
+              load(profileID)[libraryId] == durable(request.entry) else { return false }
+        request.entry.playedRelease = release
+        currentRequests[profileID]?[slot] = request
+        var entries = load(profileID)
+        entries[libraryId] = durable(request.entry)
+        cache[profileID] = entries
+        persist(entries, profileID: profileID)
+        return true
     }
 
     static func record(libraryId: String, entry: Entry, profileID: UUID?,

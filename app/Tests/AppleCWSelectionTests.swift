@@ -268,6 +268,25 @@ enum AppleCWSelectionTests {
         check(panel(episode: 3) == nil && panel(service: "Other") == nil && panel(owner: nil) == nil &&
               panel(address: prior.url) == nil && panel([group(primary, [prior])]) == nil,
               "a missing installation, changed URL, wrong episode or conflicting panel cannot create proof")
+        let mountedGroup = [group(primary, [successor])]
+        check(panel(mountedGroup, owner: nil)?.resumeInstallation == token &&
+              panel(mountedGroup + [group(other, [successor])], owner: nil) == nil,
+              "an unattributed launch can use one exact installed row but cannot choose between matching mounts")
+        var immediateEpisode = known
+        immediateEpisode.url = successor.url!
+        immediateEpisode.bingeGroup = "fixture"
+        immediateEpisode.playedRelease = CWPlayedRelease(stream: successor, installation: token)
+        func replay(_ row: LastStreamStore.Entry, groups: [CoreStreamSourceGroup] = [],
+                    viewerID: UUID = profileID, url: String? = nil) -> CoreStream? {
+            row.directEpisodeOrigin(url: URL(string: url ?? row.url)!, profileID: viewerID, groups: groups,
+                                    installed: [(primary, "Same name")])?.stream
+        }
+        check(replay(immediateEpisode)?.behaviorHints?.bingeGroup == "fixture" && replay(immediateEpisode)?.url == successor.url,
+              "the same live link recovers its verified group before the list arrives")
+        check(replay(immediateEpisode, groups: mountedGroup) == nil && replay(immediateEpisode, viewerID: UUID()) == nil &&
+              replay(immediateEpisode, url: prior.url) == nil, "a live panel, different viewer or changed link cannot reuse a synthetic row")
+        immediateEpisode.bingeGroup = "other"
+        check(replay(immediateEpisode) == nil, "a mismatched stored group cannot create a synthetic row")
         let partial = [group(other, [better])]
         check(panel(partial)?.evidence == [group(primary, [successor])],
               "a faster unrelated provider cannot displace the launch row before first frame")

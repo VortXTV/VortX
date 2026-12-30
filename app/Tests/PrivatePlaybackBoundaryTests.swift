@@ -171,6 +171,7 @@ private enum DiagnosticsLog { static func log(_ topic: String, _ message: String
     func restoreSeasonSubtitle(explicit: Bool = false) -> Bool { false }
     func applyTrackerResume(owner: Int, duration: Double) { writes.append("tracker") }
     func rememberAcceptedSeriesChoice() { writes.append("choice") }
+    func rememberMissingOrigin(_ load: PlayerLoadToken) {}
     func publishAcceptedDurationSideEffectsIfNeeded(loadToken: Int, durationSeconds: Double) { writes.append("duration") }
     var observedAudioLanguage: String?, incomingEpisodeChoice: SeriesSourceSticky.Snapshot?
     func holdsSeekProgress(_ owner: Int?) -> Bool { false }

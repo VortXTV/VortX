@@ -3683,6 +3683,7 @@ struct PlayerScreen: View {
     @State private var currentPickWasExplicit = false
     /// The playing item reached its first frame and anchored the series (`rememberWatchedSourceClass`).
     @State private var seriesItemAnchored = false
+    @State private var missingOrigin: (load: PlayerLoadToken, savedAt: Date)?
     @State private var mountedInstallation: String?
     @State private var launchEvidence: (panel: WatchedRelease.Panel, owner: EpisodeSourceOwner)?
     @State private var sourceNoteViewer = SourcePlaybackNotes.Viewer.current
@@ -5302,6 +5303,7 @@ struct PlayerScreen: View {
         }
         rememberAcceptedSeriesChoice()
         recordLastStream(loadToken: loadToken)
+        rememberMissingOrigin(loadToken)
         publishAcceptedDurationSideEffectsIfNeeded(
             loadToken: loadToken, durationSeconds: duration
         )
@@ -11313,7 +11315,7 @@ struct PlayerScreen: View {
         guard startedFromResume || startedPreparedUpNext else {
             guard privatePlayback == nil, isEpisodePlaybackContext, pendingAdvance == nil,
                   sourceSwitchGeneration == 0, episodeSwitchGeneration == 0,
-                  curSourceStream == initialSourceStream, initialSourceInstallation != nil,
+                  curSourceStream == initialSourceStream, curSourceStream != nil,
                   playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return }
             let owner = EpisodeSourceOwner(core: core, account: account)
             if owner.isCurrent, let evidence = WatchedRelease.resumeEvidence(
@@ -11321,6 +11323,7 @@ struct PlayerScreen: View {
                 stream: curSourceStream, url: curURL, resolvedHash: curDebridRef?.infoHash ?? currentTorrentHash,
                 profile: ProfileStore.shared.activeID?.uuidString, installation: mountedInstallation, installed: owner.installed,
                 suppliedBy: initialSourceAddon, season: current.season, episode: current.episode) {
+                mountedInstallation = evidence.resumeInstallation
                 launchEvidence = (evidence, owner)
             }
             return
@@ -12016,6 +12019,28 @@ struct PlayerScreen: View {
                                                   resolvedAt: finalTransport == nil ? nil : prepared.transport?.resolvedAt)
     }
 
+    // A fast first frame may come from a row whose installation is still in flight.
+    // The proof is specific to this load and cannot extend the stored link's lifetime.
+    private func rememberMissingOrigin(_ load: PlayerLoadToken) {
+        missingOrigin = nil
+        guard !seriesItemAnchored, mountedInstallation == nil, pendingAdvance == nil,
+              let key = seriesStickyKey, let meta = curMeta, let url = curURL,
+              curSourceStream?.behaviorHints?.bingeGroup?.isEmpty == false,
+              let entry = LastStreamStore.entry(for: key, videoID: meta.videoId, profileID: ProfileStore.shared.activeID),
+              entry.url == url.absoluteString, entry.playedRelease == nil else { return }
+        missingOrigin = (load, entry.savedAt)
+    }
+
+    private var canCompleteMissingOrigin: Bool {
+        guard let missingOrigin, let key = seriesStickyKey, !seriesItemAnchored,
+              pendingAdvance == nil, mountedInstallation == nil, committedLoadToken == missingOrigin.load,
+              coordinator.player?.activeLoadToken == missingOrigin.load,
+              assetSanityStartEffectsToken == missingOrigin.load,
+              playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return false }
+        let choice = SeriesSourceSticky.currentSnapshot(for: key)
+        return choice.installation == "" && choice.bingeGroup == curSourceStream?.behaviorHints?.bingeGroup
+    }
+
     // The accepted file can publish its tracks before the decoder knows its frame size.
     // Reconcile just the missing evidence. Never replay history, manual picks or track selection.
     private func refreshIncompleteWatchedClass() {
@@ -12027,7 +12052,15 @@ struct PlayerScreen: View {
               currentStream?.behaviorHints?.bingeGroup?.isEmpty == false, mountedOrigin != nil,
               let summary = coordinator.player?.mediaSummary(),
               EpisodicAssetSanityPolicy.decodedFloor(width: summary.width, height: summary.height) != nil else { return }
+        let receipt = canCompleteMissingOrigin ? missingOrigin : nil
         rememberWatchedSourceClass(seriesKey: key)
+        if let receipt, seriesItemAnchored, let meta = curMeta, let url = curURL,
+           let release = CWPlayedRelease(stream: curSourceStream, installation: mountedInstallation),
+           LastStreamStore.completeRelease(release, libraryId: key, videoId: meta.videoId,
+                                           profileID: ProfileStore.shared.activeID, url: url, presentedAt: receipt.savedAt) {
+            missingOrigin = nil
+            DiagnosticsLog.log("binge", "restored release from the mounted episode row")
+        }
     }
 
     private func primePreparedOpeningIfCurrent() {
@@ -18585,6 +18618,7 @@ struct PlayerScreen: View {
         isolatedEpisodeSources = stillCurrent ? isolatedEpisodeSources.filter { $0.key == curMeta?.videoId } : [:]
         isolatedEpisodeSources[videoID] = panel
         isolatedEpisodeSourceOwner = owner
+        if sameMount, canCompleteMissingOrigin { refreshIncompleteWatchedClass() }
     }
 
     /// Run the hydration an advance parked at issue, only for the episode it was parked for.
@@ -18615,7 +18649,10 @@ struct PlayerScreen: View {
                 stream: curSourceStream, url: curURL, resolvedHash: curDebridRef?.infoHash ?? currentTorrentHash,
                 profile: ProfileStore.shared.activeID?.uuidString, installation: mountedInstallation, installed: owner.installed,
                 suppliedBy: initialSourceAddon, season: target.season, episode: target.episode)
-            if let resume { launchEvidence = (resume, owner) }
+            if let resume {
+                mountedInstallation = resume.resumeInstallation
+                launchEvidence = (resume, owner)
+            }
         } else {
             resume = nil
         }
@@ -18624,7 +18661,7 @@ struct PlayerScreen: View {
                 owner.isCurrent && !playbackExited && episodeSourceHydrationGeneration == generation
                     && episodeSwitchGeneration == episodeGeneration && resumeRetryGeneration == mediaGeneration
                     && (pendingAdvance?.meta ?? curMeta)?.videoId == target.videoId
-                    && (SeriesSourceSticky.admits(choice) || (resume != nil && seriesItemAnchored
+                    && (SeriesSourceSticky.admits(choice) || canCompleteMissingOrigin || (resume != nil && seriesItemAnchored
                         && curSourceStream == initialSourceStream && mountedInstallation == resume?.resumeInstallation
                         && playbackMutationTarget.stillOwnsCurrentContext(core: core) && ownsWatchedRelease))
             }

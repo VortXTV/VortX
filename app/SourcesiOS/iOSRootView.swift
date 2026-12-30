@@ -6573,6 +6573,7 @@ private func iOSDirectResume(for item: RailItem, core: CoreBridge,
     var navigation = iOSCWNavigation()
     var enginePlayerVideoId: String? = nil
     var launchSource: CoreStream? = nil
+    var launchAddon: String?
     if usesSeriesLifecycle {
         // Load the series meta (for the episode list) AND the CURRENT episode's streams, so the in-player
         // Sources button has this episode's alternates. Loading meta-only here had wiped the resident
@@ -6613,6 +6614,10 @@ private func iOSDirectResume(for item: RailItem, core: CoreBridge,
     guard AppleCWCard.permitsPlaybackURL(playURL) else { return await resolveFresh() }
     if hasEpisodicPhysicalIdentity {
         var groups = core.streamGroups(forStreamId: entry.videoId)
+        let origin = startsPreparedUpNext ? nil : entry.directEpisodeOrigin(
+            url: playURL, profileID: pid, groups: groups,
+            installed: EpisodeSourceOwner(core: core, account: account).installed)
+        launchAddon = origin?.addon
         if startsPreparedUpNext {
             guard stillCurrent(), ProfileStore.shared.activeID == pid,
                   account.credentialBoundaryGeneration == accountBoundary,
@@ -6630,6 +6635,7 @@ private func iOSDirectResume(for item: RailItem, core: CoreBridge,
         }
         let flattened = groups.flatMap(\.streams)
         let source: CoreStream? = {
+            if let origin { return origin.stream }
             if let hash = entry.infoHash {
                 let sameHash = flattened.filter {
                     $0.infoHash?.caseInsensitiveCompare(hash) == .orderedSame
@@ -6668,7 +6674,7 @@ private func iOSDirectResume(for item: RailItem, core: CoreBridge,
                            resume: resume, meta: meta,
                            qualityText: entry.qualityText, bingeGroup: entry.bingeGroup,
                            isTorrent: refreshed ? false : (entry.torrent ?? false),
-                           debridRef: explicitDebridRef, sourceStream: launchSource,
+                           debridRef: explicitDebridRef, sourceStream: launchSource, sourceAddon: launchAddon,
                            sourceInstallation: preparedChoice?.installation ?? entry.releaseInstallation,
                            enginePlayerVideoId: enginePlayerVideoId,
                            wasExplicitPick: !startsPreparedUpNext && wasExplicitPick,

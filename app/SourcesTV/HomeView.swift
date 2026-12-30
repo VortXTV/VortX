@@ -1845,6 +1845,9 @@ struct CoreContinueWatchingRow: View {
                   launchIsCurrent(), ownsRememberedRequest() else { return }
             guard AppleCWCard.permitsPlaybackURL(resolvedURL) else { resolveResume(item); return }
             var groups = bridge.streamGroups(forStreamId: entry.videoId)
+            let origin = startsUpNext ? nil : entry.directEpisodeOrigin(
+                url: resolvedURL, profileID: pid, groups: groups,
+                installed: EpisodeSourceOwner(legacySources: [], legacyIsCurrent: { true }).installed)
             if startsUpNext {
                 guard isActive, detailTarget == nil, upNextStartIsCurrent(upNextLock) else { return }
                 guard let details = bridge.metaDetails,
@@ -1863,7 +1866,7 @@ struct CoreContinueWatchingRow: View {
             } else {
                 groups = entry.resumeGroups(groups, profileID: pid)
             }
-            let source = resumeSource(entry: entry, url: resolvedURL, groups: groups)
+            let source = origin?.stream ?? resumeSource(entry: entry, url: resolvedURL, groups: groups)
             let engineVideoID = source.flatMap {
                 bindResumeEngine(bridge, source: $0, entry: entry, libraryID: item.id,
                                  hasEpisodicPhysicalIdentity: hasEpisodicPhysicalIdentity,
@@ -1874,7 +1877,8 @@ struct CoreContinueWatchingRow: View {
                 url: resolvedURL, title: entry.title, meta: meta,
                 episodes: eps, sourceHint: entry.qualityText, torrent: entry.torrent ?? false,
                 headers: entry.debridService == nil ? entry.headers : nil,
-                sourceStream: source, sourceInstallation: preparedChoice?.installation ?? entry.releaseInstallation,
+                sourceStream: source, sourceAddon: origin?.addon,
+                sourceInstallation: preparedChoice?.installation ?? entry.releaseInstallation,
                 enginePlayerVideoId: engineVideoID, wasResume: !startsUpNext, preparedUpNext: startsUpNext,
                 preparedChoice: preparedChoice,
                 startAtSeconds: startAt)

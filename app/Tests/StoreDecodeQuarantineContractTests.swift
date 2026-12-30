@@ -183,6 +183,26 @@ func lastStreamPrivacy() {
                         fileIndex: nil, filename: file, group: group, size: size)!
     }
     let original = evidence(signed)
+    var missingOrigin = playing
+    missingOrigin.bingeGroup = "fixture-release"
+    LastStreamStore.record(libraryId: "tt0001", entry: missingOrigin, profileID: profile)
+    func complete(_ record: LastStreamStore.Entry, _ target: URL, owner: UUID? = nil) -> Bool {
+        LastStreamStore.completeRelease(original, libraryId: "tt0001", videoId: record.videoId,
+                                        profileID: owner ?? profile, url: target, presentedAt: record.savedAt)
+    }
+    var old = missingOrigin
+    old.savedAt = began.addingTimeInterval(-1)
+    expect(!complete(old, address) && !complete(missingOrigin, address, owner: UUID()) &&
+           !complete(missingOrigin, URL(string: "https://other.invalid/movie.mp4")!),
+           "An older frame, other profile or changed source cannot repair the active presentation")
+    expect(complete(missingOrigin, address) && !complete(missingOrigin, address),
+           "One exact release receipt can complete the missing first-frame origin only once")
+    expect(state(1)?.playedRelease == original && state(1)?.savedAt == began && state(21)?.url == "",
+           "Origin repair preserves the original address lifetime")
+    expect(coldRead()?.playedRelease == original && !bytes(key).contains("fixture-secret"),
+           "A later provider reply survives restart without the private link")
+    LastStreamStore.forget(["tt0001"], profileID: profile)
+    expect(!complete(missingOrigin, address) && coldRead() == nil, "A delayed reply cannot revive forgotten playback")
     let replacement = evidence("https://new.invalid/changed?token=fixture-rotated")
     let alternate = evidence("https://new.invalid/different", file: "Example.S02E03.2160p-Other.mkv")
     let blocked = [alternate, evidence(signed, installID: different), evidence(signed, size: 123),

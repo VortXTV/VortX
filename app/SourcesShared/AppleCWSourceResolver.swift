@@ -149,6 +149,26 @@ extension LastStreamStore.Entry {
         return match
     }
 
+    /// A still-authorised direct resume may lack its panel. Only reconstruct the
+    /// verified group tag; never put the remembered row in the sources list.
+    func directEpisodeOrigin(url: URL, profileID: UUID?, groups: [CoreStreamSourceGroup],
+                             installed: [(base: String, name: String)]) -> (stream: CoreStream, addon: String)? {
+        guard type == "series", self.url == url.absoluteString, let group = bingeGroup,
+              let profile = profileID?.uuidString, let token = releaseInstallation,
+              playedRelease?.confirmsDirectEpisode(url: self.url, group: group) == true,
+              debridService == nil, torrent != true, infoHash == nil, (headers ?? [:]).isEmpty,
+              !groups.contains(where: { PlaybackInstallation.token(for: $0.id, profile: profile) == token })
+        else { return nil }
+        let mounts = installed.filter { PlaybackInstallation.token(for: $0.base, profile: profile) == token }
+        guard mounts.count == 1, let mount = mounts.first, !mount.name.isEmpty else { return nil }
+        let json: [String: Any] = ["url": self.url, "behaviorHints": ["bingeGroup": group]]
+        guard let data = try? JSONSerialization.data(withJSONObject: json),
+              let row = try? JSONDecoder().decode(CoreStream.self, from: data),
+              EpisodePreparationSelection(row)?.url == url,
+              WatchedRelease.matchesEpisode(row, season: season, episode: episode) else { return nil }
+        return (row, mount.name)
+    }
+
     /// Only attach metadata from the installation and member that actually played.
     /// While the list is loading we can still play the live request without guessing an origin.
     func resumeGroups(_ groups: [CoreStreamSourceGroup], profileID: UUID?) -> [CoreStreamSourceGroup] {
