@@ -1290,7 +1290,8 @@ function withoutSecondaryLanguages(text: string): string {
     .replace(/(?:\b(?:subs?|subtitles?|captions?)|💬)\s+[a-z]{2,12}(?![a-z0-9])/gu, "")
     .replace(/(?<![a-z0-9])(?:subs?|subtitles?|captions?)[._-]+([a-z]{2,12})(?![a-z0-9])/g,
       (match, token) => episodeGroupLanguage(token) ? "" : match)
-    .replace(/(?<![a-z0-9])(?:sub(?:s|titles?)?|captions?)\s*[:=][^\r\n]*?(?=[\r\n]|[·•|]\s*(?:audio|languages?)\s*[:=]|$)/g, "")
+    // Providers may print the next audio field on the same line without a separator.
+    .replace(/(?<![a-z0-9])(?:sub(?:s|titles?)?|captions?)\s*[:=][^\r\n]*?(?=[\r\n]|(?<![a-z0-9])(?:audio|languages?)\s*[:=]|$)/g, "")
     .replace(/(?<![a-z0-9])(?:sub(?:bed)?[ ._-]*[a-z]{2,12}|[a-z]{2,12}[ ._-]+(?:subbed|subs?|subtitles?|captions?|commentary))(?![a-z0-9])/g, "");
 }
 

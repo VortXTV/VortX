@@ -3856,6 +3856,51 @@ for (const path of ["Watch","EOF","Next","drawer","labelled","title","series"]) 
   });
 }
 
+for (const hideUnknownAudio of [false,true]) {
+  for (const [description, allowed] of [
+    ["Subtitles: English Audio: French", false],
+    ["Subtitles: French Audio: English", true],
+    ["Subtitles: English Audio: French, English", true],
+  ]) {
+    test("My audio separates adjacent fields (" + description + ", hide unknown " + hideUnknownAudio + ")", async t => {
+      const item = reviewFile(reviewName(1), undefined, {description});
+      const f = fixture(() => [addon("a",item)]);
+      globalThis.detailLocal = { hideUnknownAudio };
+      globalThis.detailSettings = { preferredAudioOnly:true, audioLang:"en", safetyFilter:"off" };
+      t.after(() => { globalThis.detailSettings = {}; globalThis.detailLocal = {}; closeDetail(); });
+      await watchEpisode(newHost(),1);
+      assert.equal(f.played[0]?.url,allowed ? item.url : undefined);
+    });
+  }
+  test("DAN DA DAN supplies no audio track (" + hideUnknownAudio + ")", async t => {
+    const item = reviewFile(reviewName(1).replace("Harbour","DAN.DA.DAN"), undefined, {
+      title:"DAN DA DAN S01E01 2160p", description:"DAN DA DAN S01E01 2160p"
+    });
+    const f = fixture(() => [addon("a",item)]);
+    f.meta = async () => ({...series, name:"DAN DA DAN"});
+    globalThis.detailLocal = { hideUnknownAudio };
+    globalThis.detailSettings = { preferredAudioOnly:true, audioLang:"en", safetyFilter:"off" };
+    t.after(() => { globalThis.detailSettings = {}; globalThis.detailLocal = {}; closeDetail(); });
+    await watchEpisode(newHost(),1);
+    assert.equal(f.played[0]?.url,hideUnknownAudio ? undefined : item.url);
+  });
+}
+
+for (const heading of ["S01","Season 1","S01 | Danish"]) {
+  test("DAN DA DAN keeps the watched team unless the heading declares Danish (" + heading + ")", async t => {
+    const file = (n,team) => reviewFile("DAN.DA.DAN.S01E0" + n + ".2160p.WEB-DL.H.264-" + team + ".mkv");
+    const first = file(1,"FLUX"), same = file(2,"FLUX"), other = file(2,"Other");
+    same.description = "DAN DA DAN " + heading + "\n" + same.behaviorHints.filename;
+    const f = fixture(id => [addon("a",...(id.endsWith(":1") ? [first] : [other,same]))]);
+    f.meta = async () => ({...series, name:"DAN DA DAN"});
+    globalThis.detailSettings = { preferredAudioOnly:true, audioLang:"en", safetyFilter:"off" };
+    t.after(() => { globalThis.detailSettings = {}; closeDetail(); });
+    await watchEpisode(newHost(),1);
+    episodeFrame(f,0,"en").onNextEpisode(); await flush();
+    assert.equal(f.played[1]?.url,heading.includes("Danish") ? other.url : same.url);
+  });
+}
+
 for (const label of ["Hungarian","Ukrainian","Danish","Greek","Romanian","Thai","Tamil","CZ"]) {
   for (const [audio, subtitle] of [[label,"English"],["English",label],["",label]]) {
     for (const kind of ["Subs","Captions"]) {
