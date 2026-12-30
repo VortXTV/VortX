@@ -506,6 +506,22 @@ enum AppleCWSelectionTests {
                 let other = file("Example.S01E02.2160p.WEB-DL.HEVC-TeamTwo.mkv", path: "y")
                 check(carryOn([other, mine], floor: 2160, oneName) == mine, "an episode named \(name) is the episode at its full size")
             }
+            // A long bonus clip is still one, unless the episode is called that. A clip never stands for the episode.
+            func named(_ episode: String?) -> CWInstalledSource.Continuity {
+                .init(release: "addon|2160p|WEB-DL", language: "en", team: heard.teamKey, grade: heard.grade?.rawValue,
+                      titles: ["Example"] + (episode.map { [$0] } ?? []))
+            }
+            let long = file("Example.S01E02.Behind.the.Scenes.2160p.WEB-DL.HEVC-TeamOne.mkv", size: 2_400_000_000)
+            let short = file("Example.S01E02.Behind.the.Scenes.2160p.WEB-DL.HEVC-TeamOne.mkv", size: 300_000_000)
+            let whole = file("Example.S01E02.2160p.WEB-DL.HEVC-TeamTwo.mkv", path: "y")
+            check(carryOn([long, whole], floor: 2160, named("Two")) == whole && carryOn([long, whole], floor: 2160, named(nil)) == whole,
+                  "a long bonus clip of the watched team is not the episode")
+            check(carryOn([long, whole], floor: 2160, named("Behind the Scenes")) == long, "an episode called that is")
+            let dubbed = file("Example.S01E02.2160p.WEB-DL.French.HEVC-TeamOne.mkv", path: "z")
+            check(carryOn([short, dubbed], floor: 2160, named("Two")) == dubbed, "the episode in another language comes before a bonus clip")
+            let smaller = file("Example.S01E02.1080p.WEB-DL.HEVC-TeamOne.mkv", path: "z", label: "1080p", release: "addon|1080p|WEB-DL")
+            check(carryOn([short, smaller], floor: 2160, named("Two")) == nil && carryOn([short], floor: 2160, named("Two")) == nil,
+                  "a bonus clip alone never plays as the episode")
             // The release name can be the only place that tells the language.
             func grouped(_ language: String, team: String) -> CoreStream {
                 file("Example.S01E02.2160p.WEB-DL.HEVC-\(team).mkv", path: language + team, release: "addon|2160p|WEB-DL" + language)
