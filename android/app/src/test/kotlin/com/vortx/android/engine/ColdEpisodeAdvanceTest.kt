@@ -24,6 +24,10 @@ import com.vortx.android.player.PlaybackMetadata
 import com.vortx.android.player.PlaybackStartupEvidence
 import com.vortx.android.player.PlayerState
 import com.vortx.android.player.PlayerTrack
+import com.vortx.android.sources.ResolvedPin
+import com.vortx.android.sources.SourcePin
+import com.vortx.android.sources.SourcePinOrigin
+import com.vortx.android.sources.SourcePinScope
 import com.vortx.android.sources.SourcePrefsSnapshot
 import com.vortx.android.ui.viewmodel.EpisodeResolutionBudget
 import kotlinx.coroutines.async
@@ -1382,6 +1386,171 @@ class ColdEpisodeAdvanceTest {
             }
         }
         assertTrue(misses.joinToString(), misses.isEmpty())
+    }
+
+    @Test fun anUncreditedNumberedPairCanChangeFileIdsOnlyOnTheWitnessedInstantService() {
+        val third = Episode("series:1:3", "Third", 1, 3)
+        val show = detail.copy(name = "Test Series (2004)", videos = listOf(first, next, third))
+        val errors = mutableSetOf<String>()
+        for ((addon, namespace) in listOf("Provider" to "provider", "AIOStreams" to "multisource|service",
+            "Comet" to "comet|torbox", "Torrentio" to "torrentio", "Provider" to "torrentio")) {
+            fun row(n: Int, key: String, tags: String = "2160p.WEB-DL", series: String = "Test.Series.2004"): StreamSource {
+                val name = "$series.S01E0$n.$tags.mkv"
+                return direct(n).copy(id = key, nativePlaybackToken = key, addon = addon, filename = name,
+                    url = "https://media.invalid/m/$key/$name", bingeGroup = "$namespace|" + key.repeat(40))
+            }
+            val origin = row(1, "a")
+            val wanted = row(2, "b")
+            val alternative = row(2, "c")
+            val voice = alternative.copy(description = "Audio: English")
+            val dubbed = alternative.copy(description = "Audio: French")
+            val mixed = row(2, "f").copy(description = "MULTi")
+            val added = row(2, "d", "2160p.WEB-DL.English")
+            val later = row(3, "e")
+            val current = requireNotNull(WatchedRelease.capture(origin, video.copy(url = origin.url!!), 2160, "en", 2L))
+            val intent = PlaybackAudioIntent("en", PlaybackAudioIntent.Role.MAIN, requireDecodedMain = true, allowOtherMain = true)
+            assertTrue(current.namedEpisode(dubbed, next))
+            assertFalse(current.namedEpisode(added, next))
+            assertEquals(intent, current.retryIntent(dubbed, intent))
+            assertFalse(current.retryIntent(added, intent)!!.mayUseOtherMain)
+            assertFalse(current.permitsRetryAudio(row(2, "c", "2160p.WEB-DL.French"), next.title, prefs, intent))
+            for (manual in listOf(false, true)) for (only in listOf(false, true)) {
+                val reading = prefs.copy(preferredAudioOnly = only, audioLanguages = listOf("en"))
+                fun choose(vararg rows: StreamSource, from: StreamSource = origin, language: String? = null,
+                           target: Episode = next, settings: SourcePrefsSnapshot = reading, live: Boolean = true,
+                           shown: Boolean = true, failed: Boolean = false): List<StreamSource> {
+                    val proof = WatchedRelease.capture(from, video.copy(url = from.url!!), 2160, language, 2L)
+                        ?: return emptyList()
+                    val raw = listOf(StreamGroup(addon, rows.toList(), "https://addon.invalid"))
+                    val visible = if (shown) StreamRanking.applyUserFilters(raw, settings) else emptyList()
+                    val pick = if (manual) ManualEpisodeTarget(target) { true } else null
+                    val open = if (live) EpisodePlaybackAccess(mainAudio = PlaybackAudioIntent(language,
+                        PlaybackAudioIntent.Role.MAIN)) else null
+                    return proof.freshEpisode(raw, visible, show, target, settings, false, releases, pick, open) { failed }
+                        .flatMap { it.streams }
+                }
+                fun expect(label: String, actual: List<StreamSource>, first: StreamSource? = null) {
+                    if (actual.firstOrNull() != first) errors += "$namespace $label"
+                }
+                expect("neither labelled", choose(wanted), wanted)
+                expect("heard", choose(wanted, voice, language = "en"), voice)
+                expect("same technical ending", choose(added, wanted, language = "en"), wanted)
+                expect("mixed", choose(dubbed, mixed, language = "en"), mixed)
+                expect("unknown", choose(dubbed, wanted, language = "en"), wanted)
+                expect("last resort", choose(dubbed, language = "en"), dubbed.takeUnless { only })
+                expect("different ending", choose(row(2, "c", "2160p.WEB-DL.French"), language = "en"))
+                expect("pick", choose(later, target = third), later.takeIf { manual })
+                expect("no publication", choose(wanted, live = false))
+                expect("hidden", choose(wanted, shown = false))
+                expect("failed", choose(wanted, failed = true))
+                expect("max height", choose(wanted, settings = reading.copy(maxResolution = 1080)))
+                expect("exclude", choose(wanted, settings = reading.copy(excludeTerms = listOf("web-dl"))))
+                expect("Kids", choose(wanted, settings = reading.copy(isKids = true)))
+                expect("no service", choose(wanted.copy(title = "4K"), from = origin.copy(title = "4K")))
+                for ((i, bad) in listOf(later, row(2, "d", series = "Test.Series.1978"), row(2, "d", series = "Other"),
+                    row(2, "d", "2160p.WEBRip"), row(2, "d", "2160p.BluRay.REMUX"), row(2, "d", "1080p.WEB-DL"),
+                    row(2, "d", "2160p.WEB-DL.HEVC-Other"), wanted.copy(title = "[AD+] 4K"),
+                    wanted.copy(title = "[RD+] [AD+] 4K"), wanted.copy(title = "4K"),
+                    wanted.copy(sourceInstallation = SourceInstallation()), wanted.copy(addon = "Other"),
+                    wanted.copy(bingeGroup = "another|" + "c".repeat(40)), wanted.copy(nativePlaybackToken = origin.nativePlaybackToken),
+                    wanted.copy(url = origin.url), wanted.copy(url = "https://media.invalid/m/opaque"),
+                    wanted.copy(url = wanted.url!!.replace("https:", "http:")), wanted.copy(url = wanted.url + "?episode=3"),
+                    wanted.copy(requestHeaders = mapOf("Cookie" to "fixture")), wanted.copy(isTorrent = true),
+                    wanted.copy(description = "Other Show S01 COMPLETE"), wanted.copy(description = "S01E03"),
+                    wanted.copy(url = wanted.url + "?exp=1"), wanted.copy(infoHash = "c".repeat(40)),
+                    wanted.copy(title = "4K uncached [RD+]")).withIndex()) {
+                    expect("conflict $i", choose(bad))
+                }
+            }
+        }
+        assertTrue(errors.toString(), errors.isEmpty())
+    }
+
+    @Test fun perFilePinsAndExplicitOrderChooseOnlyAmongAlreadyVerifiedCopies() {
+        val base = "https://addon.invalid/manifest.json"
+        val descriptor = org.json.JSONObject().put("transportUrl", base)
+        val installation = SourcePinOrigin.installed("viewer", listOf(descriptor)).getValue(base)
+        for (team in listOf("", "-Group")) {
+            fun row(n: Int, key: String, label: String? = null) = direct(n, team = team).let {
+                it.copy(id = key, nativePlaybackToken = key, description = label, bingeGroup = "provider|" + key.repeat(40),
+                    url = "https://media.invalid/media/$key/" + it.filename)
+            }
+            val origin = row(1, "a")
+            val blank = row(2, "b")
+            val voice = row(2, "c", "Audio: English")
+            val different = row(2, "d", "Audio: French")
+            val third = row(2, "e")
+            val pin = ResolvedPin(SourcePin(blank.addon, "4K", "WEB", blank.bingeGroup, installation.token("viewer")),
+                SourcePinScope.ENTRY, "viewer")
+            val proof = requireNotNull(WatchedRelease.capture(origin, video.copy(url = origin.url!!), 2160, "en", 2L))
+            val open = EpisodePlaybackAccess(mainAudio = PlaybackAudioIntent("en", PlaybackAudioIntent.Role.MAIN))
+            fun choose(vararg rows: StreamSource, order: Boolean = false, only: Boolean = false, bound: ResolvedPin? = null,
+                       failed: StreamSource? = null): List<StreamSource> {
+                val raw = listOf(group(*rows).copy(pinOrigin = installation))
+                val settings = prefs.copy(useAddonOrder = order, preferredAudioOnly = only, audioLanguages = listOf("en"))
+                return proof.freshEpisode(raw, raw, detail, next, settings, false, releases, open = open, pin = bound) {
+                    it == failed
+                }.flatMap { it.streams }
+            }
+            assertEquals(listOf(voice, blank), choose(blank, voice))
+            assertEquals(listOf(blank, voice), choose(blank, voice, order = true))
+            assertEquals(listOf(blank, voice), choose(voice, blank, bound = pin))
+            assertEquals(listOf(blank, voice), choose(voice, blank, bound = pin, order = true))
+            assertEquals(listOf(voice), choose(voice, blank, bound = pin, failed = blank))
+            assertEquals(listOf(voice, blank), choose(blank, voice, bound = pin.copy(profile = "elsewhere")))
+            val other = pin.copy(pin = pin.pin.copy(bingeGroup = different.bingeGroup))
+            assertEquals(listOf(voice), choose(different, voice, only = true, bound = other))
+            val shown = listOf(group(voice, third, blank).copy(pinOrigin = installation))
+            val deliveries = EpisodeDeliveries("batch", listOf(voice, third, blank))
+            fun retry(live: ResolvedPin?, failed: StreamSource? = null) =
+                deliveries.next(voice, "batch", shown, pin = live) { it == failed }.flatMap { it.streams }
+            assertEquals(listOf(third), retry(null))
+            assertEquals(listOf(blank), retry(pin))
+            assertEquals(listOf(third), retry(pin, blank))
+            assertTrue(deliveries.next(blank, "batch", shown, pin = pin) { false }.isEmpty())
+        }
+    }
+
+    @Test fun aLanguageBetweenCodecAndTeamPreservesTheActualCreditInBothDirections() {
+        val errors = mutableSetOf<String>()
+        for (namespace in listOf("provider", "torrentio", "comet|torbox")) {
+            fun row(n: Int, key: String, audio: String = "", group: String = "FLUX"): StreamSource {
+                val file = "Test.Series.S01E0$n.1080p.WEB-DL.DDP5.1.H.264$audio-$group.mkv"
+                return direct(n).copy(id = key, addon = "Provider", title = "[RD+] 1080p", nativePlaybackToken = key,
+                    filename = file, url = "https://media.invalid/file/$key/$file", bingeGroup = "$namespace|" + key.repeat(40))
+            }
+            for (tag in listOf(".MULTi", ".DUAL", ".English", ".French")) for (reverse in listOf(false, true)) {
+                val prior = if (reverse) tag else ""
+                val offered = if (reverse) "" else tag
+                val from = row(1, "a", prior)
+                val to = row(2, "b", offered)
+                val voice = if (prior == ".French") "fr" else "en"
+                for (manual in listOf(false, true)) for (only in listOf(false, true)) for (heard in listOf(voice, null)) {
+                    val prefs = prefs.copy(preferredAudioOnly = only, audioLanguages = listOf(voice))
+                    val proof = WatchedRelease.capture(from, video.copy(url = from.url!!), 1080, heard, 2L)
+                    val access = EpisodePlaybackAccess(mainAudio = PlaybackAudioIntent(heard, PlaybackAudioIntent.Role.MAIN))
+                    fun choose(vararg rows: StreamSource, live: Boolean = true): List<StreamSource> {
+                        val raw = listOf(StreamGroup(from.addon, rows.toList(), "https://addon.invalid"))
+                        return proof?.freshEpisode(raw, StreamRanking.applyUserFilters(raw, prefs), detail, next,
+                            prefs, false, releases, if (manual) ManualEpisodeTarget(next) { true } else null,
+                            access.takeIf { live }) { false }.orEmpty().flatMap { it.streams }
+                    }
+                    val allowed = !only || offered != ".French"
+                    if (choose(to) != listOfNotNull(to.takeIf { allowed })) errors += "$namespace $tag $reverse $only"
+                    if (choose(to, live = false).isNotEmpty()) errors += "warm $namespace $tag"
+                    val other = row(2, "c")
+                    if (offered == ".English" && choose(other, to).firstOrNull() != to) errors += "heard"
+                    if (offered == ".French" && choose(to, other).firstOrNull() != other) errors += "dub"
+                    for (bad in listOf(row(2, "c", offered, "OTHER"), row(3, "c", offered),
+                        row(2, "c", ".UnknownFormat"), to.copy(title = "[TB+] 1080p"),
+                        to.copy(url = "https://media.invalid/file/b/mislabelled.mkv"),
+                        to.copy(sourceInstallation = SourceInstallation()))) {
+                        if (choose(bad).isNotEmpty()) errors += "conflict $namespace $tag $reverse"
+                    }
+                }
+            }
+        }
+        assertTrue(errors.toString(), errors.isEmpty())
     }
 
     @Test fun aFileHashMayRotateOnlyUnderTheSameVerifiedProviderAndEdition() {

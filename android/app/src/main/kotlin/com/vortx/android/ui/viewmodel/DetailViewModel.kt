@@ -1665,6 +1665,8 @@ class DetailViewModel(
                     mount.access.accepts(access) && !preferredAudioOnly)
                     intent.copy(allowOtherMain = true) else intent
             }
+        fun inheritedAudioIntentFor(row: StreamSource) = if (deliveries == null) inheritedAudioIntent
+            else proof.retryIntent(row, inheritedAudioIntent)
         fun qualityFloor(sticky: Int?): Int = maxOf(measuredClass, sticky ?: 0)
         fun retryFloor() = if (deliveries != null) qualityFloor(continuationFloor()) else continuationFloor()
 
@@ -1703,7 +1705,7 @@ class DetailViewModel(
                 if (request.targetId != target || !sourceRequestFence.accepts(request, sourceSticky.currentProfileId()) ||
                     sourcePublicationBridge.isRevoked(request) || prefs.isKids) return emptyList()
                 val visible = StreamRanking.applyUserFilters(groups, prefs)
-                return deliveries.next(proof.source, sourcePublicationBridge.publicationId(request), visible) { row ->
+                return deliveries.next(proof.source, sourcePublicationBridge.publicationId(request), visible, pin = currentPin()) { row ->
                     !proof.permitsRetryAudio(row, mount.playable.episodeTitle, prefs, inheritedAudioIntent) ||
                         failedRows.contains(target, row, now) ||
                         StreamRanking.releaseVerdict(row, releases) == UsenetReleaseMemory.Verdict.DEAD ||
@@ -1736,7 +1738,7 @@ class DetailViewModel(
             val now = System.nanoTime() / 1_000_000L
             val verified = proof.freshEpisode(raw, shown, detail, next, prefs, heard,
                 UsenetReleaseMemory.installed()?.snapshot() ?: _releaseMemory.value, picked, open,
-                plan = advancePlan, deliberate = deliberate) { row ->
+                plan = advancePlan, deliberate = deliberate, pin = currentPin()) { row ->
                 failedRows.contains(target, row, now) || handleOf(row) in failedHandlesByTarget[target].orEmpty()
             }
             val sticky = bingePreference()
@@ -3855,7 +3857,7 @@ class DetailViewModel(
                             playable.copy(
                             mountIdentity = Any(),
                             bingeMeasuredHeight = selection?.proof?.measuredHeight ?: directRetry?.bingeMeasuredHeight,
-                            inheritedAudioIntent = selection?.inheritedAudioIntent ?: directRetry?.inheritedAudioIntent,
+                            inheritedAudioIntent = selection?.inheritedAudioIntentFor(chosen) ?: directRetry?.inheritedAudioIntent,
                             startPositionMs = selectedPlaybackStartPosition(nativeEnabled = true,
                                 playable.startPositionMs, resumeMs, startPositionOverrideMs.takeIf {
                                     !chosen.isMediaServer || manualPick || selection?.exactRetry == true
@@ -3955,7 +3957,7 @@ class DetailViewModel(
                     mountIdentity = Any(),
                     bingeQualityFloor = selection?.qualityFloor(continuationFloor()),
                     bingeMeasuredHeight = selection?.proof?.measuredHeight,
-                    inheritedAudioIntent = selection?.inheritedAudioIntent,
+                    inheritedAudioIntent = selection?.inheritedAudioIntentFor(source),
                     mediaRef = ref,
                     skipIdentity = skipIdentity,
                     contentAdvisories = advisories,
