@@ -126,7 +126,7 @@ import { fetchRatings, ratingsText, type Ratings } from "../lib/mdblist";
 import { resolveBackendTrailer, userTrailerLang } from "../lib/trailer";
 import { hashFor, navigate, parseRoute, replaceRoute, type Route } from "../lib/router";
 import { detailLinkOf, linkLanding, playFromWords, type DetailLink } from "./detailLink";
-import { admittedGroups, allowAutomaticPlayback, bingePick, coldPick, coldSource, episodeSiblings, episodeSource, expiredEpisodeLink, noteEpisodeNumbers, peerEpisodeSource, preloadEpisodeFile, reanchor, sourceAnchor,
+import { admittedGroups, allowAutomaticPlayback, bingePick, coldPick, coldSource, episodeBonus, episodeSiblings, episodeSource, expiredEpisodeLink, noteEpisodeNumbers, peerEpisodeSource, preloadEpisodeFile, reanchor, sourceAnchor,
   type ColdSource, type WatchedSource } from "../lib/bingePick";
 import { upNextCard, upNextSettings, type UpNext } from "../lib/upNext";
 import { networkOffline, watchOffline } from "../lib/networkUse";
@@ -1008,10 +1008,11 @@ function filteredGroups(effects?: UnknownEffects, rejected?: WeakMap<Stream, str
 }
 
 /** Leave manual rows and installation identity intact, even when an entire group fails the check. */
-function automaticGroups(groups: RankedGroup[]): RankedGroup[] {
-  return sourcePreferences().guardAutoQuality
-    ? groups.map(group => ({ ...group, streams: group.streams.filter(automaticQualityAllowed) }))
-    : groups;
+function automaticGroups(groups: RankedGroup[], episode?: Video | null): RankedGroup[] {
+  const quality = sourcePreferences().guardAutoQuality;
+  if (!quality && !episode) return groups;
+  return groups.map(group => ({ ...group, streams: group.streams.filter(row =>
+    (!quality || automaticQualityAllowed(row)) && (!episode || !episodeBonus(row, episode))) }));
 }
 
 function ordinaryResume(owner: DetailState) {
@@ -1036,8 +1037,8 @@ function matchingResumeFile(groups: StreamGroup[], key: string, episode: Video |
 
 function watchPick(groups: RankedGroup[], snapshot: ReleaseSnapshot, resume = false): Stream | undefined {
   const { preferredQuality, sourceOrder, preferKeywords } = getSettings();
-  const eligible = automaticGroups(groups);
   const owner = state;
+  const eligible = automaticGroups(groups, owner?.openEpisode);
   if (resume && owner && !owner.streamsLoading && owner.listingCurrent?.() && allowAutomaticPlayback()) {
     const key = resumeFile(owner);
     if (key) {
@@ -1298,7 +1299,7 @@ function findStreams(owner: DetailState, type: string, id: string, episode: Vide
       if (controller.signal.aborted || (priority && !priority(group.transportUrl)) ||
           !current() || !order.current() || !fastResume.ready() || resumeFile(owner) !== fastResume.key) return;
       const snapshot = releases();
-      const eligible = automaticGroups(playableGroups(applyStreamFilters([group], getSettings(), sourcePreferences()), snapshot));
+      const eligible = automaticGroups(playableGroups(applyStreamFilters([group], getSettings(), sourcePreferences()), snapshot), episode);
       const row = matchingResumeFile([group], fastResume.key, episode, eligible, snapshot);
       if (!row || !current() || !order.current() || !fastResume.ready()) return;
       const groups = order.addons.flatMap(addon => nextReplies.get(addon.transportUrl) ?? []);

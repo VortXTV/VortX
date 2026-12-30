@@ -76,7 +76,7 @@ function playing() {
   v.dispatchEvent(new FakeEvent("playing"));
   return v;
 }
-async function start(t, member = row, settings = {}, firstTitle = "Episode 1") {
+async function start(t, member = row, settings = {}, firstTitle = "Episode 1", manual = false) {
   resetBingeStreak();
   updateSettings({ audioLang:"en", preferredAudioOnly:true, onlineSkipSuggestions:false, stillWatchingPrompt:false, ...settings });
   route.opens = [];
@@ -94,7 +94,12 @@ async function start(t, member = row, settings = {}, firstTitle = "Episode 1") {
   button.setAttribute("data-video-id", "tt7:1:1");
   await handleDetailClick(button);
   await flush();
-  await handleDetailClick(detail.querySelector('[data-action="play-best"]'));
+  if (manual) {
+    await handleDetailClick(detail.querySelector('[data-action="toggle-sources"]'));
+    await flush();
+  }
+  await handleDetailClick(detail.querySelector(manual ?
+    '[data-action="play-stream"][data-base="a"][data-index="0"]' : '[data-action="play-best"]'));
   await flush();
   assert.equal(video()?.src, member(1, 1).url);
   return playing();
@@ -349,7 +354,7 @@ for (const scenario of ["alone","filtered full","other episode","also full","act
       return item;
     };
     const first = await start(t,scenario === "chosen clip" ? clip : row,{},
-      scenario === "actual title" ? "Behind the Scenes" : undefined);
+      scenario === "actual title" ? "Behind the Scenes" : undefined,scenario === "chosen clip");
     const bonus = clip(1,4), full = row(1,5);
     if (scenario === "filtered full") full.description = "Audio: French";
     const rows = [bonus];

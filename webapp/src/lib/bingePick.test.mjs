@@ -374,6 +374,11 @@ for (const route of ["direct","peer"]) {
     const accepts = (row,path) => route === "peer" ? !!proof?.member(row,next,path) : proof?.accepts(row);
     assert.equal(accepts(right),true);
     const fileName = right.behaviorHints.filename;
+    const bonus = fileName.replace("2160p","Behind.the.Scenes.2160p");
+    const clip = { ...right, behaviorHints:{ ...right.behaviorHints, filename:bonus } };
+    if (right.url) clip.url = right.url.replace(fileName,bonus);
+    assert.equal(accepts(clip),false);
+    if (route === "peer") assert.equal(accepts(right,bonus),false);
     const heading = prefix => ({...right,description:prefix + " S01 E01-E08\n" + fileName});
     assert.equal(accepts(heading("The Office US")),true);
     assert.equal(accepts(heading("The Office UK")),false);
@@ -808,7 +813,7 @@ for (const mark of ["S01E02v2","S01.Episode.02","Season.1.Episode.2","S01.E.02",
     const full = chapterFile(2,chapterName(2).replace("-Crew","-Other"));
     clip.description = full.description = "Audio: English";
     assert.deepEqual(recheck(chapterFile(1),[clip,full]),[full]);
-    assert.deepEqual(recheck(chapterFile(1),[clip]),[clip]);
+    assert.deepEqual(recheck(chapterFile(1),[clip]),[]);
   });
 }
 test("a series or episode called Behind the Scenes stays a full-length option", () => {
@@ -822,16 +827,17 @@ test("a series or episode called Behind the Scenes stays a full-length option", 
   const clip = releaseFile("Behind.the.Scenes","S01E02","Behind.the.Scenes.");
   assert.deepEqual(recheck(first,[clip,right]),[right]);
 });
-for (const kind of ["featurette","small file","size text","behind the scenes"]) {
+for (const kind of ["featurette","small file","size text","behind the scenes","deleted scenes"]) {
   test("selection parity keeps the normal episode before likely extras (" + kind + ")", () => {
     const first = chapterFile(1), right = chapterFile(2);
-    const extra = releaseFile("Harbour","S01E02",kind === "featurette" ? "Featurette." :
-      kind === "behind the scenes" ? "Behind.The.Scenes." : "Extra.Material.");
+    const bonus = ["behind the scenes","deleted scenes","featurette"].includes(kind);
+    const extra = releaseFile("Harbour","S01E02",bonus ? kind.replaceAll(" ",".") + "." : "Extra.Material.");
     extra.description = "English";
     if (kind === "small file") extra.behaviorHints.videoSize = 90_000_000;
     if (kind === "size text") extra.description += "\n90 MB";
-    assert.deepEqual(recheck(first,[extra,right]),kind === "behind the scenes" ? [right] : [right,extra]);
-    assert.deepEqual(recheck(first,[extra]),[extra]);
+    assert.deepEqual(recheck(first,[extra,right]),bonus ? [right] : [right,extra]);
+    assert.deepEqual(recheck(first,[extra]),bonus ? [] : [extra]);
+    if (bonus) assert.deepEqual(recheck(first,[extra],{next:{...chapter(2),title:kind}}),[extra]);
   });
 }
 for (const path of ["dl?id=k#", "v/abc#?id=k#", "v/abc#?id=tt7:1:#", "v/120#", "p/" + packHash + "/#",

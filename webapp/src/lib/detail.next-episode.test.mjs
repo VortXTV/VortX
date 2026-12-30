@@ -3814,6 +3814,48 @@ function reviewFile(file, path, extra) {
 }
 const reviewTail = "2160p.WEB-DL.HEVC-Group.mkv";
 const reviewName = n => "Harbour.S01E0" + n + "." + reviewTail;
+for (const path of ["Watch","EOF","Next","drawer","labelled","title","series"]) {
+  test("a lone numbered bonus stays in Sources unless the catalogue confirms the title (" + path + ")", async t => {
+    const current = reviewFile(reviewName(1));
+    const candidate = reviewFile(reviewName(2).replace("2160p", "(Behind.the.Scenes).2160p"));
+    current.name = candidate.name = "[RD+] 2160p English";
+    const f = fixture(id => [addon("a", id.endsWith(":1") ? current : candidate)]);
+    if (path === "series") {
+      for (const item of [current,candidate]) {
+        item.behaviorHints.filename = item.behaviorHints.filename.replace("Harbour","Behind.the.Scenes");
+        item.url = item.url.replace("Harbour","Behind.the.Scenes");
+      }
+      f.meta = async () => ({ ...series, name:"Behind the Scenes" });
+    }
+    if (path === "title") f.meta = async () => ({ ...series, videos:series.videos.map(v =>
+      v.episode === 2 ? {...v, title:"Behind the Scenes"} : v) });
+    if (path === "labelled") globalThis.detailLocal = { hideUnknownAudio:true };
+    t.after(() => { globalThis.detailLocal = {}; closeDetail(); });
+    const host = newHost();
+    if (path === "Watch") {
+      await watchEpisode(host,2);
+      assert.equal(f.played.length,0);
+      await action("toggle-sources"); await flush();
+      const choice = host.querySelector('[data-action="play-stream"][data-base="a"][data-index="0"]');
+      assert.ok(choice);
+      await handleDetailClick(choice); await flush();
+      assert.equal(f.played[0]?.url,candidate.url);
+      return;
+    }
+    await watchEpisode(host,1);
+    const start = episodeFrame(f,0,"en");
+    if (path === "drawer") start.browse.play(start.browse.episodes()[1]);
+    else if (path === "Next") start.onNextEpisode();
+    else {
+      start.onPrepareNextEpisode(); await flush();
+      if (path !== "title") assert.equal(await start.onPreloadNextEpisode(),null);
+      start.onNextEpisode("eof");
+    }
+    await flush();
+    assert.equal(f.played[1]?.url,path === "title" ? candidate.url : undefined);
+  });
+}
+
 for (const label of ["Hungarian","Ukrainian","Danish","Greek","Romanian","Thai","Tamil","CZ"]) {
   for (const [audio, subtitle] of [[label,"English"],["English",label],["",label]]) {
     for (const kind of ["Subs","Captions"]) {
