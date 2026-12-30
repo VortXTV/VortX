@@ -156,7 +156,6 @@ struct EpisodeSourceProvider: Equatable, Sendable {
         let excluded: Set<URL>
         let audio: String
         var ranked: [CoreStream] = []
-        var hasPreferredAudioAlternative = false
         // Memory-only negative evidence. A retry cannot open or restore the refused link.
         struct RefusedFile {
             enum Cause { case unavailable, wrongFile, audio }
@@ -224,7 +223,6 @@ struct EpisodeSourceProvider: Equatable, Sendable {
     func accept(_ groups: [CoreStreamSourceGroup], videoID: String) {
         guard self.videoID == videoID, owner.isCurrent else { return }
         directNext?.ranked = []
-        directNext?.hasPreferredAudioAlternative = false
         remaining = nil
         self.groups = groups
         panelReads = nil
@@ -237,7 +235,6 @@ struct EpisodeSourceProvider: Equatable, Sendable {
                        provider: EpisodeSourceProvider, deadline: TimeInterval) {
         guard videoID == provider.videoID, owner.isCurrent else { return }
         directNext?.ranked = []
-        directNext?.hasPreferredAudioAlternative = false
         remaining = nil
         panelReads = nil
         groups = EpisodeSourceCollection.displayGroups([group])

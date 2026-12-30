@@ -235,7 +235,9 @@ struct WatchedRelease: Sendable {
         if let rank = StreamRanking.knownResolution(signature) {
             guard (rank == 4000 ? 2160 : rank) >= floor else { return .resolution }
         } else if !checkingMember { return .resolution }
-        if let language = confirmedLanguage {
+        // Rank the final owned, same-team reply by audio after checking delivery.
+        let rankAudioLater = perFile && checkingMember && !SourcePreferences.reading.preferredAudioOnly
+        if let language = confirmedLanguage, !rankAudioLater {
             guard !StreamRanking.continuityLanguageMismatch(stream, desired: language) else { return .foreignAudio }
             let advertised = StreamRanking.advertisesAudio(stream, language: language)
                 || StreamRanking.declaredEpisodeAudio(stream, language: language) != nil
@@ -885,14 +887,16 @@ struct WatchedRelease: Sendable {
     /// edition, but cannot by itself override a conflicting member or label.
     fileprivate func directClaims(_ input: [CoreStreamSourceGroup], title: String, target: DebridEpisode, watching: CoreStream,
                                   excluding: Set<URL>, recovering: Bool) -> (CoreStream) -> Bool {
+        let fallback = recovering && usesPerFileGroups && !SourcePreferences.reading.preferredAudioOnly &&
+            witnessedEdition(watching)
         guard watching.behaviorHints?.bingeGroup == release,
               StreamRanking.perFileSeries(watching, title: title, required: recovering),
-              confirmedLanguage.map({ StreamRanking.permitsPerFileAudio(watching, language: $0, advertised: true) }) != false,
+              fallback || confirmedLanguage.map({ StreamRanking.permitsPerFileAudio(watching, language: $0, advertised: true) }) != false,
               let service = StreamRanking.perFileService(watching, addon: addon) else { return { _ in false } }
         let blocked = Set(excluding.map(Self.mediaPath))
         let watchedTeam = StreamRanking.perFileTeam(Self.memberName(watching).lowercased())
         let linkTeam = StreamRanking.perFileTeam(watching.playableURL?.lastPathComponent.lowercased() ?? "")
-        return directClaims(input, title: title, target: target, recovering: recovering) { row in
+        return directClaims(input, title: title, target: target, recovering: recovering, fallback: fallback) { row in
             guard let url = row.playableURL, !blocked.contains(Self.mediaPath(url)),
                   service.admits(StreamRanking.perFileService(row, addon: addon), recovering: recovering) else { return false }
             let teams = [watchedTeam, linkTeam, StreamRanking.perFileTeam(Self.memberName(row).lowercased()),
@@ -902,7 +906,7 @@ struct WatchedRelease: Sendable {
     }
 
     private func directClaims(_ input: [CoreStreamSourceGroup], title: String, target: DebridEpisode,
-                              recovering: Bool, sameSource: @escaping (CoreStream) -> Bool) -> (CoreStream) -> Bool {
+                              recovering: Bool, fallback: Bool = false, sameSource: @escaping (CoreStream) -> Bool) -> (CoreStream) -> Bool {
         let selected = input.filter { PlaybackInstallation.token(for: $0.id, profile: profile) == installation }
         guard sameAddonName, selected.allSatisfy({ $0.addon.caseInsensitiveCompare(addon) == .orderedSame })
         else { return { _ in false } }
@@ -917,7 +921,8 @@ struct WatchedRelease: Sendable {
                   Self.admitsDirectURL(url, signedQueryOnly: true),
                   !StreamRanking.deniesInstant(row, StreamRanking.signature(row)),
                   StreamRanking.perFileSeries(row, title: title, required: recovering),
-                  confirmedLanguage.map({ StreamRanking.permitsPerFileAudio(row, language: $0, advertised: true) }) != false
+                  (fallback && exactEdition(row, perFile: true)) ||
+                    confirmedLanguage.map({ StreamRanking.permitsPerFileAudio(row, language: $0, advertised: true) }) != false
             else { return false }
             let leaf = url.lastPathComponent.lowercased()
             let name = Self.memberName(row).lowercased()
@@ -943,9 +948,7 @@ struct WatchedRelease: Sendable {
         let target = DebridEpisode(season: season, episode: episode)
         let consistent = directClaims(input, title: title, target: target, watching: watching, excluding: excluding, recovering: true)
         let team = StreamRanking.perFileTeam(Self.memberName(watching).lowercased())
-        let file = StreamRanking.episodeFile(watching)
-        let witnessed = grade != nil && grade == file.grade && teamKey != nil && teamKey == file.teamKey
-        return directNextGroups(input, target: target, team: team, witnessed: witnessed,
+        return directNextGroups(input, target: target, team: team, witnessed: witnessedEdition(watching),
             watchingHash: watching.behaviorHints?.videoHash, consistent: consistent)
     }
 
@@ -959,9 +962,14 @@ struct WatchedRelease: Sendable {
         return directNextGroups(input, target: target, team: nil, watchingHash: nil, consistent: consistent)
     }
 
+    private func witnessedEdition(_ row: CoreStream) -> Bool {
+        let file = StreamRanking.episodeFile(row)
+        return grade != nil && grade == file.grade && teamKey != nil && teamKey == file.teamKey
+    }
+
     private func directNextGroups(_ input: [CoreStreamSourceGroup], target: DebridEpisode, team: String?,
                                   witnessed: Bool = false, watchingHash: String?, consistent: (CoreStream) -> Bool) -> [CoreStreamSourceGroup] {
-        return filteredGroups(input, advancing: true, report: nil) { row in
+        let candidates = filteredGroups(input, advancing: true, report: nil) { row in
             guard [row.name, row.description, row.behaviorHints?.filename, row.url].allSatisfy({
                 ($0?.utf8.count ?? 0) <= 4096
             }) else { return .file }
@@ -988,6 +996,12 @@ struct WatchedRelease: Sendable {
             else { return .file }
             return nil
         }
+        guard witnessed else { return candidates }
+        let preferred = candidates.compactMap { group -> CoreStreamSourceGroup? in
+            let rows = group.streams.filter { permitsAudio($0, confirmingSelection: true, verifiedEdition: true) }
+            return rows.isEmpty ? nil : .init(id: group.id, addon: group.addon, streams: rows)
+        }
+        return preferred.isEmpty && !SourcePreferences.reading.preferredAudioOnly ? candidates : preferred
     }
 
     fileprivate static func permitsSourceClass(_ tags: String, watching current: CoreStream?) -> Bool {
@@ -1265,7 +1279,11 @@ extension WatchedRelease {
     // The decoder may discover that even an advertised match is a dub.
     // Never extend that fallback to a different team in a broad format group.
     func matchesAudioFallback(_ row: CoreStream, watching current: CoreStream?) -> Bool {
-        guard confirmedLanguage != nil, !usesPerFileGroups, !SourcePreferences.reading.preferredAudioOnly else { return false }
+        guard confirmedLanguage != nil, !SourcePreferences.reading.preferredAudioOnly else { return false }
+        if usesPerFileGroups {
+            return Self.perFileNamespace(release) == Self.perFileNamespace(row.behaviorHints?.bingeGroup)
+                && exactEdition(row, perFile: true)
+        }
         if row.behaviorHints?.bingeGroup == release {
             guard let leaf = Self.memberLeaf(row) else { return false }
             return admits(file: StreamRanking.episodeFile(row, basename: StreamRanking.withoutReleasePrefix(leaf)))
@@ -2102,21 +2120,6 @@ extension EpisodeSourceReceipt {
 
     // A complete reply can sometimes prove that a quality hop would only
     // reopen the exact same picture. A prepared subset cannot prove that.
-    /// Only a different file still in the filtered resolution order can justify
-    /// leaving a working main track for another attempt. Mirrors and speculative
-    /// provider results do not count. This flag never grants permission to open.
-    func checkAudioAlternatives(_ candidates: [CoreStream], after row: CoreStream) {
-        directNext?.hasPreferredAudioAlternative = false
-        guard var target = directNext, let index = candidates.firstIndex(of: row),
-              target.currentCachedService == nil, !row.isTorrent, !row.isUsenet,
-              target.audio != "und" else { return }
-        target.rejected.append(DirectNext.refusal(of: row, cause: .audio))
-        directNext?.hasPreferredAudioAlternative = candidates.dropFirst(index + 1).contains { candidate in
-            guard target.permitsRetry(candidate), EpisodePreparationSelection(candidate) != nil else { return false }
-            return StreamRanking.episodeAudioPriority(candidate, desired: target.audio) > 0
-        }
-    }
-
     func hasDifferentFile(after row: CoreStream?) -> Bool {
         guard let row, let target = directNext,
               let reply = watchedReply(seriesID: target.seriesID, requiringFresh: true),

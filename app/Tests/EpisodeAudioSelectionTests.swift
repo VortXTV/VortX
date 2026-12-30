@@ -1198,13 +1198,13 @@ extension EpisodeAudioSelectionTests {
                 check(perFile(item) == [item] && perFile(item, mine: true) == [item],
                       "a verified series edition may use a new file-specific token")
             }
-            func runRequest(_ language: String?, manual: Bool, deadline: TimeInterval = .infinity,
+            func runRequest(_ language: String?, manual: Bool, label: String = "", deadline: TimeInterval = .infinity,
                             mismatch: Bool = false) -> Bool {
                 let snapshot = SeriesSourceSticky.Snapshot(seriesKey: meta.libraryId, profile: profile, addon: addon,
                     bingeGroup: playing, audioLanguage: language, resolution: 2160, watchedClass: .instant,
                     installation: choice.installation, measuredResolution: 2160, displayedHeight: 2160,
                     sourceGrade: file.grade?.rawValue, releaseTeamKey: file.teamKey)
-                let next = row(2, release: following)
+                let next = row(2, label: label, release: following)
                 let ticket = live(next, deadline: deadline, watching: current)
                 ticket.directNext = .init(seriesID: meta.libraryId, title: meta.name, season: 1, episode: 2, current: current,
                     excluded: [current.playableURL!], audio: language ?? "und", selectedByViewer: manual)
@@ -1233,6 +1233,9 @@ extension EpisodeAudioSelectionTests {
                     check(!confirms(next, at: current.playableURL!)
                           && !confirms(row(3, release: following), at: next.playableURL!),
                           "no other file, episode or address can use the same receipt")
+                    check(ticket.owner.canPlayOtherMain(proof, row: next, url: next.playableURL, meta: meta,
+                        ref: nil, providers: nil, receipt: ticket) == (language != nil),
+                        "a proven per-file release can play its only real main track")
                     let installation = ticket.directNext?.issuedInstallation
                     ticket.directNext?.issuedInstallation = "another"
                     check(!confirms(next, at: next.playableURL!), "a different installation cannot grant a decoder track")
@@ -1243,6 +1246,8 @@ extension EpisodeAudioSelectionTests {
                 return opened
             }
             for manual in [false, true] {
+                check(runRequest("en", manual: manual, label: ".French"),
+                      "unattended and drawer switches both admit the final same-team dub")
                 for language in ["en", nil] {
                     check(runRequest(language, manual: manual), "a live per-file proof works for initiated and manual advances")
                     check(!runRequest(language, manual: manual, deadline: 0) && !runRequest(language, manual: manual, mismatch: true),
@@ -1258,9 +1263,19 @@ extension EpisodeAudioSelectionTests {
                 check(perFile(otherCut).isEmpty && eligible == [rightCut],
                       "a higher grade is a different release when only the group prefix is stable")
             }
+            let dubbed = row(2, label: ".French", release: following)
+            let unwritten = row(2, release: following)
+            check(perFile(dubbed) == [dubbed] && perFile(dubbed, mine: true).isEmpty,
+                  "only an unlocked final reply can offer a matching per-file dub")
+            for rows in [[dubbed, unwritten], [unwritten, dubbed]] {
+                let preferred = watched.directNextGroups([.init(id: base, addon: addon, streams: rows)],
+                    title: meta.name, season: 1, episode: 2, watching: current, audio: "en",
+                    excluding: [current.playableURL!]).flatMap(\.streams)
+                check(preferred == [unwritten], "an unlabelled matching member stays ahead of a per-file dub")
+            }
             for bad in [row(2, release: "other|" + following), row(2, release: following + "0"),
                         row(2, release: following, extra: ["name": "[AD+] 4K"]),
-                        row(2, label: ".French", release: following), row(3, release: following),
+                        row(2, label: ".French", release: "elsewhere|" + following), row(3, release: following),
                         row(2, series: "Other", release: following), row(2, height: 1080, release: following)] {
                 check(perFile(bad).isEmpty, "a file-specific release never permits a conflicting namespace or file")
             }

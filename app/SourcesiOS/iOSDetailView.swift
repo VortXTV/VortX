@@ -250,7 +250,6 @@ func iOSResolveEpisodeStream(videoId: String, in videos: [CoreVideo], seriesId: 
         stillCurrent: admitted
     ) else { return nil }
     let (best, url, ref) = (selected.stream, selected.url, selected.ref)
-    if preserveChosenRelease { EpisodeSourceCollection.receipt?.checkAudioAlternatives(candidates, after: best) }
     DiagnosticsLog.log("binge", "episode resolve candidate resolved index=\(selected.index) origin=\(resolutionBudget.origin.rawValue) elapsed=\(Int(resolutionBudget.elapsed(at: ProcessInfo.processInfo.systemUptime)))s")
     let pm = PlaybackMeta(libraryId: seriesId, videoId: v.id, type: "series",
                           name: seriesName, poster: v.thumbnail ?? fallbackPoster,
@@ -8246,7 +8245,6 @@ struct iOSEpisodeStreams: View {
             stillCurrent: admitted
         ) else { return nil }
         let (best, url, ref) = (selected.stream, selected.url, selected.ref)
-        EpisodeSourceCollection.receipt?.checkAudioAlternatives(candidates, after: best)
         DiagnosticsLog.log("binge", "episode resolve candidate resolved index=\(selected.index) origin=\(resolutionBudget.origin.rawValue) elapsed=\(Int(resolutionBudget.elapsed(at: ProcessInfo.processInfo.systemUptime)))s")
         let pm = PlaybackMeta(libraryId: meta.id, videoId: v.id, type: "series",
                               name: meta.name, poster: v.thumbnail ?? meta.poster,

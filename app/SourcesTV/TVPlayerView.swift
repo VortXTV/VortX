@@ -588,10 +588,11 @@ struct TVPlayerView: View {
         }
         let otherMain = BingeAudioContinuityPolicy.inventoryLacksDesired(tracks.map(\.lang), desired: desired) &&
             sourceOwner.canPlayOtherMain(release, row: currentStream, url: curURL,
-                meta: pendingAdvance?.meta, ref: pendingAdvance?.debridRef, providers: debridProviders,
+                meta: pendingAdvance?.meta ?? curMeta,
+                ref: pendingAdvance == nil ? curDebridRef : pendingAdvance?.debridRef, providers: debridProviders,
                 receipt: pendingAdvance?.selectionReceipt,
-                canRetry: BadSourceAutoRetrySetting.isEnabled() && BingeAudioContinuityPolicy.shouldRetry(
-                    newlyRejected: true, rejectedCount: languageRejectedStreams.count + 1))
+                preparedLaunch: pendingAdvance == nil && startedPreparedUpNext && choice == initialPreparedChoice &&
+                    currentStream == initialSourceStream && mountedInstallation == initialSourceInstallation)
         let admission = AppleTrackRecoveryPolicy.admissionAudio(
             desired: desired, tracks: tracks, pending: pendingAudioReapply,
             issuedID: issuedAudio?.currentID(owner: loadToken, tracks: tracks), allowOtherMain: otherMain)
@@ -10163,6 +10164,17 @@ struct TVPlayerView: View {
         return true
     }
 
+    private func hydratePendingEpisodeAfterFailure(terminal: Bool) {
+        guard !leftPlayback, let pending = pendingAdvance, let receipt = pending.selectionReceipt,
+              terminal || receipt.directNext == nil, receipt.owner.isCurrent,
+              let target = sourcePanelTarget, target.videoID == receipt.videoID,
+              sourcePanelRequest != target || directResumeSourceTask == nil,
+              receipt.needsPanel || !hasManualAlternative(in: sourcePanelGroups) else { return }
+        // A live retry still owns its provider reply. Once it is terminal,
+        // let the picker use that answer while fetching the remaining choices.
+        hydrateEpisodeSourcesForPlayerUI(pending.meta, remaining: receipt)
+    }
+
     /// REQ-260721-78 option A (surface side): the ONE way this view publishes a terminal load
     /// failure. On a terminal native-HLS Dolby Vision failure the old code set `loadFailed` and left
     /// the AV controller live, so a delayed `preferredDisplayCriteria` completion could still switch
@@ -10176,17 +10188,6 @@ struct TVPlayerView: View {
     /// Idempotent: stop() and a repeated publication are both safe, so every terminal branch and a
     /// later dismissal can each call this. Same shape as the debrid-crash straddle root cause
     /// (stop-before-dismiss): engine down first, then the surface state change.
-    private func hydratePendingEpisodeAfterFailure(terminal: Bool) {
-        guard !leftPlayback, let pending = pendingAdvance, let receipt = pending.selectionReceipt,
-              terminal || receipt.directNext == nil, receipt.owner.isCurrent,
-              let target = sourcePanelTarget, target.videoID == receipt.videoID,
-              sourcePanelRequest != target || directResumeSourceTask == nil,
-              receipt.needsPanel || !hasManualAlternative(in: sourcePanelGroups) else { return }
-        // A live retry still owns its provider reply. Once it is terminal,
-        // let the picker use that answer while fetching the remaining choices.
-        hydrateEpisodeSourcesForPlayerUI(pending.meta, remaining: receipt)
-    }
-
     private func presentTerminalLoadFailure() {
         hydratePendingEpisodeAfterFailure(terminal: true)
         // A retry can reach this point on the very task we retire below.
@@ -16643,7 +16644,6 @@ struct TVPlayerView: View {
                                                            verifiedCachedHash: EpisodeCacheWitness.hash(for: s, url: u,
                                                                ref: selected.ref, providers: debridProviders),
                                                            verifiedCachedService: selected.ref?.service) else { break resolution }
-                    handoff.checkAudioAlternatives(candidates, after: s)
                     DiagnosticsLog.log("binge", "auto-next selected desiredAudio=\(choice?.audioLanguage ?? "unknown") wantedAddon=\(VXProbeRedaction.identityToken(choice?.addon ?? "")) wantedRelease=\(VXProbeRedaction.identityToken(choice?.bingeGroup ?? "")) gotRelease=\(VXProbeRedaction.identityToken(s.behaviorHints?.bingeGroup ?? ""))")
                     pendingAdvance?.url = u
                     pendingAdvance?.debridRef = selected.ref

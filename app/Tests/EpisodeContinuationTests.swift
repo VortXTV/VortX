@@ -332,23 +332,22 @@ import Foundation
                               "a changed language field cannot override contradictory filename, address or series evidence")
                     }
                 }
-                func otherMain(_ row: CoreStream, receipt: EpisodeSourceReceipt, retry: Bool = true) -> Bool {
+                func otherMain(_ row: CoreStream, receipt: EpisodeSourceReceipt?, prepared: Bool = false) -> Bool {
                     guard let proof = owner.watchedRelease(chosen, watching: watched) else { return false }
                     return owner.canPlayOtherMain(proof, row: row, url: row.playableURL, meta: meta, ref: nil,
-                        providers: nil, receipt: receipt, canRetry: retry)
+                        providers: nil, receipt: receipt, preparedLaunch: prepared)
                 }
                 let unknown = row(tags, release: release)
                 let englishCopy = row(tags + ".English", release: release)
                 let alternate = receipt([unknown, englishCopy], from: watched)
-                alternate.checkAudioAlternatives([unknown, englishCopy], after: unknown)
-                check(!otherMain(unknown, receipt: alternate) && otherMain(unknown, receipt: alternate, retry: false),
-                      "a mislabelled file defers only to a viable untried copy with preferred audio")
-                alternate.checkAudioAlternatives([englishCopy, unknown], after: unknown)
                 check(otherMain(unknown, receipt: alternate) && !otherMain(sibling, receipt: only),
-                      "a failed earlier copy and a different team do not claim the last audio fallback")
-                let mirror = row(tags, release: release, path: "mirror", extra: ["name": "[RD+] 2160p English"])
-                alternate.checkAudioAlternatives([unknown, mirror], after: unknown)
-                check(otherMain(unknown, receipt: alternate), "a second address for this file cannot force a retry")
+                      "an unproven label cannot displace a real track or authorize another team")
+                alternate.directNext = nil
+                check(otherMain(unknown, receipt: alternate) && otherMain(englishCopy, receipt: alternate),
+                      "an already checked episode without a direct retry still plays its only main track")
+                check(otherMain(unknown, receipt: nil, prepared: true) && otherMain(englishCopy, receipt: nil, prepared: true)
+                      && !otherMain(englishCopy, receipt: nil),
+                      "a prepared Continue Watching choice may rely on the current launch alone")
                 for dubbed in [row(tags + ".French", release: revised), row(tags, release: common + "|French")] {
                     let chosenDub = receipt([dubbed], from: watched)
                     check(!otherMain(dubbed, receipt: chosenDub) &&

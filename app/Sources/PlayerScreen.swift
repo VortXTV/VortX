@@ -10829,10 +10829,11 @@ struct PlayerScreen: View {
         }
         let otherMain = BingeAudioContinuityPolicy.inventoryLacksDesired(tracks.map(\.lang), desired: desired) &&
             sourceOwner.canPlayOtherMain(release, row: currentStream, url: curURL,
-                meta: pendingAdvance?.meta, ref: pendingAdvance?.debridRef, providers: sourceCache?.providerSnapshot,
+                meta: pendingAdvance?.meta ?? curMeta,
+                ref: pendingAdvance == nil ? curDebridRef : pendingAdvance?.debridRef, providers: sourceCache?.providerSnapshot,
                 receipt: pendingAdvance?.selectionReceipt,
-                canRetry: BadSourceAutoRetrySetting.isEnabled() && BingeAudioContinuityPolicy.shouldRetry(
-                    newlyRejected: true, rejectedCount: languageRejectedStreams.count + 1))
+                preparedLaunch: pendingAdvance == nil && startedPreparedUpNext && choice == initialPreparedChoice &&
+                    currentStream == initialSourceStream && mountedInstallation == initialSourceInstallation)
         let admission = AppleTrackRecoveryPolicy.admissionAudio(
             desired: desired, tracks: tracks, pending: pendingAudioReapply,
             issuedID: issuedAudio?.currentID(owner: loadToken, tracks: tracks), allowOtherMain: otherMain)
