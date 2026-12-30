@@ -10176,7 +10176,19 @@ struct TVPlayerView: View {
     /// Idempotent: stop() and a repeated publication are both safe, so every terminal branch and a
     /// later dismissal can each call this. Same shape as the debrid-crash straddle root cause
     /// (stop-before-dismiss): engine down first, then the surface state change.
+    private func hydratePendingEpisodeAfterFailure(terminal: Bool) {
+        guard !leftPlayback, let pending = pendingAdvance, let receipt = pending.selectionReceipt,
+              terminal || receipt.directNext == nil, receipt.owner.isCurrent,
+              let target = sourcePanelTarget, target.videoID == receipt.videoID,
+              sourcePanelRequest != target || directResumeSourceTask == nil,
+              receipt.needsPanel || !hasManualAlternative(in: sourcePanelGroups) else { return }
+        // A live retry still owns its provider reply. Once it is terminal,
+        // let the picker use that answer while fetching the remaining choices.
+        hydrateEpisodeSourcesForPlayerUI(pending.meta, remaining: receipt)
+    }
+
     private func presentTerminalLoadFailure() {
+        hydratePendingEpisodeAfterFailure(terminal: true)
         // A retry can reach this point on the very task we retire below.
         observeSourceFailure()
         failedEpisodeSources = captureEpisodeSourceRecovery()
@@ -12213,6 +12225,7 @@ struct TVPlayerView: View {
     private func handleLoadFailure(_ msg: String) {
         guard !hasStartedPlaying, !loadFailed else { return }
         if isTrailer { recoverTrailer(at: recoveryResumeTarget()); return }
+        hydratePendingEpisodeAfterFailure(terminal: false)
         loadErrorMsg = msg
         if isTorrentPlayback {
             // The engine simply isn't warm yet; quick mpv retries just burn out.

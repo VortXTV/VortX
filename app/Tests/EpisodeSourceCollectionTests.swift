@@ -513,6 +513,17 @@ final class EpisodeFixtureProtocol: URLProtocol, @unchecked Sendable {
             && loadFailure.contains("if pendingAdvance?.selectionReceipt?.directNext == nil {\n            startDeferredEpisodeSourceHydration(")
             && player.contains("private func presentTerminalLoadFailure() {\n        startDeferredEpisodeSourceHydration("),
               "a pending retry keeps its fresh provider reply until the first frame or a terminal failure")
+        let tvFailure = region(tv, "private func handleLoadFailure(", "\n    }\n")
+        let tvTerminal = region(tv, "private func presentTerminalLoadFailure()", "\n    }\n")
+        let tvPending = tv.contains("private func hydratePendingEpisodeAfterFailure(")
+            ? region(tv, "private func hydratePendingEpisodeAfterFailure(", "\n    }\n") : ""
+        check(tvFailure.contains("hydratePendingEpisodeAfterFailure(terminal: false)") &&
+              tvTerminal.contains("hydratePendingEpisodeAfterFailure(terminal: true)") &&
+              tvPending.contains("terminal || receipt.directNext == nil") &&
+              tvPending.contains("receipt.owner.isCurrent") &&
+              tvPending.contains("sourcePanelRequest != target || directResumeSourceTask == nil") &&
+              tvPending.contains("hydrateEpisodeSourcesForPlayerUI(pending.meta, remaining: receipt)"),
+              "TV loads choices for an unproven episode and terminal failures without stealing the live retry reply")
         let resumeHydration = region(player, "private func hydrateDirectResumeMetadataForPlayerUI()", "private func hydrateDirectResumeSeriesInventory")
         check(resumeHydration.contains("if isEpisodePlaybackContext {") && resumeHydration.contains("hydrateEpisodeSources(current, owner: owner)\n            return"), "current-series resume sources cannot evict shared detail while movie route remains unchanged")
         let tvResume = region(tv, "private func hydrateDirectResumeMetadataForPlayerUI()", "private func hydrateDirectResumeSeriesInventory")
