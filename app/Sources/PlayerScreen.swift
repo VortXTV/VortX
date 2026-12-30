@@ -2628,6 +2628,7 @@ struct PlayerScreen: View {
     @State private var incomingEpisodeChoice: SeriesSourceSticky.Snapshot?
     @State private var incomingAudioInventory = BingeAudioInventoryAdmission<PlayerLoadToken>()
     @State private var incomingAudioInventoryWaitTask: Task<Void, Never>?
+    @State private var incomingAudioHold = EpisodeAudioHold()
     @State private var preparedEpisodeChoice: SeriesSourceSticky.Snapshot?
     @State private var languageRejectedEpisodeID: String?
     @State private var languageRejectedStreams: Set<String> = []
@@ -6970,6 +6971,7 @@ struct PlayerScreen: View {
         playerVolume = clamped
         coordinator.player?.setVolume(clamped)
         if clamped > 0, playerMuted {
+            incomingAudioHold.viewerChangedMute()
             playerMuted = false
             coordinator.player?.setMuted(false)
             if replayTools.isActive { replayTools.muteChanged(replayInput) }
@@ -6981,6 +6983,7 @@ struct PlayerScreen: View {
     private func togglePlayerMute() {
         Haptics.tap()
         let next = !playerMuted && !sceneCare.muted
+        incomingAudioHold.viewerChangedMute()
         sceneCare.userChangedAudio()
         playerMuted = next
         coordinator.player?.setMuted(next)
@@ -7313,6 +7316,9 @@ struct PlayerScreen: View {
             reusing: loadToken
         )
         let issuedToken = candidateToken == player.activeLoadToken ? candidateToken : nil
+        if let issuedToken, pendingAdvance != nil, !currentPickWasExplicit, incomingEpisodeChoice?.audioLanguage != nil {
+            incomingAudioHold.begin(player, loadToken: issuedToken)
+        }
         if privatePlayback == nil, issuedToken != nil { RecentPlayback.shared.record(.load, screen: playbackGateToken) }
         if issuedToken == nil { avSurfaceResumeOrigin = priorSurfaceResumeOrigin }
         if let issuedToken {
@@ -8206,6 +8212,7 @@ struct PlayerScreen: View {
     /// later dismissal can each call this. Same shape as the debrid-crash straddle root cause
     /// (stop-before-dismiss): engine down first, then the surface state change.
     private func presentTerminalLoadFailure() {
+        incomingAudioHold.finish()
         // A retry can reach this point on the very task we retire below.
         observeSourceFailure()
         failedEpisodeSources = captureEpisodeSourceRecovery()
@@ -10806,6 +10813,7 @@ struct PlayerScreen: View {
                 providers: sourceCache?.providerSnapshot, receipt: pendingAdvance?.selectionReceipt)
         )
         if decision == .waiting {
+            incomingAudioHold.begin(coordinator.player, loadToken: loadToken)
             if needsConfirmation, let id = admission.id,
                incomingAudioInventory.requestSelection(owner: loadToken, id: id) {
                 coordinator.player?.setAudioTrack(id)
@@ -10842,6 +10850,7 @@ struct PlayerScreen: View {
                 coordinator.player?.setAudioTrack(track.id)
                 guard coordinator.player?.activeLoadToken == loadToken else { return false }
             }
+            incomingAudioHold.finish()
             return true
         }
         let newlyRejected = currentStream.map { languageRejectedStreams.insert($0.id).inserted } ?? false
@@ -18130,6 +18139,7 @@ struct PlayerScreen: View {
     }
 
     private func retireSceneCare() {
+        incomingAudioHold.finish()
         sceneCareEditor = nil
         sceneCare.retire()
     }

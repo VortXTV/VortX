@@ -377,6 +377,7 @@ struct TVPlayerView: View {
     @State private var incomingEpisodeChoice: SeriesSourceSticky.Snapshot?
     @State private var incomingAudioInventory = BingeAudioInventoryAdmission<PlayerLoadToken>()
     @State private var incomingAudioInventoryWaitTask: Task<Void, Never>?
+    @State private var incomingAudioHold = EpisodeAudioHold()
     @State private var languageRejectedEpisodeID: String?
     @State private var languageRejectedStreams: Set<String> = []
     @State private var resumeAfterLanguageRetry = false
@@ -600,6 +601,7 @@ struct TVPlayerView: View {
                 providers: debridProviders, receipt: pendingAdvance?.selectionReceipt)
         )
         if decision == .waiting {
+            incomingAudioHold.begin(coordinator.player, loadToken: loadToken)
             if needsConfirmation, let id = admission.id,
                incomingAudioInventory.requestSelection(owner: loadToken, id: id) {
                 coordinator.player?.setAudioTrack(id)
@@ -636,6 +638,7 @@ struct TVPlayerView: View {
                 coordinator.player?.setAudioTrack(track.id)
                 guard coordinator.player?.activeLoadToken == loadToken else { return false }
             }
+            incomingAudioHold.finish()
             return true
         }
         let newlyRejected = currentStream.map { languageRejectedStreams.insert($0.id).inserted } ?? false
@@ -6731,6 +6734,7 @@ struct TVPlayerView: View {
     }
 
     private func retireSceneCare() {
+        incomingAudioHold.finish()
         sceneCareEditor = nil
         sceneCare.retire()
     }
@@ -7189,6 +7193,9 @@ struct TVPlayerView: View {
             )
         }
         let issuedToken = candidateToken == player.activeLoadToken ? candidateToken : nil
+        if let issuedToken, pendingAdvance != nil, !currentPickWasExplicit, incomingEpisodeChoice?.audioLanguage != nil {
+            incomingAudioHold.begin(player, loadToken: issuedToken)
+        }
         if privatePlayback == nil, issuedToken != nil { RecentPlayback.shared.record(.load, screen: progressUploadHoldToken) }
         // A source can be accepted before curURL is published. Keep PiP on
         // a refused switch, and detach it immediately on an ineligible load.
@@ -10085,6 +10092,7 @@ struct TVPlayerView: View {
     /// later dismissal can each call this. Same shape as the debrid-crash straddle root cause
     /// (stop-before-dismiss): engine down first, then the surface state change.
     private func presentTerminalLoadFailure() {
+        incomingAudioHold.finish()
         // A retry can reach this point on the very task we retire below.
         observeSourceFailure()
         failedEpisodeSources = captureEpisodeSourceRecovery()

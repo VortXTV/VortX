@@ -24,3 +24,34 @@ import Foundation
             season: meta.season, episode: meta.episode)
     }
 }
+
+/// Silence a provisional load while the decoder enumerates or changes tracks.
+/// This is a transient engine change, never a change to the viewer's preference.
+@MainActor final class EpisodeAudioHold {
+    private weak var player: (any PlayerEngine)?
+    private var load: PlayerLoadToken?
+    private var changedMute = false
+
+    func begin(_ candidate: (any PlayerEngine)?, loadToken: PlayerLoadToken) {
+        guard let candidate, candidate.activeLoadToken == loadToken else { return }
+        if player === candidate, load == loadToken { return }
+        finish()
+        player = candidate
+        load = loadToken
+        guard candidate.replayMute == false else { return }
+        changedMute = true
+        candidate.setMuted(true)
+    }
+
+    func viewerChangedMute() { changedMute = false }
+
+    func finish() {
+        let engine = player, token = load, restore = changedMute
+        player = nil
+        load = nil
+        changedMute = false
+        if restore, let engine, let token, engine.activeLoadToken == token, engine.replayMute == true {
+            engine.setMuted(false)
+        }
+    }
+}
