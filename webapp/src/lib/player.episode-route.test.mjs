@@ -60,7 +60,7 @@ document.body.appendChild(host);
 document.body.appendChild(detail);
 const player = await import("./player.ts");
 const { openDetail, closeDetail, handleDetailClick } = await import("../views/detail.ts");
-const { updateSettings } = await import("./settings.ts");
+const { getSettings, updateSettings } = await import("./settings.ts");
 const { resetBingeStreak } = await import("./stillWatching.ts");
 const video = () => host.querySelector("video");
 const flush = () => new Promise(resolve => setImmediate(resolve));
@@ -76,9 +76,9 @@ function playing() {
   v.dispatchEvent(new FakeEvent("playing"));
   return v;
 }
-async function start(t, member = row) {
+async function start(t, member = row, settings = {}) {
   resetBingeStreak();
-  updateSettings({ audioLang:"en", preferredAudioOnly:true, onlineSkipSuggestions:false, stillWatchingPrompt:false });
+  updateSettings({ audioLang:"en", preferredAudioOnly:true, onlineSkipSuggestions:false, stillWatchingPrompt:false, ...settings });
   route.opens = [];
   route.meta = { id:"tt7", type:"series", name:"Harbour", videos:[1, 2, 3].map(n =>
     ({ id:"tt7:1:" + n, season:1, episode:n, title:"Episode " + n })) };
@@ -114,6 +114,62 @@ function drawer(n) {
   const card = host.querySelectorAll(".pb-episode")[n - 1];
   card.onclick();
   if (card.isConnected) card.onclick();
+}
+for (const action of ["EOF","Next","drawer"]) for (const mode of ["known","unlabelled","later match","later dead",
+  "use available track","late inventory","unlabelled late inventory","commentary","descriptions","main-desc","Descriptive Audio","Audio-Description",
+  "strict","strict at decoder","low picture"]) {
+  test("episode audio fallback in real Detail and player (" + action + ", " + mode + ")", async t => {
+    route.quality = "";
+    const auxiliary = ["commentary","descriptions","main-desc","Descriptive Audio","Audio-Description"].includes(mode);
+    const member = (episode, copy) => {
+      const item = row(episode,copy);
+      if (episode === 2 && ["known","strict","late inventory","use available track"].includes(mode)) item.description = "Audio: French";
+      if (episode === 2 && mode === "later match" && copy === 3) item.description = "Audio: Italian";
+      return item;
+    };
+    const first = await start(t,member,{ audioLang:auxiliary ? "" : "en", preferredAudioOnly:mode.startsWith("strict") });
+    const third = [row(3,1),row(3,2)];
+    third[0].description = "Audio: French";
+    third[1].description = "Audio: English";
+    const read = route.read;
+    route.read = (id, opts) => id.endsWith(":3") ? [{ transportUrl:"a",addonName:"A",streams:third }] : read(id,opts);
+    if (action === "EOF") {
+      Object.assign(first, { currentTime:first.duration, ended:true });
+      first.dispatchEvent(new FakeEvent("ended"));
+    } else if (action === "drawer") drawer(2);
+    else await next();
+    await flush();
+    const main = (v, language) => {
+      v.audioTracks = mode.endsWith("late inventory") ? [] : [{ enabled:true,language,
+        kind:auxiliary && !mode.includes("Audio") ? mode : "main",label:mode.includes("Audio") ? mode : "" }];
+      if (mode === "use available track") v.audioTracks.push({ enabled:false,language:"en",kind:"main" });
+      Object.assign(v, { videoWidth:3840, videoHeight:mode === "low picture" ? 1080 : 2160 });
+      v.dispatchEvent(new FakeEvent("loadedmetadata"));
+      v.dispatchEvent(new FakeEvent("playing"));
+    };
+    const rejected = auxiliary || mode.startsWith("strict") || mode === "low picture";
+    const attempts = mode === "strict" ? 0 : mode === "later match" ? 2 :
+      ["known","late inventory","unlabelled late inventory","use available track"].includes(mode) ? 1 : mode === "later dead" ? 4 : 3;
+    for (let i = 0; i < attempts; i++) {
+      const copy = i % 3 + 1;
+      assert.equal(video()?.src,member(2,copy).url);
+      if (mode === "later dead" && i > 0 && i < 3) await fail();
+      else main(video(),mode === "later match" && i === 1 ? "en" : "fr");
+      await flush();
+    }
+    assert.equal(route.opens.length,attempts + 1);
+    assert.equal(player.isPlayerOpen(),!rejected);
+    if (rejected) return;
+    assert.equal(video()?.paused,false);
+    if (mode.endsWith("late inventory")) {
+      video().audioTracks = [{enabled:true,language:"fr",kind:"main"}];
+      playing();
+    }
+    if (mode === "use available track") assert.equal(video().audioTracks[1].enabled,true);
+    assert.equal(getSettings().audioLang,"en");
+    await next();
+    assert.equal(video()?.src,third[1].url,"the fallback never changes the series language");
+  });
 }
 for (const action of ["EOF", "Next", "drawer"]) for (const shape of ["anime","query id","file index","proxy","audio","pack"]) {
   test("episode recheck in real Detail and player skips a misleading first row (" + action + ", " + shape + ")", async t => {

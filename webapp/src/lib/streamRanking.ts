@@ -1092,13 +1092,23 @@ function episodeAudio(stream: Stream): { language: string; standalone: boolean }
   return declared ? { language: declared, standalone } : undefined;
 }
 
+// A slash can separate two member numbers or just introduce a size or format.
+export function additionalEpisode(text: string): boolean {
+  const more = /^[ ._]*(?:[/+&-]|to)[ ._]*((?:s\d+[ ._-]*)?ep?[ ._-]*)?(\d+)(?![a-z0-9])/i.exec(text);
+  if (!more || more[1]) return !!more;
+  const rest = text.slice(more[0].length);
+  if (/^[1-9]$/.test(more[2]) && /^\.[0-2](?:\.[2468])?(?=\s|$)/.test(rest)) return false;
+  return !/^(?:[.,]\d+)?[ \t-]*(?:[kmgt]i?b(?:ps|\/s)?|bits?|fps|hz|seeders?|peers?)\b/i.test(rest);
+}
+
 // Independently of the audio marker, reject a different episode in the listing
 // or URL. A separately verified pack is handled by exactAudioMember instead.
 export function conflictingEpisode(text: string, episode: Video): boolean {
   for (const claim of text.matchAll(/(?:s[ ._-]*(\d+)[ ._-]*e(?:p(?:isode)?)?[ ._-]*|(?<![a-z0-9])(\d{1,3})x|(?<![a-z0-9])(?:e|ep|episode)[ ._-]*)(\d+)/gi)) {
     const season = claim[1] ?? claim[2];
+    const tail = text.slice(claim.index! + claim[0].length);
     if ((season && +season !== episode.season) || +claim[3] !== episode.episode ||
-        /^(?:e\d|[ ._]*(?:[-+&]|to)[ ._]*(?:e|\d))/i.test(text.slice(claim.index! + claim[0].length))) return true;
+        /^(?:e\d|[ ._]*(?:[-+&]|to)[ ._]*(?:e|\d))/i.test(tail) || additionalEpisode(tail)) return true;
   }
   return false;
 }
@@ -1287,6 +1297,10 @@ export function episodeFileFacts(stream: Stream, episode: Video, path: string) {
   if (tail.length > 1 && /^e\d+[a-df][a-f0-9]+$/.test(tail[0])) tail.shift();
   if (tail.length > 1 && /^[a-z]{2}$/.test(tail[0])) tail.shift();
   const text = reportedText(stream, "\n") + "\n" + tail.join("/");
+  // An explicitly auxiliary-only track cannot stand in for missing main audio.
+  // Keep incidental subtitle and optional commentary descriptions separate.
+  if (/\b(?:commentary|audio[ ._-]+descriptions?|descriptive[ ._-]+audio)(?:[ ._-]+track)?[ ._-]+only\b/.test(text) ||
+      /\bonly[ ._-]+(?:[a-z]+[ ._-]+){0,2}(?:commentary|audio[ ._-]+descriptions?|descriptive[ ._-]+audio)\b/.test(text)) return null;
   // A deep folder can still name a different episode explicitly. Ignore bare
   // storage identifiers there, including same-length strings with a digit prefix.
   const folders = parts.slice(0, -2).filter(part => /s[ ._-]*\d+[ ._-]*e\d+|\b\d{1,3}x\d+|^(?:season|s)[ ._-]*\d+(?![a-z0-9])/.test(part));
@@ -1296,7 +1310,7 @@ export function episodeFileFacts(stream: Stream, episode: Video, path: string) {
     .replace(/\[[a-f0-9]{8}\]/g, "")
     // Between a chapter number and a title, "-" and "To" need not be
     // range markers. Leave other chapter numbers and bare ranges visible.
-    .replace(/(s[ ._-]*\d+[ ._-]*e\d+|\b\d{1,3}x\d+)[ ._]*(?:-|to)[ ._]*(?=e(?!\d)|\d{3,4}[pi]|\d+(?:[.,]\d+)?\s*[kmgt]i?b\b|\d\s+\p{L}|\d{3,5}\s+-\s+\p{L})/gu, "$1 ")
+    .replace(/(s[ ._-]*\d+[ ._-]*e\d+|\b\d{1,3}x\d+)[ ._]*(?:-|to)[ ._]*(?=e(?!\d)|\d{3,4}[pi]|\d+(?:[.,]\d+)?[ \t]*[kmgt]i?b\b|\d[ \t]+\p{L}|\d{3,5}[ \t]+-[ \t]+\p{L})/gu, "$1 ")
     .replace(/(s[ ._-]*\d+[ ._-]*e(?:p(?:isode)?)?[ ._-]*\d+|\b\d{1,3}x\d+)[ \t]*\(e\d+\)/g, "$1");
   if (conflictingEpisode(coordinates, episode)) return null;
   for (const claim of coordinates.matchAll(/(?<![a-z0-9])(?:(\d+)(?:st|nd|rd|th)[ ._-]+season|(?:season|s)[ ._-]*(\d+))(?![a-z0-9])/g)) {

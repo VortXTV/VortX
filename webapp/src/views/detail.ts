@@ -4109,11 +4109,30 @@ async function checkDesktopFile(owner: DetailState, stream: Stream,
   const start = async (choice: desktop.CheckedTorrentFile) => {
     if (!retained()) return;
     const selected = desktop.torrentFile({ ...stream, fileIdx: choice.index });
-    if (!selected || !choice.permits(selected, video?.id ?? meta.id) || !allowed(choice.path)) return reject();
+    if (!selected || !choice.permits(selected, video?.id ?? meta.id)) return reject();
+    if (how === "binge" && video && minimum) {
+      const checked = { ...stream, behaviorHints:{ ...stream.behaviorHints, filename:choice.path.split("/").pop() } };
+      const installation = groups.find(group => group.streams.includes(stream));
+      const proof = installation && continuityGroups([{...installation,streams:[checked]}]).some(group => group.streams.includes(checked))
+        ? minimum.member?.(stream, video, choice.path) : undefined;
+      if (!proof || proof.audio === "last") {
+        // Reconsider ready files from this exact episode when the actual
+        // path reveals a different language. Never start another peer job.
+        const { preferredQuality, sourceOrder, preferKeywords } = getSettings();
+        const direct = allowAutomaticPlayback() && episodeSiblings(episodeGroups(groups, minimum), minimum, video,
+          preferredQuality, sourceOrder, releases(), preferKeywords).find(row => row.url && minimum.member?.(row, video)?.audio !== "last");
+        if (!retained()) return;
+        if (direct) {
+          cancelTorrentCheck(owner);
+          return playStream(direct, "binge", minimum);
+        }
+      }
+      if (!proof) return reject();
+    } else if (!allowed(choice.path)) return reject();
     owner.torrentCheck = undefined;
     hostEl?.querySelector("[data-torrent-check]")?.remove();
     await playStream(stream, how, null, undefined, {
-      ...choice, permits: (next, id) => !!sameRow() && choice.permits(next, id),
+      ...choice, priorLanguage: minimum?.language, permits: (next, id) => !!sameRow() && choice.permits(next, id),
     }, position);
   };
   if (choices.length === 1 && !choices[0].needsChoice) return start(choices[0]);
@@ -4151,7 +4170,8 @@ function claimListing(owner: DetailState): boolean {
 /** A deliberate play always opens the chosen row. Automatic recovery and next-episode
  *  selection need separate evidence of continuity (see bingePick). */
 async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" | "cold" | ResumeStart = "viewer", minimum: WatchedSource | null = null, resumeAt?: number,
-  checkedFile?: desktop.CheckedTorrentFile, selectedPosition?: number, privatePlayback = !!state?.privatePlayback): Promise<void> {
+  checkedFile?: desktop.CheckedTorrentFile & { priorLanguage?: string }, selectedPosition?: number,
+  privatePlayback = !!state?.privatePlayback): Promise<void> {
   // Watch/Resume is a user gesture, but the app still picked the actual row.
   const fromHome = typeof choice === "object" ? choice : undefined;
   const refreshed = choice === "refound" || choice === "cold";
@@ -4234,6 +4254,7 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
   const admitted = captureProgressAdmission();
   const { id: profileID, nativeBinding, badgeAccount, kids } = activeProfile();
   const audio = getSettings().audioLang ?? "";
+  const allowDifferentAudio = () => !getSettings().preferredAudioOnly && !sourcePreferences().hideUnknownAudio;
   const ownsProfile = () => {
     const now = activeProfile();
     return admitted() && (!(owner?.liveChannel || owner?.onDemand) || !!owner.sourcesCurrent?.()) &&
@@ -4422,7 +4443,8 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
       if (!started || !owner || !episode || !requested || !checkedFile || !groupsAtPlay || owner.onDemand ||
           owner.fromQueue || owner.mix || live || privatePlayback || kids || !ownsProfile() || owner.meta !== nativeMeta ||
           !listing?.() || !checks() || identity() !== original || !desktop.torrentsAvailable()) return null;
-      return peerEpisodeSource(groupsAtPlay, stream, checkedFile.path, audio, episode, requested, action);
+      return peerEpisodeSource(groupsAtPlay, stream, checkedFile.path, audio, episode, requested, action,
+        allowDifferentAudio(), checkedFile.priorLanguage);
     };
     await playNative(file, title, {
       providerBound: !!owner?.onDemand,
@@ -4471,7 +4493,7 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
   const startSeconds = resumeAt === undefined ? fromHome?.position ?? selectedPosition ?? owner?.privatePlayback?.position ??
     useLinkOffer(episode?.id ?? state?.meta?.id) : undefined;
 
-  const anchor = sourceAnchor(groupsAtPlay ?? [], stream, audio, episode, meta?.name);
+  const anchor = sourceAnchor(groupsAtPlay ?? [], stream, audio, episode, meta?.name, !!episode && allowDifferentAudio());
   const member = (row = stream) => JSON.stringify([groupsAtPlay?.find(group => group.streams.includes(row))?.transportUrl,
     row.url, row.name, row.title, row.description, row.behaviorHints]);
   const hints = stream.behaviorHints;
@@ -4653,6 +4675,15 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
     }
   }
   const directRecovery = repairs.get(stream.url)?.repair;
+  // Only retain the permission granted by this listing for each specific
+  // member. A renewed URL inherits the permission of its own verified file.
+  const audioFallbacks = new Map<Stream, "last" | "eligible">();
+  if (minimum && episode && how === "binge" && allowDifferentAudio()) {
+    for (const row of byUrl.values()) {
+      const policy = minimum.member?.(row, episode)?.audio ?? (minimum.otherAudio?.(row, episode) ? "last" : undefined);
+      if (policy) audioFallbacks.set(row, policy);
+    }
+  }
   // A removed installation or a viewer round trip retires delayed caption choices.
   const subtitleChoiceCurrent = owner && meta && meta.id === owner.id && meta.type === owner.type && !kids &&
       !liveProgramme && (meta.type === "movie" || (meta.type === "series" && episode))
@@ -4718,13 +4749,14 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
     if (!frame) {
       if (explicit && episodeChain && minimum && episode && groupsAtPlay && episodeChecks?.valid() &&
           episodeChecks.title === meta?.name && member() === memberAtPlay && siblingRules === sourceRules(getSettings())) {
-        return episodeSource(groupsAtPlay, stream, audio, episode, requested, null, minimum, action, meta?.name, meta?.id);
+        return episodeSource(groupsAtPlay, stream, audio, episode, requested, null, minimum, action, meta?.name, meta?.id, allowDifferentAudio());
       }
       return action === "retry" ? null : watched;
     }
     if (!episodeChecks?.valid() || episodeChecks.title !== meta?.name || !episode || !groupsAtPlay ||
         member() !== memberAtPlay || !frame.current()) return null;
-    const source = episodeSource(groupsAtPlay, frame.row, audio, episode, requested, frame, watched ?? minimum, action, meta?.name, meta?.id);
+    const source = episodeSource(groupsAtPlay, frame.row, audio, episode, requested, frame, watched ?? minimum,
+      action, meta?.name, meta?.id, allowDifferentAudio());
     return source ?? (action === "retry" ? null : watched);
   };
   const nextSource = () => sourceForEpisode(target, "next");
@@ -4909,10 +4941,14 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
       automatic: () => automatic() && siblingsCurrent() && (resumeAt === undefined || episodeChain || !!watched || (!tvFocusOn() && !!sameListing())),
       requiredStart: startingResume?.position || resumeAt,
       reviewLower: resumeAt === undefined && anchor && checksCurrent && !tvFocusOn() ? reviewLower : undefined,
-      language: minimum?.member ? minimum.language : anchor?.language ?? (choice === "cold" ? minimum?.language : undefined),
+      language: minimum?.member || audioFallbacks.size ? minimum?.language : anchor?.language ?? (choice === "cold" ? minimum?.language : undefined),
       allowUnknownAudio: !!minimum?.member || !!episodeChecks,
+      audioFallback: audioFallbacks.size ? url => {
+        const row = repairs.get(url)?.selected ?? byUrl.get(url);
+        return row && allowDifferentAudio() ? audioFallbacks.get(row) : undefined;
+      } : undefined,
       episodeSiblings: episodeChain,
-      requireMainEnglish: choice === "cold" && !anchor,
+      requireMainEnglish: choice === "cold" && !anchor && !audioFallbacks.has(stream),
       audioChanged: () => { audioChanged = true; },
       measured: (width, height) => {
         if (current() && token === currentPlayToken()) {
@@ -4970,7 +5006,7 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
       const cold = () => claim?.valid() && claim.title === meta?.name && member() === memberAtPlay &&
         automatic() && sourceRules(getSettings()) === claim.rules
         ? coldSource(claim.groups, stream, audio, claim.episode, claim.target, watched, english?.current() ? english : undefined,
-          !getSettings().preferredAudioOnly && !sourcePreferences().hideUnknownAudio, claim.title) : null;
+          allowDifferentAudio(), claim.title) : null;
       void playEpisodeById(next, owner, token, ownsProfile, reason === "eof" ? nextSource : () => sourceForEpisode(target, "next", true),
         "next", reason === "eof" ? allowedAtEnd : exact, claim ? cold : undefined);
     } : undefined,

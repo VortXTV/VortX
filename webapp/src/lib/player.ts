@@ -186,6 +186,8 @@ export interface PlayOptions {
     minimumFloor: number | null;
     language?: string;
     allowUnknownAudio?: boolean;
+    /** Only on a verified episode member. "last" already declares a different main language. */
+    audioFallback?: (url: string) => "last" | "eligible" | undefined;
     /** The ordered direct links are admitted siblings for this exact episode and release. */
     episodeSiblings?: boolean;
     requireMainEnglish?: boolean;
@@ -316,6 +318,7 @@ let sessionIndex = 0;
 let episodeChain: {
   start?: number;
   proven?: { url: string; floor: number; height: number };
+  differentAudio?: string;
   slow?: string;
   returned: boolean;
   renewals: Map<string, FileRecovery>;
@@ -596,6 +599,7 @@ async function mountAndLoad(
   // Manual playback can save its position and look up a listing even on a
   // decoder that never exposes dimensions. Automatic media still needs proof.
   const credited = () => !refused && (playedHeight !== null || (start === undefined && !episodeChain && requiredHeight === null));
+  let acceptedAudio: string | undefined;
   const acceptPicture = (playing: boolean): boolean => {
     if (!guard) return true;
     if (refused || !positioned) return false;
@@ -611,19 +615,9 @@ async function mountAndLoad(
     // incomplete receipt or fail the quality check until the picture can be measured.
     if (playing && !measured && waitForPicture) return false;
     const checkAudio = !liveAudio || (playedHeight === null && (guard.requireMainEnglish || !audio.viewerChoice()));
-    if (playing && start !== undefined && playedHeight === null &&
-        (!measured || !guard.automatic() || !retryAllowed() ||
-          (checkAudio && guard.language && !matchesAudio(vid, guard.language, guard.allowUnknownAudio)))) {
+    if (playing && start !== undefined && playedHeight === null && (!measured || !guard.automatic() || !retryAllowed())) {
       refuseSwitch();
       return false;
-    }
-    if ((guard.language || guard.allowUnknownAudio) && playing && checkAudio && (!matchesAudio(vid, guard.language ?? "", guard.allowUnknownAudio) ||
-        (guard.requireMainEnglish && (vid.currentSrc !== new URL(url).href || !mainEnglishTrack(vid))))) {
-      if (requiredHeight !== null) {
-        refuseSwitch();
-        return false;
-      }
-      if (!liveAudio) guard.audioChanged();
     }
     // The same small crop must still be acceptable on a Retry or sibling hop.
     // A full-frame source or a lower width class gets no allowance.
@@ -634,6 +628,29 @@ async function mountAndLoad(
       (playedHeight === null && (!guard.automatic() || !retryAllowed())))) {
       refuseSwitch();
       return false;
+    }
+    if ((guard.language || guard.allowUnknownAudio) && playing && checkAudio) {
+      const matches = matchesAudio(vid, guard.language ?? "", guard.allowUnknownAudio);
+      const policy = episode && measured && requiredHeight !== null && guard.language && !guard.requireMainEnglish &&
+        guard.audioFallback?.(url);
+      const actual = policy ? episodeAudio(vid) : undefined;
+      // A correctly measured file with another main track can be used after
+      // trying the remaining preferred and unlabelled siblings. Keep at most
+      // one such file in case none of the others can open.
+      if (policy && actual && !matches && episodeChain &&
+          sessionFallbacks.slice(sessionIndex + 1).some(next => guard.audioFallback?.(next) !== "last")) {
+        episodeChain.differentAudio ??= url;
+        refuseSwitch();
+        return false;
+      }
+      if ((!matches && !actual) || (guard.requireMainEnglish && (vid.currentSrc !== new URL(url).href || !mainEnglishTrack(vid)))) {
+        if (requiredHeight !== null || start !== undefined) {
+          refuseSwitch();
+          return false;
+        }
+        if (!liveAudio) guard.audioChanged();
+      }
+      if (policy && (!matches || !actual || policy === "last")) acceptedAudio = actual;
     }
     if (playing && measured && (lines > (playedHeight ?? 0) || floor > playedFloor)) {
       guard.measured(vid.videoWidth, height);
@@ -1312,7 +1329,14 @@ async function mountAndLoad(
       if (proven && playlist) vid.addEventListener("emptied", () => { retired = true; }, { once: true });
       opts.onSourceOutcome?.(url, outcome, proven ? {
         ...(playlist && { hls: true as const, width: vid.videoWidth, height: vid.videoHeight }),
-        get language() { return current() ? episodeAudio(vid) ?? "" : ""; },
+        get language() {
+          if (!current()) return "";
+          const language = episodeAudio(vid) ?? "";
+          // A last-resort track is not a new series preference. A subsequent
+          // deliberate switch still supplies the language actually chosen.
+          const automatic = acceptedAudio !== undefined && (!acceptedAudio || !language || language === acceptedAudio);
+          return automatic && !audio.viewerChoice() ? guard?.language ?? language : language;
+        },
         current,
       } : null);
       if (outcome.kind === "played" && opts.continueSource && !channel && !opts.privatePlayback &&
@@ -2058,11 +2082,15 @@ function advanceSource(host: HTMLElement, reason: "decode" | "silent" | "manual"
         episodeChain.proven = { url, floor: playedFloor, height: playedHeight };
       }
       if (opening && reason === "stall" && settled?.loading) episodeChain.slow ??= url;
-      if (target < 0) target = sessionFallbacks.findIndex((candidate, index) => {
-        const row = facts.get(candidate);
-        return index > sessionIndex && !!row && !row.p2p && row.resolution === null;
-      });
-      const best = episodeChain.proven?.url ?? episodeChain.slow;
+      if (target < 0 || guard?.audioFallback?.(sessionFallbacks[target]) === "last") {
+        const unlabelled = sessionFallbacks.findIndex((candidate, index) => {
+          const row = facts.get(candidate);
+          return index > sessionIndex && !!row && !row.p2p && row.resolution === null &&
+            (target < 0 || guard?.audioFallback?.(candidate) !== "last");
+        });
+        if (unlabelled >= 0) target = unlabelled;
+      }
+      const best = episodeChain.proven?.url ?? episodeChain.differentAudio ?? episodeChain.slow;
       if (target < 0 && best && !episodeChain.returned && (best !== url || !!episodeChain.proven)) {
         episodeChain.returned = true;
         target = sessionFallbacks.push(best) - 1;
@@ -2704,9 +2732,8 @@ function primaryLanguage(tag: string): string {
  *  without a track API have only the installation's unambiguous audio tag. */
 function matchesAudio(video: HTMLVideoElement, expected: string, allowUnknown = false): boolean {
   if (allowUnknown) {
-    if (!expected) return true;
     const audio = episodeAudio(video);
-    return audio === "" || audio === expected;
+    return audio !== undefined && (!expected || audio === "" || audio === expected);
   }
   const tracks = (video as HTMLVideoElement & {
     audioTracks?: ArrayLike<{ enabled: boolean; language?: string }>;
@@ -2722,6 +2749,7 @@ function nativeAudio(video: HTMLVideoElement) {
   return (video as HTMLVideoElement & { audioTracks?: ArrayLike<NativeAudio> & EventTarget }).audioTracks;
 }
 
+const auxiliaryAudio = /commentary|audio[ ._-]*descriptions?|descriptive[ ._-]*audio|describes-video|descriptions|main-desc\b/i;
 // The enabled main track is a live language hint, not the identity of the file.
 // An ambiguous inventory cannot prove a different language. An explicitly
 // labelled extra is not the main rendition to select automatically.
@@ -2731,7 +2759,7 @@ function episodeAudio(video: HTMLVideoElement) {
   const track = rendition ? { kind: rendition.characteristics, language: rendition.lang, label: rendition.name }
     : enabled.length === 1 ? enabled[0] : undefined;
   if (!track) return "";
-  if (/commentary|audio description|describes-video|descriptions/i.test([track.kind, track.label].join(" "))) return;
+  if (auxiliaryAudio.test([track.kind, track.label].join(" "))) return;
   const tag = baseLanguage(subtitleLanguage(track.language ?? ""));
   const label = baseLanguage(subtitleLanguage("", track.label));
   if (!tag || /^(?:und|mul|mis|zxx|q[a-t][a-z])$/.test(tag)) return label;
@@ -2772,7 +2800,7 @@ function audioSelection(video: HTMLVideoElement, ownsPlay: () => boolean, requir
         }));
     return rows.map(row => ({
       ...row, key: JSON.stringify([subtitleLanguage(row.language), row.label, row.role, row.original]),
-      extra: /commentary|audio description|describes-video|descriptions/i.test(row.role + " " + row.label),
+      extra: auxiliaryAudio.test(row.role + " " + row.label),
     }));
   };
   type Row = ReturnType<typeof inventory>[number];
