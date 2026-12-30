@@ -527,7 +527,12 @@ extension EpisodeAudioSelectionTests {
                 "behaviorHints": ["filename": combined, "bingeGroup": "watched"]])
             check(picked(live(ranged, watching: previous)).isEmpty, "never open a range as a member \(range)")
         }
+        for suffix in ["/03", " / 03", "\\03", " - 11"] {
+            check(!DebridFile.packCovers("Example S01 E01-E10" + suffix, season: 1, episode: 2, displayOnly: true),
+                  "a pack with a third ordinal cannot be removed from the description")
+        }
         for heading in ["Example S01E02-03", "Example S01 E02 - 3", "Example S01E01-10 2160p S02",
+                        "Example S01 E01-E10/03", "Example S01 E01-E10 / 03", "Example S01 E01-E10 - 11",
                         "Example S01 E01-E10\n👤 120 💾 3 GB ⚙️ Tracker.S01E03",
                         "Example S01 E01-E10\nanother.mkv", "Example S01 E01-E10\nanother%2emkv",
                         "Example S01 E05-E10", "Example S01 E03-E01", "Example S02 E01-E10",

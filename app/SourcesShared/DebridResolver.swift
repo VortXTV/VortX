@@ -148,7 +148,7 @@ struct DebridFile: Sendable, Equatable {
         let rest = text.replacingCharacters(in: span, with: " ")
         return episodeExpression?.firstMatch(in: rest, range: NSRange(rest.startIndex..., in: rest)) == nil
             && rest.range(of: #"(?i)(?<![a-z0-9])(?:s(?:eason)?|e(?:p(?:isode)?)?)[ ._-]*[0-9]{1,4}(?![a-z0-9])"#, options: .regularExpression) == nil
-            && text[span.upperBound...].range(of: #"^[ \t]*[\p{Pd}+&][ \t]*[0-9]{1,4}(?![a-zA-Z0-9])"#, options: .regularExpression) == nil
+            && text[span.upperBound...].range(of: #"^[ \t]*[\p{Pd}+&/\\][ \t]*[0-9]{1,4}(?![a-zA-Z0-9])"#, options: .regularExpression) == nil
     }
 
     fileprivate static let episodeExpression = try? NSRegularExpression(
