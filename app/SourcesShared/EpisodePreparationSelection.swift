@@ -1740,7 +1740,7 @@ extension EpisodeSourceReceipt {
                                           currentService: currentService) else { return }
         directNext = DirectNext(seriesID: meta.libraryId, title: meta.name, season: season, episode: episode,
                                 current: current, excluded: exhausted.union([url]), audio: TrackLanguage(audio ?? "")?.base ?? "und",
-                                currentCachedService: currentService)
+                                watchedURL: url, currentCachedService: currentService)
     }
 
     /// A tap or remote selection identifies its own episode. It need not be
@@ -1762,7 +1762,7 @@ extension EpisodeSourceReceipt {
         else { return }
         directNext = DirectNext(seriesID: meta.libraryId, title: meta.name, season: target.season, episode: target.episode,
                                 current: current, excluded: exhausted.union([url]), audio: watched.observedAudio,
-                                currentCachedService: currentService, selectedByViewer: true)
+                                watchedURL: url, currentCachedService: currentService, selectedByViewer: true)
     }
 
     /// The proposed file is mounted before it earns the episode identity.
@@ -1770,35 +1770,39 @@ extension EpisodeSourceReceipt {
     /// never a rejected URL, candidate list or spent playback permission.
     struct ViewerRetry {
         fileprivate let owner: EpisodeSourceOwner
-        fileprivate let source: CoreStream
+        let source: CoreStream
+        let watchedURL: URL
         fileprivate let seriesID: String
         fileprivate let from: String
         fileprivate let target: String
         fileprivate let season: Int
         fileprivate let episode: Int
         fileprivate let installation: String
-        fileprivate let currentCachedService: DebridService?
+        let currentCachedService: DebridService?
     }
 
     func viewerRetry(from meta: PlaybackMeta?, choice: SeriesSourceSticky.Snapshot?) -> ViewerRetry? {
         guard let meta, let target = directNext, target.seriesID == meta.libraryId,
               let choice, choice.seriesKey == target.seriesID, let proof = owner.watchedRelease(choice, watching: target.current),
               proof.release == target.current.behaviorHints?.bingeGroup else { return nil }
-        return ViewerRetry(owner: owner, source: target.current, seriesID: meta.libraryId, from: meta.videoId, target: videoID,
+        guard let watchedURL = target.watchedURL ?? target.current.playableURL,
+              target.excluded.contains(watchedURL) else { return nil }
+        return ViewerRetry(owner: owner, source: target.current, watchedURL: watchedURL,
+                           seriesID: meta.libraryId, from: meta.videoId, target: videoID,
                            season: target.season, episode: target.episode, installation: proof.installation,
                            currentCachedService: target.currentCachedService)
     }
 
     func restartSelection(_ retry: ViewerRetry, from meta: PlaybackMeta?,
                           rows: [AppleManualEpisodeNavigationCandidate], choice: SeriesSourceSticky.Snapshot?,
-                          exhausted: Set<URL>, releaseDate: Date? = nil, currentURL: URL? = nil,
+                          exhausted: Set<URL>, releaseDate: Date? = nil,
                           verifiedCurrentHash: String? = nil, currentService: DebridService? = nil) -> Bool {
         guard directNext == nil, retry.owner.isCurrent, retry.target == videoID, let meta, retry.from == meta.videoId,
               retry.seriesID == meta.libraryId, let choice, choice.installation == retry.installation,
               retry.currentCachedService == currentService,
               let target = rows.first(where: { $0.id == videoID }),
               target.season == retry.season, target.episode == retry.episode else { return false }
-        expectSelectedEpisode(from: meta, rows: rows, current: retry.source, url: currentURL ?? retry.source.playableURL,
+        expectSelectedEpisode(from: meta, rows: rows, current: retry.source, url: retry.watchedURL,
                               exhausted: exhausted, choice: choice, releaseDate: releaseDate,
                               verifiedCurrentHash: verifiedCurrentHash, currentService: currentService)
         return directNext != nil
@@ -1998,7 +2002,8 @@ extension EpisodeSourceReceipt {
         let next = DirectNext(seriesID: target.seriesID, title: target.title, season: target.season,
                               episode: target.episode, current: target.current, excluded: target.excluded,
                               audio: target.audio, rejected: target.rejected + [DirectNext.refusal(of: row)],
-                              currentCachedService: target.currentCachedService, selectedByViewer: target.selectedByViewer)
+                              watchedURL: target.watchedURL, currentCachedService: target.currentCachedService,
+                              selectedByViewer: target.selectedByViewer)
         let retry = AudioRetry()
         retry.pending = (videoID, owner, choice, next)
         directNext = nil

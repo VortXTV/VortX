@@ -1225,9 +1225,10 @@ extension EpisodeAudioSelectionTests {
                     let restarted = EpisodeSourceReceipt(videoID: after.videoId, owner: owner)
                     check(!restarted.restartSelection(retry, from: before, rows: nav, choice: held, exhausted: []) &&
                           !restarted.restartSelection(retry, from: before, rows: nav, choice: held, exhausted: [],
-                            currentURL: playing, verifiedCurrentHash: secondHash, currentService: .torBox) &&
+                            verifiedCurrentHash: secondHash, currentService: .torBox) &&
                           restarted.restartSelection(retry, from: before, rows: nav, choice: held, exhausted: [],
-                            currentURL: playing, verifiedCurrentHash: firstHash, currentService: .torBox) &&
+                            verifiedCurrentHash: firstHash, currentService: .torBox) &&
+                          restarted.directNext?.watchedURL == playing && restarted.directNext?.watchedURL != address &&
                           restarted.directNext?.currentCachedService == .torBox &&
                           restarted.directNext?.peerCachedHashes.isEmpty == true && restarted.directNext?.issuedFreshResolution == nil,
                           "retry must re-confirm the outgoing reference and discard the incoming cache grant")

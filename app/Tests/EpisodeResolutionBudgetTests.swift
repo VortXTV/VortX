@@ -179,7 +179,10 @@ import Foundation
         let selector = try! String(contentsOfFile: "app/SourcesShared/EpisodePreparationSelection.swift", encoding: .utf8)
         for surface in [ios, tv] {
             precondition(surface.contains("let verifiedCurrentHash = EpisodeCacheWitness.hash(for: currentStream, url: curURL,")
-                && surface.components(separatedBy: "verifiedCurrentHash: verifiedCurrentHash, currentService: currentCachedService)").count == 4
+                && surface.components(separatedBy: "verifiedCurrentHash: verifiedCurrentHash, currentService: currentCachedService)").count == 3
+                && surface.contains("EpisodeCacheWitness.watchedHash(for: episodeViewerRetry.source, service: service,")
+                && surface.contains("verifiedCurrentHash: watchedHash, currentService: service)")
+                && selector.contains("current: retry.source, url: retry.watchedURL,")
                 && surface.contains("verifiedCachedService: "),
                 "manual selection, automatic Next and explicit retry must recheck the outgoing and incoming cache service")
             precondition(surface.contains(".expectSelectedEpisode(from:") && surface.contains(".admitsMemberForPlayback(")

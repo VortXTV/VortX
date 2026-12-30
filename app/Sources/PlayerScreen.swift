@@ -12910,10 +12910,13 @@ struct PlayerScreen: View {
             let retry = previous.audioRetry(after: currentStream, url: pendingAdvance?.url, choice: choice)
             ownsRelease = sourceReceipt.resumeDirectNext(retry, choice: choice)
         } else if let episodeViewerRetry, origin == .retry || (origin == .languageRecovery && !autoAdvance) {
+            let service = episodeViewerRetry.currentCachedService
+            let watchedHash = EpisodeCacheWitness.watchedHash(for: episodeViewerRetry.source, service: service,
+                                                            providers: sourceCache?.providerSnapshot)
             ownsRelease = sourceReceipt.restartSelection(episodeViewerRetry, from: curMeta,
                 rows: episodeSnapshot.navigation, choice: choice, exhausted: exhaustedURLs,
-                releaseDate: automaticReleaseDate(videoId), currentURL: curURL,
-                verifiedCurrentHash: verifiedCurrentHash, currentService: currentCachedService)
+                releaseDate: automaticReleaseDate(videoId),
+                verifiedCurrentHash: watchedHash, currentService: service)
         } else {
             ownsRelease = ownsWatchedRelease
         }

@@ -166,6 +166,9 @@ struct EpisodeSourceProvider: Equatable, Sendable {
         var issuedFreshResolution: CoreStream?
         var issuedResolutionURL: URL?
         var issuedInstallation: String?
+        // The player can mount the incoming file before the identity commits.
+        // Retain the verified outgoing reference only for this transition.
+        var watchedURL: URL?
         var currentCachedService: DebridService?
         // A known hit vetoes raw fallback. Only a verified live reference can authorize it.
         var peerCachedHashes: Set<String> = []

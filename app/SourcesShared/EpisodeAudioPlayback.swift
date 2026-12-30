@@ -12,6 +12,16 @@ import Foundation
         return evidence.hash
     }
 
+    // A transition keeps the identity of the resolved episode that was watched.
+    // Recheck its service against the current account, never the failed replacement.
+    static func watchedHash(for row: CoreStream, service: DebridService?,
+                            providers: DebridProviderSnapshot?) -> String? {
+        guard let service, let evidence = providers?.evidence(for: row),
+              evidence.service == service, evidence.owner.displayCurrent?() == true,
+              evidence.admits(row, revision: DebridKeys.shared.revision) else { return nil }
+        return evidence.hash
+    }
+
     static func eligibleHashes(in providers: DebridProviderSnapshot?, service: DebridService?) -> Set<String> {
         guard let providers else { return [] }
         guard let service else { return providers.hashes }

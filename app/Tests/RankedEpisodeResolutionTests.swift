@@ -159,6 +159,12 @@ struct DebridPlaybackRef: Sendable {
             EpisodeCacheWitness.hash(for: upgrade.stream, url: upgrade.url, ref: ref, providers: account)
         }
         precondition(backend.submissions == beforeCreates && proved(heldRef) == "owned")
+        func watchedHash(_ service: DebridService?, account: DebridProviderSnapshot = providers) -> String? {
+            EpisodeCacheWitness.watchedHash(for: upgrade.stream, service: service, providers: account)
+        }
+        precondition(watchedHash(heldRef.service) == "owned" && watchedHash(nil) == nil &&
+                     watchedHash(heldRef.service, account: .init(hashes: ["owned"], tags: ["owned": "torBox"],
+                                                               revision: 7, owner: .init(generation: 2))) == nil)
         precondition(EpisodeCacheWitness.hash(for: nil, url: upgrade.url, ref: heldRef, providers: providers) == nil
                      && EpisodeCacheWitness.hash(for: upgrade.stream, url: nil, ref: heldRef, providers: providers) == nil,
                      "the outgoing file and its actual playback address are required")
@@ -177,7 +183,7 @@ struct DebridPlaybackRef: Sendable {
         precondition(proved(heldRef, account: .init(hashes: ["owned"], tags: ["owned": "torBox"], revision: 7,
                                                    owner: .init(generation: 2))) == nil, "owner changed")
         DebridKeys.shared.revision = 8
-        precondition(proved(heldRef) == nil && EpisodeCacheWitness.eligibleHashes(in: providers, service: .torBox).isEmpty,
+        precondition(proved(heldRef) == nil && watchedHash(heldRef.service) == nil && EpisodeCacheWitness.eligibleHashes(in: providers, service: .torBox).isEmpty,
                      "provider revision changed")
         DebridKeys.shared.revision = 7
         let afterMiss = await iOSResolveRankedEpisodeCandidate([attributed, peer, good], episode: episode,

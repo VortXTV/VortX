@@ -604,13 +604,15 @@ import Foundation
         _ = recover(interrupted)
         if let retryOrigin = interrupted.viewerRetry(from: origin, choice: choice) {
             let restart = EpisodeSourceReceipt(videoID: video.id, owner: owner)
-            check(restart.restartSelection(retryOrigin, from: origin, rows: navigation, choice: japanese, exhausted: []),
+            check(retryOrigin.watchedURL == current.playableURL && retryOrigin.watchedURL != candidate.playableURL &&
+                  restart.restartSelection(retryOrigin, from: origin, rows: navigation, choice: japanese, exhausted: []),
                   "the changed audio choice uses the originally watched file")
             check(restart.directNext?.audio == "ja" && restart.directNext?.current == current &&
                   restart.directNext?.ranked.isEmpty == true && restart.directNext?.issuedFreshResolution == nil,
                   "an explicit restart carries neither the rejected fallback nor a stale permission")
             let same = EpisodeSourceReceipt(videoID: video.id, owner: owner)
-            check(same.restartSelection(retryOrigin, from: origin, rows: navigation, choice: choice, exhausted: []),
+            check(same.restartSelection(retryOrigin, from: origin, rows: navigation, choice: choice, exhausted: []) &&
+                  same.directNext?.watchedURL == current.playableURL && !same.directNext!.excluded.contains(second.playableURL!),
                   "Retry revalidates the same release even if another release failed to open")
             let bad = EpisodeSourceReceipt(videoID: video.id, owner: owner)
             let renumbered = [navigation[0], .init(id: "next", season: 1, episode: 4)]

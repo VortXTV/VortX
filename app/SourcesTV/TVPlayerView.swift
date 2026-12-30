@@ -16072,10 +16072,13 @@ struct TVPlayerView: View {
             let retry = previous.audioRetry(after: currentStream, url: pendingAdvance?.url, choice: choice)
             ownsRelease = handoff.resumeDirectNext(retry, choice: choice)
         } else if let episodeViewerRetry, origin == .retry || (origin == .languageRecovery && !retryingAudio) {
+            let service = episodeViewerRetry.currentCachedService
+            let watchedHash = EpisodeCacheWitness.watchedHash(for: episodeViewerRetry.source, service: service,
+                                                            providers: debridProviders)
             ownsRelease = handoff.restartSelection(episodeViewerRetry, from: curMeta,
                 rows: episodeSnapshot.navigation, choice: choice, exhausted: exhaustedURLs,
-                releaseDate: automaticReleaseDate(v.id), currentURL: curURL,
-                verifiedCurrentHash: verifiedCurrentHash, currentService: currentCachedService)
+                releaseDate: automaticReleaseDate(v.id),
+                verifiedCurrentHash: watchedHash, currentService: service)
         } else {
             ownsRelease = ownsWatchedRelease
         }
