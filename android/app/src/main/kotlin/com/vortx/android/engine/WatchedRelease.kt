@@ -451,6 +451,8 @@ internal class WatchedRelease private constructor(
         plan: EpisodeAdvance? = null, deliberate: Boolean = false, failed: (StreamSource) -> Boolean,
     ): List<StreamGroup> {
         val stable = verifiedEpisodeGroup
+        val wrapped = !source.isTorrent && source.wrappedPerFile()
+        if (wrapped && (!stableDirectGroup || open == null)) return emptyList()
         val origin = if (picked == null) detail.automaticEpisode(target) else mountedEpisode(detail)
         if (origin == null) return emptyList()
         if (stablePeerGroup) {
@@ -525,6 +527,7 @@ internal class WatchedRelease private constructor(
             val languageChange = changedFile && languageFamily != null &&
                 (row.bingeGroup == languageFamily || row.bingeGroup?.startsWith("$languageFamily|") == true)
             if (row.addon != source.addon || row.nativePlaybackToken.isNullOrBlank() || !stable && row.stableGroup() ||
+                !torrent && row.wrappedPerFile() && (!wrapped || !changedFile) ||
                 changedFile && !languageChange && (family == null || row.fileFamily() != family ||
                     row.bingeGroup.equals(source.bingeGroup, ignoreCase = true))) return@filter false
             val voice = row.episodeAudio(stable, wantedAudio, next.title, mayUseOtherMain) ?: return@filter false
@@ -554,6 +557,7 @@ internal class WatchedRelease private constructor(
             val file = StreamRanking.mediaFileTags(member).retaining(StreamRanking.episodeFile(row))
             val link = if (torrent) null else row.url?.toHttpUrlOrNull() ?: return@filter false
             val named = seriesPrefix(member)?.sameSeries(series) == true && episodeFileClaim(member, expected) == true
+            if (wrapped && (!named || file.height != edition.height)) return@filter false
             if (voice != wantedAudio) {
                 if (!named) return@filter false
                 otherAudio.add(row)
@@ -860,11 +864,15 @@ internal class WatchedRelease private constructor(
     // member, and extra display lines still veto a conflicting episode or edition.
     private fun displayClaimsAgree(description: String, filename: String?, expected: DebridResolver.Episode): Boolean {
         val lines = description.lines().map { it.displayLabel() }
-        // A heading ending in "/03" is a path, not a pack summary. The basename
-        // parser cannot validate that ordinal against a separate filename.
+        // A basename check can miss a contradictory heading or the separate
+        // ordinal in "S01E02 / 03". A path cannot serve as a pack heading.
         if (lines.any { line ->
                 val folder = line.substringBefore('/').substringBefore('\\')
-                folder != line && packTitle.containsMatchIn(folder)
+                if (folder == line) return@any false
+                if (packTitle.containsMatchIn(folder)) return@any true
+                if (!episodeMarker.containsMatchIn(folder)) return@any false
+                val ordinal = pathOrdinal.find(line.drop(folder.length))?.groupValues?.get(1)?.toInt()
+                episodeFileClaim(folder, expected) == false || ordinal != null && ordinal != expected.episode
             }) return false
         val labels = lines.filter { !StreamRanking.isEpisodeTrackLine(it) && episodeFileClaim(it, expected) != null }
         if (labels.none { episodeFileClaim(it, expected) == false }) return true
@@ -1119,6 +1127,7 @@ internal class WatchedRelease private constructor(
                 row.isTorrent && row.url == null && row.indexedEpisode(reportedLanguage(row) ?: "en", caption))
 
         private fun StreamSource.stableGroup() = !perFile.matches(bingeGroup.orEmpty())
+        private fun StreamSource.wrappedPerFile() = !stableGroup() && !addon.substringBefore('.').equals("torrentio", true)
         private fun StreamSource.fixedGroup() = !fileGroup.matches(bingeGroup.orEmpty()) &&
             !torrentHash.matches(bingeGroup.orEmpty())
 
@@ -1210,8 +1219,14 @@ internal class WatchedRelease private constructor(
                 liveEvidence || url == null || !url.startsWith("https://") &&
                     !(stableGroup() && url.toHttpUrlOrNull()?.homeAddress() == true) || !SourceWarmer.canStageLocally(this) ||
                 advertisesPeers() || !StreamRanking.isCachedSource(this)) return false
-            return if (stableGroup()) plainHeaders() && provesEdition(wanted, caption)
-                else addon.substringBefore('.').equals("torrentio", true)
+            if (stableGroup()) return plainHeaders() && provesEdition(wanted, caption)
+            if (!wrappedPerFile()) return true
+            // An aggregator can preserve the provider's per-file group. Bind its
+            // named release to the exact HTTPS delivery, without carrying headers.
+            val link = url.toHttpUrlOrNull() ?: return false
+            return !isTorrent && link.ordinaryDelivery() && link.port == 443 && filename != null &&
+                link.pathSegments.lastOrNull() == filename && filename == member() && fileFamily() != null &&
+                sharedPackMember(wanted, caption)
         }
 
         // A two-letter directory (e.g. /fr/ or /id/) is not a voice selection. Keep
@@ -1419,6 +1434,7 @@ internal class WatchedRelease private constructor(
             return linked ?: url?.toHttpUrlOrNull()?.pathSegments?.lastOrNull()?.takeIf { opaqueMember(it) }
         }
 
+        private val pathOrdinal = Regex("""^[/\\]\s*([0-9]{1,4})\s*(?:$|[/\\])""")
         // A bare end ordinal must touch the dash (E01-10). A separate "- 3" is ambiguous.
         private val packTitle = Regex(
             """(?i)^([^/%\\]*?)(?<![a-z0-9])s([0-9]{1,4})[ ._-]*ep?[ ._-]*([0-9]{1,4})""" +
@@ -1443,6 +1459,8 @@ internal class WatchedRelease private constructor(
             if (height <= 0 || source.sourceInstallation == null || source.nativePlaybackToken.isNullOrBlank() ||
                 source.bingeGroup.isNullOrBlank() || playable.isLive || playable.isTrailer || !playable.providerIsCurrent()) return null
             if (source.clientHeaders() && source.requestHeaders != playable.headers) return null
+            if (!source.isTorrent && source.wrappedPerFile() &&
+                (playable.headers.isNotEmpty() || playable.transportUrl != null)) return null
             val target = playable.watchPartyVideoId?.takeIf(String::isNotBlank) ?: return null
             // A fully named episode can witness the release even when its group ends in a file hash.
             val continued = playable.inheritedAudioIntent?.mayUseOtherMain == true
