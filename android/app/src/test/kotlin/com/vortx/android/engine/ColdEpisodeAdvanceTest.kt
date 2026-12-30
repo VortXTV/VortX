@@ -2646,6 +2646,37 @@ class ColdEpisodeAdvanceTest {
         assertTrue(missed.toString(), missed.isEmpty())
     }
 
+    @Test fun aForeignLanguageTokenInTheMemberCannotEvadeMyAudio() {
+        val problems = mutableSetOf<String>()
+        val from = direct(1)
+        val proof = requireNotNull(WatchedRelease.capture(from, video.copy(url = from.url!!), 2160, "en", 2L))
+        val intent = PlaybackAudioIntent("en", PlaybackAudioIntent.Role.MAIN, requireDecodedMain = true, allowOtherMain = true)
+        val live = EpisodePlaybackAccess(mainAudio = intent)
+        val only = prefs.copy(preferredAudioOnly = true, audioLanguages = listOf("en"))
+        val blank = direct(2).copy(id = "blank", nativePlaybackToken = "blank")
+        for (word in listOf("Hungarian", "Ukrainian", "Danish", "Greek", "Romanian", "Thai", "Tamil", "CZ")) {
+            for (pick in listOf(null, ManualEpisodeTarget(next) { true })) {
+                fun choose(reading: SourcePrefsSnapshot, vararg rows: StreamSource): List<StreamSource> {
+                    val raw = listOf(group(*rows))
+                    return proof.freshEpisode(raw, StreamRanking.applyUserFilters(raw, reading), detail, next,
+                        reading, false, releases, pick, live) { false }.flatMap { it.streams }
+                }
+                for (front in listOf(false, true)) {
+                    fun member(tag: String) = direct(2, if (front) "$tag.2160p.WEB-DL" else "2160p.WEB-DL.$tag")
+                    val other = member(word)
+                    if (choose(only, other).isNotEmpty()) problems += "filter $word $front"
+                    if (proof.permitsRetryAudio(other, next.title, only, intent)) problems += "retry $word $front"
+                    if (choose(prefs, other, blank) != listOf(blank, other)) problems += "rank $word $front"
+                    val captions = member("$word.Subtitles")
+                    if (choose(only, captions) != listOf(captions)) problems += "caption $word $front"
+                }
+                val declared = direct(2, "2160p.WEB-DL.Audio.$word.Subtitles")
+                if (choose(only, declared).isNotEmpty()) problems += "audio $word"
+            }
+        }
+        assertTrue(problems.toString(), problems.isEmpty())
+    }
+
     @Test fun aKnownDifferentLanguageComesAfterAllViableCopiesOnlyAtActualHandoff() {
         val missed = mutableSetOf<String>()
         val main = PlaybackAudioIntent("en", PlaybackAudioIntent.Role.MAIN)

@@ -1241,7 +1241,8 @@ internal class WatchedRelease private constructor(
         // An episode title, subtitle note or mixed list never establishes one.
         private fun StreamSource.memberLanguage(): String? {
             val name = member() ?: return null
-            val tail = name.drop((episodeMarker.find(name) ?: return null).range.last + 1)
+            if (!episodeMarker.containsMatchIn(name)) return null
+            val tail = name.fileAudioTags(null)
             val technical = tail.substring(releaseStart.find(tail)?.range?.first ?: return null)
             if (mixedAudio.containsMatchIn(technical)) return null
             return labels.findAll(StreamRanking.dialogueTags(technical))
@@ -1518,9 +1519,11 @@ internal class WatchedRelease private constructor(
         private val spokenLabel = Regex("""(?i)(?:audio[ ._:=-]+)?([a-z]{2,24})[ ._-]+(?:only|audio|dub(?:bed)?)""")
         private fun String.spokenLabelLanguage() = spokenLabel.matchEntire(trim())?.groupValues?.get(1)?.let(::tagLanguage)
 
-        // The country-domain suffix in a bracketed release site is not a Tongan track.
-        private val siteCountry = Regex("""(?i)(\[[a-z][a-z0-9-]{1,47})\.to(?=]\.(?:mkv|mp4)$)""")
-        private val frenchDub = Regex("""(?i)(?<![a-z0-9])vff(?![a-z0-9])""")
+        // A country-domain suffix in a bracketed site name describes the site.
+        private val siteCountry = Regex("""(?i)(\[[a-z][a-z0-9-]{1,47})\.(?:to|cz)(?=]\.(?:mkv|mp4)$)""")
+        private val voiceAlias = Regex("""(?i)(?<![a-z0-9])(?:vff|cz)(?![a-z0-9])""")
+        private val captionName = Regex("""(?i)(?<![a-z0-9])([a-z]{2,24})[ ._-]+(?:subbed|subtitles?|commentary)(?![a-z0-9])""")
+        private val explicitVoice = Regex("""(?i)(?<![a-z0-9])audio[ .:_=-]+$""")
         private val audioHeading = Regex("""(?i)((?:\[(?:$SERVICES)\+]\s+)?(?:[0-9]{3,4}p|4k|uhd))\s+(\p{L}{2,24})""")
 
         // Translate single-file audio markers only in the technical part of a numbered member.
@@ -1529,9 +1532,16 @@ internal class WatchedRelease private constructor(
             val suffixTags = episodeTags(caption)
             if (suffixTags == this) return suffixTags
             val tags = if ('[' in suffixTags) siteCountry.replace(suffixTags, "$1") else suffixTags
-            if (!tags.contains("vff", true) && !flags.containsMatchIn(tags)) return tags
-            val start = releaseStart.find(tags)?.range?.first ?: return tags
-            val suffix = frenchDub.replace(tags.substring(start), "French")
+            if (!voiceAlias.containsMatchIn(tags) && !captionName.containsMatchIn(tags) && !flags.containsMatchIn(tags))
+                return tags
+            val technical = releaseStart.find(tags)?.range?.first ?: return tags
+            val leading = tags.take(technical).trim(' ', '.', '-', '_')
+            val start = if (voiceAlias.matches(leading) || captionName.matches(leading)) 0 else technical
+            val named = voiceAlias.replace(tags.substring(start)) { if (it.value.equals("cz", true)) "Czech" else "French" }
+            val suffix = captionName.replace(named) {
+                if (it.groupValues[1].lowercase() in languageNames &&
+                    !explicitVoice.containsMatchIn(named.take(it.range.first))) " " else it.value
+            }
             val flag = flags.findAll(suffix).singleOrNull()
             val code = flag?.let { flagLanguages[it.value] }
             return tags.take(start) + if (flag == null || code == null) suffix else
