@@ -204,9 +204,11 @@ function statedSize(text: string, mode: "preferGB" | "onlyGB" | "first" = "prefe
     const before = measures.slice(Math.max(0, match.index - 24), match.index);
     if (/(?<![a-z0-9])\d+\p{Zs}+$/u.test(before) &&
       !/(?<!\d)(?:2160|1440|1080|720|576|540|480)\p{Zs}+$/u.test(before)) continue;
-    const gb = Number(match[1].replace(/\p{Zs}/gu, "")) / (isMB ? 1024 : 1);
+    const amount = Number(match[1].replace(/\p{Zs}/gu, ""));
+    const gb = amount / (isMB ? 1024 : 1);
     if (!(gb > 0 && gb <= SIZE_SORT_CEILING_GB)) continue;
-    const size = { gb, label: match[0].toUpperCase().replace("IB", "B") };
+    const base = match[0].endsWith("ib") ? 1024 : 1000;
+    const size = { gb, bytes: Math.round(amount * base ** (isMB ? 2 : 3)), label: match[0].toUpperCase().replace("IB", "B") };
     if (!isMB || mode === "first") return size;
     mb ??= size;
   }
@@ -444,7 +446,7 @@ export function isMobileFriendly(s: Stream): boolean {
  *  remux that plays silently or as a black frame while a fully-playable web source exists. SOFT: falls back
  *  to the whole pool when none are web-ready. Applies on DESKTOP as well as mobile (both lack the AC3/DTS
  *  decoders and the Matroska demuxer), superseding the old mobile-only pool for the auto-pick. */
-function webReadyPool(pool: Stream[]): Stream[] {
+export function webReadyPool(pool: Stream[]): Stream[] {
   if (typeof navigator === "undefined") return pool; // non-browser context (tests): keep the raw pool
   const ready = pool.filter(isWebReady);
   return ready.length ? ready : pool;
@@ -897,6 +899,13 @@ const SIZE_SORT_CEILING_GB = 10_000;
  *  number no file could be is read as unknown too, so junk never jumps to the top. */
 export function sizeForSort(s: Stream): number {
   return statedSize(measurementText(s))?.gb ?? 0;
+}
+
+/** Byte hints and human-readable labels must be compared in the same unit across episode mirrors. */
+export function episodeSizeBytes(s: Stream): number {
+  const bytes = s.behaviorHints?.videoSize;
+  return bytes && Number.isSafeInteger(bytes) && bytes > 0 && bytes <= SIZE_SORT_CEILING_GB * 1024 ** 3 ?
+    bytes : statedSize(measurementText(s))?.bytes ?? 0;
 }
 
 /** The seeder count a Seeders sort orders by: the count the row shows, else -1 so an unknown count sorts last. */
