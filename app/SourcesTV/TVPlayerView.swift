@@ -16088,7 +16088,8 @@ struct TVPlayerView: View {
            PreparedEpisodeAttemptPolicy.preparedValueIsFresh(preparedAt: pre.preparedAt, now: Date()),
            pre.generation == preloadGeneration, preloadedSourceOwner?.isCurrent == true,
            nextVideo.canUseSource(.init(episode: v.id, generation: preloadGeneration, source: pre.url)),
-           preloadedSourceOwner?.watchedRelease(choice)?.admitsPrepared(pre.stream, url: pre.url, base: pre.addonBase) == true,
+           preloadedSourceOwner?.watchedRelease(choice)?.admitsRetainedMember(pre.stream, url: pre.url,
+               base: pre.addonBase, watching: currentStream, season: pre.season, episode: pre.episode, title: m.name) == true,
            !pre.isRawTorrent || (choice?.keepsInstantSource != true && pre.torrentWarmed
                 && preloadTorrentLease?.target == NextEpisodePreloadPolicy.Target(episodeID: v.id, generation: pre.generation)
                 && preloadTorrentLease?.canStartRangeWarmup == true) {
@@ -16203,7 +16204,9 @@ struct TVPlayerView: View {
                     return
                 }
                 guard sourceOwner.isCurrent, preloadedSourceOwner?.isCurrent == true,
-                      sourceOwner.watchedRelease(choice)?.admitsPrepared(pre.stream, url: pre.url, base: pre.addonBase) == true else {
+                      handoff.admitsMemberForPlayback(pre.stream, url: pre.url, base: pre.addonBase,
+                                                       meta: newMeta, choice: choice, resolved: pre.debridRef != nil,
+                                                       prepared: true) else {
                     discardPreparedEpisode(pre, reason: "prepared source owner retired")
                     return
                 }
@@ -16490,16 +16493,12 @@ struct TVPlayerView: View {
                         await account.resumeOffset(for: newMeta)
                     }) else { return }
                     guard admitted(), resolutionBudget.canAdmit(at: ProcessInfo.processInfo.systemUptime) else { return }
-                    if handoff.directNext?.ranked.isEmpty == false {
-                        guard selected.ref == nil, handoff.admitsDirectNext(s, url: u, base: engineAddonBase(for: s, groups: groups),
-                                                                          meta: newMeta, choice: choice) else { break resolution }
-                    }
+                    guard handoff.admitsMemberForPlayback(s, url: u, base: engineAddonBase(for: s, groups: groups),
+                                                           meta: newMeta, choice: choice, resolved: selected.ref != nil,
+                                                           prepared: false) else { break resolution }
                     DiagnosticsLog.log("binge", "auto-next selected desiredAudio=\(choice?.audioLanguage ?? "unknown") wantedAddon=\(VXProbeRedaction.identityToken(choice?.addon ?? "")) wantedRelease=\(VXProbeRedaction.identityToken(choice?.bingeGroup ?? "")) gotRelease=\(VXProbeRedaction.identityToken(s.behaviorHints?.bingeGroup ?? ""))")
                     pendingAdvance?.url = u
                     pendingAdvance?.debridRef = selected.ref
-                    guard selected.ref != nil || WatchedRelease.admitsDirectURL(u)
-                        || handoff.admitsFreshResolution(s, url: u, base: engineAddonBase(for: s, groups: groups),
-                                                        meta: newMeta, choice: choice) else { break resolution }
                     let nextHint = StreamRanking.signature(s)
                     let nextHeaders = selected.ref == nil ? s.requestHeaders : nil
                     let nextIsTorrent = selected.ref == nil && s.isTorrent
@@ -16952,7 +16951,8 @@ struct TVPlayerView: View {
             let completion = preloadPolicy.complete(
                 attempt,
                 success: selected.map {
-                    sourceOwner.watchedRelease(choice)?.admitsPrepared($0.stream, url: $0.url, base: $0.addonBase) == true
+                    sourceOwner.watchedRelease(choice)?.admitsRetainedMember($0.stream, url: $0.url, base: $0.addonBase,
+                        watching: currentStream, season: nextSeason, episode: next.episode, title: currentMeta?.name) == true
                 } ?? false,
                 now: ProcessInfo.processInfo.systemUptime
             )
@@ -17589,7 +17589,8 @@ struct TVPlayerView: View {
                   WatchedRelease.isSuccessor(key.episode, after: meta.videoId,
                                              route: automaticEpisodeRoute,
                                              releaseDate: automaticReleaseDate(key.episode)),
-                  owner.watchedRelease(choice)?.admitsPrepared(held.stream, url: key.source, base: held.addonBase) == true,
+                  owner.watchedRelease(choice)?.admitsRetainedMember(held.stream, url: key.source, base: held.addonBase,
+                      watching: currentStream, season: season, episode: episode, title: meta.name) == true,
                   !PlaybackTitleQueue.shared.ownsActive(playbackQueueToken, meta: meta),
                   !BingePrefetchArmGate.stillWatchingDue(promptEnabled: stillWatchingPromptEnabled,
                       consecutiveAutoAdvances: consecutiveAutoAdvances, after: stillWatchingAfterEpisodes)

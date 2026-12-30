@@ -176,10 +176,12 @@ import Foundation
                      && tvAdvance.components(separatedBy: "suspendNextEpisodePreparationForAdmission(")
                          .first!.contains("pending resolution retained"),
                      "Apple TV holds the pending identity before scheduling resolution")
+        let selector = try! String(contentsOfFile: "app/SourcesShared/EpisodePreparationSelection.swift", encoding: .utf8)
         for surface in [ios, tv] {
-            precondition(surface.contains(".expectSelectedEpisode(from:") && surface.contains(".admitsFreshResolution("),
+            precondition(surface.contains(".expectSelectedEpisode(from:") && surface.contains(".admitsMemberForPlayback(")
+                         && selector.contains("return !prepared && admitsFreshResolution("),
                          "the episode browser can open an exact one-use link without broadening automatic Next")
-            precondition(surface.contains(".expectDirectNext(from:") && surface.contains(".admitsDirectNext(")
+            precondition(surface.contains(".expectDirectNext(from:") && selector.contains("!prepared && !resolved && admitsDirectNext(")
                          && surface.contains("audio: selected?.lang ?? observedAudioLanguage")
                          && surface.contains("exhausted: exhaustedURLs"),
                          "both cold players bind the recovery to watched tracks, blocked media and issue-time admission")

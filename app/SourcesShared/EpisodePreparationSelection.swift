@@ -1154,6 +1154,19 @@ extension EpisodeSourceReceipt.DirectNext {
     }
 }
 
+extension WatchedRelease {
+    // Only persistent direct media may survive from preparation to playback.
+    // A short-lived provider action must come from this advance's own reply.
+    func admitsRetainedMember(_ row: CoreStream, url: URL, base: String?, watching current: CoreStream?,
+                              season: Int?, episode: Int?, title: String?) -> Bool {
+        guard !admitsFreshMember(row, url: url, base: base, watching: current, season: season,
+                                 episode: episode, title: title) else { return false }
+        return admitsPrepared(row, url: url, base: base)
+            || admitsWatchedMember(row, url: url, base: base, watching: current,
+                                   season: season, episode: episode, title: title)
+    }
+}
+
 extension EpisodeSourceReceipt {
     /// Called only inside the player's admitted automatic branch. An intentional
     /// skip, a stale catalogue coordinate or a different transport is not this case.
@@ -1248,8 +1261,25 @@ extension EpisodeSourceReceipt {
         return (groups, candidates)
     }
 
-    /// A second admission at issue time must match the row from this exact cold
-    /// result. Prepared playback continues to require the original release proof.
+    // Shared last check immediately before handing a chosen row to either
+    // player. A file extension alone cannot authorize a link on another route.
+    func admitsMemberForPlayback(_ row: CoreStream, url: URL, base: String?, meta: PlaybackMeta,
+                                 choice: SeriesSourceSticky.Snapshot?, resolved: Bool, prepared: Bool) -> Bool {
+        guard owner.isCurrent, videoID == meta.videoId, let choice,
+              meta.libraryId == choice.seriesKey, let proof = owner.watchedRelease(choice) else { return false }
+        if let target = directNext {
+            guard target.seriesID == meta.libraryId, target.season == meta.season,
+                  target.episode == meta.episode, target.issuedFreshResolution == nil else { return false }
+            if !target.ranked.isEmpty {
+                return !prepared && !resolved && admitsDirectNext(row, url: url, base: base, meta: meta, choice: choice)
+            }
+        }
+        if resolved { return true } // DebridRef admission and cache evidence are checked by the resolver.
+        if proof.admitsRetainedMember(row, url: url, base: base, watching: directNext?.current,
+                                      season: meta.season, episode: meta.episode, title: meta.name) { return true }
+        return !prepared && admitsFreshResolution(row, url: url, base: base, meta: meta, choice: choice)
+    }
+
     func admitsDirectNext(_ row: CoreStream, url: URL, base: String?, meta: PlaybackMeta,
                           choice: SeriesSourceSticky.Snapshot?) -> Bool {
         guard let target = directNext, target.ranked.contains(row), meta.libraryId == target.seriesID,
@@ -1281,7 +1311,10 @@ extension EpisodeSourceReceipt {
               proof.release == target.current.behaviorHints?.bingeGroup, proof.observedAudio == target.audio,
               let group = watchedReply(seriesID: target.seriesID, requiringFresh: true), let base,
               PlaybackInstallation.token(for: base, profile: proof.profile) == proof.installation,
-              EpisodePreparationSelection(row)?.url == url, proof.isFreshResolver(row, url: url, episode: target.episode),
+              EpisodePreparationSelection(row)?.url == url,
+              proof.isFreshResolver(row, url: url, episode: target.episode)
+                || proof.admitsFreshMember(row, url: url, base: base, watching: target.current,
+                                           season: target.season, episode: target.episode, title: target.title),
               !target.excluded.contains(where: { WatchedRelease.mediaPath($0) == WatchedRelease.mediaPath(url) }),
               owner.automaticGroups([group], choice: choice, season: target.season, episode: target.episode,
                                     directOnly: false, cold: self, checkingAudioFor: target.title)
@@ -1322,7 +1355,9 @@ extension EpisodeSourceReceipt {
         if !target.ranked.contains(row) {
             guard let groups, let base = WatchedRelease.engineBase(for: row, groups: groups, profile: proof.profile,
                                                                    selectedInstallation: proof.installation),
-                  proof.admitsPrepared(row, url: url, base: base) else { return nil }
+                  proof.admitsRetainedMember(row, url: url, base: base, watching: target.current,
+                                             season: target.season, episode: target.episode, title: target.title)
+            else { return nil }
         }
         let next = DirectNext(seriesID: target.seriesID, title: target.title, season: target.season,
                               episode: target.episode, current: target.current, excluded: target.excluded.union([url]),

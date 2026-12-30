@@ -20,6 +20,10 @@ import Foundation
                 episode: meta.episode, cachedHashes: [evidence.hash])
         }
         if receipt?.confirmsIssuedResolution(row, url: url, meta: meta) == true { return true }
+        if let receipt, let target = receipt.directNext, receipt.videoID == meta.videoId,
+           target.seriesID == meta.libraryId, target.season == meta.season, target.episode == meta.episode,
+           release.admitsWatchedMember(row, url: url, base: base, watching: target.current,
+                                        season: target.season, episode: target.episode, title: target.title) { return true }
         return release.permitsUnlabelledAudio(row, url: url, base: base,
             season: meta.season, episode: meta.episode)
     }

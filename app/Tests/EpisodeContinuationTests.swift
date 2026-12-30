@@ -194,6 +194,18 @@ import Foundation
         }
         let fresh = opaque("?token=1")
         let live = receipt([fresh])
+        let issued = receipt([fresh])
+        func issue(_ r: EpisodeSourceReceipt, _ file: CoreStream, destination: PlaybackMeta,
+                   prepared: Bool = false, installation: String = base) -> Bool {
+            r.admitsMemberForPlayback(file, url: file.playableURL!, base: installation,
+                                      meta: destination, choice: choice, resolved: false, prepared: prepared)
+        }
+        check(!issue(issued, fresh, destination: meta, prepared: true)
+              && !issue(issued, fresh, destination: meta, installation: "https://retired.example")
+              && issue(issued, fresh, destination: meta) && !issue(issued, fresh, destination: meta),
+              "both player issue paths require a current, one-use reply on the watched installation")
+        check(!issue(receipt([fresh], deadline: 0), fresh, destination: meta),
+              "the real player cannot consume a stale resolver selection")
         func admits(_ r: EpisodeSourceReceipt, _ file: CoreStream) -> Bool {
             r.admitsFreshResolution(file, url: file.playableURL!, base: base, meta: meta, choice: choice)
         }
@@ -244,7 +256,7 @@ import Foundation
         let group = CoreStreamSourceGroup(id: base, addon: addon, streams: [fresh])
         picked.acceptWatched(group, seriesID: meta.libraryId, provider: .init(source: .init(base: base, name: addon),
             videoID: video.id, streamID: video.id, metadataID: nil, matchesWatchedInstallation: true), deadline: .infinity)
-        check(admits(picked, fresh) && !admits(picked, fresh), "a viewer-issued resolver link opens exactly once")
+        check(!issue(picked, fresh, destination: origin) && issue(picked, fresh, destination: meta) && !issue(picked, fresh, destination: meta), "a viewer-issued resolver link opens exactly once")
         check(!live.confirmsIssuedResolution(sibling, url: sibling.playableURL!, meta: meta)
               && !live.confirmsIssuedResolution(fresh, url: sibling.playableURL!, meta: meta)
               && !live.confirmsIssuedResolution(fresh, url: fresh.playableURL!, meta: origin),

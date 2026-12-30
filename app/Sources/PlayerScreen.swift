@@ -12057,7 +12057,8 @@ struct PlayerScreen: View {
                   WatchedRelease.isSuccessor(key.episode, after: meta.videoId,
                                              route: automaticEpisodeRoute,
                                              releaseDate: automaticReleaseDate(key.episode)),
-                  owner.watchedRelease(choice)?.admitsPrepared(held.stream, url: key.source, base: held.engineAddonBase) == true,
+                  owner.watchedRelease(choice)?.admitsRetainedMember(held.stream, url: key.source, base: held.engineAddonBase,
+                      watching: currentStream, season: season, episode: episode, title: meta.name) == true,
                   !PlaybackTitleQueue.shared.ownsActive(playbackQueueToken, meta: meta),
                   !BingePrefetchArmGate.stillWatchingDue(promptEnabled: stillWatchingPromptEnabled,
                       consecutiveAutoAdvances: consecutiveAutoAdvances, after: stillWatchingAfterEpisodes)
@@ -12374,8 +12375,9 @@ struct PlayerScreen: View {
                 episodeHasAired(nextID) && PreparedEpisodeRetentionPolicy.admitsPreparedValue(
                     requestedEpisodeID: nextID,
                     returnedEpisodeID: $0.meta.videoId
-                ) && sourceOwner.watchedRelease(choice)?.admitsPrepared(
-                    $0.stream, url: $0.url, base: $0.engineAddonBase
+                ) && sourceOwner.watchedRelease(choice)?.admitsRetainedMember(
+                    $0.stream, url: $0.url, base: $0.engineAddonBase, watching: currentStream,
+                    season: $0.meta.season, episode: $0.meta.episode, title: $0.meta.name
                 ) == true
             } ?? false
             // A refresh may renew the retained value only with the same source. A refreshed value naming any
@@ -12480,8 +12482,9 @@ struct PlayerScreen: View {
             DiagnosticsLog.log("binge", "next prepare stale target=\(VXProbeRedaction.identityToken(videoID)) age=\(age)s; resolving cold")
         }
         let permitted = preparedEpisode.map {
-            preparedEpisodeSourceOwner?.watchedRelease(preparedEpisodeChoice)?.admitsPrepared(
-                $0.stream, url: $0.url, base: $0.engineAddonBase
+            preparedEpisodeSourceOwner?.watchedRelease(preparedEpisodeChoice)?.admitsRetainedMember(
+                $0.stream, url: $0.url, base: $0.engineAddonBase, watching: currentStream,
+                season: $0.meta.season, episode: $0.meta.episode, title: $0.meta.name
             ) == true
         } ?? false
         let result = permitted && fresh && choiceIsCurrent && preparedEpisodeSourceOwner?.isCurrent == true && PreparedEpisodeRetentionPolicy.consumes(
@@ -13032,13 +13035,9 @@ struct PlayerScreen: View {
             guard let es = resolved, resolutionBudget.canAdmit(at: ProcessInfo.processInfo.systemUptime),
                   es.url != conflictingURL,
                   EpisodeRedirectVeto.permits(es.stream.url, excluding: conflictingURL),
-                  sourceReceipt.directNext?.ranked.isEmpty == false
-                    ? es.debridRef == nil && sourceReceipt.admitsDirectNext(
-                        es.stream, url: es.url, base: es.engineAddonBase, meta: es.meta, choice: choice)
-                    : es.debridRef != nil || sourceOwner.watchedRelease(choice)?.admitsPrepared(
-                        es.stream, url: es.url, base: es.engineAddonBase) == true
-                        || (retainedPreparedEpisode == nil && sourceReceipt.admitsFreshResolution(
-                            es.stream, url: es.url, base: es.engineAddonBase, meta: es.meta, choice: choice)) else {
+                  sourceReceipt.admitsMemberForPlayback(es.stream, url: es.url, base: es.engineAddonBase,
+                      meta: es.meta, choice: choice, resolved: es.debridRef != nil,
+                      prepared: retainedPreparedEpisode != nil) else {
                 invalidateEpisodeResolution()
                 episodeResolveGeneration = nil
                 srcProbe("goToEpisode(\(videoId)) resolve returned nil (autoAdvance=\(autoAdvance ? "Y" : "N"))")
