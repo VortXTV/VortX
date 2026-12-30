@@ -1122,6 +1122,31 @@ enum DebridPlayAuthorityTests {
         func row(_ id: Int, _ name: String, _ short: String = "") -> DebridFile {
             DebridFile(id: id, name: name, shortName: short, size: 100 + Int64(id), mimetype: nil)
         }
+        let third = DebridEpisode(season: 3, episode: 5)
+        for folder in ["S01-S09", "Season 1-5", "S01, S02, S03", "S01 to S05", "S02 + S03",
+                       "S01.S03", "S01-03", "S02 and 3", "Season 1, 3", "S01 & 03", "S01 a S04",
+                       "S01.to.S08", "S01 - S08", "S1–S3", "S01-S05.COMPLETE/S03", "S01-S02 + S03",
+                       "S01-02, S03-S06", "S03", "Season 3 (2024)", "3rd Season"] {
+            let label = "Show \(folder) 1080p BluRay x265"
+            let file = row(7, "\(label)/Show.S03E05.mkv", "Show.S03E05.mkv")
+            check(DebridResolve.verifiedFile([file], episode: third)?.id == 7 &&
+                  DebridResolve.verifiedFile([file], episode: third, fileID: 7)?.id == 7,
+                  "a pack containing season 3 permits its proven episode \(folder)")
+            check(DebridResolve.episodeMatches(row(1, "\(label)\nShow.S03E05.mkv\nDTS-HD / AC3"),
+                                               episode: third, directRow: true),
+                  "a slash in the add-on display does not change the season \(folder)")
+            check(DebridResolve.verifiedFile([row(1, "\(label)/opaque.mkv")], episode: third) == nil &&
+                  DebridResolve.verifiedFile([row(1, "\(label)/Show.S03E06.mkv")], episode: third) == nil,
+                  "the season range cannot choose the episode \(folder)")
+        }
+        for folder in ["S02", "Season 2 (2004)", "S01-S02", "S01-S08/Season 2", "S01-S02/Season 3",
+                       "S01, S02, S04", "S01 and 4", "S01 5.1", "S01.5.1", "S01 - 2024",
+                       "S01 - 5.1", "S01 - 1080p", "S01-S02 + S04-S07", "2nd Season"] {
+            let file = row(7, "Show \(folder)/Show.S03E05.mkv")
+            check(DebridResolve.verifiedFile([file], episode: third) == nil &&
+                  DebridResolve.verifiedFile([file], episode: third, fileID: 7) == nil,
+                  "missing season or conflicting inner directory still blocks the file \(folder)")
+        }
         for marker in ["S01E02", "S01 E02", "S01EP02", "1x02", "Season 1 Episode 2", "S01E02v2.x265"] {
             let name = "Show \(marker).Show.S01E02.mkv"
             check(DebridResolve.verifiedFile([row(1, name)], episode: target)?.id == 1,

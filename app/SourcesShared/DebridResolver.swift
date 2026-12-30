@@ -127,6 +127,34 @@ struct DebridFile: Sendable, Equatable {
         }
     }
 
+    private static let firstSeason = try? NSRegularExpression(
+        pattern: #"(?i)(?<![a-z0-9])(?:s(?:easons?)?[ ._-]*([0-9]{1,4})|([0-9]{1,4})(?:st|nd|rd|th)[ ._-]+season)(?![a-z0-9])"#)
+    private static let nextSeason = try? NSRegularExpression(
+        pattern: #"(?i)[ ._]*(?:(\p{Pd}|to|a)|and|[+&,]|(?=s))[ ._]*(?:s(?:eason)?[ ._-]*)?([0-9]{1,4})(?![a-z0-9]|\.[0-9](?:[ ._]|$))"#)
+
+    /// A directory can rule a season out, but can never identify an episode.
+    /// Ranges include the seasons between their ends. Lists only name their
+    /// members. A bare year, picture size or channel layout isn't a season.
+    static func permitsSeason(_ season: Int, in directory: String) -> Bool {
+        let text = directory as NSString
+        guard let first = firstSeason?.firstMatch(in: directory, range: NSRange(location: 0, length: text.length)),
+              var previous = Int(text.substring(with: first.range(at: first.range(at: 1).location == NSNotFound ? 2 : 1)))
+        else { return true }
+        if previous == season { return true }
+        var start = NSMaxRange(first.range)
+        while start < text.length,
+              let next = nextSeason?.firstMatch(in: directory, options: .anchored,
+                  range: NSRange(location: start, length: text.length - start)),
+              let number = Int(text.substring(with: next.range(at: 2))), !(1900...2099).contains(number) {
+            if season == number || (next.range(at: 1).location != NSNotFound && previous < season && season < number) {
+                return true
+            }
+            previous = number
+            start = NSMaxRange(next.range)
+        }
+        return false
+    }
+
     // A season range describes the containing pack, never a playable member.
     // Use the same separators as episodeExpression, including "S01 EP02".
     static let packExpression = try? NSRegularExpression(
@@ -785,9 +813,7 @@ enum DebridResolve {
         // Check each directory independently. A season pack may enclose a proven member, but a
         // single conflicting parent or an out-of-range pack cannot confirm the same file.
         for directory in Set(paths.flatMap({ $0.dropLast() })) {
-            if let mark = directory.range(
-                of: #"(?i)(?<![a-z0-9])(?:s(?:eason)?[ ._-]*[0-9]{1,4}|[0-9]{1,4}(?:st|nd|rd|th)[ ._-]+season)(?![a-z0-9])"#,
-                options: .regularExpression), Int(directory[mark].filter(\.isNumber)) != expected.season { return false }
+            guard DebridFile.permitsSeason(expected.season, in: directory) else { return false }
             let pack = DebridFile.packExpression?.firstMatch(in: directory, range: NSRange(directory.startIndex..., in: directory))
             guard pack != nil || matchesRecognizableEpisode(in: directory) == false else { continue }
             guard recognizedBasename, DebridFile.packCovers(directory, season: expected.season, episode: expected.episode)
