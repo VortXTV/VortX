@@ -3037,7 +3037,7 @@ for (const mode of ["declared first", "declared last", "known played", "no label
     if (mode === "repeated exact row") rows.push({ ...a });
     if (mode === "another file") a.title = "Wrong.Show.S01E02.2160p.WEB-DL.mp4";
     if (mode === "label-only team conflict") a.description = "Wrong.Show.S01E02.2160p.WEB-DL-Other";
-    if (mode === "foreign path") a.url = a.url.replace("media/", "fr/");
+    if (mode === "foreign path") a.url = a.url.replace("media/", "Audio.French/");
     if (mode === "other release") a.behaviorHints.bingeGroup = "other";
     if (mode === "other service") a.name = "[AD+] 4K";
     if (mode === "other team") rows = [releaseMember(2, "V0.", { team: "-Other" })];
@@ -3377,7 +3377,11 @@ for (const mode of ["downgrade", "new local network", "cross local network", "cr
       next.behaviorHints.filename = next.behaviorHints.filename.replace("Crew", "Other");
       next.url = next.url.replace("Crew", "Other");
     }
-    if (mode === "unverified group") delete next.behaviorHints.bingeGroup;
+    if (mode === "unverified group") {
+      delete next.behaviorHints.bingeGroup;
+      next.behaviorHints.filename = next.behaviorHints.filename.replace(".WEB-DL.", ".");
+      next.url = next.url.replace(".WEB-DL.", ".");
+    }
     if (mode === "lower route") next.url = next.url.replace("2160p", "720p");
     if (mode === "lower file") next.behaviorHints.filename = next.behaviorHints.filename.replace("2160p", "720p");
     if (mode === "reused hash") next.behaviorHints.videoHash = from.behaviorHints.videoHash = "abcd1234abcd1234";
@@ -3805,6 +3809,95 @@ function reviewFile(file, path, extra) {
 }
 const reviewTail = "2160p.WEB-DL.HEVC-Group.mkv";
 const reviewName = n => "Harbour.S01E0" + n + "." + reviewTail;
+for (const mode of ["prepared","manual","drawer"]) {
+  for (const shape of ["dashed text","dashed file","hash index","ids","folder","mixed","notWebReady","HLS","HLS no hint",
+    "HLS stale proof","HLS no proof","HLS from direct","direct from HLS","old mirrors","one missing group"]) {
+    test("episode recheck through Detail (" + mode + ", " + shape + ")", async t => {
+      const playlist = n => shape.startsWith("HLS") ? shape !== "HLS from direct" || n !== 1 : shape === "direct from HLS" && n === 1;
+      function release(n, copy = 1) {
+        const file = reviewName(n);
+        const item = reviewFile(file);
+        if (shape === "dashed file") return reviewFile("[Crew] Harbour - 0" + n + " (2160p HEVC).mkv");
+        if (shape === "dashed text") {
+          delete item.behaviorHints.filename;
+          item.description = "Harbour - 0" + n;
+          item.url = "https://cdn.invalid/watch/k" + n;
+        }
+        if (shape === "ids") item.url = "https://node" + n + ".invalid/dl?id=k" + n + copy + "&sig=abc" + n;
+        if (shape === "hash index") item.url = "https://media.invalid/p/" + "a".repeat(40) + "/" + (n - 1);
+        if (shape === "folder") item.url = item.url.replace("/A/", "/fr/");
+        if (shape === "mixed") {
+          item.url = item.url.replace("/A/", "/C" + copy + "/");
+          item.description = copy === 2 ? "Audio: Italian, French" : "Audio: English, Italian";
+        }
+        if (shape === "notWebReady") item.behaviorHints.notWebReady = true;
+        if (playlist(n)) item.url = "https://media.invalid/show/" + n + "/master.m3u8";
+        if (shape === "HLS no hint") delete item.behaviorHints.filename;
+        if (shape === "one missing group" && n === 2) delete item.behaviorHints.bingeGroup;
+        if (shape === "old mirrors") {
+          delete item.behaviorHints.filename;
+          item.url = "https://media.invalid/p/mirror" + copy + "?token=m" + n;
+        }
+        return item;
+      }
+      const from = release(1), right = release(2), prior = shape === "old mirrors" ? [from,release(1,2)] : [from];
+      const rows = shape === "old mirrors" ? [release(2,2),release(2,3)] :
+        shape === "mixed" ? [release(2,2),right] : shape === "ids" ? [right,release(2,2),release(2,3)] :
+        shape === "HLS no hint" ? [right] : [release(3),right];
+      const f = fixture(id => [addon("a", ...(id.endsWith(":1") ? prior : rows))]);
+      globalThis.detailSettings = { preferredAudioOnly:true, audioLang:"en" };
+      t.after(() => { globalThis.detailSettings = {}; closeDetail(); });
+      await watchEpisode(newHost(),1);
+      const start = f.played[0].options;
+      if (playlist(1)) start.onSourceOutcome(from.url, {kind:"played"}, shape === "HLS no proof" ? null :
+        { language:"", current:() => shape !== "HLS stale proof", hls:true, width:3840, height:2160 });
+      else episodeFrame(f,0,"en");
+      const blocked = ["HLS stale proof","HLS no proof","HLS from direct","direct from HLS","old mirrors"].includes(shape);
+      if (mode === "prepared") {
+        start.onPrepareNextEpisode(); await flush();
+        const offer = await start.onPreloadNextEpisode();
+        if (blocked || ["notWebReady","HLS","HLS no hint","hash index","ids","dashed text"].includes(shape)) assert.equal(offer,null);
+        else assert.equal(offer?.url,right.url);
+      }
+      if (mode === "drawer") start.browse.play(start.browse.episodes()[1]);
+      else start.onNextEpisode(mode === "prepared" ? "eof" : undefined);
+      await flush();
+      assert.equal(f.played[1]?.url, blocked ? undefined : right.url);
+      if (!blocked) assert.deepEqual(f.played[1].options.fallbacks, shape === "ids" ? rows.map(row => row.url) :
+        shape === "mixed" ? [right.url,rows[0].url] : [right.url]);
+    });
+  }
+}
+for (const labelled of [true,false]) {
+  test("episode recheck renews only the accepted sibling twice (" + (labelled ? "height" : "no labelled height") + ")", async t => {
+    const source = releaseMember(1), third = releaseMember(3);
+    const copy = generation => {
+      const item = releaseMember(2, "V1.", labelled ? {} : { height:"", label:"[RD+]" });
+      item.url += "?token=variant" + generation;
+      return item;
+    };
+    const f = await openNews(t, id => [addon(newsBase, id.endsWith(":1") ? source : id.endsWith(":3") ? third : copy(f.refreshes.length))]);
+    episodeFrame(f).onNextEpisode("eof"); await flush();
+    const options = f.played[1].options;
+    const recovery = options.recoveryForEpisode(copy(0).url);
+    assert.ok(recovery);
+    const refresh = () => recovery.next(2160, new AbortController().signal, () => true);
+    assert.equal(await refresh(),copy(1).url);
+    assert.equal(await refresh(),null);
+    const proof = { language:"en", current:() => true };
+    options.onSourceOutcome(copy(1).url, {kind:"played", width:3840, height:2160}, proof);
+    recovery.rearm(copy(0).url);
+    assert.equal(await refresh(),null);
+    recovery.rearm(copy(1).url);
+    assert.equal(await refresh(),copy(2).url);
+    assert.equal(await refresh(),null);
+    assert.equal(options.recoveryForEpisode(copy(2).url), recovery);
+    options.onSourceOutcome(copy(2).url, {kind:"played", width:3840, height:2160}, proof);
+    options.onNextEpisode("eof"); await flush();
+    assert.equal(f.played[2]?.url,third.url);
+    assert.deepEqual(f.providers, [[newsBase],[newsBase]]);
+  });
+}
 const aggregateBase = "https://aggregate.invalid/manifest.json";
 const formatGroup = "aggregate.invalid|1080p|WEB-DL";
 function routeCode(id, length) {
@@ -4322,7 +4415,7 @@ for (const shape of ["YL", "YM", "YN", "YO", "YP", "YQ", "YR", "YS", "repeated s
       Object.assign(next,reviewFile(reviewName(2).replace("Harbour", year ? "Harbour.2021" : "Harbour.US")));
     }
     if (shape === "folder") next.url = next.url.replace("/A/", "/Other.S01E02/");
-    if (shape === "wrong file index") next.url += "?fileIdx=3";
+    if (shape === "wrong file index") { next.fileIdx = 2; next.url += "?fileIdx=3"; }
     if (shape === "changed selector" || shape === "two selectors") {
       first.url = "https://api.invalid/requestdl?token=k&torrent_id=77&file_id=1";
       next.url = first.url.replace("file_id=1", "file_id=2");

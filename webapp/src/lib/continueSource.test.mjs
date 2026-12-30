@@ -1,0 +1,93 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
+import { existsSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+
+registerHooks({ resolve(name, context, next) {
+  if (name === "./store" && context.parentURL?.endsWith("/continueSource.ts")) {
+    return { url: "data:text/javascript,export const cwSource = () => undefined;", shortCircuit: true };
+  }
+  if (name.startsWith(".") && !/\.[a-z]+$/i.test(name) && context.parentURL) {
+    const url = new URL(name + ".ts", context.parentURL);
+    if (existsSync(fileURLToPath(url))) return { url: url.href, shortCircuit: true };
+  }
+  return next(name, context);
+} });
+const { directFileRecovery } = await import("./continueSource.ts");
+const base = "https://addon.invalid/manifest.json";
+const episode = { id: "show:1:2", season: 1, episode: 2 };
+const file = (signature, name = "[RD+]") => ({
+  name, url: "https://media.invalid/show.S01E02.mp4?sig=" + signature,
+  behaviorHints: { filename: "show.S01E02.mp4", videoSize: 876543210, bingeGroup: "same-pack" },
+});
+function listing(selected, ...replies) {
+  let valid = true, reads = 0;
+  const accepted = [];
+  const recovery = directFileRecovery({
+    selected, episode, groups: [{ transportUrl: base, streams: [selected] }],
+    current: () => valid, allowed: () => true,
+    refresh: async () => [{ transportUrl: base, streams: replies[reads++] ?? [] }],
+    accept: (row, url) => accepted.push([row, url]),
+  });
+  return { recovery, accepted, reads: () => reads, retire: () => { valid = false; },
+    next: (floor = 2160) => recovery.next(floor, new AbortController().signal, () => true) };
+}
+
+test("an unlabelled measured episode can renew its exact signed file, never a conflicting or lower one", async () => {
+  const first = file("old"), next = file("fresh");
+  const f = listing(first, [first, next]);
+  assert.ok(f.recovery);
+  assert.equal(await f.next(), next.url);
+  assert.deepEqual(f.accepted, [[next, next.url]]);
+  assert.ok(f.recovery.confirmed(next));
+  const otherFile = file("new");
+  otherFile.behaviorHints.videoSize++;
+  for (const mismatch of [file("new", "720p"), otherFile]) {
+    const changed = listing(first, [mismatch]);
+    assert.equal(await changed.next(), null);
+    assert.deepEqual(changed.accepted, []);
+  }
+  const lower = listing(file("old", "720p"), [file("new", "720p")]);
+  assert.equal(await lower.next(), null);
+  assert.equal(lower.reads(), 0);
+  const unknown = listing(first, [next]);
+  assert.equal(await unknown.next(0), null);
+  assert.equal(unknown.reads(), 0);
+});
+
+test("renewal requires a fresh playback confirmation from the current file before another listing", async () => {
+  const first = file("first", "2160p"), next = file("second", "2160p"), third = file("third", "2160p");
+  const f = listing(first, [first, next], [first, next, third], [first, next]);
+  assert.equal(await f.next(), next.url);
+  assert.equal(await f.next(), null);
+  f.recovery.rearm(first.url);
+  assert.equal(await f.next(), null);
+  assert.equal(f.reads(), 1);
+  f.recovery.rearm(next.url);
+  assert.equal(await f.next(), third.url);
+  assert.equal(f.recovery.confirmed(next), undefined);
+  assert.ok(f.recovery.confirmed(third));
+  f.recovery.rearm(third.url);
+  assert.equal(await f.next(), null, "a previous signature is never a new link");
+  assert.equal(f.reads(), 3);
+  f.retire();
+  f.recovery.rearm(third.url);
+  assert.equal(await f.next(), null);
+  assert.equal(f.reads(), 3);
+});
+
+test("expiry follows the current signed address after a renewal", async t => {
+  const now = Date.now();
+  t.mock.timers.enable({ apis: ["Date"], now });
+  const first = file("first", "2160p"), next = file("second", "2160p");
+  first.url += "&expires=" + (now + 60_000);
+  next.url += "&expires=" + (now + 180_000);
+  const f = listing(first, [first, next]);
+  t.mock.timers.tick(75_000);
+  assert.equal(f.recovery.expired(), true);
+  assert.equal(await f.next(), next.url);
+  assert.equal(f.recovery.expired(), false);
+  t.mock.timers.tick(120_000);
+  assert.equal(f.recovery.expired(), true);
+});
