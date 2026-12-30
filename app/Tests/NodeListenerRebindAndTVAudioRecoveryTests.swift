@@ -27,6 +27,7 @@ private func sourceContainsInOrder(_ source: String, _ needles: [String]) -> Boo
 /// The recovery runner supplies publish() from the production PlayerScreen track-list callback.
 struct AirPlayTrackOrder {
     var appliedAutoTracks = false
+    var pendingAdvance: Bool?
     var pendingAudioReapply: PlayerRecoveryAudioChoice?
     var pendingSubtitleReapply: SubtitleChoice? = .embedded(lang: "en", title: "English")
     var audioTracks: [MPVTrack] = []
@@ -173,6 +174,17 @@ private enum NativeServerAndTVAudioRecoveryTests {
         let main = MPVTrack(id: 45, type: "audio", title: "Main mix", lang: "en", selected: true)
         let dub = MPVTrack(id: 46, type: "audio", title: "Dub", lang: "ja", selected: false)
         let english = PlayerRecoveryAudioChoice(language: "eng", title: "Original")
+        var retry = AirPlayTrackOrder(audioTracks: [main])
+        check("same-episode recovery still captures the selected mix on both hosts",
+              retry.captureTouchAudio() == retry.captureTVAudio() && retry.captureTVAudio() != nil)
+        retry.pendingAdvance = true
+        check("retry before a new episode's first frame ignores the outgoing mix on touch and Mac",
+              retry.captureTouchAudio() == nil)
+        check("retry before a new episode's first frame ignores the outgoing mix on TV",
+              retry.captureTVAudio() == nil)
+        retry.pendingAudioReapply = english
+        check("both hosts keep an incoming mix already requested before the retry",
+              retry.captureTouchAudio() == english && retry.captureTVAudio() == english)
         check("cross-engine ISO conversion preserves explicit commentary", AppleTrackRecoveryPolicy.audioAction(
             choice: .init(language: "eng", title: "Director commentary"),
             tracks: [commentary, main], automaticID: main.id) == .reapply(commentary.id))

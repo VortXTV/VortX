@@ -20257,6 +20257,8 @@ struct PlayerScreen: View {
 
     private func captureSelectedAudioChoice() -> PlayerRecoveryAudioChoice? {
         if let pendingAudioReapply { return pendingAudioReapply }
+        // Until first frame the published tracks still belong to the outgoing episode.
+        guard pendingAdvance == nil else { return nil }
         guard let selected = audioTracks.first(where: { $0.selected && $0.isSelectable }) else { return nil }
         return PlayerRecoveryAudioChoice(language: selected.lang, title: selected.title)
     }

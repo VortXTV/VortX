@@ -28,7 +28,12 @@ bash scripts/test-avplayer-subtitle-clock.sh
 {
   echo 'extension AirPlayTrackOrder { mutating func publish() {'
   sed -n '/^            let firstAutomaticTrackPass = /,/^            }$/p' app/Sources/PlayerScreen.swift
-  echo '} }'
+  echo '}'
+  sed -n '/^    private func captureSelectedAudioChoice()/,/^    }/p' app/Sources/PlayerScreen.swift |
+    sed 's/private func captureSelectedAudioChoice()/func captureTouchAudio()/'
+  sed -n '/^    private func captureSelectedAudioChoice()/,/^    }/p' app/SourcesTV/TVPlayerView.swift |
+    sed 's/private func captureSelectedAudioChoice()/func captureTVAudio()/'
+  echo '}'
 } > "$recovery_test_dir/track-publication.swift"
 xcrun swiftc -parse-as-library -strict-concurrency=complete -warnings-as-errors \
   "${shared_sources[@]}" \
