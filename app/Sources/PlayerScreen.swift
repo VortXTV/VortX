@@ -11325,6 +11325,7 @@ struct PlayerScreen: View {
                 suppliedBy: initialSourceAddon, season: current.season, episode: current.episode) {
                 mountedInstallation = evidence.resumeInstallation
                 launchEvidence = (evidence, owner)
+                if canCompleteMissingOrigin { refreshIncompleteWatchedClass() }
             }
             return
         }
@@ -12033,7 +12034,8 @@ struct PlayerScreen: View {
 
     private var canCompleteMissingOrigin: Bool {
         guard let missingOrigin, let key = seriesStickyKey, !seriesItemAnchored,
-              pendingAdvance == nil, mountedInstallation == nil, committedLoadToken == missingOrigin.load,
+              pendingAdvance == nil, committedLoadToken == missingOrigin.load,
+              mountedInstallation == nil || mountedOrigin?.installation == mountedInstallation,
               coordinator.player?.activeLoadToken == missingOrigin.load,
               assetSanityStartEffectsToken == missingOrigin.load,
               playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return false }
@@ -18652,6 +18654,7 @@ struct PlayerScreen: View {
             if let resume {
                 mountedInstallation = resume.resumeInstallation
                 launchEvidence = (resume, owner)
+                if canCompleteMissingOrigin { refreshIncompleteWatchedClass() }
             }
         } else {
             resume = nil

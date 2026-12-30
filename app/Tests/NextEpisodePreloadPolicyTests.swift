@@ -161,6 +161,17 @@ struct NextEpisodePreloadPolicyTests {
                    && reconcile.contains("rememberWatchedSourceClass(seriesKey: key)")
                    && !reconcile.contains("incomingEpisodeChoice") && !reconcile.contains("observedAudioLanguage"),
                    "a late picture rechecks the current release independently of already known audio")
+            let pendingOrigin = source.components(separatedBy: "private var canCompleteMissingOrigin:").last?
+                .components(separatedBy: "\n    }").first ?? ""
+            expect(pendingOrigin.contains("mountedInstallation == nil || mountedOrigin?.installation == mountedInstallation")
+                   && pendingOrigin.contains("committedLoadToken == missingOrigin.load")
+                   && pendingOrigin.contains("coordinator.player?.activeLoadToken == missingOrigin.load")
+                   && pendingOrigin.contains("playbackMutationTarget.stillOwnsCurrentContext(core: core)"),
+                   "a late mounted provider can complete its own first frame, never a new load or profile")
+            for panel in ["evidence", "resume"] {
+                expect(source.contains("launchEvidence = (\(panel), owner)\n                if canCompleteMissingOrigin { refreshIncompleteWatchedClass() }"),
+                       "repair the accepted release even when the exact panel arrived before the refresh")
+            }
             expect(source.contains("reportPreparationHold(.release)\n            refreshIncompleteWatchedClass()"),
                    "retry missing evidence without spending an add-on attempt")
         }

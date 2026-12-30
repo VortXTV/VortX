@@ -14933,6 +14933,7 @@ struct TVPlayerView: View {
                 suppliedBy: initialSourceAddon, season: current.season, episode: current.episode) {
                 mountedInstallation = evidence.resumeInstallation
                 launchEvidence = (evidence, owner)
+                if canCompleteMissingOrigin { refreshIncompleteWatchedClass() }
             }
             return
         }
@@ -14972,6 +14973,7 @@ struct TVPlayerView: View {
             if let resume {
                 mountedInstallation = resume.resumeInstallation
                 launchEvidence = (resume, owner)
+                if canCompleteMissingOrigin { refreshIncompleteWatchedClass() }
             }
         } else {
             resume = nil
@@ -16555,7 +16557,8 @@ struct TVPlayerView: View {
 
     private var canCompleteMissingOrigin: Bool {
         guard let missingOrigin, let key = seriesStickyKey, !seriesItemAnchored,
-              pendingAdvance == nil, mountedInstallation == nil, committedLoadToken == missingOrigin.load,
+              pendingAdvance == nil, committedLoadToken == missingOrigin.load,
+              mountedInstallation == nil || mountedOrigin?.installation == mountedInstallation,
               coordinator.player?.activeLoadToken == missingOrigin.load,
               assetSanityStartEffectsToken == missingOrigin.load,
               playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return false }
