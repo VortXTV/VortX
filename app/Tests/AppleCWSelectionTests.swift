@@ -455,6 +455,36 @@ enum AppleCWSelectionTests {
             let year = file("Example.1978.S01E02.2160p.WEB-DL.HEVC-TeamOne.mkv", path: "h")
             check(carryOn([year, plainRow], floor: 2160, oneName) == plainRow, "the watched spelling of the show goes first")
         }
+        // One release name per file, and the watched team has nothing: the heard language, then no label, then the rest.
+        do {
+            let old = previousEntry
+            defer { previousEntry = old }
+            previousEntry.sourceRow = .init(filename: "Example.S01E01.2160p.WEB-DL.HEVC-TeamOne.mkv", videoSize: 4_000_000_000)
+            let perFile = CWInstalledSource.Continuity(release: "one|1", language: "en", team: heard.teamKey, grade: heard.grade?.rawValue)
+            func other(_ words: String, _ team: String, grade: String = "WEB-DL") -> CoreStream {
+                file("Example.S01E02.2160p.\(grade).\(words)HEVC-\(team).mkv", path: team, release: "one|" + team)
+            }
+            let silent = other("", "TeamTwo"), english = other("English.", "TeamThree"), french = other("French.", "TeamFour")
+            let mine = other("", "TeamOne"), rip = other("English.", "TeamFive", grade: "WEBRip")
+            for rows in [[silent, french, english], [english, silent, french], [french, english, silent]] {
+                check(carryOn(rows, floor: 2160, perFile) == english, "another team in the heard language comes before one without a label")
+                check(carryOn(rows + [mine], floor: 2160, perFile) == mine, "the watched team comes before both")
+            }
+            check(carryOn([rip, silent], floor: 2160, perFile) == silent && carryOn([silent, rip], floor: 2160, perFile) == silent,
+                  "a language label does not lift a weaker source")
+            check(carryOn([rip], floor: 2160, perFile) == rip, "a press still plays the weaker source when nothing else is there")
+            check(carryOn([french], floor: 2160, perFile) == nil, "another team in another language stays out")
+            // No team in any name: the same words after the episode number are the best proof of the release.
+            previousEntry.sourceRow = .init(filename: "Example.S01E01.2160p.WEB-DL.mkv", videoSize: 4_000_000_000)
+            for language in ["en", nil] {
+                let bare = CWInstalledSource.Continuity(release: "one|1", language: language, grade: heard.grade?.rawValue)
+                let same = file("Example.S01E02.2160p.WEB-DL.mkv", release: "one|2")
+                let spoken = file("Example.S01E02.2160p.WEB-DL.English.mkv", path: "y", release: "one|3")
+                check(carryOn([same], floor: 2160, bare) == same && carryOn([spoken], floor: 2160, bare) == spoken
+                        && carryOn([spoken, same], floor: 2160, bare) == same && carryOn([same, spoken], floor: 2160, bare) == same,
+                      "a file without a team goes on, heard language \(language ?? "unknown")")
+            }
+        }
         // A pack folder holds the episode when its range does. The file still has to name the right one.
         func located(_ folder: String, _ name: String) -> Bool {
             AppleCWCard.permitsMediaLocation(URL(string: "https://cdn.invalid/")!.appendingPathComponent(folder)

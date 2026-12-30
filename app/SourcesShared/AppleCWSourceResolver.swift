@@ -578,9 +578,17 @@ struct CWInstalledSource: Sendable {
             }
             let own = watchedRow.map { StreamRanking.sameSeriesSpelling(team, watching: $0) } ?? team
             let named = own.filter { $0.behaviorHints?.bingeGroup == continuing.release }
-            // The last choice is the watched release in another language. That is better than no next episode.
+            // Another team's file of the same source and picture follows, in the heard language first. The last choice is
+            // the watched release in another language. That is better than no next episode.
+            func ofAnyTeam(_ rows: [CoreStream]) -> CoreStream? {
+                let alike = rows.filter {
+                    let file = StreamRanking.episodeFile($0)
+                    return continuing.grade != nil && file.grade?.rawValue == continuing.grade && file.height == floor
+                }
+                return bestHeard(alike, continuing.language, ranked) ?? ranked(rows)
+            }
             return heard(named) ?? heard(own.filter { StreamRanking.episodeFile($0).height == floor })
-                ?? bestOfWatched(same) ?? bestHeaded(offered.filter { eligible($0, remembered: false) }, ranked)
+                ?? bestOfWatched(same) ?? bestHeaded(offered.filter { eligible($0, remembered: false) }, ofAnyTeam)
                 ?? bestOfWatched(withoutExtras(group.streams.filter {
                     !continuing.admits($0, cached: cached)
                         && continuing.admits($0, cached: cached, inAnyLanguage: true) && continuing.isWatchedRelease($0)
