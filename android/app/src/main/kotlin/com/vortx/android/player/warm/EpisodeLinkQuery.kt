@@ -2,6 +2,7 @@ package com.vortx.android.player.warm
 
 import com.vortx.android.debrid.DebridFileSelection
 import com.vortx.android.debrid.DebridResolver
+import com.vortx.android.engine.StreamRanking
 import com.vortx.android.model.PlaybackContext
 import okhttp3.HttpUrl
 
@@ -171,6 +172,20 @@ private val standaloneEpisode = Regex("""(?i)e(?:p(?:isode)?)?[ ._-]*([0-9]{1,4}
 private val catalogueEpisode = Regex("""(?i)[a-z][a-z0-9._:-]*:([0-9]{1,4}):([0-9]{1,4})""")
 private val imdbSeries = Regex("""(?i)tt[0-9]{1,14}""")
 
+private val playbackHash = Regex("""[0-9a-fA-F]{40}""")
+private val playbackNumber = Regex("""[0-9]+""")
+
+// IMDb, MediaFusion and Comet put the season and episode at the end of these routes,
+// optionally followed by a named member. Earlier indexes and untyped folders stay opaque.
+private fun List<String>.hasPlaybackPair(end: Int): Boolean {
+    if (end < 2 || !playbackNumber.matches(this[end - 1]) || !playbackNumber.matches(this[end])) return false
+    return imdbSeries.matches(this[end - 2]) ||
+        end >= 4 && this[end - 4].equals("playback", true) && playbackHash.matches(this[end - 2]) &&
+            StreamRanking.provider(this[end - 3].lowercase()) != StreamRanking.ServiceProvider.UNKNOWN ||
+        end >= 5 && this[end - 5].equals("playback", true) && playbackHash.matches(this[end - 4]) &&
+            playbackNumber.matches(this[end - 3]) && playbackNumber.matches(this[end - 2])
+}
+
 private fun String.episodeOrdinal() = standaloneEpisode.matchEntire(this)?.groupValues?.get(1)?.toInt()
     ?: takeIf { length in 1..4 && all { c -> c in '0'..'9' } }?.toInt()
 
@@ -182,6 +197,10 @@ internal fun HttpUrl.namesEpisode(target: DebridResolver.Episode): Boolean {
 
 private fun HttpUrl.pathCoordinatesAgree(season: Int, episode: Int): Boolean {
     val last = pathSegments.indexOfLast(String::isNotEmpty)
+    val pair = if (last >= 0 && pathSegments[last].substringAfterLast('.', "").lowercase() in mediaExtensions)
+        last - 1 else last
+    if (pathSegments.hasPlaybackPair(pair) &&
+        (pathSegments[pair - 1].toIntOrNull() != season || pathSegments[pair].toIntOrNull() != episode)) return false
     return pathSegments.withIndex().all { (index, part) ->
         val value = if (index == last && part.substringAfterLast('.', "").lowercase() in mediaExtensions)
             part.substringBeforeLast('.') else part

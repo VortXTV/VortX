@@ -723,6 +723,32 @@ class ColdEpisodeAdvanceTest {
         }
     }
 
+    @Test fun playbackCoordinatesCanVetoANamedMemberWithoutTurningFileIndexesIntoEpisodes() {
+        val hash = "aB".repeat(20)
+        fun file(n: Int, path: String, named: Boolean = true) = direct(n).let {
+            it.copy(url = "https://media.invalid/$path" + if (named) "/" + it.filename else "")
+        }
+        for (pick in listOf(null, ManualEpisodeTarget(next) { true })) for (only in listOf(false, true)) {
+            val reading = prefs.copy(audioLanguages = listOf("en"), preferredAudioOnly = only)
+            for (named in listOf(false, true)) for ((start, end) in listOf(
+                "cfg/playback/$hash/0/0" to "cfg/playback/$hash/0/1",
+                "playback/realdebrid/$hash" to "playback/realdebrid/$hash", "tt1234" to "tt1234")) {
+                val from = file(1, "$start/1/1", named)
+                fun pickRow(pair: String, previous: StreamSource = from) = fresh(file(2, "$end/$pair", named),
+                    source = previous, language = null, current = false, picked = pick, reading = reading)
+                assertEquals(1, pickRow("01/02").size)
+                for (bad in listOf("1/3", "2/2", "1/0")) assertTrue("$end/$bad $named", pickRow(bad).isEmpty())
+                assertTrue(pickRow("1/2", file(1, "$start/1/3", named)).isEmpty())
+            }
+            for (path in listOf("realdebrid/$hash/1", "resolve/realdebrid/key/$hash/null/1",
+                "playback/realdebrid/$hash/1", "static/$hash/1/3", "folder/1/3", "playback/static/$hash/1/3")) {
+                val row = file(2, path)
+                assertEquals(path, listOf(row), fresh(row, source = direct(1), language = null,
+                    current = false, picked = pick, reading = reading))
+            }
+        }
+    }
+
     @Test fun watchedEpisodeSupportsDirectAlternatesAndRejectsContradictionsOnEachPath() {
         val origin = direct(1)
         val two = direct(2)
@@ -2257,6 +2283,46 @@ class ColdEpisodeAdvanceTest {
             val row = candidate.copy(url = "https://media.invalid/$leaf")
             assertEquals(leaf, listOf(row), fresh(row))
         }
+    }
+
+    @Test fun aSimpleQualityHeadingCannotOverruleTheLanguageOfTheNamedEpisode() {
+        val main = PlaybackAudioIntent("en", PlaybackAudioIntent.Role.MAIN, requireDecodedMain = true, allowOtherMain = true)
+        val live = EpisodePlaybackAccess(mainAudio = main)
+        val from = direct(1)
+        val proof = requireNotNull(WatchedRelease.capture(from, video.copy(url = from.url!!), 2160, "en", 2L))
+        val blank = direct(2, "2160p.WEB-DL.V9").copy(id = "blank", nativePlaybackToken = "blank")
+        val missed = mutableSetOf<String>()
+        for (pick in listOf(null, ManualEpisodeTarget(next) { true })) for (only in listOf(false, true)) {
+            val reading = prefs.copy(preferredAudioOnly = only, audioLanguages = listOf("en"))
+            fun choose(vararg rows: StreamSource, open: EpisodePlaybackAccess? = live): List<StreamSource> {
+                val groups = listOf(group(*rows))
+                return proof.freshEpisode(groups, StreamRanking.applyUserFilters(groups, reading), detail, next, reading,
+                    false, releases, pick, open) { false }.flatMap { it.streams }
+            }
+            for (heading in listOf("4K English", "[RD+] 4K English")) {
+                for (word in listOf("French", "VFF", "Français", "German", "🇫🇷", "Czech", "🇮🇹")) {
+                    val other = direct(2, "2160p.WEB-DL.$word.V1", badge = heading)
+                    val fallback = listOfNotNull(other.takeUnless { only })
+                    if (choose(other) != fallback) missed += "alone $heading $word $only"
+                    if (choose(other, blank) != listOf(blank) + fallback) missed += "rank $heading $word $only"
+                    if (choose(other, open = null).isNotEmpty()) missed += "warm $heading $word"
+                    if (proof.permitsRetryAudio(other, next.title, reading, main) == only) missed += "retry $heading $word"
+                }
+            }
+            val different = direct(2, "2160p.WEB-DL.French", badge = "4K English")
+            for (bad in listOf(different.copy(title = "[AD+] 4K English"), different.copy(description = "[TB+]"),
+                different.copy(description = "Audio: German"), different.copy(title = "Audio: English"),
+                different.copy(url = "https://cdn.invalid/m/" + different.filename), different.copy(requestHeaders = mapOf("Cookie" to "fixture")),
+                different.copy(sourceInstallation = SourceInstallation()), different.copy(filename = direct(3).filename),
+                direct(2, "2160p.WEB-DL.French", badge = "4K English", team = "-Other"),
+                direct(2, "2160p.BluRay.REMUX.French", badge = "4K English")))
+                assertTrue(choose(bad).isEmpty())
+            for (tag in listOf("French.Subtitles", "VFF.Subtitles", "MULTi.VFF")) {
+                val captions = direct(2, "2160p.WEB-DL.$tag", badge = "[RD+] 4K English")
+                if (choose(captions) != listOf(captions)) missed += "caption or mixed $tag $only"
+            }
+        }
+        assertTrue(missed.toString(), missed.isEmpty())
     }
 
     @Test fun aKnownDifferentLanguageComesAfterAllViableCopiesOnlyAtActualHandoff() {

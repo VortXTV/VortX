@@ -455,13 +455,14 @@ internal class WatchedRelease private constructor(
         if (wrapped && (!stableDirectGroup || open == null)) return emptyList()
         val origin = if (picked == null) detail.automaticEpisode(target) else mountedEpisode(detail)
         if (origin == null) return emptyList()
+        val mounted = if (mountedAudio != wantedAudio) source.fileAudioEvidence(wantedAudio, origin.title) else source
         if (stablePeerGroup) {
             // A verified direct or already held file can upgrade a peer. None is resolved early.
             if (open == null || requiresHeldTorrent &&
                     (renewal?.let(open.owns) != true || !playedUrl.currentDelivery(playedContext))) return emptyList()
         } else if (tier != Tier.DIRECT || !stable && (language != "en" || !observedEnglish) ||
-            playedUrl != source.url || !source.directEpisode(mountedAudio, origin.title)) return emptyList()
-        if (!source.audioCompatible(stable, mountedAudio, origin.title)) return emptyList()
+            playedUrl != source.url || !mounted.directEpisode(mountedAudio, origin.title)) return emptyList()
+        if (!mounted.audioCompatible(stable, mountedAudio, origin.title)) return emptyList()
         if (picked == null && detail.automaticEpisode(next.id) != next) return emptyList()
         // Keep Kids on the mounted, filtered direct release at actual advance. No general
         // picker, peer grant, account upgrade, pre-read or wider sibling search is implied.
@@ -530,13 +531,26 @@ internal class WatchedRelease private constructor(
                 !torrent && row.wrappedPerFile() && (!wrapped || !changedFile) ||
                 changedFile && !languageChange && (family == null || row.fileFamily() != family ||
                     row.bingeGroup.equals(source.bingeGroup, ignoreCase = true))) return@filter false
-            val voice = row.episodeAudio(stable, wantedAudio, next.title, mayUseOtherMain) ?: return@filter false
-            val deliveryService = if (upgrade && service == StreamRanking.ServiceProvider.UNKNOWN) serviceOf(row) else service
+            val audio = if (mayUseOtherMain && fixed && !changedFile) row.fileAudioEvidence(wantedAudio, next.title) else row
+            val voice = audio.episodeAudio(stable, wantedAudio, next.title, mayUseOtherMain) ?: return@filter false
+            val badge = serviceOf(row)
+            val deliveryService = if (upgrade && service == StreamRanking.ServiceProvider.UNKNOWN) badge else service
+            // A simple heading can omit the service or disagree with the actual file. Only the
+            // same installed release delivered on the mounted origin can use this last choice.
+            if (audio !== row) {
+                val to = row.url?.toHttpUrlOrNull() ?: return@filter false
+                val before = StreamRanking.mediaFileTags(previous)
+                if (voice == wantedAudio || !played.ordinaryDelivery() || played.host != to.host || played.port != to.port ||
+                    source.requestHeaders.isNotEmpty() || played.pathSegments.last() != previous || source.filename != previous ||
+                    before.team == null || before.grade == null || before.height == null ||
+                    before != StreamRanking.mediaFileTags(row.filename.orEmpty()) ||
+                    badge != deliveryService && badge != StreamRanking.ServiceProvider.UNKNOWN) return@filter false
+            } else if (badge != deliveryService) return@filter false
             if (languageChange && row.languageFamily(voice) != languageFamily ||
-                !(if (torrent) row.indexedEpisode(voice, next.title) else row.directEpisode(voice, next.title)) ||
+                !(if (torrent) row.indexedEpisode(voice, next.title) else audio.directEpisode(voice, next.title)) ||
                 stable && !row.stableGroup() && !row.sharedPackMember(voice, next.title) ||
                 StreamRanking.releaseVerdict(row, releases) == UsenetReleaseMemory.Verdict.DEAD ||
-                serviceOf(row) != deliveryService || !row.consistentService(deliveryService) ||
+                !row.consistentService(deliveryService) ||
                 height != null && quality(height) < floor ||
                 !distinctEpisode(row, expected) || !stable && !directFileAgrees(row, expected)) return@filter false
             val declared = StreamRanking.continuityLanguage(row)
@@ -1330,9 +1344,37 @@ internal class WatchedRelease private constructor(
         private val spokenLabel = Regex("""(?i)(?:audio[ ._:=-]+)?([a-z]{2,24})[ ._-]+(?:only|audio|dub(?:bed)?)""")
         private fun String.spokenLabelLanguage() = spokenLabel.matchEntire(trim())?.groupValues?.get(1)?.let(::tagLanguage)
 
+        private val frenchDub = Regex("""(?i)(?<![a-z0-9])vff(?![a-z0-9])""")
+        private val audioHeading = Regex("""(?i)((?:\[(?:$SERVICES)\+]\s+)?(?:[0-9]{3,4}p|4k|uhd))\s+(\p{L}{2,24})""")
+
+        // Translate single-file audio markers only in the technical part of a numbered member.
+        // Keep subtitle fields, mixed tracks and the catalogue title separate from audio.
+        private fun String.fileAudioTags(caption: String?): String {
+            val tags = episodeTags(caption)
+            if (tags == this || !tags.contains("vff", true) && !flags.containsMatchIn(tags)) return tags
+            val start = releaseStart.find(tags)?.range?.first ?: return tags
+            val suffix = frenchDub.replace(tags.substring(start), "French")
+            val flag = flags.findAll(suffix).singleOrNull()
+            val code = flag?.let { flagLanguages[it.value] }
+            return tags.take(start) + if (flag == null || code == null) suffix else
+                suffix.replaceRange(flag.range, " " + Locale.forLanguageTag(code).getDisplayLanguage(Locale.ENGLISH) + " ")
+        }
+
+        // Project just the generic quality heading for audio checks. Retain the original
+        // candidate for filtering, transport, provider checks and publication.
+        private fun StreamSource.fileAudioEvidence(wanted: String, caption: String?): StreamSource {
+            val heading = audioHeading.matchEntire(title.trim()) ?: return this
+            val member = filename ?: return this
+            if (tagLanguage(heading.groupValues[2]) != wanted || !fixedGroup() || isTorrent ||
+                requestHeaders.isNotEmpty() || member.compatibleAudio(true, wanted, caption)) return this
+            val link = url?.toHttpUrlOrNull() ?: return this
+            if (!link.ordinaryDelivery() || link.port != 443 || link.pathSegments.last() != member) return this
+            return copy(title = heading.groupValues[1])
+        }
+
         private fun String.compatibleAudio(stable: Boolean, wanted: String, caption: String?): Boolean {
             if (stable) spokenLabelLanguage()?.let { return it == wanted }
-            val suffix = episodeTags(caption)
+            val suffix = if (stable) fileAudioTags(caption) else episodeTags(caption)
             val clean = if (stable) {
                 val channels = dtsProfile.replace(channelLayout.replace(suffix, ""), "DTS")
                 val tags = StreamRanking.dialogueTags(unknownAudio.replace(pictureTag.replace(channels, "$1"), ""))
@@ -1363,7 +1405,7 @@ internal class WatchedRelease private constructor(
             val options = linkedSetOf<String>()
             reportedLanguage(this)?.let(options::add)
             for (field in listOfNotNull(title, description, quality, filename)) for (line in field.lineSequence()) {
-                val spoken = StreamRanking.dialogueTags(line.episodeTags(caption))
+                val spoken = StreamRanking.dialogueTags(line.fileAudioTags(caption))
                 flags.findAll(spoken).mapNotNullTo(options) { flagLanguages[it.value] }
                 labels.findAll(spoken).mapNotNullTo(options) { tagLanguage(it.value) }
                 options.addAll(StreamRanking.languageCodesAdvertised(spoken))
@@ -1465,7 +1507,8 @@ internal class WatchedRelease private constructor(
             // A fully named episode can witness the release even when its group ends in a file hash.
             val continued = playable.inheritedAudioIntent?.mayUseOtherMain == true
             val requested = audio ?: reportedLanguage(source) ?: "en"
-            val observed = if (continued) source.episodeAudio(true, requested, playable.episodeTitle, true) ?: return null
+            val evidence = if (continued) source.fileAudioEvidence(requested, playable.episodeTitle) else source
+            val observed = if (continued) evidence.episodeAudio(true, requested, playable.episodeTitle, true) ?: return null
                 else requested
             val shared = source.stableGroup() || source.sharedPackMember(observed, playable.episodeTitle)
             // A MULTi release may list only one of the available tracks. It cannot prove
@@ -1477,7 +1520,7 @@ internal class WatchedRelease private constructor(
             val wanted = if (shared) audio ?: declared ?: source.memberLanguage() ?: "en" else "en"
             val mounted = if (continued && shared) observed else wanted
             val direct = source.url == playable.url && playable.privateSession == null && playable.mountIdentity != null &&
-                source.directEpisode(mounted, playable.episodeTitle) && source.audioCompatible(shared, mounted, playable.episodeTitle)
+                evidence.directEpisode(mounted, playable.episodeTitle) && evidence.audioCompatible(shared, mounted, playable.episodeTitle)
             val stable = direct && shared
             val peer = shared && playable.mountIdentity != null && source.indexedEpisode(mounted, playable.episodeTitle) &&
                 (source.plainPeer() && playable.peerServer(source) != null || playable.heldTorrent(source, target)) &&
