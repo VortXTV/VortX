@@ -152,10 +152,11 @@ extension LastStreamStore.Entry.SourceRow {
 
 extension LastStreamStore.Entry {
     /// The file as its add-on listed it, for a press that is ahead of the list. A direct address, or without one
-    /// the exact file of a torrent. A record from an earlier version only knows its title.
+    /// the exact file of a torrent. A record from an earlier version knows only its quality and release group.
+    /// Its title is no description of a file: every link of one episode would share a saved subtitle timing.
     @MainActor
     func replayRow(url: URL?) -> CoreStream? {
-        let row = sourceRow ?? .init(name: title)
+        let row = sourceRow ?? .init(description: qualityText, bingeGroup: bingeGroup)
         if let url { return row.stream(["url": url.absoluteString]) }
         guard let infoHash, let fileIdx, fileIdx >= 0 else { return nil }
         return row.stream(["infoHash": infoHash, "fileIdx": fileIdx])

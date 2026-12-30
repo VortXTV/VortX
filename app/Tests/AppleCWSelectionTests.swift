@@ -478,8 +478,16 @@ enum AppleCWSelectionTests {
         check(peer.replayRow(url: nil) == nil, "a torrent without its file is not guessed")
         var older = immediateEpisode
         older.sourceRow = nil
-        check(older.replayRow(url: address)?.name == older.title && older.replayRow(url: address)?.behaviorHints?.filename == nil,
-              "a record from an earlier version still opens its link")
+        older.qualityText = StreamRanking.signature(listed)
+        let reopened = older.replayRow(url: address)
+        func timingKey(_ row: CoreStream?) -> String? {
+            row.map { SubtitleReleaseFingerprint.releaseFingerprint(releaseName: StreamRanking.signature($0)) }
+        }
+        check(reopened?.url == listed.url && reopened?.name == nil && timingKey(reopened) == timingKey(listed),
+              "a record from an earlier version opens its link and finds its saved timing")
+        older.qualityText = nil
+        check(older.replayRow(url: address).map(StreamRanking.signature) == "",
+              "without any description there is no timing key, never one from the title")
         immediateEpisode.bingeGroup = "other"
         check(replay(immediateEpisode) == nil, "a mismatched stored group cannot create a synthetic row")
         let partial = [group(other, [better])]
