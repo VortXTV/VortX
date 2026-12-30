@@ -514,15 +514,36 @@ struct CWInstalledSource: Sendable {
             let full = rows.filter { !StreamRanking.isExtra($0, largest: largest, watched: size) }
             return full.isEmpty ? rows : full
         }
+        // Copies of one file can report a rounded size, or that of the whole pack. The one nearest to the watched file
+        // goes first. A pin and the add-on's own order are the viewer's choice and stay as they are.
+        func nearestCopy(of chosen: CoreStream?, in rows: [CoreStream], heard: String?) -> CoreStream? {
+            guard let chosen, size > 0, pin == nil, !SourcePreferences.reading.useAddonOrder,
+                  !chosen.isTorrent, !chosen.isUsenet,
+                  let name = chosen.behaviorHints?.filename?.lowercased(), !name.isEmpty else { return chosen }
+            func distance(_ row: CoreStream) -> Int64 {
+                guard let own = row.behaviorHints?.videoSize, own > 0 else { return .max }
+                return abs(own - size)
+            }
+            let copies = rows.filter { row in
+                row.behaviorHints?.filename?.lowercased() == name && row.name == chosen.name
+                    && !row.isTorrent && !row.isUsenet && row.isPlaybackCandidate
+                    && row.behaviorHints?.bingeGroup == chosen.behaviorHints?.bingeGroup
+                    && StreamRanking.episodeAudioPriority(row, desired: heard)
+                        == StreamRanking.episodeAudioPriority(chosen, desired: heard)
+                    && StreamRanking.passesUserFilters(row, debridCachedHashes: cached)
+            }
+            return ([chosen] + copies).min { distance($0) < distance($1) }
+        }
         if target.seconds == nil, target.episode != nil, let continuing {
             // The add-on answered for exactly this episode. A missing label never refuses a file of the watched
             // release, and neither does a series name that the last file spelled the same way.
             let offered = withoutExtras(group.streams.filter { continuing.admits($0, cached: cached) })
             let same = offered.filter { continuing.release != nil && $0.behaviorHints?.bingeGroup == continuing.release }
             func best(_ rows: [CoreStream]) -> CoreStream? {
-                StreamRanking.best([.init(id: group.id, addon: group.addon, streams: rows)],
-                                   continuity: saved?.qualityText, binge: continuing.release,
-                                   pin: pin, debridCachedHashes: cached)
+                nearestCopy(of: StreamRanking.best([.init(id: group.id, addon: group.addon, streams: rows)],
+                                                   continuity: saved?.qualityText, binge: continuing.release,
+                                                   pin: pin, debridCachedHashes: cached),
+                            in: rows, heard: continuing.language)
             }
             func spelled(_ row: CoreStream) -> Bool {
                 eligible(row, remembered: true, named: false)
@@ -573,8 +594,10 @@ struct CWInstalledSource: Sendable {
             return exact
         }
         func best(_ groups: [CoreStreamSourceGroup]) -> CoreStream? {
-            StreamRanking.best(groups, continuity: saved?.qualityText, binge: watched.release,
-                               pin: pin, debridCachedHashes: cached)
+            let chosen = StreamRanking.best(groups, continuity: saved?.qualityText, binge: watched.release,
+                                            pin: pin, debridCachedHashes: cached)
+            guard target.seconds == nil else { return chosen }
+            return nearestCopy(of: chosen, in: groups.flatMap(\.streams), heard: watched.language)
         }
         guard target.seconds == nil, let edition else { return best(groups) }
         // The proof can cover several teams under one release name. The watched one still goes first.

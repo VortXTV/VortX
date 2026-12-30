@@ -395,6 +395,41 @@ enum AppleCWSelectionTests {
         }
         let twice = file("Example.S01E02.2160p.WEB-DL.HEVC-TeamOne.mkv", size: 4_010_000_000, path: "y")
         check([own, twice].contains(carryOn([own, twice], floor: 2160, oneName)), "the same file listed twice with two sizes plays")
+        // The watched file had 4 GB. An add-on can round a size, or report that of the whole pack.
+        do {
+            let old = previousEntry
+            defer { previousEntry = old }
+            previousEntry.sourceRow = .init(filename: "Example.S01E01.2160p.WEB-DL.HEVC-TeamOne.mkv", videoSize: 4_000_000_000)
+            let name = "Example.S01E02.2160p.WEB-DL.HEVC-TeamOne.mkv"
+            for size in [4_100_000_000, 14_000_000_000] {
+                let copy = file(name, size: size, path: "z"), near = file(name, size: 4_000_000_000)
+                check(carryOn([copy, near], floor: 2160, oneName) == near && carryOn([near, copy], floor: 2160, oneName) == near,
+                      "the copy nearest to the watched size goes first, not \(size)")
+                check(carryOn([copy], floor: 2160, oneName) == copy, "a copy of \(size) alone still plays")
+            }
+            let near = file(name, size: 4_000_000_000), loading = file(name, size: 4_000_000_000, path: "z", label: "[TB download] 2160p")
+            let ready = file(name, size: 4_100_000_000, label: "[TB+] 2160p")
+            check(carryOn([loading, ready], floor: 2160, oneName) == ready && carryOn([ready, loading], floor: 2160, oneName) == ready,
+                  "a nearer size never prefers a copy the service still has to load")
+            let other = file("Example.S01E02.2160p.WEB-DL.HEVC-TeamTwo.mkv", size: 4_000_000_000)
+            let own = file(name, size: 9_000_000_000)
+            check(carryOn([other, own], floor: 2160, oneName) == own && near != own, "a nearer size never beats the watched team")
+        }
+        // A pack folder holds the episode when its range does. The file still has to name the right one.
+        func located(_ folder: String, _ name: String) -> Bool {
+            AppleCWCard.permitsMediaLocation(URL(string: "https://cdn.invalid/")!.appendingPathComponent(folder)
+                .appendingPathComponent(name), season: 1, episode: 2, filename: name)
+        }
+        let packed = "Example.S01E02.2160p.WEB-DL.HEVC-Group.mkv"
+        for folder in ["Example S01 EP01-08", "Example S01 EP01-EP08", "Example S01E01-E08", "Example S01 E01-E08 2160p",
+                       "Example S01 EP01 to EP08", "Example S01"] {
+            check(located(folder, packed), "the episode plays from the folder " + folder)
+            check(!located(folder, "Example.S01E03.2160p.WEB-DL.HEVC-Group.mkv") && !located(folder, "Example.EP03.mkv"),
+                  "another episode does not play from the folder " + folder)
+        }
+        for folder in ["Example S01 EP03-08", "Example S02 EP01-08", "Example S01 EP01", "Example S01E01", "Example S01 EP08-01"] {
+            check(!located(folder, packed), "the folder " + folder + " does not hold the episode")
+        }
         check(carryOn([file("Example.S01E02.Behind.the.Scenes.2160p.WEB-DL.HEVC-TeamOne.mkv", size: 300_000_000),
                        file("Example.S01E02.2160p.WEB-DL.HEVC-TeamTwo.mkv")], floor: 2160, oneName)
                 == file("Example.S01E02.2160p.WEB-DL.HEVC-TeamTwo.mkv"), "an extra of the watched team is not the episode")
