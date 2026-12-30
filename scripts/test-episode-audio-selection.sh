@@ -19,7 +19,7 @@ src=app/SourcesShared
     sed -n '/^    private static func fileComponents(/,/^    }$/p; /^    static func episodeMatches(/,/^    }$/p' "$src/DebridResolver.swift"
     echo '}'
     echo 'enum AppleCWCard {'
-    sed -n '/^    static func isMovieLabel(/,/^    }$/p; /^    static func permitsMediaLocation(/,/^    }$/p; /^    static func permitsMedia(/,/^    }$/p' "$src/AppleCWStart.swift"
+    sed -n '/^    static func isMovieLabel(/,/^    }$/p; /^    static func withoutCodes(/,/^    }$/p; /^    static func permitsMediaLocation(/,/^    }$/p; /^    static func permitsMedia(/,/^    }$/p' "$src/AppleCWStart.swift"
     echo '}'
     sed -n '/^struct StreamSource: /p' "$src/Addon.swift"
     sed -n '/^struct PlaybackMeta: /,/^}$/p' "$src/StremioAccount.swift"
