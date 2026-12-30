@@ -3856,6 +3856,40 @@ for (const mode of ["Next","drawer","My audio"]) {
     });
   }
 }
+for (const mode of ["prepared","Next","drawer"]) for (const kind of ["claimed day","claimed ordinal","future day",
+  "available day","available ordinal","slash","spaced slash"]) {
+  test("choice review checks inferred coordinates against the complete series (" + kind + ", " + mode + ")", async t => {
+    const videos = [1,2,3].map(n => episodeAt(2,n));
+    const usualDay = "2026-03-11";
+    if (kind === "claimed day") videos[2].released = usualDay;
+    if (kind === "claimed ordinal") videos[2].absoluteNumber = 14;
+    const file = n => {
+      const day = n === 1 ? "2026-03-10" : kind === "future day" ? "2099-03-11" : usualDay;
+      if (kind.endsWith("day")) return reviewFile("Harbour." + day.replaceAll("-",".") + ".Guest." + reviewTail);
+      if (kind.endsWith("ordinal")) return reviewFile("[Crew] Harbour - " + (n + 12) + " (2160p).mkv");
+      const name = reviewName(n).replace("S01","S02");
+      const extra = n === 1 ? "" : kind === "slash" ? "/03" : " / 03";
+      return reviewFile(name,undefined,{description:"🎬 Harbour S02 E0" + n + extra + "\n📄 " + name + "\n3 GB"});
+    };
+    const first = file(1), right = file(2);
+    const f = fixture(id => [addon("a",id === videos[0].id ? first : right)]);
+    f.meta = async () => ({ ...series,videos });
+    t.after(() => closeDetail());
+    await openDetail(newHost(), [], "series", series.id);
+    await action("open-episode",{videoId:videos[0].id});
+    await flush(); await action("play-best");
+    const start = episodeFrame(f,0,"en");
+    const expected = kind.startsWith("available") ? right.url : undefined;
+    if (mode === "prepared") {
+      start.onPrepareNextEpisode(); await flush();
+      assert.equal((await start.onPreloadNextEpisode())?.url,expected);
+    }
+    if (mode === "drawer") start.browse.play(start.browse.episodes()[1]);
+    else start.onNextEpisode(mode === "prepared" ? "eof" : undefined);
+    await flush();
+    assert.equal(f.played[1]?.url,expected);
+  });
+}
 const episodePackForms = ["Example S01 E01-E10 2160p", "Example.S01.E01-E10.2160p.WEB-DL",
   "Example S01 E01 - E10", "Example S01EP01-EP10 2160p", "Example S01E01-E10 2160p",
   "Example S01E01-10 2160p", "Example S01E01-S01E10 2160p"];

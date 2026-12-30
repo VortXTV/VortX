@@ -494,6 +494,10 @@ function episodeAddress(row: Stream, episode: Video, incoming: boolean) {
     const namedFile = leaf === file && (!!named?.series || bareEpisode(leaf)) && mediaSuffix.test(leaf);
     const namedHint = named?.series && mediaSuffix.test(file) ? hint : undefined;
     const hashRoute = torrentRoute.test(path);
+    // Comet and MediaFusion put a season/episode pair after the torrent
+    // selector. An ordinary hash/index path has no such interpretation.
+    const coordinates = /\/(?:playback\/[a-f0-9]{40}\/\d+\/\d+|play(?:back)?\/[\w-]+\/(?:[^/]+\/)?[a-f0-9]{40})\/(\d+)\/(\d+)(?:\/[^/]+)?$/i.exec(path);
+    if (coordinates && (+coordinates[1] !== episode.season || +coordinates[2] !== episode.episode)) return;
     if (/^\d{1,4}$/.test(leaf) && (!namedHint || (actionPath.test(path) && !hashRoute))) {
       const season = /\/(\d{1,3})\/\d+$/.exec(path)?.[1];
       if (+leaf !== episode.episode || (season && +season !== episode.season)) return;
@@ -595,7 +599,8 @@ const bareEpisode = (value: string) => /^(?:(?:s\d+[ ._-]*e(?:p)?|\d+x|ep?)\d+(?
 // original listing uses it. Absolute numbers are an independent inventory.
 const episodeDays = new WeakMap<Video, string>();
 const episodeNumbers = new WeakMap<Video, { series: string; number: number }>();
-const catalogue = new WeakMap<Video, { series: string; index: number }>();
+const catalogue = new WeakMap<Video, { series: string; index: number;
+  days: ReadonlyMap<string, Video | null>; numbers: ReadonlyMap<number, Video> }>();
 export function noteEpisodeNumbers(series: string, rows: readonly Video[], videos: readonly Video[]) {
   for (const video of videos) {
     episodeDays.delete(video);
@@ -624,7 +629,7 @@ export function noteEpisodeNumbers(series: string, rows: readonly Video[], video
     numbered.set(n, video);
   }
   for (const [number, video] of numbered) episodeNumbers.set(video, { series, number });
-  videos.forEach((video, index) => catalogue.set(video, { series, index }));
+  videos.forEach((video, index) => catalogue.set(video, { series, index, days, numbers:numbered }));
 }
 
 function namedEpisode(text: string, episode: Video, context?: string) {
@@ -655,7 +660,8 @@ function namedEpisode(text: string, episode: Video, context?: string) {
     const value = dated.slice(2).join("-");
     const date = episodeDays.get(episode);
     day = Date.parse(value + "T00:00:00Z");
-    if (date === undefined || date !== (episode.released?.trim().slice(0, 10) ?? "") ||
+    if (date === undefined || date !== (episode.released?.trim().slice(0, 10) ?? "") || day > Date.now() ||
+        (!date && catalogue.get(episode)?.days.has(value) !== false) ||
         !Number.isFinite(day) || new Date(day).toISOString().slice(0,10) !== value) return null;
     if (date) {
       offset = Date.parse(date) - day;
@@ -668,7 +674,10 @@ function namedEpisode(text: string, episode: Video, context?: string) {
     const season = stated ?? (packed ? digits.slice(0, -2) : undefined);
     if (season && +season !== episode.season) return null;
     local = +(packed ? digits.slice(-2) : digits) === episode.episode;
-    if (!local && !absolute && !(dashed && !id && catalogue.has(episode) && +digits > episode.episode!)) return null;
+    // A missing coordinate can follow the watched file, but an assignment
+    // elsewhere in the complete series always takes precedence.
+    if (!local && !absolute && !(dashed && !id && catalogue.get(episode)?.numbers.has(+digits) === false &&
+        +digits > episode.episode!)) return null;
   }
   if (!series || series === "episode") return;
   const tail = text.slice(match[0].length).toLowerCase();

@@ -171,6 +171,28 @@ for (const action of ["EOF","Next","drawer"]) for (const mode of ["known","unlab
     assert.equal(video()?.src,third[1].url,"the fallback never changes the series language");
   });
 }
+for (const action of ["EOF","Next","drawer"]) for (const service of ["Comet","MediaFusion"]) {
+  test("choice review checks provider coordinates before the filename (" + service + ", " + action + ")", async t => {
+    route.quality = "";
+    const member = (n,copy) => {
+      const stream = row(n,copy);
+      const season = n === 2 && copy === 2 ? 2 : 1;
+      const number = n === 2 && copy === 1 ? 3 : n;
+      const hash = "b".repeat(40);
+      const provider = service === "Comet" ? "cfg/playback/" + hash + "/0/" + copy : "playback/realdebrid/" + hash;
+      stream.url = "https://media.invalid/" + provider + "/" + season + "/" + number + "/" + stream.behaviorHints.filename;
+      return stream;
+    };
+    const original = await start(t,member);
+    if (action === "EOF") {
+      Object.assign(original,{ currentTime:original.duration, ended:true });
+      original.dispatchEvent(new FakeEvent("ended"));
+    } else if (action === "drawer") drawer(2);
+    else await next();
+    await flush();
+    assert.deepEqual(route.opens,[member(1,1).url,member(2,3).url]);
+  });
+}
 for (const action of ["Next","drawer","wait"]) {
   test("episode choice uses an accepted file after a decoder error only on request (" + action + ")", async t => {
     route.quality = "";
