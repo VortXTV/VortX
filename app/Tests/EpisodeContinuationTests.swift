@@ -396,8 +396,11 @@ import Foundation
               && !live.confirmsIssuedResolution(fresh, url: sibling.playableURL!, meta: meta)
               && !live.confirmsIssuedResolution(fresh, url: fresh.playableURL!, meta: origin),
               "a fresh grant cannot confirm a sibling, a different URL or the previous episode")
-        check(live.audioRetry(after: fresh, url: fresh.playableURL, choice: choice) == nil,
-              "a fresh resolver cannot be retained for retry")
+        let spent = live.audioRetry(after: fresh, url: fresh.playableURL, choice: choice)
+        let replacement = EpisodeSourceReceipt(videoID: video.id, owner: owner)
+        check(replacement.resumeDirectNext(spent, choice: choice) &&
+              replacement.directNext?.permitsRetry(sibling) == false && replacement.groups == nil &&
+              !admits(replacement, fresh), "a spent resolver may only exclude a file in a new lookup")
         let dated = opaque("?token=1&exp=4102444800")
         check(admits(receipt([dated]), dated), "a fresh unexpired resolver remains a one-play grant")
         let mismatched = receipt([fresh])

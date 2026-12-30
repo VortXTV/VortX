@@ -1682,6 +1682,15 @@ extension WatchedRelease {
 }
 
 extension EpisodeSourceReceipt.DirectNext {
+    static func refusal(of row: CoreStream) -> RefusedFile {
+        // These identifiers live only for the attempted transition. A match can
+        // only exclude a file, never authorize playback or identify the episode.
+        let digest = row.behaviorHints?.videoHash?.lowercased()
+        return RefusedFile(location: row.playableURL.map { WatchedRelease.mediaPath($0).hashValue },
+                           filename: WatchedRelease.memberLeaf(row)?.hashValue,
+                           videoHash: digest.flatMap { $0.isEmpty ? nil : $0.hashValue })
+    }
+
     // URL signatures can rotate between attempts. A second delivery address can
     // also describe exactly the file whose decoded audio was already refused.
     func permitsRetry(_ row: CoreStream) -> Bool {
@@ -1692,11 +1701,11 @@ extension EpisodeSourceReceipt.DirectNext {
             }) else { return false }
         } else if !rejected.isEmpty { return false }
         guard !rejected.isEmpty else { return true }
-        let name = WatchedRelease.memberLeaf(row)
-        let hash = row.behaviorHints?.videoHash?.lowercased()
-        return !rejected.contains { previous in
-            if let hash, !hash.isEmpty, previous.behaviorHints?.videoHash?.lowercased() == hash { return true }
-            return name != nil && name == WatchedRelease.memberLeaf(previous)
+        let file = Self.refusal(of: row)
+        return !rejected.contains { prior in
+            (file.location != nil && file.location == prior.location) ||
+            (file.videoHash != nil && file.videoHash == prior.videoHash) ||
+            (file.filename != nil && file.filename == prior.filename)
         }
     }
 }
@@ -1802,7 +1811,8 @@ extension EpisodeSourceReceipt {
         guard let target = directNext, let choice, choice.seriesKey == target.seriesID, video.id == videoID,
               video.season == target.season, video.episode == target.episode, !video.indicatesLive,
               video.labelScope.allows(target.seriesID), video.releaseScope.allows(target.seriesID),
-              let group = watchedReply(seriesID: target.seriesID), let proof = owner.watchedRelease(choice) else { return nil }
+              let group = watchedReply(seriesID: target.seriesID, requiringFresh: !target.rejected.isEmpty),
+              let proof = owner.watchedRelease(choice) else { return nil }
         if !proof.usesPerFileGroups {
             guard let displayed = choice.displayedHeight, let result = proof.providerNext(
                 group, target: target, displayed: displayed, rank: rank) else { return nil }
@@ -1871,7 +1881,10 @@ extension EpisodeSourceReceipt {
         }
         if let target = directNext {
             guard target.seriesID == meta.libraryId, target.season == meta.season,
-                  target.episode == meta.episode, target.issuedFreshResolution == nil else { return false }
+                  target.episode == meta.episode, target.issuedFreshResolution == nil,
+                  target.rejected.isEmpty || (target.permitsRetry(row) &&
+                    watchedReply(seriesID: target.seriesID, requiringFresh: true)?.streams.contains(row) == true)
+            else { return false }
             if !target.ranked.isEmpty {
                 guard !prepared, !resolved, admitsDirectNext(row, url: url, base: base, meta: meta, choice: choice)
                 else { return false }
@@ -1967,10 +1980,10 @@ extension EpisodeSourceReceipt {
               !target.excluded.contains(where: { WatchedRelease.mediaPath($0) == WatchedRelease.mediaPath(url) }),
               BingeAudioContinuityPolicy.shouldRetry(newlyRejected: true, rejectedCount: target.rejected.count + 1)
         else { return nil }
-        // An issued direct variant may have a different group suffix. Bind
-        // the refusal to its installation and file, never retain a resolver.
+        // A spent playback or proxy link can prove which file failed, but
+        // cannot grant a second opening. The new receipt starts without a reply.
         if let issued = target.issuedFreshResolution {
-            guard issued == row, WatchedRelease.admitsDirectURL(url),
+            guard issued == row, !row.isTorrent,
                   target.issuedInstallation == proof.installation,
                   target.issuedResolutionURL == nil || target.issuedResolutionURL == url else { return nil }
         } else if !proof.compatibleService(row, watching: target.current) {
@@ -1983,8 +1996,8 @@ extension EpisodeSourceReceipt {
             else { return nil }
         }
         let next = DirectNext(seriesID: target.seriesID, title: target.title, season: target.season,
-                              episode: target.episode, current: target.current, excluded: target.excluded.union([url]),
-                              audio: target.audio, rejected: target.rejected + [row],
+                              episode: target.episode, current: target.current, excluded: target.excluded,
+                              audio: target.audio, rejected: target.rejected + [DirectNext.refusal(of: row)],
                               currentCachedService: target.currentCachedService, selectedByViewer: target.selectedByViewer)
         let retry = AudioRetry()
         retry.pending = (videoID, owner, choice, next)
@@ -2099,6 +2112,7 @@ extension EpisodeSourceOwner {
             return fresh
         }
         let heldFile = choice?.watchedClass == .instant && proof.hasFileSpecificRelease && current?.isTorrent == true
+        if let attempt = cold?.directNext, !attempt.rejected.isEmpty, freshReply() == nil { return [] }
         if choice?.watchedClass == .peerToPeer || heldFile {
             // Only a real foreground advance may continue the torrent route. Read
             // every claim from the fresh reply before trusting an index in a pack.

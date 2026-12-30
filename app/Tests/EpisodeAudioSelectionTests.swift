@@ -507,7 +507,7 @@ extension EpisodeAudioSelectionTests {
                       !opens(next, live(next, deadline: 0, watching: prior)) && opens(next, ticket) && !opens(next, ticket),
                       "one supported pack or member change is live-only and exact")
                 let refused = live(next, watching: prior)
-                refused.directNext?.rejected = [next]
+                refused.directNext?.rejected = [EpisodeSourceReceipt.DirectNext.refusal(of: next)]
                 check(picked(refused).isEmpty && !opens(next, refused), "a previously refused query member stays refused")
             }
             for ids in ["=25&file_id=0", "=26&file_id=1", "=025&file_id=0", "=0&file_id=0", "=-1&file_id=0",
@@ -697,6 +697,49 @@ extension EpisodeAudioSelectionTests {
         }
         let play = "api/v1/debrid/playback/"
         let stream = "api/v1/engine/stream"
+        // The decoder is the first place we may learn the file has only the wrong language.
+        // Only a new reply may issue a sibling, even when all six use the same provider.
+        func retryOpening(_ mounted: CoreStream, _ rows: [CoreStream], rotated: CoreStream, manual: Bool) {
+            let refused = rows[0], second = rows[1]
+            let issued = live(refused, watching: mounted, siblings: Array(rows.dropFirst()))
+            issued.directNext?.selectedByViewer = manual
+            check(select(rows, watching: mounted, prepared: true).isEmpty && !opens(refused, issued, prepared: true)
+                  && picked(issued).contains(refused) && opens(refused, issued),
+                  "the first \(manual ? "manual" : "automatic") provider action is only opened at play")
+            check(issued.audioRetry(after: second, url: second.playableURL, choice: choice) == nil &&
+                  issued.audioRetry(after: refused, url: second.playableURL, choice: choice) == nil,
+                  "a different action cannot claim the decoder result")
+            let retry = issued.audioRetry(after: refused, url: refused.playableURL, choice: choice)
+            let newer = EpisodeSourceReceipt(videoID: meta.videoId, owner: owner)
+            check(newer.resumeDirectNext(retry, choice: choice) && newer.directNext?.current == mounted &&
+                  newer.directNext?.selectedByViewer == manual && newer.directNext?.excluded == [mounted.playableURL!] &&
+                  newer.directNext?.issuedFreshResolution == nil && newer.directNext?.ranked.isEmpty == true &&
+                  newer.directNext?.rejected.count == 1 && !opens(second, newer),
+                  "carry only the watched source and a denial, never the spent provider link or another grant")
+            func reply(_ rows: [CoreStream], expires: TimeInterval = .infinity) {
+                newer.acceptWatched(.init(id: base, addon: addon, streams: rows), seriesID: meta.libraryId,
+                    provider: .init(source: .init(base: base, name: addon), videoID: meta.videoId, streamID: meta.videoId,
+                                    metadataID: nil, matchesWatchedInstallation: true), deadline: expires)
+            }
+            reply(rows, expires: 0)
+            check(picked(newer).isEmpty && !opens(second, newer), "expired replies cannot revive provider permissions")
+            reply([rotated])
+            check(picked(newer).isEmpty && !opens(rotated, newer), "another handle cannot revive the refused filename")
+            reply(rows)
+            let eligible = picked(newer)
+            check(!eligible.contains(refused) && !opens(refused, newer) && eligible.contains(second) &&
+                  !opens(second, newer, prepared: true) && opens(second, newer) && !opens(second, newer),
+                  "a fresh provider reply must open the verified sibling once after a decoder mismatch")
+            let duplicate = EpisodeSourceReceipt(videoID: meta.videoId, owner: owner)
+            check(!duplicate.resumeDirectNext(retry, choice: choice), "a provider retry cannot be spent twice")
+        }
+        let requests = ["", ".AAC", ".DDP", ".HDR", ".DTS", ".HEVC"].enumerated().map { i, tag in
+            row(2, label: tag, path: play + keyB + "/-/" + keyB + "\(i)/" + keyA)
+        }
+        for manual in [false, true] {
+            retryOpening(row(1, path: play + keyA + "/-/" + keyA + "/" + keyB), requests,
+                         rotated: row(2, path: play + keyB + "/-/" + keyA + "/" + keyB), manual: manual)
+        }
         for label in ["", ".English"] {
             let source = row(1, label: label, path: play + keyA + "/-/" + keyA + "/" + keyB)
             let member = row(2, label: label, path: play + keyB + "/-/" + keyB + "/" + keyA)
@@ -757,14 +800,18 @@ extension EpisodeAudioSelectionTests {
             check(picked(ticket).isEmpty && !opens(bad, ticket), "a flag outside its supported endpoint is not a playback grant")
         }
         func proxy(_ episode: Int, host: String = "https://relay.example.org", profile: String = "home",
-                   nested: String? = nil, additional: String = "") -> CoreStream {
+                   nested: String? = nil, additional: String = "", label: String = "") -> CoreStream {
             var components = URLComponents()
-            components.queryItems = [.init(name: "d", value: nested ?? row(episode).url!),
+            components.queryItems = [.init(name: "d", value: nested ?? row(episode, label: label).url!),
                                      .init(name: "profile", value: profile)]
-            return row(episode, server: host, path: "proxy", leaf: "stream",
+            return row(episode, label: label, server: host, path: "proxy", leaf: "stream",
                        query: "?" + components.percentEncodedQuery! + additional)
         }
         let mountedProxy = proxy(1), nextProxy = proxy(2)
+        for manual in [false, true] {
+            retryOpening(mountedProxy, [nextProxy, proxy(2, label: ".AAC")],
+                         rotated: proxy(2, nested: row(2, query: "?exp=4102444800").url), manual: manual)
+        }
         check(onePlay(nextProxy, watching: mountedProxy), "only a previously used proxy may deliver the verified public file once")
         let declined = EpisodeSourceReceipt.DirectNext(seriesID: "series", title: "Example", season: 1, episode: 2,
             current: mountedProxy, excluded: [mountedProxy.playableURL!, nextProxy.playableURL!], audio: "en")
@@ -993,7 +1040,7 @@ extension EpisodeAudioSelectionTests {
             current: previous, excluded: [previous.playableURL!, normal.playableURL!], audio: "en")
         check(!failed.permitsRetry(normal) && !failed.permitsRetry(row(2, query: "?exp=4102444800")) && failed.permitsRetry(right),
               "a failed path stays excluded before an audio refusal")
-        failed.rejected = [normal]
+        failed.rejected = [EpisodeSourceReceipt.DirectNext.refusal(of: normal)]
         check(!failed.permitsRetry(row(2, path: "mirror")), "a rejected member cannot return through a mirror")
         check(select([rip, normal], watching: previous) == [normal], "keep the original grade before considering the web fallback")
         check(select([row(2, grade: "WEBRip", height: 1080)], watching: previous).isEmpty &&
