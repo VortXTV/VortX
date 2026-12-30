@@ -12055,7 +12055,7 @@ struct PlayerScreen: View {
         let receipt = canCompleteMissingOrigin ? missingOrigin : nil
         rememberWatchedSourceClass(seriesKey: key)
         if let receipt, seriesItemAnchored, let meta = curMeta, let url = curURL,
-           let release = CWPlayedRelease(stream: curSourceStream, installation: mountedInstallation),
+           let stream = curSourceStream, let release = CWPlayedRelease(stream: stream, installation: mountedInstallation),
            LastStreamStore.completeRelease(release, libraryId: key, videoId: meta.videoId,
                                            profileID: ProfileStore.shared.activeID, url: url, presentedAt: receipt.savedAt) {
             missingOrigin = nil
