@@ -583,8 +583,31 @@ enum AppleCWSelectionTests {
             check(carryOn([running("03"), running("02")], numbered) == running("02"), "episode 2 comes after episode 1")
             check(carryOn([running("03")], numbered) == nil, "episode 3 is not the next one")
             watchedFile("[SubGroup] Example - 25 (1080p).mkv", size: 4_000_000_000)
-            check(carryOn([running("27"), running("26")], numbered) == running("26") && carryOn([running("02")], numbered) == running("02"),
-                  "a number over all seasons goes on by one, and the number of the episode itself is right too")
+            check(carryOn([running("27"), running("26")], numbered) == running("26") && carryOn([running("02")], numbered) == nil,
+                  "a number over all seasons goes on by one, and its own second episode is not the next one")
+            func marked(_ name: String) -> CoreStream { file(name, path: "marked", label: "1080p", release: "addon|1080p|WEB-DL") }
+            check(carryOn([marked("[SubGroup] Example S1 - 02 (1080p).mkv")], numbered) != nil, "the season in the name confirms the episode number")
+            check(carryOn([marked("[SubGroup] Example S2 - 02 (1080p).mkv")], numbered) == nil
+                    && carryOn([marked("[SubGroup] Example 2nd Season - 26 (1080p).mkv")], numbered) == nil, "another season in the name does not")
+            watchedFile("[SubGroup] Example S2 - 01 (1080p).mkv", size: 4_000_000_000)
+            check(carryOn([marked("[SubGroup] Example S2 - 02 (1080p).mkv")], numbered) != nil, "files can count their seasons differently from the catalogue")
+            previousEntry.sourceRow = nil
+            check(carryOn([running("03"), running("02")], numbered) == running("02") && carryOn([running("03")], numbered) == nil,
+                  "without the watched file's name the first season still goes by its number")
+            // An upscaled picture and another year are not the watched release.
+            watchedFile("Example.S01E01.2160p.WEB-DL.HEVC-TeamOne.mkv", size: 4_000_000_000)
+            let real = file("Example.S01E02.2160p.WEB-DL.HEVC-TeamTwo.mkv", path: "real")
+            for word in ["AI.Upscaled", "Upscaled", "AI.Enhanced"] {
+                let scaled = file("Example.S01E02.2160p.\(word).WEB-DL.HEVC-TeamOne.mkv")
+                check(carryOn([scaled, real], floor: 2160, oneName) == real && carryOn([scaled], floor: 2160, oneName) == scaled,
+                      "a real picture comes before one marked \(word)")
+            }
+            watchedFile("Example.2004.S01E01.2160p.WEB-DL.HEVC-TeamOne.mkv", size: 4_000_000_000)
+            let remade = file("Example.1978.S01E02.2160p.WEB-DL.HEVC-TeamOne.mkv")
+            let right = file("Example.2004.S01E02.2160p.WEB-DL.HEVC-TeamOne.mkv")
+            let yearless = file("Example.S01E02.2160p.WEB-DL.HEVC-TeamOne.mkv")
+            check(carryOn([remade], floor: 2160, oneName) == nil && carryOn([remade, right], floor: 2160, oneName) == right
+                    && carryOn([yearless], floor: 2160, oneName) == yearless, "a file of another year is another show")
             // With full proof only a bonus clip of the watched team is left. The whole answer has the episode.
             watchedFile("Example.S01E01.2160p.WEB-DL.HEVC-TeamOne.mkv", size: 4_000_000_000)
             let sure = WatchedRelease(installed: [(primary, "Same name")], profile: viewer, installation: token, addon: "Same name",

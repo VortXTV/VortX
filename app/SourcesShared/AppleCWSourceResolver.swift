@@ -393,6 +393,8 @@ struct CWInstalledSource: Sendable {
         /// episode and its title is the same as in the watched file.
         func isWatchedTeam(_ row: CoreStream, after watched: String?) -> Bool {
             let file = StreamRanking.episodeFile(row)
+            func picture(_ name: String?) -> String? { name.flatMap { StreamRanking.junkClass(StreamRanking.perFileTags($0.lowercased())) } }
+            guard picture(row.behaviorHints?.filename) == picture(watched) else { return false }
             guard (release != nil && row.behaviorHints?.bingeGroup == release)
                     || (grade != nil && file.grade?.rawValue == grade) else { return false }
             if let team { return file.teamKey == team }
@@ -533,6 +535,19 @@ struct CWInstalledSource: Sendable {
         return Int(filename[field].filter(\.isNumber))
     }
 
+    /// The season in "Example S2 - 02" or "Example 2nd Season - 02".
+    static func seasonMark(_ filename: String?) -> Int? {
+        guard runningNumber(filename) != nil, let filename,
+              let field = filename.range(of: #"(?i)[ _](?:s[0-9]{1,2}|season[ _][0-9]{1,2}|[0-9]{1,2}(?:st|nd|rd|th)[ _]season)(?=[ _]+\p{Pd})"#,
+                                         options: .regularExpression) else { return nil }
+        return Int(filename[field].filter(\.isNumber))
+    }
+
+    /// The year that belongs to the name of the show, in front of the episode number.
+    static func seriesYear(_ filename: String?) -> Int? {
+        filename.flatMap { SourceTitleMatch.year(from: StreamRanking.numberedTitle($0)) }
+    }
+
     /// A catalogue often names a series differently from its files, for example in another language.
     static func spellsSeries(_ row: CoreStream, as saved: LastStreamStore.Entry?, installation: String) -> Bool {
         if let played = saved?.playedRelease?.series {
@@ -557,12 +572,22 @@ struct CWInstalledSource: Sendable {
         guard card.id == titleID, card.type == type, target.id == provider.videoID, group.id == transport,
               group.addon == provider.source.name,
               PlaybackInstallation.token(for: group.id, profile: profile) == installation else { return nil }
-        // "Example - 02" counts within a season or over all of them. It has to follow the number of the watched file.
-        let count = target.seconds == nil ? Self.runningNumber(saved?.sourceRow?.filename) : nil
+        // "Example - 02" counts within a season or over all of them, so it has to follow the number of the watched file.
+        // A season in the name, as in "Example S2 - 02", counts too, also when files and catalogue number them differently.
+        let watchedName = target.seconds == nil ? saved?.sourceRow?.filename : nil
+        let count = Self.runningNumber(watchedName), watchedYear = Self.seriesYear(watchedName)
         func continuesCount(_ row: CoreStream) -> Bool {
-            guard let count, let episode = target.episode, let number = Self.runningNumber(row.behaviorHints?.filename) else { return true }
-            let step = saved?.season == episode.season ? saved?.episode.map { episode.episode - $0 } ?? 1 : 1
-            return number == count + step || number == episode.episode
+            let name = row.behaviorHints?.filename
+            guard let episode = target.episode, let number = Self.runningNumber(name) else { return true }
+            let sameSeason = saved?.season == episode.season, mark = Self.seasonMark(name)
+            if let mark, mark != episode.season, !sameSeason || mark != Self.seasonMark(watchedName) { return false }
+            if mark == episode.season, number == episode.episode { return true }
+            guard let count else { return episode.season != 1 || number == episode.episode }
+            return number == count + (sameSeason ? saved?.episode.map { episode.episode - $0 } ?? 1 : 1)
+        }
+        func keepsYear(_ row: CoreStream) -> Bool {
+            guard let watchedYear, let own = Self.seriesYear(row.behaviorHints?.filename) else { return true }
+            return own == watchedYear
         }
         func eligible(_ row: CoreStream, remembered: Bool, named: Bool = true) -> Bool {
             guard let release = CWPlayedRelease(stream: row, installation: installation),
@@ -572,8 +597,8 @@ struct CWInstalledSource: Sendable {
                   SourceTitleMatch.passes(texts: [row.behaviorHints?.filename, row.description, row.name],
                                           target: title, threshold: threshold) else { return false }
             if target.seconds == nil {
-                guard saved?.playedRelease?.repeatsFile(release) != true, continuesCount(row),
-                      !named || StreamRanking.perFileSeries(row, title: title.title, required: false) else { return false }
+                guard saved?.playedRelease?.repeatsFile(release) != true, continuesCount(row), keepsYear(row),
+                      !named || StreamRanking.perFileSeries(row, title: title.title, required: false, watchedYear: watchedYear) else { return false }
             }
             return true
         }
