@@ -463,7 +463,21 @@ extension EpisodeAudioSelectionTests {
         check(picked(otherReply) == [otherAudio] && !opens(otherAudio, otherReply, prepared: true)
               && opens(otherAudio, otherReply) && !opens(otherAudio, otherReply),
               "an anonymous last choice remains bound to one fresh playback")
+        func decoderAllows(_ next: CoreStream, _ ticket: EpisodeSourceReceipt, watching: CoreStream) -> Bool {
+            guard let proof = owner.watchedRelease(choice, watching: watching) else { return false }
+            return owner.canPlayOtherMain(proof, row: next, url: next.playableURL, meta: meta,
+                ref: nil, providers: nil, receipt: ticket)
+        }
+        check(decoderAllows(otherAudio, otherReply, watching: anonymousPrevious) &&
+              !decoderAllows(otherAudio, live(otherAudio), watching: anonymousPrevious),
+              "a nameless last-resort member needs its own issued address in the decoder")
+        let ripDub = row(2, grade: "WEBRip", label: ".French")
+        let ripReply = live(ripDub, watching: previous)
+        check(picked(ripReply) == [ripDub] && opens(ripDub, ripReply) && decoderAllows(ripDub, ripReply, watching: previous),
+              "a verified same-team WEB alternative can keep playing after its audio opens")
         SourcePreferences.$stub.withValue(languageOnly) {
+            check(!decoderAllows(otherAudio, otherReply, watching: anonymousPrevious) &&
+                  !decoderAllows(ripDub, ripReply, watching: previous), "an issued member respects a new audio restriction")
             check(picked(live(otherAudio)).isEmpty, "anonymous audio still respects an explicit language restriction")
         }
         for bad in [anonymousPrevious, anonymous(2, description: "Another.Show.S01E02.2160p.WEB-DL.mkv"),
@@ -527,6 +541,78 @@ extension EpisodeAudioSelectionTests {
             let next = requests(2, headers), ticket = live(next, watching: requests(1, headers))
             check(picked(ticket).isEmpty && !opens(next, ticket),
                   "unverified request identity cannot displace a playable file")
+        }
+        for shown in ["Example S01E02 2160p WEB-DL HEVC-Group.mkv", "[www.site.org] " + namedFile,
+                      namedFile.replacingOccurrences(of: ".mkv", with: "[site.org].mkv"),
+                      namedFile.replacingOccurrences(of: ".mkv", with: ".mp4"),
+                      namedFile.replacingOccurrences(of: "E02.", with: "E02.Arrival.")] {
+            let next = row(2, extra: ["description": "\(shown)\n3 GB"])
+            let ticket = live(next, watching: previous)
+            check(picked(ticket) == [next] && opens(next, ticket),
+                  "the add-on can format its display name differently from its verified file \(shown)")
+        }
+        for wrong in ["Other.S01E02.2160p.WEB-DL.HEVC-Group.mkv", "Example.S01E02.720p.WEB-DL.HEVC-Other.mkv"] {
+            let next = row(2, extra: ["description": "Example S01E02\n\(wrong)\n3 GB"])
+            check(picked(live(next, watching: previous)).isEmpty, "conflicting files still veto a repeated label")
+        }
+        let sampleName = namedFile.replacingOccurrences(of: "E02.", with: "E02.Sample.")
+        let sampleLabel = row(2, extra: ["description": "\(sampleName)\n3 GB"])
+        let sampleReply = live(sampleLabel, watching: previous)
+        check(picked(sampleReply).isEmpty && !opens(sampleLabel, sampleReply),
+              "a sample label contradicts a clean filename even in the episode title slot")
+        for (number, expected) in [(2, true), (3, false)] {
+            let name = "Example - S01E02 - 3 Days.2160p.WEB-DL.HEVC-Group.mkv"
+            let item = row(2, path: "tt12345678/1/\(number)", leaf: name,
+                           extra: ["behaviorHints": ["filename": name, "bingeGroup": "watched"]])
+            let reply = live(item, watching: previous)
+            check(picked(reply) == (expected ? [item] : []) && opens(item, reply) == expected,
+                  "the numeric episode title exception still checks numbered routes \(number)")
+        }
+        let routeHash = String(repeating: "d", count: 40)
+        for route in ["cfg/playback/\(routeHash)/0/0", "playback/realdebrid/\(routeHash)",
+                      "play/realdebrid/auth/\(routeHash)", "tt12345678"] {
+            for named in [true, false] {
+                let prior = row(1, path: route + "/1", leaf: named ? "1/" + previous.behaviorHints!.filename! : "1")
+                for (season, number) in [(1, 2), (1, 3), (2, 2)] {
+                    let entry = row(2, path: route + "/\(season)", leaf: "\(number)" + (named ? "/" + namedFile : ""))
+                    let ticket = live(entry, watching: prior)
+                    if season == 1 && number == 2 {
+                        check(picked(ticket) == [entry] && opens(entry, ticket),
+                              "a matching provider coordinate remains playable \(route) \(named)")
+                    } else {
+                        check(picked(ticket).isEmpty && !opens(entry, ticket) &&
+                              !WatchedRelease.matchesEpisode(entry, season: 1, episode: 2),
+                              "a filename cannot overrule the provider season or episode \(route) \(named) \(season) \(number)")
+                    }
+                }
+            }
+        }
+        for path in ["media/123/4", "files/\(routeHash)/3", "api/torrentio/\(routeHash)/1/3"] {
+            let next = row(2, path: path)
+            check(WatchedRelease.matchesEpisode(next, season: 1, episode: 2),
+                  "unrelated numeric directories and single file indexes are not episode claims")
+        }
+        for marker in ["S01E02", "S01 E02", "S01.E02", "S01 EP02", "1x02"] {
+            for label in ["", ".English"] {
+                let name = row(2, label: label).behaviorHints!.filename!
+                for text in ["Example \(marker)\n\(name)\n3 GB",
+                             "🎬 Example \(marker)\n🎥 WEB-DL 🎞 HEVC\n📦 3 GB\n📄 \(name)"] {
+                    let next = row(2, label: label, extra: ["description": text])
+                    let ticket = live(next, watching: previous)
+                    check(select([next], watching: previous) == [next] && picked(ticket) == [next] && opens(next, ticket),
+                          "the heading and named member can agree on the same episode \(text)")
+                }
+            }
+        }
+        for other in ["S01E03", "S02 E02", "S01 E02E03", "1x02-03", "S01E02v2-E03",
+                      "S01E02.x265 E03", "S01E02/03", "S01E02 / 03", "S01E02/03 2160p", "S01E02/03.WEB-DL",
+                      "S01E02%2F03.mkv", "S01E02/03-English", "S01E02-E03.mkv"] {
+            for text in ["Example \(other)\n\(namedFile)\n3 GB", "\(namedFile)\nExample \(other)\n3 GB"] {
+                let next = row(2, extra: ["description": text])
+                let ticket = live(next, watching: previous)
+                check(select([next], watching: previous).isEmpty && picked(ticket).isEmpty && !opens(next, ticket),
+                      "a conflicting label or a second episode vetoes the member \(text)")
+            }
         }
         for range in ["S01 E01-E10", "S01.E01-E10", "S01 E01 - E10", "S01EP01-EP10",
                       "S01E01-E10", "S01E01-10", "S01E01-S01E10", "S01 E02–S01 E10", "S01E01-E02"] {
@@ -641,6 +727,29 @@ extension EpisodeAudioSelectionTests {
             extra["description"] = about
             return row(episode, leaf: name, extra: extra)
         }
+        let bareStart = labelled("S01E01.2160p.WEB-DL.HEVC-Group.mkv", 1)
+        let bareNext = labelled("S01E02.2160p.WEB-DL.HEVC-Group.mkv", 2)
+        let bareOther = labelled("S01E02.2160p.WEB-DL.French.HEVC-Group.mkv", 2)
+        for item in [bareNext, bareOther] {
+            let stale = live(item, armed: false, watching: bareStart)
+            check(!opens(item, stale, prepared: true) && !opens(item, stale),
+                  "an unarmed receipt cannot reuse a bare release after losing its live witness")
+            let grant = live(item, watching: bareStart)
+            check(picked(grant) == [item] && !opens(item, grant, prepared: true) &&
+                  opens(item, grant) && !opens(item, grant),
+                  "two bare season filenames from the same release need a live reply for the requested episode")
+        }
+        check(picked(live(bareOther, watching: bareStart, siblings: [bareNext])) == [bareNext],
+              "the untagged bare file precedes a confirmed different language")
+        SourcePreferences.$stub.withValue(languageOnly) {
+            check(picked(live(bareOther, watching: bareStart)).isEmpty, "an explicit audio filter still wins on bare files")
+        }
+        for bad in [labelled("S01E03.2160p.WEB-DL.HEVC-Group.mkv", 2),
+                    labelled("S01E02.2160p.WEB-DL.HEVC-Other.mkv", 2),
+                    labelled("S01E02.2160p.WEB-DL.HEVC-Group.mkv", 2, about: "Unrelated.S01E02.2160p"),
+                    labelled("Other.S01E02.2160p.WEB-DL.HEVC-Group.mkv", 2)] {
+            check(picked(live(bad, watching: bareStart)).isEmpty, "a bare start cannot mask a release or title conflict")
+        }
         for text in ["3 Days", "012 - The Storm"] {
             let next = labelled("Example - S01E02 - " + text + ".2160p.WEB-DL.HEVC-Group.mkv", 2)
             let grant = live(next, watching: previous)
@@ -703,6 +812,44 @@ extension EpisodeAudioSelectionTests {
                   "a conflicting absolute number cannot hide in a transfer summary")
             for bad in [current, third, numbered(2, series: "Other"), numbered(2, crew: "Wrong")] {
                 check(numberedPick([bad]).isEmpty, "an absolute filename cannot override the title, team or episode")
+            }
+        }
+        for path in ["api/debrid/playback", "api/proxy", "direct"] {
+            func member(_ episode: Int, _ suffix: String, _ id: String, size: Int = 1_400_000_000) -> CoreStream {
+                let name = "Example.S01E0\(episode).2160p.WEB-DL.\(suffix).mkv"
+                return row(episode, path: "\(path)/\(id)", leaf: name, extra: [
+                    "behaviorHints": ["filename": name, "bingeGroup": "watched", "videoSize": size] as [String: Any]])
+            }
+            let other = member(2, "H.265.DDP5.1.Atmos-Other", "x", size: 7_900_000_000)
+            for suffix in ["HEVC-Group", "x265.10bit.HDR.DDP5.1-NTb", "H264-ETHEL[EZTVx.to]"] {
+                let watching = member(1, suffix, "old")
+                let facts = StreamRanking.episodeFile(watching)
+                let frozen = SeriesSourceSticky.Snapshot(seriesKey: meta.libraryId, profile: profile,
+                    addon: addon, bingeGroup: "watched", audioLanguage: "en", resolution: 2160, watchedClass: .instant,
+                    installation: choice.installation, measuredResolution: 2160, displayedHeight: 2160,
+                    sourceGrade: facts.grade?.rawValue, releaseTeamKey: facts.teamKey)
+                func winner(_ rows: [CoreStream]) -> CoreStream? {
+                    let receipt = live(rows[0], watching: watching, siblings: Array(rows.dropFirst()))
+                    let groups = owner.automaticGroups(receipt.groups ?? [], choice: frozen, season: 1, episode: 2,
+                        directOnly: false, cold: receipt, checkingAudioFor: meta.name)
+                    guard let selected = StreamRanking.rankedCandidates(groups, continuity: nil, binge: frozen.bingeGroup,
+                        sticky: frozen.source, stickyAuthoritative: false, preserveChosenRelease: true,
+                        desiredAudioLanguage: "en", qualityFloor: 2160, keepInstantSource: true, strictEpisode: true).first,
+                        receipt.admitsMemberForPlayback(selected, url: selected.playableURL!, base: base, meta: meta,
+                            choice: frozen, resolved: false, prepared: false) else { return nil }
+                    return selected
+                }
+                let exact = member(2, suffix, "a"), rounded = member(2, suffix, "b", size: 1_410_000_000)
+                for peers in [[other], [rounded], [other, rounded]] {
+                    check(winner(peers + [exact]) == exact && winner([exact] + peers) == exact,
+                          "the watched cut wins over another upload or a larger file \(path) \(suffix) \(peers.count)")
+                }
+                let bonus = member(2, "Behind.the.Scenes." + suffix, "c", size: 18_000_000)
+                check(winner([bonus, other]) == other, "an extra must not defeat the complete episode")
+                if path != "direct" {
+                    check(winner([exact, member(2, suffix, "b", size: 9_000_000_000)]) == nil,
+                          "a different delivery with a grossly different size is not a rounding difference")
+                }
             }
         }
         let nearest = row(2, path: "one", size: 3_010_000_000)
@@ -1265,13 +1412,61 @@ extension EpisodeAudioSelectionTests {
             }
             let dubbed = row(2, label: ".French", release: following)
             let unwritten = row(2, release: following)
+            func issuedStart(_ item: CoreStream, prepared: Bool = true, url: URL? = nil) -> Bool {
+                owner.canPlayOtherMain(watched, row: item, url: url ?? item.playableURL, meta: meta,
+                                       ref: nil, providers: nil, receipt: nil, preparedLaunch: prepared)
+            }
+            check(issuedStart(dubbed) && issuedStart(unwritten), "a verified cold launch can play the only main track")
+            check(!issuedStart(dubbed, prepared: false) && !issuedStart(dubbed, url: current.playableURL) &&
+                  !issuedStart(row(3, label: ".French", release: following)) &&
+                  !issuedStart(row(2, label: ".French", release: "elsewhere|" + String(repeating: "b", count: 40))),
+                  "cold audio fallback cannot outlive its launch or change episode, origin or address")
+            SourcePreferences.$stub.withValue(languageOnly) {
+                check(!issuedStart(dubbed), "an explicit audio filter stays in force on the first decoder admission")
+            }
             check(perFile(dubbed) == [dubbed] && perFile(dubbed, mine: true).isEmpty,
                   "only an unlocked final reply can offer a matching per-file dub")
+            let perFileChoice = SeriesSourceSticky.Snapshot(seriesKey: meta.libraryId, profile: profile,
+                addon: addon, bingeGroup: playing, audioLanguage: "en", resolution: 2160, watchedClass: .instant,
+                installation: choice.installation, measuredResolution: 2160, displayedHeight: 2160,
+                sourceGrade: file.grade?.rawValue, releaseTeamKey: file.teamKey)
+            let english = row(2, label: ".English", release: namespace + "|" + String(repeating: "c", count: 40))
+            let local = row(2, label: ".English", server: "https://localhost", release: following)
+            func recover(_ first: CoreStream, watching prior: CoreStream, siblings: [CoreStream],
+                         rejected: Bool = false, allow: (CoreStream) -> Bool = { _ in true }) -> [CoreStream] {
+                let ticket = live(first, watching: prior, siblings: siblings)
+                if rejected { ticket.directNext?.rejected = [EpisodeSourceReceipt.DirectNext.refusal(of: first)] }
+                let result = ticket.recoverDirectNext(video, choice: perFileChoice) { groups in
+                    StreamRanking.rankedCandidates(groups, continuity: nil, binge: playing,
+                        sticky: perFileChoice.source, stickyAuthoritative: false, preserveChosenRelease: true,
+                        desiredAudioLanguage: "en", qualityFloor: 2160, keepInstantSource: true,
+                        strictEpisode: true).filter(allow)
+                }
+                guard let result, let winner = result.candidates.first,
+                      ticket.admitsMemberForPlayback(winner, url: winner.playableURL!, base: base, meta: meta,
+                          choice: perFileChoice, resolved: false, prepared: false) else { return [] }
+                return result.candidates
+            }
             for rows in [[dubbed, unwritten], [unwritten, dubbed]] {
-                let preferred = watched.directNextGroups([.init(id: base, addon: addon, streams: rows)],
-                    title: meta.name, season: 1, episode: 2, watching: current, audio: "en",
-                    excluding: [current.playableURL!]).flatMap(\.streams)
-                check(preferred == [unwritten], "an unlabelled matching member stays ahead of a per-file dub")
+                check(recover(rows[0], watching: current, siblings: [rows[1]]) == [unwritten],
+                      "an unlabelled matching member stays ahead of a per-file dub")
+            }
+            let foreign = dubbed
+            check(recover(english, watching: current, siblings: [foreign]) == [english],
+                  "a playable preferred per-file member wins")
+            check(recover(english, watching: current, siblings: [foreign], rejected: true) == [foreign],
+                  "a previously refused dub cannot displace the remaining member")
+            check(recover(english, watching: current, siblings: [foreign], allow: { $0 != english }) == [foreign],
+                  "a host rejection is applied before choosing the preferred audio")
+            check(recover(local, watching: current, siblings: [foreign]) == [foreign],
+                  "a private URL cannot displace the playable last member")
+            let original = row(1, series: "Example.2014", release: playing)
+            for label in [".French", ".English", ""] {
+                let older = row(2, series: "Example.2014", label: label, release: following)
+                let remake = row(2, series: "Example.2024", label: label, release: following)
+                check(recover(older, watching: original, siblings: []) == [older]
+                      && recover(remake, watching: original, siblings: []).isEmpty,
+                      "a per-file member cannot cross a proven remake year \(label)")
             }
             for bad in [row(2, release: "other|" + following), row(2, release: following + "0"),
                         row(2, release: following, extra: ["name": "[AD+] 4K"]),

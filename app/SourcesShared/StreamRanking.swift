@@ -513,11 +513,34 @@ enum StreamRanking {
         let marker = regex(episodeMarker)?.firstMatch(in: label, range: range)
             ?? regex(absolute)?.firstMatch(in: label, range: range)
         guard let marker, let match = Range(marker.range, in: label) else { return nil }
-        var prefix = String(label[..<match.lowerBound])
+        var prefix = String(label[..<match.lowerBound].drop { !$0.isLetter && !$0.isNumber && $0 != "[" })
         if prefix.hasPrefix("[") { prefix = withoutReleasePrefix(prefix) }
         let name = SourceTitleMatch.normalized(prefix)
         if name == "episode", prefix.contains(":") { return nil }
         return name.isEmpty ? nil : name
+    }
+
+    // A display line may use a site tag, different separators/container or
+    // an episode name between the coordinate and the same technical tags.
+    static func isEpisodeDisplayName(_ leaf: String, of member: String) -> Bool {
+        if leaf.hasSuffix(member) {
+            let prefix = leaf.dropLast(member.count).filter { $0.isLetter || $0.isNumber }
+            if prefix.isEmpty || prefix == "file" || prefix == "filename" { return true }
+        }
+        func tokens(_ file: String) -> [Substring] {
+            let stem = (file as NSString).deletingPathExtension.replacingOccurrences(
+                of: #"^\[(?:[a-z0-9-]+\.)+[a-z]{2,12}\]|\[(?:[a-z0-9-]+\.)+[a-z]{2,12}\]$"#,
+                with: " ", options: .regularExpression)
+            return SourceTitleMatch.normalized(stem).split(separator: " ")
+        }
+        let expected = tokens(member), shown = tokens(leaf)
+        if expected == shown { return true }
+        guard shown.count > expected.count,
+              let index = expected.firstIndex(where: { matches(String($0), #"^s[0-9]{1,4}ep?[0-9]{1,4}$"#) }),
+              index + 1 < expected.count, matches(String(expected[index + 1]), #"^(?:[0-9]{3,4}[pi]|4k)$"#),
+              shown.starts(with: expected[...index]), shown.suffix(expected.count - index - 1).elementsEqual(expected[(index + 1)...])
+        else { return false }
+        return shown[(index + 1)...].prefix(shown.count - expected.count).allSatisfy { $0.allSatisfy(\.isLetter) }
     }
 
     /// Check each direct filename and numbered line independently. A pack
@@ -535,6 +558,7 @@ enum StreamRanking {
                 if numberedFile && line.lowercased() == file { continue }
                 var label = String(line)
                 if !direct && numberedFile {
+                    if label.hasPrefix("["), isEpisodeDisplayName(label.lowercased(), of: file) { continue }
                     // Strip only presentation labels. The series and episode after
                     // them still veto the file when either conflicts.
                     if let tag = label.range(of: #"(?i)^\s*(?:folder|file|title)\s*:\s*"#, options: .regularExpression) {
@@ -1031,11 +1055,7 @@ enum StreamRanking {
             let largest = slots.compactMap { ordered[$0].stream.behaviorHints?.videoSize }.max() ?? 0
             let copies = slots.map { index in
                 let stream = ordered[index].stream
-                let size = stream.behaviorHints?.videoSize ?? 0
-                let file = episodeBasename(stream)
-                let tags = perFileTags(file)
-                let extra = (size > 0 && size < largest / 4) || (tags != file &&
-                    boundedMatch(tags, #"behind[ ._-]+the[ ._-]+scenes|deleted[ ._-]+scenes?|featurettes?|recap|teaser|promo|preview|trailers?"#))
+                let extra = isExtra(stream, largest: largest, watched: 0)
                 return (index: index, extra: extra, audio: episodeAudioPriority(stream, desired: desiredAudioLanguage))
             }.sorted {
                 if $0.extra != $1.extra { return !$0.extra }
@@ -1045,6 +1065,14 @@ enum StreamRanking {
             for (slot, copy) in zip(slots, copies) { result[slot] = ordered[copy.index].stream }
         }
         return result
+    }
+
+    static func isExtra(_ stream: CoreStream, largest: Int64, watched: Int64) -> Bool {
+        let size = stream.behaviorHints?.videoSize ?? 0
+        let file = episodeBasename(stream)
+        let tags = perFileTags(file)
+        return (size > 0 && size < largest / 4 && !(watched > 0 && size > watched / 2)) || (tags != file &&
+            boundedMatch(tags, #"behind[ ._-]+the[ ._-]+scenes|deleted[ ._-]+scenes?|featurettes?|recap|teaser|promo|preview|trailers?"#))
     }
 
     // Single-language labels help order continuation copies. They do not
@@ -1631,8 +1659,8 @@ enum StreamRanking {
     // Only the exact watched release can rely on its upcoming track inventory.
     // A caption list or a codec is not an assertion about available dubs.
     private static func permitsWatchedAudio(_ line: String, code: String) -> Bool {
-        let text = withoutSubtitleLabels(perFileTags(line, audioOnly: true))
-        let raw = withoutSubtitleLabels(perFileTags(line))
+        let text = withoutSubtitleLabels(perFileTags(line, audioOnly: true), pattern: episodeSubtitleLabelPattern)
+        let raw = withoutSubtitleLabels(perFileTags(line), pattern: episodeSubtitleLabelPattern)
         // Short ISO codes in ordinary prose can be a pronoun or preposition.
         // Keep explicit track fields, language words, flags and technical labels.
         let prose = matches(text, #"^\s*[\p{L}’']+(?:\s+[\p{L}’']+){2,}\s*$"#)
@@ -1645,8 +1673,8 @@ enum StreamRanking {
                                     ("pl", "pl|pol|polish|polski"), ("sv", "sv|swe|swedish|svenska")] {
             if boundedMatch(text, pattern) { labels.insert(language) }
         }
-        for (flag, language) in [("🇫🇷", "fr"), ("🇹🇷", "tr"), ("🇳🇱", "nl"), ("🇵🇱", "pl"), ("🇸🇪", "sv")] {
-            if text.contains(flag) { labels.insert(language) }
+        for (label, language) in episodeAudioLabels {
+            if label.count == 1 ? text.contains(label) : boundedMatch(text, label) { labels.insert(language) }
         }
         if labels.isEmpty || labels.contains(code) { return true }
         return labels.count == 1 && boundedMatch(raw, #"multi(?:lang|[ ._-]?audio)?|dual(?:[ ._-]?audio)?"#)

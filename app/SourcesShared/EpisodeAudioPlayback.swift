@@ -38,9 +38,11 @@ import Foundation
     func canPlayOtherMain(_ release: WatchedRelease, row: CoreStream?, url: URL?,
                           meta: PlaybackMeta?, ref: DebridPlaybackRef?, providers: DebridProviderSnapshot?,
                           receipt: EpisodeSourceReceipt?, preparedLaunch: Bool = false) -> Bool {
-        guard let row, let meta, release.matchesAudioFallback(row, watching: receipt?.directNext?.current),
-              confirmsMember(release, row: row, url: url, meta: meta, ref: ref, providers: providers, receipt: receipt)
-        else { return false }
+        guard let row, let meta, let url,
+              confirmsMember(release, row: row, url: url, meta: meta, ref: ref, providers: providers,
+                              receipt: receipt, preparedLaunch: preparedLaunch),
+              release.matchesAudioFallback(row, watching: receipt?.directNext?.current,
+                  issued: receipt?.confirmsIssuedResolution(row, url: url, meta: meta) == true) else { return false }
         guard let receipt else { return preparedLaunch }
         guard receipt.owner.isCurrent, receipt.videoID == meta.videoId else { return false }
         guard let target = receipt.directNext else { return true }
@@ -51,7 +53,7 @@ import Foundation
 
     func confirmsMember(_ release: WatchedRelease, row: CoreStream?, url: URL?,
                         meta: PlaybackMeta?, ref: DebridPlaybackRef?, providers: DebridProviderSnapshot?,
-                        receipt: EpisodeSourceReceipt?) -> Bool {
+                        receipt: EpisodeSourceReceipt?, preparedLaunch: Bool = false) -> Bool {
         guard isCurrent,
               let row, let url, let meta,
               let base = installed.first(where: {
@@ -71,6 +73,10 @@ import Foundation
                         row.infoHash.map({ target.peerCachedHashes.contains($0.lowercased()) }) == true {
                 return false
             }
+            return true
+        }
+        if preparedLaunch, receipt == nil, ref == nil,
+           release.confirmsPreparedMember(row, url: url, title: meta.name, season: meta.season, episode: meta.episode) {
             return true
         }
         guard row.behaviorHints?.bingeGroup == release.release else { return false }

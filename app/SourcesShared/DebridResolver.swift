@@ -709,38 +709,55 @@ enum DebridResolve {
         func matchesRecognizableEpisode(in name: String) -> Bool? {
             let text = name as NSString
             let matches = expression.matches(in: name, range: NSRange(location: 0, length: text.length))
-            guard matches.count <= 1 else { return false }
-            guard let match = matches.first else { return nil }
-            var suffix = text.substring(from: NSMaxRange(match.range))
-            // Strip only a bounded revision and a separated encoder token. Keep
-            // inspecting the rest of the suffix for ranges and second episodes.
-            if let tag = suffix.range(of: #"(?i)^v[0-9]{1,2}(?![a-z0-9])"#, options: .regularExpression) {
-                suffix.removeSubrange(tag)
+            guard !matches.isEmpty else { return nil }
+            // A heading, filename and summary may repeat the same episode. Check
+            // each label and its own suffix, including ranges before the last label.
+            var end = text.length
+            for match in matches.reversed() {
+                let start = NSMaxRange(match.range)
+                guard start < end || end == text.length else { return false }
+                var suffix = text.substring(with: NSRange(location: start, length: end - start))
+                end = match.range.location
+                // Strip only a bounded revision and a separated encoder token. Keep
+                // inspecting the rest of the suffix for ranges and second episodes.
+                if let tag = suffix.range(of: #"(?i)^v[0-9]{1,2}(?![a-z0-9])"#, options: .regularExpression) {
+                    suffix.removeSubrange(tag)
+                }
+                if let tag = suffix.range(of: #"(?i)^[ ._]+x26[45](?![a-z0-9])"#, options: .regularExpression) {
+                    suffix.removeSubrange(tag)
+                }
+                if let first = suffix.utf8.first,
+                   (48...57).contains(first) || (65...90).contains(first) || (97...122).contains(first) {
+                    return false
+                }
+                if suffix.range(of: continuation, options: .regularExpression) != nil {
+                    // An add-on can name both the catalogue episode and an independently supplied
+                    // absolute episode. Do not infer an absolute number from an ambiguous range.
+                    // On direct rows the same add-on supplies both fields. An adjacent end
+                    // point can be the end of a range even when the filename repeats it.
+                    guard let absolute = hint.absolute,
+                          !directRow || absolute - 1 > expected.episode,
+                          let dual = suffix.range(of: #"^\s+\p{Pd}\s+0*\#(absolute)(?=[ ._\[]|$)"#,
+                                                  options: .regularExpression),
+                          suffix[dual.upperBound...].range(of: continuation, options: .regularExpression) == nil else { return false }
+                }
+                let group = [1, 3, 5].first { match.range(at: $0).location != NSNotFound }!
+                guard Int(text.substring(with: match.range(at: group))) == expected.season,
+                      Int(text.substring(with: match.range(at: group + 1))) == expected.episode else { return false }
             }
-            if let tag = suffix.range(of: #"(?i)^[ ._]+x26[45](?![a-z0-9])"#, options: .regularExpression) {
-                suffix.removeSubrange(tag)
-            }
-            if let first = suffix.utf8.first,
-               (48...57).contains(first) || (65...90).contains(first) || (97...122).contains(first) {
-                return false
-            }
-            if suffix.range(of: continuation, options: .regularExpression) != nil {
-                // An add-on can name both the catalogue episode and an independently supplied
-                // absolute episode. Do not infer an absolute number from an ambiguous range.
-                // On direct rows the same add-on supplies both fields. An adjacent end
-                // point can be the end of a range even when the filename repeats it.
-                guard let absolute = hint.absolute,
-                      !directRow || absolute - 1 > expected.episode,
-                      let dual = suffix.range(of: #"^\s+\p{Pd}\s+0*\#(absolute)(?=[ ._\[]|$)"#,
-                                              options: .regularExpression),
-                      suffix[dual.upperBound...].range(of: continuation, options: .regularExpression) == nil else { return false }
-            }
-            let group = [1, 3, 5].first { match.range(at: $0).location != NSNotFound }!
-            guard Int(text.substring(with: match.range(at: group))) == expected.season,
-                  Int(text.substring(with: match.range(at: group + 1))) == expected.episode else { return false }
             return true
         }
 
+        // In a displayed label "S01E02/03" is a second episode. Check it
+        // before path parsing could hide the bare number as a new component.
+        if directRow {
+            for label in [file.name, file.shortName] where label.contains("/") || label.contains("%") || label.contains("\\") {
+                let decoded = label.removingPercentEncoding ?? label
+                if decoded.range(of: #"(?i)(?<![a-z0-9])(?:s(?:eason)?[ ._-]*[0-9]{1,4}[ ._-]*e(?:p(?:isode)?)?[ ._-]*|[0-9]{1,4}x)[0-9]{1,4}(?:v[0-9]{1,2})?[ \t]*[/\\][ \t]*[0-9]{1,4}(?:v[0-9]{1,2})?(?![a-z0-9]|(?:[.,][0-9]+)?[ \t]*[kmgt]i?b\b)"#, options: .regularExpression) != nil {
+                    return false
+                }
+            }
+        }
         let paths = [file.name, file.shortName].map(fileComponents)
         var recognizedBasename = false
         for path in paths {
