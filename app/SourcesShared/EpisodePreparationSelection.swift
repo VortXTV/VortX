@@ -1759,6 +1759,7 @@ extension WatchedRelease {
         let series = StreamRanking.WatchedSeries(watching: current, title: target.title)
         var candidates: [(row: CoreStream, delivery: Delivery)] = []
         var betterLiveMember = false
+        var plainLiveMember = false
         for row in group.streams {
             guard row.behaviorHints?.bingeGroup == release || fresh != nil || directOnly,
                   let url = row.playableURL, allowing(row),
@@ -1766,7 +1767,10 @@ extension WatchedRelease {
                       season: target.season, episode: target.episode, title: target.title, series: series)
             else { continue }
             if directOnly && !delivery.directMember {
-                if !delivery.otherAudio { betterLiveMember = true }
+                if !delivery.otherAudio {
+                    betterLiveMember = true
+                    if series.hasPlainHeading(row) { plainLiveMember = true }
+                }
                 continue
             }
             guard delivery.directMember || delivery == .live ||
@@ -1774,6 +1778,7 @@ extension WatchedRelease {
             candidates.append((row, delivery))
         }
         let admittedPaths = Dictionary(grouping: candidates, by: { $0.row.playableURL.map(Self.mediaPath) })
+        var verified: [(row: CoreStream, delivery: Delivery)] = []
         let names = Dictionary(grouping: candidates, by: { Self.memberLeaf($0.row) })
         var seen = Set<String?>(), members: [CoreStream] = [], variants: [CoreStream] = [], siblings: [CoreStream] = []
         var otherLanguage: [CoreStream] = []
@@ -1826,6 +1831,8 @@ extension WatchedRelease {
                       return Self.memberLeaf(row) != name
                   }) else { continue }
             let best = copies.max { a, b in
+                let firstPlain = series.hasPlainHeading(a.row)
+                if firstPlain != series.hasPlainHeading(b.row) { return !firstPlain }
                 if a.delivery.otherAudio != b.delivery.otherAudio { return a.delivery.otherAudio }
                 let left = StreamRanking.episodeAudioPriority(a.row, desired: confirmedLanguage)
                 let right = StreamRanking.episodeAudioPriority(b.row, desired: confirmedLanguage)
@@ -1840,13 +1847,18 @@ extension WatchedRelease {
                 if sized != ((b.row.behaviorHints?.videoSize ?? 0) > 0) { return !sized }
                 return StreamRanking.score(a.row) < StreamRanking.score(b.row)
             }
-            if let best {
-                switch best.delivery {
-                case .direct, .live: members.append(best.row)
-                case .languageVariant: variants.append(best.row)
-                case .formatSibling: siblings.append(best.row)
-                case .otherDirect, .otherLive: otherLanguage.append(best.row)
-                }
+            if let best { verified.append(best) }
+        }
+        if verified.count > 1 || plainLiveMember {
+            let plain = verified.filter { series.hasPlainHeading($0.row) }
+            if !plain.isEmpty || plainLiveMember { verified = plain }
+        }
+        for best in verified {
+            switch best.delivery {
+            case .direct, .live: members.append(best.row)
+            case .languageVariant: variants.append(best.row)
+            case .formatSibling: siblings.append(best.row)
+            case .otherDirect, .otherLive: otherLanguage.append(best.row)
             }
         }
         if members.isEmpty { members = variants.isEmpty ? siblings : variants }
@@ -1967,8 +1979,9 @@ extension WatchedRelease {
             return (direct, selected)
         }
         guard !eligible.isEmpty else { return nil }
-        let members = uniqueMembers(eligible, in: group.streams)
-        if members.count < eligible.count { refused[.duplicate, default: 0] += eligible.count - members.count }
+        let headed = StreamRanking.preferringPlainHeadings(eligible, watching: current, title: target.title)
+        let members = uniqueMembers(headed, in: group.streams)
+        if members.count < headed.count { refused[.duplicate, default: 0] += headed.count - members.count }
         guard !members.isEmpty else { return nil }
         func provider(_ rows: [CoreStream]) -> CoreStreamSourceGroup {
             .init(id: group.id, addon: group.addon, streams: rows)
@@ -2574,12 +2587,20 @@ extension EpisodeSourceOwner {
             }
             return WatchedRelease.matchesEpisode(row, season: numbers.season, episode: numbers.episode)
         }
-        guard ordinary.isEmpty, let current, let target, !proof.usesPerFileGroups else { return ordinary }
+        guard let current, let target, !proof.usesPerFileGroups else { return ordinary }
+        // A file under an unfamiliar heading can play alone. Before committing
+        // to it, give a normally labelled sibling the same full delivery checks.
+        if let group = ordinary.first {
+            guard groups.contains(where: { $0.id == group.id && $0.streams.count > group.streams.count }),
+                  group.streams.allSatisfy({ $0.playableURL != nil && series?.hasPlainHeading($0) == false })
+            else { return ordinary }
+        }
         let fresh = freshReply()
         let selected = proof.watchedMembers(groups, watching: current, target: target, directOnly: directOnly, fresh: fresh) { row in
             guard allowed(row) else { return false }
             return WatchedRelease.memberLeaf(row) != nil || fresh?.streams.contains(row) == true
         }
+        if selected.isEmpty && !directOnly { return ordinary }
         // Reuse only the full, unfiltered reply's duplicate and ordering work.
         // Issue still proves ownership, deadline, file, URL, filters and pin.
         if let cold, let choice, let fresh, !filtered, cachedHashes.isEmpty, groups == [fresh],

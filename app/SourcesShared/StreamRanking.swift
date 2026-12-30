@@ -601,11 +601,21 @@ enum StreamRanking {
     // it with the catalogue and observed edition, never with a provider name.
     private struct EpisodeHeadings {
         let names: Set<String>
+        let watched: Set<String>
         let year: Int?
 
         private static func edition(_ name: String) -> String {
             guard let year = SourceTitleMatch.year(from: name), name.hasSuffix(" \(year)") else { return name }
             return String(name.dropLast(5))
+        }
+
+        private static let regions = Set(Locale.Region.isoRegions.map { $0.identifier.lowercased() })
+            .union(["uk", "usa", "aus"]).subtracting(["tv", "nf"])
+
+        private static func base(_ name: String) -> String {
+            guard let space = name.lastIndex(of: " "),
+                  regions.contains(String(name[name.index(after: space)...])) else { return name }
+            return String(name[..<space])
         }
 
         private static func labels(_ row: CoreStream, for catalogue: String) -> [String] {
@@ -655,28 +665,52 @@ enum StreamRanking {
             let base = Self.edition(title)
             catalogue = base
             let labels = current.map { Self.labels($0, for: base) } ?? []
+            watched = Set(labels)
             year = SourceTitleMatch.year(from: name) ?? SourceTitleMatch.year(from: title)
                 ?? labels.lazy.compactMap { SourceTitleMatch.year(from: $0) }.first
             names = Set(([title, name].compactMap { $0 } + labels).map(Self.edition))
         }
 
-        func admits(_ row: CoreStream) -> Bool {
+        enum Match { case plain, unfamiliar, conflict }
+
+        func match(_ row: CoreStream) -> Match {
+            var unfamiliar = false
             for label in Self.labels(row, for: catalogue) {
-                guard names.contains(Self.edition(label)) else { return false }
-                if let year, let stated = SourceTitleMatch.year(from: label), year != stated { return false }
+                if watched.contains(label) { continue }
+                let edition = Self.edition(label)
+                let base = Self.base(edition)
+                let known = names.contains(edition)
+                if names.contains(where: { Self.base($0) == base }) {
+                    if !known && base != edition { return .conflict }
+                    if let year, let stated = SourceTitleMatch.year(from: label), year != stated { return .conflict }
+                }
+                if !known { unfamiliar = true }
             }
-            return true
+            guard unfamiliar else { return .plain }
+            // A folder label, duration or episode title is weaker evidence than
+            // a matching numbered filename. It cannot prove a bare member.
+            guard let name = numberedTitle(episodeBasename(row)), names.contains(Self.edition(name)) else { return .conflict }
+            return .unfamiliar
         }
     }
 
     /// The watched row can carry a translated heading of its own. The same one above the next file is no conflict.
     static func permitsEpisodeHeadings(_ row: CoreStream, title: String, watchedFilename: String?,
                                        watching current: CoreStream? = nil) -> Bool {
-        EpisodeHeadings(title: title, filename: watchedFilename, watching: current).admits(row)
+        EpisodeHeadings(title: title, filename: watchedFilename, watching: current).match(row) != .conflict
+    }
+
+    static func preferringPlainHeadings(_ rows: [CoreStream], watching current: CoreStream, title: String? = nil) -> [CoreStream] {
+        let file = episodeBasename(current)
+        guard rows.count > 1, let title = title ?? numberedTitle(file) else { return rows }
+        let headings = EpisodeHeadings(title: title, filename: file, watching: current)
+        let plain = rows.filter { headings.match($0) == .plain }
+        return plain.isEmpty ? rows : plain
     }
 
     static func sameSeriesSpelling(_ rows: [CoreStream], watching current: CoreStream) -> [CoreStream] {
         guard rows.count > 1, let name = numberedTitle(episodeBasename(current)) else { return rows }
+        let rows = preferringPlainHeadings(rows, watching: current, title: name)
         let identical = rows.filter { numberedTitle(episodeBasename($0)) == name }
         return identical.isEmpty ? rows : identical
     }
@@ -705,13 +739,15 @@ enum StreamRanking {
         }
 
         func admits(_ stream: CoreStream) -> Bool {
-            guard headings.admits(stream) else { return false }
+            guard headings.match(stream) != .conflict else { return false }
             if let witnessed {
                 return numberedTitle(episodeBasename(stream)) == witnessed &&
                     perFileSeries(stream, title: witnessed, required: true)
             }
             return matchesCatalogue && perFileSeries(stream, title: title, required: true, watchedYear: year)
         }
+
+        func hasPlainHeading(_ stream: CoreStream) -> Bool { headings.match(stream) == .plain }
     }
 
     static func witnessedSeries(_ stream: CoreStream, watching current: CoreStream, title: String) -> Bool {

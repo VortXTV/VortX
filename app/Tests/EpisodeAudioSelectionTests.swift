@@ -523,8 +523,8 @@ extension EpisodeAudioSelectionTests {
                   "a versioned episode with \(marker) must still match its own number")
         }
         do {
-            func headed(_ episode: Int, _ heading: String) -> CoreStream {
-                row(episode, extra: ["description": heading + "\n" + row(episode).behaviorHints!.filename!])
+            func headed(_ episode: Int, _ heading: String, path: String = "media") -> CoreStream {
+                row(episode, path: path, extra: ["description": heading + "\n" + row(episode).behaviorHints!.filename!])
             }
             let withYear = row(2, series: "Example.2024")
             let exact = row(2)
@@ -536,16 +536,41 @@ extension EpisodeAudioSelectionTests {
             let good = live(right, watching: watched)
             check(picked(good) == [right] && opens(right, good), "the observed regional edition can be repeated")
             for detail in ["Example UK S01 COMPLETE", "📁 Example (UK) (2001) S01 1080p",
-                           "Other Show S01", "Other Show Season 1", "Example UK S01 E01-E08",
-                           "Example UK 2160p", "Example (UK) (2001) 2160p", "Title: Other Show",
-                           "Example.UK.2160p", "9-1-1 S01 COMPLETE", "Example UK (2001) Season One"] {
+                           "Example UK S01 E01-E08", "Example UK 2160p", "Example (UK) (2001) 2160p",
+                           "Example.UK.2160p", "Example UK (2001) Season One"] {
                 let wrong = headed(2, detail)
                 for old in [previous, watched] {
                     let receipt = live(wrong, watching: old)
                     check(picked(receipt).isEmpty && !opens(wrong, receipt) &&
                           select([wrong], watching: old, prepared: true).isEmpty,
-                          "a matching filename cannot overrule a season heading \(detail)")
+                          "a matching filename cannot overrule a conflicting regional edition \(detail)")
                 }
+            }
+            let plain = headed(2, "Example S01", path: "plain")
+            for heading in ["1.44 GB (S01 pack)", "1.2 GB | Season 1", "42 min | S01 | 2160p",
+                            "Half Loop - Season 1, Episode 2", "E02 S01", "Title: Half Loop",
+                            "Example The Complete Season 1", "Example MULTi S01", "Example (Apple TV+) S01",
+                            "Example TV Series S01", "[ TorrentCouch.net ] Example S01", "{TGx} Example S01",
+                            "Other Show S01", "Other Show Season 1", "Title: Other Show", "9-1-1 S01 COMPLETE"] {
+                let odd = headed(2, heading)
+                let only = live(odd, watching: previous)
+                check(picked(only) == [odd] && opens(odd, only) && select([odd], watching: previous, prepared: true) == [odd],
+                      "the numbered release survives an unfamiliar display heading \(heading)")
+                let pair = live(odd, watching: previous, siblings: [plain])
+                check(picked(pair) == [plain] && select([odd, plain], watching: previous, prepared: true) == [plain],
+                      "an ordinary heading comes first across duplicate deliveries \(heading)")
+                check(select([odd, row(2, height: 1080)], watching: previous) == [odd],
+                      "an ineligible plain file cannot displace a verified member \(heading)")
+            }
+            for (series, title, heading) in [("House.of.Cards.2013", "House of Cards", "House of Cards (2014) S01"),
+                                              ("Battlestar.Galactica", "Battlestar Galactica (2003)", "Battlestar Galactica (2004) S01")] {
+                let mounted = row(1, series: series, extra: ["description": heading])
+                let next = row(2, series: series, extra: ["description": heading])
+                check(select([next], watching: mounted, title: title) == [next],
+                      "a repeated witnessed heading wins before comparing catalogue and folder years \(title)")
+                let other = row(2, series: series, extra: ["description": heading.replacingOccurrences(
+                    of: #"\([0-9]{4}\)"#, with: "(1978)", options: .regularExpression)])
+                check(select([other], watching: mounted, title: title).isEmpty, "a different known edition stays refused \(title)")
             }
             for detail in ["Example S01 E01 to E08", "Example S01 (E01-E08) 2160p", "Example S01 E01-E08"] {
                 let episode = headed(2, detail)
@@ -1658,6 +1683,12 @@ extension EpisodeAudioSelectionTests {
                     directOnly: prepared, cold: prepared ? nil : ticket, watching: playing,
                     checkingAudioFor: meta.name).flatMap(\.streams)
             }
+            let unexpected = row(2, release: format, extra: ["description": "Other Series S01"])
+            let plainSibling = live(unexpected, watching: playing, siblings: [sibling])
+            check(selected(plainSibling, prepared: true).isEmpty && selected(plainSibling, prepared: false) == [sibling],
+                  "a plain eligible sibling takes precedence over a mismatched heading on the watched team")
+            check(selected(live(unexpected, watching: playing), prepared: false) == [unexpected],
+                  "an unfamiliar heading can still play its verified file when it is alone")
             for title in ["Behind.the.Scenes", "Bonus.Behind.the.Scenes", "(Behind.the.Scenes)", "[Behind.the.Scenes]",
                           "Deleted.Scenes", "Featurette",
                           "Recap", "The.Promo", "Preview", "Teaser", "The.Trailer"] {
