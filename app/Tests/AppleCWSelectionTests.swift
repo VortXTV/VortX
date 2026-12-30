@@ -346,11 +346,24 @@ enum AppleCWSelectionTests {
               "a file in the heard language or without a label comes before another language")
         check(carryOn([dub, another]) == another, "another release in the heard language comes before another language")
         check(carryOn([dub], floor: 2160) == nil, "another language never lowers the resolution")
+        // The add-on's own label says English, the file itself says something else.
+        let conflicts = ["French", "VFF", "Français", "German", "🇫🇷"].map { word in
+            (word, link("sig=c&exp=4102444800", name: "[RD+] 1080p English", file: "Example.S01E02.1080p.WEB-DL.\(word).HEVC-Group.mkv"))
+        }
+        for (word, row) in conflicts {
+            check(carryOn([row, quiet]) == quiet, "a file named \(word) under an English label comes after a file without a label")
+            check(carryOn([row]) == row, "a file named \(word) under an English label is still the last choice")
+        }
+        let mixed = link("sig=m&exp=4102444800", name: "[RD+] 1080p", file: "Example.S01E02.1080p.WEB-DL.MULTi.French.HEVC-Group.mkv")
         exactLanguage.noFiltersActive = false   // as the app reports it while this setting is on
         TrackPreferences.$audioLanguagesOverride.withValue(["en"]) {
             SourcePreferences.$stub.withValue(exactLanguage) {
                 check(carryOn([dub]) == nil && carryOn([quiet]) == quiet,
                       "the language-only setting still refuses another language, and only that")
+                for (word, row) in conflicts {
+                    check(carryOn([row]) == nil, "the language-only setting refuses a file named \(word) under an English label")
+                }
+                check(carryOn([mixed]) == mixed, "the language-only setting keeps a file with several languages")
             }
         }
         // An add-on that has one release name for every team and puts the language in it.

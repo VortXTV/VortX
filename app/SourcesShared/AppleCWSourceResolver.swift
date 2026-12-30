@@ -380,9 +380,23 @@ struct CWInstalledSource: Sendable {
         /// Never a peer transfer the viewer did not choose, or a link that only asks the service to download
         /// the file. Another known language only when the caller has nothing better left.
         func admits(_ row: CoreStream, cached: Set<String>, inAnyLanguage: Bool = false) -> Bool {
-            guard inAnyLanguage || !StreamRanking.continuityLanguageMismatch(row, desired: language) else { return false }
+            if namesAnotherLanguage(row) {
+                guard inAnyLanguage, !SourcePreferences.reading.preferredAudioOnly else { return false }
+            }
             if row.isTorrent { return row.infoHash.map { cached.contains($0.lowercased()) } == true }
             return row.isUsenet || !StreamRanking.deniesInstant(row, StreamRanking.signature(row))
+        }
+
+        /// Every label counts on its own, as it does for Next Episode. A heading in the heard language does not
+        /// make up for a file name in another one. A file without a label or with several languages is fine.
+        private func namesAnotherLanguage(_ row: CoreStream) -> Bool {
+            guard let language else { return false }
+            let named = StreamRanking.advertisesAudio(row, language: language)
+                || StreamRanking.declaredEpisodeAudio(row, language: language) != nil
+            return StreamRanking.continuityLanguageMismatch(row, desired: language)
+                || StreamRanking.episodeAudioPriority(row, desired: language) < 0
+                || !StreamRanking.permitsPerFileAudio(row, language: language, advertised: named,
+                                                      confirmingSelection: true, watchedMember: true)
         }
 
         /// The release that was watched, also when its name now says another language. One release name can
