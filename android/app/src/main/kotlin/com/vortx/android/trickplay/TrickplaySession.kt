@@ -383,9 +383,11 @@ class TrickplaySession internal constructor(
         }
     }
 
+    internal class PreviewBitmap(val bitmap: Bitmap, val localTimeMs: Long?)
+
     internal suspend fun loadPreviewAt(
         targetMs: Long, shield: PreviewShield, playedMs: Long, density: PreviewDensity,
-    ): Bitmap? = withContext(Dispatchers.Default) {
+    ): PreviewBitmap? = withContext(Dispatchers.Default) {
         val expected = publication.snapshot() ?: return@withContext null
         fun current() = permissions.local() && publication.isCurrent(expected)
         decoder.withLock {
@@ -394,7 +396,7 @@ class TrickplaySession internal constructor(
             val saved = publication.withState { savedFrames?.takeIf { publication.isCurrent(expected) } }
             val memory = localCache.previewAt(targetMs, shield, playedMs, density)
             val closer = if (saved == null || memory?.timeMs == targetMs) null else withContext(Dispatchers.IO) {
-                saved.value?.read(targetMs, shield, playedMs, density, closerThan = memory?.timeMs)
+                saved.value?.readFrame(targetMs, shield, playedMs, density, closerThan = memory?.timeMs)
             }
             if (!current()) return@withLock null
             fun decode(jpeg: ByteArray?): Bitmap? {
@@ -407,13 +409,16 @@ class TrickplaySession internal constructor(
                 publication.withState { if (publication.isCurrent(expected)) decodedFrame = jpeg to bitmap }
                 return bitmap
             }
-            val local = decode(closer) ?: decode(memory?.jpeg)
+            fun localFrame(frame: LocalTrickplayFrameCache.Frame?) = frame?.let {
+                decode(it.jpeg)?.let { bitmap -> PreviewBitmap(bitmap, frame.timeMs) }
+            }
+            val local = localFrame(closer) ?: localFrame(memory)
             if (local != null) return@withLock local.takeIf { current() }
             val sheet = expected.sheet ?: return@withLock null
             if (!permissions.canRead()) return@withLock null
             val bitmap = sheet.crop(targetMs, shield)
             currentCoroutineContext().ensureActive()
-            bitmap?.takeIf { current() && permissions.canRead() }
+            bitmap?.takeIf { current() && permissions.canRead() }?.let { PreviewBitmap(it, null) }
         }
     }
 

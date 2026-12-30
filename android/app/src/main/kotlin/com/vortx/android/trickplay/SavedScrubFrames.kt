@@ -101,18 +101,24 @@ internal class SavedScrubFrames(
     fun read(
         target: Long, shield: PreviewShield, played: Long, density: PreviewDensity, sameInstant: Boolean = false,
         closerThan: Long? = null,
-    ): ByteArray? {
+    ): ByteArray? = readFrame(target, shield, played, density, sameInstant, closerThan)?.jpeg
+
+    fun readFrame(
+        target: Long, shield: PreviewShield, played: Long, density: PreviewDensity, sameInstant: Boolean = false,
+        closerThan: Long? = null,
+    ): LocalTrickplayFrameCache.Frame? {
         if (density == PreviewDensity.OFF || target !in 0 until shield.duration) return null
         val slot = target / SLOT_MS
         val candidates = synchronized(slots) {
             listOfNotNull(slots[slot]?.let { slot to it }, slots.lowerEntry(slot)?.toPair(), slots.higherEntry(slot)?.toPair())
         }
         var bestTime = closerThan
-        var best: ByteArray? = null
+        var best: LocalTrickplayFrameCache.Frame? = null
         for ((bucket, keys) in candidates) {
             val start = bucket * SLOT_MS
             val distance = maxOf(0L, start - target, target - start - (SLOT_MS - 1))
-            if (sameInstant && distance > 1_000L || bestTime?.let { distance > abs(it - target) } == true) continue
+            if (distance > MAX_PREVIEW_DISTANCE_MS || sameInstant && distance > 1_000L ||
+                bestTime?.let { distance > abs(it - target) } == true) continue
             for (candidate in keys) {
                 val file = File(directory, "$candidate-$bucket.frame")
                 val length = file.length()
@@ -128,9 +134,9 @@ internal class SavedScrubFrames(
                         val bytes = ByteArray((length - 8).toInt())
                         input.readFully(bytes)
                         if (input.read() == -1) {
-                            if (time == target) return bytes
+                            best = LocalTrickplayFrameCache.Frame(time, bytes)
+                            if (time == target) return best
                             bestTime = time
-                            best = bytes
                         }
                     }
                 } catch (_: IOException) {
@@ -154,7 +160,9 @@ internal class SavedScrubFrames(
                 }
                 if (current() && scratch.renameTo(destination)) {
                     val slot = time / SLOT_MS
-                    synchronized(slots) { slots[slot] = slots[slot].orEmpty() + key }
+                    synchronized(slots) {
+                        slots[slot] = (setOf(key) + slots[slot].orEmpty()).take(MAX_KEYS_PER_SLOT).toSet()
+                    }
                     account(directory, bytes.size + 8)
                 }
             } finally {
@@ -199,16 +207,22 @@ internal class SavedScrubFrames(
 
         private fun index(entries: List<String>, matches: Set<String>): TreeMap<Long, Set<String>> {
             val bySlot = TreeMap<Long, Set<String>>()
+            // Prefer all five modern duration keys to a bounded number of old millisecond keys.
+            val priority = matches.withIndex().associate { it.value to it.index }
             for (entry in entries) {
                 val candidate = entry.substringBefore('-')
                 if (candidate !in matches || !entry.endsWith(".frame")) continue
                 val slot = entry.substringAfter('-').removeSuffix(".frame").toLongOrNull() ?: continue
-                if (slot in 0..Long.MAX_VALUE / SLOT_MS) bySlot[slot] = bySlot[slot].orEmpty() + candidate
+                if (slot !in 0..Long.MAX_VALUE / SLOT_MS) continue
+                val keys = bySlot[slot].orEmpty() + candidate
+                bySlot[slot] = if (keys.size <= MAX_KEYS_PER_SLOT) keys
+                    else keys.sortedBy { priority.getValue(it) }.take(MAX_KEYS_PER_SLOT).toSet()
             }
             return bySlot
         }
 
         private const val SLOT_MS = 5_000L
+        private const val MAX_KEYS_PER_SLOT = 8
         private const val MAX_FILES = 1_200
         private const val MAX_BYTES = 32L * 1024 * 1024
 

@@ -47,12 +47,15 @@ internal class LocalTrickplayFrameCache {
     }
 }
 
+internal const val MAX_PREVIEW_DISTANCE_MS = 30_000L
+
 // Check the whole interval on every read. A fresh scene plan can hide a previously safe capture.
 internal fun permitsFrame(time: Long, target: Long, shield: PreviewShield, played: Long, density: PreviewDensity): Boolean {
     if (density == PreviewDensity.OFF || time !in 0 until shield.duration || target !in 0 until shield.duration ||
         time > Long.MAX_VALUE - 1_000L) return false
     // A deliberate drag may look on either side of a gap. Sampling density controls
     // capture frequency only. Keep the full interval and both capture margins protected.
+    if (kotlin.math.abs(time - target) > MAX_PREVIEW_DISTANCE_MS) return false
     if (shield.spoilerSafe && (time > target || target - time > density.everyMs + 2_000L)) return false
     return shield.allows(minOf(target, maxOf(0L, time - 1_000L)), maxOf(target, time + 1_000L), played)
 }

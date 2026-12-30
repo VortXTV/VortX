@@ -1,6 +1,5 @@
 package com.vortx.android.player
 
-import android.graphics.Bitmap
 import android.os.SystemClock
 import androidx.compose.runtime.*
 import androidx.compose.ui.platform.LocalContext
@@ -10,6 +9,7 @@ import com.vortx.android.skip.SkipTimeline
 import com.vortx.android.sources.TrackViewer
 import com.vortx.android.trickplay.CommunityPreviewBudget
 import com.vortx.android.trickplay.PreviewSharing
+import com.vortx.android.trickplay.permitsFrame
 import com.vortx.android.trickplay.TrickplaySession
 import com.vortx.android.VortXApplication
 import kotlinx.coroutines.currentCoroutineContext
@@ -33,11 +33,13 @@ internal class ScrubSource(
 
     fun isCurrent() = current() != null
     val delayed get() = settings.delayMs > 0
-    fun permits(from: Long, target: Long): Boolean = current()?.let {
-        (!delayed || from == target) && currentShield().allows(minOf(from, target), maxOf(from, target), it)
+    fun permits(from: Long, target: Long, captured: Long?): Boolean = current()?.let { played ->
+        // The actual frame time owns the distance limit, even while the next decode is in flight.
+        if (captured == null) from == target && currentShield().allows(target, target, played)
+        else (!delayed || from == target) && permitsFrame(captured, target, currentShield(), played, settings.density)
     } == true
 
-    suspend fun read(target: Long): Bitmap? {
+    suspend fun read(target: Long): TrickplaySession.PreviewBitmap? {
         val shield = currentShield()
         return settings.readAt(target, shield, current) { played ->
             session.loadPreviewAt(target, shield, played, settings.density)

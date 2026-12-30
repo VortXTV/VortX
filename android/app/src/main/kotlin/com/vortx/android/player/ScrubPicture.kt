@@ -1,6 +1,5 @@
 package com.vortx.android.player
 
-import android.graphics.Bitmap
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusable
@@ -21,6 +20,7 @@ import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupProperties
 import androidx.compose.ui.window.SecureFlagPolicy
 import com.vortx.android.R
+import com.vortx.android.trickplay.TrickplaySession
 import com.vortx.android.ui.theme.GlassButton
 import com.vortx.android.ui.theme.VortXShapes
 import com.vortx.android.ui.theme.VortXTheme
@@ -33,7 +33,7 @@ internal fun ScrubPicture(source: ScrubSource?, target: Long, modifier: Modifier
     source ?: return
     val revision by source.revision.collectAsState()
     val latest by rememberUpdatedState(target)
-    var frame by remember(source, revision) { mutableStateOf<Pair<Long, Bitmap>?>(null) }
+    var frame by remember(source, revision) { mutableStateOf<Pair<Long, TrickplaySession.PreviewBitmap>?>(null) }
     LaunchedEffect(source, revision) {
         // Finish one in-flight decode while the finger keeps moving, then jump straight to
         // the newest target. An explicit dwell still cancels when the viewer moves again.
@@ -44,8 +44,8 @@ internal fun ScrubPicture(source: ScrubSource?, target: Long, modifier: Modifier
         if (source.delayed) positions.collectLatest { show(it) }
         else positions.conflate().collect { show(it) }
     }
-    val (at, bitmap) = frame ?: return
-    if (source.permits(at, target)) Image(bitmap.asImageBitmap(), null,
+    val (at, preview) = frame ?: return
+    if (source.permits(at, target, preview.localTimeMs)) Image(preview.bitmap.asImageBitmap(), null,
         modifier.size(160.dp, 90.dp).clip(VortXShapes.control))
 }
 
