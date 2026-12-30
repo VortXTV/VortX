@@ -396,6 +396,18 @@ struct WatchedRelease: Sendable {
                     url, season: season, episode: episode, filename: filename)) else { return false }
         }
         guard let description = episodeDescription(stream, season: numbers.season, episode: numbers.episode) else { return true }
+        // Matching episode numbers cannot reconcile two different filenames.
+        // A provider may decorate the same file with a leading icon or label.
+        if description.contains(where: \.isNewline), let member = memberLeaf(stream) {
+            for line in description.split(whereSeparator: \.isNewline) {
+                let name = (line.removingPercentEncoding ?? String(line)).trimmingCharacters(in: .whitespaces)
+                guard DebridFile(id: 0, name: name, shortName: "", size: 0, mimetype: nil).isVideo else { continue }
+                let leaf = name.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last?.lowercased() ?? ""
+                guard leaf.hasSuffix(member) else { return false }
+                let prefix = leaf.dropLast(member.count).filter { $0.isLetter || $0.isNumber }
+                guard prefix.isEmpty || prefix == "file" || prefix == "filename" else { return false }
+            }
+        }
         // A slash between audio languages is not a directory boundary. Strip only a
         // complete audio field alongside the title and member, before interpreting paths.
         var lines = description.split(maxSplits: 3, whereSeparator: \.isNewline)

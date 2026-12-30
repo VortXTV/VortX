@@ -1122,6 +1122,18 @@ enum DebridPlayAuthorityTests {
         func row(_ id: Int, _ name: String, _ short: String = "") -> DebridFile {
             DebridFile(id: id, name: name, shortName: short, size: 100 + Int64(id), mimetype: nil)
         }
+        for marker in ["S01E02", "S01 E02", "S01EP02", "1x02", "Season 1 Episode 2", "S01E02v2.x265"] {
+            let name = "Show \(marker).Show.S01E02.mkv"
+            check(DebridResolve.verifiedFile([row(1, name)], episode: target)?.id == 1,
+                  "a repeated coordinate still identifies a single member \(name)")
+        }
+        for marker in ["S01E03", "S02 E02", "1x03", "S01E02E03", "S01E02v2-03", "S01E02.x265-E03",
+                       "S01E02junk", "S01E02+03", "S01E02-03", "S01E02-E03"] {
+            for name in ["Show \(marker).Show.S01E02.mkv", "Show.S01E02.Show \(marker).mkv"] {
+                check(DebridResolve.verifiedFile([row(1, name)], episode: target) == nil,
+                      "a repeated label cannot conceal a second episode or range \(name)")
+            }
+        }
         for pack in ["S01 E01-E10", "S01.E01-E10", "S01 E01 - E10", "S01EP01-EP10",
                      "S01E01-E10", "S01E01-10", "S01E01-S01E10", "S01 E02–S01 E10", "S01E01-E02"] {
             let parent = "Show.\(pack).2160p"

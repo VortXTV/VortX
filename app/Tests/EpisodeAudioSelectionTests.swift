@@ -528,6 +528,27 @@ extension EpisodeAudioSelectionTests {
             check(picked(ticket).isEmpty && !opens(next, ticket),
                   "unverified request identity cannot displace a playable file")
         }
+        for marker in ["S01E02", "S01 E02", "S01.E02", "S01 EP02", "1x02"] {
+            for label in ["", ".English"] {
+                let name = row(2, label: label).behaviorHints!.filename!
+                for text in ["Example \(marker)\n\(name)\n3 GB",
+                             "🎬 Example \(marker)\n🎥 WEB-DL 🎞 HEVC\n📦 3 GB\n📄 \(name)"] {
+                    let next = row(2, label: label, extra: ["description": text])
+                    let ticket = live(next, watching: previous)
+                    check(select([next], watching: previous) == [next] && picked(ticket) == [next] && opens(next, ticket),
+                          "the heading and named member can agree on the same episode \(text)")
+                }
+            }
+        }
+        for other in ["S01E03", "S02 E02", "S01 E02E03", "1x02-03", "S01E02v2-E03",
+                      "S01E02.x265 E03", "S01E02/03", "S01E02 / 03", "S01E02-E03.mkv"] {
+            for text in ["Example \(other)\n\(namedFile)\n3 GB", "\(namedFile)\nExample \(other)\n3 GB"] {
+                let next = row(2, extra: ["description": text])
+                let ticket = live(next, watching: previous)
+                check(select([next], watching: previous).isEmpty && picked(ticket).isEmpty && !opens(next, ticket),
+                      "a conflicting label or a second episode vetoes the member \(text)")
+            }
+        }
         for range in ["S01 E01-E10", "S01.E01-E10", "S01 E01 - E10", "S01EP01-EP10",
                       "S01E01-E10", "S01E01-10", "S01E01-S01E10", "S01 E02–S01 E10", "S01E01-E02"] {
             let pack = "Example \(range) 2160p"
