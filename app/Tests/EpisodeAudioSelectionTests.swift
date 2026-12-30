@@ -508,7 +508,12 @@ extension EpisodeAudioSelectionTests {
             let pack = "Example \(range) 2160p"
             for text in [pack, pack + "\n" + namedFile, pack + "\n" + namedFile + "\n3 GB",
                          pack + "\n" + namedFile + "\n👥 23\n💾 3.6 GB",
-                         namedFile + "\n" + pack + "\n3 GB · 14 seeders"] {
+                         namedFile + "\n" + pack + "\n3 GB · 14 seeders",
+                         pack + "\n" + namedFile + "\n👤 120 💾 3 GB ⚙️ Tracker",
+                         "🎬 Example\n" + pack + "\n" + namedFile + "\n👤 89 💾 2.71 GB ⚙️ 1337x",
+                         pack + "\n" + namedFile + "\n🎥 WEB-DL 🎞️ HEVC 📺 HDR10\n📦 2.7 GB ⏱️ 52m\n🌐 English",
+                         pack + "\n" + namedFile + "\n🇬🇧 / 🇫🇷", pack + " 👤 89 💾 2.71 GB",
+                         pack + "\n" + namedFile + "\n⚡ Ready 📦 2.7 GB 🔎 Site"] {
                 let next = row(2, extra: ["description": text])
                 let ticket = live(next, watching: previous)
                 check(select([next], watching: previous) == [next] && picked(ticket) == [next] && opens(next, ticket),
@@ -523,6 +528,8 @@ extension EpisodeAudioSelectionTests {
             check(picked(live(ranged, watching: previous)).isEmpty, "never open a range as a member \(range)")
         }
         for heading in ["Example S01E02-03", "Example S01 E02 - 3", "Example S01E01-10 2160p S02",
+                        "Example S01 E01-E10\n👤 120 💾 3 GB ⚙️ Tracker.S01E03",
+                        "Example S01 E01-E10\nanother.mkv", "Example S01 E01-E10\nanother%2emkv",
                         "Example S01 E05-E10", "Example S01 E03-E01", "Example S02 E01-E10",
                         "Example S01E01-S02E10", "Other S01 E01-E10", "Example S01 E01-E10 S01E03",
                         "Example S01 E01-E10 E03", "Example S01 E01-E10\nE03",

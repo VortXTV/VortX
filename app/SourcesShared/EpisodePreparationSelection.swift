@@ -277,30 +277,39 @@ struct WatchedRelease: Sendable {
     private static let extraCoordinates = try? NSRegularExpression(
         pattern: #"(?i)(?<![a-z0-9])(?:s(?:eason)?[ ._-]*([0-9]{1,4})[ ./_\-]*)?e(?:p(?:isode)?)?[ ./_\-]*([0-9]{1,4})(?:v[0-9]{1,2})?(?![a-z0-9])"#)
 
-    private static let packDetail = try? NSRegularExpression(
-        pattern: #"(?i)^\s*(?:(?:📦|💾)?\s*[0-9]{1,4}(?:[.,][0-9]{1,3})?\s*[kmgt]i?b|👥\s*[0-9]+|[0-9]+\s+seeders?)\s*$"#)
-
-    // A pack heading is metadata only when a single, independently numbered
-    // filename proves the episode. Do not discard other claims in the listing.
-    private static func describesPack(_ row: CoreStream, season: Int, episode: Int) -> Bool {
-        guard let filename = row.behaviorHints?.filename, let text = row.description,
-              text.utf8.count <= 4096, !filename.contains("/"), !filename.contains("\\"),
+    // Only the proven pack heading can be disregarded for episode numbering.
+    // Keep the rest of the add-on's text for all the ordinary checks, including
+    // other filenames, conflicting language declarations and secondary labels.
+    private static func episodeDescription(_ row: CoreStream, season: Int, episode: Int) -> String? {
+        guard let text = row.description, text.utf8.count <= 4096,
+              let filename = row.behaviorHints?.filename, !filename.contains("/"), !filename.contains("\\"),
               DebridFile.packExpression?.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil
-        else { return false }
-        var heading = false, member = false, audio = false
-        for line in text.split(whereSeparator: \.isNewline) {
-            if !member && line == filename { member = true; continue }
-            if !audio && StreamRanking.declaredAudioTracks(in: line) != nil { audio = true; continue }
-            if line.split(omittingEmptySubsequences: false, whereSeparator: { $0 == "·" || $0 == "|" }).allSatisfy({
-                packDetail?.firstMatch(in: String($0), range: NSRange(location: 0, length: $0.utf16.count)) != nil
-            }) { continue }
-            guard !heading, !line.contains("/"), !line.contains("\\"), !line.contains("%"),
-                  DebridFile.packCovers(String(line), season: season, episode: episode, displayOnly: true) else { return false }
-            heading = true
-        }
-        guard heading else { return false }
+        else { return row.description }
         let file = DebridFile(id: 0, name: filename, shortName: "", size: 0, mimetype: nil)
-        return file.isVideo && !file.isSample && DebridResolve.episodeMatches(file, episode: .init(season: season, episode: episode))
+        guard file.isVideo && !file.isSample,
+              DebridResolve.episodeMatches(file, episode: .init(season: season, episode: episode))
+        else { return text }
+        var lines = text.split(whereSeparator: \.isNewline)
+        guard let heading = lines.firstIndex(where: {
+            !$0.contains("/") && !$0.contains("\\") && !$0.contains("%") &&
+                DebridFile.packCovers(String($0), season: season, episode: episode, displayOnly: true) &&
+                !DebridFile(id: 0, name: String($0), shortName: "", size: 0, mimetype: nil).isVideo
+        }) else { return text }
+        lines.remove(at: heading)
+        // Allow one well-formed audio field. A malformed one or a list of
+        // subtitle languages cannot supply the episode's audio confirmation.
+        if let audio = lines.firstIndex(where: { StreamRanking.declaredAudioTracks(in: $0) != nil }) {
+            lines.remove(at: audio)
+        }
+        for line in lines where line != filename {
+            let label = line.trimmingCharacters(in: .whitespaces)
+            if DebridFile(id: 0, name: label.removingPercentEncoding ?? label, shortName: "", size: 0, mimetype: nil).isVideo {
+                return text
+            }
+            if line.range(of: #"(?i)^\s*(?:audio|subtitles?)\s*[:=：＝]|(?<![a-z0-9])(?:s(?:eason)?|e(?:p(?:isode)?)?)[ ._-]*[0-9]{1,4}(?![a-z0-9])"#,
+                          options: .regularExpression) != nil { return text }
+        }
+        return lines.joined(separator: "\n")
     }
 
     private static func permitsCoordinates(_ row: CoreStream, season: Int, episode: Int, location: URL? = nil) -> Bool {
@@ -323,7 +332,7 @@ struct WatchedRelease: Sendable {
                 return AppleCWCard.withoutCodes(String(part))
             }.joined(separator: "/")
         }
-        let description = describesPack(row, season: season, episode: episode) ? nil : row.description
+        let description = episodeDescription(row, season: season, episode: episode)
         let fields = [row.name, description, row.behaviorHints?.filename, path]
         for case let text? in fields {
             guard text.utf8.count <= 4096 else { return false }
@@ -378,8 +387,7 @@ struct WatchedRelease: Sendable {
                 || (filename != nil && AppleCWCard.permitsMediaLocation(
                     url, season: season, episode: episode, filename: filename)) else { return false }
         }
-        guard let description = stream.description else { return true }
-        if describesPack(stream, season: numbers.season, episode: numbers.episode) { return true }
+        guard let description = episodeDescription(stream, season: numbers.season, episode: numbers.episode) else { return true }
         // A slash between audio languages is not a directory boundary. Strip only a
         // complete audio field alongside the title and member, before interpreting paths.
         var lines = description.split(maxSplits: 3, whereSeparator: \.isNewline)
