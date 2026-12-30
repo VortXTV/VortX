@@ -542,6 +542,43 @@ extension EpisodeAudioSelectionTests {
             check(picked(ticket).isEmpty && !opens(next, ticket),
                   "unverified request identity cannot displace a playable file")
         }
+        for shown in ["Example S01E02 2160p WEB-DL HEVC-Group.mkv", "[www.site.org] " + namedFile,
+                      namedFile.replacingOccurrences(of: ".mkv", with: "[site.org].mkv"),
+                      namedFile.replacingOccurrences(of: ".mkv", with: ".mp4"),
+                      namedFile.replacingOccurrences(of: "E02.", with: "E02.Arrival.")] {
+            let next = row(2, extra: ["description": "\(shown)\n3 GB"])
+            let ticket = live(next, watching: previous)
+            check(picked(ticket) == [next] && opens(next, ticket),
+                  "the add-on can format its display name differently from its verified file \(shown)")
+        }
+        for wrong in ["Other.S01E02.2160p.WEB-DL.HEVC-Group.mkv", "Example.S01E02.720p.WEB-DL.HEVC-Other.mkv"] {
+            let next = row(2, extra: ["description": "Example S01E02\n\(wrong)\n3 GB"])
+            check(picked(live(next, watching: previous)).isEmpty, "conflicting files still veto a repeated label")
+        }
+        let routeHash = String(repeating: "d", count: 40)
+        for route in ["cfg/playback/\(routeHash)/0/0", "playback/realdebrid/\(routeHash)",
+                      "play/realdebrid/auth/\(routeHash)", "tt12345678"] {
+            for named in [true, false] {
+                let prior = row(1, path: route + "/1", leaf: named ? "1/" + previous.behaviorHints!.filename! : "1")
+                for (season, number) in [(1, 2), (1, 3), (2, 2)] {
+                    let entry = row(2, path: route + "/\(season)", leaf: "\(number)" + (named ? "/" + namedFile : ""))
+                    let ticket = live(entry, watching: prior)
+                    if season == 1 && number == 2 {
+                        check(picked(ticket) == [entry] && opens(entry, ticket),
+                              "a matching provider coordinate remains playable \(route) \(named)")
+                    } else {
+                        check(picked(ticket).isEmpty && !opens(entry, ticket) &&
+                              !WatchedRelease.matchesEpisode(entry, season: 1, episode: 2),
+                              "a filename cannot overrule the provider season or episode \(route) \(named) \(season) \(number)")
+                    }
+                }
+            }
+        }
+        for path in ["media/123/4", "files/\(routeHash)/3", "api/torrentio/\(routeHash)/1/3"] {
+            let next = row(2, path: path)
+            check(WatchedRelease.matchesEpisode(next, season: 1, episode: 2),
+                  "unrelated numeric directories and single file indexes are not episode claims")
+        }
         for marker in ["S01E02", "S01 E02", "S01.E02", "S01 EP02", "1x02"] {
             for label in ["", ".English"] {
                 let name = row(2, label: label).behaviorHints!.filename!

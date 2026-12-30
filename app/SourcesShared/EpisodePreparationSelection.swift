@@ -320,7 +320,21 @@ struct WatchedRelease: Sendable {
         return lines.joined(separator: "\n")
     }
 
+    // Only the explicit season/episode slots in these provider routes carry
+    // coordinates. An ordinary numeric directory or file index is opaque.
+    private static let routeCoordinates = try? NSRegularExpression(
+        pattern: #"(?i)/(?:playback/[a-f0-9]{40}/[0-9]+/[0-9]+|play(?:back)?/[a-z0-9_-]+/(?:[^/]+/)?[a-f0-9]{40}|tt[0-9]{4,})/([0-9]+)/([0-9]+)(?:/[^/]+)?/?$"#)
+
+    private static func permitsRoute(_ url: URL, season: Int, episode: Int) -> Bool {
+        let path = url.path
+        guard let pattern = routeCoordinates else { return false }
+        guard let match = pattern.firstMatch(in: path, range: NSRange(path.startIndex..., in: path)) else { return true }
+        guard let s = Range(match.range(at: 1), in: path), let e = Range(match.range(at: 2), in: path) else { return false }
+        return Int(path[s]) == season && Int(path[e]) == episode
+    }
+
     private static func permitsCoordinates(_ row: CoreStream, season: Int, episode: Int, location: URL? = nil) -> Bool {
+        if let location, !permitsRoute(location, season: season, episode: episode) { return false }
         guard let pattern = extraCoordinates else { return false }
         let path = (location ?? row.playableURL).flatMap { url in
             URLComponents(url: url, resolvingAgainstBaseURL: false)?.percentEncodedPath
@@ -389,6 +403,7 @@ struct WatchedRelease: Sendable {
         }
         if let name = stream.name, !validLabel(name) { return false }
         if let raw = stream.url, let url = URL(string: raw) {
+            guard permitsRoute(url, season: numbers.season, episode: numbers.episode) else { return false }
             // Numeric URL handles need no corroboration. Only consult the separate
             // filename if the path or an explicit member uses dual numbering.
             guard AppleCWCard.permitsMediaLocation(url, season: season, episode: episode)
@@ -403,9 +418,7 @@ struct WatchedRelease: Sendable {
                 let name = (line.removingPercentEncoding ?? String(line)).trimmingCharacters(in: .whitespaces)
                 guard DebridFile(id: 0, name: name, shortName: "", size: 0, mimetype: nil).isVideo else { continue }
                 let leaf = name.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last?.lowercased() ?? ""
-                guard leaf.hasSuffix(member) else { return false }
-                let prefix = leaf.dropLast(member.count).filter { $0.isLetter || $0.isNumber }
-                guard prefix.isEmpty || prefix == "file" || prefix == "filename" else { return false }
+                guard StreamRanking.isEpisodeDisplayName(leaf, of: member) else { return false }
             }
         }
         // A slash between audio languages is not a directory boundary. Strip only a

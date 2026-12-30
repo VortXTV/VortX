@@ -520,6 +520,29 @@ enum StreamRanking {
         return name.isEmpty ? nil : name
     }
 
+    // A display line may use a site tag, different separators/container or
+    // an episode name between the coordinate and the same technical tags.
+    static func isEpisodeDisplayName(_ leaf: String, of member: String) -> Bool {
+        if leaf.hasSuffix(member) {
+            let prefix = leaf.dropLast(member.count).filter { $0.isLetter || $0.isNumber }
+            if prefix.isEmpty || prefix == "file" || prefix == "filename" { return true }
+        }
+        func tokens(_ file: String) -> [Substring] {
+            let stem = (file as NSString).deletingPathExtension.replacingOccurrences(
+                of: #"^\[(?:[a-z0-9-]+\.)+[a-z]{2,12}\]|\[(?:[a-z0-9-]+\.)+[a-z]{2,12}\]$"#,
+                with: " ", options: .regularExpression)
+            return SourceTitleMatch.normalized(stem).split(separator: " ")
+        }
+        let expected = tokens(member), shown = tokens(leaf)
+        if expected == shown { return true }
+        guard shown.count > expected.count,
+              let index = expected.firstIndex(where: { matches(String($0), #"^s[0-9]{1,4}ep?[0-9]{1,4}$"#) }),
+              index + 1 < expected.count, matches(String(expected[index + 1]), #"^(?:[0-9]{3,4}[pi]|4k)$"#),
+              shown.starts(with: expected[...index]), shown.suffix(from: index + 1 + shown.count - expected.count).elementsEqual(expected[(index + 1)...])
+        else { return false }
+        return shown[(index + 1)...].prefix(shown.count - expected.count).allSatisfy { $0.allSatisfy(\.isLetter) }
+    }
+
     /// Check each direct filename and numbered line independently. A pack
     /// heading without an episode cannot overrule a proven numbered member.
     static func perFileSeries(_ stream: CoreStream, title: String, required: Bool, watchedYear: Int? = nil) -> Bool {
@@ -535,6 +558,7 @@ enum StreamRanking {
                 if numberedFile && line.lowercased() == file { continue }
                 var label = String(line)
                 if !direct && numberedFile {
+                    if label.hasPrefix("["), isEpisodeDisplayName(label.lowercased(), of: file) { continue }
                     // Strip only presentation labels. The series and episode after
                     // them still veto the file when either conflicts.
                     if let tag = label.range(of: #"(?i)^\s*(?:folder|file|title)\s*:\s*"#, options: .regularExpression) {
