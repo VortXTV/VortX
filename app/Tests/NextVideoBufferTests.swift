@@ -213,7 +213,7 @@ private enum NextVideoBufferTests {
             let destination = URL(string: target.absoluteString + suffix)!
             let disagrees = suffix.contains("e=3") || suffix.contains("S01E03")
             let busy = suffix == "?busy=1"
-            let via = suffix.contains("file=") ? URL(string: "https://cdn.example/opaque") : nil
+            let via = suffix.contains("file=") ? URL(string: "https://cdn.example/opaque.mkv") : nil
             await origin.signed(destination, via: via)
             await origin.busy(busy)
             let slot = NextVideoPreloader(prepare: { _, _, permits, _ in
@@ -871,6 +871,32 @@ private enum NextVideoBufferTests {
     }
 
     @MainActor private static func edgeCases() async throws {
+        // A URL can be eligible at the actual episode switch without being safe
+        // for a background GET. Check the live slot and every delivery hop.
+        for path in ["resolve/123/show.mkv", "service/PlayBack/folder/Episode.mp4",
+                     "%72esolve%2Fname/video.mkv", "a%252fplayback%252fshow.mkv",
+                     "debrid/unrestrict/video.mkv", "route/play/video.mkv", "stream/opaque",
+                     "view/episode.mkv?url=https%3A%2F%2Fmedia.example%2Ffile.mkv",
+                     "episode.mkv?action=resolve", "magnet/next.mkv", "opaque"] {
+            let blocked = URL(string: "https://addon.example/" + path)!
+            let key = NextVideoPreloader.Key(episode: "s1e2", generation: 35, source: blocked)
+            let direct = Origin()
+            let slot = NextVideoPreloader(prepare: { url, _, permits, current in
+                try await NextVideoBuffer.load(source: url, expectedSize: nil, headBytes: headBytes,
+                                               tailBytes: tailBytes, stream: await direct.stream,
+                                               permitsMediaLocation: permits, current: current)
+            })
+            slot.update(key, position: 650, duration: 1_000, eligible: true, expectedSize: nil,
+                        permitsMediaLocation: { _ in true }, allow: { true }, current: { true })
+            for _ in 0..<100 where slot.busy { try await Task.sleep(nanoseconds: 3_000_000) }
+            check(await direct.calls.isEmpty, "no early request for provider action \(path)")
+            check(slot.canUseSource(key), "defer to the real advance without rejecting the episode")
+            slot.stop()
+            let redirected = Origin()
+            await redirected.signed(blocked)
+            _ = try? await load(redirected)
+            check(await redirected.calls.map(\.url) == [source], "no early provider action via redirect \(path)")
+        }
         for url in ["https://localhost./file", "https://local.media.local./file",
                     "https://delivery.example/file?token=" + String(repeating: "a", count: 32 * 1024)] {
             let origin = Origin()

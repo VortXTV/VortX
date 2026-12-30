@@ -357,12 +357,33 @@ final class NextVideoBuffer: Sendable {
         return .init(url: url, headers: fields)
     }
 
-    private static func admitted(_ url: URL) -> Bool {
+    // An exact episode match grants a playback choice. The separate six-minute
+    // reader must not call an add-on action to resolve that choice. Check the
+    // original URL and every redirect before opening a connection.
+    private static let actions: Set<String> = [
+        "resolve", "resolver", "play", "playback", "redirect", "proxy", "stream",
+        "unrestrict", "magnet", "torrent", "debrid", "download", "transcode"
+    ]
+
+    fileprivate static func permitsReadAhead(_ url: URL) -> Bool {
+        guard url.absoluteString.utf8.count <= maximumURLBytes, url.port == nil || url.port == 443,
+              ["mkv", "mp4", "m4v", "mov", "webm"].contains(url.pathExtension.lowercased()),
+              let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let path = parts.percentEncodedPath.removingPercentEncoding, !path.contains("%"),
+              !path.contains("\\"), !path.contains("?"), !path.contains("#"),
+              !path.lowercased().split(separator: "/").dropLast().contains(where: {
+                  actions.contains(String($0)) || $0 == "." || $0 == ".." || $0.contains(":")
+              }) else { return false }
+        for field in parts.queryItems ?? [] {
+            let key = field.name.lowercased()
+            guard !actions.contains(key), !["action", "url", "target", "redirect_uri", "destination", "uri"].contains(key),
+                  !key.contains("%"), field.value?.contains("://") != true else { return false }
+        }
         guard let host = url.host?.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".")),
               !host.isEmpty, host != "localhost", !host.hasSuffix(".localhost"), !host.hasSuffix(".local")
         else { return false }
         return url.scheme?.lowercased() == "https" && url.user == nil && url.password == nil &&
-            url.fragment == nil && !["m3u8", "mpd"].contains(url.pathExtension.lowercased()) &&
+            url.fragment == nil &&
             JSProviderURLPolicy.default.isAllowed(url)
     }
 
@@ -448,7 +469,7 @@ final class NextVideoBuffer: Sendable {
             // could send the same origin to the unbuffered player.
             guard url.absoluteString.utf8.count <= maximumURLBytes else { throw Refusal.invalid }
             guard permitsMediaLocation(url) else { throw ConflictingLocation() }
-            guard seen.count <= 3, admitted(url), seen.insert(url).inserted else { throw Refusal.invalid }
+            guard seen.count <= 3, permitsReadAhead(url), seen.insert(url).inserted else { throw Refusal.invalid }
             let file: File, start: Data
             do {
                 (file, start) = try await read(url, range: 0..<headBytes, expectedSize: expectedSize,
@@ -748,6 +769,11 @@ final class NextVideoPreloader {
         if let expires = sourceExpiry(key.source),
            expires.timeIntervalSince(now()) <= duration - position + PreparedEpisodeAttemptPolicy.handoffMargin {
             hold(key, "expiry")
+            return
+        }
+        guard NextVideoBuffer.permitsReadAhead(key.source) else {
+            attempt = key
+            hold(key, "until-play")
             return
         }
         guard allow() else { hold(key, "selection"); return }
