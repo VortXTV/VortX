@@ -72,6 +72,8 @@ if (process.argv[2] === '--extract') {
     '    private func settleReceivedProviders(', '    private func fileRestoreStatusOwnerIsCurrent(',
     '    private func openSyncDocument(', '    nonisolated private static func decodeDecryptedSyncDocument(', '    private static func documentVersion(',
     '    private func pullDocVersionedResult(', '    private func pullDocVersionedRetrying(',
+    '    private struct RenewalClaims {', '    private static func decodeCanonicalBase64URL(',
+    '    private static func exactSafeUnsignedInteger(', '    private static func sessionNowMilliseconds()',
     '    private struct UploadRejection {', '    private func pushSyncDocAt(', '    private func commitNativePulledDocument(', '    private func applyNativeGlobals(',
     '    static func ownedAddons(', '    func syncDown(', '    private func handle(', '    private func startPoll()'];
   let combined = await readFile('app/Tests/AppleSyncReceivePublicationPeer.swift', 'utf8');

@@ -59,6 +59,10 @@ if (process.argv[2] === '--extract') {
   }
   selected.push(block(source, '    private enum VersionedPull '),
     block(source, '    private enum PushOutcome '));
+  if (source.includes('UploadRejection.expired(')) {
+    selected.push(...['    private struct RenewalClaims {', '    private static func decodeCanonicalBase64URL(',
+      '    private static func exactSafeUnsignedInteger(', '    private static func sessionNowMilliseconds()'].map(marker => block(source, marker)));
+  }
   if (source.includes('    private struct UploadRejection {')) selected.push(block(source, '    private struct UploadRejection {'));
   const observation = xperienceInputs.observationProperty(source);
   if (observation) selected.push(observation);
@@ -134,7 +138,9 @@ if (process.argv[2] === '--extract') {
       currentPattern.replace(', _, _, _)', hasCompletePull ? ', _, _)' : ')'));
   }
   const credentialValues = await readFile('app/SourcesShared/CredentialScope.swift', 'utf8');
-  const durableRead = xperienceInputs.extractDeclaration(credentialValues, 'enum CredentialDurableReadResult: Equatable, Sendable {');
+  const durableRead = xperienceInputs.extractDeclaration(credentialValues, 'enum CredentialDurableReadResult: Equatable, Sendable {')
+    + (source.includes('UploadRejection.expired(') ? '\n' + xperienceInputs.extractDeclaration(credentialValues,
+      'enum CredentialScope: Equatable, Hashable, Sendable {') : '');
   // The current WHOLE Session always needs these actual carrier declarations, even when
   // a historical manager is selected. Do not substitute the baseline manager's old ABI.
   const currentManager = await readFile('app/SourcesShared/VortXSyncManager.swift', 'utf8');

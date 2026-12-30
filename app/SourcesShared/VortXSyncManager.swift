@@ -142,12 +142,13 @@ final class VortXSyncManager: ObservableObject {
         return backupUploadFailure?.message
     }
 
-    /// A remounted TV shell must not repeat a reminder that was already shown this launch.
-    private var didPresentSyncSignInNotice = false
-    func claimSyncSignInNotice() -> Bool {
-        guard !didPresentSyncSignInNotice, accountSignInAgainRequired else { return false }
-        didPresentSyncSignInNotice = true
-        return true
+    /// An interrupted Home reminder is still pending until the viewer answers it.
+    private var didDismissSyncSignInNotice = false
+    var shouldPresentSyncSignInNotice: Bool {
+        !didDismissSyncSignInNotice && accountSignInAgainRequired
+    }
+    func dismissSyncSignInNotice() {
+        didDismissSyncSignInNotice = true
     }
 
     /// Transport success does not mean every locally retained preference has converged.
@@ -2286,7 +2287,7 @@ final class VortXSyncManager: ObservableObject {
                     }
                 }
                 stage = "legacy_watchlists"
-                func validateRestoreSource() throws {
+                @MainActor func validateRestoreSource() throws {
                     guard self.isCurrent(capture), self.dataKey == keyBytes, !Task.isCancelled, self.nativeCheckpointGeneration == generation,
                           ProfileStore.shared.activeID == selectedProfile else { throw VortxNativeError.superseded }
                     guard try probe.authenticatedCheckpoint(scope: scope) == checkpoint,
@@ -2523,8 +2524,8 @@ final class VortXSyncManager: ObservableObject {
     /// account exactly like versionKey(for:) so an account switch shows that account's own stamp. Under the
     /// `vortx.sync.` prefix so SettingsBackup.deviceLocalKeyPrefixes keeps it out of every synced blob.
     private func lastSyncKey(for accountId: String?) -> String { "vortx.sync.lastSuccessAt." + (accountId ?? "") }
-    /// A PUT 401 is authoritative only for that exact sign-in. Keep one device-local digest
-    /// across launches, outside SettingsBackup. No bearer, account ID or clock enters the key.
+    /// Only a rejected PUT for an already expired sign-in warrants a durable pause.
+    /// A transient 401 pauses this process only. Keep all bearer material out of defaults.
     private struct UploadRejection {
         private static let key = "vortx.sync.rejectedUpload"
         private let digest: Data
@@ -2533,8 +2534,14 @@ final class VortXSyncManager: ObservableObject {
             digest = Data(SHA256.hash(data: Data((accountID + "\0" + token).utf8)))
         }
 
+        @MainActor static func expired(_ token: String, for accountID: String) -> Bool {
+            guard let claims = RenewalClaims.parse(token, expectedAccountID: accountID) else { return false }
+            return claims.expiryMilliseconds > 0 && claims.expiryMilliseconds < sessionNowMilliseconds()
+        }
+
         @MainActor var isStored: Bool { UserDefaults.standard.data(forKey: Self.key) == digest }
         @MainActor func store() { UserDefaults.standard.set(digest, forKey: Self.key) }
+        @MainActor func remove() { UserDefaults.standard.removeObject(forKey: Self.key) }
     }
 
     /// Re-seed the published `lastSyncAt` from the persisted per-account stamp (sign-in / Keychain restore).
@@ -2544,8 +2551,13 @@ final class VortXSyncManager: ObservableObject {
         let capture = credentialAuthority.capture()
         if isSignedIn, isCurrent(capture), let account, let token, !token.isEmpty,
            UploadRejection(accountID: account.id, token: token).isStored {
-            backupUploadReconnectFailureCapture = capture
-            backupUploadFailure = .authorization
+            if UploadRejection.expired(token, for: account.id) {
+                backupUploadReconnectFailureCapture = capture
+                backupUploadFailure = .authorization
+            } else {
+                // Discard a matching pre-upgrade receipt that never established expiry.
+                withRemoteApplySuppressed { UploadRejection(accountID: account.id, token: token).remove() }
+            }
         }
         let t = UserDefaults.standard.double(forKey: lastSyncKey(for: account?.id))
         lastSyncAt = t > 0 ? Date(timeIntervalSince1970: t) : nil
@@ -3611,6 +3623,29 @@ final class VortXSyncManager: ObservableObject {
         let accountID: String
         let version: UInt64
         let expiryMilliseconds: UInt64
+
+        /// Parse the custom two-segment format without treating the claims as authentication.
+        /// Only the service verifies the signature. Renewal separately requires a valid lifetime.
+        @MainActor static func parse(_ raw: String, expectedAccountID: String) -> RenewalClaims? {
+            guard raw.utf8.count <= 4096 else { return nil }
+            let segments = raw.split(separator: ".", omittingEmptySubsequences: false)
+            guard segments.count == 2,
+                  let payload = decodeCanonicalBase64URL(segments[0], maximumBytes: 2048),
+                  let signature = decodeCanonicalBase64URL(segments[1], maximumBytes: 64),
+                  signature.count == 32,
+                  let accountScope = CredentialScope(canonicalRemoteAccountID: expectedAccountID),
+                  let object = try? OwnerHistoryExactJSON.Object(payload),
+                  let accountID = try? object.text("a"),
+                  let claimScope = CredentialScope(canonicalRemoteAccountID: accountID),
+                  claimScope == accountScope,
+                  accountID == expectedAccountID,
+                  let versionBytes = try? object.required("v"),
+                  let version = exactSafeUnsignedInteger(versionBytes),
+                  let expiryBytes = try? object.required("exp"),
+                  let expiry = exactSafeUnsignedInteger(expiryBytes) else { return nil }
+
+            return RenewalClaims(accountID: accountID, version: version, expiryMilliseconds: expiry)
+        }
     }
 
     private static func decodeCanonicalBase64URL(_ encoded: Substring, maximumBytes: Int) -> Data? {
@@ -3642,35 +3677,17 @@ final class VortXSyncManager: ObservableObject {
         return value
     }
 
-    /// Validate only the custom two-segment payload.signature format. The signature is checked
-    /// for canonical base64url shape and 32-byte length; it is never verified by the client.
     private static func renewalClaims(
         _ raw: String,
         expectedAccountID: String,
         nowMilliseconds: UInt64
     ) -> RenewalClaims? {
-        guard raw.utf8.count <= 4096 else { return nil }
-        let segments = raw.split(separator: ".", omittingEmptySubsequences: false)
-        guard segments.count == 2,
-              let payload = decodeCanonicalBase64URL(segments[0], maximumBytes: 2048),
-              let signature = decodeCanonicalBase64URL(segments[1], maximumBytes: 64),
-              signature.count == 32,
-              let accountScope = CredentialScope(canonicalRemoteAccountID: expectedAccountID),
-              let object = try? OwnerHistoryExactJSON.Object(payload),
-              let accountID = try? object.text("a"),
-              let claimScope = CredentialScope(canonicalRemoteAccountID: accountID),
-              claimScope == accountScope,
-              accountID == expectedAccountID,
-              let versionBytes = try? object.required("v"),
-              let version = exactSafeUnsignedInteger(versionBytes),
-              let expiryBytes = try? object.required("exp"),
-              let expiry = exactSafeUnsignedInteger(expiryBytes),
-              expiry > nowMilliseconds else { return nil }
-
+        guard let claims = RenewalClaims.parse(raw, expectedAccountID: expectedAccountID),
+              claims.expiryMilliseconds > nowMilliseconds else { return nil }
         let lifetime: UInt64 = 121 * 24 * 60 * 60 * 1000
         let (latestAllowed, overflow) = nowMilliseconds.addingReportingOverflow(lifetime)
-        guard !overflow, expiry <= latestAllowed else { return nil }
-        return RenewalClaims(accountID: accountID, version: version, expiryMilliseconds: expiry)
+        guard !overflow, claims.expiryMilliseconds <= latestAllowed else { return nil }
+        return claims
     }
 
     /// Replace only the token field in the exact persisted raw tuple. Unknown future fields and
@@ -5261,8 +5278,10 @@ final class VortXSyncManager: ObservableObject {
                 guard let sentToken, !sentToken.isEmpty, token?.utf8.elementsEqual(sentToken.utf8) == true,
                       !capturedAccountID.isEmpty, account?.id == capturedAccountID else { return .error }
                 backupUploadReconnectFailureCapture = capture
-                withRemoteApplySuppressed {
-                    UploadRejection(accountID: capturedAccountID, token: sentToken).store()
+                if UploadRejection.expired(sentToken, for: capturedAccountID) {
+                    withRemoteApplySuppressed {
+                        UploadRejection(accountID: capturedAccountID, token: sentToken).store()
+                    }
                 }
             }
             let failure = SyncBackupUploadFailure.classify(status: code, serverCode: json?["error"] as? String)
@@ -5278,12 +5297,20 @@ final class VortXSyncManager: ObservableObject {
         }
         let accepted = verdict.boolValue
         if accepted {
+            if prepareWebsiteSubmission != nil, let echo = json?["version"], Self.documentVersion(echo) != version { return .error }
+            // An accepted PUT disproves a matching pause, even when a local receipt still
+            // needs repair. A late response must never release a replacement session.
+            if let sentToken, !sentToken.isEmpty, account?.id == capturedAccountID {
+                let rejection = UploadRejection(accountID: capturedAccountID, token: sentToken)
+                if rejection.isStored { withRemoteApplySuppressed { rejection.remove() } }
+                if token?.utf8.elementsEqual(sentToken.utf8) == true, backupUploadReconnectFailureCapture == capture {
+                    backupUploadReconnectFailureCapture = nil
+                    if backupUploadFailure == .authorization { backupUploadFailure = nil }
+                }
+            }
             // Detached roster publication leaves the normal ACK and all local apply state to
             // the authenticated readback. A transport verdict alone must not advance either.
-            if prepareWebsiteSubmission != nil {
-                if let echo = json?["version"], Self.documentVersion(echo) != version { return .error }
-                return .accepted(version: version)
-            }
+            if prepareWebsiteSubmission != nil { return .accepted(version: version) }
             guard rememberNativeBackup(capture: capture) else {
                 DiagnosticsLog.log("sync", "upload result=accepted_remote_unacknowledged stage=local_backup")
                 return .error

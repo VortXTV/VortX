@@ -111,15 +111,19 @@ for gate in ['launchReady','presenter.request == nil','scenePhase == .active','s
     assert gate in shell, gate
 root=sources['tvroot']
 notice=root[root.index('private struct TVSyncSignInNotice: View {'):root.index('struct RootTabView: View {')]
-assert 'if canOfferSyncSignIn {' in root and 'TVSyncSignInNotice(showQR: $showReconnectQR)' in root
+assert 'if canOfferSyncSignIn {' in root and 'TVSyncSignInNotice(showQR: $showReconnectQR, presentedFor: $syncNoticeViewer)' in root
+assert '@State private var syncNoticeViewer: PlaybackMutationTarget?' in root
+assert '@Binding var presentedFor: PlaybackMutationTarget?' in notice
 for gate in ['!playback.playerActive','!profiles.needsPicker','profiles.pickerPresentation().pinChallenge == nil',
              'profiles.nativeProfileError == nil','core.isUnrestrictedActiveAdult(target)','root.presentedViewController == nil',
-             'eligibleViewer == viewer, noOtherPresentation','sync.claimSyncSignInNotice()','eligibleViewer == presentedFor, noOtherPresentation']:
+             'eligibleViewer == viewer, noOtherPresentation','sync.shouldPresentSyncSignInNotice','eligibleViewer == presentedFor, noOtherPresentation']:
     assert gate in notice, gate
 for forbidden in ['.username','.email','DiagnosticsLog','VXProbe','sync.token','profiles.active?.name','\\(']:
     assert forbidden not in notice, forbidden
 assert notice.count('showQR = true') == 1 and notice.index('Button("Sign in again")') < notice.index('showQR = true')
-assert 'Button("Not now")' in notice and 'VortXAccountJoinerView(onSignedIn:' in notice
+assert 'Button("Not now", action: dismissNotice)' in notice and 'VortXAccountJoinerView(onSignedIn:' in notice
+assert 'onDismiss: dismissNotice' in notice and notice.count('sync.dismissSyncSignInNotice()') == 1
+assert 'dismissNotice' not in notice[notice.index('.task(id: viewer)'):notice.index('.sheet(isPresented: $showQR')]
 print('PASS suppressed upload notice stays inside an unlocked adult Home with a deliberate pairing action')
 print('PASS auth route diagnostics, code priority, shared parent state and distinct QR/Stremio wiring')
 PY

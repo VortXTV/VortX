@@ -32,7 +32,9 @@ const methods = ['    private func mergedNativeProviderState(', '    private fun
   '    private func persistMergedNativeProviders(', '    private func acknowledgeNativeProviders(', '    func nativeMutationDidCommit('].map(method).join('\n')
   + '\n' + current.split('\n').find(line => line.includes('private enum PushOutcome'))
   + '\n' + block(current, '    private static func sawDocV2(', '\n    }')
-  + '\n' + block(current, '    private struct UploadRejection {', '\n    }')
+  + '\n' + ['    private struct RenewalClaims {', '    private static func decodeCanonicalBase64URL(',
+    '    private static func exactSafeUnsignedInteger(', '    private static func sessionNowMilliseconds()',
+    '    private struct UploadRejection {'].map(marker => block(current, marker, '\n    }')).join('\n')
   + '\n' + block(current, '    private func pushSyncDocAt(', '\n    }');
 const projection = ['            doc["nativeProviderCredentials"] =', '            doc["apiKeys"] = try mirrorNativeProviderKeys']
   .map(prefix => { const line = current.split('\n').find(line => line.startsWith(prefix)); assert(line); return line; }).join('\n');
@@ -40,14 +42,17 @@ mkdirSync('app/build', {recursive: true});
 const directory = mkdtempSync('app/build/native-provider-rollback.');
 const fixture = readFileSync('app/Tests/NativeProviderRollbackTests.swift', 'utf8');
 const output = join(directory, 'ProductionProviderJoin.swift');
-writeFileSync(output, [json, error, rawRegister, `struct VortxNativeHostPreferences {\n${hostLines.join('\n')}\n}`, fixture
+const scope = block(readFileSync('app/SourcesShared/CredentialScope.swift', 'utf8'),
+  'enum CredentialScope: Equatable, Hashable, Sendable {', '\n}');
+writeFileSync(output, [scope, json, error, rawRegister, `struct VortxNativeHostPreferences {\n${hostLines.join('\n')}\n}`, fixture
   .replace('        /* PRODUCTION_PROVIDER_PULL_JOIN */', pulled + providerJoin)
   .replace('        /* PRODUCTION_PROVIDER_EXPORT */', projection)
   .replace('    /* PRODUCTION_PROVIDER_METHODS */', methods)].join('\n'));
 // Foundation-only public carrier/method extraction: no SDK, ABI library, Keychain or account.
 execFileSync('xcrun', ['swiftc', '-parse-as-library', '-swift-version', '6', '-strict-concurrency=complete', '-warnings-as-errors', '-j', '1', '-num-threads', '1',
   '-D', 'VORTX_NATIVE_DATA_ENGINE', 'app/SourcesShared/SyncDocumentRevisionPolicy.swift', 'app/SourcesShared/SyncBackupUploadFailure.swift',
-  'app/SourcesShared/VortxNativeProviderCredentials.swift', 'app/SourcesShared/NativeForegroundSyncPolicy.swift', output,
+  'app/SourcesShared/VortxNativeProviderCredentials.swift', 'app/SourcesShared/NativeForegroundSyncPolicy.swift',
+  'app/SourcesShared/OwnerHistoryExactJSON.swift', output,
   '-o', join(directory, 'checks')], {stdio: 'inherit'});
 execFileSync(join(directory, 'checks'), [], {stdio: 'inherit'});
 console.log(`Retained actual provider-pull-join fixture: ${resolve(directory)}`);

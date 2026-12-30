@@ -743,10 +743,10 @@ private struct TVSyncSignInNotice: View {
     @EnvironmentObject private var presenter: PlayerPresenter
     @ObservedObject private var playback = FullscreenPlaybackGate.shared
     @Binding var showQR: Bool
-    @State private var presentedFor: PlaybackMutationTarget?
+    @Binding var presentedFor: PlaybackMutationTarget?
 
     private var eligibleViewer: PlaybackMutationTarget? {
-        guard sync.accountSignInAgainRequired, presenter.request == nil, !playback.playerActive,
+        guard sync.shouldPresentSyncSignInNotice, presenter.request == nil, !playback.playerActive,
               !profiles.needsPicker, profiles.pickerPresentation().pinChallenge == nil,
               profiles.nativeProfileError == nil else { return nil }
         let core = CoreBridge.shared
@@ -764,6 +764,11 @@ private struct TVSyncSignInNotice: View {
         return root.presentedViewController == nil && !root.isBeingDismissed
     }
 
+    private func dismissNotice() {
+        sync.dismissSyncSignInNotice()
+        presentedFor = nil
+    }
+
     var body: some View {
         let viewer = eligibleViewer
         VStack(spacing: 0) {
@@ -775,7 +780,7 @@ private struct TVSyncSignInNotice: View {
                         guard eligibleViewer == presentedFor, noOtherPresentation else { return }
                         showQR = true
                     }
-                    Button("Not now") { self.presentedFor = nil }
+                    Button("Not now", action: dismissNotice)
                 }
                 .padding(Theme.Space.md)
                 .vortxGlassStrip(edge: .top)
@@ -786,11 +791,10 @@ private struct TVSyncSignInNotice: View {
             guard let viewer, presentedFor == nil else { return }
             // Let a picker or another launch presentation finish dismissing first.
             do { try await Task.sleep(for: .milliseconds(450)) } catch { return }
-            guard !Task.isCancelled, eligibleViewer == viewer, noOtherPresentation,
-                  sync.claimSyncSignInNotice() else { return }
+            guard !Task.isCancelled, eligibleViewer == viewer, noOtherPresentation else { return }
             presentedFor = viewer
         }
-        .sheet(isPresented: $showQR, onDismiss: { presentedFor = nil }) {
+        .sheet(isPresented: $showQR, onDismiss: dismissNotice) {
             if let presentedFor, presentedFor == eligibleViewer {
                 VStack(spacing: Theme.Space.lg) {
                     VortXAccountJoinerView(onSignedIn: { showQR = false })
@@ -823,6 +827,7 @@ struct RootTabView: View {
     /// Phase-0 seeding nag (com.vortx move): armed once per launch by MoveSeeding.armLaunchNag.
     @State private var showSeedingNag = false
     @State private var showReconnectQR = false
+    @State private var syncNoticeViewer: PlaybackMutationTarget?
     @State private var homeTrailerMoving = false
     @State private var homeTrailerExpanded = false
     @State private var selection = 0
@@ -989,7 +994,7 @@ struct RootTabView: View {
             if launchReady, presenter.request == nil {
                 VStack(spacing: 0) {
                     if canOfferSyncSignIn {
-                        TVSyncSignInNotice(showQR: $showReconnectQR)
+                        TVSyncSignInNotice(showQR: $showReconnectQR, presentedFor: $syncNoticeViewer)
                     }
                     NativeWatchedMigrationNotice()
                     // The room tab reviews invites itself. Other tabs retain one invisible presenter.
