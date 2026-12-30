@@ -1297,6 +1297,10 @@ export function episodeFileFacts(stream: Stream, episode: Video, path: string) {
   if (tail.length > 1 && /^e\d+[a-df][a-f0-9]+$/.test(tail[0])) tail.shift();
   if (tail.length > 1 && /^[a-z]{2}$/.test(tail[0])) tail.shift();
   const text = reportedText(stream, "\n") + "\n" + tail.join("/");
+  // An explicitly auxiliary-only track cannot stand in for missing main audio.
+  // Keep incidental subtitle and optional commentary descriptions separate.
+  if (/\b(?:commentary|audio[ ._-]+descriptions?|descriptive[ ._-]+audio)(?:[ ._-]+track)?[ ._-]+only\b/.test(text) ||
+      /\bonly[ ._-]+(?:[a-z]+[ ._-]+){0,2}(?:commentary|audio[ ._-]+descriptions?|descriptive[ ._-]+audio)\b/.test(text)) return null;
   // A deep folder can still name a different episode explicitly. Ignore bare
   // storage identifiers there, including same-length strings with a digit prefix.
   const folders = parts.slice(0, -2).filter(part => /s[ ._-]*\d+[ ._-]*e\d+|\b\d{1,3}x\d+|^(?:season|s)[ ._-]*\d+(?![a-z0-9])/.test(part));

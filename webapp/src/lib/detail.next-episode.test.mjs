@@ -867,7 +867,8 @@ test("a viewer refresh retires the prior play even with a prepared episode", asy
 const proved = (id, name = "1080p English WEB-DL", release = "edition") =>
   row(id, name, { description: "", behaviorHints: { bingeGroup: release } });
 
-test("100 orders keep the exact installation, cut, instant tier, language and real floor before ranking", async () => {
+test("100 orders keep the exact installation, cut, instant tier, language and real floor before ranking", async t => {
+  t.after(() => { globalThis.detailSettings = {}; });
   const host = newHost();
   const base = proved("chosen");
   const group = (transportUrl, ...streams) => ({ transportUrl, addonName: "Same name", streams });
@@ -881,8 +882,8 @@ test("100 orders keep the exact installation, cut, instant tier, language and re
       proved("lower", "720p English WEB-DL"),
       proved("missing-release", "2160p English WEB-DL", " "),
     ];
-    // Unknown and mixed audio are valid backups. A known match wins. On
-    // alternate runs every row contradicts a requirement and must be held.
+    // With the strict filter on, the last-language option is ineligible.
+    globalThis.detailSettings = { preferredAudioOnly: run % 4 === 3 };
     if (run % 2 === 0) alternatives.push(match, proved("missing-audio", "2160p REMUX"),
       proved("unmeasured", "English WEB-DL"), proved("mixed", "2160p Hindi English"));
     for (let n = alternatives.length - 1; n > 0; --n) {
@@ -900,11 +901,12 @@ test("100 orders keep the exact installation, cut, instant tier, language and re
     assert.equal(f.played.length, 1);
     f.played[0].options.onNextEpisode();
     await flush();
-    const hasMatch = run % 2 === 0;
+    const hasMatch = run % 4 !== 3;
     assert.equal(f.calls("tt7:1:2"), hasMatch ? 1 : 2);
     assert.deepEqual(f.refreshes, hasMatch ? [] : ["tt7:1:2"]);
     if (hasMatch) {
-      if (f.played.length !== 2 || f.played[1]?.url !== match.url ||
+      const expected = run % 2 === 0 ? match : alternatives.find(row => row.name.includes("Hindi"));
+      if (f.played.length !== 2 || f.played[1]?.url !== expected.url ||
         f.played[1]?.options.continuity?.minimumHeight !== 1080) failures.push(run);
     } else if (f.played.length !== 1 || !host.querySelector('[data-action="play-stream"]')) failures.push(run);
     closeDetail();
@@ -1592,7 +1594,9 @@ test("the six-minute request returns the very same trusted next source that play
   assert.equal(candidate.current(), false, "the old play no longer owns a lookup");
 });
 
-test("a different installation, release, language, lower picture or protected row cannot open a video early", async () => {
+test("a different installation, release, filtered language, lower picture or protected row cannot open a video early", async t => {
+  globalThis.detailSettings = { preferredAudioOnly:true };
+  t.after(() => { globalThis.detailSettings = {}; });
   for (const candidate of [
     addon("b", row("two", "A 1080p WEB-DL")),
     addon("a", row("two", "A 720p WEB-DL")),
@@ -2811,7 +2815,7 @@ for (const mode of ["unobserved", "foreign", "duplicate", "title conflict", "siz
     const start = f.played[0].options;
     if (mode !== "unobserved") start.onMainEnglish(from.url, { width: 3840, height: 2160, current: () => true });
     start.onNextEpisode("eof"); await flush();
-    if (["unobserved", "duplicate", "title conflict", "size conflict"].includes(mode)) {
+    if (["unobserved", "duplicate", "title conflict", "size conflict", "foreign"].includes(mode)) {
       assert.equal(f.played[1]?.url, a.url, "the first identified member remains playable");
       assert.equal(f.played[1].options.continuity.allowUnknownAudio, true);
       assert.deepEqual(f.refreshes, []);
@@ -3063,7 +3067,7 @@ for (const mode of ["declared first", "declared last", "known played", "no label
     const expected = mode.startsWith("declared") || mode === "unsafe sibling" ? known :
       ["known played", "no labels", "foreign with unknown", "explicit next", "repeated exact row", "contrary played",
         "contrary track", "other service", "ambiguous identity", "unsafe duplicate", "preferred only", "foreign mix"].includes(mode)
-        ? a : mode === "other team" ? rows[0] : undefined;
+        ? a : mode === "other team" || mode.startsWith("foreign") ? rows[0] : undefined;
     assert.equal(f.played[1]?.url, expected?.url);
     if (!expected) assert.ok(currentHost.innerHTML.includes(HELD_NOTE) || currentHost.querySelector('[data-action="refresh-sources"]'));
   });
@@ -3109,7 +3113,7 @@ for (const mode of ["no preference", "same name elsewhere", "same name twice wit
     firstFrame(f, 0, hd ? 1920 : 3840, height);
     const playing = f.played[0].options;
     playing.onPrepareNextEpisode(); await flush();
-    const allowed = !["wrong file hash", "torrent only", "custom headers", "foreign Turkish", "foreign French flag"].includes(mode);
+    const allowed = !["wrong file hash", "torrent only", "custom headers"].includes(mode);
     const offer = await playing.onPreloadNextEpisode();
     assert.equal(offer?.url, allowed && mode !== "opaque resolver" ? row.url : undefined);
     playing.onNextEpisode("eof"); await flush();
@@ -3330,10 +3334,10 @@ for (const mode of ["alternate track", "no matching language", "same service", "
     start.onPrepareNextEpisode(); await flush();
     if (mode === "alternate track") language = "ja";
     start.onNextEpisode(); await flush();
-    if (!rows.length) { assert.equal(f.played.length, 1); return; }
     const next = f.played[1];
     const expected = ["alternate track", "same service"].includes(mode) ? [second, first] :
       rows.slice(0, ["duplicate signature", "retry opt out"].includes(mode) ? 1 : 9);
+    if (expected.length < 9 && mode !== "retry opt out") expected.push(wrong);
     assert.deepEqual(next.options.fallbacks, expected.map(row => row.url));
     assert.equal(next.options.continuity.language, language);
     if (mode === "same service") {
@@ -3746,7 +3750,7 @@ for (const shape of ["GA", "GB", "GC", "GE", "GF", "GG", "GH", "GK", "GL", "GM",
       const f = fixture(id => [addon("a", ...(id.endsWith(":1") ? [first] : matches))]);
       await watchEpisode(newHost(), 1);
       const start = episodeFrame(f);
-      const blocked = shape.startsWith("W");
+      const blocked = shape.startsWith("W") && (mode === "My audio" || !["WE","WN"].includes(shape));
       if (mode === "drawer") start.browse.play(start.browse.episodes()[1]);
       else {
         start.onPrepareNextEpisode(); await flush();
@@ -4059,7 +4063,7 @@ for (const mode of ["prepared","Next","drawer"]) for (const style of ["short edi
     await flush();
     assert.equal(f.played[1]?.url,blocked ? undefined : right.url);
     if (!blocked) assert.deepEqual(f.played[1].options.fallbacks,
-      ["short edition","bonus"].includes(style) ? [right.url,bad.url] : [right.url]);
+      ["short edition","bonus"].includes(style) || style === "Czech" && mode !== "drawer" ? [right.url,bad.url] : [right.url]);
   });
 }
 for (const mode of ["prepared","manual","drawer"]) {
@@ -4310,7 +4314,7 @@ for (const change of ["opaque to name", "name to opaque", "missing member", "wea
     if (change === "malformed current query") first.url += "?redirect=true";
     if (change === "new redirect") next.url += "?redirect=true";
     if (change === "foreign only") next.name = "French 1080p";
-    assert.equal((await fromFormat(t, first, [next]))?.url, undefined);
+    assert.equal((await fromFormat(t, first, [next]))?.url, change === "foreign only" ? next.url : undefined);
   });
 }
 for (const change of ["matching route", "new action", "new origin", "new route", "malformed", "wrong number"]) {
@@ -4364,6 +4368,30 @@ for (const mode of ["Next", "drawer", "My audio"]) for (const [before, after] of
   });
 }
 
+for (const mode of ["Next","drawer","My audio"]) for (const shape of ["suffix only","both files","wrong team","wrong grade","better"]) {
+  test("same-team audio variants use a different language last (" + mode + ", " + shape + ")", async t => {
+    const entry = (n, language, code, team = "Group", grade = "WEB-DL") => {
+      const item = formattedEpisode(n, {route:"worker",language,code,team,grade,label:""});
+      if (shape !== "suffix only" && language) {
+        const file = item.behaviorHints.filename;
+        item.behaviorHints.filename = file.replace("H.264",language.toUpperCase() + ".H.264");
+        item.description = item.description.replace(file,item.behaviorHints.filename);
+        item.url = item.url.replace(file,item.behaviorHints.filename);
+      }
+      return item;
+    };
+    const first = entry(1,"English","a1");
+    const candidate = entry(2,"French","a2",shape === "wrong team" ? "Other" : "Group",
+      shape === "wrong grade" ? "BluRay.REMUX" : "WEB-DL");
+    const rows = [candidate];
+    if (shape === "better") rows.push(entry(2,"English","a3"));
+    const play = await fromFormat(t,first,rows,mode);
+    const allowed = !shape.startsWith("wrong") && mode !== "My audio";
+    assert.equal(play?.url,shape === "better" ? rows[1].url : allowed ? candidate.url : undefined);
+    if (shape === "better") assert.deepEqual(play.options.fallbacks,
+      allowed ? [rows[1].url,candidate.url] : [rows[1].url]);
+  });
+}
 for (const shape of ["not language", "other team", "another grade", "other installation", "other base", "stale height", "lower",
   "foreign group", "explicit foreign", "no filename", "unnamed group", "hash", "changed audio", "weak group", "no grade",
   "two groups", "no team", "another season", "another show"]) {
@@ -4391,7 +4419,8 @@ for (const shape of ["not language", "other team", "another grade", "other insta
       next.url = next.url.replace(b.filename, file);
       next.description = b.filename = file;
     }
-    assert.equal(await fromFormat(t, first, [next]), undefined);
+    const last = ["foreign group","explicit foreign","changed audio"].includes(shape);
+    assert.equal((await fromFormat(t, first, [next]))?.url, last ? next.url : undefined);
   });
 }
 for (const shape of ["HP", "HPb", "HPc", "HPd", "new redirect", "new auth", "new host", "new path", "new target",
@@ -4522,7 +4551,8 @@ for (const style of ["dashed", "tight", "resolution note", "size note", "size un
       if (style === "explicit foreign audio" && n === 2) item.description = "French Audio Only";
       return item;
     };
-    const accepted = ["dashed","tight","resolution note","size note","size unit","Direct Download","The Pack","The Pack unknown"].includes(style);
+    const accepted = ["dashed","tight","resolution note","size note","size unit","Direct Download","The Pack","The Pack unknown",
+      "explicit foreign audio"].includes(style);
     const f = fixture(id => [addon("a", entry(id.endsWith(":1") ? 1 : 2))]);
     t.after(() => closeDetail());
     await watchEpisode(newHost(), 1);
