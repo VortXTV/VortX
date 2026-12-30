@@ -1659,6 +1659,11 @@ class DetailViewModel(
         private val measuredClass = mount.decodedClass
         val inheritedAudioIntent = playbackAudioPreference.inherited(proof.language ?: wantedLanguage,
             proof.verifiedEpisodeGroup && (proof.observedOnly || mount.playable.inheritedAudioIntent?.requireDecodedMain == true))
+            ?.let { intent ->
+                if (sameEpisode && mount.playable.inheritedAudioIntent?.mayUseOtherMain == true &&
+                    mount.access.accepts(access) && !playbackSourcePreferences().preferredAudioOnly)
+                    intent.copy(allowOtherMain = true) else intent
+            }
         fun qualityFloor(sticky: Int?): Int = maxOf(measuredClass, sticky ?: 0)
         fun retryFloor() = if (deliveries != null) qualityFloor(continuationFloor()) else continuationFloor()
 
@@ -1793,7 +1798,8 @@ class DetailViewModel(
         // A deliberate audio selection may change the wanted track. Every subsequent await fences that intent.
         if (!mount.access.sameOwner(access)) return null
         val heard = mount.heardLanguage?.invoke(mount.playable)
-        val wanted = playbackAudioPreference.language ?: heard ?: mount.access.retryLanguage(access, target, mount.playable)
+        val wanted = mount.access.carriedLanguage(access, mount.playable)
+            ?: playbackAudioPreference.language ?: heard ?: mount.access.retryLanguage(access, target, mount.playable)
             ?: WatchedRelease.reportedLanguage(mount.source) ?: access.language
         val proof = WatchedRelease.capture(mount.source, mount.playable, mount.height, wanted,
             DebridKeys.credentialRevision.value, mount.decodedClass, mount.file,
@@ -4069,7 +4075,7 @@ class DetailViewModel(
         }, owns = { receipt ->
             receipt.owner == actionOwner && receipt.profile == request.profileId &&
                 receipt.revision == debridKeys.currentCredentialRevision() && isActionOwnerCurrent(actionOwner)
-        }, held = held@{ row ->
+        }, mainAudio = selection?.inheritedAudioIntent?.takeUnless { prefs.preferredAudioOnly }, held = held@{ row ->
             val hash = row.torrentRouteHash() ?: return@held false
             val evidence = debridCacheEvidence.forOwner(actionOwner, debridKeys.currentCredentialRevision()) ?: return@held false
             val service = DebridService.TOR_BOX
@@ -4260,7 +4266,8 @@ class DetailViewModel(
                         mountIdentity = Any(),
                         bingeMeasuredHeight = selection?.proof?.measuredHeight,
                         inheritedAudioIntent = selection?.inheritedAudioIntent?.copy(
-                            requireDecodedMain = recovered != null && selection.proof.verifiedEpisodeGroup),
+                            requireDecodedMain = recovered != null && selection.proof.verifiedEpisodeGroup,
+                            allowOtherMain = recovered != null && open.mainAudio != null && selection.proof.namedEpisode(source, target)),
                         startPositionMs = 0L,
                         mediaRef = mediaRef,
                         skipIdentity = if (!titleActionsAllowed) null else detail.skipIdentity(metaId, type, target.id, target),
@@ -4322,10 +4329,12 @@ class DetailViewModel(
         // The opening was prepared from the watched team only. At handoff, fill unused
         // retry slots from the same publication without replacing a single prepared row.
         val preparedRows = prepared.verifiedDeliveries
+        val mainAudio = selection?.inheritedAudioIntent?.takeUnless { playbackSourcePreferences().preferredAudioOnly }
         val deliveries = if (selection != null && selection.proof.stableDirectGroup &&
             preparedRows.size in 1 until BingeCandidates.LIMIT && prepared.completePublication != null) {
             val ctx = preparationDisplay(detail, target, playbackSourcePreferences(), PlaybackBehaviorSettings.directLinksOnly(app))
-            val verified = selection.completeCandidates(prepared.preparation.groups, ctx, detail, target, EpisodePlaybackAccess())
+            val verified = selection.completeCandidates(prepared.preparation.groups, ctx, detail, target,
+                EpisodePlaybackAccess(mainAudio = mainAudio))
             if (verified.take(preparedRows.size) == preparedRows) verified.take(BingeCandidates.LIMIT) else preparedRows
         } else preparedRows
         val previousEpisode = _selectedEpisodeId.value
@@ -4347,7 +4356,9 @@ class DetailViewModel(
         val original = prepared.playable.copy(startPositionMs = 0L, mountIdentity = Any(),
                 bingeMeasuredHeight = selection?.proof?.measuredHeight,
                 inheritedAudioIntent = selection?.inheritedAudioIntent?.copy(
-                    requireDecodedMain = prepared.completePublication != null && selection.proof.stableDirectGroup),
+                    requireDecodedMain = prepared.completePublication != null && selection.proof.stableDirectGroup,
+                    allowOtherMain = prepared.completePublication != null && mainAudio != null &&
+                        selection.proof.namedEpisode(prepared.source, target)),
                 mediaRef = buildMediaRef(type, id, target, detail.name, detail.releaseInfo?.take(4)?.toIntOrNull()),
                 skipIdentity = detail.skipIdentity(metaId, type, target.id, target),
                 contentAdvisories = detail.contentAdvisories,

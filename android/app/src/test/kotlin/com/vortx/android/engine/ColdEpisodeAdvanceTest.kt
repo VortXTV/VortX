@@ -19,6 +19,7 @@ import com.vortx.android.model.PlaybackContext
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaDetail
 import com.vortx.android.model.Playable
+import com.vortx.android.player.PlaybackAudioIntent
 import com.vortx.android.player.PlaybackMetadata
 import com.vortx.android.player.PlaybackStartupEvidence
 import com.vortx.android.player.PlayerState
@@ -2256,6 +2257,93 @@ class ColdEpisodeAdvanceTest {
             val row = candidate.copy(url = "https://media.invalid/$leaf")
             assertEquals(leaf, listOf(row), fresh(row))
         }
+    }
+
+    @Test fun aKnownDifferentLanguageComesAfterAllViableCopiesOnlyAtActualHandoff() {
+        val missed = mutableSetOf<String>()
+        val main = PlaybackAudioIntent("en", PlaybackAudioIntent.Role.MAIN)
+        val live = EpisodePlaybackAccess(mainAudio = main)
+        for (pick in listOf(null, ManualEpisodeTarget(next) { true })) for (only in listOf(false, true)) {
+            val reading = prefs.copy(preferredAudioOnly = only, audioLanguages = listOf("en"))
+            fun choose(from: StreamSource, vararg rows: StreamSource, open: EpisodePlaybackAccess? = live,
+                       failed: Set<StreamSource> = emptySet()): List<StreamSource> {
+                val proof = requireNotNull(WatchedRelease.capture(from, video.copy(url = from.url!!), 2160, "en", 2L))
+                val groups = listOf(group(*rows))
+                return proof.freshEpisode(groups, groups, detail, next, reading, false, releases, pick, open) {
+                    it in failed
+                }.flatMap { it.streams }
+            }
+            fun file(tags: String, key: String, team: String = "-Group") = direct(2, "2160p.WEB-DL$tags", team = team).let {
+                it.copy(id = key, nativePlaybackToken = key, url = "https://media.invalid/$key/" + it.filename)
+            }
+            val from = direct(1, "2160p.WEB-DL.English")
+            val spoken = file(".English", "spoken")
+            val blank = file("", "blank")
+            val mixed = file(".MULTi", "mixed")
+            val sibling = file("", "sibling", "-Others")
+            for ((i, other) in listOf(file(".FRENCH", "different"), file(".Italian", "different"),
+                file("", "different").copy(description = "Audio: Japanese"), file("", "different").copy(description = "🇫🇷"),
+                file("", "different").copy(description = "German"), file("", "different").copy(description = "French only"),
+                file("", "different").copy(description = "French Audio"), file("", "different").copy(description = "German.Dubbed")).withIndex()) {
+                val fallback = listOfNotNull(other.takeUnless { only })
+                if (choose(from, other) != fallback) missed.add("sole $i $only")
+                if (choose(from, other, mixed, spoken, blank, sibling) != listOf(spoken, mixed, blank) + fallback)
+                    missed.add("order $i $only")
+                if (choose(from, other, blank, sibling) != listOf(blank, sibling) + fallback)
+                    missed.add("sibling first $i $only")
+                if (choose(from, other, spoken, blank, failed = setOf(spoken, blank)) != fallback)
+                    missed.add("retry $i $only")
+                for (access in listOf(null, EpisodePlaybackAccess(), EpisodePlaybackAccess(mainAudio =
+                    main.copy(role = PlaybackAudioIntent.Role.COMMENTARY)))) assertTrue(choose(from, other, open = access).isEmpty())
+                for (bad in listOf(other.copy(sourceInstallation = SourceInstallation()), other.copy(bingeGroup = "different"),
+                    other.copy(filename = direct(3).filename), other.copy(url = from.url), other.copy(quality = "720p"),
+                    other.copy(requestHeaders = mapOf("Cookie" to "fixture")), other.copy(url = other.url + "?episode=5")))
+                    assertTrue(choose(from, bad).isEmpty())
+            }
+            val prefix = "aggregate.example.org|2160p|WEB-DL|"
+            val first = from.copy(bingeGroup = prefix + "English")
+            val last = file(".FRENCH", "fr").copy(bingeGroup = prefix + "French")
+            val preferred = blank.copy(bingeGroup = first.bingeGroup)
+            if (choose(first, last, preferred) != listOfNotNull(preferred, last.takeUnless { only })) missed.add("suffix $only")
+            for (bad in listOf(last.copy(filename = direct(3).filename),
+                file(".FRENCH", "fr", "-Others").copy(bingeGroup = last.bingeGroup),
+                last.copy(bingeGroup = prefix + "Italian"), last.copy(bingeGroup = "other|2160p|WEB-DL|French")))
+                assertTrue(choose(first, bad).isEmpty())
+        }
+        assertTrue(missed.toString(), missed.isEmpty())
+    }
+
+    @Test fun aOneOffDifferentTrackDoesNotReplaceThePreferredLanguageOrLoosenRetryIdentity() {
+        val preferred = PlaybackAudioIntent("en", PlaybackAudioIntent.Role.MAIN, requireDecodedMain = true, allowOtherMain = true)
+        val current = AutomaticAccess(Any(), 1, "en", 2)
+        val prefix = "aggregate.example.org|2160p|WEB-DL|"
+        fun delivery(n: Int, word: String, team: String = "-Group") = direct(n, "2160p.WEB-DL.$word", team = team).let {
+            it.copy(bingeGroup = prefix + word, nativePlaybackToken = "$word-$n")
+        }
+        val en = delivery(2, "English")
+        val fr = delivery(2, "French")
+        val video = video.copy(url = fr.url!!, watchPartyVideoId = next.id, inheritedAudioIntent = preferred)
+        assertEquals("en", current.carriedLanguage(current, video))
+        for (changed in listOf(current.copy(profile = Any()), current.copy(audioRevision = 3), current.copy(language = "fr"),
+            current.copy(credentialRevision = 4))) assertNull(current.carriedLanguage(changed, video))
+        assertNull(current.carriedLanguage(current, video.copy(inheritedAudioIntent = preferred.copy(allowOtherMain = false))))
+        val proof = requireNotNull(WatchedRelease.capture(fr, video, 2160, "en", 2L))
+        val third = Episode("series:1:3", "Third", 1, 3)
+        val expected = delivery(3, "English")
+        val other = delivery(3, "French")
+        val rows = listOf(group(other, expected))
+        val verified = proof.freshEpisode(rows, rows, detail.copy(videos = listOf(first, next, third)), third, prefs, false,
+            releases, open = EpisodePlaybackAccess(mainAudio = preferred)) { false }
+        assertEquals(listOf(expected, other), verified.flatMap { it.streams })
+        val batch = EpisodeDeliveries("batch", listOf(en, fr))
+        val visible = listOf(group(en, fr))
+        assertTrue(batch.next(en, "other", visible) { false }.isEmpty())
+        assertTrue(batch.next(en, "batch", visible) { true }.isEmpty())
+        assertTrue(batch.next(fr, "batch", visible) { false }.isEmpty())
+        assertEquals(listOf(fr), batch.next(en, "batch", visible) { false }.flatMap { it.streams })
+        for (bad in listOf(delivery(3, "French"), delivery(2, "French", "-Other"), fr.copy(sourceInstallation = SourceInstallation()),
+            fr.copy(bingeGroup = "another|2160p|WEB-DL|French"), fr.copy(url = "https://other.invalid/x")))
+            assertFalse(EpisodeDeliveries("batch", listOf(en, bad)).continues(en, bad, "batch"))
     }
 
     @Test fun anIsolatedLanguageOrFlagOutranksAHighBitrateCopyWithNoVoiceLabel() {

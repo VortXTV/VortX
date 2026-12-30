@@ -6150,7 +6150,7 @@ internal class PlayerMountAdmission(
     }
 
     fun decoded(state: PlayerState) = !verifyingDecoder ||
-        state.hasPlaybackReceipt() && state.acceptsEpisodeMain(playable, intent?.language)
+        state.hasPlaybackReceipt() && state.acceptsEpisodeMain(playable, intent?.language, intent?.mayUseOtherMain == true)
 
     fun reveal(engine: Any, state: PlayerState, terminal: Boolean, userMuted: Boolean, restore: (Boolean) -> Unit): Boolean {
         if (!verifyingDecoder || pendingPicture || terminal || audio != MountedAudioVerdict.ACCEPTED ||
@@ -6212,7 +6212,8 @@ private fun MountedAudioEffect(
             )
             if (target != null && tracks.none { it.id == target && it.selected }) engine.selectAudioTrack(target)
             if (!admission.automatic) return@LaunchedEffect
-            if (decision.verdict == MountedAudioVerdict.ACCEPTED && decoded) {
+            // Let the inventory settle before revealing a different main track.
+            if (decision.verdict == MountedAudioVerdict.ACCEPTED && decoded && !decision.differentMain) {
                 admission.checkedAudio(engine, tracks)
                 admission.audio = MountedAudioVerdict.ACCEPTED
                 return@LaunchedEffect
