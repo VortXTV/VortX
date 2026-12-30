@@ -195,7 +195,7 @@ func iOSResolveEpisodeStream(videoId: String, in videos: [CoreVideo], seriesId: 
             purpose: preserveChosenRelease ? .advance(EpisodeSourceCollection.receipt) : .all,
             refind: refind, isCurrent: admitted), admitted() else { return nil }
         let groups = preserveChosenRelease
-            ? sourceOwner.automaticGroups(settledGroups, choice: choice, season: v.season, episode: v.episode,
+            ? sourceOwner.automaticGroups(settledGroups, choice: choice, season: v.season, episode: v.episode, episodeTitle: v.title,
                                           cachedHashes: EpisodeCacheWitness.eligibleHashes(
                                               in: providers, service: EpisodeSourceCollection.receipt?.directNext?.currentCachedService),
                                           directOnly: false, cold: EpisodeSourceCollection.receipt,
@@ -6917,7 +6917,7 @@ struct iOSEpisodeStreams: View {
                                          label: "S\($0.season ?? 1)E\($0.episodeNumber) · \($0.episodeTitle)",
                                          season: $0.season,
                                          episode: $0.episode, released: $0.released,
-                                         thumbnail: $0.thumbnail, overview: $0.overview, labelScope: $0.labelScope)
+                                         thumbnail: $0.thumbnail, overview: $0.overview, episodeTitle: $0.title, labelScope: $0.labelScope)
                     } : [],
                     // Detail metadata is a launch/current-season view, not proof of a settled full-title
                     // CoreMetaDetails aggregation. Terminal refresh may upgrade this only from its exact
@@ -8201,7 +8201,7 @@ struct iOSEpisodeStreams: View {
                 isSignedIn: VortXSyncManager.shared.isSignedIn, purpose: .advance(EpisodeSourceCollection.receipt),
                 refind: refind, isCurrent: admitted), admitted() else { return nil }
             // A source selected automatically for a different episode must still match the watched release.
-            let groups = sourceOwner.automaticGroups(settledGroups, choice: choice, season: v.season, episode: v.episode,
+            let groups = sourceOwner.automaticGroups(settledGroups, choice: choice, season: v.season, episode: v.episode, episodeTitle: v.title,
                                                     cachedHashes: EpisodeCacheWitness.eligibleHashes(
                                                         in: providers, service: EpisodeSourceCollection.receipt?.directNext?.currentCachedService),
                                                     directOnly: false, cold: EpisodeSourceCollection.receipt,

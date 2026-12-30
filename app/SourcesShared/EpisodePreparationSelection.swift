@@ -2525,14 +2525,15 @@ extension EpisodeSourceOwner {
     // conflict cannot authorize a different installation or another resolver.
     func alternateOpening(in groups: [CoreStreamSourceGroup], after rejected: URL, base: String?,
                           choice: SeriesSourceSticky.Snapshot, watching current: CoreStream?,
-                          season: Int, episode: Int, title: String) -> (stream: CoreStream, selection: EpisodePreparationSelection)? {
+                          season: Int, episode: Int, title: String,
+                          episodeTitle: String? = nil) -> (stream: CoreStream, selection: EpisodePreparationSelection)? {
         guard !Task.isCancelled, isCurrent, !groups.isEmpty, let base, let current,
-              let proof = watchedRelease(choice, watching: current),
+              let proof = watchedRelease(choice, watching: current, episodeTitle: episodeTitle),
               let group = groups.first(where: { $0.id == base && $0.addon == proof.addon }),
               group.streams.count <= 12 else { return nil }
         let blocked = WatchedRelease.mediaPath(rejected)
         let pin = SourcePinStore.shared.effectivePin(.init(metaId: choice.seriesKey, isSeries: true))
-        let offered = automaticGroups([group], choice: choice, season: season, episode: episode,
+        let offered = automaticGroups([group], choice: choice, season: season, episode: episode, episodeTitle: episodeTitle,
                                       directOnly: true, watching: current, checkingAudioFor: title)
         for row in offered.first?.streams ?? [] {
             guard let selection = EpisodePreparationSelection(row),

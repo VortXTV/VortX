@@ -209,7 +209,7 @@ final class iOSNextEpisodePreparer: ObservableObject {
         let groups = await warmFetchEpisodeSourceGroups(providers: providers, request: request, wantedAddon: sticky.addon)
         guard admitted() else { return nil }
         let displayGroups = sourceOwner.automaticGroups(iOSDisplayGroups(groups), choice: choice,
-                                                         season: video.season, episode: video.episode,
+                                                         season: video.season, episode: video.episode, episodeTitle: video.title,
                                                          watching: EpisodeSourceCollection.preparingFrom,
                                                          checkingAudioFor: context.seriesName)
         if let rows = BingePickDiagnostics.chosenAddonRows(displayGroups, chosenAddon: sticky.addon,

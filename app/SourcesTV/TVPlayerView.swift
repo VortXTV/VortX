@@ -570,7 +570,8 @@ struct TVPlayerView: View {
         let sourceOwner = EpisodeSourceOwner(core: core, account: account)
         guard let choice = incomingEpisodeChoice, SeriesSourceSticky.admits(choice),
               choice.installation == mountedInstallation,
-              let release = sourceOwner.watchedRelease(choice, watching: pendingAdvance?.selectionReceipt?.directNext?.current) else {
+              let release = sourceOwner.watchedRelease(choice, watching: pendingAdvance?.selectionReceipt?.directNext?.current,
+                                                       episodeTitle: pendingAdvance?.selectionReceipt?.directNext?.episodeTitle) else {
             coordinator.player?.pause()
             incomingAudioHold.finish()
             retireSceneCare()
@@ -15321,6 +15322,10 @@ struct TVPlayerView: View {
 
     private var allEpisodes: [CoreVideo] { episodeSnapshot.ordered }
 
+    private func catalogueTitle(for id: String) -> String? {
+        allEpisodes.first { $0.id == id }?.title
+    }
+
     private var terminalEpisodeSource: [CoreVideo] {
         authoritativeSeriesEpisodes?.rows ?? (episodes.isEmpty ? loadedEpisodes : episodes)
     }
@@ -16411,7 +16416,7 @@ struct TVPlayerView: View {
            PreparedEpisodeAttemptPolicy.preparedValueIsFresh(preparedAt: pre.preparedAt, now: Date()),
            pre.generation == preloadGeneration, preloadedSourceOwner?.isCurrent == true,
            nextVideo.canUseSource(.init(episode: v.id, generation: preloadGeneration, source: pre.url)),
-           preloadedSourceOwner?.watchedRelease(choice)?.admitsRetainedMember(pre.stream, url: pre.url,
+           preloadedSourceOwner?.watchedRelease(choice, episodeTitle: v.title)?.admitsRetainedMember(pre.stream, url: pre.url,
                base: pre.addonBase, watching: currentStream, season: pre.season, episode: pre.episode, title: m.name) == true,
            !pre.isRawTorrent || (choice?.keepsInstantSource != true && pre.torrentWarmed
                 && preloadTorrentLease?.target == NextEpisodePreloadPolicy.Target(episodeID: v.id, generation: pre.generation)
@@ -16729,7 +16734,7 @@ struct TVPlayerView: View {
                     refind: refind, isCurrent: admitted), admitted() else { return nil }
                 retainEpisodeSources(settledGroups, titleID: m.libraryId, videoID: v.id, owner: sourceOwner)
                 let groups = sourceOwner.automaticGroups(settledGroups, choice: choice,
-                                                         season: v.season, episode: v.episode,
+                                                         season: v.season, episode: v.episode, episodeTitle: v.title,
                                                          cachedHashes: EpisodeCacheWitness.eligibleHashes(
                                                              in: debridProviders, service: handoff.directNext?.currentCachedService),
                                                          directOnly: false, cold: handoff,
@@ -17271,7 +17276,7 @@ struct TVPlayerView: View {
             )
             guard admitsPreload() else { return }
             let selected = await Self.resolvePreloadedEpisode(
-                groups: sourceOwner.automaticGroups(completeGroups, choice: choice, season: next.season, episode: next.episode,
+                groups: sourceOwner.automaticGroups(completeGroups, choice: choice, season: next.season, episode: next.episode, episodeTitle: next.title,
                                                     watching: currentStream, checkingAudioFor: currentMeta?.name),
                 continuityHint: hint,
                 bingeGroup: binge,
@@ -17303,7 +17308,7 @@ struct TVPlayerView: View {
             let completion = preloadPolicy.complete(
                 attempt,
                 success: selected.map {
-                    sourceOwner.watchedRelease(choice)?.admitsRetainedMember($0.stream, url: $0.url, base: $0.addonBase,
+                    sourceOwner.watchedRelease(choice, episodeTitle: next.title)?.admitsRetainedMember($0.stream, url: $0.url, base: $0.addonBase,
                         watching: currentStream, season: nextSeason, episode: next.episode, title: currentMeta?.name) == true
                 } ?? false,
                 now: ProcessInfo.processInfo.systemUptime
@@ -17927,7 +17932,8 @@ struct TVPlayerView: View {
                   held.preparedRemux == nil, held.transport == nil, !held.transportRefreshInFlight,
                   held.debridRef == nil, held.warmIssuedAt == nil, ownsWatchedRelease,
                   let alternate = owner.alternateOpening(in: held.alternatives, after: key.source, base: held.addonBase,
-                      choice: choice, watching: currentStream, season: season, episode: episode, title: meta.name),
+                      choice: choice, watching: currentStream, season: season, episode: episode, title: meta.name,
+                      episodeTitle: catalogueTitle(for: key.episode)),
                   nextVideo.allowReplacement(for: key, with: alternate.selection.url) else { return }
             preloaded = PreloadedEpisode(episodeID: held.episodeID, season: season, episode: episode,
                 generation: key.generation, stream: alternate.stream, selection: alternate.selection, debridRef: nil,
@@ -17957,7 +17963,7 @@ struct TVPlayerView: View {
                   WatchedRelease.isSuccessor(key.episode, after: meta.videoId,
                                              route: automaticEpisodeRoute,
                                              releaseDate: automaticReleaseDate(key.episode)),
-                  owner.watchedRelease(choice)?.admitsRetainedMember(held.stream, url: key.source, base: held.addonBase,
+                  owner.watchedRelease(choice, episodeTitle: catalogueTitle(for: key.episode))?.admitsRetainedMember(held.stream, url: key.source, base: held.addonBase,
                       watching: currentStream, season: season, episode: episode, title: meta.name) == true,
                   !PlaybackTitleQueue.shared.ownsActive(playbackQueueToken, meta: meta),
                   !BingePrefetchArmGate.stillWatchingDue(promptEnabled: stillWatchingPromptEnabled,

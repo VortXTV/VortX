@@ -93,11 +93,14 @@ struct PlayerEpisodeRef: Identifiable, Equatable {
 
     let thumbnail: String?
     let overview: String?
+    let episodeTitle: String?
 
     let labelScope: CoreVideo.LabelScope
 
     init(id: String, label: String, season: Int? = nil, episode: Int? = nil, released: String? = nil,
-         thumbnail: String? = nil, overview: String? = nil, labelScope: CoreVideo.LabelScope = .ordinary) {
+         thumbnail: String? = nil, overview: String? = nil, episodeTitle: String? = nil,
+         labelScope: CoreVideo.LabelScope = .ordinary) {
+        self.episodeTitle = episodeTitle
         self.labelScope = labelScope
         self.thumbnail = thumbnail
         self.overview = overview
@@ -10984,7 +10987,8 @@ struct PlayerScreen: View {
         let sourceOwner = EpisodeSourceOwner(core: core, account: account)
         guard let choice = incomingEpisodeChoice, SeriesSourceSticky.admits(choice),
               choice.installation == mountedInstallation,
-              let release = sourceOwner.watchedRelease(choice, watching: pendingAdvance?.selectionReceipt?.directNext?.current) else {
+              let release = sourceOwner.watchedRelease(choice, watching: pendingAdvance?.selectionReceipt?.directNext?.current,
+                                                       episodeTitle: pendingAdvance?.selectionReceipt?.directNext?.episodeTitle) else {
             coordinator.player?.pause()
             incomingAudioHold.finish()
             retireSceneCare()
@@ -11617,6 +11621,10 @@ struct PlayerScreen: View {
 
     private var allEpisodeRefs: [PlayerEpisodeRef] { episodeSnapshot.ordered }
 
+    private func catalogueTitle(for id: String) -> String? {
+        allEpisodeRefs.first { $0.id == id }?.episodeTitle
+    }
+
     private var terminalEpisodeSource: [PlayerEpisodeRef] {
         authoritativeSeriesEpisodes?.rows ?? episodes
     }
@@ -11828,7 +11836,7 @@ struct PlayerScreen: View {
                              label: "S\($0.season ?? 1)E\($0.episode ?? 0) · \($0.episodeTitle)",
                              season: $0.season,
                              episode: $0.episode, released: $0.released,
-                             thumbnail: $0.thumbnail, overview: $0.overview, labelScope: $0.labelScope)
+                             thumbnail: $0.thumbnail, overview: $0.overview, episodeTitle: $0.title, labelScope: $0.labelScope)
         }
         guard let launch = seriesInventory(from: episodes, authority: .launch) else {
             return episodes.isEmpty ? candidate : nil
@@ -12312,7 +12320,8 @@ struct PlayerScreen: View {
                   held.debridRef == nil, ownsWatchedRelease,
                   let alternate = owner.alternateOpening(in: held.preparedAlternatives, after: key.source,
                       base: held.engineAddonBase, choice: choice, watching: currentStream,
-                      season: season, episode: episode, title: meta.name),
+                      season: season, episode: episode, title: meta.name,
+                      episodeTitle: catalogueTitle(for: key.episode)),
                   nextVideo.allowReplacement(for: key, with: alternate.selection.url) else { return }
             preparedEpisode = PlayerEpisodeStream(stream: alternate.stream, url: alternate.selection.url,
                 meta: held.meta, title: held.title, resume: held.resume, engineAddonBase: held.engineAddonBase,
@@ -12341,7 +12350,7 @@ struct PlayerScreen: View {
                   WatchedRelease.isSuccessor(key.episode, after: meta.videoId,
                                              route: automaticEpisodeRoute,
                                              releaseDate: automaticReleaseDate(key.episode)),
-                  owner.watchedRelease(choice)?.admitsRetainedMember(held.stream, url: key.source, base: held.engineAddonBase,
+                  owner.watchedRelease(choice, episodeTitle: catalogueTitle(for: key.episode))?.admitsRetainedMember(held.stream, url: key.source, base: held.engineAddonBase,
                       watching: currentStream, season: season, episode: episode, title: meta.name) == true,
                   !PlaybackTitleQueue.shared.ownsActive(playbackQueueToken, meta: meta),
                   !BingePrefetchArmGate.stillWatchingDue(promptEnabled: stillWatchingPromptEnabled,
@@ -12659,7 +12668,7 @@ struct PlayerScreen: View {
                 episodeHasAired(nextID) && PreparedEpisodeRetentionPolicy.admitsPreparedValue(
                     requestedEpisodeID: nextID,
                     returnedEpisodeID: $0.meta.videoId
-                ) && sourceOwner.watchedRelease(choice)?.admitsRetainedMember(
+                ) && sourceOwner.watchedRelease(choice, episodeTitle: catalogueTitle(for: nextID))?.admitsRetainedMember(
                     $0.stream, url: $0.url, base: $0.engineAddonBase, watching: currentStream,
                     season: $0.meta.season, episode: $0.meta.episode, title: $0.meta.name
                 ) == true
@@ -12766,7 +12775,7 @@ struct PlayerScreen: View {
             DiagnosticsLog.log("binge", "next prepare stale target=\(VXProbeRedaction.identityToken(videoID)) age=\(age)s; resolving cold")
         }
         let permitted = preparedEpisode.map {
-            preparedEpisodeSourceOwner?.watchedRelease(preparedEpisodeChoice)?.admitsRetainedMember(
+            preparedEpisodeSourceOwner?.watchedRelease(preparedEpisodeChoice, episodeTitle: catalogueTitle(for: videoID))?.admitsRetainedMember(
                 $0.stream, url: $0.url, base: $0.engineAddonBase, watching: currentStream,
                 season: $0.meta.season, episode: $0.meta.episode, title: $0.meta.name
             ) == true

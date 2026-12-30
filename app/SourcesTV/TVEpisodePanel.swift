@@ -182,7 +182,7 @@ func tvResolveEpisodeRequest(video v: CoreVideo, in episodes: [CoreVideo], serie
         providers: owner.providers(seriesID: seriesId, videoID: v.id, preferring: choice), wantedAddon: choice.addon,
         deadline: budget.startedAt + NextEpisodePreparationBudget.sourceWindow(wantedAddon: choice.addon, ordinary: SourceSettlementPolicy.maximumWait),
         isSignedIn: VortXSyncManager.shared.isSignedIn, purpose: .advance(nil), isCurrent: admitted), admitted() else { return nil }
-    let groups = owner.automaticGroups(settledGroups, choice: choice, season: v.season, episode: v.episode)
+    let groups = owner.automaticGroups(settledGroups, choice: choice, season: v.season, episode: v.episode, episodeTitle: v.title)
     let pin = SourcePinStore.shared.effectivePin(SourcePinContext(metaId: seriesId, isSeries: true))
     // The SAME sticky + provider-health terms the player and the preload rank with (diag-21). This is the lane
     // a viewer actually hits by tapping an episode, so ranking it without them would hand that tap to whichever
