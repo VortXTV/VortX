@@ -266,6 +266,7 @@ enum AppleTrackRecoveryPolicy {
         case retain
         case selectEmbedded(Int)
         case applyImmediately
+        case automatic
     }
 
     static func audioAction(
@@ -337,23 +338,31 @@ enum AppleTrackRecoveryPolicy {
     static func subtitleAction(
         choice: SubtitleChoice,
         tracks: [MPVTrack],
-        pooledChoiceAvailable: Bool
+        pooledChoiceAvailable: Bool,
+        playbackStarted: Bool = false
     ) -> SubtitleAction {
         switch choice {
         case .off, .external:
             return .applyImmediately
         case .pooled:
             return pooledChoiceAvailable ? .applyImmediately : .retain
-        case let .embedded(lang, title):
+        case let .embedded(lang, title), let .label(lang, title):
             let language = TrackLanguage.resolve(lang, title: title)?.code ?? lang.lowercased()
             let matches = tracks.filter {
-                $0.isSelectable && !$0.isAddedSubtitle && $0.id >= 0 &&
+                $0.type == "sub" && $0.isSelectable && !$0.isAddedSubtitle && $0.id >= 0 &&
                     (TrackLanguage.resolve($0.lang, title: $0.title)?.code ?? $0.lang.lowercased()) == language
             }
-            if let match = matches.first(where: { $0.title.lowercased() == title.lowercased() }) ?? matches.first {
-                return .selectEmbedded(match.id)
+            let exact = matches.first { $0.title.caseInsensitiveCompare(title) == .orderedSame }
+            if case .label = choice {
+                // Never infer a language from the first unlabelled row. Split inventories may publish
+                // audio first, so give the actual subtitle inventory a chance before releasing Auto.
+                let untagged = ["", "und", "unknown"].contains(language)
+                if let match = untagged ? (title.isEmpty ? nil : exact) : (exact ?? matches.first) {
+                    return .selectEmbedded(match.id)
+                }
+                return tracks.isEmpty && !playbackStarted ? .retain : .automatic
             }
-            return .retain
+            return (exact ?? matches.first).map { .selectEmbedded($0.id) } ?? .retain
         }
     }
 }
