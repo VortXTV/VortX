@@ -503,7 +503,7 @@ struct TVPlayerView: View {
         let choice = SeriesSourceSticky.currentSnapshot(for: key)
         guard origin.installation == choice.installation, currentStream?.behaviorHints?.bingeGroup == choice.bingeGroup,
               choice.bingeGroup?.isEmpty == false else { return false }
-        return EpisodeSourceOwner(core: core, account: account).watchedRelease(choice) != nil
+        return EpisodeSourceOwner(core: core, account: account).watchedRelease(choice, watching: currentStream) != nil
     }
 
     private var missingReleaseEvidence: String {
@@ -567,7 +567,7 @@ struct TVPlayerView: View {
         let sourceOwner = EpisodeSourceOwner(core: core, account: account)
         guard let choice = incomingEpisodeChoice, SeriesSourceSticky.admits(choice),
               choice.installation == mountedInstallation,
-              let release = sourceOwner.watchedRelease(choice) else {
+              let release = sourceOwner.watchedRelease(choice, watching: pendingAdvance?.selectionReceipt?.directNext?.current) else {
             coordinator.player?.pause()
             incomingAudioHold.finish()
             retireSceneCare()
@@ -16457,6 +16457,13 @@ struct TVPlayerView: View {
                         let ref: DebridPlaybackRef?
                         let confirmed = knownCachedHash(for: candidate)
                         let evidence = debridProviders?.evidence(for: candidate)
+                        if choice?.watchedClass == .peerToPeer {
+                            // Continue the selected peer, without asking a provider to create a new job.
+                            guard confirmed == nil, evidence == nil,
+                                  let url = WatchedRelease.peerMediaURL(candidate), url != conflictingURL else { continue }
+                            selected = (candidate, url, nil)
+                            break
+                        }
                         if candidate.url == nil, hint == nil {
                             ref = nil
                         } else {

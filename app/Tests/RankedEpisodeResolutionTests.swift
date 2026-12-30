@@ -9,6 +9,12 @@ struct CoreStream: Sendable {
     var infoHash: String? = nil
     func playableURL(isEpisode: Bool) -> URL? { url.flatMap(URL.init(string:)) }
 }
+// This fixture isolates routing after the selector has validated an indexed peer.
+enum WatchedRelease {
+    static func peerMediaURL(_ row: CoreStream) -> URL? {
+        row.isTorrent ? row.playableURL(isEpisode: true) : nil
+    }
+}
 struct DebridEpisode: Sendable { let season: Int; let episode: Int }
 enum DebridService: String, CaseIterable, Sendable {
     case torBox, realDebrid
@@ -93,6 +99,17 @@ struct DebridPlaybackRef: Sendable {
             "losing aggregate cache state must not redirect the first submission")
         let peer = CoreStream(name: "local", url: "http://127.0.0.1:11470/\(String(repeating: "f", count: 40))/2",
                               isUsenet: false, isTorrent: true)
+        let callsBeforePeer = backend.calls
+        let indexed = await EpisodeResolutionBudget.$current.withValue(manual) {
+            await iOSResolveRankedEpisodeCandidate([peer], episode: episode, continuePeer: true)
+        }
+        let instantOnly = await iOSResolveRankedEpisodeCandidate([peer], episode: episode,
+                                                                  requireInstant: true, continuePeer: true)
+        let vetoed = await iOSResolveRankedEpisodeCandidate([peer], episode: episode,
+                                                             continuePeer: true, allowsRawTorrentFallback: { _ in false })
+        precondition(indexed?.url == peer.playableURL(isEpisode: true) && indexed?.ref == nil &&
+                     instantOnly == nil && vetoed == nil && backend.calls == callsBeforePeer,
+                     "continuing a verified peer never asks the cloud resolver to create a job")
         let afterMiss = await iOSResolveRankedEpisodeCandidate([attributed, peer, good], episode: episode,
             providers: providers, allowsRawTorrentFallback: { _ in false })
         let firstPeer = await iOSResolveRankedEpisodeCandidate([peer], episode: episode, allowsRawTorrentFallback: { _ in false })

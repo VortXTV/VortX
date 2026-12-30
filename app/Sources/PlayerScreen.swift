@@ -10674,7 +10674,7 @@ struct PlayerScreen: View {
         let choice = SeriesSourceSticky.currentSnapshot(for: key)
         guard origin.installation == choice.installation, currentStream?.behaviorHints?.bingeGroup == choice.bingeGroup,
               choice.bingeGroup?.isEmpty == false else { return false }
-        return EpisodeSourceOwner(core: core, account: account).watchedRelease(choice) != nil
+        return EpisodeSourceOwner(core: core, account: account).watchedRelease(choice, watching: currentStream) != nil
     }
 
     private var missingReleaseEvidence: String {
@@ -10786,7 +10786,7 @@ struct PlayerScreen: View {
         let sourceOwner = EpisodeSourceOwner(core: core, account: account)
         guard let choice = incomingEpisodeChoice, SeriesSourceSticky.admits(choice),
               choice.installation == mountedInstallation,
-              let release = sourceOwner.watchedRelease(choice) else {
+              let release = sourceOwner.watchedRelease(choice, watching: pendingAdvance?.selectionReceipt?.directNext?.current) else {
             coordinator.player?.pause()
             incomingAudioHold.finish()
             retireSceneCare()

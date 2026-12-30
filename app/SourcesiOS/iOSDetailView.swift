@@ -242,6 +242,7 @@ func iOSResolveEpisodeStream(videoId: String, in videos: [CoreVideo], seriesId: 
     guard let selected = await iOSResolveRankedEpisodeCandidate(
         candidates, episode: episodeHint, providers: providers,
         requireInstant: preserveChosenRelease && choice.keepsInstantSource,
+        continuePeer: preserveChosenRelease && choice.watchedClass == .peerToPeer,
         deadline: resolutionBudget.candidateDeadline,
         stillCurrent: admitted
     ) else { return nil }
@@ -275,7 +276,7 @@ func iOSResolveEpisodeStream(videoId: String, in videos: [CoreVideo], seriesId: 
 /// This does not reuse the outgoing episode's URL or alter its saved manual source preference.
 @MainActor func iOSResolveRankedEpisodeCandidate(
     _ candidates: [CoreStream], episode: DebridEpisode?, providers: DebridProviderSnapshot? = nil,
-    requireInstant: Bool = false, waitForLocalUsenetNode: Bool = false,
+    requireInstant: Bool = false, continuePeer: Bool = false, waitForLocalUsenetNode: Bool = false,
     allowsRawTorrentFallback: (URL) -> Bool = { _ in true },
     deadline: TimeInterval? = nil, stillCurrent: () -> Bool = { true }
 ) async -> (stream: CoreStream, url: URL, ref: DebridPlaybackRef?, index: Int)? {
@@ -287,6 +288,11 @@ func iOSResolveEpisodeStream(videoId: String, in videos: [CoreVideo], seriesId: 
         let remaining = overallDeadline - ProcessInfo.processInfo.systemUptime
         guard remaining > 0 else { return nil }
         let evidence = providers?.evidence(for: stream)
+        if continuePeer {
+            guard !requireInstant, evidence == nil, let url = WatchedRelease.peerMediaURL(stream),
+                  allowsRawTorrentFallback(url) else { continue }
+            return (stream, url, nil, index)
+        }
         let ref: DebridPlaybackRef?
         if stream.url == nil, episode == nil { ref = nil }
         else {
@@ -8224,7 +8230,7 @@ struct iOSEpisodeStreams: View {
             ? DebridEpisode(season: targetSeason, episode: targetEpisode ?? 0) : nil
         guard let selected = await iOSResolveRankedEpisodeCandidate(
             candidates, episode: episodeHint, providers: providers, requireInstant: choice.keepsInstantSource,
-            waitForLocalUsenetNode: true, deadline: resolutionBudget.candidateDeadline,
+            continuePeer: choice.watchedClass == .peerToPeer, waitForLocalUsenetNode: true, deadline: resolutionBudget.candidateDeadline,
             stillCurrent: admitted
         ) else { return nil }
         let (best, url, ref) = (selected.stream, selected.url, selected.ref)

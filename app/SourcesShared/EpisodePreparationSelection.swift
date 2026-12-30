@@ -1236,7 +1236,8 @@ extension EpisodeSourceReceipt {
         guard !route.skipsEpisodes, WatchedRelease.isSuccessor(videoID, after: meta.videoId, route: route),
               let next = route.next, rows.indices.contains(next),
               rows[next].id == videoID, let season = rows[next].season, let episode = rows[next].episode,
-              let current, let url, EpisodePreparationSelection(current)?.url == url else { return }
+              let current, let url,
+              (EpisodePreparationSelection(current)?.url ?? WatchedRelease.peerMediaURL(current)) == url else { return }
         directNext = DirectNext(seriesID: meta.libraryId, title: meta.name, season: season, episode: episode,
                                 current: current, excluded: exhausted.union([url]), audio: TrackLanguage(audio ?? "")?.base ?? "und")
     }
@@ -1248,8 +1249,9 @@ extension EpisodeSourceReceipt {
                                choice: SeriesSourceSticky.Snapshot?, releaseDate: Date? = nil) {
         guard directNext == nil, meta.usesSeriesLifecycle, let choice, choice.seriesKey == meta.libraryId,
               !videoID.isEmpty, videoID != meta.videoId, releaseDate.map({ $0 <= Date() }) ?? true,
-              let watched = owner.watchedRelease(choice), let current, let url,
-              watched.release == current.behaviorHints?.bingeGroup, EpisodePreparationSelection(current)?.url == url,
+              let current, let url, let watched = owner.watchedRelease(choice, watching: current),
+              watched.release == current.behaviorHints?.bingeGroup,
+              (EpisodePreparationSelection(current)?.url ?? WatchedRelease.peerMediaURL(current)) == url,
               let row = rows.first(where: { $0.id == videoID }),
               let target = EpisodePlaybackIdentity.provenEpisodeNumbers(season: row.season, episode: row.episode),
               (target.season != meta.season || target.episode != meta.episode),
@@ -1276,7 +1278,7 @@ extension EpisodeSourceReceipt {
 
     func viewerRetry(from meta: PlaybackMeta?, choice: SeriesSourceSticky.Snapshot?) -> ViewerRetry? {
         guard let meta, let target = directNext, target.seriesID == meta.libraryId,
-              let choice, choice.seriesKey == target.seriesID, let proof = owner.watchedRelease(choice),
+              let choice, choice.seriesKey == target.seriesID, let proof = owner.watchedRelease(choice, watching: target.current),
               proof.release == target.current.behaviorHints?.bingeGroup else { return nil }
         return ViewerRetry(owner: owner, source: target.current, seriesID: meta.libraryId, from: meta.videoId, target: videoID,
                            season: target.season, episode: target.episode, installation: proof.installation)
@@ -1327,7 +1329,23 @@ extension EpisodeSourceReceipt {
     func admitsMemberForPlayback(_ row: CoreStream, url: URL, base: String?, meta: PlaybackMeta,
                                  choice: SeriesSourceSticky.Snapshot?, resolved: Bool, prepared: Bool) -> Bool {
         guard owner.isCurrent, videoID == meta.videoId, let choice,
-              meta.libraryId == choice.seriesKey, let proof = owner.watchedRelease(choice) else { return false }
+              meta.libraryId == choice.seriesKey,
+              let proof = owner.watchedRelease(choice, watching: directNext?.current) else { return false }
+        if choice.watchedClass == .peerToPeer {
+            // Only the live reply for the selected member may start another peer transfer.
+            // Recheck its index and the user's filters after the asynchronous resume lookup.
+            guard !prepared, !resolved, let target = directNext,
+                  target.season == meta.season, target.episode == meta.episode,
+                  target.seriesID == meta.libraryId, target.issuedFreshResolution == nil,
+                  let reply = watchedReply(seriesID: target.seriesID, requiringFresh: true),
+                  reply.id == base, WatchedRelease.peerMediaURL(row) == url,
+                  StreamRanking.passesUserFilters(row),
+                  owner.automaticGroups([reply], choice: choice, season: target.season, episode: target.episode,
+                                        directOnly: false, cold: self, checkingAudioFor: target.title)
+                    .contains(where: { $0.streams.contains(row) }) else { return false }
+            directNext?.issuedFreshResolution = row
+            return true
+        }
         if let target = directNext {
             guard target.seriesID == meta.libraryId, target.season == meta.season,
                   target.episode == meta.episode, target.issuedFreshResolution == nil else { return false }
@@ -1392,7 +1410,7 @@ extension EpisodeSourceReceipt {
         guard owner.isCurrent, let target = directNext, target.issuedFreshResolution == row,
               videoID == meta.videoId, target.seriesID == meta.libraryId,
               target.season == meta.season, target.episode == meta.episode,
-              EpisodePreparationSelection(row)?.url == url else { return false }
+              (EpisodePreparationSelection(row)?.url ?? WatchedRelease.peerMediaURL(row)) == url else { return false }
         return true
     }
 

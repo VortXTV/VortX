@@ -628,6 +628,45 @@ extension EpisodeAudioSelectionTests {
         check(ranked([next], snapshot: unknown) == [next] && ranked([next], watching: noMember, snapshot: unknown).isEmpty &&
               ranked([next], snapshot: unknown, armed: false).isEmpty && owner.watchedRelease(unknown) == nil,
               "a blank previous audio label needs a real playing peer and a numbered successor")
+        // Use the same admission and one-use reply as a real skip or episode picker.
+        let before = PlaybackMeta(libraryId: "series", videoId: "before", type: "series", name: "Example",
+                                  poster: nil, season: 1, episode: 1)
+        let after = PlaybackMeta(libraryId: "series", videoId: "next", type: "series", name: before.name,
+                                 poster: nil, season: 1, episode: 2)
+        let nav: [AppleManualEpisodeNavigationCandidate] = [
+            .init(id: "before", season: 1, episode: 1), .init(id: "next", season: 1, episode: 2)
+        ]
+        for snapshot in [choice, unknown] {
+            for manual in [false, true] {
+                func issueReceipt(_ deadline: TimeInterval) -> EpisodeSourceReceipt {
+                    let ticket = EpisodeSourceReceipt(videoID: after.videoId, owner: owner)
+                    if manual {
+                        ticket.expectSelectedEpisode(from: before, rows: nav, current: previous, url: previous.playableURL,
+                                                     exhausted: [], choice: snapshot)
+                    } else {
+                        ticket.expectDirectNext(from: before, route: .init(after: 0, rows: nav), rows: nav,
+                            current: previous, url: previous.playableURL, exhausted: [], audio: snapshot.audioLanguage)
+                    }
+                    ticket.acceptWatched(.init(id: base, addon: addon, streams: [next]), seriesID: "series",
+                        provider: .init(source: .init(base: base, name: addon), videoID: "next", streamID: "next",
+                                        metadataID: nil, matchesWatchedInstallation: true), deadline: deadline)
+                    return ticket
+                }
+                let live = issueReceipt(.infinity)
+                func opens(_ ticket: EpisodeSourceReceipt, _ item: CoreStream = next, prepared: Bool = false,
+                           resolved: Bool = false, address: URL? = nil) -> Bool {
+                    ticket.admitsMemberForPlayback(item, url: address ?? item.playableURL!, base: base, meta: after,
+                                                   choice: snapshot, resolved: resolved, prepared: prepared)
+                }
+                check(!opens(issueReceipt(0)) && !opens(live, prepared: true) && !opens(live, resolved: true) &&
+                      !opens(live, named) && !opens(live, address: previous.playableURL),
+                      "no early transfer, expired ticket, new provider, unobserved peer or substituted address")
+                check(opens(live) && !opens(live) &&
+                      live.confirmsIssuedResolution(next, url: next.playableURL!, meta: after) &&
+                      !live.confirmsIssuedResolution(next, url: previous.playableURL!, meta: after),
+                      "an active peer continues once by picker or Next, with or without an audio tag")
+            }
+        }
         let digest = "1234567812345678"
         let sameHash = [1, 2].map { episode in
             peer(episode, hash: episode == 1 ? firstHash : secondHash, index: episode,
