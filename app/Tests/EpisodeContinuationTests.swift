@@ -193,6 +193,48 @@ import Foundation
             row("2160p.WEB-DL", release: "watched", extra: ["url": path + query])
         }
         let fresh = opaque("?token=1")
+        // Some aggregators group by format rather than release team. Prefer our
+        // team first and spend a fresh, exact sibling only when it runs out.
+        for (tags, suffix) in [("2160p.WEB-DL", "WEB-DL"), ("2160p.BluRay.REMUX", "BluRay REMUX")] {
+            for language in ["", ".English"] {
+                let release = "provider.example.org|2160p|" + suffix + (language.isEmpty ? "" : "|English")
+                let watched = row(tags + language, release: release, episode: 1)
+                let ours = row(tags + language, release: release)
+                let sibling = row(tags + language, release: release, team: "Other")
+                let evidence = StreamRanking.episodeFile(watched)
+                let chosen = SeriesSourceSticky.Snapshot(seriesKey: choice.seriesKey, profile: profile, addon: addon,
+                    bingeGroup: release, audioLanguage: "en", resolution: 2160, watchedClass: .instant,
+                    installation: choice.installation, measuredResolution: 2160, displayedHeight: 1744,
+                    sourceGrade: evidence.grade?.rawValue, releaseTeamKey: evidence.teamKey)
+                func selected(_ input: EpisodeSourceReceipt, preparing: Bool = false) -> [CoreStream] {
+                    owner.automaticGroups(input.groups ?? [], choice: chosen, season: 1, episode: 2,
+                        directOnly: preparing, cold: preparing ? nil : input, watching: watched, checkingAudioFor: meta.name)
+                        .flatMap(\.streams)
+                }
+                func open(_ input: EpisodeSourceReceipt, prepared: Bool = false) -> Bool {
+                    input.admitsMemberForPlayback(sibling, url: sibling.playableURL!, base: base,
+                        meta: meta, choice: chosen, resolved: false, prepared: prepared)
+                }
+                let both = receipt([sibling, ours], from: watched)
+                check(selected(both) == [ours] && !open(both), "the watched team always wins within a format group")
+                let only = receipt([sibling], from: watched)
+                check(selected(only, preparing: true).isEmpty && selected(only) == [sibling] &&
+                      !open(only, prepared: true) && open(only) && !open(only),
+                      "a matching format sibling can be issued once from a fresh answer")
+                let expired = receipt([sibling], from: watched, deadline: 0)
+                check(selected(expired).isEmpty && !open(expired), "a team fallback needs a fresh answer")
+                let conflicts = [row(tags, release: release, team: "Other", episode: 3),
+                                 row(tags, release: release, team: "Other", title: "Different"),
+                                 row(tags + ".French", release: release, team: "Other"),
+                                 row(tags, release: release, team: "Other", service: "[TB+]"),
+                                 row("1080p.WEB-DL", release: release, team: "Other"),
+                                 row("2160p.WEBRip", release: release, team: "Other")]
+                for conflict in conflicts {
+                    check(selected(receipt([conflict], from: watched)).isEmpty,
+                          "the format group cannot override the requested episode, audio, service, height or grade")
+                }
+            }
+        }
         let live = receipt([fresh])
         let issued = receipt([fresh])
         func issue(_ r: EpisodeSourceReceipt, _ file: CoreStream, destination: PlaybackMeta,

@@ -1099,7 +1099,24 @@ extension WatchedRelease {
 
     // A current, mounted file can corroborate an alternate catalogue name or
     // delivery route. It cannot grant a new origin access to a private service.
-    private enum Delivery { case direct, live }
+    private enum Delivery { case direct, live, formatSibling }
+
+    // An aggregator may promise a format across several release teams. A
+    // matching file from another team is a last resort on the live request.
+    // Arbitrary group names and rotating identifiers make no such promise.
+    private func formatSibling(_ row: CoreStream, watching current: CoreStream, name: String?, url: URL) -> Bool {
+        guard !hasFileSpecificRelease, let grade, let teamKey, let name,
+              name == url.lastPathComponent.lowercased(), let mounted = Self.memberLeaf(current),
+              StreamRanking.minimumEpisodeHeight(release.lowercased()) == floor,
+              StreamRanking.sourceGrade(release.lowercased()) == grade,
+              StreamRanking.episodeFile(current, basename: mounted).teamKey == teamKey,
+              StreamRanking.sourceGrade(mounted) == grade else { return false }
+        let incoming = StreamRanking.episodeFile(row, basename: name)
+        guard let other = incoming.teamKey, other != teamKey, let height = incoming.height, height >= floor,
+              let next = StreamRanking.sourceGrade(name), next.bonus >= grade.bonus,
+              numberedFileKey == nil || numberedFileKey != incoming.numberedFileKey else { return false }
+        return true
+    }
 
     func admitsWatchedMember(_ row: CoreStream, url: URL, base: String?, watching current: CoreStream?,
                              season: Int?, episode: Int?, title: String?) -> Bool {
@@ -1228,7 +1245,8 @@ extension WatchedRelease {
             let file = StreamRanking.episodeFile(row, basename: trimmed)
             return trimmed != leaf && teamKey != nil && teamKey == file.teamKey && admits(file: file, allowWebRip: web)
         }
-        guard sameEdition(name ?? ""), sameEdition(url.lastPathComponent.lowercased()),
+        let exactEdition = sameEdition(name ?? "") && sameEdition(url.lastPathComponent.lowercased())
+        guard exactEdition || formatSibling(row, watching: current, name: name, url: url),
               Self.permitsDirectMember(row, url: url, tags: StreamRanking.perFileTags(row),
                                        exact: true, witnessedProxy: proxy != nil),
               let host = url.host, Self.permitsPlaybackQuery(proxy?.configuration ?? url, live: true) else { return nil }
@@ -1241,6 +1259,10 @@ extension WatchedRelease {
               url.scheme?.lowercased() == "https" || sameOrigin || continuingHTTP,
               url.port.map({ (1...65535).contains($0) }) != false,
               let parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
+        if !exactEdition {
+            guard publicHost, sameOrigin, url.scheme == "https", Self.admitsDirectURL(url) else { return nil }
+            return .formatSibling
+        }
         if let proxy {
             let file = proxy.file
             guard publicHost, let mounted = Self.proxyMedia(previous), mounted.configuration == proxy.configuration,
@@ -1290,7 +1312,7 @@ extension WatchedRelease {
     }
 
     fileprivate func watchedMembers(_ groups: [CoreStreamSourceGroup], watching current: CoreStream,
-                                    target: SourceTitleMatch.Target, directOnly: Bool,
+                                    target: SourceTitleMatch.Target, directOnly: Bool, fresh: CoreStreamSourceGroup? = nil,
                                     allowing: (CoreStream) -> Bool) -> [CoreStreamSourceGroup] {
         let selected = groups.filter { PlaybackInstallation.token(for: $0.id, profile: profile) == installation }
         guard selected.count == 1, let group = selected.first, group.addon == addon else { return [] }
@@ -1302,12 +1324,14 @@ extension WatchedRelease {
             guard let url = row.playableURL, allowing(row),
                   let delivery = witnessedDelivery(row, url: url, base: group.id, watching: current,
                       season: target.season, episode: target.episode, title: target.title),
-                  !directOnly || delivery == .direct else { continue }
+                  !directOnly || delivery == .direct,
+                  delivery != .formatSibling || (fresh?.id == group.id && fresh?.streams.contains(row) == true)
+            else { continue }
             candidates.append((row, delivery))
         }
         let admittedPaths = Dictionary(grouping: candidates, by: { $0.row.playableURL.map(Self.mediaPath) })
         let names = Dictionary(grouping: candidates, by: { Self.memberLeaf($0.row) })
-        var seen = Set<String?>(), members: [CoreStream] = []
+        var seen = Set<String?>(), members: [CoreStream] = [], siblings: [CoreStream] = []
         for candidate in candidates {
             let name = Self.memberLeaf(candidate.row)
             guard seen.insert(name).inserted, let copies = names[name],
@@ -1364,8 +1388,12 @@ extension WatchedRelease {
                 if sized != ((b.row.behaviorHints?.videoSize ?? 0) > 0) { return !sized }
                 return StreamRanking.score(a.row) < StreamRanking.score(b.row)
             }
-            if let best { members.append(best.row) }
+            if let best {
+                if best.delivery == .formatSibling { siblings.append(best.row) }
+                else { members.append(best.row) }
+            }
         }
+        if members.isEmpty { members = siblings }
         return members.isEmpty ? [] : [.init(id: group.id, addon: group.addon, streams: members)]
     }
 
@@ -1959,9 +1987,10 @@ extension EpisodeSourceOwner {
             return WatchedRelease.matchesEpisode(row, season: numbers.season, episode: numbers.episode)
         }
         guard ordinary.isEmpty, let current, let target, !proof.usesPerFileGroups else { return ordinary }
-        return proof.watchedMembers(groups, watching: current, target: target, directOnly: directOnly) { row in
+        let fresh = freshReply()
+        return proof.watchedMembers(groups, watching: current, target: target, directOnly: directOnly, fresh: fresh) { row in
             guard allowing(row), cold?.directNext?.permitsRetry(row) != false else { return false }
-            return WatchedRelease.memberLeaf(row) != nil || freshReply()?.streams.contains(row) == true
+            return WatchedRelease.memberLeaf(row) != nil || fresh?.streams.contains(row) == true
         }
     }
 }
