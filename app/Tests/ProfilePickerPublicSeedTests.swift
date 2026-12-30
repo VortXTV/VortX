@@ -1,78 +1,75 @@
 import Foundation
 import Combine
+import CoreGraphics
 import Darwin
 
-// This file is a template. run.sh inserts the actual bounded production declarations below.
-// No helper algorithm is reimplemented here. Only image/network/cache-location boundaries are fake.
+// The runner inserts the shipping model and controller. Only cache location, image I/O and
+// URLSession are replaced. The real request, JSON decoding, ranking and rotation all run here.
 @MainActor private enum FixtureCacheBoundary {
     static var seedURL: URL?
 }
 
 private struct VXPosterImage: Equatable, Sendable {
     let marker: Int
+    let size: CGSize
 }
 
 @MainActor private enum PosterImageLoader {
     static var images: [String: VXPosterImage] = [:]
     static var loads: [String] = []
+    static var pending: CheckedContinuation<Void, Never>?
+    static var hold = false
 
-    static func cached(_ url: URL, maxPixel: CGFloat = 900) -> VXPosterImage? {
-        images[HeroArtworkQualityPolicy.decodedCacheIdentity(url: url, maxPixel: Int(maxPixel))]
+    static func install(_ movie: ProfilePickerMovie, width: Int = 1920, height: Int = 1080, maxPixel: Int = 1920) {
+        let url = URL(string: movie.background)!
+        images[HeroArtworkQualityPolicy.decodedCacheIdentity(url: url, maxPixel: maxPixel)] =
+            VXPosterImage(marker: images.count, size: CGSize(width: width, height: height))
     }
 
     static func load(_ raw: String?, maxPixel: CGFloat = 900) async -> VXPosterImage? {
-        guard !Task.isCancelled, let raw, let url = URL(string: raw) else { return nil }
+        guard let raw, let url = URL(string: raw) else { return nil }
         loads.append(raw)
-        return cached(url, maxPixel: maxPixel)
+        if hold { await withCheckedContinuation { pending = $0 } }
+        // Deliberately let a cancelled caller receive a late image.
+        return images[HeroArtworkQualityPolicy.decodedCacheIdentity(url: url, maxPixel: Int(maxPixel))]
     }
 }
 
 /* ACTUAL_META_PREVIEW */
 
-@MainActor private final class HeldCatalog {
-    private var response: CheckedContinuation<[MetaPreview], Never>?
-    private var startedWaiter: CheckedContinuation<Void, Never>?
-    private(set) var calls = 0
-    private(set) var started = false
-    private(set) var released = false
-
-    func waitForResponse() async -> [MetaPreview] {
-        calls += 1
-        return await withCheckedContinuation { continuation in
-            precondition(response == nil, "the public catalog request must be single-flight")
-            response = continuation
-            started = true
-            startedWaiter?.resume()
-            startedWaiter = nil
-        }
-    }
-
-    func waitForStart() async {
-        if started { return }
-        await withCheckedContinuation { startedWaiter = $0 }
-    }
-
-    func release() {
-        released = true
-        response?.resume(returning: [])
-        response = nil
-    }
+private enum AddonClient {
+    /* ACTUAL_CINEMETA_CONSTANT */
 }
 
 @MainActor private enum FixtureCatalogBoundary {
-    static var held: HeldCatalog?
-    static var requestedOnlyPublicFamily = true
+    static var pending: [String: CheckedContinuation<Data, Never>] = [:]
+    static var requests: [String] = []
+
+    static func receive(_ url: URL) async -> Data {
+        let type = url.pathComponents[2]
+        requests.append(url.absoluteString)
+        precondition(pending[type] == nil)
+        return await withCheckedContinuation { pending[type] = $0 }
+    }
+
+    static func release(_ type: String, _ rows: [[String: Any]] = []) throws {
+        let data = try JSONSerialization.data(withJSONObject: ["metas": rows])
+        pending.removeValue(forKey: type)?.resume(returning: data)
+    }
 }
 
-@MainActor private struct AddonClient {
-    /* ACTUAL_CINEMETA_CONSTANT */
+private struct URLSession: Sendable {
+    let configured: Bool
+    init(configuration: URLSessionConfiguration) {
+        configured = configuration.httpCookieStorage == nil && configuration.urlCredentialStorage == nil &&
+            configuration.urlCache == nil && configuration.timeoutIntervalForResource <= 6
+    }
 
-    func catalog(base: String, type: String, id: String, genre: String) async throws -> [MetaPreview] {
-        FixtureCatalogBoundary.requestedOnlyPublicFamily =
-            FixtureCatalogBoundary.requestedOnlyPublicFamily && base == Self.cinemeta &&
-            type == "movie" && id == "top" && genre == "Family"
-        guard let held = FixtureCatalogBoundary.held else { return [] }
-        return await held.waitForResponse()
+    func data(for request: URLRequest) async throws -> (Data, URLResponse) {
+        guard let url = request.url, request.httpMethod == "GET", configured,
+              request.value(forHTTPHeaderField: "Authorization") == nil else { throw URLError(.badURL) }
+        let data = await FixtureCatalogBoundary.receive(url)
+        return (data, HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
     }
 }
 
@@ -80,43 +77,20 @@ private struct VXPosterImage: Equatable, Sendable {
 
 /* ACTUAL_ARTWORK_CLASS */
 
-private struct FixtureMovie {
-    let id: String
-    let name: String
-    let poster: String
-
-    init(_ id: String = "tt12345", _ name: String = "Public Family Movie", _ poster: String? = nil) {
-        self.id = id
-        self.name = name
-        self.poster = poster ?? "https://images.metahub.space/poster/medium/\(id)/img"
-    }
-
-    var candidate: ProfilePickerMovie {
-        ProfilePickerMovie(id: id, name: name, poster: poster,
-                           background: "https://images.metahub.space/background/big/\(id)/img")
-    }
-}
-
-// Same-file extensions expose actual private members without modifying their implementation.
 @MainActor private extension ProfilePickerArtwork {
     static var fixtureByteLimit: Int { publicSeedByteLimit }
-    static var fixtureCandidateLimit: Int { candidateLimit }
     static var fixtureLifetime: TimeInterval { publicSeedLifetime }
-    static func fixtureValidID(_ value: String) -> Bool { publicMovieID(value) }
-    static func fixturePoster(_ value: String?, id: String = "tt12345") -> String { publicPoster(value, id: id) }
-    static func fixtureRead() -> [ProfilePickerMovie] { readPublicSeed() }
-    static func fixtureWrite(_ entries: [FixtureMovie], preferredID: String? = nil) {
-        writePublicSeed(entries.map(\.candidate), preferredID: preferredID)
-    }
-    static func fixtureWriteRaw(_ entries: [FixtureMovie], version: Int = 1, savedAt: Date = Date()) throws {
-        let seed = PublicSeed(version: version, savedAt: savedAt,
-                              movies: entries.map { PublicMovie(id: $0.id, name: $0.name, poster: $0.poster) })
-        guard let url = FixtureCacheBoundary.seedURL else { return }
+    static func fixtureValidID(_ id: String) -> Bool { publicMovieID(id) }
+    static func fixtureRead() -> [ProfilePickerMovie] { readPublicSeed()?.movies ?? [] }
+    static func fixtureDrainWrites() { seedWriter.sync {} }
+    static func fixtureWriteRaw(_ entries: [ProfilePickerMovie], version: Int = 2,
+                                savedAt: Date = Date()) throws {
+        let seed = PublicSeed(version: version, savedAt: savedAt, movies: entries)
+        let url = FixtureCacheBoundary.seedURL!
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try JSONEncoder().encode(seed).write(to: url, options: .atomic)
     }
-    static func fixtureMake() -> ProfilePickerArtwork { ProfilePickerArtwork() }
-    func fixtureDrainCatalog() async { _ = await catalogRequest?.value }
+    var fixtureCandidates: [ProfilePickerMovie] { candidates }
 }
 
 private struct FixtureFailure: Error {
@@ -127,16 +101,10 @@ private struct FixtureFailure: Error {
     if !condition() { throw FixtureFailure(message: message) }
 }
 
-@MainActor private final class Completion {
-    var returned = false
-}
-
 @main private enum ProfilePickerPublicSeedTests {
     @MainActor static func main() async {
-        // A hung/changed extraction must not occupy root's compiler slot indefinitely. This is
-        // a bounded test watchdog, not an app timer or a performance threshold.
         let watchdog = Task.detached {
-            do { try await Task.sleep(nanoseconds: 15_000_000_000) } catch { return }
+            do { try await Task.sleep(nanoseconds: 20_000_000_000) } catch { return }
             FileHandle.standardError.write(Data("FAIL fixture watchdog expired\n".utf8))
             exit(124)
         }
@@ -147,11 +115,11 @@ private struct FixtureFailure: Error {
             try check(url.path.contains("/profile-picker-public-seed.") && url.lastPathComponent == "public-seed.json",
                       "cache path must belong to this runner's retained receipt")
             FixtureCacheBoundary.seedURL = url
-            try identityAndPosterCases()
             try cacheReadCases(url)
-            try cacheWriteCases(url)
-            try await warmLoadCase()
-            print("PASS actual picker public ID/poster sanitization, bounded seed persistence, TTL/schema/corruption and held-catalog warm return")
+            try await warmLoadCase(url)
+            try await catalogCases(url)
+            try await displayCases()
+            print("PASS production public picker startup, daily refresh, ordered wide art, rotation and cancellation")
         } catch let failure as FixtureFailure {
             FileHandle.standardError.write(Data("FAIL \(failure.message)\n".utf8))
             exit(1)
@@ -161,166 +129,212 @@ private struct FixtureFailure: Error {
         }
     }
 
-    @MainActor private static func identityAndPosterCases() throws {
-        try check(ProfilePickerArtwork.fixtureCandidateLimit == 12, "public candidate floor/cap changed")
-        try check(ProfilePickerArtwork.fixtureByteLimit == 32_768, "public metadata byte cap changed")
-        try check(ProfilePickerArtwork.fixtureLifetime == 30 * 24 * 60 * 60, "seed TTL changed")
-        try check(Int(ProfilePickerArtwork.artworkMaxPixel) == HeroArtworkQualityPolicy.mobileLongEdge,
-                  "macOS extraction must retain the existing non-TV decode cap")
-        for valid in ["tt12345", "tt0111161", "tt123456789012"] {
-            try check(ProfilePickerArtwork.fixtureValidID(valid), "valid public IMDb identifier rejected: \(valid)")
-        }
-        for invalid in ["", "tt", "tt1234", "tt1234567890123", "TT12345", "tt１２３４５", "tt1234x",
-                        " tt12345", "tt12345 ", "tt12345:1:1", "tt12345/../secret", "tt12345?token=secret"] {
-            try check(!ProfilePickerArtwork.fixtureValidID(invalid), "non-public identifier admitted: \(invalid)")
-        }
-        let fallback = "https://images.metahub.space/poster/medium/tt12345/img"
-        for valid in [fallback, "https://live.metahub.space/poster/medium/tt12345/img",
-                      "https://image.tmdb.org/t/p/w500/public.jpg",
-                      "HTTPS://IMAGE.TMDB.ORG/t/p/w500/public.jpg",
-                      "https://image.tmdb.org:443/t/p/w500/public.jpg"] {
-            try check(ProfilePickerArtwork.fixturePoster(valid) == valid, "public poster URL changed unnecessarily")
-        }
-        let rejected: [String?] = [nil, "", "http://image.tmdb.org/t/p/w500/public.jpg",
-            "https://unknown.invalid/poster.jpg", "https://images.metahub.space.evil.invalid/poster.jpg",
-            "https://user@images.metahub.space/poster/medium/tt12345/img",
-            "https://user:secret@images.metahub.space/poster/medium/tt12345/img",
-            "https://image.tmdb.org/t/p/w500/public.jpg?token=secret",
-            "https://image.tmdb.org/t/p/w500/public.jpg#secret",
-            "https://image.tmdb.org:444/t/p/w500/public.jpg",
-            "https://image.tmdb.org/" + String(repeating: "a", count: 2_049)]
-        for raw in rejected {
-            try check(ProfilePickerArtwork.fixturePoster(raw) == fallback,
-                      "unknown/credential/query/fragment/non-HTTPS poster survived sanitization")
-        }
-        let movie = FixtureMovie().candidate
-        try check(movie.artworkURLs.first == movie.background, "normal landscape-first rotation quality order changed")
-        try check(movie.firstPaintArtworkURLs.first == movie.poster, "initial first-paint poster order is missing")
-        print("PASS public IDs, public-only poster sanitization and first-paint/rotation quality split")
+    private static func movie(_ number: Int) -> ProfilePickerMovie {
+        ProfilePickerMovie(id: "tt\(100_000 + number)", name: "Public title \(number)")
     }
 
     @MainActor private static func cacheReadCases(_ url: URL) throws {
-        let one = FixtureMovie()
-        try ProfilePickerArtwork.fixtureWriteRaw([one])
-        try check(ProfilePickerArtwork.fixtureRead().map(\.id) == [one.id], "valid public seed did not round-trip")
-        for version in [0, 2, -1] {
+        try check(ProfilePickerArtwork.fixtureByteLimit == 32_768, "public metadata byte cap changed")
+        try check(ProfilePickerArtwork.fixtureLifetime == 30 * 24 * 60 * 60, "seed TTL changed")
+        try check(ProfilePickerArtwork.pixelBudget(display: 3840, hdOnly: false) == 3840 &&
+                  ProfilePickerArtwork.pixelBudget(display: 3840, hdOnly: true) == 1920 &&
+                  ProfilePickerArtwork.pixelBudget(display: 1920, hdOnly: false) == 1920,
+                  "high-resolution Mac picker or the HD-only limit regressed")
+        for valid in ["tt12345", "tt0111161", "tt123456789012"] {
+            try check(ProfilePickerArtwork.fixtureValidID(valid), "valid public IMDb identifier rejected")
+        }
+        for id in ["", "tt", "tt1234", "tt1234567890123", "TT12345", "tt１２３４５", "tt1234x",
+                   " tt12345", "tt12345 ", "tt12345:1:1", "tt12345/../secret", "tt12345?token=secret"] {
+            try check(!ProfilePickerArtwork.fixtureValidID(id), "non-public identifier admitted: \(id)")
+        }
+        let one = movie(1)
+        for version in [0, 3, -1] {
             try ProfilePickerArtwork.fixtureWriteRaw([one], version: version)
             try check(ProfilePickerArtwork.fixtureRead().isEmpty, "unsupported cache schema was accepted")
         }
-        try ProfilePickerArtwork.fixtureWriteRaw([one], savedAt: Date().addingTimeInterval(120))
-        try check(ProfilePickerArtwork.fixtureRead().isEmpty, "future cache timestamp was accepted")
-        try ProfilePickerArtwork.fixtureWriteRaw([one], savedAt: Date().addingTimeInterval(30))
-        try check(ProfilePickerArtwork.fixtureRead().count == 1, "bounded clock skew should not poison the public cache")
-        try ProfilePickerArtwork.fixtureWriteRaw([one], savedAt: Date().addingTimeInterval(-ProfilePickerArtwork.fixtureLifetime - 60))
-        try check(ProfilePickerArtwork.fixtureRead().isEmpty, "expired public catalog seed was accepted")
-        try ProfilePickerArtwork.fixtureWriteRaw([one], savedAt: Date().addingTimeInterval(-ProfilePickerArtwork.fixtureLifetime + 60))
-        try check(ProfilePickerArtwork.fixtureRead().count == 1, "unexpired public catalog seed was rejected")
-
-        let thirteen = (0..<13).map { FixtureMovie("tt\(1_000_000 + $0)", "Public \($0)") }
+        for offset in [120, -ProfilePickerArtwork.fixtureLifetime - 60] {
+            try ProfilePickerArtwork.fixtureWriteRaw([one], savedAt: Date().addingTimeInterval(offset))
+            try check(ProfilePickerArtwork.fixtureRead().isEmpty, "future or expired cache timestamp was accepted")
+        }
+        for offset in [30, -ProfilePickerArtwork.fixtureLifetime + 60] {
+            try ProfilePickerArtwork.fixtureWriteRaw([one], savedAt: Date().addingTimeInterval(offset))
+            try check(ProfilePickerArtwork.fixtureRead() == [one], "unexpired public seed was rejected")
+        }
+        let thirteen = (0..<13).map(movie)
         try ProfilePickerArtwork.fixtureWriteRaw(thirteen)
         try check(ProfilePickerArtwork.fixtureRead().isEmpty, "oversized candidate array must fail closed")
-        let twelve = Array(thirteen.prefix(12))
-        try ProfilePickerArtwork.fixtureWriteRaw(twelve)
+        try ProfilePickerArtwork.fixtureWriteRaw(Array(thirteen.prefix(12)))
         try check(ProfilePickerArtwork.fixtureRead().count == 12, "bounded public pool was rejected")
-        let mixed = [FixtureMovie("tt12345", " First Public Name "), FixtureMovie("tt12345", "Duplicate"),
-                     FixtureMovie("tt56789", "   \n"), FixtureMovie("not-an-imdb-id", "Private-shaped ID"),
-                     FixtureMovie("tt23456", String(repeating: "x", count: 801)),
-                     FixtureMovie("tt34567", "Other Public Name", "https://unknown.invalid/secret?token=secret")]
+        let mixed = [ProfilePickerMovie(id: "tt12345", name: " First Public Name "),
+                     ProfilePickerMovie(id: "tt12345", name: "Duplicate"),
+                     ProfilePickerMovie(id: "tt56789", name: "   \n"),
+                     ProfilePickerMovie(id: "not-an-imdb-id", name: "Private-shaped ID"),
+                     ProfilePickerMovie(id: "tt23456", name: String(repeating: "x", count: 801)), one]
         try ProfilePickerArtwork.fixtureWriteRaw(mixed)
         let read = ProfilePickerArtwork.fixtureRead()
-        try check(read.map(\.id) == ["tt12345", "tt34567"], "reader failed ID/name validation or duplicate suppression")
-        try check(read.first?.name == "First Public Name", "reader must trim, preserving the first valid public name")
-        try check(read.last?.poster == "https://images.metahub.space/poster/medium/tt34567/img",
-                  "reader must sanitize even a locally altered cache")
+        try check(read.map(\.id) == ["tt12345", one.id] && read.first?.name == "First Public Name",
+                  "reader failed ID/name validation or duplicate suppression")
 
+        try ProfilePickerArtwork.fixtureWriteRaw([one, movie(2)], version: 1)
+        var legacy = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as! [String: Any]
+        var records = legacy["movies"] as! [[String: Any]]
+        records[1]["poster"] = "https://unknown.invalid/secret?token=secret"
+        legacy["movies"] = records
+        try JSONSerialization.data(withJSONObject: legacy).write(to: url)
+        let migrated = ProfilePickerArtwork.fixtureRead()
+        try check(migrated.first == movie(2) &&
+                  migrated.first?.background == "https://images.metahub.space/background/big/tt100002/img" &&
+                  migrated.first?.logo == "https://images.metahub.space/logo/medium/tt100002/img",
+                  "legacy pin or untrusted artwork URL survived the migration")
         for corrupt in [Data(), Data("{}".utf8), Data("{not-json".utf8), Data([0xff, 0xfe, 0x00])] {
             try corrupt.write(to: url, options: .atomic)
-            try check(ProfilePickerArtwork.fixtureRead().isEmpty, "corrupt/empty metadata must fail closed")
+            try check(ProfilePickerArtwork.fixtureRead().isEmpty, "corrupt metadata must fail closed")
         }
         try ProfilePickerArtwork.fixtureWriteRaw([one])
         var oversized = try Data(contentsOf: url)
         oversized.append(Data(repeating: 0x20, count: ProfilePickerArtwork.fixtureByteLimit + 1))
         try oversized.write(to: url, options: .atomic)
-        try check(ProfilePickerArtwork.fixtureRead().isEmpty, "oversized otherwise-valid JSON must fail before decode")
-        let absent = url.deletingLastPathComponent().appendingPathComponent("never-created.json")
-        FixtureCacheBoundary.seedURL = absent
+        try check(ProfilePickerArtwork.fixtureRead().isEmpty, "oversized JSON must fail before decode")
+        try FileManager.default.removeItem(at: url)
         try check(ProfilePickerArtwork.fixtureRead().isEmpty, "missing cache should fall back to a public request")
         FixtureCacheBoundary.seedURL = nil
         try check(ProfilePickerArtwork.fixtureRead().isEmpty, "unavailable Caches directory should be cosmetic")
-        ProfilePickerArtwork.fixtureWrite([one])
         FixtureCacheBoundary.seedURL = url
-        print("PASS actual seed read: schema, TTL, bounded skew/count/bytes, duplicate/entry validation and corrupt/missing file")
+        print("PASS public-only cache migration, safe URLs, size, timestamps, schema, duplicates and malformed records")
     }
 
-    @MainActor private static func cacheWriteCases(_ url: URL) throws {
-        let twenty = (0..<20).map { FixtureMovie("tt\(2_000_000 + $0)", "Public \($0)") }
-        ProfilePickerArtwork.fixtureWrite(twenty, preferredID: twenty.last?.id)
-        let bounded = ProfilePickerArtwork.fixtureRead()
-        try check(bounded.count == 12 && bounded.first?.id == twenty.last?.id,
-                  "writer must prioritize the public seed then bound the persisted pool")
-        let dirty = [FixtureMovie("tt12345", " Kept ", "https://user:secret@unknown.invalid/private?token=secret"),
-                     FixtureMovie("tt12345", "Duplicate"), FixtureMovie("tt1234", "Invalid ID"),
-                     FixtureMovie("tt23456", " \n"), FixtureMovie("tt34567", String(repeating: "x", count: 801))]
-        ProfilePickerArtwork.fixtureWrite(dirty)
-        let sanitized = ProfilePickerArtwork.fixtureRead()
-        try check(sanitized.count == 1 && sanitized.first?.name == "Kept", "writer failed public metadata validation")
-        let bytes = try Data(contentsOf: url)
-        let object = try JSONSerialization.jsonObject(with: bytes) as? [String: Any]
-        try check(Set(object?.keys.map { $0 } ?? []) == Set(["version", "savedAt", "movies"]),
-                  "seed envelope acquired an owner/account preference field")
-        let records = object?["movies"] as? [[String: Any]]
-        try check(records?.count == 1 && Set(records?.first?.keys.map { $0 } ?? []) == Set(["id", "name", "poster"]),
-                  "seed movie acquired background/private/profile metadata")
-        let text = String(decoding: bytes, as: UTF8.self)
-        try check(!text.contains("secret") && !text.contains("unknown.invalid"), "credential-bearing URL was persisted")
-
-        let prefix = "https://image.tmdb.org/t/p/w500/"
-        let longURL = prefix + String(repeating: "a", count: 2_048 - prefix.utf8.count)
-        let huge = (0..<12).map { FixtureMovie("tt\(3_000_000 + $0)", String(repeating: "x", count: 800), longURL) }
-        ProfilePickerArtwork.fixtureWrite(huge)
-        let afterOversizedWrite = try Data(contentsOf: url)
-        let storedSize = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
-        try check(afterOversizedWrite == bytes, "byte-oversized write must preserve the previous valid cache")
-        try check(storedSize <= ProfilePickerArtwork.fixtureByteLimit,
-                  "writer exceeded the metadata byte cap")
-        print("PASS actual seed write: preference order, 12-entry/32-KiB cap, public fields only and no credential/private URL persistence")
+    @MainActor private static func warmLoadCase(_ url: URL) async throws {
+        let old = Date().addingTimeInterval(-2 * 86_400)
+        let entries = (1...3).map(movie)
+        try ProfilePickerArtwork.fixtureWriteRaw(entries, savedAt: old)
+        let artwork = ProfilePickerArtwork()
+        try check(artwork.fixtureCandidates == entries, "warm public metadata must be available immediately")
+        for entry in entries { PosterImageLoader.install(entry) }
+        let refresh = Task { await artwork.refresh() }
+        while FixtureCatalogBoundary.pending.count < 2 { await Task.yield() }
+        let paint = Task { await artwork.display(maxPixel: 1920, still: true) }
+        for _ in 0..<500 where artwork.frame == nil { await Task.yield() }
+        let beforeResponse = artwork.frame?.movie
+        try FixtureCatalogBoundary.release("movie")
+        try FixtureCatalogBoundary.release("series")
+        await paint.value
+        await refresh.value
+        try check(beforeResponse == entries.first, "warm load waited for the held catalog")
+        try check(PosterImageLoader.loads == [entries[0].background], "still mode preloaded extra artwork")
+        try check(artwork.fixtureCandidates == entries, "empty refresh cleared the valid seed")
+        try check(Set(FixtureCatalogBoundary.requests) ==
+                  Set(["movie", "series"].map { "\(AddonClient.cinemeta)/catalog/\($0)/top/genre=Family.json" }),
+                  "picker escaped the fixed public Family catalogue")
+        ProfilePickerArtwork.fixtureDrainWrites()
+        let next = ProfilePickerArtwork()
+        try check(next.fixtureCandidates.first == entries[1], "the previous opener was pinned across presentations")
+        await next.display(maxPixel: 1920, still: true)
+        ProfilePickerArtwork.fixtureDrainWrites()
+        try check(ProfilePickerArtwork().fixtureCandidates.first == entries[2], "the public order stopped advancing")
+        let envelope = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as! [String: Any]
+        let records = envelope["movies"] as! [[String: Any]]
+        try check(Set(envelope.keys) == Set(["version", "savedAt", "movies"]) &&
+                  records.allSatisfy { Set($0.keys) == Set(["id", "name"]) }, "cache acquired private or URL fields")
+        let stamp = envelope["savedAt"] as! Double
+        try check(abs(stamp - old.timeIntervalSinceReferenceDate) < 0.1, "offline rotation extended stale seed lifetime")
+        print("PASS held catalog never blocks a warm frame, no still-mode prefetch, next launch advances without renewing stale data")
     }
 
-    @MainActor private static func warmLoadCase() async throws {
-        let seed = FixtureMovie("tt76543", "Warm Public Family Movie")
-        ProfilePickerArtwork.fixtureWrite([seed])
-        let artwork = ProfilePickerArtwork.fixtureMake()
-        try check(artwork.movie?.id == seed.id, "public seed must be visible synchronously at construction")
-        let held = HeldCatalog()
-        FixtureCatalogBoundary.held = held
-        let completion = Completion()
-        let task = Task { @MainActor in
-            await artwork.load()
-            completion.returned = true
+    @MainActor private static func catalogCases(_ url: URL) async throws {
+        try FileManager.default.removeItem(at: url)
+        let artwork = ProfilePickerArtwork()
+        let year = Calendar(identifier: .gregorian).component(.year, from: Date())
+        let series = (10...17).map { i -> [String: Any] in
+            ["type": "series", "id": movie(i).id, "name": movie(i).name, "releaseInfo": "\(year - 1)-",
+             "genres": ["Family", "Comedy"], "poster": "https://untrusted.invalid/private?token=secret"]
         }
-        await held.waitForStart()
-        // A bounded actor-turn budget, not a UI latency claim. The catalog continuation stays held.
-        for _ in 0..<500 {
-            if completion.returned { break }
-            await Task.yield()
+        let movies = (20...27).map { i -> [String: Any] in
+            ["type": "movie", "id": movie(i).id, "name": movie(i).name, "year": year]
         }
-        guard completion.returned else {
-            held.release()
-            await task.value
-            throw FixtureFailure(message: "warm load waited for the held catalog")
-        }
-        try check(!held.released, "catalog was released before proving the early return")
-        try check(artwork.movie?.id == seed.id && PosterImageLoader.loads.isEmpty,
-                  "metadata-only warm load must not force an image preload or replace the public seed")
-        await artwork.load()
-        try check(held.calls == 1, "warm load started a second catalog task")
-        try check(FixtureCatalogBoundary.requestedOnlyPublicFamily, "pre-profile request escaped the fixed public Family catalog")
-        held.release()
-        await task.value
-        await artwork.fixtureDrainCatalog()
-        try check(artwork.movie?.id == seed.id, "empty refresh must not clear already-visible public metadata")
-        artwork.stopRotation()
-        FixtureCatalogBoundary.held = nil
-        print("PASS actual load: synchronous public seed and return before unresolved public catalog, single request, no forced image load")
+        let invalid: [[String: Any]] = [
+            ["type": "movie", "id": "tt99991", "name": "Adult", "year": year, "adult": true],
+            ["type": "movie", "id": "tt99992", "name": "Other genre", "year": year, "genres": ["Horror"]],
+            ["type": "movie", "id": "tt99993", "name": "Upcoming", "year": year + 1],
+            ["type": "movie", "id": "tt99994", "name": "Old", "year": year - 30],
+            ["type": "movie", "id": "tt99995?query", "name": "Bad ID", "year": year],
+            ["type": "series", "id": "tt99996", "name": "Wrong type", "year": year],
+            ["type": "movie", "id": "tt99997", "name": "   ", "year": year],
+            ["type": "movie", "id": "tt99998", "name": "Adult", "year": year, "adult": "yes"]
+        ]
+        let refresh = Task { await artwork.refresh() }
+        while FixtureCatalogBoundary.pending.count < 2 { await Task.yield() }
+        try FixtureCatalogBoundary.release("series", series)
+        while artwork.fixtureCandidates.isEmpty { await Task.yield() }
+        try check(FixtureCatalogBoundary.pending["movie"] != nil && artwork.fixtureCandidates.count == 8,
+                  "the first usable page waited for the other source")
+        try FixtureCatalogBoundary.release("movie", invalid + movies + movies)
+        await refresh.value
+        let pool = artwork.fixtureCandidates
+        let movieIDs = Set((20...27).map { movie($0).id })
+        let seriesIDs = Set((10...17).map { movie($0).id })
+        try check(pool.count == 12 && Set(pool.map(\.id)).count == 12, "mixed pool lost its cap or duplicate guard")
+        try check(pool.allSatisfy { movieIDs.contains($0.id) || seriesIDs.contains($0.id) },
+                  "adult, old, future, wrong-genre, malformed or mismatched title escaped the filters")
+        try check(zip(pool, pool.dropFirst()).allSatisfy { movieIDs.contains($0.id) != movieIDs.contains($1.id) },
+                  "movies and series were not interleaved")
+        ProfilePickerArtwork.fixtureDrainWrites()
+        let data = try Data(contentsOf: url)
+        try check(!String(decoding: data, as: UTF8.self).contains("secret") && data.count <= 32_768,
+                  "cache persisted an untrusted URL or exceeded its byte cap")
+        let fresh = ProfilePickerArtwork()
+        let calls = FixtureCatalogBoundary.requests.count
+        await fresh.refresh()
+        try check(FixtureCatalogBoundary.requests.count == calls, "fresh same-day cache made redundant requests")
+        let tomorrow = Date().addingTimeInterval(86_400)
+        let nextDay = Task { await fresh.refresh(now: tomorrow) }
+        while FixtureCatalogBoundary.pending.count < 2 { await Task.yield() }
+        try FixtureCatalogBoundary.release("movie", movies)
+        try FixtureCatalogBoundary.release("series", series)
+        await nextDay.value
+        try check(fresh.fixtureCandidates.first != pool.first, "next day still opened on the same title")
+        ProfilePickerArtwork.fixtureDrainWrites()
+        print("PASS cold first-page delivery, mixed recent Family pages, adult and genre guards, deduplication, daily refresh")
+    }
+
+    @MainActor private static func displayCases() async throws {
+        let entries = (30...35).map(movie)
+        try ProfilePickerArtwork.fixtureWriteRaw(entries)
+        PosterImageLoader.loads = []
+        PosterImageLoader.install(entries[0], width: 500, height: 750)
+        PosterImageLoader.install(entries[1], width: 640, height: 360)
+        PosterImageLoader.install(entries[2], width: 1920, height: 600)
+        PosterImageLoader.install(entries[3], width: 1280, height: 720)
+        PosterImageLoader.install(entries[4])
+        let still = ProfilePickerArtwork()
+        await still.display(maxPixel: 1920, still: true)
+        try check(still.frame?.movie == entries[3] &&
+                  PosterImageLoader.loads == Array(entries.prefix(4)).map(\.background),
+                  "portrait, thumbnail or wide strip was stretched as a full-bleed backdrop")
+        ProfilePickerArtwork.fixtureDrainWrites()
+        let cancelled = ProfilePickerArtwork()
+        PosterImageLoader.hold = true
+        let late = Task { await cancelled.display(maxPixel: 1920, still: true) }
+        while PosterImageLoader.pending == nil { await Task.yield() }
+        late.cancel()
+        PosterImageLoader.hold = false
+        PosterImageLoader.pending?.resume()
+        PosterImageLoader.pending = nil
+        await late.value
+        try check(cancelled.frame == nil, "a cancelled picker accepted a late image")
+        try ProfilePickerArtwork.fixtureWriteRaw([entries[3], entries[4]])
+        let rotating = ProfilePickerArtwork()
+        PosterImageLoader.loads = []
+        let cycle = Task { await rotating.display(maxPixel: 1920, still: false) }
+        while rotating.frame == nil { await Task.yield() }
+        while PosterImageLoader.loads.count < 2 { try await Task.sleep(for: .milliseconds(25)) }
+        try check(rotating.frame?.movie == entries[3] && PosterImageLoader.loads.count == 2,
+                  "the incoming frame replaced the current frame before its tick or fetched a queue")
+        while rotating.frame?.movie == entries[3] { try await Task.sleep(for: .milliseconds(25)) }
+        cycle.cancel()
+        await cycle.value
+        try check(rotating.frame?.movie == entries[4], "rotation did not publish the next full-width frame")
+        ProfilePickerArtwork.fixtureDrainWrites()
+        try check(ProfilePickerArtwork().fixtureCandidates.first == entries[3], "next opening repeated the final visible frame")
+        print("PASS real wide-image gates, reduced motion, late cancellation, one-image prewarm and a full rotation")
     }
 }

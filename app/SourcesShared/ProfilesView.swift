@@ -116,7 +116,12 @@ struct ProfilePickerView: View {
     @State private var manualPINInteraction = ProfilePickerPINInteractionAdmission()
     @StateObject private var profileAction = ProfileMutationPresentation()
     @StateObject private var accountAuthentication: AccountAuthenticationPresentation
-    @StateObject private var artwork = ProfilePickerArtwork.shared
+    @StateObject private var artwork = ProfilePickerArtwork()
+    @Environment(\.browseRendering) private var rendering
+    @Environment(\.browseDecorations) private var decorations
+    @Environment(\.displayScale) private var displayScale
+    @AppStorage(VisualEffects.backdropKey) private var backdropChoice = VisualEffects.auto
+    @AppStorage(VisualEffects.artworkKey) private var artworkChoice = VisualEffects.auto
     @ObservedObject private var nativeSync = VortXSyncManager.shared
     @State private var deferredSelection = NativeProfileActionPreparation.DeferredSelection<CredentialScopeRegistry.Capture>()
     @State private var pinCredential: CredentialScopeRegistry.Capture?
@@ -170,7 +175,7 @@ struct ProfilePickerView: View {
                                                  isPhone: profilePickerIsPhone,
                                                  isTV: profilePickerIsTV)
                 ZStack {
-                    backgroundArtwork
+                    backgroundArtwork(size: geometry.size)
                     ScrollView(.vertical, showsIndicators: false) {
                         VStack(spacing: 24) {
                             if layout.isPhone {
@@ -178,11 +183,9 @@ struct ProfilePickerView: View {
                                 // surfaces move to true vertical centering below.
                                 Spacer(minLength: max(40, geometry.size.height * 0.34))
                             }
-                            if let movie = artwork.movie {
-                                Text(movie.name)
-                                    .modifier(ProfilePickerText(size: layout.movieTextSize, style: .title, design: .serif))
-                                    .multilineTextAlignment(.center)
-                                    .foregroundStyle(.white.opacity(0.9))
+                            if backdropStyle != .off {
+                                ProfilePickerTitle(movie: artwork.frame?.movie, layout: layout,
+                                                   visible: artworkIsVisible && !rendering.lightweight)
                                     .padding(.bottom, 12)
                                     .accessibilityHidden(true)
                             }
@@ -302,18 +305,8 @@ struct ProfilePickerView: View {
         }
         .onAppear { manualPINInteraction.appear(isActive: scenePhase == .active) }
         .interactiveDismissDisabled(profileAction.isRunning || accountAuthentication.blocksDismissal)
-        .task(id: artworkTaskKey) {
-            guard artworkIsVisible else {
-                artwork.stopRotation()
-                return
-            }
-            await artwork.load()
-            guard !Task.isCancelled else { return }
-            artwork.startRotation(reduceMotion: reduceMotion)
-        }
         .onDisappear {
             manualPINInteraction.disappear()
-            artwork.stopRotation()
             // A full-screen Tools child must retain only the failed-profile diagnostic exception.
             profileAction.cancel(preservingFailure: toolsRoute != nil || accountHelpNeeded)
             deferredSelection.cancel()
@@ -462,8 +455,8 @@ struct ProfilePickerView: View {
         !signInNeeded && !accountHelpNeeded && toolsRoute == nil && !profileAction.isRunning
     }
 
-    private var artworkTaskKey: String {
-        "\(artworkIsVisible)-\(reduceMotion)"
+    private var backdropStyle: VisualEffects.Backdrop {
+        VisualEffects.backdrop(stored: backdropChoice, reduced: VisualEffects.reducedForAuto)
     }
 
     private var profilePickerIsPhone: Bool {
@@ -482,20 +475,43 @@ struct ProfilePickerView: View {
         #endif
     }
 
-    private var backgroundArtwork: some View {
-        ZStack {
-            Color.black
-            ProfilePickerBackdrop(movie: artwork.movie)
-                .opacity(0.85)
-            LinearGradient(stops: [.init(color: .black.opacity(0.12), location: 0),
-                                   .init(color: .black.opacity(0.22), location: 0.3),
-                                   .init(color: .black.opacity(0.85), location: 0.62),
-                                   .init(color: .black, location: 0.84)],
+    private func backgroundArtwork(size: CGSize) -> some View {
+        let enabled = backdropStyle != .off
+        let visible = enabled && artworkIsVisible
+        let still = reduceMotion || backdropStyle != .animated || rendering.lightweight || !decorations
+        #if os(tvOS)
+        // The safe-area layout can be narrower than the actual 4K output.
+        let bounds = UIScreen.main.nativeBounds
+        let pixels = Int(max(bounds.width, bounds.height))
+        #else
+        let pixels = Int((max(size.width, size.height) * displayScale).rounded())
+        #endif
+        let hdOnly = VisualEffects.hdArtworkOnly(stored: artworkChoice, reduced: VisualEffects.reducedForAuto)
+        let maxPixel = rendering.heroPixels(ProfilePickerArtwork.pixelBudget(display: pixels, hdOnly: hdOnly))
+        return ZStack {
+            Theme.Palette.surface1
+            if enabled, let frame = artwork.frame {
+                ProfilePickerBackdrop(frame: frame)
+                    .id(frame.movie.id)
+                    .transition(.opacity)
+            }
+            LinearGradient(stops: [.init(color: .black.opacity(0.2), location: 0),
+                                   .init(color: .black.opacity(0.48), location: 0.32),
+                                   .init(color: .black.opacity(0.62), location: 0.6),
+                                   .init(color: .black.opacity(0.88), location: 1)],
                            startPoint: .top, endPoint: .bottom)
         }
+        .animation(still ? nil : .easeInOut(duration: 0.8), value: artwork.frame?.movie.id)
         .ignoresSafeArea()
         .allowsHitTesting(false)
         .accessibilityHidden(true)
+        // Neither request gates the profile controls. A warm seed can paint while both pages refresh.
+        .task(id: visible) {
+            if visible { await artwork.refresh() }
+        }
+        .task(id: "\(visible)-\(still)-\(maxPixel)-\(artwork.generation)") {
+            if visible { await artwork.display(maxPixel: maxPixel, still: still) }
+        }
     }
 
     private func profileGrid(layout: ProfilePickerLayout) -> some View {
@@ -663,300 +679,165 @@ struct ProfilePickerView: View {
     }
 }
 
-/// A bounded public Cinemeta movie candidate. It deliberately carries no profile, account, history,
-/// addon or playback state, so the pre-profile picker has no dependency on the profile being opened.
-private struct ProfilePickerMovie: Identifiable, Hashable {
+/// A bounded public Cinemeta title. Both image addresses are derived from a validated public ID.
+/// No add-on URL, account, viewing history or profile is needed before unlock.
+private struct ProfilePickerMovie: Identifiable, Hashable, Codable, Sendable {
     let id: String
     let name: String
-    let poster: String?
-    let background: String?
 
-    var artworkURLs: [String] {
-        ArtworkFallbackPolicy.candidates([background, poster])
-    }
-
-    var firstPaintArtworkURLs: [String] {
-        // Do not put a large backdrop's timeout ahead of the public poster's first paint.
-        ArtworkFallbackPolicy.candidates([poster, background])
-    }
-
-    var cacheKey: String {
-        "\(id)|\(background ?? "")|\(poster ?? "")"
-    }
+    var background: String { "https://images.metahub.space/background/big/\(id)/img" }
+    var logo: String { "https://images.metahub.space/logo/medium/\(id)/img" }
 }
 
-/// Keeps the previous decoded image until the next bounded candidate is warm in PosterImageLoader's cache.
-/// The identity transition then cross-fades the two layers without a blank frame on a rotation tick.
-private struct ProfilePickerBackdrop: View {
-    let movie: ProfilePickerMovie?
-    @ReducedMotion private var reduceMotion
-    @State private var image: VXPosterImage?
-    @State private var imageKey = ""
+private func pickerImage(_ image: VXPosterImage) -> Image {
+    #if canImport(UIKit)
+    Image(uiImage: image)
+    #else
+    Image(nsImage: image)
+    #endif
+}
 
-    private var synchronousCache: VXPosterImage? {
-        guard let movie else { return nil }
-        for raw in movie.artworkURLs {
-            guard let url = URL(string: raw),
-                  let cached = PosterImageLoader.cached(url, maxPixel: ProfilePickerArtwork.artworkMaxPixel) else {
-                continue
-            }
-            return cached
-        }
-        return nil
-    }
+/// Reserve the same space for text and logo so a late response cannot move a focused avatar.
+private struct ProfilePickerTitle: View {
+    let movie: ProfilePickerMovie?
+    let layout: ProfilePickerLayout
+    let visible: Bool
+    @State private var logo: (id: String, image: VXPosterImage)?
 
     var body: some View {
         Color.clear
+            .frame(height: layout.isTV ? 92 : (layout.isPhone ? 52 : 72))
             .overlay {
-                ZStack {
-                    if let image = image ?? synchronousCache {
-                        imageView(image)
-                            .id(imageKey)
-                            .transition(.opacity)
+                if let movie {
+                    if let logo, logo.id == movie.id {
+                        pickerImage(logo.image).resizable().scaledToFit()
+                            .frame(maxWidth: layout.isTV ? 440 : 300)
                     } else {
-                        Theme.Palette.surface1
+                        Text(movie.name)
+                            .modifier(ProfilePickerText(size: layout.movieTextSize, style: .title, design: .serif))
+                            .multilineTextAlignment(.center)
+                            .lineLimit(2)
+                            .minimumScaleFactor(0.7)
+                            .foregroundStyle(.white)
                     }
                 }
             }
-            .clipped()
-            .task(id: movie?.cacheKey) {
-                guard let movie else { return }
-                let loaded: VXPosterImage?
-                if let cached = synchronousCache {
-                    // Prefer a prewarmed landscape background, or an already-decoded poster,
-                    // without awaiting an uncached URL earlier in the normal quality order.
-                    loaded = cached
-                } else {
-                    loaded = await ArtworkFallbackPolicy.firstAvailable(movie.firstPaintArtworkURLs) {
-                        await PosterImageLoader.load($0, maxPixel: ProfilePickerArtwork.artworkMaxPixel)
-                    }
-                }
-                guard !Task.isCancelled, let loaded else { return }
-                let key = movie.cacheKey
-                if reduceMotion {
-                    image = loaded
-                    imageKey = key
-                } else {
-                    withAnimation(.easeInOut(duration: 0.8)) {
-                        image = loaded
-                        imageKey = key
-                    }
-                }
+            .shadow(color: .black.opacity(0.85), radius: 8, y: 3)
+            .task(id: visible ? movie?.id : nil) {
+                guard visible, let movie,
+                      let image = await PosterImageLoader.load(movie.logo, maxPixel: 960),
+                      !Task.isCancelled, image.size.width >= 64, image.size.height >= 16,
+                      image.size.width > image.size.height else { return }
+                logo = (movie.id, image)
             }
-    }
-
-    @ViewBuilder
-    private func imageView(_ image: VXPosterImage) -> some View {
-        #if canImport(UIKit)
-        Image(uiImage: image).resizable().aspectRatio(contentMode: .fill)
-        #else
-        Image(nsImage: image).resizable().aspectRatio(contentMode: .fill)
-        #endif
     }
 }
 
-/// Background art is public, not a peek into the previous profile's viewing history or add-ons.
-/// One bounded public catalog request per app launch, independent of profile opening.
+private struct ProfilePickerBackdrop: View {
+    let frame: ProfilePickerArtwork.Frame
+
+    var body: some View {
+        Color.clear
+            .overlay { pickerImage(frame.image).resizable().scaledToFill() }
+            .clipped()
+    }
+}
+
+/// Each presentation starts at the next public title. The sole persistent state is a purgeable,
+/// bounded list of Family catalogue IDs and names, with its original fetch date.
 @MainActor
 private final class ProfilePickerArtwork: ObservableObject {
-    static let shared = ProfilePickerArtwork()
+    struct Frame {
+        let movie: ProfilePickerMovie
+        let image: VXPosterImage
+        let maxPixel: Int
+    }
+
+    private struct PublicSeed: Codable {
+        let version: Int
+        let savedAt: Date
+        let movies: [ProfilePickerMovie]
+        var provisional: Bool?
+    }
 
     private static let candidateLimit = 12
     private static let publicSeedByteLimit = 32_768
     private static let publicSeedLifetime: TimeInterval = 30 * 24 * 60 * 60
-
-    // Cache only public Family-catalog metadata. This lives in purgeable Caches, not account
-    // defaults/backups, and contains no owner/profile/history/add-on configuration or signed URL.
-    private struct PublicSeed: Codable {
-        let version: Int
-        let savedAt: Date
-        let movies: [PublicMovie]
-    }
-
-    private struct PublicMovie: Codable {
-        let id: String
-        let name: String
-        let poster: String
-    }
-
+    private static let seedWriter = DispatchQueue(label: "vortx.picker.public-seed", qos: .utility)
     private static var publicSeedURL: URL? {
         FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
             .appendingPathComponent("vortx-profile-picker-public-v1.json")
     }
-    private static let rotationIntervalNanoseconds: UInt64 = 5_000_000_000
-    // Keep the rotating picker bounded to full HD on TV, without a 4K prefetch queue.
-    fileprivate static let artworkMaxPixel: CGFloat = {
+
+    @Published private(set) var frame: Frame?
+    @Published private(set) var generation = UUID()
+    private var seed: PublicSeed?
+    private var candidates: [ProfilePickerMovie] { seed?.movies ?? [] }
+
+    init() {
+        seed = Self.readPublicSeed()
+    }
+
+    static func pixelBudget(display: Int, hdOnly: Bool) -> Int {
         #if os(tvOS)
-        return CGFloat(HeroArtworkQualityPolicy.fullHDLongEdge)
+        let requested = HeroArtworkQualityPolicy.maxPixel(for: .tvOS, displayLongEdge: display)
+        #elseif os(macOS)
+        let requested = HeroArtworkQualityPolicy.maxPixel(for: .macOS, displayLongEdge: display)
         #else
-        return CGFloat(HeroArtworkQualityPolicy.mobileLongEdge)
+        // Aspect-fill on a portrait phone crops a narrow strip out of the landscape original.
+        let requested = display > HeroArtworkQualityPolicy.mobileLongEdge
+            ? HeroArtworkQualityPolicy.fullHDLongEdge : HeroArtworkQualityPolicy.mobileLongEdge
         #endif
-    }()
+        return hdOnly ? min(requested, HeroArtworkQualityPolicy.fullHDLongEdge) : requested
+    }
 
-    @Published private(set) var movie: ProfilePickerMovie?
-    private var candidates: [ProfilePickerMovie] = []
-    private var catalogRequest: Task<[ProfilePickerMovie], Never>?
-    private var didAttemptCatalog = false
-    private var currentIndex = 0
-    private var readyIDs = Set<String>()
-    private var unavailableIDs = Set<String>()
-    private var rotationTask: Task<Void, Never>?
-    private var prewarmTask: Task<Bool, Never>?
-    private var rotationToken = UUID()
-
-    private init() {
-        candidates = Self.readPublicSeed()
-        // Publish public metadata synchronously. ProfilePickerBackdrop can begin its own existing
-        // cache-first load immediately; it must not wait behind a fresh catalog request.
-        if let index = candidates.firstIndex(where: { Self.hasDecodedArtwork($0) }) ?? candidates.indices.first {
-            currentIndex = index
-            movie = candidates[index]
+    /// Start the next load immediately after the fade. Only one replacement is held, and a miss
+    /// leaves the current image and title together until another full-width frame is ready.
+    func display(maxPixel: Int, still: Bool) async {
+        guard !Task.isCancelled, !candidates.isEmpty else { return }
+        let token = generation
+        var pool = candidates
+        if let frame, frame.maxPixel == maxPixel, still || pool.contains(frame.movie) {
+            pool = Self.following(frame.movie.id, in: pool)
+        } else {
+            guard let first = await nextFrame(in: &pool, maxPixel: maxPixel),
+                  !Task.isCancelled, token == generation else { return }
+            frame = first
+            writePublicSeed()
+        }
+        guard !still else { return }
+        let openingID = frame?.movie.id
+        defer {
+            // Save the final position on dismissal without writing to disk every five seconds.
+            if token == generation, frame?.movie.id != openingID { writePublicSeed() }
+        }
+        while !Task.isCancelled, pool.count > 1 {
+            let tick = ContinuousClock.now.advanced(by: .seconds(5))
+            do { try await Task.sleep(for: .seconds(1)) } catch { return }
+            guard let next = await nextFrame(in: &pool, maxPixel: maxPixel),
+                  next.movie.id != frame?.movie.id else { return }
+            do { try await Task.sleep(until: tick, clock: .continuous) } catch { return }
+            guard !Task.isCancelled, token == generation else { return }
+            frame = next
         }
     }
 
-    deinit {
-        catalogRequest?.cancel()
-        rotationTask?.cancel()
-        prewarmTask?.cancel()
+    private func nextFrame(in pool: inout [ProfilePickerMovie], maxPixel: Int) async -> Frame? {
+        while !pool.isEmpty, !Task.isCancelled {
+            let movie = pool.removeFirst()
+            // Do not favour titles in the shared cache over the public rotation order.
+            guard let image = await PosterImageLoader.load(movie.background, maxPixel: CGFloat(maxPixel)),
+                  !Task.isCancelled, image.size.width >= 1280, image.size.height > 0,
+                  (1.6...1.9).contains(image.size.width / image.size.height) else { continue }
+            pool.append(movie)
+            return Frame(movie: movie, image: image, maxPixel: maxPixel)
+        }
+        return nil
     }
 
-    func load() async {
-        if !didAttemptCatalog {
-            didAttemptCatalog = true
-            let preferredID = movie?.id
-            catalogRequest = Task { await Self.fetchCandidates(preferredID: preferredID) }
-        }
-        // A warm singleton or disk-restored public seed is already usable. Refreshing public
-        // metadata continues independently and must not postpone first paint or rotation.
-        if movie != nil { return }
-        guard let catalogRequest else { return }
-        let fetched = await catalogRequest.value
-        guard !Task.isCancelled else { return }
-        if candidates.isEmpty {
-            candidates = fetched
-        }
-        guard movie == nil, !Task.isCancelled else { return }
-        await showInitialCandidate()
-    }
-
-    func startRotation(reduceMotion: Bool) {
-        rotationTask?.cancel()
-        rotationTask = nil
-        rotationToken = UUID()
-        guard !reduceMotion, candidates.count > 1, movie != nil else { return }
-
-        let token = rotationToken
-        rotationTask = Task { @MainActor [weak self] in
-            while !Task.isCancelled {
-                do {
-                    try await Task.sleep(nanoseconds: ProfilePickerArtwork.rotationIntervalNanoseconds)
-                } catch {
-                    return
-                }
-                guard let self, !Task.isCancelled, self.rotationToken == token else { return }
-                await self.rotate(token: token)
-            }
-        }
-    }
-
-    func stopRotation() {
-        rotationToken = UUID()
-        rotationTask?.cancel()
-        rotationTask = nil
-        prewarmTask?.cancel()
-        prewarmTask = nil
-    }
-
-    private func rotate(token: UUID) async {
-        guard rotationToken == token, candidates.count > 1 else { return }
-        if let prewarmTask {
-            _ = await prewarmTask.value
-            guard rotationToken == token, !Task.isCancelled else { return }
-            self.prewarmTask = nil
-        }
-        // Walk the finite pool once. A failed candidate is negative-cached for this session, so a
-        // rotation tick never retries the same unavailable URL or expands the request set.
-        for offset in 1..<candidates.count {
-            guard rotationToken == token, !Task.isCancelled else { return }
-            let index = (currentIndex + offset) % candidates.count
-            let loaded = await preload(candidates[index])
-            guard rotationToken == token, !Task.isCancelled else { return }
-            if loaded {
-                currentIndex = index
-                movie = candidates[index]
-                prewarmNext(after: index)
-                return
-            }
-        }
-    }
-
-    private func showInitialCandidate() async {
-        guard !candidates.isEmpty, !Task.isCancelled else { return }
-        let shuffled = candidates.indices.shuffled()
-        let decoded = shuffled.filter { Self.hasDecodedArtwork(candidates[$0]) }
-        let cold = shuffled.filter { !Self.hasDecodedArtwork(candidates[$0]) }
-        for index in decoded + cold {
-            if await preload(candidates[index], firstPaint: true) {
-                guard !Task.isCancelled else { return }
-                currentIndex = index
-                movie = candidates[index]
-                Self.writePublicSeed(candidates, preferredID: candidates[index].id)
-                prewarmNext(after: index)
-                return
-            }
-        }
-    }
-
-    private func prewarmNext(after index: Int) {
-        prewarmTask?.cancel()
-        guard candidates.count > 1 else {
-            prewarmTask = nil
-            return
-        }
-        let next = candidates[(index + 1) % candidates.count]
-        prewarmTask = Task { @MainActor [weak self] in
-            guard let self else { return false }
-            return await self.preload(next)
-        }
-    }
-
-    private func preload(_ candidate: ProfilePickerMovie, firstPaint: Bool = false) async -> Bool {
-        if readyIDs.contains(candidate.id) {
-            let remainsDecoded = candidate.artworkURLs.contains { raw in
-                guard let url = URL(string: raw) else { return false }
-                return PosterImageLoader.cached(url, maxPixel: Self.artworkMaxPixel) != nil
-            }
-            if remainsDecoded { return true }
-            // The bounded decoded LRU may evict an older rotation candidate. The ID is only a
-            // hint; force the shared loader through its cache/URLCache path again before use.
-            readyIDs.remove(candidate.id)
-        }
-        // The preferred initial candidate may already be decoded without a readyIDs hint.
-        // Do not await a cold poster when its landscape background is already ready (or vice versa).
-        if Self.hasDecodedArtwork(candidate) {
-            readyIDs.insert(candidate.id)
-            return true
-        }
-        if unavailableIDs.contains(candidate.id) { return false }
-        let image = await ArtworkFallbackPolicy.firstAvailable(firstPaint ? candidate.firstPaintArtworkURLs : candidate.artworkURLs) {
-            await PosterImageLoader.load($0, maxPixel: Self.artworkMaxPixel)
-        }
-        // Cancellation is not a real art failure; do not poison this candidate for the next visible
-        // picker session if the current view disappeared while its request was in flight.
-        guard !Task.isCancelled else { return false }
-        guard image != nil else {
-            unavailableIDs.insert(candidate.id)
-            return false
-        }
-        readyIDs.insert(candidate.id)
-        return true
-    }
-
-    private static func hasDecodedArtwork(_ candidate: ProfilePickerMovie) -> Bool {
-        candidate.artworkURLs.contains { raw in
-            guard let url = URL(string: raw) else { return false }
-            return PosterImageLoader.cached(url, maxPixel: Self.artworkMaxPixel) != nil
-        }
+    private static func following(_ id: String, in pool: [ProfilePickerMovie]) -> [ProfilePickerMovie] {
+        guard let index = pool.firstIndex(where: { $0.id == id }) else { return pool }
+        return Array(pool.suffix(from: index + 1)) + pool.prefix(through: index)
     }
 
     private static func publicMovieID(_ id: String) -> Bool {
@@ -965,92 +846,155 @@ private final class ProfilePickerArtwork: ObservableObject {
         return (5...12).contains(digits.count) && digits.utf8.allSatisfy { (48...57).contains($0) }
     }
 
-    private static func publicPoster(_ raw: String?, id: String) -> String {
-        if let raw, raw.utf8.count <= 2_048, let url = URLComponents(string: raw),
-           url.scheme?.lowercased() == "https", url.user == nil, url.password == nil,
-           url.query == nil, url.fragment == nil, url.port == nil || url.port == 443,
-           ["images.metahub.space", "live.metahub.space", "image.tmdb.org"].contains(url.host?.lowercased() ?? "") {
-            return raw
-        }
-        // Reconstruct from a validated public IMDb identifier rather than persisting unknown,
-        // token-bearing or account-specific artwork endpoints received in catalog metadata.
-        return "https://images.metahub.space/poster/medium/\(id)/img"
-    }
-
-    private static func readPublicSeed() -> [ProfilePickerMovie] {
+    private static func readPublicSeed() -> PublicSeed? {
         guard let url = publicSeedURL,
               let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
               size > 0, size <= publicSeedByteLimit,
               let data = try? Data(contentsOf: url), data.count <= publicSeedByteLimit,
-              let seed = try? JSONDecoder().decode(PublicSeed.self, from: data), seed.version == 1,
-              seed.movies.count <= candidateLimit else { return [] }
+              let seed = try? JSONDecoder().decode(PublicSeed.self, from: data),
+              seed.version == 1 || seed.version == 2,
+              seed.movies.count <= candidateLimit else { return nil }
         let age = Date().timeIntervalSince(seed.savedAt)
-        guard age >= -60, age <= publicSeedLifetime else { return [] }
+        guard age >= -60, age <= publicSeedLifetime else { return nil }
         var seen = Set<String>()
-        return seed.movies.compactMap { entry in
+        var movies = seed.movies.compactMap { entry -> ProfilePickerMovie? in
             let name = entry.name.trimmingCharacters(in: .whitespacesAndNewlines)
             guard publicMovieID(entry.id), !name.isEmpty, name.utf8.count <= 800,
                   seen.insert(entry.id).inserted else { return nil }
-            return ProfilePickerMovie(id: entry.id, name: name,
-                                      poster: publicPoster(entry.poster, id: entry.id),
-                                      background: "https://images.metahub.space/background/big/\(entry.id)/img")
+            return ProfilePickerMovie(id: entry.id, name: name)
+        }
+        guard let first = movies.first else { return nil }
+        // Version 1 pinned the last displayed movie to the front and stored a poster. Discard both
+        // the pin and the URL, and refresh these legacy entries even if the file was written today.
+        if seed.version == 1 { movies = following(first.id, in: movies) }
+        return PublicSeed(version: 2, savedAt: seed.savedAt, movies: movies,
+                          provisional: seed.version == 1 ? true : seed.provisional)
+    }
+
+    private func writePublicSeed() {
+        guard let url = Self.publicSeedURL, let seed, !seed.movies.isEmpty else { return }
+        let order = frame.map { Self.following($0.movie.id, in: seed.movies) } ?? seed.movies
+        let next = PublicSeed(version: seed.version, savedAt: seed.savedAt,
+                              movies: Array(order.prefix(Self.candidateLimit)), provisional: seed.provisional)
+        guard let data = try? JSONEncoder().encode(next), data.count <= Self.publicSeedByteLimit else { return }
+        Self.seedWriter.async {
+            try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? data.write(to: url, options: .atomic)
         }
     }
 
-    private static func writePublicSeed(_ candidates: [ProfilePickerMovie], preferredID: String?) {
-        guard let url = publicSeedURL else { return }
-        let ordered = candidates.filter { $0.id == preferredID } + candidates.filter { $0.id != preferredID }
-        var seen = Set<String>()
-        let movies = ordered.compactMap { candidate -> PublicMovie? in
-            let name = candidate.name.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard publicMovieID(candidate.id), !name.isEmpty, name.utf8.count <= 800,
-                  seen.insert(candidate.id).inserted else { return nil }
-            return PublicMovie(id: candidate.id, name: name, poster: publicPoster(candidate.poster, id: candidate.id))
-        }
-        let seed = PublicSeed(version: 1, savedAt: Date(), movies: Array(movies.prefix(candidateLimit)))
-        guard !seed.movies.isEmpty, let data = try? JSONEncoder().encode(seed),
-              data.count <= publicSeedByteLimit else { return }
-        // Cache failure is cosmetic only; never reset account data or block the picker.
-        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try? data.write(to: url, options: .atomic)
-    }
+    /// MetaPreview omits release dates and genres. Read those fields from the same public response
+    /// without requesting a detail page for every title or consulting any profile's metadata cache.
+    private struct FamilyPage: Decodable, Sendable {
+        let metas: [Entry]
+        struct Entry: Decodable, Sendable {
+            let preview: MetaPreview?
+            let genres: [String]?
+            let year: Int?
 
-    private static func fetchCandidates(preferredID: String?) async -> [ProfilePickerMovie] {
-        let client = AddonClient()
-        guard let titles = try? await client.catalog(base: AddonClient.cinemeta,
-                                                     type: "movie", id: "top", genre: "Family") else {
-            return []
-        }
+            private enum CodingKeys: CodingKey { case genres, releaseInfo, year, released }
 
-        var seen = Set<String>()
-        let eligible = titles.filter { title in
-            guard title.type.lowercased() == "movie",
-                  title.id.hasPrefix("tt"),
-                  !title.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                  let poster = title.poster,
-                  let url = URL(string: poster),
-                  let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme) else {
-                return false
+            init(from decoder: Decoder) throws {
+                preview = try? MetaPreview(from: decoder)
+                let fields = try decoder.container(keyedBy: CodingKeys.self)
+                if fields.contains(.genres) {
+                    genres = (try? fields.decode([String].self, forKey: .genres)) ?? []
+                } else {
+                    genres = nil
+                }
+                let text = (try? fields.decode(String.self, forKey: .releaseInfo))
+                    ?? (try? fields.decode(String.self, forKey: .year))
+                    ?? (try? fields.decode(String.self, forKey: .released))
+                year = (try? fields.decode(Int.self, forKey: .year)) ?? text.flatMap { Int($0.prefix(4)) }
             }
-            return seen.insert(title.id).inserted
         }
-        let preferred = eligible.filter { $0.id == preferredID }
-        let others = eligible.filter { $0.id != preferredID }.shuffled()
-        let bounded = Array((preferred + others).prefix(candidateLimit))
-        guard !bounded.isEmpty else { return [] }
+    }
 
-        let movies = bounded.map { title in
-            let metahub = "https://images.metahub.space/background/big/\(title.id)/img"
-            return ProfilePickerMovie(id: title.id,
-                                      name: title.name,
-                                      poster: title.poster,
-                                      background: metahub)
+    private nonisolated static let catalogSession: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpCookieStorage = nil
+        configuration.urlCredentialStorage = nil
+        configuration.urlCache = nil
+        configuration.timeoutIntervalForRequest = 4
+        configuration.timeoutIntervalForResource = 6
+        return URLSession(configuration: configuration)
+    }()
+
+    private nonisolated static func familyPage(type: String) async -> FamilyPage? {
+        guard let url = URL(string: "\(AddonClient.cinemeta)/catalog/\(type)/top/genre=Family.json") else { return nil }
+        var request = URLRequest(url: url)
+        request.setValue("Mozilla/5.0 (Apple TV; CPU OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/604.1",
+                         forHTTPHeaderField: "User-Agent")
+        guard let (data, response) = try? await catalogSession.data(for: request),
+              !Task.isCancelled, (response as? HTTPURLResponse)?.statusCode == 200,
+              data.count <= 2 * 1024 * 1024 else { return nil }
+        return try? JSONDecoder().decode(FamilyPage.self, from: data)
+    }
+
+    private static func ranked(_ page: FamilyPage, type: String, year: Int, day: Int) -> [ProfilePickerMovie] {
+        var seen = Set<String>()
+        var recent = [ProfilePickerMovie]()
+        var trending = [ProfilePickerMovie]()
+        for entry in page.metas {
+            guard let title = entry.preview, title.type.lowercased() == type,
+                  title.adult?.isAdult != true, publicMovieID(title.id),
+                  entry.genres?.contains(where: { $0.lowercased() == "family" }) != false,
+                  (entry.year ?? year) <= year else { continue }
+            let name = title.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty, name.utf8.count <= 800, seen.insert(title.id).inserted else { continue }
+            let movie = ProfilePickerMovie(id: title.id, name: name)
+            if let released = entry.year, released >= year - 2 { recent.append(movie) }
+            else { trending.append(movie) }
         }
-        // Refresh for the next launch even when load() returned immediately for a warm seed.
-        // A previously visible seed is retained only if it is still in this public Family catalog.
-        guard !Task.isCancelled else { return [] }
-        writePublicSeed(movies, preferredID: preferredID)
-        return movies
+        // Rotate inside the recent ranks first. Fall back to the public Family chart when the
+        // catalogue omits release years or has too few recent titles to fill this side of the mix.
+        func rotated(_ titles: [ProfilePickerMovie]) -> [ProfilePickerMovie] {
+            let pool = titles.prefix(candidateLimit * 2)
+            guard !pool.isEmpty else { return [] }
+            let offset = day % pool.count
+            return Array(pool.dropFirst(offset)) + pool.prefix(offset)
+        }
+        let fallback = recent.count < candidateLimit / 2 ? rotated(trending) : []
+        return Array((rotated(recent) + fallback).prefix(candidateLimit))
+    }
+
+    /// A slow or missing series page must not hold the first usable movie (or vice versa).
+    func refresh(now: Date = Date()) async {
+        let calendar = Calendar(identifier: .gregorian)
+        if let seed, seed.provisional != true, calendar.isDate(seed.savedAt, inSameDayAs: now) { return }
+        let year = calendar.component(.year, from: now)
+        let day = calendar.ordinality(of: .day, in: .era, for: now) ?? 0
+        var movies = [ProfilePickerMovie]()
+        var shows = [ProfilePickerMovie]()
+        await withTaskGroup(of: (String, FamilyPage?).self) { group in
+            for type in ["movie", "series"] {
+                group.addTask { (type, await Self.familyPage(type: type)) }
+            }
+            for await (type, page) in group {
+                guard let page, !Task.isCancelled else { continue }
+                let ranked = Self.ranked(page, type: type, year: year, day: day)
+                if type == "movie" { movies = ranked } else { shows = ranked }
+                if candidates.isEmpty, !ranked.isEmpty {
+                    // If the picker closes before the second page arrives, retry the mix next time.
+                    seed = PublicSeed(version: 2, savedAt: now, movies: ranked, provisional: true)
+                    generation = UUID()
+                }
+            }
+        }
+        guard !Task.isCancelled else { return }
+        var seen = Set<String>()
+        var mixed = [ProfilePickerMovie]()
+        let sources = day.isMultiple(of: 2) ? [movies, shows] : [shows, movies]
+        for index in 0..<Self.candidateLimit {
+            for source in sources where index < source.count && mixed.count < Self.candidateLimit {
+                if seen.insert(source[index].id).inserted { mixed.append(source[index]) }
+            }
+        }
+        guard !mixed.isEmpty else { return }
+        let changed = mixed != candidates
+        seed = PublicSeed(version: 2, savedAt: now, movies: mixed)
+        writePublicSeed()
+        if changed { generation = UUID() }
     }
 }
 
