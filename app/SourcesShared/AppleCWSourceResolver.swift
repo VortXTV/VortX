@@ -444,8 +444,8 @@ struct CWInstalledSource: Sendable {
             }, uniquingKeysWith: { first, _ in first })
         }()
 
-        /// The row without the names of the series and the episode in its text, or nil when it shows neither. A name of
-        /// one word counts only at the start of a line or right after the episode number. The file name stays as it is.
+        /// The row without the names of the series and the episode, or nil when it shows neither. A name of one word
+        /// counts only at the start of a line or right after the episode number. Every other word still counts.
         private func withoutTitles(_ row: CoreStream) -> CoreStream? {
             var text = LastStreamStore.Entry.SourceRow(row)
             let whole = text
@@ -460,6 +460,7 @@ struct CWInstalledSource: Sendable {
                 }
                 text.name = removing(text.name)
                 text.description = removing(text.description)
+                text.filename = removing(text.filename)
             }
             guard text != whole else { return nil }
             return text.stream(row.url.map { ["url": $0] } ?? ["infoHash": row.infoHash ?? ""])

@@ -561,8 +561,18 @@ enum AppleCWSelectionTests {
                 check(titled(show, "Two", show + "\nEnglish") && titled(show, "Two", "🎬 " + show), "the show name \(show) is no language")
                 check(!titled(show, "Two", show + "\nFrench"), "a real label below \(show) still counts")
             }
+            for show in ["Example", "Russian Doll", "The Spanish Princess"] {
+                let name = show.split(separator: " ").joined(separator: ".") + ".S01E02.2160p.WEB-DL.HEVC-TeamTwo.mkv"
+                for text in [show + " (2019)", "🎬 " + show + " (2019)\n🎥 WEB-DL 🎞 HEVC", name + "\n" + show, "📁 " + show + "\n" + name] {
+                    check(titled(show, "Two", text), "the text \(text.replacingOccurrences(of: "\n", with: " / ")) names no language")
+                }
+            }
             check(titled("Example", "Pt 2", "Example S01E02 - Pt 2") && titled("Example", "The French Mistake", "Example S01E02 The French Mistake")
                     && titled("Example", "Hi", "Example S01E02 - Hi"), "the episode name is no language")
+            let french = file("Russian.Doll.S01E02.2160p.WEB-DL.French.HEVC-TeamTwo.mkv", about: "Russian Doll (2019)")
+            let anyDoll = CWInstalledSource.Continuity(release: "addon|2160p|WEB-DL", language: "en", titles: ["Russian Doll", "Two"])
+            check(!anyDoll.admits(french, cached: []) && anyDoll.admits(french, cached: [], inAnyLanguage: true),
+                  "a language in the file name itself still counts beside the show name")
             check(!titled("Example", "Two", "Example S01E02 French") && !titled("Example", "Hi", "Audio: Hindi"), "a label beside the episode still counts")
             // A plain running number has to follow the watched one.
             func running(_ number: String) -> CoreStream {
