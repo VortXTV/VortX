@@ -1128,6 +1128,29 @@ test("HLS chooses a main backup over commentary and default, restores a manual p
   } finally { player.close(); delete state.languageOverrides; }
 });
 
+test("an HLS episode preserves the chosen language when duplicate tracks are renamed", async () => {
+  const first = "https://media.invalid/episode.m3u8", other = "https://media.invalid/other.m3u8";
+  state.gate.resolve();
+  await player.play(first, "Episode", {
+    item: { type: "series", id: "show", name: "Series", resumeId: "show:1:2" }, fallbacks: [first, other],
+  });
+  try {
+    const original = state.instances.at(-1);
+    const { ctx } = state.controls.at(-1);
+    Object.assign(original, { audioTracks: [{ lang: "ja" }, { lang: "en" }, { lang: "en" }], audioTrack: 0 });
+    ctx.audioMenu().tracks[2].choose();
+    assert.equal(original.audioTrack, 2);
+    ctx.onTryNextSource();
+    await waitFor(() => state.instances.at(-1) !== original);
+    const replacement = state.instances.at(-1);
+    Object.assign(replacement, { audioTracks: [{ lang: "ja" }, { lang: "en", name: "Director commentary" },
+      { lang: "en", name: "English 5.1" }, { lang: "en", name: "English Stereo" }], audioTrack: 0 });
+    replacement.handlers.get("audio")();
+    assert.equal(replacement.audioTrack, 2);
+    assert.match(state.controls.at(-1).ctx.audioMenu().reason, /your choice/i);
+  } finally { player.close(); }
+});
+
 test("native audio follows the current viewer, respects Original and ignores duplicate or absent backups", async () => {
   let live = true;
   const audio = [{ language: "en", enabled: true }, { language: "es", enabled: false }];

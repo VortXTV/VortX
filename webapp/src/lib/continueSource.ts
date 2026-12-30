@@ -98,6 +98,7 @@ export function directFileRecovery(input: {
   const used = new Set([canonicalAddress(mountedUrl)]);
   const selection = JSON.stringify(selected);
   let replacement: { row: Stream; receipt: string } | undefined;
+  let prior: { url: string; row: typeof replacement } | undefined;
   let requested = false, pending = false;
   const current = () => input.current() && groups.includes(owner) && owner.transportUrl === base &&
     owner.streams.includes(selected) && JSON.stringify(selected) === selection &&
@@ -108,7 +109,18 @@ export function directFileRecovery(input: {
     // Only the player can confirm sustained playback on the most recent
     // address. An immediate second failure shares the first attempt's budget.
     rearm(url: string) {
-      if (episode && !pending && url === mountedUrl && current()) requested = false;
+      if (episode && !pending && url === mountedUrl && current()) {
+        prior = undefined;
+        requested = false;
+      }
+    },
+    // The player may have held this reply while paused. A seek can make it
+    // obsolete before it reaches the element. Keep the used signature spent.
+    discard(url: string) {
+      if (!prior || pending || mountedUrl !== url || !current()) return;
+      mountedUrl = prior.url;
+      replacement = prior.row;
+      prior = undefined;
     },
     confirmed: (row: Stream) => replacement?.row === row && current() ? key : undefined,
     async next(floor: number, signal: AbortSignal, mounted: () => boolean) {
@@ -131,6 +143,7 @@ export function directFileRecovery(input: {
       const target = canonicalAddress(row.url);
       if (!target || [...groups, ...reply].some(group => group.streams.some(other =>
           other !== row && other.url && canonicalAddress(other.url) === target))) return null;
+      prior = { url: mountedUrl, row: replacement };
       replacement = { row, receipt: JSON.stringify(row) };
       mountedUrl = row.url;
       used.add(target);

@@ -290,8 +290,24 @@ for (const reason of ["episode", "duplicate", "different size", "query", "same a
   });
 }
 
-for (const change of ["viewer", "close", "opt-out", "data saver", "offline", "audio", "cancel"]) {
-  test(change === "data saver" ? "direct renewal survives a change to data saver" :
+for (const change of ["hidden","offline"]) {
+  test("direct renewal does not start a lookup while " + change, async t => {
+    const f = await rememberPlay(t, series, paired("current"));
+    const count = f.requests.length;
+    if (change === "hidden") document.hidden = true;
+    else {
+      Object.defineProperty(navigator, "connection", { value: { type: "none" }, configurable: true });
+      t.after(() => { delete navigator.connection; });
+    }
+    assert.equal(await refreshFile(f.plays[0].options), null);
+    assert.equal(f.requests.length,count);
+    assert.equal(f.plays[0].options.sourceFacts.size,1);
+  });
+}
+
+for (const change of ["viewer", "close", "opt-out", "data saver", "offline", "hidden", "audio", "cancel"]) {
+  const retain = ["data saver","hidden","offline"].includes(change);
+  test(retain ? "direct renewal retains a pending reply during " + change :
     "direct renewal cannot outlive a change to " + change, async t => {
     const f = await rememberPlay(t, series, paired("current"));
     const { options } = f.plays[0], reply = deferred(), abort = new AbortController();
@@ -308,6 +324,7 @@ for (const change of ["viewer", "close", "opt-out", "data saver", "offline", "au
       assert.equal(badSourceAutoRetrySetting("owner").toggle(), true);
     }
     if (change === "data saver") f.local.setItem("vortx.network-use.v1", "always");
+    if (change === "hidden") document.hidden = true;
     if (change === "offline") {
       Object.defineProperty(navigator, "connection", { value: { type: "none" }, configurable: true });
       t.after(() => { delete navigator.connection; });
@@ -316,8 +333,9 @@ for (const change of ["viewer", "close", "opt-out", "data saver", "offline", "au
     if (change === "cancel") abort.abort();
     const fresh = paired("fresh", "new");
     reply.resolve([fresh]);
-    assert.equal(await result, change === "data saver" ? fresh.url : null);
-    assert.equal(options.sourceFacts.size, change === "data saver" ? 2 : 1);
+    assert.equal(await result, retain ? fresh.url : null);
+    assert.equal(options.sourceFacts.size, retain ? 2 : 1);
+    assert.equal(f.plays.length, 1, "a retained reply alone never opens a second video");
     assert.equal(f.requests.length, count + 1);
   });
 }
