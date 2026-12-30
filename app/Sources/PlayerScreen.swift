@@ -10809,7 +10809,11 @@ struct PlayerScreen: View {
         let keepInstant = choice.keepsInstantSource || mountedInstant
         let target = pendingAdvance?.meta ?? curMeta
         let conflictingURL = nextVideo.rejectedSource(episode: target?.videoId)
-        let eligible = proof.groups(currentSourceGroups, directOnly: true, advancing: pendingAdvance != nil, matchesTarget: { s in
+        let audioCheck = pendingAdvance.map {
+            SourceTitleMatch.Target(title: $0.meta.name, season: $0.meta.season, episode: $0.meta.episode)
+        }
+        let eligible = proof.groups(currentSourceGroups, directOnly: true, advancing: pendingAdvance != nil,
+                                    audioCheck: audioCheck, matchesTarget: { s in
             guard s != curSourceStream, !languageRejectedStreams.contains(s.id),
                   WatchedRelease.matchesEpisode(s, season: target?.season, episode: target?.episode),
                   !StreamRanking.continuityLanguageMismatch(s, desired: choice.audioLanguage),

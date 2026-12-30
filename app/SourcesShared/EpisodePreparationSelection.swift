@@ -691,7 +691,8 @@ extension EpisodeSourceOwner {
     func automaticGroups(_ groups: [CoreStreamSourceGroup], choice: SeriesSourceSticky.Snapshot?,
                          season: Int?, episode: Int?, cachedHashes: Set<String> = [],
                          directOnly: Bool = true, cold: EpisodeSourceReceipt? = nil,
-                         checkingAudioFor title: String? = nil) -> [CoreStreamSourceGroup] {
+                         checkingAudioFor title: String? = nil,
+                         allowing: (CoreStream) -> Bool = { _ in true }) -> [CoreStreamSourceGroup] {
         guard let proof = watchedRelease(choice) else {
             DiagnosticsLog.log("binge", "episode selection declined reason=watchedRelease")
             return []
@@ -711,6 +712,9 @@ extension EpisodeSourceOwner {
         return proof.groups(groups, cachedHashes: cachedHashes, directOnly: directOnly, advancing: true, audioCheck: target, report: { counts in
             DiagnosticsLog.log("binge", "episode selection directOnly=\(directOnly) \(counts)")
         }) { row in
+            // A rejected labelled file must not hide a viable unlabelled sibling.
+            // Keep the complete input for duplicate and competing-identity checks.
+            guard allowing(row) else { return false }
             if row.url != nil, row.infoHash == nil, consistent?(row) == false { return false }
             return WatchedRelease.matchesEpisode(row, season: numbers.season, episode: numbers.episode)
         }

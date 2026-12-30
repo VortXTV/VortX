@@ -180,6 +180,10 @@ func iOSResolveEpisodeStream(videoId: String, in videos: [CoreVideo], seriesId: 
             && (requiredChoice == nil || SeriesSourceSticky.admits(requiredChoice))
     }
     let firstDeadline = resolutionBudget.startedAt + NextEpisodePreparationBudget.sourceWindow(wantedAddon: wantedAddon, ordinary: SourceSettlementPolicy.maximumWait)
+    let allowEpisode: (CoreStream) -> Bool = {
+        !SeriesSourceSticky.rejectedStreams.contains($0.id)
+            && EpisodeRedirectVeto.permits($0.url, excluding: EpisodeRedirectVeto.resolving)
+    }
     @MainActor func rankedSources(deadline: TimeInterval, refind: Bool) async
         -> (groups: [CoreStreamSourceGroup], candidates: [CoreStream])? {
         if refind { DiagnosticsLog.log("binge", "no eligible Next source, re-finding once") }
@@ -193,7 +197,7 @@ func iOSResolveEpisodeStream(videoId: String, in videos: [CoreVideo], seriesId: 
         let groups = preserveChosenRelease
             ? sourceOwner.automaticGroups(settledGroups, choice: choice, season: v.season, episode: v.episode,
                                           cachedHashes: providers?.hashes ?? [], directOnly: false, cold: EpisodeSourceCollection.receipt,
-                                          checkingAudioFor: seriesName)
+                                          checkingAudioFor: seriesName, allowing: allowEpisode)
             : settledGroups
         return (groups, rank(groups))
     }
@@ -215,8 +219,7 @@ func iOSResolveEpisodeStream(videoId: String, in videos: [CoreVideo], seriesId: 
                                             strictEpisode: preserveChosenRelease,
                                             providerPenalty: { ProviderHealth.penaltyActive(addonName: $0) },
                                             debridCachedHashes: providers?.hashes ?? [])
-            .filter { !SeriesSourceSticky.rejectedStreams.contains($0.id)
-                && EpisodeRedirectVeto.permits($0.url, excluding: EpisodeRedirectVeto.resolving) }
+            .filter(allowEpisode)
     }
     guard let (groups, candidates) = await resolutionBudget.collectRanked(
         firstDeadline: firstDeadline,
@@ -8171,6 +8174,10 @@ struct iOSEpisodeStreams: View {
             sourceOwner.isCurrent && SeriesSourceSticky.admits(choice)
         }
         let firstDeadline = resolutionBudget.startedAt + NextEpisodePreparationBudget.sourceWindow(wantedAddon: wantedAddon, ordinary: SourceSettlementPolicy.maximumWait)
+        let allowEpisode: (CoreStream) -> Bool = {
+            !SeriesSourceSticky.rejectedStreams.contains($0.id)
+                && EpisodeRedirectVeto.permits($0.url, excluding: EpisodeRedirectVeto.resolving)
+        }
         @MainActor func rankedSources(deadline: TimeInterval, refind: Bool) async
             -> (groups: [CoreStreamSourceGroup], candidates: [CoreStream])? {
             if refind { DiagnosticsLog.log("binge", "no eligible Next source, re-finding once") }
@@ -8184,7 +8191,7 @@ struct iOSEpisodeStreams: View {
             // A source selected automatically for a different episode must still match the watched release.
             let groups = sourceOwner.automaticGroups(settledGroups, choice: choice, season: v.season, episode: v.episode,
                                                     cachedHashes: providers.hashes, directOnly: false, cold: EpisodeSourceCollection.receipt,
-                                                    checkingAudioFor: meta.name)
+                                                    checkingAudioFor: meta.name, allowing: allowEpisode)
             return (groups, rank(groups))
         }
         @MainActor func rank(_ groups: [CoreStreamSourceGroup]) -> [CoreStream] {
@@ -8196,8 +8203,7 @@ struct iOSEpisodeStreams: View {
                                                 keepInstantSource: choice.keepsInstantSource, strictEpisode: true,
                                                 providerPenalty: { ProviderHealth.penaltyActive(addonName: $0) },
                                                 debridCachedHashes: providers.hashes)
-                .filter { !SeriesSourceSticky.rejectedStreams.contains($0.id)
-                    && EpisodeRedirectVeto.permits($0.url, excluding: EpisodeRedirectVeto.resolving) }
+                .filter(allowEpisode)
         }
         guard let (groups, candidates) = await resolutionBudget.collectRanked(
             firstDeadline: firstDeadline,

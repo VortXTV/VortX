@@ -166,7 +166,10 @@ import Foundation
             precondition(untried.contains("guard let key = seriesStickyKey")
                          && untried.contains("seriesItemAnchored || decodedQualityGateApplies")
                          && untried.contains("origin.installation == choice.installation")
-                         && untried.contains("proof.groups(currentSourceGroups, directOnly: true, advancing: pendingAdvance != nil, matchesTarget: { s in")
+                         && untried.contains("let audioCheck = pendingAdvance.map")
+                         && untried.contains("proof.groups(currentSourceGroups, directOnly: true, advancing: pendingAdvance != nil,")
+                         && untried.contains("audioCheck: audioCheck, matchesTarget: { s in")
+                         && untried.contains("!languageRejectedStreams.contains(s.id)")
                          && !failover.contains("StreamRanking.best("),
                          "\(name) requires a current scoped mount even before first frame and never uses an unscoped fallback")
             precondition(player.contains("nativeUsenetLease?.isClosed == true")

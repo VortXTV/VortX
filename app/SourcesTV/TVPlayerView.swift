@@ -7568,7 +7568,11 @@ struct TVPlayerView: View {
         let keepInstant = choice.keepsInstantSource || mountedInstant
         let target = pendingAdvance?.meta ?? curMeta
         let conflictingURL = nextVideo.rejectedSource(episode: target?.videoId)
-        let eligible = proof.groups(currentSourceGroups, directOnly: true, advancing: pendingAdvance != nil, matchesTarget: { s in
+        let audioCheck = pendingAdvance.map {
+            SourceTitleMatch.Target(title: $0.meta.name, season: $0.meta.season, episode: $0.meta.episode)
+        }
+        let eligible = proof.groups(currentSourceGroups, directOnly: true, advancing: pendingAdvance != nil,
+                                    audioCheck: audioCheck, matchesTarget: { s in
             guard s != curSourceStream, !languageRejectedStreams.contains(s.id),
                   WatchedRelease.matchesEpisode(s, season: target?.season, episode: target?.episode),
                   !StreamRanking.continuityLanguageMismatch(s, desired: choice.audioLanguage),
@@ -16224,6 +16228,10 @@ struct TVPlayerView: View {
             }
             let wantedAddon = choice?.addon
             let firstDeadline = resolutionBudget.startedAt + NextEpisodePreparationBudget.sourceWindow(wantedAddon: wantedAddon, ordinary: SourceSettlementPolicy.maximumWait)
+            let allowEpisode: (CoreStream) -> Bool = { stream in
+                !rejectedStreams.contains(stream.id)
+                    && EpisodeRedirectVeto.permits(stream.url, excluding: conflictingURL)
+            }
             @MainActor func rankedSources(deadline: TimeInterval, refind: Bool) async
                 -> (groups: [CoreStreamSourceGroup], candidates: [CoreStream])? {
                 if refind { DiagnosticsLog.log("binge", "no eligible Next source, re-finding once") }
@@ -16237,7 +16245,7 @@ struct TVPlayerView: View {
                 let groups = sourceOwner.automaticGroups(settledGroups, choice: choice,
                                                          season: v.season, episode: v.episode,
                                                          cachedHashes: debridCachedHashes, directOnly: false, cold: handoff,
-                                                         checkingAudioFor: m.name)
+                                                         checkingAudioFor: m.name, allowing: allowEpisode)
                 return (groups, rank(groups))
             }
             @MainActor func rank(_ groups: [CoreStreamSourceGroup]) -> [CoreStream] {
@@ -16256,10 +16264,7 @@ struct TVPlayerView: View {
                     strictEpisode: true,
                     providerPenalty: { ProviderHealth.penaltyActive(addonName: $0) },
                     debridCachedHashes: debridCachedHashes
-                ).filter { stream in
-                    !rejectedStreams.contains(stream.id)
-                        && EpisodeRedirectVeto.permits(stream.url, excluding: conflictingURL)
-                }
+                ).filter(allowEpisode)
             }
             guard let (groups, candidates) = await resolutionBudget.collectRanked(
                 firstDeadline: firstDeadline,

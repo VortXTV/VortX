@@ -542,6 +542,9 @@ final class EpisodeFixtureProtocol: URLProtocol, @unchecked Sendable {
                   && inventory.contains("decodedQualityGateApplies") && inventory.contains("pendingAdvance == nil")
                   && recheck.contains("pendingAdvance == nil") && recheck.contains("incomingAudioInventory.owner == loadToken"),
                   "Home and recovery without a pending episode verify actual tracks and can re-enter a parked first frame")
+            check(inventory.contains("selectedLanguage: admission.id == nil ? tracks.first(where: \\.selected)?.lang : nil")
+                  && inventory.contains("incomingAudioInventory.requestSelection(owner: loadToken"),
+                  "unlabelled episodes wait for the actual selected language and issue a track change at most once")
             check(host.contains("incomingEpisodeChoice = initialPreparedChoice")
                   && host.contains("incomingEpisodeChoice = recoveryChoice"),
                   "Up next and an admitted replacement carry watched audio to auto-selection")
@@ -561,7 +564,9 @@ final class EpisodeFixtureProtocol: URLProtocol, @unchecked Sendable {
                   "prepared launch cannot borrow an equal URL, change installations or lose watched tracks after a wait")
         }
         let handoff = region(tvHome, "guard let eps = await launchEpisodes(requirePreparedRow: startsUpNext)",
-                             "let source = resumeSource(entry: entry, url: resolvedURL, groups: groups)")
+                             "let source = origin?.stream ?? resumeSource(entry: entry, url: resolvedURL, groups: groups)")
+        check(handoff.contains("let origin = startsUpNext ? nil : entry.directEpisodeOrigin("),
+              "a same-episode direct receipt must never supply the origin of an Up Next launch")
         check(handoff.contains("guard isActive, detailTarget == nil, upNextStartIsCurrent(upNextLock)") &&
               handoff.contains("let fresh = preparedUpNextEntry(item, profileID: pid)") &&
               handoff.contains("fresh.entry == entry, fresh.choice == preparedChoice") &&

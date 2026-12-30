@@ -235,6 +235,15 @@ enum AppleCWSelectionTests {
             == [member(2, language: "English.", path: "selected")], "prefer an affirmatively labelled match")
         check(following([member(2, language: "MULTI.")]).isEmpty &&
               following([member(2, language: "ENG.SUBS.")]).isEmpty, "ambiguous language claims cannot supply proof")
+        let failedDub = member(2, language: "English.", path: "failed")
+        let recovered = selectedEdition.groups([group(primary, [failedDub, expectedMember])],
+            directOnly: true, advancing: true, audioCheck: newer, matchesTarget: { $0.id != failedDub.id })
+        check(recovered.flatMap(\.streams) == [expectedMember],
+              "an already rejected labelled dub cannot hide the sole matching unlabelled release")
+        let conflict = member(2, language: "English.", path: "member")
+        let disputed = selectedEdition.groups([group(primary, [conflict, expectedMember])],
+            directOnly: true, advancing: true, audioCheck: newer, matchesTarget: { $0 != conflict })
+        check(disputed.isEmpty, "rejection cannot remove conflicting evidence for the same media URL")
         var exactLanguage = StubPrefs()
         exactLanguage.preferredAudioOnly = true
         SourcePreferences.$stub.withValue(exactLanguage) {
