@@ -814,6 +814,44 @@ extension EpisodeAudioSelectionTests {
                 check(numberedPick([bad]).isEmpty, "an absolute filename cannot override the title, team or episode")
             }
         }
+        for path in ["api/debrid/playback", "api/proxy", "direct"] {
+            func member(_ episode: Int, _ suffix: String, _ id: String, size: Int = 1_400_000_000) -> CoreStream {
+                let name = "Example.S01E0\(episode).2160p.WEB-DL.\(suffix).mkv"
+                return row(episode, path: "\(path)/\(id)", leaf: name, extra: [
+                    "behaviorHints": ["filename": name, "bingeGroup": "watched", "videoSize": size] as [String: Any]])
+            }
+            let other = member(2, "H.265.DDP5.1.Atmos-Other", "x", size: 7_900_000_000)
+            for suffix in ["HEVC-Group", "x265.10bit.HDR.DDP5.1-NTb", "H264-ETHEL[EZTVx.to]"] {
+                let watching = member(1, suffix, "old")
+                let facts = StreamRanking.episodeFile(watching)
+                let frozen = SeriesSourceSticky.Snapshot(seriesKey: meta.libraryId, profile: profile,
+                    addon: addon, bingeGroup: "watched", audioLanguage: "en", resolution: 2160, watchedClass: .instant,
+                    installation: choice.installation, measuredResolution: 2160, displayedHeight: 2160,
+                    sourceGrade: facts.grade?.rawValue, releaseTeamKey: facts.teamKey)
+                func winner(_ rows: [CoreStream]) -> CoreStream? {
+                    let receipt = live(rows[0], watching: watching, siblings: Array(rows.dropFirst()))
+                    let groups = owner.automaticGroups(receipt.groups ?? [], choice: frozen, season: 1, episode: 2,
+                        directOnly: false, cold: receipt, checkingAudioFor: meta.name)
+                    guard let selected = StreamRanking.rankedCandidates(groups, continuity: nil, binge: frozen.bingeGroup,
+                        sticky: frozen.source, stickyAuthoritative: false, preserveChosenRelease: true,
+                        desiredAudioLanguage: "en", qualityFloor: 2160, keepInstantSource: true, strictEpisode: true).first,
+                        receipt.admitsMemberForPlayback(selected, url: selected.playableURL!, base: base, meta: meta,
+                            choice: frozen, resolved: false, prepared: false) else { return nil }
+                    return selected
+                }
+                let exact = member(2, suffix, "a"), rounded = member(2, suffix, "b", size: 1_410_000_000)
+                for peers in [[other], [rounded], [other, rounded]] {
+                    check(winner(peers + [exact]) == exact && winner([exact] + peers) == exact,
+                          "the watched cut wins over another upload or a larger file \(path) \(suffix) \(peers.count)")
+                }
+                let bonus = member(2, "Behind.the.Scenes." + suffix, "c", size: 18_000_000)
+                check(winner([bonus, other]) == other, "an extra must not defeat the complete episode")
+                if path != "direct" {
+                    check(winner([exact, member(2, suffix, "b", size: 9_000_000_000)]) == nil,
+                          "a different delivery with a grossly different size is not a rounding difference")
+                }
+            }
+        }
         let nearest = row(2, path: "one", size: 3_010_000_000)
         let farther = row(2, path: "two", size: 3_100_000_000)
         for preparing in [false, true] {

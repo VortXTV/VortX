@@ -513,7 +513,7 @@ enum StreamRanking {
         let marker = regex(episodeMarker)?.firstMatch(in: label, range: range)
             ?? regex(absolute)?.firstMatch(in: label, range: range)
         guard let marker, let match = Range(marker.range, in: label) else { return nil }
-        var prefix = String(label[..<match.lowerBound])
+        var prefix = String(label[..<match.lowerBound].drop { !$0.isLetter && !$0.isNumber && $0 != "[" })
         if prefix.hasPrefix("[") { prefix = withoutReleasePrefix(prefix) }
         let name = SourceTitleMatch.normalized(prefix)
         if name == "episode", prefix.contains(":") { return nil }
@@ -1055,11 +1055,7 @@ enum StreamRanking {
             let largest = slots.compactMap { ordered[$0].stream.behaviorHints?.videoSize }.max() ?? 0
             let copies = slots.map { index in
                 let stream = ordered[index].stream
-                let size = stream.behaviorHints?.videoSize ?? 0
-                let file = episodeBasename(stream)
-                let tags = perFileTags(file)
-                let extra = (size > 0 && size < largest / 4) || (tags != file &&
-                    boundedMatch(tags, #"behind[ ._-]+the[ ._-]+scenes|deleted[ ._-]+scenes?|featurettes?|recap|teaser|promo|preview|trailers?"#))
+                let extra = isExtra(stream, largest: largest, watched: 0)
                 return (index: index, extra: extra, audio: episodeAudioPriority(stream, desired: desiredAudioLanguage))
             }.sorted {
                 if $0.extra != $1.extra { return !$0.extra }
@@ -1069,6 +1065,14 @@ enum StreamRanking {
             for (slot, copy) in zip(slots, copies) { result[slot] = ordered[copy.index].stream }
         }
         return result
+    }
+
+    static func isExtra(_ stream: CoreStream, largest: Int64, watched: Int64) -> Bool {
+        let size = stream.behaviorHints?.videoSize ?? 0
+        let file = episodeBasename(stream)
+        let tags = perFileTags(file)
+        return (size > 0 && size < largest / 4 && !(watched > 0 && size > watched / 2)) || (tags != file &&
+            boundedMatch(tags, #"behind[ ._-]+the[ ._-]+scenes|deleted[ ._-]+scenes?|featurettes?|recap|teaser|promo|preview|trailers?"#))
     }
 
     // Single-language labels help order continuation copies. They do not

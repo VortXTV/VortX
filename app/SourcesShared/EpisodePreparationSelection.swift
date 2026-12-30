@@ -759,7 +759,7 @@ struct WatchedRelease: Sendable {
     func groups(_ input: [CoreStreamSourceGroup], cachedHashes: Set<String> = [],
                 directOnly: Bool = false, advancing: Bool = false,
                 audioCheck: SourceTitleMatch.Target? = nil, report: ((String) -> Void)? = nil,
-                audioFileHost: ((String) -> Bool)? = nil,
+                audioFileHost: ((String) -> Bool)? = nil, watching current: CoreStream? = nil,
                 matchesTarget: (CoreStream) -> Bool = { _ in true }) -> [CoreStreamSourceGroup] {
         var unchecked: [CoreStream] = []
         var otherAudio = 0
@@ -789,7 +789,8 @@ struct WatchedRelease: Sendable {
             guard audioFileHost != nil, advancing, !usesPerFileGroups else { return ranked }
             let verified = ranked.compactMap { group -> CoreStreamSourceGroup? in
                 guard let raw = input.first(where: { $0.id == group.id }) else { return nil }
-                let members = uniqueMembers(group.streams, in: raw.streams)
+                let preferred = preferredEdition(group.streams, watching: current)
+                let members = uniqueMembers(preferred, in: raw.streams)
                 let removed = group.streams.count - members.count
                 if removed > 0 { report?("confirmed audio duplicate=\(removed)") }
                 return members.isEmpty ? nil : .init(id: group.id, addon: group.addon, streams: members)
@@ -828,12 +829,9 @@ struct WatchedRelease: Sendable {
             guard let url = row.playableURL, paths[Self.mediaPath(url)] == 1 else { return false }
             return StreamRanking.perFileURLLabel(row) == nil || Self.memberLeaf(row) == url.lastPathComponent.lowercased()
         }
-        var members = audioFileHost == nil ? viable : uniqueMembers(viable, in: group.streams)
-        if members.count < candidates.count { report?("pending audio duplicate=\(candidates.count - members.count)") }
-        if let teamKey, members.count > 1 {
-            let sameTeam = members.filter { StreamRanking.episodeFile($0).teamKey == teamKey }
-            if !sameTeam.isEmpty { members = sameTeam }
-        }
+        let preferred = preferredEdition(viable, watching: current)
+        let members = audioFileHost == nil ? preferred : uniqueMembers(preferred, in: group.streams)
+        if members.count < preferred.count { report?("pending audio duplicate=\(preferred.count - members.count)") }
         guard !members.isEmpty else { return [] }
         report?("pending audio inventory=\(members.count)")
         return [.init(id: group.id, addon: group.addon, streams: members)]
@@ -851,6 +849,29 @@ struct WatchedRelease: Sendable {
             if DebridFile(id: 0, name: name, shortName: "", size: 0, mimetype: nil).isVideo { return name }
         }
         return StreamRanking.perFileURLLabel(row)?.lowercased()
+    }
+
+    // An add-on can use one group for every upload of a given quality.
+    // Rank only already eligible files. For unparsed credits, an identical
+    // technical suffix is a preference, never evidence for opening a file.
+    private func preferredEdition(_ rows: [CoreStream], watching current: CoreStream?) -> [CoreStream] {
+        guard rows.count > 1 else { return rows }
+        let largest = rows.compactMap { $0.behaviorHints?.videoSize }.max() ?? 0
+        let watched = current?.behaviorHints?.videoSize ?? 0
+        let full = rows.filter { !StreamRanking.isExtra($0, largest: largest, watched: watched) }
+        guard !full.isEmpty else { return rows }
+        if let teamKey {
+            let same = full.filter { StreamRanking.episodeFile($0).teamKey == teamKey }
+            if !same.isEmpty { return same }
+        }
+        guard let current, let name = Self.memberLeaf(current) else { return full }
+        let suffix = StreamRanking.perFileTags(name)
+        guard suffix != name, StreamRanking.minimumEpisodeHeight(suffix) != nil else { return full }
+        let same = full.filter { row in
+            guard let leaf = Self.memberLeaf(row) else { return false }
+            return StreamRanking.perFileTags(leaf) == suffix
+        }
+        return same.isEmpty ? full : same
     }
 
     // A filename alone cannot prove two addresses carry the same media.
@@ -1407,9 +1428,12 @@ extension WatchedRelease {
         guard url.scheme == "https", previous.scheme == url.scheme, url.host == previous.host, url.port == previous.port,
               url.query == nil, previous.query == nil, previous.fragment == nil,
               let filename = row.behaviorHints?.filename, filename == url.lastPathComponent,
-              let prior = current.behaviorHints?.filename, prior == previous.lastPathComponent, prior != filename,
-              let grade = StreamRanking.episodeFile(current).grade, let next = StreamRanking.episodeFile(row).grade,
-              next.bonus >= grade.bonus else { return false }
+              let prior = current.behaviorHints?.filename, prior == previous.lastPathComponent, prior != filename else { return false }
+        switch (StreamRanking.episodeFile(current).grade, StreamRanking.episodeFile(row).grade) {
+        case (nil, nil): break
+        case let (grade?, next?) where next.bonus >= grade.bonus: break
+        default: return false
+        }
         func route(_ link: URL) -> (path: String, key: Substring)? {
             guard let path = URLComponents(url: link, resolvingAgainstBaseURL: false)?.percentEncodedPath else { return nil }
             let parts = path.split(separator: "/", omittingEmptySubsequences: false)
@@ -1473,7 +1497,7 @@ extension WatchedRelease {
                                      season: Int, episode: Int, title: String) -> Bool {
         guard let name = row.behaviorHints?.filename, name == url.lastPathComponent,
               Self.onlyMemberSummary(row.description, filename: name),
-              Self.permitsEpisodeAsset(row), Self.admitsDirectURL(url),
+              Self.permitsEpisodeAsset(row),
               Self.permitsCoordinates(row, season: season, episode: episode),
               SourceTitleMatch.score(texts: [row.name], target: .init(title: title)) == nil,
               let host = url.host, SourceIndexContract.isPublicPooledHost(host), url.scheme == "https",
@@ -1483,6 +1507,14 @@ extension WatchedRelease {
         guard file.isVideo, !file.isSample else { return false }
         // A title starting with a number and words precedes a resolution.
         // An adjacent padded number or another episode marker is still a range.
+        // Direct delivery is safe here. A mounted provider route still
+        // goes through the host, member and single-use checks below.
+        if !Self.admitsDirectURL(url) {
+            guard let previous = current.playableURL, url.host == previous.host, url.port == previous.port,
+                  url.scheme == previous.scheme else { return false }
+            let playback = Self.playbackRoute(url).map { Self.playbackRoute(previous) == $0 } == true
+            guard playback || Self.mountedFileProxy(row, url: url, watching: current, previous: previous) else { return false }
+        }
         let titled = name.replacingOccurrences(
             of: #"(?i)(s[0-9]{1,4}e[0-9]{1,4})\s+\p{Pd}\s+(?:[1-9][0-9]{0,2}\s+|0[0-9]{2,3}\s+\p{Pd}\s+)(\p{L}{3,}(?:\s+\p{L}+)*)[ ._-]+(?=[0-9]{3,4}[pi]\b)"#,
             with: "$1.$2.", options: .regularExpression)
@@ -1721,8 +1753,12 @@ extension WatchedRelease {
             if sizes.count > 1 {
                 // Independent uploads may have slightly different sizes. A
                 // single address or content hash cannot claim two byte counts.
+                // Some provider mirrors round the same release to different
+                // sizes. Keep live links live and require distinct addresses.
                 guard let name, hashes.isEmpty, destinations.count == copies.count,
-                      copies.allSatisfy({ $0.delivery.directMember && ($0.row.behaviorHints?.videoSize ?? 0) > 0 &&
+                      let low = sizes.min(), let high = sizes.max(),
+                      (high - low <= high / 100 || copies.allSatisfy({ $0.delivery.directMember })),
+                      copies.allSatisfy({ ($0.row.behaviorHints?.videoSize ?? 0) > 0 &&
                           $0.row.playableURL?.lastPathComponent.lowercased() == name }) else { continue }
             }
             guard hashes.count <= 1, services.count <= 1,
@@ -1756,6 +1792,7 @@ extension WatchedRelease {
         }
         if members.isEmpty { members = variants.isEmpty ? siblings : variants }
         if members.isEmpty && !betterLiveMember { members = otherLanguage }
+        members = preferredEdition(members, watching: current)
         return members.isEmpty ? [] : [.init(id: group.id, addon: group.addon, streams: members)]
     }
 
@@ -2435,7 +2472,7 @@ extension EpisodeSourceOwner {
         }
         let ordinary = proof.groups(groups, cachedHashes: cachedHashes, directOnly: directOnly, advancing: true, audioCheck: target, report: { counts in
             DiagnosticsLog.log("binge", "episode selection directOnly=\(directOnly) \(counts)")
-        }, audioFileHost: SourceIndexContract.isPublicPooledHost) { row in
+        }, audioFileHost: SourceIndexContract.isPublicPooledHost, watching: current) { row in
             // A rejected labelled file must not hide a viable unlabelled sibling.
             // Keep the complete input for duplicate and competing-identity checks.
             guard allowed(row),
