@@ -666,17 +666,33 @@ extension EpisodeContinuationTests {
         check(owner.watchedRelease(unmeasured) == nil && owner.watchedRelease(unowned) == nil &&
               owner.watchedRelease(rawPeer) == nil, "an unknown label requires the measured, installed instant source")
         let opaque = "https://next.example.org/media/opaque.mkv"
+        for candidate in [row(filename: false, link: opaque), row("2160p.WEB-DL", link: untagged.url! + "?sig=test")] {
+            let live = receipt([candidate], audio: nil)
+            let address = candidate.playableURL!
+            check(offered(live, unknown, prepared: true).isEmpty &&
+                  live.recoverDirectNext(video, choice: unknown, rank: { rank($0, unknown) }) == nil &&
+                  owner.watchedRelease(unknown)?.admitsRetainedMember(candidate, url: address, base: base,
+                      watching: playing, season: 1, episode: 2, title: meta.name) == false,
+                  "an opaque file or unknown expiry never grants speculative playback")
+            let displayOnly = receipt([candidate], audio: nil)
+            displayOnly.accept([.init(id: base, addon: addon, streams: [candidate])], videoID: video.id)
+            func issue(_ source: EpisodeSourceReceipt, preparing: Bool = false) -> Bool {
+                source.admitsMemberForPlayback(candidate, url: address, base: base, meta: meta, choice: unknown,
+                                               resolved: false, prepared: preparing)
+            }
+            check(!issue(displayOnly) && !issue(live, preparing: true)
+                  && offered(live, unknown, prepared: false) == [candidate] && issue(live) && !issue(live),
+                  "the witnessed installation's fresh reply permits exactly one actual load")
+        }
         let duplicate = row("2160p.WEB-DL", host: "second.example.org")
         let candidates = [
             ("another release", row("2160p.WEB-DL", release: "other")),
             ("another series", row("2160p.WEB-DL", series: "Foreign")),
             ("another episode", row("2160p.WEB-DL", episode: 3)),
-            ("unknown member", row(filename: false, link: opaque)),
             ("contradictory member", row("2160p.WEB-DL", link: "https://next.example.org/media/Example.S01E03.mkv")),
             ("lower class", row("720p.WEB-DL")), ("lower resolution WEBRip", row("1080p.WEBRip")),
             ("unverified destination", row("2160p.WEB-DL", host: "127.0.0.1")),
             ("expired address", row("2160p.WEB-DL", link: untagged.url! + "?exp=1")),
-            ("unproven lifetime", row("2160p.WEB-DL", link: untagged.url! + "?sig=test")),
             ("mixed torrent", row("2160p.WEB-DL", fields: ["infoHash": String(repeating: "a", count: 40)]))
         ]
         for (reason, candidate) in candidates {
