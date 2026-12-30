@@ -3918,7 +3918,7 @@ class DetailViewModel(
             ?: return Result.failure(IllegalStateException())
         // Play now and keyboard Next are deliberate gestures, but neither chooses a different release.
         val observedEnglish = confirmedEnglish?.takeIf {
-            automatic && advance && episodeAdvance == null && titleActionsAllowed && nextEpisode() == target &&
+            advance && episodeAdvance == null && titleActionsAllowed && nextEpisode() == target &&
                 sourcePresentation?.progressOwner != null && ProfileStore.sharedOrNull()?.active?.isKids == false
         }
         val selection = if (automatic || advance) automaticChoiceForAdvance(target.id, observedEnglish = observedEnglish)
@@ -3943,7 +3943,7 @@ class DetailViewModel(
         // Claim before startSourceLoad advances the outgoing request fence. A warm hit does not
         // load providers or resolve again; host acceptance alone installs its source-list context.
         preparedEpisodeSlot.claim(target.id)?.let { claimed ->
-            // A manual switch has no automatic decoder receipt. Resolve it normally.
+            // A switch without a live decoder receipt must resolve normally.
             if (claimed.episode.completePublication == null || selection?.canCheckComplete == true)
                 return preparedEpisodeResolution(claimed, target, detail, selection)
             claimed.episode.close()
@@ -4004,8 +4004,8 @@ class DetailViewModel(
                 _selectedEpisodeId.value == target.id && sourceSwitchCommitGate.isValid() &&
                 isActionOwnerCurrent(actionOwner) && audioRevision == playbackAudioPreference.revision &&
                 selection?.current() != false
-            // A cold automatic advance may use the same direct-file proof as a complete preparation.
-            // No deliberate Next, retry, provider job or persisted pick can inherit this permission.
+            // A cold Next may use the same direct-file proof as a complete preparation.
+            // No retry, unrelated episode, provider job or persisted pick can inherit this permission.
             var recovered: StreamSource? = null
             fun freshGroups(): List<StreamGroup> {
                 val current = (_meta.value as? UiState.Success)?.data ?: return emptyList()

@@ -78,7 +78,9 @@ class NextEpisodePreloadHostTest {
         assertTrue("never persist a decoder-based choice", record.indexOf("if (value.completePublication != null) return") in
             0 until record.indexOf("PreparedEpisodePickStore(app).record("))
         val advance = vm.substringAfter("suspend fun resolveEpisodeSwitch(").substringBefore("val previousTarget =")
-        assertTrue("automatic handoff only", "automatic && advance && episodeAdvance == null" in advance)
+        assertTrue("Play next and countdown both require the exact successor", "advance && episodeAdvance == null" in advance)
+        assertFalse("a deliberate Next can use the same live receipt", "automatic && advance" in advance)
+        assertTrue("a live decoder can authorise only the immediate successor", "nextEpisode() == target" in advance)
         assertTrue("revalidate the decoder", "claimed.episode.completePublication == null || selection?.canCheckComplete == true" in advance)
         val claim = vm.substringAfter("private fun preparedEpisodeResolution(").substringBefore("install = {")
         assertTrue("handoff must recheck admission", "selection?.acceptsPrepared(prepared)" in claim)

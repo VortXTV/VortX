@@ -172,6 +172,7 @@ enum class SubtitleTimingNotice(override val template: String) : SubtitleTimingC
 enum class SubtitleTimingStatus(override val template: String) : SubtitleTimingCopy {
     ST_ORIGINAL(SubtitleTimingContract.ST_ORIGINAL),
     ST_ORIGINAL_NOREF(SubtitleTimingContract.ST_ORIGINAL_NOREF),
+    ST_ORIGINAL_INELIGIBLE(SubtitleTimingContract.ST_ORIGINAL_INELIGIBLE),
     ST_ORIGINAL_UNCHECKED(SubtitleTimingContract.ST_ORIGINAL_UNCHECKED),
     ST_ORIGINAL_PLAYER(SubtitleTimingContract.ST_ORIGINAL_PLAYER),
     ST_ORIGINAL_NOMATCH(SubtitleTimingContract.ST_ORIGINAL_NOMATCH),
@@ -774,7 +775,7 @@ class SubtitleTimingMachine(
         SubtitleTimingOriginalReason.NONE -> SubtitleTimingStatus.ST_ORIGINAL
         SubtitleTimingOriginalReason.SETTING_OFF -> SubtitleTimingStatus.ST_ORIGINAL_OFF
         SubtitleTimingOriginalReason.NO_REFERENCE -> SubtitleTimingStatus.ST_ORIGINAL_NOREF
-        SubtitleTimingOriginalReason.NOT_ELIGIBLE -> SubtitleTimingStatus.ST_ORIGINAL_NOREF
+        SubtitleTimingOriginalReason.NOT_ELIGIBLE -> SubtitleTimingStatus.ST_ORIGINAL_INELIGIBLE
         SubtitleTimingOriginalReason.PLAYER_CANNOT -> SubtitleTimingStatus.ST_ORIGINAL_PLAYER
         SubtitleTimingOriginalReason.ENGINE_UNAVAILABLE -> SubtitleTimingStatus.ST_ORIGINAL_UNCHECKED
         SubtitleTimingOriginalReason.RESTORE_FAILED -> SubtitleTimingStatus.ST_RESTORE_FAILED

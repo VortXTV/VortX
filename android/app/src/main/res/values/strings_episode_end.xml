@@ -8,6 +8,9 @@
     <string name="episode_end_artwork">Show artwork</string>
     <string name="episode_end_countdown">Show countdown</string>
     <string name="episode_end_compact">Compact prompt</string>
+    <string name="episode_end_stopped">Playback stopped near the end</string>
+    <string name="episode_end_recovery">Retry this episode or move on to the next one.</string>
+    <string name="episode_end_next_sources">Next episode sources</string>
     <string name="episode_end_play">Play next</string>
     <string name="episode_end_choose_source">Choose source</string>
     <string name="episode_end_confirm_source">Choose a source for season %1$d, episode %2$d?</string>

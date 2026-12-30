@@ -83,12 +83,17 @@ class NextEpisodeArrivalTest {
         }
     }
 
-    @Test fun onlyTheExactUnlabelledEpisodeOfTwentyTwoCanHandOffItsVerifiedOpening() = runBlocking {
+    @Test fun onlyOneExactUnlabelledEpisodeCanHandOffItsVerifiedOpening() {
+        verifyPreparedOpening(PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME)
+        verifyPreparedOpening(PlaybackStartupEvidence.MPV_CONFIGURED_SETTLED_CLOCK)
+    }
+
+    private fun verifyPreparedOpening(evidence: PlaybackStartupEvidence) = runBlocking {
         val detail = MetaDetail("series", MediaType.SERIES, "Show", videos = listOf(Episode("one", "First", 1, 1), target))
         val first = direct(1)
         val playing = Playable(requireNotNull(first.url), "First", watchPartyVideoId = "one",
             mountIdentity = Any(), userForcedSource = true)
-        val frame = PlayerState(startupEvidence = PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME,
+        val frame = PlayerState(startupEvidence = evidence,
             metadata = PlaybackMetadata(audioSelected = true, audioTrackId = 1, audioLanguage = "en",
                 audioCodec = "audio/aac", audioChannels = 2),
             audioTracks = listOf(PlayerTrack(1, "Main", "eng", selected = true, channels = 2, fileAudio = true)))
@@ -101,11 +106,14 @@ class NextEpisodeArrivalTest {
         val context = PlaybackContext(PlaybackContext.Owner("owner", true), detail.id, target.id, detail.type.id,
             target.season, target.episode, detail.name, null, PlaybackContext.Provenance(null, null, false, null, null), 1L)
         val origin = EpisodeOrigin(10 shl 20)
-        for (difference in listOf(0L, 1L)) {
+        for ((size, count, difference) in listOf(Triple(22, 1, 0L), Triple(92, 6, 0L),
+            Triple(97, 9, 0L), Triple(97, 9, 1L))) {
             val expected = direct(2).copy(videoSize = origin.data.size + difference)
-            val rows = List(22) { index ->
+            val rows = List(size) { index ->
                 when (index) {
                     13 -> expected
+                    in 40 until (39 + count) -> expected.copy(id = "mirror$index", nativePlaybackToken = "mirror$index",
+                        url = "https://video.invalid/mirror$index/${expected.filename}")
                     21 -> expected.copy(id = "alternate", nativePlaybackToken = "alternate",
                         url = "https://other.invalid/${expected.filename}")
                     else -> direct(2, team = "OTHER$index")

@@ -271,22 +271,22 @@ internal class WatchedRelease private constructor(
         val played = playedUrl.toHttpUrlOrNull() ?: return emptyList()
         if (!source.consistentService(service) || !played.validFor(current, edition, service, series, previous, outgoing = true)) return emptyList()
         val rows = group.streams.filter { it.sourceInstallation === source.sourceInstallation }
-        val candidate = rows.singleOrNull { row ->
+        val candidates = rows.filter { row ->
             if (row.addon != source.addon || row.nativePlaybackToken.isNullOrBlank() ||
                 stable != row.stableGroup() || stable && row.bingeGroup != source.bingeGroup ||
                 !row.directEpisode() || !row.englishCompatible() || failed(row) ||
                 StreamRanking.releaseVerdict(row, releases) == UsenetReleaseMemory.Verdict.DEAD ||
                 serviceOf(row) != service || !row.consistentService(service) ||
                 StreamRanking.knownResolution(row)?.let { quality(it) >= floor } != true ||
-                !distinctEpisode(row, expected) || !directFileAgrees(row, expected)) return@singleOrNull false
+                !distinctEpisode(row, expected) || !directFileAgrees(row, expected)) return@filter false
             val declared = StreamRanking.continuityLanguage(row)
             if (declared == null && prefs.preferredAudioOnly && (stable || !row.hasEnglishOption()) ||
-                !observedOnly && declared == language && source.bingeGroup == row.bingeGroup) return@singleOrNull false
-            val member = row.member() ?: return@singleOrNull false
+                !observedOnly && declared == language && source.bingeGroup == row.bingeGroup) return@filter false
+            val member = row.member() ?: return@filter false
             val file = StreamRanking.mediaFileTags(member).retaining(StreamRanking.episodeFile(row))
-            val link = row.url?.toHttpUrlOrNull() ?: return@singleOrNull false
+            val link = row.url?.toHttpUrlOrNull() ?: return@filter false
             if (stable && (played.host != link.host || played.port != link.port ||
-                    file.grade != edition.grade || file.team != edition.team)) return@singleOrNull false
+                    file.grade != edition.grade || file.team != edition.team)) return@filter false
             seriesPrefix(member) == series && DebridFileSelection.episodeClaim(member, expected) == true &&
                 row.quality?.let { DebridFileSelection.episodeClaim(it, expected) } != false &&
                 listOfNotNull(row.title, row.quality, row.description).all {
@@ -294,19 +294,36 @@ internal class WatchedRelease private constructor(
                 } &&
                 edition.accepts(file, floor, multiple = true) && watchedFile.accepts(file, floor, multiple = true) &&
                 encoderTeam(previous) == encoderTeam(member) && link.validFor(expected, file, service, series, member)
-        } ?: return emptyList()
+        }
+        val first = candidates.firstOrNull() ?: return emptyList()
+        // Several deliveries may describe one file. A shared release label alone cannot prove it.
+        // Require the exact same named member in every URL as well as the same positive byte count.
+        if (candidates.size > 1) {
+            val member = first.member() ?: return emptyList()
+            if (!stable || (first.videoSize ?: 0L) <= 0L ||
+                first.videoHash?.matches(Regex("[a-fA-F0-9]{16}")) == false || candidates.any { row ->
+                    row.member() != member || row.videoSize != first.videoSize || !row.videoHash.equals(first.videoHash, true) ||
+                        row.url?.toHttpUrlOrNull()?.pathSegments?.lastOrNull() != member
+                }) return emptyList()
+        }
 
-        // Never let filtering (including a contrary episode or failed URL) break a physical-identity tie.
-        val link = candidate.url?.toHttpUrlOrNull() ?: return emptyList()
-        fun samePath(other: HttpUrl) = other.host == link.host && other.pathSegments == link.pathSegments
-        if (samePath(played) || group.streams.count { peer ->
-                peer.nativePlaybackToken == candidate.nativePlaybackToken ||
-                    peer.url?.toHttpUrlOrNull()?.let(::samePath) == true ||
-                    !candidate.videoHash.isNullOrBlank() && peer.videoHash.equals(candidate.videoHash, true) ||
-                    !stable && (peer.bingeGroup.equals(candidate.bingeGroup, true) ||
-                        peer.infoHash.equals(candidate.bingeGroup?.substringAfter('|'), true))
-            } != 1) return emptyList()
-        if (visible.none { it.base == group.base && it.addon == group.addon && it.streams.any { shown -> shown == candidate } }) return emptyList()
+        // Check the entire publication, including hidden or rejected rows, for identity collisions.
+        val tokens = hashSetOf<String>()
+        val paths = hashSetOf<Pair<String, List<String>>>()
+        for (row in candidates) {
+            val link = row.url?.toHttpUrlOrNull() ?: return emptyList()
+            if (!tokens.add(row.nativePlaybackToken ?: return emptyList()) ||
+                !paths.add(link.host to link.pathSegments)) return emptyList()
+        }
+        if ((played.host to played.pathSegments) in paths || group.streams.count { peer ->
+                peer.nativePlaybackToken in tokens ||
+                    peer.url?.toHttpUrlOrNull()?.let { (it.host to it.pathSegments) in paths } == true ||
+                    !first.videoHash.isNullOrBlank() && peer.videoHash.equals(first.videoHash, true) ||
+                    !stable && (peer.bingeGroup.equals(first.bingeGroup, true) ||
+                        peer.infoHash.equals(first.bingeGroup?.substringAfter('|'), true))
+            } != candidates.size) return emptyList()
+        val shown = visible.filter { it.base == group.base && it.addon == group.addon }.flatMap { it.streams }.toSet()
+        val candidate = candidates.filter { it in shown }.minByOrNull { it.url.orEmpty() } ?: return emptyList()
         return listOf(group.copy(streams = listOf(candidate)))
     }
 
