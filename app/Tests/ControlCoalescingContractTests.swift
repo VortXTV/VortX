@@ -68,18 +68,19 @@ private enum ControlCoalescingContractTests {
                && loadLibrary.contains("let identity = LibraryLoadIdentity("),
                "library: the default request captures its owner identity")
         expect(containsInOrder(loadLibrary, [
-            "guard libraryLoadInFlight != identity else { return }",
-            "libraryLoadInFlight = identity",
+            "pending.owner == identity",
+            "now - pending.started < .milliseconds(350) { return }",
+            "libraryLoadInFlight = (identity, now)",
             "let started = dispatch(",
             "guard started else {",
             "if library == nil, let (receipt, origin) = retained"
-        ]), "library: identical same-owner loads stop before dispatch, failed loads release the latch")
+        ]), "library: only a short same-owner burst coalesces, even a missing receipt permits retry")
         expect(containsInOrder(selectLibrary, [
             "libraryLoadInFlight = nil",
             "dispatch(action: [\"action\": \"Load\""
         ]), "library: changed explicit sort/type refreshes are not coalesced")
         expect(containsInOrder(history, [
-            "if let inFlight = libraryLoadInFlight",
+            "if let inFlight = libraryLoadInFlight?.owner",
             "inFlight.installation == origin.installation",
             "libraryLoadInFlight = nil",
             "library = value?.excludingUnboundLive"

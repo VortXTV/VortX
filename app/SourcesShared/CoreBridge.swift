@@ -2093,7 +2093,7 @@ final class CoreBridge: ObservableObject {
     @MainActor var streamsEpoch: Int { metadataPresentation.streamsEpoch }
     @Published private(set) var discover: CoreDiscover?
     @Published private(set) var library: CoreLibrary?
-    @MainActor private var libraryLoadInFlight: LibraryLoadIdentity?
+    @MainActor private var libraryLoadInFlight: (owner: LibraryLoadIdentity, started: ContinuousClock.Instant)?
     /// The last account-owned history payload that was actually accepted for the currently settled
     /// engine binding. `changedFields` is only the newest engine event and can be overwritten by a
     /// board/meta receipt before Home first appears; this durable, owner-tagged receipt is the
@@ -3885,15 +3885,19 @@ final class CoreBridge: ObservableObject {
         let identity = LibraryLoadIdentity(credential: CredentialScopeRegistry.shared.capture(),
                                            profileID: ProfileStore.shared.activeID,
                                            installation: nativeFacadeLock.withLock { nativeCallbackGeneration })
-        guard libraryLoadInFlight != identity else { return }
-        libraryLoadInFlight = identity
+        // An unchanged result can be silent. Coalesce the same navigation
+        // burst only, so a missing receipt can never lock out a later retry.
+        let now = ContinuousClock.now
+        if let pending = libraryLoadInFlight, pending.owner == identity,
+           now - pending.started < .milliseconds(350) { return }
+        libraryLoadInFlight = (identity, now)
         let retained = library == nil ? retainedLibraryRead() : nil
         let started = dispatch(action: ["action": "Load",
                                         "args": ["model": "LibraryWithFilters",
                                                  "args": ["request": ["type": NSNull(), "sort": "lastwatched", "page": 1]]]],
                                field: "library")
         guard started else {
-            if libraryLoadInFlight == identity { libraryLoadInFlight = nil }
+            if libraryLoadInFlight?.started == now { libraryLoadInFlight = nil }
             return
         }
         if library == nil, let (receipt, origin) = retained {
@@ -7560,7 +7564,7 @@ final class CoreBridge: ObservableObject {
         if fields.contains("library"),
            nativeLegacyReceiptIsCurrent(receipt, origin: origin, field: "library"),
            CredentialScopeRegistry.shared.isCurrent(origin.credential) {
-            if let inFlight = libraryLoadInFlight,
+            if let inFlight = libraryLoadInFlight?.owner,
                inFlight.credential == origin.credential,
                inFlight.profileID?.uuidString == receipt.profileID,
                inFlight.installation == origin.installation {

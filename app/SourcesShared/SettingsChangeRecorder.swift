@@ -24,12 +24,14 @@ struct SettingsChangeRecorder: ViewModifier {
             // and UserDefaults posts on the writing thread. This action is main-actor isolated: hop first.
             .onReceive(NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)
                 .receive(on: DispatchQueue.main)) { _ in
+                guard visible else { return }
                 // A single settings/profile operation can write several defaults. Wait for that burst to
                 // settle so one main-thread snapshot/diff replaces one pass per notification.
                 pendingLogTask?.cancel()
                 pendingLogTask = Task { @MainActor in
                     try? await Task.sleep(for: .milliseconds(75))
-                    guard !Task.isCancelled else { return }
+                    guard !Task.isCancelled, visible else { return }
+                    pendingLogTask = nil
                     SettingsChangeLog.logChanges()
                 }
             }
