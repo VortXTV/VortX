@@ -20,13 +20,18 @@ final class Wire: @unchecked Sendable {
         /// The status at the end of a leg. nil never answers. 302 leads to another clip that answers 200,
         /// and 307 to the same track on another host.
         var end: Int? = 200
+        /// What a leg's end sends back, for a host that says yes without sending the asked bytes.
+        var tail = Tail.asked
     }
+    enum Tail: String { case asked, partial, empty, short, page, elsewhere, whole }
     static let shared = Wire()
     private let lock = NSLock()
     private var answer: (@Sendable (String, Int) -> Answer?) = { _, _ in nil }
     private var asked: [(client: String, at: Date)] = []
     private var ends: [URLRequest] = []
     private var lines: [String] = []
+    /// Runs while a leg's end is being read.
+    nonisolated(unsafe) var duringTail: (@Sendable () -> Void)?
 
     /// `answer` gets the client and how often it has been asked. nil refuses the call.
     func script(_ answer: @escaping @Sendable (String, Int) -> Answer?) {
@@ -38,7 +43,8 @@ final class Wire: @unchecked Sendable {
     var log: [String] { lock.withLock { lines } }
     func logged(_ line: String) { lock.withLock { lines.append(line) } }
 
-    func respond(to request: URLRequest) -> (status: Int, body: Data, location: URL?)? {
+    func respond(to request: URLRequest) -> (status: Int, body: Data, location: URL?, fields: [String: String])? {
+        let plain = ["Content-Type": "application/octet-stream"]
         let url = request.url!
         if url.path == "/youtubei/v1/player" {
             let agent = request.value(forHTTPHeaderField: "User-Agent") ?? ""
@@ -47,22 +53,37 @@ final class Wire: @unchecked Sendable {
                 asked.append((client, Date()))
                 return (self.answer, asked.filter { $0.client == client }.count)
             }
-            guard let offer = answer(client, turn) else { return (403, Data(), nil) }
-            return (200, Self.body(offer, issue: "\(client)\(turn)"), nil)
+            guard let offer = answer(client, turn) else { return (403, Data(), nil, plain) }
+            return (200, Self.body(offer, issue: "\(client)\(turn)"), nil, plain)
         }
         precondition(url.path == "/videoplayback", "only the player call and a leg's end are ever read")
         lock.withLock { ends.append(request) }
-        let status = URLComponents(url: url, resolvingAgainstBaseURL: false)!.queryItems!.first { $0.name == "end" }!.value!
-        guard let code = Int(status) else { return nil }
-        guard code == 302 || code == 307 else { return (code, Data(count: 8), nil) }
+        duringTail?()
+        let query = URLComponents(url: url, resolvingAgainstBaseURL: false)!.queryItems!
+        func value(_ name: String) -> String { query.first { $0.name == name }!.value! }
+        guard let code = Int(value("end")) else { return nil }
+        guard code == 302 || code == 307 else {
+            let size = Int(value("clen"))!, range = value("range"), first = Int(range.split(separator: "-")[0])!
+            let asked = Data(count: size - first)
+            switch Tail(rawValue: value("tail"))! {
+            case _ where code != 200: return (code, Data(count: 8), nil, plain)
+            case .asked: return (200, asked, nil, plain)
+            case .partial: return (206, asked, nil, ["Content-Type": "video/mp4", "Content-Range": "bytes \(range)/\(size)"])
+            case .empty: return (200, Data(), nil, plain)
+            case .short: return (200, Data(count: 8), nil, plain)
+            case .page: return (200, asked, nil, ["Content-Type": "text/html"])
+            case .elsewhere: return (206, asked, nil, ["Content-Type": "video/mp4", "Content-Range": "bytes 0-1023/\(size)"])
+            case .whole: return (200, Data(count: 4096), nil, plain)
+            }
+        }
         let landed = url.absoluteString.replacingOccurrences(of: "end=\(code)", with: "end=200")
         return (code, Data(), URL(string: code == 302 ? landed.replacingOccurrences(of: "?id=", with: "?id=another")
-                                                      : landed.replacingOccurrences(of: "//m.", with: "//mirror.")))
+                                                      : landed.replacingOccurrences(of: "//m.", with: "//mirror.")), plain)
     }
 
     private static func body(_ offer: Answer, issue: String) -> Data {
         let base = "https://m.googlevideo.com/videoplayback?id=\(issue)&lmt=5" + (offer.seconds.map { "&dur=\($0).007" } ?? "")
-            + "&end=\(offer.limited ? "403" : offer.end.map(String.init) ?? "never")"
+            + "&end=\(offer.limited ? "403" : offer.end.map(String.init) ?? "never")&tail=\(offer.tail.rawValue)"
         func track(_ itag: Int, _ size: Int, _ mime: String, height: Int? = nil, dub: String? = nil) -> [String: Any] {
             var fields: [String: Any] = ["itag": itag, "mimeType": mime]
             fields["height"] = height
@@ -87,7 +108,7 @@ final class WireProtocol: URLProtocol, @unchecked Sendable {
     override func startLoading() {
         guard let reply = Wire.shared.respond(to: request) else { return }
         let response = HTTPURLResponse(url: request.url!, statusCode: reply.status, httpVersion: nil,
-                                       headerFields: ["Content-Type": "application/octet-stream"])!
+                                       headerFields: reply.fields)!
         if let location = reply.location {
             client?.urlProtocol(self, wasRedirectedTo: URLRequest(url: location), redirectResponse: response)
         }
@@ -274,6 +295,30 @@ extension YouTubeDirectResolver {
             precondition(wire.log.last?.hasPrefix("replacement tail=unknown answers=0 found=no") == true)
         }
 
+        // Saying yes is not enough. Only the exact last bytes of this track prove that it is whole.
+        for tail in [Wire.Tail.empty, .short, .page, .elsewhere, .whole] {
+            wire.script { _, _ in .init(tail: tail) }
+            let unproven = await started("tail-\(tail)")
+            swap = await replacement(for: unproven.videoURL)
+            precondition(swap == nil && !isKept("tail-\(tail)", after: 900), "\(tail) was taken as proof")
+            precondition(wire.log.last?.hasPrefix("replacement tail=unknown answers=0 found=no") == true)
+        }
+        wire.script { _, _ in .init(tail: .partial) }
+        let partial = await started("partial")
+        swap = await replacement(for: partial.videoURL)
+        precondition(swap == nil && isKept("partial", after: 7000), "an exact partial answer is proof")
+
+        // The player gives up on the pair while its end is still being read. It is not remembered as good.
+        wire.script { _, _ in .init() }
+        let doubted = await started("doubted")
+        wire.duringTail = { playbackFailed(video: doubted.videoURL, audio: doubted.audioURL) }
+        let instead = Task { await replacement(for: doubted.videoURL)?.videoURL.absoluteString }
+        let better = await instead.value
+        wire.duringTail = nil
+        precondition(better?.contains("id=IOS") == true && better != doubted.videoURL.absoluteString, "a failed pair is replaced")
+        let after = await started("doubted")
+        precondition(after.videoURL != doubted.videoURL, "a failed pair never comes back from memory")
+
         wire.script { _, _ in .init(end: 307) }
         let mirrored = await started("mirrored")
         swap = await replacement(for: mirrored.videoURL)
@@ -292,6 +337,12 @@ extension YouTubeDirectResolver {
         let next = await started("limited")
         precondition(next.videoURL == swap?.videoURL && isKept("limited", after: 7000), "the next press starts on the whole pair")
 
+        // The client that answered is asked again, not one that already refused.
+        wire.script { client, turn in client == "ANDROID" ? .init(limited: turn < 3) : nil }
+        let second = await started("second-client")
+        swap = await replacement(for: second.videoURL)
+        precondition(swap?.videoURL.absoluteString.contains("id=ANDROID3") == true && wire.clients == ["IOS", "ANDROID", "ANDROID", "ANDROID"])
+
         // Never more than six, and never a pair that stops at the same place.
         wire.script { _, _ in .init(limited: true) }
         let hopeless = await started("hopeless")
@@ -304,6 +355,14 @@ extension YouTubeDirectResolver {
         swap = await replacement(for: dubbed.videoURL)
         precondition(swap?.videoURL.absoluteString.contains("id=IOS3") == true)
         precondition(swap?.audioURL?.absoluteString.contains("xtags=fr") == true)
+
+        // A chosen dub is read to its end even when the answer also has a master, and that master comes last.
+        wire.script { _, turn in .init(limited: turn == 1, hls: true, dubs: ["de", "fr"]) }
+        let chosen = await started("chosen", ["fr"])
+        precondition(!chosen.isManifest && chosen.alternate != nil && chosen.needsTailCheck)
+        precondition(alternateRendition(for: chosen.videoURL) == nil && lastResort(for: chosen.videoURL) == chosen.alternate)
+        swap = await replacement(for: chosen.videoURL)
+        precondition(swap?.audioURL?.absoluteString.contains("id=IOS2") == true && swap?.audioURL?.absoluteString.contains("xtags=fr") == true)
 
         // A master cannot be told which dub to play. Keep the same track, even one the viewer did not ask for.
         wire.script { _, turn in .init(limited: turn == 1, hls: turn > 1, dubs: ["de", "fr"]) }

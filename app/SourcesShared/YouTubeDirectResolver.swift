@@ -56,11 +56,14 @@ enum YouTubeDirectResolver {
         var isProven = false
 
         /// Some answers stop after about a minute with nothing in them to say so. A clip that short is safe,
-        /// and so is an answer with a segmented master. For any other, only reading its end settles it.
+        /// and so is an answer with a segmented master, unless its sound is a chosen dub that a master cannot
+        /// be told to play. For any other, only reading its end settles it.
         var needsTailCheck: Bool {
-            guard !isProven, !isManifest, alternate == nil else { return false }
+            guard !isProven, !isManifest, alternate == nil || isTagged else { return false }
             return [videoURL, audioURL].compactMap { $0 }.contains { YouTubeDirectResolver.length(of: $0) ?? .infinity > 60 }
         }
+
+        var isTagged: Bool { YouTubeDirectResolver.field("xtags", in: audioURL) != nil }
 
         init(videoURL: URL, audioURL: URL?, height: Int, isMuxed: Bool,
              requiredUserAgent: String = YouTubeDirectResolver.googlevideoUserAgent,
@@ -107,9 +110,13 @@ enum YouTubeDirectResolver {
         uaRegistry.lookup(url)?.ua ?? googlevideoUserAgent
     }
 
+    /// The same clip in one piece from the same answer. Nil when that could change the language.
     static func alternateRendition(for url: URL) -> URL? {
-        uaRegistry.lookup(url)?.alternate
+        uaRegistry.issue(for: url)?.result.isTagged == true ? nil : lastResort(for: url)
     }
+
+    /// The same clip, perhaps in its first language. For when nothing with the chosen sound is left.
+    static func lastResort(for url: URL) -> URL? { uaRegistry.lookup(url)?.alternate }
 
     /// Only bare media files go through the window proxy. A manifest opens directly in mpv.
     static func isManifestURL(_ url: URL) -> Bool {
@@ -127,16 +134,22 @@ enum YouTubeDirectResolver {
         private let ttl: TimeInterval = 6 * 60 * 60
         private let cap = 128
 
-        func record(_ result: Resolved, for request: ClipRequest? = nil) {
+        /// An address the player gave up on stays failed, and then `store` is not run. Both happen under one
+        /// lock, so a failure reported meanwhile cannot be undone by an older check.
+        @discardableResult
+        func record(_ result: Resolved, for request: ClipRequest? = nil, store: () -> Void = {}) -> Bool {
             lock.lock(); defer { lock.unlock() }
             let now = Date()
+            let failed = entries[result.videoURL.absoluteString]?.issue?.failed ?? false
             entries = entries.filter { now.timeIntervalSince($0.value.stored) < ttl }
             if entries.count >= cap { entries.removeAll() }   // tiny map in practice; a hard reset is fine
             for url in [result.audioURL, result.alternate, result.videoURL].compactMap({ $0 }) {
                 let isVideo = url == result.videoURL
                 entries[url.absoluteString] = (result.requiredUserAgent, now, isVideo ? result.alternate : nil,
-                                               isVideo ? request.map { ($0, result, false) } : nil)
+                                               isVideo ? request.map { ($0, result, failed) } : nil)
             }
+            if !failed { store() }
+            return !failed
         }
 
         func markFailed(_ video: URL) {
@@ -256,9 +269,11 @@ enum YouTubeDirectResolver {
     static func replacement(for video: URL) async -> Resolved? {
         guard let (request, current, failed) = uaRegistry.issue(for: video), failed || current.needsTailCheck else { return nil }
         let started = Date()
-        let tail = failed ? .failed : await readTail(of: current)
+        var tail = failed ? .failed : await readTail(of: current)
         guard !Task.isCancelled else { return nil }
-        if tail == .proven { keep(current, for: request) }
+        if tail == .proven, keep(current, for: request) == nil { tail = .failed }   // it failed while it was read
+        // The client that answered. Another one may have refused this clip already.
+        let client = v2Clients.first { $0.ua == current.requiredUserAgent } ?? clients[0]
         // A master cannot be told which dub to play, so a tagged track is only replaced by that same track.
         let dub = field("xtags", in: current.audioURL)
         var found: Resolved?
@@ -268,10 +283,10 @@ enum YouTubeDirectResolver {
             do { try await Task.sleep(until: next, clock: .continuous) } catch { return nil }
             next = .now + replacementSpacing
             answers += 1
-            guard var streaming = await fetchStreamingData(videoID: request.videoID, client: clients[0]) else { continue }
+            guard var streaming = await fetchStreamingData(videoID: request.videoID, client: client) else { continue }
             if dub != nil { streaming.hlsManifestUrl = nil }
             guard let fresh = delivery(from: streaming, maxHeight: request.maxHeight, wantMuxedOnly: request.muxedOnly,
-                                       preferredLanguages: request.languages, userAgent: clients[0].ua),
+                                       preferredLanguages: request.languages, userAgent: client.ua),
                   fresh.videoURL != video, field("xtags", in: fresh.audioURL) == dub else { continue }
             if fresh.needsTailCheck {
                 guard await readTail(of: fresh) == .proven else { continue }
@@ -284,14 +299,13 @@ enum YouTubeDirectResolver {
         return found
     }
 
-    /// Remember an answer that is whole. Only a pair that needed the check had its end read.
-    @discardableResult
-    private static func keep(_ whole: Resolved, for request: ClipRequest) -> Resolved {
+    /// Remember an answer that is whole. Only a pair that needed the check had its end read. Nil when the
+    /// player gave up on it in the meantime.
+    private static func keep(_ whole: Resolved, for request: ClipRequest) -> Resolved? {
         var result = whole
         result.isProven = whole.needsTailCheck
-        uaRegistry.record(result, for: request)
-        cache.set(request.cacheKey, result)
-        return result
+        let kept = result
+        return uaRegistry.record(kept, for: request) { cache.set(request.cacheKey, kept) } ? kept : nil
     }
 
     /// A preview that stops well short of its clip was played from an address that cannot be kept.
@@ -303,27 +317,41 @@ enum YouTubeDirectResolver {
 
     /// A refusal is the only proof of a limit. A slow or odd answer must not cost the viewer a good trailer.
     private static func readTail(of pair: Resolved) async -> Tail {
-        async let video = tailStatus(pair.videoURL, userAgent: pair.requiredUserAgent)
-        async let audio = tailStatus(pair.audioURL, userAgent: pair.requiredUserAgent)
+        async let video = tail(of: pair.videoURL, userAgent: pair.requiredUserAgent)
+        async let audio = tail(of: pair.audioURL, userAgent: pair.requiredUserAgent)
         let ends = await [video, audio]
-        if ends.contains(403) { return .limited }
-        return ends.allSatisfy { $0 == 200 || $0 == 206 } ? .proven : .unknown
+        if ends.contains(.limited) { return .limited }
+        return ends.allSatisfy { $0 == .proven } ? .proven : .unknown
     }
 
-    private static func tailStatus(_ url: URL?, userAgent: String) async -> Int? {
-        guard let url else { return 200 }   // no separate audio leg
+    /// Proven only by the exact last bytes of this track, judged the way the player's proxy judges them.
+    private static func tail(of url: URL?, userAgent: String) async -> Tail {
+        guard let url else { return .proven }   // no separate audio leg
         guard field("range", in: url) == nil, let size = field("clen", in: url).flatMap(Int64.init), size > 0,
-              var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
+              var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return .unknown }
         // The query is signed. Append the window the way the proxy does and leave the rest as issued.
-        parts.percentEncodedQuery = (parts.percentEncodedQuery ?? "") + "&range=\(max(0, size - 1024))-\(size - 1)"
-        guard let end = parts.url else { return nil }
+        let start = max(0, size - 1024)
+        parts.percentEncodedQuery = (parts.percentEncodedQuery ?? "") + "&range=\(start)-\(size - 1)"
+        guard let end = parts.url else { return .unknown }
         var request = URLRequest(url: end, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: probeTimeout)
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
-        guard let (body, response) = try? await URLSession.shared.bytes(for: request, delegate: SameMediaRedirect(end)) else {
-            return nil
-        }
-        body.task.cancel()   // the status line decides
-        return (response as? HTTPURLResponse)?.statusCode
+        guard let (body, response) = try? await URLSession.shared.bytes(for: request, delegate: SameMediaRedirect(end)),
+              let answer = response as? HTTPURLResponse else { return .unknown }
+        defer { body.task.cancel() }
+        if answer.statusCode == 403 { return .limited }
+        let type = answer.value(forHTTPHeaderField: "Content-Type")?.lowercased() ?? ""
+        let range = answer.value(forHTTPHeaderField: "Content-Range")?.lowercased()
+        guard ["", "video/", "audio/", "application/octet-stream"].contains(where: { $0.isEmpty ? type.isEmpty : type.hasPrefix($0) }),
+              range == "bytes \(start)-\(size - 1)/\(size)" && [200, 206].contains(answer.statusCode)
+                || range == nil && answer.statusCode == 200 else { return .unknown }
+        var read: Int64 = 0
+        do {
+            for try await _ in body {
+                read += 1
+                if read > size - start { return .unknown }
+            }
+        } catch { return .unknown }
+        return read == size - start ? .proven : .unknown
     }
 
     /// Another host may answer for the same track. Another clip or track proves nothing about this one.

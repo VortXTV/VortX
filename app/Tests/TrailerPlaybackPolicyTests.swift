@@ -72,6 +72,34 @@ enum YouTubeDirectResolver {
     try? await Task.sleep(for: .milliseconds(60))
     precondition(third.answers == [nil] && !slow.isAnswering)
 
+    // A clip that was only slow and moves again is left alone. One that failed for good is not.
+    let resumed = TrailerReplacement()
+    resumed.answer(after: clip, within: 0.05, slowAt: 40, find: { _ in
+        try? await Task.sleep(for: .milliseconds(20))
+        return fresh
+    }) { _ in preconditionFailure("a healthy clip was replaced") }
+    precondition(!resumed.movedOn(to: 40.3) && resumed.isAnswering, "a repeated clock reading is not movement")
+    precondition(resumed.movedOn(to: 40.6) && !resumed.isAnswering && !resumed.movedOn(to: 41))
+    let broken = TrailerReplacement(), fourth = Log()
+    broken.answer(after: clip, find: { _ in fresh }) { fourth.answers.append($0) }
+    precondition(!broken.movedOn(to: 90) && broken.isAnswering)
+    await settle { !fourth.answers.isEmpty }
+    precondition(fourth.answers == [fresh])
+
+    // Missing sound is looked after quietly, and gives way when the picture fails too.
+    let silent = TrailerReplacement(), fifth = Log()
+    silent.answer(after: clip, quietly: true, find: { _ in
+        fifth.asked += 1
+        try? await Task.sleep(for: .milliseconds(30))
+        return fresh
+    }) { _ in preconditionFailure("the quiet question was answered after a real failure") }
+    precondition(!silent.isAnswering, "nobody is waiting while the picture plays")
+    silent.answer(after: clip, quietly: true, find: { _ in nil }) { _ in preconditionFailure("one quiet question at a time") }
+    silent.answer(after: clip, find: { _ in fifth.asked += 1; return nil }) { fifth.answers.append($0) }
+    precondition(silent.isAnswering)
+    await settle { !fifth.answers.isEmpty }
+    precondition(fifth.answers == [fresh] && fifth.asked == 1)
+
     // Leaving the player ends the question without an answer.
     let left = TrailerReplacement()
     left.answer(after: clip, within: 0.05, find: { _ in
@@ -209,6 +237,12 @@ enum TrailerPlaybackPolicyTests {
         }
         precondition(frame(0, 0, 100) == .waiting)
         precondition(preview.previewTimeRemaining(owner: 1, uptime: 0) == nil)
+        let quietTrack = TrailerVideoProgress<Int>()
+        var alarms = 0
+        for sample in 1...60 where quietTrack.soundIsGone(true) { alarms += 1; precondition(sample == 4 || sample == 24) }
+        precondition(alarms == 2 && !quietTrack.soundIsGone(false))
+        precondition((1...3).allSatisfy { _ in !quietTrack.soundIsGone(true) } && !quietTrack.soundIsGone(false)
+            && (1...3).allSatisfy { _ in !quietTrack.soundIsGone(true) } && quietTrack.soundIsGone(true), "a short gap is not a failure")
         precondition(preview.reachedPosition(owner: 1) == nil)
         precondition(frame(1, 1, 101) == .moving)
         precondition(preview.reachedPosition(owner: 1) == 1 && preview.reachedPosition(owner: 2) == nil)

@@ -7021,6 +7021,16 @@ final class MPVMetalViewController: PlatformViewController {
         return state == .ready
     }
 
+    /// A trailer's separate sound never opened, or ended before its picture. Sound the viewer turned off, a
+    /// mute and an output that is not there are no failure of the clip.
+    func trailerSoundIsMissing(for owner: PlayerLoadToken) -> Bool {
+        guard !startMuted, mpv != nil, activeLoadToken == owner, callbackLoadToken(requiresLoadedFile: true) == owner,
+              let count = diagnosticInt("track-list/count"), (1...64).contains(count) else { return false }
+        guard (0..<count).contains(where: { diagnosticString("track-list/\($0)/type") == "audio" }) else { return true }
+        // The engine has no sound clock once the selected track has run out.
+        return diagnosticString("aid").map { $0 != "no" } == true && diagnosticDouble("audio-pts") == nil
+    }
+
     private func deferPreviewSound() {
         setFlag("mute", true)
         previewSound.activationFailed()
