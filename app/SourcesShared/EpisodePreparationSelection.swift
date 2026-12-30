@@ -1017,6 +1017,40 @@ extension EpisodeSourceReceipt {
                                 selectedByViewer: true)
     }
 
+    /// The proposed file is mounted before it earns the episode identity.
+    /// Preserve only the outgoing witness for an explicit Retry or audio change,
+    /// never a rejected URL, candidate list or spent playback permission.
+    struct ViewerRetry {
+        fileprivate let owner: EpisodeSourceOwner
+        fileprivate let source: CoreStream
+        fileprivate let seriesID: String
+        fileprivate let from: String
+        fileprivate let target: String
+        fileprivate let season: Int
+        fileprivate let episode: Int
+        fileprivate let installation: String
+    }
+
+    func viewerRetry(from meta: PlaybackMeta?, choice: SeriesSourceSticky.Snapshot?) -> ViewerRetry? {
+        guard let meta, let target = directNext, target.seriesID == meta.libraryId,
+              let choice, choice.seriesKey == target.seriesID, let proof = owner.watchedRelease(choice),
+              proof.release == target.current.behaviorHints?.bingeGroup else { return nil }
+        return ViewerRetry(owner: owner, source: target.current, seriesID: meta.libraryId, from: meta.videoId, target: videoID,
+                           season: target.season, episode: target.episode, installation: proof.installation)
+    }
+
+    func restartSelection(_ retry: ViewerRetry, from meta: PlaybackMeta?,
+                          rows: [AppleManualEpisodeNavigationCandidate], choice: SeriesSourceSticky.Snapshot?,
+                          exhausted: Set<URL>, releaseDate: Date? = nil) -> Bool {
+        guard directNext == nil, retry.owner.isCurrent, retry.target == videoID, let meta, retry.from == meta.videoId,
+              retry.seriesID == meta.libraryId, let choice, choice.installation == retry.installation,
+              let target = rows.first(where: { $0.id == videoID }),
+              target.season == retry.season, target.episode == retry.episode else { return false }
+        expectSelectedEpisode(from: meta, rows: rows, current: retry.source, url: retry.source.playableURL,
+                              exhausted: exhausted, choice: choice, releaseDate: releaseDate)
+        return directNext != nil
+    }
+
     func recoverDirectNext(_ video: CoreVideo, choice: SeriesSourceSticky.Snapshot?,
                            rank: ([CoreStreamSourceGroup]) -> [CoreStream])
         -> (groups: [CoreStreamSourceGroup], candidates: [CoreStream])? {

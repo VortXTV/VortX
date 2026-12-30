@@ -656,6 +656,7 @@ struct TVPlayerView: View {
             return false
         }
         pendingAdvance?.terminal = true
+        failedEpisodeResolutionTarget = pending.retryVideo
         uncommittedIdentityBlocked = true
         invalidateNextEpisodePreparation(reason: "next episode audio mismatch")
         if retry, let episode = allEpisodes.first(where: { $0.id == pending.meta.videoId }) {
@@ -1290,6 +1291,7 @@ struct TVPlayerView: View {
     @State private var episodeResolutionOwner: EpisodeResolutionOwner?
     @State private var episodeResolutionAdmitted = false
     @State private var failedEpisodeResolutionTarget: CoreVideo?
+    @State private var episodeViewerRetry: EpisodeSourceReceipt.ViewerRetry?
     @Environment(\.chooseEpisodeSources) private var chooseEpisodeSources
     @Environment(\.choosePlayerTitle) private var choosePlayerTitle
     @Environment(\.offerPostPlay) private var offerPostPlay
@@ -16040,6 +16042,10 @@ struct TVPlayerView: View {
         if let previous, previous.directNext != nil {
             let retry = previous.audioRetry(after: currentStream, url: pendingAdvance?.url, choice: choice)
             ownsRelease = handoff.resumeDirectNext(retry, choice: choice)
+        } else if let episodeViewerRetry, origin == .retry || (origin == .languageRecovery && !retryingAudio) {
+            ownsRelease = handoff.restartSelection(episodeViewerRetry, from: curMeta,
+                rows: episodeSnapshot.navigation, choice: choice, exhausted: exhaustedURLs,
+                releaseDate: automaticReleaseDate(v.id))
         } else {
             ownsRelease = ownsWatchedRelease
         }
@@ -16161,6 +16167,7 @@ struct TVPlayerView: View {
                                           exhausted: exhaustedURLs, choice: choice, releaseDate: automaticReleaseDate(v.id))
         }
         pendingAdvance?.selectionReceipt = handoff
+        episodeViewerRetry = handoff.viewerRetry(from: curMeta, choice: choice)
         armEpisodeResolutionDeadline(owner: resolutionOwner, budget: resolutionBudget)
         DiagnosticsLog.log("binge", "episode resolve begin target=\(VXProbeRedaction.identityToken(v.id)) origin=\(resolutionBudget.origin.rawValue) budget=\(Int(Self.episodeResolutionDeadlineSeconds))s prepared=\(preparedEpisode != nil)")
         showInfo = true; selected = .play; flashControls()
@@ -16561,7 +16568,8 @@ struct TVPlayerView: View {
             ) else { return }
             pendingAdvance = nil
             if restoreSupersededAdvance() { return }
-            loadErrorMsg = "No playable source found for this episode."
+            loadErrorMsg = rejectedStreams.isEmpty ? "No playable source found for this episode."
+            : "No source with your selected audio language could be played. Choose another source or audio language."
             // The advance never ISSUED a load (no source resolved), so the player still coherently holds
             // the OUTGOING episode and every pointer still names it: cancel the pending advance outright.
             // (An advance whose ISSUED load then fails keeps its pendingAdvance, so the error overlay's
@@ -16591,6 +16599,7 @@ struct TVPlayerView: View {
                 pendingToken: pending.loadToken
               ) else { return false }
         let acceptedSubtitleTimingScope = pending.subtitleTimingScope
+        episodeViewerRetry = nil
         pendingAdvance = nil
         supersededAdvance = nil
         committedLoadToken = loadToken

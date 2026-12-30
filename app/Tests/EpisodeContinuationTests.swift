@@ -372,7 +372,7 @@ import Foundation
         check(recover(receipt([candidate, noTeam])) == [noTeam], "a proven release can lack a team name")
         check(recover(receipt([candidate, same]), excluding: same).isEmpty,
               "a refused same-release file cannot authorize a different release")
-        for refused in ["2160p.WEB-DL.French", "2160p.WEB-DL.VFF", "1080p.WEB-DL", "2160p.WEBRip"] {
+        for refused in ["2160p.WEB-DL.French", "2160p.WEB-DL.VFF", "1080p.WEB-DL", "1080p.WEBRip"] {
             check(recover(receipt([candidate, row(refused, release: "watched")])).isEmpty,
                   "a same-release refusal must leave other editions unavailable")
         }
@@ -450,6 +450,31 @@ import Foundation
         check(recover(request, excluding: candidate).isEmpty &&
               !request.admitsDirectNext(candidate, url: candidate.playableURL!, base: base, meta: meta, choice: choice),
               "a new failed pass clears stale ranking authority")
+        let interrupted = receipt([candidate, second])
+        _ = recover(interrupted)
+        if let retryOrigin = interrupted.viewerRetry(from: origin, choice: choice) {
+            let restart = EpisodeSourceReceipt(videoID: video.id, owner: owner)
+            check(restart.restartSelection(retryOrigin, from: origin, rows: navigation, choice: japanese, exhausted: []),
+                  "the changed audio choice uses the originally watched file")
+            check(restart.directNext?.audio == "ja" && restart.directNext?.current == current &&
+                  restart.directNext?.ranked.isEmpty == true && restart.directNext?.issuedFreshResolution == nil,
+                  "an explicit restart carries neither the rejected fallback nor a stale permission")
+            let same = EpisodeSourceReceipt(videoID: video.id, owner: owner)
+            check(same.restartSelection(retryOrigin, from: origin, rows: navigation, choice: choice, exhausted: []),
+                  "Retry revalidates the same release even if another release failed to open")
+            let bad = EpisodeSourceReceipt(videoID: video.id, owner: owner)
+            let renumbered = [navigation[0], .init(id: "next", season: 1, episode: 4)]
+            var changedInstallation = choice
+            changedInstallation.installation = "retired"
+            check(!bad.restartSelection(retryOrigin, from: origin, rows: renumbered, choice: choice, exhausted: []) &&
+                  !bad.restartSelection(retryOrigin, from: meta, rows: navigation, choice: choice, exhausted: []) &&
+                  !bad.restartSelection(retryOrigin, from: origin, rows: navigation, choice: changedInstallation, exhausted: []) &&
+                  !bad.restartSelection(retryOrigin, from: origin, rows: navigation, choice: choice,
+                                        exhausted: [], releaseDate: .distantFuture),
+                  "Retry refuses an ambiguous, stale, retired, renumbered or future selection")
+        } else {
+            check(false, "the original mounted row must survive until the viewer's decision")
+        }
         let first = receipt([original, mirror])
         _ = recover(first)
         check(first.audioRetry(after: candidate, url: candidate.playableURL, choice: choice) == nil,
@@ -636,7 +661,7 @@ extension EpisodeContinuationTests {
             ("another episode", row("2160p.WEB-DL", episode: 3)),
             ("unknown member", row(filename: false, link: opaque)),
             ("contradictory member", row("2160p.WEB-DL", link: "https://next.example.org/media/Example.S01E03.mkv")),
-            ("lower class", row("720p.WEB-DL")), ("lower grade", row("2160p.WEBRip")),
+            ("lower class", row("720p.WEB-DL")), ("lower resolution WEBRip", row("1080p.WEBRip")),
             ("unverified destination", row("2160p.WEB-DL", host: "127.0.0.1")),
             ("expired address", row("2160p.WEB-DL", link: untagged.url! + "?exp=1")),
             ("unproven lifetime", row("2160p.WEB-DL", link: untagged.url! + "?sig=test")),
