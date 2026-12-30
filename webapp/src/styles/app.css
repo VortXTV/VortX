@@ -2319,7 +2319,7 @@ html.tv .source-guidance, html.tv .source-start { font-size: 1rem; }
 .featured.preview-expanded,
 .featured.preview-idle { z-index: 17; overflow: visible; }
 .detail-bg.preview-idle { z-index: 4; overflow: visible; filter: none; }
-.detail-overlay:has(.detail-bg.preview-idle) { z-index: 17; }
+.detail-overlay.detail-preview-idle { z-index: 17; }
 .detail-bg.preview-idle .featured-trailer.playing,
 .featured.preview-idle .featured-trailer.playing {
   position: fixed;

@@ -225,8 +225,10 @@ for (const type of ["movie", "series"]) {
     clip.currentTime = 5;
     f.tickFor(5000);
     assert.ok(f.host.querySelector(".detail-bg").classList.contains("preview-idle"));
+    assert.equal(f.host.classList.contains("detail-preview-idle"), true);
     document.dispatchEvent(new FakeEvent("pointermove"));
     assert.equal(f.host.querySelector(".detail-bg").classList.contains("preview-idle"), false);
+    assert.equal(f.host.classList.contains("detail-preview-idle"), false);
     const url = clip.src;
     await f.detail.handleDetailClick(f.host.querySelector('[data-action="play-trailer"]'));
     assert.ok(clip.paused);
