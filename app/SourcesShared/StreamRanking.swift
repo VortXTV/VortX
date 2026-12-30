@@ -718,15 +718,21 @@ enum StreamRanking {
         WatchedSeries(watching: current, title: title).admits(stream)
     }
 
+    private static let sceneAudioLabels = Set(declaredAudioCodes.keys).union(episodeAudioLabels.keys)
+        .union(["multi", "dual", "multiaudio", "dualaudio", "vff", "vfq", "vfi"])
+    private static let sceneTeamSuffix: String = {
+        let audio = sceneAudioLabels.sorted().map { NSRegularExpression.escapedPattern(for: $0) }.joined(separator: "|")
+        return #"(?<![a-z0-9])(?:[xh]\.?26[45]|hevc|avc|av1)(?:[ ._](?:\#(audio))){0,2}-[a-z][a-z0-9]{2,23}(?=\.(?:mkv|mp4|m4v|webm|mov)$)"#
+    }()
+
     private static func fileTeam(_ file: String) -> String? {
         // Fansub prefix or a terminal scene suffix after a codec. Bracketed
         // checksums, language, audio and encoding tags are not team names.
         let prefix = firstMatch(file, #"(?<=^\[)[a-z][a-z0-9]{2,23}(?:-raws)?(?=\][ ._-])"#)
-        let suffix = firstMatch(file, #"(?<![a-z0-9])(?:[xh]\.?26[45]|hevc|avc|av1)-[a-z][a-z0-9]{2,23}(?=\.(?:mkv|mp4|m4v|webm|mov)$)"#)?
-            .split(separator: "-").last.map(String.init)
+        let suffix = firstMatch(file, sceneTeamSuffix)?.split(separator: "-").last.map(String.init)
         let teams = Set([prefix, suffix].compactMap { $0 }.filter { value in
             !matches(value, #"^(?:[a-f0-9]{8}|[xh]26[45]|hevc|avc|av1|web|webrip|bluray|remux|aac\d*|ac3|eac3|flac|opus|dts|truehd|hdr\d*|uhd|sdr|(?:dual|multi)(?:audio|subs?|dub)?|audio|subs?|dub(?:bed)?|eng|jpn|ita|rus|fre|fra|deu|ger|spa|hin|[a-z]{3}dub)$"#)
-                && !langTokens.values.contains { $0.contains(value) }
+                && !sceneAudioLabels.contains(value) && !subtitleContextTokens.contains(value)
         })
         return teams.isEmpty ? nil : teams.sorted().joined(separator: "|")
     }

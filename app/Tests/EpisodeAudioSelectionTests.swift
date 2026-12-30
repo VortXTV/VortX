@@ -1398,6 +1398,15 @@ extension EpisodeAudioSelectionTests {
         }
         // A changed file-specific release token is useful only with an unchanged
         // namespace, service, edition, installation and verified episode.
+        for tag in ["MULTi", "DUAL", "English", "French", "ENG.FRE", "MULTi.Ukr"] {
+            let file = "Example.S01E02.1080p.WEB-DL.DDP5.1.H.264.\(tag)-FLUX.mkv".lowercased()
+            check(StreamRanking.perFileTeam(file) == "flux", "an audio label after the codec preserves the team \(tag)")
+        }
+        for suffix in ["H.264.Subtitles-FLUX", "H.264.Other-FLUX", "H.264.MULTi.ENG.FRE-FLUX",
+                       "MULTi-FLUX", "H.264.MULTi-French", "H.264-Hungarian", "H.264-Ukr"] {
+            let file = "[MULTi] Example.S01E02.1080p.WEB-DL.\(suffix).mkv".lowercased()
+            check(StreamRanking.perFileTeam(file) == nil, "neither an arbitrary tag nor a language can prove a team \(suffix)")
+        }
         for namespace in ["provider", "multisource|service"] {
             let playing = namespace + "|" + String(repeating: "a", count: 40)
             let following = namespace + "|" + String(repeating: "b", count: 40)
@@ -1422,9 +1431,9 @@ extension EpisodeAudioSelectionTests {
             }
             func runRequest(_ language: String?, manual: Bool, label: String = "", deadline: TimeInterval = .infinity,
                             mismatch: Bool = false, noTeam: Bool = false, offer: CoreStream? = nil,
-                            before: [CoreStream] = []) -> Bool {
+                            before: [CoreStream] = [], priorCredit: String? = nil) -> Bool {
                 let credit = noTeam ? "" : ".HEVC-Group"
-                let current = row(1, release: playing, credit: credit)
+                let current = row(1, release: playing, credit: priorCredit ?? credit)
                 let file = StreamRanking.episodeFile(current)
                 let snapshot = SeriesSourceSticky.Snapshot(seriesKey: meta.libraryId, profile: profile, addon: addon,
                     bingeGroup: playing, audioLanguage: language, resolution: 2160, watchedClass: .instant,
@@ -1473,6 +1482,35 @@ extension EpisodeAudioSelectionTests {
                 return opened
             }
             for manual in [false, true] {
+                let codec = ".DDP5.1.H.264"
+                func follows(_ from: String, _ to: String, audio: String? = "en", before: [CoreStream] = []) -> Bool {
+                    runRequest(audio, manual: manual, offer: row(2, release: following, credit: to),
+                               before: before, priorCredit: from)
+                }
+                let plain = codec + "-FLUX"
+                for label in ["MULTi", "DUAL", "English", "French", "English.French"] {
+                    let labelled = codec + "." + label + "-FLUX"
+                    check(follows(plain, labelled) && follows(labelled, plain) && follows(plain, labelled, audio: nil),
+                          "an audio marker before the same team survives a new file ID in either direction \(label)")
+                }
+                SourcePreferences.$stub.withValue(languageOnly) {
+                    check(!follows(plain, codec + ".French-FLUX"), "a team after the audio label cannot bypass My audio")
+                }
+                for label in ["MULTi", "DUAL"] {
+                    check(follows(codec, "." + label + codec) && follows("." + label + codec, codec),
+                          "an uncredited technical ending also permits \(label) before the codec")
+                    for ending in ["", codec] {
+                        let marked = ending + "." + label
+                        check(follows(ending, marked) && follows(marked, ending),
+                              "only a mixed marker changed on an uncredited technical ending \(label)")
+                        let alternate = row(2, release: namespace + "|" + String(repeating: "c", count: 40), credit: marked)
+                        check(follows(ending, ending, before: [alternate]), "an exact uncredited ending still wins over \(label)")
+                    }
+                }
+                check(!follows(plain, codec + ".MULTi-Other") && !follows(plain, codec + ".Unexpected-FLUX") &&
+                      !follows(codec, ".DDP5.1.H.265.MULTi"), "a changed team or codec cannot borrow a release")
+                check(!follows(codec, codec + ".French") && !follows(codec + ".French.MULTi", codec + ".French"),
+                      "a changed uncredited filename cannot establish a single different language")
                 check(runRequest(nil, manual: manual, noTeam: true),
                       "a missing player language and team credit do not veto a numbered per-file match")
                 let alternative = row(2, label: ".English", release: namespace + "|" + String(repeating: "c", count: 40), credit: "")
