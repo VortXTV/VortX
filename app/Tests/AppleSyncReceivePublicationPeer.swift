@@ -362,7 +362,10 @@ final class TraktNextEpisodeConsumer<Owner: Hashable & Sendable>: Sendable {}
     }
     static func nativeWebsiteEvents(_ doc: [String: Any]) throws -> [VortxJSON] { [] }
     static func nativeWebsiteAddonEvents(_ doc: [String: Any]) throws -> [VortxJSON] { [] }
-    func nativeLegacyWatchlists(_ doc: [String: Any]) throws -> [UUID: [VortxNativeWatchlist.Entry]] { [:] }
+    func nativeLegacyWatchlists(_ doc: [String: Any], validating: () throws -> Void) async throws -> [UUID: [VortxNativeWatchlist.Entry]] {
+        try validating()
+        return [:]
+    }
     func publishNativeWebsiteOutcome(_ value: VortxJSON, capture: CredentialScopeRegistry.Capture) throws {}
     func nativeMutationDidCommit(credentialCapture: CredentialScopeRegistry.Capture) { hasPendingPush = true }
     func rememberNativeBackup(capture: CredentialScopeRegistry.Capture) -> Bool { isCurrent(capture) }

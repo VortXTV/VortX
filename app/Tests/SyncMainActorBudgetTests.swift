@@ -12,7 +12,13 @@ struct SyncMainActorBudget {
     static let runs = 5
 
     @MainActor static func main() async throws {
-        let document = makeDocument()
+        let profiles = (0..<5).map { UserProfile(name: "Viewer \($0)", avatar: "avatar-\($0)") }
+        let titles = (0..<400).map { VortxNativeWatchlist.Entry(id: "tt\(1_000_000 + $0)", type: "movie",
+            name: "Title \($0)", poster: nil, addedAt: Double($0)) }
+        var defaults: [String: Any] = ["stremiox.profiles": try JSONEncoder().encode(profiles)]
+        for profile in profiles { defaults["vortx.watchlist." + profile.id.uuidString] = try JSONEncoder().encode(titles) }
+        let settings = try SettingsBackup.encode(domain: defaults, bundleID: "fixture", app: "fixture")
+        let document = makeDocument(settings: settings.base64EncodedString())
         let plaintext = try JSONSerialization.data(withJSONObject: document)
         precondition((1_850_000...1_950_000).contains(plaintext.count), "the fixture is a 1.9 MB account file")
         let dataKey = Data(SHA256.hash(data: Data("budget fixture key".utf8)))
@@ -22,8 +28,6 @@ struct SyncMainActorBudget {
                                                         version: version, writeV2: true) else {
             preconditionFailure("the fixture seals")
         }
-        let profiles = (0..<5).map { UserProfile(name: "Viewer \($0)", avatar: "avatar-\($0)") }
-
         var steps: [(name: String, milliseconds: Double)] = []
         func measure(_ name: String, _ body: () throws -> Void) rethrows {
             var samples: [Double] = []
@@ -71,6 +75,17 @@ struct SyncMainActorBudget {
 
         let receive = steps.prefix(5).reduce(0) { $0 + $1.milliseconds }
         let upload = steps.suffix(2).reduce(0) { $0 + $1.milliseconds }
+        let merge = MergeBudget()
+        measure("legacy digest") { precondition(merge.nativeLegacyConversionDigest(parsed) != nil) }
+        measure("legacy roster") {
+            precondition(MergeBudget.resolveRoster(from: parsed, fullOnly: true)?.profiles.count == profiles.count)
+        }
+        try measure("website events") {
+            let profiles = try MergeBudget.nativeWebsiteEvents(parsed)
+            let addons = try MergeBudget.nativeWebsiteAddonEvents(parsed)
+            precondition(profiles.count == 1 && addons.count == 1)
+        }
+        try await checkWatchlists(merge, parsed, profiles, titles)
         print("Sync main-actor budget: \(plaintext.count) byte account file, median of \(runs) runs on this Mac")
         func line(_ name: String, _ milliseconds: Double) {
             print("  " + name.padding(toLength: 40, withPad: " ", startingAt: 0) + String(format: "%8.1f ms", milliseconds))
@@ -80,6 +95,84 @@ struct SyncMainActorBudget {
         line("upload before the network", upload)
         precondition(steps.allSatisfy { $0.milliseconds > 0 }, "every step was measured")
         try await checkResponsiveness(plaintext, reference: parsed)
+    }
+
+    @MainActor private static func checkWatchlists(_ merge: MergeBudget, _ parsed: [String: Any],
+                                                   _ profiles: [UserProfile], _ titles: [VortxNativeWatchlist.Entry]) async throws {
+        let heartbeat = Heartbeat()
+        let ticker = Task { @MainActor in
+            while !Task.isCancelled {
+                heartbeat.sample()
+                try await Task.sleep(for: .milliseconds(8))
+            }
+        }
+        defer { ticker.cancel() }
+        var elapsed: [Double] = []
+        for _ in 0..<runs {
+            let start = DispatchTime.now().uptimeNanoseconds
+            let lists = try await merge.nativeLegacyWatchlists(parsed) {}
+            elapsed.append(Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6)
+            heartbeat.sample()
+            precondition(lists.count == profiles.count && lists.values.allSatisfy { $0 == titles })
+            precondition(merge.nativeLegacyWatchlistPending.isEmpty)
+            heartbeat.reset()
+        }
+        guard heartbeat.samples > runs else {
+            FileHandle.standardError.write(Data("Watchlist validation blocked the main actor for every iteration.\n".utf8))
+            exit(1)
+        }
+        print(String(format: "  watchlist validation median %.1f ms, main actor samples %d, longest interval %.1f ms",
+                     elapsed.sorted()[runs / 2], heartbeat.samples, heartbeat.maxGap))
+
+        // One valid ledger and six independently invalid ones. Every failed key remains
+        // pending without replacing another profile's Watchlist with an empty list.
+        let keys = profiles.map { "vortx.watchlist." + $0.id.uuidString }
+        let malformed: [String: Any] = [
+            "stremiox.profiles": try JSONEncoder().encode(profiles),
+            keys[0]: try JSONEncoder().encode([titles[0]]),
+            keys[1]: try JSONEncoder().encode([titles[0], titles[0]]),
+            keys[2]: "wrong type",
+            keys[3]: Data("invalid".utf8),
+            keys[4]: try JSONEncoder().encode(Array(repeating: titles[0], count: VortxNativeWatchlist.displayCap + 1)),
+            "vortx.watchlist": Data("[]".utf8),
+            "vortx.watchlist.unknown": Data("[]".utf8),
+        ]
+        let settings = try SettingsBackup.encode(domain: malformed, bundleID: "fixture", app: "fixture")
+        let quarantined = try await merge.nativeLegacyWatchlists(["settings": settings.base64EncodedString()]) {}
+        let rejected = Set(malformed.keys).subtracting(["stremiox.profiles", keys[0]])
+        precondition(quarantined == [profiles[0].id: [titles[0]]] && merge.nativeLegacyWatchlistPending == rejected)
+        precondition(merge.nativeUnsupportedSettings == rejected.sorted())
+
+        let changes: [@MainActor () -> Void] = [
+            { merge.credentialAuthority.id = UUID() },
+            { merge.dataKey = Data([2]) },
+            { ProfileStore.shared.activeID = UUID() },
+            { ContinueWatchingPreferences.selectionEpoch &+= 1 },
+            { CoreBridge.shared.target = UUID() },
+            { merge.nativeCheckpointGeneration = UUID() },
+            { merge.nativeDocumentCommitGeneration &+= 1 },
+        ]
+        for change in changes {
+            let mutation = Task { @MainActor in change() }
+            do {
+                _ = try await merge.nativeLegacyWatchlists(parsed) {}
+                preconditionFailure("a stale read replaced current pending state")
+            } catch VortxNativeError.superseded {}
+            await mutation.value
+            precondition(merge.nativeLegacyWatchlistPending == rejected && merge.nativeUnsupportedSettings == rejected.sorted())
+        }
+        do {
+            _ = try await merge.nativeLegacyWatchlists(parsed) { throw VortxNativeError.superseded }
+            preconditionFailure("cloud source rejection must precede publication")
+        } catch VortxNativeError.superseded {}
+        let cancelled = Task { @MainActor in try await merge.nativeLegacyWatchlists(parsed) {} }
+        cancelled.cancel()
+        do {
+            _ = try await cancelled.value
+            preconditionFailure("cancelled read published a result")
+        } catch is CancellationError {}
+        precondition(merge.nativeLegacyWatchlistPending == rejected && merge.nativeUnsupportedSettings == rejected.sorted())
+        print("  PASS watchlist quarantine, seven stale-owner cases, cloud-source refusal and cancellation")
     }
 
     @MainActor private static func checkResponsiveness(_ bytes: Data, reference: [String: Any]) async throws {
@@ -147,7 +240,7 @@ struct SyncMainActorBudget {
 
     /// A deterministic account file shaped like a long-lived one: a large engine carrier of library and
     /// progress rows, host preferences for five profiles, and the older top-level fields beside them.
-    static func makeDocument() -> [String: Any] {
+    static func makeDocument(settings: String) -> [String: Any] {
         func row(_ index: Int) -> [String: Any] {
             [
                 "id": "tt\(1_000_000 + index)", "type": index % 3 == 0 ? "series" : "movie",
@@ -166,7 +259,9 @@ struct SyncMainActorBudget {
                     ("profile-\($0)", ["settings.avatar": "avatar-\($0)", "settings.playback.speed": 1.0])
                 })],
                 "profiles": (0..<5).map { ["name": "Viewer \($0)", "avatar": "avatar-\($0)"] },
-                "settings": ["subtitleSize": 100, "language": "en-GB"],
+                "settings": settings,
+                "profileEditEvents": ["schemaVersion": 2, "events": [["eventId": "fixture-profile"]]],
+                "webAddonEdits": ["schemaVersion": 1, "events": [["eventId": "fixture-addon"]]],
             ]
         }
         while true {
@@ -176,5 +271,40 @@ struct SyncMainActorBudget {
             let missing = max(1, (targetBytes - size) / 320)
             rows.append(contentsOf: (rows.count..<(rows.count + missing)).map(row))
         }
+    }
+}
+
+// The worker and publication guards come from the manager. These controllable values are the
+// state the production method observes when the MainActor is free to change owners mid-read.
+@MainActor final class MergeBudget {
+    @MainActor final class Authority {
+        var id = UUID()
+        func capture() -> UUID { id }
+    }
+    let credentialAuthority = Authority()
+    func isCurrent(_ captured: UUID) -> Bool { captured == credentialAuthority.id }
+    var isSignedIn = true
+    var dataKey: Data? = Data([1])
+    var nativeCheckpointGeneration = UUID()
+    var nativeDocumentCommitGeneration: UInt64 = 0
+    var nativeLegacyWatchlistPending = Set<String>()
+    var nativeUnsupportedSettings: [String] = []
+    let dirtySettings: [String: Double] = [:]
+    func nativeDirtySettingIsExported(_ key: String) -> Bool { preconditionFailure() }
+}
+@MainActor final class ProfileStore {
+    static let shared = ProfileStore()
+    var activeID: UUID? = UUID()
+}
+@MainActor final class CoreBridge {
+    static let shared = CoreBridge()
+    var target = UUID()
+    func captureNativePlaybackTarget() -> UUID { target }
+}
+@MainActor enum ContinueWatchingPreferences { static var selectionEpoch: UInt64 = 0 }
+enum DiagnosticsLog {
+    static func log(_ category: String, _ message: String) {
+        precondition(category == "sync" && message.range(of: #"^operation=native_account_merge stage=watchlists prepareMs=[0-9]+ validateMs=[0-9]+$"#,
+                                                        options: .regularExpression) != nil)
     }
 }

@@ -799,34 +799,73 @@ final class VortXSyncManager: ObservableObject {
             return nativeDirtySettingIsExported($0.key)
         }
     }
-    private func nativeLegacyWatchlists(_ document: [String: Any]) throws -> [UUID: [VortxNativeWatchlist.Entry]] {
-        guard let raw = document["settings"] else { return [:] }
+    /// Only value-type ledgers and roster IDs cross actors. Keep the original settings
+    /// bytes and every ownership check with the caller, including any failed ledger.
+    private actor LegacyWatchlistReader {
+        static let shared = LegacyWatchlistReader()
+
+        func read(_ rows: [String: Data?], profiles: [UUID]) throws -> (lists: [UUID: [VortxNativeWatchlist.Entry]], pending: Set<String>) {
+            guard !Thread.isMainThread else { throw VortxNativeError.unavailable }
+            var result: [UUID: [VortxNativeWatchlist.Entry]] = [:]
+            var pending = Set<String>()
+            for (key, data) in rows {
+                try Task.checkCancellation()
+                do {
+                    guard let profile = profiles.first(where: { key == "vortx.watchlist." + $0.uuidString }),
+                          let data else { throw VortxNativeError.invalidSnapshot }
+                    let entries = try JSONDecoder().decode([VortxNativeWatchlist.Entry].self, from: data)
+                    guard entries.count <= VortxNativeWatchlist.displayCap else { throw VortxNativeError.invalidSnapshot }
+                    var identities = Set<String>()
+                    for entry in entries {
+                        let field = try VortxNativeWatchlist.field(id: entry.id, type: entry.type)
+                        _ = try VortxNativeWatchlist.value(entry)
+                        guard identities.insert(field).inserted else { throw VortxNativeError.invalidSnapshot }
+                    }
+                    result[profile] = entries
+                } catch {
+                    // Keep the original authenticated settings blob unchanged. An unqualified,
+                    // malformed or unknown-profile ledger does not authorize an empty replacement.
+                    pending.insert(key)
+                }
+            }
+            return (result, pending)
+        }
+    }
+
+    private func nativeLegacyWatchlists(_ document: [String: Any], validating: () throws -> Void) async throws -> [UUID: [VortxNativeWatchlist.Entry]] {
+        guard let raw = document["settings"] else { try validating(); return [:] }
+        let started = DispatchTime.now().uptimeNanoseconds
         guard let encoded = raw as? String, let bytes = Data(base64Encoded: encoded),
               let roster = Self.resolveRoster(from: document, fullOnly: true) else { throw VortxNativeError.invalidSnapshot }
         let domain = try SettingsBackup.decodeDomain(from: bytes)
-        var result: [UUID: [VortxNativeWatchlist.Entry]] = [:]
-        var pending = Set<String>()
-        for (key, raw) in domain where key == "vortx.watchlist" || key.hasPrefix("vortx.watchlist.") {
-            do {
-                guard let profile = roster.profiles.first(where: { key == "vortx.watchlist." + $0.id.uuidString }),
-                      let data = raw as? Data else { throw VortxNativeError.invalidSnapshot }
-                let entries = try JSONDecoder().decode([VortxNativeWatchlist.Entry].self, from: data)
-                guard entries.count <= VortxNativeWatchlist.displayCap else { throw VortxNativeError.invalidSnapshot }
-                var identities = Set<String>()
-                for entry in entries {
-                    let field = try VortxNativeWatchlist.field(id: entry.id, type: entry.type)
-                    _ = try VortxNativeWatchlist.value(entry)
-                    guard identities.insert(field).inserted else { throw VortxNativeError.invalidSnapshot }
-                }
-                result[profile.id] = entries
-            } catch {
-                // Keep the original authenticated settings blob unchanged. An unqualified,
-                // malformed or unknown-profile ledger does not authorize an empty replacement.
-                pending.insert(key)
-            }
+        let rows = domain.filter { $0.key == "vortx.watchlist" || $0.key.hasPrefix("vortx.watchlist.") }
+            .mapValues { $0 as? Data }
+        let ready = DispatchTime.now().uptimeNanoseconds
+        let result: [UUID: [VortxNativeWatchlist.Entry]]
+        let pending: Set<String>
+        if rows.isEmpty {
+            result = [:]
+            pending = []
+        } else {
+            let capture = credentialAuthority.capture(), key = dataKey
+            let profile = ProfileStore.shared.activeID, selection = ContinueWatchingPreferences.selectionEpoch
+            let target = CoreBridge.shared.captureNativePlaybackTarget()
+            let checkpoint = nativeCheckpointGeneration, commit = nativeDocumentCommitGeneration
+            (result, pending) = try await LegacyWatchlistReader.shared.read(rows, profiles: roster.profiles.map(\.id))
+            try Task.checkCancellation()
+            guard isSignedIn, isCurrent(capture), dataKey == key,
+                  ProfileStore.shared.activeID == profile, ContinueWatchingPreferences.selectionEpoch == selection,
+                  CoreBridge.shared.captureNativePlaybackTarget() == target,
+                  nativeCheckpointGeneration == checkpoint, nativeDocumentCommitGeneration == commit
+            else { throw VortxNativeError.superseded }
         }
+        try validating()
         nativeLegacyWatchlistPending = pending
         nativeUnsupportedSettings = Array(pending.union(dirtySettings.keys.filter { !nativeDirtySettingIsExported($0) })).sorted()
+        let completed = DispatchTime.now().uptimeNanoseconds
+        if completed - started >= 8_000_000 {
+            DiagnosticsLog.log("sync", "operation=native_account_merge stage=watchlists prepareMs=\((ready - started) / 1_000_000) validateMs=\((completed - ready) / 1_000_000)")
+        }
         return result
     }
     private func nativeDirtySettingIsExported(_ key: String) -> Bool {
@@ -2177,11 +2216,14 @@ final class VortXSyncManager: ObservableObject {
                                                                    websiteAdoption: admitted.websiteAdoption)
                     }
                 }
-                guard self.isCurrent(capture), !Task.isCancelled, self.nativeCheckpointGeneration == generation,
-                      ProfileStore.shared.activeID == selectedProfile else { throw VortxNativeError.superseded }
-                guard try probe.authenticatedCheckpoint(scope: scope) == checkpoint,
-                      try probe.readHostPreferences(scope: scope) == preparationHost else { throw VortxNativeError.superseded }
-                try cloudAuthority.withActive {}
+                stage = "legacy_watchlists"
+                let watchlists = try await self.nativeLegacyWatchlists(document) {
+                    guard self.isCurrent(capture), !Task.isCancelled, self.nativeCheckpointGeneration == generation,
+                          ProfileStore.shared.activeID == selectedProfile else { throw VortxNativeError.superseded }
+                    guard try probe.authenticatedCheckpoint(scope: scope) == checkpoint,
+                          try probe.readHostPreferences(scope: scope) == preparationHost else { throw VortxNativeError.superseded }
+                    try cloudAuthority.including(prepared?.authority).withActive {}
+                }
                 let material = prepared?.material
                 let read: VortxNativeOwnerHistoryIngress.Legacy
                 if let prepared = pulled.preparedLegacy { read = prepared }
@@ -2251,7 +2293,6 @@ final class VortXSyncManager: ObservableObject {
                 do {
                     stage = "account_merge"
                     let hostRemote = carriers.host
-                    let watchlists = try self.nativeLegacyWatchlists(document)
                     let websiteEvents = try Self.nativeWebsiteEvents(document)
                     let websiteAddonEvents = try Self.nativeWebsiteAddonEvents(document)
                     if hadCheckpoint || remoteNative != nil || hostRemote != nil || !websiteEvents.isEmpty || !websiteAddonEvents.isEmpty || !watchlists.isEmpty {
@@ -5888,6 +5929,13 @@ final class VortXSyncManager: ObservableObject {
             let carriers = try read.carriers.get()
             let remote = carriers.native
             let hostRemote = carriers.host
+            exportStage = "legacy_watchlists"
+            let legacyWatchlists = try await self.nativeLegacyWatchlists(doc) {
+                try cloudAuthority.withActive {}
+                try prepared?.authority?.withActive {}
+                guard isCurrent(capture), sourceIsCurrent() else { throw VortxNativeError.superseded }
+            }
+            // Snapshot edits after validation so an edit made during the read keeps its own stamp.
             exportedDirtySettings = dirtySettings
             var globalEdits = try nativeGlobalEdits()
             exportedDirtySettings = nativeDirtySettingsForExport(globalEdits, snapshot: exportedDirtySettings)
@@ -5895,8 +5943,6 @@ final class VortXSyncManager: ObservableObject {
             let websiteEvents = try Self.nativeWebsiteEvents(doc)
             exportStage = "addon_events"
             let websiteAddonEvents = try Self.nativeWebsiteAddonEvents(doc)
-            exportStage = "legacy_watchlists"
-            let legacyWatchlists = try self.nativeLegacyWatchlists(doc)
             let hostRemoteRaw = read.slices.host
             exportStage = "native_merge"
             var receipt = try await CoreBridge.shared.mergeNativeAccountDocumentReceipt(remote, hostRemote: hostRemote, capture: capture,
@@ -6109,9 +6155,18 @@ final class VortXSyncManager: ObservableObject {
         let carriers = try read.carriers.get()
         let remote = carriers.native
         let hostRemote = carriers.host
+        let websiteEvents = try Self.nativeWebsiteEvents(doc)
+        let websiteAddonEvents = try Self.nativeWebsiteAddonEvents(doc)
+        let watchlists = try await nativeLegacyWatchlists(doc) {
+            try cloudAuthority.including(prepared?.authority).withActive {}
+            guard isCurrent(capture), ProfileStore.shared.activeID == profileID,
+                  CoreBridge.shared.nativePlaybackTargetIsCurrent(.native(initialBinding)),
+                  !standDownIfSuperseded || nativeDocumentCommitGeneration == commitGeneration
+            else { throw VortxNativeError.superseded }
+        }
         let receipt = try await CoreBridge.shared.mergeNativeAccountDocumentReceipt(remote, hostRemote: hostRemote, capture: capture,
-            legacyMaterial: prepared?.material, websiteEvents: Self.nativeWebsiteEvents(doc), websiteAddonEvents: Self.nativeWebsiteAddonEvents(doc),
-            legacyWatchlists: nativeLegacyWatchlists(doc), sourceAuthority: cloudAuthority.including(prepared?.authority), authenticatedSourceArchive: prepared?.sourceArchive,
+            legacyMaterial: prepared?.material, websiteEvents: websiteEvents, websiteAddonEvents: websiteAddonEvents,
+            legacyWatchlists: watchlists, sourceAuthority: cloudAuthority.including(prepared?.authority), authenticatedSourceArchive: prepared?.sourceArchive,
             hostRemoteRaw: read.slices.host, publicationSource: cloudAuthority)
         try cloudAuthority.withActive {}
         let merged = receipt.presentation
@@ -8242,7 +8297,17 @@ extension VortXSyncManager {
         try read.withActive {}
         let websiteEvents = try Self.nativeWebsiteEvents(document)
         let addonEvents = try Self.nativeWebsiteAddonEvents(document)
-        let watchlists = try nativeLegacyWatchlists(document)
+        let watchlists = try await nativeLegacyWatchlists(document) {
+            try cloudAuthority.including(legacy?.authority).withActive {}
+            try read.withActive {}
+            try Self.xperienceExportObservation.withCurrent(observed) {}
+            guard isSignedIn, isCurrent(capture), dataKey == originalKey,
+                  account.map({ OwnerHistoryExactJSON.sameText($0.id, originalAccount) }) == true,
+                  token.map({ OwnerHistoryExactJSON.sameText($0, originalToken) }) == true,
+                  nativeDocumentCommitGeneration == commit, version >= lastSyncedVersion else {
+                throw XperiencePersistenceFailure.staleContext
+            }
+        }
         guard nativeLegacyWatchlistPending.isEmpty,
               let roster = Self.resolveRoster(from: document, fullOnly: true) else {
             throw VortxNativeError.invalidSnapshot
