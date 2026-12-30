@@ -669,8 +669,10 @@ enum StreamRanking {
         }
     }
 
-    static func permitsEpisodeHeadings(_ row: CoreStream, title: String, watchedFilename: String?) -> Bool {
-        EpisodeHeadings(title: title, filename: watchedFilename).admits(row)
+    /// The watched row can carry a translated heading of its own. The same one above the next file is no conflict.
+    static func permitsEpisodeHeadings(_ row: CoreStream, title: String, watchedFilename: String?,
+                                       watching current: CoreStream? = nil) -> Bool {
+        EpisodeHeadings(title: title, filename: watchedFilename, watching: current).admits(row)
     }
 
     static func sameSeriesSpelling(_ rows: [CoreStream], watching current: CoreStream) -> [CoreStream] {

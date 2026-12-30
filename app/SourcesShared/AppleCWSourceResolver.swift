@@ -534,33 +534,52 @@ struct CWInstalledSource: Sendable {
             }
             return ([chosen] + copies).min { distance($0) < distance($1) }
         }
+        // A line above the file name can say that it belongs to another show, country or year. An older record does
+        // not hold the text of the watched file, so there a translated heading only comes after a plain one.
+        let watchedRow = saved.flatMap { $0.replayRow(url: URL(string: "https://watched.invalid/")) }
+        func bestHeaded(_ rows: [CoreStream], _ best: ([CoreStream]) -> CoreStream?) -> CoreStream? {
+            let plain = rows.filter {
+                StreamRanking.permitsEpisodeHeadings($0, title: title.title, watchedFilename: saved?.sourceRow?.filename,
+                                                     watching: watchedRow)
+            }
+            return best(plain) ?? (saved?.sourceRow == nil && plain.count < rows.count ? best(rows) : nil)
+        }
+        // A copy that names the heard language comes before one of the same release that names none.
+        func bestHeard(_ rows: [CoreStream], _ language: String?, _ best: ([CoreStream]) -> CoreStream?) -> CoreStream? {
+            guard pin == nil, language != nil, !SourcePreferences.reading.useAddonOrder else { return best(rows) }
+            return best(rows.filter { StreamRanking.episodeAudioPriority($0, desired: language) > 0 }) ?? best(rows)
+        }
         if target.seconds == nil, target.episode != nil, let continuing {
             // The add-on answered for exactly this episode. A missing label never refuses a file of the watched
             // release, and neither does a series name that the last file spelled the same way.
             let offered = withoutExtras(group.streams.filter { continuing.admits($0, cached: cached) })
             let same = offered.filter { continuing.release != nil && $0.behaviorHints?.bingeGroup == continuing.release }
             func best(_ rows: [CoreStream]) -> CoreStream? {
-                nearestCopy(of: StreamRanking.best([.init(id: group.id, addon: group.addon, streams: rows)],
-                                                   continuity: saved?.qualityText, binge: continuing.release,
-                                                   pin: pin, debridCachedHashes: cached),
-                            in: rows, heard: continuing.language)
+                bestHeaded(rows) { rows in
+                    nearestCopy(of: StreamRanking.best([.init(id: group.id, addon: group.addon, streams: rows)],
+                                                       continuity: saved?.qualityText, binge: continuing.release,
+                                                       pin: pin, debridCachedHashes: cached),
+                                in: rows, heard: continuing.language)
+                }
             }
             func spelled(_ row: CoreStream) -> Bool {
                 eligible(row, remembered: true, named: false)
                     && Self.spellsSeries(row, as: saved, installation: installation)
             }
+            func heard(_ rows: [CoreStream]) -> CoreStream? { bestHeard(rows, continuing.language, best) }
             func bestOfWatched(_ rows: [CoreStream]) -> CoreStream? {
-                best(rows.filter { eligible($0, remembered: true) }) ?? best(rows.filter(spelled))
+                heard(rows.filter { eligible($0, remembered: true) }) ?? heard(rows.filter(spelled))
             }
             // One release name can stand for every team, so the watched team goes first: under that name, then under
             // another one in the same picture.
-            let own = offered.filter { row in
+            let team = offered.filter { row in
                 continuing.isWatchedTeam(row, after: saved?.sourceRow?.filename)
                     && (eligible(row, remembered: true) || spelled(row))
             }
+            let own = watchedRow.map { StreamRanking.sameSeriesSpelling(team, watching: $0) } ?? team
             let named = own.filter { $0.behaviorHints?.bingeGroup == continuing.release }
             // The last choice is the watched release in another language. That is better than no next episode.
-            return best(named) ?? best(own.filter { StreamRanking.episodeFile($0).height == floor })
+            return heard(named) ?? heard(own.filter { StreamRanking.episodeFile($0).height == floor })
                 ?? bestOfWatched(same) ?? best(offered.filter { eligible($0, remembered: false) })
                 ?? bestOfWatched(withoutExtras(group.streams.filter {
                     !continuing.admits($0, cached: cached)
@@ -594,10 +613,18 @@ struct CWInstalledSource: Sendable {
             return exact
         }
         func best(_ groups: [CoreStreamSourceGroup]) -> CoreStream? {
-            let chosen = StreamRanking.best(groups, continuity: saved?.qualityText, binge: watched.release,
-                                            pin: pin, debridCachedHashes: cached)
-            guard target.seconds == nil else { return chosen }
-            return nearestCopy(of: chosen, in: groups.flatMap(\.streams), heard: watched.language)
+            func ranked(_ groups: [CoreStreamSourceGroup]) -> CoreStream? {
+                StreamRanking.best(groups, continuity: saved?.qualityText, binge: watched.release,
+                                   pin: pin, debridCachedHashes: cached)
+            }
+            guard target.seconds == nil else { return ranked(groups) }
+            // Every group here is the installed add-on's one answer.
+            return bestHeard(groups.flatMap(\.streams), watched.language) { rows in
+                bestHeaded(rows) { rows in
+                    nearestCopy(of: ranked([.init(id: group.id, addon: group.addon, streams: rows)]),
+                                in: rows, heard: watched.language)
+                }
+            }
         }
         guard target.seconds == nil, let edition else { return best(groups) }
         // The proof can cover several teams under one release name. The watched one still goes first.

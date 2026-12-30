@@ -379,9 +379,11 @@ enum AppleCWSelectionTests {
         let perLanguage = CWInstalledSource.Continuity(release: "addon|2160p|WEB-DL|English", language: "en",
                                                        team: heard.teamKey, grade: heard.grade?.rawValue)
         // One release name for every team: the watched team comes first, also beside a name the app cannot read.
-        func file(_ name: String, size: Int = 4_000_000_000, path: String = "x", label: String = "2160p", release: String = "addon|2160p|WEB-DL") -> CoreStream {
-            let data: [String: Any] = ["url": "https://cdn.invalid/\(path)/\(name.addingPercentEncoding(withAllowedCharacters: .alphanumerics)!)?sig=\(size)&exp=4102444800",
+        func file(_ name: String, size: Int = 4_000_000_000, path: String = "x", label: String = "2160p", release: String = "addon|2160p|WEB-DL",
+                  about: String? = nil) -> CoreStream {
+            var data: [String: Any] = ["url": "https://cdn.invalid/\(path)/\(name.addingPercentEncoding(withAllowedCharacters: .alphanumerics)!)?sig=\(size)&exp=4102444800",
                                        "name": label, "behaviorHints": ["filename": name, "bingeGroup": release, "videoSize": size]]
+            data["description"] = about
             return stream(data)
         }
         let oneName = CWInstalledSource.Continuity(release: "addon|2160p|WEB-DL", language: "en", team: heard.teamKey, grade: heard.grade?.rawValue)
@@ -414,6 +416,39 @@ enum AppleCWSelectionTests {
             let other = file("Example.S01E02.2160p.WEB-DL.HEVC-TeamTwo.mkv", size: 4_000_000_000)
             let own = file(name, size: 9_000_000_000)
             check(carryOn([other, own], floor: 2160, oneName) == own && near != own, "a nearer size never beats the watched team")
+        }
+        // A line above the file name can name another show. The same line above the watched file makes it right.
+        do {
+            let old = previousEntry
+            defer { previousEntry = old }
+            let name = "Example.S01E02.2160p.WEB-DL.HEVC-TeamOne.mkv", first = "Example.S01E01.2160p.WEB-DL.HEVC-TeamOne.mkv"
+            let plainRow = file(name)
+            func headed(_ line: String) -> CoreStream { file(name, path: "h", about: line + "\n" + name) }
+            previousEntry.sourceRow = .init(description: first, filename: first, videoSize: 4_000_000_000)
+            for line in ["Example UK S01 COMPLETE", "Example (UK) (2001) S01 2160p", "Other Show S01", "Title: Other Show"] {
+                check(carryOn([headed(line)], floor: 2160, oneName) == nil, "a file under the heading " + line + " is another show")
+                check(carryOn([headed(line), plainRow], floor: 2160, oneName) == plainRow, "the right file plays beside " + line)
+                previousEntry.sourceRow = .init(description: line + "\n" + first, filename: first, videoSize: 4_000_000_000)
+                check(carryOn([headed(line)], floor: 2160, oneName) == headed(line), "the watched heading goes on: " + line)
+                previousEntry.sourceRow = nil
+                check(carryOn([headed(line)], floor: 2160, oneName) == headed(line)
+                        && carryOn([headed(line), plainRow], floor: 2160, oneName) == plainRow,
+                      "an older record only puts the plain file first: " + line)
+                previousEntry.sourceRow = .init(description: first, filename: first, videoSize: 4_000_000_000)
+            }
+            for line in ["Example S01 COMPLETE 2160p", "4 GB", "34 seeders", "DDP 5.1 | HDR", "Provider"] {
+                check(carryOn([headed(line)], floor: 2160, oneName) == headed(line), "a neutral line never refuses: " + line)
+            }
+            // The heard language comes first, no label second, whether the file or the label names it.
+            let spoken = file("Example.S01E02.2160p.WEB-DL.English.HEVC-TeamOne.mkv"), labelled = file(name, path: "h", label: "2160p English")
+            for row in [spoken, labelled] {
+                check(carryOn([plainRow, row], floor: 2160, oneName) == row && carryOn([row, plainRow], floor: 2160, oneName) == row,
+                      "the watched team in the heard language comes before the same file without a label")
+            }
+            let foreignTeam = file("Example.S01E02.2160p.WEB-DL.English.HEVC-TeamTwo.mkv")
+            check(carryOn([foreignTeam, plainRow], floor: 2160, oneName) == plainRow, "a label never beats the watched team")
+            let year = file("Example.1978.S01E02.2160p.WEB-DL.HEVC-TeamOne.mkv", path: "h")
+            check(carryOn([year, plainRow], floor: 2160, oneName) == plainRow, "the watched spelling of the show goes first")
         }
         // A pack folder holds the episode when its range does. The file still has to name the right one.
         func located(_ folder: String, _ name: String) -> Bool {
