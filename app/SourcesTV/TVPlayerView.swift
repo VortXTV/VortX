@@ -2088,7 +2088,11 @@ struct TVPlayerView: View {
             panelHistory.invalidate(unless: owner)
             if showOptions, panelKind == .skipPreferences, editingSkipChoices != editableSkipSlot { closePanel() }
         }
-        .onChange(of: showOptions || loadFailed) { _, listsSources in engineChanges.followAll(listsSources) }
+        .onChange(of: showOptions || loadFailed) { _, listsSources in
+            // The episode browser can present its panel without going through openPanel.
+            if listsSources, subtitleTiming.earTool != nil { subtitleTiming.closeTool(.ear) }
+            engineChanges.followAll(listsSources)
+        }
         .onChange(of: liveAlternativeExpired) { _, expired in
             if expired { closePanel() }
         }
@@ -8513,6 +8517,7 @@ struct TVPlayerView: View {
         playerBrowser = nil
         let sourcePanel = kind == .sources || kind == .quality || kind == .sourceAudio || kind == .liveAlternatives
         guard !refinding, !loadFailed || (failedEpisodeResolutionTarget == nil && sourcePanel) else { return }
+        if subtitleTiming.earTool != nil { subtitleTiming.closeTool(.ear) }
         sourceReading = nil
         if !resumingDialog {
             panelHistory.show(kind, from: showOptions ? panelKind : nil, invoking: invokingPanelRow, owner: panelOwner)
@@ -13147,7 +13152,7 @@ struct TVPlayerView: View {
         case .menu:
             subtitleTiming.closeTool(.ear)
             returnFromDialog(.ear)
-        case .playPause: viewerToggle()
+        case .playPause: toggle()
         case .leftArrow: subtitleTiming.moveEarAnswer(-1)
         case .rightArrow: subtitleTiming.moveEarAnswer(1)
         case .select:
@@ -13155,10 +13160,11 @@ struct TVPlayerView: View {
                   playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return }
             if ear.awaitsAnswer {
                 subtitleTiming.earAnswer(ear.focusedAnswer)
+                if isPaused || playbackDeadlineClock.isPaused { showControls() }
             } else if ear.isPaused {
                 if isPaused { viewerPlay(shareWithParty: true) }
             } else if !isPaused, !playbackDeadlineClock.isPaused {
-                subtitleTiming.earPress(.mark)
+                subtitleTiming.earPress(.mark, positionMs: subtitleTimingPositionMs)
             }
         default: break
         }
@@ -14609,7 +14615,7 @@ struct TVPlayerView: View {
         let allowed = skipTimeline.allowsCountdown(for: skip, requireAgreement: autoSkipKinds.title.requireAgreement,
                                                    pending: skipTimingPending) && ownsSkipCountdown
         let promptAvailable = controlsHidden && !showOptions && !stillWatching && !loadFailed
-            && (skip?.kind == .credits || upNextRemaining == nil)
+            && subtitleTiming.earTool == nil && (skip?.kind == .credits || upNextRemaining == nil)
         let decision = AutoSkipCountdownPolicy.advance(
             state: &autoSkipCountdown,
             mediaID: autoSkipMediaIdentity,
@@ -14818,7 +14824,7 @@ struct TVPlayerView: View {
 
     private var skipPillSegment: SkipSegment? {
         guard hasStartedPlaying, !loadFailed, controlsHidden, let seg = currentSkip,
-              upNextRemaining == nil, !isCreditsUpNext,
+              subtitleTiming.earTool == nil, upNextRemaining == nil, !isCreditsUpNext,
               let key = skipPillSegmentKey(seg),
               !skipActionDelayed || autoSkipRemaining(for: seg) != nil,
               key != skipPillSegmentKey(skipPillDismissedSegment),

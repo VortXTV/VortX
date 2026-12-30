@@ -4064,7 +4064,11 @@ struct PlayerScreen: View {
         .onValueChange(of: panel == .skipPreferences ? currentSkip : nil) { _ in
             if panel == .skipPreferences { panelRows = skipPreferenceRows() }
         }
-        .onValueChange(of: panel != nil || loadFailed) { listsSources in engineChanges.followAll(listsSources) }
+        .onValueChange(of: panel != nil || loadFailed) { listsSources in
+            // The episode browser can present its panel without going through openPanel.
+            if listsSources, subtitleTiming.earTool != nil { subtitleTiming.closeTool(.ear) }
+            engineChanges.followAll(listsSources)
+        }
         .onValueChange(of: liveAlternativeExpired) { expired in
             if expired { close() }
         }
@@ -4517,7 +4521,7 @@ struct PlayerScreen: View {
             // Up Next still replaces this prompt so the two end-of-episode actions never stack.
             // Suppressed while locked: the pill is a tap-to-seek affordance, and the whole point of the
             // lock is that no stray tap can move playback.
-            if hasStartedPlaying, let seg = currentSkip,
+            if hasStartedPlaying, let seg = currentSkip, subtitleTiming.earTool == nil,
                !autoSkipCountdownShown.isSuppressed(for: seg),
                !skipActionDelayed || autoSkipRemaining(for: seg) != nil,
                PlayerSkipChromePolicy.showsPrompt(controlsVisible: controlsVisible,
@@ -8236,7 +8240,10 @@ struct PlayerScreen: View {
                 coordinator.player?.stop()
                 VXProbeState.shared.failPlayer(playbackGateToken)
             },
-            publish: { withAnimation { loadFailed = true } }
+            publish: {
+                subtitleTiming.closeTool(.ear)
+                withAnimation { loadFailed = true }
+            }
         )
     }
 
@@ -15305,7 +15312,7 @@ struct PlayerScreen: View {
 
     private func skipImmediately(_ segment: SkipSegment) {
         guard hasStartedPlaying, !loadFailed, !isLocked, currentSkip == segment,
-              !skipActionDelayed, !autoSkipCountdown.isSuppressed(for: segment),
+              subtitleTiming.earTool == nil, !skipActionDelayed, !autoSkipCountdown.isSuppressed(for: segment),
               skipTimeline.manualPrompt(at: currentTime, offset: autoSkipKinds.introPromptOffset,
                                         pending: skipTimingPending) == segment else { return }
         AutoSkipCountdownPolicy.complete(state: &autoSkipCountdown, segment: segment)
@@ -15440,7 +15447,7 @@ struct PlayerScreen: View {
         let allowed = skipTimeline.allowsCountdown(for: skip, requireAgreement: autoSkipKinds.title.requireAgreement,
                                                    pending: skipTimingPending) && ownsSkipCountdown
         let promptAvailable = !controlsVisible && !isLocked && panel == nil && !skipEditActive
-            && !stillWatchingPrompt && !loadFailed
+            && !stillWatchingPrompt && !loadFailed && subtitleTiming.earTool == nil
             && (skip?.kind == .credits || upNextRemaining == nil)
         let decision = AutoSkipCountdownPolicy.advance(
             state: &autoSkipCountdown,
@@ -16584,7 +16591,7 @@ struct PlayerScreen: View {
 
     private func markForEarTool(_ control: SubtitleEarTool.Control) {
         guard acceptsEarInput, !isPaused, !playbackDeadlineClock.isPaused else { return }
-        subtitleTiming.earPress(control)
+        subtitleTiming.earPress(control, positionMs: subtitleTimingPositionMs)
     }
 
     private func answerForEarTool(_ answer: SubtitleEarTool.Answer) {
@@ -19364,6 +19371,7 @@ struct PlayerScreen: View {
             default: break
             }
         }
+        if subtitleTiming.earTool != nil { subtitleTiming.closeTool(.ear) }
         if panel?.isSourcePicker == true, panel != p { movieFiles.cancel() }
         if panel == .liveAlternatives, panel != p { liveAlternativePicker = nil }
         if !resumingDialog { recordPanelOpening(p) }

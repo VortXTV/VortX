@@ -444,7 +444,7 @@ final class SubtitleTimingCoordinator: ObservableObject {
     func playbackSeeked() {
         seekedSincePause = true
         linePicker?.seeked()
-        if let outcome = earTool?.seeked() { earFinished(outcome) }
+        interruptEarMeasurement()
     }
 
     func moveLineFocus(_ step: Int) { linePicker?.moveFocus(step) }
@@ -496,9 +496,9 @@ final class SubtitleTimingCoordinator: ObservableObject {
         return outcome.resumes
     }
 
-    func earPress(_ control: SubtitleEarTool.Control) {
-        guard var tool = earTool else { return }
-        let outcome = tool.press(control, atMs: clock(), currentHandSeconds: toolHandSeconds)
+    func earPress(_ control: SubtitleEarTool.Control, positionMs: Int64) {
+        guard waiting == nil, var tool = earTool else { return }
+        let outcome = tool.press(control, atMs: positionMs, currentHandSeconds: toolHandSeconds, uptimeMs: clock())
         earTool = tool
         if let outcome { earFinished(outcome) }
     }
@@ -518,6 +518,13 @@ final class SubtitleTimingCoordinator: ObservableObject {
 
     private func closeTools() {
         [SubtitleTimingTool.line, .ear].forEach(closeTool)
+    }
+
+    /// A correction can arrive inside the effect pump. Announce the reset without submitting another event.
+    private func interruptEarMeasurement() {
+        if case .refused(let refusal)? = earTool?.interrupted() {
+            show(SubtitleTimingLine(refusal.copy))
+        }
     }
 
     /// Presses too far apart keep the bar open for another try; any other result closes it.
@@ -932,7 +939,10 @@ final class SubtitleTimingCoordinator: ObservableObject {
     }
 
     private func publish() {
-        if state != machine.state { state = machine.state }
+        if state != machine.state {
+            interruptEarMeasurement()
+            state = machine.state
+        }
         // The file or the hand value under the open line picker moved: its lines are read again.
         if linePicker != nil, lineListState != machine.state { readLines() }
         let line = page().lines.first?.text ?? machine.statusText

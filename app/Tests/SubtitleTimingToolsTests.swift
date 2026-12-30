@@ -248,7 +248,7 @@ enum SubtitleTimingToolsTests {
             case "answer":
                 step = tool.answer(event.first == "sound" ? .sound : .subtitle,
                                    currentHandSeconds: vector.initialHandSeconds)
-            case "seek": step = tool.seeked()
+            case "seek": step = tool.interrupted()
             case "pause": step = tool.playbackPaused()
             case "play": tool.playbackResumed()
             default:
@@ -305,7 +305,7 @@ enum SubtitleTimingToolsTests {
         var touch = SubtitleEarTool(form: .touch)
         check("a fresh tool has nothing marked", !touch.isHalfway && !touch.awaitsAnswer)
         check("a pause before either press refuses nothing", touch.playbackPaused() == nil)
-        check("a seek while paused cannot enable marks", touch.seeked() == nil && touch.isPaused)
+        check("a seek while paused cannot enable marks", touch.interrupted() == nil && touch.isPaused)
         check("keyboard and pointer events cannot mark paused playback",
               touch.press(.mark, atMs: 100, currentHandSeconds: 0) == nil &&
               touch.press(.see, atMs: 200, currentHandSeconds: 0) == nil && !touch.isHalfway && touch.form == .touch)
