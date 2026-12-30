@@ -248,8 +248,9 @@ enum SubtitleTimingToolsTests {
             case "answer":
                 step = tool.answer(event.first == "sound" ? .sound : .subtitle,
                                    currentHandSeconds: vector.initialHandSeconds)
-            case "seek", "pause":
-                step = tool.interrupted()
+            case "seek": step = tool.seeked()
+            case "pause": step = tool.playbackPaused()
+            case "play": tool.playbackResumed()
             default:
                 check("\(vector.id) uses a known event (\(event.type))", false)
             }
@@ -303,12 +304,17 @@ enum SubtitleTimingToolsTests {
     @MainActor private static func checkEarToolEdges() {
         var touch = SubtitleEarTool(form: .touch)
         check("a fresh tool has nothing marked", !touch.isHalfway && !touch.awaitsAnswer)
-        check("an interruption before any press refuses nothing", touch.interrupted() == nil)
+        check("a pause before either press refuses nothing", touch.playbackPaused() == nil)
+        check("a seek while paused cannot enable marks", touch.seeked() == nil && touch.isPaused)
+        check("keyboard and pointer events cannot mark paused playback",
+              touch.press(.mark, atMs: 100, currentHandSeconds: 0) == nil &&
+              touch.press(.see, atMs: 200, currentHandSeconds: 0) == nil && !touch.isHalfway && touch.form == .touch)
+        touch.playbackResumed()
         check("one press waits for the other", touch.press(.hear, atMs: 1000, currentHandSeconds: 0) == nil)
-        check("the same press again moves its moment", touch.press(.hear, atMs: 1500, currentHandSeconds: 0) == nil
-              && touch.isHalfway)
+        check("a duplicate tap cannot move the first mark", touch.press(.hear, atMs: 1500, currentHandSeconds: 0) == nil
+              && touch.heardAtMs == 1000)
         check("the other press gives the result",
-              touch.press(.see, atMs: 2000, currentHandSeconds: 0) == .changed(handSeconds: -0.5, deltaSeconds: -0.5, resumes: false))
+              touch.press(.see, atMs: 2000, currentHandSeconds: 0) == .changed(handSeconds: -1, deltaSeconds: -1, resumes: false))
         check("a result starts the tool over", touch == SubtitleEarTool(form: .touch))
 
         var remote = SubtitleEarTool(form: .remote)
@@ -318,7 +324,8 @@ enum SubtitleTimingToolsTests {
         check("two marks ask which came first", remote.awaitsAnswer && !remote.isHalfway)
         check("a third mark is ignored while the question is open",
               remote.press(.mark, atMs: 5400, currentHandSeconds: 0) == nil && remote.awaitsAnswer)
-        check("an interruption after both marks refuses nothing", remote.interrupted() == nil && remote.awaitsAnswer)
+        check("pausing after both marks keeps the measured pair without resuming",
+              remote.playbackPaused() == nil && remote.awaitsAnswer && remote.prompt == C.T_EAR_QUESTION)
         check("the default answer focus is the sound", remote.focusedAnswer == .sound)
         remote.moveAnswerFocus(1)
         check("focus moves to the subtitle", remote.focusedAnswer == .subtitle)

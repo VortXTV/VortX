@@ -25,7 +25,7 @@ final class SubtitleTimingCoordinator: ObservableObject {
     @Published private(set) var state: SubtitleTimingState = .original(.none)
     /// The line picker while "Match a line I heard" is open (design S3).
     @Published private(set) var linePicker: SubtitleLinePicker?
-    /// The ear bar while "Time it by ear" is open (design S3).
+    /// The ear bar while "Sync a spoken line" is open (design S3).
     @Published private(set) var earTool: SubtitleEarTool?
     /// The subtitles accepted in this load, by their own attempt or by the quiet check (design S4).
     @Published private(set) var fits: Set<String> = []
@@ -411,11 +411,11 @@ final class SubtitleTimingCoordinator: ObservableObject {
         readLines()
     }
 
-    /// "Time it by ear": two buttons on touch and pointer, one Mark control on a remote.
-    func openEarTool(form: SubtitleEarTool.Form) {
+    /// "Sync a spoken line": two buttons on touch and pointer, one Mark control on a remote.
+    func openEarTool(form: SubtitleEarTool.Form, paused: Bool) {
         guard page().rows.contains(.tap) else { return }
         closeTools()
-        earTool = SubtitleEarTool(form: form)
+        earTool = SubtitleEarTool(form: form, paused: paused)
     }
 
     /// Closes one tool with no change.
@@ -431,17 +431,20 @@ final class SubtitleTimingCoordinator: ObservableObject {
     func playbackPaused(atMs positionMs: Int64, byTool: Bool) {
         seekedSincePause = false
         linePicker?.paused(atMs: positionMs, byTool: byTool)
-        interruptEarTool()
+        if let outcome = earTool?.playbackPaused() { earFinished(outcome) }
     }
 
     /// Playback went on: the line tool waits for a new pause.
-    func playbackResumed() { linePicker?.played() }
+    func playbackResumed() {
+        linePicker?.played()
+        earTool?.playbackResumed()
+    }
 
     /// A seek drops the line tool's anchor and cancels the ear tool's presses.
     func playbackSeeked() {
         seekedSincePause = true
         linePicker?.seeked()
-        interruptEarTool()
+        if let outcome = earTool?.seeked() { earFinished(outcome) }
     }
 
     func moveLineFocus(_ step: Int) { linePicker?.moveFocus(step) }
@@ -515,13 +518,6 @@ final class SubtitleTimingCoordinator: ObservableObject {
 
     private func closeTools() {
         [SubtitleTimingTool.line, .ear].forEach(closeTool)
-    }
-
-    private func interruptEarTool() {
-        guard var tool = earTool else { return }
-        let outcome = tool.interrupted()
-        earTool = tool
-        if let outcome { earFinished(outcome) }
     }
 
     /// Presses too far apart keep the bar open for another try; any other result closes it.

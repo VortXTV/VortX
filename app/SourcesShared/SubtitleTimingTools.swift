@@ -2,7 +2,7 @@ import Foundation
 
 // The two hand timing tools (design S3, task A7), as pure values the coordinator drives and the player
 // surfaces draw. "Match a line I heard" anchors on a pause the viewer makes, never on the moment the tool
-// opened; "Time it by ear" takes two presses on the same line. Both hand back a change for the normal hand
+// opened; "Sync a spoken line" takes two presses on the same line. Both hand back a change for the normal hand
 // path or a refusal; neither reads the clock, the player or the network.
 
 /// What a hand tool gives back: a new hand value (with the change from the current one and, for the line
@@ -450,10 +450,8 @@ struct SubtitleLinePicker: Hashable, Sendable {
 
 // MARK: - Ear tool
 
-/// "Time it by ear": the moment a line is heard and the moment its subtitle is seen, `hand + (heard - seen)`.
-/// Touch and pointer press "I hear it" and "I see it" once each; a remote presses one "Mark" control twice
-/// and then answers "Which came first?". A seek or a pause between the presses, or presses more than
-/// `TWO_TAP_MAX_GAP_S` apart, refuse. Every result starts the tool over.
+/// Match one spoken line to its subtitle. Touch identifies each event directly. A remote or keyboard
+/// records two moments, then asks which happened first. The adjustment is `hand + (heard - seen)`.
 struct SubtitleEarTool: Hashable, Sendable {
     enum Form: Hashable, Sendable {
         case touch, remote
@@ -467,14 +465,40 @@ struct SubtitleEarTool: Hashable, Sendable {
         case sound, subtitle
     }
 
+    private typealias C = SubtitleTimingContract
     private(set) var form: Form
+    private(set) var isPaused: Bool
     private(set) var heardAtMs: Int64?
     private(set) var seenAtMs: Int64?
     private(set) var marksMs: [Int64] = []
     private(set) var focusedAnswer: Answer = .sound
 
-    init(form: Form) {
+    init(form: Form, paused: Bool = false) {
         self.form = form
+        isPaused = paused
+    }
+
+    var prompt: SubtitleTimingContract.Copy {
+        if awaitsAnswer { return C.T_EAR_QUESTION }
+        if isPaused { return C.T_EAR_PROMPT_PAUSED }
+        if form == .remote { return isHalfway ? C.T_EAR_PROMPT_AGAIN : C.T_EAR_PROMPT_REMOTE }
+        if heardAtMs != nil { return C.T_EAR_PROMPT_SEE }
+        if seenAtMs != nil { return C.T_EAR_PROMPT_HEAR }
+        return C.T_EAR_PROMPT_TOUCH
+    }
+
+    var markLabel: SubtitleTimingContract.Copy {
+        isHalfway ? C.T_EAR_MARK_AGAIN : C.T_EAR_MARK
+    }
+
+    /// The virtual tvOS buttons follow the physical remote, including a distinct identity for each mark.
+    var focusedControl: SubtitleTimingContract.Copy {
+        if awaitsAnswer { return focusedAnswer == .sound ? C.T_EAR_SOUND : C.T_EAR_SUBTITLE }
+        return isPaused ? C.T_EAR_PLAY : markLabel
+    }
+
+    var remoteControls: [SubtitleTimingContract.Copy] {
+        awaitsAnswer ? [C.T_EAR_SOUND, C.T_EAR_SUBTITLE] : [focusedControl]
     }
 
     /// One press made, the other still to come.
@@ -488,6 +512,7 @@ struct SubtitleEarTool: Hashable, Sendable {
     /// A press at `atMs` (any steady clock). A keyboard "Mark" on the touch bar before any press switches to
     /// the remote form, as on the web and the Mac.
     mutating func press(_ control: Control, atMs: Int64, currentHandSeconds: Double) -> SubtitleToolOutcome? {
+        guard !isPaused else { return nil }
         switch (form, control) {
         case (.touch, .mark):
             guard heardAtMs == nil, seenAtMs == nil else { return nil }
@@ -495,8 +520,10 @@ struct SubtitleEarTool: Hashable, Sendable {
             marksMs = [atMs]
             return nil
         case (.touch, .hear):
+            guard heardAtMs == nil else { return nil }
             heardAtMs = atMs
         case (.touch, .see):
+            guard seenAtMs == nil else { return nil }
             seenAtMs = atMs
         case (.remote, .mark):
             guard marksMs.count < 2 else { return nil }
@@ -519,19 +546,29 @@ struct SubtitleEarTool: Hashable, Sendable {
         return finish(Self.outcome(heard: heard, seen: seen, current: currentHandSeconds))
     }
 
-    /// Moves the remote's focus between "The sound" (left) and "The subtitle" (right).
+    /// Left and Right only change focus while the choices are visible.
     mutating func moveAnswerFocus(_ step: Int) {
-        guard step != 0 else { return }
+        guard awaitsAnswer, step != 0 else { return }
         focusedAnswer = step < 0 ? .sound : .subtitle
     }
 
-    /// A seek or a pause: between the two presses it refuses; otherwise it changes nothing.
-    mutating func interrupted() -> SubtitleToolOutcome? {
-        isHalfway ? finish(.refused(.tapsApart)) : nil
+    /// A pause cannot separate the two marks. A completed measurement can still be answered while paused.
+    mutating func playbackPaused() -> SubtitleToolOutcome? {
+        isPaused = true
+        return isHalfway ? finish(.refused(.tapsApart)) : nil
+    }
+
+    mutating func playbackResumed() { isPaused = false }
+
+    /// The question also belongs to the old scene. Discard both marks before accepting another answer.
+    mutating func seeked() -> SubtitleToolOutcome? {
+        let halfway = isHalfway
+        self = SubtitleEarTool(form: form, paused: isPaused)
+        return halfway ? .refused(.tapsApart) : nil
     }
 
     private mutating func finish(_ outcome: SubtitleToolOutcome) -> SubtitleToolOutcome {
-        self = SubtitleEarTool(form: form)
+        self = SubtitleEarTool(form: form, paused: isPaused)
         return outcome
     }
 

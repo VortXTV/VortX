@@ -34,7 +34,7 @@ private typealias C = SubtitleTimingContract
     player.externalDelayOnly = true
     let noDelay = makeCoordinator(player)
     noDelay.didMount(subtitleKey: "embedded:en:y", kind: .embedded, url: nil, mount: nil)
-    noDelay.openEarTool(form: .touch)
+    noDelay.openEarTool(form: .touch, paused: false)
     check(noDelay.earTool == nil, "the ear tool does not open without a player delay")
 }
 
@@ -325,7 +325,7 @@ private typealias C = SubtitleTimingContract
     let coordinator = makeCoordinator(player)
     showWithLines(coordinator, player)
     coordinator.openLineTool(paused: true, positionMs: 1000)
-    coordinator.openEarTool(form: .remote)
+    coordinator.openEarTool(form: .remote, paused: false)
     check(coordinator.linePicker == nil && coordinator.earTool == SubtitleEarTool(form: .remote),
           "the ear bar opens alone, the line picker closes")
     player.now = 200_000
@@ -341,13 +341,54 @@ private typealias C = SubtitleTimingContract
     check(coordinator.earTool == nil, "the bar closes after a result")
 }
 
+@MainActor private func earInterruptedWhileOpen() {
+    let player = FakePlayer()
+    let coordinator = makeCoordinator(player)
+    showWithLines(coordinator, player)
+    coordinator.openEarTool(form: .remote, paused: true)
+    check(coordinator.earTool?.prompt == C.T_EAR_PROMPT_PAUSED && coordinator.earTool?.remoteControls == [C.T_EAR_PLAY] && player.calls.isEmpty,
+          "opening on pause offers Play without resuming")
+    coordinator.earPress(.mark)
+    check(coordinator.earTool?.isHalfway == false, "Select cannot start a measurement while paused")
+    coordinator.playbackResumed()
+    check(coordinator.earTool?.prompt == C.T_EAR_PROMPT_REMOTE && coordinator.earTool?.remoteControls == [C.T_EAR_MARK],
+          "resuming starts at the first press")
+    coordinator.moveEarAnswer(1)
+    check(coordinator.earTool?.focusedAnswer == .sound, "arrows before the question cannot preselect a different answer")
+    player.now = 20_000
+    coordinator.earPress(.mark)
+    check(coordinator.earTool?.prompt == C.T_EAR_PROMPT_AGAIN && coordinator.earTool?.remoteControls == [C.T_EAR_MARK_AGAIN],
+          "the first press advances the label and instruction")
+    player.now += 500
+    coordinator.earPress(.mark)
+    check(coordinator.earTool?.awaitsAnswer == true && coordinator.earTool?.prompt == C.T_EAR_QUESTION,
+          "two live presses reach the question")
+    check(coordinator.earTool?.remoteControls == [C.T_EAR_SOUND, C.T_EAR_SUBTITLE],
+          "VoiceOver can only choose dialogue or subtitle after both presses")
+    coordinator.moveEarAnswer(1)
+    check(coordinator.earTool?.focusedControl == C.T_EAR_SUBTITLE, "the accessible and visible choices share focus")
+    coordinator.playbackSeeked()
+    coordinator.earAnswer(.subtitle)
+    check(coordinator.earTool == SubtitleEarTool(form: .remote) && delayWrites(player).isEmpty,
+          "a seek invalidates both marks and a queued answer")
+    coordinator.earPress(.mark)
+    coordinator.closeTool(.ear)
+    coordinator.earPress(.mark)
+    coordinator.earAnswer(.sound)
+    check(coordinator.earTool == nil && delayWrites(player).isEmpty, "Back discards a measurement without changing playback")
+    coordinator.openEarTool(form: .remote, paused: false)
+    check(coordinator.earTool == SubtitleEarTool(form: .remote), "reopening after Back starts on the first press")
+}
+
 @MainActor private func earToolOnTouch() {
     let player = FakePlayer()
     let coordinator = makeCoordinator(player)
     showWithLines(coordinator, player)
-    coordinator.openEarTool(form: .touch)
+    coordinator.openEarTool(form: .touch, paused: false)
     player.now = 0
+    check(coordinator.earTool?.prompt == C.T_EAR_PROMPT_TOUCH, "touch explains when to use both buttons")
     coordinator.earPress(.hear)
+    check(coordinator.earTool?.prompt == C.T_EAR_PROMPT_SEE, "hearing first asks for the words")
     player.now = 20_001
     coordinator.earPress(.see)
     check(coordinator.notice == SubtitleTimingLine(C.N_TAPS_APART) && delayWrites(player).isEmpty,
@@ -355,9 +396,13 @@ private typealias C = SubtitleTimingContract
     check(coordinator.earTool == SubtitleEarTool(form: .touch), "the bar stays open for another try")
     player.now = 30_000
     coordinator.earPress(.see)
+    check(coordinator.earTool?.prompt == C.T_EAR_PROMPT_HEAR, "seeing first asks for the same dialogue")
     coordinator.playbackPaused(atMs: 31_000, byTool: false)
-    check(coordinator.notice == SubtitleTimingLine(C.N_TAPS_APART) && coordinator.earTool == SubtitleEarTool(form: .touch),
+    check(coordinator.notice == SubtitleTimingLine(C.N_TAPS_APART) && coordinator.earTool == SubtitleEarTool(form: .touch, paused: true),
           "a pause between the presses cancels them")
+    coordinator.earPress(.see)
+    check(coordinator.earTool?.isHalfway == false, "touch cannot mark until playback resumes")
+    coordinator.playbackResumed()
     player.now = 40_000
     coordinator.earPress(.see)
     coordinator.playbackSeeked()
@@ -378,12 +423,12 @@ private typealias C = SubtitleTimingContract
     mountAndShow(coordinator, player, key: Fixture.keyB, url: Fixture.urlB, prepares: true)
     player.runJobs()
     check(coordinator.linePicker == nil, "another subtitle closes the line picker")
-    coordinator.openEarTool(form: .touch)
+    coordinator.openEarTool(form: .touch, paused: false)
     coordinator.earPress(.hear)
     coordinator.subtitleEnded()
     check(coordinator.earTool == nil && delayWrites(player).isEmpty, "subtitles off closes the ear bar with no change")
     showWithLines(coordinator, player)
-    coordinator.openEarTool(form: .remote)
+    coordinator.openEarTool(form: .remote, paused: false)
     check(coordinator.earTool != nil, "the ear bar opens again on the next subtitle")
     coordinator.didLoad(scope: Fixture.scope, profile: Fixture.profile, resetsDelay: false)
     check(coordinator.earTool == nil, "a new load closes the ear bar")
@@ -494,6 +539,7 @@ private typealias C = SubtitleTimingContract
     group("a remote search keeps to the matches and survives a new pause", aRemoteSearchKeepsToTheMatches)
     group("a tool result past the bound is refused", tooFarIsRefused)
     group("the ear tool on a remote marks twice and asks", earToolOnARemote)
+    group("pauses, seeks and Back discard stale marks", earInterruptedWhileOpen)
     group("the ear tool on touch takes one press each", earToolOnTouch)
     group("a new subtitle or load closes the tools with no change", aNewSubtitleClosesTheTools)
 }

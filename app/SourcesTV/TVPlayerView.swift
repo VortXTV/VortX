@@ -2039,18 +2039,15 @@ struct TVPlayerView: View {
         // The timing notice and the ear bar: over the top of the picture, outside every panel. The notice is
         // never focusable (design 5.10); the remote reaches the bar through handlePress (design S3).
         .overlay(alignment: .top) {
-            let earPress: @MainActor (SubtitleEarTool.Control) -> Void = { subtitleTiming.earPress($0) }
-            let earAnswer: @MainActor (SubtitleEarTool.Answer) -> Void = { subtitleTiming.earAnswer($0) }
-            let earClose: @MainActor () -> Void = { subtitleTiming.closeTool(.ear) }
             VStack(spacing: Theme.Space.sm) {
                 if let ear = subtitleTiming.earTool {
-                    SubtitleEarTimingBar(tool: ear, onPress: earPress, onAnswer: earAnswer, onClose: earClose)
+                    SubtitleEarTimingBar(tool: ear)
                 }
                 SubtitleTimingNoticeView(notice: subtitleTiming.notice)
             }
             .padding(.top, 60)
             .animation(.easeInOut(duration: 0.2), value: subtitleTiming.notice)
-            .animation(.easeInOut(duration: 0.2), value: subtitleTiming.earTool)
+            .animation(.easeInOut(duration: 0.2), value: subtitleTiming.earTool != nil)
         }
         // The hand tools follow the viewer's pauses; leaving the Timing page closes the line picker unchanged.
         .onChange(of: isPaused) { _, paused in
@@ -4033,6 +4030,10 @@ struct TVPlayerView: View {
             guard !showOptions || panelKind == .replay || playerBrowser?.mini != nil,
                   !showStreamQR, !refinding else { return false }
             if !isRepeat { handlePress(.playPause) }
+            return true
+        }
+        if subtitleTiming.earTool != nil, action == .seekBackward || action == .seekForward {
+            if !isRepeat { handleEarBarPress(action == .seekBackward ? .leftArrow : .rightArrow) }
             return true
         }
         guard acceptsPlayerCommand() else { return false }
@@ -12973,7 +12974,7 @@ struct TVPlayerView: View {
                     subtitleTiming.openLineTool(paused: isPaused, positionMs: subtitleTimingPositionMs)
                 case .tap:
                     suspendPanel(.ear)
-                    subtitleTiming.openEarTool(form: .remote)
+                    subtitleTiming.openEarTool(form: .remote, paused: isPaused)
                 default:
                     if let step = row.stepSeconds { adjustSubDelay(step) } else { subtitleTiming.perform(row) }
                 }
@@ -13110,8 +13111,7 @@ struct TVPlayerView: View {
         .accessibilityHidden(true)
     }
 
-    /// One control: Select marks, twice, then answers "Which came first?" with Left and Right choosing. Back
-    /// closes the bar with no change; play and pause still work and cancel a mark waiting for its pair.
+    /// Select only acts on the highlighted control. While paused it starts playback without marking.
     private func handleEarBarPress(_ type: UIPress.PressType) {
         guard let ear = subtitleTiming.earTool else { return }
         switch type {
@@ -13122,7 +13122,15 @@ struct TVPlayerView: View {
         case .leftArrow: subtitleTiming.moveEarAnswer(-1)
         case .rightArrow: subtitleTiming.moveEarAnswer(1)
         case .select:
-            if ear.awaitsAnswer { subtitleTiming.earAnswer(ear.focusedAnswer) } else { subtitleTiming.earPress(.mark) }
+            guard acceptsPlayerCommand(), !leftPlayback,
+                  playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return }
+            if ear.awaitsAnswer {
+                subtitleTiming.earAnswer(ear.focusedAnswer)
+            } else if ear.isPaused {
+                if isPaused { viewerPlay(shareWithParty: true) }
+            } else if !isPaused, !playbackDeadlineClock.isPaused {
+                subtitleTiming.earPress(.mark)
+            }
         default: break
         }
     }
@@ -19257,6 +19265,13 @@ struct TVPlayerView: View {
             ]
         }
 
+        if let ear = subtitleTiming.earTool {
+            return ear.remoteControls.map { control in
+                .init(id: control.id, label: control.text, value: ear.prompt.text,
+                      traits: control == ear.focusedControl ? [.button, .selected] : .button)
+            }
+        }
+
         if showOptions, let picker = timingLinePicker {
             // "Match a line I heard" covers the Timing page: VoiceOver reads the picker, not the rows behind it.
             return SubtitleLinePickerRemote.elements(picker).map(lineAccessibilityItem)
@@ -19386,6 +19401,7 @@ struct TVPlayerView: View {
         if showingFailure || refinding { return failureAction.id }
         if stillWatching { return stillWatchingWantsStop ? "still-watching.stop" : "still-watching.continue" }
         if showStreamQR { return "stream-qr.close" }
+        if let ear = subtitleTiming.earTool { return ear.focusedControl.id }
         if showOptions, panelKind == .episodes, let menu = playerBrowser {
             return menu.policy.focus.map(menu.accessibilityID) ?? "browse.close"
         }
@@ -19495,6 +19511,11 @@ struct TVPlayerView: View {
         guard !showWatchParty else { return }
         // Delayed accessibility callbacks cannot regain controls hidden by a newer overlay.
         guard remoteAccessibilityItems.contains(where: { $0.id == identity && $0.isEnabled }) else { return }
+        if let ear = subtitleTiming.earTool, ear.awaitsAnswer {
+            if identity == SubtitleTimingContract.T_EAR_SOUND.id { subtitleTiming.moveEarAnswer(-1) }
+            if identity == SubtitleTimingContract.T_EAR_SUBTITLE.id { subtitleTiming.moveEarAnswer(1) }
+            return
+        }
         if showOptions, panelKind == .episodes, let menu = playerBrowser, identity.hasPrefix("browse.") {
             let target = menu.cells.first { menu.accessibilityID($0) == identity }
             if menu.policy.focus != target { playerBrowser?.policy.focus(target) }
@@ -19561,6 +19582,11 @@ struct TVPlayerView: View {
         }
         if showStreamQR && !stillWatching {
             if identity == "stream-qr.close" { showStreamQR = false }
+            return
+        }
+        if let ear = subtitleTiming.earTool, ear.remoteControls.contains(where: { $0.id == identity }) {
+            remoteAccessibilityFocus(identity)
+            handleEarBarPress(.select)
             return
         }
         if showOptions, let picker = timingLinePicker {
