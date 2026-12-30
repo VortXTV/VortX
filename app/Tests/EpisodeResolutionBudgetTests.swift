@@ -181,7 +181,9 @@ import Foundation
             precondition(surface.contains(".expectSelectedEpisode(from:") && surface.contains(".admitsMemberForPlayback(")
                          && selector.contains("return !prepared && admitsFreshResolution("),
                          "the episode browser can open an exact one-use link without broadening automatic Next")
-            precondition(surface.contains(".expectDirectNext(from:") && selector.contains("!prepared && !resolved && admitsDirectNext(")
+            precondition(surface.contains(".expectDirectNext(from:") && selector.contains("guard !prepared, !resolved, admitsDirectNext(")
+                         && selector.contains("directNext?.issuedInstallation = proof.installation")
+                         && selector.contains("directNext?.issuedResolutionURL = url")
                          && surface.contains("audio: selected?.lang ?? observedAudioLanguage")
                          && surface.contains("exhausted: exhaustedURLs"),
                          "both cold players bind the recovery to watched tracks, blocked media and issue-time admission")
