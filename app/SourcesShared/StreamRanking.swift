@@ -469,6 +469,24 @@ enum StreamRanking {
         return proven || !required
     }
 
+    /// A translated catalogue title is usable only when both positively numbered
+    /// files name the same series, including country and year qualifiers.
+    static func witnessedSeries(_ stream: CoreStream, watching current: CoreStream, title: String) -> Bool {
+        if perFileSeries(current, title: title, required: true) && perFileSeries(stream, title: title, required: true) {
+            return true
+        }
+        func prefix(_ row: CoreStream) -> String? {
+            let name = episodeBasename(row)
+            guard let marker = name.range(of: #"[ ._-](?:s[0-9]{1,4}e[0-9]{1,4}|[0-9]{1,3}x[0-9]{1,4})(?=$|[ ._-])"#,
+                                          options: .regularExpression) else { return nil }
+            let namePrefix = SourceTitleMatch.normalized(String(name[..<marker.lowerBound]))
+            return namePrefix.isEmpty ? nil : namePrefix
+        }
+        guard let observed = prefix(current), prefix(stream) == observed else { return false }
+        return perFileSeries(current, title: observed, required: true) &&
+            perFileSeries(stream, title: observed, required: true)
+    }
+
     private static func fileTeam(_ file: String) -> String? {
         // Fansub prefix or a terminal scene suffix after a codec. Bracketed
         // checksums, language, audio and encoding tags are not team names.

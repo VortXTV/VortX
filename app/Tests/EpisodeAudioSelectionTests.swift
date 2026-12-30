@@ -258,8 +258,149 @@ extension SourcePreferences {
         check(inventory.evaluate(owner: "b", languages: ["fra", "eng"], desired: proof.language, now: 2,
             requireKnownMatch: true, selectedLanguage: "eng") == .accepted && inventory.permitsCommit(owner: "b")
             && !inventory.permitsCommit(owner: "a"), "only the confirmed replacement can commit")
+        witnessedDeliveryChecks(check)
         EpisodeContinuationTests.run(check)
         if failures > 0 { print("FAIL \(failures) assertions"); exit(1) }
         print("PASS \(checks) checks for prepared and cold audio selection, unique member checks, ranking, retry and decoder admission")
+    }
+}
+
+extension EpisodeAudioSelectionTests {
+    @MainActor private static func witnessedDeliveryChecks(_ check: (Bool, String) -> Void) {
+        let base = "https://provider.example.org", addon = "Provider", profile = UUID().uuidString
+        let owner = EpisodeSourceOwner(installed: [(base, addon)])
+        let standard = "https://cdn.example.org"
+        func row(_ episode: Int, series: String = "Example", grade: String = "WEB-DL", height: Int = 2160,
+                 label: String = "", server: String = standard, path: String = "media", leaf: String? = nil,
+                 query: String = "", release: String = "watched", size: Int = 3_000_000_000,
+                 extra: [String: Any] = [:]) -> CoreStream {
+            let name = "\(series).S01E0\(episode).\(height)p.\(grade)\(label).HEVC-Group.mkv"
+            let data: [String: Any] = [
+                "url": "\(server)/\(path)/\(leaf ?? name)\(query)", "name": "[RD+] 4K",
+                "behaviorHints": ["filename": name, "bingeGroup": release, "videoSize": size] as [String: Any]
+            ]
+            return try! JSONDecoder().decode(CoreStream.self, from: JSONSerialization.data(withJSONObject:
+                data.merging(extra) { _, value in value }))
+        }
+        let previous = row(1)
+        let file = StreamRanking.episodeFile(previous)
+        let choice = SeriesSourceSticky.Snapshot(seriesKey: "series", profile: profile, addon: addon,
+            bingeGroup: "watched", audioLanguage: "en", resolution: 2160, watchedClass: .instant,
+            installation: PlaybackInstallation.token(for: base, profile: profile), measuredResolution: 2160,
+            displayedHeight: 2160, sourceGrade: file.grade?.rawValue, releaseTeamKey: file.teamKey)
+        func select(_ rows: [CoreStream], watching: CoreStream?, title: String = "Example", prepared: Bool = false,
+                    origin: String = base, allow: (CoreStream) -> Bool = { _ in true }) -> [CoreStream] {
+            let result = owner.automaticGroups([.init(id: origin, addon: addon, streams: rows)], choice: choice,
+                season: 1, episode: 2, directOnly: prepared, watching: watching, checkingAudioFor: title, allowing: allow)
+            return StreamRanking.rankedCandidates(result, continuity: nil, binge: choice.bingeGroup,
+                sticky: choice.source, stickyAuthoritative: false, preserveChosenRelease: true,
+                desiredAudioLanguage: "en", qualityFloor: 2160, keepInstantSource: true, strictEpisode: true)
+        }
+        let lan = "http://192.168.1.5:3000"
+        let port = standard + ":8443"
+        let query = "?key=abc123&d=77"
+        let mp4 = row(2, leaf: "Example.S01E02.2160p.WEB-DL.HEVC-Group.mp4")
+        let rip = row(2, grade: "WEBRip")
+        let opaque = row(2, path: "playback", leaf: "a1234xy2")
+        let mountedOpaque = row(1, path: "playback", leaf: "a1234xy1")
+        let variants: [(String, CoreStream, CoreStream, String, Bool)] = [
+            ("country qualifier", row(1, series: "Example.US"), row(2, series: "Example.US"), "Example", false),
+            ("translated name", row(1, series: "Local.Name"), row(2, series: "Local.Name"), "Example", false),
+            ("opaque route", mountedOpaque, opaque, "Example", true),
+            ("custom HTTPS port", row(1, server: port), row(2, server: port), "Example", false),
+            ("home server", row(1, server: lan), row(2, server: lan), "Example", true),
+            ("matched query", row(1, query: query), row(2, query: query), "Example", false),
+            ("different video container", previous, mp4, "Example", false),
+            ("same web edition", previous, rip, "Example", false)
+        ]
+        let proof = owner.watchedRelease(choice)!
+        for (description, mounted, next, name, liveOnly) in variants {
+            let url = next.playableURL!
+            check(proof.admitsWatchedMember(next, url: url, base: base, watching: mounted,
+                season: 1, episode: 2, title: name) == !liveOnly &&
+                  proof.admitsFreshMember(next, url: url, base: base, watching: mounted,
+                season: 1, episode: 2, title: name) == liveOnly, "issue uses the same receipt for \(description)")
+            check(!proof.admitsWatchedMember(next, url: url, base: base, watching: mounted,
+                season: 1, episode: 3, title: name) && !proof.admitsFreshMember(next,
+                url: url, base: base, watching: mounted, season: 1, episode: 3, title: name),
+                  "a changed target cannot borrow \(description)")
+            if liveOnly {
+                check(!proof.admitsPrepared(next, url: url, base: base), "a fresh delivery cannot be a generic prepared link")
+            }
+            for prepared in [false, true] {
+                let chosen = select([next], watching: mounted, title: name, prepared: prepared)
+                check(chosen == (prepared && liveOnly ? [] : [next]), "witnessed \(description) prepared=\(prepared)")
+            }
+            check(select([next], watching: nil, title: name).isEmpty,
+                  "a missing active link cannot vouch for \(description)")
+            check(select([next], watching: mounted, title: name, origin: base + "/other").isEmpty &&
+                  select([next], watching: mounted, title: name, allow: { _ in false }).isEmpty,
+                  "ownership and caller filters remain binding for \(description)")
+        }
+        let labelledLAN = row(2, label: ".English", server: lan)
+        check(!proof.admitsPrepared(labelledLAN, url: labelledLAN.playableURL!, base: base) &&
+              select([labelledLAN], watching: previous).isEmpty && select([labelledLAN], watching: row(1, server: lan),
+              prepared: true).isEmpty, "a known-language label cannot bypass a local playback grant")
+        let signed = row(2, query: "?sig=a"), second = row(2, query: "?sig=b")
+        for label in ["", ".English"] {
+            let a = row(2, label: label, query: "?sig=a"), b = row(2, label: label, query: "?sig=b")
+            check(select([a, b], watching: previous) == [a] && select([b, a], watching: previous) == [b],
+                  "two rotated signatures identify one live file in provider order")
+            check(select([a, b], watching: previous, prepared: true).isEmpty && select([a], watching: previous).isEmpty,
+                  "a rotated signature does not grant a stored pick or a lone unbounded signature")
+        }
+        for other in [signed, row(2, query: "?sig=b", size: 400_000_000),
+                      row(2, query: "?sig=b", release: "other"), row(2, query: "?sig=b&exp=1"),
+                      row(2, query: "?sig=b&exp=invalid"), row(2, query: "?sig=b&target=other"),
+                      row(2, query: "?sig=b", extra: ["token": "fixture"])] {
+            check(select([signed, other], watching: previous).isEmpty, "a disputed signature does not authorize either copy")
+        }
+        let signedHints = ["behaviorHints": ["bingeGroup": "watched", "filename": "Example.S01E02.2160p.WEB-DL.HEVC-Group.mkv",
+            "videoSize": 3_000_000_000, "videoHash": "0123456789abcdef"] as [String: Any]]
+        let hashed = row(2, query: "?sig=a", extra: signedHints)
+        check(select([hashed, row(2, query: "?sig=b", extra: signedHints)], watching: previous) == [hashed],
+              "matching video hashes corroborate rotated signatures")
+        check(select([signed, row(2, query: "?signature=a")], watching: previous).isEmpty,
+              "renaming a signature does not demonstrate two signed addresses")
+        check(select([signed, second, row(2, query: "?sig=c", size: 9)], watching: previous).isEmpty,
+              "a third conflicting row defeats signature grouping")
+        for bad in [row(2, server: "http://127.0.0.1:3000"), row(2, server: "http://169.254.169.254:3000"),
+                    row(2, server: "http://192.168.1.6:3000"), row(2, server: "http://192.168.1.5:3001"),
+                    row(2, server: lan, path: "redirect"), row(2, server: lan, query: "?url=other"),
+                    row(2, server: lan, query: "?exp=1"), row(2, label: ".French", server: lan),
+                    row(2, server: lan, extra: ["requiresAuth": true])] {
+            check(select([bad], watching: row(1, server: lan)).isEmpty, "a home delivery cannot change authority or evidence")
+        }
+        check(select([row(2, server: "http://127.0.0.1:3000")], watching: row(1, server: "http://127.0.0.1:3000")).isEmpty,
+              "even a witnessed loopback address cannot authorize another request")
+        check(select([row(2, server: port)], watching: previous).isEmpty &&
+              select([row(2, query: query)], watching: previous).isEmpty,
+              "an unseen port or query is not a witnessed delivery")
+        check(select([opaque], watching: previous).isEmpty &&
+              select([row(2, path: "playback", leaf: "a1234xy1")], watching: mountedOpaque).isEmpty,
+              "a new route or repeat opaque locator cannot name the next file")
+        let translated = row(1, series: "Local.Name")
+        for wrong in [row(2, series: "Different"), row(3, series: "Local.Name"),
+                      row(2, series: "Local.Name", extra: ["description": "Different.S01E02"]),
+                      row(2, series: "Local.Name", leaf: "Different.S01E02.2160p.WEB-DL.HEVC-Group.mkv")] {
+            check(select([wrong], watching: translated).isEmpty, "the watched title cannot excuse a contradictory member")
+        }
+        let replay = EpisodeSourceReceipt(videoID: "next", owner: owner)
+        replay.directNext = .init(seriesID: "series", title: "Example", season: 1, episode: 2,
+            current: previous, excluded: [previous.playableURL!], audio: "en")
+        let video = CoreVideo(id: "next", title: nil, released: nil, overview: nil, thumbnail: nil, season: 1, episode: 2)
+        for (rows, expected) in [([rip], [rip]), ([mp4], [mp4]), ([signed, second], []), ([opaque], [])] {
+            replay.acceptWatched(.init(id: base, addon: addon, streams: rows), seriesID: "series",
+                provider: .init(source: .init(base: base, name: addon), videoID: "next", streamID: "next",
+                                metadataID: nil, matchesWatchedInstallation: true), deadline: .infinity)
+            let result = replay.recoverDirectNext(video, choice: choice) { $0.flatMap(\.streams) }
+            check((result?.candidates ?? []) == expected && replay.directNext?.ranked == expected,
+                  "only verified direct members may survive a final cold refind")
+        }
+        let normal = row(2)
+        check(select([rip, normal], watching: previous) == [normal], "keep the original grade before considering the web fallback")
+        check(select([row(2, grade: "WEBRip", height: 1080)], watching: previous).isEmpty &&
+              select([row(2, grade: "WEBRip", release: "other")], watching: previous).isEmpty,
+              "the web fallback does not change quality class or release")
     }
 }
