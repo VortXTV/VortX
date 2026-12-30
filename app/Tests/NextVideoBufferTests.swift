@@ -897,6 +897,33 @@ private enum NextVideoBufferTests {
             _ = try? await load(redirected)
             check(await redirected.calls.map(\.url) == [source], "no early provider action via redirect \(path)")
         }
+        let base = "https://provider.example/settings123/manifest.json?key=viewer99"
+        let independent: NextVideoLocationCheck = {
+            try NextVideoReadPolicy.requireIndependentDelivery($0, addonBase: base)
+            return true
+        }
+        for path in ["PROVIDER.example./rd/config/next.mkv", "provider.example/different/path/E02.mp4",
+                     "provider.example/streaming_provider/item.mkv", "edge.example/dl/%73ettings123/E02.mkv",
+                     "edge.example/files/viewer99/item.mp4"] {
+            let blocked = URL(string: "https://" + path)!
+            let origin = Origin()
+            await origin.signed(blocked)
+            let key = NextVideoPreloader.Key(episode: "s1e2", generation: 36, source: source)
+            let slot = NextVideoPreloader(prepare: { _, _, permits, _ in
+                try await load(origin, permits: permits)
+            })
+            slot.update(key, position: 650, duration: 1_000, eligible: true, expectedSize: nil,
+                        permitsMediaLocation: independent, allow: { true }, current: { true })
+            for _ in 0..<100 where slot.busy { try await Task.sleep(nanoseconds: 3_000_000) }
+            check(await origin.calls.map(\.url) == [source], "stop before contacting the configured provider")
+            check(slot.canUseSource(key) && slot.take(key) == nil, "deferral preserves the source at the switch")
+            slot.stop()
+            let direct = Origin()
+            _ = try? await NextVideoBuffer.load(source: blocked, expectedSize: nil, stream: await direct.stream,
+                                               permitsMediaLocation: independent, current: { true })
+            check(await direct.calls.isEmpty, "the initial request checks the installed add-on too")
+        }
+        check((try? await load(Origin(), permits: independent)) != nil, "ordinary CDN read remains available")
         for url in ["https://localhost./file", "https://local.media.local./file",
                     "https://delivery.example/file?token=" + String(repeating: "a", count: 32 * 1024)] {
             let origin = Origin()

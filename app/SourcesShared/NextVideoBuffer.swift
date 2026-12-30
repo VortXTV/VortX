@@ -107,7 +107,35 @@ enum VideoDelivery {
     }
 }
 
-typealias NextVideoLocationCheck = @Sendable (URL) -> Bool
+typealias NextVideoLocationCheck = @Sendable (URL) throws -> Bool
+
+/// Keep the installed add-on out of the video read path. Its endpoints can
+/// perform work even if they end in a video filename. Holding an action until
+/// play is different from finding a redirect to another episode.
+enum NextVideoReadPolicy {
+    struct Deferred: Error {}
+
+    static func requireIndependentDelivery(_ destination: URL, addonBase: String?) throws {
+        func host(_ url: URL) -> String? {
+            url.host?.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        }
+        guard let addonBase, let base = URL(string: addonBase),
+              let installed = host(base), !installed.isEmpty,
+              let delivery = host(destination), !delivery.isEmpty, installed != delivery,
+              let path = URLComponents(url: destination, resolvingAgainstBaseURL: false)?.path,
+              let baseParts = URLComponents(url: base, resolvingAgainstBaseURL: false)
+        else { throw Deferred() }
+        // A configured route can also be mirrored on a second host. Never log
+        // or retain the configured URL or its components in the buffered file.
+        let parts = Set(path.split(separator: "/"))
+        for segment in baseParts.path.split(separator: "/") where segment != "manifest.json" {
+            if parts.contains(segment) { throw Deferred() }
+        }
+        for item in baseParts.queryItems ?? [] {
+            if let value = item.value, !value.isEmpty, parts.contains(Substring(value)) { throw Deferred() }
+        }
+    }
+}
 
 /// An add-on can rename a row without changing its URL. Scope the exclusion to
 /// one in-player resolver task so a manual selection keeps the complete list.
@@ -468,7 +496,7 @@ final class NextVideoBuffer: Sendable {
             // Classify a contradictory member before an ordinary transport rejection
             // could send the same origin to the unbuffered player.
             guard url.absoluteString.utf8.count <= maximumURLBytes else { throw Refusal.invalid }
-            guard permitsMediaLocation(url) else { throw ConflictingLocation() }
+            guard try permitsMediaLocation(url) else { throw ConflictingLocation() }
             guard seen.count <= 3, permitsReadAhead(url), seen.insert(url).inserted else { throw Refusal.invalid }
             let file: File, start: Data
             do {

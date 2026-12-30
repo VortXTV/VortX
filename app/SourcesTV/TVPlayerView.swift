@@ -17564,9 +17564,11 @@ struct TVPlayerView: View {
         // A transient pause or buffering sample can delay a new read. Only an
         // ownership or policy change revokes a request already sent to the add-on.
         let eligible = accepted && hasStartedPlaying && !buffering && !isPaused && !scrubbing
+        let addonBase = held.addonBase
         nextVideo.update(key, position: position, duration: duration, eligible: eligible,
                          expectedSize: held.stream.behaviorHints?.videoSize, permitsMediaLocation: {
-            AppleCWCard.permitsMediaLocation($0, season: season, episode: episode)
+            try NextVideoReadPolicy.requireIndependentDelivery($0, addonBase: addonBase)
+            return AppleCWCard.permitsMediaLocation($0, season: season, episode: episode)
         }, onConflict: {
             guard preloadGeneration == key.generation,
                   preloaded?.episodeID == key.episode, preloaded?.url == key.source else { return }
