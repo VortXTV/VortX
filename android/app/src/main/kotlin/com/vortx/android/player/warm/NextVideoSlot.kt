@@ -105,6 +105,12 @@ internal class NextVideoSlot(
             !NextVideoPlayback.eligible(selected) || loading != null || !current() ||
             selected.url.toHttpUrlOrNull()?.let(::mayRead) != true) return null
 
+        // A new CDN can serve the verified episode at play. Only the origin the viewer has
+        // already opened can initiate a background read. The redirect policy still applies.
+        val from = playing.url.toHttpUrlOrNull() ?: return null
+        val to = selected.url.toHttpUrlOrNull() ?: return null
+        if (from.scheme != to.scheme || from.host != to.host || from.port != to.port) return null
+
         val held = ready
         // A long pause can outlive the delivery URL. Refresh an expired success once, never poll a failure.
         if (held != null && !fresh(held)) {

@@ -81,9 +81,27 @@ internal fun episodeFileClaim(name: String, target: DebridResolver.Episode): Boo
 internal fun episodeLabelAgrees(name: String, season: Int?, episode: Int?): Boolean =
     episodeFileClaim(name, DebridResolver.Episode(season ?: -1, episode ?: -1)) != false
 
+// Check isolated episode components as well as combined SxxEyy names. The last numeric
+// component can be an episode, while earlier numbers can be pack indexes and longer IDs opaque.
+private val standaloneSeason = Regex("""(?i)s(?:eason)?[ ._-]*([0-9]{1,4})""")
+private val standaloneEpisode = Regex("""(?i)e(?:p(?:isode)?)?[ ._-]*([0-9]{1,4})""")
+
+private fun HttpUrl.pathCoordinatesAgree(season: Int, episode: Int): Boolean {
+    val last = pathSegments.indexOfLast(String::isNotEmpty)
+    return pathSegments.withIndex().all { (index, part) ->
+        val value = if (index == last && part.substringAfterLast('.', "").lowercase() in mediaExtensions)
+            part.substringBeforeLast('.') else part
+        val series = standaloneSeason.matchEntire(value)?.groupValues?.get(1)?.toInt()
+        val number = standaloneEpisode.matchEntire(value)?.groupValues?.get(1)?.toInt()
+            ?: value.takeIf { index == last && it.length in 1..4 && it.all { c -> c in '0'..'9' } }?.toInt()
+        (series == null || series == season) && (number == null || number == episode)
+    }
+}
+
 /** Only fields naming a file can contradict the selected episode. A token or directory is opaque. */
 internal fun HttpUrl.episodeLinkAgrees(season: Int?, episode: Int?): Boolean {
-    if (!episodeQuery().agreesWith(season, episode)) return false
+    if (!episodeQuery().agreesWith(season, episode) ||
+        season != null && episode != null && !pathCoordinatesAgree(season, episode)) return false
     val leaf = pathSegments.last().substringAfterLast('/').substringAfterLast('\\')
     if (leaf.substringAfterLast('.', "").lowercase() in mediaExtensions &&
         !episodeLabelAgrees(leaf, season, episode)) return false
