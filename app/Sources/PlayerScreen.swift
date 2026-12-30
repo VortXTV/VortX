@@ -16326,20 +16326,16 @@ struct PlayerScreen: View {
         return communityContentKey(for: curMeta)
     }
 
-    /// Stable local timing scope. It requires the actual stream's release description and never falls back to
-    /// a URL, title, duration, or display label when that authority is absent.
+    /// Use only evidence for the target file. During an advance the current player's clocks and URL
+    /// may still belong to the previous episode.
     private func subtitleTimingScope(for targetMeta: PlaybackMeta?, stream: CoreStream?) -> SubtitleTimingScope? {
         guard let contentKey = communityContentKey(for: targetMeta),
               let stream else { return nil }
-        let releaseDescription = StreamRanking.signature(stream)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !releaseDescription.isEmpty,
-              releaseDescription.caseInsensitiveCompare("unknown") != .orderedSame else {
-            return nil
-        }
+        let releaseDescription = [stream.description, stream.name].compactMap { $0 }.joined(separator: "\n")
         let releaseFingerprint = SubtitleReleaseFingerprint.localReleaseFingerprint(
             releaseName: releaseDescription, videoHash: stream.behaviorHints?.videoHash,
-            videoSize: stream.behaviorHints?.videoSize, infoHash: stream.infoHash, fileIndex: stream.fileIdx)
+            videoSize: stream.behaviorHints?.videoSize, infoHash: stream.infoHash, fileIndex: stream.fileIdx,
+            filename: stream.behaviorHints?.filename, linkFilename: StreamRanking.perFileURLLabel(stream))
         return SubtitleTimingScope(contentKey: contentKey, releaseFingerprint: releaseFingerprint)
     }
 

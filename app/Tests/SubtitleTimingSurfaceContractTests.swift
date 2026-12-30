@@ -259,15 +259,14 @@ private func pageContract(_ value: String) -> Bool {
 
 private func scopeBuilderContract(_ value: String) -> Bool {
     let scopeBuilder = functionSection(value, "private func subtitleTimingScope")
-    let forbidden = ["curURL", "launch", "debrid", "host", "path", "port", "curTitle", "sourceLabel", "duration", "frameRate"]
+    let forbidden = ["curURL", "stream.url", "playableURL", "launch", "debrid", "host", "path", "port",
+                     "curTitle", "sourceLabel", "duration", "frameRate", "guard !releaseDescription.isEmpty"]
     return containsInOrder(scopeBuilder, [
-        "let releaseDescription = StreamRanking.signature(stream)",
-        ".trimmingCharacters(in: .whitespacesAndNewlines)",
-        "guard !releaseDescription.isEmpty",
-        "releaseDescription.caseInsensitiveCompare(\"unknown\") != .orderedSame",
+        "let releaseDescription = [stream.description, stream.name]",
         "let releaseFingerprint = SubtitleReleaseFingerprint.localReleaseFingerprint(",
         "releaseName: releaseDescription", "stream.behaviorHints?.videoHash",
         "stream.behaviorHints?.videoSize", "stream.infoHash", "stream.fileIdx",
+        "filename: stream.behaviorHints?.filename", "linkFilename: StreamRanking.perFileURLLabel(stream)",
     ]) && forbidden.allSatisfy { !scopeBuilder.contains($0) }
 }
 
@@ -381,8 +380,8 @@ enum SubtitleTimingSurfaceContractTests {
                                   with: "let subtitleKey = \"addon:\" + sub.url")
             }
             requireRejectedMutant("08 \(surfaceName) scope-from-url", original: surface) {
-                replaceFirstAfter($0, marker: "private func subtitleTimingScope", old: "StreamRanking.signature(stream)",
-                                  with: "StreamRanking.signature(stream) + curURL")
+                replaceFirstAfter($0, marker: "private func subtitleTimingScope", old: "StreamRanking.perFileURLLabel(stream)",
+                                  with: "curURL?.lastPathComponent")
             }
             requireRejectedMutant("09 \(surfaceName) post-without-generation", original: surface) {
                 replaceFirstAfter($0, marker: "private func captureSubOffset(",
