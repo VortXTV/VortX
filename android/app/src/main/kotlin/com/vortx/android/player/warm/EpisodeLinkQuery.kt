@@ -86,8 +86,12 @@ private val numberInTitle = Regex(
     """(?i)(s[0-9]{1,4}e[0-9]{1,4}) +- +(?=(?:[1-9][0-9]? +(?:seconds?|minutes?|hours?|days?|weeks?|months?|years?)(?![a-z0-9])|0[0-9]{2} +- +(?!ep(?:isode)?[ ._-]*[0-9])\p{L}{2}))""",
 )
 
+private val shortEpisode = Regex("""(?i)(?<![a-z0-9])ep(?:isode)?[ ._-]*([0-9]{1,4})(?![a-z0-9])""")
+
 internal fun episodeFileClaim(name: String, target: DebridResolver.Episode): Boolean? {
     val normalized = numberedFile.replace(storageDirectory.replace(name, "/"), "S$1E$2")
+    if (target.episode > 0 && shortEpisode.findAll(normalized).any { it.groupValues[1].toInt() != target.episode })
+        return false
     val standard = DebridFileSelection.episodeClaim(numberInTitle.replace(normalized, "$1 "), target)
     if (standard == false) return false
     val anime = absoluteAnimeFile.matchEntire(name.substringAfterLast('/').substringAfterLast('\\')) ?: return standard
@@ -96,6 +100,45 @@ internal fun episodeFileClaim(name: String, target: DebridResolver.Episode): Boo
 
 internal fun episodeLabelAgrees(name: String, season: Int?, episode: Int?): Boolean =
     episodeFileClaim(name, DebridResolver.Episode(season ?: -1, episode ?: -1)) != false
+
+// Signed playback and proxy paths contain long base64url components. A chance "4x9"
+// inside one is neither evidence for nor against an episode. Only project those components
+// for label parsing. Credentials, selector checks, deduplication and requests use the raw URL.
+private val deliveryCode = Regex("""[a-zA-Z0-9_+=-]{20,}""")
+private val component = Regex("""[a-zA-Z0-9]+""")
+private val structuredEpisode = Regex("""(?i)s[0-9]{2,}(?:e[0-9]{2,})+""")
+private val separateLabel = Regex(
+    """(?i)(?:s[0-9]{1,4})?(?:e[0-9]{1,4})*|[0-9]{1,4}(?:x[0-9]{1,4})?|(?:season|episode|ep|samples?|trailers?|previews?|featurettes?)[0-9]{0,4}|[0-9]{3,4}[pi]|4k|uhd|web|webrip|bluray|remux""",
+)
+
+private fun String.isDeliveryCode(): Boolean {
+    var previous = 0
+    var changes = 0
+    for (c in this) {
+        val kind = when (c) {
+            in 'a'..'z' -> 1
+            in 'A'..'Z' -> 2
+            in '0'..'9' -> 3
+            else -> 0
+        }
+        // A capital at the start of a word and punctuation are not evidence of a code.
+        if (kind != 0 && previous != 0 && previous != kind && !(previous == 2 && kind == 1)) changes++
+        previous = kind
+    }
+    return changes * 100 >= (length - 1) * 28
+}
+
+internal fun String.episodeRouteLabel(): String = if (length < 20) this else deliveryCode.replace(this) { run ->
+    if (!run.value.isDeliveryCode()) run.value else component.replace(run.value) { word ->
+        // Keep all separators, standalone ordinals and every full SxxEyy, including ranges.
+        // A neutral letter prevents joining two digits or creating a new label across a gap.
+        val part = word.value
+        if (separateLabel.matches(part) || part.length >= 4 && part.all(Char::isLetter)) part
+        else structuredEpisode.findAll(part).joinToString("", prefix = "q") { " ${it.value} q" }
+    }
+}
+
+internal fun HttpUrl.episodePathLabels(): List<String> = pathSegments.map { it.episodeRouteLabel() }
 
 // Check isolated episode components as well as combined SxxEyy names. The last numeric
 // component can be an episode, while earlier numbers can be pack indexes and longer IDs opaque.
@@ -118,12 +161,13 @@ private fun HttpUrl.pathCoordinatesAgree(season: Int, episode: Int): Boolean {
 internal fun HttpUrl.episodeLinkAgrees(season: Int?, episode: Int?): Boolean {
     if (!episodeQuery().agreesWith(season, episode) ||
         season != null && episode != null && !pathCoordinatesAgree(season, episode)) return false
-    val leaf = pathSegments.last().substringAfterLast('/').substringAfterLast('\\')
-    if (leaf.substringAfterLast('.', "").lowercase() in mediaExtensions &&
+    val projected = episodePathLabels().last()
+    val leaf = projected.substringAfterLast('/').substringAfterLast('\\')
+    if ((projected != pathSegments.last() || leaf.substringAfterLast('.', "").lowercase() in mediaExtensions) &&
         !episodeLabelAgrees(leaf, season, episode)) return false
     return (0 until querySize).all { i ->
         queryParameterName(i).lowercase() !in namedFileFields ||
-            episodeLabelAgrees(queryParameterValue(i).orEmpty(), season, episode)
+            episodeLabelAgrees(queryParameterValue(i).orEmpty().episodeRouteLabel(), season, episode)
     }
 }
 

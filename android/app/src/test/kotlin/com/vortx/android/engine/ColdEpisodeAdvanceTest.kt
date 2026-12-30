@@ -825,11 +825,119 @@ class ColdEpisodeAdvanceTest {
         }
     }
 
+    @Test fun rotatingDeliveryCodesCannotContradictOrProveAnEpisode() {
+        val previous = direct(1)
+        val member = direct(2)
+        val stamp = "aY2elURIYQa8xZ2J_hGkta4X9-7I4SO3goUfHNnr3yyeLoUyEcXHmT6mJaJBqPwdgE6X5"
+        fun route(row: StreamSource, value: String) = row.copy(url = "https://media.invalid/$value")
+        val paths = listOf("api/v1/proxy/e.$stamp.$stamp/", "api/v1/debrid/playback/$stamp/-/$stamp/$stamp/", "dl/$stamp/")
+        for (path in paths) {
+            val origin = route(previous, path + previous.filename)
+            val row = route(member, path + member.filename)
+            assertEquals(listOf(row), fresh(row, source = origin, language = null))
+            assertTrue(fresh(route(member, path + previous.filename), source = origin).isEmpty())
+        }
+        for (path in listOf("api/v1/engine/stream/$stamp", "dl/$stamp.mkv")) {
+            val row = route(member, path)
+            assertEquals(listOf(row), fresh(row, source = previous, language = null))
+        }
+        val wrong = listOf("dl/${stamp}S01E03/$stamp", "dl/${stamp}S01E03/$stamp.mkv",
+            "dl/${stamp}9S01E03.mkv", "dl/${stamp}S01E02E03.mkv", "dl/${stamp}S01E02-03.mkv",
+            "dl/$stamp/Show_1x03_Another_Story.mkv", "dl/$stamp/Show_Season1_1x03_The_Long_Story.mkv", "dl/$stamp/S01/E03/${member.filename}",
+            "dl/$stamp/${member.filename}?episode=3&season=1", "dl/$stamp/trailer/${member.filename}",
+            "dl/$stamp/720p/${member.filename}", "dl/$stamp/${member.filename}.zip")
+        for ((index, path) in wrong.withIndex()) {
+            assertTrue("negative route $index", fresh(route(member, path), source = previous).isEmpty())
+        }
+    }
+
+    @Test fun aLanguageSuffixCanChangeOnlyOnTheSameNamedEdition() {
+        val base = "aggregate.example.org|1080p|WEB-DL"
+        fun row(n: Int, suffix: String, team: String = "-Group", tags: String = "1080p.WEB-DL") =
+            direct(n, tags, badge = "✅ • ${tags.take(5)}", team = team).copy(
+                bingeGroup = base + suffix, nativePlaybackToken = "file-$n$team")
+        for (only in listOf(false, true)) for (tap in listOf(null, ManualEpisodeTarget(next) { true })) {
+            fun offer(before: String, vararg after: StreamSource, language: String? = null): List<StreamSource> {
+                val source = row(1, before)
+                val proof = requireNotNull(WatchedRelease.capture(source, video.copy(url = source.url!!), 1080, language, 2L))
+                val rows = listOf(group(*after))
+                val reading = prefs.copy(preferredAudioOnly = only, audioLanguages = listOf(language ?: "en"))
+                return proof.freshEpisode(rows, rows, detail, next, reading, false, releases, tap,
+                    EpisodePlaybackAccess()) { false }.flatMap { it.streams }
+            }
+            for ((before, after) in listOf("|English" to "", "" to "|English", "|English" to "|Multi",
+                "|English" to "|Unknown", "|English" to "|English|French", "|English|French" to "|English",
+                "|Multi" to "", "|Dual Audio" to "|English")) {
+                val wanted = row(2, after)
+                assertEquals(listOf(wanted), offer(before, row(2, after, "-Others"), wanted))
+            }
+            val unknown = row(2, "")
+            assertEquals(listOf(unknown), offer("|Japanese", unknown, language = "ja"))
+            assertEquals(listOf(row(2, "|Group")), offer("|Group", row(2, "|Others", "-Others"), row(2, "|Group")))
+            for (wrong in listOf(row(2, "|French"), row(2, "|French|Unknown"), row(2, "|Group"),
+                row(2, "|1080p"), row(2, "|"), row(2, "|service"), row(2, "", "-Others"),
+                row(2, "", tags = "1080p.WEBRip"), row(2, "", tags = "2160p.WEB-DL"),
+                row(2, "", tags = "1080p.WEB-DL.French"), row(3, ""),
+                unknown.copy(sourceInstallation = SourceInstallation()), unknown.copy(bingeGroup = "other|1080p|WEB-DL"),
+                unknown.copy(bingeGroup = "aggregate.example.org|1080p|WEBRip"))) {
+                assertTrue(offer("|English", wrong).isEmpty())
+            }
+        }
+    }
+
+    @Test fun changingTheLanguageSuffixWorksForNamedAndNamelessPlaybackRoutesOnlyAtLiveSelection() {
+        val code = "aY2elURIYQa8xZ2J_hGkta4X9-7I4SO3goUfHNnr3yyeLoUyEcXHmT6mJaJBqPwdgE6X5"
+        val home = "https://aggregate.example.org/api/v1"
+        val routes = listOf<(Int, String) -> String>(
+            { n, file -> "$home/debrid/playback/$code/-/$code$n/bWV0YQ$n/$file" },
+            { n, file -> "$home/proxy/e.$code.$code$n/$file" },
+            { n, _ -> "https://worker.example.workers.dev/dl/$code$n" },
+            { n, _ -> "$home/debrid/playback/$code/-/$code$n/bWV0YQ$n/unknown" },
+        )
+        for ((index, link) in routes.withIndex()) {
+            fun row(n: Int, suffix: String, team: String = "Group"): StreamSource {
+                val name = "Test.Series.S01E0$n.1080p.WEB-DL.H.264-$team.mkv"
+                val id = 10 * n + team.length
+                return watched.copy(id = "file$id", nativePlaybackToken = "file$id",
+                    title = "✅ • 1080p\n📦1.4 GB", description = null, url = link(id, name), filename = name,
+                    videoSize = 1_400_000_000L, bingeGroup = "aggregate.example.org|1080p|WEB-DL$suffix")
+            }
+            for (before in listOf("|English", "")) for (after in listOf("|English", "")) {
+                val from = row(1, before)
+                val wanted = row(2, after)
+                val proof = requireNotNull(WatchedRelease.capture(from, video.copy(url = from.url!!), 1080, null, 2L))
+                for (only in listOf(false, true)) for (tap in listOf(null, ManualEpisodeTarget(next) { true })) {
+                    fun select(rows: List<StreamSource>, open: EpisodePlaybackAccess? = EpisodePlaybackAccess()): StreamSource? {
+                        val raw = listOf(StreamGroup("Torrentio", rows, "https://aggregate.example.org/configuration"))
+                        return proof.freshEpisode(raw, raw, detail, next, prefs.copy(preferredAudioOnly = only),
+                            false, releases, tap, open) { false }.flatMap { it.streams }.firstOrNull()
+                    }
+                    assertEquals("route $index", wanted, select(listOf(row(2, after, "Others"), wanted)))
+                    assertNull(select(listOf(row(3, after))))
+                    if (before != after) {
+                        assertNull(select(listOf(wanted), open = null))
+                        assertNull(select(listOf(wanted.copy(url = wanted.url!!.replace(".example.", ".other.")))))
+                    }
+                }
+            }
+        }
+    }
+
     @Test fun aFixedGroupMayUseAQualifiedSiblingAfterTheWatchedTeamButNeverBefore() {
         val teams = listOf("Group", "Others", "Third", "Fourth", "Fifth", "Sixth")
-        val routes = listOf("https://aggregate.example.org/api/v1/proxy/ZGF0YQ",
-            "https://aggregate.example.org/api/v1/debrid/playback/c3RvcmU/ZmlsZQ",
-            "https://worker.example.workers.dev/dl/a", "https://cdn.example.org/f")
+        fun code(n: Int, size: Int): String {
+            val alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+            var seed = (n + 1).toULong() * 0x9E3779B97F4A7C15uL
+            return buildString {
+                repeat(size) {
+                    seed = seed * 6364136223846793005uL + 1442695040888963407uL
+                    append(alphabet[(seed shr 58).toInt()])
+                }
+            }
+        }
+        val routes = listOf("https://aggregate.example.org/api/v1/proxy",
+            "https://aggregate.example.org/api/v1/debrid/playback",
+            "https://worker.example.workers.dev/dl", "https://cdn.example.org/f")
         val misses = mutableSetOf<String>()
         for (route in routes) for (audio in listOf("", "Unknown", "English", "Multi", "Dual Audio", "English | French")) {
             val label = when (audio) { "English" -> "EN "; "English | French" -> "EN FR "; else -> "" }
@@ -838,7 +946,11 @@ class ColdEpisodeAdvanceTest {
             fun member(n: Int, team: String, tags: String = "1080p.WEB-DL"): StreamSource {
                 val name = "Test.Series.S01E0$n.$tags.H.264-$team.mkv"
                 val id = (n * 10 + teams.indexOf(team)).toString()
-                val path = route + id + if ("/debrid/" in route) "/bWV0YQ$id" else ""
+                val path = when {
+                    route.endsWith("/proxy") -> "$route/e.${code(id.toInt(), 43)}.${code(id.toInt() + 200, 400)}"
+                    route.endsWith("/playback") -> "$route/${code(1, 43)}/-/${code(id.toInt(), 86)}/${code(id.toInt() + 100, 22)}"
+                    else -> "$route/a${id}b"
+                }
                 return watched.copy(id = id, nativePlaybackToken = id, title = "${label}✅ • ${tags.take(5)}\n📦1.4 GB$language",
                     filename = name, url = "$path/$name", description = "$name\n👤 120 💾 3 GB ⚙️ Tracker",
                     bingeGroup = groupId, videoSize = 1_400_000_000L)

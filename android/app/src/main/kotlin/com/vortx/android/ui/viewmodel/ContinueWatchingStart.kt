@@ -11,7 +11,9 @@ import com.vortx.android.model.StreamSource
 import com.vortx.android.model.Playable
 import com.vortx.android.player.warm.NextVideoBuffer
 import com.vortx.android.player.warm.episodeLabelAgrees
+import com.vortx.android.player.warm.episodePathLabels
 import com.vortx.android.player.warm.episodeQuery
+import com.vortx.android.player.warm.episodeRouteLabel
 import com.vortx.android.player.warm.namedFileFields
 import com.vortx.android.sources.CanonicalContentIdentity
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -116,11 +118,11 @@ private fun Episode?.acceptsLink(url: String?, floor: Int?): Boolean {
     val target = this?.takeIf { it.hasExplicitSeason && it.hasExplicitEpisode }
     if (!link.episodeQuery().agreesWith(target?.season, target?.episode) ||
         NextVideoBuffer.expiresAt(link)?.let { it <= System.currentTimeMillis() } == true) return false
-    if (!acceptsLabel(link.pathSegments.joinToString("/"), floor)) return false
+    if (!acceptsLabel(link.episodePathLabels().joinToString("/"), floor)) return false
     // Check every decoded filename, including repeated fields. Opaque parameters are not media labels.
     for (index in 0 until link.querySize) {
         if (link.queryParameterName(index).lowercase() in namedFileFields &&
-            !acceptsLabel(link.queryParameterValue(index), floor)) return false
+            !acceptsLabel(link.queryParameterValue(index)?.episodeRouteLabel(), floor)) return false
     }
     return true
 }
