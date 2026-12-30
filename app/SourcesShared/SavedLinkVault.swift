@@ -53,13 +53,30 @@ enum SavedLinkVault {
     }
 
     static func forget(titles: Set<String>, profile: UUID) {
-        // The viewer asked for these to go. A record that cannot be opened to take them out goes as a whole.
-        guard let current = links(profile) else { write([], profile: profile); return }
+        guard let current = links(profile) else {
+            // A record that cannot be opened now keeps the other titles. These go before it is next read.
+            let waiting = removals(profile).union(titles)
+            UserDefaults.standard.set(waiting.sorted(), forKey: removalsKey(profile))
+            return
+        }
         let kept = current.filter { !titles.contains($0.title) }
         if kept.count != current.count { write(kept, profile: profile) }
     }
 
     static func invalidateCache() { opened.removeAll() }
+
+    /// Titles removed while the Keychain could not answer. Beside the record, so whatever purges that takes them too.
+    private static func removalsKey(_ profile: UUID) -> String { storageKey(profile) + ".removed" }
+
+    private static func removals(_ profile: UUID) -> Set<String> {
+        Set(UserDefaults.standard.stringArray(forKey: removalsKey(profile)) ?? [])
+    }
+
+    private static func clear(_ profile: UUID) {
+        opened[profile] = []
+        UserDefaults.standard.removeObject(forKey: storageKey(profile))
+        UserDefaults.standard.removeObject(forKey: removalsKey(profile))
+    }
 
     /// Nil while the Keychain cannot answer, which is not the same as an empty record.
     private static func links(_ profile: UUID) -> [Link]? {
@@ -73,27 +90,32 @@ enum SavedLinkVault {
         guard let box = try? AES.GCM.SealedBox(combined: sealed),
               let plain = try? AES.GCM.open(box, using: key, authenticating: Data(profile.uuidString.utf8)),
               let links = try? JSONDecoder().decode([Link].self, from: plain) else {
-            UserDefaults.standard.removeObject(forKey: storageKey(profile))
-            opened[profile] = []
+            clear(profile)
             return []
         }
-        opened[profile] = links
-        return links
+        let removed = removals(profile)
+        let kept = links.filter { !removed.contains($0.title) }
+        opened[profile] = kept
+        if !removed.isEmpty, kept.count == links.count || write(kept, profile: profile) {
+            UserDefaults.standard.removeObject(forKey: removalsKey(profile))
+        }
+        return kept
     }
 
-    private static func write(_ links: [Link], profile: UUID) {
+    @discardableResult
+    private static func write(_ links: [Link], profile: UUID) -> Bool {
         var links = links
         let encoder = JSONEncoder()
         while let plain = try? encoder.encode(links), plain.count > maximumBytes { links.removeLast() }
         guard !links.isEmpty else {
-            opened[profile] = []
-            UserDefaults.standard.removeObject(forKey: storageKey(profile))
-            return
+            clear(profile)
+            return true
         }
         guard let key = SavedLinkKey.current(), let plain = try? encoder.encode(links),
               let sealed = try? AES.GCM.seal(plain, using: key,
-                                             authenticating: Data(profile.uuidString.utf8)).combined else { return }
+                                             authenticating: Data(profile.uuidString.utf8)).combined else { return false }
         opened[profile] = links
         UserDefaults.standard.set(sealed, forKey: storageKey(profile))
+        return true
     }
 }

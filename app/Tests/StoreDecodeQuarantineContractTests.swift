@@ -479,12 +479,33 @@ func savedLinkContract() {
     expect(cold()?.url == signed, "The link is still there once the Keychain answers, whatever played meanwhile")
     record(meanwhile, "tt0002")
     expect(cold()?.url == signed && cold("tt0002")?.url == meanwhile.url, "Both are kept from then on")
+    // Removing one title while the Keychain is locked must not cost the other titles their links.
+    let linkOf = { (id: String, at: Date) in
+        SavedLinkVault.link(title: id, video: video, presentedAt: at, profile: profile, at: began)
+    }
     LastStreamStore.invalidateCache()
     SavedLinkKey.value = nil
     LastStreamStore.forget(["tt0002"], profileID: profile)
+    LastStreamStore.invalidateCache()
+    LastStreamStore.forget(["tt0003"], profileID: profile)
+    expect(cold()?.url == "" && linkOf("tt0002", meanwhile.savedAt) == nil, "Nothing opens before the first unlock")
     SavedLinkKey.value = key
-    expect(cold("tt0002") == nil && defaults().data(forKey: SavedLinkVault.storageKey(profile)) == nil,
+    expect(cold()?.url == signed, "Removing one title while the Keychain is locked keeps the links of the others")
+    expect(cold("tt0002") == nil && linkOf("tt0002", meanwhile.savedAt) == nil,
            "A title removed while the Keychain is locked leaves no link behind")
+    LastStreamStore.invalidateCache()
+    expect(linkOf("tt0002", meanwhile.savedAt) == nil && !stored().contains { $0.hasSuffix(".removed") },
+           "The removal is carried out once and for good")
+    record(meanwhile, "tt0002")
+    expect(cold("tt0002")?.url == meanwhile.url && cold()?.url == signed, "Played again later, its new link is kept")
+    LastStreamStore.invalidateCache()
+    SavedLinkKey.value = nil
+    LastStreamStore.forget([title, "tt0002"], profileID: profile)
+    expect(stored().contains { $0.hasSuffix(".removed") && $0.hasPrefix(prefixes[0]) },
+           "What waits to be removed is purged at sign-out and never leaves the device, like the record itself")
+    SavedLinkKey.value = key
+    expect(linkOf(title, played.savedAt) == nil && !stored().contains { $0.hasPrefix(SavedLinkVault.storageKey(profile)) },
+           "Removing the last titles leaves nothing at all")
     record(played)
     SavedLinkKey.value = SymmetricKey(size: .bits256)
     expect(cold()?.url == "", "A replaced device key opens nothing")
