@@ -1051,6 +1051,7 @@ const episodeLanguages: Readonly<Record<string, string>> = {
   tamil: "ta", telugu: "te", malayalam: "ml", kannada: "kn", marathi: "mr", punjabi: "pa", bengali: "bn",
   urdu: "ur", gujarati: "gu", dutch: "nl", polish: "pl", turkish: "tr", thai: "th", vietnamese: "vi",
   indonesian: "id", swedish: "sv", danish: "da", finnish: "fi", norwegian: "no",
+  czech: "cs", cze: "cs", ces: "cs", cs: "cs",
 };
 
 // A configurable episode group can omit its language column entirely. Only

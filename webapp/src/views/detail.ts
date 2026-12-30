@@ -126,7 +126,7 @@ import { fetchRatings, ratingsText, type Ratings } from "../lib/mdblist";
 import { resolveBackendTrailer, userTrailerLang } from "../lib/trailer";
 import { hashFor, navigate, parseRoute, replaceRoute, type Route } from "../lib/router";
 import { detailLinkOf, linkLanding, playFromWords, type DetailLink } from "./detailLink";
-import { admittedGroups, allowAutomaticPlayback, bingePick, coldPick, coldSource, episodeSiblings, episodeSource, expiredEpisodeLink, peerEpisodeSource, preloadEpisodeFile, reanchor, sourceAnchor,
+import { admittedGroups, allowAutomaticPlayback, bingePick, coldPick, coldSource, episodeSiblings, episodeSource, expiredEpisodeLink, noteEpisodeNumbers, peerEpisodeSource, preloadEpisodeFile, reanchor, sourceAnchor,
   type ColdSource, type WatchedSource } from "../lib/bingePick";
 import { upNextCard, upNextSettings, type UpNext } from "../lib/upNext";
 import { networkOffline, watchOffline } from "../lib/networkUse";
@@ -780,6 +780,7 @@ function listedEpisodes(owner: DetailState, meta: MetaItem, source: "original" |
       if (typeof row?.id === "string" && withheldForResume(row)) (owner.withheldResumeEpisodes ??= new Set()).add(row.id);
     }
     flagEpisodeConflicts(owner.id, meta.videos, videos, owner.ambiguousEpisodes);
+    if (source === "original" && !owner.ambiguousEpisodes.size && owner.id === meta.id) noteEpisodeNumbers(owner.id, meta.videos, videos);
     if (owner.chartCurrent) {
       noteEpisodeLengths(meta.videos, videos);
       owner.shuffleBlocked = shuffleVetoes(owner.id, meta.videos);
@@ -4717,13 +4718,13 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
     if (!frame) {
       if (explicit && episodeChain && minimum && episode && groupsAtPlay && episodeChecks?.valid() &&
           episodeChecks.title === meta?.name && member() === memberAtPlay && siblingRules === sourceRules(getSettings())) {
-        return episodeSource(groupsAtPlay, stream, audio, episode, requested, null, minimum, action, meta?.name);
+        return episodeSource(groupsAtPlay, stream, audio, episode, requested, null, minimum, action, meta?.name, meta?.id);
       }
       return action === "retry" ? null : watched;
     }
     if (!episodeChecks?.valid() || episodeChecks.title !== meta?.name || !episode || !groupsAtPlay ||
         member() !== memberAtPlay || !frame.current()) return null;
-    const source = episodeSource(groupsAtPlay, frame.row, audio, episode, requested, frame, watched ?? minimum, action, meta?.name);
+    const source = episodeSource(groupsAtPlay, frame.row, audio, episode, requested, frame, watched ?? minimum, action, meta?.name, meta?.id);
     return source ?? (action === "retry" ? null : watched);
   };
   const nextSource = () => sourceForEpisode(target, "next");

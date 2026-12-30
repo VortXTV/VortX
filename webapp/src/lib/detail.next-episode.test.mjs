@@ -3809,6 +3809,85 @@ function reviewFile(file, path, extra) {
 }
 const reviewTail = "2160p.WEB-DL.HEVC-Group.mkv";
 const reviewName = n => "Harbour.S01E0" + n + "." + reviewTail;
+for (const mode of ["prepared","Next","drawer"]) for (const style of ["short edition","named pack","year",
+  "spaced","version","Japanese","dated","unverified date","absolute","unverified running","wrong series id",
+  "custom headers","proxy file","proxy token","team P2P","HDTS","Czech","bonus","hidden"]) {
+  test("selection parity through Detail (" + style + ", " + mode + ")", async t => {
+    const dates = ["","2026-04-12","2026-04-19","2026-04-26"];
+    const running = [0,13,21,23];
+    const absolute = ["absolute","unverified running","wrong series id"].includes(style);
+    const video = n => {
+      const episode = episodeAt(absolute ? 2 : 1,n);
+      if (style === "dated") episode.released = dates[n];
+      if (style === "absolute" || style === "wrong series id") episode.absoluteNumber = running[n];
+      if (style === "wrong series id") episode.id = "tt8:" + running[n];
+      return episode;
+    };
+    const name = style === "short edition" ? "The.Office.US" : style === "named pack" ? "Trailer.Park.Boys" :
+      style === "year" ? "Doctor.Who.2005" : "Harbour";
+    const source = (n, bad = false) => {
+      let file = reviewName(n).replace("Harbour",name);
+      if (style === "Japanese" || absolute) file = "[SubsPlease] Harbour - " +
+        (absolute ? (style === "unverified running" ? n + 12 : running[n]) : "0" + n) + " (2160p) [aabbccd" + n + "].mkv";
+      if (style === "dated" || style === "unverified date") file = file.replace(/S01E\d+/,(bad ? "2026-04-13" : dates[n]).replaceAll("-","."));
+      if (style === "version") file = file.replace(/(S01E\d+)/,"$1v2");
+      if (style === "spaced") file = file.replace("S01E","S01 E");
+      if (style === "team P2P") file = file.replace("Group","P2P");
+      if (style === "HDTS") file = file.replace("WEB-DL","HDTS");
+      if (style === "unverified date" || style === "unverified running" || style === "custom headers") {
+        file = file.replace(".mkv",".English.mkv");
+      }
+      if (bad) {
+        if (style === "short edition") file = file.replace(".US.",".");
+        else if (style === "year") file = file.replace(".2005.",".1963.");
+        else if (style === "bonus") file = file.replace(".2160p",".Behind.the.Scenes.2160p");
+        else if (style === "version") file = file.replace("Harbour","Different.Show");
+        else if (absolute || style === "Japanese") file = file.replace(" - " + (absolute ? 21 : "02")," - " + (absolute ? 14 : "03"));
+        else if (style === "Czech") file = file.replace("HEVC","Czech.TrueHD.HEVC");
+        else file = file.replace("E02","E03");
+      }
+      const row = reviewFile(file);
+      if (style === "named pack") row.title = "Trailer Park Boys Complete Series S01-S05 2160p\n📁 " + file;
+      if (style === "team P2P") row.description = file;
+      if (["custom headers","unverified running","wrong series id","unverified date"].includes(style)) row.name += " English";
+      if (style === "custom headers") row.behaviorHints.proxyHeaders = { request:{ Referer:"https://other.invalid/" } };
+      if (style === "proxy file") row.url = "https://proxy.invalid/proxy/stream/" + file + "?d=" + encodeURIComponent(row.url);
+      if (style === "proxy token") row.url = "https://proxy.invalid/token/proxy/stream/" + file;
+      if (style === "Czech") {
+        row.url = "https://worker.invalid/api/v1/debrid/playback/config/a/b/" + file;
+        if (!bad) row.description = "Audio: English";
+      }
+      if (style === "hidden" && n === 2) row.description = "viewer-excluded";
+      if (["short edition","bonus"].includes(style) && bad) row.description = "English";
+      if (style === "bonus" && bad) row.behaviorHints.videoSize = 90_000_000;
+      return row;
+    };
+    const first = source(1), right = source(2), bad = source(2,true);
+    const blocked = ["custom headers","unverified running","unverified date","wrong series id","hidden"].includes(style);
+    const f = fixture(id => [addon("a", ...(id === video(1).id ? [first] : blocked ? [right] : [bad,right]))]);
+    f.meta = async () => ({ ...series, name:name.replaceAll("."," "), videos:[1,2,3].map(video) });
+    const audio = style === "Japanese" ? "ja" : "en";
+    globalThis.detailSettings = { audioLang:audio, preferredAudioOnly:mode === "drawer", safetyFilter:"off", hideWords:"viewer-excluded" };
+    t.after(() => { globalThis.detailSettings = {}; closeDetail(); });
+    await openDetail(newHost(), [], "series", series.id);
+    await action("open-episode", {videoId:video(1).id}); await flush();
+    await action("play-best");
+    const start = episodeFrame(f,0,audio);
+    if (style === "wrong series id") assert.equal(start.onPrepareNextEpisode,undefined);
+    if (mode === "prepared" && style !== "wrong series id") {
+      start.onPrepareNextEpisode(); await flush();
+      const offer = await start.onPreloadNextEpisode();
+      if (blocked || style.startsWith("proxy") || style === "Czech") assert.equal(offer,null);
+      else assert.equal(offer?.url,right.url);
+    }
+    if (mode === "drawer") start.browse.play(start.browse.episodes()[1]);
+    else start.onNextEpisode(mode === "Next" ? undefined : "eof");
+    await flush();
+    assert.equal(f.played[1]?.url,blocked ? undefined : right.url);
+    if (!blocked) assert.deepEqual(f.played[1].options.fallbacks,
+      ["short edition","bonus"].includes(style) ? [right.url,bad.url] : [right.url]);
+  });
+}
 for (const mode of ["prepared","manual","drawer"]) {
   for (const shape of ["dashed text","dashed file","hash index","ids","folder","mixed","notWebReady","HLS","HLS no hint",
     "HLS stale proof","HLS no proof","HLS from direct","direct from HLS","old mirrors","one missing group"]) {
