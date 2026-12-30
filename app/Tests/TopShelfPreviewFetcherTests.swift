@@ -1,16 +1,52 @@
 import Foundation
 
+private final class StalledFixtureState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var starts = 0
+    private var stops = 0
+
+    func recordStart() {
+        lock.lock()
+        starts += 1
+        lock.unlock()
+    }
+
+    func recordStop() {
+        lock.lock()
+        stops += 1
+        lock.unlock()
+    }
+
+    func counts() -> (starts: Int, stops: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (starts, stops)
+    }
+}
+
+private let stalledFixtureState = StalledFixtureState()
+
 // All URLSession traffic ends here. An optional directory of synthetic movies exercises AVFoundation too.
 // The regular run needs no network, codec tool, App Group, user content or real movie.
 private final class FixtureTransfer: URLProtocol, @unchecked Sendable {
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
-    override func stopLoading() {}
+    override func stopLoading() {
+        if request.url?.lastPathComponent == "stalled.mp4" { stalledFixtureState.recordStop() }
+    }
     override func startLoading() {
         guard let url = request.url, url.host == "media.fixture.invalid",
               request.value(forHTTPHeaderField: "Authorization") == nil,
               request.value(forHTTPHeaderField: "Cookie") == nil else { fatalError("unexpected request") }
         let name = url.lastPathComponent
+        if name == "stalled.mp4" {
+            stalledFixtureState.recordStart()
+            let headers = ["Cache-Control": "public, max-age=300", "Content-Type": "video/mp4",
+                           "Content-Length": "1000"]
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: headers)!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            return
+        }
         var bytes = Data("#EXTM3U\n#EXTINF:9\nexample.ts".utf8)
         if CommandLine.arguments.count == 2 && ["fixture.mp4", "video-only.mp4", "short.mp4", "portrait.mp4"].contains(name) {
             bytes = try! Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1]).appendingPathComponent(name))
@@ -31,6 +67,13 @@ private final class FixtureTransfer: URLProtocol, @unchecked Sendable {
     static func main() async throws {
         typealias Fetcher = TopShelfPreviewFetcher
         typealias Preview = TopShelfSnapshot.Preview
+        func waitFor(_ predicate: @escaping @Sendable () -> Bool) async -> Bool {
+            for _ in 0..<200 {
+                if predicate() { return true }
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+            return predicate()
+        }
         let instant = Date(timeIntervalSince1970: 1_000)
         let origin = URL(string: "https://media.fixture.invalid")!
         let source = origin.appendingPathComponent("trailer.mp4")
@@ -78,6 +121,20 @@ private final class FixtureTransfer: URLProtocol, @unchecked Sendable {
             if name == "private.mp4" { precondition(written == 0) }
             if name == "long.mp4" { precondition(written <= 3) }
         }
+        let stalledTarget = directory.appendingPathComponent("stalled.mp4")
+        let stalledTask = Task { await Fetcher.fetch(origin.appendingPathComponent("stalled.mp4"), to: stalledTarget,
+                                                     testProtocol: FixtureTransfer.self) }
+        let reachedURLSession = await waitFor { stalledFixtureState.counts().starts == 1 }
+        precondition(reachedURLSession,
+                     "the stalled transfer reached URLSession before cancellation")
+        stalledTask.cancel()
+        let stoppedPromptly = await waitFor { stalledFixtureState.counts().stops == 1 }
+        precondition(stoppedPromptly,
+                     "cancellation stops the URLSession transfer promptly")
+        let canceledResult = await stalledTask.value
+        precondition(canceledResult == nil, "a canceled stalled transfer never produces a preview")
+        let counts = stalledFixtureState.counts()
+        precondition(counts.starts == 1 && counts.stops == 1, "the stalled transfer has one start and one stop")
         print("Top Shelf preview response, permissions, byte limits and \(names.count) local transfer cases passed")
     }
 }

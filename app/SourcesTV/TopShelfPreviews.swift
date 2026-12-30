@@ -37,18 +37,24 @@ import UIKit
     /// if the app currently has cheap Wi-Fi. Direct trailers have no dates or teaser labels to filter on.
     private static var enabled: Bool {
         let defaults = UserDefaults.standard
+        let networkUse = ConnectivityMonitor.shared.networkUse
         let filtered = defaults.bool(forKey: "stremiox.trailerAutoplayTeasersOnly")
             || (defaults.string(forKey: "stremiox.trailerAutoplayOrder") ?? "any") != "any"
         return TopShelfPlan.permitsPreview(TopShelfSnapshotWriter.gateInput(profiles: .shared),
             autoplay: defaults.object(forKey: "stremiox.autoplayTrailers") as? Bool ?? true,
-            savesData: ConnectivityMonitor.shared.networkUse.mode != .usual,
+            savesData: networkUse.pausesAutomaticTrailers,
             systemAllows: UIAccessibility.isVideoAutoplayEnabled && !UIAccessibility.isReduceMotionEnabled,
             requiresSelection: filtered)
     }
 
     private static var mayTransfer: Bool {
-        UIApplication.shared.applicationState == .active && !FullscreenPlaybackGate.shared.playerActive
-            && ConnectivityMonitor.shared.networkUse.cost == .unmetered
+        let networkUse = ConnectivityMonitor.shared.networkUse
+        guard !networkUse.pausesAutomaticTrailers else { return false }
+        switch networkUse.cost {
+        case .offline, .unknown: return false
+        default: break
+        }
+        return UIApplication.shared.applicationState == .active && !FullscreenPlaybackGate.shared.playerActive
     }
 
     /// Only subscribe after an eligible offer. Revoke on the next main turn, after @Published commits.
