@@ -4444,7 +4444,7 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
           owner.fromQueue || owner.mix || live || privatePlayback || kids || !ownsProfile() || owner.meta !== nativeMeta ||
           !listing?.() || !checks() || identity() !== original || !desktop.torrentsAvailable()) return null;
       return peerEpisodeSource(groupsAtPlay, stream, checkedFile.path, audio, episode, requested, action,
-        allowDifferentAudio(), checkedFile.priorLanguage);
+        allowDifferentAudio(), checkedFile.priorLanguage, nativeMeta?.name);
     };
     await playNative(file, title, {
       providerBound: !!owner?.onDemand,

@@ -55,9 +55,9 @@ function numberedChapters(a,b) {
 const chapterName = n => "Harbour.S01E0" + n + ".1080p.WEB-DL.HEVC-Crew.mkv";
 const chapterFile = (n, file = chapterName(n), path = encodeURIComponent(file)) =>
   ({ name:"[RD+] 1080p", url:"https://media.invalid/" + path, behaviorHints:{ filename:file, bingeGroup:"edition" } });
-function recheck(first, rows, { previous = [first], from = chapter(1), next = chapter(2), language = "en" } = {}) {
+function recheck(first, rows, { previous = [first], from = chapter(1), next = chapter(2), language = "en", title } = {}) {
   const watched = episodeSource([{ transportUrl:"a", addonName:"Installed", streams:previous }], first, "en",
-    from, next, { width:1920, height:1080, language, hls:first.url.endsWith(".m3u8") }, null);
+    from, next, { width:1920, height:1080, language, hls:first.url.endsWith(".m3u8") }, null, "next", title);
   return watched && episodeSiblings([group("a", ...rows)], watched, next, 0, [], EMPTY_RELEASES, "");
 }
 
@@ -217,6 +217,147 @@ const releaseFile = (name, coordinate, tag = "") => {
   const file = name + "." + coordinate + "." + tag + "1080p.WEB-DL.HEVC-Crew.mkv";
   return chapterFile(1,file);
 };
+for (const [wrong,correct] of [["The Office UK S01 COMPLETE","The Office US S01 COMPLETE"],
+  ["The Office (UK) (2001) S01","The Office (US) (2005) S01"],["Other Show S01","The Office S01"],
+  ["The Office UK S01 E01-E08","The Office US S01 E01-E08"]]) {
+  test("owner selection binds the catalogue edition above a shortened member (" + wrong + ")", () => {
+    const title = "The Office (US)", first = releaseFile("The.Office","S01E01");
+    const file = (heading,key) => {
+      const row = releaseFile("The.Office","S01E02");
+      row.url = row.url.replace("invalid/", "invalid/" + key + "/");
+      row.description = heading + "\n" + row.behaviorHints.filename;
+      return row;
+    };
+    const right = file(correct,"right"), other = file(wrong,"wrong");
+    assert.deepEqual(recheck(first,[other,right],{title}),[right]);
+    assert.deepEqual(recheck(first,[other],{title}),[]);
+  });
+}
+for (const mark of ["S01.E02.03","S01_E02_03","S01.E02~E04","S01.E02,E03","S01 E02 (E03)","S01 E02 03","S01E02.03"]) {
+  test("owner selection refuses double members (" + mark + ")", () => {
+    const first = chapterFile(1), wrong = releaseFile("Harbour",mark), right = chapterFile(2);
+    assert.deepEqual(recheck(first,[wrong,right]),[right]);
+    assert.deepEqual(recheck(first,[wrong]),[]);
+  });
+}
+for (const [before,after] of [["Regraded","AI.Upscaled"],["AI.Upscaled","Regraded"],["Upscaled","AI.Enhanced"]]) {
+  test("owner selection keeps the watched processing (" + before + ")", () => {
+    const file = (n,kind) => chapterFile(n,chapterName(n).replace("HEVC",kind + ".HEVC"));
+    const first = file(1,before), right = file(2,before), wrong = file(2,after);
+    assert.deepEqual(recheck(first,[wrong,right]),[right]);
+    assert.deepEqual(recheck(first,[wrong]),[]);
+  });
+}
+test("owner selection never replaces an explicit year on a rotating release", () => {
+  const file = (n,name) => {
+    const row = releaseFile(name,"S01E0" + n);
+    row.behaviorHints.bingeGroup = "comet|" + String(n).repeat(40);
+    return row;
+  };
+  const first = file(1,"Harbour.2004"), wrong = file(2,"Harbour.1978"), right = file(2,"Harbour.2004");
+  assert.deepEqual(recheck(first,[wrong,right]),[right]);
+  assert.deepEqual(recheck(first,[wrong]),[]);
+  const short = file(2,"Harbour");
+  assert.deepEqual(recheck(first,[short]),[short]);
+  assert.deepEqual(recheck(file(1,"Harbour"),[right]),[right]);
+});
+for (const folder of ["Harbour S01 E01-E08 1080p","S01 E01-08","(2024) S01 EP01-08","Harbour.S01.E01-E08.",
+  "Harbour S01 E01 to E08","Harbour S01-E01-E08","S01 (E01-E08)","Harbour S01 (E01-E08) 1080p","S01E01-E08"]) {
+  test("owner selection verifies the exact episode beneath a pack (" + folder + ")", () => {
+    const file = (n,heading) => chapterFile(n,chapterName(n),encodeURIComponent(heading) + "/" + chapterName(n));
+    const first = file(1,folder), right = file(2,folder);
+    const others = ["Other S01 E01-E08","Harbour S02 E01-E08","S01 E03-08","S01 E02-03",
+      "S01 E01-08-11","S01 E01-08 720p"].map(name => file(2,name));
+    assert.deepEqual(recheck(first,[...others,file(3,folder),right]),[right]);
+    assert.deepEqual(recheck(first,others),[]);
+    const printed = { ...chapterFile(2),description:folder + "\n" + chapterName(2) };
+    assert.deepEqual(recheck(first,[printed]),[printed]);
+    const hinted = { ...right,behaviorHints:{ ...right.behaviorHints,filename:folder + "/" + chapterName(2) } };
+    assert.deepEqual(recheck(first,[hinted]),[hinted]);
+  });
+}
+test("owner selection ranks the matching unreadable suffix above a different team and below the full episode if supplemental", () => {
+  const file = (n,team,extra="") => chapterFile(n,chapterName(n).replace("Crew",team + "[EZTVx.to]")
+    .replace("1080p",extra + "1080p"));
+  const first = file(1,"ETHEL"), right = file(2,"ETHEL"), other = { ...file(2,"Other"),description:"English" };
+  assert.equal(recheck(first,[other,right])[0],right);
+  for (const extra of ["Recap.","Behind.the.Scenes."]) {
+    assert.equal(recheck(first,[file(2,"ETHEL",extra),other])[0],other);
+    assert.equal(recheck(chapterFile(1),[releaseFile("Harbour","S01E02",extra),other])[0],other);
+  }
+});
+for (const route of ["direct","peer"]) {
+  test("owner selection binds the episode heading on " + route + " files", () => {
+    const from = chapter(1), next = chapter(2), title = "The Office (US)";
+    const file = n => {
+      const filename = "The.Office.S01E0" + n + ".2160p.WEB-DL.x264-Crew.mp4";
+      const row = { name:route === "peer" ? "[P2P] 2160p" : "Torrentio 2160p",
+        behaviorHints:{filename,bingeGroup:route === "peer" ? "edition" : "torrentio|" + String(n).repeat(40)} };
+      if (route === "peer") Object.assign(row,{infoHash:packHash,fileIdx:n});
+      else row.url = "https://media.invalid/files/" + filename;
+      return row;
+    };
+    const first = file(1), right = file(2);
+    const listing = [{ transportUrl:"a", addonName:"Installed", streams:[first] }];
+    const proof = route === "peer" ? peerEpisodeSource(listing,first,first.behaviorHints.filename,"en",from,next,"next",true,"en",title) :
+      coldSource(listing,first,"en",from,next,null,{ width:3840,height:2160 },true,title);
+    const accepts = (row,path) => route === "peer" ? !!proof?.member(row,next,path) : proof?.accepts(row);
+    assert.equal(accepts(right),true);
+    const fileName = right.behaviorHints.filename;
+    const heading = prefix => ({...right,description:prefix + " S01 E01-E08\n" + fileName});
+    assert.equal(accepts(heading("The Office US")),true);
+    assert.equal(accepts(heading("The Office UK")),false);
+    if (route === "peer") {
+      assert.equal(accepts(right,"The Office US S01 E01-E08/" + fileName),true);
+      assert.equal(accepts(right,"The Office UK S01 E01-E08/" + fileName),false);
+      assert.equal(accepts(right,"The Office Season 2/" + fileName),false);
+      assert.equal(accepts(right,fileName.replace("WEB-DL","WEB-DL.Regraded")),false);
+    }
+  });
+}
+for (const [before,other] of [[1.4,1.36],[0.3,0.34],[1.4,14],[1.4,0],[1.4,100_000]]) {
+  test("owner selection orders duplicate links by previous episode size (" + before + " versus " + other + " GB)", () => {
+    const file = (n,key,size) => {
+      const row = chapterFile(n,chapterName(n),key + "/" + chapterName(n));
+      if (size) row.behaviorHints.videoSize = Math.round(size * 1e9);
+      return row;
+    };
+    const first = file(1,"before",before), near = file(2,"near",before), far = file(2,"far",other);
+    for (const rows of [[far,near],[near,far]]) assert.deepEqual(recheck(first,rows),[near,far]);
+    assert.deepEqual(recheck(first,[far]),[far]);
+    far.description = "English";
+    assert.deepEqual(recheck(first,[far,near]),[far,near],"size cannot replace a better audio match");
+    delete far.description;
+    near.behaviorHints.videoHash = first.behaviorHints.videoHash = "b".repeat(16);
+    assert.deepEqual(recheck(first,[near,far]),[far],"size cannot excuse replaying the same hash");
+  });
+}
+test("owner selection checks country claims against the watched edition when the catalogue omits it", () => {
+  const named = "The Office", first = releaseFile("The.Office","S01E01");
+  const next = country => ({ ...releaseFile("The.Office","S01E02"),description:"The Office " + country + " S01 COMPLETE 1080p" });
+  const uk = next("UK"), us = next("US");
+  assert.deepEqual(recheck(first,[uk],{title:named}),[]);
+  first.description = "The Office US S01 COMPLETE 1080p";
+  assert.deepEqual(recheck(first,[uk,us],{title:named}),[us]);
+  assert.deepEqual(recheck(first,[uk],{title:named}),[]);
+  first.description = "The Office UK S01 COMPLETE 1080p";
+  assert.deepEqual(recheck(first,[us,uk],{title:named}),[uk]);
+});
+test("owner selection checks the full bounds of a split or parenthesized season folder", () => {
+  const file = (n,heading) => chapterFile(n,chapterName(n),encodeURIComponent(heading) + "/" + chapterName(n));
+  for (const heading of ["Harbour S01 EP (01-08)","Harbour S01 E01-E04 + E05-E08"]) {
+    const first = file(1,heading), last = file(8,heading);
+    assert.deepEqual(recheck(first,[file(2,heading)]),[file(2,heading)]);
+    assert.deepEqual(recheck(file(7,heading),[last],{from:chapter(7),next:chapter(8)}),[last]);
+    assert.deepEqual(recheck(last,[file(9,heading)],{from:chapter(8),next:chapter(9)}),[]);
+  }
+  for (const extra of [" + E02-E08"," + E05-E08/03"," + S02 E05-E08"," + E05-E02"]) {
+    assert.deepEqual(recheck(chapterFile(1),[file(2,"Harbour S01 E01-E04" + extra)]),[]);
+  }
+  const repeated = releaseFile("Harbour Season 1","S01 E02");
+  assert.deepEqual(recheck(chapterFile(1),[repeated]),[repeated]);
+  assert.deepEqual(recheck(chapterFile(1),[releaseFile("Harbour Season 2","S01 E02")]),[]);
+});
 for (const [name,short] of [["The.Office.US","The.Office"],["Star.Wars.Andor","Andor"],["Doctor.Who.2005","Doctor.Who"]]) {
   test("selection parity prefers the fully witnessed title and retains that member after a short name (" + name + ")", () => {
     const first = releaseFile(name,"S01E01"), right = releaseFile(name,"S01E02"), alternate = releaseFile(short,"S01E02");
