@@ -495,6 +495,32 @@ extension EpisodeAudioSelectionTests {
                     row(2, path: "media/bundle", leaf: "member", query: "?token=new&file_id=37")] {
             check(picked(live(bad, watching: oldPack)).isEmpty, "credential rotation or a conflicting pack is not a distinct file")
         }
+        func requested(_ episode: Int, _ query: String) -> CoreStream {
+            row(episode, path: "media/bundle", leaf: "member", query: "?token=fixture&" + query)
+        }
+        for key in ["torrent_id", "usenet_id"] {
+            let prior = requested(1, key + "=25&file_id=0")
+            for ids in ["=25&file_id=1", "=26&file_id=0"] {
+                let next = requested(2, key + ids)
+                let ticket = live(next, watching: prior)
+                check(picked(ticket) == [next] && !opens(next, ticket, prepared: true) &&
+                      !opens(next, live(next, deadline: 0, watching: prior)) && opens(next, ticket) && !opens(next, ticket),
+                      "one supported pack or member change is live-only and exact")
+                let refused = live(next, watching: prior)
+                refused.directNext?.rejected = [next]
+                check(picked(refused).isEmpty && !opens(next, refused), "a previously refused query member stays refused")
+            }
+            for ids in ["=25&file_id=0", "=26&file_id=1", "=025&file_id=0", "=0&file_id=0", "=-1&file_id=0",
+                        "=26&file_id=0&redirect=true", "=26&file_id=0&target=other", "=26&file_id=0&action=delete",
+                        "=26&file_id=0&file_id=1", "=26&file_id=0&usenet_id=77", "=26&file_id=0&torrent_id=77"] {
+                let bad = requested(2, key + ids)
+                check(picked(live(bad, watching: prior)).isEmpty && !opens(bad, live(bad, watching: prior)),
+                      "ambiguous, unchanged and indirect query members stay blocked")
+            }
+        }
+        for other in ["usenet_id=133&file_id=37", "other_id=133&file_id=37", "torrent_id=133&other=37"] {
+            check(picked(live(requested(2, other), watching: oldPack)).isEmpty, "a query cannot switch locator type")
+        }
         func labelled(_ name: String, _ episode: Int, about: String? = nil) -> CoreStream {
             var extra: [String: Any] = ["behaviorHints": ["filename": name, "bingeGroup": "watched"]]
             extra["description"] = about
@@ -504,6 +530,21 @@ extension EpisodeAudioSelectionTests {
             let next = labelled("Example - S01E02 - " + text + ".2160p.WEB-DL.HEVC-Group.mkv", 2)
             let grant = live(next, watching: previous)
             check(picked(grant) == [next] && opens(next, grant), "a number in an episode title is not a second episode")
+        }
+        let stats = "👤 47 💾 2.8 GB ⚙️ Tracker"
+        for name in ["Example.S01E02.Let.It.Go.2160p.WEB-DL.HEVC-Group.mkv",
+                     "Example - S01E02 - 3 Days.2160p.WEB-DL.HEVC-Group.mkv",
+                     "Example - S01E02 - 012 - The Storm.2160p.WEB-DL.HEVC-Group.mkv"] {
+            for about in [name, stats, name + "\n" + stats, name + "\n💾 3 GB"] {
+                let next = labelled(name, 2, about: about)
+                let ticket = live(next, watching: previous)
+                check(picked(ticket) == [next] && opens(next, ticket), "an echoed filename or transfer stats do not change a numbered title")
+            }
+            for suffix in ["Audio: IT", "French", "Example.S01E03.2160p.WEB-DL.HEVC-Group.mkv",
+                           "Other.S01E02.2160p.WEB-DL.HEVC-Group.mkv", stats + " S01E03", "💾 3 GB French"] {
+                let bad = labelled(name, 2, about: name + "\n" + suffix)
+                check(picked(live(bad, watching: previous)).isEmpty, "an echoed filename never hides conflicting evidence")
+            }
         }
         for text in ["03", "E03", "3 WEB-DL", "3", "03 - Other", "3 Days S01E03"] {
             let bad = labelled("Example - S01E02 - " + text + ".2160p.WEB-DL.HEVC-Group.mkv", 2)
@@ -532,6 +573,13 @@ extension EpisodeAudioSelectionTests {
                 return picked
             }
             check(numberedPick([third, next]) == [next], "direct first-season absolute numbering selects only the requested member")
+            let name = next.behaviorHints!.filename!
+            for about in [stats, name + "\n" + stats, name + "\n💾 3 GB"] {
+                let item = labelled(name, 2, about: about)
+                check(numberedPick([item]) == [item], "season-one numbering survives a transfer summary")
+            }
+            check(numberedPick([labelled(name, 2, about: name + "\n" + stats + " - 03")]).isEmpty,
+                  "a conflicting absolute number cannot hide in a transfer summary")
             for bad in [current, third, numbered(2, series: "Other"), numbered(2, crew: "Wrong")] {
                 check(numberedPick([bad]).isEmpty, "an absolute filename cannot override the title, team or episode")
             }
@@ -611,6 +659,51 @@ extension EpisodeAudioSelectionTests {
               "two unlabelled deliveries with one matching content identity have one live representative")
         check(picked(live(copyA, siblings: [unknown("opaqueB", digest: "1123456789abcdef")])).isEmpty &&
               picked(live(copyA, siblings: [linkB])).isEmpty, "missing or contradictory content identity remains ambiguous")
+        let routed = "api/v1/proxy/"
+        for label in ["", ".English", ".MULTi", ".English.French"] {
+            let prior = row(1, label: label, path: routed + "cGxheTE")
+            let next = row(2, label: label, path: routed + "cGxheTI")
+            let active = live(next, watching: prior)
+            check(select([next], watching: prior, prepared: true).isEmpty && picked(active) == [next] &&
+                  !opens(next, live(next, deadline: 0, watching: prior)) && !opens(next, live(next, watching: previous)) &&
+                  !opens(next, active, prepared: true) && opens(next, active) && !opens(next, active) &&
+                  active.confirmsIssuedResolution(next, url: next.playableURL!, meta: meta),
+                  "a mounted file proxy can issue the exact successor once, never from preparation")
+        }
+        let priorProxy = row(1, path: routed + "old")
+        for bad in [row(2, path: routed + "old"), row(2, path: "changed/proxy/new"), row(2, path: routed + "new/other"),
+                    row(2, path: routed + "new", leaf: "another.mkv"), row(3, path: routed + "new"),
+                    row(2, server: "https://other.example.org", path: routed + "new"),
+                    row(2, server: "https://cdn.example.org:8443", path: routed + "new"),
+                    row(2, server: "https://127.0.0.1", path: routed + "new"),
+                    row(2, server: "http://cdn.example.org", path: routed + "new"),
+                    row(2, path: routed + "new", query: "?target=another"), row(2, path: routed + "new", query: "?exp=1"),
+                    row(2, path: routed + "new", query: "?redirect=true"), row(2, path: routed + "https%3A%2F%2Fexample.org"),
+                    row(2, path: routed + "new", extra: ["requiresAuth": true]),
+                    row(2, grade: "WEBRip", path: routed + "new"), row(2, height: 720, path: routed + "new"),
+                    row(2, label: ".French", path: routed + "new"), row(2, path: routed + "new", release: "other")] {
+            let ticket = live(bad, watching: priorProxy)
+            check(picked(ticket).isEmpty && !opens(bad, ticket), "a proxy route, authority, opaque ID or member conflict fails closed")
+        }
+        func permanent(_ episode: Int, flag: String = "true", path: String = "v1/api/torrents", token: String = "fixture",
+                       id: Int? = nil, server: String = standard) -> CoreStream {
+            row(episode, server: server, path: path, leaf: "requestdl",
+                query: "?token=\(token)&torrent_id=33&file_id=\(id ?? episode)&redirect=\(flag)")
+        }
+        let permanentPrior = permanent(1), permanentNext = permanent(2)
+        check(onePlay(permanentNext, watching: permanentPrior) && !opens(permanentNext, live(permanentNext, watching: previous)),
+              "a literal redirect option only continues the mounted file request")
+        for bad in [permanent(2, flag: "false"), permanent(2, flag: "TRUE"), permanent(2, flag: "true&redirect=true"),
+                    permanent(2, flag: "true&url=other"), permanent(2, flag: "true&action=delete"),
+                    permanent(2, token: "changed"), permanent(2, id: 1), permanent(3),
+                    permanent(2, server: "https://elsewhere.example.org")] {
+            let ticket = live(bad, watching: permanentPrior)
+            check(picked(ticket).isEmpty && !opens(bad, ticket), "an altered request never inherits the mounted flag")
+        }
+        for path in ["play", "v1/api/usenet", "v1/api/torrents/redirect"] {
+            let bad = permanent(2, path: path), ticket = live(bad, watching: permanent(1, path: path))
+            check(picked(ticket).isEmpty && !opens(bad, ticket), "a flag outside its supported endpoint is not a playback grant")
+        }
         func proxy(_ episode: Int, host: String = "https://relay.example.org", profile: String = "home",
                    nested: String? = nil, additional: String = "") -> CoreStream {
             var components = URLComponents()
