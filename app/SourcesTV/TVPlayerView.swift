@@ -14646,12 +14646,14 @@ struct TVPlayerView: View {
     /// bar up (the competitor-parity "seek-while-hidden"). No media yet (duration 0) falls back to reveal.
     private func hiddenSeek(_ delta: Double) {
         guard duration > 0 else { showControls(); return }
+        let previous = hiddenSeekDelta ?? 0
+        withAnimation { hiddenSeekDelta = previous.sign == delta.sign ? previous + delta : delta }
         seek(delta)
-        withAnimation { hiddenSeekDelta = (hiddenSeekDelta ?? 0) + delta }   // accumulate rapid presses
         hiddenSeekTask?.cancel()
         hiddenSeekTask = Task { @MainActor in
-            try? await Task.sleep(for: .seconds(0.9))
+            try? await Task.sleep(for: .milliseconds(1400))
             guard !Task.isCancelled else { return }
+            if controlsHidden { dismissScrubPreview() }
             withAnimation { hiddenSeekDelta = nil }
         }
     }
@@ -14661,6 +14663,10 @@ struct TVPlayerView: View {
         let s = Int(delta)
         return VStack {
             Spacer()
+            if let time = scrubPreviewTarget {
+                TVSeekPreviewBubble(store: scrubThumbnails, visit: seekPreviewVisit, target: time, label: timeString(time),
+                                    width: 412, knob: 206, scrubbing: false, reduceMotion: accessibilityReduceMotion)
+            }
             HStack(spacing: Theme.Space.sm) {
                 Image(systemName: s >= 0 ? "goforward" : "gobackward")
                 Text(s >= 0 ? "+\(s)s" : "\(s)s").fontWeight(.semibold).monospacedDigit()
@@ -18056,7 +18062,11 @@ struct TVPlayerView: View {
         }
         rememberDispatchedStep(step)
         shareWatchPartyControl("seek", at: partyTarget)
-        flashControls()
+        if controlsHidden, hiddenSeekDelta != nil {
+            showScrubPreview(at: partyTarget)
+        } else {
+            flashControls()
+        }
     }
 
     /// Jump back to the very start and keep playing.
@@ -18492,8 +18502,9 @@ struct TVPlayerView: View {
         prepareSavedPreviews()
         scrubThumbnails.cancelCapture()
         scrubThumbnails.requestPreview(at: time, visit: visit, current: {
-            guard selected == .scrub, showInfo, !showOptions, !loadFailed,
-                  scrubPreviewTarget == time, !scrubbing || scrubTarget == time else { return nil }
+            guard (selected == .scrub && showInfo) || (controlsHidden && hiddenSeekDelta != nil),
+                  !showOptions, !loadFailed, scrubPreviewTarget == time,
+                  !scrubbing || scrubTarget == time else { return nil }
             return seekPreviewVisit
         }) {
             showAcceptedScrubPreview(at: time)
@@ -18815,7 +18826,14 @@ struct TVPlayerView: View {
     }
     /// Keep the bar visible and reset the auto-hide timer, without changing the selection.
     private func flashControls() {
-        if !showInfo { withAnimation { showInfo = true } }   // no SwiftUI transaction per repeat-press when already shown
+        if !showInfo {
+            if hiddenSeekDelta != nil {
+                hiddenSeekTask?.cancel()
+                hiddenSeekDelta = nil
+                dismissScrubPreview()
+            }
+            withAnimation { showInfo = true }
+        }
         scheduleHide()
     }
 
