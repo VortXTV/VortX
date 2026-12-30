@@ -254,6 +254,78 @@ private enum PlaybackCompletionEvidenceTests {
         expect(KeptOpen.endWindowSeconds < min(30, max(2, 1 * 0.01)),
                "the end window stays inside the guard's smallest tail tolerance")
 
+        // Bedroom Fix 5, a clean END_FILE after uninterrupted playback with 24.192 s
+        // of the advertised runtime remaining. Advance to a proven successor at most once.
+        func ending(length: Double = 1723.723, position: Double = 1699.531, samples: Int = 25) -> Evidence {
+            var e = Evidence()
+            e.begin(owner: 31, mountGeneration: 1)
+            e.recordDuration(length, owner: 31)
+            for i in (0..<samples).reversed() {
+                let offset = 0.25 * Double(i)
+                e.recordPosition(position - offset, owner: 31, at: 100 - offset)
+            }
+            return e
+        }
+        func claim(_ e: inout Evidence, _ now: Double = 100.1, _ tail: Bool = true,
+                   until limit: Double = 0, owner: Int = 31) -> Bool {
+            e.takeClosingEpisode(owner: owner, protectedUntil: limit, fileTail: tail, now: now)
+        }
+        var late = ending()
+        expect(!claim(&late, owner: 32) && !claim(&late, 100.1, false)
+               && !claim(&late, until: 1710) && !claim(&late, until: .infinity),
+               "stale owner, remaining media, final scene and pending skip data all prevent advance")
+        expect(claim(&late) && !claim(&late)
+               && late.consumeEOF(owner: 31, isLive: false, isTrailer: false) == .ignore,
+               "play a successor once without treating a short file as a completed episode")
+        var noBytes = ending()
+        expect(!claim(&noBytes, 100.1, false), "no extra tail allowance without confirmed final bytes")
+        for var noMotion in [ending(samples: 1), ending(samples: 2), ending(position: 1690),
+                             ending(length: 300, position: 295), ending(length: 900, position: 881)] {
+            expect(!claim(&noMotion), "a selected seek time, short content or earlier end is insufficient")
+        }
+        var expired = ending()
+        expect(!claim(&expired, 103), "a stalled frame is not a natural late end")
+        expired.recordPosition(1700.5, owner: 31, transportSettled: false, at: 100.3)
+        expect(!claim(&expired, 100.4), "no optimistic or unsettled seek")
+        var moved = ending()
+        moved.recordPosition(1706.1, owner: 31, at: 100.1)
+        expect(!claim(&moved, 100.2), "a large jump cannot grant advance")
+        var terminal = ending(position: 1720)
+        expect(!claim(&terminal) && terminal.consumeEOF(owner: 31, isLive: false, isTrailer: false) == .allowCompletion,
+               "an ordinary end must still run the existing completion logic")
+        var remounted = ending()
+        remounted.begin(owner: 31, mountGeneration: 2)
+        remounted.recordDuration(1723.723, owner: 31)
+        remounted.recordPosition(1699.531, owner: 31, at: 100)
+        expect(!claim(&remounted), "replacing the physical item erases motion")
+        var invalidated = ending()
+        invalidated.invalidateSettledPosition(owner: 31)
+        expect(!claim(&invalidated), "an invalidated transport cannot claim the end")
+        var bytes = EpisodeFileTail<Int>()
+        bytes.observeDuration(1723.723, owner: 31)
+        expect(!bytes.wantsSample(owner: 31, seconds: 1200, now: 54)
+               && bytes.wantsSample(owner: 31, seconds: 1699, now: 100), "sample only the last part of a long file")
+        bytes.sample(owner: 31, seconds: 1699, now: 100, position: 2347504593, size: 2347534470, cacheEnd: 1699.7)
+        expect(bytes.reached(owner: 31, at: 1699.531, now: 100.4) == true
+               && !bytes.wantsSample(owner: 31, seconds: 1699.1, now: 100.3),
+               "the near-end demux position corroborates progress without polling on every frame")
+        expect(bytes.reached(owner: 31, at: 1699.531, now: 107) == false
+               && bytes.reached(owner: 32, at: 1699.531, now: 100.4) == false
+               && bytes.reached(owner: 31, at: 1688, now: 100.4) == false, "age, owner and time mismatches drop byte evidence")
+        bytes.sample(owner: 31, seconds: 1700, now: 101, position: 2080000000, size: 2347534470, cacheEnd: 1699.7)
+        expect(bytes.reached(owner: 31, at: 1700, now: 101.3) == false,
+               "a response truncated while the source still has data must recover")
+
+        for (i, sample) in [(999_000, 1704.0), (998_999, 1700.0), (1_000_000, nil), (999_000, 1702.0)].enumerated() {
+            let time = 102.0 + Double(i)
+            bytes.sample(owner: 31, seconds: 1700, now: time, position: sample.0, size: 1_000_000, cacheEnd: sample.1)
+            expect(bytes.reached(owner: 31, at: 1700, now: time) == (i == 3),
+                   "require both 99.9 percent read and a known cache end within two seconds")
+        }
+        bytes.recordFailure(owner: 32)
+        expect(bytes.reached(owner: 31, at: 1700, now: 105), "a retired failure cannot close the live gate")
+        bytes.recordFailure(owner: 31)
+        expect(!bytes.reached(owner: 31, at: 1700, now: 105), "a terminal error must stay a failure")
         let root = FileManager.default.currentDirectoryPath
         for path in ["app/Sources/PlayerScreen.swift", "app/SourcesTV/TVPlayerView.swift"] {
             let source = try String(contentsOfFile: root + "/" + path, encoding: .utf8)

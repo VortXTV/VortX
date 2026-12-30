@@ -636,6 +636,7 @@ private final class MPVNativeState: Sendable {
         var decoderFailureReceipts = Set<String>()
         var audioOutputReceipts = Set<String>()
         var lastTimePosEmit: TimeInterval = 0
+        var episodeFileTail = EpisodeFileTail<PlayerLoadToken>()
         var lastCacheTimeEmit: TimeInterval = 0
         var userSeekedSinceRampSample = false
         var cacheReadaheadRampGeneration: UInt64 = 0
@@ -7816,6 +7817,24 @@ final class MPVMetalViewController: PlatformViewController {
              exhaustion.map { $0 as any Sendable } ?? "Seek recovery failed: \(reason)", loadToken: loadToken)
     }
 
+    /// Use the cached read from the event queue. Never ask the retired player synchronously at EOF.
+    func episodeFileTailReached(owner: PlayerLoadToken, seconds: Double, now: TimeInterval) -> Bool {
+        native.read { $0.episodeFileTail.reached(owner: owner, at: seconds, now: now) }
+    }
+
+    private nonisolated func sampleEpisodeFileTail(_ seconds: Double, owner: PlayerLoadToken,
+                                                  now: TimeInterval, handle: OpaquePointer) {
+        guard native.read({ $0.episodeFileTail.wantsSample(owner: owner, seconds: seconds, now: now) }) else { return }
+        let position = diagnosticInt("stream-pos", handle: handle)
+        let size = diagnosticInt("file-size", handle: handle)
+        let cacheEnd = diagnosticDouble("demuxer-cache-time", handle: handle)
+        native.update { state in
+            guard state.loadProvenance.activeToken == owner else { return }
+            state.episodeFileTail.sample(owner: owner, seconds: seconds, now: now, position: position,
+                                        size: size, cacheEnd: cacheEnd)
+        }
+    }
+
     /// mpv emits time-pos changes far faster than the UI needs (often per decoded
     /// frame), and each one hops to the main actor and re-renders the player's
     /// scrubber. Coalesce to ~4 Hz: smooth for a scrubber, and it stops the playhead
@@ -8211,6 +8230,9 @@ final class MPVMetalViewController: PlatformViewController {
                         case MPVProperty.duration:
                             if let value = UnsafePointer<Double>(OpaquePointer(property.data))?.pointee,
                                let duration = MPVDurationProbePolicy.integerSeconds(value) {
+                                if let owner = rawSeekOwner, !isLoopingPreview {
+                                    self.native.update { $0.episodeFileTail.observeDuration(value, owner: owner) }
+                                }
                                 if self.ownsSharedProbeState { VXProbeState.shared.setPlayer(dur: duration) }
                                 self.emit(propertyName, value)
                             }
@@ -8250,6 +8272,9 @@ final class MPVMetalViewController: PlatformViewController {
                                 ) {
                                     if self.ownsSharedProbeState { VXProbeState.shared.setPlayer(pos: Int(value)) }
                                     if let loadToken = rawSeekOwner {
+                                        if rawSeekEvidence?.settled == true, rawSeekEvidence?.attributed == true, !isLoopingPreview {
+                                            self.sampleEpisodeFileTail(value, owner: loadToken, now: now, handle: handle)
+                                        }
                                         self.emit(
                                             propertyName,
                                             PlayerTimePositionEvent(seconds: value, loadToken: loadToken,
@@ -8517,6 +8542,7 @@ final class MPVMetalViewController: PlatformViewController {
                         }
                         guard let loadToken = self.loadToken(forEntryID: ef.playlist_entry_id) else { break }
                         if ef.reason == MPV_END_FILE_REASON_ERROR {
+                            self.native.update { $0.episodeFileTail.recordFailure(owner: loadToken) }
                             DispatchQueue.main.async { [weak self] in
                                 guard let self, self.mpv != nil,
                                       PlayerLoadProvenanceState.accepts(

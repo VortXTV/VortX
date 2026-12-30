@@ -6436,6 +6436,11 @@ struct PlayerScreen: View {
                         .disarmBingePrefetch(owner: loadToken, reason: "end-without-advance")
                 }
             }
+            if let loadToken, !(data is SeekEOFRecoveryExhaustion),
+               let nextID = takeClosingEpisode(loadToken: loadToken) {
+                keepsBingePrefetch = advanceToAiredEpisode(nextID)
+                return
+            }
             if let loadToken, rejectPrematureEOFIfNeeded(loadToken: loadToken,
                 seekEOF: data as? SeekEOFRecoveryExhaustion) { return }
             let completionOnly: Bool
@@ -6534,18 +6539,7 @@ struct PlayerScreen: View {
                     position: progress?.position, duration: progress?.duration ?? 0))
             } else if canNextEpisode, !skipEditActive {
                 guard let nextID = automaticEpisodeRoute.target, episodeHasAired(nextID) else { leavePlayback(); return }
-                // In-place advance to the next episode: KEEP the cache (the same player keeps playing).
-                // Suppressed while the skip editor is open so an end-of-credits edit isn't yanked away.
-                // "Still watching?" binge guard: after N back-to-back auto-advances with zero interaction,
-                // pause at this boundary and ask instead of rolling straight on (Continue resumes the roll).
-                consecutiveAutoAdvances += 1
-                if stillWatchingPromptEnabled, consecutiveAutoAdvances >= max(1, stillWatchingAfterEpisodes) {
-                    presentStillWatching(pendingNext: nextID)
-                } else {
-                    BingeHandoff.recorder.armAtEOF()
-                    keepsBingePrefetch = goToEpisode(nextID, autoAdvance: true)
-                    if !keepsBingePrefetch && !loadFailed && !playbackExited { presentUnavailableEpisodeInventory() }
-                }
+                keepsBingePrefetch = advanceToAiredEpisode(nextID)
             } else if hasNext, !skipEditActive {
                 onNext()                                  // legacy non-episode caller (in-place)
             } else if !skipEditActive {
@@ -7738,6 +7732,43 @@ struct PlayerScreen: View {
     /// Compatibility entry for Continue Watching. The recovery owner is deliberately not resume-specific.
     private func retryResumeSameSource() -> Bool {
         recoverCurrentNativeDebridLink(reason: "resume")
+    }
+
+    /// A stream ending a little before its declared runtime can still hand off to Next.
+    /// Never turn an exhausted seek, protected scene or missing successor into a completion.
+    private func takeClosingEpisode(loadToken: PlayerLoadToken) -> String? {
+        guard loadToken == coordinator.player?.activeLoadToken, isEpisodePlaybackContext,
+              allowsWholeEpisodeChoices, acceptsPlayerCommand(), !isPaused, !sleepAtEpisodeEnd,
+              !upNextSuppressed, !showPlaybackProblem, subtitleTiming.earTool == nil,
+              watchPartyScenePhase == .active, !holdsSeekProgress(loadToken), !skipTimingPending,
+              currentSkip?.manualOnly != true, episodeEndAutoplay,
+              terminalAction(for: loadToken, kind: .error) == .handleCommitted,
+              assetSanityAttempt.isAccepted(owner: loadToken), automaticHistoryDuration(owner: loadToken) != nil,
+              let progress = completionEvidence.settledProgress(owner: loadToken),
+              !skipTimeline.holdsAdvance(at: progress.position),
+              let target = automaticEpisodeRoute.target, target != curMeta?.videoId,
+              episodeHasAired(target) else { return nil }
+        let now = ProcessInfo.processInfo.systemUptime
+        let tail = (coordinator.player as? MPVMetalViewController)?.episodeFileTailReached(
+            owner: loadToken, seconds: progress.position, now: now)
+        guard completionEvidence.takeClosingEpisode(owner: loadToken,
+            protectedUntil: skipTimeline.terminalBoundary(pending: skipTimingPending), fileTail: tail == true, now: now)
+        else { return nil }
+        DiagnosticsLog.log("binge", "short episode tail advanced without completion bytes=near")
+        return target
+    }
+
+    /// Ordinary completion and a verified short tail use the same prompt and transport.
+    private func advanceToAiredEpisode(_ nextID: String) -> Bool {
+        consecutiveAutoAdvances += 1
+        if stillWatchingPromptEnabled, consecutiveAutoAdvances >= max(1, stillWatchingAfterEpisodes) {
+            presentStillWatching(pendingNext: nextID)
+            return false
+        }
+        BingeHandoff.recorder.armAtEOF()
+        let issued = goToEpisode(nextID, autoAdvance: true)
+        if !issued && !loadFailed && !playbackExited { presentUnavailableEpisodeInventory() }
+        return issued
     }
 
     /// A known early EOF is a source failure, including for full trailers. Live and

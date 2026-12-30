@@ -3868,6 +3868,13 @@ struct TVPlayerView: View {
             if let owner = emptySourceRecoveryOwner, owner == currentEmptySourceRecoveryOwner {
                 return
             }
+            if let loadToken, !(data is SeekEOFRecoveryExhaustion), takeClosingEpisode(loadToken: loadToken) != nil {
+                if !autoAdvanceDecision() {
+                    (coordinator.player as? MPVMetalViewController)?.disarmBingePrefetch(owner: loadToken, reason: "short-tail")
+                    if !stillWatching && !loadFailed && !leftPlayback { presentUnavailableEpisodeInventory() }
+                }
+                return
+            }
             if let loadToken, rejectPrematureEOFIfNeeded(loadToken: loadToken,
                 seekEOF: data as? SeekEOFRecoveryExhaustion) { return }
             let terminalEOFAction = terminalAction(for: loadToken, kind: .eof)
@@ -11817,6 +11824,30 @@ struct TVPlayerView: View {
     /// so Continue Watching no longer owns a distinct recovery path.
     private func retryResumeSameSource() -> Bool {
         recoverCurrentNativeDebridLink(reason: "resume")
+    }
+
+    /// A stream ending a little before its declared runtime can still hand off to Next.
+    /// Never turn an exhausted seek, protected scene or missing successor into a completion.
+    private func takeClosingEpisode(loadToken: PlayerLoadToken) -> String? {
+        guard loadToken == coordinator.player?.activeLoadToken, isEpisodePlaybackContext,
+              allowsWholeEpisodeChoices, acceptsPlayerCommand(), !isPaused, !sleepAtEpisodeEnd,
+              !upNextSuppressed, !showPlaybackProblem, subtitleTiming.earTool == nil,
+              watchPartyScenePhase == .active, !holdsSeekProgress(loadToken), !skipTimingPending,
+              currentSkip?.manualOnly != true, episodeEndAutoplay,
+              terminalAction(for: loadToken, kind: .error) == .handleCommitted,
+              assetSanityAttempt.isAccepted(owner: loadToken), automaticHistoryDuration(owner: loadToken) != nil,
+              let progress = completionEvidence.settledProgress(owner: loadToken),
+              !skipTimeline.holdsAdvance(at: progress.position),
+              let target = automaticEpisodeRoute.target, target != curMeta?.videoId,
+              episodeHasAired(target) else { return nil }
+        let now = ProcessInfo.processInfo.systemUptime
+        let tail = (coordinator.player as? MPVMetalViewController)?.episodeFileTailReached(
+            owner: loadToken, seconds: progress.position, now: now)
+        guard completionEvidence.takeClosingEpisode(owner: loadToken,
+            protectedUntil: skipTimeline.terminalBoundary(pending: skipTimingPending), fileTail: tail == true, now: now)
+        else { return nil }
+        DiagnosticsLog.log("binge", "short episode tail advanced without completion bytes=near")
+        return target
     }
 
     /// A known early EOF is a source failure, including for full trailers. Live and
