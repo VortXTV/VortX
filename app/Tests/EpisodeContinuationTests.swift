@@ -4,6 +4,7 @@ import Foundation
 @MainActor enum EpisodeContinuationTests {
     static func run(_ check: (Bool, String) -> Void) {
         exerciseMissingAudio(check)
+        exerciseReleaseEvidence(check)
         let base = "https://provider.example.org/configuration", addon = "Provider", profile = UUID().uuidString
         let owner = EpisodeSourceOwner(installed: [(base, addon)])
         let video = CoreVideo(id: "next", title: nil, released: nil, overview: nil, thumbnail: nil, season: 1, episode: 2)
@@ -683,6 +684,89 @@ import Foundation
 }
 
 extension EpisodeContinuationTests {
+    private static func exerciseReleaseEvidence(_ check: (Bool, String) -> Void) {
+        func row(_ file: String, text: String = "", leaf: String? = nil, size: Int64 = 1_500_000_000,
+                 release: String = "watched") -> CoreStream {
+            let hints: [String: Any] = ["filename": file, "bingeGroup": release, "videoSize": size]
+            let data: [String: Any] = ["url": "https://cdn.example.org/debrid/playback/\(leaf ?? file)",
+                                       "name": "2160p", "description": text, "behaviorHints": hints]
+            return try! JSONDecoder().decode(CoreStream.self, from: JSONSerialization.data(withJSONObject: data))
+        }
+        let tags = ".2160p.WEB-DL.HEVC-Group.mkv"
+        func continues(_ previous: String, _ next: String, title: String, text: String = "", leaf: String? = nil) -> Bool {
+            StreamRanking.witnessedSeries(row(next + tags, text: text, leaf: leaf), watching: row(previous + tags), title: title)
+        }
+        for (file, title) in [("1923", "1923"), ("Space.1999", "Space: 1999"), ("The.Flash.2014", "The Flash (2014)"),
+                              ("The.Office.US.2005", "The Office"), ("SWAT.2017", "S.W.A.T."), ("La.Casa.de.Papel", "Money Heist")] {
+            check(continues(file + ".S01E01", file + ".S01E02", title: title),
+                  "both numbered members carry the same title including any release year")
+        }
+        let old = "Doctor.Who.2005.S01E01", next = "Doctor.Who.2005.S01E02", wrong = "Doctor.Who.1963.S01E02"
+        check(!continues(old, wrong, title: "Doctor Who") &&
+              !continues(old, next, title: "Doctor Who", text: wrong + tags) &&
+              !continues(old, next, title: "Doctor Who", leaf: wrong + tags) &&
+              !continues(old, "Doctor.Who.S01E02", title: "Doctor Who", leaf: wrong + tags),
+              "a named edition cannot change in the file, independent text or the direct address")
+        check(!continues("The.Office.US.S01E01", "The.Office.S01E02", title: "The Office") &&
+              !continues("1923.S01E01", "1883.S01E02", title: "1923"),
+              "a catalogue alias or a numeric title cannot replace the witnessed name")
+        check(!continues(old, next, title: "Doctor Who", text: "Doctor.Who.2005.Other.Show.S01E02" + tags),
+              "a date is not a reason to ignore extra title words before the episode")
+        for heading in ["WEB-DL - 3.1 GB", "Audio - 5.1", "WEB-DL - 12 GB",
+                        "Example Complete Series S01-S05 2160p", "Complete Season 1", "www.site.org - Example S01 2160p",
+                        "Example Collection 2008-2013", "Example Serie Completa S01-S05"] {
+            check(continues("Example.S01E01", "Example.S01E02", title: "Example", text: heading + "\nExample.S01E02" + tags),
+                  "pack headings cannot override a verified numbered member")
+        }
+        check(continues("Trailer.Park.Boys.S01E01", "Trailer.Park.Boys.S01E02", title: "Trailer Park Boys",
+                        text: "Trailer Park Boys S01 2160p WEB-DL\nP2P 3 GB"),
+              "a show title and a group credit are distinct from an episode supplement")
+        for marker in [".S01E02", ".S01.E02", ".S01_E02", ".S01 E02", ".S01EP02", ".S01E02v2", ".1x02", " - 02"] {
+            let prior = "Example" + marker.replacingOccurrences(of: "02", with: "01")
+            check(continues(prior, "Example" + marker, title: "Example") &&
+                  !continues(prior, "Example" + marker, title: "Example", text: "Other.Show" + marker + tags),
+                  "a different show with its own episode marker still contradicts an exact file \(marker)")
+        }
+        func order(_ rows: [CoreStream], audio: String? = "en") -> [CoreStream] {
+            StreamRanking.rankedCandidates([.init(id: "source", addon: "Provider", streams: rows)],
+                continuity: nil, binge: "watched", sticky: ("Provider", "watched"), stickyAuthoritative: false,
+                preserveChosenRelease: true, desiredAudioLanguage: audio, qualityFloor: 2160,
+                keepInstantSource: true, strictEpisode: true)
+        }
+        let chosen = row("Example.S01E02.DDP5.1" + tags, text: "🇬🇧")
+        let blank = row("Example.S01E02.Atmos" + tags)
+        let mix = row("Example.S01E02.MULTi" + tags)
+        for label in ["🇮🇹", "🇪🇸", "🇷🇺", "Czech", "🇨🇿"] {
+            let other = row("Example.S01E02.TrueHD.Atmos" + tags, text: label)
+            for middle in [blank, mix] {
+                check(order([other, middle, chosen]) == [chosen, middle, other],
+                      "heard audio outranks unknown or mixed, then other labels without filtering any")
+            }
+        }
+        let spanish = row("Example.S01E02.DDP5.1" + tags, text: "🇪🇸", leaf: "spanish")
+        check(order([chosen, blank, spanish], audio: "es") == [spanish, blank, chosen],
+              "the heard language controls ordering for a non-English session")
+        let sub = row("Example.S01E02.TrueHD.Atmos" + tags, text: "Subtitles: English")
+        check(order([sub, chosen]) == [chosen, sub], "subtitle metadata cannot win an audio preference")
+        check(StreamRanking.episodeAudioPriority(chosen, desired: "eng") == 1 &&
+              StreamRanking.episodeAudioPriority(spanish, desired: "en") == -1 &&
+              StreamRanking.episodeAudioPriority(mix, desired: "en") == 0 &&
+              StreamRanking.episodeAudioPriority(sub, desired: "en") == 0 &&
+              StreamRanking.episodeAudioPriority(chosen, desired: "und") == 0,
+              "duplicate selection can use the same language evidence without inventing a desired track")
+        for line in ["🇪🇸 Subtitles", "Czech Subs", "Subs: 🇮🇹"] {
+            check(StreamRanking.episodeAudioPriority(row("Example.S01E02" + tags, text: line), desired: "en") == 0,
+                  "caption-only tags cannot demote a file with unknown sound")
+        }
+        for tag in ["Behind.the.Scenes", "Recap", "Promo", "Deleted.Scenes", "Teaser", "Featurette", "Preview"] {
+            let extra = row("Example.S01E02." + tag + ".TrueHD.Atmos" + tags, size: 90_000_000)
+            check(order([extra, blank]) == [blank, extra] && order([extra]) == [extra],
+                  "a small supplemental clip yields to the full episode but remains eligible on its own")
+        }
+        let another = row("Example.S01E02.TrueHD" + tags, text: "🇬🇧", release: "different")
+        check(order([another, blank]).first == blank, "a language annotation cannot replace the watched release")
+    }
+
     /// Aggregate replies only. No provider payload, delivery address or title was retained.
     private static func exerciseMissingAudio(_ check: (Bool, String) -> Void) {
         let profile = UUID().uuidString, addon = "Provider", base = "https://provider.example.org/config"

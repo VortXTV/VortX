@@ -400,10 +400,12 @@ enum StreamRanking {
         fileTeam(file) ?? firstMatch(file, #"(?<=\b(?:8|10|12)bit )[a-z][a-z0-9]{2,23}(?=\)\.(?:mkv|mp4|m4v|webm|mov)$)"#)
     }
 
+    private static let episodeMarker = #"(?i)(?<![a-z0-9])(?:s[0-9]{1,4}[ ._-]?ep?|[0-9]{1,3}x)[0-9]{1,4}(?:v[0-9]+)?(?![a-z0-9])"#
+
     /// Read each numbered member on its own. A provider's quality-only heading
     /// cannot turn the series title on the next line into a technical tag.
     static func perFileTags(_ text: String, audioOnly: Bool = false) -> String {
-        guard let episode = firstMatch(text, #"(?<![a-z0-9])(?:s[0-9]{1,4}e|[0-9]{1,3}x)[0-9]{1,4}(?![a-z0-9])"#),
+        guard let episode = firstMatch(text, episodeMarker),
               let end = text.range(of: episode)?.upperBound else { return text }
         let suffix = String(text[end...])
         guard audioOnly, let marker = technicalTagsStart(suffix) else { return suffix }
@@ -500,18 +502,56 @@ enum StreamRanking {
         name.replacingOccurrences(of: #"^\[[a-zA-Z0-9_-]{2,24}\][ ._-]+"#, with: "", options: .regularExpression)
     }
 
-    /// Compare each release independently. The display filter uses the best
-    /// line, which would let a correct filename hide a different show elsewhere.
-    static func perFileSeries(_ stream: CoreStream, title: String, required: Bool) -> Bool {
+    // A year before the episode belongs to the series. The catalogue's display
+    // scorer instead treats a year as the end of the title. Keep that distinction
+    // local to continuation. The caller still has to prove the actual coordinates.
+    private static func numberedTitle(_ label: String) -> String? {
+        let range = NSRange(label.startIndex..., in: label)
+        // An absolute number can end the title or lead into file tags. A
+        // decimal size or a channel count after a dash is not an episode.
+        let absolute = #"(?i)[ _]+\p{Pd}[ _]+[0-9]{1,3}(?:v[0-9]+)?(?=$|[._](?![0-9])|[ _]*[\[(]|[ ._]+(?:4k|[0-9]{3,4}[pi]))"#
+        let marker = regex(episodeMarker)?.firstMatch(in: label, range: range)
+            ?? regex(absolute)?.firstMatch(in: label, range: range)
+        guard let marker, let match = Range(marker.range, in: label) else { return nil }
+        var prefix = String(label[..<match.lowerBound])
+        if prefix.hasPrefix("[") { prefix = withoutReleasePrefix(prefix) }
+        let name = SourceTitleMatch.normalized(prefix)
+        if name == "episode", prefix.contains(":") { return nil }
+        return name.isEmpty ? nil : name
+    }
+
+    /// Check each direct filename and numbered line independently. A pack
+    /// heading without an episode cannot overrule a proven numbered member.
+    static func perFileSeries(_ stream: CoreStream, title: String, required: Bool, watchedYear: Int? = nil) -> Bool {
         let target = SourceTitleMatch.Target(title: title)
+        let expected = SourceTitleMatch.normalized(title)
+        var year = watchedYear ?? SourceTitleMatch.year(from: expected)
+        let file = episodeBasename(stream)
         var proven = false
-        for case let field? in [stream.behaviorHints?.filename, stream.description, stream.name, perFileURLLabel(stream)] {
+        var numberedFile = false
+        for (field, direct) in [(file, true), (perFileURLLabel(stream) ?? "", true),
+                                (stream.description ?? "", false), (stream.name ?? "", false)] {
             for line in field.split(whereSeparator: \.isNewline) {
+                if numberedFile && line.lowercased() == file { continue }
                 let label = String(line)
-                if label.range(of: #"(?i)^\s*episode\s*:\s*s[0-9]{1,4}e[0-9]{1,4}\s*$"#, options: .regularExpression) != nil {
-                    continue // Coordinates are checked separately from title evidence.
+                let name = numberedTitle(label)
+                if let name {
+                    if let stated = SourceTitleMatch.year(from: name) {
+                        if let year, year != stated { return false }
+                        // The display matcher stops at the first year. An
+                        // intervening year must not hide additional title words.
+                        guard name == expected || name.hasSuffix(" \(stated)") else { return false }
+                        year = stated
+                    }
+                    if direct { numberedFile = true }
+                    if name == expected { proven = true; continue }
+                } else if (!direct && numberedFile) || matches(label, #"(?i)^\s*episode\s*:\s*s[0-9]{1,4}e[0-9]{1,4}\s*$"#) {
+                    continue
                 }
-                guard let score = SourceTitleMatch.score(texts: [label], target: target) else { continue }
+                guard let score = SourceTitleMatch.score(texts: [label], target: target) else {
+                    if name != nil { return false }
+                    continue
+                }
                 guard score == 100 || SourceTitleMatch.score(texts: [withoutReleasePrefix(label)], target: target) == 100
                 else { return false }
                 proven = true
@@ -520,22 +560,39 @@ enum StreamRanking {
         return proven || !required
     }
 
-    /// A translated catalogue title is usable only when both positively numbered
-    /// files name the same series, including country and year qualifiers.
+    /// Compute the watched side once for this reply. A translated name must
+    /// be corroborated by both numbered files, including any edition year.
+    struct WatchedSeries {
+        private let title: String
+        private let witnessed: String?
+        private let year: Int?
+        private let matchesCatalogue: Bool
+
+        init(watching current: CoreStream, title: String) {
+            self.title = title
+            let name = numberedTitle(episodeBasename(current))
+            year = SourceTitleMatch.year(from: name ?? perFileURLLabel(current).flatMap(numberedTitle))
+            matchesCatalogue = perFileSeries(current, title: title, required: false)
+            let catalogueYear = SourceTitleMatch.year(from: title)
+            if !matchesCatalogue, let name, year == nil || catalogueYear == nil || year == catalogueYear,
+               perFileSeries(current, title: name, required: true) {
+                witnessed = name
+            } else {
+                witnessed = nil
+            }
+        }
+
+        func admits(_ stream: CoreStream) -> Bool {
+            if let witnessed {
+                return numberedTitle(episodeBasename(stream)) == witnessed &&
+                    perFileSeries(stream, title: witnessed, required: true)
+            }
+            return matchesCatalogue && perFileSeries(stream, title: title, required: true, watchedYear: year)
+        }
+    }
+
     static func witnessedSeries(_ stream: CoreStream, watching current: CoreStream, title: String) -> Bool {
-        if perFileSeries(current, title: title, required: false) && perFileSeries(stream, title: title, required: true) {
-            return true
-        }
-        func prefix(_ row: CoreStream) -> String? {
-            let name = episodeBasename(row)
-            guard let marker = name.range(of: #"[ ._-](?:s[0-9]{1,4}e[0-9]{1,4}|[0-9]{1,3}x[0-9]{1,4})(?=$|[ ._-])"#,
-                                          options: .regularExpression) else { return nil }
-            let namePrefix = SourceTitleMatch.normalized(String(name[..<marker.lowerBound]))
-            return namePrefix.isEmpty ? nil : namePrefix
-        }
-        guard let observed = prefix(current), prefix(stream) == observed else { return false }
-        return perFileSeries(current, title: observed, required: true) &&
-            perFileSeries(stream, title: observed, required: true)
+        WatchedSeries(watching: current, title: title).admits(stream)
     }
 
     private static func fileTeam(_ file: String) -> String? {
@@ -916,7 +973,7 @@ enum StreamRanking {
     ) -> [CoreStream] {
         let binge = anchoredReleaseHint(binge, anchoredAddon: sticky?.addon, pairs: pairs)
         let anchorRelease = [sticky?.bingeGroup, binge].lazy.compactMap { $0 }.first { !$0.isEmpty }
-        return pairs.enumerated().map { entry in
+        let ordered = pairs.enumerated().map { entry in
             let stream = entry.element.stream
             let addon = entry.element.addon
             let rank = SourcePreferences.reading.useAddonOrder ? 0 :
@@ -940,7 +997,75 @@ enum StreamRanking {
                 rank: $0.rank, offset: $0.offset,
                 otherLanguageCompatible: $1.compatible, otherInstant: $1.instant, otherPinned: $1.pinned,
                 otherWatched: $1.watched, otherRank: $1.rank, otherOffset: $1.offset)
-        }.map(\.stream)
+        }
+        guard ordered.count > 1 else { return ordered.map(\.stream) }
+        // Refine only the slots already earned by equivalent copies. Comparing
+        // audio conditionally inside the global sort would not be transitive.
+        struct Copies: Hashable {
+            let source: String, addon: String, release: String
+            let resolution: Int
+            let instant: Bool, pinned: Bool, compatible: Bool
+        }
+        var positions: [Copies: [Int]] = [:]
+        for (index, row) in ordered.enumerated() {
+            guard let release = row.stream.behaviorHints?.bingeGroup, !release.isEmpty else { continue }
+            let pair = pairs[row.offset]
+            let key = Copies(source: pair.groupID, addon: pair.addon, release: release,
+                             resolution: resolutionRank(row.stream), instant: row.instant, pinned: row.pinned,
+                             compatible: row.compatible)
+            positions[key, default: []].append(index)
+        }
+        var result = ordered.map(\.stream)
+        for slots in positions.values where slots.count > 1 {
+            let largest = slots.compactMap { ordered[$0].stream.behaviorHints?.videoSize }.max() ?? 0
+            let copies = slots.map { index in
+                let stream = ordered[index].stream
+                let size = stream.behaviorHints?.videoSize ?? 0
+                let file = episodeBasename(stream)
+                let tags = perFileTags(file)
+                let extra = (size > 0 && size < largest / 4) || (tags != file &&
+                    boundedMatch(tags, #"behind[ ._-]+the[ ._-]+scenes|deleted[ ._-]+scenes?|featurettes?|recap|teaser|promo|preview|trailers?"#))
+                return (index: index, extra: extra, audio: episodeAudioPriority(stream, desired: desiredAudioLanguage))
+            }.sorted {
+                if $0.extra != $1.extra { return !$0.extra }
+                if $0.audio != $1.audio { return $0.audio > $1.audio }
+                return $0.index < $1.index
+            }
+            for (slot, copy) in zip(slots, copies) { result[slot] = ordered[copy.index].stream }
+        }
+        return result
+    }
+
+    // These additional labels inform ordering only. They cannot establish
+    // a track, exclude a row, or change the source list or explicit filters.
+    private static let episodeAudioLabels = [
+        "🇮🇹": "it", "🇪🇸": "es", "🇷🇺": "ru", "🇨🇿": "cs", "🇫🇷": "fr", "🇩🇪": "de",
+        "🇹🇷": "tr", "🇳🇱": "nl", "🇵🇱": "pl", "🇸🇪": "sv", "🇵🇹": "pt", "🇧🇷": "pt",
+        "🇯🇵": "ja", "🇰🇷": "ko", "🇨🇳": "zh", "czech": "cs", "čeština": "cs", "ces": "cs", "cze": "cs"
+    ]
+
+    static func episodeAudioPriority(_ stream: CoreStream, desired: String?) -> Int {
+        guard let desired, let code = TrackLanguage(desired)?.base else { return 0 }
+        var languages = Set<String>()
+        for case let text? in [stream.name, stream.description, stream.behaviorHints?.filename] {
+            let audio = withoutSubtitleLabels(text.lowercased(), pattern: episodeSubtitleLabelPattern)
+            for line in audio.split(whereSeparator: \.isNewline) {
+                if let tracks = declaredAudioTracks(in: line) { languages.formUnion(tracks); continue }
+                let tags = perFileTags(String(line), audioOnly: true)
+                if boundedMatch(tags, #"multi(?:lang|audio)?|dual(?:audio)?"#) { return 0 }
+                for word in tags.split(whereSeparator: { !$0.isLetter && !$0.isNumber }) {
+                    let key = String(word)
+                    if let code = episodeAudioLabels[key] ?? declaredAudioCodes[key],
+                       word.count > 2 || word == line { languages.insert(code) }
+                }
+                for flag in tags where !flag.isASCII && !flag.isLetter {
+                    let key = String(flag)
+                    if let code = episodeAudioLabels[key] ?? declaredAudioCodes[key] { languages.insert(code) }
+                }
+            }
+        }
+        guard languages.count == 1 else { return 0 }
+        return languages.contains(code) ? 1 : -1
     }
 
     /// The release hint an automatic pick may use: with a known anchored add-on, only a group that add-on's own
@@ -1441,8 +1566,11 @@ enum StreamRanking {
         return codes
     }()
 
-    private static let subtitleLabelPattern: String = {
-        let names = langTokens.values.flatMap { $0 }.map { NSRegularExpression.escapedPattern(for: $0) }
+    private static let subtitleLabelPattern = makeSubtitleLabelPattern(adding: [])
+    private static let episodeSubtitleLabelPattern = makeSubtitleLabelPattern(adding: Array(episodeAudioLabels.keys))
+
+    private static func makeSubtitleLabelPattern(adding labels: [String]) -> String {
+        let names = (langTokens.values.flatMap { $0 } + labels).map { NSRegularExpression.escapedPattern(for: $0) }
         let languages = "(?:" + (names + Array(audioAliases.values)).sorted().joined(separator: "|") + ")"
         let separator = #"[^\p{L}\p{N}]+"#
         let trailingList = languages + #"(?:\s*[,/+&|]\s*"# + languages + "){0,11}"
@@ -1459,7 +1587,7 @@ enum StreamRanking {
         let marker = "(?:" + suffix + "|" + status + "|" + label + ")" + end
         let audio = #"(?<![\p{L}\p{N}])audio(?:\s*[:=：＝]|[ .:_=-]+"# + languages + end + ")"
         return #"(?<![\p{L}\p{N}])"# + marker + #"(?s:.*?)(?="# + audio + #"|\z)"#
-    }()
+    }
 
     // Keep explicit audio declarations. A store before WEB-DL, an embedded
     // subtitle label and a commentary credit do not identify the main track.
@@ -1469,8 +1597,8 @@ enum StreamRanking {
         return #"(?<![\p{L}\p{N}])(?:sub(?:s|titles?)?\#(language)|\#(language)[ ._-]+(?:subbed|commentar(?:y|ies))|(?<!audio[ ._:=\-])it(?=[ ._-]+web(?:[ ._-]?(?:dl|rip))?\b))(?![\p{L}\p{N}])"#
     }()
 
-    private static func withoutSubtitleLabels(_ text: String) -> String {
-        guard let subtitles = regex(subtitleLabelPattern), let labels = regex(nonAudioLabel) else { return "" }
+    private static func withoutSubtitleLabels(_ text: String, pattern: String = subtitleLabelPattern) -> String {
+        guard let subtitles = regex(pattern), let labels = regex(nonAudioLabel) else { return "" }
         let audio = labels.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text), withTemplate: " ")
         return subtitles.stringByReplacingMatches(in: audio, range: NSRange(audio.startIndex..., in: audio), withTemplate: " ")
     }
