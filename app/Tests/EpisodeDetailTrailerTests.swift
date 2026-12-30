@@ -56,7 +56,20 @@ import Foundation
                          "no title or episode page hides its controls or source search behind a trailer")
             if tv {
                 precondition(episode.contains("presenter.request == nil, offeredVideoIsCurrent"))
-                precondition(detail.components(separatedBy: ".modifier(TVDetailTrailerPosition())").count == 4)
+                // Movie and single episode pages follow their title block.
+                precondition(detail.components(separatedBy: ".modifier(TVDetailTrailerPosition())").count == 3)
+                // A series page moves itself to the resume episode when it opens. Following its title
+                // block would hide the trailer before the viewer touched anything.
+                guard let list = detail.range(of: "CoreSeasonedEpisodes(meta: meta, videos: videos,"),
+                      let follows = detail[list.upperBound...].range(of: ".modifier(TVDetailTrailerPosition(untilPassed: true))"),
+                      let sections = detail[list.upperBound...].range(of: "orderedDetailSections") else {
+                    preconditionFailure("Missing series trailer position")
+                }
+                precondition(follows.lowerBound < sections.lowerBound)
+                precondition(detail.components(separatedBy: ".modifier(TVDetailTrailerPosition(untilPassed: true))").count == 3,
+                             "both kinds of series list keep the trailer until they are scrolled past")
+                precondition(detail.contains(".transformPreference(DetailTrailerCoverKey.self) { $0 = $0 || !visible }"),
+                             "position must not replace a sheet's own block")
             } else {
                 precondition(episode.contains("presentation == nil, !preparing, autoPickTask == nil"))
                 precondition(detail.contains("result.id == lookup.id, result.type == lookup.type"))

@@ -150,7 +150,11 @@ struct TrailerAutoplayView: View {
         if ready { return "admitted" }
         if !appeared || owner == nil { return "mounting" }
         if !onScreen { return "offscreen" }
-        if !isEnabled || covered || !routeVisible || ambientShowing || scenePhase != .active { return "covered" }
+        if covered { return "covered" }
+        if !isEnabled { return "disabled" }
+        if !routeVisible { return "other-page" }
+        if ambientShowing { return "ambient" }
+        if scenePhase != .active { return "background" }
         if playbackGate.playerActive { return "player" }
         if network.networkUse.pausesAutomaticTrailers { return "data-saving mode=\(network.networkUse.mode.rawValue) cost=\(network.networkUse.cost)" }
         if !stillFocused() { return "focus" }

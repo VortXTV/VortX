@@ -23,17 +23,22 @@ private struct DetailMoveCommandHandler: ViewModifier {
 }
 
 /// The video is pinned behind the scroll view. Follow the title block so reading
-/// sources or later rails cannot start audio.
+/// sources or later rails cannot start audio. A series page scrolls itself to the
+/// resume episode on entry, so it follows the whole episode list instead.
 private struct TVDetailTrailerPosition: ViewModifier {
+    var untilPassed = false
     @State private var visible = false
 
     func body(content: Content) -> some View {
         content
-            .onGeometryChange(for: Bool.self) { proxy in
+            .onGeometryChange(for: Bool.self) { [untilPassed] proxy in
                 let frame = proxy.frame(in: .global)
-                return !frame.isEmpty && frame.midY > 0
-            } action: { visible = $0 }
-            .preference(key: DetailTrailerCoverKey.self, value: !visible)
+                return !frame.isEmpty && (untilPassed ? frame.maxY : frame.midY) > 0
+            } action: { inView in
+                visible = inView
+                VXProbe.log("trailer", "detail position inView=\(inView) page=\(untilPassed ? "series" : "title")")
+            }
+            .transformPreference(DetailTrailerCoverKey.self) { $0 = $0 || !visible }
     }
 }
 
@@ -1587,6 +1592,7 @@ struct DetailView: View {
                             }
                             .padding(.horizontal, Theme.Space.screenEdge)
                             .id("detailContent")
+                            .modifier(TVDetailTrailerPosition(untilPassed: true))
                         } else {
                             HStack(spacing: Theme.Space.md) {
                                 SeriesReminderButton(meta: meta).id(meta.id)
@@ -1610,6 +1616,7 @@ struct DetailView: View {
                                                      proxy.scrollTo(CoreSeasonedEpisodes.seasonPickerAnchor, anchor: .center)
                                                  }, onShuffle: { selectRandomEpisode($0) }, detailSeason: $detailSeason)
                                 .id("detailContent")
+                                .modifier(TVDetailTrailerPosition(untilPassed: true))
                         }
                         orderedDetailSections
                             .onMoveCommand { handleDetailMove($0, from: .lower, using: proxy) }
@@ -1968,7 +1975,6 @@ struct DetailView: View {
                             .frame(maxWidth: 1000, alignment: .leading)
                     }
                 }
-                .modifier(TVDetailTrailerPosition())
                 .focusable()
                 .focused($detailFocusTarget, equals: .top)
                 .accessibilityElement(children: .combine)
