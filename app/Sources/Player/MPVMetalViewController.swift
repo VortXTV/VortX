@@ -1175,6 +1175,8 @@ final class MPVMetalViewController: PlatformViewController {
     /// buffers freed and its normal budget), and on tvOS cleared by a sustained-headroom restore that reaches
     /// the load budget, at which point this file's state matches a fresh load's.
     private var memoryCacheClamped = false
+    /// When the cache was last emptied to free memory, by a warning or by the sampler.
+    private var lastMemoryFlushUptime: TimeInterval?
     #if os(tvOS)
     /// Nonisolated because the locked helper is the boundary between mpv's event queue and main actor.
     private nonisolated let proactiveMemorySampleThrottle = TVOSMemorySampleThrottle()
@@ -3809,12 +3811,15 @@ final class MPVMetalViewController: PlatformViewController {
             // flush so an advisory warning with ample headroom never quietly costs the viewer their rewind
             // window or a frame-drop burst.
             setString("demuxer-max-back-bytes", "8MiB")
-            if availableBytes < restoreBar {
-                // Advisory-band flush: latch it so the next advisory warning at the same parked headroom
-                // defers instead of stuttering playback again for no durable gain.
-                hasFlushedInBandSinceHeadroomRecovered = true
-            }
             flushDisposition = flushDemuxerCachePreservingPosition(reason: .memoryWarning)
+            if flushDisposition.freesMemory {
+                lastMemoryFlushUptime = ProcessInfo.processInfo.systemUptime
+                if availableBytes < restoreBar {
+                    // Advisory-band flush: latch it so the next advisory warning at the same parked headroom
+                    // defers instead of stuttering playback again for no durable gain.
+                    hasFlushedInBandSinceHeadroomRecovered = true
+                }
+            }
         } else {
             flushDisposition = .skipped
         }
@@ -3929,7 +3934,10 @@ final class MPVMetalViewController: PlatformViewController {
             currentCapBytes: currentReadAheadBudgetBytes,
             floorBytes: shedFloorBytes,
             alreadyClamped: proactiveMemoryCacheClamped
-        ) else { return }
+        ) else {
+            relieveFallingMemory(available: available, physical: physical, now: now)
+            return
+        }
 
         proactiveMemoryCacheClamped = true
         let targetString = String(target)
@@ -3938,6 +3946,7 @@ final class MPVMetalViewController: PlatformViewController {
             writeDemuxerMaxBytes(targetString)
         }
         let flushDisposition = flushDemuxerCachePreservingPosition(reason: .proactiveMemoryPressure)
+        if flushDisposition.freesMemory { lastMemoryFlushUptime = now }
         let targetMiB = target >> 20
         mpvLog.log(
             "proactive memory pressure: demuxer cache clamped to \(targetMiB, privacy: .public)MiB for this file"
@@ -3945,6 +3954,26 @@ final class MPVMetalViewController: PlatformViewController {
         DiagnosticsLog.log(
             "player",
             "proactive memory clamp: available \(available >> 20)MiB below \(threshold >> 20)MiB, mpv cache -> \(targetMiB)MiB + \(cacheFlushDispositionReceipt(flushDisposition))"
+        )
+    }
+
+    /// The clamp works once per file. If memory keeps falling after it, empty the cache again in time
+    /// instead of letting the system end the app mid-episode. A skipped flush retries on the next sample.
+    private func relieveFallingMemory(available: UInt64, physical: UInt64, now: TimeInterval) {
+        lazy var cached = diagnosticInt("demuxer-cache-state/total-bytes") ?? Int.max
+        guard TVOSProactiveMemoryPressurePolicy.shouldRelieveInPlace(
+            availableMemoryBytes: available,
+            physicalMemoryBytes: physical,
+            cachedBytes: cached,
+            secondsSinceLastFlush: lastMemoryFlushUptime.map { now - $0 },
+            flushInFlight: cacheFlushFlight.current != nil
+        ) else { return }
+        let disposition = flushDemuxerCachePreservingPosition(reason: .proactiveMemoryPressure)
+        if disposition.freesMemory { lastMemoryFlushUptime = now }
+        let held = cached == Int.max ? "unknown" : "\(cached >> 20)MiB"
+        DiagnosticsLog.log(
+            "player",
+            "proactive memory relief: available \(available >> 20)MiB, cached \(held), \(cacheFlushDispositionReceipt(disposition))"
         )
     }
     #endif
@@ -7891,6 +7920,13 @@ final class MPVMetalViewController: PlatformViewController {
         emit(MPVProperty.endFileError, "Could not start this episode from its opening. Try another source.", loadToken: owner)
     }
 
+    /// Asked on the event queue, before any colour work goes to the main thread. The same event also arrives
+    /// while a file closes, with no picture left to describe, and the core answers slowly then. Waiting for
+    /// that answer on the main thread froze the remote for 1.4 to 2.1 s when a trailer ended.
+    private nonisolated func hasDecodedPicture(_ handle: OpaquePointer) -> Bool {
+        getInt("video-params/w", handle: handle) > 0
+    }
+
     nonisolated func readEvents() {
         // Main-player and non-looping preview scheduling remains one block per notification.
         enqueueEventDrain(previewRelay: nil)
@@ -8092,7 +8128,7 @@ final class MPVMetalViewController: PlatformViewController {
                         case MPVProperty.videoParamsGamma:
                             // Gamma settled (e.g. HLG, or a late pq on an in-place switch). Re-derive the
                             // range from the current params; reapplyDynamicRange reads sig-peak fresh.
-                            guard let loadToken = self.callbackLoadToken() else { break }
+                            guard let loadToken = self.callbackLoadToken(), self.hasDecodedPicture(handle) else { break }
                             DispatchQueue.main.async { [weak self] in
                                 guard let self, self.mpv != nil,
                                       PlayerLoadProvenanceState.accepts(
@@ -8495,7 +8531,7 @@ final class MPVMetalViewController: PlatformViewController {
                     // every in-place episode switch even when two HDR episodes share a mastering peak,
                     // exactly the case that left ~2 of 3 switches dull. Re-derive + re-apply HDR from the
                     // freshly settled params (the nil sentinel set in loadFile guarantees it isn't swallowed).
-                    guard let loadToken = self.callbackLoadToken() else { break }
+                    guard let loadToken = self.callbackLoadToken(), self.hasDecodedPicture(handle) else { break }
                     DispatchQueue.main.async { [weak self] in
                         guard let self, self.mpv != nil,
                               PlayerLoadProvenanceState.accepts(
