@@ -315,14 +315,18 @@ internal class NextVideoBuffer private constructor(
 
         fun load(requests: NextVideoRequests, source: String, expectedSize: Long?,
                  headBytes: Int = HEAD, tailBytes: Int = TAIL, context: PlaybackContext? = null,
-                 onEpisodeConflict: () -> Unit = {}): NextVideoBuffer {
+                 onEpisodeConflict: () -> Unit = {}, mayRead: (HttpUrl) -> Boolean = { true }): NextVideoBuffer {
             if (headBytes !in 16..HEAD || tailBytes !in 1..TAIL) refused()
             fun checkEpisode(link: HttpUrl): HttpUrl {
-                if (!link.episodeLinkAgrees(context)) {
+                if (!link.episodeLinkAgrees(context) || context != null &&
+                    !episodeLabelAgrees(link.pathSegments.joinToString("/"), context.season, context.episode)) {
                     // Mark the original link before closing the response. Next may cancel a slow close.
                     onEpisodeConflict()
                     refused()
                 }
+                // Unsupported destinations wait for play. Only an actual episode contradiction
+                // invalidates the original source. No redirect can bypass the initial read policy.
+                if (!mayRead(link)) refused()
                 return link
             }
             var url = checkEpisode(source.requireBoundedURL().toHttpUrlOrNull() ?: refused())

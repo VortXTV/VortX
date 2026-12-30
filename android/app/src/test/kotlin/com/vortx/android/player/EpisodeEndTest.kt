@@ -131,6 +131,16 @@ class EpisodeEndTest {
                         markers: SkipTimeline = safe, pending: Boolean = false) =
                 markers.canHandoffLateCredits(terminal, played, clip, pending)
             assertTrue(allowed())
+            val playing = prior.lastPlayingFrame(null, failed = false)
+            val buffered = prior.copy(isBuffering = true).lastPlayingFrame(playing, failed = false)
+            assertTrue(allowed(played = stop.lastPlayingFrame(buffered, failed = false)))
+            for (change in listOf(prior.copy(isPaused = true), prior.copy(hasError = true),
+                prior.copy(seekPending = true), prior.copy(isBuffering = true, seekRevision = 9),
+                prior.copy(isBuffering = true, seekLoad = 3),
+                prior.copy(engineFallbackReason = EngineFallbackReason.SURFACE_ATTACH_FAILED))) {
+                assertNull(change.lastPlayingFrame(buffered, failed = false))
+            }
+            assertNull(prior.lastPlayingFrame(playing, failed = true))
             assertFalse(allowed(clip = file.copy(userForcedSource = true)))
             assertFalse(allowed(pending = true))
             assertFalse(allowed(markers = safe.copy(segments = emptyList())))
@@ -147,6 +157,19 @@ class EpisodeEndTest {
                 prior.copy(seekPending = true), prior.copy(isBuffering = true), prior.copy(positionMs = 1_675_000),
                 prior.copy(positionMs = 1_700_000))) assertFalse(allowed(played = other))
         }
+    }
+
+    @Test fun aLateDropoutRetriesOnceThenOffersNextAndTracksTheSwitch() {
+        assertEquals(EpisodeStopAction.REFRESH, episodeStopAction(hasNext = true, cleanStop = false, forced = false))
+        assertEquals(EpisodeStopAction.REFRESH, episodeStopAction(hasNext = true, cleanStop = false, forced = true))
+        assertEquals(EpisodeStopAction.RETIRE, episodeStopAction(hasNext = false, cleanStop = true, forced = true))
+        assertEquals(EpisodeStopAction.NEXT, episodeStopAction(hasNext = true, cleanStop = true, forced = true))
+        assertEquals(EpisodeStopAction.NEXT, episodeStopAction(hasNext = true, cleanStop = true, forced = false))
+        assertEquals(EpisodeRecoveryPanel.RECONNECTING, episodeRecoveryPanel(false, true, false))
+        assertEquals(EpisodeRecoveryPanel.NEXT, episodeRecoveryPanel(false, false, true))
+        assertEquals(EpisodeRecoveryPanel.SWITCHING, episodeRecoveryPanel(true, false, false))
+        assertEquals(EpisodeRecoveryPanel.NEXT, episodeRecoveryPanel(false, false, true))
+        assertEquals(EpisodeRecoveryPanel.SOURCES, episodeRecoveryPanel(false, false, false))
     }
 
     @Test fun anEndCannotAuthorizeTheNextLoadAnotherSeekOrRecovery() {

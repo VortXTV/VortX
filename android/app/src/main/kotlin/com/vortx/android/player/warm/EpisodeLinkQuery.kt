@@ -70,11 +70,16 @@ internal fun HttpUrl.episodeQuery(): EpisodeLinkQuery {
 }
 
 private val numberedFile = Regex("""(?i)(?<![0-9])s(?:eason)?[ ._/\\-]*([0-9]+)[ ._/\\-]*e(?:p(?:isode)?)?[ ._/\\-]*([0-9]+)""")
+// Storage sharding can put an alphanumeric ID after a season directory. Only a complete
+// directory component is opaque. Episode leaves and multi-episode E02E03 remain claims.
+private val storageDirectory = Regex("""(?i)(?:^|[/\\])s[0-9]+[/\\]e[0-9]+[a-df][0-9a-f]+(?=[/\\])""")
 internal val namedFileFields = setOf("filename", "file", "path", "name")
 
+internal fun episodeFileClaim(name: String, target: DebridResolver.Episode): Boolean? =
+    DebridFileSelection.episodeClaim(numberedFile.replace(storageDirectory.replace(name, "/"), "S$1E$2"), target)
+
 internal fun episodeLabelAgrees(name: String, season: Int?, episode: Int?): Boolean =
-    DebridFileSelection.episodeClaim(numberedFile.replace(name, "S$1E$2"),
-        DebridResolver.Episode(season ?: -1, episode ?: -1)) != false
+    episodeFileClaim(name, DebridResolver.Episode(season ?: -1, episode ?: -1)) != false
 
 /** Only fields naming a file can contradict the selected episode. A token or directory is opaque. */
 internal fun HttpUrl.episodeLinkAgrees(season: Int?, episode: Int?): Boolean {

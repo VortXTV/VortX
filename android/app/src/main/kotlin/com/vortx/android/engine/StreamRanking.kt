@@ -1256,6 +1256,20 @@ object StreamRanking {
     private val subtitleContextTokens: Set<String> = setOf("korsub", "vostfr", "legendado")
     private val audioMarkers = langTokens.values.flatten().filterNot { it in subtitleContextTokens }
 
+    // A file can identify the language of a commentary track or subtitles without making any
+    // claim about the main audio. Keep explicit audio declarations, even on the same line.
+    private val ancillaryLanguage by lazy {
+        val language = audioMarkers.filter { it.all(Char::isLetter) }.joinToString("|") { Regex.escape(it) }
+        Regex("""(?i)(?<![a-z0-9])(?:sub(?:titles?)?(?:$language)|(?:$language)[ ._-]+(?:subbed|subtitles?|commentary))(?![a-z0-9])""")
+    }
+    private val explicitAudio = Regex("""(?i)(?<![a-z0-9])audio[ .:_=-]+$""")
+    internal fun dialogueTags(text: String): String {
+        if (!text.contains("sub", true) && !text.contains("commentary", true)) return text
+        return ancillaryLanguage.replace(text) {
+            if (explicitAudio.containsMatchIn(text.take(it.range.first))) it.value else " "
+        }
+    }
+
     /// Demote ONLY a release that clearly advertises a single foreign audio language (and not the viewer's).
     /// Priority is the viewer's SELECTED audio language; a release carrying that language, or any
     /// multi-language release, is never demoted. If NONE of the preferred codes are detectable by
@@ -1273,7 +1287,7 @@ object StreamRanking {
         if (preferred.none { langTokens[it] != null }) return 0
         // Single, clearly-foreign release: match the foreign token only in the technical-tags portion, which
         // also skips the title after an add-on name that carries only the quality (see streamTechnicalTags).
-        val tags = streamTechnicalTags(source)
+        val tags = dialogueTags(streamTechnicalTags(source))
         val foreign = langTokens.keys.filter { !preferred.contains(it) }
         return if (foreign.any { claimsAudioLanguage(tags, it) }) -5000 else 0
     }

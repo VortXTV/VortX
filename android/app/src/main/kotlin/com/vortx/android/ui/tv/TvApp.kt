@@ -764,6 +764,7 @@ fun TvApp(
                 }
             }
             var retryingSource by remember(playable) { mutableStateOf(false) }
+            var recoveringNearEnd by remember(playable) { mutableStateOf(false) }
             var manualSourcePick by remember(playable) { mutableStateOf(false) }
             fun ownsReplacement(): Boolean = playing === playable && playerVm === launchedPlayerViewModel &&
                 launchedPlayerPrincipal == currentPlayerPrincipal && repo.continueWatchingOwner() == historyOwnerToken &&
@@ -827,12 +828,15 @@ fun TvApp(
                         playerVm.clearPlayback()
                         if (!ownsReplacement()) {
                             exitPlayer()
+                        } else if (recoveringNearEnd) {
+                            retryingSource = false
                         } else if (!manualSourcePick && !playerVm.retryNextSource(retryResumePositionMs)) {
                             manualSourcePick = true
                         }
                     }
                     Playback.Idle -> if (!manualSourcePick && playerVm.playback.value === Playback.Idle) {
-                        if (ownsReplacement()) manualSourcePick = true else exitPlayer()
+                        if (!ownsReplacement()) exitPlayer()
+                        else if (recoveringNearEnd) retryingSource = false else manualSourcePick = true
                     }
                     else -> Unit
                 }
@@ -1084,18 +1088,20 @@ fun TvApp(
                         if (next != null) upNext = next else exitPlayer()
                     }
                 },
+                episodeRecoveryPending = retryingSource && recoveringNearEnd,
                 onSourceFailed = if (playerVm != null && playerVm === launchedPlayerViewModel && !advancingEpisode && BadSourceAutoRetrySetting.isEnabled(appContext)) {
-                    { positionMs, failed ->
+                    { positionMs, failed, nearEnd ->
                         if (!ownsReplacement()) {
                             exitPlayer()
                         } else if (!retryingSource) {
                             cancelPreload()
                             advancingEpisode = false
                             retryResumePositionMs = positionMs
+                            recoveringNearEnd = nearEnd
                             retryingSource = true
                             if ((failed == null || !playerVm.retryDirectSource(failed, positionMs)) &&
-                                !playerVm.retrySameSource(positionMs) && !playerVm.retryNextSource(positionMs)) {
-                                manualSourcePick = true
+                                !playerVm.retrySameSource(positionMs) && (nearEnd || !playerVm.retryNextSource(positionMs))) {
+                                if (nearEnd) retryingSource = false else manualSourcePick = true
                             }
                         }
                     }

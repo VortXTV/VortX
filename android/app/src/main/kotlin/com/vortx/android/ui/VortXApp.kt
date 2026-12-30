@@ -1313,6 +1313,7 @@ fun VortXApp(
             // overlay on its own. The ladder's cross-retry memory (failed sources + the 3-attempt
             // cap per episode) lives in [DetailViewModel], which survives the swaps.
             var retryingSource by remember(playable) { mutableStateOf(false) }
+            var recoveringNearEnd by remember(playable) { mutableStateOf(false) }
             var manualSourcePick by remember(playable) { mutableStateOf(false) }
             var retryResumePositionMs by remember(playable) { mutableStateOf(playable.startPositionMs) }
             val mountedVm = remember(playable) { advanceVm }
@@ -1602,15 +1603,17 @@ fun VortXApp(
                     // silently give up, never advance. Null (the pre-ladder error overlay) when no
                     // detail ViewModel exists (a local download / ad-hoc play) or the kill switch
                     // [BadSourceAutoRetrySetting] is off.
+                    episodeRecoveryPending = retryingSource && recoveringNearEnd,
                     onSourceFailed = if (advanceVm != null && BadSourceAutoRetrySetting.isEnabled(appContext)) {
-                        failed@{ positionMs, failed ->
+                        failed@{ positionMs, failed, nearEnd ->
                             if (!ownsReplacement() || retryingSource || manualSourcePick) return@failed
                             retryResumePositionMs = positionMs
+                            recoveringNearEnd = nearEnd
                             // SAME-SOURCE TIER FIRST (audit 05.1): a fresh mount of the same source heals
                             // link-shaped failures without a quality/continuity downgrade; hop only after.
                             val healed = (failed != null && advanceVm.retryDirectSource(failed, positionMs)) ||
-                                advanceVm.retrySameSource(positionMs) || advanceVm.retryNextSource(positionMs)
-                            if (healed) retryingSource = true else manualSourcePick = true
+                                advanceVm.retrySameSource(positionMs) || !nearEnd && advanceVm.retryNextSource(positionMs)
+                            if (healed) retryingSource = true else manualSourcePick = !nearEnd
                         }
                     } else {
                         null
@@ -1775,6 +1778,8 @@ fun VortXApp(
                                 if (!ownsReplacement()) {
                                     retryingSource = false
                                     manualSourcePick = false
+                                } else if (recoveringNearEnd) {
+                                    retryingSource = false
                                 } else if (!manualSourcePick && !advanceVm.retryNextSource(retryResumePositionMs)) {
                                     retryingSource = false
                                     manualSourcePick = true
@@ -1783,7 +1788,7 @@ fun VortXApp(
                             Playback.Idle -> if (retryingSource && advanceVm.playback.value === Playback.Idle) {
                                 // The VM withdrew an automatic resolution before publishing Ready.
                                 retryingSource = false
-                                manualSourcePick = ownsReplacement()
+                                manualSourcePick = !recoveringNearEnd && ownsReplacement()
                             }
                             else -> Unit
                         }
