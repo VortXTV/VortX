@@ -38,6 +38,10 @@ import Libmpv
         try require(!Thread.isMainThread, "\(fixtureCase.label): capture ran on main")
         guard let handle = vortx_capture_fixture_v2_create(fixtureCase.rawValue) else { throw Failure.check("\(fixtureCase.label): allocation") }
         defer { vortx_capture_fixture_v2_destroy(handle) }
+        if fixtureCase == .valid || fixtureCase == .externalTrack {
+            try require(MPVReferenceAlignmentCapture.hasEmbeddedSubtitle(handle) == (fixtureCase == .valid),
+                        "an external track does not count as an embedded reference")
+        }
         let capture = MPVReferenceAlignmentCapture.read(handle, expectedEntryID: 41)
         let valid = fixtureCase == .valid || fixtureCase == .hiddenExternalPrimary
         if valid {
