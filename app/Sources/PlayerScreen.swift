@@ -7299,6 +7299,11 @@ struct PlayerScreen: View {
         #endif
         let capturedRecoveryPause = (player as? MPVMetalViewController)?.requestedPauseIntent
             ?? playbackDeadlineClock.isPaused
+        if let mpv = player as? MPVMetalViewController, let pending = pendingAdvance,
+           !pending.terminal, !pending.issued, pending.generation == episodeSwitchGeneration,
+           let choice = incomingEpisodeChoice, SeriesSourceSticky.admits(choice) {
+            mpv.nextEpisodeAudioLanguage = choice.audioLanguage
+        }
         (player as? AVPlayerEngineController)?.nextVideoRemuxInput = bufferedInput
         (player as? AVPlayerEngineController)?.nextAudioLanguages = playbackTrackPreferences.initialAudioLanguages
         let candidateToken = player.loadFile(

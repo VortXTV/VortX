@@ -107,6 +107,13 @@ private actor Origin {
 private enum NextVideoPlaybackTests {
     static func main() async {
         do {
+            check(AudioLanguagePolicy.mpvFileOptions(start: nil, episodeAudio: nil) == nil, "plain load")
+            check(AudioLanguagePolicy.mpvFileOptions(start: 8.5, episodeAudio: nil) == "start=8.500", "resume only")
+            check(AudioLanguagePolicy.mpvFileOptions(start: 8.5, episodeAudio: "ENG") == "start=8.500,alang=en",
+                  "resume and audio share one option list")
+            for tag in ["", "und", "x", "mul", "zxx", "en,start=6", "a,b", "a=b", "abc,aid=2"] {
+                check(AudioLanguagePolicy.mpvFileOptions(start: nil, episodeAudio: tag) == nil, "invalid tag")
+            }
             let data = try Data(contentsOf: URL(fileURLWithPath: "synthetic.mkv"))
             check((2 << 20 ... 8 << 20).contains(data.count), "unexpected fixture size")
             let cues = Data([0x1c, 0x53, 0xbb, 0x6b])
@@ -163,6 +170,7 @@ private enum NextVideoPlaybackTests {
             tick(elapsed)
             return false
         }
+        check(nvHasAudio(p, "jpn"), "fixture audio default")
         tick(1079)
         check(grants == 0 && !loader.busy, "acquisition with 361 seconds remaining")
         if small { check(nvStillReading(p), "first demuxer already at EOF") }
@@ -187,7 +195,12 @@ private enum NextVideoPlaybackTests {
             guard let mounted = loader.open(loader.take(key), episode: key.episode, source: source) else { fail("no adoption") }
             url = mounted
         }
-        check(url.host == "127.0.0.1" && url.scheme == "http" && nvReplace(p, url.absoluteString), "replacement")
+        // The MKV defaults to Japanese. A post-load aid change can starve the new file at 80 ms.
+        // Use the actual production per-file option so the first moving frame already has English.
+        guard let option = AudioLanguagePolicy.mpvFileOptions(start: nil, episodeAudio: "en") else {
+            fail("missing file-scoped language")
+        }
+        check(url.host == "127.0.0.1" && url.scheme == "http" && nvReplace(p, url.absoluteString, option), "replacement")
         loader.didLoad(url)
         var pixels = -1, restart = -1
         try await until("second episode") { s in
@@ -196,6 +209,7 @@ private enum NextVideoPlaybackTests {
             return pixels >= 0 && restart >= 0
         }
         check(state.starts == 2 && (0..<0.5).contains(state.position), "wrong episode")
+        check(nvHasAudio(p, "eng"), "audio did not match at first frame")
         var position = state.position, changed = now(), gap = 0
         try await until("continuous decode past prefix") { s in
             check(!s.buffering && s.restarts == 2, "second episode stalled")
@@ -218,6 +232,12 @@ private enum NextVideoPlaybackTests {
             try await until("post-seek decode") { $0.position > target + 0.12 && $0.frames > before.frames }
         }
         try await until("midpoint progress") { $0.position > 7.30 }
+        check(nvHasAudio(p, "eng"), "audio changed on seek")
+        if mode == .full {
+            check(nvNewTitle(p), "fresh title")
+            try await until("fresh title") { $0.loads == 3 && $0.frames > 0 }
+            check(nvHasAudio(p, "jpn"), "the episode language leaked into another title")
+        }
         nvDestroy(p)
         gateway.retireBufferedFile(url)
         for _ in 0..<100 {

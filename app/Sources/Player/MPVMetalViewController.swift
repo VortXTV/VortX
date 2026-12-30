@@ -2540,6 +2540,8 @@ final class MPVMetalViewController: PlatformViewController {
     /// seek measured at ~4 s on a resumed 4K start). Opt-in: only the iOS/macOS player's launch surface sets
     /// it, so every other load (tvOS, previews, trailers, in-place switches) keeps its existing origin path.
     private var requestedLoadStartOrigin: Double?
+    /// A one-shot hint for automatic episode handoff. Track confirmation still belongs to the player.
+    var nextEpisodeAudioLanguage: String?
     /// The accepted load that consumed a start origin, so `ownsLoadResumeOrigin` answers for exactly it.
     private var loadStartOrigin: (owner: PlayerLoadToken, seconds: Double)?
 
@@ -2721,6 +2723,8 @@ final class MPVMetalViewController: PlatformViewController {
         // Even a declined multipart request retires work for the previous load.
         native.retireContributionLoad()
         retireSubtitleAlignment()
+        let episodeAudio = nextEpisodeAudioLanguage
+        nextEpisodeAudioLanguage = nil
         let editionOrigin = nextEditionOrigin
         nextEditionOrigin = 0
         if url.scheme == "vortx-plex" {
@@ -2759,7 +2763,7 @@ final class MPVMetalViewController: PlatformViewController {
         // trailer continuation may pass its reserved token below.
         return loadFile(url, headers: headers, live: live, audioSidecar: audioSidecar,
                         reusing: nil, preservingSeekEOFRecovery: false,
-                        preissuedToken: nil)
+                        preissuedToken: nil, episodeAudio: live || audioSidecar != nil ? nil : episodeAudio)
     }
 
     @discardableResult
@@ -2771,7 +2775,8 @@ final class MPVMetalViewController: PlatformViewController {
         reusing loadToken: PlayerLoadToken? = nil,
         preservingSeekEOFRecovery: Bool,
         preparedTrailer: VXTrailerPreparedURLs? = nil,
-        preissuedToken: PlayerLoadToken? = nil
+        preissuedToken: PlayerLoadToken? = nil,
+        episodeAudio: String? = nil
     ) -> PlayerLoadToken {
         // Covers internal reloads and the asynchronous trailer continuation as well as UI loads.
         native.retireContributionLoad()
@@ -2905,10 +2910,10 @@ final class MPVMetalViewController: PlatformViewController {
         var args = [playURL.absoluteString]
 
         args.append("replace")
-        if let loadStart {
+        if let options = AudioLanguagePolicy.mpvFileOptions(start: loadStart, episodeAudio: episodeAudio) {
             // mpv 0.38+ takes an insertion index before the per-file options; -1 is the documented value when
             // the action is not insert-at. Per-file options revert when this file ends.
-            args.append(contentsOf: ["-1", String(format: "start=%.3f", loadStart)])
+            args.append(contentsOf: ["-1", options])
         }
 
         // yt-direct googlevideo streams no longer play when handed to mpv directly: googlevideo now 403s every

@@ -7091,6 +7091,11 @@ struct TVPlayerView: View {
         let capturedRecoveryPause = (player as? MPVMetalViewController)?.requestedPauseIntent
             ?? playbackDeadlineClock.isPaused
         let bufferedInput = nextVideo.openingInput(matching: finalTransport)
+        if let mpv = player as? MPVMetalViewController, let pending = pendingAdvance,
+           !pending.terminal, !pending.issued, pending.generation == episodeSwitchGeneration,
+           let choice = incomingEpisodeChoice, SeriesSourceSticky.admits(choice) {
+            mpv.nextEpisodeAudioLanguage = choice.audioLanguage
+        }
         (player as? AVPlayerEngineController)?.nextVideoRemuxInput = bufferedInput
         let candidateToken: PlayerLoadToken
         // AVFoundation and the remux server consume the raw URL + headers. Only libmpv needs the embedded

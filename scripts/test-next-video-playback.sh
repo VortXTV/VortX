@@ -42,12 +42,14 @@ xcrun clang -Wall -Wextra -Werror -I "$headers" -c "$fixture/NextVideoPlaybackFi
 xcrun swiftc -parse-as-library -strict-concurrency=complete -warnings-as-errors -module-cache-path "$work/modules" \
     -import-objc-header "$fixture/NextVideoPlaybackFixture.h" "$fixture/NextVideoPlaybackTests.swift" \
     app/SourcesShared/{NextEpisodePreparationWork,PreparedEpisodeRetentionPolicy,NextVideoBuffer}.swift \
-    app/Sources/Player/{StreamRequestHeaderPolicy,PlayerMediaRequestIdentity}.swift \
+    app/Sources/Player/{StreamRequestHeaderPolicy,PlayerMediaRequestIdentity,AudioLanguagePolicy}.swift \
     app/SourcesShared/JSProviders/{JSProviderURLPolicy,PinnedHTTPClient,CommunityStreamGateway}.swift \
     "$work/player.o" "${link[@]}" -lbz2 -liconv -lexpat -lresolv -lxml2 -lz -lc++ -o "$work/check"
 
 ffmpeg -nostdin -hide_banner -loglevel error -f lavfi -i testsrc2=size=640x360:rate=24:duration=14 \
-    -f lavfi -i sine=frequency=430:duration=14 -c:v mpeg4 -threads 3 -g 24 -q:v 4 -c:a aac -shortest "$work/synthetic.mkv"
+    -f lavfi -i anullsrc=r=48000:cl=stereo:d=14 -map 0:v:0 -map 1:a:0 -map 1:a:0 \
+    -metadata:s:a:0 language=jpn -metadata:s:a:1 language=eng -disposition:a:0 default -disposition:a:1 0 \
+    -c:v mpeg4 -threads 3 -g 24 -q:v 4 -c:a aac -shortest "$work/synthetic.mkv"
 cd "$work"
 # The read-through assertion must extend past the last cached opening frame.
 ffprobe -v error -select_streams v:0 -show_entries packet=pts_time,pos -of csv=p=0 synthetic.mkv |

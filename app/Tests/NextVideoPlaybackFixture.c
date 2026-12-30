@@ -147,8 +147,21 @@ bool nvStillReading(NVPlayer *p) {
     return reading;
 }
 
-bool nvReplace(NVPlayer *p, const char *url) {
-    const char *args[] = {"loadfile", url, "replace", NULL};
+bool nvHasAudio(NVPlayer *p, const char *language) {
+    char *selected = mpv_get_property_string(p->mpv, "current-tracks/audio/lang");
+    if (!selected) return false;
+    bool matches = strcmp(selected, language) == 0;
+    mpv_free(selected);
+    return matches;
+}
+
+bool nvNewTitle(NVPlayer *p) {
+    const char *args[] = {"loadfile", "synthetic.mkv", "replace", NULL};
+    return mpv_command(p->mpv, args) >= 0;
+}
+
+bool nvReplace(NVPlayer *p, const char *url, const char *fileOptions) {
+    const char *args[] = {"loadfile", url, "replace", "-1", fileOptions, NULL};
     return !strncmp(url, "http://127.0.0.1:", 17) &&
         mpv_set_property_string(p->mpv, "speed", "1") >= 0 && mpv_command(p->mpv, args) >= 0;
 }
