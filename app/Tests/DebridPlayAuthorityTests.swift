@@ -1147,6 +1147,18 @@ enum DebridPlayAuthorityTests {
                   DebridResolve.verifiedFile([file], episode: third, fileID: 7) == nil,
                   "missing season or conflicting inner directory still blocks the file \(folder)")
         }
+        for suffix in [".002.1080p", ".02.Mijo", " 02 of 10", ".013.1080p", " (E15)",
+                       ".01.00.PM-02.00.PM", ".08.00.A.M.", ".03.10.2024", ".03-10-2024"] {
+            let name = "Show.S01E02" + suffix + ".mkv"
+            check(DebridResolve.verifiedFile([row(1, name)], episode: target)?.id == 1,
+                  "a repeated number, running number, date or clock can follow an exact episode \(name)")
+        }
+        for suffix in [".03", "_03", " 03", " (E03)", ".03.1080p", ".03.10", ".03.25.1234",
+                       " 03 of 10", " (E01)", " (E02-E05)", ".03.Old.Title", ",E03", "~E07"] {
+            let name = "Show.S01E02" + suffix + ".mkv"
+            check(DebridResolve.verifiedFile([row(1, name)], episode: target) == nil,
+                  "an adjacent episode, malformed clock or second member cannot become a running number \(name)")
+        }
         for marker in ["S01E02", "S01 E02", "S01EP02", "1x02", "Season 1 Episode 2", "S01E02v2.x265"] {
             let name = "Show \(marker).Show.S01E02.mkv"
             check(DebridResolve.verifiedFile([row(1, name)], episode: target)?.id == 1,

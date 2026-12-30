@@ -155,6 +155,27 @@ struct DebridFile: Sendable, Equatable {
         return false
     }
 
+    private static let followingNumber = try? NSRegularExpression(
+        pattern: #"(?i)^(?:[ ._]+(0[0-9]{1,2})|[ ._]*\(\s*ep?[ ._-]*([0-9]{1,4})\s*\)|[ ._]*(?:[,~][ ._]*|\(\s*)ep?[ ._-]*[0-9]{1,4})(?![a-z0-9])"#)
+
+    /// A numbered file can repeat its episode, give a running number, or
+    /// start the title with a calendar date or clock. Don't treat adjacent
+    /// episodes or explicit range punctuation as any of those.
+    static func hasSecondEpisode(_ suffix: String, after episode: Int) -> Bool {
+        let text = suffix as NSString
+        guard let label = followingNumber?.firstMatch(in: suffix, range: NSRange(location: 0, length: text.length))
+        else { return false }
+        if label.range(at: 2).location != NSNotFound, let absolute = Int(text.substring(with: label.range(at: 2))) {
+            return absolute != episode && absolute <= episode + 1
+        }
+        guard label.range(at: 1).location != NSNotFound else { return true }
+        let token = text.substring(with: label.range(at: 1))
+        guard let value = Int(token), value != episode else { return false }
+        if token.count == 3 && value > episode + 1 { return false }
+        return suffix.range(of: #"(?i)^[ ._]+(?:0[1-9][. -](?:0[1-9]|[12][0-9]|3[01])[. -](?:19|20)[0-9]{2}|0[0-9][.:][0-5][0-9][ ._]*[ap]\.?m)(?![a-z0-9])"#,
+                            options: .regularExpression) == nil
+    }
+
     // A season range describes the containing pack, never a playable member.
     // Use the same separators as episodeExpression, including "S01 EP02".
     static let packExpression = try? NSRegularExpression(
@@ -764,11 +785,7 @@ enum DebridResolve {
                    (48...57).contains(first) || (65...90).contains(first) || (97...122).contains(first) {
                     return false
                 }
-                // Extra coordinates in the filename identify a combined file. Display
-                // labels may also show an absolute episode number in parentheses.
-                if file.isVideo, suffix.range(
-                    of: #"(?i)^(?:[ ._]+0[0-9]{1,2}|[ ._]*(?:[,~][ ._]*|\(\s*)ep?[ ._-]*[0-9]{1,4})(?![a-z0-9])"#,
-                    options: .regularExpression) != nil { return false }
+                if file.isVideo && DebridFile.hasSecondEpisode(suffix, after: expected.episode) { return false }
                 if suffix.range(of: continuation, options: .regularExpression) != nil {
                     // An add-on can name both the catalogue episode and an independently supplied
                     // absolute episode. Do not infer an absolute number from an ambiguous range.
