@@ -349,7 +349,7 @@ enum AppleCWSelectionTests {
         check(carryOn([dub, another]) == another, "another release in the heard language comes before another language")
         check(carryOn([dub], floor: 2160) == nil, "another language never lowers the resolution")
         // The add-on's own label says English, the file itself says something else.
-        let conflicts = ["French", "VFF", "Français", "German", "🇫🇷"].map { word in
+        let conflicts = ["French", "VFF", "Français", "German", "🇫🇷", "Czech", "🇮🇹"].map { word in
             (word, link("sig=c&exp=4102444800", name: "[RD+] 1080p English", file: "Example.S01E02.1080p.WEB-DL.\(word).HEVC-Group.mkv"))
         }
         for (word, row) in conflicts {
