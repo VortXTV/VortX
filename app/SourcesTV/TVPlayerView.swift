@@ -16451,7 +16451,6 @@ struct TVPlayerView: View {
                 guard let replacement = loadIntoPlayer(u, headers: curHeaders, live: curIsLive,
                                                        resumeOrigin: saved) else { return false }
                 pendingAdvance?.loadToken = replacement
-                pendingAdvance?.deferredSeekable = nil
                 clearPostFrameResumeSeekWatchdog()
                 pendingLibmpvResumeSeek = nil
                 appliedResume = false
