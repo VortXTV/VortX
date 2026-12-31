@@ -44,6 +44,9 @@ enum AutoSkipCountdownWiringContractTests {
     static func main() {
         let player = source("app/Sources/PlayerScreen.swift")
         let tv = source("app/SourcesTV/TVPlayerView.swift")
+        let chapter = section(tv, from: "case .chapters:\n            let chs =", to: "case .sources:")
+        check(chapter.contains("closePanel()\n                    issueSeek(to: ch.start, reason: \"chapter\")"),
+              "tvOS closes the chapter menu before an immediate EOF can arrive")
 
         for path in ["app/SourcesiOS/iOSSettingsView.swift", "app/SourcesTV/SettingsView.swift"] {
             let settings = source(path)
@@ -155,6 +158,11 @@ enum AutoSkipCountdownWiringContractTests {
                   pill.contains("AutoSkipCountdownPolicy.isCurrent(") &&
                   pill.contains("segment: segment, epoch: interactionEpoch"),
                   "\(name) X still requires the exact countdown ownership")
+            let seek = section(text, from: "private func issueSeek(to target: Double, reason: String)", to: "\n    private func")
+            check(section(seek, from: "let completionReason = autoSkipCountdown.completionReason(for: reason)",
+                          to: "completionEvidence.noteSeek").contains("AutoSkipCountdownPolicy.invalidatePending") &&
+                  seek.contains("reason: handled ? \"resume\" : completionReason, owner: seekOwner"),
+                  "\(name) reads a fired credits decision before retiring it and never inherits it on resume")
             let watchCredits = section(text, from: "private func watchCredits()", to: "\n    private func")
             check(watchCredits.contains("AutoSkipCountdownPolicy.cancel") &&
                   watchCredits.contains("upNextSuppressed = true"),

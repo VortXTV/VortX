@@ -6648,7 +6648,7 @@ private func iOSDirectResume(for item: RailItem, core: CoreBridge,
                    let exact = sameHash.first(where: { $0.fileIdx == fileIdx }) {
                     return exact
                 }
-                return entry.replayRow(url: refreshed ? playURL : nil)
+                return entry.replayRow(url: refreshed ? playURL : nil, resolved: refreshed)
             }
             return flattened.first { $0.url == entry.url || $0.url == playURL.absoluteString }
                 ?? entry.replayRow(url: playURL)

@@ -125,6 +125,7 @@ struct PlaybackCompletionEvidence<Token: Equatable> {
     private var duration: Double?
     private var rejectedEOF = false
     private var endSeek: (time: TimeInterval, duration: Double)?
+    private var advancedWithoutLanding = false
     private var tailMotion: (start: TimeInterval, latest: TimeInterval)?
 
     // AVPlayer can replace its physical item while retaining a logical load token. Evidence and the
@@ -137,6 +138,7 @@ struct PlaybackCompletionEvidence<Token: Equatable> {
         settledPosition = nil
         duration = nil
         rejectedEOF = false
+        advancedWithoutLanding = false
         endSeek = nil
         tailMotion = nil
     }
@@ -165,13 +167,14 @@ struct PlaybackCompletionEvidence<Token: Equatable> {
     }
 
     /// A jump can deliver EOF before the first post-seek time sample. Remember only a
-    /// viewer command to the end of this mount, never a resume or an automated skip.
+    /// viewer command or fired credits skip to the end of this mount.
     mutating func noteSeek(to target: Double, reason: String, owner: Token?,
                            at now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         guard let owner, self.owner == owner else { return }
         endSeek = nil
         guard !rejectedEOF, let duration, now.isFinite, target.isFinite, target > 0,
               reason == "relative" || reason == "scrub" || reason == "system-seek"
+                || reason == "chapter" || reason == "automatic-credits"
                 || reason == "skip" || reason.hasPrefix("skip-") else { return }
         // tvOS intentionally clamps a long scrub five seconds before the end.
         let margin: Double = reason == "scrub" && duration > 30 ? 5 : 1
@@ -187,8 +190,16 @@ struct PlaybackCompletionEvidence<Token: Equatable> {
               (0...60).contains(now - endSeek.time), abs(duration - endSeek.duration) <= 1,
               duration >= protectedUntil else { return false }
         rejectedEOF = true
+        advancedWithoutLanding = true
         self.endSeek = nil
         return true
+    }
+
+    /// Saving the outgoing episode can run after Next claimed the seek. Until
+    /// the mount changes, its optimistic end position is not a watch receipt.
+    func holdsEndSeekProgress(owner: Token?) -> Bool {
+        guard let owner, owner == self.owner else { return false }
+        return endSeek != nil || advancedWithoutLanding
     }
 
     /// The caller has verified the committed episode, a real EOF, allowed autoplay and a

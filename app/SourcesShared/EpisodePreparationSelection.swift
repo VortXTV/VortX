@@ -116,6 +116,16 @@ struct WatchedRelease: Sendable {
         release.isEmpty || Self.group(row.behaviorHints?.bingeGroup).isEmpty
     }
 
+    /// Preparation, fresh replies and alternate openings use the same language
+    /// that played. Without one, all of the viewer's own filters still apply.
+    @MainActor fileprivate func passesPlaybackFilters(_ row: CoreStream, cachedHashes: Set<String> = []) -> Bool {
+        func permits() -> Bool {
+            StreamRanking.passesUserFilters(row, debridCachedHashes: cachedHashes, episodeTitle: episodeTitle)
+        }
+        guard let language = confirmedLanguage else { return permits() }
+        return TrackPreferences.$audioLanguagesOverride.withValue([language], operation: permits)
+    }
+
     fileprivate func keepsWatchedAudio(_ row: CoreStream) -> Bool {
         guard let language = confirmedLanguage else { return true }
         let text = audioText(row)
@@ -556,11 +566,14 @@ struct WatchedRelease: Sendable {
                                suppliedBy addon: String? = nil, season: Int? = nil, episode: Int? = nil) -> Panel? {
         guard !titleID.isEmpty, !videoID.isEmpty, let stream, let profile else { return nil }
         // The engine can unload Details or publish other providers before the mounted one.
-        // Only its verified launch row may fill that gap. A reply from the same installation,
-        // including a contradictory or ambiguous one, always takes precedence.
+        // Only its verified launch row may fill that gap. A reply from the same installation about
+        // this address, including a contradictory or ambiguous one, always takes precedence.
         var groups = scopedGroups
         if let addon, !addon.isEmpty, let installation,
-           !groups.contains(where: { PlaybackInstallation.token(for: $0.id, profile: profile) == installation }) {
+           leavesMountOpen(groups, installation: installation, profile: profile, release: stream.behaviorHints?.bingeGroup,
+                           season: season, episode: episode, listing: {
+                               sameMount($0, stream: stream, url: url, resolvedHash: resolvedHash)
+                           }) {
             let mounts = installed.filter { PlaybackInstallation.token(for: $0.base, profile: profile) == installation }
             guard mounts.count == 1, let mount = mounts.first, mount.name == addon,
                   titleID != videoID, !stream.indicatesLive, !stream.isYouTubeTrailer, stream.archive == nil,
@@ -578,6 +591,21 @@ struct WatchedRelease: Sendable {
         let accepted = CoreStreamSourceGroup(id: group.id, addon: group.addon, streams: [stream])
         return Panel(titleID: titleID, videoID: videoID, groups: [], evidence: [accepted],
                      resumeInstallation: origin.installation)
+    }
+
+    /// An add-on that signs every answer lists the running episode only under new addresses.
+    /// That says nothing against the link already mounted. The same release of the same episode
+    /// must be there, so the list of another episode never counts as such an answer.
+    static func leavesMountOpen(_ groups: [CoreStreamSourceGroup], installation: String, profile: String,
+                                release: String?, season: Int?, episode: Int?,
+                                listing mounted: (CoreStream) -> Bool) -> Bool {
+        let own = groups.filter { PlaybackInstallation.token(for: $0.id, profile: profile) == installation }
+        guard !own.isEmpty else { return true }
+        let rows = own.flatMap(\.streams)
+        guard let release, !release.isEmpty, !rows.contains(where: mounted) else { return false }
+        return rows.contains {
+            $0.behaviorHints?.bingeGroup == release && matchesEpisode($0, season: season, episode: episode)
+        }
     }
 
     static func episodePanel(titleID: String, videoID: String, groups: [CoreStreamSourceGroup],
@@ -2421,7 +2449,7 @@ extension EpisodeSourceReceipt {
     /// Called only inside the player's admitted automatic branch. An intentional
     /// skip, a stale catalogue coordinate or a different transport is not this case.
     func expectDirectNext(from meta: PlaybackMeta, route: WholeEpisodeRoute, rows: [AppleManualEpisodeNavigationCandidate],
-                          current: CoreStream?, url: URL?, exhausted: Set<URL>, audio: String?,
+                          current: CoreStream?, url: URL?, exhausted: Set<URL>, audio: String?, episodeTitle: String? = nil,
                           verifiedCurrentHash: String? = nil, currentService: DebridService? = nil) {
         guard !route.skipsEpisodes, WatchedRelease.isSuccessor(videoID, after: meta.videoId, route: route),
               let next = route.next, rows.indices.contains(next),
@@ -2433,13 +2461,14 @@ extension EpisodeSourceReceipt {
                                 current: current, excluded: exhausted.union([url]), audio: TrackLanguage(audio ?? "")?.base ?? "und",
                                 watchedURL: url, numberedCurrent: WatchedRelease.confirmsEpisode(current, meta: meta),
                                 currentCachedService: currentService)
+        directNext?.episodeTitle = episodeTitle
     }
 
     /// A tap or remote selection identifies its own episode. It need not be
     /// adjacent to the one playing and confers no right to infer another file.
     func expectSelectedEpisode(from meta: PlaybackMeta, rows: [AppleManualEpisodeNavigationCandidate],
                                current: CoreStream?, url: URL?, exhausted: Set<URL>,
-                               choice: SeriesSourceSticky.Snapshot?, releaseDate: Date? = nil,
+                               choice: SeriesSourceSticky.Snapshot?, releaseDate: Date? = nil, episodeTitle: String? = nil,
                                verifiedCurrentHash: String? = nil, currentService: DebridService? = nil) {
         guard directNext == nil, meta.usesSeriesLifecycle, let choice, choice.seriesKey == meta.libraryId,
               !videoID.isEmpty, videoID != meta.videoId, releaseDate.map({ $0 <= Date() }) ?? true,
@@ -2456,6 +2485,7 @@ extension EpisodeSourceReceipt {
                                 current: current, excluded: exhausted.union([url]), audio: watched.observedAudio,
                                 watchedURL: url, numberedCurrent: WatchedRelease.confirmsEpisode(current, meta: meta),
                                 currentCachedService: currentService, selectedByViewer: true)
+        directNext?.episodeTitle = episodeTitle
     }
 
     /// The proposed file is mounted before it earns the episode identity.
@@ -2565,7 +2595,7 @@ extension EpisodeSourceReceipt {
                   !target.excluded.contains(where: { WatchedRelease.mediaPath($0) == WatchedRelease.mediaPath(url) }),
                   proof.admitsRetainedMember(row, url: url, base: base, watching: target.current,
                       season: meta.season, episode: meta.episode, title: meta.name),
-                  StreamRanking.passesUserFilters(row, episodeTitle: target.episodeTitle) else { return false }
+                  proof.passesPlaybackFilters(row) else { return false }
             if let pin = SourcePinStore.shared.effectivePin(.init(metaId: target.seriesID, isSeries: true)),
                !SourcePinStore.matches(row, addon: proof.addon, groupID: base, pin: pin) { return false }
             directNext?.issuedInstallation = proof.installation
@@ -2598,12 +2628,7 @@ extension EpisodeSourceReceipt {
                 guard !heldFile, !resolved, verifiedCachedHash == nil, verifiedCachedService == nil,
                       (EpisodePreparationSelection(row)?.url ?? WatchedRelease.peerMediaURL(row)) == url else { return false }
             }
-            func passesFilters() -> Bool {
-                StreamRanking.passesUserFilters(row, debridCachedHashes: target.peerCachedHashes, episodeTitle: target.episodeTitle)
-            }
-            if let language = proof.confirmedLanguage {
-                guard TrackPreferences.$audioLanguagesOverride.withValue([language], operation: passesFilters) else { return false }
-            } else if !passesFilters() { return false }
+            guard proof.passesPlaybackFilters(row, cachedHashes: target.peerCachedHashes) else { return false }
             directNext?.issuedResolutionURL = url
             directNext?.issuedInstallation = proof.installation
             directNext?.issuedFreshResolution = row
@@ -2656,8 +2681,7 @@ extension EpisodeSourceReceipt {
         }
         if let pin = SourcePinStore.shared.effectivePin(.init(metaId: target.seriesID, isSeries: true)),
            !SourcePinStore.matches(row, addon: proof.addon, groupID: base, pin: pin) { return false }
-        guard let language = proof.confirmedLanguage else { return StreamRanking.passesUserFilters(row, episodeTitle: target.episodeTitle) }
-        return TrackPreferences.$audioLanguagesOverride.withValue([language]) { StreamRanking.passesUserFilters(row, episodeTitle: target.episodeTitle) }
+        return proof.passesPlaybackFilters(row)
     }
 
     /// Consume a fresh resolver grant only while the exact owner and raw watched
@@ -2680,7 +2704,7 @@ extension EpisodeSourceReceipt {
                 || owner.automaticGroups([group], choice: choice, season: target.season, episode: target.episode,
                                          directOnly: false, cold: self, checkingAudioFor: target.title)
                     .contains(where: { $0.streams.contains(row) }),
-              StreamRanking.passesUserFilters(row, episodeTitle: target.episodeTitle) else { return false }
+              proof.passesPlaybackFilters(row) else { return false }
         if let pin = SourcePinStore.shared.effectivePin(.init(metaId: target.seriesID, isSeries: true)),
            !SourcePinStore.matches(row, addon: proof.addon, groupID: base, pin: pin) { return false }
         directNext?.issuedInstallation = proof.installation
@@ -2857,7 +2881,7 @@ extension EpisodeSourceOwner {
                   row.requestHeaders?.isEmpty ?? true,
                   selection.url != current.playableURL, WatchedRelease.mediaPath(selection.url) != blocked,
                   ["mkv", "webm", "mp4", "m4v", "mov"].contains(selection.url.pathExtension.lowercased()),
-                  WatchedRelease.admitsDirectURL(selection.url), StreamRanking.passesUserFilters(row, episodeTitle: episodeTitle),
+                  WatchedRelease.admitsDirectURL(selection.url), proof.passesPlaybackFilters(row),
                   pin.map({ SourcePinStore.matches(row, addon: group.addon, groupID: base, pin: $0) }) ?? true,
                   proof.admitsRetainedMember(row, url: selection.url, base: base, watching: current,
                                              season: season, episode: episode, title: title) else { continue }
@@ -3053,7 +3077,8 @@ extension EpisodeSourceOwner {
                 let prepared = rotated.compactMap { group -> CoreStreamSourceGroup? in
                     let rows = group.streams.filter { allowed($0) }
                     guard !rows.isEmpty else { return nil }
-                    return .init(id: group.id, addon: group.addon, streams: proof.preferredFiles(rows, watching: current))
+                    let sameSeries = StreamRanking.sameSeriesSpelling(rows, watching: current)
+                    return .init(id: group.id, addon: group.addon, streams: proof.preferredFiles(sameSeries, watching: current))
                 }
                 if !prepared.isEmpty { return prepared }
             }

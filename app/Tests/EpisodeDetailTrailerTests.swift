@@ -71,7 +71,9 @@ import Foundation
                 precondition(detail.contains(".transformPreference(DetailTrailerCoverKey.self) { $0 = $0 || !visible }"),
                              "position must not replace a sheet's own block")
             } else {
-                precondition(episode.contains("presentation == nil, !preparing, autoPickTask == nil"))
+                precondition(episode.contains("presentation == nil, !preparing, autoPickTask == nil, manualTrailerTask == nil"))
+                precondition(detail.contains("if preparing || quickWatchTask != nil || manualTrailerTask != nil"),
+                             "a manual trailer owns the decoder while the full player starts")
                 precondition(detail.contains("result.id == lookup.id, result.type == lookup.type"))
                 precondition(detail.contains(".task(id: trailerLookupTaskID) { await resolveTrailerIfNeeded() }"))
             }

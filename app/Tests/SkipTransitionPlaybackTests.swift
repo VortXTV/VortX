@@ -8,6 +8,8 @@ func withAnimation(_ animation: Animation? = nil, _ operation: () -> Void) { ope
 
 @MainActor final class SkipTransitionPlayer {
     struct Party { var isFollowing = false }
+    struct SubtitleTiming { var earTool: String? }
+    var subtitleTiming = SubtitleTiming()
     var watchPartyPanelModel: Party?
     var skipTimeline = SkipTimeline(segments: [], protectedUntil: 0)
     var skipSegments: [SkipSegment] {

@@ -598,6 +598,9 @@ final class EpisodeFixtureProtocol: URLProtocol, @unchecked Sendable {
                   && home.contains("preparedChoice: preparedChoice"),
                   "prepared launch cannot borrow an equal URL, change installations or lose watched tracks after a wait")
         }
+        check(tvHome.contains("entry.replayRow(url: forceDirect || entry.torrent != true ? url : nil, resolved: forceDirect)")
+              && iosHome.contains("entry.replayRow(url: refreshed ? playURL : nil, resolved: refreshed)"),
+              "a resume through a debrid key keeps the file its add-on lists, so Next stays with that release")
         let handoff = region(tvHome, "guard let eps = await launchEpisodes(requirePreparedRow: startsUpNext)",
                              "let source = origin?.stream ?? resumeSource(entry: entry, url: resolvedURL, groups: groups)")
         check(handoff.contains("let origin = startsUpNext ? nil : entry.directEpisodeOrigin("),

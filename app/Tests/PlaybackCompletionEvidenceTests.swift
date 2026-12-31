@@ -244,21 +244,39 @@ private enum PlaybackCompletionEvidenceTests {
             value.takeEndSeek(owner: 11, protectedUntil: 0, now: now)
         }
         for (reason, target) in [("relative", 3299.0), ("scrub", 3295.0), ("skip", 3300.0),
-                                 ("system-seek", 3300.0), ("skip-credits", 3300.0)] {
+                                 ("system-seek", 3300.0), ("skip-credits", 3300.0),
+                                 ("chapter", 3300.0), ("automatic-credits", 3300.0)] {
             var issued = jump(reason, target)
             expect(issued.settledProgress(owner: 11)?.position == 45, "a command is not watched time")
+            expect(issued.holdsEndSeekProgress(owner: 11) && !issued.holdsEndSeekProgress(owner: 12),
+                   "the optimistic end position never belongs to another load")
             expect(!issued.takeEndSeek(owner: 12, protectedUntil: 0, now: 4), "another load cannot claim the seek")
             issued.recordPosition(target, owner: 11, transportSettled: false, at: 3.1)
             expect(handoff(&issued) && !handoff(&issued), "one handoff on real EOF for \(reason)")
+            expect(issued.holdsEndSeekProgress(owner: 11), "the outgoing progress flush cannot save a requested end position")
+            issued.recordPosition(target, owner: 11, at: 4.1)
+            expect(issued.holdsEndSeekProgress(owner: 11), "a late outgoing clock cannot undo a navigation-only handoff")
             expect(issued.consumeEOF(owner: 11, isLive: false, isTrailer: false) == .ignore,
                    "no second chance to write completion after \(reason)")
         }
-        for reason in ["automatic-skip", "personal-scene", "resume", "watch-party-sync", "chapter", "editor-end"] {
+        var remountedAfterCredits = jump("automatic-credits")
+        expect(handoff(&remountedAfterCredits), "credits skip without a final sample can hand off")
+        remountedAfterCredits.begin(owner: 11, mountGeneration: 2)
+        expect(!remountedAfterCredits.holdsEndSeekProgress(owner: 11), "a replacement AVPlayer item can save progress")
+        var chapterLanding = jump("chapter")
+        chapterLanding.recordPosition(3299, owner: 11)
+        expect(!chapterLanding.holdsEndSeekProgress(owner: 11), "an actual landing retires the progress hold")
+        var cancelled = jump("scrub")
+        cancelled.noteSeek(to: 0, reason: "restart", owner: 11)
+        expect(!cancelled.holdsEndSeekProgress(owner: 11) && !handoff(&cancelled), "a new command cancels the end handoff")
+        for reason in ["automatic-skip", "personal-scene", "resume", "watch-party-sync", "editor-end"] {
             var other = jump(reason)
             expect(!handoff(&other), "only an explicit jump to the end can stand in for a missing sample")
         }
-        var mid = jump("skip", 3225)
-        expect(!handoff(&mid), "a jump in the middle cannot turn a truncated file into a handoff")
+        for reason in ["skip", "automatic-credits", "chapter"] {
+            var mid = jump(reason, 3225)
+            expect(!handoff(&mid), "an earlier \(reason) cannot turn a truncated file into a handoff")
+        }
         var back = jump()
         back.noteSeek(to: 0, reason: "relative", owner: 11, at: 3.5)
         expect(!handoff(&back), "a rewind retires the jump")

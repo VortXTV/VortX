@@ -1329,10 +1329,10 @@ extension EpisodeContinuationTests {
         let base = "https://provider.example.org/configuration", addon = "Provider"
         let profile = UUID().uuidString
         let owner = EpisodeSourceOwner(installed: [(base, addon)])
-        func choice(_ current: CoreStream, release: String?) -> SeriesSourceSticky.Snapshot {
+        func choice(_ current: CoreStream, release: String?, heard: String? = "en") -> SeriesSourceSticky.Snapshot {
             let file = StreamRanking.episodeFile(current)
             return .init(seriesKey: "series", profile: profile, addon: addon, bingeGroup: release,
-                audioLanguage: "en", resolution: 1080, watchedClass: .instant,
+                audioLanguage: heard, resolution: 1080, watchedClass: .instant,
                 installation: PlaybackInstallation.token(for: base, profile: profile), measuredResolution: 1080,
                 displayedHeight: 1080, sourceGrade: file.grade?.rawValue, releaseTeamKey: file.teamKey)
         }
@@ -1468,6 +1468,75 @@ extension EpisodeContinuationTests {
         }
         for (n, wrong) in mismatches.enumerated() {
             check(rotating([wrong]).isEmpty && !retains(wrong), "rotating group is not enough for early admission \(n)")
+        }
+        // Preparation must prefer the same spelling as a fresh lookup even if
+        // the first result has the same team, episode and technical labels.
+        for title in ["Example.2019", "The.Example"] {
+            let other = row("\(title).S01E02.1080p.WEB-DL.HEVC-NTb.mkv",
+                            release: "comet|torbox|" + String(repeating: "3", count: 40))
+            check(rotating([other, replacement]) == [replacement], "prefer the original title over \(title) on preload")
+        }
+        func retained(_ item: CoreStream, watching active: CoreStream, title: String?, heard: String?, manual: Bool) -> Bool {
+            let snapshot = choice(active, release: currentGroup, heard: heard)
+            let ticket = EpisodeSourceReceipt(videoID: "next", owner: owner)
+            if manual {
+                ticket.expectSelectedEpisode(from: origin, rows: navigation, current: active, url: active.playableURL,
+                                             exhausted: [], choice: snapshot, episodeTitle: title)
+            } else {
+                ticket.expectDirectNext(from: origin, route: .init(after: 0, rows: navigation), rows: navigation,
+                                        current: active, url: active.playableURL, exhausted: [],
+                                        audio: snapshot.audioLanguage, episodeTitle: title)
+            }
+            return ticket.admitsMemberForPlayback(item, url: item.playableURL!, base: base, meta: meta,
+                                                   choice: snapshot, resolved: false, prepared: true)
+        }
+        for manual in [false, true] {
+            let named = row("Example.S01E02.Behind.the.Scenes.1080p.WEB-DL.HEVC-NTb.mkv", release: nextGroup, size: 700_000_000)
+            for (scope, trusted) in [(["seriesId": "series"], true), (["seriesId": "foreign"], false),
+                                     (["seriesId": "series", "parentId": "another"], false)] {
+                var fields: [String: Any] = ["id": "next", "season": 1, "episode": 2, "title": "Behind the Scenes"]
+                fields.merge(scope) { _, value in value }
+                let scoped = try! JSONDecoder().decode(CoreVideo.self, from: JSONSerialization.data(withJSONObject: fields))
+                let title = scoped.episodeSourceTitle(for: "series")
+                check((title != nil) == trusted && retained(named, watching: perFileCurrent, title: title, heard: "en", manual: manual) == trusted,
+                      "a title from another or contradictory series cannot authorize a clip, manual=\(manual)")
+            }
+            check(retained(named, watching: perFileCurrent, title: "Behind the Scenes", heard: "en", manual: manual)
+                  && !retained(named, watching: perFileCurrent, title: "Another Episode", heard: "en", manual: manual),
+                  "only the target's own title can explain an apparent extra, manual=\(manual)")
+            check(retained(replacement, watching: perFileCurrent, title: nil, heard: nil, manual: manual),
+                  "an untagged watched release stays eligible, manual=\(manual)")
+            let first = row("Example.S01E01.FRENCH.1080p.WEB-DL.HEVC-NTb.mkv", release: currentGroup)
+            let next = row("Example.S01E02.FRENCH.1080p.WEB-DL.HEVC-NTb.mkv", release: nextGroup)
+            var prefs = StubPrefs()
+            prefs.noFiltersActive = false
+            prefs.preferredAudioOnly = true
+            SourcePreferences.$stub.withValue(prefs) {
+                TrackPreferences.$audioLanguagesOverride.withValue(["en"]) {
+                    let fresh = row("Example.S01E02.FRENCH.1080p.WEB-DL.HEVC-NTb.mkv", release: nil)
+                    for language in ["fr", nil] as [String?] {
+                        let active = choice(first, release: currentGroup, heard: language)
+                        let r = EpisodeSourceReceipt(videoID: "next", owner: owner)
+                        if manual {
+                            r.expectSelectedEpisode(from: origin, rows: navigation, current: first, url: first.playableURL,
+                                                     exhausted: [], choice: active)
+                        } else {
+                            r.expectDirectNext(from: origin, route: .init(after: 0, rows: navigation), rows: navigation,
+                                               current: first, url: first.playableURL, exhausted: [], audio: active.audioLanguage)
+                        }
+                        r.acceptWatched(.init(id: base, addon: addon, streams: [fresh]), seriesID: "series",
+                            provider: .init(source: .init(base: base, name: addon), videoID: "next", streamID: "next",
+                                            metadataID: nil, matchesWatchedInstallation: true), deadline: .infinity)
+                        check(r.admitsMemberForPlayback(fresh, url: fresh.playableURL!, base: base, meta: meta, choice: active,
+                              resolved: false, prepared: false) == (language != nil),
+                              "a fresh ungrouped file uses only the confirmed language, manual=\(manual) known=\(language != nil)")
+                    }
+                    check(retained(next, watching: first, title: nil, heard: "fr", manual: manual)
+                          && !retained(next, watching: first, title: nil, heard: nil, manual: manual)
+                          && !StreamRanking.passesUserFilters(next),
+                          "the heard language is local to this release and this admission, manual=\(manual)")
+                }
+            }
         }
         let warmed = EpisodeSourceReceipt(videoID: "next", owner: owner)
         warmed.expectDirectNext(from: origin, route: .init(after: 0, rows: navigation), rows: navigation,

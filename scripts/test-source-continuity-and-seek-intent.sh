@@ -46,6 +46,8 @@ xcrun swiftc -parse-as-library -strict-concurrency=complete -warnings-as-errors 
 "$continuity_test_dir/episode-source-join"
 # Exercise both production gates. A permanent hold silently suppresses every later save.
 {
+  echo 'import Foundation'
+  sed -n '/^struct PlaybackCompletionEvidence</,/^}$/p' app/SourcesShared/DiagnosticPlaybackIntegrityPolicy.swift
   cat <<'SWIFT'
 typealias PlayerLoadToken = Int
 struct ProgressGate {
@@ -57,6 +59,7 @@ struct ProgressGate {
     struct Player { let activeLoadToken = 7 }
     struct Coordinator { let player: Player? = .init() }
     let coordinator = Coordinator()
+    var completionEvidence = PlaybackCompletionEvidence<PlayerLoadToken>()
     var pendingMPVPreview = Hold(), pendingPlayerStep: Hold?
     var isCurrentLiveStream = false, isTrailer = false, appliedResume = false
     var resumeSeconds: Double?, pendingLibmpvResumeSeek: Double?
@@ -89,6 +92,15 @@ SWIFT
         host.pendingPlayerStep = Hold(owner: 7)
         precondition(host.tv(7) && host.phone(7))
         host.pendingPlayerStep = nil
+        precondition(!host.tv(7) && !host.phone(7))
+        host.completionEvidence.begin(owner: 7, mountGeneration: 1)
+        host.completionEvidence.recordDuration(1400, owner: 7)
+        host.completionEvidence.recordPosition(400, owner: 7)
+        host.completionEvidence.noteSeek(to: 1400, reason: "chapter", owner: 7, at: 10)
+        precondition(host.tv(7) && host.phone(7) && !host.tv(8) && !host.phone(8))
+        precondition(host.completionEvidence.takeEndSeek(owner: 7, protectedUntil: 0, now: 11))
+        precondition(host.tv(7) && host.phone(7))
+        host.completionEvidence.begin(owner: 7, mountGeneration: 2)
         precondition(!host.tv(7) && !host.phone(7))
         print("PASS Apple progress after a settled seek")
     }

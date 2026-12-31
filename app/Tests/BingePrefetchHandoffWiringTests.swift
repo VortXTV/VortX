@@ -244,6 +244,12 @@ private enum BingePrefetchHandoffWiringTests {
                              "assetSanityAttempt.isAccepted", "episodeHasAired(target)", "automaticHistoryDuration(owner: loadToken)"] {
                 expect(precedes(closing, required, jump), "viewer end jump must check \(required) before advancing")
             }
+            let hold = region(host, from: "private func holdsSeekProgress(", to: "\n    }\n")
+            let save = region(host, from: "private func admittedProgressPosition(", to: "\n    }\n")
+            let stop = region(host, from: "private func admittedStopPosition(", to: "\n    }\n")
+            expect(hold.contains("completionEvidence.holdsEndSeekProgress(owner: owner)") &&
+                   [save, stop].allSatisfy { $0.contains("if holdsSeekProgress(owner) { return nil }") },
+                   "progress and stop saves withhold an unlanded seek even when the engine has no preview gate")
             let command = region(host, from: "private func issueSeek(", to: "\n    }\n")
             expect(precedes(command, "completionEvidence.noteSeek(", "coordinator.player?.seekExactly(")
                    && precedes(closing, jump, "!holdsSeekProgress(loadToken)"),
