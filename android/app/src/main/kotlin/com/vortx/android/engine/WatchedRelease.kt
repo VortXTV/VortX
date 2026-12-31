@@ -349,7 +349,10 @@ internal class WatchedRelease private constructor(
     // A different-language track on an uncredited, rotating upload needs the same
     // technical ending. Keep this check when the player tries a remaining delivery.
     private fun alternateMainMatches(row: StreamSource): Boolean {
-        if (source.bingeGroup == row.bingeGroup) return true
+        if (source.bingeGroup == row.bingeGroup) {
+            val team = watchedFile.team ?: return true
+            return StreamRanking.episodeFile(row).team?.let { it == team } != false
+        }
         val before = source.numberedFile() ?: return true
         return before.file.team != null || before == row.numberedFile() &&
             source.filename?.sameTechnicalEnding(row.filename.orEmpty()) == true
@@ -516,12 +519,7 @@ internal class WatchedRelease private constructor(
         val catalogue = SourceTitleMatch.normalized(detail.name)
         val series = seriesPrefix(previous) ?: if (anonymous) catalogue else return emptyList()
         // Only the catalogue or a watched heading may supply a missing country or year.
-        val headings = listOfNotNull(source.title, source.quality, source.description).asSequence()
-            .flatMap { it.lineSequence() }.mapNotNull { line ->
-                val label = line.displayLabel()
-                label.seasonClaim()?.first ?: label.seriesHeading(series, line)
-            }
-        val qualifiedSeries = (sequenceOf(catalogue) + headings).firstOrNull {
+        val qualifiedSeries = (sequenceOf(catalogue) + source.versionHeadings(series)).firstOrNull {
             it != series && disambiguator.replace(it, "") == series
         } ?: series
         val plainOrdinal = absolute && !previous.startsWith('[')
@@ -576,6 +574,7 @@ internal class WatchedRelease private constructor(
         val languageRanks = hashMapOf<StreamSource, Int>()
         val alternates = hashSetOf<StreamSource>()
         val extras = hashSetOf<StreamSource>()
+        val uncertainVersion = hashSetOf<StreamSource>()
         val sameEnding = hashSetOf<StreamSource>()
         val knownCopies = hashSetOf<StreamSource>()
         val fixed = stableDirectGroup && source.fixedGroup()
@@ -659,9 +658,15 @@ internal class WatchedRelease private constructor(
             if (!clientHeadersAgree(row, open != null) || source.clientHeaders() && (!named || anonymous)) return@filter false
             if (member.pictureTreatment()?.let { it != watchedTreatment } == true)
                 return@filter false
+            // If only one file adds a year or region, prefer the spelling already
+            // witnessed. An explicit contradiction is still refused below.
+            val prefix = seriesPrefix(member)
+            if (prefix != null && prefix != series && prefix != qualifiedSeries && prefix.sameSeries(qualifiedSeries) ||
+                row.versionHeadings(series).any { it != qualifiedSeries && it != series && it.sameSeries(qualifiedSeries) })
+                uncertainVersion.add(row)
             val label = episodeTitle(member)
             if (label in supplemental && label != SourceTitleMatch.normalized(next.title) ||
-                behindScenes.containsMatchIn(member.episodeTags(next.title))) extras.add(row)
+                behindScenes.containsMatchIn(member.episodeTags(next.title)) || row.extraHeading(next.title)) extras.add(row)
             if (torBoxEdition != null && (!named || member == previous || row in extras || link == null ||
                     link.host != played.host || changedFile && (fixed || row.fixedGroup()) ||
                     member.torBoxEdition() != torBoxEdition || link.cachedTorBoxMember(row) != torBoxFile ||
@@ -692,7 +697,7 @@ internal class WatchedRelease private constructor(
             val relatedWeb = stable && edition.grade == webDownload && file.grade == webRip
             // Some installations group all teams of one quality together. Only named members
             // of that exact fixed group may fill the remaining slots after the watched team.
-            val alternate = open != null && fixed && !changedFile && otherTeam && named && !anonymous &&
+            val alternate = open != null && fixed && !changedFile && otherTeam && named && !anonymous && row !in otherAudio &&
                 edition.grade != null && file.grade != null && file.grade >= edition.grade
             if (changedFile && (file.grade != edition.grade || file.team != edition.team)) return@filter false
             if (stable && !alternate && (otherTeam ||
@@ -746,7 +751,7 @@ internal class WatchedRelease private constructor(
         // is preferable to a copy that advertises only a different main track.
         val rotating = stableDirectGroup && !fixed && candidates.any { it.bingeGroup != source.bingeGroup }
         val keepOrder = rotating && prefs.useAddonOrder
-        val order = compareBy<StreamSource> { it in extras }.thenByDescending {
+        val order = compareBy<StreamSource> { it in extras }.thenBy { it in uncertainVersion }.thenByDescending {
             if (rotating) StreamRanking.pinBonus(it, group.pinOrigin, pin) else 0
         }.thenBy { it in otherAudio }.thenBy {
             when (it) {
@@ -1308,6 +1313,20 @@ internal class WatchedRelease private constructor(
         // One member can omit the show's disambiguator. Two different explicit years or
         // regions must never be folded onto each other.
         private val disambiguator = Regex(""" (?:19[0-9]{2}|20[0-9]{2}|us|uk|au|ca)$""")
+        private fun StreamSource.versionHeadings(series: String) =
+            listOfNotNull(title, quality, description).asSequence().flatMap { it.lineSequence() }.mapNotNull { line ->
+                val label = line.displayLabel()
+                label.seasonClaim()?.first ?: label.seriesHeading(series, line) ?: seriesPrefix(label)
+            }
+
+        private val extraLabels = setOf("ova", "movie", "special", "ncop")
+        private fun StreamSource.extraHeading(caption: String) = listOfNotNull(title, description, quality).any { field ->
+            field.lineSequence().any { line ->
+                val tag = line.trim().lowercase()
+                tag in extraLabels && !tag.equals(caption, true)
+            }
+        }
+
         private fun String.sameSeries(other: String) = this == other ||
             disambiguator.replace(this, "") == other || disambiguator.replace(other, "") == this
 

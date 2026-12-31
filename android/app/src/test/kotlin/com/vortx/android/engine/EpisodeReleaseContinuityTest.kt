@@ -82,4 +82,60 @@ class EpisodeReleaseContinuityTest {
                 origin = next, selected = first, reading = kids))
         }
     }
+
+    @Test fun aPlainEpisodeWinsOverOneSidedRegionsYearsAndDisplayedExtras() {
+        val missing = mutableSetOf<String>()
+        for (pick in listOf(null, pick)) for (prepare in listOf(false, true)) {
+            if (pick != null && prepare) continue
+            val from = row(1)
+            val exact = row(2)
+            val alternate = row(2, key = "different")
+            fun prefer(name: String, weak: StreamSource, prior: StreamSource = from, preferred: StreamSource = exact) {
+                val ordered = select(prior, weak, preferred, manual = pick, prepare = prepare)
+                if (ordered.firstOrNull() != preferred) missing += name
+            }
+            for (tag in listOf("UK", "AU", "1963", "1978", "2001")) {
+                val member = exact.filename!!.replace("Series.", "Series.$tag.")
+                prefer("member $tag", row(2, member, "different"))
+                prefer("heading $tag", alternate.copy(description = "Test Series $tag S01E02"))
+            }
+            for (tag in listOf("OVA", "Movie", "Special", "NCOP"))
+                prefer(tag, alternate.copy(description = tag + "\n" + alternate.filename))
+            val same = alternate.copy(description = "Movie")
+            val named = next.copy(title = "Movie")
+            if (pick == null && select(from, same, exact, selected = named, prepare = prepare,
+                    meta = detail.copy(videos = listOf(first, named))).firstOrNull() != same) missing += "catalogue title"
+        }
+        assertTrue(missing.toString(), missing.isEmpty())
+    }
+
+    @Test fun headingsAndFilesCannotContradictAConfirmedVersion() {
+        for ((watched, foreign) in listOf("US" to "UK", "2022" to "1998")) {
+            val from = row(1).copy(description = "Test Series ($watched) S01E01")
+            val wrong = row(2).copy(description = "Test Series ($foreign) S01E02")
+            val conflict = row(2, wrong.filename!!.replace("Series.", "Series.$foreign."))
+            for (manual in listOf(null, pick)) {
+                assertTrue(watched, select(from, wrong, manual = manual).isEmpty())
+                assertTrue(watched, select(from, conflict, manual = manual).isEmpty())
+                assertTrue(select(row(1), wrong, manual = manual, meta = detail.copy(name = "Test Series ($watched)")).isEmpty())
+                assertEquals(listOf(row(2)), select(from, row(2), manual = manual))
+            }
+        }
+    }
+
+    @Test fun alternateTeamsCannotAlsoChangeTheSpokenLanguage() {
+        val exact = row(2)
+        for (word in listOf("FRENCH", "GERMAN", "ITALIAN", "HINDI", "SPANISH")) for (manual in listOf(null, pick)) {
+            val alternate = exact.filename!!.replace("-NTb", "-FLUX")
+            fun other(file: String) = row(2, file.replace(".DDP", ".$word.DDP"))
+            assertTrue(word, select(row(1), other(alternate), manual = manual).isEmpty())
+            assertEquals(listOf(other(exact.filename)), select(row(1), other(exact.filename), manual = manual))
+            assertEquals(listOf(row(2, alternate)), select(row(1), row(2, alternate), manual = manual))
+            val from = row(1)
+            val proof = requireNotNull(WatchedRelease.capture(from, Playable(from.url!!, "Episode",
+                watchPartyVideoId = first.id, mountIdentity = Any()), 1080, "en", 2L))
+            assertFalse(proof.namedEpisode(row(2, alternate), next))
+            assertTrue(proof.namedEpisode(other(exact.filename), next))
+        }
+    }
 }
