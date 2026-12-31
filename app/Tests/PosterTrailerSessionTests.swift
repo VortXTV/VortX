@@ -65,6 +65,7 @@ struct PosterTrailer: Equatable {
         let audio: URL? = nil
         let youTubeID: String? = nil
         let title: String
+        func report(opening: String?) { precondition(opening == nil, "this device has no other app to open") }
     }
     @MainActor static var lookup: (([URL]) -> Bool)?
     @MainActor func resolve(sources: [URL], current: @escaping @MainActor @Sendable () -> Bool) async -> Playback? {

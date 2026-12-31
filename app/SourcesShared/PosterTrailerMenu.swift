@@ -103,6 +103,9 @@ import SwiftUI
             let playback = await title.resolve(sources: endpoints, current: current)
             #if os(tvOS)
             let opening = await TrailerOpening.choose(playback?.url, youTubeID: playback?.youTubeID, current: current)
+            if opening != .abandoned { playback?.report(opening: opening.rawValue) }
+            #else
+            playback?.report(opening: nil)
             #endif
             guard let self, !Task.isCancelled, self.pending == card else { return }
             defer { self.work = nil; self.pending = nil }

@@ -12221,6 +12221,7 @@ struct TVPlayerView: View {
                                                resumeOverride: Double? = nil) -> Bool {
         guard let loadToken, loadToken == coordinator.player?.activeLoadToken else { return false }
         guard case .handleCommitted = terminalAction(for: loadToken, kind: .error) else { return false }
+        if trailerStopsEarly, hasStartedPlaying { finishUnplayableTrailer(); return true }   // a seek past the first minute
         let action = SeekEOFRecoveryContinuationPolicy.action(exhaustion: exhaustion,
             live: !isTrailer && isCurrentLiveStream, trailer: isTrailer,
             explicitPick: currentPickWasExplicit, resumedPlayback: currentPlaybackIsResume)

@@ -1211,8 +1211,13 @@ struct DetailView: View {
             let result = await YouTubeDirectResolver.resolve(videoID: video.key, maxHeight: 1080)
             guard ownsTrailerAction(action) else { return }
             if let resolved = result {
+                // The viewer picked this very clip, so nothing else stands in for it.
+                let opening = await TrailerOpening.choose(resolved.videoURL, youTubeID: video.key) { ownsTrailerAction(action) }
+                guard opening.plays, ownsTrailerAction(action) else { return }
+                let stopsEarly = opening == .firstMinute
                 presenter.request = PlaybackRequest(url: resolved.videoURL, title: label, isTrailer: true,
-                                                    trailerYouTubeID: video.key, audioSidecarURL: resolved.audioURL)
+                                                    trailerYouTubeID: stopsEarly ? nil : video.key,
+                                                    trailerStopsEarly: stopsEarly, audioSidecarURL: resolved.audioURL)
                 return
             }
             guard let url = TrailerRequest(title: label, youTubeID: video.key, directURL: nil)
@@ -2253,8 +2258,11 @@ struct DetailView: View {
             if ownsTrailerAction(action) { DirectTrailerSource.report("none", since: started) }
             return
         }
-        DirectTrailerSource.report("youtube", height: resolved?.height ?? 0, seconds: resolved?.seconds ?? 0, since: started)
         let opening = await TrailerOpening.choose(url, youTubeID: yt) { ownsTrailerAction(action) }
+        if opening != .abandoned {
+            DirectTrailerSource.report("youtube", height: resolved?.height ?? 0, seconds: resolved?.seconds ?? 0,
+                                       opening: opening.rawValue, since: started)
+        }
         guard opening.plays, ownsTrailerAction(action) else { return }
         let stopsEarly = opening == .firstMinute
         presenter.request = PlaybackRequest(url: url, title: title, isTrailer: true, trailerYouTubeID: stopsEarly ? nil : yt,
@@ -5461,24 +5469,28 @@ struct CoreStreamList: View {
         let stationRevision = LiveStationPrivacy.shared.revision
         let targetVideoID = episodeStreamId
         let targetGeneration = episodeTargetGeneration
-        guard targetIsCurrent(videoID: targetVideoID, generation: targetGeneration) else { return }
+        func isCurrent() -> Bool {
+            stationRevision == LiveStationPrivacy.shared.revision && presenter.request == nil
+                && targetIsCurrent(videoID: targetVideoID, generation: targetGeneration)
+        }
+        guard isCurrent() else { return }
         let name = title.isEmpty ? "Trailer" : "\(title) Trailer"
         if let yt = stream.youTubeTrailerID,
            let resolved = await YouTubeDirectResolver.resolve(videoID: yt, maxHeight: 1080) {
-            guard stationRevision == LiveStationPrivacy.shared.revision, targetIsCurrent(
-                videoID: targetVideoID, generation: targetGeneration
-            ) else { return }
+            guard isCurrent() else { return }
             NSLog("[yt-direct] tvOS trailer row: %@ h=%d", resolved.isMuxed ? "direct-muxed" : "direct-pair", resolved.height)
+            // The viewer picked this very clip, so nothing else stands in for it.
+            let opening = await TrailerOpening.choose(resolved.videoURL, youTubeID: yt) { isCurrent() }
+            guard opening.plays, isCurrent() else { return }
+            let stopsEarly = opening == .firstMinute
             presenter.request = PlaybackRequest(url: resolved.videoURL, title: name,
-                                                isTrailer: true, trailerYouTubeID: yt,
-                                                audioSidecarURL: resolved.audioURL)
+                                                isTrailer: true, trailerYouTubeID: stopsEarly ? nil : yt,
+                                                trailerStopsEarly: stopsEarly, audioSidecarURL: resolved.audioURL)
             return
         }
         // Device-direct missed: the worker URL WITH the language hint (the plain `playableURL` appends none).
         guard let url = stream.youTubeTrailerWorkerURL(languageCode: TMDBClient.trailerLanguageBaseCode)
-                ?? stream.playableURL else { return }
-        guard stationRevision == LiveStationPrivacy.shared.revision,
-              targetIsCurrent(videoID: targetVideoID, generation: targetGeneration) else { return }
+                ?? stream.playableURL, isCurrent() else { return }
         NSLog("[yt-direct] tvOS trailer row: fallback-worker")
         // #95: the id rides along so a dead /yt route is rescued by the YouTube app before the note.
         presenter.request = PlaybackRequest(url: url, title: name, isTrailer: true,

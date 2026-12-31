@@ -20,19 +20,20 @@ final class Pages: @unchecked Sendable {
     private let lock = NSLock()
     private var replies: [(start: String, reply: Reply)] = []
     private var asked: [URLRequest] = []
-    private var stopped = 0
+    private var stopped = 0, turn = 0
     private var lines: [String] = []
 
     func script(_ pages: [(String, Reply)]) {
-        lock.withLock { replies = pages; asked = []; stopped = 0; lines = [] }
+        lock.withLock { replies = pages; asked = []; stopped = 0; lines = []; turn += 1 }
     }
     var requests: [URLRequest] { lock.withLock { asked } }
-    /// The hosts in the order they were asked, without their domain.
     var hosts: [String] { requests.map { $0.url!.host! } }
     var stops: Int { lock.withLock { stopped } }
     var log: [String] { lock.withLock { lines } }
     func logged(_ line: String) { lock.withLock { lines.append(line) } }
-    func ended() { lock.withLock { stopped += 1 } }
+    /// A request of an earlier script may end late, and is not counted.
+    var round: Int { lock.withLock { turn } }
+    func ended(_ round: Int) { lock.withLock { if round == turn { stopped += 1 } } }
 
     func respond(to request: URLRequest) -> Reply {
         lock.withLock {
@@ -44,9 +45,10 @@ final class Pages: @unchecked Sendable {
 
 final class PageProtocol: URLProtocol, @unchecked Sendable {
     private var open = true
+    private let round = Pages.shared.round
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
-    override func stopLoading() { if open { Pages.shared.ended() } }
+    override func stopLoading() { if open { Pages.shared.ended(round) } }
     override func startLoading() {
         let reply = Pages.shared.respond(to: request)
         let response = HTTPURLResponse(url: request.url!, statusCode: reply.status, httpVersion: nil,
@@ -64,7 +66,6 @@ final class PageProtocol: URLProtocol, @unchecked Sendable {
 
 private let graph = "https://query.wikidata.org/sparql"
 private let filmPage = "https://tv.apple.com/us/movie/umc.cmc.film1"
-private let showPage = "https://tv.apple.com/us/show/umc.cmc.show1"
 private let master = "https://play-edge.itunes.apple.com/WebObjects/MZPlayLocal.woa/hls/playlist.m3u8"
 private let media = "https://vod-ap-amt.tv.apple.com/clip"
 private let filmList = "https://www.rottentomatoes.com/m/a_film_2024/videos"
@@ -128,8 +129,8 @@ private func entry(_ title: String, _ seconds: String = "120.5", id: String = "o
         + "\"durationInSeconds\":\"\(seconds)\",\"videoType\":\"\(kind)\"}"
 }
 
-private func shelf(_ entries: [String]) -> Pages.Reply {
-    .init(body: "<html><script id=\"other\">[]</script>" + String(repeating: "y", count: 60_000)
+private func shelf(_ entries: [String], of name: String) -> Pages.Reply {
+    .init(body: "<html><head><title>\(name) - Trailers & Videos | Rotten Tomatoes</title></head><script id=\"other\">[]</script>" + String(repeating: "y", count: 60_000)
         + "<script id=\"videos\" type=\"application/json\">[\(entries.joined(separator: ","))]</script>" + String(repeating: "z", count: 200_000))
 }
 
@@ -139,9 +140,9 @@ private func menu(_ sizes: [(Int, Int)] = [(1080, 5_102_000)], host: String = fi
     }.joined() + "</switch></seq></body></smil>")
 }
 
-private func tomatoes(_ entries: [String] = [entry("A Film: Trailer 1")], at address: String = filmList,
+private func tomatoes(_ entries: [String] = [entry("A Film: Trailer 1")], of name: String = "A Film", at address: String = filmList,
                       menu: Pages.Reply = menu()) -> [(String, Pages.Reply)] {
-    [(address, shelf(entries)), (platform, menu)]
+    [(address, shelf(entries, of: name)), (platform, menu)]
 }
 
 private func source(limit: Duration = .seconds(4)) -> DirectTrailerSource {
@@ -159,8 +160,11 @@ private func find(_ pages: [(String, Pages.Reply)], in place: DirectTrailerSourc
 @main enum DirectTrailerSourceTests {
     static func main() async {
         await testApple()
+        await testSound()
+        await testOrder()
         await testVariants()
         await testShelf()
+        await testRecordedLists()
         await testLanguages()
         await testLayouts()
         await testHosts()
@@ -172,47 +176,113 @@ private func find(_ pages: [(String, Pages.Reply)], in place: DirectTrailerSourc
 
     static let pages = Pages.shared
     static let known = (graph, ids())
-    static let appleHosts = ["query.wikidata.org", "tv.apple.com", "play-edge.itunes.apple.com", "vod-ap-amt.tv.apple.com", "vod-ap-amt.tv.apple.com"]
-    static let shelfHosts = ["www.rottentomatoes.com", "link.theplatform.com"]
+    static let short = [("A Film: Trailer 1", "30.03")].map { entry($0, $1) }
 
     static func testApple() async {
-        let whole = await find([known] + apple() + tomatoes())
+        let whole = await find([known] + apple())
         precondition(whole == .init(source: "apple", picture: URL(string: media + "/a.m3u8")!,
                                     sound: URL(string: media + "/audio-stereo-160-en-US.m3u8")!, height: 800, seconds: 141.7))
-        precondition(pages.hosts == appleHosts, "a whole clip from the first page asks nobody else")
-        precondition(pages.requests[2].url!.query == "cc=us&id=1", "the address is read as the page means it")
+        precondition(pages.requests.first { $0.url!.host == "play-edge.itunes.apple.com" }?.url!.query == "cc=us&id=1",
+                     "the address is read as the page means it")
         for request in pages.requests {
             precondition(request.url!.scheme == "https" && request.httpMethod == "GET" && request.httpBody == nil)
             precondition(request.value(forHTTPHeaderField: "User-Agent") == "Mozilla/5.0")
             precondition(request.value(forHTTPHeaderField: "Cookie") == nil && request.value(forHTTPHeaderField: "Authorization") == nil)
         }
-
-        let without = await find([known] + apple(page(nil)) + tomatoes())
-        precondition(without?.source == "rt" && pages.hosts == Array(appleHosts.prefix(2)) + shelfHosts)
-        let short = apple(segments: segments([31.7]))
-        let longer = await find([known] + short + tomatoes())
-        precondition(longer?.source == "rt", "half a minute gives way to a real trailer")
-        let only = await find([known] + short + tomatoes([entry("A Film: Teaser Trailer")]))
-        precondition(only?.source == "apple" && only?.seconds == 31.7, "and is better than none")
+        let without = await find([known] + apple(page(nil)))
+        precondition(without == nil && Set(pages.hosts) == ["query.wikidata.org", "tv.apple.com", "www.rottentomatoes.com"])
 
         // The player's demuxer stops at a caption track after two seconds. The master does not mention that track.
-        let captions = await find([known] + apple(start: withCaptions) + tomatoes())
-        precondition(captions?.source == "rt")
+        let captions = await find([known] + apple(start: withCaptions))
+        precondition(captions == nil)
         // Some clips are one large file, and the opening is a range of it.
         let ranged = segments().body.replacingOccurrences(of: "start.mp4\"", with: "start.mp4\",BYTERANGE=\"29@0\"")
         let large = await find([known] + apple(segments: .init(body: ranged), start: .init(body: pictureOnly.body + String(repeating: "trak", count: 40_000))))
-        precondition(large?.source == "apple" && pages.requests.last?.value(forHTTPHeaderField: "Range") == "bytes=0-28")
+        precondition(large?.source == "apple" && pages.requests.contains { $0.value(forHTTPHeaderField: "Range") == "bytes=0-28" })
         for range in ["29@7", "900000@0", "0@0", "x", ""] {
             let odd = segments().body.replacingOccurrences(of: "start.mp4\"", with: "start.mp4\",BYTERANGE=\"\(range)\"")
             let refused = await find([known] + apple(segments: .init(body: odd)))
             precondition(refused == nil, range)
         }
-        for broken in [segments(end: ""), segments([]), segments([.infinity]), segments(extra: "#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"skd://key\"\n"),
-                       segments(host: "https://other.example/")] {
-            let refused = await find([known] + apple(segments: broken))
-            precondition(refused == nil, "an open, locked or empty clip is no whole trailer")
+        for host in ["vod-ap-amt", "vod-fa-aoc", "vod-ak-svod"] {
+            let place = "https://\(host).tv.apple.com/clip"
+            let other = await find([known, (place + "/start.mp4", pictureOnly), (place, segments())]
+                + apple(list: list([.init(host: place)], sound: sounds(["en"]).replacingOccurrences(of: media, with: place))))
+            precondition(other?.picture.host == host + ".tv.apple.com" && other?.sound?.host == other?.picture.host)
         }
-        print("Direct trailer whole, short, missing and unreadable clips passed")
+        print("Direct trailer clip without a name, its captions and its hosts passed")
+    }
+
+    /// 104 seconds in parts of four, and what a list with a hole in it looks like.
+    static let steady = segments(Array(repeating: 4, count: 26))
+    static let broken: [(String, Pages.Reply)] = [
+        ("open", segments(end: "")), ("empty", segments([])), ("endless", segments([.infinity])), ("elsewhere", segments(host: "https://other.example/")),
+        ("locked", segments(extra: "#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"skd://key\"\n")),
+        ("gap", .init(body: steady.body.replacingOccurrences(of: "\t\npart15", with: "\t\n#EXT-X-GAP\npart15"))),
+        ("lost address", .init(body: steady.body.replacingOccurrences(of: "part15.mp4\n", with: ""))),
+        ("lost last address", .init(body: steady.body.replacingOccurrences(of: "part25.mp4\n", with: ""))),
+        ("lost length", .init(body: steady.body.replacingOccurrences(of: "#EXTINF:4.0,\t\npart15.mp4", with: "part15.mp4")))
+    ]
+
+    static func testSound() async {
+        func ask(picture: Pages.Reply = steady, sound: Pages.Reply = steady) async -> DirectTrailerSource.Clip? {
+            await find([known, (media + "/audio", sound)] + apple(segments: picture))
+        }
+        for (name, list) in broken {
+            precondition(list.body != steady.body, name)
+            let silent = await ask(sound: list), blind = await ask(picture: list)
+            precondition(silent == nil && blind == nil, "\(name): a hole, a lock or no end is no whole trailer")
+        }
+        let denied = await ask(sound: .init(status: 403)), cut = await ask(sound: segments(Array(repeating: 4, count: 14)))
+        precondition(denied == nil && cut == nil, "never a picture that loses its sound")
+        let long = await ask(sound: segments(Array(repeating: 4, count: 27)))
+        precondition(long == nil)
+        for seconds in [102.5, 103.96, 104.07, 105.9] {
+            let close = await ask(sound: segments([seconds]))
+            precondition(close?.seconds == 104 && pages.requests.filter { $0.url!.lastPathComponent == "audio-stereo-160-en-US.m3u8" }.count == 1)
+        }
+        let instead = await find([known, (media + "/audio", .init(status: 403))] + apple() + tomatoes(short))
+        precondition(instead?.source == "rt", "and then the next clip")
+        print("Direct trailer sound to the end, holes and lost parts passed")
+    }
+
+    static func testOrder() async {
+        func pick(_ one: [(String, Pages.Reply)], _ two: [(String, Pages.Reply)], _ languages: [String] = ["en"]) async -> String {
+            let clip = await find([known] + one + two, languages: languages)
+            return clip.map { "\($0.source) \($0.height) \(Int($0.seconds))" } ?? "none"
+        }
+        func shows(_ size: String, _ language: String = "en") -> [(String, Pages.Reply)] {
+            apple(list: list([.init(size: size)], sound: sounds([language])))
+        }
+        let brief = apple(segments: segments([31.7])), teaser = tomatoes([entry("A Film: Teaser Trailer")])
+        let heavy = tomatoes(menu: menu([(1080, 19_516_000)]))
+        for (one, two, expected, why) in [
+            (apple(), tomatoes(), "rt 1080 120", "a clip with a name comes before one that may be a scene"),
+            (apple(), tomatoes(short), "apple 800 141", "whole before short"),
+            (apple(), teaser, "apple 800 141", "a teaser is no trailer"),
+            (brief, tomatoes(), "rt 1080 120", "half a minute gives way to a real trailer"),
+            (brief, tomatoes(short), "rt 1080 30", "among short ones the one with a name"),
+            (brief, teaser, "apple 800 31", "and any is better than none"),
+            (shows("640x344"), tomatoes(), "rt 1080 120", "a small picture gives way"),
+            (shows("853x480"), [], "apple 480 141", "and stays when there is no other"),
+            (shows("1920x800", "ja"), tomatoes(), "rt 1080 120", "a language the viewer does not know gives way"),
+            (shows("1920x800", "ja"), tomatoes(short), "apple 800 141", "and stays when nothing else is whole"),
+            (apple(), heavy, "apple 800 141", "a file that may stop to load gives way"),
+            (apple(), tomatoes(menu: menu([(1080, 12_000_000)])), "rt 1080 120", "one that keeps up does not"),
+            (shows("1280x534"), heavy, "rt 1080 120", "nor does any file to a small picture"),
+            (shows("1920x800", "ja"), heavy, "rt 1080 120", "or to a language the viewer does not know"),
+            (brief, heavy, "rt 1080 120", "or to a teaser"),
+            ([], heavy, "rt 1080 120", "or to nothing"), ([], [], "none", "")
+        ] as [([(String, Pages.Reply)], [(String, Pages.Reply)], String, String)] {
+            let found = await pick(one, two)
+            precondition(found == expected, "\(why): \(found)")
+        }
+        // The first choice does not wait for the other page, and ends its request.
+        let started = Date()
+        let quick = await pick([(filmPage, .init(hangs: true))], tomatoes())
+        for _ in 0..<100 where pages.stops == 0 { try? await Task.sleep(for: .milliseconds(10)) }
+        precondition(quick == "rt 1080 120" && Date().timeIntervalSince(started) < 2 && pages.stops == 1)
+        print("Direct trailer order of the two pages passed")
     }
 
     static func testVariants() async {
@@ -253,30 +323,47 @@ private func find(_ pages: [(String, Pages.Reply)], in place: DirectTrailerSourc
             entry("Trailer Town: Season 1 Promo", "90", id: "bad13"), entry("A Show: Season 1 Trailer", "90", id: "bad14", red: true),
             entry("A Show: Season 1 Trailer", "inf", id: "bad15"), entry("A Show: Series Finale Trailer", "90", id: "bad16")
         ]
-        func pick(_ entries: [String], type: String = "series") async -> String? {
+        func pick(_ entries: [String], type: String = "series", of name: String = "A Show") async -> String? {
             let series = type == "series"
             let clip = await find([(graph, ids(store: nil, list: series ? "tv/a_show" : "m/a_film_2024"))]
-                + tomatoes(entries, at: series ? showList : filmList), type: type)
+                + tomatoes(entries, of: name, at: series ? showList : filmList), type: type)
             precondition(clip == nil || clip?.source == "rt" && clip?.sound == nil)
             return pages.requests.last { $0.url!.host == "link.theplatform.com" }?.url!.lastPathComponent
         }
         let first = await pick(noise + [entry("A Show: Season 8 Trailer", "112", id: "s8"), entry("A Show: Season 2 'CCXP' Trailer", "154", id: "s2"),
                                         entry("A Show: Season 1 Trailer", "160", id: "s1")])
         precondition(first == "s1", "the first season gives nothing away")
-        let whole = await pick([entry("A Show: Season 3 Trailer", id: "s3"), entry("A Show: Trailer", id: "all")])
-        precondition(whole == "all")
-        let later = await pick([entry("A Show: Season 10 Trailer", id: "s10"), entry("A Show: Season 3 Trailer", id: "s3")])
-        precondition(later == "s3", "otherwise the earliest season there is")
-        let last = await pick([entry("A Show: Final Season Trailer", id: "end"), entry("A Show: Season 3 Trailer", id: "s3")])
-        precondition(last == "s3", "a season without a number is a late one")
-        for bad in noise {
+        let refused = ["Season 10 Trailer", "Final Season Trailer", "Season 1 Volume 2 Trailer", "Season 2: Trailer", "Trailer - Season 2",
+                       "Series Trailer - The Final Season", "A Special: Trailer", "Holiday Trailer", "The Making of A Show: Trailer",
+                       "Season 1 Making Of Trailer", "Season 1 Special Look Trailer", "Season 1 Behind the Scenes Trailer",
+                       "Season 1 Trailer - Coming Up", "Season 1 Trailer - Still to Come", "Season 1 Trailer - This Season On A Show",
+                       "Season 1 Trailer - On This Season", "Limited Series Trailer - In the Weeks Ahead"].map { entry("A Show: " + $0) }
+        for bad in noise + refused + [entry("Another Show: Season 1 Trailer"), entry("Trailer")] {
             let none = await pick([bad])
             precondition(none == nil, bad)
         }
+        for title in ["Trailer", "Official Trailer", "Trailer 2", "Series Trailer", "Limited Series Trailer", "Mini-Series Trailer", "Season 1 Final Trailer"] {
+            let good = await pick([entry("A Show: Season 3 Trailer", id: "s3"), entry("A Show: " + title, id: "good")])
+            precondition(good == "good", title)
+        }
+        // The page and its entries spell a name differently, and a name may hold what is refused behind it.
+        for (name, title) in [("Am\u{e9}lie", "Amelie: Trailer"), ("Law &amp; Order: Special Victims Unit", "Law & Order: Special Victims Unit: Trailer"),
+                              ("Love, Death + Robots", "LOVE DEATH + ROBOTS: Season 1 Trailer"), ("The Season", "The Season: Trailer 1")] {
+            let own = await pick([entry(title, id: "own")], of: name)
+            precondition(own == "own", title)
+        }
         let film = await pick([entry("A Film: Part Two: Teaser Trailer", id: "tease"), entry("A Film: Part Two: Trailer 3", "30.5", id: "spot"),
-                               entry("A Film: Part Two: Trailer 2", "183.392", id: "two"), entry("A Film: Part Two: Trailer 1", id: "one")], type: "movie")
+                               entry("A Film: Part Two: Final Trailer", id: "final"), entry("A Film: Part Two: Trailer 2", "183.392", id: "two"),
+                               entry("A Film: Part Two: Trailer 1", id: "one")], type: "movie", of: "A Film: Part Two")
         precondition(film == "two", "the newest real trailer that is not cut to half a minute")
-        let brief = await pick([entry("A Film: Trailer 1", "30.5", id: "spot")], type: "movie")
+        let returned = await pick([entry("A Film: 25th Anniversary Trailer", id: "years"), entry("A Film: Re-Release Trailer", id: "back"),
+                                   entry("A Film: International Trailer - Now Playing", id: "note"), entry("A Film: Final Trailer", id: "final")],
+                                  type: "movie", of: "A Film")
+        precondition(returned == "final", "a cinema return comes last, and a plain end before a note")
+        let extras = await pick(["The Making of A Film: Trailer", "Behind the Scenes Trailer", "Special Trailer"].map { entry("A Film: " + $0) },
+                                type: "movie", of: "A Film")
+        precondition(extras == nil)
+        let brief = await pick([entry("A Film: Trailer 1", "30.5", id: "spot")], type: "movie", of: "A Film")
         precondition(brief == "spot")
 
         func file(_ sizes: [(Int, Int)]) async -> DirectTrailerSource.Clip? {
@@ -292,35 +379,100 @@ private func find(_ pages: [(String, Pages.Reply)], in place: DirectTrailerSourc
         print("Direct trailer titles, seasons, spoilers and file sizes passed")
     }
 
-    static func testLanguages() async {
-        func ask(_ languages: [String], listed: [String], localized: Bool = false) async -> DirectTrailerSource.Clip? {
-            let page = languages.first == "fr" ? filmPage.replacingOccurrences(of: "/us/", with: "/fr/") : filmPage
-            return await find([known] + apple(at: page, list: list(sound: sounds(listed))) + tomatoes(), languages: languages, localized: localized)
+    /// The trailers of real pages, in the order of the page, and the one to play. None leaves the choice to YouTube.
+    static func testRecordedLists() async {
+        let lists: [(name: String, isFilm: Bool, entries: [(String, Double)], pick: Int?)] = [
+            ("The Last of Us", false, [("Season 2 Trailer - Weeks Ahead", 79.037), ("Season 2 Teaser - Coming April 2025", 58.058),
+                ("Season 2 Trailer", 116.95), ("Season 1 Trailer - The Weeks Ahead", 68.694), ("Season 1 Trailer", 133.917), ("Season 1 Teaser", 98.056)], 4),
+            ("House of the Dragon", false, [("Season 3 Trailer - Weeks Ahead", 122.873), ("Season 3 Final Trailer", 149.941), ("Season 2 Trailer", 123.915),
+                ("Season 2 'Green' Trailer", 109.985), ("Season 1 Trailer - Weeks Ahead", 122.998), ("Season 1 Trailer - Fire Will Reign", 45.045),
+                ("Season 1 Comic-Con Extended Trailer", 181.056), ("Season 1 Trailer", 153.111)], 7),
+            ("The White Lotus", false, [("Season 3 Trailer", 155.906), ("Season 2 Trailer", 146.563),
+                ("Limited Series Trailer - In The Weeks Ahead", 105.939), ("Limited Series Trailer", 149.941)], 3),
+            ("The Boys", false, [("Season 2 Trailer", 166.708), ("Season 5 Trailer - Final Season", 150.776),
+                ("Season 4 Mexico Comic-Con Trailer", 156.156), ("Dawn of the Seven: Trailer 1", 60.042), ("Season 3 Trailer", 155.364),
+                ("Season 1 Final Trailer", 155.072), ("Season 1 Trailer", 135.844)], 6),
+            ("The Lord of the Rings: The Rings of Power", false, [("Season 3 Trailer", 122.706), ("Season 2 Comic-Con Trailer", 219.553),
+                ("The Making of The Rings of Power: Trailer", 114.615), ("Season 1 Trailer", 159.534), ("Season 1 Comic-Con Trailer", 182.307)], 3),
+            ("Doctor Who", false, [("Flux: Season 13 Trailer", 59.977), ("Revolution of the Daleks: Trailer", 59.977),
+                ("Season 12 Trailer - New Years Day", 59.977), ("Season 11 Trailer", 60.06), ("Twice Upon A Time Christmas Special: Trailer - The Man Who Stops the Monsters", 60.018),
+                ("Season 10 Trailer 2", 60.06)], nil),
+            ("Dark", false, [("Season 3 Teaser - Date Announcement", 68.61), ("Season 3 Trailer", 136.053)], nil),
+            ("Money Heist", false, [("Season 5 Part 1 Trailer", 99.516), ("Season 5 Volume 2 Trailer", 95.262), ("Season 4 Trailer", 127.794)], nil),
+            ("Pan's Labyrinth", true, [("20th Anniversary Re-Release Trailer", 92.968), ("Trailer 1", 145.479)], 1),
+            ("Your Name", true, [("10th Anniversary Trailer", 87.129), ("Trailer 1", 106.106)], 1),
+            ("Pulp Fiction", true, [("Trailer", 81.123)], 0)
+        ]
+        // These stand on the page of the show without its name.
+        let others = ["Dawn of the Seven: Trailer 1", "The Making of The Rings of Power: Trailer"]
+        for list in lists {
+            let titles = list.entries.enumerated().map { index, item in
+                entry(others.contains(item.0) ? item.0 : list.name + ": " + item.0, "\(item.1)", id: "n\(index)")
+            }
+            // The clip of the store is the diner talk of Pulp Fiction, 168 seconds of it.
+            let clip = await find([(graph, ids(store: list.isFilm ? "umc.cmc.film1" : nil, list: list.isFilm ? "m/a_film_2024" : "tv/a_show"))]
+                + apple(segments: segments([168.46])) + tomatoes(titles, of: list.name, at: list.isFilm ? filmList : showList),
+                type: list.isFilm ? "movie" : "series")
+            precondition(clip?.seconds == list.pick.map { list.entries[$0].1 } && clip?.source ?? "rt" == "rt", "\(list.name): \(clip?.seconds ?? 0)")
         }
-        let foreign = await ask(["en"], listed: ["ja"], localized: true)
+        print("Direct trailer recorded lists of eleven titles passed")
+    }
+
+    static func testLanguages() async {
+        func ask(_ languages: [String], listed: [String], localized: Bool = false, named: Bool = true,
+                 clip: Pages.Reply = segments()) async -> DirectTrailerSource.Clip? {
+            let page = languages.first == "fr" ? filmPage.replacingOccurrences(of: "/us/", with: "/fr/") : filmPage
+            return await find([known] + apple(at: page, list: list(sound: sounds(listed)), segments: clip) + (named ? tomatoes() : []),
+                              languages: languages, localized: localized)
+        }
+        let foreign = await ask(["en"], listed: ["ja"], localized: true, named: false)
         precondition(foreign?.sound?.lastPathComponent == "audio-stereo-160-ja.m3u8", "English first takes what there is")
-        let nobody = await ask([], listed: ["de-DE", "en"])
+        let nobody = await ask([], listed: ["de-DE", "en"], named: false)
         precondition(nobody?.sound?.lastPathComponent == "audio-stereo-160-de-DE.m3u8", "without a wish, the clip's own first sound")
-        let english = await ask(["en", "fr"], listed: ["de", "fr-FR", "en"])
+        let english = await ask(["en", "fr"], listed: ["de", "fr-FR", "en"], named: false)
         precondition(english?.sound?.lastPathComponent == "audio-stereo-160-en.m3u8")
-        let own = await ask(["fr", "en"], listed: ["en", "fr-CA", "fr-FR"], localized: true)
-        precondition(own?.source == "apple" && own?.sound?.lastPathComponent == "audio-stereo-160-fr-CA.m3u8", "the viewer's own language wins")
+        for localized in [true, false] {
+            let own = await ask(["fr", "en"], listed: ["en", "fr-CA", "fr-FR"], localized: localized)
+            precondition(own?.source == "apple" && own?.sound?.lastPathComponent == "audio-stereo-160-fr-CA.m3u8", "the viewer's own language wins")
+        }
         let kept = await ask(["fr", "en"], listed: ["en"], localized: true)
         precondition(kept == nil && !pages.hosts.contains("www.rottentomatoes.com"), "a localized clip stays the choice")
-        let fallback = await ask(["fr", "en"], listed: ["en"])
-        precondition(fallback?.source == "apple" && fallback?.sound?.lastPathComponent == "audio-stereo-160-en.m3u8")
+        let named = await ask(["fr", "en"], listed: ["en"])
+        precondition(named?.source == "rt", "with no localized clip at all, the order of English")
+        let unnamed = await ask(["fr", "en"], listed: ["en"], named: false)
+        precondition(unnamed?.source == "apple" && unnamed?.sound?.lastPathComponent == "audio-stereo-160-en.m3u8")
+        let brief = await ask(["fr"], listed: ["fr"], clip: segments([31.7]))
+        precondition(brief?.source == "rt", "whole before short in any language")
+        let teaser = await find([known] + apple(at: filmPage.replacingOccurrences(of: "/us/", with: "/fr/"), list: list(sound: sounds(["fr"])),
+                                                segments: segments([31.7])) + tomatoes(short), languages: ["fr"])
+        precondition(teaser?.source == "apple", "and among short ones the viewer's language")
         let shelfOnly = await find([(graph, ids(store: nil))] + tomatoes(), languages: ["fr"])
-        precondition(shelfOnly?.source == "rt", "and with no localized clip at all, either page will do")
+        precondition(shelfOnly?.source == "rt")
+
+        // Each size has a sound of its own. The language decides before the size.
+        let split = list([.init(name: "large", group: "one"), .init(name: "small", group: "two", size: "1280x534"),
+                          .init(name: "tiny", group: "two", size: "640x266")],
+                         sound: sounds(["en"], groups: ["one"]) + sounds(["en", "fr"], groups: ["two"]))
+        for (languages, localized, picture, sound) in [
+            (["fr", "en"], false, "small", "two-fr"), (["fr", "en"], true, "small", "two-fr"), (["en", "fr"], false, "large", "one-en"),
+            (["en", "fr"], true, "large", "one-en"), (["de", "fr", "en"], false, "small", "two-fr"), (["ja"], false, "large", "one-en"),
+            ([], false, "large", "one-en")
+        ] {
+            let page = languages.first.flatMap { ["fr": "fr", "de": "de", "ja": "jp"][$0] } ?? "us"
+            let clip = await find([known] + apple(at: filmPage.replacingOccurrences(of: "/us/", with: "/\(page)/"), list: split),
+                                  languages: languages, localized: localized)
+            precondition(clip?.picture.lastPathComponent == picture + ".m3u8" && clip?.sound?.lastPathComponent == sound + ".m3u8", "\(languages) \(localized)")
+        }
         for (languages, country) in [(["de", "en"], "de"), (["pt"], "br"), (["ja"], "jp"), (["en", "de"], "us"), ([], "us"), (["xx"], "us")] {
             _ = await find([known], languages: languages)
-            precondition(pages.requests[1].url!.path == "/\(country)/movie/umc.cmc.film1", "the page of a country speaks its language")
+            precondition(pages.requests.contains { $0.url!.path == "/\(country)/movie/umc.cmc.film1" }, "the page of a country speaks its language")
         }
         print("Direct trailer language rules passed")
     }
 
     static func testLayouts() async {
         let junk = Pages.Reply(body: "<html><head><title>Something new</title></head><body></body></html>")
-        let huge = Pages.Reply(body: String(repeating: "#EXT-X-UNKNOWN\n", count: 100_000))
+        let huge = Pages.Reply(body: String(repeating: "#EXT-X-UNKNOWN\n", count: 100_000)), name = "<title>A Film - Trailers</title>"
         for (graphs, apples) in [(junk, apple()), (Pages.Reply(body: "{\"results\":{\"bindings\":[]}}"), apple()), (Pages.Reply(), apple()),
                                  (ids(), apple(junk)), (ids(), apple(.init(body: String(repeating: "h", count: 400_000)))),
                                  (ids(), apple(list: junk)), (ids(), apple(list: huge)), (ids(), apple(list: .init(status: 403))),
@@ -328,10 +480,12 @@ private func find(_ pages: [(String, Pages.Reply)], in place: DirectTrailerSourc
             let nothing = await find([(graph, graphs)] + apples)
             precondition(nothing == nil)
         }
-        for shelves in [[(filmList, junk)], [(filmList, .init(body: "<script id=\"videos\">[{\"title\":"))],
-                        [(filmList, .init(body: "<script id=\"videos\">{\"items\":[]}</script>"))],
-                        [(filmList, .init(body: "<script id=\"videos\">" + String(repeating: " ", count: 1_200_000) + "</script>"))],
-                        tomatoes([]), tomatoes(["{\"title\":\"A Film: Trailer\"}", "7"]), tomatoes(menu: junk), tomatoes(menu: menu([])),
+        for shelves in [[(filmList, junk)], [(filmList, .init(body: name + "<script id=\"videos\">[{\"title\":"))],
+                        [(filmList, .init(body: name + "<script id=\"videos\">{\"items\":[]}</script>"))],
+                        [(filmList, .init(body: "<script id=\"videos\">[\(entry("A Film: Trailer 1"))]</script>")), (platform, menu())],
+                        [(filmList, .init(body: name + "<script id=\"videos\">" + String(repeating: " ", count: 1_200_000) + "</script>"))],
+                        tomatoes([]), tomatoes(of: "Another Film"), tomatoes(["{\"title\":\"A Film: Trailer\"}", "7"]), tomatoes(menu: junk),
+                        tomatoes(menu: menu([])),
                         tomatoes(menu: menu([(2160, 9_000_000)]))] as [[(String, Pages.Reply)]] {
             let nothing = await find([(graph, ids(store: nil))] + shelves)
             precondition(nothing == nil)
@@ -344,7 +498,7 @@ private func find(_ pages: [(String, Pages.Reply)], in place: DirectTrailerSourc
         for address in [trap, "http://play.itunes.apple.com/x.m3u8", "https://user:pass@play.itunes.apple.com/x.m3u8",
                         "https://play.itunes.apple.com:8443/x.m3u8", "file:///etc/hosts", "https://127.0.0.1/x.m3u8"] {
             let nothing = await find([known] + apple(page(address)))
-            precondition(nothing == nil && pages.hosts == ["query.wikidata.org", "tv.apple.com", "www.rottentomatoes.com"], address)
+            precondition(nothing == nil && Set(pages.hosts) == ["query.wikidata.org", "tv.apple.com", "www.rottentomatoes.com"], address)
         }
         let moved = await find([known, (filmPage + "/", page()), (filmPage, .init(status: 302, location: filmPage + "/a-film"))] + apple())
         precondition(moved?.source == "apple", "the page may move within its own host")
@@ -379,14 +533,14 @@ private func find(_ pages: [(String, Pages.Reply)], in place: DirectTrailerSourc
             _ = await find([(graph, ids(store: "umc.cmc.any1", list: "tv/a_show"))], id: id, type: type)
             let query = URLComponents(url: pages.requests[0].url!, resolvingAgainstBaseURL: false)!.queryItems!.first { $0.name == "query" }!.value!
             let isFilm = type == "movie"
-            precondition(query.contains(needle) && query.contains(isFilm ? "wdt:P9586" : "wdt:P9751") && query.contains("wdt:P1258"), query)
-            precondition(pages.requests[1].url!.path == "/us/\(isFilm ? "movie" : "show")/umc.cmc.any1")
-            precondition(pages.requests.count == (isFilm ? 2 : 3), "a film never opens the list of a show")
+            precondition(query.contains(needle) && query.contains("wdt:P9586") == isFilm && query.contains("wdt:P1258"), query)
+            precondition(pages.requests.dropFirst().map(\.url!.path) == [isFilm ? "/us/movie/umc.cmc.any1" : "/tv/a_show/videos"],
+                         "a film never opens the list of a show, and the store shows a series by its newest season")
         }
         let strange = await find([(graph, ids(store: "umc.cmc.x/../../y", list: "m/a_film/../../x"))])
         precondition(strange == nil && pages.requests.count == 1)
-        let show = await find([(graph, ids(store: "umc.cmc.show1", list: "m/a_film_2024"))] + apple(at: showPage), type: "series")
-        precondition(show?.source == "apple")
+        let localized = await find([known] + tomatoes(at: showList), type: "series", languages: ["fr", "en"], localized: true)
+        precondition(localized == nil && pages.requests.isEmpty, "no page has a better clip of a series than a localized one")
         print("Direct trailer exact ids passed")
     }
 
@@ -408,6 +562,11 @@ private func find(_ pages: [(String, Pages.Reply)], in place: DirectTrailerSourc
             precondition(later != nil, "a server that is busy says nothing about the title")
         }
 
+        let busy = source()
+        let meanwhile = await find([known, (filmList, .init(status: 503))] + apple(), in: busy)
+        let named = await find([known] + apple() + tomatoes(), in: busy)
+        precondition(meanwhile?.source == "apple" && named?.source == "rt", "a stand-in is played, not remembered")
+
         // The player gave up on it. The next press takes the other page.
         await place.forget(first!.picture)
         let instead = await find([known] + apple() + tomatoes(), in: place)
@@ -422,30 +581,35 @@ private func find(_ pages: [(String, Pages.Reply)], in place: DirectTrailerSourc
         async let one = shared.clip(id: "tt0816692", type: "movie", languages: ["en"], hasLocalized: false)
         async let two = shared.clip(id: "tt0816692", type: "movie", languages: ["en"], hasLocalized: false)
         let both = await [one, two]
-        precondition(both[0] != nil && both[0] == both[1] && pages.requests.count == 5)
+        precondition(both[0] != nil && both[0] == both[1] && pages.requests.count == 7)
         print("Direct trailer memory, failures and one lookup at a time passed")
     }
+
+    private static func quick() -> DirectTrailerSource { source(limit: .milliseconds(300)) }
 
     static func testLimits() async {
         let place = source(limit: .milliseconds(300))
         let started = Date()
-        let late = await find([known, (filmPage, .init(hangs: true))] + tomatoes(), in: place)
-        precondition(late == nil && Date().timeIntervalSince(started) < 1.5 && !pages.hosts.contains("www.rottentomatoes.com"))
+        let hanging = [known, (filmPage, Pages.Reply(hangs: true)), (filmList, .init(hangs: true))]
+        let late = await find(hanging, in: place)
+        precondition(late == nil && Date().timeIntervalSince(started) < 1.5)
         let next = await find([known] + apple(), in: place)
         precondition(next != nil, "running out of time is not the same as finding nothing")
-        let short = await find([known, (filmList, .init(hangs: true))] + apple(segments: segments([31.7])), in: source(limit: .milliseconds(300)))
-        precondition(short?.source == "apple", "what was found before the time ran out still counts")
+        for (one, source) in [([(filmList, Pages.Reply(hangs: true))] + apple(), "apple"), ([(filmPage, .init(hangs: true))] + tomatoes(short), "rt")] {
+            let found = await find([known] + one, in: Self.quick())
+            precondition(found?.source == source, "what was found before the time ran out still counts")
+        }
 
         // Leaving ends the request that is open, and pressing again starts afresh.
         let left = source()
-        pages.script([known, (filmPage, .init(hangs: true))])
+        pages.script(hanging)
         let press = Task { await left.clip(id: "tt0816692", type: "movie", languages: ["en"], hasLocalized: false) }
-        while pages.requests.count < 2 { try? await Task.sleep(for: .milliseconds(10)) }
+        while pages.requests.count < 3 { try? await Task.sleep(for: .milliseconds(10)) }
         press.cancel()
         let gone = await press.value
         precondition(gone == nil && Date().timeIntervalSince(started) < 4)
-        for _ in 0..<100 where pages.stops == 0 { try? await Task.sleep(for: .milliseconds(10)) }
-        precondition(pages.stops == 1 && pages.requests.count == 2, "nothing goes on in the background")
+        for _ in 0..<100 where pages.stops < 2 { try? await Task.sleep(for: .milliseconds(10)) }
+        precondition(pages.stops == 2 && pages.requests.count == 3, "nothing goes on in the background")
         let back = await find([known] + apple(), in: left)
         precondition(back != nil)
         print("Direct trailer time limit and cancellation passed")
@@ -455,8 +619,10 @@ private func find(_ pages: [(String, Pages.Reply)], in place: DirectTrailerSourc
         pages.script([])
         DirectTrailerSource.report(.init(source: "apple", picture: URL(string: media + "/a.m3u8")!, sound: nil, height: 800, seconds: 141.7), since: Date())
         DirectTrailerSource.report("none", since: Date())
+        DirectTrailerSource.report("youtube", height: 1080, seconds: 174, opening: "first-minute", since: Date())
         precondition(pages.log[0].hasPrefix("lookup source=apple height=800 seconds=141 ms=") && !pages.log[0].contains("http"))
         precondition(pages.log[1].hasPrefix("lookup source=none height=0 seconds=0 ms="))
+        precondition(pages.log[2].hasPrefix("lookup source=youtube height=1080 seconds=174 opening=first-minute ms="))
         print("Direct trailer log line passed")
     }
 }

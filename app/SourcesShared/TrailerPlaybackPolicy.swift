@@ -403,13 +403,15 @@ final class TrailerVideoProgress<Owner: Equatable> {
     }
 }
 
-/// A clip that is refused after its first minute goes to the YouTube app before the player opens.
-enum TrailerOpening: Equatable {
+/// A clip that is refused after its first minute goes to the YouTube app before the player opens. The words are
+/// those of the log line.
+enum TrailerOpening: String {
     /// Plays as any other clip.
     case whole
     /// No such app is installed. The part there is plays, and the player then closes as after a finished clip.
-    case firstMinute
-    case handedOver, abandoned
+    case firstMinute = "first-minute"
+    case handedOver = "app"
+    case abandoned
 
     var plays: Bool { self == .whole || self == .firstMinute }
 

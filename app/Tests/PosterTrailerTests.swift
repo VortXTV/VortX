@@ -73,8 +73,8 @@ import Foundation
     }
     static var shared = Lookup()
     static func report(_ clip: Clip, since: Date) { shared.reports.append("page") }
-    static func report(_ source: String, height: Int = 0, seconds: Double = 0, since: Date) {
-        shared.reports.append("\(source) \(height) \(Int(seconds))")
+    static func report(_ source: String, height: Int = 0, seconds: Double = 0, opening: String? = nil, since: Date) {
+        shared.reports.append("\(source) \(height) \(Int(seconds))" + (opening.map { " " + $0 } ?? ""))
     }
 }
 
@@ -211,7 +211,10 @@ import Foundation
         let localized = await run(fallback)
         precondition(localized?.youTubeID == local && YouTubeDirectResolver.seen == [local])
         precondition(DirectTrailerSource.shared.asked == ["movie tt1234567 [\"fr\"] true"]
-            && DirectTrailerSource.shared.reports == ["youtube 1080 90"], "the lookup knows of the localized clip")
+            && DirectTrailerSource.shared.reports.isEmpty, "the lookup knows of the localized clip")
+        localized?.report(opening: "app")
+        localized?.report(opening: nil)
+        precondition(DirectTrailerSource.shared.reports == ["youtube 1080 90 app", "youtube 1080 90"], "the line waits for the opening")
         let tmdbOnly = await run(nil)
         precondition(tmdbOnly?.youTubeID == local)
         TMDBClient.pick = (local, false)
@@ -221,6 +224,8 @@ import Foundation
         precondition(whole?.url == picture && whole?.audio == sound && whole?.youTubeID == yt)
         precondition(YouTubeDirectResolver.seen.isEmpty && DirectTrailerSource.shared.reports == ["page"]
             && DirectTrailerSource.shared.asked == ["movie tt1234567 [\"fr\"] false"], "and only then YouTube")
+        whole?.report(opening: "whole")
+        precondition(DirectTrailerSource.shared.reports == ["page"], "one line for each lookup")
         DirectTrailerSource.shared.afterRead = { active = false }
         let left = await run(fallback)
         precondition(left == nil && YouTubeDirectResolver.seen.isEmpty && DirectTrailerSource.shared.reports.isEmpty)

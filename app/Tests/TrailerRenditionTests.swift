@@ -20,6 +20,8 @@ final class Wire: @unchecked Sendable {
         /// The status at the end of a leg. nil never answers. 302 leads to another clip that answers 200,
         /// and 307 to the same track on another host.
         var end: Int? = 200
+        /// The number of a track whose end never answers, whatever the other one says.
+        var silent: Int?
         /// What a leg's end sends back, for a host that says yes without sending the asked bytes.
         var tail = Tail.asked
         /// The provider hands out this very address again.
@@ -92,12 +94,13 @@ final class Wire: @unchecked Sendable {
 
     private static func body(_ offer: Answer, issue: String) -> Data {
         let base = "https://m.googlevideo.com/videoplayback?id=\(issue)&lmt=5" + (offer.seconds.map { "&dur=\($0).007" } ?? "")
-            + "&end=\(offer.limited ? "403" : offer.end.map(String.init) ?? "never")&tail=\(offer.tail.rawValue)"
+            + "&tail=\(offer.tail.rawValue)"
+        let end = offer.limited ? "403" : offer.end.map(String.init) ?? "never"
         func track(_ itag: Int, _ size: Int, _ mime: String, height: Int? = nil, dub: String? = nil) -> [String: Any] {
             var fields: [String: Any] = ["itag": itag, "mimeType": mime]
             fields["height"] = height
             if let dub { fields["audioTrack"] = ["id": dub + ".1"] }
-            if offer.urls { fields["url"] = base + "&itag=\(itag)&clen=\(size)" + (dub.map { (offer.tagged ? "&xtags=" : "&voice=") + $0 } ?? "") }
+            if offer.urls { fields["url"] = base + "&end=\(itag == offer.silent ? "never" : end)&itag=\(itag)&clen=\(size)" + (dub.map { (offer.tagged ? "&xtags=" : "&voice=") + $0 } ?? "") }
             return fields
         }
         var tracks = [track(137, 35823579, "video/mp4; codecs=\"avc1.64\"", height: offer.height),
@@ -314,6 +317,14 @@ extension YouTubeDirectResolver {
         let silence = Date()
         let silent = await check("opening-silent", .init(end: nil))
         precondition(!silent && (1.5..<3).contains(Date().timeIntervalSince(silence)), "two seconds at most")
+        // One refusal decides, whichever track it is for. One proof does not.
+        for track in [137, 140] {
+            let asked = Date()
+            let refused = await check("opening-refused-\(track)", .init(limited: true, silent: track))
+            precondition(refused && Date().timeIntervalSince(asked) < 1, "a refusal was lost behind silent track \(track)")
+            let half = await check("opening-half-\(track)", .init(silent: track))
+            precondition(!half && !isKept("opening-half-\(track)", after: 900), "half a proof is none")
+        }
         let other = await stopsEarly(URL(string: "https://media.example/film.mp4")!)
         precondition(!other, "an address of another source is not asked about")
         let started = Date()

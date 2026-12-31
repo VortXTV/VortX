@@ -162,7 +162,8 @@ function contracts(files) {
   const task = 'trailerActionTask = Task { @MainActor in guard ownsTrailerAction(action) else { return } ';
   need(trailerSource.includes('Button { playExtra(video) } label: {') &&
     trailerBody('playExtra').startsWith('guard let m = fencedMeta, TrailerRequest.videoID(video.key) != nil, let action = beginTrailerAction(m) else { return } ') &&
-    trailerBody('playExtra').includes(task + 'let result = await YouTubeDirectResolver.resolve(videoID: video.key, maxHeight: 1080) guard ownsTrailerAction(action) else { return }'),
+    trailerBody('playExtra').includes(task + 'let result = await YouTubeDirectResolver.resolve(videoID: video.key, maxHeight: 1080) guard ownsTrailerAction(action) else { return }') &&
+    trailerBody('playExtra').includes('guard opening.plays, ownsTrailerAction(action) else { return }'),
     'TV extra claims before resolving and rechecks the same action afterwards');
   const chip = trailerBody('trailerChip');
   need(chip.includes('Button { startTrailerAction(m, external: false) } label:') && chip.includes('Button { startTrailerAction(m, external: true) } label:'),

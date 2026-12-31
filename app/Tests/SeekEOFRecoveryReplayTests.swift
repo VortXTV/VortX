@@ -67,6 +67,8 @@ struct Superseded { var pending = Pending() }
 }
 @MainActor final class TVChrome: ChromeFixture {
     var bingePrefetchArm: String? = "next"
+    var trailerStopsEarly = false, quietCloses = 0
+    func finishUnplayableTrailer() { quietCloses += 1 }
     var disarmedOwners: [PlayerLoadToken?] {
         (coordinator.player as? MPVMetalViewController)?.disarmedOwners ?? []
     }
@@ -314,6 +316,12 @@ struct Superseded { var pending = Pending() }
                 && trailer.hops == 0 && trailer.ordinaryMidPlayCalls == 0 && trailer.resumeSeconds == 2498.579
                 && trailer.loadErrorMsg == "Trailer unavailable.",
               "TV trailer with an exhausted seek stops once and retains its retry point")
+        for started in [true, false] {
+            let cut = TVChrome(); cut.isTrailer = true; cut.trailerStopsEarly = true; cut.hasStartedPlaying = started
+            check(cut.handleExhaustedSeekEOFRecovery(timeoutFailure, loadToken: 2) && cut.quietCloses == (started ? 1 : 0)
+                    && cut.overlays == (started ? 0 : 1) && cut.loadErrorMsg.isEmpty == started,
+                  "a seek past the only minute there is closes quietly, and one that never showed a picture does not")
+        }
         let sharedTrailer = SharedChrome(); sharedTrailer.isTrailer = true
         sharedTrailer.effectivelyLive = true  // A trailer without a duration still owns terminal recovery.
         check(sharedTrailer.handleExhaustedSeekEOFRecovery(timeoutFailure, loadToken: 2)

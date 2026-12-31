@@ -3,8 +3,8 @@ import Foundation
 /// A whole trailer from the public pages of a title, for a trailer the viewer starts.
 ///
 /// YouTube refuses everything after the first minute of a clip to the one client that still gets an answer, so it
-/// can no longer come first. Two public pages carry whole trailers that open with plain requests: the title's Apple
-/// TV page and its Rotten Tomatoes page. Wikidata names both pages by the exact id, so a title is never searched for.
+/// can no longer come first. Two public pages carry whole trailers that open with plain requests: the title's Rotten
+/// Tomatoes page and a film's Apple TV page. Wikidata names both pages by the exact id, so a title is never searched for.
 actor DirectTrailerSource {
     struct Clip: Equatable, Sendable {
         let source: String
@@ -17,16 +17,21 @@ actor DirectTrailerSource {
 
     static let shared = DirectTrailerSource()
 
-    /// Shorter than this is a teaser on the first page, and the second page is asked for the trailer.
+    /// Shorter than this is a teaser, and comes after every whole trailer.
     private static let wholeSeconds = 60.0
     /// The size and rate a trailer has at most. Heavier files exist, and are taken only when there is no lighter one.
     private static let maxHeight = 1080, steadyRate = 10_000_000
+    /// A file above this rate may stop to load. A clip of the other page in at least this size goes before it.
+    private static let heavyRate = 12_000_000, largeHeight = 720
+    /// The sound of a clip may end this much before or after its picture.
+    private static let soundSlack = 2.0
     private static let keep: TimeInterval = 3 * 60 * 60
     private static let maxOpening = 65_536
 
     private static let mediaHosts: Set<String> = [
         "vod-ap-amt.tv.apple.com", "vod-fa-amt.tv.apple.com", "vod-ak-amt.tv.apple.com",
         "vod-ap-aoc.tv.apple.com", "vod-fa-aoc.tv.apple.com", "vod-ak-aoc.tv.apple.com",
+        "vod-ap-svod.tv.apple.com", "vod-fa-svod.tv.apple.com", "vod-ak-svod.tv.apple.com",
         "video.fandango.com", "vs-prodamdfandango.akamaized.net"
     ]
     private static let pageHosts: Set<String> = [
@@ -39,7 +44,16 @@ actor DirectTrailerSource {
         let property, value: String
         let languages: [String]
         let hasLocalized: Bool
-        var takesAnyLanguage: Bool { languages.first.map { $0 == "en" } ?? true || !hasLocalized }
+        var isEnglishFirst: Bool { languages.first.map { $0 == "en" } ?? true }
+        var takesAnyLanguage: Bool { isEnglishFirst || !hasLocalized }
+    }
+    /// What one page has.
+    private struct Candidate: Sendable {
+        let clip: Clip
+        /// The language of the viewer that the clip is known to speak.
+        var language: String?
+        var isHeavy = false
+        var isWhole: Bool { clip.seconds >= wholeSeconds }
     }
     private struct Answer: Sendable {
         let clip: Clip?
@@ -105,11 +119,12 @@ actor DirectTrailerSource {
         report(clip.source, height: clip.height, seconds: clip.seconds, since: start)
     }
 
-    /// One plain line for each trailer the viewer starts. It never says which.
-    static func report(_ source: String, height: Int = 0, seconds: Double = 0, since start: Date) {
+    /// One plain line for each trailer the viewer starts. It never says which. `opening` is where a clip that may
+    /// be cut short went.
+    static func report(_ source: String, height: Int = 0, seconds: Double = 0, opening: String? = nil, since start: Date) {
         let length = seconds.isFinite ? Int(min(max(seconds, 0), 86_400)) : 0
-        DiagnosticsLog.log("trailer", "lookup source=\(source) height=\(height) seconds=\(length) "
-            + "ms=\(Int(Date().timeIntervalSince(start) * 1000))")
+        DiagnosticsLog.log("trailer", "lookup source=\(source) height=\(height) seconds=\(length)"
+            + (opening.map { " opening=\($0)" } ?? "") + " ms=\(Int(Date().timeIntervalSince(start) * 1000))")
     }
 
     private func isRefused(_ picture: URL) -> Bool { refused[picture].map { $0 > Date() } ?? false }
@@ -147,21 +162,30 @@ actor DirectTrailerSource {
         flight.work?.cancel()
     }
 
+    /// Both pages are asked at the same time. The entries of the shelf say what they are. The clip of the store has
+    /// no name and is now and then one scene of the film, so it comes second unless it alone speaks the viewer's language.
     private func search(_ key: Key) async -> Answer {
-        var isFinal = true, short: Clip?
-        do {
-            let pages = try await pages(of: key)
-            do {
-                if let page = pages.store, let clip = try await storeClip(page, for: key) {
-                    if clip.seconds >= Self.wholeSeconds { return Answer(clip: clip, isFinal: true) }
-                    short = clip
-                }
-            } catch { isFinal = false }
-            if key.takesAnyLanguage, let page = pages.shelf, let clip = try await shelfClip(page, isFilm: key.isFilm) {
-                return Answer(clip: clip, isFinal: isFinal)
-            }
-        } catch { isFinal = false }
-        return Answer(clip: short, isFinal: isFinal)
+        guard key.isFilm || key.takesAnyLanguage else { return Answer(clip: nil, isFinal: true) }
+        guard let pages = try? await pages(of: key) else { return Answer(clip: nil, isFinal: false) }
+        async let store = found { try await self.storeClip(pages.store, for: key) }
+        async let shelf = found { try await self.shelfClip(key.takesAnyLanguage ? pages.shelf : nil, isFilm: key.isFilm) }
+        // The first choice need not wait for the other page.
+        if key.isEnglishFirst, let named = await shelf.0, named.isWhole, !named.isHeavy {
+            return Answer(clip: named.clip, isFinal: true)
+        }
+        let (plain, storeAnswered) = await store
+        let own = key.isEnglishFirst || plain?.language != key.languages.first ? nil : plain
+        if let own, own.isWhole { return Answer(clip: own.clip, isFinal: true) }
+        let (named, shelfAnswered) = await shelf
+        // A file that may stop to load gives way to a large clip the viewer understands.
+        let isLarge = plain.map { $0.isWhole && $0.clip.height >= Self.largeHeight && ($0.language != nil || key.languages.isEmpty) }
+        let order = [own, named?.isHeavy == true && isLarge == true ? plain : nil, named, plain].compactMap { $0 }
+        return Answer(clip: (order.first(where: \.isWhole) ?? order.first)?.clip, isFinal: storeAnswered && shelfAnswered)
+    }
+
+    /// The candidate of a page, and whether the page gave an answer at all.
+    private func found(_ look: () async throws -> Candidate?) async -> (Candidate?, Bool) {
+        do { return (try await look(), true) } catch { return (nil, false) }
     }
 
     // MARK: The title's pages
@@ -189,7 +213,8 @@ actor DirectTrailerSource {
         address?.queryItems = [
             URLQueryItem(name: "format", value: "json"),
             URLQueryItem(name: "query", value: "SELECT ?store ?shelf WHERE { ?title wdt:\(key.property) \"\(key.value)\". "
-                + "OPTIONAL { ?title wdt:\(key.isFilm ? "P9586" : "P9751") ?store } OPTIONAL { ?title wdt:P1258 ?shelf } } LIMIT 3")
+                // The store shows the newest season of a series without a word about it, and that gives the story away.
+                + (key.isFilm ? "OPTIONAL { ?title wdt:P9586 ?store } " : "") + "OPTIONAL { ?title wdt:P1258 ?shelf } } LIMIT 3")
         ]
         guard let url = address?.url, let text = try await read(url, limit: 65_536),
               let rows = (try? JSONDecoder().decode(Graph.self, from: Data(text.utf8)))?.results.bindings else { return (nil, nil) }
@@ -200,8 +225,8 @@ actor DirectTrailerSource {
         let language = key.languages.first ?? "en"
         let likely = Locale.Language(identifier: Locale.Language(identifier: language).maximalIdentifier).region?.identifier ?? ""
         let country = language == "en" || likely.count != 2 ? "us" : likely.lowercased()
-        return (first("store", "umc\\.cmc\\.[a-z0-9]+").flatMap {
-            URL(string: "https://tv.apple.com/\(country)/\(key.isFilm ? "movie" : "show")/\($0)")
+        return (!key.isFilm ? nil : first("store", "umc\\.cmc\\.[a-z0-9]+").flatMap {
+            URL(string: "https://tv.apple.com/\(country)/movie/\($0)")
         }, first("shelf", (key.isFilm ? "m" : "tv") + "/[A-Za-z0-9_-]+").flatMap {
             URL(string: "https://www.rottentomatoes.com/\($0)/videos")
         })
@@ -209,21 +234,26 @@ actor DirectTrailerSource {
 
     // MARK: The Apple TV page
 
-    private func storeClip(_ page: URL, for key: Key) async throws -> Clip? {
-        guard let head = try await read(page, through: ["</head>"], limit: 262_144),
+    private func storeClip(_ page: URL?, for key: Key) async throws -> Candidate? {
+        guard let page, let head = try await read(page, through: ["</head>"], limit: 262_144),
               let address = Self.tags("meta", in: head).first(where: { $0["property"] == "og:video" })?["content"],
               let master = URL(string: address), let list = try await read(master, limit: 1_048_576),
-              let pair = Self.pair(in: list, for: key), !isRefused(pair.picture),
-              let playlist = try await read(pair.picture, limit: 262_144),
+              let pair = Self.pair(in: list, for: key), !isRefused(pair.picture) else { return nil }
+        async let voice = read(pair.sound, limit: 262_144)
+        guard let playlist = try await read(pair.picture, limit: 262_144),
               let (seconds, opening, bytes) = Self.length(of: playlist, at: pair.picture),
+              let sound = try await voice.flatMap({ Self.length(of: $0, at: pair.sound) }),
+              abs(sound.seconds - seconds) <= Self.soundSlack,
               // A caption track inside the picture stops the player's demuxer after two seconds while the sound goes
               // on. The master does not mention such a track, so the file itself is asked.
               let start = try await read(opening, first: bytes, limit: Self.maxOpening), start.components(separatedBy: "trak").count == 2 else { return nil }
-        return Clip(source: "apple", picture: pair.picture, sound: pair.sound, height: pair.height, seconds: seconds)
+        return Candidate(clip: Clip(source: "apple", picture: pair.picture, sound: pair.sound, height: pair.height,
+                                    seconds: seconds), language: pair.language)
     }
 
-    /// The best plain picture and its own sound. An HDR or Dolby Vision picture never reaches a trailer.
-    private static func pair(in list: String, for key: Key) -> (picture: URL, sound: URL, height: Int)? {
+    /// The best plain picture whose own sound has the most wanted language there is. An HDR or Dolby Vision picture
+    /// never reaches a trailer.
+    private static func pair(in list: String, for key: Key) -> (picture: URL, sound: URL, height: Int, language: String?)? {
         let lines = list.split(whereSeparator: \.isNewline)
         let sounds = lines.filter { $0.hasPrefix("#EXT-X-MEDIA:") }.map(fields).filter {
             $0["TYPE"] == "AUDIO" && $0["CHARACTERISTICS"]?.contains("describes-video") != true && $0["URI"].flatMap(media) != nil
@@ -231,7 +261,6 @@ actor DirectTrailerSource {
         func speaks(_ sound: [String: String], _ language: String) -> Bool {
             sound["LANGUAGE"]?.split(separator: "-").first?.lowercased() == language
         }
-        guard key.takesAnyLanguage || sounds.contains(where: { speaks($0, key.languages[0]) }) else { return nil }
         let pictures = zip(lines, lines.dropFirst()).compactMap { line, address -> Picture? in
             guard line.hasPrefix("#EXT-X-STREAM-INF:"), let url = media(String(address)) else { return nil }
             let fields = fields(line), codecs = fields["CODECS"] ?? "", group = fields["AUDIO"] ?? ""
@@ -242,18 +271,26 @@ actor DirectTrailerSource {
             return Picture(url: url, width: size[0], height: size[1], rate: Int(fields["BANDWIDTH"] ?? "") ?? 0,
                            sound: group, isPlainSound: codecs.contains("mp4a"))
         }
-        guard let picture = best(pictures) else { return nil }
+        for language in key.takesAnyLanguage ? key.languages : Array(key.languages.prefix(1)) {
+            let spoken = sounds.filter { speaks($0, language) }
+            guard let picture = best(pictures.filter { picture in spoken.contains { $0["GROUP-ID"] == picture.sound } }),
+                  let sound = spoken.first(where: { $0["GROUP-ID"] == picture.sound })?["URI"].flatMap(media) else { continue }
+            return (picture.url, sound, picture.height, language)
+        }
+        guard key.takesAnyLanguage, let picture = best(pictures) else { return nil }
         let own = sounds.filter { $0["GROUP-ID"] == picture.sound }
-        let sound = key.languages.lazy.compactMap { language in own.first { speaks($0, language) } }.first
-            ?? own.first { $0["DEFAULT"] == "YES" } ?? own.first
-        return sound?["URI"].flatMap(media).map { (picture.url, $0, picture.height) }
+        return (own.first { $0["DEFAULT"] == "YES" } ?? own.first)?["URI"].flatMap(media).map { (picture.url, $0, picture.height, nil) }
     }
 
     /// The length of a finished, open clip, and where it starts: a small file, or the first bytes of a large one.
     private static func length(of playlist: String, at base: URL) -> (seconds: Double, opening: URL, bytes: Int?)? {
         let lines = playlist.split(whereSeparator: \.isNewline)
-        guard lines.contains("#EXT-X-ENDLIST"), !lines.contains(where: { $0.hasPrefix("#EXT-X-KEY") }),
-              lines.filter({ !$0.hasPrefix("#") }).allSatisfy({ media(String($0), from: base) != nil }),
+        // One address after each length. A part without one, or one that is declared missing, is a hole in the clip.
+        let parts = lines.filter { $0.hasPrefix("#EXTINF:") || !$0.hasPrefix("#") }
+        guard lines.contains("#EXT-X-ENDLIST"), !lines.contains(where: { $0.hasPrefix("#EXT-X-KEY") || $0.hasPrefix("#EXT-X-GAP") }),
+              parts.count.isMultiple(of: 2), parts.enumerated().allSatisfy({ index, line in
+                  index.isMultiple(of: 2) ? line.hasPrefix("#") : media(String(line), from: base) != nil
+              }),
               let map = lines.first(where: { $0.hasPrefix("#EXT-X-MAP:") }).map(fields),
               let opening = map["URI"].flatMap({ media($0, from: base) }) else { return nil }
         let bytes = map["BYTERANGE"].map { matches("^([0-9]{1,6})@0\\z", in: $0).first.flatMap { Int($0[0]) } ?? 0 }
@@ -266,44 +303,62 @@ actor DirectTrailerSource {
 
     // MARK: The Rotten Tomatoes page
 
-    private func shelfClip(_ page: URL, isFilm: Bool) async throws -> Clip? {
-        let end = "</script>"
-        guard let script = try await read(page, through: ["id=\"videos\"", end], limit: 1_048_576),
-              let open = script.firstIndex(of: ">"),
+    private func shelfClip(_ address: URL?, isFilm: Bool) async throws -> Candidate? {
+        let start = "id=\"videos\"", end = "</script>"
+        guard let address, let page = try await read(address, through: [start, end], limit: 1_048_576),
+              let name = Self.matches("<title>([^<]*) - Trailers", in: page).first?.first.map(Self.bare),
+              let script = page.range(of: start).map({ page[$0.upperBound...] }), let open = script.firstIndex(of: ">"),
               let entries = try? JSONSerialization.jsonObject(with: Data(script[open...].dropFirst().dropLast(end.count).utf8)) as? [Any],
-              let trailer = entries.compactMap({ Self.trailer($0, isFilm: isFilm) }).min(by: { $0.rank < $1.rank }) else { return nil }
+              let trailer = entries.compactMap({ Self.trailer($0, of: name, isFilm: isFilm) }).min(by: { $0.rank < $1.rank }) else { return nil }
         if Self.serves(trailer.file) {
             return isRefused(trailer.file) ? nil
-                : Clip(source: "rt", picture: trailer.file, sound: nil, height: 0, seconds: trailer.seconds)
+                : Candidate(clip: Clip(source: "rt", picture: trailer.file, sound: nil, height: 0, seconds: trailer.seconds))
         }
         // The address carries a query that asks for other kinds of files. Without it the answer lists plain ones.
-        var address = URLComponents(url: trailer.file, resolvingAgainstBaseURL: false)
-        address?.queryItems = [URLQueryItem(name: "format", value: "SMIL")]
-        guard let menu = address?.url, let text = try await read(menu, limit: 65_536) else { return nil }
+        var plain = URLComponents(url: trailer.file, resolvingAgainstBaseURL: false)
+        plain?.queryItems = [URLQueryItem(name: "format", value: "SMIL")]
+        guard let menu = plain?.url, let text = try await read(menu, limit: 65_536) else { return nil }
         let picture = Self.best(Self.tags("video", in: text).compactMap { fields in
             guard let url = fields["src"].flatMap({ Self.media($0) }), url.pathExtension == "mp4", !isRefused(url),
                   let height = fields["height"].flatMap({ Int($0) }) else { return nil }
             return Picture(url: url, width: fields["width"].flatMap { Int($0) } ?? 0, height: height,
                            rate: fields["system-bitrate"].flatMap { Int($0) } ?? 0)
         })
-        return picture.map { Clip(source: "rt", picture: $0.url, sound: nil, height: $0.height, seconds: trailer.seconds) }
+        return picture.map {
+            Candidate(clip: Clip(source: "rt", picture: $0.url, sound: nil, height: $0.height, seconds: trailer.seconds),
+                      isHeavy: $0.rate > Self.heavyRate)
+        }
     }
 
-    /// An entry of the page's list that is a real trailer. The first season comes first, and a later one, which
-    /// gives more away, only when there is no other.
-    private static func trailer(_ entry: Any, isFilm: Bool) -> (file: URL, seconds: Double, rank: (Int, Int))? {
+    /// An entry of the page's list that is a real trailer of exactly this title. For a series that is the first season
+    /// or the series as a whole, because a later season gives the story away. Whole ones come first, then those that
+    /// are called nothing but Trailer, and a cinema return comes last.
+    private static func trailer(_ entry: Any, of name: String, isFilm: Bool) -> (file: URL, seconds: Double, rank: (Int, Int, Int))? {
         guard let entry = entry as? [String: Any], entry["videoType"] as? String == "TRAILER", entry["isRedBand"] as? Bool != true,
-              // What stands before the last colon is the name of the title.
-              let title = (entry["title"] as? String)?.components(separatedBy: ": ").last?.lowercased(),
-              !matches("\\b(trailer)\\b", in: title).isEmpty,
-              matches("\\b(teaser|sneak|peek|clip|featurette|opening|title sequence|credits|announcement|episode|finale|preview|spot|first look)\\b",
-                      in: title).isEmpty,
+              let title = entry["title"] as? String,
               let seconds = (entry["durationInSeconds"] as? String).flatMap({ Double($0) }), (1...3600).contains(seconds),
               let file = (entry["file"] as? String).flatMap({ URL(string: $0) }),
               serves(file) || allows(file, on: ["link.theplatform.com"]) else { return nil }
-        let season = matches("\\bseason ([0-9]{1,3})\\b", in: title).first.flatMap { Int($0[0]) }
-        let later = isFilm ? 1 : season ?? (title.contains("season") ? Int.max : 1)
-        return (file, seconds, (max(later, 1), seconds >= wholeSeconds ? 0 : 1))
+        // A name may hold colons itself. An entry under another name is about something else, a film inside the show
+        // or how it was made.
+        let parts = title.lowercased().components(separatedBy: ": ")
+        guard let own = (1..<parts.count).last(where: { bare(parts.prefix($0).joined()) == name }) else { return nil }
+        let kind = parts.dropFirst(own).joined(separator: ": ")
+        func says(_ pattern: String) -> Bool { !matches("(\(pattern))", in: kind).isEmpty }
+        guard says("\\btrailer\\b"),
+              !says("\\b(teaser|sneak|peek|clip|featurette|opening|title sequence|credits|announcement|episode|finale|preview|spot|first look"
+                    + "|making of|behind the scenes|special|weeks? ahead|this season on|on this season|coming up|still to come)\\b"),
+              isFilm || says("^(official )?trailer\\b|^[a-z]*[- ]?series\\b|\\bseason (1|one)\\b")
+                  && !says("\\bseasons?\\b(?! (1|one)\\b)|\\b(part|volume) ([2-9]|two|three)\\b") else { return nil }
+        let addition = says("^(season (1|one) |[a-z]*[- ]?series )?trailer( #?[0-9]+)?$") ? 0
+            : says("\\banniversary\\b|\\bre-?release\\b") ? 2 : 1
+        return (file, seconds, (seconds >= wholeSeconds ? 0 : 1, addition, says("\\btrailer( #?[0-9]+)?$") ? 0 : 1))
+    }
+
+    /// The letters and digits of a name. The page and its entries do not agree on accents and signs.
+    private static func bare(_ name: String) -> String {
+        name.replacingOccurrences(of: "&[a-z0-9#]+;", with: "", options: .regularExpression)
+            .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil).filter { $0.isLetter || $0.isNumber }
     }
 
     // MARK: Reading
@@ -355,9 +410,8 @@ actor DirectTrailerSource {
         }
     }
 
-    /// The text between the marks, the last one included, or the whole answer without marks. Nothing is read past
-    /// the last mark or the `first` bytes. nil when the answer is too long, is another page than expected or comes
-    /// from another host.
+    /// The text up to the last of the marks, or the whole answer without marks. Nothing is read past the last mark or
+    /// the `first` bytes. nil when the answer is too long, is another page than expected or comes from another host.
     private func read(_ url: URL, through marks: [String] = [], first: Int? = nil, limit: Int) async throws -> String? {
         try Task.checkCancellation()
         guard Self.allows(url, on: Self.pageHosts.union(Self.mediaHosts)) else { return nil }
@@ -380,7 +434,6 @@ actor DirectTrailerSource {
             guard let mark = marks.first, byte == mark.last, text.suffix(mark.count).elementsEqual(mark) else { continue }
             marks.removeFirst()
             if marks.isEmpty { break }
-            text.removeAll(keepingCapacity: true)
         }
         return isMarked && !marks.isEmpty ? nil : String(decoding: text, as: UTF8.self)
     }

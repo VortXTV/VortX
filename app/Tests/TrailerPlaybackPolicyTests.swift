@@ -347,6 +347,7 @@ enum TrailerPlaybackPolicyTests {
         print("A trailer can change rendition once, without restarting a partially watched clip")
         await freshPair(clip)
         await opening()
+        precondition([TrailerOpening.whole, .handedOver, .firstMinute].map(\.rawValue) == ["whole", "app", "first-minute"], "the words of the log")
         // A visible preview must relinquish the hero even if the engine emits no next event.
         let preview = TrailerVideoProgress<Int>()
         func frame(_ time: Double, _ position: Double, _ count: UInt64,

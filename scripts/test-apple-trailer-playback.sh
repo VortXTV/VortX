@@ -61,6 +61,11 @@ for owner, following in [("func hopToNextSource(", "The playing source is being 
 # The first minute of a clip nothing else can play ends like a finished one: no offer, no note, no other lookup.
 early = ending.split("if trailerStopsEarly, hasStartedPlaying {", 1)[1].split("return", 1)[0]
 assert "leavePlayback()" in early and ending.index("if trailerStopsEarly") < ending.index("YouTubeAppOpener.openTrailer(")
+# A seek past that minute ends it as well, while it still counts as a clip that played.
+seek = tv.split("private func handleExhaustedSeekEOFRecovery(", 1)[1].split("\n    }\n", 1)[0]
+assert seek.index("terminalAction(for: loadToken, kind: .error)") \
+    < seek.index("if trailerStopsEarly, hasStartedPlaying { finishUnplayableTrailer(); return true }") \
+    < seek.index("hasStartedPlaying = false") < seek.index("presentTerminalLoadFailure()")
 given = tv.split("func recoverTrailer(", 1)[1]
 assert given.index("if trailerStopsEarly, hasStartedPlaying { finishUnplayableTrailer(); return }") < given.index("trailerReplacement.isAnswering")
 assert tv.index("guard !trailerStopsEarly else { return }") < tv.index("trailerReplacement.prepare(for: playing) { await")
@@ -69,10 +74,27 @@ assert tv.index("guard !trailerStopsEarly else { return }") < tv.index("trailerR
 detail = (root / "SourcesTV/DetailView.swift").read_text()
 started = detail.split("private func playFullTrailerInApp(", 1)[1].split("private func openTrailerInYouTubeApp(", 1)[0]
 order = ["request.directURL", "await preferredTrailer(m)", "DirectTrailerSource.shared.clip(", "presenter.request = PlaybackRequest(url: clip.picture",
-         "YouTubeDirectResolver.resolve(", "TrailerOpening.choose(", "guard opening.plays, ownsTrailerAction(action)"]
+         "YouTubeDirectResolver.resolve(", "TrailerOpening.choose(", "if opening != .abandoned {", 'DirectTrailerSource.report("youtube"',
+         "opening: opening.rawValue", "guard opening.plays, ownsTrailerAction(action)"]
 assert [started.index(step) for step in order] == sorted(started.index(step) for step in order), "trailer sources out of order"
+# A clip the viewer picked by name is looked at the same way, and stays that clip.
+for name, video, owns in [("playExtra(_ video", "video.key", "ownsTrailerAction(action)"), ("playTrailerStream(", "yt", "isCurrent()")]:
+    picked = detail.split("private func " + name, 1)[1].split("\n    }\n", 1)[0]
+    steps = [f"YouTubeDirectResolver.resolve(videoID: {video}, maxHeight: 1080)", f"guard {owns} else {{ return }}",
+             f"TrailerOpening.choose(resolved.videoURL, youTubeID: {video}) {{ {owns} }}", f"guard opening.plays, {owns} else {{ return }}",
+             "presenter.request = PlaybackRequest(url: resolved.videoURL", f"trailerYouTubeID: stopsEarly ? nil : {video}", "trailerStopsEarly: stopsEarly"]
+    rest = picked
+    for step in steps:
+        assert step in rest, f"{name}: {step}"
+        rest = rest.split(step, 1)[1]
+    assert "DirectTrailerSource" not in picked and "preferredTrailer(" not in picked, name
+assert "LiveStationPrivacy.shared.revision && presenter.request == nil" in picked and "targetIsCurrent(videoID: targetVideoID" in picked
+opens = {str(path.relative_to(root)): path.read_text().count("TrailerOpening.choose(") for path in root.glob("Sources*/**/*.swift")}
+assert {path: count for path, count in opens.items() if count} == {"SourcesTV/DetailView.swift": 3, "SourcesShared/PosterTrailerMenu.swift": 1}, \
+    "a pasted link, a cinema intro and a preview play as before"
 menu = (root / "SourcesShared/PosterTrailerMenu.swift").read_text().split("let playback = await title.resolve(", 1)[1]
-assert menu.index("TrailerOpening.choose(") < menu.index("self.pending == card else { return }") < menu.index("defer {"), \
+assert menu.index("TrailerOpening.choose(") < menu.index("if opening != .abandoned { playback?.report(opening: opening.rawValue) }") \
+    < menu.index("self.pending == card else { return }") < menu.index("defer {"), \
     "a press that was replaced while the end was read must not clear the newer one"
 assert menu.index("guard opening.plays else { return }") < menu.index("presenter.request = PlaybackRequest(")
 asks = sorted(str(path.relative_to(root)) for path in root.glob("Sources*/**/*.swift") if "DirectTrailerSource.shared.clip(" in path.read_text())

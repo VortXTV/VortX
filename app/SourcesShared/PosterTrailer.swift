@@ -27,6 +27,8 @@ struct PosterTrailer: Equatable, Sendable {
         let url: URL
         let audio: URL?
         let youTubeID: String?
+        /// For the log line of a YouTube clip, which waits until it is known how the clip opens.
+        var lookup: (height: Int, seconds: Double, started: Date)?
     }
 
     private struct Response: Decodable { let meta: CoreMetaItem? }
@@ -121,7 +123,14 @@ struct PosterTrailer: Equatable, Sendable {
             DirectTrailerSource.report("none", since: started)
             return nil
         }
-        DirectTrailerSource.report("youtube", height: resolved?.height ?? 0, seconds: resolved?.seconds ?? 0, since: started)
-        return Playback(title: label, url: url, audio: resolved?.audioURL, youTubeID: videoID)
+        return Playback(title: label, url: url, audio: resolved?.audioURL, youTubeID: videoID,
+                        lookup: (resolved?.height ?? 0, resolved?.seconds ?? 0, started))
+    }
+}
+
+extension PosterTrailer.Playback {
+    @MainActor func report(opening: String?) {
+        guard let lookup else { return }
+        DirectTrailerSource.report("youtube", height: lookup.height, seconds: lookup.seconds, opening: opening, since: lookup.started)
     }
 }

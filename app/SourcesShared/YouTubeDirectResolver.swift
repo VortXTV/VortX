@@ -345,11 +345,18 @@ enum YouTubeDirectResolver {
 
     /// A refusal is the only proof of a limit. A slow or odd answer must not cost the viewer a good trailer.
     private static func readTail(of pair: Resolved) async -> Tail {
-        async let video = tail(of: pair.videoURL, userAgent: pair.requiredUserAgent)
-        async let audio = tail(of: pair.audioURL, userAgent: pair.requiredUserAgent)
-        let ends = await [video, audio]
-        if ends.contains(.limited) { return .limited }
-        return ends.allSatisfy { $0 == .proven } ? .proven : .unknown
+        await withTaskGroup(of: Tail.self) { group in
+            for track in [pair.videoURL, pair.audioURL] {
+                group.addTask { await tail(of: track, userAgent: pair.requiredUserAgent) }
+            }
+            var isProven = true
+            for await end in group {
+                // The other track may never answer, and could not change this.
+                if end == .limited { group.cancelAll(); return .limited }
+                if end != .proven { isProven = false }
+            }
+            return isProven ? .proven : .unknown
+        }
     }
 
     /// Proven only by the exact last bytes of this track, judged the way the player's proxy judges them.
