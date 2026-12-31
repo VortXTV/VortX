@@ -21,6 +21,10 @@ internal class EpisodePickAdmission(
 ) {
     enum class Route { DIRECT, CLOUD, PEER }
 
+    // One gesture can rank many hashes. Reuse the account snapshot only while
+    // its owner, profile, request, credentials and cache evidence are current.
+    private var snapshot: TorrentRoutePlan? = null
+
     fun route(row: StreamSource): Route? {
         if (!current() || !member(row)) return null
         if (!row.isTorrent) return Route.DIRECT
@@ -28,7 +32,7 @@ internal class EpisodePickAdmission(
         if (row.sourceInstallation == null || row.nativePlaybackToken.isNullOrBlank()) return null
         if (watchedPeer && row.fileIdx != null && peerGrant(row) != null) return Route.PEER
         if (accountCurrent?.invoke() != true) return null
-        val route = plan() ?: return null
+        val route = snapshot?.takeIf { it.isCurrent() } ?: plan()?.also { snapshot = it } ?: return null
         return Route.CLOUD.takeIf { route.isCurrent() && route.service(hash, row) != null }
     }
 

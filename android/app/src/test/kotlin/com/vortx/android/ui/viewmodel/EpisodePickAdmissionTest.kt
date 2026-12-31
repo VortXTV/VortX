@@ -28,7 +28,13 @@ class EpisodePickAdmissionTest {
     private var revision = true
     private var planned = true
     private var peer = false
+    private var epoch = 0
+    private var planReads = 0
     private var configured = DebridService.entries.toList()
+        set(value) {
+            field = value
+            epoch++
+        }
     private val selection = AddonUsenetSelection("one", AddonUsenetRoutes(), { installed })
     private val row = StreamSource("row", "Fixture", "1080p", isTorrent = true,
         infoHash = hash, fileIdx = 2, filename = name, nativePlaybackToken = "published",
@@ -38,10 +44,39 @@ class EpisodePickAdmissionTest {
     private fun pick(watchedPeer: Boolean = false) = EpisodePickAdmission(
         current = { current }, member = { WatchedRelease.permitsPickedMember(it, detail, target) },
         watchedPeer = watchedPeer, peerGrant = access::peerGrant, accountCurrent = { revision },
-        plan = { TorrentRoutePlan(configured, emptyMap(), configured, true, { null }, { planned }) },
+        plan = {
+            planReads++
+            val generation = epoch
+            TorrentRoutePlan(configured, emptyMap(), configured, true, { null }, { planned && generation == epoch })
+        },
     )
     private fun local(index: Int) = Playable("http://127.0.0.1:7654/$hash/$index", "1080p",
         viaStreamingServer = true, isTorrent = true)
+
+    @Test fun onePlanPerLiveListStillChecksEveryInstallationAndEpoch() = runBlocking {
+        val manual = pick()
+        for (i in 1..48) {
+            val candidate = row.copy(infoHash = i.toString(16).padStart(40, '0'))
+            assertEquals(EpisodePickAdmission.Route.CLOUD, manual.route(candidate))
+        }
+        assertTrue(manual.resolveHash(row) { Result.success(cloud) }.isSuccess)
+        assertTrue(manual.accepts(row, cloud))
+        assertEquals(1, planReads)
+        installed = false
+        assertNull(manual.route(row))
+        installed = true
+        assertEquals(1, planReads)
+        epoch++
+        assertEquals(EpisodePickAdmission.Route.CLOUD, manual.route(row))
+        assertEquals(2, planReads)
+        configured = emptyList()
+        assertFalse(manual.accepts(row, cloud))
+        assertEquals(3, planReads)
+        revision = false
+        configured = DebridService.entries.toList()
+        assertNull(manual.route(row))
+        assertEquals(3, planReads)
+    }
 
     @Test fun configuredServicesResolveOnlyUnderInstantTransportWithoutAProviderGrant() = runBlocking {
         val manual = pick()
