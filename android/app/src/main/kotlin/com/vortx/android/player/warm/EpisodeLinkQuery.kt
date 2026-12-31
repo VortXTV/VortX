@@ -195,7 +195,7 @@ internal fun HttpUrl.episodePathLabels(): List<String> {
     return pathSegments.mapIndexed { index, part ->
         if (start < 0 || index < start || index == pathSegments.lastIndex) part.episodeRouteLabel()
         else part.split('.').joinToString(".") { field ->
-            if (deliveryCode.matches(field) && field.isDeliveryCode()) "q" else field.episodeRouteLabel()
+            if (deliveryCode.matches(field)) "q" else field.episodeRouteLabel()
         }
     }
 }

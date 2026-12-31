@@ -146,9 +146,12 @@ class EpisodeReleaseContinuityTest {
                 val case = "$version to $other, watched filename=$inFile, manual=" + (manual != null)
                 assertTrue(case, select(from, wrong, manual = manual).isEmpty())
                 assertEquals(case, listOf(same), select(from, wrong, same, manual = manual))
-                assertEquals(case, listOf(plain), select(from, wrong, plain, manual = manual))
-                // A lone version marker is only a tie-breaker on an otherwise verified release.
-                assertEquals(case, listOf(wrong), select(row(1), wrong, manual = manual))
+                // An unconfirmed change of country is unsafe in either direction.
+                // A lone year on a regular episode is weaker than an exact spelling.
+                val unqualified = if (inFile && version.first().isLetter()) emptyList() else listOf(plain)
+                assertEquals(case, unqualified, select(from, wrong, plain, manual = manual))
+                val expected = if (other.first().isLetter()) emptyList() else listOf(wrong)
+                assertEquals(case, expected, select(row(1), wrong, manual = manual))
                 assertEquals(case, plain, select(row(1), wrong, plain, manual = manual).firstOrNull())
             }
     }
@@ -332,7 +335,7 @@ class EpisodeReleaseContinuityTest {
                 "[TGx] Test Series S01 1080p WEB-DL", "[ www.Torrenting.com ] - Test.Series.S01.1080p.WEB-DL",
                 "Test Series TV Show S01", "Test Series Series S01", "Test Series iNTERNAL S01",
                 "Test.Series.Integrale.S01", "Scissione S01", "Pack: S01", "Test Series Apple S01", "1.4 GB of S01"),
-            "House" to listOf("House M.D. S01"), "The Office" to listOf("The Office USA S01"),
+            "House" to listOf("House M.D. S01"), "The Office (US)" to listOf("The Office USA S01"),
             "9-1-1" to listOf("911 S01"), "Marvel's Daredevil" to listOf("Daredevil S01"),
             "Money Heist" to listOf("La Casa de Papel S01"), "Dark" to listOf("Dark (Netflix) S01"))) {
             val meta = detail.copy(name = series)
@@ -355,7 +358,7 @@ class EpisodeReleaseContinuityTest {
         }
         val original = row(1)
         val nextFile = row(2)
-        for (contradiction in listOf("Test Series UK S01", "Test Series S02", "Other S01E02", "Title: Other Show",
+        for (contradiction in listOf("Test Series UK S01", "Test Series S02", "Other S01E02", "Title: Other Show S01E02",
             "Test Series S01E03", "Test Series UK (2019) S01", "Other Show S01E03 1080p WEB-DL", "Other Show S01 720p"))
             assertTrue(contradiction, select(original, nextFile.copy(description = "$contradiction\n" + nextFile.filename)).isEmpty())
         val translated = nextFile.copy(description = "Scissione S01\n" + nextFile.filename)
@@ -363,14 +366,14 @@ class EpisodeReleaseContinuityTest {
         val unknown = row(2, key = "other-copy")
         assertEquals(english, select(original, unknown, english).first())
         assertEquals(unknown, select(original, translated, unknown).first())
-        assertTrue(select(original, translated.copy(url = "https://media.invalid/files/opaque2")).isEmpty())
+        assertEquals(1, select(original, translated.copy(url = "https://media.invalid/files/opaque2")).size)
         assertTrue(select(original, translated.copy(description = translated.description + "\nAudio: French"),
             reading = prefs.copy(preferredAudioOnly = true)).isEmpty())
         val us = detail.copy(name = "Test Series (US)")
         assertEquals(1, select(original, nextFile.copy(description = "Test Series USA S01"), meta = us).size)
         val withoutProof = row(2, "Test.Series.S01E02.1080p.WEB-DL.mkv", "weak").copy(description = "Other Show S01")
         assertEquals(nextFile, select(original, withoutProof, nextFile).first())
-        assertTrue(select(original, withoutProof).isEmpty())
+        assertEquals(listOf(withoutProof), select(original, withoutProof))
         assertTrue(missing.toString(), missing.isEmpty())
     }
 
@@ -727,5 +730,727 @@ class EpisodeReleaseContinuityTest {
             assertFalse(WatchedRelease.permitsPickedMember(good, meta, next))
             assertFalse(WatchedRelease.permitsPickedMember(good, meta.copy(videos = meta.videos + target), target))
         }
+    }
+
+    @Test fun onlyKnownEncryptedRouteComponentsMayHideShortLanguageOrOrdinalFragments() {
+        val missed = mutableSetOf<String>()
+        fun member(n: Int, path: String) = row(n, route = path)
+        for (code in listOf("aaaaaaaaaa_CY_bbbbbbbb", "abcdefghijk-SE-abcdefghij", "ab_" + "h".repeat(40),
+            "mY_" + "b".repeat(20), "sn_" + "y".repeat(20), "mo-" + "g".repeat(37))) {
+            for (route in listOf("api/v1/proxy/e.$code.$stamp", "api/v1/debrid/playback/$code/-/$stamp",
+                "api/v1/debrid/playback/$stamp/-/$code/$stamp")) {
+                val origin = member(1, route)
+                val target = member(2, route)
+                for (strict in listOf(true, false)) for (manual in listOf(null, pick)) {
+                    val reading = prefs.copy(preferredAudioOnly = strict)
+                    if (select(origin, target, manual = manual, reading = reading) != listOf(target)) missed += code
+                    if (select(origin, member(3, route), manual = manual, reading = reading).isNotEmpty()) missed += "wrong file"
+                    if (select(origin, target.copy(url = target.url + "?episode=3"), manual = manual,
+                            reading = reading).isNotEmpty()) missed += "wrong query"
+                }
+                if (select(target, origin, origin = next, selected = first, manual = ManualEpisodeTarget(first) { true }) !=
+                    listOf(origin)) missed += "previous $code"
+            }
+        }
+        val from = row(1)
+        for (folder in listOf("api/v1/debrid/playback/config/-/S01E03", "api/v1/debrid/playback/config/-/Sample",
+            "normal/aaaaaaaaaaaaaaaaaaaa_S01E03", "api/v1/proxy/e.ABC.S01E03", "api/v1/debrid/playback/S03/E04"))
+            assertTrue(folder, select(from, member(2, folder)).isEmpty())
+        assertTrue(missed.toString(), missed.isEmpty())
+    }
+
+    @Test fun supplementHeadingsLoseToTheEpisodeWithoutPenalisingActualSeriesNamesOrSeasonPacks() {
+        val missed = mutableSetOf<String>()
+        for (anime in listOf(false, true)) {
+            val show = if (anime) "Dandadan" else "Test Series"
+            val catalog = detail.copy(name = show)
+            fun file(n: Int, key: String): StreamSource {
+                val member = if (anime) "[Crew] Dandadan - 0$n [1080p][HEVC].mkv" else row(n).filename!!
+                val encoded = java.net.URLEncoder.encode(member, "UTF-8").replace("+", "%20")
+                return row(n, member, key, group = "watched").copy(url = "https://media.invalid/files/$key/$encoded")
+            }
+            val before = file(1, "before")
+            val plain = file(2, "plain")
+            assertEquals("base $show", listOf(plain), select(before, plain, meta = catalog))
+            for (manual in listOf(null, pick)) for (strict in listOf(true, false)) for (prepare in listOf(false, true)) {
+                if (prepare && manual != null) continue
+                for (heading in listOf("$show OVA", "OVA 2", "$show Movie", "Specials", "NCED", "$show Special Episode",
+                    "Bonus", "OAD 1", "$show NCOP", "Special 01")) {
+                    val extra = file(2, "extra").copy(description = heading)
+                    if (select(before, extra, plain, manual = manual, meta = catalog, prepare = prepare,
+                            reading = prefs.copy(preferredAudioOnly = strict)).firstOrNull() != plain) missed += heading
+                }
+            }
+        }
+        for (name in listOf("Special Ops Lioness", "Special A", "Movie Night", "Test Series")) {
+            fun file(n: Int, key: String, team: String = "NTb") = row(n, row(n).filename!!
+                .replace("Test.Series", name.replace(' ', '.')).replace("NTb", team), key)
+            for (heading in listOf("$name S01 + Specials", "Special Edition", "Movie | Series", name)) {
+                val wanted = file(2, "kept").copy(description = heading)
+                if (select(file(1, "from"), file(2, "alt", "FLUX"), wanted,
+                        meta = detail.copy(name = name)).firstOrNull() != wanted) missed += heading
+            }
+        }
+        assertTrue(missed.toString(), missed.isEmpty())
+    }
+
+    @Test fun aKnownEditionYearPreservesTeamPriorityButAnUnconfirmedRemakeOrCountryDoesNot() {
+        val failures = mutableSetOf<String>()
+        for (manual in listOf(null, pick)) for (strict in listOf(true, false)) {
+            val watch = row(1)
+            val plain = row(2)
+            val rival = row(2, plain.filename!!.replace("-NTb", "-FLUX"), key = "another")
+            val otherAudio = row(2, key = "French1").copy(description = "Audio: French")
+            val meta = detail.copy(releaseInfo = "2022–2025")
+            fun choose(from: StreamSource, vararg rows: StreamSource) = select(from, *rows, manual = manual, meta = meta,
+                reading = prefs.copy(preferredAudioOnly = strict)).firstOrNull()
+            fun marked(n: Int, tag: String) = row(n, row(n).filename!!.replace("Series.", "Series.$tag."))
+            fun headed(n: Int, tag: String) = row(n).copy(description = "Test Series ($tag) S01E0$n")
+            for (tag in listOf("2021", "2022", "2023")) {
+                for (offered in listOf(marked(2, tag), headed(2, tag), headed(2, "2022-2025"))) {
+                    if (choose(watch, rival, offered) != offered) failures += "team $tag"
+                    if (choose(watch, otherAudio, offered) != offered) failures += "audio $tag"
+                }
+                if (choose(headed(1, "2022"), headed(2, tag)) == null) failures += "year $tag"
+                if (choose(marked(1, "2022"), headed(2, tag)) == null) failures += "file heading $tag"
+            }
+            if (choose(marked(1, "2022"), marked(2, "2023")) != null) failures += "two different file years"
+            if (choose(marked(1, "2022"), rival, plain) != plain) failures += "one sided year"
+            for (tag in listOf("UK", "AU", "1998", "2001-2008")) {
+                if (choose(watch, headed(2, tag)) != null) failures += "wrong heading $tag"
+                if (choose(watch, marked(2, tag), rival) != rival) failures += "unconfirmed file $tag"
+            }
+            if (choose(headed(1, "UK"), headed(2, "UK")) == null) failures += "matching country"
+            if (choose(headed(1, "US"), headed(2, "UK")) != null) failures += "countries"
+            for (seasonLabel in listOf("S01", "S01E02")) {
+                val focus = marked(2, "US")
+                val confirmed = focus.copy(description = "Test Series (2022) $seasonLabel")
+                if (choose(marked(1, "US"), confirmed) != confirmed) failures += "heading year and file region"
+                if (choose(marked(1, "US"), focus.copy(description = "Test Series (2001) $seasonLabel")) != null)
+                    failures += "other year with region"
+            }
+        }
+        assertTrue(failures.toString(), failures.isEmpty())
+    }
+
+    @Test fun trustTheNumberedMemberBeforeUnfamiliarHeadingsButRespectSeasonAndTitleConflicts() {
+        val failures = mutableSetOf<String>()
+        fun file(n: Int, series: String = "Test.Series", team: String = "-NTb", id: String = "file$n") =
+            row(n, "$series.S01E0$n.1080p.WEB-DL.HEVC$team.mkv", id)
+        for (manual in listOf(null, pick)) for (strict in listOf(true, false)) {
+            val reading = prefs.copy(preferredAudioOnly = strict)
+            fun expect(from: StreamSource, offered: StreamSource, label: String, kids: Boolean = false,
+                       catalog: String = detail.name, wanted: Boolean = true) {
+                val result = select(from, offered, manual = manual, meta = detail.copy(name = catalog),
+                    reading = reading.copy(isKids = kids))
+                if ((result == listOf(offered)) != wanted) failures += label
+            }
+            for (line in listOf("Test Series S01 (Season 1)", "Test Series Season 1 Complete S01", "Season 1 (S01)",
+                "Test Series S01 and S02", "Test Series S01 & S02 & S03", "Test Series S01~S03",
+                "Test Series (Apple TV+) S01", "Scissione S01", "Test Series MULTi S01", "Test Series iNTERNAL S01",
+                "Test Series The Complete Season 1", "Test Series S01 | Test.Series.S01.1080p.WEB-DL",
+                "Test Series (Apple TV+) S01E02", "WEB-DL • S01E02")) {
+                val offer = file(2).copy(description = line)
+                expect(file(1), offer, line)
+                expect(file(1), offer, "kids $line", kids = true)
+                if (!line.endsWith("S01E02")) expect(file(1).copy(description = line), offer, "both $line")
+            }
+            for ((series, catalog) in listOf("House.M.D" to "House", "Shingeki.no.Kyojin" to "Attack on Titan",
+                "La.Casa.de.Papel" to "Money Heist", "Marvels.Daredevil" to "Daredevil", "Andor" to "Star Wars Andor")) {
+                for (header in listOf("$catalog S01", "$catalog S01E02"))
+                    expect(file(1, series), file(2, series).copy(description = header), header, catalog = catalog)
+            }
+            for (team in listOf("-FLUX", "")) {
+                val weak = file(2, team = team, id = "unusual").copy(description = "Test Series (Apple TV+) S01")
+                expect(file(1), weak, "alternate $team")
+                val clean = file(2, team = "-Other", id = "clean")
+                if (select(file(1), weak, clean, manual = manual, reading = reading).firstOrNull() != clean)
+                    failures += "unfamiliar order $team"
+            }
+            for (heading in listOf("Test Series Season 2 (S02)", "Test Series S02 & S03", "Test Series S03~S04",
+                "Other Show S02E03", "Test Series S02E02", "Title: Other Show S01E02", "Test Series UK S01E02"))
+                expect(file(1), file(2).copy(description = heading), "wrong $heading", wanted = false)
+        }
+        assertTrue(failures.toString(), failures.isEmpty())
+    }
+
+    @Test fun anInlineFolderCanOmitReleaseTagsButNeverContradictTheNumberedFile() {
+        val failures = mutableSetOf<String>()
+        val before = row(1)
+        val target = row(2)
+        for (manual in listOf(null, pick)) for (separator in listOf("/", " ┈➤ ", " ➜ ", " ⤷ ", " ⟶ ", " ➡️ ")) {
+            fun sent(folder: String, row: StreamSource) = row.copy(description = "📁 $folder$separator" + row.filename)
+            for (folder in listOf("Test Series", "Test Series S01", "Test Series S01 1080p", "Test Series S01 WEB-DL",
+                "Test Series/Season 1", "Test.Series.S01.COMPLETE", "Test Series S01-S04", "Test Series S01 1080p WEB-DL")) {
+                val offered = sent(folder, target)
+                if (select(sent(folder, before), offered, manual = manual) != listOf(offered)) failures += folder + separator
+            }
+            for (wrong in listOf("Other Show", "Trailers", "Extras", "Test Series Extras", "Test Series S02",
+                "Test Series S01 720p", "Test Series S01 BluRay", "Test Series S01 1080p WEB-DL-FLUX",
+                "Test Series S01E03", "Test Series/Other Show", "Test Series UK S01", "Test Series/Season 2"))
+                if (select(before, sent(wrong, target), manual = manual).isNotEmpty()) failures += "wrong $wrong"
+        }
+        assertTrue(failures.toString(), failures.isEmpty())
+    }
+
+    @Test fun unknownBadgesDoNotNameATrackOrOverrideAConfirmedProvider() {
+        val missed = mutableSetOf<String>()
+        val plain = row(2, key = "other").copy(title = "1080p")
+        for (manual in listOf(null, pick)) for (strict in listOf(true, false)) {
+            val reading = prefs.copy(preferredAudioOnly = strict)
+            fun choose(from: StreamSource, vararg offered: StreamSource) =
+                select(from, *offered, manual = manual, reading = reading).firstOrNull()
+            for (marker in listOf("ED", "DB", "PP", "ST", "OC", "XY")) for (bolt in listOf("⚡", " ⚡️", "")) {
+                val badge = "[$marker$bolt] 1080p"
+                val current = row(1).copy(title = badge)
+                val before = row(1).copy(title = "1080p")
+                val target = row(2).copy(title = badge)
+                if (choose(current, target) != target || choose(current, plain) != plain ||
+                    choose(before, target) != target) missed += badge
+            }
+            for ((a, b) in listOf("TB" to "AD", "TB" to "RD", "ED" to "DB", "PP" to "ST", "OC" to "TB")) {
+                val before = row(1).copy(title = "[$a⚡] 1080p")
+                if (choose(before, row(2).copy(title = "[$b⚡] 1080p")) != null) missed += "$a vs $b"
+                if (choose(before, row(2).copy(title = "[$a⚡] [$b⚡] 1080p")) != null) missed += "$a and $b"
+            }
+        }
+        assertTrue(missed.toString(), missed.isEmpty())
+    }
+
+    @Test fun aSubtitleFieldCannotNameOrContradictARealSpokenTrack() {
+        val missed = mutableSetOf<String>()
+        val plain = row(2)
+        val other = row(2, plain.filename!!.replace("-NTb", "-FLUX"), "different")
+        for (manual in listOf(null, pick)) for (strict in listOf(true, false)) {
+            fun choose(from: StreamSource, vararg offered: StreamSource) =
+                select(from, *offered, manual = manual, reading = prefs.copy(preferredAudioOnly = strict)).firstOrNull()
+            for (marker in listOf("💬", "📝", "📜", "CC", "🔤", "💬 |", "SUBS:")) {
+                for ((audio, sub) in listOf("English 5.1" to "French", "EN" to "FR", "ENG" to "FRE",
+                    "English" to "French")) {
+                    val line = "🔊 $audio | $marker $sub"
+                    val right = plain.copy(description = line)
+                    val foreign = plain.copy(description = "🔊 $sub | $marker $audio")
+                    if (choose(row(1).copy(description = line), other, right) != right) missed += "wanted $line"
+                    if (choose(row(1), foreign, other) != other) missed += "order $line"
+                    if (choose(row(1), foreign) != foreign.takeUnless { strict }) missed += "only $line"
+                }
+            }
+            for (line in listOf("🔊 English • French", "🔊 English French", "🎧 FR · EN", "🔊 English\n💬 French",
+                "💬 French | Audio: English")) {
+                val right = plain.copy(description = line)
+                if (choose(row(1), right) != right) missed += line
+            }
+        }
+        assertTrue(missed.toString(), missed.isEmpty())
+    }
+
+    @Test fun aKnownForeignFlagOnlyWinsAsTheFinalNonStrictChoice() {
+        val missed = mutableSetOf<String>()
+        val plain = row(2)
+        val rival = row(2, plain.filename!!.replace("-NTb", "-FLUX"), "another")
+        for ((language, symbols) in mapOf("en" to "🇨🇦 🇦🇺 🇳🇿 🇮🇪", "pl" to "🇵🇱", "pt" to "🇵🇹", "es" to "🇲🇽 🇦🇷",
+            "nl" to "🇳🇱", "sv" to "🇸🇪", "uk" to "🇺🇦", "el" to "🇬🇷", "hu" to "🇭🇺", "zh" to "🇨🇳 🇹🇼",
+            "sr" to "🇷🇸", "hr" to "🇭🇷", "bg" to "🇧🇬", "th" to "🇹🇭")) for (flag in symbols.split(' ')) {
+            for (strict in listOf(true, false)) {
+                val offered = plain.copy(description = flag)
+                val from = row(1).copy(description = flag)
+                val reading = prefs.copy(preferredAudioOnly = strict, audioLanguages = listOf(language))
+                if (select(from, rival, offered, reading = reading, hearing = language).firstOrNull() != offered)
+                    missed += "match $flag"
+                if (language != "en") {
+                    val english = reading.copy(audioLanguages = listOf("en"))
+                    if (select(row(1), offered, rival, reading = english).firstOrNull() != rival) missed += "order $flag"
+                    if (select(row(1), offered, reading = english).firstOrNull() != offered.takeUnless { strict })
+                        missed += "strict=$strict $flag"
+                }
+            }
+        }
+        for (uncertain in listOf("🇧🇪", "🇨🇭", "🇪🇺")) {
+            val target = plain.copy(description = uncertain)
+            if (select(row(1), rival, target, reading = prefs.copy(preferredAudioOnly = true)).firstOrNull() != target)
+                missed += uncertain
+        }
+        assertTrue(missed.toString(), missed.isEmpty())
+    }
+
+    @Test fun isolatedEpisodeAndFolderClaimsCannotContradictTheMemberOrSelectASupplement() {
+        val candidate = row(2)
+        val missed = mutableSetOf<String>()
+        val from = row(1)
+        val labels = listOf("S01 • E03", "🎬 Test Series 🍂 S01 🎞️ E03", "S01 • E02-E03",
+            "Test Series (1999)/" + candidate.filename, "📁 Test Series UK/" + candidate.filename)
+        for (manual in listOf(null, pick)) for (prepare in listOf(false, true)) {
+            if (manual != null && prepare) continue
+            fun choose(vararg values: StreamSource) = select(from, *values, manual = manual, prepare = prepare)
+            for (heading in labels) if (choose(candidate.copy(description = heading)).isNotEmpty()) missed += heading
+            for (heading in listOf("S01 • E02", "🎬 Test Series 🍂 S01 🎞️ E02")) {
+                if (choose(candidate.copy(description = heading)).isEmpty()) missed += heading
+            }
+            for (extra in listOf("Behind.the.Scenes", "Deleted.Scenes", "Featurette", "Interview", "Inside.the.Episode",
+                "Previously.On", "Sneak.Peek", "Bloopers")) {
+                val clip = row(2, candidate.filename!!.replace("1080p", "$extra.1080p"), "clip")
+                if (choose(clip, candidate).firstOrNull() != candidate) missed += extra
+                if (extra in listOf("Behind.the.Scenes", "Deleted.Scenes", "Featurette") &&
+                    choose(clip).isNotEmpty()) missed += "lone $extra"
+            }
+        }
+        assertTrue(missed.toString(), missed.isEmpty())
+    }
+
+    @Test fun anAbsoluteEpisodeMustNotBeSubstitutedByASpecialOrAReleaseForAnotherYear() {
+        val catalog = detail.copy(name = "Dandadan")
+        fun file(n: Int, year: String = ""): StreamSource {
+            val member = "[Crew] Dandadan$year - 0$n [1080p][HEVC].mkv"
+            val encoded = java.net.URLEncoder.encode(member, "UTF-8").replace("+", "%20")
+            return row(n, member, group = "watched").copy(url = "https://media.invalid/files/$encoded")
+        }
+        val from = file(1)
+        val plain = file(2)
+        for (manual in listOf(null, pick)) {
+            assertEquals(listOf(plain), select(from, plain, meta = catalog, manual = manual))
+            assertTrue(select(from, file(2, " 2024"), meta = catalog, manual = manual).isEmpty())
+            for (heading in listOf("Movie", "Special", "OVA 2", "ONA", "OAD", "Specials", "🎬 Movie", "Dandadan OVA",
+                "Dandadan Movie", "NCOP", "Creditless", "Type: OVA")) {
+                val extra = plain.copy(description = heading + "\n" + plain.filename)
+                assertTrue(heading, select(from, extra, meta = catalog, manual = manual).isEmpty())
+            }
+        }
+    }
+
+    @Test fun aRepeatedNumberedHeadingProvesOnlyTheMatchingNamedFile() {
+        val missed = mutableSetOf<String>()
+        fun offer(n: Int, separator: String, prefix: String): StreamSource {
+            val value = row(n)
+            return value.copy(description = "📂 " + prefix.replace("00", "0$n") + separator + value.filename)
+        }
+        for (manual in listOf(null, pick)) for (separator in listOf(" • ", " | ", " ┈➤ ", "/", "📁 /", " → ")) {
+            for (prefix in listOf("Test Series S01E00 1080p", "Test.Series.S01E00.1080p.WEB-DL.DDP5.1.H.264-NTb",
+                "S01E00", "Test Series (2022) S01E00 1080p WEB-DL", "[TGx] Test Series S01E00 1080p")) {
+                val from = offer(1, separator, prefix)
+                val right = offer(2, separator, prefix)
+                if (select(from, right, manual = manual) != listOf(right)) missed += prefix + separator
+            }
+            for (wrong in listOf("Other Show S01E02", "Test Series S01E03", "Test Series S02E02",
+                "Test Series UK S01E02", "Test Series S01E02 720p", "Test.Series.S01E02.1080p.WEB-DL.H.264-FLUX")) {
+                if (select(row(1), offer(2, separator, wrong), manual = manual).isNotEmpty()) missed += wrong
+            }
+        }
+        assertTrue(missed.take(12).toString(), missed.isEmpty())
+    }
+
+    @Test fun technicalCreditsIdentifyTeamsAndTheEpisodeTitleCanBeAHeading() {
+        val failures = mutableSetOf<String>()
+        fun file(n: Int, team: String, title: String): StreamSource {
+            val member = "Test Series - S01E0$n - $title (1080p WEB-DL x265 $team).mkv"
+            return row(n, member, "$team$n").copy(url = "https://media.invalid/files/$team/$n/" +
+                java.net.URLEncoder.encode(member, "UTF-8").replace("+", "%20"))
+        }
+        val prior = file(1, "Ghost", "First")
+        val alternate = file(2, "Silence", "Second")
+        for (heading in listOf("Title: Second", "Second S01E02", "Show: Test Series S01E02", "Test Series S01",
+            "Original / Test Series S01", "1.4 GB | Season 1")) for (manual in listOf(null, pick)) {
+            val wanted = file(2, "Ghost", "Second").copy(description = heading)
+            if (select(prior, alternate, wanted, manual = manual).firstOrNull() != wanted) failures += heading
+        }
+        assertTrue(failures.toString(), failures.isEmpty())
+    }
+
+    @Test fun aYearOnTheSeriesNameNeverDeclaresAudioByItself() {
+        val failures = mutableSetOf<String>()
+        for (show in listOf("Russian Doll", "Dutch", "The Spanish Princess", "DAN DA DAN", "Korean Odyssey")) {
+            fun file(n: Int) = row(n, row(n).filename!!.replace("Test.Series", show.replace(' ', '.')))
+                .copy(description = "🎬 $show (2019) 🍂 S01 🎞️ E0$n\n🎧 DD+ 🔊 5.1 🗣️ 🇬🇧")
+            val meta = detail.copy(name = show)
+            for (manual in listOf(null, pick)) {
+                fun selectOne(a: StreamSource) = select(file(1), a, manual = manual, meta = meta,
+                    reading = prefs.copy(preferredAudioOnly = true))
+                if (selectOne(file(2)).isEmpty()) failures += show
+                if (selectOne(file(2).copy(description = "$show (2019) S01\nAudio: French")).isNotEmpty())
+                    failures += "French $show"
+            }
+        }
+        assertTrue(failures.toString(), failures.isEmpty())
+    }
+
+    @Test fun creditedFilesKeepTheRealTeamAndDoNotTreatTheShowOrTitleAsSpokenAudio() {
+        val failures = mutableSetOf<String>()
+        val reading = prefs.copy(preferredAudioOnly = true)
+        for (show in listOf("The Russian Doll", "Test Series")) {
+            fun member(n: Int, caption: String): StreamSource {
+                val file = row(n).filename!!.replace("Test.Series", show.replace(" ", "."))
+                    .replace("1080p", "$caption.1080p")
+                return row(n, file).copy(description = "$show S01 1080p WEB-DL\n$file")
+            }
+            val meta = detail.copy(name = show)
+            for (manual in listOf(null, pick)) {
+                val from = member(1, "First")
+                for (title in listOf("The.Danish.Girl", "Part.II", "The.Russian.Job", "Three.Days.In.May")) {
+                    val nextFile = member(2, title)
+                    if (select(from, nextFile, manual = manual, meta = meta, reading = reading) != listOf(nextFile))
+                        failures += "$show $title"
+                }
+                for (foreign in listOf("FRENCH", "French.German", "Audio.CZ", "DANISH")) {
+                    if (select(from, member(2, foreign), manual = manual, meta = meta, reading = reading).isNotEmpty())
+                        failures += "voice $foreign"
+                }
+            }
+        }
+        assertTrue(failures.toString(), failures.isEmpty())
+    }
+
+    @Test fun aDisplayCreditOrSiteDoesNotReplaceAFileCreditOrDisproveTheEpisode() {
+        val failures = mutableSetOf<String>()
+        val meta = detail.copy(name = "Dandadan")
+        fun file(n: Int, team: String): StreamSource {
+            val file = "[$team] Dandadan - S01E0$n.mkv"
+            val key = team + n
+            return row(n, file, key).copy(url = "https://media.invalid/files/$key/" +
+                java.net.URLEncoder.encode(file, "UTF-8").replace("+", "%20"))
+        }
+        for (manual in listOf(null, pick)) for (label in listOf("[EMBER] Dandadan (Season 1) [1080p][HEVC x265 10bit]",
+            "[Judas] Dandadan (Season 1) [1080p][HEVC x265 10bit]", "🔎 Index • S01E00", "💾 1.44 GB • S01 E00")) {
+            fun member(n: Int, team: String) = file(n, team).let {
+                it.copy(description = label.replace("00", "0$n") + "\n" + it.filename)
+            }
+            val from = member(1, "Judas")
+            val right = member(2, "Judas")
+            if (select(from, member(2, "EMBER"), right, manual = manual, meta = meta, hearing = "ja")
+                    .firstOrNull() != right) failures += label
+        }
+        assertTrue(failures.toString(), failures.isEmpty())
+    }
+
+    @Test fun aConfirmedCaptionBeatsACompetingClipLabelAndTinySamplesLoseEvenWithAnExactName() {
+        val prior = row(1).copy(videoSize = 1_400_000_000)
+        val full = row(2, row(2).filename!!.replace("NTb", "FLUX"), "rival").copy(videoSize = 1_300_000_000)
+        val small = row(2).copy(videoSize = 40_000_000)
+        val episode = next.copy(title = "Previously On")
+        val meta = detail.copy(videos = listOf(first, episode))
+        for (manual in listOf(null, ManualEpisodeTarget(episode) { true })) {
+            assertEquals(full, select(prior, small, full, selected = episode, manual = manual, meta = meta).first())
+            val caption = row(2, row(2).filename!!.replace("1080p", "Previously.On.REPACK.1080p"))
+            assertEquals(caption, select(prior, full, caption, selected = episode, manual = manual, meta = meta).first())
+        }
+    }
+
+    @Test fun translatedEpisodeTitlesCanNameAnInterviewWhenOnlyTheTeamDiffers() {
+        val prior = row(1)
+        val base = row(2)
+        val other = row(2, base.filename!!.replace("NTb", "FLUX"), "alternate")
+        val translated = next.copy(title = "Das Interview")
+        for (revision in listOf("", "MULTi.", "REPACK.", "PROPER.")) for (manual in listOf(null, ManualEpisodeTarget(translated) { true })) {
+            val same = row(2, base.filename.replace("1080p", "The.Interview." + revision + "1080p"), "same")
+            assertEquals(same, select(prior, other, same, manual = manual, selected = translated,
+                meta = detail.copy(videos = listOf(first, translated))).first())
+        }
+        for (prefix in listOf("REPACK.Inside.the.Episode", "Inside.the.Episode", "Second.Extra")) {
+            val extra = row(2, base.filename.replace("1080p", "$prefix.1080p"), "extra").copy(videoSize = 300_000_000L)
+            val full = base.copy(videoSize = 4_000_000_000L)
+            assertEquals(full, select(prior.copy(videoSize = 4_400_000_000L), extra, full).first())
+        }
+    }
+
+    @Test fun aSeasonDirectoryOrYearCannotOverruleAnotherClaimFromTheSameFolder() {
+        val missed = mutableSetOf<String>()
+        fun packaged(n: Int, heading: String) = row(n).let { it.copy(description = "📂 $heading/" + it.filename) }
+        for (manual in listOf(null, pick)) {
+            for (heading in listOf("Test Series S01-S09 1080p WEB-DL/Season 1", "Test Series Seasons 1 to 9 Complete",
+                "Test Series Seasons 1-4 + Extras", "Test Series (US)", "Test Series (2019)", "Test Series S01 (E01-E08) 1080p")) {
+                val to = packaged(2, heading)
+                if (select(packaged(1, heading), to, manual = manual) != listOf(to)) missed += heading
+            }
+            val from = packaged(1, "Test Series S01-S09 1080p WEB-DL/Season 1")
+            for (heading in listOf("Test Series S01-S09 1080p WEB-DL/Season 2", "Test Series S02-S09 1080p/Season 1",
+                "Test Series S01 1080p/Other Show", "Test Series S01/Trailers", "Test Series S01 (E03-E08) 1080p",
+                "Test Series UK S01", "Test Series (1998)")) {
+                if (select(from, packaged(2, heading), manual = manual).isNotEmpty()) missed += "wrong $heading"
+            }
+        }
+        assertTrue(missed.toString(), missed.isEmpty())
+    }
+
+    @Test fun aWrittenLanguageOnTheFileRanksOnEitherSideOfTheResolution() {
+        val names = mapOf("Dutch" to "nl", "Polish" to "pl", "Turkish" to "tr", "Swedish" to "sv",
+            "Norwegian" to "no", "Finnish" to "fi", "Hebrew" to "he", "Vietnamese" to "vi",
+            "Indonesian" to "id", "Croatian" to "hr", "Serbian" to "sr", "Bulgarian" to "bg",
+            "Slovak" to "sk", "Icelandic" to "is", "Telugu" to "te", "Malayalam" to "ml", "Kannada" to "kn",
+            "Bengali" to "bn", "Flemish" to "nl", "VF2" to "fr")
+        val missed = mutableSetOf<String>()
+        val plain = row(2)
+        for ((name, language) in names) for (tags in listOf("$name.1080p", "1080p.$name")) {
+            val spoken = row(2, plain.filename!!.replace("1080p", tags), "spoken")
+            for (manual in listOf(null, pick)) {
+                fun choose(vararg offered: StreamSource, heard: String = "en", strict: Boolean = false) =
+                    select(row(1), *offered, manual = manual, reading = prefs.copy(
+                        audioLanguages = listOf(heard), preferredAudioOnly = strict), hearing = heard).firstOrNull()
+                if (choose(spoken, plain) != plain) missed += "order $tags"
+                if (choose(spoken) != spoken) missed += "last $tags"
+                if (choose(spoken, strict = true) != null) missed += "strict $tags"
+                if (choose(plain, spoken, heard = language, strict = true) != spoken) missed += "wanted $tags"
+            }
+        }
+        assertTrue(missed.toString(), missed.isEmpty())
+    }
+
+    @Test fun onlySpokenDeclarationsAreBindingOnANumberedFile() {
+        val reading = prefs.copy(preferredAudioOnly = true)
+        val missed = mutableSetOf<String>()
+        for (tags in listOf("Dutch.Subtitles.1080p", "1080p.Dutch.Subtitles", "1080p.MULTi.Dutch",
+            "1080p.Dutch.English", "Dutch.Crime.Story.1080p", "1080p.VOSTFR", "1080p.NORDiC")) {
+            val offered = row(2, row(2).filename!!.replace("1080p", tags))
+            if (select(row(1), offered, reading = reading).firstOrNull() != offered) missed += tags
+        }
+        fun team(n: Int) = row(n, row(n).filename!!.replace("-NTb", "-Dutch"))
+        if (select(team(1), team(2), reading = reading).firstOrNull() != team(2)) missed += "credit"
+        val series = detail.copy(name = "The Dutch")
+        fun named(n: Int) = row(n, row(n).filename!!.replace("Test.Series", "The.Dutch"))
+        if (select(named(1), named(2), meta = series, reading = reading).firstOrNull() != named(2)) missed += "series"
+        assertTrue(missed.toString(), missed.isEmpty())
+    }
+
+    @Test fun presentationAroundTheSameFileCannotReplaceAnActualMemberOrItsLanguage() {
+        val missed = mutableSetOf<String>()
+        val exact = row(2)
+        fun listed(n: Int, prefix: String): StreamSource = row(n).let { it.copy(description = prefix + it.filename) }
+        val formats = listOf("→ ", "┈➤ ", "🗂️ ", "- ", "File 1: ", "Filename ", "Torrent: ", "Release: ",
+            "Path: ", "[www.site.org] ", "www.site.org - ", "1.4 GB - ", "Test Series S01 » ",
+            "Test Series S01 ▶️ ", "Test Series S01 :: ", "Test Series S01 1080p WEB-DL HEVC 10bit AAC 5.1 ┈➤ ")
+        for (manual in listOf(null, pick)) {
+            for (prefix in formats) {
+                val offered = listed(2, prefix)
+                if (select(listed(1, prefix), offered, manual = manual) != listOf(offered) ||
+                    select(row(1), offered, manual = manual) != listOf(offered)) missed += prefix
+            }
+            for (prefix in listOf("Other Show S01 :: ", "Other Show/","Test Series S01E03 » ",
+                "Trailer: ", "Test Series 720p :: ", "Test Series S02 ▶️ ", "Test Series UK S01 » ",
+                "Test Series S01 1080p WEB-DL H.264-FLUX » ", "Test Series S01/E03/")) {
+                val bad = listed(2, prefix)
+                if (select(row(1), bad, manual = manual).isNotEmpty()) missed += "unsafe $prefix"
+            }
+            val unsupported = listed(2, "Test Series S01 GERMAN 1080p WEB-DL ┈➤ ")
+            if (select(row(1), unsupported, manual = manual).singleOrNull() != unsupported ||
+                select(row(1), unsupported, exact.copy(nativePlaybackToken = "sibling",
+                    url = exact.url!!.replace("/row2/", "/sibling/")), manual = manual).firstOrNull() == unsupported ||
+                select(row(1), unsupported, manual = manual,
+                    reading = prefs.copy(preferredAudioOnly = true)).isNotEmpty()) missed += "folder language"
+        }
+        assertTrue(missed.toString(), missed.isEmpty())
+    }
+
+    @Test fun pairedAudioBadgesAndClockTitlesCannotMasqueradeAsAnUnrelatedLanguage() {
+        val missed = mutableSetOf<String>()
+        fun tag(n: Int, text: String) = row(n, row(n).filename!!.replace("1080p", "$text.1080p")).let {
+            it.copy(description = it.filename)
+        }
+        for (manual in listOf(null, pick)) {
+            val reading = prefs.copy(preferredAudioOnly = true)
+            fun choose(one: StreamSource, two: StreamSource) =
+                select(one, two, manual = manual, reading = reading).singleOrNull()
+            for (name in listOf("ITA-ENG", "ENG-ITA", "12.00.AM", "01.00.PM")) {
+                val first = tag(1, name)
+                val next = tag(2, name)
+                if (choose(first, next) != next) missed += name
+            }
+            for (name in listOf("ITA-FRA", "ITA-GER", "ITA", "FRENCH")) {
+                if (choose(row(1), tag(2, name)) != null) missed += "unsafe $name"
+            }
+        }
+        assertTrue(missed.toString(), missed.isEmpty())
+    }
+
+    @Test fun aWrappedCachedPackRequiresTheTwoNamedFilesAndDistinctBoundIndicesAtPlayback() {
+        val hash = "a".repeat(40)
+        val group = "torrentio|$hash"
+        fun member(n: Int, idx: Int = n, file: String = row(n).filename!!): StreamSource =
+            row(n, file, "pack$n", "resolve/torbox/SYNTHETIC/$hash/null/$idx", "[TB+] Torrentio\n1080p", group)
+                .copy(description = file)
+        fun StreamSource.replace(before: String, after: String) = copy(url = url!!.replaceFirst(before, after))
+        val from = member(1)
+        val nextFile = member(2)
+        val wrongIndex = member(2, 1)
+        val french = member(2, file = nextFile.filename!!.replace("1080p", "1080p.French"))
+        for (manual in listOf(null, pick)) for (strict in listOf(false, true)) {
+            val reading = prefs.copy(preferredAudioOnly = strict)
+            fun choose(target: StreamSource, source: StreamSource = from, prepare: Boolean = false) =
+                select(source, target, manual = manual, reading = reading, prepare = prepare)
+            assertEquals(listOf(nextFile), choose(nextFile))
+            assertEquals(listOfNotNull(french.takeUnless { strict }), choose(french))
+            assertTrue(choose(nextFile, prepare = true).isEmpty())
+            assertTrue(choose(nextFile, from.replace(hash, "b".repeat(40))).isEmpty())
+            assertTrue(choose(nextFile, from.copy(title = "[RD+] Torrentio")).isEmpty())
+            for ((index, bad) in listOf(wrongIndex, member(3), nextFile.copy(fileIdx = 1),
+                nextFile.copy(sourceInstallation = SourceInstallation()), nextFile.copy(nativePlaybackToken = from.nativePlaybackToken),
+                nextFile.copy(requestHeaders = mapOf("User-Agent" to "Fixture")), nextFile.copy(infoHash = hash, url = null),
+                nextFile.copy(title = "[TB+] Torrentio\n[RD+] 1080p"), nextFile.copy(description = "Test Series S01E03"),
+                member(2, file = nextFile.filename.replace("-NTb", "-FLUX")), nextFile.replace("S01E02", "S02E02"),
+                nextFile.replace("Test.Series", "Other.Show"), nextFile.replace("S01E02", "S01E03"),
+                nextFile.replace("-NTb", "-FLUX"), nextFile.replace("SYNTHETIC", "CHANGED"),
+                nextFile.replace(hash, "b".repeat(40)), nextFile.replace("media.invalid", "other.invalid"),
+                nextFile.replace("https:", "http:"), nextFile.replace("https:", "custom:"),
+                nextFile.replace("/null/", "/unspecified/"), nextFile.replace("/2/", "/2t/"),
+                nextFile.copy(url = nextFile.url + "?redirect=true")).withIndex()) {
+                assertTrue("invalid member $index", choose(bad).isEmpty())
+            }
+        }
+    }
+
+    @Test fun earlyPreparationHoldsAnApparentSampleOrUncreditedUnrelatedHeadingForLiveComparison() {
+        val from = row(1).copy(videoSize = 1_400_000_000L)
+        val full = row(2, row(2).filename!!.replace("NTb", "FLUX"), "alternate").copy(videoSize = 1_400_000_000L)
+        val sample = row(2).copy(videoSize = 20_000_000L)
+        val dubious = row(2, "Test.Series.S01E02.1080p.WEB-DL.mkv").copy(description = "Other Show S01 1080p")
+        for (suspect in listOf(sample, dubious)) {
+            assertTrue(select(from, suspect, full, prepare = true).isEmpty())
+            assertEquals(full, select(from, suspect, full).first())
+            assertEquals(full, select(from, full, suspect, manual = pick).first())
+        }
+        assertEquals(row(2), select(from, row(2), full, prepare = true).first())
+    }
+
+    @Test fun aLabelInTheTechnicalTagsCannotOutrankAFullEpisodeWithTheSameAudio() {
+        val from = row(1)
+        val full = row(2)
+        val file = full.filename!!
+        val recap = row(2, file.replace("1080p", "Recap.1080p"), "recap")
+        val title = row(2, file.replace("1080p", "Previously.On.1080p"), "proper")
+        val foreign = row(2, file.replace("1080p", "ITALIAN.1080p"), "other-audio")
+        val rival = row(2, file.replace("-NTb", "-FLUX"), "another-team")
+        for (manual in listOf(null, pick)) {
+            fun chosen(vararg offered: StreamSource) = select(from, *offered, manual = manual).first()
+            for (label in listOf("Recap", "Interview", "Inside.the.Episode")) {
+                val clip = row(2, file.replace("1080p", "1080p.$label"), "clip")
+                assertEquals(label, full, chosen(clip, full))
+            }
+            assertEquals(title, chosen(recap, title))
+            assertEquals(title, chosen(foreign, title))
+            val interview = row(2, file.replace("1080p", "The.Interview.1080p"), "interview").copy(videoSize = 1_400_000_000L)
+            assertEquals(interview, select(from.copy(videoSize = 3_000_000_000L), interview,
+                rival.copy(videoSize = 12_000_000_000L), manual = manual).first())
+        }
+    }
+
+    @Test fun aDisplayOnlyTitleCanRankButCannotNameTheEpisodeOrContradictTheShow() {
+        val original = row(1)
+        val proper = row(2, key = "plain")
+        val other = row(2, proper.filename!!.replace("NTb", "FLUX"), "other")
+        val missed = mutableSetOf<String>()
+        for (manual in listOf(null, pick)) for (strict in listOf(true, false)) {
+            val reading = prefs.copy(preferredAudioOnly = strict)
+            fun choose(vararg offered: StreamSource, from: StreamSource = original, meta: MetaDetail = detail) =
+                select(from, *offered, manual = manual, reading = reading, meta = meta).firstOrNull()
+            val before = original.copy(description = "Title: The Opening")
+            for (text in listOf("Title: Half Loop", "Title: Other Show", "Title: Closed Doors")) {
+                val marked = row(2).copy(description = text)
+                if (choose(marked) != marked || choose(other, marked, from = before) != marked ||
+                    choose(marked, proper) != proper) missed += text
+                val weak = row(2, "Test.Series.S01E02.1080p.WEB-DL.mkv").copy(description = text)
+                if (choose(weak) != null) missed += "unproven $text"
+            }
+            for (heading in listOf("Title: Test Series UK", "Title: Other Show S01E02", "Title: Other Show S01",
+                "Title: Test Series S01E03", "Title: Test Series (1998)", "Title: Other Show S01E01-E04")) {
+                val offered = row(2).copy(description = heading)
+                if (choose(offered, meta = detail.copy(releaseInfo = "2022")) != null) missed += "wrong $heading"
+            }
+        }
+        assertTrue(missed.toString(), missed.isEmpty())
+    }
+
+    @Test fun matchingTranslatedMembersKeepTheRecognizedCatalogueYearOrSpelling() {
+        val missed = mutableSetOf<String>()
+        for ((series, catalogue, heading) in listOf(
+            Triple("La.Casa.de.Papel", "Money Heist", "Money Heist (2017) S01E02"),
+            Triple("The.Turkish.Detective", "Turkish Detective", "Turkish Detective (2023) S01"),
+            Triple("Law.and.Order.SVU", "Law & Order Special Victims Unit", "Law & Order Special Victims Unit (1999) S01"),
+            Triple("House.MD", "House", "House M.D. S01"))) {
+            fun file(n: Int) = row(n, row(n).filename!!.replace("Test.Series", series))
+            val from = file(1)
+            val to = file(2).copy(description = heading)
+            for (manual in listOf(null, pick)) {
+                val meta = detail.copy(name = catalogue)
+                if (select(from, to, manual = manual, meta = meta).singleOrNull() != to) missed += heading
+                for (wrong in listOf("$catalogue UK S01", "$catalogue S02", "$catalogue S01E03")) {
+                    if (select(from, to.copy(description = wrong), manual = manual, meta = meta).isNotEmpty())
+                        missed += "wrong $wrong"
+                }
+            }
+        }
+        assertTrue(missed.toString(), missed.isEmpty())
+    }
+
+    @Test fun germanDlMeansTwoTracksAndDoesNotConfuseWebDlWithALanguage() {
+        val strict = prefs.copy(preferredAudioOnly = true)
+        fun tagged(n: Int, tag: String) = row(n, row(n).filename!!.replace("1080p", tag))
+        for (manual in listOf(null, pick)) {
+            for (tag in listOf("GERMAN.DL.1080p", "1080p.German.DL")) {
+                val dual = tagged(2, tag)
+                assertEquals(tag, dual, select(tagged(1, tag), dual, manual = manual, reading = strict).firstOrNull())
+                assertTrue(select(row(1), dual.copy(description = "Audio: German only"), manual = manual,
+                    reading = strict).isEmpty())
+            }
+            for (tag in listOf("GERMAN.1080p", "1080p.GERMAN", "1080p.GERMAN.WEB-DL", "1080p.German.DL2"))
+                assertTrue(tag, select(row(1), tagged(2, tag), manual = manual, reading = strict).isEmpty())
+        }
+    }
+
+    @Test fun displayOfTheShowOrCreditedTranslationCannotByItselfChangeAudio() {
+        val strict = prefs.copy(preferredAudioOnly = true)
+        val misses = mutableListOf<String>()
+        for ((name, fileName, line) in listOf(
+            Triple("The Turkish Detective", "Turkish.Detective", "The Turkish Detective S01"),
+            Triple("The Turkish Detective", "The.Turkish.Detective", "The Turkish Detective S01E02 • The Turkish Detective"),
+            Triple("Money Heist", "Money.Heist", "Money Heist AKA La Casa de Papel S01"),
+            Triple("Dandadan", "[Judas] Dandadan - ", "DAN DA DAN S01"),
+            Triple("Severance", "Severance", "Severance AKA Разделение S01 1080p"),
+        )) {
+            val meta = detail.copy(name = name)
+            fun episode(n: Int): StreamSource {
+                if (!fileName.startsWith("[")) return row(n, row(n).filename!!.replace("Test.Series", fileName))
+                val file = fileName + "S01E0$n.mkv"
+                val encoded = java.net.URLEncoder.encode(file, "UTF-8").replace("+", "%20")
+                return row(n, file).copy(url = "https://media.invalid/files/row$n/$encoded")
+            }
+            val offered = episode(2).copy(description = line + "\n" + episode(2).filename)
+            for (manual in listOf(null, pick)) {
+                fun selected(candidate: StreamSource) =
+                    select(episode(1), candidate, meta = meta, manual = manual, reading = strict).firstOrNull()
+                if (selected(offered) != offered) misses += line
+                if (selected(offered.copy(description = line + "\nAudio: German")) != null) misses += "audio $line"
+                if (selected(offered.copy(description = line.replace("S01", "S03"))) != null) misses += "season $line"
+            }
+        }
+        assertTrue(misses.toString(), misses.isEmpty())
+    }
+
+    @Test fun serviceSourceTagsAndVideoContainerExtensionsAreNotSpokenDeclarations() {
+        val strict = prefs.copy(preferredAudioOnly = true)
+        for (manual in listOf(null, pick)) {
+            val extra = row(2).copy(description = "CR WEB-DL")
+            assertEquals(extra, select(row(1), extra, manual = manual, reading = strict).firstOrNull())
+            val ts = row(2, row(2).filename!!.replace(".mkv", ".ts"))
+            assertEquals(ts, select(row(1), ts, manual = manual, reading = strict).firstOrNull())
+            assertTrue(select(row(1), extra.copy(description = "Audio: CR"), manual = manual, reading = strict).isEmpty())
+        }
+    }
+
+    @Test fun aSeasonOrTechnicalPrefixCannotHideAForeignFolderOrWrongEpisode() {
+        val missed = mutableSetOf<String>()
+        for (manual in listOf(null, pick)) for (separator in listOf("/", " ┈➤ ")) {
+            fun folder(n: Int, text: String) =
+                row(n).let { it.copy(description = text.replace("#", "$n") + separator + it.filename) }
+            for (label in listOf("Test Series S01 Other Show", "Test Series S01 [UK]", "Test Series S01 Extras",
+                "Test Series S01 Trailers", "Test Series S01 1080p Other Show", "Test Series S01 1080p Extras",
+                "Test Series S01 1080p Trailers", "Test Series S01 1080p UK", "Test Series/S02/E02",
+                "Test Series/S01/E03", "Test Series/S01/03", "Other Show/S01/E02",
+                "Test Series S01 1080p S02E03")) {
+                if (select(row(1), folder(2, label), manual = manual).isNotEmpty()) missed += "bad $label"
+            }
+            for (label in listOf("Test Series/S01/E0#", "Test Series S01 1080p WEB-DL",
+                "Test Series S01 & S02", "Test Series S01 (Season 1)", "Test Series S01 1080p HEVC 10bit AAC 5.1",
+                "Test Series (2022) The Complete Series (1080p)")) {
+                val row = folder(2, label)
+                if (select(folder(1, label), row, manual = manual) != listOf(row)) missed += "miss $label"
+            }
+        }
+        assertTrue(missed.toString(), missed.isEmpty())
     }
 }

@@ -1719,7 +1719,11 @@ class ColdEpisodeAdvanceTest {
                 for (legacy in listOf("null", "123")) {
                     val old = before.route(before.filename!!, legacy)
                     val row = after.route(after.filename!!, legacy)
-                    assertEquals(listOf(row), select(row, from = old))
+                    if (pack) {
+                        assertTrue(select(row, from = old).isEmpty())
+                        val nextIndex = row.route("/3/", "/4/")
+                        assertEquals(listOf(nextIndex), select(nextIndex, from = old))
+                    } else assertEquals(listOf(row), select(row, from = old))
                 }
             }
             assertTrue(select(second, base = "https://different.example.org").isEmpty())
@@ -2104,7 +2108,7 @@ class ColdEpisodeAdvanceTest {
             offer(from, to.copy(description = text), text)
             offer(from, to.copy(title = to.title + "\n" + text), "title $text")
         }
-        for ((left, right) in listOf("Test.Series" to "Test.Series.2019", "The.Office" to "The.Office.US",
+        for ((left, right) in listOf("Test.Series" to "Test.Series.2019",
             "Law.&.Order" to "Law.and.Order", "S.W.A.T.2017" to "S.W.A.T")) {
             offer(direct(1, series = left), direct(2, series = right), left)
             offer(direct(1, series = right), direct(2, series = left), right)
@@ -2113,6 +2117,7 @@ class ColdEpisodeAdvanceTest {
             "Test.Series.S01E01-E10\nTest.Series.S01E03", "S01E02 - 3", "[Other] Another S01E02"))
             assertTrue(bad, fresh(to.copy(description = bad), source = from).isEmpty())
         for ((left, right) in listOf("Test.Series.2019" to "Test.Series.2020", "The.Office.US" to "The.Office.UK",
+            "The.Office" to "The.Office.US", "The.Office.US" to "The.Office",
             "First.Name" to "Second.Name"))
             assertTrue(fresh(direct(2, series = right), source = direct(1, series = left)).isEmpty())
         assertTrue(missed.toString(), missed.isEmpty())
@@ -2465,7 +2470,7 @@ class ColdEpisodeAdvanceTest {
             for (heading in listOf("Test Series UK S01 COMPLETE", "Test Series (UK) (2001) S01", "Other Show S01",
                 "Test Series S02 COMPLETE", "Test Series US S01 COMPLETE", "Test Series S01 COMPLETE")) {
                 test(heading, nextFile.copy(description = "$heading\n" + nextFile.filename),
-                    heading in setOf("Test Series US S01 COMPLETE", "Test Series S01 COMPLETE"),
+                    heading == "Test Series US S01 COMPLETE",
                     direct(1, series = "Test.Series.US"))
             }
             test("catalogue region", nextFile.copy(description = "Test Series UK S01 COMPLETE\n" + nextFile.filename),
@@ -3630,4 +3635,37 @@ class ColdEpisodeAdvanceTest {
             assertTrue(query, fresh(candidate.copy(url = candidate.url + "?" + query)).isEmpty())
     }
 
+
+    @Test fun aNewFilenameCannotReuseOneTorrentPackIndexOrInventAMissingIndex() {
+        val hash = "a".repeat(40)
+        val failures = mutableSetOf<String>()
+        for ((provider, badge) in listOf("torbox" to "[TB+]", "realdebrid" to "[RD+]")) {
+            for (group in listOf("watched", "torrentio|$hash")) for (manual in listOf(null, ManualEpisodeTarget(next) { true })) {
+                fun member(n: Int, index: String, field: String = "null", id: String = hash): StreamSource {
+                    val row = direct(n, badge = "$badge Torrentio\n2160p")
+                    val folder = "https://provider.example.org/resolve/$provider/SYNTHETIC"
+                    return row.copy(bingeGroup = group, url = "$folder/$id/$field/$index/" + row.filename)
+                }
+                fun choose(before: StreamSource, after: StreamSource) = fresh(after, source = before, picked = manual)
+                for (field in listOf("null", "undefined", "123")) {
+                    val before = member(1, "3", field)
+                    val nextFile = member(2, "4", field)
+                    if (choose(before, nextFile).firstOrNull() != nextFile) failures += "next $provider $field"
+                    if (choose(before, nextFile.copy(fileIdx = 3)).isNotEmpty()) failures += "claim $provider $field"
+                    if (choose(before.copy(fileIdx = 5), nextFile).isNotEmpty()) failures += "origin $provider $field"
+                    for (index in listOf("3", "003", "null", "undefined", "not-an-index")) {
+                        val invalid = member(2, index, field)
+                        if (choose(before, invalid).isNotEmpty()) failures += "bad $provider $field $index"
+                        if (choose(member(1, index, field), member(2, "3", field)).isNotEmpty())
+                            failures += "mounted $provider $field $index"
+                    }
+                    if (choose(before, member(2, "3", field, hash.uppercase())).isNotEmpty())
+                        failures += "case $provider $field"
+                    if (group == "watched" && choose(before, member(2, "3", field, "b".repeat(40))).isEmpty())
+                        failures += "changed $provider $field"
+                }
+            }
+        }
+        assertTrue(failures.toString(), failures.isEmpty())
+    }
 }
