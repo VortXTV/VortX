@@ -26,6 +26,7 @@ import com.vortx.android.player.AudioOutputReading
 import com.vortx.android.player.currentSoundRules
 import com.vortx.android.player.mpvAudioReading
 import com.vortx.android.player.matchesPlaybackInfo
+import com.vortx.android.player.hasEpisodeInputClock
 import com.vortx.android.player.hasPlaybackReceipt
 import com.vortx.android.player.stillEnded
 import com.vortx.android.player.BingeHandoffMark
@@ -347,7 +348,7 @@ class MpvPlayer private constructor(
         val mounted = playingIdentity ?: return@synchronized false
         !released.get() && originalPlaybackOwner?.isActive == true && playable.mountIdentity != null &&
             playable.mountIdentity === mounted.mountIdentity && mounted.url == playable.url && end.stillEnded(_state.value) &&
-            metadataLoadIdentity.readToEnd(subtitleLoadGeneration.get())
+            metadataLoadIdentity.readToEnd(subtitleLoadGeneration.get(), end.seekRevision.takeUnless { it == end.seekLoad })
     }
 
     private var lastFileCheckMs = 0L
@@ -356,7 +357,7 @@ class MpvPlayer private constructor(
     private fun observeEpisodeInput() {
         val current = _state.value
         if (current.durationMs < 600_000L || current.durationMs - current.positionMs !in 0L..30_000L ||
-            current.isPaused || current.seekLoad != current.seekRevision || !current.hasPlaybackReceipt() ||
+            current.isPaused || !current.hasEpisodeInputClock() || !current.hasPlaybackReceipt() ||
             released.get() || originalPlaybackOwner?.isActive != true) return
         val mounted = playingIdentity ?: return
         if (mounted.playbackContext?.isSeriesEpisode != true || mounted.isLive || mounted.isTrailer ||
@@ -568,6 +569,7 @@ class MpvPlayer private constructor(
         val clock = mpv.getPropertyDouble(PROP_TIME_POS) ?: return false
         if (!deliversKeptOpenPosition(clock)) return false
         val position = (clock * 1000).toLong()
+        metadataLoadIdentity.settledSeek(subtitleLoadGeneration.get(), _state.value.seekRevision)
         _state.update { it.copy(positionMs = position, seekPending = false, seekTargetMs = null, seekLandingMs = position) }
         return true
     }
@@ -832,7 +834,8 @@ class MpvPlayer private constructor(
                     finalTransportStarted = true
                 }
                 MPVLib.Event.SEEK -> withPlaybackClock {
-                    metadataLoadIdentity.seek()
+                    val current = _state.value
+                    metadataLoadIdentity.seek(current.seekRevision.takeIf { current.seekPending })
                     resetMotionSamples()
                     seekReceipt.moving(_state.value)
                     synchronized(prefetchLock) { keptOpenPosition.observeSeek() }

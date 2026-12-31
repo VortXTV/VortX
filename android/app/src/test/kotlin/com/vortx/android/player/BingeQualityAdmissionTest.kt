@@ -451,6 +451,11 @@ class BingeQualityAdmissionTest {
         }
     }
 
+    private fun alternate(current: StreamSource, options: List<StreamSource>, floor: Int, currentIsPeerToPeer: Boolean): StreamSource? {
+        val video = Playable("mounted", "Episode", bingeQualityFloor = floor, isTorrent = currentIsPeerToPeer)
+        return BingeQualityAdmission.alternate(PlayerSourceSwitchState(1, video, current), options, floor)
+    }
+
     @Test
     fun theHopTakesTheFirstOtherRankedSourceThatKeepsTheClassAndFloorAndKeepsInstantPlaybackOffPeers() {
         val current = StreamSource("current#a", "Aggregator", "Show S01E02 1080p WEB-DL", url = "https://debrid.invalid/1")
@@ -462,13 +467,13 @@ class BingeQualityAdmissionTest {
         val options = listOf(current, sameHandle, peer, low, foreign, good)
 
         assertNull("a missing release cannot justify an automatic hop",
-            BingeQualityAdmission.alternate(current, options, floor = 1080, currentIsPeerToPeer = false))
+            alternate(current, options, floor = 1080, currentIsPeerToPeer = false))
         val watched = current.copy(bingeGroup = "release")
         val peerSibling = peer.copy(bingeGroup = "release")
         assertEquals("a peer series may hop to a proven peer sibling", "peer",
-            BingeQualityAdmission.alternate(watched, options + peerSibling, floor = 1080, currentIsPeerToPeer = true)?.id)
+            alternate(watched, options + peerSibling, floor = 1080, currentIsPeerToPeer = true)?.id)
         assertNull("nothing else meets the floor: ask for a choice",
-            BingeQualityAdmission.alternate(current, listOf(current, peer, low), floor = 1080, currentIsPeerToPeer = false))
+            alternate(current, listOf(current, peer, low), floor = 1080, currentIsPeerToPeer = false))
     }
 
     @Test
@@ -482,9 +487,9 @@ class BingeQualityAdmissionTest {
         repeat(100) { i ->
             val candidates = listOf(current, foreign, otherCut, sibling.copy(bingeGroup = null))
                 .shuffled(kotlin.random.Random(i))
-            assertNull("never pick another release", BingeQualityAdmission.alternate(current, candidates,
+            assertNull("never pick another release", alternate(current, candidates,
                 floor = 1080, currentIsPeerToPeer = false))
-            assertEquals("sibling", BingeQualityAdmission.alternate(current, candidates + sibling,
+            assertEquals("sibling", alternate(current, candidates + sibling,
                 floor = 1080, currentIsPeerToPeer = false)?.id)
         }
     }
@@ -527,8 +532,8 @@ class BingeQualityAdmissionTest {
             .substringBefore("LaunchedEffect(playbackSessionKey, engine, trackSelectionPhases, addonSubtitles")
         assertTrue(wiring.contains("BingeQualityAdmissionEffect(playbackSessionKey, outerPlaybackSessionId, currentPlayable, engine,"))
         assertTrue(wiring.contains("playerState.startupEvidence"))
-        assertTrue(wiring.contains("BingeQualityAdmission.alternate(sourceSwitchState.currentSource, admitted, floor,"))
-        assertTrue(wiring.contains("beginPlayerSourceSwitch(sourceSwitchState, alternate, authority, automatic = true)"))
+        assertTrue(wiring.contains("BingeQualityAdmission.alternate(sourceSwitchState, admitted, floor, verified)"))
+        assertTrue(wiring.contains("beginPlayerSourceSwitch(sourceSwitchState, alternate, authority, automatic = true, verified = verified)"))
         val check = source("player/BingeQualityAdmission.kt").substringAfter("internal fun BingeQualityAdmissionEffect(")
         assertTrue(check.contains("playable.bingeQualityFloor"))
         assertTrue(check.contains("rememberUpdatedState(hop)"))
@@ -698,7 +703,7 @@ class BingeQualityAdmissionTest {
         assertTrue(vm.substringAfter("fun preparedNextForPrefetch(").substringBefore("\n    }\n").contains("admitsPreparedEpisode("))
         // A synchronous player hop cannot resolve a hash, so it never takes one after an instant episode.
         assertTrue(source("player/BingeQualityAdmission.kt").contains(
-            "StreamRanking.admitsBingeSource(option, preference, keepInstantSource = !currentIsPeerToPeer)\n"))
+            "state.admitsAutomaticSource(option, verified)\n"))
         assertTrue(source("player/PlayerSourceSwitching.kt").contains(
             "return StreamRanking.admitsBingeSource(candidate, preference, keepInstantSource = !playable.isTorrent)\n"))
     }

@@ -166,6 +166,11 @@ internal fun SkipTimeline.canHandoffLateCredits(
     return SkipSegments.activeAt(segments, end.positionMs) == SkipSegments.activeAt(segments, played.positionMs)
 }
 
+/** Only mpv can collect a new file-end witness after a seek, once the native clock has landed. */
+internal fun PlayerState.hasEpisodeInputClock() = !seekPending && seekLoad > 0L &&
+    (seekRevision == seekLoad || seekRevision > seekLoad && seekLandingMs != null &&
+        startupEvidence == PlaybackStartupEvidence.MPV_CONFIGURED_SETTLED_CLOCK)
+
 /** Only a short gap in a long episode can be a duration overstatement. A live,
  * moving decoder and the exact source's complete input are independent witnesses. */
 internal class EpisodeClosingFrames {
@@ -189,8 +194,8 @@ internal class EpisodeClosingFrames {
         val played = last ?: return false
         val movement = movedAt ?: return false
         if (!autoplay || waiting || nowMs - movement !in 0L..2_000L || end.durationMs < 600_000L ||
-            !end.hasEnded || end.hasError || end.isBuffering || end.seekPending || end.seekLoad <= 0L ||
-            end.seekRevision != end.seekLoad || !end.isRejectedPlayerEnd(playable) ||
+            !end.hasEnded || end.hasError || end.isBuffering || !end.hasEpisodeInputClock() ||
+            !end.isRejectedPlayerEnd(playable) ||
             !end.canOfferRecoveryNext(playable, false, 0L) || end.startupEvidence != played.startupEvidence ||
             end.durationMs != played.durationMs || end.seekLoad != played.seekLoad ||
             end.seekRevision != played.seekRevision || end.positionMs - played.positionMs !in 0L..2_000L ||

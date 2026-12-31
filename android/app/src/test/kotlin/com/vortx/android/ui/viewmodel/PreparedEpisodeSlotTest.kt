@@ -30,10 +30,10 @@ import org.junit.Test
 @OptIn(ExperimentalCoroutinesApi::class)
 class PreparedEpisodeSlotTest {
 
-    @Test fun manualPreparedHandoffKeepsTheAcceptedTargetPositionAndAdvancesAlwaysStartAtZero() = runBlocking {
+    @Test fun preparedHandoffsUseTheFreshTargetClockOnlyForPicksAndPreviouslyShownEpisodes() = runBlocking {
         fun context(n: Int) = PlaybackContext(PlaybackContext.Owner("viewer", true), "show", "episode-$n",
             "series", 1, n, "Show", null, PlaybackContext.Provenance(null, null, false, null, null), 17)
-        for (advance in listOf(true, false)) {
+        for (advance in listOf(true, false)) for (seen in listOf(true, false)) {
             val preparation = Preparation()
             val original = preparation.resolveAction
             preparation.resolveAction = { original().copy(playbackContext = context(2), startPositionMs = 36_000L) }
@@ -45,6 +45,8 @@ class PreparedEpisodeSlotTest {
             val outer = coordinator.replaceOuterSession()
             val state = PlayerSourceSwitchState(outer, Playable("https://fixture.invalid/old", "Old",
                 playbackContext = context(1), watchPartyVideoId = "episode-1", startPositionMs = 440_000L), null)
+            if (seen) state.presentedEpisodes.record(state.playable.copy(playbackContext = context(2),
+                watchPartyVideoId = "episode-2"), PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME)
             var host = beginPlayerEpisodeSwitch(state, Episode("episode-2", "Second", 1, 2),
                 requireNotNull(coordinator.beginRequest(outer)), advance = advance)
             val received = claim.episode.playable.copy(watchPartyVideoId = "episode-2", startPositionMs = 83_000L)
@@ -54,7 +56,9 @@ class PreparedEpisodeSlotTest {
                 resolver = { Result.success(resolution) }, currentState = { host },
                 publishState = { accepted, acknowledge -> host = accepted; acknowledge() })
             assertEquals(1L, host.revision)
-            assertEquals(if (advance) 0L else 83_000L, host.playable.startPositionMs)
+            assertEquals(if (advance && !seen) 0L else 83_000L, host.playable.startPositionMs)
+            assertEquals(!advance || seen, host.episodeResume?.pending == true)
+            assertEquals(0L, host.forEngine(-1L).startPositionMs)
             assertEquals(1, preparation.fetches)
             assertEquals(1, preparation.resolves)
             host.playable.playbackLease?.close()

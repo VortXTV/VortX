@@ -33,9 +33,10 @@ class PlayerSourceSwitchingTest {
             playbackContext = context(3), watchPartyVideoId = "ep-3")
         val row = StreamSource("row", "Fixture", "Target")
         fun accept(n: Int, automatic: Boolean = false, advance: Boolean = false, retry: Boolean = false,
-                   actual: PlaybackContext = context(n), start: Long = 83_000L): Long {
+                   actual: PlaybackContext = context(n), start: Long = 83_000L,
+                   shown: PresentedEpisodes = PresentedEpisodes()): Long {
             val episode = Episode("ep-$n", "Target", 1, n)
-            val mounted = PlayerSourceSwitchState(12L, current, null,
+            val mounted = PlayerSourceSwitchState(12L, current, null, presentedEpisodes = shown,
                 failedEpisode = episode.takeIf { retry }, failedEpisodeWasPick = retry && !advance && !automatic)
             val state = beginPlayerEpisodeSwitch(mounted, episode, PlayerSourceSwitchAuthority(12L, 3L),
                 automatic = automatic, advance = advance, retry = retry)
@@ -48,6 +49,30 @@ class PlayerSourceSwitchingTest {
             assertEquals(if (accepted.episodeResume != null) 0L else 61_000L, accepted.forEngine(61_000L).startPositionMs)
             assertEquals(accepted.playable.startPositionMs > 0L, accepted.episodeResume != null)
             return accepted.playable.startPositionMs
+        }
+        val shown = PresentedEpisodes()
+        val target = current.copy(playbackContext = context(4), watchPartyVideoId = "ep-4")
+        for (evidence in listOf(PlaybackStartupEvidence.AWAITING, PlaybackStartupEvidence.AUDIO_ONLY,
+            PlaybackStartupEvidence.UNAVAILABLE, PlaybackStartupEvidence.SAME_MEDIA_REMOUNT)) {
+            shown.record(target, evidence)
+            assertEquals(0L, accept(4, advance = true, shown = shown))
+        }
+        for (evidence in listOf(PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME,
+            PlaybackStartupEvidence.MPV_CONFIGURED_SETTLED_CLOCK)) {
+            shown.record(target, evidence)
+            assertEquals(83_000L, accept(4, advance = true, shown = shown))
+            assertEquals(83_000L, accept(4, automatic = true, shown = shown))
+            assertEquals(83_000L, accept(4, automatic = true, retry = true, shown = shown))
+            assertEquals(0L, accept(5, automatic = true, shown = shown))
+            assertEquals(0L, accept(4, automatic = true, shown = shown, actual = context(5)))
+            assertEquals(0L, accept(4, automatic = true, shown = shown, actual = context(4).copy(nativeSessionRevision = 18)))
+            val next = Episode("ep-4", "Target", 1, 4)
+            assertFalse(shown.contains(current.copy(playbackContext = context(3).copy(contentId = "different")), next))
+            assertFalse(shown.contains(current.copy(playbackContext = context(3).copy(owner = owner.copy(profileId = "other"))), next))
+            assertFalse(shown.contains(current.copy(playbackContext = context(3).copy(nativeSessionRevision = 18)), next))
+            assertFalse(shown.contains(current, next.copy(season = 2)))
+            shown.clear()
+            assertEquals(0L, accept(4, advance = true, shown = shown))
         }
         for (retry in listOf(false, true)) {
             assertEquals(0L, accept(4, advance = true, retry = retry))
@@ -66,7 +91,7 @@ class PlayerSourceSwitchingTest {
         }
     }
 
-    @Test fun onlyAnInPlayerPickRequestsTheTargetClockAndDefersItToTheMountedEngine() {
+    @Test fun onlyPicksAndPresentedEpisodesRequestTheTargetClockAndDeferItToTheMountedEngine() {
         val base = File("src/main/kotlin/com/vortx/android")
         val player = base.resolve("player/PlayerScreen.kt").readText()
         assertTrue("onSwitchEpisode = { requestEpisodeSwitch(it) }" in player)
@@ -74,12 +99,15 @@ class PlayerSourceSwitchingTest {
         assertTrue("requestEpisodeSwitch(episode, advance = true)" in player)
         assertTrue("providerGesture = request.providerGesture, advance = true" in player)
         val vm = base.resolve("ui/viewmodel/DetailViewModel.kt").readText().substringAfter("suspend fun resolveEpisodeSwitch(")
-        assertTrue("val resumePick = !automatic && !advance" in vm)
+        assertTrue("val resumePick = !automatic && !advance || canResumeShownEpisode(target)" in vm)
+        assertTrue("shown.record(currentPlayable, state.startupEvidence)" in player)
+        assertTrue("host.value.presentedEpisodes.clear()" in player)
         assertTrue("startPositionMs = if (resumePick) resolved.startPositionMs else 0L" in vm)
         val claim = vm.substringAfter("preparedEpisodeSlot.claim(target.id)").substringBefore("val previousTarget")
         assertTrue(claim.indexOf("!resumePick -> 0L") in 0 until claim.indexOf("repo.preparedEpisodePositionMs("))
         assertTrue("preparedEpisodeResolution(claimed, target, detail, selection, start)" in claim)
-        assertTrue("peek.playable.copy(startPositionMs = 0L" in vm)
+        assertTrue("?.let(::canResumeShownEpisode) == true" in vm)
+        assertTrue("peek.playable.copy(startPositionMs = position" in vm)
         assertTrue("val playableForEngine = mountedSource.forEngine(resumeAt)" in player)
         assertTrue("it.episodeResume = mountedSource.episodeResume" in player)
         assertTrue("progressTimeline.resumeEpisode(sample, engineHolder)" in player.substringAfter("engine.state.collect { sample ->"))

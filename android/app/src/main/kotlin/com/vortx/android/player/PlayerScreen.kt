@@ -301,7 +301,7 @@ fun PlayerScreen(
     episodeEnd: EpisodeEndSession? = null,
     onEpisodeHandoffQueued: (sequence: Long) -> Unit = {},
     onAudioIntentChanged: (PlaybackAudioIntent) -> Unit = {},
-    onSourcePresented: (Playable, String, ((Playable) -> String?)?) -> Unit = { _, _, _ -> },
+    onSourcePresented: (Playable, String, ((Playable) -> String?)?, (Playable, Episode) -> Boolean) -> Unit = { _, _, _, _ -> },
     onBingeDimensions: (Playable, Int, Int) -> Unit = { _, _, _ -> },
     automaticSwitches: (List<StreamSource>) -> List<StreamSource> = { emptyList() },
     onEpisodeSources: (String) -> Unit = {},
@@ -3897,7 +3897,7 @@ fun PlayerScreen(
         !awaitingQuality && !partyFollower() && playerState.hasPlaybackReceipt() && evidenceActive() &&
         !isJunkDuration(playerState.durationMs, currentPlayable) &&
         admission.canRemember(engine, playerState.audioTracks, trackSelectionPhases.audio)) {
-        LaunchedEffect(playbackSessionKey, engine, castOwner,
+        LaunchedEffect(playbackSessionKey, engine, castOwner, playerState.startupEvidence,
             episodeAudio?.let { playerState.audioTracks }, episodeAudio?.let { playerState.metadata },
             episodeAudio?.let { playerState.seekLoad }, episodeAudio?.let { playerState.seekRevision }) {
             withCurrentSubtitleOwnerState {
@@ -3909,7 +3909,9 @@ fun PlayerScreen(
                     !admission.canRemember(engine, state.audioTracks, trackSelectionPhases.audio)
                 ) return@withCurrentSubtitleOwnerState false
                 episodeAudio?.observe(state)
-                currentOnSourcePresented(currentPlayable, castOwner, episodeAudio?.let { it::heardLanguage })
+                val shown = mountedSource.presentedEpisodes
+                shown.record(currentPlayable, state.startupEvidence)
+                currentOnSourcePresented(currentPlayable, castOwner, episodeAudio?.let { it::heardLanguage }, shown::contains)
                 true
             }
         }
@@ -6126,8 +6128,8 @@ private fun PlaybackScrobbleEffect(
 
 @Composable
 private fun rememberPlayerSwitchHost(outerPlaybackSessionId: Long, playable: Playable, currentSource: StreamSource?,
-                                     resumePendingEpisode: Boolean): MutableState<PlayerSourceSwitchState> =
-    remember(outerPlaybackSessionId) {
+                                     resumePendingEpisode: Boolean): MutableState<PlayerSourceSwitchState> {
+    val host = remember(outerPlaybackSessionId) {
         mutableStateOf(
             PlayerSourceSwitchState(
                 outerSessionId = outerPlaybackSessionId,
@@ -6138,6 +6140,9 @@ private fun rememberPlayerSwitchHost(outerPlaybackSessionId: Long, playable: Pla
             ),
         )
     }
+    DisposableEffect(host) { onDispose { host.value.presentedEpisodes.clear() } }
+    return host
+}
 
 @Composable
 private fun rememberPlayerAdmission(key: PlayerPlaybackSessionKey, playable: Playable, localSession: Boolean): PlayerMountAdmission {
@@ -6195,7 +6200,7 @@ internal class PlayerMountAdmission(
     fun initialMute(userMuted: Boolean): Boolean {
         if (intent?.requireDecodedMain != true) return userMuted
         verifyingDecoder = true
-        pendingPicture = true
+        pendingPicture = playable.needsDecodedAdmission()
         audio = MountedAudioVerdict.PENDING
         checked = null
         return true
@@ -6214,6 +6219,19 @@ internal class PlayerMountAdmission(
         decision.verdict == MountedAudioVerdict.WRONG && decision.matches.isEmpty() &&
             hasDecodedMain(state) -> MountedAudioVerdict.WRONG
         else -> MountedAudioVerdict.UNVERIFIED
+    }
+
+    // Only a confirmed non-main selection with no usable track can spend a verified copy.
+    // A pending selection, missing language or transient decoder mismatch is not a rejection.
+    fun decodedNonMain(state: PlayerState): Boolean {
+        val required = intent ?: return false
+        if (audio != MountedAudioVerdict.UNVERIFIED || !verifyingDecoder || required.role != PlaybackAudioIntent.Role.MAIN ||
+            !state.hasPlaybackReceipt() || !BingeQualityAdmission.rendersPicture(state.startupEvidence) ||
+            state.metadata.audioCodec.isNullOrBlank() || !state.matchesDecodedAudio()) return false
+        val track = state.audioTracks.singleOrNull { it.selected } ?: return false
+        return track.fileAudio && state.audioTracks.count { it.id == track.id } == 1 &&
+            PlaybackAudioIntent.fromTrack(track).role != PlaybackAudioIntent.Role.MAIN &&
+            inheritedAudioDecision(required, state.audioTracks).matches.isEmpty()
     }
 
     fun reveal(engine: Any, state: PlayerState, terminal: Boolean, userMuted: Boolean, restore: (Boolean) -> Unit): Boolean {
@@ -6332,16 +6350,20 @@ private fun AutomaticSourceEffects(
     val audioAlternates = remember(outerPlaybackSessionId, currentPlayable.playbackContext?.identityKey ?: currentPlayable.mediaRef, inherited) {
         AutomaticAudioAlternates(currentPlayable.inheritedAudioIntent)
     }
-    LaunchedEffect(playbackSessionKey, admission.audio, sourceSwitchState.pendingSwitch, sourceOptions, playerExitRequested) {
-        val audioVerdict = admission.audio
-        if (audioVerdict != MountedAudioVerdict.WRONG || qualityMismatch || sourceSwitchState.isSwitching || playerExitRequested) return@LaunchedEffect
-        playbackIntent.setSourceTerminal(true)
-        if (!canSwitch) return@LaunchedEffect
-        val offered = currentAutomaticSwitches(sourceOptions)
-        val verified = offered.singleOrNull()?.takeIf { currentPlayable.inheritedAudioIntent?.requireDecodedMain == true }
+    fun verifiedCopy(offered: List<StreamSource>) =
+        offered.singleOrNull()?.takeIf { currentPlayable.inheritedAudioIntent?.requireDecodedMain == true }
             ?.let { candidate ->
                 VerifiedEpisodeCopy(sourceSwitchState, candidate) { currentAutomaticSwitches(listOf(candidate)) }
             }
+    LaunchedEffect(playbackSessionKey, admission.audio, sourceSwitchState.pendingSwitch, sourceOptions, playerExitRequested) {
+        val audioVerdict = admission.audio
+        if (qualityMismatch || sourceSwitchState.isSwitching || playerExitRequested ||
+            audioVerdict != MountedAudioVerdict.WRONG && !admission.decodedNonMain(engine.state.value)) return@LaunchedEffect
+        playbackIntent.setSourceTerminal(true)
+        if (!canSwitch) return@LaunchedEffect
+        val offered = currentAutomaticSwitches(sourceOptions)
+        val verified = verifiedCopy(offered)
+        if (audioVerdict == MountedAudioVerdict.UNVERIFIED && verified == null) return@LaunchedEffect
         val options = offered.filter { sourceSwitchState.admitsAutomaticSource(it, verified) }
         if (inherited && options.size != 1) return@LaunchedEffect
         val alternate = audioAlternates.next(sourceSwitchState.currentSource, options) ?: return@LaunchedEffect
@@ -6357,14 +6379,15 @@ private fun AutomaticSourceEffects(
         playerState.startupEvidence, playerExitRequested,
         onAccepted = onAccepted,
         onRejected = { onRejected(); playbackIntent.setSourceTerminal(true) }) { floor ->
-        if (admission.audio == MountedAudioVerdict.UNVERIFIED) return@BingeQualityAdmissionEffect false
         val admitted = currentAutomaticSwitches(sourceOptions)
-        val alternate = BingeQualityAdmission.alternate(sourceSwitchState.currentSource, admitted, floor,
-            currentIsPeerToPeer = currentPlayable.isTorrent)
+        val verified = verifiedCopy(admitted)
+        if (admission.audio == MountedAudioVerdict.UNVERIFIED &&
+            (verified == null || !admission.decodedNonMain(engine.state.value))) return@BingeQualityAdmissionEffect false
+        val alternate = BingeQualityAdmission.alternate(sourceSwitchState, admitted, floor, verified)
         if (alternate == null || !canSwitch || sourceSwitchState.isSwitching) return@BingeQualityAdmissionEffect false
         cancelPreparation()
         sourceSwitchCoordinator.beginRequest(outerPlaybackSessionId)?.let { authority ->
-            sourceSwitchState = beginPlayerSourceSwitch(sourceSwitchState, alternate, authority, automatic = true)
+            sourceSwitchState = beginPlayerSourceSwitch(sourceSwitchState, alternate, authority, automatic = true, verified = verified)
         } != null
     }
 }

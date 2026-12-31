@@ -1032,9 +1032,9 @@ fun TvApp(
                         acceptedRevision = acceptedRevision,
                     )
                 },
-                onSourcePresented = { video, progressOwner, heardLanguage ->
+                onSourcePresented = { video, progressOwner, heardLanguage, hasShown ->
                     if (ownsReplacement()) {
-                        playerVm?.confirmPresentedSource(video, progressOwner, heardLanguage)
+                        playerVm?.confirmPresentedSource(video, progressOwner, heardLanguage, hasShown)
                         episodeEnd.preload?.wake()
                     }
                 },
