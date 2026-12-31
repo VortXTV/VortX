@@ -3,6 +3,7 @@ package com.vortx.android.player
 import android.content.Context
 import androidx.media3.common.util.UnstableApi
 import com.vortx.android.model.Playable
+import com.vortx.android.trailer.manualTrailerPlaylist
 
 /// Decides which engine plays a given [Playable]: libmpv (`MpvPlayer`, the PRIMARY) for everything, or
 /// the Media3/ExoPlayer engine (`ExoPlayerEngine`) for a Dolby Vision or Atmos-passthrough stream that
@@ -53,6 +54,9 @@ object PlayerEngineRouter {
         // server URL + warm-up is the mpv engine's job, and belt-and-suspenders matches the Apple rule
         // that torrents never leave libmpv.
         if (playable.isTorrent) return Engine.MPV
+        // Only Media3 reports the failing HTTP response for a playlist or its segments.
+        // A bound manual HLS clip can therefore offer its original provider in Auto mode.
+        if (playable.manualTrailerPlaylist()) return Engine.EXOPLAYER
         // DV or Atmos passthrough -> ExoPlayer (the Android engine that can present them). This is the
         // fallback route; libmpv on Android tone-maps DV to SDR and decodes Atmos to PCM.
         if (playable.isDolbyVision || playable.isAtmos) return Engine.EXOPLAYER

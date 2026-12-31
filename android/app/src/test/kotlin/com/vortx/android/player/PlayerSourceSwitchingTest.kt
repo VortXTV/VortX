@@ -91,7 +91,7 @@ class PlayerSourceSwitchingTest {
         }
     }
 
-    @Test fun aGuestPickOrJoinDuringResolutionNeverArmsAPersonalJump() = runBlocking {
+    @Test fun roleAtHandoffProtectsAGuestSpotWithoutAJumpAndRestoresASoloViewer() = runBlocking {
         val from = openingState()
         val episode = Episode("episode-3", "Next", 1, 3)
         val file = from.playable.copy(watchPartyVideoId = episode.id, startPositionMs = 1_530_000L,
@@ -117,16 +117,44 @@ class PlayerSourceSwitchingTest {
                 continue
             }
             val mounted = requireNotNull(installed)
-            val follows = initial || onReturn
-            assertEquals(if (follows) 0L else 1_530_000L, mounted.playable.startPositionMs)
-            assertEquals(!follows, mounted.episodeResume?.protecting == true)
-            assertEquals(if (follows) 12_000L else 1_530_000L, mounted.retryPosition(12_000L))
+            val opening = requireNotNull(mounted.episodeResume)
+            assertEquals(if (onReturn) 0L else 1_530_000L, mounted.playable.startPositionMs)
+            assertTrue(opening.protecting)
+            assertEquals(onReturn, opening.followingOnly)
+            assertEquals(!onReturn, opening.pending)
+            assertEquals(1_530_000L, opening.protectedPositionMs)
+            assertEquals(if (onReturn) 12_000L else 1_530_000L, mounted.retryPosition(12_000L))
             assertEquals(0L, mounted.forEngine(-1L).startPositionMs)
+            assertEquals(if (onReturn) 12_000L else 0L, mounted.forEngine(12_000L).startPositionMs)
         }
         val screen = File("src/main/kotlin/com/vortx/android/player/PlayerScreen.kt").readText()
         assertTrue("followingHost = ::partyFollower" in screen)
         val control = screen.substringAfter("val adjustment = control.adjustment(").substringBefore("when (control.action)")
         assertTrue(control.indexOf("progressTimeline.followHostClock(current)") in 0 until control.indexOf("adjustment.seekToMs"))
+    }
+
+    @Test fun guestProtectionOnlyFollowsACompatibleReplacementAndNeverBecomesAnOpeningSeek() {
+        val original = openingState("A")
+        val guest = original.copy(playable = original.playable.copy(startPositionMs = 0),
+            episodeResume = ManualEpisodeResume.protectOnly(83_000L))
+        fun replace(incoming: Playable): PlayerSourceSwitchState {
+            val state = beginPlayerSourceSwitch(guest, source("retry", "Show 1080p"), PlayerSourceSwitchAuthority(12L, 4L))
+            return completePlayerSourceSwitch(state, requireNotNull(state.pendingSwitch), Result.success(resolution(incoming)),
+                latestPositionMs = 12_000L).state
+        }
+        val next = openingState("A").playable.copy(startPositionMs = 0L, mountIdentity = Any())
+        val ready = replace(next)
+        val guard = requireNotNull(ready.episodeResume)
+        assertTrue(guard !== guest.episodeResume && guard.followingOnly && !guard.pending)
+        assertEquals(83_000L, guard.protectedPositionMs)
+        assertEquals(12_000L, ready.playable.startPositionMs)
+        assertEquals(16_000L, ready.forEngine(16_000L).startPositionMs)
+        val context = requireNotNull(next.playbackContext)
+        assertNull(replace(next.copy(playbackContext = context.copy(videoId = "other"))).episodeResume)
+        assertNull(replace(next.copy(playbackContext = context.copy(owner = context.owner.copy(profileId = "other")))).episodeResume)
+        assertNull(replace(openingState("B").playable).episodeResume)
+        requireNotNull(guest.episodeResume).retire()
+        assertNull(replace(next).episodeResume)
     }
 
     @Test fun onlyPicksAndPresentedEpisodesRequestTheTargetClockAndDeferItToTheMountedEngine() {
@@ -137,12 +165,14 @@ class PlayerSourceSwitchingTest {
         assertTrue("requestEpisodeSwitch(episode, advance = true)" in player)
         assertTrue("providerGesture = request.providerGesture, advance = true" in player)
         val vm = base.resolve("ui/viewmodel/DetailViewModel.kt").readText().substringAfter("suspend fun resolveEpisodeSwitch(")
-        assertTrue("val resumePick = !automatic && !advance || canResumeShownEpisode(target)" in vm)
+        assertTrue("fun resumePick() = !automatic && !advance || resumeRequested() || canResumeShownEpisode(target)" in vm)
         assertTrue("shown.record(currentPlayable, state.startupEvidence)" in player)
-        assertTrue("host.value.presentedEpisodes.clear()" in player)
-        assertTrue("startPositionMs = if (resumePick) resolved.startPositionMs else 0L" in vm)
+        assertTrue("remember(series?.owner, series?.nativeSessionRevision, series?.contentId)" in player)
+        assertTrue("presentedEpisodes = presented," in player)
+        assertTrue("DisposableEffect(presented) { onDispose { presented.clear() } }" in player)
+        assertTrue("startPositionMs = if (resumePick()) resolved.startPositionMs else 0L" in vm)
         val claim = vm.substringAfter("preparedEpisodeSlot.claim(target.id)").substringBefore("val previousTarget")
-        assertTrue(claim.indexOf("!resumePick -> 0L") in 0 until claim.indexOf("repo.preparedEpisodePositionMs("))
+        assertTrue(claim.indexOf("!resumePick() -> 0L") in 0 until claim.indexOf("repo.preparedEpisodePositionMs("))
         assertTrue("preparedEpisodeResolution(claimed, target, detail, selection, start)" in claim)
         assertTrue("?.let(::canResumeShownEpisode) == true" in vm)
         assertTrue("peek.playable.copy(startPositionMs = position" in vm)
@@ -180,6 +210,66 @@ class PlayerSourceSwitchingTest {
         assertEquals(0L, state.retryPosition(clock.positionMs))
         assertEquals(1_000L, state.forEngine(1_000L).startPositionMs)
         assertNull(state.playable.episodeRetryStart(state.playable, 83_000L, opening.pending))
+    }
+
+    @Test fun selectingThePendingNextEpisodeRetainsOneRequestAndRestoresOnlyItsLocalPosition() {
+        val next = Episode("episode-3", "Third", 1, 3)
+        for (automatic in listOf(false, true)) for (pick in listOf("same", "other season", "Next", "other viewer")) {
+            val coordinator = PlayerSourceSwitchCoordinator()
+            val initial = openingState().copy(outerSessionId = coordinator.replaceOuterSession(), episodeResume = null)
+            val authority = requireNotNull(coordinator.beginEpisodeRequest(initial, next))
+            val waiting = beginPlayerEpisodeSwitch(initial, next, authority, automatic = automatic, advance = !automatic)
+            val pending = requireNotNull(waiting.pendingEpisodeSwitch)
+            val gesture = pending.providerGesture
+            val selected = if (pick == "other season") next.copy(season = 2) else next.copy(title = "Updated")
+            assertNull(coordinator.beginEpisodeRequest(waiting, selected, fromDrawer = pick != "Next"))
+            assertTrue(coordinator.isCurrent(authority))
+            assertSame(gesture, pending.providerGesture)
+            assertFalse(pending.manualPick)
+            assertEquals(automatic, pending.automaticResolution)
+            assertEquals(pick == "same" || pick == "other viewer", pending.resumeRequested)
+            val previous = requireNotNull(initial.playable.playbackContext)
+            val context = previous.copy(videoId = next.id, episode = next.episode,
+                owner = if (pick == "other viewer") previous.owner.copy(profileId = "guest") else previous.owner)
+            val incoming = initial.playable.copy(playbackContext = context, watchPartyVideoId = next.id,
+                startPositionMs = 901_000L, mountIdentity = Any())
+            val resolved = PlayerSourceSwitchResolution(incoming, source("row", "Target"),
+                PlayerSourceSwitchCommitGate(), commitAuthorityIsCurrent = { true }, commitAccepted = {})
+            val result = completePlayerEpisodeSwitch(waiting, pending, Result.success(resolved))
+            assertTrue(result.requestAccepted)
+            assertEquals(if (pick == "same") 901_000L else 0L, result.state.playable.startPositionMs)
+        }
+    }
+
+    @Test fun aRepairBeforeTheContinueWatchingSeekLandsKeepsTheFloorWithoutSeekingTwice() {
+        val initial = openingState("A")
+        val old = initial.copy(episodeResume = initial.playable.openingResumeProtection())
+        val incoming = initial.playable.copy(startPositionMs = 0L, mountIdentity = Any())
+        fun repair(file: Playable): PlayerSourceSwitchState {
+            val waiting = beginPlayerSourceSwitch(old, source("retry", "Show 1080p"), PlayerSourceSwitchAuthority(12L, 9L))
+            return completePlayerSourceSwitch(waiting, requireNotNull(waiting.pendingSwitch),
+                Result.success(resolution(file)), latestPositionMs = 700L).state
+        }
+        val repaired = repair(incoming)
+        val guard = requireNotNull(repaired.episodeResume)
+        assertTrue(guard !== old.episodeResume && guard.passive && !guard.pending)
+        assertEquals(83_000L, repaired.forEngine(700L).startPositionMs)
+        guard.observe(Any(), PlayerState(positionMs = 700L, durationMs = 2_700_000L,
+            startupEvidence = PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME)) { error("Duplicate seek") }
+        assertEquals(83_000L, guard.protectedPositionMs)
+        val context = requireNotNull(incoming.playbackContext)
+        for (other in listOf(
+            openingState("B").playable,
+            incoming.copy(playbackContext = context.copy(nativeSessionRevision = 18)),
+            incoming.copy(playbackContext = context.copy(owner = context.owner.copy(profileId = "other"))),
+            incoming.copy(playbackContext = context.copy(videoId = "wrong-episode")),
+        )) {
+            val rejected = repair(other)
+            assertNull(rejected.episodeResume)
+            assertEquals(0L, rejected.playable.startPositionMs)
+        }
+        requireNotNull(old.episodeResume).retire()
+        assertNull(repair(incoming).episodeResume)
     }
 
     @Test fun inFlightManualResumeSurvivesOnlyAnExactTimelineReplacement() {
@@ -1293,6 +1383,131 @@ class PlayerSourceSwitchingTest {
         assertEquals("Mounted disposal is the only incoming close", 1, fixture.incomingLease.closes)
     }
 
+    @Test fun expiredSelectionRetriesTheLiveRequestOnceAndNeverPublishesTheOldLink() = runBlocking {
+        for (episode in listOf(false, true)) for (secondExpires in listOf(false, true)) {
+            val fixture = LeaseFixture(episode)
+            val retired = CountingLease()
+            val fresh = fixture.source.copy(nativePlaybackToken = "fresh")
+            var retries = 0
+            var published = 0
+            fixture.beforePublish = { published++ }
+            val old = PlayerSourceSwitchResolution(
+                Playable("https://fixture.invalid/old", "Old", playbackLease = retired, selectionAdmission = { false }),
+                fixture.source, PlayerSourceSwitchCommitGate(), { true }, { error("old selection adopted") },
+                commitRejected = { fixture.rollbacks++ },
+            ).onSelectionExpired {
+                retries++
+                assertEquals(1, retired.closes)
+                assertEquals(1, fixture.rollbacks)
+                assertEquals(0, published)
+                Result.success(PlayerSourceSwitchResolution(
+                    Playable("https://fixture.invalid/new", "New", playbackLease = fixture.incomingLease,
+                        selectionAdmission = { !secondExpires }),
+                    fresh, PlayerSourceSwitchCommitGate(), { true }, { fixture.commits++ },
+                ).onSelectionExpired { error("unbounded selection retry") })
+            }
+            fixture.resolve { Result.success(old) }
+            assertEquals(1, retries)
+            assertEquals(1, published)
+            assertEquals(0, fixture.outgoingLease.closes)
+            assertFalse(fixture.state.isSwitching)
+            if (secondExpires) {
+                fixture.assertRejected()
+                assertSame(fixture.outgoing, fixture.state.playable)
+            } else {
+                assertEquals(1, fixture.commits)
+                assertEquals(0, fixture.incomingLease.closes)
+                assertEquals("New", fixture.state.playable.title)
+                assertSame(fresh, fixture.state.currentSource)
+            }
+        }
+    }
+
+    @Test fun onlyALiveWarmDirectRequestCanRelistAfterItsPreparationAlsoExpires() = runBlocking {
+        for (case in listOf("refresh", "ticket", "host", "gate", "provider", "unchanged", "back")) {
+            val fixture = LeaseFixture(true)
+            val retired = CountingLease()
+            var retries = 0
+            val gate = PlayerSourceSwitchCommitGate()
+            val old = PlayerSourceSwitchResolution(
+                Playable("https://fixture.invalid/old", "Old", playbackLease = retired,
+                    selectionAdmission = { case == "unchanged" }, providerAdmission = { case != "provider" }),
+                fixture.source, gate, { false }, { error("expired preparation published") },
+                commitRejected = {
+                    fixture.rollbacks++
+                    if (case == "back") fixture.coordinator.invalidateIfCurrent(fixture.pendingState.outerSessionId)
+                },
+            ).onSelectionExpired(preparedRequest = { case != "ticket" }) {
+                retries++
+                assertEquals(1, retired.closes)
+                assertEquals(1, fixture.rollbacks)
+                Result.success(PlayerSourceSwitchResolution(
+                    Playable("https://fixture.invalid/new", "New", playbackLease = fixture.incomingLease),
+                    fixture.source.copy(nativePlaybackToken = "fresh"), PlayerSourceSwitchCommitGate(),
+                    { true }, { fixture.commits++ },
+                ))
+            }
+            when (case) {
+                "gate" -> gate.invalidate()
+                "host" -> {
+                    assertFalse(old.commitIfCurrent { false })
+                    assertNull(old.takeSelectionRefresh())
+                }
+                else -> Unit
+            }
+            if (case != "host") fixture.resolve { Result.success(old) }
+            assertEquals(case, 1, retired.closes)
+            assertEquals(case, 1, fixture.rollbacks)
+            assertEquals(case, if (case == "refresh") 1 else 0, retries)
+            assertEquals(case, retries, fixture.commits)
+            assertEquals(case, 0, fixture.outgoingLease.closes)
+        }
+    }
+
+    @Test fun aFreshSourceTokenCannotSubstituteAnotherFileForAManualPick() = runBlocking {
+        val fixture = LeaseFixture(false)
+        val other = fixture.source.copy(nativePlaybackToken = "fresh", url = "https://fixture.invalid/other")
+        fixture.resolve {
+            Result.success(PlayerSourceSwitchResolution(
+                Playable(other.url!!, "Different file", playbackLease = fixture.incomingLease),
+                other, PlayerSourceSwitchCommitGate(), { true }, { fixture.commits++ },
+                commitRejected = { fixture.rollbacks++ },
+            ))
+        }
+        fixture.assertRejected()
+        assertSame(fixture.outgoing, fixture.state.playable)
+    }
+
+    @Test fun expiredSelectionCannotReviveCancellationOrCrossAnotherRequestOrOwner() = runBlocking {
+        for (episode in listOf(false, true)) for (case in listOf("owner", "provider", "back", "replace", "during")) {
+            val fixture = LeaseFixture(episode)
+            val retired = CountingLease()
+            var retries = 0
+            val old = PlayerSourceSwitchResolution(
+                Playable("https://fixture.invalid/old", "Old", playbackLease = retired, selectionAdmission = { false },
+                    providerAdmission = { case != "provider" }),
+                fixture.source, PlayerSourceSwitchCommitGate(), { case != "owner" }, { error("retired") },
+                commitRejected = {
+                    when (case) {
+                        "back" -> fixture.coordinator.invalidateIfCurrent(fixture.pendingState.outerSessionId)
+                        "replace" -> fixture.coordinator.replaceOuterSession()
+                    }
+                },
+            ).onSelectionExpired {
+                retries++
+                fixture.coordinator.invalidateIfCurrent(fixture.pendingState.outerSessionId)
+                Result.success(fixture.resolution())
+            }
+            fixture.resolve { Result.success(old) }
+            assertEquals(if (case == "during") 1 else 0, retries)
+            assertEquals(1, retired.closes)
+            assertEquals(retries, fixture.incomingLease.closes)
+            assertEquals(0, fixture.commits)
+            assertEquals(0, fixture.outgoingLease.closes)
+            assertSame(fixture.outgoing, fixture.state.playable)
+        }
+    }
+
     /** Intentionally non-idempotent: production must supply one-shot disposal. */
     private class CountingLease : AutoCloseable {
         var closes = 0
@@ -1301,7 +1516,8 @@ class PlayerSourceSwitchingTest {
 
     private class LeaseFixture(private val episodeSwitch: Boolean) {
         val coordinator = PlayerSourceSwitchCoordinator()
-        val source = StreamSource("next", "Fixture", "Next", url = "https://fixture.invalid/next")
+        val source = StreamSource("next", "Fixture", "Next", url = "https://fixture.invalid/next",
+            sourceInstallation = com.vortx.android.model.SourceInstallation(), nativePlaybackToken = "selected")
         val episode = Episode("episode-2", "Second", 1, 2)
         val outgoingLease = CountingLease()
         val incomingLease = CountingLease()

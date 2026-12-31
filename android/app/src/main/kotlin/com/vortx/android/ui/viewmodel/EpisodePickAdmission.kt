@@ -17,6 +17,18 @@ import com.vortx.android.sources.SourcePrefsSnapshot
 import kotlinx.coroutines.CancellationException
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
+/** A route is permission to ask the resolver for an existing file, never a play gesture. */
+internal class EpisodeCloudRoutes(private val plan: () -> TorrentRoutePlan?) {
+    private var snapshot: TorrentRoutePlan? = null
+
+    fun allows(row: StreamSource): Boolean {
+        val hash = row.torrentRouteHash() ?: return false
+        if (row.sourceInstallation == null || row.nativePlaybackToken.isNullOrBlank()) return false
+        val route = snapshot?.takeIf { it.isCurrent() } ?: plan()?.also { snapshot = it } ?: return false
+        return route.isCurrent() && route.service(hash, row) != null
+    }
+}
+
 /** One live panel/Previous gesture. An installed cloud route can read a held file,
  * never create a transfer or turn an instant link into a peer download. */
 internal class EpisodePickAdmission(
@@ -25,23 +37,20 @@ internal class EpisodePickAdmission(
     private val watchedPeer: Boolean,
     private val peerGrant: (StreamSource) -> (() -> Boolean)?,
     private val accountCurrent: (() -> Boolean)?,
-    private val plan: () -> TorrentRoutePlan?,
+    plan: () -> TorrentRoutePlan?,
 ) {
     enum class Route { DIRECT, CLOUD, PEER }
 
-    // One gesture can rank many hashes. Reuse the account snapshot only while
-    // its owner, profile, request, credentials and cache evidence are current.
-    private var snapshot: TorrentRoutePlan? = null
+    private val cloud = EpisodeCloudRoutes(plan)
 
     fun route(row: StreamSource): Route? {
         if (!current() || !member(row)) return null
         if (!row.isTorrent) return Route.DIRECT
-        val hash = row.torrentRouteHash() ?: return null
+        if (row.torrentRouteHash() == null) return null
         if (row.sourceInstallation == null || row.nativePlaybackToken.isNullOrBlank()) return null
         if (watchedPeer && row.fileIdx != null && peerGrant(row) != null) return Route.PEER
         if (accountCurrent?.invoke() != true) return null
-        val route = snapshot?.takeIf { it.isCurrent() } ?: plan()?.also { snapshot = it } ?: return null
-        return Route.CLOUD.takeIf { route.isCurrent() && route.service(hash, row) != null }
+        return Route.CLOUD.takeIf { cloud.allows(row) }
     }
 
     suspend fun resolveHash(row: StreamSource, resolve: suspend () -> Result<Playable>): Result<Playable> {
@@ -75,39 +84,55 @@ internal class EpisodePickAdmission(
 
 /** A presented cloud or Usenet file supplies order and audio intent only after normal admission. */
 internal class EpisodePickOrder(
-    watched: StreamSource,
+    private val watched: StreamSource,
     private val target: Episode,
     private val prefs: SourcePrefsSnapshot,
     intent: PlaybackAudioIntent?,
+    private val catalogue: String? = null,
 ) {
     private val intent = intent?.takeIf {
         !prefs.preferredAudioOnly || prefs.audioLanguages.isEmpty() ||
             it.language in prefs.audioLanguages.mapNotNull(::playbackAudioLanguage)
     }
-    private val team = StreamRanking.episodeFile(watched).team
     private val expected = DebridResolver.Episode(target.season, target.episode)
     private fun numbered(row: StreamSource) = episodeFileClaim(row.filename ?: row.title, expected) == true
-    private fun sameTeam(row: StreamSource) = team != null && StreamRanking.episodeFile(row).team == team
+    private fun sameTeam(row: StreamSource) = WatchedRelease.samePickedTeam(watched, row)
+    private class Pick(val row: StreamSource, val rank: Int, val cache: Int, val extra: Boolean, val learned: Boolean) {
+        val size = WatchedRelease.episodeBytes(row)
+        val height = StreamRanking.episodeFile(row).height
+    }
 
     fun ordered(admitted: List<StreamSource>, pinned: Boolean): List<StreamSource> {
         val sparse = mutableListOf<StreamSource>()
-        val ordered = admitted.mapNotNull { row ->
+        val keepOrder = pinned || prefs.useAddonOrder
+        val watchedSize = WatchedRelease.episodeBytes(watched)
+        val choices = admitted.mapNotNull { row ->
             val voice = WatchedRelease.upNextAudioRank(row, intent?.language, target.title, prefs) ?: return@mapNotNull null
             // Even a matching team tag on an unnumbered file can belong to a film.
             if (!numbered(row)) {
-                if (voice != 2) sparse.add(row)
+                if (voice != 2 && !WatchedRelease.requiresPickedNumber(watched)) sparse.add(row)
                 return@mapNotNull null
             }
             val matches = sameTeam(row)
-            row to when {
-                voice == 2 && (!matches || prefs.preferredAudioOnly || intent?.role != PlaybackAudioIntent.Role.MAIN) ->
-                    return@mapNotNull null
-                voice == 2 -> 4
-                pinned || prefs.useAddonOrder -> 0
-                matches -> voice
-                else -> 2 + voice
-            }
-        }.sortedBy { it.second }.map { it.first }
+            if (voice == 2 && (!matches || prefs.preferredAudioOnly || intent?.role != PlaybackAudioIntent.Role.MAIN))
+                return@mapNotNull null
+            val rank = if (voice == 2) 4 else if (keepOrder) 0 else if (matches) voice else 2 + voice
+            Pick(row, rank, if (keepOrder) 0 else WatchedRelease.cacheRank(row),
+                !keepOrder && WatchedRelease.supplement(row, target.title),
+                !keepOrder && catalogue != null && !WatchedRelease.catalogueMember(row, catalogue))
+        }
+        val largest = choices.groupBy { it.height }.mapValues { (_, copies) -> copies.maxOf { it.size ?: 0L } }
+        val previous = StreamRanking.episodeFile(watched).height
+        fun short(pick: Pick): Boolean {
+            if (keepOrder) return false
+            val size = pick.size ?: return false
+            val height = pick.height ?: return false
+            val prior = watchedSize?.takeIf { previous == height } ?: 0L
+            return size <= maxOf(prior, largest[height] ?: 0L) / 4
+        }
+        val ordered = choices.sortedWith(compareBy<Pick> { it.rank == 4 }
+            .thenBy { it.extra || short(it) }.thenBy { it.learned }.thenBy { it.cache }.thenBy { it.rank })
+            .map { it.row }
         return StreamRanking.knownDeadLast(ordered) + sparse
     }
 

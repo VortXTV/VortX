@@ -31,7 +31,17 @@ internal class TrailerDelivery(
     private val video: TrailerRefusals.Track,
     private val audio: TrailerRefusals.Track? = null,
     private val master: TrailerRefusals.Track? = null,
+    private val fileBytes: Long? = null,
 ) {
+    val playlist get() = master != null
+    fun pictureRefused() = video.denied()
+    fun soundRefused() = audio?.denied() == true
+
+    // Only a known small, complete local delivery may retain up to the first minute.
+    // Leave headroom for forward playback, metadata and allocator rounding on low-memory TVs.
+    fun retainBackBuffer(targetBytes: Int) = !playlist && fileBytes != null &&
+        fileBytes in 1L..minOf(targetBytes / 4L, 32L * 1024 * 1024)
+
     private val pictureKey = trailerTrackKey(playable.url)
     private val audioKey = playable.audioUrl?.let(::trailerTrackKey)
 
@@ -39,7 +49,7 @@ internal class TrailerDelivery(
         playable.mediaRef == null && playable.playbackContext == null && pictureKey == trailerTrackKey(playable.url) &&
         audioKey == playable.audioUrl?.let(::trailerTrackKey)
 
-    fun refused() = video.denied() || audio?.denied() == true
+    fun refused() = pictureRefused() || soundRefused()
 
     @Volatile private var playlistFailed = false
 
@@ -66,13 +76,28 @@ internal fun Playable.recordTrailerPlaylistError(status: Int, failedUrl: String)
     if (mount.delivery.matches(this)) mount.delivery.playlistError(status, failedUrl, mount.offer.available())
 }
 
-/** Only a known failed delivery turns an otherwise clean end into a trailer failure. */
-internal fun Playable.shouldCloseFailedTrailer(ended: Boolean, failed: Boolean): Boolean {
+internal fun Playable.manualTrailerDelivery(): TrailerDelivery? {
+    val mount = mountIdentity as? ManualTrailerMount ?: return null
+    return mount.delivery.takeIf { it.matches(this) }
+}
+
+internal fun Playable.manualTrailerPlaylist() = manualTrailerDelivery()?.playlist == true
+
+internal fun Playable.retainTrailerBackBuffer(targetBytes: Int) =
+    manualTrailerDelivery()?.retainBackBuffer(targetBytes) == true
+
+internal const val TRAILER_TAIL_MS = 3_000L
+
+/** A transport can report EOF after a short response. Conversely a refused speculative read
+ * does not spoil a trailer whose buffered frames actually played through its normal tail. */
+internal fun Playable.shouldCloseFailedTrailer(
+    ended: Boolean, failed: Boolean, positionMs: Long = 0L, durationMs: Long = 0L,
+): Boolean {
     if (!isTrailer) return false
     if (failed) return true
     if (!ended) return false
-    val mount = mountIdentity as? ManualTrailerMount ?: return false
-    return mount.delivery.matches(this) && mount.delivery.failed()
+    if (positionMs >= 0 && durationMs > 0) return durationMs - positionMs > TRAILER_TAIL_MS
+    return manualTrailerDelivery()?.failed() == true
 }
 
 internal fun Playable.refusedTrailerOffer(ended: Boolean, failed: Boolean): ManualTrailerOffer? {

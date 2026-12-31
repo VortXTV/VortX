@@ -101,6 +101,22 @@ class PlaybackStartupPresentationTest {
         assertEquals(PlaybackStartupEvidence.MPV_CONFIGURED_SETTLED_CLOCK,
             evidence(video(850.0), video(850.2)))
     }
+    @Test fun aLongBackgroundStartLeavesTwoFreshForegroundPicturesAndABoundedRetry() {
+        val budget = StartupSampleBudget()
+        repeat(59) { assertTrue(budget.take(it * 200L)) }
+        repeat(100) { assertFalse(budget.take(12_000L + it * 200L, background = true)) }
+        assertTrue(budget.take(32_000L))
+        assertFalse(budget.take(32_200L))
+        budget.resumeForeground()
+        assertTrue(budget.take(32_201L))
+        assertNull(evidence(video(32.0), video(32.2), budget.intervalMs))
+        assertFalse(budget.take(32_400L))
+        assertTrue(budget.take(32_401L))
+        assertEquals(PlaybackStartupEvidence.MPV_CONFIGURED_SETTLED_CLOCK,
+            evidence(video(32.2), video(32.4), budget.intervalMs))
+        assertEquals(58, (1..100).count { budget.take(32_401L + it * 200L) })
+    }
+
     @Test fun nativeSampleBudgetCannotBecomePermanentPolling() {
         val budget = StartupSampleBudget()
         assertEquals(60, (0..1000).count { budget.take(it * 200L) })

@@ -27,10 +27,12 @@ class DirectTrailer private constructor(
     internal fun accepts(detail: MetaDetail) = detail.id == id && detail.type == type &&
         detail.directTrailer === this && detail.trailerYouTubeId == youtube && PlaybackOwnerEpoch.isCurrent(owner)
 
-    internal fun sameChoice(other: DirectTrailer): Boolean =
+    internal fun contains(url: String) = files.any { it.url == url }
+
+    internal fun retains(other: DirectTrailer, url: String): Boolean =
         owner === other.owner && PlaybackOwnerEpoch.isCurrent(owner) && id == other.id && type == other.type &&
-            youtube == other.youtube && files.size == other.files.size && files.indices.all { i ->
-                files[i].url == other.files[i].url && files[i].language == other.files[i].language
+            youtube == other.youtube && files.any { file ->
+                file.url == url && other.files.any { it.url == url && it.language == file.language }
             }
 
     internal fun playable(detail: MetaDetail, languages: List<String>): Playable? {

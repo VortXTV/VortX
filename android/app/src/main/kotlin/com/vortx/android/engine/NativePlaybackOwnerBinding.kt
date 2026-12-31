@@ -1,5 +1,6 @@
 package com.vortx.android.engine
 
+import com.vortx.android.model.SourceInstallation
 import org.json.JSONObject
 
 /**
@@ -13,6 +14,32 @@ internal fun nativePlaybackOwnerChanged(before: JSONObject, after: JSONObject): 
     val previous = NativeAccountBinding.read(before, previousID)
     val next = NativeAccountBinding.read(after, nextID)
     return previousID != nextID || !previous.matches(next)
+}
+
+/** Cheap observation for an already displayed selection. All media still needs a live admission. */
+internal class NativeSourceSelection(private val session: Any, private val owner: VortxNativeOwner) {
+    fun sameViewer(other: NativeSourceSelection?): Boolean =
+        other != null && session === other.session && owner.sameViewer(other.owner)
+    fun sameInstallations(other: NativeSourceSelection?): Boolean =
+        other != null && session === other.session && owner.sameInstallations(other.owner)
+    fun sameSource(other: NativeSourceSelection?): Boolean =
+        other != null && session === other.session && owner.sameSource(other.owner)
+}
+
+/** A remembered release can follow a freshly issued row after another installation
+ * changes, or the same add-on is re-enabled. A row never brings back its old token.
+ * Keep no URLs or service credentials alive solely for this comparison. */
+internal class NativeInstalledSource(
+    installation: SourceInstallation, private val revision: Long, private val manifestID: String?,
+) {
+    private val identity = java.lang.ref.WeakReference(installation)
+    fun retired() = identity.get() == null
+
+    // The caller has already matched the exact transport digest and local viewer.
+    fun match(currentRevision: Long, currentID: String?): SourceInstallation? =
+        identity.get()?.takeIf {
+            revision == currentRevision || (!manifestID.isNullOrBlank() && manifestID == currentID)
+        }
 }
 
 /** Sync can retire an edit, a prepared selection, or the viewer itself. Only the last
@@ -49,6 +76,25 @@ private fun activeRegistry(state: JSONObject, bucket: String): Map<String, JSONO
     return ordered
 }
 
+// Compare all unknown fields conservatively. Only the specific edit permission or
+// manifest display version is irrelevant to a running episode.
+private fun equalExcept(a: JSONObject, b: JSONObject, except: String): Boolean {
+    val left = a.keys().asSequence().filterNot { it == except }.toSet()
+    return left == b.keys().asSequence().filterNot { it == except }.toSet() &&
+        left.all { NativeHostPreferences.equal(a.opt(it), b.opt(it)) }
+}
+
+private fun sameDescriptor(a: JSONObject, b: JSONObject?): Boolean {
+    if (b == null) return false
+    if (NativeHostPreferences.equal(a, b)) return true
+    val old = a.optJSONObject("manifest") ?: return false
+    val new = b.optJSONObject("manifest") ?: return false
+    if ((old.opt("id") as? String).isNullOrBlank()) return false
+    return (!old.has("version") || old.opt("version") is String) &&
+        (!new.has("version") || new.opt("version") is String) &&
+        equalExcept(a, b, "manifest") && equalExcept(old, new, "version")
+}
+
 internal fun nativePlaybackChange(
     before: JSONObject, after: JSONObject, primaryID: String,
     previousProfiles: JSONObject? = before.optJSONObject("hostProfilePreferences"),
@@ -60,8 +106,11 @@ internal fun nativePlaybackChange(
     val old = profile(before)
     val new = profile(after)
     fun differs(a: Any?, b: Any?) = !NativeHostPreferences.equal(a, b)
-    if (listOf("id", "owner", "deleted", "account", "parental", "pin").any { differs(old.opt(it), new.opt(it)) })
+    if (listOf("id", "owner", "deleted", "account", "pin").any { differs(old.opt(it), new.opt(it)) })
         return NativePlaybackChange.VIEWER
+    val oldLimits = old.optJSONObject("parental") ?: return NativePlaybackChange.VIEWER
+    val newLimits = new.optJSONObject("parental") ?: return NativePlaybackChange.VIEWER
+    if (!equalExcept(oldLimits, newLimits, "familyEdit")) return NativePlaybackChange.VIEWER
 
     val profiles = after.optJSONObject("hostProfilePreferences")
     val bucket = when (old.optString("addons")) {
@@ -76,7 +125,7 @@ internal fun nativePlaybackChange(
     val orderChanged = try {
         val previous = activeRegistry(before, bucket)
         val current = activeRegistry(after, bucket)
-        if (previous.keys != current.keys || previous.any { (id, value) -> differs(value, current[id]) })
+        if (previous.keys != current.keys || previous.any { (id, value) -> !sameDescriptor(value, current[id]) })
             return NativePlaybackChange.INSTALLATIONS
         previous.keys.toList() != current.keys.toList()
     } catch (_: org.json.JSONException) {

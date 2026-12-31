@@ -115,6 +115,73 @@ class NativeProviderCredentialsTest {
     }
     private fun bind(store: NativeProviderTestStore, owner: Owner) = NativeProviderAccess.bind(NativeProviderVault(store), owner) {}
 
+    @Test fun `routine sync keeps provider playback identity but still commits and retires full record observations`() {
+        val account = SessionOwnerSnapshot.Account(id, 1)
+        bind(NativeProviderTestStore(), Owner(account))
+        val keys = setOf("realDebrid")
+        assertTrue(NativeProviderAccess.edit(mapOf("realDebrid" to "fixture")))
+        val pending = checkNotNull(NativeProviderAccess.captureProspective(account))
+        val guard = checkNotNull(NativeProviderAccess.capture(keys) { true }).first
+        val revision = NativeProviderAccess.revision.value
+        val exact = checkNotNull(NativeProviderAccess.read(keys)).revision
+        try {
+            val mirrored = checkNotNull(NativeProviderAccess.merge(account, JSONObject().put("progress", 42)))
+            assertEquals(42, mirrored.getInt("progress"))
+            assertNotNull(NativeProviderAccess.merge(account, mirrored))
+            assertEquals(revision, NativeProviderAccess.revision.value)
+            assertEquals(exact, checkNotNull(NativeProviderAccess.read(keys)).revision)
+            assertTrue(NativeProviderAccess.current(guard))
+            assertEquals(true, NativeProviderAccess.hasPending(account))
+            assertThrows(IllegalStateException::class.java) { pending.withCurrent(JSONObject()) { Unit } }
+        } finally { pending.close() }
+    }
+
+    @Test fun `ignored events are quiet while real relinks clears and account replacement retire playback`() {
+        val account = SessionOwnerSnapshot.Account(id, 1)
+        val owner = Owner(account)
+        val store = NativeProviderTestStore()
+        bind(store, owner)
+        fun receive(value: String?, clock: Long) = NativeProviderAccess.merge(account, JSONObject()
+            .put("nativeProviderCredentials", wire(mapOf("realDebrid" to value), clock)))
+        val start = NativeProviderAccess.revision.value
+        assertNotNull(receive("fixture", 10))
+        assertEquals(start + 1, NativeProviderAccess.revision.value)
+        val guard = checkNotNull(NativeProviderAccess.capture(setOf("realDebrid")) { true }).first
+        assertNotNull(receive("older", 9))
+        assertNotNull(receive("fixture", 10))
+        assertTrue(NativeProviderAccess.current(guard))
+        assertEquals(start + 1, NativeProviderAccess.revision.value)
+        assertNotNull(receive("fixture", 11))
+        assertFalse(NativeProviderAccess.current(guard))
+        assertEquals(start + 2, NativeProviderAccess.revision.value)
+        assertNotNull(receive(null, 12))
+        assertNotNull(receive(null, 12))
+        assertEquals(start + 3, NativeProviderAccess.revision.value)
+        assertTrue(NativeProviderAccess.edit(mapOf("realDebrid" to null)))
+        assertEquals(start + 4, NativeProviderAccess.revision.value)
+        owner.current = SessionOwnerSnapshot.Account(id, 2)
+        NativeProviderAccess.accountChanged()
+        assertNull(receive("late", 20))
+        assertEquals(start + 5, NativeProviderAccess.revision.value)
+        bind(store, owner)
+        assertEquals(start + 6, NativeProviderAccess.revision.value)
+    }
+
+    @Test fun `legacy baseline changes retire playback once and same account polls stay quiet`() {
+        val account = SessionOwnerSnapshot.Account(id, 1)
+        bind(NativeProviderTestStore(), Owner(account))
+        val start = NativeProviderAccess.revision.value
+        assertNotNull(NativeProviderAccess.merge(account, JSONObject()))
+        assertEquals(start, NativeProviderAccess.revision.value)
+        fun receive(value: String) = NativeProviderAccess.merge(account,
+            JSONObject().put("apiKeys", JSONObject().put("tmdb", value)))
+        assertNotNull(receive("fixture"))
+        assertNotNull(receive("fixture"))
+        assertEquals(start + 1, NativeProviderAccess.revision.value)
+        assertNotNull(receive("replacement"))
+        assertEquals(start + 2, NativeProviderAccess.revision.value)
+    }
+
     @Test fun `Restore excludes lazy provider bootstrap direct writes and binding replacement`() {
         val account = SessionOwnerSnapshot.Account(id, 1)
         val owner = Owner(account)

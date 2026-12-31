@@ -55,12 +55,21 @@ internal fun MetaDetail.manualTrailerAccess(
         takeIf { directTrailer?.accepts(it) == true })
 }
 
-internal fun MetaDetail.sameTrailerChoice(other: MetaDetail): Boolean {
+/** A refresh may reorder or add unrelated clips. A file actually chosen at the tap must
+ * still be available for the same title, viewer and language before publication. */
+internal fun MetaDetail.sameTrailerChoice(other: MetaDetail, selected: Playable? = null): Boolean {
     if (id != other.id || type != other.type || trailerYouTubeId != other.trailerYouTubeId ||
         liveEvidence != other.liveEvidence || queueBlocked != other.queueBlocked ||
-        hasEpisodeChoices != other.hasEpisodeChoices) return false
-    val files = directTrailer ?: return other.directTrailer == null
-    return other.directTrailer?.let(files::sameChoice) == true
+        hasEpisodeChoices != other.hasEpisodeChoices || directTrailer?.accepts(this) == false ||
+        other.directTrailer?.accepts(other) == false) return false
+    if (selected == null) return true
+    if (!selected.isTrailer || selected.isLive || selected.privateSession != null ||
+        selected.mediaRef != null || selected.playbackContext != null) return false
+    val tapped = other.directTrailer
+    if (tapped != null && tapped.contains(selected.url)) {
+        return directTrailer?.retains(tapped, selected.url) == true
+    }
+    return trailerYouTubeId != null || other.directTrailer == null
 }
 
 /** Use only the files from this title response. A specifically requested dub never changes clips. */

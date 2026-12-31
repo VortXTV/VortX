@@ -87,21 +87,18 @@ object YouTubeDirectResolver {
             for (client in clients) {
                 coroutineContext.ensureActive()
                 val streaming = withTimeoutOrNull(CLIENT_TIMEOUT_MS) {
-                    fetchStreamingData(videoId, client, config)
+                    fetchStreamingData(videoId, client, config, maxHeight, prefLangs)
                 }
                 when (streaming) {
                     is FetchResult.LoginRequired -> continue
                     is FetchResult.Miss, null -> { allLoginRequired = false; continue }
                     is FetchResult.Data -> {
                         allLoginRequired = false
-                        val resolved = pick(streaming.streaming, maxHeight, prefLangs, client.ua, streaming.seconds)
-                            ?.receivedAt(streaming.date, streaming.received)
-                        if (resolved != null) {
-                            // An HLS-only offer is metadata until the player validates its master.
-                            if (resolved.videoUrl == resolved.hlsManifestUrl) return resolved.copy(deferredCacheKey = cacheKey)
-                            cacheSet(cacheKey, resolved)
-                            return resolved
-                        }
+                        val resolved = streaming.resolved
+                        // An HLS-only offer is metadata until the player validates its master.
+                        if (resolved.videoUrl == resolved.hlsManifestUrl) return resolved.copy(deferredCacheKey = cacheKey)
+                        cacheSet(cacheKey, resolved)
+                        return resolved
                     }
                 }
             }
@@ -203,8 +200,8 @@ object YouTubeDirectResolver {
 
     /// The outcome of one `/player` POST: the streamingData, a login gate (feeds the forced-refresh retry), or
     /// a plain miss.
-    private sealed interface FetchResult {
-        data class Data(val streaming: JSONObject, val seconds: Long?, val date: Long, val received: Long) : FetchResult
+    internal sealed interface FetchResult {
+        class Data(val resolved: Resolved) : FetchResult
         data object LoginRequired : FetchResult
         data object Miss : FetchResult
     }
@@ -216,6 +213,8 @@ object YouTubeDirectResolver {
         videoId: String,
         client: Client,
         config: WatchConfig,
+        maxHeight: Int,
+        preferredLanguages: List<String>,
     ): FetchResult = withContext(Dispatchers.IO) {
         var connection: HttpURLConnection? = null
         try {
@@ -234,21 +233,29 @@ object YouTubeDirectResolver {
                 config.visitorData?.let { setRequestProperty("x-goog-visitor-id", it) }
             }
             connection.outputStream.use { it.write(requestBody(videoId, client, config).toByteArray(Charsets.UTF_8)) }
-            if (connection.responseCode != 200) return@withContext FetchResult.Miss
-            val received = SystemClock.elapsedRealtime()
-            val date = connection.date
-            val text = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-            val obj = runCatching { JSONObject(text) }.getOrNull() ?: return@withContext FetchResult.Miss
-            val status = obj.optJSONObject("playabilityStatus")?.optString("status")
-            if (status == "LOGIN_REQUIRED") return@withContext FetchResult.LoginRequired
-            if (status != "OK") return@withContext FetchResult.Miss
-            val streaming = obj.optJSONObject("streamingData") ?: return@withContext FetchResult.Miss
-            FetchResult.Data(streaming, obj.optJSONObject("videoDetails")?.optLong("lengthSeconds"), date, received)
+            readTrailerResponse(connection, maxHeight, preferredLanguages, client.ua)
         } catch (_: IOException) {
             FetchResult.Miss
         } finally {
             connection?.disconnect()
         }
+    }
+
+    internal fun readTrailerResponse(
+        connection: HttpURLConnection, maxHeight: Int, preferredLanguages: List<String>, userAgent: String,
+    ): FetchResult {
+        if (connection.responseCode != 200) return FetchResult.Miss
+        val received = SystemClock.elapsedRealtime()
+        val date = connection.date
+        val text = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+        val obj = runCatching { JSONObject(text) }.getOrNull() ?: return FetchResult.Miss
+        val status = obj.optJSONObject("playabilityStatus")?.optString("status")
+        if (status == "LOGIN_REQUIRED") return FetchResult.LoginRequired
+        if (status != "OK") return FetchResult.Miss
+        val streaming = obj.optJSONObject("streamingData") ?: return FetchResult.Miss
+        val seconds = obj.optJSONObject("videoDetails")?.optLong("lengthSeconds")
+        val resolved = pick(streaming, maxHeight, preferredLanguages, userAgent, seconds) ?: return FetchResult.Miss
+        return FetchResult.Data(resolved.receivedAt(date, received))
     }
 
     /// The InnerTube request body: videoId + the client context (with the scraped `visitorData` folded in),

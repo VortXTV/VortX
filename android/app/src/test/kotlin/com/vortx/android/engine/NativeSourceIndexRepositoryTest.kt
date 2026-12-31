@@ -527,7 +527,7 @@ class NativeSourceIndexRepositoryTest {
         val choice = source.indexOf("val selection = if (automatic || advance) automaticChoiceForAdvance(target.id, observedEnglish = observedEnglish)")
         val lookup = source.indexOf("startSourceLoad(target.id, switchAddon = if (selection != null) null else bingePreference()?.addon, advance = selection)")
         assertTrue("Both Next paths require an admitted selection before the source lookup", choice in 0 until lookup)
-        val admission = source.substring(choice, lookup).substringBefore("val budget = episodeBudget()")
+        val admission = source.substring(choice, lookup).substringBefore("protectSwitchSelection()")
         assertTrue(admission.contains("if (!automatic && episodeAdvance != null && switchIsCurrent != null)"))
         assertTrue(admission.contains("automaticChoiceForAdvance(target.id, deliberate = true) else null)"))
         assertTrue(admission.substringAfter("deliberate = true) else null)").trimStart().startsWith("?: return Result.failure"))

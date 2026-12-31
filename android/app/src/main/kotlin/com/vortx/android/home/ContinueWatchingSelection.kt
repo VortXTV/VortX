@@ -3,11 +3,15 @@ package com.vortx.android.home
 import android.content.Context
 import android.content.SharedPreferences
 import com.vortx.android.data.ContinueWatchingOwner
+import com.vortx.android.iptv.LiveLockRules
 import com.vortx.android.model.Catalog
+import com.vortx.android.model.Episode
+import com.vortx.android.model.MetaDetail
 import com.vortx.android.model.MetaItem
 import com.vortx.android.player.PlaybackOwnerEpoch
 import com.vortx.android.player.PlaybackOwnerToken
 import com.vortx.android.profile.ProfileStore
+import com.vortx.android.sources.SourceRequestFence
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
@@ -112,6 +116,7 @@ class ContinueWatchingAdmission internal constructor(
     internal val peerTarget: com.vortx.android.downloads.PeerReselection? = null,
     internal val sourceChoice: MetaItem? = null,
     private val acceptsPosition: () -> Boolean = { true },
+    internal val localViewer: (() -> Boolean)? = null,
     private val acceptsCapture: () -> Boolean,
 ) {
     // A mounted player may legitimately advance its own clock. Only a pending press requires the exact position.
@@ -119,6 +124,125 @@ class ContinueWatchingAdmission internal constructor(
 
     fun isCurrent(): Boolean = downloadedResumeOwner?.let(PlaybackOwnerEpoch::isCurrent) != false &&
         runCatching(acceptsCapture).getOrDefault(false)
+}
+
+/** The rail can already be showing the following episode when the mounted player reaches EOF.
+ * Keep the exact rendered target and position mandatory for the tap, including its final Ready. */
+internal fun localContinueWatchingAdmission(
+    epoch: PlaybackOwnerToken,
+    item: MetaItem,
+    row: () -> MetaItem?,
+    viewer: () -> Boolean,
+    renderedDownloadId: String? = null,
+    tap: () -> Boolean = { true },
+): ContinueWatchingAdmission {
+    val revision = ContinueWatchingSelectionRevision.current()
+    return ContinueWatchingAdmission(epoch, renderedDownloadId,
+        acceptsPosition = { row()?.matchesContinueWatchingResume(item) == true },
+        localViewer = { revision == ContinueWatchingSelectionRevision.current() && viewer() &&
+            revision == ContinueWatchingSelectionRevision.current() }) {
+        viewer() && tap() && row() != null
+    }
+}
+
+internal class ContinueWatchingEpisode(private val titleId: String, private val target: Episode) {
+    @Volatile private var checked: MetaDetail? = null
+
+    fun accepts(detail: MetaDetail?): Boolean {
+        if (detail == null || detail.id != titleId || detail.type != com.vortx.android.model.MediaType.SERIES) return false
+        if (checked === detail) return true
+        val row = detail.videos.singleOrNull { it.id == target.id } ?: return false
+        if (row.season != target.season || row.episode != target.episode ||
+            row.hasExplicitSeason != target.hasExplicitSeason || row.hasExplicitEpisode != target.hasExplicitEpisode) return false
+        checked = detail
+        return true
+    }
+}
+
+/** A protected catalogue may contain thousands of episodes. Reuse only a positive check for
+ * the exact immutable policy and detail. Always obtain the current policy from the repository. */
+internal class ContinueWatchingVisibility(private val card: MetaItem, private val policy: () -> LiveLockRules) {
+    @Volatile private var approved: Pair<LiveLockRules, MetaDetail>? = null
+
+    fun allows(detail: MetaDetail): Boolean {
+        val rules = policy()
+        if (!rules.protected) return true
+        approved?.let { if (it.first === rules && it.second === detail) return true }
+        if (!rules.allowsGeneral(card) || !rules.allowsGeneral(detail) || policy() !== rules) return false
+        approved = rules to detail
+        return true
+    }
+}
+
+/** One local player can hand off to its explicit episode picker and back. Each change retires
+ * the previous admission, including callbacks already suspended in a provider operation. */
+internal class ContinueWatchingMount(
+    private val opening: ContinueWatchingAdmission?,
+    private val profileAccess: () -> Any? = { ProfileStore.sharedOrNull()?.preparedPlaybackAccess },
+) {
+    private inner class Lease(
+        val profile: Any,
+        val allowed: () -> Boolean,
+        val request: SourceRequestFence.Token? = null,
+        val selected: (SourceRequestFence.Token) -> Boolean = { false },
+    ) {
+        val grant = ContinueWatchingAdmission(acceptsPosition = { false }) {
+            mounted.get() === this && (request == null || selected(request)) && allowed() &&
+                (request == null || selected(request)) && mounted.get() === this
+        }
+    }
+
+    private val mounted = java.util.concurrent.atomic.AtomicReference<Lease?>()
+    val current get() = mounted.get()?.grant ?: opening
+    val picker get() = mounted.get()?.takeIf { it.request != null }?.grant
+
+    fun accept(item: MetaItem, profile: Any, safe: () -> Boolean) {
+        val card = opening ?: return
+        val viewer = card.localViewer ?: return
+        val epoch = card.downloadedResumeOwner ?: return
+        if (item.continueWatchingAdmission !== card || card.renderedDownloadId != null ||
+            card.sourceChoice != null || card.peerTarget != null || profileAccess() !== profile || !card.canStart()) return
+        val previous = mounted.get()
+        if (previous?.grant?.isCurrent() == true) return
+        mounted.compareAndSet(previous, Lease(profile, allowed = {
+            PlaybackOwnerEpoch.isCurrent(epoch) && profileAccess() === profile && safe() && viewer() &&
+                profileAccess() === profile && PlaybackOwnerEpoch.isCurrent(epoch)
+        }))
+    }
+
+    fun chooseEpisode(request: SourceRequestFence.Token, selected: (SourceRequestFence.Token) -> Boolean) {
+        val player = mounted.get() ?: return
+        if (player.request != null || request.targetId.isNullOrBlank() || !player.grant.isCurrent() || !selected(request)) return
+        mounted.compareAndSet(player, Lease(player.profile, player.allowed, request, selected))
+    }
+
+    // Refresh and audio re-ranking allocate a new request even for the same episode. Never
+    // transfer a tap or an outstanding resolver, just permission to display and pick fresh rows.
+    fun captureRefresh(): ((SourceRequestFence.Token) -> Unit)? {
+        val prior = mounted.get() ?: return null
+        val request = prior.request ?: return null
+        if (!prior.grant.isCurrent()) return null
+        return { next ->
+            if (next.generation == request.generation + 1 && next.profileId == request.profileId &&
+                next.targetId == request.targetId && mounted.get() === prior &&
+                prior.selected(next) && prior.allowed()) {
+                mounted.compareAndSet(prior, Lease(prior.profile, prior.allowed, next, prior.selected))
+            }
+        }
+    }
+
+    fun acceptPick(request: SourceRequestFence.Token?, profile: Any) {
+        val pick = mounted.get() ?: return
+        if (request == null || pick.request !== request || profile !== pick.profile || !pick.grant.isCurrent()) return
+        mounted.compareAndSet(pick, Lease(profile, pick.allowed))
+    }
+
+    fun clear() { mounted.set(null) }
+
+    fun captureExit(): () -> Unit {
+        val expected = mounted.get()
+        return { mounted.compareAndSet(expected, null) }
+    }
 }
 
 // Widening Float to Double is exact. Primitive equality keeps signed zeros equal and NaN unequal.

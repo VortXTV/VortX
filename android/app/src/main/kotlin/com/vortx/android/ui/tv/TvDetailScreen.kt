@@ -311,6 +311,7 @@ fun TvDetailScreen(
     LaunchedEffect(playback, metaState) {
         val ready = playback as? Playback.Ready
         if (ready != null && !ready.isAdmitted()) {
+            if (viewModel.retryExpiredReady(ready)) return@LaunchedEffect
             if (viewModel.playback.value === ready) {
                 ready.playable.playbackLease?.close()
                 viewModel.clearPlayback()

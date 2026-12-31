@@ -15,6 +15,7 @@ import com.vortx.android.player.PlayerProgressTimeline
 import com.vortx.android.player.ManualEpisodeResume
 import com.vortx.android.player.PlayerState
 import com.vortx.android.player.canReportPlayerProgress
+import com.vortx.android.player.openingResumeProtection
 import com.vortx.android.player.isRejectedPlayerEnd
 import com.vortx.android.ui.tv.TvPlaybackHistorySession
 import kotlinx.coroutines.CoroutineScope
@@ -64,6 +65,115 @@ class CastHistoryTransactionTest {
             assertEquals(listOf(82_850L), host.writes.map { it.positionMs })
             assertEquals(1, host.trackerStarts)
             assertEquals(1, host.commands.size)
+        }
+    }
+
+    @Test fun continueWatchingProtectsAnIgnoredDecoderSeekWithoutIssuingAnotherCommand() {
+        val file = Playable("https://fixture.invalid/episode", "Episode", startPositionMs = 400_000L)
+        assertNull(file.copy(startPositionMs = 5_000L).openingResumeProtection())
+        assertNull(file.copy(isTrailer = true).openingResumeProtection())
+        assertNull(file.copy(isLive = true).openingResumeProtection())
+        for (landing in listOf(null, 1_000L, 399_000L)) {
+            val host = Opening()
+            val opening = requireNotNull(file.openingResumeProtection())
+            host.timeline.episodeResume = opening
+            assertFalse(opening.pending)
+            host.sample = host.sample.copy(seekRevision = 5, seekPending = true, seekTargetMs = 400_000L,
+                startupEvidence = PlaybackStartupEvidence.MPV_CONFIGURED_SETTLED_CLOCK)
+            host.step()
+            host.tickAndExit()
+            assertTrue(host.writes.isEmpty())
+            host.sample = host.sample.copy(positionMs = landing ?: 4_000L, seekLandingMs = landing,
+                seekPending = false, seekTargetMs = null)
+            host.step()
+            host.tickAndExit()
+            if (landing == 399_000L) assertEquals(landing, host.writes.single().positionMs)
+            else {
+                assertTrue(host.writes.isEmpty())
+                assertEquals(400_000L, opening.protectedPositionMs)
+                host.sample = host.sample.copy(positionMs = 400_001L)
+                host.step()
+                host.tickAndExit()
+                assertEquals(400_001L, host.writes.single().positionMs)
+            }
+            assertTrue(host.commands.isEmpty())
+        }
+    }
+
+    @Test fun passiveProtectionHonoursTheViewerAndNeverSeeksForAWaitingGuest() {
+        for (guest in listOf(false, true)) {
+            val host = Opening()
+            val opening = if (guest) ManualEpisodeResume.protectOnly(83_000L) else ManualEpisodeResume.engineStart(83_000L)
+            host.timeline.episodeResume = opening
+            host.step()
+            host.tickAndExit()
+            assertTrue(host.commands.isEmpty())
+            assertTrue(host.writes.isEmpty())
+            assertEquals(guest, opening.followingOnly)
+            val before = host.sample
+            host.sample = before.copy(seekPending = true, seekTargetMs = 0L, seekRevision = 5)
+            opening.viewerSeek(before, host.sample, 0L)
+            assertFalse(opening.followingOnly)
+            host.step()
+            host.tickAndExit()
+            assertTrue(host.writes.isEmpty())
+            host.sample = host.sample.copy(positionMs = 0L, seekLandingMs = 0L, seekPending = false, seekTargetMs = null)
+            host.step()
+            host.tickAndExit()
+            assertEquals(0L, host.writes.single().positionMs)
+        }
+        for (hostClock in listOf(false, true)) {
+            val host = Opening()
+            val opening = ManualEpisodeResume.protectOnly(83_000L)
+            host.timeline.episodeResume = opening
+            host.step()
+            host.timeline.followHostClock(host.sample.copy(seekLoad = 21))
+            assertTrue(opening.followingOnly)
+            if (hostClock) host.timeline.followHostClock(host.sample)
+            host.sample = host.sample.copy(positionMs = if (hostClock) 12_345L else 83_010L)
+            host.step()
+            host.tickAndExit()
+            assertFalse(opening.followingOnly)
+            assertEquals(host.sample.positionMs, host.writes.single().positionMs)
+            assertTrue(host.commands.isEmpty())
+        }
+    }
+
+    @Test fun castAfterAnExpiredOpeningJumpKeepsTheSavedSpotThroughReceiverAndHandback() {
+        for (handback in listOf(false, true)) {
+            val host = Opening()
+            host.step()
+            assertNull(host.timeline.localCastStart(host.sample.castSeekStamp(3)))
+            host.sample = host.sample.copy(positionMs = 4_000L, seekPending = false, seekTargetMs = null)
+            host.step()
+            val stamp = host.sample.castSeekStamp(3)
+            assertEquals(CastSeekStamp(3, 5), host.timeline.localCastStart(stamp))
+            assertNull(host.timeline.localCastStart(CastSeekStamp(3, 6)))
+            host.sample = host.sample.copy(isBuffering = true)
+            assertNull(host.timeline.localCastStart(stamp))
+            host.sample = host.sample.copy(isBuffering = false)
+            val low = CastConfirmedProgress(OWNER, 12_000L, DURATION, true)
+            host.timeline.remote(low, true, null)
+            host.timeline.remote(low.copy(owner = "other", positionMs = 100_000L), true, null)
+            host.tickAndExit()
+            assertTrue(host.writes.isEmpty())
+            assertEquals(83_000L, host.timeline.episodeResume?.protectedPositionMs)
+            if (handback) {
+                host.timeline.remote(low, false, low.positionMs)
+                val ticket = requireNotNull(host.timeline.beginLocalResume(host.token, host.sample))
+                host.sample = host.sample.copy(seekRevision = 6, positionMs = low.positionMs, seekLandingMs = low.positionMs)
+                ticket.issued(host.sample)
+                assertTrue(host.timeline.acknowledgeLocalResume(ticket, host.token, OWNER, host.sample,
+                    low.positionMs, DURATION, false))
+                host.step()
+                host.tickAndExit()
+                assertTrue(host.writes.isEmpty())
+                host.sample = host.sample.copy(positionMs = 83_012L)
+                host.step()
+                host.tickAndExit()
+            } else host.timeline.remote(low.copy(positionMs = 83_012L), true, null)
+            assertEquals(83_012L, host.writes.single().positionMs)
+            assertEquals(listOf(83_000L), host.commands)
         }
     }
 

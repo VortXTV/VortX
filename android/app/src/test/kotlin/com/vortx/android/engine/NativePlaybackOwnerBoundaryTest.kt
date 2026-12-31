@@ -74,7 +74,7 @@ class NativePlaybackOwnerBoundaryTest {
         val records = JSONObject()
         for (id in listOf("a", "b")) {
             records.put(id, JSONObject().put("addedAt", clock).put("removedAt", 0).put("valueAt", clock)
-                .put("value", JSONObject().put("transportUrl", id).put("manifest", JSONObject().put("name", id))))
+                .put("value", JSONObject().put("transportUrl", id).put("manifest", JSONObject().put("name", id).put("id", id))))
         }
         return state().also { it.getJSONObject("nativeSync").getJSONObject("addons").put("main",
             JSONObject().put("records", records).put("order", JSONObject().put("ids", JSONArray(order)).put("updatedAt", clock))) }
@@ -102,6 +102,39 @@ class NativePlaybackOwnerBoundaryTest {
             else row.put("removedAt", 100)
             assertTrue(nativePlaybackChange(before, altered, "main") == NativePlaybackChange.INSTALLATIONS)
         }
+    }
+
+    @Test fun identicalLocalInstallationsCanFollowANewPublicationWithoutRevivingItsRows() {
+        val installation = com.vortx.android.model.SourceInstallation()
+        val slot = NativeInstalledSource(installation, 0, "channel")
+        assertTrue(slot.match(0, "channel") === installation)
+        assertTrue(slot.match(2, "channel") === installation)
+        assertTrue(slot.match(1, "different") == null)
+        assertTrue(slot.match(1, "") == null)
+        assertTrue(NativeInstalledSource(installation, 0, null).match(1, null) == null)
+        assertTrue(NativeInstalledSource(installation, 0, " ").match(1, " ") == null)
+    }
+
+    @Test fun familyEditAndManifestVersionKeepSourceButAccessAndCapabilitiesDoNot() {
+        fun profile(state: JSONObject) = state.getJSONObject("roster").getJSONObject("profiles").getJSONObject("main")
+        val before = installed()
+        val version = installed()
+        val manifest = version.getJSONObject("nativeSync").getJSONObject("addons").getJSONObject("main")
+            .getJSONObject("records").getJSONObject("a").getJSONObject("value").getJSONObject("manifest")
+        manifest.put("version", "3.12.0")
+        assertTrue(nativePlaybackChange(before, version, "main") == NativePlaybackChange.NONE)
+        val anonymous = installed()
+        anonymous.getJSONObject("nativeSync").getJSONObject("addons").getJSONObject("main")
+            .getJSONObject("records").getJSONObject("a").getJSONObject("value").getJSONObject("manifest").remove("id")
+        manifest.remove("id")
+        assertTrue(nativePlaybackChange(anonymous, version, "main") == NativePlaybackChange.INSTALLATIONS)
+        manifest.put("id", "a").put("resources", JSONArray().put("stream"))
+        assertTrue(nativePlaybackChange(before, version, "main") == NativePlaybackChange.INSTALLATIONS)
+        val edit = installed()
+        profile(edit).getJSONObject("parental").put("familyEdit", true)
+        assertTrue(nativePlaybackChange(before, edit, "main") == NativePlaybackChange.NONE)
+        profile(edit).getJSONObject("parental").put("maxAge", 12)
+        assertTrue(nativePlaybackChange(before, edit, "main") == NativePlaybackChange.VIEWER)
     }
 
     @Test fun onlyViewerAndAccessChangesRetireCurrentPlayback() {

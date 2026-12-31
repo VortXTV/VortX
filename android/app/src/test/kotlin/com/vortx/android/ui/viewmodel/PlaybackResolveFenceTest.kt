@@ -2,6 +2,12 @@ package com.vortx.android.ui.viewmodel
 
 import com.vortx.android.sources.SourceRequestFence
 import com.vortx.android.model.Playable
+import com.vortx.android.engine.NativeSourceSelection
+import com.vortx.android.engine.VortxAccountScope
+import com.vortx.android.engine.VortxNativeOwner
+import com.vortx.android.model.SourceInstallation
+import com.vortx.android.model.StreamSource
+import com.vortx.android.model.StreamGroup
 import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -15,6 +21,71 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PlaybackResolveFenceTest {
+    @Test fun readyCanRepeatOnlyAnExpiredLiveSelectionAndOnlyOnce() {
+        var admitted = true
+        var provider = true
+        var selection = true
+        var attempts = 0
+        val ready = Playback.Ready(Playable("https://media.example.org/2.mkv", "Show",
+            providerAdmission = { provider }, selectionAdmission = { selection })) { admitted }
+        ready.repeatSelection = { attempts++; true }
+        assertFalse(ready.refreshIfExpired(ready))
+        selection = false
+        assertFalse(ready.refreshIfExpired(Playback.Idle))
+        assertFalse(ready.refreshIfExpired(ready.copy()))
+        admitted = false
+        assertFalse(ready.refreshIfExpired(ready))
+        admitted = true
+        provider = false
+        assertFalse(ready.refreshIfExpired(ready))
+        assertEquals(0, attempts)
+        provider = true
+        assertTrue(ready.refreshIfExpired(ready))
+        assertFalse(ready.refreshIfExpired(ready))
+        assertEquals(1, attempts)
+        assertFalse(ready.isAdmitted())
+    }
+
+    @Test fun reloadOnlyForANewSourceGenerationOfThisExactViewerAndMount() {
+        val session = Any()
+        val owner = VortxNativeOwner(VortxAccountScope("fixture", "adult"), "adult", 7)
+        fun proof(snapshot: VortxNativeOwner, account: Any = session) = NativeSourceSelection(account, snapshot)
+        val before = proof(owner)
+        val changed = owner.copy(selectionRevision = 1)
+        assertTrue(changedSourceSelection(before, proof(changed)))
+        assertTrue(changedSourceSelection(before, proof(changed.copy(installationRevision = 1))))
+        assertFalse(changedSourceSelection(before, proof(owner.copy(editRevision = 1))))
+        assertFalse(changedSourceSelection(proof(changed), proof(changed)))
+        assertFalse(changedSourceSelection(before, proof(changed, Any())))
+        assertFalse(changedSourceSelection(before, proof(changed.copy(profileID = "kids"))))
+        assertFalse(changedSourceSelection(before, proof(changed.copy(revision = 9))))
+        assertFalse(changedSourceSelection(before, null))
+        assertFalse(changedSourceSelection(null, proof(changed)))
+    }
+
+    @Test fun refreshedChoiceNeedsTheSameUniqueVisibleInstallationFileAndTransportWithoutANewGrant() {
+        val old = StreamSource("row", "Fixture", "Show S01E02", url = "https://media.example.org/2.mkv",
+            sourceInstallation = SourceInstallation(), nativePlaybackToken = "first", filename = "Show.S01E02.mkv")
+        val fresh = old.copy(nativePlaybackToken = "fresh")
+        fun rows(vararg picks: StreamSource) = listOf(StreamGroup("Fixture", picks.toList(), "fixture"))
+        assertTrue(fresh === old.reboundDirectSelection(rows(fresh), rows(fresh)))
+        assertNull(old.reboundDirectSelection(emptyList(), rows(fresh)))
+        assertNull(old.reboundDirectSelection(rows(fresh), rows(fresh, fresh)))
+        assertNull(old.reboundDirectSelection(rows(fresh), rows(fresh, fresh.copy(url = "https://media.example.org/3.mkv"))))
+        for (other in listOf(fresh.copy(sourceInstallation = SourceInstallation()), fresh.copy(nativePlaybackToken = null),
+            fresh.copy(filename = "Show.S01E03.mkv"), fresh.copy(quality = "720p"), fresh.copy(bingeGroup = "other"),
+            fresh.copy(url = "https://media.example.org/3.mkv"), fresh.copy(fileIdx = 1))) {
+            assertNull(old.reboundDirectSelection(rows(other), rows(other)))
+        }
+        for (unsafe in listOf(old.copy(isTorrent = true), old.copy(url = null, nzbUrl = "fixture"),
+            old.copy(url = "https://127.0.0.1/2.mkv"), old.copy(url = "https://viewer@media.example.org/2.mkv"),
+            old.copy(sourceInstallation = null), old.copy(liveEvidence = true),
+            old.copy(isMediaServer = true), old.copy(requestHeaders = mapOf("Referer" to "fixture")),
+            old.copy(communityJsTransport = true))) {
+            assertFalse(unsafe.canRepeatDirectSelection())
+        }
+    }
+
     @Test fun stopIsRestrictedToTheDisplayedManualWatch() {
         val source = SourceRequestFence("a").begin("a", "movie")
         val fence = PlaybackResolveFence()

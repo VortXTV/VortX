@@ -54,7 +54,6 @@ import com.vortx.android.home.ContinueWatchingSource
 import com.vortx.android.home.ContinueWatchingPermit
 import com.vortx.android.home.SimklContinueWatchingModel
 import com.vortx.android.home.continueWatchingOwnerIsKnown
-import com.vortx.android.home.matchesContinueWatchingResume
 import com.vortx.android.home.matchesContinueWatchingTarget
 import com.vortx.android.home.withSelectedContinueWatchingRail
 import com.vortx.android.home.ContinueWatchingRefreshJob
@@ -879,11 +878,9 @@ class HomeViewModel internal constructor(
         fun row() = (_state.value as? UiState.Success)?.data?.firstOrNull {
             it.id == HomeRail.CONTINUE_CATALOG_ID && !it.readOnly
         }?.items?.singleOrNull { it.matchesContinueWatchingTarget(item) }
-        val admission = com.vortx.android.home.ContinueWatchingAdmission(ownerToken, renderedDownloadId,
-            acceptsPosition = { row()?.matchesContinueWatchingResume(item) == true }) {
-            original.selection.source == ContinueWatchingSource.LOCAL &&
-                original == currentContinueWatchingPermit() && isContinueWatchingTapCurrent(item) && row() != null
-        }
+        val admission = com.vortx.android.home.localContinueWatchingAdmission(ownerToken, item, ::row,
+            viewer = { original.selection.source == ContinueWatchingSource.LOCAL && original == currentContinueWatchingPermit() },
+            renderedDownloadId = renderedDownloadId, tap = { isContinueWatchingTapCurrent(item) })
         return item.copy(continueWatchingAdmission = admission).takeIf { admission.canStart() }
     }
 
@@ -1769,10 +1766,8 @@ class LibraryLandingViewModel(private val repo: CatalogRepository) : ViewModel()
         if (!continueWatchingOwnerIsKnown(owner, owner.profileId)) return null
         fun row() = (_state.value as? UiState.Success)?.data?.takeIf { it.owner == owner }
             ?.continueWatching?.singleOrNull { it.matchesContinueWatchingTarget(item) }
-        val admission = com.vortx.android.home.ContinueWatchingAdmission(downloadedResumeOwner = ownerToken,
-            acceptsPosition = { row()?.matchesContinueWatchingResume(item) == true }) {
-            repo.continueWatchingOwner() == owner && row() != null
-        }
+        val admission = com.vortx.android.home.localContinueWatchingAdmission(ownerToken, item, ::row,
+            viewer = { repo.continueWatchingOwner() == owner })
         return item.copy(continueWatchingAdmission = admission).takeIf { admission.canStart() }
     }
 

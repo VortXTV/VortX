@@ -1325,6 +1325,10 @@ fun VortXApp(
             var retryOpening by remember(historyIdentity) { mutableStateOf(false) }
             var openingMount by remember { mutableStateOf<Any?>(null) }
             val mountedVm = remember(playable) { advanceVm }
+            DisposableEffect(mountedVm) {
+                val release = mountedVm?.captureContinueWatchingExit()
+                onDispose { release?.invoke() }
+            }
             fun ownsReplacement(): Boolean = playing === playable && mountedVm === advanceVm &&
                 repo.continueWatchingOwner() == historyOwnerToken && advanceVm?.isRouteAdmissionCurrent() == true
             // Engine playback session: load the Player so progress attributes to the right library item,
@@ -1489,11 +1493,11 @@ fun VortXApp(
                         }
                     },
                     onSwitchEpisode = advanceVm?.takeIf { it === mountedVm && !retryingSource && !manualSourcePick }?.let { vm ->
-                        { episodeId, playAdmission, automatic, advance, confirmedEnglish, requestCurrent ->
+                        { episodeId, playAdmission, automatic, advance, confirmedEnglish, resumeRequested, requestCurrent ->
                             upNext = null
                             val identity = historyIdentity
                             val target = NextEpisodePreloadPolicy.Target(episodeId, identity.acceptedRevision)
-                            vm.resolveEpisodeSwitch(episodeId, playAdmission, automatic, advance, confirmedEnglish, requestCurrent) { remaining, publication, current ->
+                            vm.resolveEpisodeSwitch(episodeId, playAdmission, automatic, advance, confirmedEnglish, requestCurrent, resumeRequested) { remaining, publication, current ->
                                 preloadTaskOwner.handoff(preloadPolicy, target, publication, remaining) {
                                     requestCurrent() && ownsReplacement() && historyIdentity === identity &&
                                         !retryingSource && !manualSourcePick && current()
@@ -1767,6 +1771,7 @@ fun VortXApp(
                                 // retires the route; it still cannot remount over the newly chosen title.
                                 if (advanceVm.playback.value !== pb) return@LaunchedEffect
                                 if (!ownsReplacement() || !pb.isAdmitted()) {
+                                    if (ownsReplacement() && advanceVm.retryExpiredReady(pb)) return@LaunchedEffect
                                     advanceVm.clearPlayback()
                                     retryingSource = false
                                     manualSourcePick = false

@@ -553,6 +553,7 @@ class MpvPlayer private constructor(
                         ?.let { boundedSeekBy((it * 1000).toLong(), milliseconds, state.durationMs) }
                 } else followUp ?: milliseconds
                 if (mpv.seek(followUp ?: milliseconds, nativeRelative)) {
+                    pendingResumeSeekMs = 0L // An accepted control can precede the first playback restart.
                     resetMotionSamples()
                     keptOpenPosition.commandAccepted()
                     val revision = seekReceipt.begin()
@@ -1203,7 +1204,7 @@ class MpvPlayer private constructor(
      * The load scope cancels on replacement. The gate also fences an observation already in flight. */
     private fun observeTrailerPicture(generation: Long) {
         subtitleLoadScope.launch {
-            val progress = TrailerPictureProgress(preview = false)
+            val progress = TrailerPictureProgress(preview = false, playable = playingIdentity)
             var revision: Long? = null
             while (isActive) {
                 delay(1_000L)
@@ -1220,21 +1221,20 @@ class MpvPlayer private constructor(
                     }
                     val read = metadataLoadIdentity.capture(generation, currentPlayingEntryID())
                     if (read == null || !transportSettled() || mpv.getPropertyBoolean(PROP_PAUSE) != false ||
-                        mpv.getPropertyBoolean(PROP_PAUSED_FOR_CACHE) != false || mpv.getPropertyBoolean("vo-configured") != true ||
-                        mpv.getPropertyString("vid")?.toIntOrNull() == null || mpv.getPropertyString("aid")?.toIntOrNull() == null) {
+                        mpv.getPropertyBoolean(PROP_PAUSED_FOR_CACHE) != false) {
                         progress.interrupted()
                         return@synchronized
                     }
-                    val audio = mpv.getPropertyDouble("audio-pts")
-                    val video = mpv.getPropertyDouble(PROP_TIME_POS)
-                    if (audio == null || video == null || !audio.isFinite() || !video.isFinite() ||
-                        !metadataLoadIdentity.accepts(read, generation, currentPlayingEntryID())) {
+                    val audio = if (mpv.getPropertyString("aid")?.toIntOrNull() != null)
+                        mpv.getPropertyDouble("audio-pts")?.takeIf { it.isFinite() } else null
+                    val video = if (mpv.getPropertyBoolean("vo-configured") == true &&
+                        mpv.getPropertyString("vid")?.toIntOrNull() != null)
+                        mpv.getPropertyDouble(PROP_TIME_POS)?.takeIf { it.isFinite() } else null
+                    if (!metadataLoadIdentity.accepts(read, generation, currentPlayingEntryID())) {
                         progress.interrupted()
                         return@synchronized
                     }
-                    val videoMs = (video * 1000).toLong()
-                    val action = progress.sample(SystemClock.elapsedRealtime(), (audio * 1000).toLong(),
-                        videoMs, picturePositionMs = videoMs)
+                    val action = progress.sampleMpv(SystemClock.elapsedRealtime(), audio, video, state.durationMs)
                     if (action == TrailerPictureProgress.Action.RECOVER && canReplay(state.seekLoad)) {
                         issueSeek(progress.resumeMs, relative = false)
                     } else if (action == TrailerPictureProgress.Action.STOP || action == TrailerPictureProgress.Action.RECOVER) {
@@ -2416,7 +2416,13 @@ class MpvPlayer private constructor(
 
     override fun onEnterForeground() {
         mpv.setPropertyString(PROP_VID, "auto")
-        videoInBackground = false
+        synchronized(subtitleGenerationGate) {
+            if (videoInBackground) {
+                startupSample = null
+                startupSampleBudget.resumeForeground()
+                videoInBackground = false
+            }
+        }
     }
 
     /// Grab the current frame as JPEG, downscaled to at most [maxWidth] wide. The libmpv half of the
@@ -2742,14 +2748,15 @@ class MpvPlayer private constructor(
     private fun sampleStartupPresentation() = synchronized(subtitleGenerationGate) {
         val state = _state.value
         if (released.get() || state.startupEvidence != PlaybackStartupEvidence.AWAITING ||
-            !startupSampleBudget.take(SystemClock.elapsedRealtime(), playing = !state.isPaused && !state.isBuffering))
+            !startupSampleBudget.take(SystemClock.elapsedRealtime(), playing = !state.isPaused && !state.isBuffering,
+                background = videoInBackground))
             return@synchronized
         val generation = subtitleLoadGeneration.get()
         val read = metadataLoadIdentity.capture(generation, currentPlayingEntryID())
         val sample = withAdmittedStartupRead(read,
             accepts = { !released.get() && metadataLoadIdentity.accepts(it, subtitleLoadGeneration.get(), currentPlayingEntryID()) },
             sample = ::readStartupSample) ?: run { startupSample = null; return@synchronized }
-        if (released.get()) { startupSample = null; return@synchronized }
+        if (released.get() || videoInBackground) { startupSample = null; return@synchronized }
         val previous = startupSample?.takeIf { it.first == read }?.second
         startupSample = requireNotNull(read) to sample
         val evidence = mpvStartupEvidence(previous, sample, startupSampleBudget.intervalMs) ?: return@synchronized

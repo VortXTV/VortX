@@ -33,6 +33,7 @@ import androidx.media3.exoplayer.hls.playlist.HlsMediaPlaylist
 import com.vortx.android.engine.ArchiveReplayPolicy
 import com.vortx.android.trailer.TrailerPictureProgress
 import com.vortx.android.trailer.recordTrailerPlaylistError
+import com.vortx.android.trailer.retainTrailerBackBuffer
 import com.vortx.android.iptv.LiveProgrammeAccess
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.DefaultDataSource
@@ -214,7 +215,8 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
             // Adaptive plan = merged RAM tier + viewer buffer intent + freshest link sweep. At the default
             // BALANCED intent with no sweep it reproduces the merged RAM-tier LoadControl exactly.
             val measured = AdaptiveTuning.measuredLink(context, initial)
-            builder.setLoadControl(VortxExoLoadControl.create(AdaptiveTuning.currentPlan(context, measured)))
+            val plan = AdaptiveTuning.currentPlan(context, measured)
+            builder.setLoadControl(VortxExoLoadControl.create(plan, initial.retainTrailerBackBuffer(plan.targetBufferBytes)))
             builder.setBandwidthMeter(
                 DefaultBandwidthMeter.Builder(context)
                     // The one-argument overload sets every network type. A Wi-Fi measurement must
@@ -230,6 +232,10 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
                     }
                     .build(),
             )
+        } else if (initial.retainTrailerBackBuffer(24 * 1024 * 1024)) {
+            // Keep default forward loading when tuning is off. Use the planner's minimum budget here.
+            builder.setLoadControl(androidx.media3.exoplayer.DefaultLoadControl.Builder()
+                .setBackBuffer(VortxExoLoadControl.TRAILER_BACK_BUFFER_MS, true).build())
         }
         return builder.build()
     }
@@ -591,14 +597,18 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
         if (subtitleReleased || !canControlPlayback() || embeddedReferenceLoad == null ||
             player.currentMediaItem?.localConfiguration?.tag !== embeddedReferenceLoad ||
             !player.isPlaying || player.isPlayingAd || state.seekPending || state.hasError || state.hasEnded ||
-            surface?.isValid != true || !player.currentTracks.isTypeSelected(C.TRACK_TYPE_VIDEO) ||
-            !player.currentTracks.isTypeSelected(C.TRACK_TYPE_AUDIO)
+            surface?.isValid != true
         ) return progress.interrupted()
-        val frames = player.videoDecoderCounters?.let { counters ->
-            counters.ensureUpdated()
-            counters.renderedOutputBufferCount.toLong()
+        fun rendered(counters: DecoderCounters?): Long? = counters?.let {
+            it.ensureUpdated()
+            it.renderedOutputBufferCount.toLong()
         }
-        when (progress.sample(SystemClock.elapsedRealtime(), player.currentPosition, frames)) {
+        val video = player.currentTracks.isTypeSelected(C.TRACK_TYPE_VIDEO)
+        val audio = player.currentTracks.isTypeSelected(C.TRACK_TYPE_AUDIO)
+        val frames = if (video) rendered(player.videoDecoderCounters) else null
+        val samples = if (audio) rendered(player.audioDecoderCounters)?.takeIf { it > 0L } else null
+        when (progress.sampleMedia3(SystemClock.elapsedRealtime(), player.currentPosition, state.durationMs,
+            frames, samples, audio)) {
             TrailerPictureProgress.Action.RECOVER -> if (canReplay(state.seekLoad)) {
                 seekTo(progress.resumeMs)
                 return
@@ -994,7 +1004,7 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
         _state.value = freshPlayerStateForLoad().copy(isPaused = !playWhenReady, startupEvidence = presentation,
             seekLoad = revision, seekRevision = revision)
         lastPlayable = playable
-        trailerProgress = if (playable.isTrailer) TrailerPictureProgress(preview = false) else null
+        trailerProgress = if (playable.isTrailer) TrailerPictureProgress(preview = false, playable = playable) else null
         liveMount = if (playable.isLive && playable.liveProgramme != null) ArchiveReplayPolicy.Mount() else null
         // A fresh stream starts with no chapters; the ID3 frames for the new file repopulate the store.
         chapterStore.clear()

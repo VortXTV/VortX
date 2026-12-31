@@ -7,6 +7,7 @@ import com.vortx.android.model.MetaDetail
 import com.vortx.android.model.MetaItem
 import com.vortx.android.model.Playable
 import com.vortx.android.player.PlaybackOwnerEpoch
+import com.vortx.android.player.PlayerEngineRouter
 import java.io.File
 import java.io.ByteArrayInputStream
 import java.io.OutputStream
@@ -188,8 +189,32 @@ class TrailerRecoveryTest {
             assertFalse(track.record(status))
             assertTrue(bound.shouldCloseFailedTrailer(ended = false, failed = true))
             assertNull(bound.refusedTrailerOffer(ended = false, failed = true))
-            assertFalse(bound.shouldCloseFailedTrailer(ended = true, failed = false))
+            assertTrue(bound.shouldCloseFailedTrailer(true, false, 176_000L, 700_000L))
+            assertNull(bound.refusedTrailerOffer(true, false))
+            assertFalse(bound.shouldCloseFailedTrailer(true, false, 697_000L, 700_000L))
+            assertFalse(bound.shouldCloseFailedTrailer(true, false, 176_000L, 0L))
+            assertFalse(bound.shouldCloseFailedTrailer(false, false, 176_000L, 700_000L))
         }
+    }
+
+    @Test fun anEarlyEndClosesDirectTrailersWithoutInventingARefusal() {
+        val clip = Playable(url = native, title = "Trailer", isTrailer = true)
+        assertTrue(clip.shouldCloseFailedTrailer(true, false, 59_000L, 131_000L))
+        assertFalse(clip.shouldCloseFailedTrailer(false, false, 59_000L, 131_000L))
+        assertFalse(clip.shouldCloseFailedTrailer(true, false, 129_000L, 131_000L))
+        assertFalse(clip.copy(isTrailer = false).shouldCloseFailedTrailer(true, false, 59_000L, 131_000L))
+        assertNull(clip.refusedTrailerOffer(true, false))
+    }
+
+    @Test fun aRefusedReadAheadCanStillFinishFromBufferButOnlyAnEarlyFailureOffersTheProvider() {
+        val track = TrailerRefusals().Track(video)
+        val clip = Playable(video, "Trailer", isTrailer = true)
+        val bound = clip.copy(mountIdentity = TrailerDelivery(clip, track)).bindTrailerOffer(id) { true }
+        assertTrue(track.record(403))
+        assertFalse(bound.shouldCloseFailedTrailer(false, false, 60_000L, 131_000L))
+        assertTrue(bound.shouldCloseFailedTrailer(true, false, 60_000L, 131_000L))
+        assertFalse(bound.shouldCloseFailedTrailer(true, false, 130_000L, 131_000L))
+        assertTrue(bound.shouldCloseFailedTrailer(true, false, 60_000L, 0L))
     }
 
     @Test fun equivalentAddOnLanguageNamesCanBeFirstChoice() {
@@ -255,20 +280,28 @@ class TrailerRecoveryTest {
         assertNull(chooseManualTrailer(tap.file, id, listOf("en"), true, null, { true }) { null })
     }
 
-    @Test fun aFreshButEquivalentReplyPreservesTheTapOnlyForTheSameViewerClipAndFiles() {
+    @Test fun aRefreshKeepsTheChosenClipButCannotReplaceItsFileLanguageOrViewer() {
         val page = detail("it", "en")
-        val refreshed = detail("it", "en")
+        val refreshed = detail("it", "en", "de")
+        val host = Playable(video, "Trailer", isTrailer = true)
+        val picked = requireNotNull(page.directTrailer?.preferred(page, "en", explicit = true))
         assertNotSame(page.directTrailer, refreshed.directTrailer)
-        assertTrue(page.sameTrailerChoice(refreshed))
-        for (changed in listOf(page.copy(id = "tt88888"), page.copy(type = MediaType.SERIES),
-            page.copy(liveEvidence = true), page.copy(queueBlocked = true), page.copy(directTrailer = null),
-            detail("en", "it"), detail("it"), detail("it", "en", key = "trailer0002"),
-            detail("it", "en", url = "https://media.example/new.mp4"))) {
-            assertFalse(page.sameTrailerChoice(changed))
+        assertTrue(refreshed.sameTrailerChoice(page, picked))
+        val changedFirst = detail("it", "en", url = "https://media.example/new.mp4")
+        assertTrue(changedFirst.sameTrailerChoice(page, picked))
+        for (other in listOf(detail("en", "it"), detail("it"), page.copy(directTrailer = null))) {
+            assertTrue(other.sameTrailerChoice(page, host))
+            assertFalse(other.sameTrailerChoice(page, picked))
         }
+        for (changed in listOf(page.copy(id = "tt88888"), page.copy(type = MediaType.SERIES),
+            page.copy(liveEvidence = true), page.copy(queueBlocked = true), detail("it", "en", key = "trailer0002"))) {
+            assertFalse(changed.sameTrailerChoice(page, host))
+            assertFalse(changed.sameTrailerChoice(page, picked))
+        }
+        assertFalse(page.sameTrailerChoice(page, host.copy(isTrailer = false)))
         PlaybackOwnerEpoch.invalidate()
-        assertFalse(page.sameTrailerChoice(refreshed))
-        assertFalse(page.sameTrailerChoice(detail("it", "en")))
+        assertFalse(refreshed.sameTrailerChoice(page, host))
+        assertFalse(detail("it", "en").sameTrailerChoice(page, picked))
     }
 
     @Test fun aConfirmedRefusalCanUseTheViewersOtherLanguagesButNeverSubstitutesANamedDub() = runBlocking {
@@ -318,6 +351,11 @@ class TrailerRecoveryTest {
         val preview = select(false).bindTrailerOffer(id) { true }
         val clip = select(true).bindTrailerOffer(id) { current }
         assertEquals("https://manifest.googlevideo.com/clip.m3u8", clip.url)
+        assertEquals(PlayerEngineRouter.Engine.EXOPLAYER, PlayerEngineRouter.choose(clip))
+        assertEquals(PlayerEngineRouter.Engine.MPV, PlayerEngineRouter.choose(clip, PlayerEngineRouter.Override.MPV))
+        assertEquals(PlayerEngineRouter.Engine.MPV, PlayerEngineRouter.choose(preview))
+        assertEquals(PlayerEngineRouter.Engine.MPV, PlayerEngineRouter.choose(clip.copy(url = master)))
+        assertFalse(clip.retainTrailerBackBuffer(Int.MAX_VALUE))
         val segment = "https://media.googlevideo.com/segment"
         preview.recordTrailerPlaylistError(403, segment)
         clip.copy(url = master).recordTrailerPlaylistError(403, segment)
@@ -344,6 +382,56 @@ class TrailerRecoveryTest {
             "https://media.googlevideo.com:8443/file", "https://media.googlevideo.com/clip.m3u8", video + "&expire=1")) {
             val source = file(false, videoUrl = url)
             assertSame(TrailerMedia.Selection.Refused, media.select(source, "Manual", 2000, true))
+        }
+    }
+
+    @Test fun onlyVerifiedSmallManualFilesCanRetainTheFirstMinuteWithinBudget() = runBlocking {
+        val media = TrailerMedia(proxy = { _, mime, _ -> "http://127.0.0.1/trailer/$mime" })
+        val pair = file(true).copy(hlsManifestUrl = null, manualFile = null)
+        suspend fun mount(offer: YouTubeDirectResolver.Resolved = pair, manual: Boolean = true): Playable =
+            (media.select(offer, "Trailer", 0, manual) as TrailerMedia.Selection.Ready).playable
+        val raw = mount()
+        val clip = raw.bindTrailerOffer(id) { true }
+        val total = 5_242_880 + 2_100_000
+        assertFalse(raw.retainTrailerBackBuffer(Int.MAX_VALUE))
+        assertTrue(clip.retainTrailerBackBuffer(4 * total))
+        assertFalse(clip.retainTrailerBackBuffer(4 * total - 1))
+        assertFalse(clip.copy(audioUrl = null).retainTrailerBackBuffer(Int.MAX_VALUE))
+        assertFalse(mount(manual = false).bindTrailerOffer(id) { true }.retainTrailerBackBuffer(Int.MAX_VALUE))
+        assertEquals(PlayerEngineRouter.Engine.MPV, PlayerEngineRouter.choose(clip))
+        for (length in listOf("0", "-1", "bad", "40000000", Long.MAX_VALUE.toString(), "1&clen=1")) {
+            val source = pair.copy(audioUrl = "https://media.googlevideo.com/audio?clen=$length")
+            assertFalse(length, mount(source).bindTrailerOffer(id) { true }.retainTrailerBackBuffer(Int.MAX_VALUE))
+        }
+        assertNull(manualFileBytes(video, "https://media.example/audio?clen=1000"))
+    }
+
+    @Test fun theResponseParserStampsTheChosenMasterAndFileWithTheActualHttpDate() {
+        val sent = 1_500_000_000_000L
+        val url = video + "&expire=" + (sent / 1000 + 600)
+        val data = JSONObject().put("hlsManifestUrl", master).put("formats", JSONArray().put(
+            JSONObject().put("url", url).put("itag", 22).put("height", 720).put("mimeType", "video/mp4")))
+        val response = JSONObject().put("streamingData", data)
+            .put("playabilityStatus", JSONObject().put("status", "OK"))
+            .put("videoDetails", JSONObject().put("lengthSeconds", 131))
+        val connection = object : HttpURLConnection(URL("https://media.example/response")) {
+            override fun connect() = error("offline fixture")
+            override fun disconnect() = Unit
+            override fun usingProxy() = false
+            override fun getResponseCode() = 200
+            override fun getDate() = sent
+            override fun getInputStream() = ByteArrayInputStream(response.toString().toByteArray())
+        }
+        val result = YouTubeDirectResolver.readTrailerResponse(connection, 720, listOf("en"), "test")
+        val source = (result as YouTubeDirectResolver.FetchResult.Data).resolved
+        assertEquals(master, source.hlsManifestUrl)
+        assertEquals(url, source.manualFile?.videoUrl)
+        for (selected in listOf(source, requireNotNull(source.manualFile))) {
+            assertEquals(sent, selected.hostDateMs)
+            val received = selected.receivedElapsedMs
+            assertEquals(sent + 1_000L, selected.trailerTime(received + 1_000L, 0L))
+            assertFalse(selected.expired(selected.trailerTime(received + 599_000L, 0L)))
+            assertTrue(selected.expired(selected.trailerTime(received + 600_000L, 0L)))
         }
     }
 
@@ -426,11 +514,11 @@ class TrailerRecoveryTest {
         val player = source("player/PlayerScreen")
         val failed = player.substringAfter("var sourceFailureDispatched by").substringBefore("if (\n                !effectiveError")
         assertTrue("currentPlayable.isTrailer && playerState.hasEnded" in failed)
-        assertTrue("currentPlayable.shouldCloseFailedTrailer(live.hasEnded, failed)" in failed)
+        assertTrue("currentPlayable.shouldCloseFailedTrailer(live.hasEnded, failed, live.positionMs, live.durationMs)" in failed)
         assertTrue("live.hasError || stallError" in failed)
         assertTrue("val offer = currentPlayable.refusedTrailerOffer(live.hasEnded, failed)" in failed)
         assertTrue("R.string.card_trailer_unavailable" in failed.substringBefore("currentOnError()"))
-        assertTrue("if (currentPlayable.shouldCloseFailedTrailer(s.hasEnded, failed = false)) return@LaunchedEffect" in player)
+        assertTrue("if (currentPlayable.shouldCloseFailedTrailer(s.hasEnded, false, s.positionMs, s.durationMs)) return@LaunchedEffect" in player)
         assertTrue("currentPlayable.isTrailer && effectiveError -> playerState.copy(hasError = false" in player)
         assertTrue("currentOnError()" in failed.substringAfter("sourceFailureDispatched = true"))
         val lite = source("player/ExoPlayerEngine")
@@ -454,7 +542,7 @@ class TrailerRecoveryTest {
             .substringBefore("internal suspend fun preshowTrailer")
         assertFalse("continueWatchingAdmission != null" in page)
         assertTrue("peer = choosingDownloadSource" in page && "routeCurrent = isRouteAdmissionCurrent()" in page)
-        assertTrue("kids = profiles.active?.isKids" in page && "it.sameTrailerChoice(detail)" in page)
+        assertTrue("kids = profiles.active?.isKids" in page && "it.sameTrailerChoice(detail, resolvedTrailer)" in page)
         assertTrue("detail = if (onIncomplete == null) null else detailTrailerAccess(detail)?.file" in page)
         assertTrue(page.startsWith("(detail: MetaDetail): MetaItem? = detailTrailerAccess(detail)?.card"))
         assertTrue("forcedAudioLanguage = language" in page && "trackPrefs.trailerLanguage == languageSetting" in page)
