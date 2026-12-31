@@ -265,8 +265,23 @@ private enum PlaybackCompletionEvidenceTests {
         back.recordPosition(3299, owner: 11)
         expect(back.consumeEOF(owner: 11, isLive: false, isTrailer: false) == .allowCompletion,
                "rewinding never forbids the eventual end")
+        // A remote file can buffer at the end without sending another settled position.
+        for elapsed in [12.0, 30, 60] {
+            var delayed = jump("scrub", 3295)
+            delayed.recordPosition(3295, owner: 11, transportSettled: false, at: 3.25)
+            expect(handoff(&delayed, at: 3 + elapsed), "allow a delayed end for this scrub")
+            expect(!handoff(&delayed, at: 3 + elapsed), "one handoff per ending after buffering")
+            expect(delayed.consumeEOF(owner: 11, isLive: false, isTrailer: false) == .ignore,
+                   "a slow jump does not also earn completion credit")
+        }
         var staleJump = jump()
-        expect(!handoff(&staleJump, at: 15), "an old seek cannot excuse a later source failure")
+        expect(!handoff(&staleJump, at: 64), "an old seek cannot excuse a later source failure")
+        var delayedFailure = jump()
+        delayedFailure.recordPosition(1800, owner: 11, at: 5)
+        expect(!handoff(&delayedFailure, at: 16), "a different landing rules out a delayed handoff")
+        var reversed = jump()
+        reversed.noteSeek(to: 0, reason: "relative", owner: 11, at: 5)
+        expect(!handoff(&reversed, at: 32), "a rewind cancels a jump even if its EOF arrives late")
         var otherMount = jump()
         otherMount.begin(owner: 11, mountGeneration: 2)
         otherMount.recordDuration(3300, owner: 11)

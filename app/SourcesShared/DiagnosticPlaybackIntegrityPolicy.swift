@@ -181,8 +181,10 @@ struct PlaybackCompletionEvidence<Token: Equatable> {
     /// Call only for a real EOF with an admitted next episode. A jump permits navigation,
     /// never a position write, watched mark or second transition.
     mutating func takeEndSeek(owner: Token, protectedUntil: Double, now: TimeInterval) -> Bool {
+        // A seek into the last frames can buffer before EOF without another time sample.
+        // A settled position, another command or a different mount retires it immediately.
         guard self.owner == owner, !rejectedEOF, let endSeek, let duration,
-              (0...10).contains(now - endSeek.time), abs(duration - endSeek.duration) <= 1,
+              (0...60).contains(now - endSeek.time), abs(duration - endSeek.duration) <= 1,
               duration >= protectedUntil else { return false }
         rejectedEOF = true
         self.endSeek = nil
