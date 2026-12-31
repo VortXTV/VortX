@@ -124,7 +124,7 @@ struct PlaybackCompletionEvidence<Token: Equatable> {
     private var settledPosition: Double?
     private var duration: Double?
     private var rejectedEOF = false
-    private var endSeek: (time: TimeInterval, duration: Double)?
+    private var endSeek: (time: TimeInterval, duration: Double, byViewer: Bool)?
     private var advancedWithoutLanding = false
     private var tailMotion: (start: TimeInterval, latest: TimeInterval)?
 
@@ -179,7 +179,7 @@ struct PlaybackCompletionEvidence<Token: Equatable> {
                 || reason == "skip" || reason.hasPrefix("skip-") else { return }
         // tvOS intentionally clamps a long scrub five seconds before the end.
         let margin: Double = reason == "scrub" && duration > 30 ? 5 : 1
-        if target >= duration - margin { endSeek = (now, duration) }
+        if target >= duration - margin { endSeek = (now, duration, reason != "automatic-credits") }
     }
 
     /// Call only for a real EOF. A jump permits navigation or a clean exit,
@@ -189,7 +189,8 @@ struct PlaybackCompletionEvidence<Token: Equatable> {
         // A settled position, another command or a different mount retires it immediately.
         guard self.owner == owner, !rejectedEOF, let endSeek, let duration,
               (0...60).contains(now - endSeek.time), abs(duration - endSeek.duration) <= 1,
-              duration >= protectedUntil else { return false }
+              // A protected or still unknown scene stops the app's own skip, never the viewer's.
+              endSeek.byViewer || duration >= protectedUntil else { return false }
         rejectedEOF = true
         advancedWithoutLanding = true
         self.endSeek = nil
