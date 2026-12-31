@@ -23,6 +23,13 @@ private struct PlaybackMutationTarget: Equatable {
         let owner: Owner
         let epoch: Int
     }
+    enum Target { case native(Int?) }
+    var merging = false
+    var hiddenReads = 0
+    func captureNativePlaybackTarget() -> Target {
+        if merging { hiddenReads += 1 }
+        return .native(merging ? nil : 1)
+    }
     let facade = Facade()
     var epoch = 1
     func captureNativeNavigationTarget() -> NativeNavigationTarget? {
@@ -89,6 +96,11 @@ private struct PlaybackMutationTarget: Equatable {
     /* RETRY */
 
     func checkQuietHome() async {
+        let timeout = Task {
+            try await Task.sleep(for: .seconds(7))
+            preconditionFailure("quiet Home wait did not finish")
+        }
+        defer { timeout.cancel() }
         eligibleViewer = viewer
         covered = true
         let first = QuietHome(viewer: viewer, input: lastActivity)
@@ -111,6 +123,32 @@ private struct PlaybackMutationTarget: Equatable {
         interacted()
         precondition(pendingSignIn == nil, "a press during settlement withdraws the pending request")
         print("PASS TV sign-in waits for quiet and dismissal, then honors fresh input")
+    }
+
+    func checkMergeDuringQuietHome() async {
+        let core = CoreBridge.shared
+        eligibleViewer = viewer
+        let quiet = QuietHome(viewer: viewer, input: lastActivity)
+        let wait = Task { await waitForQuietHome(quiet) }
+        let timeout = Task {
+            try await Task.sleep(for: .seconds(6))
+            preconditionFailure("quiet Home did not recover from a merge")
+        }
+        defer { timeout.cancel() }
+        try? await Task.sleep(for: .milliseconds(500))
+        let before = core.hiddenReads
+        core.merging = true
+        eligibleViewer = nil
+        let deadline = ContinuousClock.now.advanced(by: .seconds(4))
+        while core.hiddenReads < before + 2 && ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+        precondition(pendingSignIn == nil && core.hiddenReads >= before + 2, "wait through the missing binding")
+        core.merging = false
+        eligibleViewer = viewer
+        await wait.value
+        precondition(pendingSignIn?.viewer == viewer && !reservesShell, "resume without another press")
+        print("PASS TV sign-in merge over quiet deadline")
     }
 
     func checkRetirement() {
@@ -148,6 +186,9 @@ private struct PlaybackMutationTarget: Equatable {
         precondition(!presentingNotice && !reservesShell, "do not open the notice before FIFO settlement")
         eligibleViewer = viewer
         switch scenario {
+        case "another merge", "press in merge", "switch in merge", "owner in merge":
+            core.merging = true
+            eligibleViewer = nil
         case "profile": eligibleViewer = .init(profile: 2, credential: 1, installation: 1)
         case "credential": eligibleViewer = .init(profile: 1, credential: 2, installation: 1)
         case "installation": eligibleViewer = .init(profile: 1, credential: 1, installation: 2)
@@ -166,7 +207,18 @@ private struct PlaybackMutationTarget: Equatable {
         default: preconditionFailure()
         }
         let earlier = checks
+        let hidden = core.hiddenReads
         core.facade.finish()
+        if core.merging {
+            while core.hiddenReads == hidden && ContinuousClock.now < deadline { await Task.yield() }
+            precondition(core.hiddenReads > hidden && pendingSignIn?.id == first.id && !reservesShell,
+                         "keep waiting when a new merge starts on settlement")
+            if scenario == "press in merge" { interacted() }
+            if scenario == "owner in merge" { core.epoch += 1 }
+            core.merging = false
+            eligibleViewer = scenario == "switch in merge"
+                ? .init(profile: 2, credential: 1, installation: 1) : viewer
+        }
         if covered {
             while checks == earlier && ContinuousClock.now < deadline { await Task.yield() }
             precondition(checks > earlier && !reservesShell && pendingSignIn?.id == first.id,
@@ -181,7 +233,7 @@ private struct PlaybackMutationTarget: Equatable {
             print("PASS TV sign-in replaced")
             return
         }
-        let success = scenario == "same viewer" || scenario.hasSuffix("during QR")
+        let success = scenario == "same viewer" || scenario == "another merge" || scenario.hasSuffix("during QR")
             || scenario == "system dismissal" || scenario == "covered then cleared"
         precondition(reservesShell == success && presentingNotice == success && pendingSignIn == nil, scenario)
         if success {
@@ -258,9 +310,11 @@ private struct PlaybackMutationTarget: Equatable {
 
 @main @MainActor private enum Tests {
     static func main() async {
+        await Harness().checkMergeDuringQuietHome()
         await Harness().checkQuietHome()
         Harness().checkRetirement()
-        for scenario in ["same viewer", "merge during QR", "system dismissal", "changed during QR",
+        for scenario in ["another merge", "press in merge", "switch in merge", "owner in merge",
+                         "same viewer", "merge during QR", "system dismissal", "changed during QR",
                          "link during QR", "play during QR", "player during QR",
                          "restricted during QR", "profile", "credential", "installation", "profile switch back",
                          "locked", "covered", "covered then cleared", "left Home", "dismissed", "cancelled", "replaced", "switch at presentation"] {

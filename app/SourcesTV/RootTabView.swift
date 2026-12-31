@@ -751,6 +751,7 @@ private struct TVSyncSignInNotice: View {
     @State private var presentingNotice = false
     @State private var sheetAppeared = false
     @State private var lastActivity = UUID()
+    @State private var lastEligibleViewer: PlaybackMutationTarget?
     @State private var pendingSignIn: Request?
     @State private var signInSheet: Request?
 
@@ -791,13 +792,21 @@ private struct TVSyncSignInNotice: View {
     }
 
     private func waitForQuietHome(_ quiet: QuietHome) async {
+        let core = CoreBridge.shared
+        guard let owner = core.captureNativeNavigationTarget() else { return }
         do {
             try await Task.sleep(for: .seconds(3))
-            while !Task.isCancelled, !reservesShell, lastActivity == quiet.input, eligibleViewer == quiet.viewer {
-                if noOtherPresentation {
-                    guard let owner = CoreBridge.shared.captureNativeNavigationTarget() else { return }
-                    queueSignIn(for: quiet.viewer, owner: owner)
-                    return
+            while !Task.isCancelled, !reservesShell, available(), lastActivity == quiet.input,
+                  core.nativeNavigationTargetIsCurrent(owner) {
+                if eligibleViewer == quiet.viewer {
+                    if noOtherPresentation {
+                        guard core.nativeNavigationTargetIsCurrent(owner) else { return }
+                        queueSignIn(for: quiet.viewer, owner: owner)
+                        return
+                    }
+                } else {
+                    // A merge briefly removes playback access without changing the navigation owner.
+                    guard case .native(nil) = core.captureNativePlaybackTarget() else { return }
                 }
                 // The picker or update prompt can still be dismissing after its binding clears.
                 try await Task.sleep(for: .milliseconds(250))
@@ -815,14 +824,18 @@ private struct TVSyncSignInNotice: View {
         let core = CoreBridge.shared
         guard await core.settleSyncSignInViewer(request.owner) else { return }
         // A second sheet can appear while the account settles. Keep waiting only for this viewer.
-        while !Task.isCancelled, pendingSignIn?.id == request.id, !reservesShell,
-              eligibleViewer == request.viewer, core.nativeNavigationTargetIsCurrent(request.owner) {
-            if noOtherPresentation {
-                guard core.nativeNavigationTargetIsCurrent(request.owner) else { return }
-                signInSheet = request
-                reservesShell = true
-                presentingNotice = true
-                return
+        while !Task.isCancelled, pendingSignIn?.id == request.id, !reservesShell, available(),
+              core.nativeNavigationTargetIsCurrent(request.owner) {
+            if eligibleViewer == request.viewer {
+                if noOtherPresentation {
+                    guard core.nativeNavigationTargetIsCurrent(request.owner) else { return }
+                    signInSheet = request
+                    reservesShell = true
+                    presentingNotice = true
+                    return
+                }
+            } else {
+                guard case .native(nil) = core.captureNativePlaybackTarget() else { return }
             }
             do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
         }
@@ -882,22 +895,34 @@ private struct TVSyncSignInNotice: View {
         reservesShell = false
     }
 
+    /// A redraw during a merge must not cancel the existing quiet timer. Only
+    /// keep the task key here. The request still needs the real playback binding.
+    private var temporarilyHiddenViewer: PlaybackMutationTarget? {
+        guard let lastEligibleViewer, available(), sync.shouldPresentSyncSignInNotice,
+              case .native(nil) = CoreBridge.shared.captureNativePlaybackTarget() else { return nil }
+        return lastEligibleViewer
+    }
+
     var body: some View {
-        let viewer = reservesShell ? nil : eligibleViewer
+        let viewer = reservesShell ? nil : eligibleViewer ?? temporarilyHiddenViewer
         let quiet = viewer.map { QuietHome(viewer: $0, input: lastActivity) }
         let sheet = retainedSheet
         Color.clear.frame(width: 0, height: 0)
         .background {
-            if viewer != nil {
+            if viewer != nil || pendingSignIn != nil {
                 AmbientActivityProbe(onActivity: interacted)
                     .onReceive(NotificationCenter.default.publisher(for: UIFocusSystem.didUpdateNotification)) { note in
                         guard let update = note.userInfo?[UIFocusSystem.focusUpdateContextUserInfoKey] as? UIFocusUpdateContext,
+                              !update.focusHeading.isEmpty,
                               update.previouslyFocusedItem !== update.nextFocusedItem else { return }
                         interacted()
                     }
             }
         }
         .task(id: quiet) {
+            // Keep the timer restartable if a press cancels the queued request
+            // during a second merge. A restored binding need not cause a redraw.
+            lastEligibleViewer = quiet?.viewer
             if let quiet { await waitForQuietHome(quiet) }
         }
         .task(id: pendingSignIn?.id) {
