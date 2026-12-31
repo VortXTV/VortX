@@ -1122,6 +1122,22 @@ enum DebridPlayAuthorityTests {
         func row(_ id: Int, _ name: String, _ short: String = "") -> DebridFile {
             DebridFile(id: id, name: name, shortName: short, size: 100 + Int64(id), mimetype: nil)
         }
+        let fourth = DebridEpisode(season: 2, episode: 4)
+        for title in [".Episode.4", ".Ep.04", ".Episode4", " - EPISODE 004", ".Episode.04.x265", " - Episode 4 -"] {
+            let episode = row(4, "Show.S02E04\(title).1080p.mkv")
+            check(DebridResolve.episodeMatches(episode, episode: fourth, directRow: true),
+                  "the title repeats the requested episode number \(title)")
+            check(DebridResolve.verifiedFile([episode], episode: fourth)?.id == 4,
+                  "the same episode is eligible in a pack \(title)")
+        }
+        for claim in ["S02E05.Episode.4", "S02E04.Episode.5", "S02E04.Ep.41", "S02E04.Episode.4-5",
+                      "S02E04.Episode.4-E05", "S02E04.Ep.4.and.5", "S02E04.Episode.4.Episode.5",
+                      "S02E04.Episode.4E05", "S02E04.Episode.4x05", "S02E04.Episode.4.S03E04"] {
+            let episode = row(5, "Show.\(claim).1080p.mkv")
+            check(!DebridResolve.episodeMatches(episode, episode: fourth, directRow: true) &&
+                  DebridResolve.verifiedFile([episode], episode: fourth) == nil,
+                  "a numbered title cannot hide another episode \(claim)")
+        }
         let third = DebridEpisode(season: 3, episode: 5)
         for folder in ["S01-S09", "Season 1-5", "S01, S02, S03", "S01 to S05", "S02 + S03",
                        "Seasons 1, 2, and 3", "S01, S02, & S03", "Season 1, + 3", "S01,_and_S03",
