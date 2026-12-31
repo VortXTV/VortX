@@ -579,7 +579,7 @@ async function mountAndLoad(
     opts.item.resumeId && ownsPlay() ? cwPosition(opts.item.resumeId) : 0;
   const drawerResume = Number.isFinite(saved) && saved > 5;
   let positioned = start === undefined && !drawerResume;
-  let viewerPosition = false;
+  let viewerPosition = false, missedResume = false;
   let refused = false;
   const refuseSwitch = () => {
     if (refused || !isCurrentSource()) return;
@@ -1318,7 +1318,8 @@ async function mountAndLoad(
     if (!opts.episodeStart) wireResume(vid, channel || opts.providerBound ? undefined : opts.item, ownsPlay,
       source.prepared, start !== undefined);
     if (!channel && !opts.providerBound && !opts.privatePlayback) controller.finishOnClose = wireProgress(vid, opts.item, ownsPlay,
-      () => !interruptedEnd?.offered && credited() && (!guard || (playedHeight === null ? requiredHeight === null : acceptPicture(true))),
+      () => (!missedResume || vid.ended || vid.currentTime >= goal) && !interruptedEnd?.offered && credited() &&
+        (!guard || (playedHeight === null ? requiredHeight === null : acceptPicture(true))),
       () => {
         refreshTiming?.(true);
         return vid.currentTime < protectedUntil;
@@ -1505,10 +1506,14 @@ async function mountAndLoad(
         firstFrame();
         return;
       }
-      // An ignored seek must not authorize a write at the opening clock or a
-      // surprise jump much later. Use the existing failed-start path.
+      // A short file or an ignored seek can still be playing correctly.
+      // Keep that picture, but protect the saved spot until reached or ended.
       if (viewerPosition) return;
-      if (at >= 15) return refuseSwitch();
+      if (at >= 15) {
+        missedResume = positioned = true;
+        firstFrame();
+        return;
+      }
       if (requested || vid.readyState < 2 || !Number.isFinite(vid.duration) ||
           goal >= vid.duration - START_END_MARGIN_SECONDS) return;
       try {
@@ -2107,7 +2112,10 @@ function wireFileRecovery(host: HTMLElement, video: HTMLVideoElement, owns: () =
       interruptedEnd = { position: at, duration: length, offered: false };
     }
   };
-  const canRepair = () => !seeking && !video.seeking && !video.srcObject && !video.mediaKeys &&
+  // A failed element may never finish a seek. Only an explicit player
+  // control can supply a replacement time for that broken element.
+  const settled = () => (!seeking && !video.seeking) || (!!video.error && viewerTime !== undefined);
+  const canRepair = () => settled() && !video.srcObject && !video.mediaKeys &&
     !fileAccessDenied(video.error) && video.currentSrc === video.src && video.currentSrc === new URL(url).href &&
     sessionOptions.badSourceAutoRetry?.() === true && guard.automatic() && playbackAudioAllowed(video, guard);
   // Spend the first return only after the file server has had time to
@@ -2194,7 +2202,7 @@ function wireFileRecovery(host: HTMLElement, video: HTMLVideoElement, owns: () =
       if (denied && !(chain && expired)) return choose();
       // Chrome masks HTTP response codes as a generic format error. The
       // same-file lookup still has to confirm the listing and a fresh URL.
-      const opaque = ((chain || playedHeight) && !message) || /^MEDIA_ELEMENT_ERROR:\s*Format error\.?$/i.test(message.trim());
+      const opaque = ((chain || playedHeight || networkReturn) && !message) || /^MEDIA_ELEMENT_ERROR:\s*Format error\.?$/i.test(message.trim());
       if (video.error?.code !== 2 && !(video.error?.code === 4 &&
           (expired || opaque || /\b(?:404|408|410|5\d\d|timed? out|link expired)\b/i.test(message)))) return choose();
     }
@@ -2224,7 +2232,7 @@ function wireFileRecovery(host: HTMLElement, video: HTMLVideoElement, owns: () =
     // A browser may report the partial seek position even when the requested resume never landed.
     const requested = pendingStart() ?? (Number.isFinite(at) && at > 0 ? at : position ?? (saved > 5 ? saved : 0));
     const canReturn = () => (!chain || failed) && !!direct?.reopen && !!playedHeight && requested > 0 &&
-      !video.seeking && !video.srcObject && !video.mediaKeys && video.currentSrc === video.src &&
+      settled() && !video.srcObject && !video.mediaKeys && video.currentSrc === video.src &&
       video.currentSrc === new URL(url).href &&
       (failed ? video.error?.code === 2 && !fileAccessDenied(video.error) : stalled());
     const retryAt = Date.now() + 5000;

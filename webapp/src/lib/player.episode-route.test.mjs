@@ -1708,7 +1708,7 @@ for (const mode of ["duration correction", "no safe landing", "viewer override"]
       v.currentTime = 16;
       v.dispatchEvent(new FakeEvent("timeupdate"));
       await flush();
-      assert.notEqual(video(),v);
+      assert.equal(video(),v,"a functioning file is still watchable without the saved position");
       assert.deepEqual(route.progress,[]);
       return;
     }
@@ -1721,12 +1721,58 @@ for (const mode of ["duration correction", "no safe landing", "viewer override"]
   });
 }
 
+for (const action of ["drawer","Previous"]) for (const mode of ["short","no ranges","unknown duration","two copies","ignored seek","ended"]) {
+  test("an unreachable saved time keeps the live episode and its progress (" + action + ", " + mode + ")", async t => {
+    const n = action === "drawer" ? 2 : 1;
+    const serve = id => [{transportUrl:"a",addonName:"A",streams:(
+      mode === "two copies" && +id.at(-1) === n ? [1,2] : [1]).map(i=>row(+id.at(-1),i))}];
+    await start(t,row,{},undefined,false,playing,serve,n === 1 ? 2 : 1);
+    route.saved = {["tt7:1:" + n]:575};
+    route.progress = [];
+    t.after(() => { delete route.saved; delete route.progress; });
+    if (action === "drawer") drawer(n);
+    else assert.equal(player.handlePlayerGamepad({action:"previous"}),true);
+    await flush();
+    const v = video();
+    assert.equal(v?.src,row(n,1).url);
+    let at = 0;
+    if (mode === "ignored seek") Object.defineProperty(v,"currentTime",{ get:()=>at, set:value=>{ if(value!==575) at=value; } });
+    v.duration = mode === "ended" ? 95 : mode === "unknown duration" ? NaN :
+      ["no ranges","ignored seek"].includes(mode) ? 1500 : 540;
+    v.seekable = {length:mode === "no ranges" ? 0 : 1,start:()=>0,end:()=>v.duration};
+    v.dispatchEvent(new FakeEvent("loadedmetadata"));
+    playing();
+    for (const time of [1,14.9,15.2,20,46]) {
+      v.currentTime = time;
+      v.dispatchEvent(new FakeEvent("timeupdate"));
+      await flush();
+      assert.equal(video()?.src,row(n,1).url,"keep a valid playing file");
+      assert.equal(video(),v);
+      assert.deepEqual(route.progress,[],"never replace a saved time with an earlier opening clock");
+    }
+    v.seekable = {length:1,start:()=>0,end:()=>1500};
+    v.dispatchEvent(new FakeEvent("progress"));
+    assert.equal(v.currentTime,46,"no surprise late seek");
+    if (mode === "ended") {
+      Object.assign(v,{ended:true,currentTime:95});
+      v.dispatchEvent(new FakeEvent("ended"));
+      await flush();
+      assert.deepEqual(route.progress,[[95,95]]);
+      assert.equal(video()?.src,row(n+1,1).url);
+    } else if (mode === "no ranges") {
+      v.currentTime=576;
+      v.dispatchEvent(new FakeEvent("timeupdate"));
+      assert.deepEqual(route.progress,[[576,1500]]);
+    }
+  });
+}
+
 async function waitForRepair(t, ms) {
   t.mock.timers.tick(ms);
   await flush();
 }
 for (const n of [0,1,2]) for (const delivery of ["direct mp4","proxy mkv"]) {
-  for (const condition of ["unchanged","unavailable","masked","exhausted","denied","pause","Back","wrong mount","stale"]) {
+  for (const condition of ["unchanged","unavailable","masked","empty text","exhausted","denied","pause","Back","wrong mount","stale"]) {
     test("bounded file outage (" + n + ", " + delivery + ", " + condition + ")", async t => {
       updateSettings({audioLang:"en"});
       const original = recoveryFile(n,delivery,"old");
@@ -1746,7 +1792,7 @@ for (const n of [0,1,2]) for (const delivery of ["direct mp4","proxy mkv"]) {
       if (condition !== "unchanged") {
         const second = video();
         Object.assign(second,{duration:NaN,readyState:0});
-        await interrupt(0,4,condition === "masked" ? "MEDIA_ELEMENT_ERROR: Format error" :
+        await interrupt(0,4,condition === "empty text" ? "" : condition === "masked" ? "MEDIA_ELEMENT_ERROR: Format error" :
           condition === "denied" ? "HTTP 403" : "HTTP 503");
         if (condition === "pause") second.dispatchEvent(new FakeEvent("pause"));
         if (condition === "Back") player.close();
@@ -1996,7 +2042,7 @@ for (const n of [0,1,2]) {
     video().dispatchEvent(new FakeEvent("loadedmetadata"));
     assert.equal(playing().currentTime,675);
   });
-  for (const action of ["seek","skip","Back","pause","auth","held","online"]) {
+  for (const action of ["seek","skip","Back","pause","auth","held","online","unsolicited seek"]) {
     test("interruption during the first file outage wait (" + n + ", " + action + ")", async t => {
       const original = recoveryFile(n,"direct mp4","old");
       await startRepair(t,n,"direct mp4",() => [original]);
@@ -2005,10 +2051,19 @@ for (const n of [0,1,2]) {
       const first = await interrupt(300,2,"HTTP 503");
       if (action === "seek") host.querySelector("#pl-rew").click();
       if (action === "skip") host.querySelector("#pl-ff").click();
-      if (action === "seek" || action === "skip") assert.equal(first.currentTime,action === "seek" ? 290 : 310);
+      if (action === "seek" || action === "skip") {
+        assert.equal(first.currentTime,action === "seek" ? 290 : 310);
+        // The failed media element never emits seeked in Chrome.
+        first.seeking = true;
+        first.dispatchEvent(new FakeEvent("seeking"));
+      }
       if (action === "Back") player.close();
       if (action === "pause") first.dispatchEvent(new FakeEvent("pause"));
       if (action === "auth") first.error = {code:2,message:"HTTP 403"};
+      if (action === "unsolicited seek") {
+        first.seeking = true;
+        first.dispatchEvent(new FakeEvent("seeking"));
+      }
       if (action === "held") document.hidden = true;
       if (action === "online") {
         const original = Object.getOwnPropertyDescriptor(globalThis,"navigator");
@@ -2020,7 +2075,7 @@ for (const n of [0,1,2]) {
       await waitForRepair(t,5000);
       if (!["seek","skip"].includes(action)) {
         assert.equal(route.opens.length,before);
-        if (action === "Back" || action === "auth") return;
+        if (action === "Back" || action === "auth" || action === "unsolicited seek") return;
         if (action === "pause") await first.play();
         if (action === "held") { document.hidden = false; document.dispatchEvent(new FakeEvent("visibilitychange")); }
         if (action === "online") { navigator.onLine = true; window.dispatchEvent(new Event("online")); }
