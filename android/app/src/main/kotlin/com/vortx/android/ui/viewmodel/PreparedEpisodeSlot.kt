@@ -8,6 +8,7 @@ import com.vortx.android.debrid.DebridOwnerToken
 import com.vortx.android.sources.SourceRequestFence
 import com.vortx.android.model.Episode
 import com.vortx.android.model.Playable
+import com.vortx.android.model.PlaybackContext
 import com.vortx.android.model.SourceInstallation
 import com.vortx.android.model.StreamGroup
 import com.vortx.android.model.StreamSource
@@ -90,6 +91,7 @@ internal class PreparedEpisode(
     private val remaining: ReceiveChannel<StreamLoadUpdate>? = null,
     val completePublication: String? = null,
     val verifiedDeliveries: List<StreamSource> = emptyList(),
+    watchedSeries: String? = null,
 ) : AutoCloseable {
     val hasPendingSources get() = remaining != null
     fun stopBackgroundSources() { remaining?.cancel() }
@@ -112,7 +114,7 @@ internal class PreparedEpisode(
     val playable = playable.copy(playbackLease = playable.playbackLease?.let(::PreparedPlaybackLease))
     val nextVideo = NextVideoSlot(episodeId, this.playable, source.videoSize, preparation.groups.singleOrNull { group ->
         source.sourceInstallation != null && group.streams.any { it === source }
-    }?.base)
+    }?.base, watchedSeries = watchedSeries)
     private var closed = false
     override fun close() {
         synchronized(this) { if (closed) return; closed = true }
@@ -347,6 +349,7 @@ internal class PreparedEpisodeSlot<C : Any>(
         alternates: (List<StreamGroup>) -> List<StreamSource> = { emptyList() },
         advance: Advance? = null,
         completeChoice: CompleteChoice? = null,
+        watchedSeriesFor: (PlaybackContext?) -> String? = { null },
     ): Boolean {
         var remaining: ReceiveChannel<StreamLoadUpdate>? = null
         var produced: PreparedEpisode? = null
@@ -396,7 +399,8 @@ internal class PreparedEpisodeSlot<C : Any>(
                 val (source, resolved) = picked ?: return@withTimeoutOrNull false
                 val playable = resolved.getOrNull() ?: return@withTimeoutOrNull false
                 val value = PreparedEpisode(episodeId, source, playable, preparation, remaining,
-                    selected.sourcePublicationId.takeIf { complete != null }, verified).also { produced = it }
+                    selected.sourcePublicationId.takeIf { complete != null }, verified,
+                    watchedSeriesFor(playable.playbackContext)).also { produced = it }
                 currentCoroutineContext().ensureActive()
                 if (!accepts(ticket) || !preparation.isCurrent() || !admitResolved(playable)) return@withTimeoutOrNull false
                 if (complete != null && (selected.sourcePublicationId != preparation.sourcePublicationId ||

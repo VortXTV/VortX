@@ -5842,6 +5842,7 @@ class DetailViewModel(
                     best(selection.preparedGroups(groups, displayContext))
                 }, timeoutMs = attemptTimeoutMs,
                     selectionTimeoutMs = NextEpisodePreloadPolicy.selectionWindowMs(attemptTimeoutMs),
+                    watchedSeriesFor = selection.proof::watchedSeriesFor,
                     advance = PreparedEpisodeSlot.Advance(viewModelScope) { selection.readyForAdvance(it, target, displayContext) },
                     completeChoice = if (!selection.canCheckComplete) null else PreparedEpisodeSlot.CompleteChoice(
                         choose = { groups -> selection.completeCandidates(groups, displayContext, detail, target) },

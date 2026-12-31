@@ -449,10 +449,27 @@ internal class WatchedRelease private constructor(
         if (episodeQuery() != EpisodeLinkQuery.Absent) null else
             (0 until querySize).firstOrNull { queryParameterName(it).equals("s", true) }?.let(::queryParameterValue)
 
+    // Only the mounted member can witness an alternate series name. A candidate
+    // or its redirect cannot teach us an alias by naming itself.
+    private val watchedSeries: String? by lazy {
+        val origin = playedContext?.takeIf { it.isSeriesEpisode && it.hasExplicitSeason && it.hasExplicitEpisode }
+            ?: return@lazy null
+        val file = source.member()?.takeIf { it.isVideoMember() } ?: return@lazy null
+        if (episodeFileClaim(file, DebridResolver.Episode(origin.season!!, origin.episode!!)) != true) return@lazy null
+        file.withoutMemberCredit()?.let(::seriesPrefix)
+    }
+
+    fun watchedSeriesFor(context: PlaybackContext?): String? {
+        val origin = playedContext ?: return null
+        if (context == null || context.owner != origin.owner || context.contentId != origin.contentId ||
+            context.nativeSessionRevision != origin.nativeSessionRevision) return null
+        return watchedSeries
+    }
+
     private fun String.currentDelivery(context: PlaybackContext?, sameFile: Boolean = false): Boolean {
         val link = toHttpUrlOrNull() ?: return false
         if (sameFile && link.opaqueSelector() != playedUrl.toHttpUrlOrNull()?.opaqueSelector()) return false
-        return link.episodeLinkAgrees(context) &&
+        return link.episodeLinkAgrees(context, watchedSeriesFor(context)) &&
             NextVideoBuffer.expiresAt(link)?.let { it <= System.currentTimeMillis() } != true
     }
 
@@ -470,9 +487,11 @@ internal class WatchedRelease private constructor(
         if (source.bingeGroup.isNullOrBlank() || stablePeerGroup && !requiresHeldTorrent ||
             successor != null && verifiedEpisodeGroup ||
             observedOnly && !stableDirectGroup) return emptyList()
-        if (tier == Tier.DIRECT && (playedUrl.toHttpUrlOrNull()?.episodeLinkAgrees(playedContext) != true ||
-                playedUrl != source.url && source.url?.toHttpUrlOrNull()?.episodeLinkAgrees(playedContext) != true))
-            return emptyList()
+        if (tier == Tier.DIRECT) {
+            if (playedUrl.toHttpUrlOrNull()?.episodeLinkAgrees(playedContext, watchedSeries) != true ||
+                playedUrl != source.url && source.url?.toHttpUrlOrNull()?.episodeLinkAgrees(playedContext, watchedSeries) != true)
+                return emptyList()
+        }
         val group = groups.singleOrNull { g -> g.streams.any { it.sourceInstallation === source.sourceInstallation } }
             ?.takeIf { it.base.isNotBlank() } ?: return emptyList()
         val expected = successor?.let { DebridResolver.Episode(it.season, it.episode) }

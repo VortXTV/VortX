@@ -235,6 +235,34 @@ class WatchedReleaseTest {
         }
     }
 
+    @Test fun theWatchedOriginalTitleSurvivesTheFinalDeliveryCheck() {
+        val context = PlaybackContext(PlaybackContext.Owner("viewer", true), "tt222", "1", "series", 2, 5,
+            "Frieren Beyond Journey's End", null, PlaybackContext.Provenance(null, null, false, null, null))
+        val file = "[Team] Sousou no Frieren S2 - 05 (1080p).mkv"
+        fun url(name: String) = "https://cdn.invalid/" + java.net.URLEncoder.encode(name, "UTF-8").replace("+", "%20")
+        val origin = watched.copy(url = url(file), filename = file, title = "1080p WEB-DL English")
+        val playing = Playable(requireNotNull(origin.url), "First", watchPartyVideoId = "1", playbackContext = context)
+        val held = requireNotNull(WatchedRelease.capture(origin, playing, 1080, "en", 2L))
+        val nextFile = file.replace("05", "06")
+        val next = playing.copy(url = url(nextFile), watchPartyVideoId = "2",
+            playbackContext = context.copy(videoId = "2", episode = 6))
+        assertTrue(held.permits(playing))
+        assertTrue(held.permits(next))
+        val pending = next.playbackContext!!.copy(title = context.contentId)
+        assertTrue(held.permits(next.copy(playbackContext = pending)))
+        assertFalse(held.permits(next.copy(playbackContext = pending, url = url(nextFile.replace("Frieren", "Other")))))
+        assertFalse(held.permits(next.copy(playbackContext = pending.copy(title = context.title, nativeSessionRevision = 3))))
+        val stale = requireNotNull(WatchedRelease.capture(origin.copy(filename = nextFile), playing, 1080, "en", 2L))
+        assertFalse(stale.permits(next))
+        assertTrue(held.permits(next.copy(url = url(nextFile.replace("Sousou no Frieren", context.title)))))
+        assertFalse(held.permits(next.copy(url = url(nextFile.replace("Frieren", "Other")))))
+        assertFalse(held.permits(next.copy(url = url(nextFile.replace("S2", "S3")))))
+        assertFalse(held.permits(next.copy(transportUrl = url(file))))
+        assertFalse(held.permits(next.copy(playbackContext = next.playbackContext!!.copy(contentId = "other"))))
+        assertFalse(held.permits(next.copy(playbackContext = next.playbackContext!!.copy(
+            owner = PlaybackContext.Owner("other", true)))))
+    }
+
     @Test fun sameFileRefreshKeepsTheMountedEpisodeAndChecksTheResolvedLink() {
         val context = PlaybackContext(PlaybackContext.Owner("viewer", true), "show", "1", "series", 1, 1,
             "Show", null, PlaybackContext.Provenance(null, null, false, null, null))

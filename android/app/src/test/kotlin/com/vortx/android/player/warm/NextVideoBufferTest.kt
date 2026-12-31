@@ -280,6 +280,21 @@ class NextVideoBufferTest {
         assertFalse(usable("e=1750000120000"))
     }
 
+    @Test fun aPlaceholderIdCannotDisproveTheShowButTheEpisodeStillHasToMatch() {
+        val context = PlaybackContext(PlaybackContext.Owner("viewer", true), "tt123", "six", "series", 2, 6,
+            "tt123", null, PlaybackContext.Provenance(null, null, false, null, null))
+        val origin = EpisodeOrigin().apply { redirect = null }
+        val link = "https://media.example/Frieren%20S2%20-%2006%20(1080p).mkv"
+        var conflicts = 0
+        fun read(url: String) = NextVideoBuffer.load(origin.connection(), url, 128L, 32, 12, context,
+            onEpisodeConflict = { conflicts++ })
+        assertEquals(44, read(link).byteCount)
+        assertEquals(0, conflicts)
+        assertThrows(IOException::class.java) { read(link.replace("06", "07")) }
+        assertThrows(IOException::class.java) { read(link.replace("S2", "S1")) }
+        assertEquals(2, conflicts)
+    }
+
     @Test fun animeSeasonLabelsAgreeAcrossRedirectsAndEveryNamedQueryField() {
         val context = PlaybackContext(PlaybackContext.Owner("viewer", true), "show", "six", "series", 2, 6,
             "Jujutsu Kaisen", null, PlaybackContext.Provenance(null, null, false, null, null))

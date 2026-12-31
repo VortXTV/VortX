@@ -367,7 +367,7 @@ internal fun HttpUrl.episodeLinkAgrees(season: Int?, episode: Int?): Boolean {
     }
 }
 
-internal fun HttpUrl.episodeLinkAgrees(context: PlaybackContext?): Boolean {
+internal fun HttpUrl.episodeLinkAgrees(context: PlaybackContext?, watchedSeries: String? = null): Boolean {
     val episode = context?.takeIf { it.isSeriesEpisode && it.hasExplicitSeason && it.hasExplicitEpisode }
     if (!episodeLinkAgrees(episode?.season, episode?.episode)) return false
     if (episode == null) return true
@@ -380,7 +380,10 @@ internal fun HttpUrl.episodeLinkAgrees(context: PlaybackContext?): Boolean {
         val label = projected.withoutMemberCredit() ?: return false
         val name = numberedFile.find(label)?.let { label.take(it.range.first) }
             ?: absoluteAnimeFile.matchEntire(label)?.groupValues?.get(1) ?: return false
-        return SourceTitleMatch.normalized(name) == SourceTitleMatch.normalized(episode.title)
+        val show = SourceTitleMatch.normalized(name)
+        // bindSource uses the content ID until metadata arrives. It is not a title claim.
+        if (episode.title == episode.contentId) return watchedSeries == null || show == watchedSeries
+        return show == watchedSeries || show == SourceTitleMatch.normalized(episode.title)
     }
     return agreesWithShow(pathSegments.last()) && (0 until querySize).all { index ->
         queryParameterName(index).lowercase() !in namedFileFields || agreesWithShow(queryParameterValue(index).orEmpty())

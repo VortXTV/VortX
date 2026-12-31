@@ -315,10 +315,11 @@ internal class NextVideoBuffer private constructor(
 
         fun load(requests: NextVideoRequests, source: String, expectedSize: Long?,
                  headBytes: Int = HEAD, tailBytes: Int = TAIL, context: PlaybackContext? = null,
-                 onEpisodeConflict: () -> Unit = {}, mayRead: (HttpUrl) -> Boolean = { true }): NextVideoBuffer {
+                 watchedSeries: String? = null, onEpisodeConflict: () -> Unit = {},
+                 mayRead: (HttpUrl) -> Boolean = { true }): NextVideoBuffer {
             if (headBytes !in 16..HEAD || tailBytes !in 1..TAIL) refused()
             fun checkEpisode(link: HttpUrl): HttpUrl {
-                if (!link.episodeLinkAgrees(context) || context != null &&
+                if (!link.episodeLinkAgrees(context, watchedSeries) || context != null &&
                     !episodeLabelAgrees(link.episodePathLabels().joinToString("/"), context.season, context.episode)) {
                     // Mark the original link before closing the response. Next may cancel a slow close.
                     onEpisodeConflict()
