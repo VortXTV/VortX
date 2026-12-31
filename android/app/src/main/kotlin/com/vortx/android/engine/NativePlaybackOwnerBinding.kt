@@ -91,9 +91,17 @@ internal fun nativePlaybackChange(
         ?.optJSONObject("stremiox.directLinksOnly")?.opt("value")
     val oldPlayback = previousProfiles?.optJSONObject(viewer)?.optJSONObject("playback")
     val newPlayback = profiles?.optJSONObject(viewer)?.optJSONObject("playback")
+    // Saving a profile expands a sparse PlaybackPrefs record. Its missing audio
+    // language already meant the empty string. A missing playback record can inherit.
+    fun changed(field: String): Boolean {
+        val a = oldPlayback?.opt(field)
+        val b = newPlayback?.opt(field)
+        return if (field == "audioLang" && oldPlayback != null && newPlayback != null)
+            differs(a ?: "", b ?: "") else differs(a, b)
+    }
     if (orderChanged || differs(old.optJSONObject("settings")?.opt("languages"), new.optJSONObject("settings")?.opt("languages")) ||
         differs(ranking(previousProfiles), ranking(profiles)) ||
         differs(direct(previousHost), direct(after.optJSONObject("nativeHostPreferenceState"))) ||
-        selectionFields.any { differs(oldPlayback?.opt(it), newPlayback?.opt(it)) }) return NativePlaybackChange.SOURCES
+        selectionFields.any(::changed)) return NativePlaybackChange.SOURCES
     return NativePlaybackChange.NONE
 }

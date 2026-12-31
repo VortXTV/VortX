@@ -2026,12 +2026,17 @@ internal class VortxNativeSession private constructor(
             val state = validatePresentation(updated)
             if (originalCheckpoint == null || !requireCompleteAccountExportBudget) state.dropHistoryProjections()
             val playbackState = PlaybackCheckpointState(originalRuntime, originalRevision, candidate, updated, prior, state)
-            // Explicit local registry operations still retire the old resource even if they
-            // repeat a value. A remote receive is judged by what the viewer can actually play.
+            // A profile edit has the same effect on the current episode whether it was
+            // made here or received through sync. Explicit registry replacements, account
+            // changes and imports still retire the old resource even for repeated values.
             val syncReceive = (actions.isNotEmpty() && actions.all { it.getString("type") == "merge_native_sync" }) ||
                 (!notifyMutation && (remoteHostPreferences != null || baselineHostProfiles != null ||
                     actions.any { it.getString("type") == "merge_native_sync" }))
-            val mediaChange = if (syncReceive) nativePlaybackChange(prior, state, scope.ownerProfileID,
+            val localPreferences = notifyMutation && xperienceOperation == null &&
+                (actions.isNotEmpty() || hostProfiles != null || profileFieldChanges != null || globalChanges != null) &&
+                actions.all { it.getString("type") == "patch_profile" }
+            val comparePlayback = syncReceive || localPreferences
+            val mediaChange = if (comparePlayback) nativePlaybackChange(prior, state, scope.ownerProfileID,
                 hostProfilePreferences, nativeHostPreferenceState) else NativePlaybackChange.NONE
             val needsPreview = (originalCheckpoint != null && requireCompleteAccountExportBudget) || preparedCheckpoint != null
             val prospectiveRawHost = if (needsPreview) NativeRawHostPreferences.reconcile(scope, rawHostState,
@@ -2095,7 +2100,7 @@ internal class VortxNativeSession private constructor(
             val editsChanged = hostChanged || profileOrRegistryChanged || activeProfileChanged || actions.any {
                     it.getString("type") in setOf("patch_profile", "delete_profile", "install_addon", "remove_addon", "reorder_addons")
                 }
-            val ownerInvalidated = if (syncReceive) mediaChange == NativePlaybackChange.VIEWER else editsChanged
+            val ownerInvalidated = if (comparePlayback) mediaChange == NativePlaybackChange.VIEWER else editsChanged
             if (ownerInvalidated) invalidate(resetAddonViewer = activeProfileChanged || rosterChanged || bindingChanged,
                 retiring = previous)
             else {

@@ -1808,6 +1808,14 @@ class VortxNativeSessionTest {
     }
 
     @Test fun preparedEpisodeSurvivesSameViewerSyncWithoutGrantingOldEdits() = runBlocking {
+        verifyPreparedEpisode(local = false)
+    }
+
+    @Test fun preparedEpisodeSurvivesLocalAppearanceEditsWithoutGrantingOldEdits() = runBlocking {
+        verifyPreparedEpisode(local = true)
+    }
+
+    private suspend fun verifyPreparedEpisode(local: Boolean) {
         val requests = AtomicInteger()
         val transport = Transport().apply {
             observeRequest = { requests.incrementAndGet() }
@@ -1829,7 +1837,11 @@ class VortxNativeSessionTest {
             val merge = JSONObject().put("type", "merge_native_sync").put("document", original.state.getJSONObject("nativeSync"))
             val preferences = original.state.getJSONObject("hostProfilePreferences")
             preferences.put("owner", JSONObject().put("avatar", "new"))
-            session.dispatch(listOf(merge), original.owner, preferences, notifyMutation = false)
+            fun editPreferences() {
+                if (local) session.dispatch(emptyList(), hostProfiles = preferences)
+                else session.dispatch(listOf(merge), hostProfiles = preferences, notifyMutation = false)
+            }
+            editPreferences()
             assertEquals(viewer, repo.continueWatchingOwner())
             assertFalse(session.accepts(original.owner))
             assertTrue(session.retainsPlaybackOwner(original.owner))
@@ -1844,7 +1856,7 @@ class VortxNativeSessionTest {
             val calls = requests.get()
             preferences.getJSONObject("owner").put("avatar", "newer")
                 .put("playback", JSONObject().put("subColor", "yellow").put("subtitleLang", "fr"))
-            session.dispatch(listOf(merge), hostProfiles = preferences, notifyMutation = false)
+            editPreferences()
             assertTrue(preparation.isCurrent())
             val adopted = requireNotNull(preparation.adopt())
             assertTrue(repo.resolve(warm, next).isSuccess)
@@ -1857,7 +1869,7 @@ class VortxNativeSessionTest {
             assertTrue(pending.isCurrent())
             val prior = session.read().owner
             preferences.getJSONObject("owner").put("playback", JSONObject().put("audioLang", "fr"))
-            session.dispatch(listOf(merge), hostProfiles = preferences, notifyMutation = false)
+            editPreferences()
 
             // A real change to selection retires pending links, never the same viewer's player.
             assertEquals(viewer, repo.continueWatchingOwner())

@@ -42,6 +42,19 @@ class NativePlaybackOwnerBoundaryTest {
         assertFalse(nativePlaybackOwnerBoundaryChanged(before, after))
     }
 
+    @Test fun fillingInTheDefaultLanguageOfAnExistingCaptionRecordKeepsNext() {
+        fun withPlayback(language: String?) = state().also {
+            it.getJSONObject("hostProfilePreferences").getJSONObject("main")
+                .put("playback", JSONObject().put("subColor", "yellow").put("audioLang", language))
+        }
+        val sparse = withPlayback(null)
+        val empty = withPlayback("")
+        assertFalse(nativePlaybackOwnerBoundaryChanged(sparse, empty))
+        assertFalse(nativePlaybackOwnerBoundaryChanged(empty, sparse))
+        assertTrue(nativePlaybackOwnerBoundaryChanged(withPlayback("fr"), empty))
+        assertTrue(nativePlaybackOwnerBoundaryChanged(state(), empty))
+    }
+
     @Test fun unrelatedPreferencesAndCaptionStyleNeverChangeSourceAdmission() {
         val before = state()
         val after = state()
