@@ -746,7 +746,7 @@ struct TVPlayerView: View {
     @State private var libmpvStartupNudgeIssued = false
     @State private var trackerAttempt = TrackerResumeAttempt<PlayerLoadToken>()
     @State private var appliedResume = false
-    @State private var initialResumeLookup: (id: UUID, step: Double)?
+    @State private var initialResumeLookup: (id: UUID, step: Double, route: URL?)?
     @State private var pendingAetherSeekProgressOwner: PlayerLoadToken?
     @State private var replayTools = PlayerReplayTools()
     @StateObject private var sceneCare = PlayerSceneCare()
@@ -1859,7 +1859,7 @@ struct TVPlayerView: View {
                 // explicit offsets retain their original absolute start position.
                 resumeSeconds = trackerResume == nil ? explicit : trackerLaunchOffset
                 maybeResume()
-            } else if startFromZero {
+            } else if startFromZero || isCurrentLiveStream {
                 // "Play from start": begin at 0:00 without consulting the engine/account resume. The stored
                 // resume point is deliberately left untouched (only WHERE playback begins changes), so a later
                 // Resume still seeks to it. resumeSeconds = 0 makes maybeResume a no-op seek (its r > 5 guard).
@@ -1883,17 +1883,28 @@ struct TVPlayerView: View {
                     let session = playbackSessionID, route = curURL
                     let viewer = playbackMutationTarget
                     let lookup = UUID()
-                    initialResumeLookup = (lookup, 0)
+                    initialResumeLookup = (lookup, 0, route)
                     Task { @MainActor in
                         defer { if initialResumeLookup?.id == lookup { initialResumeLookup = nil } }
                         let resumeSeconds = await account.resumeOffset(for: m)
                         guard !leftPlayback, !Task.isCancelled, initialResumeLookup?.id == lookup, awaitingAccountResume,
+                              !loadFailed, pendingAdvance == nil, !switchingEpisode, !isCurrentLiveStream,
                               session == playbackSessionID, curURL == route, curMeta == m,
                               playbackMutationTarget == viewer, viewer.stillOwnsCurrentContext(core: core) else { return }
-                        let requested = resumeSeconds + (initialResumeLookup?.step ?? 0)
-                        self.resumeSeconds = requested.isFinite ? max(0, requested) : 0
+                        let step = initialResumeLookup?.step ?? 0
+                        // With no saved spot the picture can already be moving. Apply the remote
+                        // presses from there, including a rewind all the way to the beginning.
+                        let relative = resumeSeconds == 0 && hasStartedPlaying && step != 0
+                        let requested = (relative ? currentTime : resumeSeconds) + step
+                        let target = requested.isFinite ? max(0, requested) : 0
+                        self.resumeSeconds = target
                         startLoadTimeout()
-                        maybeResume()
+                        if relative {
+                            appliedResume = true
+                            issueSeek(to: target, reason: "relative")
+                        } else {
+                            maybeResume()
+                        }
                         maybeRouteToDefaultExternalPlayer()
                     }
                 }
@@ -7295,7 +7306,11 @@ struct TVPlayerView: View {
         }
         if let issuedToken {
             cancelEmptySourceRecovery()
-            initialResumeLookup = nil
+            // A retry can replace the player token before the account answers. Keep the
+            // pending position and its save hold only for the original episode and address.
+            if live || pendingAdvance != nil || initialResumeLookup?.route != url {
+                initialResumeLookup = nil
+            }
             let coverMetadata = pendingAdvance?.meta ?? curMeta ?? meta
             firstFrameCover.bind(owner: issuedToken,
                 mountGeneration: (player as? AVPlayerEngineController)?.currentItemGeneration ?? 0,
@@ -11444,7 +11459,7 @@ struct TVPlayerView: View {
             case .relative(let delta):
                 // AV and Aether have no host until the query supplies an origin.
                 let step = pending.step + delta
-                if step.isFinite { initialResumeLookup = (pending.id, step) }
+                if step.isFinite { initialResumeLookup?.step = step }
                 return true
             case .absolute(let value):
                 guard value.isFinite else { return true }
@@ -11459,10 +11474,13 @@ struct TVPlayerView: View {
                 }
             }
         }
-        // A frame can precede the duration. Move the unissued resume, not the decoder's
-        // opening position. maybeResume will issue the adjusted request exactly once.
-        if case .relative(let delta) = intent, !appliedResume, pendingLibmpvResumeSeek == nil,
-           let saved = resumeSeconds, saved.isFinite, saved > 5 {
+        // Remux and Aether can mount at the saved position before the first frame.
+        // Other players let maybeResume issue the first seek once the duration arrives.
+        let mountedOrigin = isAetherEngineActive
+            || (coordinator.player as? AVPlayerEngineController)?.remuxStartupSignal.pendingOrMounted == true
+        if case .relative(let delta) = intent, !isCurrentLiveStream, pendingLibmpvResumeSeek == nil,
+           let saved = resumeSeconds, saved.isFinite,
+           (!appliedResume && saved > 5) || (mountedOrigin && appliedResume && !hasStartedPlaying) {
             guard (saved + delta).isFinite else { return true }
             let target = max(0, saved + delta)
             retireAbandonedResumeForUserSeek()
@@ -11472,6 +11490,13 @@ struct TVPlayerView: View {
             }
             suppressedResumeFloor = nil
             currentTime = target; lastSaved = target
+            if mountedOrigin {
+                appliedResume = true
+                resumeIsMidPlayRecovery = false
+                inFlightSeekTarget = target
+                inFlightSeekIssuedAt = Date().timeIntervalSinceReferenceDate
+                coordinator.player?.seek(to: target)
+            }
             return true
         }
         let unsettled = postFrameResumeSeekWatchdogOwner == coordinator.player?.activeLoadToken
