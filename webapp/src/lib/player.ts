@@ -327,7 +327,6 @@ let sessionIndex = 0;
 let episodeChain: {
   start?: number;
   proven?: { url: string; floor: number; height: number };
-  differentAudio?: string;
   slow?: string;
   returned: boolean;
   renewals: Map<string, FileRecovery>;
@@ -644,15 +643,8 @@ async function mountAndLoad(
       const policy = episode && measured && requiredHeight !== null && guard.language && !guard.requireMainEnglish &&
         guard.audioFallback?.(url);
       const actual = policy ? episodeAudio(vid) : undefined;
-      // A correctly measured file with another main track can be used after
-      // trying the remaining preferred and unlabelled siblings. Keep at most
-      // one such file in case none of the others can open.
-      if (policy && actual && !matches && episodeChain && !manualAudio?.language &&
-          sessionFallbacks.slice(sessionIndex + 1).some(next => guard.audioFallback?.(next) !== "last")) {
-        episodeChain.differentAudio ??= url;
-        refuseSwitch();
-        return false;
-      }
+      // The listing already preferred the wanted language. Keep a working
+      // main track on the admitted release when the viewer permits it.
       if ((!matches && !actual) || (guard.requireMainEnglish && (vid.currentSrc !== new URL(url).href || !mainEnglishTrack(vid)))) {
         if (requiredHeight !== null || start !== undefined) {
           refuseSwitch();
@@ -2149,7 +2141,7 @@ function advanceSource(host: HTMLElement, reason: "decode" | "silent" | "manual"
         });
         if (unlabelled >= 0) target = unlabelled;
       }
-      const best = episodeChain.proven?.url ?? episodeChain.differentAudio ?? episodeChain.slow;
+      const best = episodeChain.proven?.url ?? episodeChain.slow;
       if (target < 0 && best && !episodeChain.returned && (best !== url || !!episodeChain.proven)) {
         episodeChain.returned = true;
         target = sessionFallbacks.push(best) - 1;

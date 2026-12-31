@@ -359,7 +359,7 @@ for (const action of ["EOF","Next","drawer"]) for (const [label, language] of [
     assert.equal(route.opens.includes(bonus.url),false);
   });
 }
-for (const action of ["EOF","Next","drawer"]) for (const mode of ["known","unlabelled","later match","later dead",
+for (const action of ["EOF","Next","drawer"]) for (const mode of ["known","unlabelled","other team English","eight alternatives","strict later match",
   "use available track","late inventory","unlabelled late inventory","commentary","descriptions","main-desc","Descriptive Audio","Audio-Description",
   "strict","strict at decoder","low picture"]) {
   test("episode audio fallback in real Detail and player (" + action + ", " + mode + ")", async t => {
@@ -368,7 +368,11 @@ for (const action of ["EOF","Next","drawer"]) for (const mode of ["known","unlab
     const member = (episode, copy) => {
       const item = row(episode,copy);
       if (episode === 2 && ["known","strict","late inventory","use available track"].includes(mode)) item.description = "Audio: French";
-      if (episode === 2 && mode === "later match" && copy === 3) item.description = "Audio: Italian";
+      if (episode === 2 && mode === "other team English" && copy > 1) {
+        item.description = "Audio: English";
+        item.behaviorHints.filename = item.behaviorHints.filename.replace("-Crew","-Other");
+        item.url = item.url.replace("-Crew","-Other");
+      }
       return item;
     };
     const first = await start(t,member,{ audioLang:auxiliary ? "" : "en", preferredAudioOnly:mode.startsWith("strict") });
@@ -376,7 +380,11 @@ for (const action of ["EOF","Next","drawer"]) for (const mode of ["known","unlab
     third[0].description = "Audio: French";
     third[1].description = "Audio: English";
     const read = route.read;
-    route.read = (id, opts) => id.endsWith(":3") ? [{ transportUrl:"a",addonName:"A",streams:third }] : read(id,opts);
+    route.read = (id, opts) => {
+      if (id.endsWith(":3")) return [{ transportUrl:"a",addonName:"A",streams:third }];
+      if (mode === "eight alternatives") return [{transportUrl:"a",addonName:"A",streams:Array.from({length:9},(_,i) => member(2,i + 1))}];
+      return read(id,opts);
+    };
     if (action === "EOF") {
       Object.assign(first, { currentTime:first.duration, ended:true });
       first.dispatchEvent(new FakeEvent("ended"));
@@ -391,14 +399,11 @@ for (const action of ["EOF","Next","drawer"]) for (const mode of ["known","unlab
       v.dispatchEvent(new FakeEvent("loadedmetadata"));
       v.dispatchEvent(new FakeEvent("playing"));
     };
-    const rejected = auxiliary || mode.startsWith("strict") || mode === "low picture";
-    const attempts = mode === "strict" ? 0 : mode === "later match" ? 2 :
-      ["known","late inventory","unlabelled late inventory","use available track"].includes(mode) ? 1 : mode === "later dead" ? 4 : 3;
+    const rejected = auxiliary || mode === "strict" || mode === "strict at decoder" || mode === "low picture";
+    const attempts = mode === "strict" ? 0 : rejected ? 3 : mode === "strict later match" ? 2 : 1;
     for (let i = 0; i < attempts; i++) {
-      const copy = i % 3 + 1;
-      assert.equal(video()?.src,member(2,copy).url);
-      if (mode === "later dead" && i > 0 && i < 3) await fail();
-      else main(video(),mode === "later match" && i === 1 ? "en" : "fr");
+      assert.equal(video()?.src,member(2,i + 1).url);
+      main(video(),mode === "strict later match" && i === 1 ? "en" : "fr");
       await flush();
     }
     assert.equal(route.opens.length,attempts + 1);
