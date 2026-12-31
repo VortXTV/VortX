@@ -14,7 +14,7 @@ private final class PreferenceCheckpointGate: VortxCheckpointStore, @unchecked S
             if condition.withLock({ entered }) { return }
             try await Task.sleep(nanoseconds: 5_000_000)
         }
-        throw VortxNativeError.superseded
+        throw NativeProfilePreferenceAdmissionLiveTests.Failure.assertion("no write reached the held store")
     }
     private func wait() {
         condition.lock(); defer { condition.unlock() }
@@ -116,9 +116,11 @@ private final class PreferenceCheckpointGate: VortxCheckpointStore, @unchecked S
             state["activeProfileId"] == .string(owner) && currentHost["profiles"]?[owner]?["fields"]?["playback"] == currentRegister
         }
         gate.holdNext()
-        let progress: VortxJSON = .object(["type": .string("report_progress"), "metaId": .string("synthetic.movie"), "name": .string("Synthetic Movie"),
-            "positionMs": .integer(10000), "durationMs": .integer(100000), "metadata": .object(["type": .string("movie")])])
-        try check(facade.dispatchForProfile(progress, profileID: owner, expectedAccountGeneration: epoch), "unrelated progress was not admitted")
+        // A position saved right after another write stays in memory for a while, so it never reaches the
+        // held store. A watched mark is written at once.
+        let mark: VortxJSON = .object(["type": .string("mark_watched"), "metaId": .string("synthetic.movie"), "name": .string("Synthetic Movie"),
+            "watched": .bool(true), "metadata": .object(["type": .string("movie")])])
+        try check(facade.dispatchForProfile(mark, profileID: owner, expectedAccountGeneration: epoch), "unrelated watched mark was not admitted")
         try await gate.waitUntilEntered()
         let currentReplay = Task {
             try await facade.mutateProfiles([], hostEdits: [.init(profileID: owner, fields: ["playback": localValue])],
@@ -126,7 +128,7 @@ private final class PreferenceCheckpointGate: VortxCheckpointStore, @unchecked S
         }
         try await waitForQueuedProfile(facade)
         gate.release(); try await currentReplay.value
-        try check(try host(facade)["profiles"]?[owner]?["fields"]?["playback"]?["value"] == localValue, "unrelated native progress wrongly rejected current preference intent")
+        try check(try host(facade)["profiles"]?[owner]?["fields"]?["playback"]?["value"] == localValue, "unrelated watched mark wrongly rejected current preference intent")
         let rename: VortxJSON = .object(["type": .string("patch_profile"), "id": .string(owner),
             "edits": .array([.object(["field": .string("name"), "value": .string("Ordinary UI Owner")])])])
         try await facade.mutateProfiles([rename], hostEdits: [], expectedProfileID: owner, expectedAccountGeneration: epoch)
@@ -138,7 +140,7 @@ private final class PreferenceCheckpointGate: VortxCheckpointStore, @unchecked S
                                             expectedProfileID: owner, expectedAccountGeneration: UUID(), preferenceAdmission: freshAdmission)
             throw Failure.assertion("foreign account epoch admitted")
         } catch VortxNativeError.superseded {}
-        print("GREEN current revision survives unrelated real native progress; ordinary nil-admission profile edit unchanged; foreign account epoch rejects")
+        print("GREEN current revision survives an unrelated real watched mark; ordinary nil-admission profile edit unchanged; foreign account epoch rejects")
         await facade.shutdown()
     }
 }

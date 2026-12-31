@@ -87,7 +87,7 @@ enum OwnerHistoryInteropContractTests {
         check(saveProgress.contains("let target = target ?? PlaybackMutationTarget.capture(core: CoreBridge.shared)") &&
               saveProgress.contains("guard target.stillOwnsCurrentContext(core: CoreBridge.shared) else { return }") &&
               saveProgress.contains("CoreBridge.shared.reportNativeProgress(for: meta, positionSeconds: positionSeconds, durationSeconds: durationSeconds, target: target, edition: edition)\n            return") &&
-              nativeProgress.contains("nativePlaybackBinding(target)") &&
+              nativeProgress.contains("nativeViewerBinding(target)") &&
               nativeProgress.contains("case .native(let binding?) = target, let epoch = binding.accountGeneration") &&
               nativeProgress.contains("positionSeconds.isFinite, durationSeconds.isFinite") &&
               nativeProgress.contains("facade.dispatchForProfile(.object(action), profileID: profile.uuidString, expectedAccountGeneration: epoch, edition: edition)"),

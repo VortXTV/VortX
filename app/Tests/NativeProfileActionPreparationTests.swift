@@ -94,7 +94,10 @@ enum NativeProfileActionPreparationTests {
             .components(separatedBy: "var nativeProfileRecoveryMessage")[0]
         precondition(admission.contains("CredentialScopeRegistry.shared.isCurrent(admission.credential)"))
         precondition(admission.contains("ProfileStore.shared.activeID == admission.profileID"))
-        precondition(admission.contains("guard case .native(nil) = admission.target else { return }"))
+        // A tap during a sync waits for it. A viewer that is gone is never replaced: only the target
+        // of the tap itself may come back, and only once it is current for edits again.
+        precondition(admission.contains("if case .native(_?) = admission.target,\n               !self.nativeViewerTargetIsCurrent(admission.target) { return }"))
+        precondition(admission.contains("return self.nativePlaybackTargetIsCurrent(.native(binding)) ? admission.target : nil"))
         precondition(admission.contains("await facade.settleNativeMutations()"))
         precondition(admission.contains("restoreNativeCheckpoint(credentialCapture: admission.credential, userInitiated: true)"))
         let picker = try String(contentsOfFile: "app/SourcesShared/ProfilesView.swift", encoding: .utf8)

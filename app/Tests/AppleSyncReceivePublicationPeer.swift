@@ -142,7 +142,7 @@ final class CoreBridge: @unchecked Sendable {
     var nativeProfileBaseline: [UserProfile] = []
     var nativeFacade: VortxNativeCoreFacade? { nativeFacadeLock.withLock { nativeFacadeStorage } }
     var hasNativeSession: Bool { nativeFacade?.isAvailable == true }
-    var nativeRegistryBinding: VortxNativeCoreFacade.RegistryBinding? { nativeFacade?.registryBinding }
+    var nativeRegistryBinding: VortxNativeCoreFacade.RegistryBinding? { nativeFacade?.viewerBinding }
     var usesNativeProfileState = true
     var continueWatching: [CoreCWItem] = []
     var library: CoreLibrary?

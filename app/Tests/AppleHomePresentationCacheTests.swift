@@ -235,10 +235,17 @@ struct AppleHomePresentationCacheTests {
         profiles.active = settled
         home.refreshContinueWatchingPresentation()
         expect(home.continueWatchingRenderSnapshot.items.count == 100, "the settled row returns and clears the waiting reason")
+        for path in 0..<3 {
+            home.refreshContinueWatchingPresentation()
+            publish(path, to: home, source: source)
+        }
+        logged = Array(waitingLines().dropFirst(before))
+        expect(logged.count == 3 && logged.last == "[cw] Home Continue Watching is back: source=local",
+               "a row that returns logs one line, and refreshing the settled row logs nothing more")
         profiles.active = outOfStep
         home.refreshContinueWatchingPresentation()
         logged = Array(waitingLines().dropFirst(before))
-        expect(logged.count == 3 && logged.last?.contains("reason=profile_settings") == true,
+        expect(logged.count == 4 && logged.last?.contains("reason=profile_settings") == true,
                "a new wait after the row settled logs its reason again")
         // Local-only side reads (Top Shelf signer, download target checks) neither log nor clear Home's
         // reason, so a side read that succeeds while Home waits cannot make each alternation log again.
@@ -258,8 +265,10 @@ struct AppleHomePresentationCacheTests {
                "a settled local-only side read does not clear Home's reason, so the same wait is not logged twice")
         logged = Array(waitingLines().dropFirst(before))
         let format = #"^\[cw\] Home Continue Watching is waiting: reason=[a-z_]+ source=(local|trakt|simkl)$"#
+        let back = #"^\[cw\] Home Continue Watching is back: source=(local|trakt|simkl)$"#
         for line in logged {
-            expect(line.range(of: format, options: .regularExpression) != nil && !identifiers.contains { line.contains($0) },
+            expect((line.range(of: format, options: .regularExpression) != nil || line.range(of: back, options: .regularExpression) != nil)
+                   && !identifiers.contains { line.contains($0) },
                    "the waiting diagnostic carries no profile, account, item or title identifier: " + line)
         }
         for reason in HomeContinueWatchingSelection.WaitingReason.allCases {

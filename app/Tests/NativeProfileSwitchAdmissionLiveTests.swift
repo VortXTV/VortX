@@ -80,29 +80,13 @@ final class UserDefaults: @unchecked Sendable {
     func array(forKey key: String) -> [Any]? { object(forKey: key) as? [Any] }
     func data(forKey key: String) -> Data? { object(forKey: key) as? Data }
     func dictionary(forKey key: String) -> [String: Any]? { object(forKey: key) as? [String: Any] }
+    func dictionaryRepresentation() -> [String: Any] { lock.withLock { values } }
     func set(_ value: Any?, forKey key: String) { lock.withLock { values[key] = value } }
     func removeObject(forKey key: String) { set(nil, forKey: key) }
 }
 
 enum DiagnosticsLog {
     static func log(_ category: String, _ message: String) {}
-}
-
-final class CredentialScopeRegistry: @unchecked Sendable {
-    enum Scope: Hashable, Sendable { case account, signedOutDevice }
-    struct Capture: Hashable, Sendable {
-        let generation: UInt64
-        var namespace: String { NativeProfileSwitchAdmissionEnvironment.account }
-        var scope: Scope { .account }
-    }
-
-    static let shared = CredentialScopeRegistry()
-    private let lock = NSLock()
-    private var generation: UInt64 = 1
-    func capture() -> Capture { lock.withLock { .init(generation: generation) } }
-    func isCurrent(_ capture: Capture) -> Bool { self.capture() == capture }
-    func retire() { lock.withLock { generation &+= 1 } }
-    func isMigrationEligible(_ capture: Capture) -> Bool { false }
 }
 
 typealias PlaybackMutationTarget = PlaybackMutationOwnershipPolicy.Target
@@ -159,9 +143,6 @@ final class CollectionsHubModel: @unchecked Sendable {
     func reloadFromProfilePreferences() {}
 }
 
-enum KeychainValue { case value(String); case missing }
-enum Keychain { static func confirmedString(_ account: String) -> KeychainValue { .missing } }
-
 @MainActor
 final class VortxNativeCredentialSelectionRelay {
     static let shared = VortxNativeCredentialSelectionRelay()
@@ -206,6 +187,9 @@ enum SubtitleStyle {
 enum SourceType: String, CaseIterable { case mediaServer, debrid, usenet, torrent, direct }
 
 final class SourcePreferences: @unchecked Sendable {
+    static let titleMatchThresholdKey = "stremiox.streaming.titleMatchThreshold"
+    static let defaultTitleMatchThreshold = 0
+    var titleMatchThreshold: Int { UserDefaults.standard.object(forKey: Self.titleMatchThresholdKey) as? Int ?? Self.defaultTitleMatchThreshold }
     static let shared = SourcePreferences()
     static let orderKey = "stremiox.streaming.sourceTypeOrder"
     static let addonOrderKey = "stremiox.streaming.useAddonOrder"
@@ -360,7 +344,52 @@ enum StreamRanking { static func invalidateCaches() {} }
     func migrateContinueWatchingIfQualified(_ profile: UserProfile) {}
 }
 
+// This command-line test switches an actual native profile without a rendered Home or Details.
+struct NativeBadgeRecord {}
+struct SourceBadgePatch {}
+@MainActor final class NativeBadgeProjection {
+    static let shared = NativeBadgeProjection()
+    func publish(state: VortxJSON, target: PlaybackMutationTarget,
+                 acknowledging receipt: (previous: NativeBadgeRecord, change: SourceBadgePatch)?) { precondition(receipt == nil) }
+}
+@MainActor final class RecommendationFeedback {
+    static let shared = RecommendationFeedback()
+    func reconcile(retaining: Set<UUID>) {}
+    func install(target: PlaybackMutationTarget, binding: String) {}
+    func retire() {}
+}
+enum ContentAdvisoryMemory {
+    static func reconcile(retaining: Set<UUID>, target: PlaybackMutationTarget) {}
+}
+enum SceneCareAccess {
+    static func reconcile(retaining: Set<UUID>, state: VortxJSON, target: PlaybackMutationTarget) {}
+}
+@MainActor final class SourcePatternStore {
+    static let shared = SourcePatternStore()
+    func refresh() {}
+}
+
 final class CoreBridge: @unchecked Sendable {
+    fileprivate let nativePlaybackReadLifetime = NativePlaybackReadLifetime()
+    let nativeMetadataAdmissionFence = VortxNativeMetadataAdmissionFence()
+    let nativeCallbackGeneration = UUID()
+    let metaLoadTargetLock = NSLock()
+    let nativeMetaRequestGeneration = UUID()
+    private struct NativeMetadataPresentationProposal {}
+    private func captureNativeMetadataPresentationProposal() -> NativeMetadataPresentationProposal { .init() }
+    @MainActor private final class MetadataPresentation {
+        private var identity = UUID()
+        func beginClear() -> UUID { identity = UUID(); return identity }
+        func ownsClear(_ token: UUID) -> Bool { token == identity }
+    }
+    @MainActor private let metadataPresentation = MetadataPresentation()
+    struct ProfilePublication { func send(_ target: PlaybackMutationTarget) {} }
+    let homeProfilePublished = ProfilePublication()
+    let library: VortxJSON? = nil
+    let currentSearchLibrary = false
+    func retainedLibraryRead() -> (VortxJSON, UUID)? { nil }
+    func receiveNativeLegacyHostSeed(_ receipt: VortxJSON, origin: UUID) { preconditionFailure("no library attached") }
+    func refreshLocalMatches() {}
     static let shared = CoreBridge()
     let nativeFacadeLock = NSLock()
     var nativeFacadeStorage: VortxNativeCoreFacade?
@@ -371,7 +400,7 @@ final class CoreBridge: @unchecked Sendable {
     var nativePublishedCredentialSlot: String?
     var nativePublishedAccountGeneration: UUID?
     var nativeFacade: VortxNativeCoreFacade? { nativeFacadeLock.withLock { nativeFacadeStorage } }
-    var nativeRegistryBinding: VortxNativeCoreFacade.RegistryBinding? { nativeFacade?.registryBinding }
+    var nativeRegistryBinding: VortxNativeCoreFacade.RegistryBinding? { nativeFacade?.viewerBinding }
     var hasNativeSession: Bool { nativeFacade?.isAvailable == true }
     var nativeProfileRecoveryMessage: String { "profile admission failed" }
     struct NativeProfileActionAdmission { let credential: CredentialScopeRegistry.Capture; let profileID: UUID?; let target: PlaybackMutationTarget }
@@ -380,8 +409,13 @@ final class CoreBridge: @unchecked Sendable {
 
     func stateData(_ field: String) -> Data? { nativeFacade?.stateData(field) }
     func capturePublicationToken() -> PublicationToken { nativeFacadeLock.withLock { .init(epoch: publicationEpoch) } }
-    func invalidatePublicationEpoch() { nativeFacadeLock.withLock { publicationEpoch &+= 1 } }
-    func clearNativePublishedState() {}
+    @MainActor private func invalidatePublicationEpoch() -> NativeMetadataClearAuthority? {
+        nativeFacadeLock.withLock { publicationEpoch &+= 1 }
+        return captureOriginalMetadataClearAuthority()
+    }
+    @MainActor private func clearNativePublishedState(authority: NativeMetadataClearAuthority) -> NativeMetadataClearAuthority? {
+        originalMetadataClearAuthorityIsCurrent(authority) ? authority : nil
+    }
     func refreshAddons(capturedPublicationToken: PublicationToken) {}
     func rebuildContinueWatching(capturedPublicationToken: PublicationToken) {}
     func rebuildBoardRows() {}
@@ -432,7 +466,7 @@ final class CoreBridge: @unchecked Sendable {
         if Thread.isMainThread { MainActor.assumeIsolated { shared.withRemoteApplySuppressed(writes) } }
         else { DispatchQueue.main.sync { shared.withRemoteApplySuppressed(writes) } }
     }
-    func restoreNativeCheckpoint(credentialCapture: CredentialScopeRegistry.Capture? = nil) async -> Bool { true }
+    func restoreNativeCheckpoint(credentialCapture: CredentialScopeRegistry.Capture? = nil, userInitiated: Bool = false) async -> Bool { true }
     func publishNativeWatchedPending(_ archive: Data?, scope: VortxAccountScope,
         capture: CredentialScopeRegistry.Capture, isCurrentSource: @escaping @Sendable () -> Bool) throws {}
     func publishNativeOwnOverlayPending(_ pending: VortxJSON, capture: CredentialScopeRegistry.Capture) throws {}
@@ -444,7 +478,8 @@ final class CoreBridge: @unchecked Sendable {
 }
 
 enum NativeProfileSwitchAdmissionEnvironment {
-    static let account = "synthetic.profile-switch-admission"
+    static let credentialScope = CredentialScope.account(UUID(uuidString: "10000000-0000-0000-0000-000000000040")!)
+    static let account = credentialScope.storageNamespace
     static nonisolated(unsafe) var journalRoot = URL(fileURLWithPath: "/nonexistent/native-profile-switch-journal", isDirectory: true)
     static let owner = UUID(uuidString: "10000000-0000-0000-0000-000000000041")!
     static let viewer = UUID(uuidString: "10000000-0000-0000-0000-000000000042")!
@@ -525,6 +560,9 @@ enum NativeProfileSwitchAdmissionEnvironment {
         NativeProfileSwitchAdmissionEnvironment.journalRoot = intentParent
         _ = UserDefaults.standard
 
+        guard let capture = CredentialScopeRegistry.shared.tryBind(NativeProfileSwitchAdmissionEnvironment.credentialScope) else {
+            throw Failure.assertion("initial synthetic credential binding was refused")
+        }
         let manager = VortXSyncManager(directory: root)
         manager.dataKey = NativeProfileSwitchAdmissionEnvironment.key
         let scope = VortxAccountScope(account: NativeProfileSwitchAdmissionEnvironment.account,
@@ -564,7 +602,6 @@ enum NativeProfileSwitchAdmissionEnvironment {
                   "real native continue-watching projection was not present")
         try check(playbackStateBefore["resumeById"]?["synthetic-movie"]?["offsetMs"] == .integer(12_000),
                   "real native resume projection did not retain the seeded offset")
-        let capture = CredentialScopeRegistry.shared.capture()
         CoreBridge.shared.install(facade, capture: capture)
 
         // Unknown flat values plus attributed-looking stamps exist before the first admitted mount.
@@ -945,8 +982,9 @@ enum NativeProfileSwitchAdmissionEnvironment {
         // original target must fail closed while its encrypted pending receipt remains recoverable.
         let pendingBeforeCredentialABA = pendingAfterABA
         let hostBeforeCredentialSelection = try await session.hostPreferencesDocument()
-        CredentialScopeRegistry.shared.retire()
-        let freshCapture = CredentialScopeRegistry.shared.capture()
+        guard let freshCapture = CredentialScopeRegistry.shared.tryBind(capture.scope) else {
+            throw Failure.assertion("synthetic credential reinstall was refused")
+        }
         CoreBridge.shared.install(facade, capture: freshCapture)
         let freshTarget = CoreBridge.shared.captureNativePlaybackTarget()
         try check(freshTarget != credentialTarget, "credential generation ABA did not change the native target")
