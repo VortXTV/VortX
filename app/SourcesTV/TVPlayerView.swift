@@ -295,6 +295,7 @@ struct TVPlayerView: View {
     var initialEnginePreference: PlayerEngineRouter.Override? = nil
     var isTrailer: Bool = false                // FIX I: a trailer clip, not a content stream → never fail over to engine streams
     var trailerYouTubeID: String? = nil        // #95: the trailer's YouTube id, so a dead in-app trailer is handed to the YouTube app before "Trailer unavailable"
+    var trailerStopsEarly = false              // only its first minute can be had: it ends without an offer or a note
     var audioSidecarURL: URL? = nil            // yt-direct adaptive pair: external audio mpv mounts with the video-only url (forces libmpv)
     var debridRef: DebridPlaybackRef? = nil    // native-debrid provenance of the launching link, for CW reresolve of an expired link
     var initialSourceStream: CoreStream? = nil // exact launch row, including a raw torrent's proven fileIdx
@@ -7829,6 +7830,11 @@ struct TVPlayerView: View {
     /// straddle rule), so returning from the YouTube app lands on the detail page, not a dead player.
     private func finishUnplayableTrailer() {
         guard !openingYouTubeApp else { return }   // the answer decides, not a second failure of the same clip
+        if trailerStopsEarly, hasStartedPlaying {
+            DiagnosticsLog.log("trailer", "the first minute ended")
+            leavePlayback()
+            return
+        }
         if let yt = trailerYouTubeID, !triedYouTubeAppRescue {
             triedYouTubeAppRescue = true
             openingYouTubeApp = true
@@ -9228,6 +9234,7 @@ struct TVPlayerView: View {
         let playing = curURL ?? url
         DiagnosticsLog.log("trailer", "started pair=\(trailerAudio(for: playing) != nil) audioTracks=\(audioTracks.count)"
             + " replaced=\(trailerRecovery.attempted)")
+        guard !trailerStopsEarly else { return }   // that has been read, and nothing better is to be had
         // A clip that was only slow to start is kept once it draws, see handleTrailerVideoStall.
         trailerReplacement.prepare(for: playing) { await Self.freshTrailerPair($0, stalled: false) }
     }
@@ -9237,13 +9244,17 @@ struct TVPlayerView: View {
     /// `slow` is a clip that stands still without having failed. It keeps its place if it moves again.
     private func recoverTrailer(at position: Double, slow: Bool = false) {
         guard isTrailer, !leftPlayback, !loadFailed, playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return }
+        if trailerStopsEarly, hasStartedPlaying { finishUnplayableTrailer(); return }
         if trailerReplacement.isAnswering {
             if !slow { trailerReplacement.lose() }   // a real failure, so a pause no longer keeps the clip
             return
         }
         let playing = curURL ?? url
         let sound = trailerAudio(for: playing)
-        let giveUp: @MainActor () -> Void = { YouTubeDirectResolver.playbackFailed(video: playing, audio: sound) }
+        let giveUp: @MainActor () -> Void = {
+            YouTubeDirectResolver.playbackFailed(video: playing, audio: sound)
+            Task { await DirectTrailerSource.shared.forget(playing) }
+        }
         if !slow { giveUp() }
         let alternate = YouTubeDirectResolver.alternateRendition(for: playing)
         if let retry = trailerRecovery.take(current: playing, alternate: alternate, position: position) {
@@ -12218,6 +12229,7 @@ struct TVPlayerView: View {
                                                resumeOverride: Double? = nil) -> Bool {
         guard let loadToken, loadToken == coordinator.player?.activeLoadToken else { return false }
         guard case .handleCommitted = terminalAction(for: loadToken, kind: .error) else { return false }
+        if trailerStopsEarly, hasStartedPlaying { finishUnplayableTrailer(); return true }   // a seek past the first minute
         let action = SeekEOFRecoveryContinuationPolicy.action(exhaustion: exhaustion,
             live: !isTrailer && isCurrentLiveStream, trailer: isTrailer,
             explicitPick: currentPickWasExplicit, resumedPlayback: currentPlaybackIsResume)

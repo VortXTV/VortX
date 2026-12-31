@@ -38,6 +38,8 @@ struct PlaybackRequest: Identifiable {
     /// app instead of dead-ending on "Trailer unavailable". nil for a direct (non-YouTube) trailer stream
     /// whose meta carries no YouTube id, and for every content play.
     var trailerYouTubeID: String? = nil
+    /// Only the first minute of this trailer can be had, and no other app plays the rest. It ends without a word.
+    var trailerStopsEarly = false
     /// When this request plays a NATIVELY-resolved debrid link, its provenance so the play-record can store
     /// enough to reresolve a fresh link on a later Continue-Watching resume. nil for torrent/direct/trailer.
     var debridRef: DebridPlaybackRef? = nil
@@ -365,6 +367,7 @@ struct RootView: View {
                              headers: req.debridRef == nil ? req.headers : nil, forceMPV: req.forceMPV, shareCaptions: req.shareCaptions,
                              initialEnginePreference: req.initialEnginePreference, isTrailer: req.isTrailer,
                              trailerYouTubeID: req.trailerYouTubeID,
+                             trailerStopsEarly: req.trailerStopsEarly,
                              audioSidecarURL: req.audioSidecarURL, debridRef: req.debridRef,
                              initialSourceStream: req.sourceStream,
                              initialSourceAddon: req.sourceAddon,

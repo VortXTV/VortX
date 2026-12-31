@@ -402,3 +402,25 @@ final class TrailerVideoProgress<Owner: Equatable> {
         return .recover
     }
 }
+
+/// A clip that is refused after its first minute goes to the YouTube app before the player opens. The words are
+/// those of the log line.
+enum TrailerOpening: String {
+    /// Plays as any other clip.
+    case whole
+    /// No such app is installed. The part there is plays, and the player then closes as after a finished clip.
+    case firstMinute = "first-minute"
+    case handedOver = "app"
+    case abandoned
+
+    var plays: Bool { self == .whole || self == .firstMinute }
+
+    @MainActor static func choose(stopsEarly: @MainActor () async -> Bool, openApp: @MainActor () async -> Bool,
+                                  current: @MainActor () -> Bool) async -> Self {
+        let isRefused = await stopsEarly()
+        guard current() else { return .abandoned }
+        guard isRefused else { return .whole }
+        if await openApp() { return .handedOver }
+        return current() ? .firstMinute : .abandoned
+    }
+}

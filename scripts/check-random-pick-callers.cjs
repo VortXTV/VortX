@@ -162,7 +162,8 @@ function contracts(files) {
   const task = 'trailerActionTask = Task { @MainActor in guard ownsTrailerAction(action) else { return } ';
   need(trailerSource.includes('Button { playExtra(video) } label: {') &&
     trailerBody('playExtra').startsWith('guard let m = fencedMeta, TrailerRequest.videoID(video.key) != nil, let action = beginTrailerAction(m) else { return } ') &&
-    trailerBody('playExtra').includes(task + 'let result = await YouTubeDirectResolver.resolve(videoID: video.key, maxHeight: 1080) guard ownsTrailerAction(action) else { return }'),
+    trailerBody('playExtra').includes(task + 'let result = await YouTubeDirectResolver.resolve(videoID: video.key, maxHeight: 1080) guard ownsTrailerAction(action) else { return }') &&
+    trailerBody('playExtra').includes('guard opening.plays, ownsTrailerAction(action) else { return }'),
     'TV extra claims before resolving and rechecks the same action afterwards');
   const chip = trailerBody('trailerChip');
   need(chip.includes('Button { startTrailerAction(m, external: false) } label:') && chip.includes('Button { startTrailerAction(m, external: true) } label:'),
@@ -176,7 +177,9 @@ function contracts(files) {
     fullTrailer.startsWith('guard !Task.isCancelled, let action = tap ?? beginTrailerAction(m), ownsTrailerAction(action),'),
     'TV full trailer requires the original tap or a new shelf claim');
   need(fullTrailer.includes('await AddonURLGuard.validate(direct, access: .publicNetwork) == nil guard ownsTrailerAction(action) else { return }') &&
-    fullTrailer.includes('await preferredTrailerYouTubeID(m), ownsTrailerAction(action) else { return }') &&
+    fullTrailer.includes('await preferredTrailer(m), ownsTrailerAction(action) else { return }') &&
+    fullTrailer.includes('hasLocalized: isLocalized) guard ownsTrailerAction(action) else { return } if let clip {') &&
+    fullTrailer.includes('guard opening.plays, ownsTrailerAction(action) else { return }') &&
     fullTrailer.includes('await YouTubeDirectResolver.resolve(videoID: yt, maxHeight: 1080) guard ownsTrailerAction(action), let url ='),
     'TV full trailer rechecks ownership after each asynchronous lookup');
   need(trailerBody('openTrailerInYouTubeApp').startsWith('guard let yt = await preferredTrailerYouTubeID(action.meta), ownsTrailerAction(action) else { return } ' +

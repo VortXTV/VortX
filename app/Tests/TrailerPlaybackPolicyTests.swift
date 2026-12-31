@@ -31,6 +31,37 @@ enum YouTubeDirectResolver {
     static func requiredUserAgent(for url: URL) -> String { url.lastPathComponent }
 }
 
+/// What happens to a YouTube clip between its lookup and the player.
+@MainActor func opening() async {
+    var steps = [String](), owned = true
+    func open(refused: Bool, app: Bool = true, leaves: String? = nil) async -> TrailerOpening {
+        steps = []
+        owned = true
+        return await TrailerOpening.choose(stopsEarly: {
+            steps.append("read")
+            if leaves == "read" { owned = false }
+            return refused
+        }, openApp: {
+            steps.append("app")
+            if leaves == "app" { owned = false }
+            return app
+        }, current: { owned })
+    }
+    let whole = await open(refused: false)
+    precondition(whole == .whole && whole.plays && steps == ["read"], "a whole or unknown clip plays as before")
+    let refused = await open(refused: true)
+    precondition(refused == .handedOver && !refused.plays && steps == ["read", "app"], "no player opens for a refused clip")
+    let missing = await open(refused: true, app: false)
+    precondition(missing == .firstMinute && missing.plays && steps == ["read", "app"], "the app is offered once")
+    for result in [false, true] {
+        let gone = await open(refused: result, leaves: "read")
+        precondition(gone == .abandoned && !gone.plays && steps == ["read"], "a viewer who left gets no other app")
+    }
+    let left = await open(refused: true, app: false, leaves: "app")
+    precondition(left == .abandoned)
+    print("Trailer opening passed")
+}
+
 /// Every path a failing trailer can take to a fresh pair of addresses.
 @MainActor func freshPair(_ clip: URL) async {
     typealias Pair = TrailerReplacement.Pair
@@ -315,6 +346,8 @@ enum TrailerPlaybackPolicyTests {
         precondition(nextPresentation.take(current: clip, alternate: master, position: 0)?.position == 0)
         print("A trailer can change rendition once, without restarting a partially watched clip")
         await freshPair(clip)
+        await opening()
+        precondition([TrailerOpening.whole, .handedOver, .firstMinute].map(\.rawValue) == ["whole", "app", "first-minute"], "the words of the log")
         // A visible preview must relinquish the hero even if the engine emits no next event.
         let preview = TrailerVideoProgress<Int>()
         func frame(_ time: Double, _ position: Double, _ count: UInt64,
