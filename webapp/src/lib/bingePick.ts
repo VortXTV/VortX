@@ -9,7 +9,7 @@ import { decodedFloor, lines } from "./sourceStall";
 import { episodeHasAired } from "./series";
 
 type CopyAudio = { languages: ReadonlySet<string>; mixed: boolean };
-type EpisodeListing = { providerConflict: () => void; audio?: CopyAudio };
+type EpisodeListing = { audio?: CopyAudio };
 
 // Private to this visit. Compare the installation itself, never the displayed add-on name.
 // Neither its configured address nor a media URL belongs in a saved pin or a diagnostic.
@@ -213,8 +213,6 @@ export function episodeSiblings(groups: readonly RankedGroup[], watched: Watched
   if (!watched.member || installed.length !== 1) return [];
   const cap = maxRes > 0 ? Math.max(lines(maxRes), watched.floor) : 0;
   const routes = new Map<string, Stream>(), matches = new Map<Stream, EpisodeSiblingMatch>();
-  let providerConflict = false;
-  const holdAlternate = () => { providerConflict = true; };
   let unique: ((row: Stream) => boolean) | undefined;
   const copies = original && episodeCopies(original, episode, !watched.release);
   // If this response repeats the watched file, other anonymous links in it
@@ -223,7 +221,7 @@ export function episodeSiblings(groups: readonly RankedGroup[], watched: Watched
   for (const row of installed[0].streams) {
     const audio = copies?.get(row.url ?? "");
     if (audio === null || releases.verdict(row) === "dead") continue;
-    const match = watched.member(row, episode, undefined, "advance", { providerConflict:holdAlternate, audio });
+    const match = watched.member(row, episode, undefined, "advance", { audio });
     if (!match || (repeats && match.opaque)) continue;
     if (match.transfer && !(unique ??= uniqueReply(original, watched))(row)) continue;
     const withinCap = !cap || lines(resolutionOf(row)) <= cap;
@@ -240,9 +238,6 @@ export function episodeSiblings(groups: readonly RankedGroup[], watched: Watched
     matches.set(row, { priority, last, sameTeam:match.sameTeam });
   }
   const rows = playbackFallbacks([{ ...installed[0], streams: [...matches.keys()] }], sourceOrder, releases, preferKeywords);
-  // A provider disagreement on the exact release cannot promote a
-  // different team. A verified copy of that team restores normal ordering.
-  if (providerConflict && !rows.some(row => matches.get(row)?.sameTeam)) return [];
   const extras = episodeSupplements(rows, watched, episode);
   preferSimilarCopies(rows, watched, episode);
   // Break equal-quality ties between different members in favour of a
@@ -1517,12 +1512,7 @@ function displayNumbering(row: Stream, file: string, episode: Video, incoming: b
   if (changed) return { ...row, name, title, description };
 }
 
-function episodeMember(...args: Parameters<typeof assessEpisodeMember>) {
-  const member = assessEpisodeMember(...args);
-  return member?.providerConflict ? undefined : member;
-}
-
-function assessEpisodeMember(row: Stream, episode: Video, incoming: boolean, context?: string, title: string | EpisodeHeadings | undefined = context, advance = false) {
+function episodeMember(row: Stream, episode: Video, incoming: boolean, context?: string, title: string | EpisodeHeadings | undefined = context, advance = false) {
   const address = episodeAddress(row, episode, incoming, advance ? context : undefined);
   if (!address) return;
   const { file, path } = address;
@@ -1564,9 +1554,16 @@ function assessEpisodeMember(row: Stream, episode: Video, incoming: boolean, con
     episodeFileFacts({}, episode, file) : null;
   const audio = member && !member.mixed && member.languages.size === 1 ? member : facts;
   const provider = address.returned || address.resolver?.provider;
-  const providerConflict = !!(provider && provider !== "comet" && facts.service && provider !== facts.service);
+  // A checked resolver names its own provider. Ignore a different badge
+  // only for a measured episode handoff, never for same-file recovery.
+  const mislabelled = !!(provider && provider !== "comet" && facts.service && provider !== facts.service);
+  if (mislabelled) {
+    if (!advance || !address.namedFile || address.hashIndex || (address.resolver && !address.resolver.scope)) return;
+    facts.service = undefined;
+    if (!cachedForService(row, provider)) facts.tier = "direct";
+  }
   return claims && { ...facts, languages:audio.languages, mixed:audio.mixed, ...address, ...claims, ...edition,
-    directReference, download, marked:!!marked, providerConflict };
+    directReference, download, marked:!!marked, mislabelled };
 }
 
 function episodeLine(line: string) {
@@ -1912,11 +1909,25 @@ function namedDelivery(row: Stream, member: EpisodeMember, existingProxy = false
   return member.linked || (member.delivery ? member.path.startsWith("/api/v1/debrid/playback/") : !actionPath.test(member.path));
 }
 
-// A badge is advisory only between two positively identified, ready
-// members of the same release. It cannot authorize a different endpoint,
-// a same-file renewal, a provider contradiction or a peer job.
+// Count only generic instant marks or marks for the actual destination.
+// The original fields already passed the checks for pending jobs and peers.
+const cacheService = "(?:rd|ad|pm|tb|dl|oc|ed|st|db|pp|putio|real[ ._-]?debrid|all[ ._-]?debrid|tor[ ._-]?box|premiumize|debrid[ ._-]?link)";
+const serviceBadge = new RegExp("\\[("+cacheService+")(?:[+⚡])?\\]|\\(instant\\s+("+cacheService+")\\)|" +
+  "\\b("+cacheService+")[ \\t]*⚡|⚡[ \\t]*("+cacheService+")\\b","giu");
+function cachedForService(row: Stream, service?: string | null) {
+  if (!service) return linkAvailability(row) === "Instant per add-on";
+  const clean = (field?: string) => field?.replace(/\uFE0F/g,"").replace(serviceBadge, (badge, tag, instant, before, after) => {
+    const code = (tag || instant || before || after).toLowerCase().replace(/[ ._-]/g,"");
+    return (resolverServices.get(code) ?? code) === service ? badge : " ";
+  });
+  return linkAvailability({ ...row, name:clean(row.name), title:clean(row.title), description:clean(row.description),
+    behaviorHints:{ ...row.behaviorHints, filename:clean(row.behaviorHints?.filename) } }) === "Instant per add-on";
+}
+
+// Badge variation cannot authorize a different endpoint or a peer job.
 function sameServiceRoute(row: Stream, a: EpisodeMember, b: EpisodeMember, grade: number, nextGrade: number) {
-  if (a.service === b.service && a.tier === b.tier && a.resolver?.provider === b.resolver?.provider) return false;
+  if (!a.mislabelled && !b.mislabelled && a.service === b.service && a.tier === b.tier &&
+      a.resolver?.provider === b.resolver?.provider) return false;
   if (row.infoHash !== undefined || row.fileIdx !== undefined || peerOffer(row) || directDownload(row)) return false;
   if (a.resolver || b.resolver) {
     // An unchanged service may lose its badge. A provider switch needs
@@ -1924,13 +1935,13 @@ function sameServiceRoute(row: Stream, a: EpisodeMember, b: EpisodeMember, grade
     if (!a.resolver?.scope || !b.resolver || a.resolver.scope !== b.resolver.scope ||
         (a.resolver.selector && a.resolver.selector === b.resolver.selector)) return false;
     const changed = a.resolver.provider !== b.resolver.provider || (a.service && b.service && a.service !== b.service);
-    if (changed && (b.tier !== "cached" || linkAvailability(row) !== "Instant per add-on")) return false;
+    if (changed && (b.tier !== "cached" || !cachedForService(row, b.resolver.provider))) return false;
   } else if (!a.delivery && !a.returned && (actionPath.test(a.path) || actionPath.test(b.path))) return false;
   return !!a.team && a.team === b.team && a.namedFile && b.namedFile && a.named?.seasonal && b.named?.seasonal &&
     a.named.series === b.named.series && !!a.label && a.label === b.label && !!grade && nextGrade >= grade &&
     a.origin === b.origin && a.publicHost && b.publicHost && a.delivery === b.delivery && a.returned === b.returned &&
     !a.playlist && !b.playlist && !a.endpoint && !b.endpoint && !a.headers && !b.headers && !a.proxy && !b.proxy &&
-    !a.download && !b.download && !a.marked && !b.marked && !a.providerConflict && !b.providerConflict;
+    !a.download && !b.download && !a.marked && !b.marked;
 }
 
 function sameDelivery(a: EpisodeMember, b: EpisodeMember, fixed: boolean, grade: number, nextGrade: number,
@@ -1949,8 +1960,8 @@ function sameDelivery(a: EpisodeMember, b: EpisodeMember, fixed: boolean, grade:
   if ((a.rendition || b.rendition) && (!fixed || !a.team || a.team !== b.team || !grade || grade !== nextGrade ||
       a.service !== b.service || a.tier !== b.tier || a.origin !== b.origin)) return false;
   const sameRoute = a.delivery === b.delivery && a.playlist === b.playlist && a.returned === b.returned;
-  // Keep contradictory service claims visible to the listing-level veto.
-  if (a.resolver && b.resolver && a.resolver.provider !== b.resolver.provider && !b.providerConflict) return verifiedRoute;
+  if (a.mislabelled || b.mislabelled ||
+      (a.resolver && b.resolver && a.resolver.provider !== b.resolver.provider)) return verifiedRoute;
   if (a.service !== b.service || a.tier !== b.tier) {
     if (verifiedRoute) return true;
     if (a.resolver || b.resolver) return false;
@@ -2041,13 +2052,13 @@ export function episodeSource(groups: readonly StreamGroup[], stream: Stream, pr
     const suffix = !perFile ? languageSuffix(minimum.release, group, current.label, grade) : undefined;
     const changedLanguage = !sameRelease && !!suffix;
     if (!sameRelease && !perFile && !changedLanguage) return;
-    const candidate = assessEpisodeMember(row, next, true, series, current.edition, proven && use === "advance");
+    const candidate = episodeMember(row, next, true, series, current.edition, proven && use === "advance");
     if (!candidate) return;
     const nextGrade = episodeGrade(row, candidate.file);
     const verifiedRoute = proven && use === "advance" && sameRelease &&
       sameServiceRoute(row, current, candidate, grade, nextGrade);
     // Renewals and retries use the original release and route checks.
-    const transfer = use === "advance" && named && (!minimum.release || !group ||
+    const transfer = use === "advance" && named && !current.mislabelled && !candidate.mislabelled && (!minimum.release || !group ||
       (sameRelease && current.delivery !== candidate.delivery && current.tier === candidate.tier &&
         current.service === candidate.service)) && namedDelivery(row, candidate);
     const namedTitle = currentTitle || titleLabel(candidate.file, next);
@@ -2144,15 +2155,6 @@ export function episodeSource(groups: readonly StreamGroup[], stream: Stream, pr
     // replace a full episode, even when every other copy is unavailable.
     if (episodeBonus(row, episode, candidate.file) !== (action === "retry" && episodeBonus(stream, from, current.file))) return;
     const supplement = supplemental(row, candidate.file, episode);
-    if (candidate.providerConflict) {
-      // Only flag an otherwise eligible, exact named copy in this listing.
-      // The contradictory member itself is never a playable result.
-      if (proven && use === "advance" && sameRelease && sameTeam && candidate.namedFile && candidate.named?.explicit &&
-          !short && !different && !supplement && !candidate.unusual && current.label === candidate.label && grade && grade === nextGrade) {
-        listing?.providerConflict();
-      }
-      return;
-    }
     const preferred = sameStyle && !current.team && !sameUpload ? false : sameUpload && !current.team ? current.named?.ending === candidate.named?.ending :
       preferredCut(current, candidate);
     const inferred = next.season! > 1 && candidate.named?.ordinal !== undefined && !candidate.named.seasonal;

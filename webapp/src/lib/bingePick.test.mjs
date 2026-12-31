@@ -3037,18 +3037,20 @@ test("a badge can change on the same worker without granting access to another r
   }
 });
 
-test("a returned provider must match the service and cannot lend its identity to another route", () => {
+test("a verified returned service takes precedence over a badge only on the same route", () => {
   for (const route of ["returnedAD","returnedRD"]) {
     const service = route==="returnedAD" ? "ad" : "rd", other = service==="ad" ? "rd" : "ad";
     for (const [before,after] of [["playback",route],[route,"playback"],[route,route]]) {
       for (const name of [service,"none"]) {
         const first = serviceRoute(1,before,name), next = serviceRoute(2,after,name);
         assert.deepEqual(advanceChoice(first,[next]),[next]);
-        assert.deepEqual(advanceChoice(first,[serviceRoute(2,after,other)]),[]);
+        const mislabelled = serviceRoute(2,after,other);
+        assert.deepEqual(advanceChoice(first,[mislabelled]),before === after ? [mislabelled] : []);
         const oneBadge = serviceRoute(2,after,name==="none"?service:"none");
         assert.deepEqual(advanceChoice(first,[oneBadge]),before === after ? [oneBadge] : []);
       }
-      assert.deepEqual(advanceChoice(serviceRoute(1,before,other),[serviceRoute(2,after,other)]),[]);
+      const mislabelled = serviceRoute(2,after,other);
+      assert.deepEqual(advanceChoice(serviceRoute(1,before,other),[mislabelled]),before === after ? [mislabelled] : []);
     }
     for (const after of ["worker", "direct",route==="returnedAD"?"returnedRD":"returnedAD"]) {
       assert.deepEqual(advanceChoice(serviceRoute(1,route,"none"),[serviceRoute(2,after,"none")]),[]);
@@ -3072,15 +3074,15 @@ test("a verified unbadged TorBox resolver can follow the add-on, never a conflic
 });
 
 for (const route of ["returnedAD","returnedPM","returnedPMRoot","returnedNews"]) {
-  test("a conflicting provider for the watched team cannot promote a different team (" + route + ")", () => {
+  test("a refused provider for the watched team leaves other verified copies available (" + route + ")", () => {
     const first = serviceRoute(1,"playback","rd"), right = serviceRoute(2,"playback","rd");
     const conflict = serviceRoute(2,route,"rd");
     const rename = (item,word,replacement) => JSON.parse(JSON.stringify(item).replaceAll(word,replacement));
     const alternate = rename(right,"Crew","Other");
     for (const action of ["next","drawer"]) for (const preferredAudioOnly of [false,true]) {
       const select = rows => advanceChoice(first,rows,{action,settings:{preferredAudioOnly}});
-      assert.deepEqual(select([alternate,conflict]),[]);
-      assert.deepEqual(select([conflict,alternate]),[]);
+      assert.deepEqual(select([alternate,conflict]),[alternate]);
+      assert.deepEqual(select([conflict,alternate]),[alternate]);
       assert.deepEqual(select([conflict]),[]);
       assert.deepEqual(select([alternate]),[alternate]);
       assert.deepEqual(select([alternate,conflict,right]),[right,alternate]);
@@ -3272,7 +3274,10 @@ test("paired TorBox links retain the verified inner member even if one badge is 
   assert.deepEqual(advanceChoice(blank(first),[next]),[next]);
   const missing = blank(next);
   assert.deepEqual(advanceChoice(first,[missing]),[missing]);
-  assert.deepEqual(advanceChoice(first,[{...missing,name:"[RD+] 1080p"}]),[]);
+  const mislabelled = {...missing,name:"[RD+] 1080p"};
+  assert.deepEqual(advanceChoice(first,[mislabelled]),[mislabelled]);
+  assert.deepEqual(advanceChoice(first,[{...mislabelled,url:mislabelled.url.replace("E02","E03")}]),[]);
+  assert.deepEqual(advanceChoice(first,[{...mislabelled,url:mislabelled.url.replace("fixture","other")}]),[]);
   assert.deepEqual(advanceChoice(first,[{...missing,url:missing.url.replace("E02","E03")}]),[]);
   assert.deepEqual(advanceChoice(first,[{...missing,url:missing.url.replace("fixture","other")}]),[]);
 });
@@ -3370,7 +3375,7 @@ test("a change of resolver service needs independent instant availability, even 
     assert.deepEqual(advanceChoice(first,[{...foreign,name:"[HDR10+] 1080p English"}]),[]);
     const conflict = resolverCopy(2,after,code === "RD" ? "AD" : "RD");
     assert.deepEqual(advanceChoice({...first,name:conflict.name},[conflict]),[]);
-    assert.deepEqual(advanceChoice({...first,name:ready.name},[ready]),[]);
+    assert.deepEqual(advanceChoice({...first,name:ready.name},[ready]),[ready]);
   }
 });
 
@@ -3439,11 +3444,54 @@ test("anonymous or malformed resolver members cannot conceal a change of service
   assert.deepEqual(advanceChoice(plain(first),[plain(changed)]),[]);
 });
 
-test("resolver conflicts cannot promote another team over a known release", () => {
+test("an unready service change refuses only that row, even among order-reversed alternatives", () => {
   const first = resolverCopy(1,"realdebrid","RD");
   const conflict = resolverCopy(2,"alldebrid","RD");
   const other = resolverCopy(2,"realdebrid","RD","Other");
   const safe = resolverCopy(2,"realdebrid","");
-  assert.deepEqual(advanceChoice(first,[other,conflict]),[]);
+  assert.deepEqual(advanceChoice(first,[conflict]),[]);
+  assert.deepEqual(advanceChoice(first,[other,conflict]),[other]);
+  assert.deepEqual(advanceChoice(first,[conflict,other]),[other]);
   assert.deepEqual(advanceChoice(first,[conflict,other,safe]),[safe,other]);
+});
+
+test("a matching resolver link outranks a different team despite a contradictory service label", () => {
+  const correct = resolverCopy(1,"torbox","TB"), wrong = resolverCopy(2,"torbox","RD");
+  const other = resolverCopy(2,"torbox","TB","Other");
+  const ready = resolverCopy(2,"realdebrid","RD");
+  for (const action of ["next","drawer"]) {
+    for (const first of [correct,resolverCopy(1,"torbox",""),resolverCopy(1,"torbox","RD")]) {
+      const select = (rows,settings={}) => advanceChoice(first,rows,{action,settings});
+      assert.deepEqual(select([wrong]),[wrong]);
+      assert.equal(select([other,ready,wrong])[0],wrong);
+      assert.deepEqual(select([wrong],{preferredAudioOnly:true}),[wrong]);
+      const french = {...wrong,name:wrong.name.replace("English","French")};
+      assert.deepEqual(select([french]),[french]);
+      assert.deepEqual(select([french,ready]),[ready,french]);
+      assert.deepEqual(select([french],{preferredAudioOnly:true}),[]);
+      for (const bad of [wrong.url.replace("fixture","other"),wrong.url.replace("fixture","upload"),
+        wrong.url.replace("media.invalid","another.invalid"),wrong.url.replace("E02","E03"),
+        wrong.url.replace("2".repeat(40),"1".repeat(40)),wrong.url.replace("2".repeat(40),"invalid"),
+        wrong.url+"?redirect=true"]) assert.deepEqual(select([{...wrong,url:bad}]),[],bad);
+    }
+  }
+  assert.equal(preloadEpisodeFile(wrong,[]),false);
+});
+
+test("a contradictory label cannot supply a new resolver's cache evidence", () => {
+  const first = resolverCopy(1,"realdebrid","RD"), wrong = resolverCopy(2,"torbox","RD");
+  const other = resolverCopy(2,"realdebrid","RD","Other");
+  for (const description of ["[TB+]","[cached]","[instant]","(Instant TB)","⚡","TB ⚡","⚡ TorBox","⚡ HD"]) {
+    const marked = {...wrong,description};
+    assert.deepEqual(advanceChoice(first,[other,marked]),[marked,other],description);
+  }
+  for (const description of ["[RD+]","[AD+]","[RD⚡]","(Instant RD)","RD⚡","RD ⚡️","⚡ RD","⚡ Real-Debrid",
+    "[HDR10+]","[cached]\nWaiting",
+    "Uncached","P2P","Direct Download","Download","Queued"]) {
+    assert.deepEqual(advanceChoice(first,[{...wrong,description},other]),[other],description);
+  }
+  const bare = resolverCopy(2,"torbox","");
+  for (const name of ["[TB] [RD+] 1080p","(Instant RD) 1080p"]) {
+    assert.deepEqual(advanceChoice(first,[{...bare,name}]),[],name);
+  }
 });
