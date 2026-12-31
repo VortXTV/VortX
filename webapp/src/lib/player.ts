@@ -1329,7 +1329,7 @@ async function mountAndLoad(
   if (!protectedPlay) wireStallHop(host, vid, opts, ownsPlay, recovery,
     !!waitForPicture && (requiredHeight !== null || start !== undefined || !!episodeChain));
   const trailer = opts.trailer && !opts.item && !opts.live && !protectedPlay;
-  let offerTrailer: (() => void) | undefined;
+  let offerTrailer: ReturnType<typeof trailerOffer> | undefined;
   if (trailer && subAbort) {
     const { signal } = subAbort;
     const choice = opts.trailerChoice;
@@ -1356,6 +1356,14 @@ async function mountAndLoad(
           for (const event of events) window.removeEventListener(event, verify);
           window.removeEventListener("pagehide", leave);
         }, { once: true });
+        const contain = (event: FocusEvent) => {
+          if (!overlay.isConnected || overlay.contains(event.target as Node)) return;
+          if (!admitted()) return leave();
+          if ((event.target as Element | null)?.closest?.("dialog[open], .pin-prompt, .profile-picker")) return;
+          back.focus({ preventScroll: true });
+        };
+        document.addEventListener("focusin", contain, true);
+        lifetime.signal.addEventListener("abort", () => document.removeEventListener("focusin", contain, true), { once: true });
         back.addEventListener("click", leave);
         overlay.appendChild(frame);
         back.focus({ preventScroll: true });
@@ -1363,10 +1371,10 @@ async function mountAndLoad(
     }
     vid.addEventListener("playing", () => {
       if (signal.aborted || !ownsPlay()) return;
-      const stop = watchTrailerPlayback(vid, ownsPlay, () => {
+      const stop = watchTrailerPlayback(vid, ownsPlay, stalledAt => {
         vid.pause();
         if (ownsPlay()) controller?.toast("Trailer stopped. Press Play to try again.");
-        offerTrailer?.();
+        offerTrailer?.(stalledAt);
       });
       signal.addEventListener("abort", stop, { once: true });
     }, { once: true });

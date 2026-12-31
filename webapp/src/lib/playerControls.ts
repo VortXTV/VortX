@@ -1948,23 +1948,6 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     // TV remotes without an Info key can reach Playback info via OK on the neutral picture.
     const tvOK = (e.key === "Enter" || e.key === "Select") && document.documentElement.classList.contains("tv") &&
       !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey;
-    if (!panelOpen() && !info && !stillWatching.isPrompting() && actions.panel.hidden &&
-        document.documentElement.classList.contains("tv") && e.target instanceof HTMLElement &&
-        !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey) {
-      const trailer = stage.querySelector<HTMLButtonElement>(".trailer-alternative");
-      const enter = e.key === "ArrowUp" && (e.target === stage || e.target.matches(".pl-bar button"));
-      if (trailer && (enter || (e.target === trailer && (tvOK || e.key === "ArrowDown")))) {
-        e.preventDefault();
-        e.stopImmediatePropagation();
-        if (!e.repeat) {
-          show();
-          if (enter) trailer.focus({ preventScroll: true });
-          else if (tvOK) trailer.click();
-          else stage.focus({ preventScroll: true });
-        }
-        return;
-      }
-    }
     if (openMenu === "station" && station?.key(e)) {
       e.preventDefault();
       e.stopImmediatePropagation();
@@ -3171,7 +3154,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   };
   const gamepadButtons = (root: HTMLElement) => Array.from(root.querySelectorAll<HTMLButtonElement | HTMLInputElement>("button, input[data-scene], input[data-together], input[data-picture]")).filter(btn =>
     !btn.disabled && !btn.hasAttribute("disabled") && !btn.closest("[hidden]") &&
-    !btn.matches('#pl-snap,#pl-pip,#pl-cast,#pl-fs,[data-action="player-subtitle-file"]') &&
+    !btn.matches('#pl-snap,#pl-pip,#pl-cast,#pl-fs,.trailer-alternative,[data-action="player-subtitle-file"]') &&
     (onDemand() || !btn.matches("#pl-ff,#pl-rew,#pl-next")) && btn.getBoundingClientRect().width > 0);
 
   const gamepad = ({ action, multiplier, repeat }: Pick<ControllerInputEvent, "action" | "multiplier" | "repeat">): boolean => {
@@ -3194,11 +3177,6 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     const hidden = root === stage && stage.classList.contains("pl-hidden");
     noteStillHere();
     show();
-    if (root === stage && action === "moveUp" && !repeat &&
-        (document.activeElement === stage || stage.querySelector(".pl-bottom")?.contains(document.activeElement))) {
-      const trailer = stage.querySelector<HTMLButtonElement>(".trailer-alternative");
-      if (trailer) { trailer.focus(); return true; }
-    }
     if (root === stage && upcoming?.visible() && action === "moveUp" && !repeat &&
         (document.activeElement === stage || stage.querySelector(".pl-bottom")?.contains(document.activeElement))) {
       upcoming.buttons[0].focus();
