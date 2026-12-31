@@ -73,7 +73,8 @@ class EpisodeReleaseContinuityTest {
             val good = delivered(2, proxy)
             for (manual in listOf(null, pick)) {
                 assertEquals(listOf(good), select(from, good, manual = manual, reading = kids))
-                for (bad in listOf(good.copy(title = "NSFW"), good.copy(sourceInstallation = SourceInstallation()),
+                for (bad in listOf(good.copy(title = "NSFW"), good.copy(title = "[TB+] 1080p CAM"),
+                    good.copy(title = "1080p"), good.copy(sourceInstallation = SourceInstallation()),
                     good.copy(url = good.url!!.replace("media.invalid", "different.invalid")),
                     good.copy(bingeGroup = "another"), good.copy(filename = good.filename!!.replace("NTb", "Other"))))
                     assertTrue(select(from, bad, manual = manual, reading = kids).isEmpty())
@@ -228,5 +229,70 @@ class EpisodeReleaseContinuityTest {
             if (kind == "🇮🇹") assertTrue(select(a, b, reading = prefs.copy(preferredAudioOnly = true), height = 2160).isEmpty())
         }
         assertTrue(missed.toString(), missed.isEmpty())
+    }
+
+    @Test fun oneKnownServiceCanBeSpelledAsABadgeOrAnExplicitDeliveryRoute() {
+        val missing = mutableSetOf<String>()
+        fun hosted(n: Int, service: String, label: String = "1080p") =
+            row(n, route = "streaming_provider/settings/playback/$service/" + "a".repeat(40) + "/$n", label = label)
+        for (manual in listOf(null, pick)) for (strict in listOf(true, false)) {
+            val settings = prefs.copy(preferredAudioOnly = strict)
+            fun expect(name: String, from: StreamSource, offered: StreamSource) {
+                if (select(from, offered, manual = manual, reading = settings) != listOf(offered)) missing += name
+            }
+            for ((service, badge) in listOf("torbox" to "[TB]", "realdebrid" to "[RD]",
+                "alldebrid" to "[AD]", "premiumize" to "[PM]", "debridlink" to "[DL]")) {
+                val label = "$badge StremThru Torz 1080p"
+                expect(label, row(1, label = label), row(2, label = label))
+                expect(service, hosted(1, service), hosted(2, service))
+                expect("mixed $service", hosted(1, service, label), hosted(2, service))
+                expect("only known $service", row(1, label = label), row(2, label = "1080p"))
+            }
+            expect("resolve", row(1, route = "resolve/torbox/id/a/1", label = "1080p"),
+                row(2, route = "resolve/torbox/id/b/2", label = "[TB⚡] 1080p"))
+            expect("plain watched", row(1, label = "1080p"), row(2, label = "[TB⚡️] 1080p"))
+            for (bad in listOf(hosted(2, "realdebrid"), hosted(2, "torbox", "[RD] 1080p"),
+                hosted(2, "realdebrid", "[TB⚡️] 1080p"), row(2, label = "[TB] [AD⚡] 1080p")))
+                assertTrue(select(hosted(1, "torbox"), bad, reading = settings, manual = manual).isEmpty())
+        }
+        assertTrue(missing.toString(), missing.isEmpty())
+    }
+
+    @Test fun aPerFileServiceMaySpellItsBadgeWithLightningAndIncludeItsResolutionInTheNamespace() {
+        val missing = mutableSetOf<String>()
+        for (namespace in listOf("comet|torbox", "mediafusion|torbox|1080p")) {
+            for (suffix in listOf(".1080p.WEB-DL", ".1080p.WEB-DL-NTb", ".1080p.WEB-DL-NTb[TGx]",
+                ".1080p.WEB-DL-NTb[eztv.re]", ".1080p.WEB-DL.DDP5.1.Vyndros", " - Good (1080p WEB-DL x265 Ghost)")) {
+                fun member(n: Int, label: String = "[TB⚡] 1080p"): StreamSource {
+                    val id = if (n == 1) "a" else "b"
+                    val name = "Test.Series.2022.S01E0$n$suffix.mkv"
+                    val encoded = java.net.URLEncoder.encode(name, "UTF-8").replace("+", "%20")
+                    return row(n, name, label = label, group = namespace + "|" + id.repeat(40))
+                        .copy(url = "https://media.invalid/files/$id/$encoded")
+                }
+                val from = member(1)
+                val good = member(2)
+                for (manual in listOf(null, pick)) for (strict in listOf(true, false)) {
+                    val reading = prefs.copy(preferredAudioOnly = strict)
+                    val result = select(from, good, reading = reading, hearing = null, manual = manual)
+                    if (result.firstOrNull() != good) missing += "$namespace$suffix"
+                }
+                if (namespace.startsWith("mediafusion")) {
+                    fun rd(r: StreamSource) = r.copy(title = "[RD+] 1080p",
+                        bingeGroup = r.bingeGroup!!.replace("torbox", "realdebrid"))
+                    assertEquals(listOf(rd(good)), select(rd(from), rd(good)))
+                    fun wrongGrade(r: StreamSource) = r.copy(bingeGroup = r.bingeGroup!!.replace("1080p", "720p"))
+                    assertTrue(select(wrongGrade(from), wrongGrade(good)).isEmpty())
+                }
+                if (suffix == ".1080p.WEB-DL")
+                    assertTrue(select(member(1, "1080p"), member(2, "1080p")).isEmpty())
+                for (bad in listOf(member(2, "[RD⚡] 1080p"), good.copy(sourceInstallation = SourceInstallation()),
+                    good.copy(bingeGroup = "mediafusion|realdebrid|1080p|" + "b".repeat(40)),
+                    good.copy(filename = good.filename!!.replace("S01E02", "S01E03")),
+                    good.copy(url = good.url!!.replace("2022.", "1978."))))
+                    assertTrue(select(from, bad).isEmpty())
+            }
+        }
+        assertTrue(missing.toString(), missing.isEmpty())
     }
 }

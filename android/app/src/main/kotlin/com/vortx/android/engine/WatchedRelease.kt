@@ -500,7 +500,7 @@ internal class WatchedRelease private constructor(
         if (picked == null && detail.automaticEpisode(next.id) != next) return emptyList()
         // Keep Kids on the mounted, filtered direct release at actual playback.
         // Picking a different episode never permits other teams, hosts, peers or pre-reads.
-        if (prefs.isKids && (!stableDirectGroup || open == null ||
+        if (prefs.isKids && (!stableDirectGroup || open == null || StreamRanking.junkClass(source.title.lowercase()) != null ||
                 !StreamRanking.passesUserFilters(source, prefs))) return emptyList()
         if (picked != null) {
             if (!stable || !picked.accepts(detail, target, next.id) || detail.episodeForPick(next.id) != next ||
@@ -536,9 +536,7 @@ internal class WatchedRelease private constructor(
                 (watchedFile.team == null || it.file.team == watchedFile.team)
         } else null
         val edition = (numbered?.file ?: StreamRanking.mediaFileTags(previous)).retaining(watchedFile)
-        fun serviceOf(row: StreamSource) = StreamRanking.provider(
-            if (stable) row.addon.lowercase() + " " + StreamRanking.signature(row) else StreamRanking.signature(row))
-        val service = serviceOf(source)
+        val service = source.deliveryService(stable)
         val played = playedUrl.toHttpUrlOrNull() ?: return emptyList()
         // An installed add-on may already be playing a public HTTP file. Require
         // explicit platform permission at live playback, never for preparation.
@@ -602,8 +600,18 @@ internal class WatchedRelease private constructor(
                 paired && (numbered == null || numbered != row.numberedFile()) || !row.groupAllows(prefs)) return@filter false
             val audio = if (mayUseOtherMain && fixed && !changedFile) row.fileAudioEvidence(wantedAudio, next.title) else row
             val voice = audio.episodeAudio(stable, wantedAudio, next.title, mayUseOtherMain) ?: return@filter false
-            val badge = serviceOf(row)
-            val deliveryService = if (upgrade && service == StreamRanking.ServiceProvider.UNKNOWN) badge else service
+            val badge = row.deliveryService(stable)
+            val unknown = StreamRanking.ServiceProvider.UNKNOWN
+            // A fixed, named edition on the same installation may omit a badge.
+            // A rotating or opaque file may not borrow the other row's service.
+            val unlabelled = service != badge && (badge == unknown || service == unknown) &&
+                !prefs.isKids && fixed && !changedFile && open != null && edition.team != null && edition.grade != null &&
+                edition.height != null && source.filename == previous && row.filename != null &&
+                StreamRanking.mediaFileTags(row.filename) == edition && row.url?.toHttpUrlOrNull()?.let {
+                    it.host == played.host && it.port == played.port && it.scheme == played.scheme &&
+                        it.pathSegments.lastOrNull() == row.filename && played.pathSegments.lastOrNull() == previous
+                } == true
+            val deliveryService = if ((upgrade || unlabelled) && service == unknown) badge else service
             // A simple heading can omit the service or disagree with the actual file. Only the
             // same installed release delivered on the mounted origin can use this last choice.
             if (audio !== row) {
@@ -614,7 +622,7 @@ internal class WatchedRelease private constructor(
                     before.team == null || before.grade == null || before.height == null ||
                     before != StreamRanking.mediaFileTags(row.filename.orEmpty()) ||
                     badge != deliveryService && badge != StreamRanking.ServiceProvider.UNKNOWN) return@filter false
-            } else if (badge != deliveryService) return@filter false
+            } else if (badge != deliveryService && !unlabelled) return@filter false
             if (languageChange && row.languageFamily(voice) != languageFamily ||
                 !(if (torrent) row.indexedEpisode(voice, next.title) else audio.directEpisode(voice, next.title)) ||
                 stable && !row.stableGroup() && !row.sharedPackMember(voice, next.title) ||
@@ -686,6 +694,7 @@ internal class WatchedRelease private constructor(
                 listOfNotNull(row.title, row.description).any { episodeFileClaim(it, expected) == true }) identified.add(row)
             else if (repeatedList) return@filter false
             if (prefs.isKids && (changedFile || !named || link == null || link.host != played.host ||
+                StreamRanking.junkClass(row.title.lowercase()) != null ||
                 link.port != played.port || link.scheme != played.scheme || file.team != edition.team ||
                 file.grade != edition.grade)) return@filter false
             if (languageChange) {
@@ -1127,13 +1136,29 @@ internal class WatchedRelease private constructor(
         private val opaqueParameter = Regex("""[A-Za-z0-9._~-]+={0,2}""")
         private val opaqueValue = Regex("""[a-zA-Z0-9._~@+/-]+={0,2}""")
         private const val SERVICES = "rd|ad|pm|tb|dl|oc|ed|st|db|pp|putio"
-        private val serviceMarker = Regex("""(?i)real[ ._-]?debrid|all[ ._-]?debrid|premiumize|torbox|debrid[ ._-]?link|offcloud|easynews|(?<![a-z0-9])(?:$SERVICES)\+|\[(?:$SERVICES)]""")
+        private val serviceMarker = Regex("""(?i)real[ ._-]?debrid|all[ ._-]?debrid|premiumize|torbox|debrid[ ._-]?link|offcloud|easynews|(?<![a-z0-9])(?:$SERVICES)\+|\[(?:$SERVICES)(?:\s*⚡\uFE0F?)?]""")
         // Ranking deliberately returns the first service. Automatic continuation needs every
         // claim to agree, including secondary badges in the release or delivery path.
+        private fun MatchResult.serviceClaim(): StreamRanking.ServiceProvider {
+            val name = value.lowercase().filter(Char::isLetter)
+            return StreamRanking.provider(if (name.length == 2) "[$name+]" else name)
+        }
+
         private fun String.agreesWith(service: StreamRanking.ServiceProvider) = serviceMarker.findAll(this).all {
-            val name = it.value.lowercase().filter(Char::isLetter)
-            val claim = StreamRanking.provider(if (name.length == 2) "[$name+]" else name)
+            val claim = it.serviceClaim()
             claim != StreamRanking.ServiceProvider.UNKNOWN && claim == service
+        }
+
+        private fun StreamSource.deliveryService(stable: Boolean): StreamRanking.ServiceProvider {
+            val signature = if (stable) addon.lowercase() + " " + StreamRanking.signature(this) else StreamRanking.signature(this)
+            val known = StreamRanking.provider(signature)
+            if (known != StreamRanking.ServiceProvider.UNKNOWN) return known
+            serviceMarker.find(signature)?.let { return it.serviceClaim() }
+            val link = url?.toHttpUrlOrNull() ?: return known
+            // Only a full service component or an actual service hostname can supply missing evidence.
+            // The remaining markers in every requested component are still checked by validFor.
+            serviceMarker.find(link.host)?.let { return it.serviceClaim() }
+            return link.pathSegments.firstNotNullOfOrNull { serviceMarker.matchEntire(it)?.serviceClaim() } ?: known
         }
 
         private fun StreamSource.consistentService(service: StreamRanking.ServiceProvider) =
@@ -1147,9 +1172,18 @@ internal class WatchedRelease private constructor(
 
         // A provider may use one group per torrent file. A shared prefix alone is not a release.
         // Both names must independently supply the edition, then match the series and episode.
-        private val fileGroup = Regex("""(?:[a-zA-Z][a-zA-Z0-9._-]{0,63}\|){1,3}[a-fA-F0-9]{40}""")
+        private const val GROUP_TOKEN = "[a-zA-Z][a-zA-Z0-9._-]{0,63}"
+        private val fileGroup = Regex(
+            """$GROUP_TOKEN\|(?:$GROUP_TOKEN\|(?:(?:$GROUP_TOKEN|([0-9]{3,4})[pP])\|)?)?[a-fA-F0-9]{40}""",
+        )
+        private fun StreamSource.fileGroupKey(): String? {
+            val group = bingeGroup ?: return null
+            val claim = fileGroup.matchEntire(group) ?: return null
+            val height = claim.groups[1]?.value?.toInt() ?: return group
+            return group.takeIf { StreamRanking.mediaFileTags(filename.orEmpty()).height == height }
+        }
         private fun StreamSource.fileFamily(): String? {
-            val group = bingeGroup?.takeIf(fileGroup::matches) ?: return null
+            val group = fileGroupKey() ?: return null
             if (requestHeaders.isNotEmpty() || isTorrent && !group.substringAfterLast('|').equals(infoHash, true)) return null
             val name = member() ?: return null
             val tags = StreamRanking.mediaFileTags(name)
@@ -1168,16 +1202,15 @@ internal class WatchedRelease private constructor(
             """(?i)(?<![a-z0-9])(?:[xh]\.?26[45]|hevc|avc|av1)([._ ]([a-z]{4,24}))(?=-[a-z][a-z0-9]{2,23}\.(?:mkv|mp4|m4v|webm|mov)$)""",
         )
         private fun StreamSource.numberedFile(): NumberedFile? {
-            val group = bingeGroup?.takeIf(fileGroup::matches) ?: return null
+            val group = fileGroupKey() ?: return null
             return namedDirectFile(group.substringBeforeLast('|'), group.substringAfterLast('|'))
         }
 
         private fun StreamSource.namedDirectFile(namespace: String, hash: String): NumberedFile? {
             if (isTorrent || isUsenet || requestHeaders.isNotEmpty() || accessTier(this, -1L) != Tier.DIRECT ||
                 infoHash != null && !infoHash.equals(hash, true)) return null
-            val service = StreamRanking.provider(title.lowercase())
-            if (service == StreamRanking.ServiceProvider.UNKNOWN || !serviceMarker.containsMatchIn(title) ||
-                !consistentService(service)) return null
+            val service = deliveryService(stable = true)
+            if (service == StreamRanking.ServiceProvider.UNKNOWN || !consistentService(service)) return null
             val name = filename ?: return null
             val link = url?.toHttpUrlOrNull() ?: return null
             if (!link.ordinaryDelivery() || link.port != 443 || link.username.isNotEmpty() ||
@@ -1403,7 +1436,7 @@ internal class WatchedRelease private constructor(
             val family = row.languageGroup()?.family ?: row.fileFamily() ?: group
             return listOf(row.addon, family, series, (edition.height ?: return null).toString(),
                 (edition.grade ?: return null).toString(), edition.team ?: return null,
-                StreamRanking.provider(StreamRanking.signature(row)).name)
+                row.deliveryService(stable = true).name)
         }
 
         internal fun upNextAudioRank(row: StreamSource, heard: String?, caption: String, prefs: SourcePrefsSnapshot): Int? {
