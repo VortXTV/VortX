@@ -193,7 +193,7 @@ const FILE_SIZE = /(?<![a-z0-9,+-])(?<!\d[._'’])((?:\d{1,3}(?:\p{Zs}\d{3}){1,2
 // recognised labels before parsing, retaining the decimal and grouping
 // guards for all other numbers. A year or layout needs an actual space.
 const NUMERIC_LABEL_BEFORE_SIZE = /(?<![a-z0-9])(?:(?:[xh][._-]?26[45]|av1|\d{3,5}\s*[x×]\s*\d{3,5}[pi]?)(?=[._\p{Zs}]+\d)|(?:(?:19|20)\d\d|[257]\.[01])(?=\p{Zs}+\d))/gu;
-function statedSize(text: string, mode: "preferGB" | "onlyGB" | "first" = "preferGB") {
+function statedSize(text: string, mode: "preferGB" | "onlyGB" | "first" = "preferGB", above = 0) {
   if (!/[mg]i?b/.test(text)) return null;
   const measures = text.replace(NUMERIC_LABEL_BEFORE_SIZE, "|");
   let mb = null;
@@ -206,7 +206,7 @@ function statedSize(text: string, mode: "preferGB" | "onlyGB" | "first" = "prefe
       !/(?<!\d)(?:2160|1440|1080|720|576|540|480)\p{Zs}+$/u.test(before)) continue;
     const amount = Number(match[1].replace(/\p{Zs}/gu, ""));
     const gb = amount / (isMB ? 1024 : 1);
-    if (!(gb > 0 && gb <= SIZE_SORT_CEILING_GB)) continue;
+    if (!(gb > above && gb <= SIZE_SORT_CEILING_GB)) continue;
     const base = match[0].endsWith("ib") ? 1024 : 1000;
     const size = { gb, bytes: Math.round(amount * base ** (isMB ? 2 : 3)), label: match[0].toUpperCase().replace("IB", "B") };
     if (!isMB || mode === "first") return size;
@@ -899,6 +899,13 @@ const SIZE_SORT_CEILING_GB = 10_000;
  *  number no file could be is read as unknown too, so junk never jumps to the top. */
 export function sizeForSort(s: Stream): number {
   return statedSize(measurementText(s))?.gb ?? 0;
+}
+
+/** A second file must respect every stated size. Sorting still shows one
+ *  label, and byte hints use the existing decimal GB limit. */
+export function exceedsCopySizeLimit(s: Stream, maxGB: number): boolean {
+  return maxGB > 0 && ((s.behaviorHints?.videoSize ?? 0) > maxGB * 1e9 ||
+    !!statedSize(measurementText(s), "first", maxGB));
 }
 
 /** Byte hints and human-readable labels must be compared in the same unit across episode mirrors. */
