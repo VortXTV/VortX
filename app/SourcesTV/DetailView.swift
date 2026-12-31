@@ -232,6 +232,9 @@ struct DetailView: View {
     @State private var downloadLaunchID: UUID?
 
     private func playDownloadedCopy(_ candidate: AppleDownloadedPlayback) {
+        retireTrailerAction()
+        randomPlayIntent?.revoke()
+        detailVisits.send()
         let launchID = UUID()
         downloadLaunchID = launchID
         presenter.presentDownloaded(candidate, core: core, stillCurrent: { downloadLaunchID == launchID })
@@ -1724,6 +1727,7 @@ struct DetailView: View {
                                                                   season: nil, episode: nil),
                                                watchPartyOverview: detailOptions.hideSynopsis ? nil : m.description,
                                                detailVisits: detailVisits,
+                                               retirePageTrailer: retireTrailerAction,
                                                cinemaIntro: $cinemaIntro,
                                                introRating: ratingsKey == currentRatingsRequest ? mdbRatings?.imdb : nil,
                                                titleMatchTarget: SourceTitleMatch.Target(title: m.name,
@@ -2201,6 +2205,8 @@ struct DetailView: View {
         guard owner.stillOwnsCurrentContext(core: core) else { return nil }
         retireTrailerAction()
         randomPlayIntent?.revoke()
+        downloadLaunchID = nil
+        detailVisits.send()
         return TrailerAction(id: trailerActionID, presentation: presenter.requestGeneration, owner: owner, meta: m,
                              stationRevision: LiveStationPrivacy.shared.revision)
     }
@@ -2235,20 +2241,27 @@ struct DetailView: View {
                                                     trailerYouTubeID: request.youTubeID)
                 return
             }
-            guard request.youTubeID != nil else {
+            guard tap != nil || request.youTubeID != nil else {
                 DirectTrailerSource.report("none", since: started)
                 trailerUnavailable = true
                 return
             }
         }
-        guard let (yt, isLocalized) = await preferredTrailer(m), ownsTrailerAction(action) else { return }
+        let preferred = await preferredTrailer(m)
+        guard ownsTrailerAction(action), tap != nil || preferred != nil else { return }
+        let yt = preferred?.id
         let clip = await DirectTrailerSource.shared.clip(id: m.id, type: m.type, languages: TMDBClient.preferredTrailerLanguages,
-                                                         hasLocalized: isLocalized)
+                                                         hasLocalized: preferred?.isLocalized == true)
         guard ownsTrailerAction(action) else { return }
         if let clip {
             DirectTrailerSource.report(clip, since: started)
             presenter.request = PlaybackRequest(url: clip.picture, title: title, isTrailer: true,
                                                 trailerYouTubeID: yt, audioSidecarURL: clip.sound)
+            return
+        }
+        guard let yt else {
+            DirectTrailerSource.report("none", since: started)
+            trailerUnavailable = true
             return
         }
         let resolved = await YouTubeDirectResolver.resolve(videoID: yt, maxHeight: 1080)
@@ -3926,6 +3939,7 @@ struct CoreStreamList: View {
     var meta: PlaybackMeta? = nil
     var watchPartyOverview: String? = nil
     var detailVisits = PassthroughSubject<Void, Never>()
+    var retirePageTrailer: () -> Void = {}
     // Only the movie page supplies a presentation slot. Episode and live pages cannot opt in.
     var cinemaIntro: Binding<CinemaIntroSession?>? = nil
     var introRating: Double? = nil
@@ -4072,8 +4086,8 @@ struct CoreStreamList: View {
     @State private var didAutoPick = false
     @State private var initialStartGate = OneShotResumeAdmissionGate<TraktSessionID>()
     @State private var trackerPlaybackTask: Task<Void, Never>?
-    /// The lookup of a trailer row. It takes seconds, so whatever the viewer does next ends it.
-    @State private var trailerPlaybackTask: Task<Void, Never>?
+    /// Only the most recent tap, including the title's own trailer, may present a player.
+    @State private var sourceRowTask: Task<Void, Never>?
 
     private var coversDetailTrailer: Bool {
         showAllSources || watchPreparation.isActive || usenetResolutionInFlight
@@ -4102,8 +4116,9 @@ struct CoreStreamList: View {
     /// state, then Unload -> Load the engine meta (via `performRefindLoad`) so expired sources are replaced. A
     /// plain re-Load would be an engine eq_update no-op; the Unload -> Load is what re-queries the add-ons.
     private func refindSources() {
+        sourceHandoff.retire()
         trackerPlaybackTask?.cancel()
-        trailerPlaybackTask?.cancel()
+        sourceRowTask?.cancel()
         randomPlayIntent?.revoke()
         if initialTraktNextEpisodeOffer != nil,
            !targetIsCurrent(videoID: episodeStreamId, generation: episodeTargetGeneration) { return }
@@ -4382,10 +4397,8 @@ struct CoreStreamList: View {
                     guard presenter.request == nil, playbackQueueToken == nil,
                           targetIsCurrent(videoID: episodeStreamId, generation: episodeTargetGeneration),
                           playableURL(for: stream) != nil else { return }
-                    didAutoPick = true
-                    randomPlayIntent?.revoke()
-                    trackerPlaybackTask?.cancel()
-                    trailerPlaybackTask?.cancel()
+                    retirePendingPlayback()
+                    sourceHandoff.retire()
                     await playResolving(stream, explicit: !grant.automatic, startProposal: proposedInitialStart(fromStart: false),
                                         sourceOrigin: origin, partyLaunch: grant)
                 }, chooseAnother: {
@@ -4404,9 +4417,10 @@ struct CoreStreamList: View {
                         let generation = episodeTargetGeneration
                         let videoID = episodeStreamId
                         downloadLaunchID = launchID
+                        retirePageTrailer()
                         sourceHandoff.retire()
                         trackerPlaybackTask?.cancel()
-                        trailerPlaybackTask?.cancel()
+                        sourceRowTask?.cancel()
                         watchPreparation.cancel()
                         randomPlayIntent?.revoke()
                         presenter.presentDownloaded(copy, core: core, stillCurrent: {
@@ -4875,7 +4889,7 @@ struct CoreStreamList: View {
             sourceHandoff.retire()
             sourceSort = .addon
             trackerPlaybackTask?.cancel()
-            trailerPlaybackTask?.cancel()
+            sourceRowTask?.cancel()
             watchPreparation.cancel()
             sourceWindow = SourceResultWindow()
         }
@@ -4883,7 +4897,7 @@ struct CoreStreamList: View {
             sourceHandoff.retire()
             sourceSort = .addon
             trackerPlaybackTask?.cancel()
-            trailerPlaybackTask?.cancel()
+            sourceRowTask?.cancel()
             watchPreparation.cancel()
             sourceWindow = SourceResultWindow()
         }
@@ -4931,7 +4945,7 @@ struct CoreStreamList: View {
             if active {
                 sourceHandoff.retire()
                 trackerPlaybackTask?.cancel()
-                trailerPlaybackTask?.cancel()
+                sourceRowTask?.cancel()
                 sourceRefreshPlaybackGate.playbackStarted()
                 sourceRefreshDebounce?.cancel()
                 sourceRefreshDebounce = nil
@@ -4946,7 +4960,7 @@ struct CoreStreamList: View {
             sourceRefreshDebounce = nil
             sourceRefreshPlaybackGate.reset()
             trackerPlaybackTask?.cancel()
-            trailerPlaybackTask?.cancel()
+            sourceRowTask?.cancel()
             trackerPlaybackTask = nil
             watchPreparation.cancel()
             cancelSourceContribution(reason: "detail disappeared")
@@ -5438,37 +5452,44 @@ struct CoreStreamList: View {
     ) {
         guard liveChoiceIsCurrent(stream, origin: sourceOrigin),
               sourceOrigin == nil || SourceOrigin.current(for: stream, clicked: sourceOrigin, groups: sourceList.groups) != nil else { return }
-        didAutoPick = true
-        downloadLaunchID = nil
+        if stream.isUsenet {
+            guard !usenetResolutionInFlight, !torBoxWaits.isWaiting(for: stream) else { return }
+        }
+        retirePendingPlayback()
         sourceHandoff.retire()
         WatchPartyLobby.shared.sources.manualPick(videoID: meta?.videoId)
-        trackerPlaybackTask?.cancel()
-        trailerPlaybackTask?.cancel()
-        randomPlayIntent?.revoke() // A manual source/trailer selection wins over pending auto Play.
         // #95: a tapped TRAILER row (a Streailer/YouTube `ytId` source) is NOT a content stream. Route it to
         // the trailer path (isTrailer:true, meta:nil) so a dead trailer hits TVPlayerView's isTrailer guard
         // ("Trailer unavailable") and STOPS, instead of failing over to the title's content streams and
         // playing the actual movie. Every normal content stream still goes through `playResolving` unchanged.
         if stream.isYouTubeTrailer {
-            trailerPlaybackTask = Task { @MainActor in await playTrailerStream(stream) }
+            sourceRowTask = Task { @MainActor in await playTrailerStream(stream) }
             return
         }
+        // TorBox waits belong to individual releases. A newer tap withdraws permission
+        // to open the player, but leaves those waits to finish on their own rows.
+        let waitIsCurrent: SourcePlayerChoicePolicy.Handoff.Check?
         if stream.isUsenet {
-            // A row already waiting for TorBox shows its progress and Stop waiting, so tapping it again adds nothing.
-            guard !usenetResolutionInFlight, !torBoxWaits.isWaiting(for: stream) else { return }
+            guard let current = sourceHandoff.activate({ presenter.request == nil }) else { return }
+            waitIsCurrent = current
             usenetResolutionInFlight = true
+        } else {
+            waitIsCurrent = nil
         }
         let proposedStart = proposedInitialStart(fromStart: false)
-        Task {
+        let task = Task { @MainActor in
             defer { if stream.isUsenet { usenetResolutionInFlight = false } }
+            guard !Task.isCancelled, waitIsCurrent?() != false else { return }
             await playResolving(
                 stream,
                 explicit: true,
                 startProposal: proposedStart,
                 enginePreference: enginePreference,
-                sourceOrigin: sourceOrigin
+                sourceOrigin: sourceOrigin,
+                waitIsCurrent: waitIsCurrent
             )
-        }   // a tapped source row / quality pick: honor it in the player
+        }
+        if !stream.isUsenet { sourceRowTask = task }
     }
 
     /// #95: play a source-list TRAILER row (an `isYouTubeTrailer` `ytId` stream) the SAME reliable way the
@@ -5513,6 +5534,16 @@ struct CoreStreamList: View {
         return choice?.isCurrent(for: meta) ?? true
     }
 
+    /// A separate handoff owns its own eligibility check and generation.
+    private func retirePendingPlayback() {
+        retirePageTrailer()
+        downloadLaunchID = nil
+        didAutoPick = true
+        randomPlayIntent?.revoke() // A manual source/trailer selection wins over pending auto Play.
+        trackerPlaybackTask?.cancel()
+        sourceRowTask?.cancel()
+    }
+
     /// A review or manual choice owns focus even if an automatic resolver is already in flight.
     private func cancelForReview(videoID: String?) {
         didAutoPick = true
@@ -5520,7 +5551,7 @@ struct CoreStreamList: View {
         downloadLaunchID = nil
         randomPlayIntent?.revoke()
         trackerPlaybackTask?.cancel()
-        trailerPlaybackTask?.cancel()
+        sourceRowTask?.cancel()
         watchPreparation.cancel()
         WatchPartyLobby.shared.sources.manualPick(videoID: videoID)
     }
@@ -5546,7 +5577,8 @@ struct CoreStreamList: View {
             }) else { return false }
         sourceHandoff.retire()
         trackerPlaybackTask?.cancel()
-        trailerPlaybackTask?.cancel()
+        sourceRowTask?.cancel()
+        retirePageTrailer()
         cinemaIntro.wrappedValue = session
         return true
     }
@@ -5571,11 +5603,12 @@ struct CoreStreamList: View {
         WatchPartyLobby.shared.sources.manualPick(videoID: meta?.videoId)
         randomPlayIntent?.revoke() // Explicit Watch Now/quality/resume supersedes a pending request.
         guard trackerChoiceIsCurrent(resumeSuggestion) else { return }
+        retirePageTrailer()
         // Manual Watch owns this tap even if the final rank changes during admission.
         if explicitSourceChoice { didAutoPick = true }
         sourceHandoff.retire()
         trackerPlaybackTask?.cancel()
-        trailerPlaybackTask?.cancel()
+        sourceRowTask?.cancel()
         let target = episodeStreamId, generation = episodeTargetGeneration
         let stillCurrent = earlyWatch == nil ? nil : sourceHandoff.activate {
             presenter.request == nil && targetIsCurrent(videoID: target, generation: generation)
@@ -5848,7 +5881,8 @@ struct CoreStreamList: View {
         partyLaunch: WatchPartySourceLaunch? = nil,
         automaticChoice: ServerEditionPlayback.Automatic? = nil,
         capturedMovie: MovieFileChooser.Attempt? = nil,
-        earlyOwner: UsenetLocalResolver.NativeOwner? = nil
+        earlyOwner: UsenetLocalResolver.NativeOwner? = nil,
+        waitIsCurrent: SourcePlayerChoicePolicy.Handoff.Check? = nil
     ) async {
         let stationRevision = LiveStationPrivacy.shared.revision
         var partyLaunchIsCurrent: Bool {
@@ -5900,6 +5934,11 @@ struct CoreStreamList: View {
                 for: stream, episode: targetHint, titleID: meta?.libraryId,
                 torBoxCachedUsenetURLs: debridCache.cachedUsenetURLs, wait: torBoxWait?.wait)
             DiagnosticsLog.log("usenet", "explicit play surface=tv \(UsenetPlaybackDiagnostics.outcome(result, stream: stream, startedAt: started))")
+            guard waitIsCurrent?() != false, partyLaunchIsCurrent,
+                  targetIsCurrent(videoID: targetVideoID, generation: targetGeneration, randomAttempt: randomAttempt) else {
+                if case .ready(let resolved) = result { resolved.nativeUsenetLease?.close() }
+                return
+            }
             switch result {
             case .ready(let resolved):
                 guard torBoxWaits.permitsPlayback(torBoxWait) else { resolved.nativeUsenetLease?.close(); return }
@@ -6215,6 +6254,8 @@ struct CoreStreamList: View {
         #endif
         if !isLive, liveChannelPage == nil, meta != nil, !stream.isYouTubeTrailer, let url = playableURL(for: stream) {
             Button {
+                retirePendingPlayback()
+                sourceHandoff.retire()
                 let current = sourceHandoff.activate {
                     presenter.request == nil && playbackQueueToken == nil && !watchPreparation.isActive
                         && !usenetResolutionInFlight && initialTraktNextEpisodeOffer == nil
@@ -6223,11 +6264,6 @@ struct CoreStreamList: View {
                         && admittedSourceOrigin(for: stream, clicked: origin) != nil
                 }
                 privateOffer = PrivatePlaybackOffer(stream: stream, url: url, sourceCurrent: current) { session in
-                    didAutoPick = true
-                    downloadLaunchID = nil
-                    trackerPlaybackTask?.cancel()
-                    trailerPlaybackTask?.cancel()
-                    randomPlayIntent?.revoke()
                     presenter.request = PlaybackRequest(
                         url: session.url, title: String(localized: "Private playback"),
                         sourceHint: session.sourceHint, headers: session.headers,
@@ -6266,6 +6302,7 @@ struct CoreStreamList: View {
             ForEach(players) { player in
                 Button("Play in \(player.name)") {
                     guard let current = sourceHandoff.activate(eligible) else { return }
+                    retirePendingPlayback()
                     ExternalPlayers.open(url, in: player, metadata: meta, durationSeconds: traktDurationSeconds,
                                          source: stream, isCurrent: current, completion: { launched in
                         guard !launched, current() else { return }

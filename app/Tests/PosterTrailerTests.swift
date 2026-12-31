@@ -122,8 +122,24 @@ import Foundation
         let worker = await run(combined)
         precondition(worker?.url.path == "/yt/\(yt)" && worker?.url.query == "lang=fr")
         precondition(YouTubeDirectResolver.seen == [yt])
-        let denied = await run(try payload(["trailerStreams": [["url": film]]]))
-        precondition(denied == nil)
+        let directOnly = try payload(["trailerStreams": [["url": film]]])
+        let denied = await run(directOnly)
+        precondition(denied == nil && DirectTrailerSource.shared.asked.count == 1 && YouTubeDirectResolver.seen.isEmpty)
+        let publicClip = URL(string: "https://media.invalid/matched.m3u8")!
+        DirectTrailerSource.shared.clip = .init(picture: publicClip, sound: nil)
+        let replacedHint = await run(directOnly)
+        precondition(replacedHint?.url == publicClip && replacedHint?.youTubeID == nil &&
+                     DirectTrailerSource.shared.reports == ["page"] && YouTubeDirectResolver.seen.isEmpty)
+        DirectTrailerSource.shared.asked = []
+        let refusedAutomatic = await movie.request(sources: [first], explicit: false, current: { true })
+        precondition(refusedAutomatic == nil && DirectTrailerSource.shared.asked.isEmpty)
+        let absent = await run(nil)
+        precondition(absent == nil && DirectTrailerSource.shared.asked.isEmpty)
+        DirectTrailerSource.shared.afterRead = { active = false }
+        let dismissedHint = await run(directOnly)
+        precondition(dismissedHint == nil && DirectTrailerSource.shared.reports.isEmpty)
+        active = true
+        DirectTrailerSource.shared = .init()
         AddonURLGuard.allowed = true
         for fields: [String: Any] in [["id": "tt9999999"], ["type": "series"]] {
             let mismatch = try payload(fields.merging(["trailerStreams": [["ytId": yt]]]) { _, n in n })

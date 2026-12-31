@@ -30,14 +30,24 @@ for page in [tv, touch]:
     assert "trackerPlaybackTask?.cancel()" in page and "trackerPlaybackTask = nil" in page
 routes = tv[tv.index("private func playBestResolving("):tv.index("private var launchPlayerLabel:")]
 assert routes.count("let engineVideoID = bindEngine(") == 4
-before_bind = [part.rstrip().splitlines()[-1].strip() for part in routes.split("let engineVideoID = bindEngine(")[:-1]]
+# Reading the launch origin is synchronous. Nothing may suspend or mutate
+# between the tracker admission check and the engine bind.
+before_bind = []
+for part in routes.split("let engineVideoID = bindEngine(")[:-1]:
+    guard, origin = part.rstrip().splitlines()[-2:]
+    assert origin.strip() in {
+        "let launchOrigin = admittedSourceOrigin(for: resumeSource, clicked: nil, in: groups)",
+        "let launchOrigin = admittedSourceOrigin(for: win.stream, clicked: nil, in: groups)",
+        "let launchOrigin = admittedSourceOrigin(for: stream, clicked: sourceOrigin)",
+    }
+    before_bind.append(guard.strip())
 assert before_bind == [
     "guard trackerChoiceIsCurrent(trackerResume) else { return }",
     "guard trackerChoiceIsCurrent(trackerResume) else { return }",
     "guard partyLaunchIsCurrent, trackerChoiceIsCurrent(trackerResume) else { return }",
     "guard partyLaunchIsCurrent, trackerChoiceIsCurrent(trackerResume) else { return }",
 ]
-movie = touch[touch.index("private func playMovie("):touch.index("/// #95: play a source-list TRAILER row")]
+movie = touch[touch.index("private func playMovie("):touch.index("private func playTrailerStream(", touch.index("private func playMovie("))]
 for route in movie.split("core.loadEnginePlayer(for:")[:-1]:
     assert "trackerChoiceIsCurrent()" in route.rsplit("await ", 1)[-1]
 assert movie.count("core.loadEnginePlayer(for:") == 3

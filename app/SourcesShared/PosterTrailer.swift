@@ -52,9 +52,9 @@ struct PosterTrailer: Equatable, Sendable {
 
     /// `isLocalized` is a clip picked for the viewer's own language.
     @MainActor private func find(sources: [URL], explicit: Bool, selection: TrailerAutoplay = .init(),
-                                 current: @escaping @MainActor @Sendable () -> Bool) async -> (request: TrailerRequest, isLocalized: Bool)? {
+                                 current: @escaping @MainActor @Sendable () -> Bool) async -> (request: TrailerRequest?, isLocalized: Bool)? {
         let deadline = Date().addingTimeInterval(explicit ? 8 : 4)
-        var matched = false, isLocalized = false
+        var matched = false, isLocalized = false, refusedDirect = false
         var videoID: String?
         for url in sources {
             guard !Task.isCancelled, current() else { return nil }
@@ -71,6 +71,7 @@ struct PosterTrailer: Equatable, Sendable {
                 let allowed = await AddonURLGuard.validate(direct, access: .publicNetwork) == nil
                 guard !Task.isCancelled, current() else { return nil }
                 if allowed { return (request, false) }
+                refusedDirect = true
             }
             if let yt = request.youTubeID { videoID = yt; break }
         }
@@ -93,7 +94,9 @@ struct PosterTrailer: Equatable, Sendable {
                    videoID == nil || languages.contains(selected.language) { videoID = key }
             }
         }
-        guard let videoID else { return nil }
+        // An explicit tap with a rejected direct-only hint may still find a public
+        // clip for the matched title. Never pass the rejected address to playback.
+        guard let videoID else { return explicit && refusedDirect ? (nil, false) : nil }
         return (TrailerRequest(title: title, youTubeID: videoID, directURL: nil), isLocalized)
     }
 
@@ -101,20 +104,21 @@ struct PosterTrailer: Equatable, Sendable {
         let started = Date()
         let found = await find(sources: sources, explicit: true, current: current)
         guard !Task.isCancelled, current() else { return nil }
-        guard let request = found?.request else { DirectTrailerSource.report("none", since: started); return nil }
+        guard let found else { DirectTrailerSource.report("none", since: started); return nil }
         let label = "\(title) Trailer"
-        if let direct = request.directURL {
+        let videoID = found.request?.youTubeID
+        if let direct = found.request?.directURL {
             DirectTrailerSource.report("addon", since: started)
-            return Playback(title: label, url: direct, audio: nil, youTubeID: request.youTubeID)
+            return Playback(title: label, url: direct, audio: nil, youTubeID: videoID)
         }
-        guard let videoID = request.youTubeID else { return nil }
         let clip = await DirectTrailerSource.shared.clip(id: id, type: type, languages: TMDBClient.preferredTrailerLanguages,
-                                                         hasLocalized: found?.isLocalized == true)
+                                                         hasLocalized: found.isLocalized)
         guard !Task.isCancelled, current() else { return nil }
         if let clip {
             DirectTrailerSource.report(clip, since: started)
             return Playback(title: label, url: clip.picture, audio: clip.sound, youTubeID: videoID)
         }
+        guard let videoID else { DirectTrailerSource.report("none", since: started); return nil }
         let resolved = await YouTubeDirectResolver.resolve(videoID: videoID, maxHeight: 1080)
         guard !Task.isCancelled, current() else { return nil }
         guard let url = resolved?.videoURL
