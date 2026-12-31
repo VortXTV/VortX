@@ -1354,12 +1354,15 @@ enum StreamRanking {
             var patterns = [NSRegularExpression]()
             let titles = [series, seriesInFile, episode, heading(stream.name), heading(stream.description)]
             for case let title? in titles where !title.isEmpty && title.utf8.count <= 256 {
-                let words = title.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init)
+                let words = title.lowercased().split { !$0.isLetter && !$0.isNumber }.filter { $0 != "and" }.map(String.init)
                 guard !words.isEmpty, words.count <= 32, names.insert(words.joined(separator: " ")).inserted,
                       words.contains(where: Self.languageWords.contains) else { continue }
                 // Keep the separator (including a flag), and leave real language
                 // tags after the height and in explicit audio fields untouched.
-                let phrase = words.map(NSRegularExpression.escapedPattern(for:)).joined(separator: #"[ ._\p{Pd}'’:]+"#)
+                // Metadata and file names can alternate between "and", "&"
+                // and punctuation. Never join a title across metadata lines.
+                let phrase = words.map(NSRegularExpression.escapedPattern(for:))
+                    .joined(separator: #"[^\p{L}\p{N}\r\n]+(?:and[^\p{L}\p{N}\r\n]+)?"#)
                 let position = #"((?:(?m:^(?:[^\p{L}\p{N}\n]*title[ \t]*:)?)|"# + episodeMarker + #")[^\p{L}\p{N}\n]*)"#
                 if let re = regex("(?i)" + position + phrase + #"(?![\p{L}\p{N}])"#) { patterns.append(re) }
             }

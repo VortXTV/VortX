@@ -1977,6 +1977,20 @@ extension EpisodeAudioSelectionTests {
                     check(selected.first?.behaviorHints?.filename?.hasSuffix("-Group.mkv") == true,
                           "the watched group stays ahead when the heading contains Dan \(heading)")
                 }
+                for heading in ["Ron & Tammy", "Ron and Tammy", "Ron, Tammy", "Ron (Tammy)", "Ron! Tammy", "Ron/Tammy"] {
+                    let selected = pick(heading, series: "Example", member: "Example", episodeTitle: "Ron and Tammy",
+                                        prepared: prepared, manual: manual)
+                    check(selected.count == 1, "a punctuation change in the episode name is not Romanian audio \(heading)")
+                    let competing = pick(heading, series: "Example", member: "Example", episodeTitle: "Ron & Tammy",
+                                         strict: false, other: true, prepared: prepared, manual: manual)
+                    check(competing.first?.behaviorHints?.filename?.hasSuffix("-Group.mkv") == true,
+                          "the same release wins over an unlabelled rival \(heading)")
+                }
+                for heading in ["Ron & Tammy\nAudio: French", "Ron\nTammy", "Ron & Tammy | Romanian"] {
+                    check(pick(heading, series: "Example", member: "Example", episodeTitle: "Ron & Tammy",
+                               prepared: prepared, manual: manual).isEmpty,
+                          "a title match never swallows a language declaration or crosses a line \(heading)")
+                }
                 check(pick("DAN DA DAN S01", series: "Dandadan", member: "Dandadan",
                            prepared: prepared, manual: manual).count == 1, "joined title matches its split heading")
                 check(pick("German Crime Story S01", series: "German Crime Story", member: "German.Crime.Story",
