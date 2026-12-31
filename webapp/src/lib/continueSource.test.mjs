@@ -398,3 +398,75 @@ test("legacy named preferences still rank the original provider without authoriz
   assert.equal(resumeTier(key,base,row,episode,"Show"),0);
   assert.equal(resumeTier(key,"other",row,episode,"Show",undefined,true,true),undefined);
 });
+
+
+test("resume admits an identical cross-add-on mirror but keeps differing member facts ambiguous", () => {
+  const make = (name = "Show.S01E02.1080p.WEB-DL.x264-Crew.mp4", size = 876543210, audio = "English") => ({
+    name: "[RD+] 1080p WEB-DL", description: "Audio: " + audio,
+    url: "https://media.invalid/copies/" + name + "?sig=same",
+    behaviorHints: { filename: name, videoSize: size, bingeGroup: "pack" },
+  });
+  const first = make(), mirror = { ...make(), name: "[TB+] 1080p WEB-DL" };
+  const groups = [{ transportUrl: base, streams: [first] },
+    { transportUrl: "https://other.invalid/manifest.json", streams: [mirror] }];
+  assert.ok(playedFile(groups, first, episode, Date.now(), "resume", "Show"));
+  for (const changed of [
+    { ...mirror, behaviorHints: { ...mirror.behaviorHints, filename: mirror.behaviorHints.filename.replace("E02", "E03") } },
+    { ...mirror, behaviorHints: { ...mirror.behaviorHints, videoSize: mirror.behaviorHints.videoSize + 1 } },
+    { ...mirror, description: "Audio: Italian" },
+    { ...mirror, name: "[TB+] 720p WEB-DL" },
+    { ...mirror, title: "Show S01E03" },
+  ]) {
+    assert.equal(playedFile([{ transportUrl: base, streams: [first] },
+      { transportUrl: "https://other.invalid/manifest.json", streams: [changed] }], first,
+      episode, Date.now(), "resume", "Show"), undefined, JSON.stringify(changed));
+  }
+  const provider = address => address === base || address === "https://other.invalid/manifest.json";
+  assert.equal(listedResumeFiles(groups, episode, provider, "Show").has(first), true);
+  assert.equal(listedResumeFiles([{ transportUrl: base, streams: [first] },
+    { transportUrl: "https://other.invalid/manifest.json", streams: [{ ...mirror, description: "Audio: Italian" }] }],
+    episode, provider, "Show").has(first), false);
+});
+
+test("resume infers a proven filename title only for the saved choice and retains year and country vetoes", () => {
+  const row = (filename, description = "Audio: English") => ({ name: "[RD+] 1080p WEB-DL", description,
+    url: "https://media.invalid/copies/" + filename,
+    behaviorHints: { filename, videoSize: 876543210, bingeGroup: "pack" } });
+  const translated = row("La.Casa.De.Papel.S01E02.1080p.WEB-DL.x264-Crew.mp4");
+  const release = directRelease(translated, episode, "Money Heist", undefined, "resume");
+  assert.ok(release);
+  assert.match(release.subject, /la casa de papel/);
+  assert.equal(directRelease(translated, episode, "Money Heist"), undefined);
+  assert.ok(directRelease(row("Office.S01E02.1080p.WEB-DL.x264-Crew.mp4"), episode, "The Office", undefined, "resume"));
+  assert.equal(directRelease(row("Office.UK.S01E02.1080p.WEB-DL.x264-Crew.mp4"), episode, "The Office", undefined, "resume"), undefined);
+  assert.equal(directRelease(row("Dune.1984.1080p.WEB-DL.x264-Crew.mp4"), null, "Dune", "2021", "resume"), undefined);
+  assert.ok(directRelease(row("Dune.Part.One.1080p.WEB-DL.x264-Crew.mp4"), null, "Dune: Part One", undefined, "resume"));
+});
+
+test("a printed edition can be remembered without granting the other country or an older film", async () => {
+  const {anotherFilmYear, resumeRelease, resumeTier, rememberProvider} = await import("./continueSource.ts");
+  const row = filename => ({ name:"[RD+] 1080p WEB-DL", description:"Audio: English",
+    url:"https://media.invalid/" + filename, behaviorHints:{ filename, videoSize:876543210 } });
+  const file = row("The.Office.US.S01E02.1080p.WEB-DL.x264-Crew.mp4");
+  const mirror = country => row("The.Office." + country + ".S01E02.1080p.WEB-DL.x264-Crew.mp4");
+  const key = rememberProvider("original",base,resumeRelease(file,episode,"The Office",undefined,"en"));
+  assert.equal(resumeTier(key,base,mirror("US"),episode,"The Office"),0);
+  assert.equal(resumeTier(key,base,mirror("UK"),episode,"The Office"),undefined);
+  assert.equal(directRelease(file,episode,"The Office"),undefined);
+  const dune = year => row("Dune." + year + ".1080p.WEB-DL.x264-Crew.mp4");
+  assert.equal(anotherFilmYear(dune(1984),"Dune: Part One","2021"),true);
+  assert.equal(anotherFilmYear(dune(2021),"Dune: Part One","2021"),false);
+  assert.equal(directRelease(dune(1984),null,"Dune: Part One","2021","resume"),undefined);
+  assert.ok(directRelease(dune(2021),null,"Dune: Part One","2021","resume"));
+});
+
+test("a bracketed listing tag does not replace the team in a saved release", () => {
+  const filename = "Show.S01E02.1080p.WEB-DL.x264-MARLOW[TGx].mp4";
+  const row = { name: "[RD+] 1080p WEB-DL", description: "Audio: English", url: "https://media.invalid/" + filename,
+    behaviorHints: { filename, videoSize: 876543210, bingeGroup: "pack" } };
+  const release = directRelease(row, episode, "Show", undefined, "resume");
+  assert.equal(release?.credit, "marlow");
+  const plain = { ...row, behaviorHints: { ...row.behaviorHints, filename: filename.replace("[TGx]", "") },
+    url: row.url.replace("[TGx]", "") };
+  assert.equal(directRelease(plain, episode, "Show", undefined, "resume")?.credit, "marlow");
+});

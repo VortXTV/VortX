@@ -41,8 +41,19 @@ function environment() {
     requests.push({ profile, promise, resolve });
     return promise;
   }
+  const player = {}, observers = new Set();
   const bindings = {
     window, CustomEvent: ProfileSyncEvent, loadInstalledAddons,
+    el: id => { assert.equal(id, "player"); return player; },
+    MutationObserver: class {
+      constructor(onChange) { this.callback = onChange; }
+      observe(element, options) {
+        assert.equal(element, player);
+        assert.deepEqual(options.attributeFilter, ["aria-hidden"]);
+        observers.add(this.callback);
+      }
+      disconnect() { observers.delete(this.callback); }
+    },
     isPlayerOpen: () => playerOpen,
     disposeSearch: clearVisible => searchDisposals.push(clearVisible),
     parseRoute: () => { parseCalls++; return typeof route === "string" ? { name: route } : route; },
@@ -68,6 +79,7 @@ function environment() {
     requests, renders, application, releaseAccounts, replaced, searchDisposals,
     setProfile: (value) => { profile = value; },
     setPlayerOpen: (value) => { playerOpen = value; },
+    flushPlayerChanges: () => { for (const callback of [...observers]) callback(); },
     setRoute: (value) => { route = value; },
     setAccount: (session, mode = "persisted") => {
       owner = { revision: owner.revision + 1, session, mode };
@@ -142,6 +154,23 @@ test("only a live-sync profile notification during playback takes the early retu
   assert.equal(env.requests.length, 2, "idle sync notifications still reload the new profile");
   await env.finishLoad(1, c);
   assert.equal(env.renders[1].addons, c);
+});
+
+test("multiple same-viewer syncs redraw once after the player closes, never during a handoff", async () => {
+  const env = environment(), list = catalog("after");
+  env.setPlayerOpen(true);
+  env.profileChanged(true);
+  env.profileChanged(true);
+  env.setPlayerOpen(false);
+  env.setPlayerOpen(true);
+  env.flushPlayerChanges();
+  assert.equal(env.requests.length, 0);
+  env.setPlayerOpen(false);
+  env.flushPlayerChanges();
+  env.flushPlayerChanges();
+  assert.equal(env.requests.length, 1);
+  await env.finishLoad(0, list);
+  assert.deepEqual(env.renders, [{ route: { name:"home" }, addons:list }]);
 });
 
 test("add-ons notifications refresh the cache but preserve an open player", async () => {

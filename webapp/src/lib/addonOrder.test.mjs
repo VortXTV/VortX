@@ -57,7 +57,7 @@ const { renderBoardShell, loadBoard, disposeFeatured } = await import("../views/
 const { disposeLibrary } = await import("../views/library.ts");
 const { disposeDiscover, renderDiscoverShell, loadDiscover, loadMoreDiscover } = await import("../views/discover.ts");
 const { renderSearchShell, bindSearchForm, disposeSearch, loadSearch, loadMoreSearch, updateSearchSuggestions } = await import("../views/search.ts");
-const { openDetail, closeDetail, handleDetailClick, refreshDesktopSources } = await import("../views/detail.ts");
+const { openDetail, closeDetail, handleDetailClick, refreshDesktopSources, retainSyncedEpisode } = await import("../views/detail.ts");
 const store = await import("./store.ts"), profiles = await import("./profiles.ts");
 const host = document.body.appendChild(document.createElement("main"));
 const tick = () => new Promise(resolve => setImmediate(resolve));
@@ -113,6 +113,9 @@ function arrange() {
 beforeEach(() => {
   streamReply=null; customMeta=null; quota=false; missingMeta=null; missingEpisodes=null; pending=new Map(); requests.length=0;
   for (const [k] of [...local(), ...policyEntries()]) saved.delete(k);
+  // A deleted and restored viewer gets a new slot. Reset the fixture with
+  // that slot so a later test doesn't simulate a second profile replacement.
+  roster[1].recommendationSlot = profiles.profiles().find(row => row.id === "two")?.recommendationSlot;
   saved.set(rosterKey, JSON.stringify(roster)); saved.set(selected,"one");
   allow(base);
   host.innerHTML="";
@@ -1837,6 +1840,32 @@ for (const [name, retire] of Object.entries({
     } finally { saved.delete(sessionKey); }
   });
 }
+
+test("a cross-tab rename keeps the episode reader until the roster actually changes", async () => {
+  const { addonOrder } = await import("./addonOrder.ts");
+  const { viewerStorageChanged } = await import("./viewerLocal.ts");
+  const reader = addonOrder(base, "stream");
+  assert.equal(reader.current(), true);
+  const update = rows => {
+    const oldValue = saved.get(rosterKey), newValue = JSON.stringify(rows);
+    saved.set(rosterKey, newValue);
+    const event = Object.assign(new Event("storage"), { key:rosterKey, oldValue, newValue });
+    window.dispatchEvent(event);
+    return event;
+  };
+  const renamed = [{ ...roster[0], name:"New name", avatar:"M" },roster[1]];
+  const cosmetic = update(renamed);
+  assert.equal(viewerStorageChanged(cosmetic), false);
+  assert.equal(reader.current(), true);
+  const retired = update([{ ...renamed[0], recommendationSlot:"retired" },renamed[1]]);
+  assert.equal(viewerStorageChanged(retired), true);
+  assert.equal(reader.current(), false);
+  update(roster);
+  assert.equal(reader.current(), false, "a later return cannot revive it");
+  for (const oldValue of [null, "{", "[]", JSON.stringify(roster.toReversed())]) {
+    assert.equal(viewerStorageChanged({ key:rosterKey, oldValue, newValue:saved.get(rosterKey) }), true);
+  }
+});
 
 test("a retired order restores progressive default search after a complete reinstall", async () => {
   arrange();
@@ -5424,7 +5453,7 @@ async function openingAtBoot(t, route) {
     bindFocusLookup(read) { const lookup = bindFocusLookup(read); t.after(lookup.dispose); return lookup; },
     installMiniPlayerNavigation: noop, keepMiniPlayer: () => false,
     hashFor: (await import("./router.ts")).hashFor,
-    el: () => host, closeDetail,
+    el: () => host, closeDetail, retainSyncedEpisode,
     disposeLogin: noop, disposeApprove: noop, disposeSettingsHistory: noop,
     markActiveNav: noop, disposeFeatured: noop, disposeSearch, disposeDiscover, disposeLibrary, liveChannelLookup: noop,
     isPlayerOpen: () => playing, closePlayer: () => assert.fail("boot closed playback"),

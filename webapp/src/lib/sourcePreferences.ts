@@ -1,5 +1,5 @@
 import { canonicalJSONHashSync } from "./nativeProfileEvents";
-import { viewerRefresh } from "./viewerLocal";
+import { viewerRefresh, viewerStorageChanged } from "./viewerLocal";
 import { sourcePreferenceProfile } from "./store";
 import { canDisplaySavedPosters, captureSessionOwnership, sessionOwner } from "./vault";
 
@@ -12,9 +12,7 @@ let observedSlot: string | undefined;
 const refresh = viewerRefresh(() => generation++);
 if (typeof window !== "undefined") {
   window.addEventListener?.("vortx:profile-changed", refresh.changed);
-  window.addEventListener?.("storage", ({ key }) => {
-    if (key === null || key === "vortx.web.profiles.v1" || key?.startsWith("vortx.web.activeProfile.v1")) generation++;
-  });
+  window.addEventListener?.("storage", event => { if (viewerStorageChanged(event)) generation++; });
 }
 
 function readCurrent(editor: boolean, owns?: () => boolean) {

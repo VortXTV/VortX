@@ -289,6 +289,29 @@ for (const variant of ["insert", "reorder", "remove", "replace", "plain change",
   });
 }
 
+for (const action of ["add", "reorder", "remove"]) {
+  test("a control refresh between the native library and add-on events keeps the local episode: " + action, async () => {
+    const { local, query } = await viewer(true);
+    const { addonOrder, captureMetadataScope } = await import("./addonOrder.ts" + query);
+    const [a,b,c] = ["a","b","c"].map(id => "https://media.invalid/" + id + "/manifest.json");
+    const key = "vortx.web.addons.v1", from = [a,b];
+    local.values.set(key, JSON.stringify(from));
+    const grant = captureMetadataScope();
+    const order = addonOrder(from.map(transportUrl => ({ transportUrl })), "stream");
+    assert.ok(order.current() && grant(a));
+    const changes = { add:[c,a,b], reorder:[b,a], remove:[b] };
+    let observed;
+    window.addEventListener("vortx:library-changed", () => { observed = [order.current(), grant(a), grant(c)]; }, { once:true });
+    local.values.set(key, JSON.stringify(changes[action]));
+    window.dispatchEvent(new Event("vortx:library-changed"));
+    window.dispatchEvent(new CustomEvent("vortx:addons-changed", { detail:{ libraryOnly:false } }));
+    const keep = action !== "remove";
+    assert.deepEqual(observed, [keep,keep,false]);
+    assert.deepEqual([order.current(), grant(a), grant(c)], [keep,keep,false]);
+    assert.equal(order.save([]), false);
+  });
+}
+
 test("a synced addition that is later removed expires only readers which admitted it", async () => {
   const { local, query } = await viewer(true);
   const { addonOrder, captureMetadataScope } = await import("./addonOrder.ts" + query);
@@ -339,6 +362,27 @@ test("the actual account sender confirms the same viewer, then changes another r
   receive({ ...owner, locked:true, pinHash:"set" });
   receive(owner);
   assert.deepEqual(valid(),[false,false,false]);
+});
+
+test("another tab can rename the viewer without losing Next but a lock permanently retires it", async () => {
+  const { local, query } = await viewer();
+  const { captureSourceChecks } = await import("./sourcePreferences.ts" + query);
+  const { viewerLocal } = await import("./viewerLocal.ts" + query);
+  const { addonOrder } = await import("./addonOrder.ts" + query);
+  const check = captureSourceChecks(), next = viewerLocal("bad-source-auto-retry"), order = addonOrder([], "stream");
+  const valid = () => [next.current(), check(), order.current()];
+  const publish = fields => {
+    const oldValue = local.values.get(rosterKey);
+    const newValue = JSON.stringify([{...roster[0], ...fields}, roster[1]]);
+    local.values.set(rosterKey, newValue);
+    window.dispatchEvent(Object.assign(new Event("storage"), { key:rosterKey, oldValue, newValue }));
+  };
+  assert.deepEqual(valid(), [true,true,true]);
+  publish({ name:"New" });
+  assert.deepEqual(valid(), [true,true,true]);
+  publish({ name:"New", locked:true });
+  publish({});
+  assert.deepEqual(valid(), [false,false,false]);
 });
 
 for (const change of ["renamed", "locked", "binding", "parental"]) {

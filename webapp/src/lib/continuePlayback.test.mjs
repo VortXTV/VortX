@@ -1,148 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { registerHooks } from "node:module";
-import { setMaxListeners } from "node:events";
 import { readFileSync } from "node:fs";
-import { Storage, deferred, seedOwned, session } from "./auth-adoption.fixtures.mjs";
-import { createFakeDom, FakeEvent, keydown } from "./fixtures/fakeDom.mjs";
-
-// Use the real Home rails, viewer storage, installed metadata/stream clients, ranking and Detail.
-// Only the transports and final playback sink are synthetic.
-registerHooks({ resolve(name, context, next) {
-  if (name.endsWith(".css")) return { url: "data:text/javascript,export{}", shortCircuit: true };
-  if (context.parentURL?.includes("/main.ts?")) {
-    const stub = {
-      "./lib/store": `export * from "${new URL("./store.ts", import.meta.url).href + new URL(context.parentURL).search}";
-        export const loadInstalledAddons=async()=>globalThis.installed;`,
-      "./lib/account": "export const ensureValidSession=async()=>{}, startAccountSync=()=>{}, subscribe=()=>{};",
-      "./lib/episodeAlerts": "export const startEpisodeAlerts=()=>{};",
-    }[name];
-    if (stub) return { url: "data:text/javascript," + encodeURIComponent(stub), shortCircuit: true };
-  }
-  if (context.parentURL?.includes("/views/detail.ts?")) {
-    const fixture = {
-      "../lib/player": `export const play=async(url,title,options)=>globalThis.plays.push({url,title,options});
-        export const currentPlayToken=()=>1, setSkipSegments=()=>{}, close=()=>{}, isPlayerOpen=()=>false;`,
-      "../lib/nativePlayer": "export const playNative=async()=>{}, releaseNative=()=>{};",
-      "../lib/trailer": 'export const resolveBackendTrailer=async()=>null, userTrailerLang=()=>"en";',
-      "../lib/skip": "export const fetchSkipSegments=async()=>[];",
-    }[name];
-    if (fixture) return { url: "data:text/javascript," + encodeURIComponent(fixture), shortCircuit: true };
-  }
-  return next(name, context);
-} });
-
-const tick = () => new Promise(resolve => setImmediate(resolve));
-const movie = { id: "tt71", type: "movie", name: "River" };
-const series = { id: "tt72", type: "series", name: "Seaside", videos: [1, 2, 3].map(episode =>
-  ({ id: "tt72:1:" + episode, episode, season: 1, title: "Episode " + episode })) };
-const media = { name: "1080p WEB-DL", url: "https://media.invalid/film.mp4" };
-let realm = 0;
-async function setup(t, meta, resumeId = meta.type === "movie" ? meta.id : "tt72:1:2", split = false, native, localRows, restored,
-                     transportUrl = "https://fixture.invalid/manifest.json", alternates = [], otherProviders = []) {
-  const query = "?auth-fixture=continue" + ++realm;
-  globalThis.HTMLElement = class extends EventTarget {};
-  globalThis.document = createFakeDom({ Base: HTMLElement }).document;
-  document.body.innerHTML = '<main id="main"></main><div id="detail-host"></div>';
-  document.documentElement.classList.toggle("tv", split);
-  globalThis.location = { hash: "#/", origin: "https://shell.invalid", href: "https://shell.invalid/#/" };
-  globalThis.window = Object.assign(new EventTarget(), { matchMedia: () => ({ matches: false }), setTimeout, clearTimeout });
-  setMaxListeners(30, window);
-  globalThis.sessionStorage = new Storage();
-  const local = globalThis.localStorage = restored ?? new Storage();
-  local.setItem("vortx.web.profiles.v1", JSON.stringify([{ id: "owner", name: "Owner" }, { id: "other", name: "Other" }]));
-  local.setItem("vortx.web.activeProfile.v1", "owner");
-  const addons = [{ transportUrl, manifest: {
-    id: "demo", name: "Example", resources: ["meta", "stream"], types: ["movie", "series"] } }];
-  otherProviders.forEach((_, index) => addons.unshift({ transportUrl: "https://other" + index + ".invalid/manifest.json",
-    manifest: { id: "other" + index, name: "Other", resources: ["stream"], types: ["movie", "series"] } }));
-  alternates.forEach((_, index) => addons.push({ transportUrl: "https://meta" + index + ".invalid/manifest.json",
-    manifest: { id: "meta" + index, name: "Metadata", resources: ["meta"], types: ["series"] } }));
-  local.setItem("vortx.web.addons.v1", JSON.stringify(addons.map(addon => addon.transportUrl)));
-  const f = { meta, streams: [media], requests: [], providers: [], visits: [], plays: globalThis.plays = [], local };
-  globalThis.fetch = async (url, options) => {
-    const { pathname, hostname } = new URL(url);
-    f.requests.push(pathname);
-    const secondary = /^meta(\d+)\.invalid$/.exec(hostname);
-    if (pathname.includes("/meta/")) return Response.json({ meta: await (secondary ? alternates[+secondary[1]] : f.meta) });
-    if (pathname.includes("/stream/")) {
-      f.providers.push({ hostname, signal: options.signal });
-      const other = /^other(\d+)\.invalid$/.exec(hostname);
-      if (other) return Response.json({ streams: await Promise.race([otherProviders[+other[1]],
-        new Promise((_, reject) => options.signal.addEventListener("abort", () => reject(options.signal.reason), { once: true }))]) });
-      f.cache = options?.cache;
-      return Response.json({ streams: await f.streams });
-    }
-    throw Error("Unexpected transport");
-  };
-  const vault = await import("./vault.ts" + query);
-  if (native) seedOwned(session("test"));
-  vault.startSessionAuthority();
-  const board = await import("../views/board.ts" + query);
-  const detail = await import("../views/detail.ts" + query);
-  const store = await import("./store.ts" + query);
-  const el = id => document.getElementById(id);
-  const host = el("detail-host");
-  if (native) {
-    const { projectNativeSync, nativeAddonIdentity } = await import("./nativeSyncProjection.ts" + query);
-    const { setNativeProfiles } = await import("./profiles.ts" + query);
-    const { nativeSync } = JSON.parse(readFileSync(new URL("./fixtures/native-sync-carrier.json", import.meta.url))).websiteAddonGolden;
-    const key = native.key ?? resumeId;
-    nativeSync.watches.owner = {
-      log: { [key]: { resume_at: 100, resume_ms: native.position, watched_at: 0, times_watched: 0, reset_at: 0, removed_at: 0 } },
-      contexts: { [key]: { metaId: meta.id, videoId: resumeId, name: meta.name, type: meta.type,
-        durationMs: native.duration ?? 0, updatedAt: 100 } },
-    };
-    const view = projectNativeSync({ nativeSync });
-    view.addonsByProfile.owner = addons.map(addon => ({ addon, identity: nativeAddonIdentity(addon.transportUrl) }));
-    view.addonOrderByProfile.owner = view.addonsByProfile.owner.map(({ identity }) => identity);
-    setNativeProfiles(view.scope, view.profiles.map(p => ({ ...p, look: {}, restricted: false })));
-    store.setNativeAccountProjection(view);
-  } else if (localRows) local.setItem("vortx.web.cw.v1", JSON.stringify(localRows));
-  else if (!restored) store.recordProgress({ ...meta, resumeId }, 31.25, 120);
-  const order = board.renderBoardShell(el("main"), addons);
-  await board.loadBoard(addons, order, visit => {
-    f.visits.push(visit);
-    location.hash = f.card.getAttribute("href");
-    void detail.openDetail(host, addons, meta.type, meta.id, undefined, undefined, f.focused, undefined, visit);
-  });
-  if (split) {
-    el("edit-catalogs")?.setAttribute("aria-expanded", "true");
-    el("home-cw-split")?.click();
-  }
-  const card = restored ? [...el("home-viewing").querySelectorAll("a.poster")].find(node =>
-    node.getAttribute("href") === "#/detail/" + meta.type + "/" + meta.id) : el("home-viewing").querySelector("a.poster");
-  assert.ok(card);
-  t.after(() => { board.disposeFeatured(); detail.closeDetail(); });
-  return Object.assign(f, { card, host, detail, store, addons, query, click: async init => {
-    const event = new FakeEvent("click", { bubbles: true, button: 0, ...init });
-    card.querySelector(".poster-name").dispatchEvent(event);
-    await tick();
-    return event;
-  } });
-}
-
-const paired = (signature, route = "first") => ({
-  name: "720p WEB-DL", url: "https://media.invalid/" + route + "/Seaside.S01E02.720p.mp4?sig=" + signature,
-  behaviorHints: { filename: "Seaside.S01E02.720p.mp4", videoSize: 876543210, bingeGroup: "same-pack" },
-});
-const better = { ...media, url: "https://media.invalid/Seaside.S01E02.1080p.mp4" };
-
-async function rememberPlay(t, meta, row, language) {
-  const f = await setup(t, meta);
-  f.streams = [row];
-  await f.click();
-  assert.equal(f.plays.length, 1);
-  const { url, options } = f.plays[0];
-  options.continuity.measured(1280, 720);
-  options.onSourceOutcome(url, { kind: "played", width: 1280, height: 720 },
-    language && { language, current: () => true });
-  const source = options.continueSource(url);
-  assert.match(source, /^[0-9a-f]{64}(?::[0-9a-f]{64}){1,5}(?::h\d{3,4})?$/);
-  f.store.recordProgress(options.item, 43, 120, options.continuity.current, source);
-  assert.equal(f.store.cwSource(meta.type, meta.id, options.item.resumeId), source);
-  return f;
-}
+import { deferred } from "./auth-adoption.fixtures.mjs";
+import { FakeEvent, keydown } from "./fixtures/fakeDom.mjs";
+import { tick, movie, series, media, setup, paired, better, rememberPlay, refreshFile, namedRow } from "./continuePlayback.fixtures.mjs";
 
 test("a full Continue Watching shelf retains each six-part file choice through eviction", async t => {
   const f = await setup(t, movie);
@@ -156,6 +17,100 @@ test("a full Continue Watching shelf retains each six-part file choice through e
   assert.equal(read(1),undefined);
   for (let i = 2; i <= 41; i++) assert.equal(read(i),choice(i));
 });
+
+for (const meta of [series, movie]) {
+  const candidate = (shape, slot, team = "-Crew", audio = "English") => {
+    const row = namedRow(meta === series, slot, undefined, "pack", team);
+    if (shape === "no height") {
+      row.behaviorHints.filename = row.behaviorHints.filename.replace(".720p", "");
+      row.description = row.description.replace(".720p", "");
+      row.name = "[RD+] WEB-DL";
+      row.url = row.url.replace(".720p", "");
+    }
+    row.description = row.description.replace("English", audio);
+    if (shape === "proxy") {
+      delete row.behaviorHints.videoSize;
+      row.url = "https://media.invalid/api/v1/proxy/e.auth.token" + slot + "/" + row.behaviorHints.filename;
+    }
+    if (shape === "token") row.url = "https://media.invalid/dl/token" + slot;
+    return row;
+  };
+  for (const shape of ["proxy", "token", "no height"]) {
+    test("resume the watched member before a foreign first row " + meta.type + " " + shape, async t => {
+      const before = await rememberPlay(t, meta, candidate(shape, 1));
+      const f = await setup(t, meta, undefined, false, null, null, before.local);
+      const wanted = candidate(shape, 2);
+      f.streams = [candidate("regular", 3, "-Other", "Italian"), wanted];
+      await f.click();
+      assert.equal(f.plays[0]?.url, wanted.url);
+      assert.equal(f.plays[0]?.options.startSeconds, 43);
+      assert.doesNotMatch(JSON.stringify([...f.local.values].filter(([k]) => k.startsWith("vortx.web.continue-source."))),
+        /Crew|media\.invalid|auth|token\d/);
+    });
+  }
+  test("resume the watched member refuses duplicate size-free proxies before filtering " + meta.type, async t => {
+    const before = await rememberPlay(t, meta, candidate("proxy", 1));
+    const f = await setup(t, meta, undefined, false, null, null, before.local);
+    f.streams = [candidate("regular", 2, "-Other", "Italian"), candidate("proxy", 3), candidate("proxy", 4)];
+    f.streams[2].name = "Another label";
+    await f.click();
+    assert.equal(f.plays.length, 0);
+  });
+}
+
+for (const change of ["unchanged", "addition", "reorder", "remove other", "remove watched", "replace watched"]) {
+  for (const action of ["next", "eof", "readyNext", "readyEof"]) {
+    test("native library during a mounted episode " + change + " " + action, async t => {
+      const episodes = { ...series, videos: [...series.videos, {id:"tt72:1:4", season:1, episode:4, title:"Episode 4"}] };
+      const f = await setup(t, episodes, "tt72:1:2", false, { position:43120, duration:600000 }, null, null, undefined, [], [[]]);
+      const row = n => namedRow(true, n, "Seaside.S01E0" + n);
+      f.streams = [row(2)];
+      await f.click();
+      const { options, url } = f.plays[0];
+      options.continuity.measured(1280, 720);
+      options.onSourceOutcome(url, { kind:"played", width:1280, height:720 });
+      assert.equal(options.systemNextAllowed(url), true);
+      const prepared = action.startsWith("ready");
+      if (prepared) {
+        f.streams = [row(3)];
+        f.providers.length = 0;
+        options.onPrepareNextEpisode();
+        for (let i = 0; i < 6; i++) await tick();
+        assert.ok(f.providers.some(p => p.hostname === "fixture.invalid"), "prepared before sync");
+      }
+      const [other, main] = f.addons;
+      const extra = { ...other, transportUrl: "https://new.invalid/manifest.json" };
+      const after = { unchanged:[other,main], addition:[extra,other,main], reorder:[main,other],
+        "remove other":[main], "remove watched":[other], "replace watched":[other,extra] };
+      const observed = [];
+      window.addEventListener("vortx:library-changed", () => observed.push(options.systemNextAllowed(url)));
+      f.projectAddons(after[change]);
+      const expected = !change.endsWith("watched");
+      assert.equal(observed[0], expected, "between events");
+      assert.equal(options.systemNextAllowed(url, true), expected, "after publication");
+      if (!expected) {
+        f.projectAddons(f.addons);
+        assert.equal(options.systemNextAllowed(url), false, "a reinstalled add-on is a new grant");
+        return;
+      }
+      f.streams = [row(3)];
+      f.providers.length = 0;
+      options.onNextEpisode(action.toLowerCase().endsWith("next") ? undefined : "eof");
+      for (let i = 0; i < 8 && f.plays.length === 1; i++) await tick();
+      assert.equal(f.plays[1]?.url, row(3).url, "the inside player reaches the actual next episode");
+      if (prepared) assert.equal(f.providers.length, 0, "reuse the already matched release");
+      else if (change === "remove other") assert.deepEqual(f.providers.map(p => p.hostname), ["fixture.invalid"]);
+      const afterSwitch = f.plays[1];
+      afterSwitch.options.continuity.measured(1280, 720);
+      afterSwitch.options.onSourceOutcome(afterSwitch.url, {kind:"played", width:1280, height:720});
+      assert.equal(afterSwitch.options.systemNextAllowed(afterSwitch.url), true, "the next play token has its own controls");
+      f.streams = [row(4)];
+      afterSwitch.options.onNextEpisode("eof");
+      for (let i = 0; i < 8 && f.plays.length === 2; i++) await tick();
+      assert.equal(f.plays[2]?.url, row(4).url, "the following episode also plays");
+    });
+  }
+}
 
 for (const meta of [series,movie]) for (const shape of ["proxy","direct","playback"]) {
   for (const copies of [1,2]) {
@@ -215,9 +170,6 @@ for (const meta of [series,movie]) for (const change of [
     } else assert.equal(f.plays.length,0,"let the viewer choose a different release");
   });
 }
-
-const refreshFile = (options, floor = 720, signal = new AbortController().signal) =>
-  options.directRecovery.next(floor, signal, () => true);
 
 for (const platform of ["browser", "TV", "desktop"]) {
   test(platform + " can renew only the selected episode's direct file once, without losing its next resume", async t => {
@@ -1094,7 +1046,9 @@ test("a Cancel during metadata cannot send an episode request or accept a late r
 
 test("the shared shell handles TV select once, leaves Back available and never serializes playback authority", async t => {
   const f = await setup(t, series);
-  globalThis.installed = f.addons;
+  let loads = 0;
+  Object.defineProperty(globalThis, "installed", { configurable:true, get() { loads++; return f.addons; } });
+  t.after(() => { delete globalThis.installed; });
   f.detail.closeDetail();
   document.body.innerHTML = '<div id="app"></div>';
   document.querySelector = selector => document.documentElement.querySelector(selector);
@@ -1104,7 +1058,14 @@ test("the shared shell handles TV select once, leaves Back available and never s
   window.webOS = {};
   window.setInterval = () => 1;
   window.clearInterval = () => {};
-  globalThis.MutationObserver = class { observe() {} };
+  const playerObservers = new Set();
+  globalThis.MutationObserver = class {
+    constructor(callback) { this.callback = callback; }
+    observe(element, options) {
+      if (element.id === "player" && options.attributeFilter?.includes("aria-hidden")) playerObservers.add(this);
+    }
+    disconnect() { playerObservers.delete(this); }
+  };
   globalThis.requestAnimationFrame = () => 0;
   location.pathname = "/";
   location.search = "?tv=1";
@@ -1112,6 +1073,24 @@ test("the shared shell handles TV select once, leaves Back available and never s
   globalThis.history = { pushState(state, _, hash) { pushed.push({ state, hash }); location.hash = hash; } };
   await import("../main.ts" + f.query);
   await tick();
+  const overlay = document.getElementById("player");
+  const initialLoads = loads;
+  overlay.classList.remove("hidden");
+  overlay.setAttribute("aria-hidden", "false");
+  for (let n = 0; n < 2; n++) {
+    window.dispatchEvent(new CustomEvent("vortx:profile-changed", { detail: { fromSync:true } }));
+  }
+  await tick();
+  assert.equal(playerObservers.size, 1, "coalesce viewer refreshes during playback");
+  for (const observer of playerObservers) observer.callback();
+  await tick();
+  assert.equal(loads, initialLoads, "no reload while playing");
+  overlay.classList.add("hidden");
+  overlay.setAttribute("aria-hidden", "true");
+  for (const observer of playerObservers) observer.callback();
+  await tick();
+  assert.equal(playerObservers.size, 0);
+  assert.equal(loads, initialLoads + 1, "refresh once after Back");
   const card = document.getElementById("home-viewing").querySelector("a.poster");
   card.focus();
   card.dispatchEvent(keydown("Enter"));
@@ -1142,6 +1121,31 @@ test("the shared shell handles TV select once, leaves Back available and never s
   pending.resolve([media]);
   await tick();
   assert.equal(f.plays.length, 1, "Back cancelled the pending press");
+
+  for (const change of ["library", "rename", "switch"]) {
+    const home = document.getElementById("home-viewing").querySelector("a.poster");
+    const pending = deferred();
+    f.streams = pending.promise;
+    const started = f.plays.length;
+    home.focus();
+    home.dispatchEvent(keydown("Enter"));
+    home.dispatchEvent(new FakeEvent("keyup", { key: "Enter", bubbles: true }));
+    await tick();
+    assert.ok(document.activeElement.hasAttribute("data-cancel-resume"));
+    if (change === "switch") f.local.setItem("vortx.web.activeProfile.v1", "other");
+    window.dispatchEvent(change === "library" ?
+      new CustomEvent("vortx:addons-changed", { detail: { libraryOnly: true } }) :
+      new CustomEvent("vortx:profile-changed", { detail: { fromSync: true } }));
+    await tick();
+    pending.resolve([media]);
+    await tick();
+    assert.equal(f.plays.length, started + (change === "switch" ? 0 : 1), change);
+    if (change === "switch") break;
+    assert.equal(f.plays.at(-1).options.startSeconds, 31.25);
+    location.hash = "#/";
+    window.dispatchEvent(new Event("hashchange"));
+    await tick();
+  }
 });
 
 for (const change of ["position", "provider", "route", "profile"]) {
@@ -1463,247 +1467,4 @@ test("a full local finish log cannot prove a remaining count, while the verified
     assert.ok(cwCard().querySelector(".cw-progress"));
   }
   assert.equal(f.store.completedEpisodeIds(series.id, meta.videos.map(row => row.id)).size, 100);
-});
-
-const namedRow = (series, slot, stem, group = "pack", team = "-Crew") => {
-  const name = (stem ?? (series ? "Seaside.S01E02" : "River.2024")) + ".720p.WEB-DL.x264" + team + ".mp4";
-  return { name: "[RD+] 720p WEB-DL", description: name + "\nAudio: English",
-    url: "https://media.invalid/copy/" + slot + "/" + encodeURIComponent(name),
-    behaviorHints: { filename: name, videoSize: 876543210 + slot, bingeGroup: group } };
-};
-
-for (const meta of [series, movie]) for (const shape of [
-  "same", "no group", "no bytes", "no label", "per file", "square team", "no team", "no file hint", "size badge",
-  "alternate", "mismatched title", "bonus", "wrong address", "raw torrent", "other duration",
-]) {
-  test("only the named installed edition can repair a failed first source (" + meta.type + ", " + shape + ")", async t => {
-    const f = await setup(t, meta);
-    const rows = [1, 2].map(slot => {
-      const row = namedRow(meta === series, slot,
-        shape === "alternate" ? (meta === series ? "Seaside.1x02" : "River") : undefined,
-        shape === "per file" ? "provider|" + String(slot).repeat(32) : "pack",
-        shape === "square team" ? "[Crew]" : shape === "no team" ? "" : "-Crew");
-      if (shape === "no group" || shape === "no bytes") delete row.behaviorHints.bingeGroup;
-      if (shape === "no bytes") delete row.behaviorHints.videoSize;
-      if (shape === "no label") delete row.description;
-      if (shape === "no file hint") delete row.behaviorHints.filename;
-      if (shape === "size badge") row.description += "\n[RD+] 835 MB";
-      return row;
-    });
-    if (shape === "mismatched title") rows[1].description += "\n" + meta.name + " III 720p";
-    if (shape === "bonus") rows[1].description += "\nSneak peek";
-    if (shape === "wrong address") rows[1].url = rows[1].url.replace("S01E02", "S01E05").replace("2024","1999");
-    if (shape === "raw torrent") rows[1].infoHash = "f".repeat(40);
-    if (shape === "other duration") rows[1].behaviorHints.videoSize = 10000000;
-    f.streams = rows;
-    await f.click();
-    assert.equal(f.plays.length, 1);
-    const { url, options } = f.plays[0];
-    const refused = ["mismatched title", "bonus", "wrong address", "raw torrent", "other duration"].includes(shape);
-    const other = rows.find(row => row.url !== url);
-    if (refused) assert.equal(url, rows[0].url);
-    assert.deepEqual(options.continuity.copies?.(0, 0, "en") ?? [], refused ? [] : [other.url]);
-  });
-}
-
-for (const problem of ["remake","unlabelled remake","Promo","Sneak.Peek","wrong description","trailer on exact",
-                       "foreign file on exact","predecessor","proper","same filename"]) {
-  test("Home binds the saved film and checks the listing before a shortcut (" + problem + ")", async t => {
-    const file = "River.2024.720p.WEB-DL.x264-Crew.mp4";
-    const original = {name:"[RD+] 720p WEB-DL", description:"Audio: English",
-      url:"https://media.invalid/first/" + file + "?sig=old",
-      behaviorHints:{filename:file,videoSize:876543210,bingeGroup:"service|"+"a".repeat(40)}};
-    const before = await rememberPlay(t,movie,original);
-    const f = await setup(t,movie,undefined,false,null,null,before.local);
-    const item = structuredClone(original);
-    if (problem.endsWith("remake")) item.behaviorHints.filename = file.replace("2024","1999");
-    else if (problem === "Promo" || problem === "Sneak.Peek") item.behaviorHints.filename = file.replace("720p",problem+".720p");
-    else if (problem === "predecessor") item.behaviorHints.filename = file.replace(".2024",".II.2024");
-    else if (problem === "proper") item.behaviorHints.filename = file.replace("720p","PROPER.720p");
-    else if (problem === "wrong description") item.description += "\nRiver (1999)";
-    else if (problem === "trailer on exact") item.description += "\nOfficial trailer";
-    else if (problem === "foreign file on exact") item.description += "\nOther.2024.720p.WEB-DL.x264-Crew.mp4";
-    if (problem === "unlabelled remake") delete item.description;
-    item.url = "https://media.invalid/first/" + item.behaviorHints.filename + "?sig=fresh";
-    if (!problem.endsWith("on exact") && problem !== "same filename") item.behaviorHints.videoSize++;
-    f.streams = [item];
-    await f.click();
-    if (["same filename","proper"].includes(problem)) {
-      assert.equal(f.plays[0]?.url,item.url);
-      assert.equal(f.plays[0]?.options.startSeconds,43);
-    } else assert.equal(f.plays.length,0,"a changed film or promo requires an explicit choice");
-  });
-}
-
-for (const meta of [series,movie]) for (const bytes of [true,false]) {
-  test("Home rechecks a resolver member on a fresh signature and retains the saved position (" + meta.type + ", bytes " + bytes + ")", async t => {
-    const row = (signature,team = "-Crew",audio = "English",account = "cfg") => {
-      const copy = namedRow(meta === series,1,undefined,"service|main",team);
-      copy.url = "https://media.invalid/resolve/realdebrid/" + account + "/" + "a".repeat(40) +
-        "/null/0/" + copy.behaviorHints.filename + "?sig=" + signature;
-      copy.description = "Audio: " + audio;
-      if (!bytes) delete copy.behaviorHints.videoSize;
-      return copy;
-    };
-    const before = await rememberPlay(t,meta,row("previous"));
-    const f = await setup(t,meta,undefined,false,null,null,before.local);
-    const next = row("fresh");
-    f.streams = [row("unrelated","-Other","Italian"),row("account","-Crew","English","elsewhere"),next];
-    await f.click();
-    assert.equal(f.plays[0]?.url,next.url);
-    assert.equal(f.plays[0].options.startSeconds,43);
-    assert.doesNotMatch(JSON.stringify([...f.local.values].filter(([key])=>key.startsWith("vortx.web.continue-source."))),
-      /Crew|realdebrid|previous|media\.invalid|cfg/);
-    f.streams = [row("renewed")];
-    assert.equal(await refreshFile(f.plays[0].options),f.streams[0].url);
-  });
-}
-
-for (const [meta,title] of [[series,"Wolf Pack"],[series,"Extras"],[series,"Trailer Park Boys"],
-  [series,"Interview with the Vampire"],[movie,"The Interview"],[movie,"A Complete Unknown"],[movie,"Bonus Track"]]) {
-  test("Home and measured copies retain an exact catalogue title (" + title + ")", async t => {
-    const item = {...meta,name:title};
-    const row = n => namedRow(meta === series,n,title.replaceAll(" ",".") + (meta === series ? ".S01E02" : ".2024"),
-      "provider|" + String(n).repeat(32));
-    const before = await rememberPlay(t,item,row(1));
-    const f = await setup(t,item,undefined,false,null,null,before.local);
-    const [first,second] = [row(2),row(3)];
-    f.streams = [first,second];
-    await f.click();
-    assert.equal(f.plays[0]?.options.startSeconds,43);
-    const {url,options} = f.plays[0];
-    assert.ok(options.directRecovery,title);
-    const other = url === first.url ? second : first;
-    assert.deepEqual(options.continuity.copies?.(1280,720,"en"),[other.url],title);
-  });
-}
-
-test("Home never substitutes a resolver row from another service, account or member", async t => {
-  const original = namedRow(true,1);
-  original.url = "https://media.invalid/resolve/realdebrid/cfg/" + "a".repeat(40) +
-    "/null/0/" + original.behaviorHints.filename;
-  const before = await rememberPlay(t,series,original);
-  const f = await setup(t,series,undefined,false,null,null,before.local);
-  f.streams = [["/cfg/","/elsewhere/"],["/realdebrid/","/torbox/"],["/null/0/","/null/1/"]]
-    .map(([from,to])=>({...original,url:original.url.replace(from,to)}));
-  await f.click();
-  assert.equal(f.plays.length,0);
-});
-
-for (const meta of [series,movie]) for (const change of [
-  "reconfigured", "unavailable", "denied", "empty", "original wins", "other team", "episode or year", "lower", "duplicate",
-  "foreign", "strict foreign", "strict unknown", "hide unknown", "hidden", "hidden original", "viewer",
-]) {
-  test("fresh installed release selection (" + meta.type + ", " + change + ")", async t => {
-    const original = namedRow(meta === series,1);
-    const before = await rememberPlay(t,meta,original);
-    const alt = namedRow(meta === series,2,undefined,"another-pack",change === "other team" ? "-Other" : "-Crew");
-    const edit = (from,to) => {
-      alt.url = alt.url.replace(from,to);
-      alt.description = alt.description.replace(from,to);
-      alt.behaviorHints.filename = alt.behaviorHints.filename.replace(from,to);
-      alt.name = alt.name.replace(from,to);
-    };
-    if (change === "lower") edit("720p","480p");
-    if (change === "episode or year") edit(meta === series ? "S01E02" : "2024",meta === series ? "S01E03" : "1999");
-    if (change.endsWith("foreign")) edit("English","Italian");
-    if (change.endsWith("unknown")) delete alt.description;
-    const other = change === "reconfigured" ? [] : change === "duplicate" ? [[alt],[{...alt,name:"conflict"}]] : [[alt]];
-    const f = await setup(t,meta,undefined,false,null,null,before.local,
-      change === "reconfigured" ? "https://new.invalid/manifest.json" : undefined,[],other);
-    document.documentElement.style = { setProperty() {}, removeProperty() {} };
-    const {updateSettings} = await import("./settings.ts" + f.query);
-    const hidden = change === "hidden" || change === "hidden original";
-    if (hidden) updateSettings({hideWords:"omit"});
-    if (change.startsWith("strict")) updateSettings({audioLang:"en",preferredAudioOnly:true});
-    if (change === "hide unknown") {
-      const {sourcePreferenceEditor} = await import("./sourcePreferences.ts" + f.query);
-      sourcePreferenceEditor().toggle("hideUnknownAudio");
-    }
-    const own = namedRow(meta === series,3);
-    if (change === "hidden original") own.description += "\nomit";
-    if (change === "hidden") alt.description += "\nomit";
-    f.streams = change === "reconfigured" ? [alt] : ["original wins","hidden original"].includes(change) ? [own] : [];
-    if (change === "unavailable" || change === "denied") {
-      const read = globalThis.fetch;
-      globalThis.fetch = (url,options) => new URL(url).hostname === "fixture.invalid" && new URL(url).pathname.includes("/stream/") ?
-        Promise.resolve(new Response(null,{status:change === "denied" ? 403 : 503})) : read(url,options);
-    }
-    if (change === "viewer") {
-      const pending = deferred();
-      f.streams = pending.promise;
-      await f.click();
-      f.local.setItem("vortx.web.activeProfile.v1","other");
-      pending.resolve([]);
-      await tick();
-    } else await f.click();
-    if (["reconfigured","unavailable","empty","original wins","foreign","strict unknown"].includes(change)) {
-      assert.equal(f.plays[0]?.url,change === "original wins" ? own.url : alt.url);
-      assert.equal(f.plays[0].options.startSeconds,43);
-      assert.notEqual(f.plays[0].url,original.url);
-    } else assert.equal(f.plays.length,0);
-  });
-}
-
-for (const change of ["same provider", "cross provider", "torrent", "measured floor"]) {
-  test("an automatic resume keeps the watched picture and link transport (" + change + ")", async t => {
-    const original = namedRow(true,1);
-    const before = await rememberPlay(t,series,original);
-    if (change === "measured floor") {
-      const {url,options} = before.plays[0];
-      options.onSourceOutcome(url,{kind:"played",width:1920,height:1080});
-      const key = options.continueSource(url);
-      assert.match(key,/:h1080$/);
-      before.store.recordProgress(options.item,44,120,options.continuity.current,key);
-    }
-    const next = namedRow(true,2);
-    const lower = {...next,name:"480p WEB-DL",description:next.description.replace("720p","480p"),
-      behaviorHints:{...next.behaviorHints,filename:next.behaviorHints.filename.replace("720p","480p")},
-      url:next.url.replace("720p","480p")};
-    const f = await setup(t,series,undefined,false,null,null,before.local,
-      change === "cross provider" ? "https://replacement.invalid/manifest.json" : undefined);
-    f.streams = change === "torrent" ? [{name:"1080p",infoHash:"a".repeat(40),fileIdx:0}] :
-      change === "measured floor" ? [next] : [lower];
-    await f.click();
-    assert.equal(f.plays.length,0);
-  });
-}
-
-for (const shape of ["only wrong","both","one year","missing year","address","printed","numeric title"]) {
-  test("automatic film choice checks the year directly after the complete title (" + shape + ")", async t => {
-    const title = shape === "numeric title" ? "River 1999" : "River";
-    const meta = {...movie,name:title,releaseInfo:shape === "missing year" ? undefined : "2024"};
-    const f = await setup(t,meta);
-    const name = title.replaceAll(" ",".");
-    const wrong = namedRow(false,1,name + (shape === "one year" ? ".2023" : ".1998"));
-    if (shape === "address" || shape === "printed") delete wrong.behaviorHints.filename;
-    if (shape === "address") delete wrong.description;
-    if (shape === "printed") wrong.url = "https://media.invalid/generic.mp4";
-    const right = namedRow(false,2,name + ".2024");
-    f.streams = shape === "both" ? [wrong,right] : [wrong];
-    await f.click();
-    const expected = shape === "both" ? right : ["one year","missing year"].includes(shape) ? wrong : undefined;
-    assert.equal(f.plays[0]?.url,expected?.url);
-    await f.detail.openDetail(f.host,f.addons,meta.type,meta.id);
-    await tick();
-    const watch = f.host.querySelector('[data-action="play-best"]');
-    assert.equal(!!watch,!!expected);
-    if (watch) {
-      await f.detail.handleDetailClick(watch);
-      assert.equal(f.plays.at(-1)?.url,expected.url);
-    }
-  });
-}
-
-test("Continue Watching accepts only complete old and current source choices", async t => {
-  const f = await setup(t,movie);
-  const source = n => Array.from({length:n},(_,i)=>String(i+1).repeat(64)).join(":");
-  let index = 0;
-  for (const [count,tag,valid] of [[1,"",true],[2,"",true],[3,"",true],[6,"",true],
-    [2,":h720",true],[6,":h2160",true],[3,":h720",false],[4,"",false],[5,"",false],
-    [6,":h-1",false],[6,":h999",false],[6,":h720:h1080",false]]) {
-    const item = {...movie,id:"tt9" + ++index}, choice = source(count) + tag;
-    f.store.recordProgress(item,43,120,()=>true,choice);
-    assert.equal(f.store.cwSource("movie",item.id,item.id),valid ? choice : undefined);
-  }
 });
