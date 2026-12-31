@@ -42,7 +42,8 @@ active = bridge[start:bridge.index("\n    }", start) + 6]
 fixture = fixture.replace("// PLAYER DEPTH", active)
 test = scratch / "Boundary.swift"
 test.write_text(fixture)
-run("Boundary", test)
+run("Boundary", test, root / "app/SourcesShared/SourceSettlementPolicy.swift",
+    root / "app/SourcesShared/EpisodeResolutionBudget.swift")
 run("Session", root / "app/SourcesShared/ReceiverURLPolicy.swift", root / "app/SourcesShared/PrivatePlaybackSession.swift",
     root / "app/SourcesShared/PrivatePlaybackControls.swift", root / "app/SourcesShared/SourcePlayerChoicePolicy.swift",
     root / "app/Tests/PrivatePlaybackSessionTests.swift")

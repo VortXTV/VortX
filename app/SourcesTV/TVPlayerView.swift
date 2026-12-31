@@ -746,6 +746,7 @@ struct TVPlayerView: View {
     @State private var libmpvStartupNudgeIssued = false
     @State private var trackerAttempt = TrackerResumeAttempt<PlayerLoadToken>()
     @State private var appliedResume = false
+    @State private var initialResumeLookup: (id: UUID, step: Double)?
     @State private var pendingAetherSeekProgressOwner: PlayerLoadToken?
     @State private var replayTools = PlayerReplayTools()
     @StateObject private var sceneCare = PlayerSceneCare()
@@ -1877,13 +1878,20 @@ struct TVPlayerView: View {
                     // own video_id match and returns 0 for a different episode, so the wrong-episode resume
                     // the engine's 0-answer guards against cannot happen. Overlay profiles keep their own
                     // private-history path inside resumeOffset, exactly as before.
-                    let source = sourceSwitchGeneration, episode = episodeSwitchGeneration
+                    // Opening the source picker can invalidate a list without replacing the player.
+                    // Fence the answer to the issued media and session, not that list request.
+                    let session = playbackSessionID, route = curURL
                     let viewer = playbackMutationTarget
+                    let lookup = UUID()
+                    initialResumeLookup = (lookup, 0)
                     Task { @MainActor in
+                        defer { if initialResumeLookup?.id == lookup { initialResumeLookup = nil } }
                         let resumeSeconds = await account.resumeOffset(for: m)
-                        guard !leftPlayback, source == sourceSwitchGeneration, episode == episodeSwitchGeneration,
+                        guard !leftPlayback, !Task.isCancelled, initialResumeLookup?.id == lookup, awaitingAccountResume,
+                              session == playbackSessionID, curURL == route, curMeta == m,
                               playbackMutationTarget == viewer, viewer.stillOwnsCurrentContext(core: core) else { return }
-                        self.resumeSeconds = resumeSeconds
+                        let requested = resumeSeconds + (initialResumeLookup?.step ?? 0)
+                        self.resumeSeconds = requested.isFinite ? max(0, requested) : 0
                         startLoadTimeout()
                         maybeResume()
                         maybeRouteToDefaultExternalPlayer()
@@ -2982,6 +2990,7 @@ struct TVPlayerView: View {
         invalidateNextEpisodePreparation(reason: "player view disappeared", keepPersistedPick: true)
         invalidateLocalTrickplayCapture()
         cancelAssetSanityObservationDeadline()
+        preserveUnsettledResume(owner: integrityOwner)
         hideTask?.cancel(); loadTimeout?.cancel(); recoveryDeadline?.cancel(); autoRetryTask?.cancel(); skipFetchTask?.cancel(); stallWatchdog?.cancel(); avStartWatchdog?.cancel(); avPostReplacementFirstFrameDeadline?.cancel(); libmpvResumeWatchdog?.cancel(); clearPostFrameResumeSeekWatchdog(); avToMPVHandoffTask?.cancel(); engineNoteTask?.cancel(); trickplayCaptureTimer?.cancel(); sleepTask?.cancel(); terminalAdvanceDeadlineTask?.cancel()
         cancelTerminalFinalityRefresh()
         cancelDirectResumeInventoryRefresh()
@@ -2993,7 +3002,7 @@ struct TVPlayerView: View {
             scrubThumbnails.finishAndUploadIfNeeded(srcHeight: videoHeight)
         }
         NowPlayingCenter.clear(owner: progressUploadHoldToken)
-        if !downloadHandoffProgressFlushed {
+        if !downloadHandoffProgressFlushed, !persistenceBlockedForExit {
             flushExitProgress(integrityOwner: integrityOwner, assetSanityAccepted: assetSanityAccepted)
         }
         exitAcceptedLoadToken = nil
@@ -3360,7 +3369,7 @@ struct TVPlayerView: View {
                 // must also be checked independently when the later settled sample arrives.
                 if event.transportSettled, let target = postFrameResumeSeekWatchdogTarget,
                    postFrameResumeSeekWatchdogOwner == event.loadToken,
-                   abs(d - target) <= inFlightSeekSnapRadius {
+                   d >= target - inFlightSeekSnapRadius {
                     settlePostFrameResumeSeekIfOwned(target: target, loadToken: event.loadToken)
                 }
                 if pendingAdvance?.issued != true, supersededAdvance == nil {
@@ -7286,6 +7295,7 @@ struct TVPlayerView: View {
         }
         if let issuedToken {
             cancelEmptySourceRecovery()
+            initialResumeLookup = nil
             let coverMetadata = pendingAdvance?.meta ?? curMeta ?? meta
             firstFrameCover.bind(owner: issuedToken,
                 mountGeneration: (player as? AVPlayerEngineController)?.currentItemGeneration ?? 0,
@@ -11429,6 +11439,41 @@ struct TVPlayerView: View {
     private func handleDeferredResumeUserSeek(_ intent: DeferredResumeUserSeekPolicy.Intent) -> Bool {
         if trackerResume != nil { trackerAttempt.cancel() }
         watchedDwell.reset()
+        if let pending = initialResumeLookup, awaitingAccountResume {
+            switch intent {
+            case .relative(let delta):
+                // AV and Aether have no host until the query supplies an origin.
+                let step = pending.step + delta
+                if step.isFinite { initialResumeLookup = (pending.id, step) }
+                return true
+            case .absolute(let value):
+                guard value.isFinite else { return true }
+                initialResumeLookup = nil
+                if !hasStartedPlaying {
+                    resumeSeconds = max(0, value)
+                    currentTime = max(0, value)
+                    startLoadTimeout()
+                    maybeResume()
+                    maybeRouteToDefaultExternalPlayer()
+                    return true
+                }
+            }
+        }
+        // A frame can precede the duration. Move the unissued resume, not the decoder's
+        // opening position. maybeResume will issue the adjusted request exactly once.
+        if case .relative(let delta) = intent, !appliedResume, pendingLibmpvResumeSeek == nil,
+           let saved = resumeSeconds, saved.isFinite, saved > 5 {
+            guard (saved + delta).isFinite else { return true }
+            let target = max(0, saved + delta)
+            retireAbandonedResumeForUserSeek()
+            resumeSeconds = target
+            if let owner = coordinator.player?.activeLoadToken, assetSanityAttempt.owner == owner {
+                assetSanityRequestedResume = target
+            }
+            suppressedResumeFloor = nil
+            currentTime = target; lastSaved = target
+            return true
+        }
         let unsettled = postFrameResumeSeekWatchdogOwner == coordinator.player?.activeLoadToken
             ? postFrameResumeSeekWatchdogTarget : nil
         let decision = DeferredResumeUserSeekPolicy.decision(
@@ -11484,6 +11529,7 @@ struct TVPlayerView: View {
     private func settlePostFrameResumeSeekIfOwned(target: Double, loadToken: PlayerLoadToken) {
         guard postFrameResumeSeekWatchdogTarget == target,
               postFrameResumeSeekWatchdogOwner == loadToken else { return }
+        if inFlightSeekTarget == target { inFlightSeekTarget = nil }
         clearPostFrameResumeSeekWatchdog()
     }
 
@@ -11530,29 +11576,40 @@ struct TVPlayerView: View {
         postFrameResumeSeekWatchdogTarget = target
         postFrameResumeSeekWatchdogOwner = owner
         postFrameResumeSeekWatchdog = Task { @MainActor in
-            guard await waitForPlaybackTime(postFrameResumeSeekWatchdogSeconds) else { return }
-            guard !Task.isCancelled, !leftPlayback, !loadFailed, !isPaused,
-                  !playbackDeadlineClock.isPaused, !scrubbing, !switchingEpisode, pendingAdvance == nil,
-                  postFrameResumeSeekWatchdogTarget == target,
-                  postFrameResumeSeekWatchdogOwner == owner,
-                  coordinator.player?.activeLoadToken == owner else { return }
+            var delay = postFrameResumeSeekWatchdogSeconds
+            while true {
+                guard await waitForPlaybackTime(delay), !Task.isCancelled,
+                      postFrameResumeSeekWatchdogTarget == target,
+                      postFrameResumeSeekWatchdogOwner == owner else { return }
+                guard !leftPlayback, !loadFailed, coordinator.player?.activeLoadToken == owner else {
+                    preserveUnsettledResume(owner: owner)
+                    clearPostFrameResumeSeekWatchdog()
+                    return
+                }
+                if !isPaused, !playbackDeadlineClock.isPaused, !scrubbing, !switchingEpisode, pendingAdvance == nil { break }
+                delay = 0.5
+            }
+            let position = confirmedRawPosition(owner: owner)
+            // No second await after the owner check. A superseded ticket or a late landing
+            // must release the hold too, even if no more seek callbacks arrive.
             if let nativeTicket {
-                guard let mpv = coordinator.player as? MPVMetalViewController,
-                      let resume = mpv.failedResumeSeekTarget(
-                        ticket: nativeTicket, confirmedPosition: confirmedRawPosition(owner: owner),
-                        landingTolerance: inFlightSeekSnapRadius) else { return }
-                recoverFromUnsettledResume(target: resume, owner: owner)
+                if let mpv = coordinator.player as? MPVMetalViewController,
+                   let resume = mpv.failedResumeSeekTarget(ticket: nativeTicket, confirmedPosition: position,
+                                                           landingTolerance: inFlightSeekSnapRadius) {
+                    recoverFromUnsettledResume(target: resume, owner: owner)
+                } else {
+                    finishUnconfirmedResume(target: target, position: position)
+                }
                 return
             }
-            guard !Task.isCancelled,
-                  postFrameResumeSeekWatchdogTarget == target,
-                  postFrameResumeSeekWatchdogOwner == owner,
-                  let reconciliation = DeferredResumeSeekReconciliationPolicy.abandonment(
-                    targetSeconds: target,
-                    actualPositionSeconds: confirmedRawPosition(owner: owner),
-                    landingToleranceSeconds: inFlightSeekSnapRadius,
-                    watchdogStillOwnsGeneration: coordinator.player?.activeLoadToken == owner
-                  ) else { return }
+            guard let reconciliation = DeferredResumeSeekReconciliationPolicy.abandonment(
+                targetSeconds: target, actualPositionSeconds: position,
+                landingToleranceSeconds: inFlightSeekSnapRadius,
+                watchdogStillOwnsGeneration: coordinator.player?.activeLoadToken == owner
+            ) else {
+                finishUnconfirmedResume(target: target, position: position)
+                return
+            }
             DiagnosticsLog.log(
                 "playback",
                 String(format: "deferred resume seek did not land in %ds (target %.1f, real pos %.1f): reconciling presentation while preserving the resume floor",
@@ -11560,6 +11617,21 @@ struct TVPlayerView: View {
             )
             reconcileUnavailableResume(target: target, actualPosition: reconciliation.presentationSeconds, owner: owner)
         }
+    }
+
+    private func finishUnconfirmedResume(target: Double, position: Double) {
+        if !position.isFinite || position < target - inFlightSeekSnapRadius {
+            suppressedResumeFloor = max(suppressedResumeFloor ?? 0, target)
+        }
+        if inFlightSeekTarget == target { inFlightSeekTarget = nil }
+        clearPostFrameResumeSeekWatchdog()
+    }
+
+    // Teardown can also come from a failed mount or a view replacement without Back.
+    private func preserveUnsettledResume(owner: PlayerLoadToken?) {
+        guard let owner, owner == coordinator.player?.activeLoadToken,
+              postFrameResumeSeekWatchdogOwner == owner, let target = postFrameResumeSeekWatchdogTarget else { return }
+        suppressedResumeFloor = max(suppressedResumeFloor ?? 0, target)
     }
 
     private func stopTrailerResume(target: Double, owner: PlayerLoadToken) {
@@ -18263,8 +18335,9 @@ struct TVPlayerView: View {
         curDebridRef?.nativeUsenetLease?.close()
         failedEpisodeResolutionTarget = nil
         resetRapidBufferingRecovery(reason: "playback exit")
-        clearPostFrameResumeSeekWatchdog()
         let exitLoadToken = coordinator.player?.activeLoadToken
+        preserveUnsettledResume(owner: exitLoadToken)
+        clearPostFrameResumeSeekWatchdog()
         let assetSanityAccepted = assetSanityAttempt.isAccepted(owner: exitLoadToken)
         // Capture under the original load before invalidation retires its settled witness.
         let exitStopPosition = admittedStopPosition(currentTime, owner: exitLoadToken)
@@ -18290,7 +18363,7 @@ struct TVPlayerView: View {
         avToMPVHandoffTask?.cancel()
         invalidateLocalTrickplayCapture()
         cancelAssetSanityObservationDeadline()
-        persistenceBlockedForExit = hasUncommittedIssuedMedia
+        persistenceBlockedForExit = hasUncommittedIssuedMedia || awaitingAccountResume
         episodeSwitchGeneration &+= 1
         sourceResolutionTask?.cancel()
         sourceResolutionTask = nil
@@ -18535,11 +18608,19 @@ struct TVPlayerView: View {
     /// value until a detail-page load happened to sync. Sequenced INSIDE the save task so the pull can
     /// never race ahead of the write it needs to fetch. Exit-only: the periodic 20s / pause saves must
     /// not each trigger an API library sync.
+    // libmpv can already be presenting the opening seconds while the account
+    // looks up an older position. A replacement episode or manual seek wins.
+    private var awaitingAccountResume: Bool {
+        // A list request changes the generation before the outgoing position is saved.
+        // Only an admitted replacement or the lookup itself can release that hold.
+        initialResumeLookup != nil && !appliedResume && resumeSeconds == nil
+    }
+
     private func holdsSeekProgress(_ owner: PlayerLoadToken?) -> Bool {
         // The stale-tick screen expires sooner than the resume watchdog. Never
         // save the opening seconds over a resume that the decoder still owns.
         if let owner, owner == coordinator.player?.activeLoadToken, !isCurrentLiveStream, !isTrailer,
-           (!appliedResume && (resumeSeconds ?? 0) > 5) || pendingLibmpvResumeSeek != nil
+           awaitingAccountResume || (!appliedResume && (resumeSeconds ?? 0) > 5) || pendingLibmpvResumeSeek != nil
             || postFrameResumeSeekWatchdogOwner == owner { return true }
         return pendingMPVPreview.holds(owner) || pendingPlayerStep?.holdsProgress(for: owner) == true
     }

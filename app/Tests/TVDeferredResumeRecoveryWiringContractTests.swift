@@ -181,6 +181,49 @@ private enum TVDeferredResumeRecoveryWiringContractTests {
         check(retire.contains("retiredResumePersistenceFloor = nil")
               && tv.contains("let unresolvedResumeTarget = sameEpisode ? inFlightSeekTarget : nil"),
               "manual intent retires media-only protection and a new episode never inherits the old seek")
+        check(tv.contains("defer { if initialResumeLookup?.id == lookup { initialResumeLookup = nil } }")
+              && tv.contains("initialResumeLookup?.id == lookup, awaitingAccountResume")
+              && tv.contains("session == playbackSessionID, curURL == route, curMeta == m")
+              && tv.contains("persistenceBlockedForExit = hasUncommittedIssuedMedia || awaitingAccountResume")
+              && tv.contains("if !downloadHandoffProgressFlushed, !persistenceBlockedForExit"),
+              "an older account lookup must neither release the new hold nor save the opening tick on Back")
+        let earlySeek = body("private func handleDeferredResumeUserSeek(", "let decision = DeferredResumeUserSeekPolicy.decision(")
+        check(earlySeek.contains("initialResumeLookup = (pending.id, step)")
+              && earlySeek.contains("startLoadTimeout()")
+              && earlySeek.contains("resumeSeconds = max(0, value)")
+              && tv.contains("let requested = resumeSeconds + (initialResumeLookup?.step ?? 0)")
+              && accepted.contains("initialResumeLookup = nil"),
+              "before AV or Aether mounts, taps need an origin and a fresh load timeout")
+        check(earlySeek.contains("case .relative(let delta) = intent, !appliedResume, pendingLibmpvResumeSeek == nil")
+              && earlySeek.contains("let target = max(0, saved + delta)")
+              && earlySeek.contains("resumeSeconds = target")
+              && earlySeek.contains("assetSanityAttempt.owner == owner")
+              && earlySeek.contains("assetSanityRequestedResume = target"),
+              "a relative tap before duration moves the unissued saved spot for this load")
+        let watchdog = body("private func armPostFrameResumeSeekWatchdog(", "private func stopTrailerResume(")
+        check(watchdog.contains("postFrameResumeSeekWatchdogTarget == target")
+              && watchdog.contains("postFrameResumeSeekWatchdogOwner == owner")
+              && watchdog.contains("let position = confirmedRawPosition(owner: owner)")
+              && watchdog.contains("delay = 0.5")
+              && watchdog.components(separatedBy: "finishUnconfirmedResume(target: target, position: position)").count == 3
+              && watchdog.contains("!position.isFinite || position < target - inFlightSeekSnapRadius")
+              && tv.contains("d >= target - inFlightSeekSnapRadius"),
+              "late arrival and expired tickets release the current hold without losing an unproven spot")
+        let leave = body("private func leavePlayback()", "private func maybeResume()")
+        let settled = body("private func settlePostFrameResumeSeekIfOwned(", "private var permitsDecoderResumeSeek")
+        let releaseSnap = "if inFlightSeekTarget == target { inFlightSeekTarget = nil }"
+        check(settled.contains(releaseSnap) && watchdog.contains(releaseSnap),
+              "both a late tick and the watchdog must unblock stall recovery for that seek")
+        let disappear = body("private func handlePlayerDisappear()", "private func flushExitProgress(")
+        check(watchdog.contains("postFrameResumeSeekWatchdogOwner == owner, let target = postFrameResumeSeekWatchdogTarget")
+              && watchdog.contains("suppressedResumeFloor = max(suppressedResumeFloor ?? 0, target)")
+              && watchdog.contains("preserveUnsettledResume(owner: owner)")
+              && disappear.contains("preserveUnsettledResume(owner: integrityOwner)")
+              && leave.range(of: "preserveUnsettledResume(owner: exitLoadToken)")!.lowerBound
+              < leave.range(of: "clearPostFrameResumeSeekWatchdog()")!.lowerBound
+              && leave.range(of: "clearPostFrameResumeSeekWatchdog()")!.lowerBound
+              < leave.range(of: "let exitStopPosition = admittedStopPosition(")!.lowerBound,
+              "Back protects the active unlanded target before retiring it and saving the stop position")
         print("TVDeferredResumeRecoveryWiringContractTests: \(11 + additionalChecks)/\(11 + additionalChecks) passed")
     }
 }

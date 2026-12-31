@@ -89,7 +89,7 @@ private enum VXProbeRedaction { static func identityToken(_ s: String) -> String
 private enum DiagnosticsLog { static func log(_ topic: String, _ message: String) {} }
 
 @MainActor private enum SeriesSourceSticky {
-    struct Snapshot: Equatable { var addon: String?, bingeGroup: String? }
+    struct Snapshot: Equatable { var addon: String?, bingeGroup: String?, audioLanguage: String? }
     static func currentSnapshot(for key: String) -> Snapshot { .init() }
     static func recordAudio(seriesKey: String, language: String) { writes.append("audio") }
 }
@@ -141,6 +141,11 @@ private enum DiagnosticsLog { static func log(_ topic: String, _ message: String
     let privatePlayback: Bool?
     init(_ isPrivate: Bool) { privatePlayback = isPrivate ? true : nil }
     var curMeta: Meta? = Meta(), meta: Meta? = Meta()
+    enum PendingSelection { case label }
+    var pendingSubtitleReapply: PendingSelection?
+    var appliedAutoTracks = false, hasStartedPlaying = true
+    var episodeStart = EpisodeStartPosition()
+    func autoSelectTracks(applyAutomaticSelections: Bool) { writes.append("selection") }
     let core = Core(), account = Core(), coordinator = Coordinator(), playbackMutationTarget = Target()
     var duration = 2000.0, currentTime = 20.0
     var isTrailer = false, isLive = false, isCurrentLiveStream = false, isEpisodePlaybackContext = true
@@ -250,6 +255,9 @@ private enum DiagnosticsLog { static func log(_ topic: String, _ message: String
             touch.exercise()
             television.exercise()
             let expected = privacy ? 0 : 1
+            for player in [touch as State, television as State] {
+                precondition(player.episodeStart.resumesOnNext("episode") == !privacy)
+            }
             let admitted = touch.advisories.starts == expected && television.advisories.starts == expected
             print(admitted ? "PASS" : "FAIL", "advisory start calls after decoder replacement", expected)
             if !admitted { failed = true }

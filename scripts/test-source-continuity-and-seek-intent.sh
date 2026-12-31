@@ -61,13 +61,22 @@ struct ProgressGate {
     var isCurrentLiveStream = false, isTrailer = false, appliedResume = false
     var resumeSeconds: Double?, pendingLibmpvResumeSeek: Double?
     var postFrameResumeSeekWatchdogOwner: PlayerLoadToken?
+    var initialResumeLookup: Int?
 SWIFT
+  sed -n '/^    private var awaitingAccountResume:/,/^    }$/p' app/SourcesTV/TVPlayerView.swift
   sed -n '/^    private func holdsSeekProgress(/,/^    }$/p' app/SourcesTV/TVPlayerView.swift | sed 's/func holdsSeekProgress(/func tv(/'
   sed -n '/^    private func holdsSeekProgress(/,/^    }$/p' app/Sources/PlayerScreen.swift | sed 's/func holdsSeekProgress(/func phone(/'
   cat <<'SWIFT'
     static func check() {
         var host = ProgressGate()
         precondition(!host.tv(7) && !host.phone(7))
+        host.initialResumeLookup = 1
+        precondition(host.tv(7) && !host.tv(8))
+        host.appliedResume = true
+        precondition(!host.tv(7))
+        host.initialResumeLookup = nil
+        host.appliedResume = false
+        precondition(!host.tv(7))
         host.resumeSeconds = 1734
         precondition(host.tv(7))
         host.appliedResume = true
