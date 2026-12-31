@@ -87,6 +87,12 @@ internal class LastStreamStore(
             return this
         }
 
+        fun allowsAlias(row: StreamSource): Boolean {
+            if (editionKey != null) return true // The ordinary edition check handles its service.
+            val service = WatchedRelease.aliasService(row) ?: return false
+            return service.isEmpty() || format?.service == null || format.service == digest(source.addon, service)
+        }
+
         // An alias can be corroborated without persisting a show name, file or playback URL.
         fun rememberedSeries(series: String, country: String?, years: IntRange?): Boolean? {
             val hint = format ?: return null
@@ -106,7 +112,8 @@ internal class LastStreamStore(
             val candidate = next.formatFor(row.addon)
             if (candidate.series != format.series) return UpNextMatch.OTHER
             if (candidate.service != null && format.service != null && candidate.service != format.service ||
-                candidate.country != format.country || !next.agreesWithYear(mediaRef?.year, seasonYear) ||
+                candidate.country != format.country || !next.agreesWithYear(mediaRef?.year, seasonYear,
+                    title.takeIf { format.year != null && format.year == candidate.year }) ||
                 !next.agreesWithYear(format.year, seasonYear) || !next.agreesWithYear(candidate.year, seasonYear))
                 return UpNextMatch.CONFLICT
             if (format.height != null && candidate.height != null && format.height != candidate.height ||
@@ -125,15 +132,26 @@ internal class LastStreamStore(
         // A renewed URL is never evidence by itself. Bind the exact episode and configuration
         // before consulting file evidence supplied independently of the delivery request.
         fun sameVideo(video: String): Boolean = videoKey == null || videoKey == digest(video)
+        internal val directEpisodeFile get() = mediaType == MediaType.SERIES && installation != null &&
+            fileKey != null && videoKey != null && !source.isTorrent && source.infoHash == null && debridService == null
+
         fun sameFile(row: StreamSource): Boolean {
             if (fileKey == null) return matches(row)
             val video = videoKey ?: return false
-            if (fileKey == fileKeyFor(row, video)) return true
+            // Retain the original digest, including its episode and release claims. Only
+            // the count in a labelled seeder field may change on the fresh publication.
+            val candidate = if (directEpisodeFile && !row.filename.isNullOrBlank() && row.url != null &&
+                !row.liveEvidence && row.requestHeaders.isEmpty() && !row.isTorrent && row.infoHash == null &&
+                (row.title != source.title || row.description != source.description)) row.copy(
+                    title = row.title.withSavedCount(source.title),
+                    description = row.description?.withSavedCount(source.description),
+                ) else row
+            if (fileKey == fileKeyFor(candidate, video)) return true
             // Older records omitted e as a delivery credential. Reuse that digest only
             // when the saved episode independently confirms both numbered fields.
             val target = mediaRef?.takeIf { mediaType == MediaType.SERIES && it.isSeries } ?: return false
             val query = row.url?.toHttpUrlOrNull()?.episodeQuery() as? EpisodeLinkQuery.Numbered ?: return false
-            return query.agreesWith(target.season, target.episode) && fileKey == fileKeyFor(row, video, legacySelectors = true)
+            return query.agreesWith(target.season, target.episode) && fileKey == fileKeyFor(candidate, video, legacySelectors = true)
         }
     }
 
@@ -201,7 +219,9 @@ internal class LastStreamStore(
             return
         }
         val video = playable.watchPartyVideoId?.takeIf { it.isNotBlank() }?.let { digest(it) }
-        val installation = groups?.let { installationFor(it, source, receipt.profile) }
+        val episodeKey = video?.takeIf { mediaType == MediaType.SERIES && ref == null && !playable.isTorrent &&
+            playable.url == source.url && playable.headers.isEmpty() && !playable.communityJsTransport }
+        val installation = groups?.let { installationFor(it, source, receipt.profile, episodeKey) }
         // Never downgrade an unbound modern mount to a label-only legacy record.
         if (groups != null && (video == null || installation == null)) {
             remove(prefix, digest(mediaType.id, mediaId))
@@ -224,6 +244,12 @@ internal class LastStreamStore(
                 !it.conflict && it.file.team != null && it.agreesWithYear(it.years.firstOrNull()?.first)
             } else null
         val format = edition?.formatFor(source.addon)?.copy(picture = StreamRanking.episodePicture(source.filename))
+            ?: if (mediaType == MediaType.SERIES && installation != null && video != null && season != null && episode != null)
+                WatchedRelease.presentedName(source, season, episode)?.let { name ->
+                    // Title evidence only. No edition key, team, service, picture or quality preference.
+                    UpNextFormat(digest(source.addon, name.series), null, name.country?.let { digest(name.series, it) },
+                        name.service.takeIf { it.isNotEmpty() }?.let { digest(source.addon, it) }, null, null, name.year, false)
+                } else null
         write(saved.copy(editionKey = edition?.teamKey(source.addon), format = format,
             dialogue = edition?.let { playbackAudioLanguage(dialogue) }), receipt)
         latestPosition = receipt
@@ -240,8 +266,9 @@ internal class LastStreamStore(
             !source.isFeatureCandidate || source.isTorrent || source.infoHash != null || source.liveEvidence ||
             source.requestHeaders.isNotEmpty()) return null
         val video = playable.watchPartyVideoId?.takeIf { it.isNotBlank() } ?: return null
-        val installation = installationFor(groups, source, profile) ?: return null
-        return releaseHint(mediaId, mediaType, playable, source, null, null, digest(video), installation)
+        val key = digest(video)
+        val installation = installationFor(groups, source, profile, key.takeIf { mediaType == MediaType.SERIES }) ?: return null
+        return releaseHint(mediaId, mediaType, playable, source, null, null, key, installation)
             ?.takeIf { it.fileKey != null && it.releaseKey != null }
     }
 
@@ -558,15 +585,41 @@ internal class LastStreamStore(
                 ?.let { digest(addon, it.name) }, file.height, file.grade, years.firstOrNull()?.first, independent,
         )
 
-        private fun installationFor(groups: List<StreamGroup>, source: StreamSource, profile: String): String? {
+        private fun installationFor(groups: List<StreamGroup>, source: StreamSource, profile: String,
+                                    presentedEpisode: String? = null): String? {
             val instance = source.sourceInstallation ?: return null
             val token = source.nativePlaybackToken?.takeIf { it.isNotBlank() } ?: return null
             val group = groups.singleOrNull { g ->
                 g.streams.any { it.sourceInstallation === instance && it.nativePlaybackToken == token }
             } ?: return null
-            if (group.streams.count { it.nativePlaybackToken == token } != 1) return null
+            if (group.streams.count { it.nativePlaybackToken == token } != 1) {
+                // The repository can give equal rows the same token. Keep a presented
+                // episode's receipt only if that token still has one direct file.
+                val link = source.url ?: return null
+                if (presentedEpisode == null || source.isTorrent || source.infoHash != null || source !in group.streams ||
+                    fileKeyFor(source, presentedEpisode) == null ||
+                    groups.any { it !== group && it.streams.any { row -> row.url == link } } ||
+                    group.streams.any { (it.nativePlaybackToken == token || it.url == link) && !sameEpisodeCopy(source, it) })
+                    return null
+            }
             val key = installationKey(group, profile) ?: return null
             return key.takeIf { groups.count { installationKey(it, profile) == key } == 1 }
+        }
+
+        internal fun sameEpisodeCopy(source: StreamSource, row: StreamSource): Boolean =
+            source.isFeatureCandidate && !source.liveEvidence && source.requestHeaders.isEmpty() &&
+                !row.nativePlaybackToken.isNullOrBlank() && row.copy(
+                    id = source.id, nativePlaybackToken = source.nativePlaybackToken, notWebReady = source.notWebReady,
+                    title = row.title.withSavedCount(source.title),
+                    description = row.description?.withSavedCount(source.description),
+                ) == source
+
+        private val seeders = Regex("""(?i)(?<!\S)(?:👤|👥|seeders?[ \t]*[:=]|seeds?[ \t]*[:=])[ \t]*([0-9]{1,8})(?=\s|$|[|•·])""")
+        private fun String.withSavedCount(saved: String?): String {
+            if (saved == null || this == saved || length > 2048) return this
+            val count = seeders.find(this)?.groups?.get(1) ?: return this
+            val before = seeders.find(saved)?.groups?.get(1) ?: return this
+            return if (replaceRange(count.range, before.value) == saved) saved else this
         }
 
         private val DELIVERY_ID = Regex("""[A-Za-z0-9_-]+""")

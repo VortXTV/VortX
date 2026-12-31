@@ -231,6 +231,19 @@ class MpvKeptOpenPositionTest {
         assertTrue(filter.contains("keptOpenPosition.delivers("))
     }
 
+    @Test fun `a missing seek releases pending only under the same playback clock and never proves input end`() {
+        val issue = player.substringAfter("private fun issueSeek(").substringBefore("private fun settleSeek(")
+        assertTrue(issue.indexOf("val revision = seekReceipt.begin()") in 0 until issue.indexOf("delay(4_000L)"))
+        val timeout = issue.substringAfter("delay(4_000L)")
+        assertTrue(timeout.indexOf("withPlaybackClock") in 0 until timeout.indexOf("seekReceipt.expireMpvSeek("))
+        assertTrue("keptOpenPosition.reset()" in timeout)
+        assertFalse("settledSeek(" in timeout)
+        val seek = player.substringAfter("MPVLib.Event.SEEK ->").substringBefore("MPVLib.Event.PLAYBACK_RESTART ->")
+        assertTrue("pendingSeekCheck?.cancel()" in seek)
+        val load = player.substringAfter("override fun load(playable: Playable)")
+        assertTrue(load.indexOf("pendingSeekCheck?.cancel()") in 0 until load.indexOf("seekReceipt.reset()"))
+    }
+
     @Test fun `app seeks and native events share the guard for one load`() {
         assertTrue(player.contains("MPVLib.Event.SEEK ->"))
         assertTrue(player.contains("keptOpenPosition.observeSeek()"))

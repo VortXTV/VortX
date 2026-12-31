@@ -16,6 +16,7 @@ import com.vortx.android.sources.SourcePrefsSnapshot
 import com.vortx.android.sources.SourceRequestFence
 import com.vortx.android.sync.RevisionContext
 import com.vortx.android.ui.viewmodel.EpisodeSourceSettlement
+import com.vortx.android.ui.viewmodel.SourceIndexPublicationBridge
 import com.vortx.android.ui.viewmodel.awaitRememberedPublication
 import com.vortx.android.ui.viewmodel.continueWatchingSources
 import com.vortx.android.ui.viewmodel.currentRememberedSource
@@ -365,6 +366,88 @@ class LastStreamStoreAccountOwnerTest {
         assertEquals("other", local.load(second.id, second.type)?.mediaId)
     }
 
+    @Test fun onlyLiveInstalledCopiesOfTheSameEpisodeCanIgnoreASeederCount() {
+        LastStreamStore.activateAccount("account-a")
+        val base = "https://addon.invalid/manifest.json"
+        val member = "Show.S02E03.1080p.BluRay.x264-CREW.mkv"
+        val before = "https://media.invalid/d/one/$member?sig=one"
+        val now = "https://media.invalid/d/two/$member?sig=two"
+        val file = StreamSource(before, "Same", "[TB+] 1080p", description = "$member\n👤 31 💾 2.2 GB",
+            filename = member, videoSize = 2_400_000_000L, url = before, nativePlaybackToken = "before",
+            bingeGroup = "torrentio|" + "a".repeat(40), sourceInstallation = SourceInstallation())
+        val mounted = Playable(before, "Show", watchPartyVideoId = "tt0001:2:3",
+            mediaRef = MediaRef(true, "tt0001", season = 2, episode = 3))
+        fun group(vararg rows: StreamSource, configured: String = base): StreamGroup {
+            val descriptor = JSONObject().put("transportUrl", configured).put("manifest", JSONObject().put("name", "Same"))
+            val origin = SourcePinOrigin.installed(profile, listOf(descriptor)).getValue(configured)
+            return StreamGroup("Same", rows.toList(), configured, origin)
+        }
+        store().saveReady("tt0001", MediaType.SERIES, mounted, file, null, null, "mount", listOf(group(file)))
+        val saved = requireNotNull(store().load("tt0001", MediaType.SERIES))
+        val current = file.copy(id = now, url = now, nativePlaybackToken = "current", notWebReady = true,
+            description = "$member\n👤 27 💾 2.2 GB")
+        val twin = current.copy(nativePlaybackToken = "other", description = file.description, notWebReady = null)
+        fun choose(vararg rows: StreamSource) = currentRememberedSource(listOf(group(*rows)), saved, profile)
+        assertTrue(choose(current) === current)
+        assertTrue(choose(current.copy(id = before, url = before)) != null)
+        assertTrue(choose(current, twin) === current)
+        assertTrue(choose(twin, current) === twin)
+        assertTrue(choose(current, current) === current)
+        assertNull(currentRememberedSource(listOf(group(current)), saved, profile, listOf(group(current, twin))))
+        assertNull(currentRememberedSource(listOf(group(current)), saved.copy(fileKey = null), profile))
+        assertNull(choose(current, twin.copy(url = before)))
+        val another = "https://second.invalid/manifest.json"
+        val other = group(twin.copy(sourceInstallation = SourceInstallation()), configured = another)
+        assertNull(currentRememberedSource(listOf(group(current), other), saved, profile))
+        assertNull(currentRememberedSource(listOf(other), saved, profile))
+        assertTrue(currentRememberedSource(listOf(group(current), group(twin.copy(url = before),
+            configured = another)), saved, profile) === current)
+        for (bad in listOf(twin.copy(filename = member.replace("E03", "E04")),
+            twin.copy(description = "$member\n👤 27 💾 2.2 GB Audio: French"),
+            twin.copy(description = "$member\n👤 27 💾 2.2 GB\nE04"), twin.copy(title = "[RD+] 1080p"),
+            twin.copy(videoHash = "abcdef0123456789"), twin.copy(videoSize = 1), twin.copy(fileIdx = 7),
+            twin.copy(bingeGroup = "other"), twin.copy(sourceInstallation = SourceInstallation()),
+            twin.copy(nativePlaybackToken = null), twin.copy(requestHeaders = mapOf("X-Test" to "one")))) {
+            assertNull(choose(current, bad))
+            assertNull(choose(bad, current))
+        }
+        val request = SourceRequestFence(profile).begin(profile, "tt0001:2:3")
+        val bridge = SourceIndexPublicationBridge()
+        val shown = bridge.accept(request, "receipt", listOf(group(current, current)))
+        assertFalse(bridge.permitsResume(request, "receipt", shown, current))
+        assertTrue(bridge.permitsResume(request, "receipt", shown, current, saved))
+        bridge.accept(request, "receipt", listOf(group(current, twin.copy(fileIdx = 7))))
+        assertFalse(bridge.permitsResume(request, "receipt", shown, current, saved))
+        // The repository reuses a token for duplicate rows. Saving the new mount
+        // must not remove the receipt that just allowed it to resume.
+        val repeated = listOf(group(current, twin.copy(nativePlaybackToken = current.nativePlaybackToken)))
+        val nextMount = mounted.copy(url = now)
+        store().saveReady("tt0001", MediaType.SERIES, nextMount, current, null, null, "next", repeated)
+        store().saveProgress("tt0001", "next", 45_000L, force = true)
+        assertEquals(45_000L, store().load("tt0001", MediaType.SERIES)?.positionMs)
+        assertTrue(store().directRetryHint("tt0001", MediaType.SERIES, nextMount, current, repeated, profile) != null)
+        for (bad in listOf(current.copy(description = "Show.S02E04"), current.copy(videoSize = 1),
+            current.copy(liveEvidence = true), current.copy(requestHeaders = mapOf("X-Test" to "one")))) {
+            val ambiguous = listOf(group(current, bad))
+            assertNull(store().directRetryHint("tt0001", MediaType.SERIES, nextMount, current, ambiguous, profile))
+        }
+        assertNull(choose(file.copy(liveEvidence = true)))
+        // The older saved digest is still usable. The presentation count is the only new exception.
+        for (prefix in listOf("Seeders: ", "Seeds=", "👥 ")) {
+            val original = file.copy(title = "[TB+] 1080p\n${prefix}31", description = null,
+                videoHash = "abcdef0123456789")
+            store().saveReady("tt0001", MediaType.SERIES, mounted, original, null, null, "mount", listOf(group(original)))
+            val entry = requireNotNull(store().load("tt0001", MediaType.SERIES))
+            val fresh = original.copy(id = now, url = now, title = original.title.replace("31", "23"))
+            assertTrue(entry.sameFile(fresh))
+            assertFalse(entry.sameFile(fresh.copy(title = fresh.title + " E04")))
+            assertFalse(entry.sameFile(fresh.copy(requestHeaders = mapOf("X-Test" to "one"))))
+            assertFalse(entry.sameFile(fresh.copy(videoHash = "ffffffffffffffff")))
+            assertFalse(entry.sameFile(fresh.copy(url = "$now&s=2&e=4")))
+            assertFalse(entry.sameFile(fresh.copy(url = now.replace("media.invalid", "other.invalid"))))
+        }
+    }
+
     @Test fun renewedLinksNeedOneCurrentInstalledFileAndTheSameEpisodeBeforeFiltering() {
         LastStreamStore.activateAccount("account-a")
         val base = "https://addon.invalid/manifest.json?config=fixture-config"
@@ -407,6 +490,12 @@ class LastStreamStoreAccountOwnerTest {
         val shown = group(listOf(fresh))
         val renewed = group(listOf(old.copy(sourceInstallation = fresh.sourceInstallation), fresh))
         assertTrue(currentRememberedSource(listOf(renewed), saved, profile) === fresh)
+        for (row in listOf(fresh, fresh.copy(requestHeaders = emptyMap()))) {
+            val stale = old.copy(sourceInstallation = row.sourceInstallation, nativePlaybackToken = row.nativePlaybackToken)
+            val ambiguous = group(listOf(stale, row))
+            assertNull(currentRememberedSource(listOf(ambiguous), saved, profile))
+            assertNull(currentRememberedSource(listOf(group(listOf(row))), saved, profile, listOf(ambiguous)))
+        }
         val duplicate = fresh.copy(id = "second", nativePlaybackToken = "second")
         assertNull(currentRememberedSource(listOf(shown), saved, profile, listOf(group(listOf(fresh, duplicate)))))
         assertNull(currentRememberedSource(emptyList(), saved, profile, listOf(shown)))

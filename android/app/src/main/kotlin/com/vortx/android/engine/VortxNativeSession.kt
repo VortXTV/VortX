@@ -712,7 +712,15 @@ internal object VortxAndroidCheckpointKey {
     }
 }
 
-internal data class VortxNativeOwner(val scope: VortxAccountScope, val profileID: String, val revision: Long)
+internal data class VortxNativeOwner(
+    val scope: VortxAccountScope, val profileID: String, val revision: Long,
+    // Profile and account writes must be recaptured after a same-viewer receive. The mounted
+    // episode, provider requests and media revision remain valid across presentation-only changes.
+    val editRevision: Long = 0,
+) {
+    fun sameViewer(other: VortxNativeOwner): Boolean =
+        scope == other.scope && profileID == other.profileID && revision == other.revision
+}
 internal data class VortxNativeRead(val owner: VortxNativeOwner, val state: JSONObject)
 
 /** One immutable account. Every mutation is clone/apply/commit/readback/swap under one monitor. */
@@ -830,6 +838,7 @@ internal class VortxNativeSession private constructor(
     @Volatile var heldLegacyReconciliation: String? = null
         private set
     @Volatile private var revision = nextRevision.incrementAndGet()
+    private var editRevision = 0L
     // Only the identity is reusable. Presentation JSON, progress and source choices remain live.
     private var admittedOwner: VortxNativeOwner? = null
     private var closed = false
@@ -1169,7 +1178,7 @@ internal class VortxNativeSession private constructor(
             .put("websiteProfileEditCertificates", copy(websiteProfileEditCertificates))
             .put("websiteAddonEditPending", copy(websiteAddonEditPending))
         scope.validateLocalPresentation(state, requireSync = true, ownerHistory = runtime.isTyped)
-        val owner = VortxNativeOwner(scope, state.getString("activeProfileId"), revision)
+        val owner = VortxNativeOwner(scope, state.getString("activeProfileId"), revision, editRevision)
         admittedOwner = owner
         return VortxNativeRead(owner, state)
     }
@@ -1212,15 +1221,22 @@ internal class VortxNativeSession private constructor(
         return admittedOwner == owner && retainsPlaybackOwner(owner)
     }
 
+    /** Only for already admitted media. Recheck the current installed account and viewer
+     * without transferring the previous checkpoint's edit authority. */
+    @Synchronized internal fun acceptsMediaOwner(owner: VortxNativeOwner): Boolean {
+        val current = admittedOwner ?: return false
+        return current.sameViewer(owner) && acceptsSourceOwner(current)
+    }
+
     @Synchronized internal fun <T> withSourceOwner(owner: VortxNativeOwner, action: () -> T): T {
-        check(acceptsSourceOwner(owner)) { "Native owner changed" }
+        check(acceptsMediaOwner(owner)) { "Native owner changed" }
         return action()
     }
 
     /** A source lookup already admitted its entire presentation once. Keep the normal
      * Session → account → mount lock order and reject a callback that retires its own owner. */
     internal fun sourceIndexAllowed(owner: VortxNativeOwner, predicate: () -> Boolean): Boolean =
-        withSourceOwner(owner) { predicate() && acceptsSourceOwner(owner) }
+        withSourceOwner(owner) { predicate() && acceptsMediaOwner(owner) }
 
     @Synchronized internal fun playbackOwner(): VortxNativeOwner {
         val owner = admittedOwner
@@ -1452,7 +1468,7 @@ internal class VortxNativeSession private constructor(
     /** Scalar-only exact captured-owner gate. Revision is advanced for profile/route invalidation. */
     @Synchronized internal fun <T> withCompleteAccountExportOwnerScalar(owner: VortxNativeOwner, action: () -> T): T {
         requireCompleteAccountExportRoute()
-        check(owner.scope == scope && owner.revision == revision) { "Native owner changed" }
+        check(owner.scope == scope && owner.revision == revision && owner.editRevision == editRevision) { "Native owner changed" }
         return action()
     }
 
@@ -1473,7 +1489,7 @@ internal class VortxNativeSession private constructor(
         action: (VortxNativeRead) -> T,
     ): T {
         requireCompleteAccountExportRoute(genericReadAvailable)
-        check(owner.scope == scope && owner.revision == revision) { "Native owner changed" }
+        check(owner.scope == scope && owner.revision == revision && owner.editRevision == editRevision) { "Native owner changed" }
         val read = read()
         check(read.owner == owner) { "Native owner changed" }
         return action(read)
@@ -1494,6 +1510,7 @@ internal class VortxNativeSession private constructor(
         val oldRuntime = runtime
         val originalPlaybackState = originalPlaybackRead.state
         var changesPlaybackOwner = false
+        var changesMedia = true
         var changesReceiptProfile = false
         var next = ownerHistory
         var newOwner = false
@@ -1541,6 +1558,7 @@ internal class VortxNativeSession private constructor(
                     .put("nativeHostPreferenceState", host)
                     .put("websiteProfileEditPending", websiteProfileEditPending).put("websiteProfileEditCertificates", websiteProfileEditCertificates)
                     .put("websiteAddonEditPending", websiteAddonEditPending).toString()
+                changesMedia = newOwner || nativePlaybackBoundaryChanged(originalPlaybackState, state, scope.ownerProfileID)
                 NativeRawHostPreferences.snapshot(projection, rawHost).toByteArray(Charsets.UTF_8)
             }, beforePersist = {
                 // This Session monitor excludes new authenticated owner captures until receive
@@ -1559,7 +1577,11 @@ internal class VortxNativeSession private constructor(
             hostProfilePreferences = requireNotNull(projected)
             nativeHostPreferenceState = host
             replaceRawHostPreferenceState(rawHost.copyOf())
-            invalidate(); changes.value += 1
+            if (changesMedia) invalidate() else {
+                retireEdits()
+                signalPlaylistInvalidation()
+            }
+            changes.value += 1
         } catch (failure: Throwable) {
             if (newOwner || adapter.requiresRecovery()) {
                 com.vortx.android.player.PlaybackOwnerEpoch.invalidate()
@@ -1588,6 +1610,11 @@ internal class VortxNativeSession private constructor(
     /** The detail read has already captured the library. Resolve only this admitted profile's playback. */
     internal fun detailPlayback(owner: VortxNativeOwner): JSONObject = withSourceOwner(owner) {
         resolveCurrent(JSONObject().put("kind", "profile_playback").put("profileId", owner.profileID))
+    }
+
+    internal fun resolveEditionResume(owner: VortxNativeOwner, query: JSONObject): JSONObject = withSourceOwner(owner) {
+        require(query.getString("kind") == "edition_resume" && query.getString("profileId") == owner.profileID)
+        resolveCurrent(query)
     }
 
     internal fun playbackResumeMs(owner: VortxNativeOwner, videoID: String): Long = withSourceOwner(owner) {
@@ -1662,6 +1689,8 @@ internal class VortxNativeSession private constructor(
                 legacyImportMaterial, hostDocumentArchive, legacyWebsiteBootstrap, pending, applied.certificates)
             val state = validatePresentation(updated)
             val prior = JSONObject(before)
+            val changesMedia = nativePlaybackBoundaryChanged(prior, state, scope.ownerProfileID,
+                hostProfilePreferences, nativeHostPreferenceState)
             val playbackState = PlaybackCheckpointState(originalRuntime, originalRevision, candidate, updated, prior, state)
             commitCheckpoint(updated, candidate, playbackState = playbackState)
             check(isAccountCurrent()) { "Native account changed" }
@@ -1677,9 +1706,10 @@ internal class VortxNativeSession private constructor(
             nativeHostPreferenceState = applied.host
             websiteProfileEditPending = pending
             websiteProfileEditCertificates = applied.certificates
-            if (profileChanged || state.getString("activeProfileId") != owner.profileID) {
+            if (changesMedia) {
                 invalidate(retiring = previous)
             } else {
+                if (playlistProfileChanged) retireEdits()
                 previous.close()
                 if (playlistProfileChanged) signalPlaylistInvalidation()
             }
@@ -1751,14 +1781,19 @@ internal class VortxNativeSession private constructor(
                 websiteProfileEditCertificates, pending)
             val state = validatePresentation(updated)
             val prior = JSONObject(before)
+            val registryChanged = !NativeHostPreferences.equal(prior.getJSONObject("nativeSync").getJSONObject("addons"),
+                state.getJSONObject("nativeSync").getJSONObject("addons"))
+            val changesMedia = registryChanged && nativePlaybackBoundaryChanged(prior, state, scope.ownerProfileID,
+                hostProfilePreferences, nativeHostPreferenceState)
             val playbackState = PlaybackCheckpointState(originalRuntime, originalRevision, candidate, updated, prior, state)
             beforeCommit(); commitCheckpoint(updated, candidate, playbackState = playbackState)
             check(isAccountCurrent()) { "Native account changed" }
-            val registryChanged = !NativeHostPreferences.equal(prior.getJSONObject("nativeSync").getJSONObject("addons"),
-                state.getJSONObject("nativeSync").getJSONObject("addons"))
             val previous = runtime; runtime = candidate; installed = true
             websiteAddonEditPending = pending
-            if (registryChanged) invalidate(retiring = previous) else previous.close()
+            if (changesMedia) invalidate(retiring = previous) else {
+                if (registryChanged) retireEdits()
+                previous.close()
+            }
             changes.value += 1
             true
         } finally { if (!installed) candidate.close() }
@@ -1972,6 +2007,12 @@ internal class VortxNativeSession private constructor(
             val state = validatePresentation(updated)
             if (originalCheckpoint == null || !requireCompleteAccountExportBudget) state.dropHistoryProjections()
             val playbackState = PlaybackCheckpointState(originalRuntime, originalRevision, candidate, updated, prior, state)
+            // Explicit local registry operations still retire the old resource even if they
+            // repeat a value. A remote receive is judged by what the viewer can actually play.
+            val syncReceive = !notifyMutation && (remoteHostPreferences != null || baselineHostProfiles != null ||
+                actions.any { it.getString("type") == "merge_native_sync" })
+            val changesMedia = syncReceive && nativePlaybackBoundaryChanged(prior, state, scope.ownerProfileID,
+                hostProfilePreferences, nativeHostPreferenceState)
             val needsPreview = (originalCheckpoint != null && requireCompleteAccountExportBudget) || preparedCheckpoint != null
             val prospectiveRawHost = if (needsPreview) NativeRawHostPreferences.reconcile(scope, rawHostState,
                 prospectiveGlobalChanges?.let { NativeHostPreferences.recordGlobals(scope, hostState, it) } ?: hostState) else null
@@ -2031,13 +2072,16 @@ internal class VortxNativeSession private constructor(
             legacyImportMaterial = retained?.let { JSONObject(it.toString()) }
             if (actions.any(NativeLegacyReconciliationPolicy::holdable)) heldLegacyReconciliation = heldReason
             hostDocumentArchive = archive?.let { JSONObject(it.toString()) }
-            // Any profile/registry mutation invalidates in-flight resources. Progress does not.
-            val ownerInvalidated = hostChanged || profileOrRegistryChanged || activeProfileChanged || actions.any {
+            val editsChanged = hostChanged || profileOrRegistryChanged || activeProfileChanged || actions.any {
                     it.getString("type") in setOf("patch_profile", "delete_profile", "install_addon", "remove_addon", "reorder_addons")
                 }
+            val ownerInvalidated = if (syncReceive) changesMedia else editsChanged
             if (ownerInvalidated) invalidate(resetAddonViewer = activeProfileChanged || rosterChanged || bindingChanged,
                 retiring = previous)
-            else previous.close()
+            else {
+                if (editsChanged) retireEdits()
+                previous.close()
+            }
             // Full host merges are infrequent account-sync boundaries. Signal them without a
             // per-frame/per-resource full-family comparison; local playlist writes and profile
             // ownership changes signal only after the checkpoint and in-memory swap succeeded.
@@ -2078,10 +2122,18 @@ internal class VortxNativeSession private constructor(
             slots.keys().forEach { result.put(it, slots.getJSONObject(it).getJSONObject("activeBinding")) }
         }
     }
+    /** Called with the session locked, after a successful swap for the same viewer. */
+    private fun retireEdits() {
+        editRevision += 1
+        admittedOwner = admittedOwner?.copy(editRevision = editRevision)
+        addonViewerIdentity.value = Any()
+    }
+
     @Synchronized private fun invalidate(resetAddonViewer: Boolean = true, retiring: VortxNativeRuntime? = null) {
         // Freeing the old runtime and notifying observers can synchronously re-enter Session.
         // Neither may see the new runtime under the outgoing profile's revision.
         revision = nextRevision.incrementAndGet()
+        editRevision = 0
         admittedOwner = null
         try {
             retiring?.close()
@@ -2194,12 +2246,12 @@ internal class VortxNativeSession private constructor(
         changes.value += 1
     }
     @Synchronized private fun begin(name: String, owner: VortxNativeOwner, providerJob: Job? = null): Slot {
-        check(if (providerJob != null) acceptsSourceOwner(owner) else accepts(owner)) { "Native owner changed" }
+        check(if (providerJob != null) acceptsMediaOwner(owner) else accepts(owner)) { "Native owner changed" }
         slots.remove(name)?.close()
         return Slot(UUID.randomUUID(), owner, providerJob = providerJob).also { slots[name] = it }
     }
     @Synchronized private fun current(name: String, slot: Slot): Boolean =
-        (if (slot.providerJob != null) acceptsSourceOwner(slot.owner) else accepts(slot.owner)) && slots[name] === slot
+        (if (slot.providerJob != null) acceptsMediaOwner(slot.owner) else accepts(slot.owner)) && slots[name] === slot
     @Synchronized private fun bridge(name: String, slot: Slot, admits: (() -> Boolean)? = null): VortxResourceBridge {
         check(current(name, slot)) { "Native request superseded" }
         // The bridge serializes a request before scheduling its worker. Recheck at the actual

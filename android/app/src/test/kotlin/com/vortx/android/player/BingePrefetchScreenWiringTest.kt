@@ -100,7 +100,7 @@ class BingePrefetchScreenWiringTest {
         assertFalse(automatic.contains("exitPlayer()"))
         assertTrue(automatic.contains("episodeStopAction(recoveryNext() != null, true, currentPlayable.userForcedSource)"))
         assertTrue(automatic.contains("EpisodeStopAction.RETIRE) retirePlayer()"))
-        assertTrue(automatic.contains("if (!lateCredits) progressTimeline.finish("))
+        assertTrue(automatic.contains("if (!lateCredits && !requestedEnd) progressTimeline.finish("))
         val tick = screen.substringAfter("// Periodic progress writeback while playing").substringBefore("progressTimeline.local(")
         assertTrue("a periodic tick must never overwrite the accepted or rejected end", tick.contains("!s.hasEnded"))
         val handback = screen.substringAfter("val ticket = progressTimeline.localResumeTicket")

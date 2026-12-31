@@ -1,11 +1,19 @@
 package com.vortx.android.ui.viewmodel
 
+import com.vortx.android.debrid.DebridResolver
 import com.vortx.android.debrid.TorrentRoutePlan
 import com.vortx.android.debrid.torrentRouteHash
+import com.vortx.android.engine.StreamRanking
+import com.vortx.android.engine.WatchedRelease
 import com.vortx.android.engine.withBingeTransport
+import com.vortx.android.model.Episode
 import com.vortx.android.model.Playable
 import com.vortx.android.model.StreamSource
+import com.vortx.android.player.PlaybackAudioIntent
+import com.vortx.android.player.playbackAudioLanguage
 import com.vortx.android.player.warm.episodeDeliveryLabels
+import com.vortx.android.player.warm.episodeFileClaim
+import com.vortx.android.sources.SourcePrefsSnapshot
 import kotlinx.coroutines.CancellationException
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
@@ -62,5 +70,50 @@ internal class EpisodePickAdmission(
             resolved.url.toHttpUrlOrNull()?.episodeDeliveryLabels()?.toString() ?: resolved.url
         else resolved.url
         return member(row.copy(url = link, title = resolved.title))
+    }
+}
+
+/** A presented cloud or Usenet file supplies order and audio intent only after normal admission. */
+internal class EpisodePickOrder(
+    watched: StreamSource,
+    private val target: Episode,
+    private val prefs: SourcePrefsSnapshot,
+    intent: PlaybackAudioIntent?,
+) {
+    private val intent = intent?.takeIf {
+        !prefs.preferredAudioOnly || prefs.audioLanguages.isEmpty() ||
+            it.language in prefs.audioLanguages.mapNotNull(::playbackAudioLanguage)
+    }
+    private val team = StreamRanking.episodeFile(watched).team
+    private val expected = DebridResolver.Episode(target.season, target.episode)
+    private fun numbered(row: StreamSource) = episodeFileClaim(row.filename ?: row.title, expected) == true
+    private fun sameTeam(row: StreamSource) = team != null && StreamRanking.episodeFile(row).team == team
+
+    fun ordered(admitted: List<StreamSource>, pinned: Boolean): List<StreamSource> {
+        val sparse = mutableListOf<StreamSource>()
+        val ordered = admitted.mapNotNull { row ->
+            val voice = WatchedRelease.upNextAudioRank(row, intent?.language, target.title, prefs) ?: return@mapNotNull null
+            // Even a matching team tag on an unnumbered file can belong to a film.
+            if (!numbered(row)) {
+                if (voice != 2) sparse.add(row)
+                return@mapNotNull null
+            }
+            val matches = sameTeam(row)
+            row to when {
+                voice == 2 && (!matches || prefs.preferredAudioOnly || intent?.role != PlaybackAudioIntent.Role.MAIN) ->
+                    return@mapNotNull null
+                voice == 2 -> 4
+                pinned || prefs.useAddonOrder -> 0
+                matches -> voice
+                else -> 2 + voice
+            }
+        }.sortedBy { it.second }.map { it.first }
+        return StreamRanking.knownDeadLast(ordered) + sparse
+    }
+
+    fun audioFor(row: StreamSource): PlaybackAudioIntent? {
+        if (intent == null || !numbered(row)) return null
+        if (intent.role != PlaybackAudioIntent.Role.MAIN) return intent
+        return intent.copy(requireDecodedMain = true, allowOtherMain = !prefs.preferredAudioOnly && sameTeam(row))
     }
 }

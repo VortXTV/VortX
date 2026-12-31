@@ -1880,8 +1880,10 @@ internal class WatchedRelease private constructor(
             val file: StreamRanking.EpisodeFile, val service: StreamRanking.ServiceProvider,
             val independent: Boolean, val conflict: Boolean, val originalSeries: String,
         ) {
-            fun agreesWithYear(year: Int?, seasonYear: Int? = null) = year == null || years.all {
-                it.includesYear(year) || seasonYear != null && it.includesYear(seasonYear)
+            fun agreesWithYear(year: Int?, seasonYear: Int? = null, knownTitle: String? = null) = year == null || years.all {
+                it.includesYear(year) || seasonYear != null && it.includesYear(seasonYear) ||
+                    knownTitle != null && it.first == it.last && originalSeries.endsWith(" ${it.first}") &&
+                        SourceTitleMatch.normalized(knownTitle) == originalSeries
             }
         }
 
@@ -2055,6 +2057,12 @@ internal class WatchedRelease private constructor(
                 if (title != null && SourceTitleMatch.normalized(caption) != title &&
                     title.split(' ').any { it in foreignNames } && EpisodeAudioText.titleWords(title)) return false
             }
+            // A manual pick can use the main track heard on a named Usenet file
+            // or a groupless hash. Observation grants no episode or transport access.
+            if (row.url == null && (row.isUsenet && !row.isTorrent || row.isTorrent &&
+                    !row.isUsenet && row.bingeGroup.isNullOrBlank() && row.infoHash?.matches(torrentHash) == true))
+                return row.isFeatureCandidate && !row.liveEvidence && !row.isMediaServer &&
+                    row.vortxProvider == null && !row.communityJsTransport && row.filename?.let(::seriesPrefix) != null
             val voice = reportedLanguage(row) ?: "en"
             if (row.isTorrent) return row.url == null && row.indexedEpisode(voice, caption)
             if (row.directEpisode(voice, caption)) return true
@@ -2156,37 +2164,152 @@ internal class WatchedRelease private constructor(
 
         private val pickedEpisodeNumber = Regex("""(?i)(?<![a-z0-9])e([0-9]{1,4})(?:v[0-9]+)?(?![a-z0-9])""")
 
+        // Credits can lead a named media member, including the leaf of a delivery URL.
+        // Inspect the original bracket before any display formatting strips it.
+        private val bracketEpisode = Regex("""(?i)(?<![a-z0-9])(?:ep(?:isode)?|e)[ ._-]*[0-9]{1,4}(?![a-z0-9])""")
+        private val memberCredit = Regex("""(?<![^/\\])\[([\p{L}\p{N} ._-]{1,48})][ ._-]*(?=[\p{L}\p{N}])""")
+        private val clipCredit = Regex("""(?i)(?<![\p{L}\p{N}])(?:teasers?|bonus|nced|ncop)\d*(?![\p{L}\p{N}])""")
+        private fun String.withoutMemberCredit(): String? {
+            if ('[' !in this) return this
+            for (match in memberCredit.findAll(this)) {
+                val tag = match.groupValues[1]
+                if (extra.containsMatchIn(tag) || clipCredit.containsMatchIn(tag) || behindScenes.containsMatchIn(tag) ||
+                    episodeMarker.containsMatchIn(tag) || seasonHeading.containsMatchIn(tag) ||
+                    ordinalSeason.containsMatchIn(tag) || bracketEpisode.containsMatchIn(tag) ||
+                    tag.all(Char::isDigit)) return null
+            }
+            return memberCredit.replace(this, "")
+        }
+
+        internal data class PresentedName(val series: String, val country: String?, val year: Int?, val service: String)
+
+        // Missing service is neutral. Conflicting badges are not evidence for an alias.
+        internal fun aliasService(row: StreamSource): String? {
+            val service = row.deliveryService(true)
+            val badges = row.otherServiceBadges()
+            if (!row.consistentService(service) || badges.size > 1) return null
+            val link = row.url?.toHttpUrlOrNull()
+            if (link != null && (!link.host.agreesWith(service) || link.pathSegments.any { !it.agreesWith(service) }))
+                return null
+            return service.takeUnless { it == StreamRanking.ServiceProvider.UNKNOWN }?.name ?: badges.singleOrNull().orEmpty()
+        }
+
+        // An ungrouped file or a Usenet item can prove the spelling of a title without
+        // proving a release team. Only a presented, explicitly numbered member can do so.
+        internal fun presentedName(row: StreamSource, season: Int, number: Int): PresentedName? {
+            if (!row.isFeatureCandidate || row.liveEvidence || row.isTorrent || row.isMediaServer ||
+                row.vortxProvider != null || row.communityJsTransport || row.sourceInstallation == null ||
+                row.nativePlaybackToken.isNullOrBlank() || season <= 0 || number <= 0) return null
+            val file = row.filename?.takeIf { it.isVideoMember() && it == row.member() } ?: return null
+            val member = file.withoutMemberCredit() ?: return null
+            if (episodeFileClaim(member, DebridResolver.Episode(season, number)) != true) return null
+            val title = seriesPrefix(member) ?: return null
+            if (member.namesClip(title, null) || clipCredit.containsMatchIn(member) ||
+                behindScenes.containsMatchIn(member)) return null
+            val service = aliasService(row) ?: return null
+            if (!row.isUsenet && row.url == null) return null
+            val expected = DebridResolver.Episode(season, number)
+            if (listOfNotNull(row.title, row.description, row.quality).any { field ->
+                field.lineSequence().any { episodeFileClaim(it, expected) == false }
+            }) return null
+            for (url in listOfNotNull(row.url) + row.usenetUrls) {
+                val link = url.toHttpUrlOrNull() ?: return null
+                val leaf = link.pathSegments.lastOrNull() ?: return null
+                if (!link.episodeLinkAgrees(season, number) || leaf.isVideoMember() && leaf != file) return null
+                val named = (0 until link.querySize).mapNotNull { index ->
+                    link.queryParameterValue(index)?.takeIf { link.queryParameterName(index).lowercase() in namedFileFields }
+                }
+                if ((link.episodePathLabels() + named).any { label ->
+                    val claim = label.withoutMemberCredit() ?: return null
+                    seriesPrefix(claim)?.let { it != title } == true || claim.namesClip(title, null) ||
+                        clipCredit.containsMatchIn(claim)
+                }) return null
+            }
+            val edition = EpisodeHeadings.edition(title)
+            val series = EpisodeHeadings.base(edition)
+            return PresentedName(series, edition.takeIf { it != series }, EpisodeHeadings.years(title)?.first, service)
+        }
+
         // Numbered files can use a localized name, but the incoming row must never supply
         // its own alias. Only the catalogue and this viewer's presented source can do that.
         internal class EpisodeLabelCheck(
             detail: MetaDetail, private val episode: Episode, watched: String? = null,
             private val remembered: ((String, String?, IntRange?) -> Boolean?)? = null,
+            private val witnessRows: Set<StreamSource>? = null,
         ) {
+            // Other providers cannot establish an alias. Retain explicit conflicts with
+            // the saved edition even when a row can only use the catalogue spelling.
+            private val catalogueOnly: EpisodeLabelCheck? = if (witnessRows == null) null else
+                EpisodeLabelCheck(detail, episode, remembered = { stem, country, years ->
+                    remembered?.invoke(stem, country, years)?.takeIf { !it }
+                })
+            fun forSource(row: StreamSource) = if (witnessRows == null || row in witnessRows) this else requireNotNull(catalogueOnly)
             val seasonYear = seasonYear(detail, episode.season)
             private val series = SourceTitleMatch.normalized(detail.name)
             private val expected = DebridResolver.Episode(episode.season, episode.episode)
             private val names = listOfNotNull(series, watched)
-            private val years = names.mapNotNull { EpisodeHeadings.years(it)?.first } +
-                listOfNotNull(SourceTitleMatch.year(detail.releaseInfo))
-            private val countries = names.map(EpisodeHeadings::edition).filter { EpisodeHeadings.base(it) != it }
+            private val broadcast = SourceTitleMatch.year(detail.releaseInfo)
+            // In "Reply 1988 (2015)" only the suffix following the complete title dates the release.
+            private val literalYear: Boolean = EpisodeHeadings.years(series)?.let { broadcast == null || !it.includesYear(broadcast) } == true
+            private fun suffix(name: String): String = if (literalYear && (name == series || name.startsWith("$series ")))
+                name.removePrefix(series) else name
+            private fun edition(name: String): String = if (suffix(name) == name) EpisodeHeadings.edition(name)
+                else series + EpisodeHeadings.edition(suffix(name))
+            private val years = names.mapNotNull { EpisodeHeadings.years(suffix(it))?.first } + listOfNotNull(broadcast)
+            private val countries = names.map(::edition).filter { EpisodeHeadings.base(it) != it }
 
-            private fun acceptsTitle(label: String): Boolean {
-                val name = EpisodeHeadings.edition(label)
+            private fun acceptsTitle(label: String, heading: Boolean = false): Boolean {
+                val name = edition(label)
                 val stem = EpisodeHeadings.base(name)
                 val country = name.takeIf { it != stem }
-                val span = EpisodeHeadings.years(label)
+                val span = EpisodeHeadings.years(suffix(label))
+                if (literalYear && stem == EpisodeHeadings.edition(series)) return false
+                val known = names.any { EpisodeHeadings.base(edition(it)) == stem }
+                val hint = remembered?.invoke(stem, country, span?.takeUnless { seasonYear != null && it.includesYear(seasonYear) })
+                if (!known && hint == null) return heading
                 if (span != null && years.any { !span.includesYear(it) } &&
                     (seasonYear == null || !span.includesYear(seasonYear))) return false
                 if (countries.any { EpisodeHeadings.base(it) == stem && it != country }) return false
-                remembered?.invoke(stem, country, span?.takeUnless { seasonYear != null && it.includesYear(seasonYear) })?.let { return it }
-                return names.any { EpisodeHeadings.edition(it) == name }
+                return hint ?: names.any { edition(it) == name }
             }
 
             fun permitsCaption(row: StreamSource) = !row.ambiguousClip(episode.title)
 
+            // A display heading may describe the collection or an episode translation.
+            // It cannot supply the proof needed to relax its own title check.
+            fun provenMember(row: StreamSource): String? = row.filename?.takeIf { file ->
+                file.isVideoMember() && episodeFileClaim(file, expected) == true &&
+                    file.withoutMemberCredit()?.let(::seriesPrefix) != null &&
+                    file.releaseTags().let { it.height != null && it.grade != null && it.team != null }
+            }
+
+            // Inspect credits after the field marker but before displayLabel can remove them.
+            private fun String.checkedLabel(file: String? = null) =
+                fieldPrefix.replaceFirst(trim(), "").withoutMemberCredit()?.displayLabel(file)
+
+            fun agreesDisplay(label: String, file: String): Boolean = label.lineSequence().all { raw ->
+                val line = raw.checkedLabel(file) ?: return@all false
+                val heading = line.packFolder(file) ?: line
+                if (heading.isVideoMember()) return@all agrees(heading)
+                if (pickedEpisodeNumber.findAll(heading).any { it.groupValues[1].toInt() != episode.episode } ||
+                    episodeFileClaim(heading, expected) == false ||
+                    !episodeMarker.replace(heading, " ").seasonAgrees(series, episode.season, series, true))
+                    return@all false
+                val normalized = SourceTitleMatch.normalized(heading)
+                val tag = normalized.removePrefix("$series ")
+                if (normalized != series && tag != SourceTitleMatch.normalized(episode.title) &&
+                    (extra.containsMatchIn(tag) || clipCredit.containsMatchIn(tag) || behindScenes.containsMatchIn(tag)))
+                    return@all false
+                val boundary = listOfNotNull(episodeMarker.find(heading), seasonHeading.find(heading),
+                    ordinalSeason.find(heading)).minOfOrNull { it.range.first }
+                val prefix = heading.take(boundary ?: heading.length)
+                val name = SourceTitleMatch.normalized(prefix.take(releaseStart.find(prefix)?.range?.first ?: prefix.length))
+                acceptsTitle(name, heading = true) &&
+                    acceptsTitle(SourceTitleMatch.normalized(releaseStart.replace(prefix, " ")), heading = true)
+            }
+
             fun agrees(label: String): Boolean = label.lineSequence().all { raw ->
-                val line = raw.displayLabel()
-                val name = headingCredit.replaceFirst(line, "")
+                val name = raw.checkedLabel() ?: return@all false
                 if (pickedEpisodeNumber.findAll(name).any { it.groupValues[1].toInt() != episode.episode } ||
                     episodeFileClaim(name, expected) == false) return@all false
                 val prefix = seriesPrefix(name)
@@ -2195,7 +2318,8 @@ internal class WatchedRelease private constructor(
                 val caption = episode.title
                 val claim = SourceTitleMatch.normalized(name)
                 if (claim != series && claim != SourceTitleMatch.normalized(caption) &&
-                    (name.namesClip(title, caption) || behindScenes.containsMatchIn(name.episodeTags(caption)))) return@all false
+                    (name.namesClip(title, caption) || behindScenes.containsMatchIn(name.episodeTags(caption)) ||
+                        clipCredit.containsMatchIn(name.episodeTags(caption)))) return@all false
                 name.consistentSeries(title, episode.season, series) ||
                     names.any { name.consistentSeries(it, episode.season, series) }
             }
@@ -2209,7 +2333,7 @@ internal class WatchedRelease private constructor(
             val origin = from?.takeUnless { it == episode.id }?.let { detail.episodeForPick(it) }
             val alias = watched?.filename?.takeIf { origin != null && it.isVideoMember() &&
                 episodeFileClaim(it, DebridResolver.Episode(origin.season, origin.episode)) == true
-            }?.let { seriesPrefix(headingCredit.replaceFirst(it, "")) }
+            }?.withoutMemberCredit()?.let(::seriesPrefix)
             val check = EpisodeLabelCheck(detail, episode, alias)
             if (!check.permitsCaption(row) ||
                 !listOfNotNull(row.filename, row.title, row.description, row.quality).all(check::agrees)) return false

@@ -57,7 +57,12 @@ class EpisodeEndWiringTest {
         assertTrue(body.contains("!episodeEnd.holdsCredits && closing.canHandoff("))
         assertTrue(body.contains("engine.completedEpisodeInput(currentPlayable, s)"))
         assertTrue(body.contains("recoveryNext() != null"))
-        assertTrue(body.contains("if (!lateCredits) progressTimeline.finish(s.positionMs, s.durationMs)"))
+        assertTrue(body.contains("!waitingForMarkers && !skipTimeline.holdsAdvance(s.durationMs) && recoveryNext(s) != null"))
+        assertTrue(body.contains("!requestedEnd && !progressTimeline.completedCreditsSkip("))
+        assertTrue(screen.contains("viewerEndSeek.reached(requestedEnd, live, playbackIntent.snapshot())"))
+        assertTrue(screen.contains("viewerEndSeek.issued(state, after, playbackIntent.snapshot())"))
+        assertTrue(screen.contains("viewerEndSeek.issued(before, after, playbackIntent.snapshot())"))
+        assertTrue(body.contains("if (!lateCredits && !requestedEnd) progressTimeline.finish(s.positionMs, s.durationMs)"))
         assertTrue(body.contains("episodeEnd?.capture(s, engine"))
         assertTrue(body.contains("currentOnEnded()"))
     }

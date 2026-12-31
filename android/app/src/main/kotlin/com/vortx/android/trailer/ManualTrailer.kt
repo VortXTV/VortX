@@ -41,9 +41,15 @@ internal class TrailerDelivery(
 
     fun refused() = video.denied() || audio?.denied() == true
 
-    fun playlistError(status: Int, failedUrl: String) {
-        if (master != null && runCatching { URI(failedUrl).providerMedia() }.getOrDefault(false) && video.record(status))
-            master.record(status)
+    @Volatile private var playlistFailed = false
+
+    fun failed() = playlistFailed || refused()
+
+    fun playlistError(status: Int, failedUrl: String, rememberRefusal: Boolean) {
+        if (master == null || !runCatching { URI(failedUrl).providerMedia() }.getOrDefault(false)) return
+        // A terminal playlist error ends this mount even when the viewer cannot receive an offer.
+        playlistFailed = true
+        if (rememberRefusal && video.record(status)) master.record(status)
     }
 }
 
@@ -57,13 +63,22 @@ internal fun Playable.bindTrailerOffer(id: String, current: () -> Boolean): Play
 
 internal fun Playable.recordTrailerPlaylistError(status: Int, failedUrl: String) {
     val mount = mountIdentity as? ManualTrailerMount ?: return
-    if (mount.delivery.matches(this) && mount.offer.current()) mount.delivery.playlistError(status, failedUrl)
+    if (mount.delivery.matches(this)) mount.delivery.playlistError(status, failedUrl, mount.offer.available())
+}
+
+/** Only a known failed delivery turns an otherwise clean end into a trailer failure. */
+internal fun Playable.shouldCloseFailedTrailer(ended: Boolean, failed: Boolean): Boolean {
+    if (!isTrailer) return false
+    if (failed) return true
+    if (!ended) return false
+    val mount = mountIdentity as? ManualTrailerMount ?: return false
+    return mount.delivery.matches(this) && mount.delivery.failed()
 }
 
 internal fun Playable.refusedTrailerOffer(ended: Boolean, failed: Boolean): ManualTrailerOffer? {
     if (!isTrailer || !ended && !failed) return null
     val mount = mountIdentity as? ManualTrailerMount ?: return null
-    return mount.offer.takeIf { mount.delivery.refused() && mount.delivery.matches(this) && it.current() }
+    return mount.offer.takeIf { mount.delivery.refused() && mount.delivery.matches(this) && it.available() }
 }
 
 /** Use the response clock and age including device sleep. With no Date, retain the wall-clock check. */

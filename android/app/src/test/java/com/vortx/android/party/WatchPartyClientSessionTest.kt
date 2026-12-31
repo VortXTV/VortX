@@ -958,7 +958,11 @@ class WatchPartyClientSessionTest {
         // The idle prompt has its own pause blocker. Remote progress must not advance an unattended title.
         val remote = screen.substringAfter("val applyPartyControl by").substringBefore("val captureCurrentPartyLeaderControl by")
         assertTrue(remote.contains("control.adjustment(current.positionMs, current.durationMs, timing)"))
-        assertTrue(remote.contains("if (!stillWatchingPrompt) adjustment.seekToMs?.let(::seekLocalTo)"))
+        val attended = remote.substringAfter("if (!stillWatchingPrompt) {", "").substringBefore("}")
+        assertTrue(attended.contains("progressTimeline.followHostClock(current)"))
+        assertTrue(attended.contains("adjustment.seekToMs?.let(::seekLocalTo)"))
+        assertTrue(attended.contains("partySession?.timingApplied(permit.owner, timing)"))
+        assertEquals(1, remote.split("::seekLocalTo").size - 1)
         // A valid control for a longer edition is consumed with no player action or room teardown.
         val noAction = remote.indexOf("?: return@withCurrentSubtitleOwner true")
         assertTrue(noAction in (remote.indexOf("policy.consume(") + 1) until remote.indexOf("::seekLocalTo"))

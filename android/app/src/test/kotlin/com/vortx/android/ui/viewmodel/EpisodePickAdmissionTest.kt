@@ -3,7 +3,9 @@ package com.vortx.android.ui.viewmodel
 import com.vortx.android.debrid.DebridService
 import com.vortx.android.debrid.TorrentRoutePlan
 import com.vortx.android.debrid.providerPlayIsCurrent
+import com.vortx.android.engine.EpisodeAudioReceipt
 import com.vortx.android.engine.EpisodePlaybackAccess
+import com.vortx.android.engine.StreamRanking
 import com.vortx.android.engine.WatchedRelease
 import com.vortx.android.engine.requirePeerFallbackAllowed
 import com.vortx.android.model.Episode
@@ -11,7 +13,16 @@ import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaDetail
 import com.vortx.android.model.Playable
 import com.vortx.android.model.SourceInstallation
+import com.vortx.android.model.StreamGroup
 import com.vortx.android.model.StreamSource
+import com.vortx.android.player.MountedAudioVerdict
+import com.vortx.android.player.PlaybackAudioIntent
+import com.vortx.android.player.PlaybackMetadata
+import com.vortx.android.player.PlaybackStartupEvidence
+import com.vortx.android.player.PlayerState
+import com.vortx.android.player.PlayerTrack
+import com.vortx.android.player.inheritedAudioDecision
+import com.vortx.android.sources.SourcePrefsSnapshot
 import com.vortx.android.usenet.AddonUsenetRoutes
 import com.vortx.android.usenet.AddonUsenetSelection
 import kotlinx.coroutines.runBlocking
@@ -169,5 +180,124 @@ class EpisodePickAdmissionTest {
         assertFalse(manual.accepts(direct, local(2)))
         assertNull(manual.route(direct.copy(url = "https://media.invalid/6")))
         assertFalse(manual.accepts(direct, cloud.copy(url = "https://media.invalid/6")))
+    }
+
+    private val prefs = SourcePrefsSnapshot.DEFAULT.copy(audioLanguages = listOf("en"))
+    private fun release(team: String, language: String = "", episode: String = "S01E05",
+                        news: Boolean = false, group: String? = null): StreamSource {
+        val file = listOf("Ghosts", episode, language, "1080p.WEB-DL.H264-$team.mkv")
+            .filter { it.isNotEmpty() }.joinToString(".")
+        val digest = file.hashCode().toUInt().toString(16).padStart(40, '0')
+        return row.copy(id = file, filename = file, isTorrent = !news, nativePlaybackToken = file,
+            infoHash = digest.takeUnless { news }, fileIdx = if (news) null else 0,
+            nzbUrl = if (news) "https://news.invalid/$file.nzb" else null,
+            bingeGroup = when (group) {
+                "hash" -> "torrentio|$digest"
+                "team" -> "fixture|$team"
+                else -> group
+            })
+    }
+
+    @Test fun panelPreviousAndRetryUseThePresentedCreditAndVoiceAfterAdmission() {
+        for (news in listOf(false, true)) for (group in listOf(null, "fixture|1080p", "hash", "team")) {
+            fun candidate(team: String, language: String = "", episode: String = "S01E05") =
+                release(team, language, episode, news, group)
+            val watched = candidate("NTb", episode = "S01E06")
+            val same = candidate("NTb", "German")
+            val quiet = candidate("NTb")
+            val other = candidate("FLUX", "German")
+            val unlabeled = candidate("FLUX")
+            val last = candidate("NTb", "English")
+            val film = candidate("NTb", episode = "")
+            val rows = listOf(film, candidate("FLUX", "English"), last, unlabeled, other, quiet, same,
+                candidate("NTb", "German", "S01E07"))
+            val pick = pick()
+            val order = EpisodePickOrder(watched, target, prefs, PlaybackBingeAudioPreference().inherited("de"))
+            for (batch in listOf(rows, rows.reversed())) {
+                val admitted = StreamRanking.rankedCandidates(
+                    groups = listOf(StreamGroup("Fixture", batch)), continuity = StreamRanking.signature(watched),
+                    binge = watched.bingeGroup, prefs = prefs, keepInstantSource = true, automaticBinge = true,
+                ).filter { pick.route(it) != null }
+                assertEquals("news=$news group=$group", listOf(same, quiet, other, unlabeled, last, film),
+                    order.ordered(admitted, pinned = false))
+            }
+            assertEquals("de", order.audioFor(other)?.language)
+            assertFalse(order.audioFor(other)!!.mayUseOtherMain)
+            assertNull(order.audioFor(film))
+            assertFalse(pick.accepts(same, cloud.copy(url = "https://media.invalid/Ghosts.S01E06.mkv")))
+        }
+    }
+
+    @Test fun onlyTheNumberedWatchedTeamCanUseAForeignMainAndItCannotReplaceThePreference() {
+        val watched = release("NTb", episode = "S01E04")
+        val other = release("FLUX", "Korean")
+        val matching = release("NTb", "Korean")
+        val sparse = release("NTb", "Korean", "")
+        val audio = PlaybackBingeAudioPreference().inherited("en")
+        val order = EpisodePickOrder(watched, target, prefs, audio)
+        assertEquals(listOf(matching), order.ordered(listOf(other, matching), pinned = false))
+        val tracks = listOf(PlayerTrack(1, "Main", "ko", selected = true, fileAudio = true))
+        val intent = order.audioFor(matching)!!
+        assertEquals("en", intent.language)
+        assertTrue(inheritedAudioDecision(intent, tracks).differentMain)
+        assertEquals(MountedAudioVerdict.WRONG, inheritedAudioDecision(order.audioFor(other)!!, tracks).verdict)
+        assertNull(order.audioFor(sparse))
+        val strict = EpisodePickOrder(watched, target, prefs.copy(preferredAudioOnly = true), audio)
+        assertTrue(strict.ordered(listOf(other, matching), pinned = false).isEmpty())
+        assertFalse(strict.audioFor(matching)!!.mayUseOtherMain)
+        val changed = EpisodePickOrder(watched, target, prefs.copy(preferredAudioOnly = true),
+            PlaybackAudioIntent("de", PlaybackAudioIntent.Role.MAIN))
+        val english = release("NTb", "English")
+        assertEquals(listOf(english), changed.ordered(listOf(english, matching), pinned = false))
+        assertNull(changed.audioFor(english))
+        val unknown = EpisodePickOrder(watched.copy(filename = null), target, prefs, audio)
+        assertTrue(unknown.ordered(listOf(matching), pinned = false).isEmpty())
+    }
+
+    @Test fun pinsAndExplicitAddonOrderKeepTheirOrderWithinProvenNonForeignRows() {
+        val watched = release("NTb", episode = "S01E06")
+        val other = release("FLUX")
+        val same = release("NTb")
+        val last = release("NTb", "German")
+        val sparse = release("NTb", episode = "")
+        for (pinned in listOf(true, false)) {
+            val order = EpisodePickOrder(watched, target, prefs.copy(useAddonOrder = !pinned),
+                PlaybackAudioIntent("en", PlaybackAudioIntent.Role.MAIN))
+            assertEquals(listOf(other, same, last, sparse),
+                order.ordered(listOf(sparse, last, other, same), pinned))
+        }
+    }
+
+    @Test fun cloudAndUsenetCanReportOnlyTheCurrentDecoderWithoutGrantingAutomaticPlayback() {
+        val video = cloud.copy(watchPartyVideoId = "show:1:4", mountIdentity = Any())
+        for (news in listOf(false, true)) {
+            val watched = release("NTb", episode = "S01E04", news = news)
+            assertTrue(WatchedRelease.observeEpisodeAudio(watched, "Friends"))
+            assertFalse(WatchedRelease.observeEpisodeAudio(watched.copy(nativePlaybackToken = null)))
+            assertFalse(WatchedRelease.observeEpisodeAudio(watched.copy(sourceInstallation = null)))
+            assertFalse(WatchedRelease.observeEpisodeAudio(watched.copy(liveEvidence = true)))
+            assertFalse(WatchedRelease.supportsEpisodePick(watched))
+            assertNull(WatchedRelease.capture(watched, video, 1080, "de", 0L))
+        }
+        for (receiptType in listOf(PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME,
+            PlaybackStartupEvidence.MPV_CONFIGURED_SETTLED_CLOCK)) {
+            val track = PlayerTrack(1, "Main", "de", selected = true, channels = 2, fileAudio = true)
+            val frame = PlayerState(startupEvidence = receiptType, audioTracks = listOf(track), seekLoad = 2L,
+                metadata = PlaybackMetadata(audioSelected = true, audioTrackId = 1, audioLanguage = "de",
+                    audioCodec = "audio/aac", audioChannels = 2))
+            var state = frame
+            val receipt = EpisodeAudioReceipt(video)
+            receipt.attach { state }
+            assertNull(receipt.heardLanguage(video))
+            receipt.observe(frame)
+            assertEquals("de", receipt.heardLanguage(video))
+            assertNull(receipt.heardLanguage(video.copy(mountIdentity = Any())))
+            state = frame.copy(seekRevision = 1L)
+            assertNull(receipt.heardLanguage(video))
+            state = frame.copy(audioTracks = listOf(track.copy(fileAudio = false)))
+            assertNull(receipt.heardLanguage(video))
+            receipt.detach()
+            assertNull(receipt.heardLanguage(video))
+        }
     }
 }

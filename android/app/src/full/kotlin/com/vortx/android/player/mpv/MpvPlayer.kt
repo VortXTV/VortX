@@ -179,6 +179,7 @@ class MpvPlayer private constructor(
     @Volatile private var volumeRejected = false
     private val sessionAudioPreset = SessionAudioPresetSession()
     private val seekReceipt = PlaybackSeekReceipt()
+    private var pendingSeekCheck: Job? = null
     private val _state = MutableStateFlow(PlayerState(sessionAudioPreset = sessionAudioPreset.state))
     override val state: StateFlow<PlayerState> = _state.asStateFlow()
     override val subtitleDelayAvailable: Boolean = true
@@ -557,6 +558,20 @@ class MpvPlayer private constructor(
                     val revision = seekReceipt.begin()
                     _state.update { it.copy(seekRevision = revision, seekPending = true,
                         seekTargetMs = target, seekLandingMs = null) }
+                    pendingSeekCheck?.cancel()
+                    pendingSeekCheck = runtimePolicyScope.launch {
+                        delay(4_000L)
+                        withPlaybackClock {
+                            if (released.get() || originalPlaybackOwner?.isActive != true ||
+                                _state.value.seekRevision != revision || mpv.getPropertyBoolean("seeking") != false)
+                                return@withPlaybackClock
+                            val current = _state.value
+                            if (seekReceipt.expireMpvSeek(current, revision) !== current) {
+                                synchronized(prefetchLock) { keptOpenPosition.reset() }
+                                _state.update { seekReceipt.expireMpvSeek(it, revision) }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -834,6 +849,7 @@ class MpvPlayer private constructor(
                     finalTransportStarted = true
                 }
                 MPVLib.Event.SEEK -> withPlaybackClock {
+                    pendingSeekCheck?.cancel()
                     val current = _state.value
                     metadataLoadIdentity.seek(current.seekRevision.takeIf { current.seekPending })
                     resetMotionSamples()
@@ -1007,6 +1023,7 @@ class MpvPlayer private constructor(
             // new engine would: no position, duration, tracks or end left from the previous file.
             val newFile = lastLoadedUrl != null && lastLoadedUrl != playable.url
             lastLoadedUrl = playable.url
+            pendingSeekCheck?.cancel()
             val revision = seekReceipt.reset()
             _state.update {
                 (if (newFile) freshPlayerStateForLoad().copy(isPaused = it.isPaused) else it).copy(

@@ -43,12 +43,15 @@ internal fun PlayerState.hasPlaybackReceipt() = !isBuffering && hasPresentedSour
 
 private fun PlayerState.hasPresentedSource(): Boolean {
     if (seekPending || hasError || hasEnded || engineFallbackReason != null) return false
-    return when (startupEvidence) {
+    return hasStartupReceipt()
+}
+
+private fun PlayerState.hasStartupReceipt() =
+    when (startupEvidence) {
         PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME, PlaybackStartupEvidence.SAME_MEDIA_REMOUNT,
         PlaybackStartupEvidence.MPV_CONFIGURED_SETTLED_CLOCK, PlaybackStartupEvidence.AUDIO_ONLY -> true
         PlaybackStartupEvidence.AWAITING, PlaybackStartupEvidence.UNAVAILABLE -> false
     }
-}
 
 internal fun PlayerPlaybackSessionKey.ownsPlaybackReceipt(current: PlayerPlaybackSessionKey, engineMatches: Boolean) =
     engineMatches && outerSessionId == current.outerSessionId && revision == current.revision && playable === current.playable
@@ -84,7 +87,10 @@ internal class ManualEpisodeResume(private val targetMs: Long) {
         if (state.seekRevision != state.seekLoad && state.seekRevision != issuedRevision) {
             // A viewer's own accepted seek, including a rewind to zero, supersedes this jump.
             viewerTarget = state.seekTargetMs ?: state.seekLandingMs ?: viewerTarget
-            if (state.hasPlaybackReceipt() && state.seekLandingMs != null) retire()
+            if (state.hasPlaybackReceipt()) {
+                if (state.seekLandingMs != null || state.positionMs >= targetMs) retire()
+                else viewerTarget = null // No SEEK arrived. Keep the saved point until natural catch-up.
+            }
             return
         }
         if (!state.hasPlaybackReceipt() || state.durationMs <= 0L) return
@@ -92,8 +98,8 @@ internal class ManualEpisodeResume(private val targetMs: Long) {
         if (override != null) {
             if (kotlin.math.abs(state.positionMs - override) <= 2_000L || state.positionMs >= override) retire()
         } else if (state.seekRevision != state.seekLoad) {
-            val landed = state.seekLandingMs ?: return
-            if (kotlin.math.abs(landed - targetMs) <= 2_000L || state.positionMs >= targetMs) retire()
+            val landed = state.seekLandingMs
+            if (state.positionMs >= targetMs || landed != null && kotlin.math.abs(landed - targetMs) <= 2_000L) retire()
         } else if (targetMs >= state.durationMs - 10_000L || state.positionMs >= targetMs) {
             // The file is already over at this point, or normal playback has reached it.
             retire()
@@ -103,6 +109,37 @@ internal class ManualEpisodeResume(private val targetMs: Long) {
             if (issued.seekLoad == state.seekLoad && issued.seekRevision > state.seekRevision)
                 issuedRevision = issued.seekRevision
         }
+    }
+}
+
+/** Scoped to one mounted engine. An explicit jump can navigate at a real EOF without
+ * turning the requested destination, or the last frame before it, into watched time. */
+internal class ViewerEndSeek {
+    private data class Request(val load: Long, val revision: Long, val duration: Long, val target: Long, val intent: Long) {
+        fun matches(state: PlayerState, viewer: PlaybackIntentState) =
+            state.seekLoad == load && state.seekRevision == revision && state.durationMs == duration &&
+                state.seekPending && state.seekTargetMs == target && !state.hasError &&
+                state.engineFallbackReason == null && viewer.viewerIntentRevision == intent
+    }
+    private var request: Request? = null
+
+    fun issued(before: PlayerState, after: PlayerState, intent: PlaybackIntentState) {
+        // Another button press can supersede a seek before the renderer settles. Carry forward
+        // only our own uninterrupted chain, never an opening resume or an automatic skip.
+        val fromViewer = before.hasPlaybackReceipt() || (!before.hasEnded && request?.matches(before, intent) == true)
+        val target = after.seekTargetMs
+        request = if (fromViewer && intent.userWantsPlay && before.durationMs > 0L &&
+            before.seekLoad == after.seekLoad && after.seekRevision > before.seekRevision &&
+            after.durationMs == before.durationMs && after.seekPending && target != null && target in 0L..after.durationMs &&
+            !after.hasError && after.engineFallbackReason == null)
+            Request(after.seekLoad, after.seekRevision, after.durationMs, target, intent.viewerIntentRevision)
+        else null
+    }
+
+    fun reached(end: PlayerState, current: PlayerState, intent: PlaybackIntentState): Boolean {
+        val issued = request ?: return false
+        return intent.userWantsPlay && intent.blockers.isEmpty() && issued.target == issued.duration &&
+            issued.matches(end, intent) && current.seekPending && end.stillEnded(current)
     }
 }
 
@@ -125,6 +162,13 @@ internal class PlayerProgressTimeline(
         if (closed || remoteActive || remoteProtected || originalPlaybackOwner?.isActive != true ||
             mountedState?.invoke() !== sample || !admitted() || !valid(sample.positionMs, sample.durationMs)) return
         opening.observe(token, sample, seek)
+    }
+
+    // Only an admitted control for this file takes over an outstanding personal resume.
+    // Even a heartbeat already in sync is authoritative, and leaving must not replay the jump.
+    fun followHostClock(sample: PlayerState) {
+        if (!closed && !remoteActive && !remoteProtected && originalPlaybackOwner?.isActive == true &&
+            mountedState?.invoke() === sample && !sample.hasEnded && !sample.hasError && admitted()) episodeResume?.retire()
     }
 
     private var remote: PlayerProgressSnapshot? = null
@@ -260,7 +304,10 @@ internal class PlayerProgressTimeline(
     fun local(positionMs: Long, durationMs: Long, buffering: Boolean = false) {
         // Periodic samples cannot acknowledge a seek: the real engine/generation receipt above does.
         if (closed || remoteActive || remoteProtected || buffering) return
-        if (mountedState != null && mountedState()?.seekPending != false) return
+        if (mountedState != null) {
+            val live = mountedState() ?: return
+            if (!live.hasStartupReceipt() || live.seekPending || live.positionMs != positionMs || live.durationMs != durationMs) return
+        }
         // A cut can arrive after a legitimate tick has already crossed the watched threshold.
         val resumeOnly = durationMs > 0L && cwItemIsFinished("series", positionMs.toFloat() / durationMs, 0, 0)
         publish(PlayerProgressSnapshot(owner, positionMs, durationMs, resumeOnly))
@@ -306,7 +353,7 @@ internal class PlayerProgressTimeline(
         if (remoteProtected) return flushRemote()
         if (confirmedLocal != null || state.isRejectedPlayerEnd(playable)) return
         val current = if (mountedState != null) mountedState() ?: return else state
-        if (current.seekPending || current.isRejectedPlayerEnd(playable)) return
+        if (!current.hasStartupReceipt() || current.seekPending || current.isRejectedPlayerEnd(playable)) return
         if (viewerExit && !wouldFinishStory(current.positionMs, current.durationMs) &&
             (current.hasPlaybackReceipt() || sameRebuffer(current)))
             finish(current.positionMs, current.durationMs)

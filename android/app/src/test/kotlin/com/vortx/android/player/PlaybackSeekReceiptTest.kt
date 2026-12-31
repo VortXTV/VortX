@@ -58,6 +58,31 @@ class PlaybackSeekReceiptTest {
         assertTrue(receipt.landingMs == 302_100L)
     }
 
+    @Test fun missingMpvSeekExpiresOnlyItsOwnUnacknowledgedCommandAndNeverCreatesALanding() {
+        val first = command().copy(seekTargetMs = 900_000L)
+        val now = command().copy(positionMs = 23_000L, seekTargetMs = 780_000L)
+        assertEquals(now, receipt.expireMpvSeek(now, first.seekRevision))
+        assertEquals(first, receipt.expireMpvSeek(first, first.seekRevision))
+        for (failed in listOf(now.copy(hasError = true), now.copy(hasEnded = true)))
+            assertEquals(failed, receipt.expireMpvSeek(failed, now.seekRevision))
+        val expired = receipt.expireMpvSeek(now, now.seekRevision)
+        assertFalse(expired.seekPending)
+        assertEquals(now.positionMs, expired.positionMs)
+        assertNull(expired.seekLandingMs)
+        assertNull(expired.seekTargetMs)
+        receipt.moving(expired)
+        receipt.mpvRestart(expired)
+        assertFalse(receipt.needsMpvClock(expired))
+        val cached = command()
+        receipt.moving(cached)
+        assertEquals(cached, receipt.expireMpvSeek(cached, cached.seekRevision))
+        receipt.mpvRestart(cached)
+        assertTrue(receipt.needsMpvClock(cached))
+        val replaced = command()
+        receipt.reset()
+        assertEquals(replaced, receipt.expireMpvSeek(replaced, replaced.seekRevision))
+    }
+
     @Test fun mpvCannotConsumeAStartOrSupersededRestartAndCanWaitForCacheAfterRestart() {
         val first = command()
         receipt.mpvRestart(first)
