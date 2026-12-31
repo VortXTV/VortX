@@ -306,10 +306,11 @@ actor DirectTrailerSource {
     private func shelfClip(_ address: URL?, isFilm: Bool) async throws -> Candidate? {
         let start = "id=\"videos\"", end = "</script>"
         guard let address, let page = try await read(address, through: [start, end], limit: 1_048_576),
-              let name = Self.matches("<title>([^<]*) - Trailers", in: page).first?.first.map(Self.bare),
+              let name = Self.matches("<title>([^<]*) - Trailers", in: page).first?.first.map(Self.words),
               let script = page.range(of: start).map({ page[$0.upperBound...] }), let open = script.firstIndex(of: ">"),
-              let entries = try? JSONSerialization.jsonObject(with: Data(script[open...].dropFirst().dropLast(end.count).utf8)) as? [Any],
-              let trailer = entries.compactMap({ Self.trailer($0, of: name, isFilm: isFilm) }).min(by: { $0.rank < $1.rank }) else { return nil }
+              let entries = try? JSONSerialization.jsonObject(with: Data(script[open...].dropFirst().dropLast(end.count).utf8)) as? [Any] else { return nil }
+        let isUsed = entries.contains { (($0 as? [String: Any])?["title"] as? String).flatMap { Self.end(of: name, in: Self.parts($0)) } != nil }
+        guard let trailer = entries.compactMap({ Self.trailer($0, of: name, isUsed: isUsed, isFilm: isFilm) }).min(by: { $0.rank < $1.rank }) else { return nil }
         if Self.serves(trailer.file) {
             return isRefused(trailer.file) ? nil
                 : Candidate(clip: Clip(source: "rt", picture: trailer.file, sound: nil, height: 0, seconds: trailer.seconds))
@@ -330,35 +331,73 @@ actor DirectTrailerSource {
         }
     }
 
-    /// An entry of the page's list that is a real trailer of exactly this title. For a series that is the first season
-    /// or the series as a whole, because a later season gives the story away. Whole ones come first, then those that
-    /// are called nothing but Trailer, and a cinema return comes last.
-    private static func trailer(_ entry: Any, of name: String, isFilm: Bool) -> (file: URL, seconds: Double, rank: (Int, Int, Int))? {
+    /// An entry of the page's list that is a real trailer of this title. For a series that is the first season or the
+    /// series as a whole, because a later season gives the story away. Whole ones come first, then those that are
+    /// called nothing but Trailer, and a cinema return comes last. Among equals the page's own name goes first.
+    /// `isUsed` says that the page has entries under that name.
+    private static func trailer(_ entry: Any, of name: [Word], isUsed: Bool, isFilm: Bool)
+        -> (file: URL, seconds: Double, rank: (Int, Int, Int, Int))? {
         guard let entry = entry as? [String: Any], entry["videoType"] as? String == "TRAILER", entry["isRedBand"] as? Bool != true,
               let title = entry["title"] as? String,
               let seconds = (entry["durationInSeconds"] as? String).flatMap({ Double($0) }), (1...3600).contains(seconds),
               let file = (entry["file"] as? String).flatMap({ URL(string: $0) }),
               serves(file) || allows(file, on: ["link.theplatform.com"]) else { return nil }
-        // A name may hold colons itself. An entry under another name is about something else, a film inside the show
-        // or how it was made.
-        let parts = title.lowercased().components(separatedBy: ": ")
-        guard let own = (1..<parts.count).last(where: { bare(parts.prefix($0).joined()) == name }) else { return nil }
-        let kind = parts.dropFirst(own).joined(separator: ": ")
-        func says(_ pattern: String) -> Bool { !matches("(\(pattern))", in: kind).isEmpty }
+        // A name may hold colons itself. For a film all that stands before the kind of the clip is name, a sequel's too.
+        let parts = parts(title)
+        guard let start = (1..<parts.count).first(where: { !matches("\\b(season|trailer)\\b", in: parts[$0]).isEmpty }) else { return nil }
+        let own = end(of: name, in: parts).flatMap { isFilm && $0 < start ? nil : $0 }
+        // An entry under another name is about something else, a film inside the show or how it was made.
+        guard let beside = own != nil ? "" : extra(in: words(parts.prefix(start).joined(separator: ": ")), beside: name, isUsed: isUsed) else { return nil }
+        let kind = parts.dropFirst(own ?? start).joined(separator: ": ")
+        func says(_ pattern: String) -> Bool { !matches("(\(pattern))", in: beside + kind).isEmpty }
         guard says("\\btrailer\\b"),
               !says("\\b(teaser|sneak|peek|clip|featurette|opening|title sequence|credits|announcement|episode|finale|preview|spot|first look"
-                    + "|making of|behind the scenes|special|weeks? ahead|this season on|on this season|coming up|still to come)\\b"),
-              isFilm || says("^(official )?trailer\\b|^[a-z]*[- ]?series\\b|\\bseason (1|one)\\b")
+                    + "|making of|behind the scenes|special|weeks? ahead|this season on|on this season|coming up|still to come)\\b|^making\\b"),
+              isFilm || says("\\bseason (1|one)\\b" + (own == nil ? "" : "|^(official )?trailer\\b|^[a-z]*[- ]?series\\b"))
                   && !says("\\bseasons?\\b(?! (1|one)\\b)|\\b(part|volume) ([2-9]|two|three)\\b") else { return nil }
-        let addition = says("^(season (1|one) |[a-z]*[- ]?series )?trailer( #?[0-9]+)?$") ? 0
-            : says("\\banniversary\\b|\\bre-?release\\b") ? 2 : 1
-        return (file, seconds, (seconds >= wholeSeconds ? 0 : 1, addition, says("\\btrailer( #?[0-9]+)?$") ? 0 : 1))
+        let isPlain = !matches("^(season (1|one) |[a-z]*[- ]?series )?trailer( #?[0-9]+)?$", in: kind).isEmpty
+        let addition = isPlain ? 0 : says("\\banniversary\\b|\\bre-?release\\b") ? 2 : 1
+        return (file, seconds, (seconds >= wholeSeconds ? 0 : 1, addition, says("\\btrailer( #?[0-9]+)?$") ? 0 : 1, own == nil ? 1 : 0))
     }
 
-    /// The letters and digits of a name. The page and its entries do not agree on accents and signs.
-    private static func bare(_ name: String) -> String {
-        name.replacingOccurrences(of: "&[a-z0-9#]+;", with: "", options: .regularExpression)
-            .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil).filter { $0.isLetter || $0.isNumber }
+    private static func parts(_ title: String) -> [String] { title.lowercased().components(separatedBy: ": ") }
+
+    /// How many parts of an entry's title are the page's name, letter for letter.
+    private static func end(of name: [Word], in parts: [String]) -> Int? {
+        (1..<parts.count).last { words(parts.prefix($0).joined(separator: ": ")).map(\.text).joined() == name.map(\.text).joined() }
+    }
+
+    /// What an entry's name says beside the page's when both mean the same title, or nil. One of them begins or ends
+    /// with the other, and a mark sets the rest off. So "Leon: The Professional" is "The Professional", but "The Dark
+    /// Knight" is not "The Dark Knight Rises". A number or a part is a sequel, and 3D another version. One word in
+    /// common, or a subtitle the page does not have, may be another title too. They count only where no entry has the
+    /// page's own name.
+    private static func extra(in own: [Word], beside name: [Word], isUsed: Bool) -> String? {
+        let isLonger = own.count > name.count, (short, long) = isLonger ? (name, own) : (own, name)
+        let leads = long.starts(with: short) { $0.text == $1.text }
+        let rest = leads ? long.dropFirst(short.count) : long.dropLast(short.count), edge = leads ? short.count : rest.count
+        guard !short.isEmpty, !rest.isEmpty, leads || long.suffix(short.count).elementsEqual(short, by: { $0.text == $1.text }),
+              long[edge].isSetOff,
+              !rest.contains(where: { !matches("^([0-9]+d?|part|chapter|vol|volume|episode|[ivx]{2,})$", in: $0.text).isEmpty }),
+              !isUsed || short.count > 1 && !(isLonger && leads) else { return nil }
+        return isLonger ? rest.map { $0.text + " " }.joined() : ""
+    }
+
+    private struct Word {
+        /// The letters and digits. The page and its entries do not agree on accents and signs.
+        let text: String
+        /// Behind a colon, a dash or a bracket, or behind whose film it is: "Marvel's The Avengers".
+        let isSetOff: Bool
+    }
+
+    private static func words(_ name: String) -> [Word] {
+        var isSetOff = false
+        return name.replacingOccurrences(of: "&[a-z0-9#]+;", with: "", options: .regularExpression)
+            .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil).split(whereSeparator: \.isWhitespace).compactMap { piece in
+                let text = piece.filter { $0.isLetter || $0.isNumber }, wasSetOff = isSetOff
+                isSetOff = [":", "-", "\u{2013}", "'s", "\u{2019}s"].contains { piece.hasSuffix($0) }
+                return text.isEmpty ? nil : Word(text: text, isSetOff: wasSetOff || piece.hasPrefix("(") || text == "or")
+            }
     }
 
     // MARK: Reading

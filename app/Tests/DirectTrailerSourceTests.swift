@@ -360,6 +360,7 @@ private func find(_ pages: [(String, Pages.Reply)], in place: DirectTrailerSourc
                                    entry("A Film: International Trailer - Now Playing", id: "note"), entry("A Film: Final Trailer", id: "final")],
                                   type: "movie", of: "A Film")
         precondition(returned == "final", "a cinema return comes last, and a plain end before a note")
+        await testNames(pick)
         let extras = await pick(["The Making of A Film: Trailer", "Behind the Scenes Trailer", "Special Trailer"].map { entry("A Film: " + $0) },
                                 type: "movie", of: "A Film")
         precondition(extras == nil)
@@ -377,6 +378,56 @@ private func find(_ pages: [(String, Pages.Reply)], in place: DirectTrailerSourc
         let straight = await find([(graph, ids(store: nil))] + tomatoes([entry("A Film: Trailer 1", file: files + "/film.mp4")]))
         precondition(straight?.picture.absoluteString == files + "/film.mp4" && pages.hosts.last == "www.rottentomatoes.com")
         print("Direct trailer titles, seasons, spoilers and file sizes passed")
+    }
+
+    /// Names that are not the page's own, letter for letter.
+    static func testNames(_ pick: ([String], String, String) async -> String?) async {
+        func plays(_ titles: [(String, String)], on name: String, _ type: String = "movie") async -> String? {
+            await pick(titles.enumerated().map { entry($1.0, $1.1, id: "\($0)") }, type, name)
+        }
+        for (title, name, type, isSame) in [
+            ("Birdman: Trailer 1", "Birdman or (The Unexpected Virtue of Ignorance)", "movie", true),
+            ("Birdman or (The Unexpected Virtue of Ignorance): Trailer 1", "Birdman", "movie", true),
+            ("Marvel\u{2019}s The Avengers: Trailer 1", "The Avengers", "movie", true), ("Star Wars: Andor: Season 1 Trailer", "Andor", "series", true),
+            ("Terminator 2: Trailer 1", "Terminator 2: Judgment Day", "movie", true),
+            ("Birds of Prey: Trailer 2", "Birds of Prey (and the Fantabulous Emancipation of One Harley Quinn)", "movie", true),
+            // A series that names no season keeps to the exact name.
+            ("Arcane: Trailer", "Arcane: League of Legends", "series", false), ("Arcane: Limited Series Trailer", "Arcane: League of Legends", "series", false),
+            ("Arcane: Season 1 Trailer", "Arcane: League of Legends", "series", true), ("Arcane: Season 2 Trailer", "Arcane: League of Legends", "series", false),
+            ("Arcane: Season 1 Volume 2 Trailer", "Arcane: League of Legends", "series", false),
+            ("American Horror Story: Murder House: Season 1 Trailer", "American Horror Story", "series", true),
+            // A sequel, a spin off, a version of its own, or a word that only looks the same.
+            ("Dune: Trailer 1", "Dune: Part Two", "movie", false), ("Dune: Part Two: Trailer 1", "Dune", "movie", false),
+            ("Alien: Romulus: Trailer 1", "Alien", "movie", false), ("Top Gun: Maverick: Trailer 1", "Top Gun", "movie", false),
+            ("The Dark Knight: Trailer 1", "The Dark Knight Rises", "movie", false),
+            ("Blade Runner: Trailer 1", "Blade Runner 2049", "movie", false), ("Suicide Squad: Trailer 1", "The Suicide Squad", "movie", false),
+            ("Rocky: Trailer 1", "Rocky: Chapter III", "movie", false), ("A Film: A Night 3D: Trailer 1", "A Film: A Night", "movie", false),
+            ("A Film 3D: Trailer 1", "A Film", "movie", false), ("A Film (3D): Trailer 1", "A Film", "movie", false),
+            ("Dark: Season 1 Trailer", "Dark Matter", "series", false), ("Dark Matter: Season 1 Trailer", "Dark", "series", false),
+            ("Fear the Walking Dead: Season 1 Trailer", "The Walking Dead", "series", false), ("Special: Trailer", "A Special Day", "movie", false),
+            ("Monsters: The Story: Season 1 Trailer", "Monster", "series", false), ("Trailer 1", "Trailer Park: The Film", "movie", false),
+            // What is refused is refused before the name as well, but never inside it.
+            ("The Making of: A Film: Trailer", "A Film", "movie", false), ("Making: A Film: Trailer", "A Film", "movie", false),
+            ("Behind the Scenes: A Film: Trailer", "A Film", "movie", false), ("Special: Trailer 1", "Special", "movie", true),
+            ("The Clip: Trailer 1", "The Clip: A Story", "movie", true), ("The Clip: Teaser Trailer", "The Clip: A Story", "movie", false)
+        ] {
+            let found = await plays([(title, "120.5")], on: name, type)
+            precondition((found != nil) == isSame, "\(title) on the page of \(name)")
+        }
+        let own = "A Film: A Night", near = "A Film"
+        for (titles, wanted, why) in [
+            ([(near + ": Trailer 2", "120.5"), (own + ": Trailer 1", "120.5")], "1", "the own name first among equals"),
+            ([(own + ": Trailer 1", "30.5"), (near + ": Trailer 2", "120.5")], "1", "but whole before short"),
+            ([(own + ": International Trailer", "120.5"), (near + ": Trailer 2", "120.5")], "1", "and plain before an addition")
+        ] {
+            let found = await plays(titles, on: own)
+            precondition(found == wanted, why)
+        }
+        // One word alone is the title only while no entry has the full name.
+        let clip = ("Alien: Romulus: Movie Clip - Run", "60"), first = ("Alien: Trailer 1", "120.5")
+        let alone = await plays([first], on: "Alien: Romulus"), beside = await plays([first, clip], on: "Alien: Romulus")
+        precondition(alone == "0" && beside == nil)
+        print("Direct trailer names near the page's own passed")
     }
 
     /// The trailers of real pages, in the order of the page, and the one to play. None leaves the choice to YouTube.
@@ -403,19 +454,44 @@ private func find(_ pages: [(String, Pages.Reply)], in place: DirectTrailerSourc
             ("Your Name", true, [("10th Anniversary Trailer", 87.129), ("Trailer 1", 106.106)], 1),
             ("Pulp Fiction", true, [("Trailer", 81.123)], 0)
         ]
+        // These pages and their entries use different names, so the titles are whole here.
+        let renamed: [(name: String, isFilm: Bool, entries: [(String, Double)], pick: Int?)] = [
+            ("Arcane: League of Legends", false, [("Arcane: Season 2 'Act 3' Trailer", 50.092), ("Arcane: Season 2 Act 2 Trailer", 66.167),
+                ("Arcane: Season 2 Trailer - Come Play", 109.375), ("Arcane: Season 2 'Geeked Week' Sneak Peek", 142.16), ("Arcane: Season 2 Trailer", 126.918),
+                ("Arcane: Season 2 Teaser", 47.798), ("Arcane: Season 1 Teaser - Act III", 55.847), ("Arcane: Sneak Peek - A Score To Settle", 124.291),
+                ("Arcane: Season 1 Trailer", 150.984), ("Arcane: Season 1 Final Trailer", 129.129)], 8),
+            ("The Professional", true, [("Leon: The Professional: Trailer 1", 148.273)], 0),
+            ("Marvel's the Avengers", true, [("Marvel's the Avengers: Featurette - Kevin Feige on The Avengers Entering the National Film Registry", 87.833),
+                ("Avengers: Infinity War: Easter Eggs", 379.004), ("The Avengers: Trailer 2", 142.184), ("The Avengers: Trailer 1", 115.616)], 2),
+            ("Birdman or (The Unexpected Virtue of Ignorance)", true, [("Birdman: Trailer 1", 164.164), ("Birdman: Teaser Trailer 1", 106.106)], 0),
+            ("Birds of Prey (and the Fantabulous Emancipation of One Harley Quinn)", true, [("Birds of Prey: Trailer 2", 139.598),
+                ("Birds of Prey (and the Fantabulous Emancipation of One Harley Quinn): Trailer 1", 120.996),
+                ("Birds of Prey (and the Fantabulous Emancipation of One Harley Quinn): Teaser Trailer 1", 19.645)], 1),
+            ("Terminator 2: Judgment Day", true, [("Terminator 2: Judgment Day 3D: Trailer 2", 93.594), ("Terminator 2: Judgment Day 3D: Trailer 1", 95.178),
+                ("Terminator 2: Judgment Day: Trailer 1", 123.04), ("Terminator 2: Judgement Day 3D: Trailer 1", 95.178)], 2),
+            ("Band of Brothers", false, [("Band of Brothers Legacy: Trailer", 94.928), ("Band of Brothers: Trailer", 124.958)], 1),
+            ("The Witcher", false, [("The Witcher: Season 4 Trailer", 136.125), ("The Witcher: Season 2 Trailer", 156.698),
+                ("Making The Witcher: Trailer", 59.601), ("The Witcher: Season 1 Final Trailer", 96.542)], 3),
+            ("Monster", false, [("Monster: The Ed Gein Story: Limited Series Trailer", 160.16),
+                ("Monsters: The Lyle and Erik Menendez Story: Limited Series Trailer", 150.317)], nil),
+            ("American Crime Story", false, [("Impeachment: American Crime Story: Trailer - Someone Important", 94.803),
+                ("Impeachment: American Crime Story: Season Trailer", 106.064), ("The Assassination of Gianni Versace: American Crime Story: Season 2 Trailer", 76.451),
+                ("The People v. O.J. Simpson: American Crime Story: Episode 2 Trailer", 30.03)], nil)
+        ]
         // These stand on the page of the show without its name.
         let others = ["Dawn of the Seven: Trailer 1", "The Making of The Rings of Power: Trailer"]
-        for list in lists {
-            let titles = list.entries.enumerated().map { index, item in
-                entry(others.contains(item.0) ? item.0 : list.name + ": " + item.0, "\(item.1)", id: "n\(index)")
-            }
+        let whole = lists.map { list in
+            (list.name, list.isFilm, list.entries.map { (others.contains($0.0) ? $0.0 : list.name + ": " + $0.0, $0.1) }, list.pick)
+        }
+        for list in whole + renamed as [(name: String, isFilm: Bool, entries: [(String, Double)], pick: Int?)] {
+            let titles = list.entries.enumerated().map { index, item in entry(item.0, "\(item.1)", id: "n\(index)") }
             // The clip of the store is the diner talk of Pulp Fiction, 168 seconds of it.
             let clip = await find([(graph, ids(store: list.isFilm ? "umc.cmc.film1" : nil, list: list.isFilm ? "m/a_film_2024" : "tv/a_show"))]
                 + apple(segments: segments([168.46])) + tomatoes(titles, of: list.name, at: list.isFilm ? filmList : showList),
                 type: list.isFilm ? "movie" : "series")
             precondition(clip?.seconds == list.pick.map { list.entries[$0].1 } && clip?.source ?? "rt" == "rt", "\(list.name): \(clip?.seconds ?? 0)")
         }
-        print("Direct trailer recorded lists of eleven titles passed")
+        print("Direct trailer recorded lists of \(lists.count + renamed.count) titles passed")
     }
 
     static func testLanguages() async {

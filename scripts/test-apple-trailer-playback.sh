@@ -89,6 +89,16 @@ for name, video, owns in [("playExtra(_ video", "video.key", "ownsTrailerAction(
         rest = rest.split(step, 1)[1]
     assert "DirectTrailerSource" not in picked and "preferredTrailer(" not in picked, name
 assert "LiveStationPrivacy.shared.revision && presenter.request == nil" in picked and "targetIsCurrent(videoID: targetVideoID" in picked
+# Its lookup takes seconds. Leaving the page, a second press and every other choice of the viewer end it.
+assert "guard !Task.isCancelled else { return false }" in detail.split("private func targetIsCurrent(", 1)[1].split("if let randomAttempt", 1)[0]
+assert "@State private var trailerPlaybackTask: Task<Void, Never>?" in detail and detail.count("await playTrailerStream(stream)") == 1
+pressed = detail.split("        didAutoPick = true\n        downloadLaunchID = nil\n        sourceHandoff.retire()\n", 1)[1]
+assert pressed.index("trailerPlaybackTask?.cancel()") < pressed.index("if stream.isYouTubeTrailer {") \
+    < pressed.index("trailerPlaybackTask = Task { @MainActor in await playTrailerStream(stream) }")
+ends = detail.split("trackerPlaybackTask?.cancel()\n")[1:]
+assert len(ends) == 12 and all(end.lstrip().startswith("trailerPlaybackTask?.cancel()\n") for end in ends), "a late trailer must not open over a newer choice"
+left = detail.split("sourceHandoff.disappear()", 1)[1].split("leaveTorBoxWaits()", 1)[0]
+assert "trailerPlaybackTask?.cancel()" in left
 opens = {str(path.relative_to(root)): path.read_text().count("TrailerOpening.choose(") for path in root.glob("Sources*/**/*.swift")}
 assert {path: count for path, count in opens.items() if count} == {"SourcesTV/DetailView.swift": 3, "SourcesShared/PosterTrailerMenu.swift": 1}, \
     "a pasted link, a cinema intro and a preview play as before"
