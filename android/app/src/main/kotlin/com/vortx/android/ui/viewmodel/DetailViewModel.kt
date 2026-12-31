@@ -116,6 +116,7 @@ import com.vortx.android.player.warm.PreparedTransportPolicy
 import com.vortx.android.player.warm.SourceWarmer
 import com.vortx.android.singularity.SourceIndexClient
 import com.vortx.android.singularity.SourceIndexServeSource
+import com.vortx.android.trailer.ManualTrailerOffer
 import com.vortx.android.trailer.TrailerCoordinator
 import com.vortx.android.trailer.catalogueTrailerId
 import com.vortx.android.trailer.publicTrailerCard
@@ -4664,48 +4665,78 @@ class DetailViewModel(
 
     /// Keep explicit dubs and direct-only trailers. Only a public title without a clip needs discovery.
     fun playTrailer() {
+        playTrailer(null, null)
+    }
+
+    /** Keep the language on this tap. A cancelled chip must not affect a different viewer or preshow. */
+    internal fun playTrailer(youTubeId: String?, language: String?) {
         clearRandomEpisodePick()
         if (_playback.value is Playback.Resolving) return
         val request = sourceRequestFence.currentToken() ?: return
         if (!sourceRequestFence.accepts(request, sourceSticky.currentProfileId())) return
         val detail = (_meta.value as? UiState.Success)?.data ?: return
         if (!isRouteAdmissionCurrent()) return
+        if (language != null && (language.isBlank() || youTubeId == null || youTubeId != detail.trailerYouTubeId)) return
         val discover = if (detail.hasManualTrailer) null else detailTrailerCard(detail) ?: return
+        val viewer = PlaybackOwnerEpoch.capture() ?: return
+        val languages = trackPrefs.trailerAudioLanguages
+        val languageSetting = trackPrefs.trailerLanguage
         resetPlaybackAudioIntent()
         _playback.value = Playback.Resolving
         playbackResolveJob?.cancel()
         val resolveLease = playbackResolveFence.begin(request) {
             (_meta.value as? UiState.Success)?.data?.let {
                 it.id == detail.id && it.type == detail.type && it.trailerYouTubeId == detail.trailerYouTubeId &&
+                    PlaybackOwnerEpoch.isCurrent(viewer) &&
+                    trackPrefs.trailerLanguage == languageSetting && trackPrefs.trailerAudioLanguages == languages &&
                     it.directTrailer === detail.directTrailer &&
                     (if (discover == null) it.hasManualTrailer else detailTrailerCard(it) == discover)
             } == true
         }
         playbackResolveJob = viewModelScope.launch {
+            var refused: String? = null
+            val onIncomplete: (String) -> Unit = { refused = it }
             val playable = try {
-                if (discover == null) resolveManualTrailer(detail) else withTimeoutOrNull(20_000L) {
+                if (discover == null) resolveManualTrailer(detail, onIncomplete, language) else withTimeoutOrNull(20_000L) {
                     val key = catalogueTrailerId(discover, trackPrefs.trailerAudioLanguages.firstOrNull() ?: "en",
                         current = { canPublishPlaybackResolve(resolveLease) }) ?: return@withTimeoutOrNull null
                     if (!canPublishPlaybackResolve(resolveLease)) return@withTimeoutOrNull null
-                    resolveManualTrailer(detail.copy(trailerYouTubeId = key))
+                    resolveManualTrailer(detail.copy(trailerYouTubeId = key), onIncomplete)
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) { null }
+            val offer = refused?.let { key ->
+                val admission = resolveLease.readyAdmission(
+                    sourceIsCurrent = { sourceRequestFence.accepts(it, sourceSticky.currentProfileId()) },
+                    routeIsCurrent = ::isRouteAdmissionCurrent,
+                )
+                ManualTrailerOffer(key) {
+                    admission() && playbackResolveFence.attemptGeneration == resolveLease.attemptGeneration &&
+                        detailTrailerCard(detail) != null
+                }.takeIf { it.available() }
+            }
             publishPlaybackResolve(
                 resolveLease,
                 playable?.let { Playback.Ready(it) }
-                    ?: Playback.Failed("This trailer isn't available right now."),
+                    ?: Playback.Failed("This trailer isn't available right now.", trailerOffer = offer),
             )
         }
     }
 
-    private suspend fun resolveManualTrailer(detail: MetaDetail): Playable? {
+    private suspend fun resolveManualTrailer(
+        detail: MetaDetail,
+        onIncomplete: ((String) -> Unit)? = null,
+        language: String? = null,
+    ): Playable? {
         val ytId = detail.trailerYouTubeId ?: return detail.manualDirectTrailer(trackPrefs.trailerAudioLanguages)
         return TrailerCoordinator.trailerPlayable(
             context = app,
             youTubeId = ytId,
             title = detail.name,
+            forcedAudioLanguage = language,
+            detail = detail.takeIf { onIncomplete != null && detailTrailerCard(it) != null },
+            onIncomplete = onIncomplete,
             imdbId = id.takeIf { titleActionsAllowed && it.startsWith("tt") },
             year = detail.releaseInfo?.take(4),
             mediaType = if (type == MediaType.SERIES) "series" else "movie",
@@ -6434,7 +6465,11 @@ sealed interface Playback {
     data class Ready(val playable: Playable, val admission: () -> Boolean = { true }) : Playback {
         fun isAdmitted(): Boolean = playable.providerIsCurrent() && runCatching(admission).getOrDefault(false)
     }
-    data class Failed(val message: String, val retryServerVersion: Boolean = false) : Playback {
+    data class Failed(
+        val message: String,
+        val retryServerVersion: Boolean = false,
+        internal val trailerOffer: ManualTrailerOffer? = null,
+    ) : Playback {
         internal constructor(cause: Throwable) : this(cause.message ?: "Could not start this source.",
             cause is com.vortx.android.engine.ServerPositionUnavailable)
     }

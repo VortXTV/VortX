@@ -98,7 +98,7 @@ internal fun VideoShelfButton(tv: Boolean = false) {
     }
 }
 
-private fun Context.launchYouTube(url: String, tv: Boolean): Boolean = try {
+internal fun Context.launchYouTube(url: String, tv: Boolean): Boolean = try {
     startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))
         .setPackage(if (tv) "com.google.android.youtube.tv" else "com.google.android.youtube")
         .addCategory(Intent.CATEGORY_BROWSABLE)

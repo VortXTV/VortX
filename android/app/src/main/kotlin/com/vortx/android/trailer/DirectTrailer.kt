@@ -15,6 +15,7 @@ class DirectTrailer private constructor(
     private val owner: PlaybackOwnerToken,
     private val id: String,
     private val type: MediaType,
+    private val youtube: String?,
     @Transient private val files: List<File>,
 ) {
     private class File(val url: String, val key: String, val language: String?)
@@ -22,13 +23,27 @@ class DirectTrailer private constructor(
     override fun toString() = "DirectTrailer"
 
     internal fun accepts(detail: MetaDetail) = detail.id == id && detail.type == type &&
-        detail.directTrailer === this && detail.trailerYouTubeId == null && PlaybackOwnerEpoch.isCurrent(owner)
+        detail.directTrailer === this && detail.trailerYouTubeId == youtube && PlaybackOwnerEpoch.isCurrent(owner)
 
     internal fun playable(detail: MetaDetail, languages: List<String>): Playable? {
-        if (!accepts(detail)) return null
+        if (youtube != null || !accepts(detail)) return null
         val selected = languages.firstNotNullOfOrNull { code ->
             files.firstOrNull { it.language == code.substringBefore('-').lowercase() }
         } ?: files.first()
+        return native(detail, selected)
+    }
+
+    /** When both sources exist, preserve the first requested language. An explicit dub
+     * cannot silently switch clips or be replaced by an unlabelled provider file. */
+    internal fun preferred(detail: MetaDetail, language: String?, explicit: Boolean): Playable? {
+        if (youtube == null || !accepts(detail)) return null
+        val code = language?.substringBefore('-')?.substringBefore('_')?.lowercase()
+        val selected = files.firstOrNull { code != null && it.language == code }
+            ?: files.firstOrNull { !explicit && it.language == null } ?: return null
+        return native(detail, selected)
+    }
+
+    private fun native(detail: MetaDetail, selected: File): Playable? {
         val title = detail.name.takeUnless { it.isBlank() || "://" in it } ?: "Trailer"
         val source = StreamSource(id = "trailer", addon = "", title = title, url = selected.url)
         return nativeDirectPlayable(source)?.copy(isTrailer = true)
@@ -60,7 +75,7 @@ class DirectTrailer private constructor(
             return host + uri.path
         }
 
-        fun from(meta: JSONObject, type: MediaType, archives: Set<String>): DirectTrailer? {
+        fun from(meta: JSONObject, type: MediaType, archives: Set<String>, youtube: String? = null): DirectTrailer? {
             val owner = PlaybackOwnerEpoch.capture() ?: return null
             val id = (meta.opt("id") as? String)?.takeIf { it.isNotBlank() } ?: return null
             if (meta.opt("type") != type.id || (type != MediaType.MOVIE && type != MediaType.SERIES)) return null
@@ -86,7 +101,7 @@ class DirectTrailer private constructor(
                 }
             }
             val files = candidates.filterNot { it.key in blocked }
-            return if (files.isEmpty()) null else DirectTrailer(owner, id, type, files)
+            return if (files.isEmpty()) null else DirectTrailer(owner, id, type, youtube, files)
         }
     }
 }
