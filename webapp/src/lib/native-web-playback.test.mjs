@@ -3748,3 +3748,36 @@ for (const mode of ["FA labelled", "FB no language", "My audio", "manual Next", 
     }
   });
 }
+
+for (const action of ["EOF","Next","drawer"]) for (const mode of ["direct","playback","missing next","strict","wrong team","peer only"]) {
+  test("desktop named successor uses the ready HTTP file without a peer job (" + action + ", " + mode + ")",async () => {
+    const f = await setup("#/detail/series/tt9");
+    // The real autoplay preference is scoped to the guest selected in this fixture's storage.
+    f.profile = (await import("./profiles.ts")).activeProfile();
+    f.metadata = {id:"tt9",type:"series",name:"Title",videos:[1,2,3].map(episode =>
+      ({id:"tt9:1:"+episode,season:1,episode,title:"Part "+episode}))};
+    const target = action === "drawer" ? 3 : 2;
+    const ready = (n,playback) => {
+      const filename = "Title.S01E0"+n+".1080p.WEB-DL.x264-" + (mode === "wrong team" && n !== 1 ? "Other" : "Crew") + ".mp4";
+      const base = "https://cdn"+n+".invalid/" + (playback ? "api/v1/debrid/playback/config/-/FHBlQSm/" : "files/");
+      return {name:"[RD+] 1080p",url:base+filename,behaviorHints:{filename}};
+    };
+    const first = ready(1,mode !== "playback"), next = ready(target,mode === "playback");
+    if (mode === "missing next") first.behaviorHints.bingeGroup = "edition";
+    else next.behaviorHints.bingeGroup = "edition";
+    if (mode === "strict") { f.episodeSettings = {preferredAudioOnly:true}; next.name += " French"; }
+    const peer = {...torrent,behaviorHints:{...next.behaviorHints}};
+    f.rows = async id => id.endsWith(":1") ? rows(first) :
+      [{...rows()[0],streams:mode === "peer only" ? [peer] : [peer,next]}];
+    await open(); await press();
+    const {url,options} = f.web[0];
+    if (action === "EOF") assert.equal(options.upNext.automatic(),true);
+    options.onSourceOutcome(url,{kind:"played",width:1920,height:1080},{language:"en",current:()=>true});
+    if (action === "drawer") options.browse.play(options.browse.episodes()[2]);
+    else options.onNextEpisode(action === "EOF" ? "eof" : undefined);
+    await flush(); await flush();
+    assert.deepEqual(f.starts,[]);
+    assert.deepEqual(f.creates,[]);
+    assert.equal(f.web[1]?.url,["direct","playback","missing next"].includes(mode) ? next.url : undefined);
+  });
+}

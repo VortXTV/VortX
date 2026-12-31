@@ -130,7 +130,7 @@ struct DebridFile: Sendable, Equatable {
     private static let firstSeason = try? NSRegularExpression(
         pattern: #"(?i)(?<![a-z0-9])(?:s(?:easons?)?[ ._-]*([0-9]{1,4})|([0-9]{1,4})(?:st|nd|rd|th)(?:[ ._-]+season|(?=[ ._-]*(?:to[ ._-]+)?[0-9]{1,4}(?:st|nd|rd|th)[ ._-]+season)))(?![a-z0-9])"#)
     private static let nextSeason = try? NSRegularExpression(
-        pattern: #"(?i)[ ._]*(?:(\p{Pd}+|[−~→>]|to|thr(?:ough|u)|till|bis|al|[aà])|and|[+&,;])[ ._]*(?:s(?:easons?)?[ ._-]*|(?![0-9]{1,4}[ ._-]*ep(?:isode)?s?(?![a-z0-9])))([0-9]{1,4})(?:st|nd|rd|th)?(?![a-z0-9]|\.[0-9](?:[ ._]|$))"#)
+        pattern: #"(?i)[ ._]*(?:(\p{Pd}+|[−~→>]|to|thr(?:ough|u)|till|bis|al|[aà])|(?:,[ ._]*)?(?:and|[+&])|[,;])[ ._]*(?:s(?:easons?)?[ ._-]*|(?![0-9]{1,4}[ ._-]*ep(?:isode)?s?(?![a-z0-9])))([0-9]{1,4})(?:st|nd|rd|th)?(?![a-z0-9]|\.[0-9](?:[ ._]|$))"#)
     private static let listedSeason = try? NSRegularExpression(
         pattern: #"(?i)[ ._]+([0-9]{1,2})(?![a-z0-9]|\.[0-9](?:[ ._]|$)|[ ._-]*ep(?:isode)?s?(?![a-z0-9]))"#)
 

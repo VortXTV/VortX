@@ -1164,7 +1164,8 @@ enum AppleCWSourceResolver {
                 return nil
             }
             target = exact
-            let proof = target.episode == nil ? nil : owner.watchedRelease(choice)
+            // A release without a group is only followed next to the file that plays. Here it proves nothing.
+            let proof = target.episode == nil ? nil : owner.watchedRelease(choice).flatMap { $0.release.isEmpty ? nil : $0 }
             // The add-on that played the last episode answers for the next one, also when some of the
             // release proof is missing. A different add-on is only for a series whose add-on is unknown.
             let token = target.seconds == nil
@@ -1278,7 +1279,7 @@ enum AppleCWSourceResolver {
             } else if let firstOffer {
                 selected = firstOffer.0
                 selectedOrigin = firstOffer.1
-            } else if target.episode != nil, let proof = owner.watchedRelease(choice) {
+            } else if target.episode != nil, let proof = owner.watchedRelease(choice), !proof.release.isEmpty {
                 let eligible = proof.groups(groups, cachedHashes: providers.hashes, advancing: target.seconds == nil,
                                             matchesTarget: { AppleCWCard.acceptsMedia($0, episode: target.episode) })
                 selected = StreamRanking.best(eligible, continuity: saved?.qualityText, binge: choice.bingeGroup,

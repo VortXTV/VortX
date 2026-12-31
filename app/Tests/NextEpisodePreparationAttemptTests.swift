@@ -60,6 +60,7 @@ enum PlaybackInstallation {
 struct ResolvedPin: Sendable {}
 
 struct CoreVideo: Sendable {
+    var title: String? { nil }
     let id: String
     let season: Int?
     let episode: Int?
@@ -157,7 +158,7 @@ struct DebridEpisode: Sendable {
 }
 
 enum EpisodeSourceCollection {
-    @TaskLocal static var preparingFrom: CoreStream?
+    @TaskLocal static var preparingFrom: (stream: CoreStream?, meta: PlaybackMeta?)?
 }
 
 struct EpisodeSourceOwner: @unchecked Sendable {
@@ -174,7 +175,8 @@ struct EpisodeSourceOwner: @unchecked Sendable {
 
     // This harness isolates transport ownership after the source policy stage.
     func automaticGroups(_ groups: [CoreStreamSourceGroup], choice: SeriesSourceSticky.Choice?,
-                         season: Int?, episode: Int?, watching: CoreStream? = nil,
+                         season: Int?, episode: Int?, episodeTitle: String? = nil,
+                         watching: CoreStream? = nil, preparingFrom origin: PlaybackMeta? = nil,
                          checkingAudioFor title: String? = nil) -> [CoreStreamSourceGroup] {
         groups
     }
@@ -637,6 +639,7 @@ enum StreamRanking {
                                  pin: ResolvedPin?, sticky: StickySource, stickyAuthoritative: Bool,
                                  preserveChosenRelease: Bool, desiredAudioLanguage: String?,
                                  qualityFloor: Int? = nil, keepInstantSource: Bool = false, strictEpisode: Bool = false,
+                                 episodeTitle: String? = nil,
                                  providerPenalty: (String) -> Int, debridCachedHashes: Set<String>) -> [CoreStream] {
         groups.flatMap(\.streams)
     }

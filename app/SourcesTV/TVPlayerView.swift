@@ -295,6 +295,7 @@ struct TVPlayerView: View {
     var initialEnginePreference: PlayerEngineRouter.Override? = nil
     var isTrailer: Bool = false                // FIX I: a trailer clip, not a content stream → never fail over to engine streams
     var trailerYouTubeID: String? = nil        // #95: the trailer's YouTube id, so a dead in-app trailer is handed to the YouTube app before "Trailer unavailable"
+    var trailerStopsEarly = false              // only its first minute can be had: it ends without an offer or a note
     var audioSidecarURL: URL? = nil            // yt-direct adaptive pair: external audio mpv mounts with the video-only url (forces libmpv)
     var debridRef: DebridPlaybackRef? = nil    // native-debrid provenance of the launching link, for CW reresolve of an expired link
     var initialSourceStream: CoreStream? = nil // exact launch row, including a raw torrent's proven fileIdx
@@ -504,9 +505,9 @@ struct TVPlayerView: View {
     private var ownsWatchedRelease: Bool {
         guard let key = seriesStickyKey, let origin = mountedOrigin, seriesItemAnchored || decodedQualityGateApplies else { return false }
         let choice = SeriesSourceSticky.currentSnapshot(for: key)
-        guard origin.installation == choice.installation, currentStream?.behaviorHints?.bingeGroup == choice.bingeGroup,
-              choice.bingeGroup?.isEmpty == false else { return false }
-        return EpisodeSourceOwner(core: core, account: account).watchedRelease(choice, watching: currentStream) != nil
+        guard origin.installation == choice.installation, let currentStream else { return false }
+        let owner = EpisodeSourceOwner(core: core, account: account)
+        return owner.watchedRelease(choice, watching: currentStream)?.ownsCurrent(currentStream) == true
     }
 
     private var missingReleaseEvidence: String {
@@ -515,7 +516,7 @@ struct TVPlayerView: View {
         guard let origin = mountedOrigin else { return "origin" }
         let choice = SeriesSourceSticky.currentSnapshot(for: key)
         guard origin.installation == choice.installation else { return "installation" }
-        guard choice.bingeGroup?.isEmpty == false, stream.behaviorHints?.bingeGroup == choice.bingeGroup else { return "group" }
+        guard stream.behaviorHints?.bingeGroup == choice.bingeGroup else { return "group" }
         guard (choice.measuredResolution ?? 0) > 0, (choice.displayedHeight ?? 0) > 0 else { return "height" }
         return "eligibility"
     }
@@ -1325,6 +1326,7 @@ struct TVPlayerView: View {
     @State private var episodeResolutionAdmitted = false
     @State private var failedEpisodeResolutionTarget: CoreVideo?
     @State private var episodeViewerRetry: EpisodeSourceReceipt.ViewerRetry?
+    @State private var episodeStart = EpisodeStartPosition()
     @Environment(\.chooseEpisodeSources) private var chooseEpisodeSources
     @Environment(\.choosePlayerTitle) private var choosePlayerTitle
     @Environment(\.offerPostPlay) private var offerPostPlay
@@ -7828,6 +7830,11 @@ struct TVPlayerView: View {
     /// straddle rule), so returning from the YouTube app lands on the detail page, not a dead player.
     private func finishUnplayableTrailer() {
         guard !openingYouTubeApp else { return }   // the answer decides, not a second failure of the same clip
+        if trailerStopsEarly, hasStartedPlaying {
+            DiagnosticsLog.log("trailer", "the first minute ended")
+            leavePlayback()
+            return
+        }
         if let yt = trailerYouTubeID, !triedYouTubeAppRescue {
             triedYouTubeAppRescue = true
             openingYouTubeApp = true
@@ -9227,6 +9234,7 @@ struct TVPlayerView: View {
         let playing = curURL ?? url
         DiagnosticsLog.log("trailer", "started pair=\(trailerAudio(for: playing) != nil) audioTracks=\(audioTracks.count)"
             + " replaced=\(trailerRecovery.attempted)")
+        guard !trailerStopsEarly else { return }   // that has been read, and nothing better is to be had
         // A clip that was only slow to start is kept once it draws, see handleTrailerVideoStall.
         trailerReplacement.prepare(for: playing) { await Self.freshTrailerPair($0, stalled: false) }
     }
@@ -9236,13 +9244,17 @@ struct TVPlayerView: View {
     /// `slow` is a clip that stands still without having failed. It keeps its place if it moves again.
     private func recoverTrailer(at position: Double, slow: Bool = false) {
         guard isTrailer, !leftPlayback, !loadFailed, playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return }
+        if trailerStopsEarly, hasStartedPlaying { finishUnplayableTrailer(); return }
         if trailerReplacement.isAnswering {
             if !slow { trailerReplacement.lose() }   // a real failure, so a pause no longer keeps the clip
             return
         }
         let playing = curURL ?? url
         let sound = trailerAudio(for: playing)
-        let giveUp: @MainActor () -> Void = { YouTubeDirectResolver.playbackFailed(video: playing, audio: sound) }
+        let giveUp: @MainActor () -> Void = {
+            YouTubeDirectResolver.playbackFailed(video: playing, audio: sound)
+            Task { await DirectTrailerSource.shared.forget(playing) }
+        }
         if !slow { giveUp() }
         let alternate = YouTubeDirectResolver.alternateRendition(for: playing)
         if let retry = trailerRecovery.take(current: playing, alternate: alternate, position: position) {
@@ -11396,6 +11408,13 @@ struct TVPlayerView: View {
     private func cancelPendingLibmpvResumeForUserSeek() {
         if trackerResume != nil { trackerAttempt.cancel() }
         retireAbandonedResumeForUserSeek()
+        // A seek can arrive after the first picture but before duration or the
+        // account offset. That late reply must not undo the viewer's choice.
+        if !appliedResume {
+            appliedResume = true
+            resumeSeconds = nil
+            resumeIsMidPlayRecovery = false
+        }
         let oldTarget = pendingLibmpvResumeSeek ?? postFrameResumeSeekWatchdogTarget
         guard let oldTarget else { return }
         pendingLibmpvResumeSeek = nil
@@ -12210,6 +12229,7 @@ struct TVPlayerView: View {
                                                resumeOverride: Double? = nil) -> Bool {
         guard let loadToken, loadToken == coordinator.player?.activeLoadToken else { return false }
         guard case .handleCommitted = terminalAction(for: loadToken, kind: .error) else { return false }
+        if trailerStopsEarly, hasStartedPlaying { finishUnplayableTrailer(); return true }   // a seek past the first minute
         let action = SeekEOFRecoveryContinuationPolicy.action(exhaustion: exhaustion,
             live: !isTrailer && isCurrentLiveStream, trailer: isTrailer,
             explicitPick: currentPickWasExplicit, resumedPlayback: currentPlaybackIsResume)
@@ -15889,7 +15909,7 @@ struct TVPlayerView: View {
                 return false
             }
             clearPendingManualEpisodeNavigation(reason: "manual target available")
-            return play(episode: episode)
+            return play(episode: episode, nextButton: intent.direction == .next)
         case .waitForInventory:
             pendingManualEpisodeNavigation = intent
             plog.info("manual episode navigation queued direction=\(direction == .next ? "next" : "previous")")
@@ -15932,7 +15952,7 @@ struct TVPlayerView: View {
             }
             pendingManualEpisodeNavigation = nil
             plog.info("manual episode navigation consumed target=\(target)")
-            play(episode: episode)
+            play(episode: episode, nextButton: intent.direction == .next)
         case .waitForInventory:
             return
         default:
@@ -16323,7 +16343,8 @@ struct TVPlayerView: View {
     private func play(episode v: CoreVideo, retryingAudio: Bool = false,
                       origin: EpisodeResolutionBudget.Origin = .manual,
                       openingRetry: EpisodeSourceReceipt.MemberRetry? = nil,
-                      inheritedBudget: EpisodeResolutionBudget? = nil) -> Bool {
+                      inheritedBudget: EpisodeResolutionBudget? = nil,
+                      nextButton: Bool = false) -> Bool {
         guard privatePlayback == nil else { return false }
         episodeInventoryUnavailable = false
         if inheritedBudget == nil, nextSourceJoin?.isWaiting != true || nextSourceJoin?.episodeID != v.id {
@@ -16360,7 +16381,7 @@ struct TVPlayerView: View {
                      allEpisodes.first(where: { $0.id == v.id }) == v,
                      resolutionBudget.canAdmit(at: ProcessInfo.processInfo.systemUptime) else { return }
                _ = play(episode: v, retryingAudio: retryingAudio, origin: origin,
-                                 inheritedBudget: resolutionBudget)
+                                 inheritedBudget: resolutionBudget, nextButton: nextButton)
            }) {
             return true
         }
@@ -16400,6 +16421,7 @@ struct TVPlayerView: View {
             presentTerminalLoadFailure()
             return false
         }
+        let resumeEpisode = episodeStart.shouldResume(resolutionBudget, nextButton: nextButton)
         if languageRejectedEpisodeID != v.id || (!retryingAudio && openingRetry == nil) {
             languageRejectedEpisodeID = v.id
             languageRejectedStreams = []
@@ -16559,7 +16581,7 @@ struct TVPlayerView: View {
                 // The prepared source must issue immediately. Only device-local resume authorities are read
                 // here; optional two-way Stremio sync can perform a network fetch and must never put that fetch
                 // back in front of an already-warm player command.
-                let resolvedResume = localPreparedResumeOffset(for: newMeta)
+                let resolvedResume = resumeEpisode ? localPreparedResumeOffset(for: newMeta) : 0
                 guard episodeSwitchIsCurrent(
                     generation: episodeGeneration, sourceGeneration: sourceGeneration,
                     videoID: v.id, choice: choice
@@ -16841,9 +16863,15 @@ struct TVPlayerView: View {
                         presentTerminalLoadFailure()
                         return
                     }
-                    guard let resolvedResume = await BoundedPreloadWorkPool.valueBeforeDeadline(resolutionBudget.admissionDeadline, operation: {
-                        await account.resumeOffset(for: newMeta)
-                    }) else { return }
+                    let resolvedResume: Double
+                    if resumeEpisode {
+                        guard let saved = await BoundedPreloadWorkPool.valueBeforeDeadline(resolutionBudget.admissionDeadline, operation: {
+                            await account.resumeOffset(for: newMeta)
+                        }) else { return }
+                        resolvedResume = saved
+                    } else {
+                        resolvedResume = 0
+                    }
                     guard admitted(), resolutionBudget.canAdmit(at: ProcessInfo.processInfo.systemUptime) else { return }
                     guard handoff.admitsMemberForPlayback(s, url: u, base: engineAddonBase(for: s, groups: groups),
                                                            meta: newMeta, choice: choice, resolved: selected.ref != nil,
@@ -17084,7 +17112,7 @@ struct TVPlayerView: View {
         missingOrigin = nil
         guard !seriesItemAnchored, mountedInstallation == nil, pendingAdvance == nil,
               let key = seriesStickyKey, let meta = curMeta, let url = curURL,
-              curSourceStream?.behaviorHints?.bingeGroup?.isEmpty == false,
+              curSourceStream != nil,
               let entry = LastStreamStore.entry(for: key, videoID: meta.videoId, profileID: ProfileStore.shared.activeID),
               entry.url == url.absoluteString, entry.playedRelease == nil else { return }
         missingOrigin = (load, entry.savedAt)
@@ -17109,7 +17137,7 @@ struct TVPlayerView: View {
               automaticHistoryDuration(owner: owner) != nil, hasStartedPlaying, !isPaused, !buffering,
               playbackMutationTarget.stillOwnsCurrentContext(core: core), let key = seriesStickyKey,
               !seriesItemAnchored || (SeriesSourceSticky.currentSnapshot(for: key).measuredResolution ?? 0) <= 0,
-              currentStream?.behaviorHints?.bingeGroup?.isEmpty == false, mountedOrigin != nil,
+              currentStream != nil, mountedOrigin != nil,
               let summary = coordinator.player?.mediaSummary(),
               EpisodicAssetSanityPolicy.decodedFloor(width: summary.width, height: summary.height) != nil else { return }
         let receipt = canCompleteMissingOrigin ? missingOrigin : nil
@@ -17283,7 +17311,8 @@ struct TVPlayerView: View {
             guard admitsPreload() else { return }
             let selected = await Self.resolvePreloadedEpisode(
                 groups: sourceOwner.automaticGroups(completeGroups, choice: choice, season: next.season, episode: next.episode, episodeTitle: next.title,
-                                                    watching: currentStream, checkingAudioFor: currentMeta?.name),
+                                                    watching: currentStream, preparingFrom: currentMeta,
+                                                    checkingAudioFor: currentMeta?.name),
                 episodeTitle: next.title,
                 continuityHint: hint,
                 bingeGroup: binge,
@@ -18474,14 +18503,20 @@ struct TVPlayerView: View {
             }
             recoveryPauseTarget = target
             pendingLibmpvResumeSeek = nil
-        } else if shortResumeAdmitted, hasStartedPlaying {
-            // Duration may arrive after this replacement's first frame. Its one-shot callback
-            // has already run, so issue the warm seek now instead of leaving an unconsumed stash.
-            coordinator.player?.seekForResume(to: target)
-            if let owner = coordinator.player?.activeLoadToken {
-                armPostFrameResumeSeekWatchdog(target: target, owner: owner)
-            }
+        } else if hasStartedPlaying, let player = coordinator.player, let owner = player.activeLoadToken {
+            // An episode's duration can be replayed after its first frame commits.
+            // There will be no second first-frame callback to consume a cold seek.
             pendingLibmpvResumeSeek = nil
+            if isTrailer {
+                guard let mpv = player as? MPVMetalViewController else {
+                    stopTrailerResume(target: target, owner: owner)
+                    return
+                }
+                mpv.seekForTrailerResume(to: target)
+            } else {
+                player.seekForResume(to: target)
+            }
+            armPostFrameResumeSeekWatchdog(target: target, owner: owner)
         } else {
             pendingLibmpvResumeSeek = target
             startLibmpvResumeWatchdog(target: target)
@@ -18503,7 +18538,12 @@ struct TVPlayerView: View {
     /// never race ahead of the write it needs to fetch. Exit-only: the periodic 20s / pause saves must
     /// not each trigger an API library sync.
     private func holdsSeekProgress(_ owner: PlayerLoadToken?) -> Bool {
-        pendingMPVPreview.holds(owner) || pendingPlayerStep?.holdsProgress(for: owner) == true
+        // The stale-tick screen expires sooner than the resume watchdog. Never
+        // save the opening seconds over a resume that the decoder still owns.
+        if let owner, owner == coordinator.player?.activeLoadToken, !isCurrentLiveStream, !isTrailer,
+           (!appliedResume && (resumeSeconds ?? 0) > 5) || pendingLibmpvResumeSeek != nil
+            || postFrameResumeSeekWatchdogOwner == owner { return true }
+        return pendingMPVPreview.holds(owner) || pendingPlayerStep?.holdsProgress(for: owner) == true
     }
 
     private func admittedStopPosition(_ requested: Double, owner: PlayerLoadToken?) -> Double? {

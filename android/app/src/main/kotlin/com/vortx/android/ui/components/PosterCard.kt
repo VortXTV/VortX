@@ -34,6 +34,7 @@ import com.vortx.android.ui.displayLabel
 import com.vortx.android.ui.prefs.PosterStylePreferences
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Brush
@@ -260,6 +261,7 @@ internal fun PosterQuickActionMenu(
     onRemoveFromContinueWatching: (() -> Unit)? = null,
     onQuickView: (() -> Unit)? = null,
     repository: () -> CatalogRepository?,
+    trailerTrigger: FocusRequester? = null,
 ) {
     val releaseDay = LocalHomeReleaseDay.current
     val owner = if (releaseDay == null) null else releaseDay.discoveryOwner ?: LocalHomeWatch.current?.owner
@@ -286,7 +288,8 @@ internal fun PosterQuickActionMenu(
             }
         }
     }
-    CardTrailerMenu(item, expanded, onDismiss, onlyTrailer = menu == PosterCardMenu.TRAILER_ONLY) {
+    CardTrailerMenu(item, expanded, onDismiss, onlyTrailer = menu == PosterCardMenu.TRAILER_ONLY,
+        trigger = trailerTrigger) {
         when (menu) {
             PosterCardMenu.NONE, PosterCardMenu.TRAILER_ONLY -> Unit
             PosterCardMenu.CATALOG -> {

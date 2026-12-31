@@ -959,6 +959,61 @@ for (const mode of ["signed episode", "next sibling", "film", "Chrome format err
   }));
 }
 
+for (const viewer of ["this video","other video","no video"]) {
+  test("Picture in Picture only repairs the visible frozen video (" + viewer + ")", withClock(async () => {
+    let reads = 0;
+    const {options,choices} = siblingOptions(CHAIN.slice(0,2));
+    options.directRecovery = { current:() => true, expired:() => false, next:async () => { reads++; return CHAIN[2]; } };
+    await player.play(CHAIN[0],"Episode",options);
+    const first = current();
+    loadedNews(first);
+    playFor(90);
+    try {
+      document.hidden = true;
+      document.pictureInPictureElement = viewer === "this video" ? first : viewer === "other video" ? {} : null;
+      stallFor(60);
+      await settle();
+      assert.equal(reads,viewer === "this video" ? 1 : 0);
+      assert.equal(current()?.src,viewer === "this video" ? CHAIN[2] : CHAIN[0]);
+      assert.deepEqual(choices,[]);
+    } finally {
+      document.pictureInPictureElement = null;
+      document.hidden = false;
+    }
+  }));
+}
+for (const mode of ["sibling","renew","paused","seeking","short clip","hidden"]) {
+  test("an episode freeze in the closing seconds respects " + mode, withClock(async () => {
+    const { options, choices } = siblingOptions(CHAIN.slice(0,2));
+    options.onNextEpisode = () => assert.fail("a freeze is not an end");
+    options.onRetryEpisode = () => assert.fail("no inferred viewer request");
+    if (mode === "renew") options.directRecovery = {
+      current: () => true, expired: () => false, next: async () => CHAIN[2],
+    };
+    await player.play(CHAIN[0],"Episode",options);
+    const first = current();
+    loadedNews(first);
+    first.duration = mode === "short clip" ? 60 : 1200;
+    first.currentTime = first.duration - 13;
+    playFor(10);
+    try {
+      if (mode === "paused") first.pause();
+      if (mode === "seeking") first.seeking = true;
+      if (mode === "hidden") document.hidden = true;
+      stallFor(25);
+      await settle();
+      assert.ok(current() === first);
+      stallFor(12);
+      await settle();
+      if (mode === "sibling" || mode === "renew") {
+        assert.equal(current().src,mode === "renew" ? CHAIN[2] : CHAIN[1]);
+        loadedNews(current());
+        assert.equal(current().currentTime,1197);
+      } else assert.ok(current() === first);
+      assert.deepEqual(choices,[]);
+    } finally { document.hidden = false; }
+  }));
+}
 for (const condition of ["hidden", "offline", "both", "paused as well", "retired viewer", "switched episode"]) {
   test("an answered renewal waits without a second request while " + condition, withClock(async () => {
     let admitted = true, requests = 0, finish;
@@ -1461,6 +1516,45 @@ for (const japaneseDefault of [true, false]) {
     assert.equal(current(), replacement);
     assert.deepEqual(current().audioTracks.map(track => track.enabled), [false, false, true]);
     assert.deepEqual(choices, []);
+  }));
+}
+
+for (const type of ["series","movie"]) for (const background of [false,true]) {
+  test("measured " + type + " playback restores a direct renewal after a minute (background=" + background + ")", withClock(async () => {
+    const { options, choices } = newsSession(undefined, {usenetRecovery:undefined});
+    options.item.type = type;
+    const renewed = [CHAIN[1],CHAIN[2]], rearmed = [];
+    let used = false;
+    options.directRecovery = {
+      current: () => true, expired: () => false,
+      next: async () => { if (used) return null; used = true; return renewed.shift(); },
+      rearm: url => { if (used) { rearmed.push(url); used = false; } },
+    };
+    await player.play(CHAIN[0], "Harbour", options);
+    loadedNews(current());
+    playFor(90);
+    const disconnect = async () => {
+      current().error = {code:2};
+      current().dispatchEvent(new Event("error")); await settle();
+    };
+    await disconnect();
+    loadedNews(current());
+    document.hidden = background;
+    try {
+      playFor(45);
+      current().currentTime += 200;
+      current().dispatchEvent(new Event("seeking"));
+      current().dispatchEvent(new Event("seeked"));
+      mock.timers.tick(80 * S);
+      assert.deepEqual(rearmed,[]);
+      playFor(20);
+      assert.deepEqual(rearmed,[CHAIN[1]]);
+      await disconnect();
+      if (background) assert.equal(current().src,CHAIN[1]);
+    } finally { delete document.hidden; }
+    document.dispatchEvent(new Event("visibilitychange")); await settle();
+    assert.equal(current().src,CHAIN[2]);
+    assert.deepEqual(choices,[]);
   }));
 }
 

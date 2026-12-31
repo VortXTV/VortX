@@ -60,6 +60,10 @@ assert "guard !checks.isEmpty else { return nil }" not in installed, "nothing to
 for launch in ["app/SourcesTV/HomeView.swift", "app/SourcesiOS/iOSRootView.swift"]:
     assert "preparedUnproven: launch.successorUnproven" in Path(launch).read_text()
 assert "needs watched release evidence" not in resolver and "watchedInstallation" in general
+# A stored choice without a group is no proof here. Counted as one it left a half watched episode without any source.
+assert general.count("owner.watchedRelease(choice)") == 2
+assert "owner.watchedRelease(choice).flatMap { $0.release.isEmpty ? nil : $0 }" in general
+assert "let proof = owner.watchedRelease(choice), !proof.release.isEmpty {" in general
 for player in ["app/SourcesTV/TVPlayerView.swift", "app/Sources/PlayerScreen.swift"]:
     refused = Path(player).read_text().split("private func refreshMountedSource(", 1)[1].split("presentTerminalLoadFailure()", 1)[0]
     assert "denied(reason), !savedLink" in refused and "currentPlaybackIsResume" in refused

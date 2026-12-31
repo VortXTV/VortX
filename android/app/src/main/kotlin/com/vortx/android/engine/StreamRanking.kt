@@ -1651,18 +1651,34 @@ object StreamRanking {
     /// has its own year or resolution, the title words between the two are skipped too and
     /// "The.French.Harbor.2026" claims no French. Tags in the name after its quality still count. Otherwise
     /// it reads the whole text as [technicalTags] does. Matches Apple and the web, read by the shared vectors.
+    private val episodeAudioMember = Regex("""(?i)(?<![a-z0-9])(?:s[0-9]{1,4}[ ._-]*ep?[ ._-]*[0-9]{1,4}|[0-9]{1,2}x[0-9]{1,3})(?![0-9])""")
     private fun streamTechnicalTags(source: StreamSource): String {
         val name = cleanedText(listOf(source.title))
-        // Some descriptions already print the entire member. Reading it a second time
-        // after the first quality tag turns show names like "Russian Doll" into audio.
-        val filename = source.filename?.takeUnless { file ->
-            source.description?.lineSequence()?.any { it.trim().endsWith(file) } == true
+        // An add-on may put a complete pack description before the file.
+        // A second copy of the show name after the first quality tag would
+        // otherwise turn Russian Doll, for example, into a Russian audio claim.
+        val file = source.filename
+        val marker = file?.let { episodeAudioMember.find(it) }
+        val member = if (file == null || marker == null || marker.range.first == 0) file else {
+            val tail = file.drop(marker.range.last + 1)
+            val tags = technicalTags(tail)
+            if (tags != tail && EpisodeAudioText.titleWords(tail.dropLast(tags.length))) tags
+            else EpisodeAudioText.technicalLabels(file.drop(marker.range.first))
         }
-        val rest = cleanedText(listOf(source.description, source.quality, filename))
+        var echoed = false
+        val description = if (file == null || member == null || !source.description.orEmpty().contains(file)) source.description
+            else source.description?.lineSequence()?.joinToString("\n") { line ->
+                val trimmed = line.trimEnd()
+                if (!trimmed.endsWith(file)) line else {
+                    echoed = true
+                    trimmed.dropLast(file.length) + member
+                }
+            }
+        val rest = cleanedText(listOf(description, source.quality, member.takeUnless { echoed }))
         val nameStart = technicalTagsStart(name)
         val restStart = technicalTagsStart(rest)
         if (nameStart == null || restStart == null) return technicalTags(
-            if (filename == source.filename) qualityText(source) else "$name $rest")
+            if (!echoed && file == member) qualityText(source) else "$name $rest")
         return name.substring(nameStart) + " " + rest.substring(restStart)
     }
 

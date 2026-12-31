@@ -121,7 +121,7 @@ import Foundation
         guard receipt.owner.isCurrent, receipt.videoID == meta.videoId else { return false }
         guard let target = receipt.directNext else { return true }
         return target.seriesID == meta.libraryId && target.season == meta.season && target.episode == meta.episode
-            && target.current.behaviorHints?.bingeGroup == release.release
+            && release.ownsCurrent(target.current)
             && BingeAudioContinuityPolicy.canonical(target.audio) == BingeAudioContinuityPolicy.canonical(release.confirmedLanguage)
     }
 
@@ -136,7 +136,7 @@ import Foundation
         // Issued files can have their own group. Recheck the exact installation,
         // file, URL and any live provider evidence before accepting unknown audio.
         if let receipt, let target = receipt.directNext, target.issuedFreshResolution != nil {
-            guard target.current.behaviorHints?.bingeGroup == release.release,
+            guard release.ownsCurrent(target.current),
                   target.issuedInstallation == release.installation,
                   receipt.confirmsIssuedResolution(row, url: url, meta: meta) else { return false }
             if let ref {
@@ -153,7 +153,7 @@ import Foundation
            release.confirmsPreparedMember(row, url: url, title: meta.name, season: meta.season, episode: meta.episode) {
             return true
         }
-        guard row.behaviorHints?.bingeGroup == release.release else { return false }
+        guard !release.requiresFileProof(row), row.behaviorHints?.bingeGroup == release.release else { return false }
         if let ref {
             guard let hash = EpisodeCacheWitness.hash(for: row, url: url, ref: ref, providers: providers)
             else { return false }

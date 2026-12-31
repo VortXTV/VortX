@@ -132,6 +132,10 @@ internal fun knownWrongAutomaticAudio(
 
 /** Per-target automatic audio recovery is finite and cannot revisit the same source after an ABA update. */
 internal class AutomaticAudioAlternates(private val maxAlternates: Int = 2) {
+    constructor(intent: PlaybackAudioIntent?) : this(
+        if (intent != null && !intent.requireDecodedMain) 1 else com.vortx.android.engine.BingeCandidates.LIMIT - 1
+    )
+
     private val rejected = mutableSetOf<String>()
     private var attempts = 0
     fun next(current: StreamSource?, candidates: List<StreamSource>): StreamSource? {

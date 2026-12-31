@@ -1,21 +1,25 @@
 package com.vortx.android.ui.viewmodel
 
 import com.vortx.android.engine.StreamRanking
-import com.vortx.android.engine.automaticSuccessor
+import com.vortx.android.engine.WatchedRelease
 import com.vortx.android.engine.automaticEpisode
+import com.vortx.android.engine.automaticSuccessor
 import com.vortx.android.model.Episode
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaDetail
 import com.vortx.android.model.MetaItem
-import com.vortx.android.model.StreamSource
 import com.vortx.android.model.Playable
+import com.vortx.android.model.StreamGroup
+import com.vortx.android.model.StreamSource
 import com.vortx.android.player.warm.NextVideoBuffer
 import com.vortx.android.player.warm.episodeLabelAgrees
 import com.vortx.android.player.warm.episodePathLabels
 import com.vortx.android.player.warm.episodeQuery
 import com.vortx.android.player.warm.episodeRouteLabel
 import com.vortx.android.player.warm.namedFileFields
+import com.vortx.android.profile.LastStreamStore
 import com.vortx.android.sources.CanonicalContentIdentity
+import com.vortx.android.sources.SourcePrefsSnapshot
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import kotlin.math.roundToLong
 
@@ -160,4 +164,30 @@ internal fun continueWatchingSources(
             StreamRanking.meetsQualityFloor(it, floor) && episode.acceptsLink(it.url, floor) &&
             episode.acceptsLabel(it.filename, floor) && episode.acceptsLabel(it.title) && episode.acceptsLabel(it.description)
     }.distinctBy { it.nativePlaybackToken ?: it.id }
+}
+
+/** Order already admitted, current rows only. A resume or another installation cannot use this hint. */
+internal fun List<StreamSource>.orderedForUpNext(
+    prior: LastStreamStore.Record?, origin: String?, target: Episode?, groups: List<StreamGroup>,
+    profile: String, prefs: SourcePrefsSnapshot, pinned: Boolean,
+): List<StreamSource> {
+    if (origin == null || target == null || origin == target.id || pinned || prefs.useAddonOrder ||
+        prior?.editionKey == null || prior.mediaType != MediaType.SERIES || prior.videoKey == null ||
+        !prior.sameVideo(origin) || prior.sameVideo(target.id)) return this
+    if (prior.installation == null || groups.count { LastStreamStore.installationKey(it, profile) == prior.installation } != 1)
+        return this
+    val hint = prior.withUpNextFormat(this, groups, profile, target.season, target.episode)
+    return mapNotNull { row ->
+        val match = hint.upNextMatch(row, groups, profile, target.season, target.episode)
+        if (match == LastStreamStore.UpNextMatch.CONFLICT) return@mapNotNull null
+        val voice = WatchedRelease.upNextAudioRank(row, prior.dialogue, target.title, prefs) ?: return@mapNotNull null
+        // A fitting or unlabelled copy of the saved format comes before the
+        // watched team's other audio. Keep that team as the first fallback.
+        row to when {
+            voice == 2 -> if (match == LastStreamStore.UpNextMatch.TEAM) 4 else 6
+            match == LastStreamStore.UpNextMatch.TEAM -> voice
+            match == LastStreamStore.UpNextMatch.FORMAT -> 2 + voice
+            else -> 5
+        }
+    }.sortedBy { it.second }.map { it.first }
 }

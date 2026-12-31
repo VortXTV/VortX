@@ -72,10 +72,11 @@ internal fun TvLibraryPosterCard(
     val cardShape = if (layout.cornerRadius == 0.dp) RectangleShape else RoundedCornerShape(layout.cornerRadius)
     var focused by remember { mutableStateOf(false) }
     var menuOpen by remember(item) { mutableStateOf(false) }
+    val trailerTrigger = focusRequester ?: remember(item) { FocusRequester() }
     var removing by remember(item) { mutableStateOf(false) }
     if (removing) com.vortx.android.ui.components.TrackerLibraryRemoval(item, { removing = false }, onRemove)
     Column(modifier = modifier.fillMaxWidth()) {
-        CardTrailerMenu(item, menuOpen, onDismiss = { menuOpen = false }) {
+        CardTrailerMenu(item, menuOpen, onDismiss = { menuOpen = false }, trigger = trailerTrigger) {
             DropdownMenuItem(
                 text = { Text(stringResource(R.string.library_action_mark_watched)) },
                 onClick = {
@@ -109,7 +110,7 @@ internal fun TvLibraryPosterCard(
                     focused = it.isFocused
                     if (it.isFocused) onFocused()
                 }
-                .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier),
+                .focusRequester(trailerTrigger),
             shape = ClickableSurfaceDefaults.shape(shape = cardShape),
             colors = ClickableSurfaceDefaults.colors(
                 containerColor = colors.control,

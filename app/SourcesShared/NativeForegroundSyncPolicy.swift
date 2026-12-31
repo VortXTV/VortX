@@ -137,6 +137,8 @@ enum NativeForegroundSyncPolicy {
         /// A credential change drops the old account's pending work but not this device's playback.
         func resetKeepingPlaybackHolds() -> PushQueue {
             var fresh = PushQueue()
+            // A receipt from the previous sign-in may still arrive after this reset.
+            fresh.generation = generation
             fresh.playbackHolds = playbackHolds
             fresh.playbackHoldSince = playbackHoldSince
             return fresh
