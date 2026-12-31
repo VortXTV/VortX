@@ -44,6 +44,7 @@ swiftc -strict-concurrency=complete -warnings-as-errors \
   app/SourcesShared/TraktArtworkPolicy.swift app/SourcesTV/TopShelfWideArtFetcher.swift \
   app/Tests/TopShelfWideArtFetcherTests.swift -o "$build_dir/top-shelf-wide-art"
 "$build_dir/top-shelf-wide-art"
+bash scripts/test-top-shelf-wide-pass.sh
 swiftc -strict-concurrency=complete -warnings-as-errors \
   app/SourcesShared/TopShelfSnapshot.swift app/SourcesTV/TopShelfPreviewFetcher.swift \
   app/Tests/TopShelfPreviewFetcherTests.swift -o "$build_dir/top-shelf-preview"

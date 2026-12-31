@@ -1132,6 +1132,8 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
     /// Called under the facade lock in the same critical section that releases the transition.
     #if os(tvOS)
     var topShelfProjection: UUID? { lock.withLock { pendingShelfProjection } }
+    /// A merge is queued or running, or its result has not reached the profile store yet.
+    var topShelfSyncPending: Bool { lock.withLock { pendingSyncMerges > 0 || pendingShelfProjection != nil } }
 
     func didApplyShelfProjection(_ revision: UUID?) {
         lock.withLock {

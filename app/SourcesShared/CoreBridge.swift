@@ -534,6 +534,7 @@ final class CoreBridge: ObservableObject {
     }
     #if os(tvOS)
     var hasUnappliedTopShelfProfile: Bool { nativeFacade?.topShelfProjection != nil }
+    var hasPendingTopShelfSync: Bool { nativeFacade?.topShelfSyncPending == true }
 
     /// A profile can be accepted before the detached history sample reaches Home.
     /// Read the acknowledged preview for the original target. An empty preview is a real removal.

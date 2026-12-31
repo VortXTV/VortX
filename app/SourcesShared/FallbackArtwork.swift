@@ -6,6 +6,8 @@ struct FallbackArtwork: View {
     var maxPixel: CGFloat = 1920
     var contentMode: ContentMode = .fill
     @State private var image: VXPosterImage?
+    /// What `image` belongs to. A view that comes back keeps its picture while it looks again.
+    @State private var shown: Request?
 
     private struct Request: Hashable {
         let urls: [String]
@@ -28,12 +30,12 @@ struct FallbackArtwork: View {
             }
             .clipped()
             .task(id: request) {
-                image = nil
+                if shown != request { image = nil; shown = request }
                 let loaded = await ArtworkFallbackPolicy.firstAvailable(request.urls) {
                     await PosterImageLoader.load($0, maxPixel: request.maxPixel)
                 }
                 guard !Task.isCancelled else { return }
-                image = loaded
+                image = loaded ?? image
             }
     }
 }

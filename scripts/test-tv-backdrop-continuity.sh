@@ -13,8 +13,18 @@ if grep -Fq '.id(hero.id)' "$shared"; then
     echo 'Focused art still discards the decoded frame on every title change' >&2
     exit 1
 fi
+{
+    cat app/Tests/TVBackdropImageCacheTests.swift
+    for card in Poster Landscape; do
+        echo "@MainActor final class ${card}Card: ShownCard {"
+        sed -n "/^struct ${card}Art: View {/,/^}\$/p" "$shared" | sed -n '/^    private func load(.*) async {$/,/^    }$/p' \
+            | sed 's/private func/func/'
+        echo '}'
+    done
+} > "$scratch/ImageCache.swift"
 xcrun swiftc -parse-as-library -warnings-as-errors app/SourcesShared/PosterImageLoader.swift \
-    app/SourcesShared/HeroArtworkQualityPolicy.swift app/Tests/TVBackdropImageCacheTests.swift -o "$scratch/image-cache"
+    app/SourcesShared/HeroArtworkQualityPolicy.swift app/SourcesShared/ArtworkFallbackPolicy.swift \
+    "$scratch/ImageCache.swift" -o "$scratch/image-cache"
 "$scratch/image-cache"
 {
     echo 'import Foundation'

@@ -423,6 +423,46 @@ check(everyReason.allSatisfy { TopShelfPlan.wipesWideFolder(onEmpty: $0, group: 
 check(everyReason.map(\.rawValue) == ["gateClosed", "staleIntent", "nothingToShow", "authBoundary", "explicitClear"],
       "the reasons are the five closed words a log line may carry")
 
+section("sheltersWideArt and returnsWideArt: whose pictures may wait, and who gets them back")
+
+check(TopShelfPlan.sheltersWideArt(onEmpty: .staleIntent, group: .signer),
+      "on a signer group pictures wait while the selection is momentarily not current")
+check((everyReason + [.historyUnavailable]).filter { $0 != .staleIntent }.allSatisfy {
+          !TopShelfPlan.sheltersWideArt(onEmpty: $0, group: .signer)
+      },
+      "no other reason keeps a picture")
+check((privateGroups + [.none]).allSatisfy { group in
+          (everyReason + [.historyUnavailable]).allSatisfy { !TopShelfPlan.sheltersWideArt(onEmpty: $0, group: group) }
+      },
+      "on any other group nothing moves")
+
+func holder(_ profile: String = "p1", _ account: String = "1:a", watching: Bool = true, pin: Bool = false,
+            optIn: Bool = false, kids: Bool = false) -> TopShelfPlan.WideHolder {
+    .init(profileID: profile, account: account,
+          gate: .init(showContinueWatching: watching, showRecommended: false, profileHasPIN: pin, pinOptInOn: optIn,
+                      isKids: kids, group: .signer))
+}
+check(TopShelfPlan.returnsWideArt(keptFor: holder(), to: holder()), "the same profile, account and gate get their pictures back")
+check([holder("p2"), holder("p1", "1:b"), holder("p1", "2:a"), holder(watching: false), holder(pin: true),
+       holder(pin: true, optIn: true), holder(kids: true)].allSatisfy {
+          !TopShelfPlan.returnsWideArt(keptFor: holder(), to: $0) && !TopShelfPlan.returnsWideArt(keptFor: $0, to: holder())
+      },
+      "another profile, account, stay in an account, PIN, Kids state or choice gets nothing, in either direction")
+check(!TopShelfPlan.returnsWideArt(keptFor: holder(pin: true), to: holder(pin: true)), "a closed gate gets nothing, even its own")
+check(!TopShelfPlan.returnsWideArt(keptFor: nil, to: holder()), "pictures of an unknown holder return to nobody")
+
+section("widePassWait: what a picture pass waits for")
+
+func wait(player: Bool = false, preview: Bool = false, away: Bool = false, merge: Bool = false) -> String? {
+    TopShelfPlan.widePassWait(playerOpen: player, previewMoving: preview, inBackground: away, mergePending: merge)?.rawValue
+}
+check(wait() == nil && wait(away: true) == nil, "with nothing in the way the pass runs, in front and on the way out")
+check(wait(player: true) == "player" && wait(preview: true) == "preview" && wait(merge: true) == "merge",
+      "a full player, a moving preview and a pending merge each hold it")
+check(wait(player: true, preview: true, away: true) == nil, "a player or preview nobody sees any more does not hold it")
+check(wait(player: true, away: true, merge: true) == "merge" && wait(away: true, merge: true) == "merge",
+      "a pending merge holds it in the background too")
+
 // MARK: Recommended titles, fixtures
 
 typealias Candidate = TopShelfPlan.RecommendationCandidate

@@ -246,7 +246,7 @@ struct DetailView: View {
     var body: some View {
         if LiveStationPrivacy.permitsDetail(type: type, id: id, page: liveChannelPage,
             metadata: fencedMeta, from: core.metaDetails?.selectedEpisodeProvider) {
-            TVDetailLayer { admittedDetail }
+            TVDetailLayer { admittedDetail }.modifier(TopShelfPreviewWatch())
         } else {
             Text("The channel list has changed. Open Live TV to choose a channel.")
         }
@@ -3677,6 +3677,7 @@ struct CoreEpisodeStreams: View {
         .observeDetailTrailerCovers()
         .trailerExpandControl()
         .trailerIdleScope()
+        .modifier(TopShelfPreviewWatch())
         .environment(\.tvDetailEntry, entryFocus)
         .background(Theme.Palette.canvas.viewerBackground().ignoresSafeArea())
         .onAppear {

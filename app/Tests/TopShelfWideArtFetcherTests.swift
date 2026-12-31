@@ -464,12 +464,20 @@ cancelledDone.wait()
 check(cancelledFirst.all == [.cancelled], "a task cancelled before its decode gets the cancellation, not a decision")
 
 section("local title fallback uses the safe backdrop and one temporary JPEG")
+final class Widths: @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [Int] = []
+    var all: [Int] { lock.lock(); defer { lock.unlock() }; return values }
+    func add(_ value: Int) { lock.lock(); defer { lock.unlock() }; values.append(value) }
+}
+let sourceWidths = Widths()
 func render(_ text: String, _ source: URL, _ temporary: URL, cancelled: Bool = false) -> End? {
     let delivered = Delivered()
     let done = DispatchSemaphore(value: 0)
     let task = Task.detached {
         if cancelled { while !Task.isCancelled { await Task.yield() } }
-        delivered.add(await Fetcher.renderTitle(text, over: source, to: temporary, maxPixelWidth: 1280))
+        delivered.add(await Fetcher.renderTitle(text, over: source, to: temporary, maxPixelWidth: 1280,
+                                                  measured: { sourceWidths.add($0) }))
         done.signal()
     }
     if cancelled { task.cancel() }
@@ -504,6 +512,7 @@ do {
         if data != nil { try FileManager.default.removeItem(at: output) }
     }
     check((try? Data(contentsOf: source)) == bright, "local decoration never modifies the original backdrop")
+    check(!sourceWidths.all.isEmpty && Set(sourceWidths.all) == [1920], "each picture reports the width of its source, not of its result")
     try turnedToPortrait?.write(to: source)
     check(render("Orbit", source, output) == .refusedShape && !FileManager.default.fileExists(atPath: output.path),
           "a sideways poster is refused before drawing")

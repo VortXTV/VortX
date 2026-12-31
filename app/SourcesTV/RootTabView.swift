@@ -1009,6 +1009,7 @@ struct RootTabView: View {
         TabView(selection: selectionBinding) {
             HomeView(isActive: selection == 0).id(resetTokens[0])
                 .onPreferenceChange(TrailerBackdropMovingKey.self) { [binding = $homeTrailerMoving] in binding.wrappedValue = $0 }
+                .modifier(TopShelfPreviewWatch())
                 .onPreferenceChange(TrailerExpandedKey.self) { [binding = $homeTrailerExpanded] in binding.wrappedValue = $0 }
                 .environment(\.tvHomePartyActivation, launchReady && presenter.request == nil ? $homePartyActivation : nil)
                 .environment(\.engineObservationActive, engineVisible(0))
@@ -1170,6 +1171,7 @@ struct RootTabView: View {
             let name = Self.tabName(new)
             VXProbeState.shared.setRoute(name)
             VXProbe.event("nav", "tab \(name)")
+            if new == 3 { VXProbe.logChargedMemory(opening: "add-ons") }
         }
         // If a hideable tab is hidden while it was the selected one (Settings toggle, or synced from
         // another device), fall back to Home so the TabView never points at a tag that no longer exists

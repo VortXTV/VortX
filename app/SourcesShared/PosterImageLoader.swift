@@ -169,6 +169,12 @@ final class DecodedImageLRU<Value>: @unchecked Sendable {
     private let countCapacity: Int
     private let byteCapacity: Int
     private var entries: [String: Entry] = [:]
+    /// What `releaseAll` let go of. An image that a view still shows is found here and kept again.
+    private struct Released {
+        weak var object: AnyObject?
+        let cost: Int
+    }
+    private var released: [String: Released] = [:]
     private var totalCost = 0
     private var nextTick: UInt64 = 0
 
@@ -180,7 +186,11 @@ final class DecodedImageLRU<Value>: @unchecked Sendable {
     func value(forKey key: String) -> Value? {
         lock.lock()
         defer { lock.unlock() }
-        guard var entry = entries[key] else { return nil }
+        guard var entry = entries[key] else {
+            guard let left = released.removeValue(forKey: key), let value = left.object as? Value else { return nil }
+            _ = store(value, forKey: key, cost: left.cost)
+            return value
+        }
         entry.tick = nextTick
         nextTick &+= 1
         entries[key] = entry
@@ -194,6 +204,23 @@ final class DecodedImageLRU<Value>: @unchecked Sendable {
         guard cost > 0, cost <= byteCapacity else { return false }
         lock.lock()
         defer { lock.unlock() }
+        released.removeValue(forKey: key)
+        return store(value, forKey: key, cost: cost)
+    }
+
+    /// Lets go of every image. One that a view still holds costs nothing more to keep, so it can still be looked
+    /// up: a card that asks again while its picture is on screen gets that picture and not an empty frame.
+    func releaseAll() {
+        lock.lock()
+        defer { lock.unlock() }
+        released = released.filter { $0.value.object != nil }
+            .merging(entries.mapValues { Released(object: $0.value as AnyObject, cost: $0.cost) }) { $1 }
+        entries.removeAll()
+        totalCost = 0
+    }
+
+    /// Called while the lock is held.
+    private func store(_ value: Value, forKey key: String, cost: Int) -> Bool {
         if let old = entries.removeValue(forKey: key) { totalCost -= old.cost }
         while entries.count >= countCapacity || totalCost > byteCapacity - cost {
             guard let oldest = entries.min(by: { $0.value.tick < $1.value.tick })?.key,
@@ -265,6 +292,7 @@ enum PosterImageLoader {
     /// before any image request, so the first poster page is served warm. Idempotent (lazy statics build once).
     static func configureSharedCache() {
         _ = session
+        _ = releasesOnMemoryWarning
         VXProbe.log("poster", "configureSharedCache built dedicated poster cache memory=64MB disk=512MB diskPath=vortx-images")
     }
 
@@ -438,6 +466,26 @@ enum PosterImageLoader {
         countCapacity: HeroArtworkQualityPolicy.maximumResident4KImages,
         byteCapacity: HeroArtworkQualityPolicy.ultraHDDecodedCacheBytes
     )
+
+    /// Lets go of every decoded image, up to the whole budget of both caches. The bytes stay in the disk cache, and
+    /// a picture on screen stays on screen because its view holds it.
+    static func releaseDecodedImages(reason: String) {
+        let resident = memory.residentCost() + ultraHDMemory.residentCost()
+        memory.releaseAll()
+        ultraHDMemory.releaseAll()
+        VXProbe.log("poster", "decoded images released reason=\(reason) budget=\(resident / (1024 * 1024))MB")
+    }
+
+    /// The per-app memory warning of iPhone, iPad and Apple TV. A Mac app has no such warning and no limit it is
+    /// stopped at, so nothing is released there. The observer lives as long as the process.
+    private static let releasesOnMemoryWarning: Void = {
+        #if canImport(UIKit)
+        _ = NotificationCenter.default.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification,
+                                                   object: nil, queue: nil) { @Sendable _ in
+            releaseDecodedImages(reason: "memory-warning")
+        }
+        #endif
+    }()
 
     private static func decodedMemory(maxPixel: Int) -> DecodedImageLRU<VXPosterImage> {
         maxPixel >= HeroArtworkQualityPolicy.ultraHDLongEdge ? ultraHDMemory : memory

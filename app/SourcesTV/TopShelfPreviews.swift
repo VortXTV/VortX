@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import SwiftUI
 import UIKit
 
 /// The host can prepare a short-lived copy of a direct trailer already chosen for a settled Home poster.
@@ -195,5 +196,19 @@ import UIKit
         guard TopShelfSnapshot.appGroupSource == .canonical || TopShelfSnapshot.appGroupSource == .dedicated,
               let container = TopShelfSnapshot.containerURL else { return }
         try? FileManager.default.removeItem(at: Preview.directory(in: container))
+    }
+}
+
+/// Tells the Top Shelf writer while this page shows a moving preview, so no wide picture is made beside it.
+struct TopShelfPreviewWatch: ViewModifier {
+    @State private var page = UUID()
+    @State private var moving = false
+
+    func body(content: Content) -> some View {
+        content
+            .onPreferenceChange(TrailerBackdropMovingKey.self) { [binding = $moving] in binding.wrappedValue = $0 }
+            .onChange(of: moving) { (_: Bool, now: Bool) in TopShelfSnapshotWriter.previewMoved(now, on: page) }
+            .onAppear { TopShelfSnapshotWriter.previewMoved(moving, on: page) }
+            .onDisappear { TopShelfSnapshotWriter.previewMoved(false, on: page) }
     }
 }
