@@ -368,12 +368,116 @@ class PlayerTrackerTimingTest {
             assertTrue(timeline.admitsEnd(end))
             timeline.exit(end, movie, viewerExit = true)
             assertTrue(writes.isEmpty())
-            command.issued(before, before, intent) // A later refused gesture revokes the older one.
+            command.issued(pending, pending, intent)
+            assertTrue(command.reached(end, end, terminal))
+            val landed = pending.copy(seekPending = false, seekLandingMs = pending.durationMs,
+                positionMs = pending.durationMs)
+            command.issued(landed, landed, intent)
+            assertTrue(command.holdsProgress(landed))
+            assertTrue(command.reached(landed.copy(hasEnded = true), landed.copy(hasEnded = true), terminal))
+            command.issued(before, before, intent) // An unrelated revision is never our active request.
             assertFalse(command.reached(end, end, terminal))
             command.issued(before, pending.copy(seekTargetMs = before.durationMs - 1), intent)
             assertFalse(command.reached(end, end, terminal))
             command.issued(before.copy(startupEvidence = PlaybackStartupEvidence.AWAITING), pending, intent)
             assertFalse(command.reached(end, end, terminal))
+        }
+    }
+
+    @Test fun aRealEndInTheLastSecondMayAdvanceWithoutCreditingPendingOrSettledViewerJumps() {
+        val intent = PlaybackIntentState(viewerIntentRevision = 8L)
+        val terminal = intent.copy(sourceTerminal = true)
+        for (engine in listOf(PlaybackStartupEvidence.MPV_CONFIGURED_SETTLED_CLOCK,
+            PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME)) for (settled in listOf(false, true))
+            for (remaining in listOf(0L, 100L, 1_000L)) {
+                val command = ViewerEndSeek()
+                val before = resume.copy(positionMs = 12_000L, startupEvidence = engine, seekLoad = 4, seekRevision = 4)
+                val target = before.durationMs - remaining
+                var live = before.copy(seekPending = true, seekRevision = 5, seekTargetMs = target)
+                val writes = mutableListOf<PlayerProgressSnapshot>()
+                val timeline = PlayerProgressTimeline("mount", PlaybackOwnerToken(), { true }, { _, _ -> true },
+                    { writes += it }, mountedState = { live }).also { it.viewerEndSeek = command }
+                command.issued(before, live, intent)
+                command.observe(live)
+                if (settled) {
+                    live = live.copy(seekPending = false, positionMs = target, seekLandingMs = target,
+                        seekTargetMs = target.takeIf { engine == PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME })
+                    command.observe(live)
+                    timeline.local(live.positionMs, live.durationMs)
+                    timeline.exit(live, movie, viewerExit = true)
+                }
+                assertFalse(timeline.admitsEnd(live))
+                live = live.copy(hasEnded = true)
+                command.observe(live)
+                assertTrue(timeline.admitsEnd(live))
+                assertTrue(command.reached(live, live, terminal))
+                assertFalse(command.reached(live, live.copy(seekRevision = 6), terminal))
+                assertFalse(command.reached(live, live.copy(seekLoad = 9), terminal))
+                assertFalse(command.reached(live, live.copy(durationMs = live.durationMs + 1), terminal))
+                assertFalse(command.reached(live, live, terminal.copy(userWantsPlay = false)))
+                timeline.finish(live.positionMs, live.durationMs)
+                timeline.exit(live, movie)
+                assertTrue(writes.isEmpty())
+                assertEquals(0.0, timeline.scrobbleStopProgress(false)!!, 0.0)
+            }
+    }
+
+    @Test fun aRealPlayingPictureAfterEitherDirectionRestoresOrdinaryCompletion() {
+        val intent = PlaybackIntentState()
+        for (from in listOf(12_000L, 999_800L)) {
+            val before = resume.copy(positionMs = from, startupEvidence = PlaybackStartupEvidence.MPV_CONFIGURED_SETTLED_CLOCK,
+                seekRevision = 2, seekLoad = 2)
+            val steps = ViewerEndSeek()
+            var live = before.copy(seekPending = true, seekRevision = 3, seekTargetMs = 999_000L)
+            steps.issued(before, live, intent)
+            live = live.copy(positionMs = 999_000L, seekTargetMs = null, seekPending = false, seekLandingMs = 999_000L)
+            steps.observe(live)
+            steps.observe(live.copy(positionMs = 999_050L, isBuffering = true))
+            steps.observe(live.copy(positionMs = 999_050L, isPaused = true))
+            assertTrue(steps.holdsProgress(live))
+            live = live.copy(positionMs = 999_300L)
+            steps.observe(live)
+            assertFalse(steps.holdsProgress(live))
+            live = live.copy(hasEnded = true, positionMs = live.durationMs)
+            val writes = mutableListOf<PlayerProgressSnapshot>()
+            val timeline = PlayerProgressTimeline("mount", PlaybackOwnerToken(), { true }, { _, _ -> true },
+                { writes += it }, mountedState = { live }).also { it.viewerEndSeek = steps }
+            assertTrue(timeline.admitsEnd(live))
+            assertFalse(steps.reached(live, live, intent))
+            timeline.finish(live.positionMs, live.durationMs)
+            assertEquals(live.durationMs, writes.single().historyDurationMs)
+        }
+    }
+
+    @Test fun anAlreadySettledViewerCommandStaysBoundToItsCurrentEnd() {
+        val intent = PlaybackIntentState()
+        val before = resume.copy(startupEvidence = PlaybackStartupEvidence.MPV_CONFIGURED_SETTLED_CLOCK)
+        val landed = before.copy(positionMs = 999_990L, seekRevision = 1, seekLandingMs = 999_990L)
+        val command = ViewerEndSeek()
+        command.issued(before, landed, intent)
+        val end = landed.copy(hasEnded = true)
+        assertTrue(command.reached(end, end, intent))
+        assertFalse(command.reached(end, end.copy(seekLandingMs = null), intent))
+        val timeline = PlayerProgressTimeline("mount", PlaybackOwnerToken(), { true }, { _, _ -> true }, {},
+            mountedState = { end }).also { it.viewerEndSeek = command }
+        assertFalse(timeline.admitsEnd(end.copy(durationMs = end.durationMs - 1)))
+        assertFalse(timeline.admitsEnd(end.copy(hasError = true)))
+        assertTrue(timeline.admitsEnd(end))
+    }
+
+    @Test fun anUnownedOrEarlierPendingJumpCannotStandInForTheEnd() {
+        val before = resume.copy(startupEvidence = PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME)
+        val intent = PlaybackIntentState()
+        for (remaining in listOf(100L, 1_001L)) {
+            val end = before.copy(hasEnded = true, seekRevision = 1, seekPending = true, seekTargetMs = before.durationMs - remaining)
+            val timeline = PlayerProgressTimeline("mount", PlaybackOwnerToken(), { true }, { _, _ -> true }, {},
+                mountedState = { end })
+            assertFalse(timeline.admitsEnd(end))
+            val command = ViewerEndSeek()
+            command.issued(before, end.copy(hasEnded = false), intent)
+            timeline.viewerEndSeek = command
+            assertEquals(remaining <= 1_000L, timeline.admitsEnd(end))
+            assertEquals(remaining <= 1_000L, command.reached(end, end, intent))
         }
     }
 

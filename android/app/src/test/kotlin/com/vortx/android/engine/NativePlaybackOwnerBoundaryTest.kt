@@ -9,14 +9,18 @@ import org.junit.Test
 /** Same-viewer continuity policy: metadata and dormant records stay live; access fences revoke. */
 class NativePlaybackOwnerBoundaryTest {
     private fun nativePlaybackOwnerBoundaryChanged(a: JSONObject, b: JSONObject) =
-        nativePlaybackBoundaryChanged(a, b, "main")
+        nativePlaybackChange(a, b, "main") != NativePlaybackChange.NONE
 
-    @Test fun inheritedSourceRulesAndViewerChangesRetireTheEpisode() {
+    @Test fun inheritedSourceRulesRetirePreparedSourcesOnlyWhenUsed() {
         val child = state().put("activeProfileId", "other")
+        child.getJSONObject("hostProfilePreferences").put("other", JSONObject().put("addonPreferences", JSONObject()))
         val changed = JSONObject(child.toString())
         changed.getJSONObject("roster").getJSONObject("profiles").getJSONObject("main")
             .getJSONObject("settings").getJSONArray("disabledAddons").put("https://example.invalid")
-        assertTrue(nativePlaybackOwnerBoundaryChanged(child, changed))
+        assertTrue(nativePlaybackChange(child, changed, "main") == NativePlaybackChange.INSTALLATIONS)
+        for (s in listOf(child, changed)) s.getJSONObject("hostProfilePreferences").getJSONObject("other")
+            .getJSONObject("addonPreferences").put("disabledAddonURLsOverride", JSONArray())
+        assertFalse(nativePlaybackOwnerBoundaryChanged(child, changed))
         val reordered = JSONObject(child.toString())
         reordered.getJSONObject("hostProfilePreferences").getJSONObject("main")
             .put("addonPreferences", JSONObject().put("rankingOverride", JSONObject()))
@@ -27,7 +31,8 @@ class NativePlaybackOwnerBoundaryTest {
     @Test fun sameViewerPresentationAndInactiveRosterMetadataDoNotRetirePlayback() {
         val before = state()
         val after = JSONObject(before.toString())
-        after.getJSONObject("roster").getJSONObject("profiles").getJSONObject("main").put("name", "Renamed")
+        after.getJSONObject("roster").getJSONObject("profiles").getJSONObject("main")
+            .put("name", "Renamed").put("rev", 8).put("updatedAt", 45)
         after.getJSONObject("roster").getJSONObject("profiles").put("other", profile("other", "shared", "uid-other"))
         after.getJSONObject("hostProfilePreferences").getJSONObject("main")
             .put("accentID", "changed").put("oled", true).put("textScale", 1.15)
@@ -37,7 +42,102 @@ class NativePlaybackOwnerBoundaryTest {
         assertFalse(nativePlaybackOwnerBoundaryChanged(before, after))
     }
 
-    @Test fun activeKidsPinDisabledSourceAndHostSourceConfigChangesRetirePlayback() {
+    @Test fun fillingInTheDefaultLanguageOfAnExistingCaptionRecordKeepsNext() {
+        fun withPlayback(language: String?) = state().also {
+            it.getJSONObject("hostProfilePreferences").getJSONObject("main")
+                .put("playback", JSONObject().put("subColor", "yellow").put("audioLang", language))
+        }
+        val sparse = withPlayback(null)
+        val empty = withPlayback("")
+        assertFalse(nativePlaybackOwnerBoundaryChanged(sparse, empty))
+        assertFalse(nativePlaybackOwnerBoundaryChanged(empty, sparse))
+        assertTrue(nativePlaybackOwnerBoundaryChanged(withPlayback("fr"), empty))
+        assertTrue(nativePlaybackOwnerBoundaryChanged(state(), empty))
+    }
+
+    @Test fun unrelatedPreferencesAndCaptionStyleNeverChangeSourceAdmission() {
+        val before = state()
+        val after = state()
+        after.getJSONObject("hostProfilePreferences").getJSONObject("main")
+            .put("playback", JSONObject().put("subSize", "large").put("subFont", "Other").put("subColor", "yellow")
+                .put("subBackground", "black").put("subtitleLang", "de"))
+            .put("tabOrder", JSONArray(listOf("home", "library")))
+        val globals = after.getJSONObject("nativeHostPreferenceState").getJSONObject("document")
+            .getJSONObject("globals").getJSONObject("fields")
+        for (key in listOf("playerSize", "subSize", "trailerAutoplay", "language", "posterWidth", "spoilerBlur")) {
+            globals.put("stremiox.$key", JSONObject().put("value", "changed").put("updatedAt", 3))
+        }
+        assertFalse(nativePlaybackOwnerBoundaryChanged(before, after))
+    }
+
+    private fun installed(order: List<String> = emptyList(), clock: Long = 10): JSONObject {
+        val records = JSONObject()
+        for (id in listOf("a", "b")) {
+            records.put(id, JSONObject().put("addedAt", clock).put("removedAt", 0).put("valueAt", clock)
+                .put("value", JSONObject().put("transportUrl", id).put("manifest", JSONObject().put("name", id).put("id", id))))
+        }
+        return state().also { it.getJSONObject("nativeSync").getJSONObject("addons").put("main",
+            JSONObject().put("records", records).put("order", JSONObject().put("ids", JSONArray(order)).put("updatedAt", clock))) }
+    }
+
+    @Test fun sameLiveInstallationsAndTheirEffectiveOrderSurviveNewClocks() {
+        val before = installed()
+        val after = installed(listOf("a", "b"), clock = 20)
+        after.getJSONObject("nativeSync").getJSONObject("addons").getJSONObject("main")
+            .getJSONObject("records").put("retired", JSONObject().put("addedAt", 2).put("removedAt", 9)
+                .put("valueAt", 2).put("value", JSONObject.NULL))
+        assertFalse(nativePlaybackOwnerBoundaryChanged(before, after))
+        assertTrue(nativePlaybackChange(before, installed(listOf("b", "a")), "main") == NativePlaybackChange.SOURCES)
+        val later = installed()
+        val registry = later.getJSONObject("nativeSync").getJSONObject("addons").getJSONObject("main")
+        registry.getJSONObject("records").getJSONObject("a").put("addedAt", 11)
+        assertTrue(nativePlaybackChange(before, later, "main") == NativePlaybackChange.SOURCES)
+        registry.getJSONObject("order").put("ids", JSONArray(listOf("gone", "a")))
+        assertFalse(nativePlaybackOwnerBoundaryChanged(before, later))
+        for (key in listOf("manifest", "remove")) {
+            val altered = installed()
+            val row = altered.getJSONObject("nativeSync").getJSONObject("addons").getJSONObject("main")
+                .getJSONObject("records").getJSONObject("a")
+            if (key == "manifest") row.getJSONObject("value").getJSONObject("manifest").put("name", "updated")
+            else row.put("removedAt", 100)
+            assertTrue(nativePlaybackChange(before, altered, "main") == NativePlaybackChange.INSTALLATIONS)
+        }
+    }
+
+    @Test fun identicalLocalInstallationsCanFollowANewPublicationWithoutRevivingItsRows() {
+        val installation = com.vortx.android.model.SourceInstallation()
+        val slot = NativeInstalledSource(installation, 0, "channel")
+        assertTrue(slot.match(0, "channel") === installation)
+        assertTrue(slot.match(2, "channel") === installation)
+        assertTrue(slot.match(1, "different") == null)
+        assertTrue(slot.match(1, "") == null)
+        assertTrue(NativeInstalledSource(installation, 0, null).match(1, null) == null)
+        assertTrue(NativeInstalledSource(installation, 0, " ").match(1, " ") == null)
+    }
+
+    @Test fun familyEditAndManifestVersionKeepSourceButAccessAndCapabilitiesDoNot() {
+        fun profile(state: JSONObject) = state.getJSONObject("roster").getJSONObject("profiles").getJSONObject("main")
+        val before = installed()
+        val version = installed()
+        val manifest = version.getJSONObject("nativeSync").getJSONObject("addons").getJSONObject("main")
+            .getJSONObject("records").getJSONObject("a").getJSONObject("value").getJSONObject("manifest")
+        manifest.put("version", "3.12.0")
+        assertTrue(nativePlaybackChange(before, version, "main") == NativePlaybackChange.NONE)
+        val anonymous = installed()
+        anonymous.getJSONObject("nativeSync").getJSONObject("addons").getJSONObject("main")
+            .getJSONObject("records").getJSONObject("a").getJSONObject("value").getJSONObject("manifest").remove("id")
+        manifest.remove("id")
+        assertTrue(nativePlaybackChange(anonymous, version, "main") == NativePlaybackChange.INSTALLATIONS)
+        manifest.put("id", "a").put("resources", JSONArray().put("stream"))
+        assertTrue(nativePlaybackChange(before, version, "main") == NativePlaybackChange.INSTALLATIONS)
+        val edit = installed()
+        profile(edit).getJSONObject("parental").put("familyEdit", true)
+        assertTrue(nativePlaybackChange(before, edit, "main") == NativePlaybackChange.NONE)
+        profile(edit).getJSONObject("parental").put("maxAge", 12)
+        assertTrue(nativePlaybackChange(before, edit, "main") == NativePlaybackChange.VIEWER)
+    }
+
+    @Test fun onlyViewerAndAccessChangesRetireCurrentPlayback() {
         val changes = listOf<(JSONObject) -> Unit>(
             { it.getJSONObject("roster").getJSONObject("profiles").getJSONObject("main")
                 .getJSONObject("parental").put("kids", true) },
@@ -49,7 +149,11 @@ class NativePlaybackOwnerBoundaryTest {
             { it.getJSONObject("nativeHostPreferenceState").getJSONObject("document").getJSONObject("globals").getJSONObject("fields")
                 .getJSONObject("stremiox.directLinksOnly").put("value", true) },
         )
-        for (change in changes) assertTrue(nativePlaybackOwnerBoundaryChanged(state(), state().also(change)))
+        val expected = listOf(NativePlaybackChange.VIEWER, NativePlaybackChange.VIEWER, NativePlaybackChange.INSTALLATIONS,
+            NativePlaybackChange.SOURCES, NativePlaybackChange.SOURCES)
+        changes.forEachIndexed { index, change ->
+            org.junit.Assert.assertEquals(expected[index], nativePlaybackChange(state(), state().also(change), "main"))
+        }
     }
 
     @Test fun activeBindingAndInstalledSourceRegistryChangesRetirePlayback() {
@@ -64,7 +168,8 @@ class NativePlaybackOwnerBoundaryTest {
 
     @Test fun onlyTheInstalledRegistryServingTheViewerRetiresTheEpisode() {
         fun change(s: JSONObject, id: String) = JSONObject(s.toString()).also {
-            it.getJSONObject("nativeSync").getJSONObject("addons").put(id, JSONObject().put("records", JSONObject()))
+            it.getJSONObject("nativeSync").getJSONObject("addons").put(id,
+                installed().getJSONObject("nativeSync").getJSONObject("addons").getJSONObject("main"))
         }
         val shared = state().put("activeProfileId", "other")
         assertTrue(nativePlaybackOwnerBoundaryChanged(shared, change(shared, "main")))

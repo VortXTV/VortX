@@ -1,5 +1,6 @@
 package com.vortx.android.trailer
 
+import com.vortx.android.model.Playable
 import com.vortx.android.trailer.TrailerPictureProgress.Action
 import org.junit.Assert.assertEquals
 import org.junit.Test
@@ -43,6 +44,58 @@ class TrailerPictureProgressTest {
         // The next ordinary frozen picture still gets the short deadline.
         assertEquals(Action.WAIT, p.sample(6_000, 1_820, 19))
         assertEquals(Action.STOP, p.sample(7_000, 2_820, 19))
+    }
+
+    private fun refused(audio: Boolean): TrailerPictureProgress {
+        val tracks = TrailerRefusals()
+        val clip = Playable("https://media.example/picture", "Test",
+            isTrailer = true, audioUrl = "https://media.example/sound")
+        val video = tracks.Track(clip.url)
+        val sound = tracks.Track(requireNotNull(clip.audioUrl))
+        val playable = clip.copy(mountIdentity = TrailerDelivery(clip, video, sound))
+            .bindTrailerOffer("trailer0001") { true }
+        check((if (audio) sound else video).record(403))
+        return TrailerPictureProgress(preview = false, playable = playable)
+    }
+
+    @Test fun mpvStopsOnlyAfterTheRefusedLegStopsAdvancingWithoutReplayingTheFirstMinute() {
+        for (audio in listOf(true, false)) for (missing in listOf(true, false)) {
+            val p = refused(audio)
+            for (s in 52L..60L) assertEquals(Action.WAIT,
+                p.sampleMpv(s * 1000, s.toDouble(), s.toDouble(), 131_000L))
+            for (s in 61L..66L) {
+                val still = if (missing) null else 60.0
+                val answer = p.sampleMpv(s * 1000, if (audio) still else s.toDouble(),
+                    if (audio) s.toDouble() else still, 131_000L)
+                assertEquals(if (s == 66L) Action.STOP else Action.WAIT, answer)
+            }
+            assertEquals(Action.WAIT, p.sampleMpv(67_000L, 60.0, 67.0, 131_000L))
+        }
+    }
+
+    @Test fun media3RequiresARealDryTrackAndResetsAcrossPausesAndSeeks() {
+        for (audio in listOf(true, false)) {
+            val p = refused(audio)
+            fun sample(s: Long, at: Long, moving: Boolean) =
+                p.sampleMedia3(s * 1000L, at * 1000L, 131_000L,
+                    if (audio || moving) s * 30 else 30L, if (!audio || moving) s * 45 else 45L, true)
+            for (s in 0L..5L) assertEquals(Action.WAIT, sample(s, 50 + s, false))
+            p.interrupted()
+            for (s in 6L..11L) assertEquals(Action.WAIT, sample(s, 50 + s, false))
+            for (s in 12L..17L) assertEquals(Action.WAIT, sample(s, s, false))
+            for (s in 18L..30L) assertEquals(Action.WAIT, sample(s, s, true))
+            for (s in 31L..36L) assertEquals(Action.WAIT, sample(s, s, false))
+            assertEquals(Action.STOP, sample(37, 37, false))
+        }
+    }
+
+    @Test fun aRefusedReadAheadDoesNotStopABufferedFinishOrUnknownOffloadedAudio() {
+        val mpv = refused(audio = true)
+        val media3 = refused(audio = true)
+        for (s in 1L..131L) {
+            assertEquals(Action.WAIT, mpv.sampleMpv(s * 1000L, minOf(s, 126).toDouble(), s.toDouble(), 131_000L))
+            assertEquals(Action.WAIT, media3.sampleMedia3(s * 1000L, s * 1000L, 131_000L, s * 30, null, true))
+        }
     }
 
     @Test fun oneManualRetryReturnsToTheLastMovingPictureAndASecondFailureStops() {

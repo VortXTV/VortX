@@ -198,6 +198,26 @@ class EpisodePickAdmissionTest {
             })
     }
 
+    @Test fun anExplicitAnimeSeasonCarriesAudioIntentAfterAdmission() {
+        val episode = Episode("show:3:6", "Friends", 3, 6)
+        val show = detail.copy(name = "Spy x Family", videos = listOf(episode))
+        val file = "[Erai-raws] Spy x Family Season 3 - 06 [1080p CR WEB-DL AVC AAC][MultiSub][AB12CD34].mkv"
+        fun member(leaf: String) = row.copy(filename = leaf, isTorrent = false, infoHash = null, fileIdx = null,
+            url = "https://media.invalid/" + java.net.URLEncoder.encode(leaf, "UTF-8").replace("+", "%20"))
+        val order = EpisodePickOrder(member(file.replace("06", "05")), episode, prefs,
+            PlaybackAudioIntent("en", PlaybackAudioIntent.Role.MAIN))
+        val wanted = member(file)
+        assertTrue(WatchedRelease.permitsPickedMember(wanted, show, episode))
+        assertEquals("en", order.audioFor(wanted)?.language)
+        for (bad in listOf(file.replace("3 - 06", "3 - 07"), file.replace("Season 3", "2nd Season"),
+            file.replace(" Season 3", ""), file.replace("06", "06-07"), file.replace("06", "05-06"),
+            file.replace("AB12CD34", "07"), file.replace("Season 3", "Season 2 Season 3"))) {
+            assertNull(bad, order.audioFor(member(bad)))
+            assertFalse(bad, WatchedRelease.permitsPickedMember(member(bad), show, episode))
+        }
+        assertFalse(WatchedRelease.permitsPickedMember(member(file.replace("Spy x Family", "Other")), show, episode))
+    }
+
     @Test fun panelPreviousAndRetryUseThePresentedCreditAndVoiceAfterAdmission() {
         for (news in listOf(false, true)) for (group in listOf(null, "fixture|1080p", "hash", "team")) {
             fun candidate(team: String, language: String = "", episode: String = "S01E05") =
@@ -218,13 +238,59 @@ class EpisodePickAdmissionTest {
                     groups = listOf(StreamGroup("Fixture", batch)), continuity = StreamRanking.signature(watched),
                     binge = watched.bingeGroup, prefs = prefs, keepInstantSource = true, automaticBinge = true,
                 ).filter { pick.route(it) != null }
-                assertEquals("news=$news group=$group", listOf(same, quiet, other, unlabeled, last, film),
+                assertEquals("news=$news group=$group", listOf(same, quiet, other, unlabeled, last),
                     order.ordered(admitted, pinned = false))
             }
             assertEquals("de", order.audioFor(other)?.language)
             assertFalse(order.audioFor(other)!!.mayUseOtherMain)
             assertNull(order.audioFor(film))
             assertFalse(pick.accepts(same, cloud.copy(url = "https://media.invalid/Ghosts.S01E06.mkv")))
+        }
+    }
+
+    @Test fun aLoneFilmIsNotAnEpisodeEvenWithTheSameTeamAndAnAccurateDisplayHeading() {
+        val before = Episode("show:1:4", "Earlier", 1, 4)
+        val catalogue = detail.copy(videos = listOf(before, target))
+        for (news in listOf(false, true)) {
+            val watched = release("NTb", episode = "S01E04", news = news)
+            val actual = release("NTb", news = news)
+            val film = release("NTb", episode = "", news = news).copy(title = "Ghosts S01E05 1080p")
+            val order = EpisodePickOrder(watched, target, prefs, PlaybackBingeAudioPreference().inherited("en"))
+            assertTrue(order.ordered(listOf(film), false).isEmpty())
+            assertEquals(listOf(actual), order.ordered(listOf(film, actual), true))
+            assertFalse(WatchedRelease.permitsPickedMember(film, catalogue, target, watched, before.id))
+            assertTrue(WatchedRelease.permitsPickedMember(actual, catalogue, target, watched, before.id))
+        }
+    }
+
+    @Test fun panelOrdersProvenCatalogueAndFullCachedFilesBeforeLearnedOrSmallCopies() {
+        for (news in listOf(false, true)) {
+            val old = release("NTb", episode = "S01E04", news = news).copy(title = "[RD+] 1080p", videoSize = 1_500_000_000L)
+            val same = release("NTb", news = news).copy(title = "[RD+] 1080p", videoSize = 1_300_000_000L)
+            val other = release("FLUX", "English", news = news).copy(title = "[RD+] 1080p", videoSize = 1_500_000_000L)
+            val panel = EpisodePickOrder(old, target, prefs, PlaybackBingeAudioPreference().inherited("en"), "Ghosts")
+            fun first(vararg choices: StreamSource) = panel.ordered(choices.toList(), pinned = false).firstOrNull()
+            assertEquals(same, first(other, same))
+            for (worse in listOf(same.copy(title = "[RD download] 1080p"), same.copy(title = "[RD] 1080p"),
+                same.copy(videoSize = 90_000_000L), same.copy(title = "[RD+] 1080p 90 MB", videoSize = null),
+                same.copy(filename = same.filename!!.replace("Ghosts.", "Ghosts.of.Beirut.")),
+                same.copy(filename = same.filename.replace("1080p", "Commentary.1080p")))) {
+                assertEquals(other, first(worse, other))
+                assertEquals(other, first(other, worse))
+            }
+            val unknownSize = EpisodePickOrder(old.copy(videoSize = null), target, prefs,
+                PlaybackBingeAudioPreference().inherited("en"), "Ghosts")
+            val short = same.copy(title = "[RD+] 1080p 60 MB", videoSize = null)
+            assertEquals(listOf(other, short), unknownSize.ordered(listOf(short, other), pinned = false))
+            assertEquals(listOf(short, other), unknownSize.ordered(listOf(short, other), pinned = true))
+            val dub = release("NTb", "German", news = news).copy(title = "[RD+] 1080p")
+            assertEquals(other, first(dub, other))
+            assertEquals(dub, first(dub))
+            assertNull(first(dub.copy(sourceInstallation = SourceInstallation())))
+            assertNull(first(dub.copy(title = "[TB+] 1080p")))
+            assertNull(first(dub.copy(title = "[RD+] [TB download] 1080p")))
+            assertNull(WatchedRelease.aliasService(dub.copy(title = "[RD+] [TB download] 1080p")))
+            assertEquals("TORBOX", WatchedRelease.aliasService(dub.copy(title = "[TB download] 1080p")))
         }
     }
 
@@ -263,7 +329,7 @@ class EpisodePickAdmissionTest {
         for (pinned in listOf(true, false)) {
             val order = EpisodePickOrder(watched, target, prefs.copy(useAddonOrder = !pinned),
                 PlaybackAudioIntent("en", PlaybackAudioIntent.Role.MAIN))
-            assertEquals(listOf(other, same, last, sparse),
+            assertEquals(listOf(other, same, last),
                 order.ordered(listOf(sparse, last, other, same), pinned))
         }
     }

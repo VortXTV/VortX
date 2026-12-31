@@ -1,5 +1,6 @@
 package com.vortx.android.player.mpv
 
+import com.vortx.android.player.MpvDemuxerCacheState
 import java.util.Locale
 
 /** Caller owns subtitleGenerationGate. Native events arrive in FIFO order. */
@@ -84,20 +85,29 @@ internal class MpvMetadataLoadIdentity {
         clockUncertain = needsNativeCheck
     }
 
-    // Read only scalar properties on the clock's own entry. A demuxer cursor
-    // cannot establish an HTTP range, playlist completion or an unknown size.
+    // Correlate the same entry's native clock, declared duration and read cursor.
+    // A demuxer cursor alone cannot establish completion of a truncated file.
     fun observeFileEnd(generation: Long, playing: () -> Long?, property: (String) -> String?) {
         if (readThrough || discontinuity) return
         val read = capture(generation, playing()) ?: return
         val size = property("file-size")?.toLongOrNull() ?: return
         val position = property("stream-pos")?.toLongOrNull() ?: return
-        if (size <= 0L || position !in 0L..size || size - position > size / 1_000L) return
+        if (size <= 0L || position !in 1L..size) return
+        val duration = property("duration")?.toDoubleOrNull() ?: return
         val time = property("time-pos")?.toDoubleOrNull() ?: return
         val readAhead = property("demuxer-cache-time")?.toDoubleOrNull() ?: return
-        if (!time.isFinite() || !readAhead.isFinite() || time < 0.0 || readAhead < 0.0 ||
-            kotlin.math.abs(time - readAhead) > MAX_READ_AHEAD_SKEW) return
+        if (!duration.isFinite() || duration <= 0.0 || !time.isFinite() || !readAhead.isFinite() ||
+            time < 0.0 || readAhead < 0.0 || kotlin.math.abs(time - readAhead) > MAX_READ_AHEAD_SKEW ||
+            kotlin.math.abs(duration - time) > MAX_END_SKEW || kotlin.math.abs(duration - readAhead) > MAX_END_SKEW) return
         val format = property("file-format")?.substringBefore(',')?.trim()?.lowercase(Locale.ROOT) ?: return
         if (format !in SUPPORTED_FORMATS) return
+        if (size - position > size / 1_000L) {
+            // In a non-fast-start MP4 the final index follows the media. Demand a native demuxer EOF
+            // and cached samples reaching the declared end before allowing this larger metadata tail.
+            if (format != "mp4" && format != "mov" || size - position > size / 50L ||
+                kotlin.math.abs(duration - readAhead) > 1.0 ||
+                !MpvDemuxerCacheState.atEof(property("demuxer-cache-state"))) return
+        }
         readThrough = accepts(read, generation, playing())
     }
 
@@ -153,6 +163,7 @@ internal class MpvMetadataLoadIdentity {
 
     companion object {
         private const val MAX_READ_AHEAD_SKEW = 2.0
+        private const val MAX_END_SKEW = 3.0
         private val SUPPORTED_FORMATS = setOf("matroska", "mkv", "webm", "mov", "mp4", "avi")
     }
 }

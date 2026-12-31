@@ -366,6 +366,76 @@ class LastStreamStoreAccountOwnerTest {
         assertEquals("other", local.load(second.id, second.type)?.mediaId)
     }
 
+    @Test fun theSamePresentedEpisodeSurvivesNewLabelsSizesAndDeliveryAddresses() {
+        LastStreamStore.activateAccount("account-a")
+        val base = "https://addon.invalid/manifest.json"
+        val member = "Show.S02E03.1080p.BluRay.x264-CREW.mkv"
+        fun group(vararg rows: StreamSource, configured: String = base): StreamGroup {
+            val descriptor = JSONObject().put("transportUrl", configured).put("manifest", JSONObject().put("name", "Same"))
+            val origin = SourcePinOrigin.installed(profile, listOf(descriptor)).getValue(configured)
+            return StreamGroup("Same", rows.toList(), configured, origin)
+        }
+        for (kind in listOf("direct", "ungrouped", "nzb")) {
+            val news = kind == "nzb"
+            val before = "https://media.invalid/d/one/$member?sig=before"
+            val after = "https://new.invalid/d/two/$member?sig=after"
+            val file = StreamSource("one", "Same", "[RD download] 1080p", description = "$member\n12d",
+                filename = member, videoSize = 2_400_000_000L, url = before.takeUnless { news },
+                nzbUrl = "https://news.invalid/one?sig=before".takeIf { news }, nativePlaybackToken = "before",
+                bingeGroup = ("torrentio|" + "a".repeat(40)).takeIf { kind == "direct" },
+                sourceInstallation = SourceInstallation())
+            val played = Playable(before, "Show", watchPartyVideoId = "tt0001:2:3",
+                mediaRef = MediaRef(true, "tt0001", season = 2, episode = 3))
+            fun remember(row: StreamSource): LastStreamStore.Record {
+                store().saveReady("tt0001", MediaType.SERIES, played, row, null, null, "mount", listOf(group(row)))
+                return requireNotNull(store().load("tt0001", MediaType.SERIES))
+            }
+            var saved = remember(file)
+            assertTrue(kind, saved.episodeMember != null)
+            assertFalse(prefs.all.values.any { "sig=before" in it.toString() })
+            val fresh = file.copy(id = "two", url = after.takeUnless { news }, title = "[RD+] 1080p",
+                nzbUrl = "https://news.invalid/two?sig=after".takeIf { news }, nativePlaybackToken = "two",
+                description = "$member\n13d", notWebReady = true)
+            fun choose(vararg rows: StreamSource) = currentRememberedSource(listOf(group(*rows)), saved, profile)
+            for (row in listOf(fresh, fresh.copy(videoSize = null), fresh.copy(videoSize = file.videoSize!! + 1),
+                fresh.copy(description = null), fresh.copy(description = "Show S02 COMPLETE 1080p\n$member"))) {
+                assertTrue("$kind selects ${row.description}", choose(row) === row)
+                assertNull(currentRememberedSource(listOf(group(row)), saved, profile, allowFreshMember = false))
+            }
+            val lessClose = fresh.copy(id = "third", nativePlaybackToken = "third", videoSize = file.videoSize - 50,
+                url = after.replace("two", "three").takeUnless { news },
+                nzbUrl = "https://news.invalid/three?sig=another".takeIf { news })
+            assertTrue(choose(lessClose, fresh) === fresh)
+            assertNull(currentRememberedSource(listOf(group(lessClose)), saved, profile, listOf(group(lessClose, fresh))))
+            assertNull(currentRememberedSource(listOf(group(fresh, lessClose)), saved, "another-profile"))
+            assertNull(currentRememberedSource(listOf(group(fresh, configured = "https://second.invalid/manifest.json")), saved, profile))
+            assertNull(choose(lessClose.copy(nativePlaybackToken = "two"), fresh))
+            val forbidden = listOf(fresh.copy(title = "[TB+] 1080p"), fresh.copy(videoSize = 9),
+                fresh.copy(description = "S02E04"), fresh.copy(filename = member.replace("CREW", "Other")),
+                fresh.copy(quality = "S03E02"), fresh.copy(liveEvidence = true), fresh.copy(fileIdx = 3),
+                fresh.copy(nativePlaybackToken = null), fresh.copy(bingeGroup = "elsewhere"),
+                fresh.copy(requestHeaders = mapOf("Origin" to "test")), fresh.copy(sourceInstallation = null))
+            for (bad in forbidden) {
+                assertNull("$kind rejects $bad", choose(bad))
+                assertNull(choose(bad, fresh))
+                assertNull(choose(fresh, bad))
+            }
+            if (news) {
+                assertNull(choose(fresh.copy(nzbUrl = "https://news.invalid/Show.S02E04.nzb")))
+                assertNull(choose(fresh.copy(nzbUrl = "https://news.invalid/two?expires=1000000000")))
+            } else {
+                assertNull(choose(fresh.copy(url = after.replace("S02E03", "S02E04"))))
+                assertNull(choose(fresh.copy(url = "https://127.0.0.1/d/two/$member")))
+                assertNull(choose(fresh.copy(url = "$after&episode=4&season=2")))
+                assertNull(choose(fresh.copy(url = "$after&index=9")))
+                assertNull(choose(fresh.copy(url = "$after&expires=1000000000")))
+            }
+            saved = remember(file.copy(title = "[RD+] 1080p"))
+            assertNull(choose(fresh.copy(title = "[RD download] 1080p")))
+            assertTrue(choose(fresh) === fresh)
+        }
+    }
+
     @Test fun onlyLiveInstalledCopiesOfTheSameEpisodeCanIgnoreASeederCount() {
         LastStreamStore.activateAccount("account-a")
         val base = "https://addon.invalid/manifest.json"
@@ -433,6 +503,23 @@ class LastStreamStoreAccountOwnerTest {
         }
         assertNull(choose(file.copy(liveEvidence = true)))
         // The older saved digest is still usable. The presentation count is the only new exception.
+        for ((first, changed) in listOf("👤 1,204" to "👤 1,198", "👥 980" to "👥 1,012",
+            "🌱 1.2K" to "🌱 1.1K", "Seeders 41" to "Seeders 34", "Seeds 1.204" to "Seeds 1.198",
+            "Seeders: 1.2K" to "Seeders: 978", "S: 41" to "S: 32", "S: 12" to "S: 17",
+            "🌱 33" to "🌱 37", "👤 1,2K" to "👤 1,1K", "S: 1" to "S: 2", "S: 01" to "S: 02",
+            "S: 12 E: 03" to "S: 13 E: 03", "Size: 1.2K" to "Size: 1.1K", "Seeds 12 GB" to "Seeds 13 GB")) {
+            val original = file.copy(description = "$member\n$first")
+            store().saveReady("tt0001", MediaType.SERIES, mounted, original, null, null, "mount", listOf(group(original)))
+            val entry = requireNotNull(store().load("tt0001", MediaType.SERIES))
+            val fresh = original.copy(id = now, url = now, description = "$member\n$changed")
+            val allowed = first !in listOf("S: 1", "S: 01", "S: 12 E: 03", "Size: 1.2K", "Seeds 12 GB")
+            assertEquals(first, allowed, entry.sameFile(fresh))
+            assertEquals(first, allowed, LastStreamStore.sameEpisodeCopy(original, fresh.copy(id = before, url = before)))
+            assertFalse(entry.sameFile(fresh.copy(filename = member.replace("CREW", "NTb"))))
+            assertFalse(entry.sameFile(fresh.copy(filename = member.replace("E03", "E04"))))
+            assertFalse(entry.sameFile(fresh.copy(filename = member.replace("1080p", "720p"))))
+            assertFalse(entry.sameFile(fresh.copy(videoSize = 9L)))
+        }
         for (prefix in listOf("Seeders: ", "Seeds=", "👥 ")) {
             val original = file.copy(title = "[TB+] 1080p\n${prefix}31", description = null,
                 videoHash = "abcdef0123456789")

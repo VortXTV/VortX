@@ -374,7 +374,11 @@ object StreamRanking {
 
     private fun fileTeam(file: String): String? {
         val prefix = firstMatch(file, """(?<=^\[)[a-z][a-z0-9]{2,23}(?:-raws)?(?=\][ ._-])""")
-        val suffix = firstMatch(file, """(?<![a-z0-9])(?:[xh]\.?26[45]|hevc|avc|av1)-[a-z][a-z0-9]{2,23}(?=\.(?:mkv|mp4|m4v|webm|mov)$)""")?.substringAfterLast('-')
+        // A posting tool or tracker may sign the name after the actual release credit.
+        // Keep the original filename intact for all member, language and delivery checks.
+        val suffix = firstMatch(file, """(?<![a-z0-9])(?:[xh]\.?26[45]|hevc|avc|av1)-[a-z][a-z0-9]{2,23}""" +
+            """(?=(?:-(?:postbot|xpost|obfuscated))?(?: *\[(?:tgx|rartv|rarbg|eztv(?:\.re)?|ettv|publichd|no-rar)])?""" +
+            """\.(?:mkv|mp4|m4v|webm|mov)$)""")?.substringAfterLast('-')
         return listOfNotNull(prefix, suffix).filterNot { value ->
             re("""^(?:[a-f0-9]{8}|[xh]26[45]|hevc|avc|av1|web|webrip|bluray|remux|aac\d*|ac3|eac3|flac|opus|dts|truehd|hdr\d*|uhd|sdr|(?:dual|multi)(?:audio|subs?|dub)?|audio|subs?|dub(?:bed)?|eng|jpn|ita|rus|fre|fra|deu|ger|spa|hin|[a-z]{3}dub)$""").matches(value) ||
                 langTokens.values.any { value in it }
@@ -686,6 +690,28 @@ object StreamRanking {
         """\d\s*(?:[GM]i?B\s*)?(?:\p{Pd}|[~/−]|to|or)\s*\d{1,12}(?:\.\d{1,6})?\s*[GM]i?B\b""",
         RegexOption.IGNORE_CASE,
     )
+
+    // For episode comparisons only. A season total beside a file size is ambiguous.
+    internal fun episodeSizeBytes(source: StreamSource): Long? {
+        source.videoSize?.takeIf { it > 0 }?.let { return it }
+        var bytes: Long? = null
+        for (field in listOfNotNull(source.title, source.description, source.quality, source.filename)) {
+            if (advertisedRange.containsMatchIn(field)) return null
+            for (match in advertisedSize.findAll(field)) {
+                val scale = when (match.groupValues[2].lowercase()) {
+                    "gib" -> 1L shl 30
+                    "mib" -> 1L shl 20
+                    "gb" -> 1_000_000_000L
+                    else -> 1_000_000L
+                }
+                val value = match.groupValues[1].toBigDecimal() * scale.toBigDecimal()
+                if (value < java.math.BigDecimal.ONE || value > Long.MAX_VALUE.toBigDecimal()) return null
+                if (bytes != null && bytes != value.toLong()) return null
+                bytes = value.toLong()
+            }
+        }
+        return bytes
+    }
 
     internal fun downloadSizeHint(source: StreamSource): String {
         if (source.isMediaServer) return "Download unavailable"
@@ -1528,15 +1554,22 @@ object StreamRanking {
         boundedMatch(text, """(?:un|non)[ ._-]*cached|not[ ._-]+(?:cached|instant|ready|available)|cached[\s:=._()\[\]-]+false""") ||
         matches(text, """❌|⏳|⬇|🎟|\[(?:rd|ad|pm|tb|dl|oc|ed|st|db|pp|putio)\s+download\]""")
 
+    internal fun hasCachedBadge(source: StreamSource): Boolean {
+        val text = qualityText(source)
+        return !cacheMiss(text) && cachedBadge(text)
+    }
+
+    private fun cachedBadge(text: String) =
+        text.contains("⚡") || "+]" in text && matches(text, """\[(rd|ad|pm|tb|dl|oc|ed|st|db|pp|putio)\+\]""") ||
+        "instant" in text && matches(text, """instant\s*(rd|ad|pm|tb|dl|oc|ed|st|db|pp|putio)(?![a-z0-9])""") ||
+        "cached" in text && boundedMatch(technicalTags(text), "cached") || text.contains("🎫")
+
     /// Whether this stream plays instantly (debrid-cached / direct). Explicit add-on markers override the
     /// handle-shape heuristic. Order matters: "uncached" contains "cached", so negatives test first. Mirrors
     /// Apple `isCached`.
     private fun isCached(source: StreamSource, text: String): Boolean {
         if (cacheMiss(text)) return false
-        if (text.contains("⚡") || "+]" in text && matches(text, """\[(rd|ad|pm|tb|dl|oc|ed|st|db|pp|putio)\+\]""") ||
-            "instant" in text && matches(text, """instant\s*(rd|ad|pm|tb|dl|oc|ed|st|db|pp|putio)(?![a-z0-9])""") ||
-            "cached" in text && boundedMatch(technicalTags(text), "cached") || text.contains("🎫")
-        ) return true
+        if (cachedBadge(text)) return true
         // Plain URL with no contrary marker = instant. EXACT Apple parity (StreamRanking.swift:1236
         // `s.url != nil && s.infoHash == nil`), replacing the earlier `!source.isTorrent` shorthand which
         // silently diverged three ways: a RESOLVED torrent (url + infoHash, no marker) read cached (+8000)

@@ -100,9 +100,13 @@ internal fun MetaDetail.acceptsEndDestination(next: Episode) = next.sameEndDesti
 internal fun Episode.sameEndDestination(current: Episode?) = this == current && id.isNotBlank() &&
     hasExplicitSeason && hasExplicitEpisode && season > 0 && episode > 0 && mayAutoAdvance()
 
+internal fun Long.isEndSeekTarget(durationMs: Long) =
+    durationMs > 0L && this in 0L..durationMs && durationMs - this <= 1_000L
+
 internal fun PlayerState.stillEnded(current: PlayerState) =
     hasEnded && current.hasEnded && !current.hasError && current.engineFallbackReason == null &&
-        (!current.seekPending || seekPending && current.seekTargetMs == durationMs && seekTargetMs == durationMs) &&
+        (!current.seekPending || seekPending && current.seekTargetMs == seekTargetMs &&
+            seekTargetMs?.isEndSeekTarget(durationMs) == true) &&
         current.durationMs > 0 && current.durationMs == durationMs && current.seekLoad == seekLoad &&
         current.seekRevision == seekRevision
 

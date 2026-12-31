@@ -19,6 +19,7 @@ class MpvMetadataLoadIdentityTest {
                     "file-format" -> format
                     "time-pos" -> time
                     "demuxer-cache-time" -> readAhead
+                    "duration" -> "1700"
                     else -> throw AssertionError(key)
                 }
             }
@@ -94,6 +95,8 @@ class MpvMetadataLoadIdentityTest {
                 "file-format" -> format
                 "time-pos" -> time
                 "demuxer-cache-time" -> readAhead
+                "duration" -> "1700"
+                "demuxer-cache-state" -> null
                 else -> error(key)
             } }
         }
@@ -109,6 +112,39 @@ class MpvMetadataLoadIdentityTest {
         val negativePosition = loaded(); probe(negativePosition, "-1", "1000000"); assertFalse(negativePosition.readToEnd(1))
     }
 
+    @Test fun aTrailingMp4IndexNeedsBothMediaEofAndTheDeclaredEndEvenAfterASeek() {
+        fun proof(format: String = "mov,mp4,m4a", offset: String = "30471271", duration: String? = "700",
+                  time: String = "698.5", buffered: String = "699.8", cache: String? = """{"eof":true}""",
+                  revision: Long? = null): Boolean {
+            val gate = MpvMetadataLoadIdentity().apply {
+                begin(1); commandReturned(1, 41L); started(41L); loaded()
+                if (revision != null) { seek(revision); settledSeek(1, revision) }
+            }
+            val facts = mapOf("file-size" to "30740654", "stream-pos" to offset, "file-format" to format,
+                "time-pos" to time, "demuxer-cache-time" to buffered, "duration" to duration,
+                "demuxer-cache-state" to cache)
+            gate.observeFileEnd(1, { 41L }, facts::get)
+            gate.ended(eof = true)
+            return gate.readToEnd(1, revision)
+        }
+        for (revision in listOf(null, 4L, 5L)) {
+            assertTrue(proof(revision = revision))
+            assertTrue(proof(format = "mp4", revision = revision))
+            assertFalse(proof(cache = null, revision = revision))
+            assertFalse(proof(cache = """{"eof-cached":true,"eof":false}""", revision = revision))
+            assertFalse(proof(offset = "1234", revision = revision))
+            assertFalse(proof(format = "matroska", revision = revision))
+            assertFalse(proof(buffered = "698.5", revision = revision))
+            for (format in listOf("matroska", "mp4")) {
+                assertFalse(proof(format, "30740654", time = "688.5", buffered = "689", revision = revision))
+                assertFalse(proof(format, "30740654", time = "696.9", buffered = "698.8", revision = revision))
+                assertTrue(proof(format, "30740654", time = "697", buffered = "699", revision = revision))
+                for (bad in listOf(null, "unknown", "NaN", "Infinity", "0"))
+                    assertFalse(proof(format, "30740654", duration = bad, revision = revision))
+            }
+        }
+    }
+
     @Test fun nativeSeekStillPermanentlyDisqualifiesTheTailWitness() {
         val gate = MpvMetadataLoadIdentity().apply {
             begin(1); commandReturned(1, 41L); started(41L); this.loaded()
@@ -119,6 +155,7 @@ class MpvMetadataLoadIdentityTest {
             "file-format" -> "mkv"
             "time-pos" -> "1699.5"
             "demuxer-cache-time" -> "1699.5"
+            "duration" -> "1700"
             else -> error(key)
         } }
         gate.seek()

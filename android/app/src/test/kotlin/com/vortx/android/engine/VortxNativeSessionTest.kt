@@ -127,6 +127,20 @@ class VortxNativeSessionTest {
                 "get_state", "merge_native_sync" -> Unit
                 "report_progress" -> state.put("fixtureProgress", input.getLong("positionMs")).put("fixtureVideoId", input.getString("videoId"))
                 "reorder_addons" -> state.put("fixtureReorder", input)
+                "remove_addon", "install_addon" -> {
+                    val records = state.getJSONObject("nativeSync").getJSONObject("addons")
+                        .getJSONObject(input.getString("profileId")).getJSONObject("records")
+                    val value = input.optJSONObject("addon")
+                    val address = (value ?: input).getString("transportUrl")
+                    val record = records.optJSONObject(address) ?: JSONObject().put("removedAt", 0)
+                    if (value == null) record.put("removedAt", record.getLong("addedAt") + 1)
+                    else {
+                        val now = maxOf(record.optLong("addedAt"), record.getLong("removedAt")) + 1
+                        if (record.optLong("addedAt") <= record.getLong("removedAt")) record.put("addedAt", now)
+                        record.put("valueAt", now).put("value", value)
+                    }
+                    records.put(address, record)
+                }
                 else -> return "{\"ok\":false}"
             }
             values[handle] = state.toString()
@@ -781,8 +795,8 @@ class VortxNativeSessionTest {
                 }
             }
             val after = repo.libraryTransferOwner().identity
-            assertNotEquals(admitted.identity.revision, after.revision)
-            assertEquals(admitted.identity.copy(revision = after.revision), after)
+            // An ordinary edit must retire an export, even as the playback owner stays the same.
+            assertEquals(admitted.identity, after)
             assertFalse(admitted.current())
             assertTrue(write.isFailure)
             assertEquals(0, output.size())
@@ -1761,7 +1775,113 @@ class VortxNativeSessionTest {
         }
     }
 
+    @Test fun aReinstalledAddonCannotReopenThePreviousSelectionOrStreamSubtitles() = runBlocking {
+        catalogFixture(Transport()).use { session ->
+            val repo = NativeCatalogRepository { session }
+            val viewer = repo.continueWatchingOwner()
+            val first = session.read().owner
+            val lease = requireNotNull(repo.streamSubtitleLifetime(repo.addonManagementSnapshot().getOrThrow()))
+            val source = repo.streams(MediaType.SERIES, "tt-fixture", "tt-fixture:1:2").getOrThrow()
+                .flatMap { it.streams }.first { it.url != null }
+            val pending = repo.resolve(source).getOrThrow()
+            fun handoff() = com.vortx.android.player.PlayerSourceSwitchResolution(
+                playable = pending.copy(mountIdentity = Any()), resolvedSource = source,
+                commitGate = com.vortx.android.player.PlayerSourceSwitchCommitGate(),
+                commitAuthorityIsCurrent = { true }, commitAccepted = {},
+            )
+            val held = listOf(handoff(), handoff())
+            val ready = com.vortx.android.ui.viewmodel.Playback.Ready(pending)
+            fun merge(disabled: Boolean) {
+                val current = session.read()
+                val prefs = current.state.getJSONObject("hostProfilePreferences")
+                val installed = JSONArray()
+                if (disabled) installed.put("https://fixture.invalid/manifest.json")
+                prefs.put("owner", JSONObject().put("avatar", "new")
+                    .put("addonPreferences", JSONObject().put("disabledAddonURLsOverride", installed)))
+                session.dispatch(listOf(JSONObject().put("type", "merge_native_sync")
+                    .put("document", current.state.getJSONObject("nativeSync"))),
+                    current.owner, prefs, notifyMutation = false)
+            }
+            merge(false)
+            assertTrue(lease())
+            assertTrue(handoff().commitIfCurrent { true })
+            assertTrue(ready.isAdmitted())
+            assertTrue(session.acceptsSelectionOwner(first))
+            for ((i, disabled) in listOf(true, false).withIndex()) {
+                merge(disabled)
+                assertFalse(lease())
+                assertFalse(held[i].commitIfCurrent { true })
+                assertFalse(ready.isAdmitted())
+                assertFalse(session.acceptsSelectionOwner(first))
+                assertTrue(pending.providerIsCurrent())
+                assertEquals(viewer, repo.continueWatchingOwner())
+                assertTrue(repo.resolve(source).isFailure)
+            }
+            assertTrue(requireNotNull(repo.streamSubtitleLifetime(repo.addonManagementSnapshot().getOrThrow())).invoke())
+        }
+    }
+
+    @Test fun freshListingCanRecogniseTheWatchedInstallationWithoutRevivingTheOldGrant() = runBlocking {
+        val address = "https://fixture.invalid/manifest.json"
+        for (edit in listOf("enabled", "reinstalled", "version", "different id", "different address")) {
+            catalogFixture(Transport(), secondProvider = "https://other.invalid/manifest.json").use { session ->
+                val repo = NativeCatalogRepository { session }
+                val viewer = repo.continueWatchingOwner()
+                val start = session.read()
+                val registry = start.state.getJSONObject("nativeSync").getJSONObject("addons").getJSONObject("owner")
+                val original = registry.getJSONObject("records").getJSONObject(address).getJSONObject("value")
+                suspend fun listed(only: String? = null) = repo.streams(MediaType.SERIES, "tt-fixture", "tt-fixture:1:2")
+                    .getOrThrow().filter { only == null || it.base == only }.flatMap { it.streams }.filter { it.url != null }
+                fun disabled(value: Boolean) {
+                    val now = session.read()
+                    val prefs = now.state.getJSONObject("hostProfilePreferences")
+                    val disabled = JSONArray()
+                    if (value) disabled.put(address)
+                    prefs.put("owner", JSONObject().put("addonPreferences",
+                        JSONObject().put("disabledAddonURLsOverride", disabled)))
+                    session.dispatch(listOf(JSONObject().put("type", "merge_native_sync")
+                        .put("document", now.state.getJSONObject("nativeSync"))), now.owner, prefs, notifyMutation = false)
+                }
+                val old = listed(address).first()
+                val watched = requireNotNull(old.sourceInstallation)
+                if (edit == "enabled") disabled(true)
+                else if (edit != "version") session.dispatch(listOf(JSONObject().put("type", "remove_addon")
+                    .put("profileId", "owner").put("transportUrl", address)))
+                if (edit != "version") {
+                    assertFalse(session.acceptsSelectionOwner(start.owner))
+                    assertTrue(repo.resolve(old).isFailure)
+                    val remaining = listed()
+                    assertTrue(remaining.isNotEmpty())
+                    assertFalse(remaining.any { it.sourceInstallation === watched })
+                }
+                if (edit == "enabled") disabled(false)
+                else {
+                    original.getJSONObject("manifest").put("version", "2.0.0")
+                    if (edit == "different id") original.getJSONObject("manifest").put("id", "unrelated")
+                    if (edit == "different address") original.put("transportUrl", "https://renewed.invalid/manifest.json")
+                    session.dispatch(listOf(JSONObject().put("type", "install_addon")
+                        .put("profileId", "owner").put("addon", original)))
+                }
+                assertEquals(viewer, repo.continueWatchingOwner())
+                assertEquals(edit, edit == "version", session.acceptsSelectionOwner(start.owner))
+                if (edit != "version") assertTrue(repo.resolve(old).isFailure)
+                val fresh = listed()
+                assertTrue(fresh.isNotEmpty())
+                assertEquals(edit, if (edit.startsWith("different")) 0 else 1,
+                    fresh.count { it.sourceInstallation === watched })
+            }
+        }
+    }
+
     @Test fun preparedEpisodeSurvivesSameViewerSyncWithoutGrantingOldEdits() = runBlocking {
+        verifyPreparedEpisode(local = false)
+    }
+
+    @Test fun preparedEpisodeSurvivesLocalAppearanceEditsWithoutGrantingOldEdits() = runBlocking {
+        verifyPreparedEpisode(local = true)
+    }
+
+    private suspend fun verifyPreparedEpisode(local: Boolean) {
         val requests = AtomicInteger()
         val transport = Transport().apply {
             observeRequest = { requests.incrementAndGet() }
@@ -1783,7 +1903,11 @@ class VortxNativeSessionTest {
             val merge = JSONObject().put("type", "merge_native_sync").put("document", original.state.getJSONObject("nativeSync"))
             val preferences = original.state.getJSONObject("hostProfilePreferences")
             preferences.put("owner", JSONObject().put("avatar", "new"))
-            session.dispatch(listOf(merge), original.owner, preferences, notifyMutation = false)
+            fun editPreferences() {
+                if (local) session.dispatch(emptyList(), hostProfiles = preferences)
+                else session.dispatch(listOf(merge), hostProfiles = preferences, notifyMutation = false)
+            }
+            editPreferences()
             assertEquals(viewer, repo.continueWatchingOwner())
             assertFalse(session.accepts(original.owner))
             assertTrue(session.retainsPlaybackOwner(original.owner))
@@ -1797,7 +1921,8 @@ class VortxNativeSessionTest {
             assertSame(installation, warm.sourceInstallation)
             val calls = requests.get()
             preferences.getJSONObject("owner").put("avatar", "newer")
-            session.dispatch(listOf(merge), hostProfiles = preferences, notifyMutation = false)
+                .put("playback", JSONObject().put("subColor", "yellow").put("subtitleLang", "fr"))
+            editPreferences()
             assertTrue(preparation.isCurrent())
             val adopted = requireNotNull(preparation.adopt())
             assertTrue(repo.resolve(warm, next).isSuccess)
@@ -1805,12 +1930,35 @@ class VortxNativeSessionTest {
             adopted.rollback()
             preparation.close()
             assertTrue(repo.resolve(source, episode).isSuccess)
+            // Download captures the new edit owner while the displayed row retains the old one.
+            assertTrue(repo.resolveForDownload(source, episode).isSuccess)
+            val pending = requireNotNull(repo.openSourcePreparation(MediaType.SERIES, "tt-fixture", next, installation))
+            pending.updates().toList()
+            assertTrue(pending.isCurrent())
+            val prior = session.read().owner
             preferences.getJSONObject("owner").put("playback", JSONObject().put("audioLang", "fr"))
-            session.dispatch(listOf(merge), hostProfiles = preferences, notifyMutation = false)
-            assertNotEquals(viewer, repo.continueWatchingOwner())
-            assertFalse(session.retainsPlaybackOwner(original.owner))
+            editPreferences()
+
+            // A real change to selection retires pending links, never the same viewer's player.
+            assertEquals(viewer, repo.continueWatchingOwner())
+            assertTrue(session.acceptsMediaOwner(original.owner))
+            assertFalse(session.acceptsSelectionOwner(prior))
+            assertFalse(session.accepts(prior))
+            assertFalse(pending.isCurrent())
+            assertNull(pending.adopt())
+            pending.close()
             assertTrue(repo.resolve(source, episode).isFailure)
-            assertTrue(repo.reportProgress(token, 7500, 12345).isFailure)
+            assertTrue(repo.resolveForDownload(source, episode).isFailure)
+            for (position in listOf(6000L, 7000L, 7500L)) repo.reportProgress(token, position, 12345).getOrThrow()
+            val refreshed = requireNotNull(repo.openSourcePreparation(MediaType.SERIES, "tt-fixture", next, installation))
+            refreshed.updates().toList()
+            val replacement = refreshed.groups.flatMap { it.streams }.first { it.url != null }
+            assertSame(installation, replacement.sourceInstallation)
+            repo.endPlaybackSession(token, 8000, 12345).getOrThrow()
+            val renewed = requireNotNull(refreshed.adopt())
+            assertTrue(repo.resolve(replacement, next).isSuccess)
+            renewed.rollback()
+            refreshed.close()
         }
     }
 
@@ -1845,8 +1993,11 @@ class VortxNativeSessionTest {
                 } else {
                     session.dispatch(listOf(JSONObject().put("type", "reorder_addons")))
                     assertNotEquals(owner, session.read().owner)
+                    assertTrue(ready.isAdmitted())
+                    assertSame(epoch, com.vortx.android.player.PlaybackOwnerEpoch.capture())
+                    session.dispatch(listOf(JSONObject().put("type", "switch_profile").put("id", "guest")))
                 }
-                assertSame(epoch, com.vortx.android.player.PlaybackOwnerEpoch.capture())
+                assertEquals(uncertain, epoch === com.vortx.android.player.PlaybackOwnerEpoch.capture())
                 assertFalse(ready.isAdmitted())
             }
         }

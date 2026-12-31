@@ -5,6 +5,7 @@ import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URL
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -27,6 +28,19 @@ internal fun trailerMasterUrl(raw: String): Boolean {
     val url = runCatching { URI(raw) }.getOrNull() ?: return false
     return url.providerMedia() && !url.path.contains(".mpd", true) &&
         (url.path.endsWith(".m3u8", true) || "/hls_variant/" in url.path)
+}
+
+/** Retain no addresses in the load policy. Unknown or conflicting lengths use the ordinary buffer. */
+internal fun manualFileBytes(video: String, audio: String?): Long? {
+    var total = 0L
+    for (track in listOfNotNull(video, audio)) {
+        val url = track.toHttpUrlOrNull() ?: return null
+        if (!runCatching { URI(track).providerMedia() }.getOrDefault(false)) return null
+        val bytes = url.queryParameterValues("clen").singleOrNull()?.toLongOrNull() ?: return null
+        if (bytes <= 0L || bytes > Long.MAX_VALUE - total) return null
+        total += bytes
+    }
+    return total
 }
 
 /** The file resolver and audio-language menu never fetch playlists. Only an admitted playback
@@ -85,8 +99,12 @@ internal class TrailerMedia(
         val video = proxy(file.videoUrl, "video/mp4", ua) ?: file.videoUrl
         val audio = file.audioUrl?.let { proxy(it, "audio/mp4", ua) ?: it }
         val playable = Playable(url = video, title = title, isTrailer = true, audioUrl = audio, userAgent = ua)
-        return Selection.Ready(if (!manual) playable else playable.copy(mountIdentity =
-            TrailerDelivery(playable, VXTrailerProxy.track(file.videoUrl), file.audioUrl?.let(VXTrailerProxy::track))))
+        if (!manual) return Selection.Ready(playable)
+        val bytes = if (video == file.videoUrl || audio != null && audio == file.audioUrl) null
+            else manualFileBytes(file.videoUrl, file.audioUrl)
+        return Selection.Ready(playable.copy(mountIdentity =
+            TrailerDelivery(playable, VXTrailerProxy.track(file.videoUrl), file.audioUrl?.let(VXTrailerProxy::track),
+                fileBytes = bytes)))
     }
 
     private suspend fun selectFromMaster(url: String, agent: String, height: Int, timeout: Int): String? {

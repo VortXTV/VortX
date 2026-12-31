@@ -113,7 +113,13 @@ class PreparedUpNextWiringContractTest {
         assertTrue(start.contains("saved?.takeIf { it.debridService != null }?.infoHash"))
         assertTrue(start.contains("startPositionOverrideMs = target.offsetMs,"))
         assertTrue(start.contains("continueAudio = continueWatchingAudioIntent(saved != null && source === remembered,"))
-        assertTrue(start.contains("matchesWatchedTeam(source), (saved ?: prior)?.dialogue"))
+        // A team-only hint can rank sources. Only an identified edition can carry
+        // the watched quality floor or audio fallback into a different episode.
+        assertTrue(start.contains(".orderedForUpNext(prior,"))
+        assertTrue(start.contains("val priorEdition = prior?.takeIf { it.editionKey != null }"))
+        assertTrue(start.contains("priorEdition?.source?.let(StreamRanking::knownResolution)"))
+        assertTrue(start.contains("val hint = priorEdition?.withUpNextFormat("))
+        assertTrue(start.contains("matchesWatchedTeam(source), (saved ?: priorEdition)?.dialogue"))
         assertTrue(model.contains("continueAudio?.takeIf { chosen === source && playable.audioUrl == null"))
         assertTrue(model.contains("!playbackSourcePreferences().preferredAudioOnly"))
     }

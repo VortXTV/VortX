@@ -129,9 +129,14 @@ internal fun ContinueWatchingLaunch(
             } ?: return@LaunchedEffect
             val detail = (viewModel.meta.value as? UiState.Success)?.data ?: return@LaunchedEffect
             if (viewModel.playback.value !== ready || !admitted() || !ready.isAdmitted()) return@LaunchedEffect
-            viewModel.acceptPlayerMount(ready.playable)
+            viewModel.acceptPlayerMount(ready.playable, localCard = request.item)
             viewModel.clearPlayback()
-            play(ready.playable, detail)
+            try {
+                play(ready.playable, detail)
+            } catch (failure: Throwable) {
+                viewModel.abandonPlaybackRoute()
+                throw failure
+            }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {

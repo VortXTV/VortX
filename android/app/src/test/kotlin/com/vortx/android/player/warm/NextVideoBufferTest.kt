@@ -280,6 +280,42 @@ class NextVideoBufferTest {
         assertFalse(usable("e=1750000120000"))
     }
 
+    @Test fun aPlaceholderIdCannotDisproveTheShowButTheEpisodeStillHasToMatch() {
+        val context = PlaybackContext(PlaybackContext.Owner("viewer", true), "tt123", "six", "series", 2, 6,
+            "tt123", null, PlaybackContext.Provenance(null, null, false, null, null))
+        val origin = EpisodeOrigin().apply { redirect = null }
+        val link = "https://media.example/Frieren%20S2%20-%2006%20(1080p).mkv"
+        var conflicts = 0
+        fun read(url: String) = NextVideoBuffer.load(origin.connection(), url, 128L, 32, 12, context,
+            onEpisodeConflict = { conflicts++ })
+        assertEquals(44, read(link).byteCount)
+        assertEquals(0, conflicts)
+        assertThrows(IOException::class.java) { read(link.replace("06", "07")) }
+        assertThrows(IOException::class.java) { read(link.replace("S2", "S1")) }
+        assertEquals(2, conflicts)
+    }
+
+    @Test fun animeSeasonLabelsAgreeAcrossRedirectsAndEveryNamedQueryField() {
+        val context = PlaybackContext(PlaybackContext.Owner("viewer", true), "show", "six", "series", 2, 6,
+            "Jujutsu Kaisen", null, PlaybackContext.Provenance(null, null, false, null, null))
+        fun encode(file: String) = java.net.URLEncoder.encode(file, "UTF-8").replace("+", "%20")
+        val file = "[ASW] Jujutsu Kaisen 2nd Season - 06 (1080p) [AB12CD34].mkv"
+        val source = "https://addon.example/m/" + encode(file)
+        val origin = EpisodeOrigin()
+        fun read(label: String) = NextVideoBuffer.load(origin.apply {
+            redirect = "https://media.example/file?filename=" + encode(file) + "&path=" + encode(label)
+        }.connection(), source, 128L, 32, 12, context)
+        assertEquals(44, read(file.replace("2nd Season", "S2")).byteCount)
+        for (bad in listOf(file.replace("2nd", "3rd"), file.replace("06", "07"), file.replace("06", "06-07"),
+            file.replace("Jujutsu Kaisen", "Other"), file.replace("2nd Season", "S02E01-10"),
+            file.replace(" 2nd Season", ""), file.replace("ASW", "Deleted Scene"), "S03E06/$file", "S03/$file",
+            file.replace("AB12CD34", "07"), file.replace("06", "05-06"), file.replace("2nd Season", "S1-S2"))) {
+            origin.requests.clear()
+            assertThrows(bad, IOException::class.java) { read(bad) }
+            assertEquals(bad, 1, origin.requests.size)
+        }
+    }
+
     @Test fun theInitialRequestAndEveryRedirectMustNameTheSelectedEpisode() {
         val target = PlaybackContext(PlaybackContext.Owner("viewer", true), "show", "second", "series", 1, 2,
             "Show", null, PlaybackContext.Provenance(null, null, false, null, null))

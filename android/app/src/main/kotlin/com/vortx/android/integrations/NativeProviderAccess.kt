@@ -411,12 +411,16 @@ internal object NativeProviderAccess {
         return success
     }
     fun merge(owner: SessionOwnerSnapshot.Account, document: JSONObject): JSONObject? {
-        val result = access(owner) { selected, captured, candidate ->
+        val (result, changed) = access(owner) { selected, captured, candidate ->
+            // Keep every durable write and its full-record fence. Only a new provider event
+            // (including a same-value relink) should retire the viewer's playback request.
+            val before = candidate.events(NativeProviderCredentials.KEYS)
             candidate.merge(document)
             commit(selected, captured, candidate)
-            candidate.mirror(document)
-        }
-        if (result != null) notifyChanged()
+            val changed = !NativeProviderCredentials.same(before, candidate.events(NativeProviderCredentials.KEYS))
+            candidate.mirror(document) to changed
+        } ?: return null
+        if (changed) notifyChanged()
         return result
     }
     fun acknowledge(owner: SessionOwnerSnapshot.Account, sent: JSONObject): Boolean = access(owner) { selected, captured, candidate ->

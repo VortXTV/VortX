@@ -5,6 +5,8 @@ import com.vortx.android.debrid.DebridOwnerToken
 import com.vortx.android.debrid.DebridResolver
 import com.vortx.android.debrid.ProviderRenewal
 import com.vortx.android.model.Episode
+import com.vortx.android.model.MediaType
+import com.vortx.android.model.MetaDetail
 import com.vortx.android.model.Playable
 import com.vortx.android.model.SourceInstallation
 import com.vortx.android.model.StreamGroup
@@ -23,6 +25,51 @@ class WatchedReleaseProofTest {
     private val mounted = Playable(row.url!!, "Show", watchPartyVideoId = "one")
     private fun capture(source: StreamSource = row, height: Int = 1080, audio: String? = "en") =
         WatchedRelease.capture(source, mounted, height, audio, 2L)
+
+    @Test fun aRunningNumberRequiresTheFirstSeasonOnBothSidesOfAChange() {
+        val first = (1..6).map { Episode("show:1:$it", "Episode $it", 1, it) }
+        val later = Episode("show:2:6", "The Long Night", 2, 6)
+        val detail = MetaDetail("show", MediaType.SERIES, "Show", videos = first + later)
+        val target = first.last()
+        for (name in listOf("[Team] Show - 06 [1080p][Multiple Subtitle].mkv", "Show - 06.mkv",
+            "Show - 06 - The Long Night.mkv")) {
+            val candidate = row.copy(filename = name, url = "https://media.invalid/file")
+            assertTrue(name, WatchedRelease.permitsPickedMember(candidate, detail, target, from = first.first().id))
+            assertFalse(name, WatchedRelease.permitsPickedMember(candidate, detail, target, from = later.id))
+            assertFalse(name, WatchedRelease.permitsPickedMember(candidate, detail, later, from = target.id))
+            assertFalse(name, WatchedRelease.permitsPickedMember(candidate, detail.copy(videos = listOf(target, later)), target))
+            val isolated = WatchedRelease.Companion.EpisodeLabelCheck(detail, target,
+                witnessRows = emptySet(), priorSeason = 2)
+            assertFalse(name, isolated.forSource(candidate).agrees(name))
+        }
+    }
+
+    @Test fun aRepeatedSpacedNameCannotSupplyItsOwnYearOrCountry() {
+        val episode = Episode("show:4:6", "The Long Night", 4, 6)
+        val detail = MetaDetail("show", MediaType.SERIES, "Dr. Stone", releaseInfo = "2019", videos = listOf(episode))
+        fun agrees(title: String, catalogue: String = detail.name) =
+            WatchedRelease.Companion.EpisodeLabelCheck(detail.copy(name = catalogue), episode,
+                SourceTitleMatch.normalized(title)).agrees("[Group] $title S4 - 06 (1080p).mkv")
+        assertTrue(agrees("Dr. Stone"))
+        assertTrue(agrees("Dr. Stone (2019)"))
+        assertTrue(agrees("Dr. Stone UK", "Dr. Stone UK"))
+        assertFalse(agrees("Dr. Stone (1999)"))
+        assertFalse(agrees("Dr. Stone UK"))
+        assertFalse(agrees("Dr. Stone UK", "Dr. Stone US"))
+    }
+
+    @Test fun aPackMaySummarizeTheEditionButNeverContradictTheMember() {
+        val episode = Episode("show:2:6", "The Long Night", 2, 6)
+        val detail = MetaDetail("show", MediaType.SERIES, "Show", releaseInfo = "2019", videos = listOf(episode))
+        val check = WatchedRelease.Companion.EpisodeLabelCheck(detail, episode)
+        val file = "Show.S02E06.1080p.WEB-DL.H264-FLUX.mkv"
+        fun agrees(tail: String) = check.agreesDisplay("Show S02E01-10 $tail", file)
+        for (good in listOf("COMPLETE 1080p", "BluRay 1080p", "[1080p]", "1080p NF WEB-DL", "1080p ITA ENG"))
+            assertTrue(good, agrees(good))
+        for (bad in listOf("720p", "1080p 720p", "1080p Extras", "1080p OVA", "1080p UK", "1080p (1999)",
+            "1080p E07", "1080p S02E07", "1080p 07", "1080p Digest", "1080p [Omake 06]"))
+            assertFalse(bad, agrees(bad))
+    }
 
     @Test fun missingEvidenceCannotAuthorizeAnAutomaticReplacement() {
         assertNull(capture(height = 0))

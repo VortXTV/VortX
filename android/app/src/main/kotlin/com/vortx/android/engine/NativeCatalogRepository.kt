@@ -401,9 +401,15 @@ internal class NativeCatalogRepository(
             mount.get() === session && this.owner == owner && update == session.updates.value
     }
     private var homeSelection: HomeLoad? = null
-    // Scoped to the native owner revision. Registry edits retire this revision even on remove/reinstall.
+    // A link still needs a fresh, enabled installation and current service routes.
     private var installationOwner: VortxNativeOwner? = null
-    private val installations = mutableMapOf<String, SourceInstallation>()
+    private val installations = mutableMapOf<String, NativeInstalledSource>()
+    private fun manifestID(addon: VortxResourceAddon) = addon.manifestJson?.let {
+        runCatching { JSONObject(it).opt("id") as? String }.getOrNull()
+    }
+    private fun remember(addon: VortxResourceAddon, installation: SourceInstallation, owner: VortxNativeOwner) {
+        installations[addon.id] = NativeInstalledSource(installation, owner.installationRevision, manifestID(addon))
+    }
     private data class HomePage(val owner: VortxNativeOwner, val spec: CatalogSpec, val catalog: Catalog, val cursor: CatalogCursor)
     private val homePages = linkedMapOf<String, HomePage>()
     private val homePageChanges = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
@@ -614,7 +620,7 @@ internal class NativeCatalogRepository(
         // reopen the same checkpoint inside that critical section for every provider poll.
         fun currentUnderAdmission(held: VortxNativeSession, owner: VortxNativeOwner): Boolean {
             check(Thread.holdsLock(held))
-            return held === session && owner == read.owner && synchronized(this@NativeCatalogRepository) {
+            return held === session && owner.sameSource(read.owner) && synchronized(this@NativeCatalogRepository) {
                 sessionProvider() === session && stationCurrent() && !closed && (!adopted || foregroundSources === this) &&
                     (nzbSourceAggregator?.isAdmitted(indexerResult) != false) &&
                     (!prepared || preparedPoolSelection?.isRetired() != true)
@@ -714,7 +720,7 @@ internal class NativeCatalogRepository(
         val session = session()
         val read = session.read()
         check(current() && !parental(read) && sessionProvider() === session)
-        val lookup = session.owned(read.owner) {
+        val lookup = session.withSourceOwner(read.owner) {
             SourceContext(session, read, target.type, target.id, target.episode?.id, target.episode,
                 "prepared-streams-${java.util.UUID.randomUUID()}", prepared = true, downloadOnly = false,
                 partyLookup = true)
@@ -754,7 +760,7 @@ internal class NativeCatalogRepository(
             (context.episodeId ?: context.id) != target.videoId || context.episode?.season != target.season ||
             context.episode?.episode != target.episode || context.owner.profileId != target.owner.profileId) return false
         return context.session.withCurrentRead { live ->
-            if (live.owner != context.read.owner || !context.isCurrent()) return@withCurrentRead false
+            if (!live.owner.sameSource(context.read.owner) || !context.isCurrent()) return@withCurrentRead false
             if (parental(live)) {
                 if (!hasApprovedPlaybackMetadata(live, target, strictEpisode = true)) return@withCurrentRead false
                 val detail = synchronized(this) { detailCache[context.type to context.id]?.second } ?: return@withCurrentRead false
@@ -788,6 +794,7 @@ internal class NativeCatalogRepository(
     }
     private fun unsupported(capability: String): Nothing = throw UnsupportedOperationException("Native $capability is not enabled in this build")
     private fun session() = sessionProvider()
+    internal fun sourceSelection(): NativeSourceSelection? = runCatching { session().sourceSelection() }.getOrNull()
     /** IO only. Keep the exact native mount from the listing through handoff. Never sample a new session on play. */
     internal fun captureArchiveReplay(accountId: String, profileId: String): ArchiveReplayPolicy? {
         val captured = session()
@@ -1237,7 +1244,7 @@ internal class NativeCatalogRepository(
             val observed = if (kind == "meta") setOf(page.request.type to page.request.id) else
                 raw.getJSONArray("metas").objects().map { it.getString("type") to it.getString("id") }.toSet()
             currentSession().owned(read.owner) { synchronized(this) {
-                val prior = admittedResources?.takeIf { it.first == read.owner }?.second.orEmpty()
+                val prior = admittedResources?.takeIf { it.first.sameSource(read.owner) }?.second.orEmpty()
                 admittedResources = read.owner to (prior - observed + admitted).takeLastBounded(20_000)
                 detailCache.entries.removeAll { (identity, entry) -> entry.first.sameViewer(read.owner) &&
                     (identity.first.id to identity.second) in (observed - admitted) }
@@ -1262,7 +1269,7 @@ internal class NativeCatalogRepository(
         val allowed = (original ?: session()).resolve(JSONObject().put("kind", "catalog").put("metas", raw), read.owner)
         check(allowed.getString("kind") == "catalog")
         val cached = synchronized(this) { detailCache.values.filter { it.first == read.owner }.map { it.second.type.id to it.second.id }.toSet() +
-            admittedResources?.takeIf { it.first == read.owner }?.second.orEmpty() }
+            admittedResources?.takeIf { it.first.sameSource(read.owner) }?.second.orEmpty() }
         val identities = allowed.getJSONArray("metas").objects().map { it.getString("type") to it.getString("id") }.toSet() + cached
         return items.filter { (it.type.id to it.id) in identities }
     }
@@ -1287,7 +1294,10 @@ internal class NativeCatalogRepository(
                         hasApprovedPlaybackMetadata(read, target, strictEpisode = true))
             }
             val witness = DownloadedPolicyWitness {
-                runCatching { sessionProvider() === session && session.accepts(capturedOwner) }.getOrDefault(false)
+                runCatching {
+                    sessionProvider() === session && session.acceptsMediaOwner(capturedOwner) &&
+                        (!restricted || session.acceptsSelectionOwner(capturedOwner))
+                }.getOrDefault(false)
             }
             DownloadedPlaybackPolicy(restricted, permitted, witness)
         }
@@ -1430,7 +1440,7 @@ internal class NativeCatalogRepository(
             val timing = item.continueTiming ?: return@map item
             if (item.type != MediaType.SERIES) return@map item
             val schedule = synchronized(this) {
-                detailCache[item.type to item.id]?.takeIf { it.first == read.owner }?.second?.continueSchedule
+                detailCache[item.type to item.id]?.takeIf { it.first.sameInstallations(read.owner) }?.second?.continueSchedule
             } ?: return@map item
             item.copy(continueTiming = timing.withSchedule(item, schedule, watched))
         }
@@ -1574,7 +1584,7 @@ internal class NativeCatalogRepository(
         val session = session(); val read = session.read()
         val previous = synchronized(this) {
             val entry = homePages[catalog.id] ?: return@attempt Unit
-            check(entry.owner == read.owner && entry.cursor.mount.get() === session) { "Native catalog changed" }
+            check(entry.owner.sameSource(read.owner) && entry.cursor.mount.get() === session) { "Native catalog changed" }
             if (!entry.catalog.hasNextPage || entry.cursor.loading || entry.catalog.pageGeneration != catalog.pageGeneration) return@attempt Unit
             entry.cursor.loading = true
             entry
@@ -1662,7 +1672,7 @@ internal class NativeCatalogRepository(
         val read = session.read()
         val previous = synchronized(this) {
             val entry = requireNotNull(discoverPage)
-            check(entry.owner == read.owner && entry.cursor.mount.get() === session) { "Native owner changed" }
+            check(entry.owner.sameSource(read.owner) && entry.cursor.mount.get() === session) { "Native owner changed" }
             check(expected == null || entry.cursor.generation == expected) { "Catalog selection changed" }
             check(!entry.cursor.loading) { "Catalog page already loading" }
             entry.cursor.loading = entry.cursor.more
@@ -1743,7 +1753,7 @@ internal class NativeCatalogRepository(
         val rows = update.rows.mapNotNull { row ->
             if (row.id == "continue") return@mapNotNull row
             val source = synchronized(this) { homePages[row.id] }?.takeIf {
-                it.owner == read.owner && it.cursor.mount.get() === mounted && it.catalog.pageGeneration == row.pageGeneration
+                it.owner.sameSource(read.owner) && it.cursor.mount.get() === mounted && it.catalog.pageGeneration == row.pageGeneration
             }?.spec ?: return@mapNotNull null
             if (!HomeCatalogueSource.ordinarySearch(source.addon.transportUrl)) return@mapNotNull null
             val choice = choices.getOrPut(source.addon.id) { searchChoice(read.owner, source.addon) }
@@ -1774,7 +1784,7 @@ internal class NativeCatalogRepository(
                 return@collect
             }
             val read = original.read()
-            if (read.owner != owner || parental(read)) {
+            if (!read.owner.sameSource(owner) || parental(read)) {
                 emit(SearchSavedTitles())
                 return@collect
             }
@@ -1806,7 +1816,7 @@ internal class NativeCatalogRepository(
                 }
                 val read = original.read()
                 if (owner == null) owner = read.owner
-                if (read.owner != owner) {
+                if (owner?.sameViewer(read.owner) != true) {
                     emit(emptyList())
                     return@collect
                 }
@@ -2094,7 +2104,7 @@ internal class NativeCatalogRepository(
             val owner = read.owner
             val restricted = parental(read)
             fun stillAllowed(): Boolean = !restricted || synchronized(this@NativeCatalogRepository) {
-                admittedResources?.let { it.first == owner && (type.id to id) in it.second } == true
+                admittedResources?.let { it.first.sameSource(owner) && (type.id to id) in it.second } == true
             }
             fun remainingPeerMs(): Long? {
                 if (primary == null) return null
@@ -2124,7 +2134,10 @@ internal class NativeCatalogRepository(
                         val raw = page.groups.singleOrNull()?.items(request.resource)?.singleOrNull() ?: return@publish
                         if (!raw.seriesMixMetadata(id)) return@publish
                     }
-                    val allowed = policyPage(session, page, read, "meta", update.pages, ticket)
+                    val policyRead = if (restricted && !session.acceptsSourceOwner(owner)) {
+                        session.read().also { check(it.owner.sameSource(owner)) { "Native owner changed" } }
+                    } else read
+                    val allowed = policyPage(session, page, policyRead, "meta", update.pages, ticket)
                     if (first == null) {
                         val detail = EngineState.parseMetaDetail(
                             VortxResourceProjection.providerDetails(listOf(allowed), request, null, addons),
@@ -2159,7 +2172,7 @@ internal class NativeCatalogRepository(
             val ticket = requireNotNull(lastTicket)
             session.publishIfLatestReceipt("meta", owner, lastPages, ticket) {
                 val latest = session.read()
-                check(latest.owner == owner && session.retainsMetaTicket(owner, ticket)) { "Native owner changed" }
+                check(latest.owner.sameSource(owner) && session.retainsMetaTicket(owner, ticket)) { "Native owner changed" }
                 val detail = checkNotNull(primary) {
                     val fallback = "Native metadata unavailable or blocked"
                     if (restricted) fallback else lastPages.flatMap { it.groups }.resourceFailureMessage(fallback)
@@ -2172,7 +2185,7 @@ internal class NativeCatalogRepository(
                 check(stationCurrent() && (station != null || livePolicy(latest).allowsGeneral(result)) &&
                     (station?.onDemand != true || station.acceptsVodDetail(result, livePolicy(latest))) &&
                     sessionProvider() === session && stillAllowed()) { "Metadata approval retired" }
-                if (station?.exclusive != true) synchronized(this@NativeCatalogRepository) { detailCache[type to id] = read.owner to detail }
+                if (station?.exclusive != true) synchronized(this@NativeCatalogRepository) { detailCache[type to id] = latest.owner to detail }
                 val receipt = winningPage
                 if (opening != null && station == null && type == MediaType.SERIES && mount != null &&
                     CanonicalContentIdentity.imdb(id) == id && detail.videos.isNotEmpty() && choices.isEmpty() &&
@@ -2244,7 +2257,7 @@ internal class NativeCatalogRepository(
         val session = session(); val read = session.read()
         val cached = synchronized(this) { detailCache[type to id] } ?: return null
         return session.owned(read.owner) {
-            if (cached.first == read.owner && livePolicy(read).allowsGeneral(cached.second))
+            if (cached.first.sameSource(read.owner) && livePolicy(read).allowsGeneral(cached.second))
                 decorate(cached.second, read).takeIf { livePolicy(read).allowsGeneral(it) } else null
         }
     }
@@ -2273,7 +2286,7 @@ internal class NativeCatalogRepository(
         val enabled = livePolicy(read).generalProviders(installed, MediaType.MOVIE, id) { it.id }
         if (enabled.size != installed.size) return@FocusedMovieLookup null
         val plan = MovieInstallationPlan.prepare(read, descriptors, enabled) ?: return@FocusedMovieLookup null
-        val independent = nzbSourceAggregator == null && sourceIndexSource == null || independentMovieOwner == read.owner
+        val independent = nzbSourceAggregator == null && sourceIndexSource == null || independentMovieOwner?.sameSource(read.owner) == true
         val leg = if (!independent || !allowDescription || !ordinarySeriesOwner(read)) null else movieDescriptionAddon(enabled)?.let { addon ->
             NativeProviderLeg(VortxResourceRequest(VortxResourceRequest.Resource.META, "movie", id), addon)
         }
@@ -2303,7 +2316,7 @@ internal class NativeCatalogRepository(
         val approved = synchronized(this) {
             val batch = foregroundSources ?: return@synchronized null
             if (batch.sourcePublicationId != update.sourcePublicationId || batch.session !== session ||
-                batch.read.owner != owner || batch.closed || batch.type != MediaType.MOVIE || batch.id != card.id ||
+                !batch.read.owner.sameSource(owner) || batch.closed || batch.type != MediaType.MOVIE || batch.id != card.id ||
                 batch.episodeId != null || batch.station != null || batch.prepared || batch.downloadOnly ||
                 batch.partyLookup) return@synchronized null
             batch.movieLabel = card.name to card.poster
@@ -2348,7 +2361,7 @@ internal class NativeCatalogRepository(
                     .onCompletion { description.complete(null) }.conflate().produceIn(this)
                 suspend fun decorated(raw: MetaDetail, provisional: Boolean) = attempt {
                     context.session.withCurrentRead { read ->
-                        check(read.owner == context.read.owner && sessionProvider() === context.session)
+                        check(read.owner.sameSource(context.read.owner) && sessionProvider() === context.session)
                         decorate(raw, read, provisional).takeIf { livePolicy(read).allowsGeneral(it) }
                     }
                 }.getOrNull()
@@ -2593,7 +2606,7 @@ internal class NativeCatalogRepository(
             else { pending.retire(); null }
         }
         val cachedMovie = if (foregroundMovie) synchronized(this@NativeCatalogRepository) {
-            detailCache[type to id]?.takeIf { it.first == read.owner }?.second
+            detailCache[type to id]?.takeIf { it.first.sameSource(read.owner) }?.second
         } else null
         check(cachedMovie == null || livePolicy(read).allowsGeneral(cachedMovie)) { "Station unavailable" }
         val preferredVideo = cachedMovie?.movieVideoId?.takeIf { video ->
@@ -2610,7 +2623,7 @@ internal class NativeCatalogRepository(
             context.isCurrent() && session.retainsMetaTicket(owner, ticket)
         val skip = opening?.takeIf {
             indexerScope == null && context.isPoolRetired() && it.session === session &&
-                it.owner == read.owner && it.request == metaRequest && it.addons == addons &&
+                it.owner.sameSource(read.owner) && it.request == metaRequest && it.addons == addons &&
                 ordinarySeriesOwner(read) && it.currentOpening()
         }?.let { proof ->
             try { publicSeriesMetadata(proof.page, addons)?.takeIf { proof.currentOpening() } }
@@ -2620,6 +2633,7 @@ internal class NativeCatalogRepository(
         val coroutine = currentCoroutineContext()
         // Capture once on the request's IO lane, before issuing resource requests. Never
         // substitute a newer permission during partial updates of this same selection.
+        val identities = addons.associate { it.id to manifestID(it) }
         val unresolvedInstallation = SourceInstallation()
         val serviceSlots = addons.associate { addon ->
             val route = AddonUsenetStore.slot(read.owner, addon.id)
@@ -2627,11 +2641,12 @@ internal class NativeCatalogRepository(
         }
         // Use the same owner and opaque installation check for admission order as for row binding.
         // A matching name, route slot or stale configuration cannot promote an unrelated provider.
-        fun retainedInstallation(addon: VortxResourceAddon): SourceInstallation? =
-            installations[addon.id]?.takeIf { original ->
-                installationOwner?.sameViewer(read.owner) == true && (addonRoutes == null || original.serviceRoutes?.current() == true &&
-                    serviceSlots.getValue(addon.id).serviceRoutes?.current() == true)
-            }
+        fun retainedInstallation(addon: VortxResourceAddon): SourceInstallation? {
+            if (installationOwner?.sameViewer(read.owner) != true) return null
+            return installations[addon.id]?.match(read.owner.installationRevision, identities[addon.id])
+                ?.takeIf { original -> addonRoutes == null || original.serviceRoutes?.current() == true &&
+                    serviceSlots.getValue(addon.id).serviceRoutes?.current() == true }
+        }
         val resumeStream = resumeInstallation?.takeUnless { parental(read) }?.let { key ->
             addons.singleOrNull { addon ->
                 com.vortx.android.profile.LastStreamStore.installationKey(
@@ -2642,7 +2657,7 @@ internal class NativeCatalogRepository(
         val advanceStream = resumeStream ?: context.advanceInstallation?.takeIf {
             type == MediaType.SERIES && !episodeId.isNullOrBlank() && !parental(read)
         }?.let { installation -> synchronized(this@NativeCatalogRepository) {
-            addons.singleOrNull { installations[it.id] === installation }?.takeIf { retainedInstallation(it) === installation }
+            addons.singleOrNull { retainedInstallation(it) === installation }
         } }
         val tokens = mutableMapOf<List<Any?>, String>()
         var initializedBindings = false
@@ -2685,7 +2700,7 @@ internal class NativeCatalogRepository(
             // have replaced the edit receipt. Ask the current parental policy for each
             // title without carrying an old permission through a change of viewer.
             val policyRead = if (parental(read) && read.owner != session.playbackOwner()) session.read().also {
-                check(it.owner.sameViewer(read.owner)) { "Native playback owner changed" }
+                check(it.owner.sameSource(read.owner)) { "Native playback owner changed" }
             } else read
             val admitted = update.pages.map { if (it.request.resource == VortxResourceRequest.Resource.META)
                 policyPage(session, it, policyRead, slot, update.pages, ticket) else it }
@@ -2867,16 +2882,18 @@ internal class NativeCatalogRepository(
                     }
                     initializedBindings = true
                 }
-                if (installationOwner?.sameViewer(read.owner) != true) {
+                if (installationOwner?.sameInstallations(read.owner) != true) {
+                    if (installationOwner?.sameViewer(read.owner) != true) installations.clear()
+                    else installations.values.removeAll { it.retired() }
                     installationOwner = read.owner
-                    installations.clear()
                 }
                 groups.map { group ->
                     val matched = if (group.base.isBlank()) null else addons.singleOrNull { it.transportUrl == group.base }
                         ?.let { addon ->
                             val captured = serviceSlots.getValue(addon.id)
                             retainedInstallation(addon) ?: captured.also {
-                                if (it.serviceRoutes?.current() != false) installations[addon.id] = it
+                                if (it.serviceRoutes?.current() != false) installations[addon.id] =
+                                    NativeInstalledSource(it, read.owner.installationRevision, identities[addon.id])
                             }
                         }
                     val origin = if (matched != null) context.pinOrigins[group.base]
@@ -3048,7 +3065,7 @@ internal class NativeCatalogRepository(
             }
             context.poolRevoked = { coordinatorScope.launch { runCatching { events.send(StreamEvent.PoolRevoked) } } }
             val ownerWatcher = launch {
-                session.updates.first { !session.acceptsMediaOwner(read.owner) || sessionProvider() !== session }
+                session.updates.first { !session.acceptsSelectionOwner(read.owner) || sessionProvider() !== session }
                 error("Native account changed")
             }
             val providers = launch {
@@ -3206,7 +3223,7 @@ internal class NativeCatalogRepository(
         val watched = playback.getJSONObject("watchedVideoIdsByTitle").optJSONArray(detail.id)?.strings()?.toSet().orEmpty()
         val resume = playback.getJSONArray("continueWatching").objects().find { it.getString("metaId") == detail.id }
         val display = if (!provisional) detail else {
-            val cached = synchronized(this) { detailCache[detail.type to detail.id]?.takeIf { it.first == read.owner }?.second }
+            val cached = synchronized(this) { detailCache[detail.type to detail.id]?.takeIf { it.first.sameSource(read.owner) }?.second }
             val name = saved?.name ?: resume?.optStringOrNull("name")
             detail.copy(name = cached?.name ?: name?.takeUnless { it.isBlank() || it == detail.id } ?: detail.name,
                 poster = cached?.poster ?: saved?.poster ?: resume?.optStringOrNull("poster"))
@@ -3222,7 +3239,7 @@ internal class NativeCatalogRepository(
     }
 
     private fun cachedMovie(owner: VortxNativeOwner, id: String): MetaDetail? = synchronized(this) {
-        detailCache[MediaType.MOVIE to id]?.takeIf { it.first == owner }?.second
+        detailCache[MediaType.MOVIE to id]?.takeIf { it.first.sameSource(owner) }?.second
     }
 
     /** Use the same mounted-account publication gate as profile metadata. No state serialization on render. */
@@ -3288,7 +3305,7 @@ internal class NativeCatalogRepository(
             check(!parental(read))
             val expected = read.owner
             LibraryTransferOwner(owner(expected)) {
-                sessionProvider() === captured && captured.retainsPlaybackOwner(expected)
+                sessionProvider() === captured && captured.acceptsSourceOwner(expected)
             }
         }
     }
@@ -3474,7 +3491,7 @@ internal class NativeCatalogRepository(
         // The metadata load suspends. A history update can change the library without replacing the owner.
         val update = session.updates.value
         val read = session.read()
-        check(current() && plan.owner == read.owner && plan.ids.isNotEmpty())
+        check(current() && plan.owner.sameSource(read.owner) && plan.ids.isNotEmpty())
         if (plan.prefix != null) check(!parental(read))
         requireWatchIdentity(read, MediaType.SERIES, plan.title)
         val job = kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]
@@ -3653,8 +3670,9 @@ internal class NativeCatalogRepository(
     internal fun streamSubtitleLifetime(snapshot: AddonManagementSnapshot): (() -> Boolean)? {
         val authority = snapshot.visibilityOwner as? AddonManagementOwner ?: return null
         if (authority.issuer !== this) return null
-        val playback = NativePlaybackLifetime(sessionProvider, authority.session, authority.owner)
-        return { try { playback.retained() } catch (_: Exception) { false } }
+        val session = authority.session
+        val owner = authority.owner
+        return { try { sessionProvider() === session && session.retainsPlaybackInstallation(owner) } catch (_: Exception) { false } }
     }
 
     /** Reuse the exact installed transport and native viewer from the displayed management snapshot.
@@ -4159,14 +4177,14 @@ internal class NativeCatalogRepository(
     override fun reclaimAfterDurableWatchedPlaybackReceipt(receipt: DurableWatchedPlaybackReceipt, action: () -> Boolean): Boolean = runCatching { withReclaimLifecycle {
         val session = session()
         val proof = synchronized(this) { durableWatchReceipts[receipt] } ?: return@withReclaimLifecycle false
-        session.owned(proof.owner) { synchronized(this) {
-            if (durableWatchReceipts[receipt] !== proof || receipt.owner != owner(proof.owner) ||
-                receipt.context.owner != PlaybackContext.Owner(proof.owner.profileID, true)) return@owned false
+        session.withPlaybackWriter(proof.owner) { writer -> synchronized(this) {
+            if (durableWatchReceipts[receipt] !== proof || receipt.owner != owner(writer) ||
+                receipt.context.owner != PlaybackContext.Owner(writer.profileID, true)) return@withPlaybackWriter false
             // Production enters the download lifecycle first, then Session -> auth -> mounted lifecycle.
             // Point-in-time owner checks
             // alone cannot serialize a destructive callback with logout/epoch retirement.
             proof.admit {
-                val committed = session.resolveCommitted(JSONObject().put("kind", "profile_playback").put("profileId", proof.owner.profileID), proof.owner)
+                val committed = session.resolveCommitted(JSONObject().put("kind", "profile_playback").put("profileId", writer.profileID), writer)
                 if (committed.getString("kind") != "profile_playback" || watchedStamp(committed, receipt.context, true) != proof.watchedAt) false else {
                     // The UI coordinator independently waits for every decoder/lease to release.
                     durableWatchReceipts.remove(receipt)
@@ -4221,7 +4239,7 @@ internal class NativeCatalogRepository(
             context.stillPublished(source, binding) && revision == downloadSourceRevision.get()
         return RecoverySelection(::current) { action ->
             context.session.withCurrentRead { live ->
-                live.owner == context.read.owner && !parental(live) && current() && action()
+                live.owner.sameSource(context.read.owner) && !parental(live) && current() && action()
             }
         }
     }
@@ -4332,7 +4350,7 @@ internal class NativeCatalogRepository(
                 val groups = recoveredGroups(context.latestGroups, group, recovery.order)
                 context.bindings.putAll(freshBindings)
                 if (target is SourceRecovery.Target.Addon) {
-                    if (group != null) installations[target.leg.addon.id] = target.installation
+                    if (group != null) remember(target.leg.addon, target.installation, context.read.owner)
                     context.linkedServers?.addonsUnavailable = false
                 }
                 context.latestGroups = groups
@@ -4524,12 +4542,12 @@ internal class NativeCatalogRepository(
         val binding = synchronized(this) {
             val selected = context.bindings[source.nativePlaybackToken]
             val label = context.movieLabel
-            if (label != null && selected != null && selected.owner == read.owner && selected.context.title == context.id) {
+            if (label != null && selected != null && selected.owner.sameSource(read.owner) && selected.context.title == context.id) {
                 selected.context = selected.context.copy(title = label.first, poster = selected.context.poster ?: label.second)
             }
             selected
         }
-        check(binding != null && binding.owner == read.owner) { "Native source selection expired; reload sources" }
+        check(binding != null && binding.owner.sameSource(read.owner)) { "Native source selection expired; reload sources" }
         check(binding.pooled == null || binding.pooled.accepts(source, context.poolTarget)) { "Pooled source admission expired" }
         check(episode == null || episode.id == binding.context.videoId) { "Native episode selection changed" }
         if (serverStart != null) check(source.isMediaServer && binding.server != null && serverStart.positionMs >= 0L) {
@@ -4667,7 +4685,7 @@ internal class NativeCatalogRepository(
             if (context?.station == null && (source.liveEvidence || playable.isLive)) {
                 check(!livePolicy(read).protected) { "Station unavailable" }
             }
-            return session.withSourceOwner(read.owner) {
+            val ready = session.withSourceOwner(read.owner) {
                 requireCurrent()
                 if (binding?.server != null) return@withSourceOwner synchronized(this) {
                     requireCurrent()
@@ -4693,6 +4711,12 @@ internal class NativeCatalogRepository(
                     playable.copy(startPositionMs = session.playbackResumeMs(read.owner, binding.context.videoId))
                 }
             }
+            if (download || binding == null) return ready
+            // The host can commit later, after a removal and even a reinstall. Capture only
+            // this generation, never the provider job or the full account snapshot.
+            val mounted = sessionProvider
+            val owner = read.owner
+            return ready.copy(selectionAdmission = { mounted() === session && session.sourceGenerationMatches(owner) })
         } catch (error: Throwable) { runCatching { playable.playbackLease?.close() }; throw error }
     }
     override suspend fun resolveDirectLink(url: String, title: String): Result<Playable> = resolveAttempt {

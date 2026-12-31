@@ -339,6 +339,7 @@ class PlayerRecoveryParityTest {
     }
 
     @Test fun `automatic audio alternates are three total sources and cannot revisit ABA source`() {
+        val source = this.source.copy(title = "Fixture 1080p", bingeGroup = "release")
         val b = source.copy(id = "source-b"); val c = source.copy(id = "source-c"); val d = source.copy(id = "source-d")
         val ledger = AutomaticAudioAlternates()
         assertEquals(b, ledger.next(source, listOf(source, b, c)))
@@ -347,8 +348,18 @@ class PlayerRecoveryParityTest {
         val initial = PlayerSourceSwitchState(1, outgoing, source)
         val auto = beginPlayerSourceSwitch(initial, b, PlayerSourceSwitchAuthority(1, 1), automatic = true)
         val manual = beginPlayerSourceSwitch(initial, b, PlayerSourceSwitchAuthority(1, 2))
-        assertFalse(completePlayerSourceSwitch(auto, auto.pendingSwitch!!, Result.success(resolved()), 0).state.playable.userForcedSource)
-        assertTrue(completePlayerSourceSwitch(manual, manual.pendingSwitch!!, Result.success(resolved()), 0).state.playable.userForcedSource)
+        fun accepted(state: PlayerSourceSwitchState): Playable {
+            val pick = PlayerSourceSwitchResolution(Playable("https://fixture.invalid/new.mkv", "New"),
+                b, PlayerSourceSwitchCommitGate(), { true }, {})
+            val next = completePlayerSourceSwitch(state, state.pendingSwitch!!, Result.success(pick), 0).state
+            assertSame(b, next.currentSource)
+            return next.playable
+        }
+        assertFalse(accepted(auto).userForcedSource)
+        assertTrue(accepted(manual).userForcedSource)
+        // A reply for A no longer represents a successful switch to B.
+        assertSame(outgoing, completePlayerSourceSwitch(manual, manual.pendingSwitch!!,
+            Result.success(resolved()), 0).state.playable)
     }
 
     @Test fun `tiny cast duration cannot report a near end ratio including short metadata and manual file`() {

@@ -28,6 +28,43 @@ class NextVideoSlotTest {
         source: Playable = nowPlaying, enabled: Boolean = true) =
         start(scope, source, pos, dur, "VortX", enabled) { current }
 
+    @Test fun onlyTheMatchingSeasonOrdinalCanStartAPreload() = runBlocking {
+        val context = selected.playbackContext!!.copy(title = "Dr. Stone", season = 4, episode = 6)
+        fun candidate(member: String) = selected.copy(playbackContext = context, url = "https://addon.example/m/" +
+            java.net.URLEncoder.encode(member, "UTF-8").replace("+", "%20"))
+        val file = "[SubsPlease] Dr. Stone S4 - 06 (1080p) [AB12CD34].mkv"
+        origin.redirect = null
+        origin.edit = { code(404) } // Inspect the request without creating a playback reader.
+        for (bad in listOf(file.replace("S4", "S3"), file.replace("06", "07"), file.replace("Dr. Stone", "Wrong"),
+            file.replace(" S4", ""), file.replace("S4", "S3-S4"), file.replace("SubsPlease", "Teaser"),
+            file.replace("06", "06-07"), file.replace("AB12CD34", "07"))) {
+            slot(candidate(bad)).use { assertNull(bad, it.start(this)) }
+        }
+        assertTrue(origin.requests.isEmpty())
+        slot(candidate(file)).use { requireNotNull(it.start(this)).join() }
+        assertEquals(file, origin.requests.single().url.pathSegments.last())
+    }
+
+    @Test fun aWatchedTranslationSurvivesPreloadingAndAConflictingRedirectStillBlocksTheLink() = runBlocking {
+        val context = selected.playbackContext!!.copy(title = "Frieren Beyond Journey's End", season = 2, episode = 6)
+        val name = "Sousou%20no%20Frieren%20S2%20-%2006%20(1080p).mkv"
+        val value = incoming.copy(url = "https://addon.example/m/$name", playbackContext = context)
+        for (destination in listOf(name, name.replace("06", "07"), name.replace("Frieren", "Other"))) {
+            origin.requests.clear()
+            origin.redirect = "https://media.example/m/$destination"
+            val redirects = EpisodeRedirectConflicts()
+            NextVideoSlot("e2", value, 128, installed, watchedSeries = "sousou no frieren",
+                connection = { _, valid -> origin.connection(valid) }).use { slot ->
+                requireNotNull(slot.start(this, nowPlaying, 180_000, 540_000, "VortX", true,
+                    redirects = redirects) { current }).join()
+                assertEquals(destination, destination == name, redirects.permits("e2"))
+                assertEquals(if (destination == name) 2 else 1, origin.requests.size)
+                val lease = slot.adopt(value, true)?.playbackLease
+                if (destination == name) requireNotNull(lease).close() else assertNull(lease)
+            }
+        }
+    }
+
     @Test fun justInsideSixMinutesStartsOnceAndOnlyTheRightMountGetsTheResult() = runBlocking {
         val slot = slot()
         assertNull(slot.start(this, pos = 179_999))

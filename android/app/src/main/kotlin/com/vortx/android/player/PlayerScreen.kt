@@ -144,6 +144,7 @@ import com.vortx.android.integrations.ScrobbleService
 import com.vortx.android.model.Episode
 import com.vortx.android.model.Playable
 import com.vortx.android.trailer.ManualTrailerOffer
+import com.vortx.android.trailer.manualTrailerDelivery
 import com.vortx.android.trailer.refusedTrailerOffer
 import com.vortx.android.trailer.shouldCloseFailedTrailer
 import com.vortx.android.model.StreamSource
@@ -292,7 +293,8 @@ fun PlayerScreen(
     /// Resolve the chosen episode's best source without tearing down the healthy engine, exactly like
     /// [onSwitchSource]. Null keeps the episode picker inert (no resolver wired).
     onSwitchEpisode: (suspend (episodeId: String, playAdmission: (() -> Boolean)?, automatic: Boolean,
-        advance: Boolean, confirmedEnglish: ((Playable) -> Boolean)?, requestCurrent: () -> Boolean) -> Result<PlayerSourceSwitchResolution>)? = null,
+        advance: Boolean, confirmedEnglish: ((Playable) -> Boolean)?, resumeRequested: () -> Boolean,
+        requestCurrent: () -> Boolean) -> Result<PlayerSourceSwitchResolution>)? = null,
     /// Fired when an episode switch is ACCEPTED, so the host can advance its own history identity (a new
     /// engine playback session for the new episode) even when the replacement Playable is value-equal.
     onEpisodeSwitched: (Playable, acceptedRevision: Long, automatic: Boolean) -> Unit = { _, _, _ -> },
@@ -1451,7 +1453,7 @@ fun PlayerScreen(
                         sourceSwitchState.pendingEpisodeSwitch === pending && engineHolder.get() === engine &&
                         sourceSwitchState.playable === currentPlayable && episodeAudio?.acceptsCurrent(mounted) == true
                 } else null
-                resolver?.invoke(episode.id, playAdmission, pending.automaticResolution, pending.advance, confirmedEnglish) {
+                resolver?.invoke(episode.id, playAdmission, pending.automaticResolution, pending.advance, confirmedEnglish, pending::resumeRequested) {
                     !playerExitRequested && !sourceSwitchState.playable.serverAccessEnded() &&
                         sourceSwitchCoordinator.isCurrent(pending.authority) &&
                         sourceSwitchState.pendingEpisodeSwitch === pending && sourceSwitchState.revision == outgoingRevision
@@ -1613,6 +1615,8 @@ fun PlayerScreen(
         playerState.engineFallbackReason,
     ) {
         if (shouldDemoteEngine(playerState.engineFallbackReason, alreadyDemoted = forceExoPlayer)) {
+            // Never reopen a refused delivery on the other engine at its old start position.
+            if (currentPlayable.isTrailer && currentPlayable.manualTrailerDelivery()?.refused() == true) return@LaunchedEffect
             playbackIntent.setSourceTerminal(false)
             engineSwitchResumeMs[0] = mountedSource.retryPosition(playerState.positionMs)
             forceExoPlayer = true
@@ -1675,7 +1679,10 @@ fun PlayerScreen(
             mountedState = {
                 if (playbackSessionKey.ownsPlaybackReceipt(sourceSwitchState.sessionKey, engineHolder.get() === engine))
                     engine.state.value else null
-            }).also { it.episodeResume = mountedSource.episodeResume }
+            }).also {
+                it.episodeResume = mountedSource.episodeResume
+                it.viewerEndSeek = viewerEndSeek
+            }
     }
     val streamCastable = CastEligibility.isCastable(currentPlayable)
     var castReturnPending by remember(castOwner) { mutableStateOf(false) }
@@ -1759,7 +1766,9 @@ fun PlayerScreen(
         // captures the mounted generation and exact pre-seek state; stale/buffering/old-engine samples fail.
         LaunchedEffect(progressTimeline, engine, castOwner, awaitingQuality) {
             engine.state.collect { sample ->
-                if (!playerExitRequested && !sourceSwitchState.isSwitching && !partyFollower() &&
+                viewerEndSeek.observe(sample)
+                if (!playerExitRequested && !sourceSwitchState.isSwitching &&
+                    (!partyFollower() || mountedSource.episodeResume?.passive == true) &&
                     builtEngine === engine && engineHolder.get() === engine && currentCastOwner == castOwner) {
                     progressTimeline.resumeEpisode(sample, engineHolder) { target ->
                         engine.seekTo(target)
@@ -2044,13 +2053,16 @@ fun PlayerScreen(
         var sourceFailureDispatched by remember(playbackSessionKey) { mutableStateOf(false) }
         val reportRefusal by rememberUpdatedState(onTrailerRefused)
         LaunchedEffect(playbackSessionKey, effectiveError, sourceSwitchState.isSwitching, playerExitRequested,
-            currentPlayable.isTrailer && playerState.hasEnded) {
+            currentPlayable.isTrailer && playerState.hasEnded,
+            currentPlayable.isTrailer && playerState.engineFallbackReason != null) {
             // A refused trailer can end without an engine error. Close only this mounted delivery,
             // before the ordinary end path, and never dispatch the feature's source resolver.
             if (currentPlayable.isTrailer) {
                 val live = engine.state.value
-                val failed = live.hasError || stallError || runtimeMismatch || knownAudioMismatch || qualityMismatch
-                if (currentPlayable.shouldCloseFailedTrailer(live.hasEnded, failed) && !sourceFailureDispatched && !playerExitRequested &&
+                val failed = live.hasError || stallError || runtimeMismatch || knownAudioMismatch || qualityMismatch ||
+                    live.engineFallbackReason != null && currentPlayable.manualTrailerDelivery()?.refused() == true
+                if (currentPlayable.shouldCloseFailedTrailer(live.hasEnded, failed, live.positionMs, live.durationMs) &&
+                    !sourceFailureDispatched && !playerExitRequested &&
                     !sourceSwitchState.isSwitching && !castOwned && engineHolder.get() === engine &&
                     sourceSwitchState.playable === currentPlayable && originalPlaybackOwner?.isActive == true &&
                     sourceSwitchCoordinator.ownsOuterSession(outerPlaybackSessionId)) {
@@ -3459,7 +3471,7 @@ fun PlayerScreen(
             resolver != null && !playerExitRequested && sourceSwitchState.sessionKey == playbackSessionKey &&
             !(currentRef?.isSeries == true && currentRef.season == episode.season && currentRef.episode == episode.episode)
         ) {
-            sourceSwitchCoordinator.beginEpisodeRequest(sourceSwitchState, episode)?.let { authority ->
+            sourceSwitchCoordinator.beginEpisodeRequest(sourceSwitchState, episode, fromDrawer = !advance)?.let { authority ->
                 cancelAddonSubtitlePreparation()
                 sourceTerminalFence.reopenManualRetry(sourceSwitchState.revision)
                 sourceSwitchState = beginPlayerEpisodeSwitch(sourceSwitchState, episode, authority, advance = advance)
@@ -3540,9 +3552,9 @@ fun PlayerScreen(
                     ) ||
                     playerExitRequested
             ) return@LaunchedEffect
-            if (currentPlayable.shouldCloseFailedTrailer(s.hasEnded, failed = false)) return@LaunchedEffect
+            if (currentPlayable.shouldCloseFailedTrailer(s.hasEnded, false, s.positionMs, s.durationMs)) return@LaunchedEffect
             if (currentPlayable.serverAccessEnded() || !progressTimeline.admitsEnd(s)) return@LaunchedEffect
-            val requestedEnd = s.seekPending && queueCount == 0 && !currentPlayable.userForcedSource &&
+            val requestedEnd = queueCount == 0 && !currentPlayable.userForcedSource &&
                 episodeEnd?.watchingCredits == false && !episodeEnd.holdsCredits && replay?.looping != true &&
                 !waitingForMarkers && !skipTimeline.holdsAdvance(s.durationMs) && recoveryNext(s) != null
             val lateCredits = queueCount == 0 && episodeEnd?.watchingCredits == false &&
@@ -4046,7 +4058,7 @@ fun PlayerScreen(
             }, seek = { target ->
                 if (jellyfinPlayback(lease) != null && lease.active()) {
                     showControls()
-                    seekLocalTo(target)
+                    userSeekLocalTo(target)
                 }
             }, context = currentPlayable.playbackContext,
                 repository = subtitleApplication?.catalogRepository as? com.vortx.android.engine.NativeCatalogRepository)
@@ -6149,18 +6161,25 @@ private fun PlaybackScrobbleEffect(
 @Composable
 private fun rememberPlayerSwitchHost(outerPlaybackSessionId: Long, playable: Playable, currentSource: StreamSource?,
                                      resumePendingEpisode: Boolean): MutableState<PlayerSourceSwitchState> {
-    val host = remember(outerPlaybackSessionId) {
+    // A file repair replaces the outer session while this player stays on screen.
+    // Keep frame evidence in this visit only, scoped to the local viewer and series.
+    val series = playable.playbackContext?.takeIf {
+        it.type == "series" && !playable.isLive && !playable.isTrailer && playable.privateSession == null
+    }
+    val presented = remember(series?.owner, series?.nativeSessionRevision, series?.contentId) { PresentedEpisodes() }
+    val host = remember(outerPlaybackSessionId, presented) {
         mutableStateOf(
             PlayerSourceSwitchState(
                 outerSessionId = outerPlaybackSessionId,
                 playable = playable,
                 currentSource = currentSource,
+                presentedEpisodes = presented,
                 episodeResume = playable.startPositionMs.takeIf { resumePendingEpisode && it > 5_000L }
-                    ?.let(::ManualEpisodeResume),
+                    ?.let(::ManualEpisodeResume) ?: playable.openingResumeProtection(),
             ),
         )
     }
-    DisposableEffect(host) { onDispose { host.value.presentedEpisodes.clear() } }
+    DisposableEffect(presented) { onDispose { presented.clear() } }
     return host
 }
 

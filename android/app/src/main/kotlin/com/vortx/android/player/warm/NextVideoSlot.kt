@@ -37,6 +37,7 @@ internal class NextVideoSlot(
     addonBase: String?,
     private val nowMs: () -> Long = { System.nanoTime() / 1_000_000L },
     private val wallMs: () -> Long = System::currentTimeMillis,
+    private val watchedSeries: String? = null,
     private val connection: (String, () -> Boolean) -> NextVideoRequests = { agent, current ->
         NextVideoRequests(agent, current = current)
     },
@@ -73,7 +74,7 @@ internal class NextVideoSlot(
             extension !in mediaExtensions || extension == "m3u8" || extension == "mpd" ||
             leaf.any { it in "/\\?#%;&" || it.isISOControl() } ||
             url.pathSegments.dropLast(1).any { !mediaFolder.matches(it) } ||
-            !url.episodeLinkAgrees(context) ||
+            !url.episodeLinkAgrees(context, watchedSeries) ||
             episodeFileClaim(leaf, DebridResolver.Episode(context.season!!, context.episode!!)) != true) return false
         val seen = hashSetOf<String>()
         return (0 until url.querySize).all { index ->
@@ -141,7 +142,7 @@ internal class NextVideoSlot(
                     }
                     val video = NextVideoBuffer.load(reads, selected.url, expectedSize,
                         context = selected.playbackContext?.takeIf { it.videoId == episode },
-                        onEpisodeConflict = { redirects.reject(episode) }, mayRead = ::mayRead)
+                        watchedSeries = watchedSeries, onEpisodeConflict = { redirects.reject(episode) }, mayRead = ::mayRead)
                     reads.checkCurrent()
                     if (!canRequest() || held?.confirms(video) == false) throw java.io.IOException("Preparation expired")
                     reads.pendingAccess = null
@@ -188,7 +189,7 @@ internal class NextVideoSlot(
     @Synchronized
     fun adopt(incoming: Playable, enabled: Boolean): Playable? {
         if (episode == incoming.watchPartyVideoId && selected.url == incoming.url &&
-            incoming.transportUrl?.toHttpUrlOrNull()?.episodeLinkAgrees(selected.playbackContext) == false)
+            incoming.transportUrl?.toHttpUrlOrNull()?.episodeLinkAgrees(selected.playbackContext, watchedSeries) == false)
             conflicts.reject(episode)
         if (!conflicts.permits(episode)) {
             close()

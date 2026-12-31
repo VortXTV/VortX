@@ -15,6 +15,7 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
+import com.vortx.android.model.SourceInstallation
 import com.vortx.android.model.StreamSource
 import java.io.File
 import org.junit.Assert.*
@@ -360,4 +361,33 @@ class ContinueWatchingStartTest {
         assertTrue(film.acceptsPlayback(Playable("https://cdn.invalid/movie.mp4?e=4102444800", "Movie"), "title", "viewer", 1080))
     }
 
+
+    @Test fun anUnfamiliarLineCannotTradeCacheServiceSizeOrInstallationForAPlainLine() {
+        val target = Episode("title:3:6", "Episode 6", 3, 6)
+        val detail = MetaDetail("title", MediaType.SERIES, "Fargo", videos = listOf(target))
+        val labels = upNextLabels(detail, target, null, emptyList(), "owner")
+        val file = "Fargo.S03E06.1080p.WEB-DL.DDP5.1.H.264-FLUX.mkv"
+        val odd = StreamSource("curated", "Addon", "[RD+] 1080p", filename = file,
+            url = "https://media.invalid/show/a", nativePlaybackToken = "curated", sourceInstallation = SourceInstallation(),
+            description = "Kitchen Show S03\n$file", videoSize = 1_400_000_000)
+        val plain = odd.copy(id = "ordinary", url = "https://media.invalid/show/b", nativePlaybackToken = "ordinary",
+            description = null)
+        fun order(a: StreamSource, b: StreamSource) = continueWatchingSources(null, a, listOf(a, b), 1080, target,
+            episodeCheck = labels)
+        for (other in listOf(plain.copy(title = "[RD download] 1080p"), plain.copy(title = "[TB+] 1080p"),
+            plain.copy(title = "1080p"), plain.copy(videoSize = 90_000_000), plain.copy(videoSize = null),
+            plain.copy(sourceInstallation = SourceInstallation()), plain.copy(addon = "Different"))) {
+            assertEquals(listOf(odd, other), order(odd, other))
+            assertEquals(listOf(other, odd), order(other, odd))
+        }
+        assertEquals(listOf(plain, odd), order(odd, plain))
+        val rounded = plain.copy(videoSize = 1_399_800_000)
+        assertEquals(listOf(rounded, odd), order(odd, rounded))
+        val titleOnly = odd.copy(description = "Fargo\n$file")
+        assertEquals(listOf(titleOnly, plain), order(titleOnly, plain))
+        for (label in listOf("★ Best Match", "Kitchen Show [2019]", "Koch Show Staffel 3", "Noah Hawley Collection")) {
+            val curated = odd.copy(description = "$label\n$file")
+            assertEquals(label, listOf(plain, curated), order(curated, plain))
+        }
+    }
 }

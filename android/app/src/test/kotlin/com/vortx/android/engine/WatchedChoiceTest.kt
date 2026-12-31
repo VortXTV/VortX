@@ -362,4 +362,287 @@ class WatchedChoiceTest {
             assertFalse(label, WatchedRelease.permitsPickedMember(row(2, label = "$label.").copy(videoSize = 60_000_000), show, next))
         assertFalse(WatchedRelease.permitsPickedMember(row(2, "Ghosts.2019"), show, next))
     }
+
+    @Test fun aCountrylessHeadingDoesNotChangeThePresentedFilesCountry() {
+        val show = detail.copy(releaseInfo = "2021")
+        val label = WatchedRelease.Companion.EpisodeLabelCheck(show, next, remembered = { stem, country, years ->
+            if (stem == "ghosts") country == "ghosts us" && (years == null || 2021 in years) else null
+        })
+        val us = row(2, "Ghosts.US")
+        fun accepted(item: StreamSource) = continueWatchingSources(null, item, listOf(item), 1080, next, episodeCheck = label)
+        for (heading in listOf("Ghosts", "Ghosts S01", "Ghosts (2021) S01", "Ghosts Season 1", "Ghosts S01-S09")) {
+            val item = us.copy(description = heading + "\n" + us.filename)
+            assertEquals(heading, listOf(item), accepted(item))
+            assertTrue(heading, accepted(row(2).copy(description = heading)).isEmpty())
+            assertTrue(heading, accepted(row(2, "Ghosts.UK").copy(description = heading)).isEmpty())
+        }
+        for (heading in listOf("Ghosts UK S01", "Ghosts AU S01", "Ghosts (2019) S01", "Ghosts S02"))
+            assertTrue(heading, accepted(us.copy(description = heading)).isEmpty())
+        val wrong = "Ghosts (2019) S01"
+        assertTrue(admitted(us.copy(description = wrong), watched = row(1, "Ghosts.US").copy(description = wrong),
+            meta = show).isEmpty())
+    }
+
+    @Test fun everyLeadingCreditIsCheckedWithoutTreatingTeamsAsClips() {
+        val check = WatchedRelease.Companion.EpisodeLabelCheck(detail, next)
+        fun file(credit: String) = row(2, name = "$credit Ghosts - S01E02 (1080p) [1234ABCD].mkv")
+        fun permits(item: StreamSource) = WatchedRelease.permitsPickedMember(item, detail, next)
+        val failures = mutableListOf<String>()
+        for (tag in listOf("Making Of", "Gag Reel", "Deleted Scene", "Creditless Opening", "Promo", "PV", "OP", "ED",
+            "Extra", "Menu", "Interview", "Special", "CM", "Clip", "Recap", "Blooper", "SP1", "Opening", "Ending",
+            "BTS", "Teaser", "NCOP", "NCED", "Web Preview", "Trailer", "Behind the Scenes", "Bloopers", "NCOP 1",
+            "Omake", "Mini Anime", "Commentary", "Outtakes", "Picture Drama", "OVA", "Promo Video",
+            "Clean Opening", "Textless Ending", "Special Features", "Highlights")) {
+            for (credit in listOf("[$tag]", "[SubsPlease] [$tag]", "[$tag][CR]")) {
+                val item = file(credit)
+                if (check.agrees(item.filename!!) || permits(item) ||
+                    permits(item.copy(url = null, nzbUrl = "https://news.invalid/file.nzb"))) failures += credit
+            }
+        }
+        assertTrue(failures.toString(), failures.isEmpty())
+    }
+
+    @Test fun supplementWordsYieldToTheFullEpisodeUnlessTheyAreItsTitle() {
+        val full = row(2)
+        for (label in listOf("Commentary", "Podcast", "Gag.Reel")) {
+            val item = row(2, label = "$label.", id = "extra").copy(videoSize = 1_400_000_000L)
+            val named = next.copy(title = label.replace('.', ' '))
+            for (manual in listOf(false, true)) {
+                assertEquals(label, full.id, admitted(item, full, manual = manual).firstOrNull())
+                assertEquals(label, listOf(item.id), admitted(item, target = named,
+                    meta = detail.copy(videos = listOf(previous, named)), manual = manual))
+            }
+        }
+    }
+
+    @Test fun adjacentCreditsAndARealTeamNameCanDescribeOneEpisode() {
+        val check = WatchedRelease.Companion.EpisodeLabelCheck(detail, next)
+        for (credit in listOf("[SubsPlease] [CR]", "[Erai-raws] [NF]", "[ASW].[Dual Audio]", "[Judas]_[BD]",
+            "[Judas][Dual Audio]", "[Bonus-Raws]", "[Special-Subs]", "[PV-Subs]", "[OPFans]")) {
+            val item = row(2, name = "$credit Ghosts - S01E02 (1080p) [1234ABCD].mkv")
+            for (candidate in listOf(item, item.copy(url = "https://media.invalid/file"))) {
+                assertEquals(credit, listOf(candidate), continueWatchingSources(null, candidate, listOf(candidate),
+                    1080, next, episodeCheck = check))
+                assertTrue(credit, WatchedRelease.permitsPickedMember(candidate, detail, next))
+            }
+        }
+        for (credit in listOf("[SubsPlease] [S02]", "[ASW][E03]", "[S01E03] [CR]", "[Judas] [03]"))
+            assertFalse(credit, check.agrees("$credit Ghosts - S01E02 (1080p) [1234ABCD].mkv"))
+    }
+
+    @Test fun anInclusivePackMayListItsQualityAndAudioButCannotReplaceTheMember() {
+        val origin = Episode("show:2:5", "Before", 2, 5)
+        val target = Episode("show:2:6", "After", 2, 6)
+        val show = detail.copy(name = "Severance", releaseInfo = "2022", videos = listOf(origin, target))
+        val checker = WatchedRelease.Companion.EpisodeLabelCheck(show, target)
+        fun file(n: Int, heading: String) = row(n, name = "Severance.S02E0$n.1080p.WEB-DL.H.264-FLUX.mkv")
+            .let { it.copy(description = heading + "\n" + it.filename) }
+        val failures = mutableListOf<String>()
+        for (heading in listOf("Severance S02E01-10 1080p ITA ENG", "Severance S02E01-E10 1080p WEB-DL",
+            "Severance S02 1080p ITA ENG", "S02E01-10 1080p", "Severance S02 E01-E10", "Severance S02E01~10") +
+            listOf("1080p WEB-DL x265", "Complete 1080p", "1080p Ita Eng", "(1080p AMZN WEB-DL)",
+                "[1080p]", "1080p MULTi", "1080p HEVC", "Full HD", "1080p H264 ITA ENG AC3 5.1 Sub Ita Eng",
+                "+ EXTRAS").map { "Severance S02E01-E10 $it" }) {
+            val item = file(6, heading)
+            for (manual in listOf(false, true)) if (admitted(item, watched = file(5, heading),
+                    target = target, meta = show, from = origin, manual = manual) != listOf(item.id))
+                failures += "$heading manual=$manual"
+            if (continueWatchingSources(null, item, listOf(item), 1080, target, episodeCheck = checker) != listOf(item))
+                failures += "$heading resume"
+            if (!WatchedRelease.permitsPickedMember(item.copy(url = null, nzbUrl = "https://news.invalid/video.nzb"), show, target))
+                failures += "$heading usenet"
+        }
+        val wrapped = file(6, "Severance S02E01-E10").let { it.copy(description = it.description!!.replace("\n", "/")) }
+        assertEquals(listOf(wrapped.id), admitted(wrapped, watched = file(5, "Severance S02"), target = target, meta = show, from = origin))
+        assertTrue(WatchedRelease.permitsPickedMember(wrapped, show, target))
+        assertEquals(listOf(wrapped), continueWatchingSources(null, wrapped, listOf(wrapped), 1080, target, episodeCheck = checker))
+        for (heading in listOf("Severance S02E01-05 1080p", "Severance S03E01-E10", "Severance S02E01-S03E10",
+            "Severance S02E00~10", "Severance S02E01-E10 1080p Trailer", "Severance S02E01-E10 1080p Other Show",
+            "Severance S02E01-E10 1080p UK", "Severance S02E01-E10 1080p 1999", "Severance S02E01-E10 E07",
+            "Severance S02E01-10 1080p S02E07", "Other Show S02E01-E10", "Severance S02 E01-E10.mkv",
+            "Severance (1999) S02E01-10 1080p")) {
+            val wrong = file(6, heading)
+            if (!admitted(wrong, watched = file(5, "Severance S02"), target = target, meta = show, from = origin).isEmpty() ||
+                checker.agreesDisplay(heading, wrong.filename!!) || WatchedRelease.permitsPickedMember(wrong, show, target))
+                failures += "wrong $heading"
+        }
+        val strict = prefs.copy(preferredAudioOnly = true)
+        for (heading in listOf("Severance S02E01-10 1080p ITA FRA", "Severance S02E01-10 1080p ITA Subs ENG"))
+            if (admitted(file(6, heading), watched = file(5, "Severance S02"), reading = strict, target = target,
+                    meta = show, from = origin).isNotEmpty()) failures += "language $heading"
+        assertTrue(failures.toString(), failures.isEmpty())
+    }
+
+    @Test fun aLearnedLongerNameCannotBeatTheCatalogueOrProveAThirdShow() {
+        for ((name, longer) in listOf("Ghosts" to "Ghosts.of.Beirut", "Spartacus" to "Spartacus.Blood.and.Sand",
+            "From" to "From.Dusk.Till.Dawn", "Frieren" to "Frieren.Beyond.Journeys.End")) {
+            val meta = detail.copy(name = name)
+            val from = row(1, longer)
+            val learned = row(2, longer, id = "alias")
+            val plain = row(2, name, id = "catalogue")
+            val other = row(2, "$name.Other", id = "other")
+            for (manual in listOf(false, true)) {
+                fun choices(vararg rows: StreamSource) = admitted(*rows, watched = from, meta = meta, manual = manual)
+                assertEquals(name, plain.id, choices(learned, plain, other).firstOrNull())
+                assertEquals(name, plain.id, choices(plain, other, learned).firstOrNull())
+                assertEquals(name, listOf(learned.id), choices(learned, other))
+                assertTrue(name, choices(other, plain.copy(sourceInstallation = SourceInstallation())).isEmpty())
+                assertTrue(name, choices(plain.copy(url = other.url), plain.copy(title = "[TB+] 1080p")).isEmpty())
+            }
+            assertTrue(WatchedRelease.permitsPickedMember(learned, meta, next, from, previous.id))
+            assertFalse(WatchedRelease.permitsPickedMember(learned.copy(sourceInstallation = SourceInstallation()),
+                meta, next, from, previous.id))
+            assertFalse(WatchedRelease.permitsPickedMember(other, meta, next, from, previous.id))
+        }
+        assertTrue(admitted(row(2), watched = row(1, "Ghosts.UK")).isEmpty())
+        assertTrue(admitted(row(2), watched = row(1, "Ghosts.AU")).isEmpty())
+    }
+
+    @Test fun seasonYearsDoNotEraseLiteralTitlesOrExcuseUnknownDates() {
+        val from = Episode("show:2:3", "Three", 2, 3)
+        val target = Episode("show:2:4", "Four", 2, 4)
+        fun check(title: String, release: String, name: String, before: String, after: String, accepted: Boolean) {
+            val show = detail.copy(name = title, releaseInfo = release, videos = listOf(from, target))
+            fun member(n: Int, heading: String) = row(n, name = "$name.S02E0$n.1080p.WEB-DL.H264-NTb.mkv")
+                .copy(description = heading)
+            val old = member(3, before)
+            val fresh = member(4, after)
+            for (manual in listOf(false, true)) assertEquals("$before -> $after manual=$manual", accepted,
+                admitted(fresh, watched = old, target = target, meta = show, from = from, manual = manual).isNotEmpty())
+            assertEquals("panel $before -> $after", accepted, WatchedRelease.permitsPickedMember(fresh, show, target, old, from.id))
+        }
+        for (heading in listOf("Space 1999 (1975) S02", "Space: 1999 (1975) S02"))
+            check("Space: 1999", "1975-1977", "Space.1999", heading, heading, true)
+        check("Space: 1999", "1975-1977", "Space.1999", "Space 1999 S02", "Space 1999 (1995) S02", false)
+        for (heading in listOf("Severance (2025) S02", "Severance [2025] S02", "Severance 2025 S02 1080p")) {
+            check("Severance", "2022", "Severance", heading, heading, true)
+            check("Severance", "2022", "Severance", "Severance S02", heading, false)
+            check("Severance", "2022", "Severance", heading, "Severance (2026) S02", false)
+        }
+        check("Severance", "2022", "Severance", "Severance (1999) S02", "Severance (1999) S02", false)
+    }
+
+    @Test fun aNamedBracketCrewCanChangeOnlyOnTheMatchingLiveEdition() {
+        val from = Episode("show:4:5", "Before", 4, 5)
+        val target = Episode("show:4:6", "After", 4, 6)
+        val show = detail.copy(name = "Dr. Stone", videos = listOf(from, target))
+        fun member(n: Int, team: String, name: String = "Dr. Stone", quality: Int = 1080) =
+            row(n, id = "$team$n", name = "[$team] $name S4 - 0$n (${quality}p) [AB12CD34].mkv")
+        val old = member(5, "SubsPlease")
+        val fresh = member(6, "Judas")
+        val watched = member(6, "SubsPlease")
+        for (manual in listOf(false, true)) {
+            fun choices(vararg rows: StreamSource) = admitted(*rows, watched = old, target = target,
+                meta = show, from = from, manual = manual)
+            assertEquals(listOf(fresh.id), choices(fresh))
+            assertEquals(watched.id, choices(fresh, watched).firstOrNull())
+            for (wrong in listOf(member(6, "Omake"), member(6, "Judas", "Other Show"), member(6, "Judas", quality = 720),
+                member(7, "Judas"), fresh.copy(title = "[TB+] 1080p"), fresh.copy(bingeGroup = "different"),
+                fresh.copy(sourceInstallation = SourceInstallation()), fresh.copy(url = "https://media.invalid/file")))
+                assertTrue(wrong.id, choices(wrong).isEmpty())
+        }
+    }
+
+    @Test fun aResolverPackNeedsTheBoundHashIndexServiceAndBracketTeam() {
+        val hash = "c".repeat(40)
+        fun member(n: Int, team: String = "Judas", quality: String = ""): StreamSource {
+            val raw = row(n, name = "[$team] Ghosts - S01E0$n$quality.mkv")
+            return raw.copy(bingeGroup = "torrentio|$hash", title = "[RD+] Torrentio\n1080p",
+                url = raw.url!!.replace("/m/", "/resolve/realdebrid/fixture/$hash/null/$n/"))
+        }
+        for (manual in listOf(false, true)) for (tags in listOf("", " (1080p) [AB12CD34]")) {
+            val old = member(1, quality = tags)
+            val good = member(2, quality = tags)
+            fun choose(item: StreamSource) = admitted(item, watched = old, manual = manual)
+            fun altered(before: String, after: String) = good.copy(url = good.url!!.replace(before, after))
+            assertEquals("bound $tags manual=$manual", listOf(good.id), choose(good))
+            for (bad in listOf(member(2, "Other", tags), member(3, quality = tags), altered(hash, "d".repeat(40)),
+                altered("/null/2/", "/null/1/"), altered("/fixture/", "/changed/"), altered("realdebrid", "torbox"),
+                altered("media.invalid", "other.invalid"), good.copy(fileIdx = 1), good.copy(title = "[RD download] 1080p"),
+                good.copy(sourceInstallation = SourceInstallation()), good.copy(requestHeaders = mapOf("X-Test" to "x"))))
+                assertTrue(bad.id, choose(bad).isEmpty())
+        }
+    }
+
+    @Test fun signsAndTechnicalTailsCannotHideASecondMember() {
+        val from = Episode("show:4:5", "Before", 4, 5)
+        val target = Episode("show:4:6", "A New World", 4, 6)
+        for ((title, tail) in listOf("Dr. Stone" to "[1080p][HEVC x265 10bit][Multi-Subs]",
+            "Dr. Stone" to "- A New World (1080p)", "Bocchi the Rock!" to "(1080p) [AB12CD34]",
+            "Steins;Gate 0" to "(1080p)", "Love, Chunibyo & Other Delusions!" to "(1080p)",
+            "Fruits Basket (2019)" to "(1080p)", "Dr. Stone" to "[1080p AMZN WEB-DL AVC EAC3][MultiSub]")) {
+            val show = detail.copy(name = title, videos = listOf(from, target))
+            fun item(n: Int, extra: String = "") = row(n, name = "[Judas] $title S4 - 0$n $tail$extra.mkv")
+            for (manual in listOf(false, true)) {
+                fun accepted(file: StreamSource) = admitted(file, watched = item(5), target = target, meta = show,
+                    from = from, manual = manual)
+                assertEquals("$title $tail", listOf("n6"), accepted(item(6)))
+                assertTrue(title, accepted(item(6, " [07]")).isEmpty())
+                assertTrue(title, accepted(item(6, " [Omake]")).isEmpty())
+            }
+        }
+    }
+
+    @Test fun aSpacedOrdinalKeepsTheRawMemberAndSubtitleCountIsNotSpokenAudio() {
+        val strict = prefs.copy(preferredAudioOnly = true)
+        fun member(n: Int, spaces: String, voice: String = "") =
+            row(n, name = "[Judas] Ghosts${spaces}S1 - 0$n [1080p AMZN WEB-DL AVC EAC3][MultiSub]$voice.mkv")
+        val before = member(1, " ")
+        val target = member(2, " ".repeat(3000))
+        assertEquals(listOf(target.id), admitted(target, watched = before, reading = strict))
+        assertTrue(WatchedRelease.permitsPickedMember(target, detail, next))
+        assertTrue(admitted(member(3, " ".repeat(3000)), watched = before).isEmpty())
+        assertTrue(admitted(member(2, " ", "[Italian]"), watched = before, reading = strict).isEmpty())
+    }
+
+    @Test fun creditedSeasonOrdinalsNeedTheirOwnUnambiguousEpisodeMapping() {
+        val failures = mutableListOf<String>()
+        for ((name, season, tag) in listOf(Triple("Dr. Stone", 4, "S4"), Triple("Jujutsu Kaisen", 2, "2nd Season"),
+            Triple("Spy x Family", 3, "Season 3"), Triple("Jujutsu Kaisen", 1, ""), Triple("Dr. Stone", 2, "S2"))) {
+            val before = Episode("show:$season:5", "Before", season, 5)
+            val target = Episode("show:$season:6", "After", season, 6)
+            val show = detail.copy(name = name, videos = listOf(before, target))
+            val check = WatchedRelease.Companion.EpisodeLabelCheck(show, target)
+            val format = when (tag) {
+                "S4", "S2" -> " (1080p) [AB12CD34]"
+                "2nd Season" -> ""
+                else -> " [1080p CR WEB-DL AVC AAC][MultiSub][AB12CD34]"
+            }
+            val team = if (season == 2) "ASW" else if (season == 4) "SubsPlease" else "Erai-raws"
+            fun file(n: Int, marker: String = tag, showName: String = name) =
+                row(n, name = "[$team] $showName" + (if (marker.isEmpty()) "" else " $marker") + " - 0$n$format.mkv")
+            val item = file(6)
+            for (manual in listOf(false, true)) if (admitted(item, watched = file(5), meta = show, target = target,
+                    from = before, manual = manual) != listOf(item.id)) failures += "$tag manual=$manual"
+            if (!WatchedRelease.permitsPickedMember(item, show, target)) failures += "$tag pick"
+            if (continueWatchingSources(null, item, listOf(item), 1080, target, episodeCheck = check) != listOf(item))
+                failures += "$tag resume"
+            for (wrong in listOf(file(7), file(6, "S9"), file(6, "9th Season"), file(6, showName = "Other Name"),
+                item.copy(url = file(7).url), item.copy(url = file(6, "S9").url))) {
+                if (admitted(wrong, watched = file(5), meta = show, target = target, from = before).isNotEmpty() ||
+                    WatchedRelease.permitsPickedMember(wrong, show, target) ||
+                    continueWatchingSources(null, wrong, listOf(wrong), 1080, target, episodeCheck = check).isNotEmpty())
+                    failures += "$tag wrong " + wrong.filename
+            }
+            if (season > 1 && admitted(file(6, ""), watched = file(5, ""), meta = show, target = target, from = before).isNotEmpty())
+                failures += "$tag inferred an absolute episode"
+            if (season == 1) {
+                val mixed = show.copy(videos = show.videos + Episode("show:2:1", "More", 2, 1))
+                val complete = mixed.copy(videos = (1..4).map { Episode("show:1:$it", "Episode $it", 1, it) } + mixed.videos)
+                val mapped = WatchedRelease.Companion.EpisodeLabelCheck(complete, target)
+                if (!mapped.agrees(item.filename!!) || !WatchedRelease.permitsPickedMember(item, complete, target) ||
+                    continueWatchingSources(null, item, listOf(item), 1080, target, episodeCheck = mapped) != listOf(item))
+                    failures += "known first-season ordinal"
+                for (manual in listOf(false, true)) {
+                    if (admitted(item, watched = file(5), meta = complete, target = target,
+                            from = before, manual = manual) != listOf(item.id)) failures += "season one manual=$manual"
+                }
+                val multi = WatchedRelease.Companion.EpisodeLabelCheck(mixed, target)
+                if (WatchedRelease.permitsPickedMember(item, mixed, target) || multi.agrees(item.filename) ||
+                    admitted(item, watched = file(5), meta = mixed, target = target, from = before).isNotEmpty())
+                    failures += "unmapped absolute number across seasons"
+            }
+        }
+        assertTrue(failures.toString(), failures.isEmpty())
+    }
 }

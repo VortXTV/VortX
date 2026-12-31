@@ -746,6 +746,10 @@ fun TvApp(
             val currentPlayerPrincipal = activeProfile?.id to playerDebridOwner
             val launchedPlayerPrincipal = remember(playable) { currentPlayerPrincipal }
             val launchedPlayerViewModel = remember(playable) { playerVm }
+            DisposableEffect(launchedPlayerViewModel) {
+                val release = launchedPlayerViewModel?.captureContinueWatchingExit()
+                onDispose { release?.invoke() }
+            }
             val preloadPolicy = remember(historyIdentity, playerOwnerKey) { NextEpisodePreloadPolicy() }
             val preloadScope = rememberCoroutineScope()
             val preloadTaskOwner = remember(historyIdentity, playerOwnerKey) {
@@ -818,6 +822,7 @@ fun TvApp(
                     is Playback.Ready -> {
                         if (playerVm.playback.value !== state) return@LaunchedEffect
                         if (!ownsReplacement() || !state.isAdmitted()) {
+                            if (ownsReplacement() && playerVm.retryExpiredReady(state)) return@LaunchedEffect
                             playerVm.clearPlayback()
                             retryingSource = false
                             manualSourcePick = false
@@ -990,7 +995,7 @@ fun TvApp(
                     }
                 },
                 onSwitchEpisode = playerVm?.takeIf { it === launchedPlayerViewModel && !retryingSource }?.let { vm ->
-                    { episodeId, playAdmission, automatic, advance, confirmedEnglish, requestCurrent ->
+                    { episodeId, playAdmission, automatic, advance, confirmedEnglish, resumeRequested, requestCurrent ->
                         check(!retryingSource) { "Source retry in progress" }
                         check(launchedPlayerPrincipal == currentPlayerPrincipal) { "Playback owner changed" }
                         upNext = null
@@ -999,7 +1004,7 @@ fun TvApp(
                         val target = NextEpisodePreloadPolicy.Target(episodeId, identity.acceptedRevision)
                         advancingEpisode = true
                         try {
-                            vm.resolveEpisodeSwitch(episodeId, playAdmission, automatic, advance, confirmedEnglish, requestCurrent) { remaining, publication, current ->
+                            vm.resolveEpisodeSwitch(episodeId, playAdmission, automatic, advance, confirmedEnglish, requestCurrent, resumeRequested) { remaining, publication, current ->
                                 preloadTaskOwner.handoff(preloadPolicy, target, publication, remaining) {
                                     requestCurrent() && ownsReplacement() && historyIdentity === identity &&
                                         sequence == episodeResolveSequence && !retryingSource && !manualSourcePick && current()
