@@ -131,6 +131,8 @@ export interface PlayOptions {
   /** One freshly listed, identical direct file after a network failure. */
   directRecovery?: FileRecovery & {
     expired: () => boolean;
+    measuredOnly?: boolean;
+    reopen?: (url: string) => boolean;
     rearm?: (url: string) => void;
     discard?: (url: string) => void;
   };
@@ -1974,7 +1976,7 @@ function wireFileRecovery(host: HTMLElement, video: HTMLVideoElement, owns: () =
       if (denied && !(chain && expired)) return choose();
       // Chrome masks HTTP response codes as a generic format error. The
       // same-file lookup still has to confirm the listing and a fresh URL.
-      const opaque = (chain && !message) || /^MEDIA_ELEMENT_ERROR:\s*Format error\.?$/i.test(message.trim());
+      const opaque = ((chain || playedHeight) && !message) || /^MEDIA_ELEMENT_ERROR:\s*Format error\.?$/i.test(message.trim());
       if (video.error?.code !== 2 && !(video.error?.code === 4 &&
           (expired || opaque || /\b(?:404|408|410|5\d\d|timed? out|link expired)\b/i.test(message)))) return choose();
     }
@@ -1986,7 +1988,7 @@ function wireFileRecovery(host: HTMLElement, video: HTMLVideoElement, owns: () =
     }
     const label = sessionOptions.sourceFacts?.get(sessionFallbacks[sessionIndex])?.resolution ?? null;
     const floor = Math.max(requiredFloor, playedFloor, playingFloor(label, video.videoWidth, video.videoHeight) ?? 0);
-    if (!floor || (direct && label === null && !playedHeight)) return choose(loading);
+    if (!floor || (direct && (label === null || direct.measuredOnly) && !playedHeight)) return choose(loading);
     const saved = !sessionOptions.providerBound && position === null && !(at > 0) ? cwPosition(item.resumeId ?? item.id) : 0;
     // A browser may report the partial seek position even when the requested resume never landed.
     const offset = pendingStart() ?? (Number.isFinite(at) && at > 0 ? at : position ?? (saved > 5 ? saved : 0));
@@ -1996,7 +1998,10 @@ function wireFileRecovery(host: HTMLElement, video: HTMLVideoElement, owns: () =
         return false;
       }
       if (paused || deferred()) { heldReply = () => use(target); return true; }
-      if (!target || !allowed() || sessionFallbacks.includes(target) ||
+      const reopen = !target && !chain && failed && video.error?.code === 2 && !fileAccessDenied(video.error) &&
+        !!playedHeight && offset > 0 && allowed() && direct?.reopen?.(url);
+      if (reopen) target = url;
+      if (!target || !allowed() || (!reopen && sessionFallbacks.includes(target)) ||
           (chain && !episodeDirect(target, sessionFallbacks[0], sessionOptions)) ||
           (sessionOptions.privatePlayback && !privateDirect(target, sessionOptions))) {
         choose(loading);
@@ -2010,7 +2015,7 @@ function wireFileRecovery(host: HTMLElement, video: HTMLVideoElement, owns: () =
         chain.start = offset;
         chain.renewals.set(target, recovery);
         sessionFallbacks.splice(++sessionIndex, 0, target);
-      } else sessionIndex = sessionFallbacks.push(target) - 1;
+      } else if (!reopen) sessionIndex = sessionFallbacks.push(target) - 1;
       return replaceSource(host, failed ? "decode" : "stall", offset, true);
     };
     pending = true;
@@ -2279,8 +2284,9 @@ function wireStallHop(host: HTMLElement, vid: HTMLVideoElement, opts: PlayOption
     };
     const blocked = !!document.hidden || !!vid.error || !!dismissLower ||
       playerPopupOpen(host) || !!host.querySelector("#pl-still:not([hidden])");
-    if (blocked || (vid.playbackRate ?? 1) <= 0) sample.paused = true;
-    if (opts.item?.type === "series" && recovery && playedHeight && !sample.paused && !sample.ended &&
+    // A hidden tab may still be playing. It can earn back a retry through
+    // actual media movement, without authorizing any background lookup.
+    if (recovery && playedHeight && !sample.paused && !sample.ended && !vid.error &&
         !vid.seeking && sample.online && clock.lastTime !== null) {
       const delta = sample.currentTime - clock.lastTime;
       // Count only forward playback. A jump or a sleeping tab cannot earn a
@@ -2289,6 +2295,7 @@ function wireStallHop(host: HTMLElement, vid: HTMLVideoElement, opts: PlayOption
         recovery.progress(Math.min(1, delta / (vid.playbackRate ?? 1)));
       }
     }
+    if (blocked || (vid.playbackRate ?? 1) <= 0) sample.paused = true;
     // Some WebKit network failures leave HAVE_FUTURE_DATA set forever.
     // For an admitted episode, require the playhead itself to advance.
     const step = observeStall(clock, episodeChain ? { ...sample, readyState: 2 } : sample, recovery?.resuming());

@@ -1464,6 +1464,45 @@ for (const japaneseDefault of [true, false]) {
   }));
 }
 
+for (const type of ["series","movie"]) for (const background of [false,true]) {
+  test("measured " + type + " playback restores a direct renewal after a minute (background=" + background + ")", withClock(async () => {
+    const { options, choices } = newsSession(undefined, {usenetRecovery:undefined});
+    options.item.type = type;
+    const renewed = [CHAIN[1],CHAIN[2]], rearmed = [];
+    let used = false;
+    options.directRecovery = {
+      current: () => true, expired: () => false,
+      next: async () => { if (used) return null; used = true; return renewed.shift(); },
+      rearm: url => { if (used) { rearmed.push(url); used = false; } },
+    };
+    await player.play(CHAIN[0], "Harbour", options);
+    loadedNews(current());
+    playFor(90);
+    const disconnect = async () => {
+      current().error = {code:2};
+      current().dispatchEvent(new Event("error")); await settle();
+    };
+    await disconnect();
+    loadedNews(current());
+    document.hidden = background;
+    try {
+      playFor(45);
+      current().currentTime += 200;
+      current().dispatchEvent(new Event("seeking"));
+      current().dispatchEvent(new Event("seeked"));
+      mock.timers.tick(80 * S);
+      assert.deepEqual(rearmed,[]);
+      playFor(20);
+      assert.deepEqual(rearmed,[CHAIN[1]]);
+      await disconnect();
+      if (background) assert.equal(current().src,CHAIN[1]);
+    } finally { delete document.hidden; }
+    document.dispatchEvent(new Event("visibilitychange")); await settle();
+    assert.equal(current().src,CHAIN[2]);
+    assert.deepEqual(choices,[]);
+  }));
+}
+
 test("a renewed episode can recover again only after a minute of accepted playback", withClock(async () => {
   const { options, choices } = siblingOptions([CHAIN[0]]);
   const renewed = [CHAIN[1], CHAIN[2]];

@@ -41,7 +41,7 @@ import {
   isTorrent,
   isWebReady,
   linkAvailability,
-  matchesResumeFile, sourceExpired,
+  matchesDirectFile, matchesResumeFile, sourceExpired,
   pickPreferred,
   playableGroups,
   playbackFallbacks,
@@ -4654,8 +4654,10 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
   if (directFile && owner && meta && groupsAtPlay && sourceFacts && episodeID && meta.id === owner.id &&
       meta.type === owner.type && !owner.liveChannel && (meta.type === "movie" ? !episode : meta.type === "series" && episode) &&
       retry?.permitsRetry() && automatic()) {
+    const renewable = (row: Stream) => !isUsenetDirect(row) && privateSource(row) && releases().verdict(row) !== "dead" &&
+      automaticQualityAllowed(row) && matchesDirectFile(row, episode ?? null, "renewal");
     for (const [address, selected] of byUrl) {
-      if (isUsenetDirect(selected) || !resumeSource(selected, episode ?? null, releases()) || !automaticQualityAllowed(selected)) continue;
+      if (!renewable(selected)) continue;
       const repair = directFileRecovery({
         selected, groups: groupsAtPlay, episode: episode ?? null,
         current: () => current() && token === currentPlayToken() && owner.meta === meta && !!sameListing() && siblingsCurrent() &&
@@ -4668,9 +4670,9 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
           return fetchStreams(providers, meta.type, episodeID, { current: valid, refind: true, foreground: true, signal,
             titleId: meta.id, movieVideoID: movieVideoID(meta.type, episodeID, meta, episode ?? null, false) });
         },
-        allowed: (groups, row) => !isUsenetDirect(row) && !minimum?.sameMedia(row) && !byUrl.has(row.url!) &&
+        allowed: (groups, row) => renewable(row) && !minimum?.sameMedia(row) &&
+          (!byUrl.has(row.url!) || repairs.get(row.url!)?.selected === selected) &&
           (!episodeChain || !!episode && !!minimum?.member?.(row, episode)) &&
-          automaticQualityAllowed(row) && resumeSource(row, episode ?? null, releases()) &&
           continuityGroups(groups).some(group => group.streams.includes(row)),
         accept: (row, url) => {
           acceptRenewal(row, url);
@@ -5093,7 +5095,9 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
       if (!row || row.url !== url || !current() || token !== currentPlayToken() || owner.meta !== meta ||
           owner.groups !== groupsAtPlay || !owner.listingCurrent?.() || !ordinaryResume(owner) ||
           !resumeSource(row, episode ?? null, releases())) return;
-      const renewed = repairs.get(url)?.repair.confirmed(row);
+      const repair = repairs.get(url)?.repair;
+      if (repair?.measuredOnly) return;
+      const renewed = repair?.confirmed(row);
       const key = renewed ?? playedFile(groupsAtPlay, row, episode ?? null);
       const base = groupsAtPlay.find(group => group.streams.includes(renewed ? stream : row))?.transportUrl;
       return key && base ? rememberProvider(key, base) : undefined;

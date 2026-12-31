@@ -7,7 +7,7 @@ import { createFakeDom, FakeEvent } from "./fixtures/fakeDom.mjs";
 // Exercise the real Detail -> play -> failure -> sibling -> next episode path.
 // Only the add-on response, account storage and browser media device are simulated.
 const route = globalThis.episodeRoute = {};
-const store = `export const installedUrls=()=>[], captureProgressAdmission=()=>()=>true,
+const store = `export const installedUrls=()=>globalThis.episodeRoute.providers?.map(a=>a.transportUrl) ?? [], captureProgressAdmission=()=>()=>true,
   recordProgress=()=>{}, cwPosition=()=>0, completedMovieIds=()=>null, completedEpisodeIds=()=>new Set(),
   cwProgressForEpisodes=ids=>ids.map(()=>0), cwResumeId=()=>null, inLibrary=()=>false, toggleLibrary=()=>{},
   hasNativeAccountProjection=()=>false, canEditAccountWatchlist=()=>false, inAccountWatchlist=()=>false, setAccountWatchlist=()=>false;`;
@@ -88,7 +88,7 @@ async function start(t, member = row, settings = {}, firstTitle = "Episode 1", m
     return [{ transportUrl:"a", addonName:"A", streams }, { transportUrl:"b", addonName:"B", streams:[member(n, 9)] }];
   };
   t.after(() => { player.close(); closeDetail(); });
-  await openDetail(detail, [], "series", "tt7");
+  await openDetail(detail, route.providers ?? [], "series", "tt7");
   const button = document.createElement("button");
   button.setAttribute("data-action", "open-episode");
   button.setAttribute("data-video-id", "tt7:1:1");
@@ -120,6 +120,123 @@ function drawer(n) {
   card.onclick();
   if (card.isConnected) card.onclick();
 }
+function recoveryFile(n, kind, key) {
+  const item = row(n || 1,1);
+  let file = item.behaviorHints.filename;
+  if (!n) file = file.replace("S01E01","2026");
+  if (kind.includes("mkv")) file = file.replace(".mp4",".mkv");
+  if (kind.includes("HEVC")) file = file.replace("x264","HEVC");
+  item.behaviorHints.filename = file;
+  const path = kind.startsWith("proxy") ? "api/v1/proxy/e.auth." + key :
+    kind.startsWith("playback") ? "api/v1/debrid/playback/config/-/" + key : key;
+  item.url = "https://media.invalid/" + path + "/" + file;
+  return item;
+}
+async function startRepair(t, n, kind, fresh, manual = false) {
+  route.quality = "";
+  route.providers = [{ transportUrl:"a",manifest:{id:"a",name:"A",resources:["stream"]} }];
+  t.after(() => { delete route.providers; });
+  const source = episode => recoveryFile(episode,kind,"old");
+  const reads = [];
+  const serve = (id, opts) => {
+    const episode = n === 0 ? 0 : +id.at(-1);
+    if (opts.refind) reads.push(episode);
+    return [{transportUrl:"a",addonName:"A",streams:opts.refind ? fresh(reads.length) : [source(episode)]}];
+  };
+  if (n) {
+    const first = await start(t,(episode, copy) => copy === 1 ? source(episode) : recoveryFile(episode,kind,"other"),{},undefined,manual);
+    route.read = serve;
+    if (n === 2) { await next(); playing(); }
+    else assert.equal(video(),first);
+  } else {
+    route.opens = [];
+    route.meta = {id:"tt9",type:"movie",name:"Harbour"};
+    route.read = serve;
+    t.after(() => { player.close(); closeDetail(); });
+    await openDetail(detail, route.providers, "movie", "tt9"); await flush();
+    if (manual) { await handleDetailClick(detail.querySelector('[data-action="toggle-sources"]')); await flush(); }
+    await handleDetailClick(detail.querySelector(manual ?
+      '[data-action="play-stream"][data-base="a"][data-index="0"]' : '[data-action="play-best"]'));
+    await flush();
+    playing();
+  }
+  assert.equal(video().src,source(n).url);
+  return reads;
+}
+async function interrupt(at, code = 2, message = "") {
+  const old = video();
+  old.currentTime = at;
+  old.dispatchEvent(new FakeEvent("timeupdate"));
+  old.error = {code,message};
+  old.paused = true;
+  old.dispatchEvent(new FakeEvent("error"));
+  old.dispatchEvent(new FakeEvent("pause"));
+  await flush();
+  return old;
+}
+for (const n of [2,1,0]) for (const kind of ["proxy mkv","proxy mp4","playback mkv","direct mkv","proxy HEVC mkv","playback mp4"]) {
+  for (const action of ["fresh","same","manual"]) {
+    test("a witnessed direct file recovers in Detail and player (" + n + ", " + kind + ", " + action + ")", async t => {
+      const candidate = recoveryFile(n,kind,action === "fresh" ? "new" : "old");
+      const reads = await startRepair(t,n,kind,() => [candidate],action === "manual" && n !== 2);
+      const old = await interrupt(300);
+      assert.deepEqual(reads,[n]);
+      assert.notEqual(video(),old);
+      assert.equal(video()?.src,candidate.url);
+      video().dispatchEvent(new FakeEvent("loadedmetadata"));
+      assert.equal(playing().currentTime,300);
+      assert.equal(player.isPlayerOpen(),true);
+      if (n !== 2 && action === "same") {
+        const before = route.opens.length;
+        await interrupt(301);
+        assert.equal(route.opens.length,before);
+        assert.equal(player.isPlayerOpen(),false,"an immediate second failure exhausts the retry");
+      }
+    });
+  }
+}
+for (const mismatch of ["episode","path","other origin","size","team","duplicate","sample","denied","disabled","transport"]) {
+  test("proxy renewal holds a contradictory " + mismatch + " reply", async t => {
+    const kind = "proxy mkv";
+    const row = recoveryFile(mismatch === "episode" ? 2 : 1,kind,"new");
+    if (mismatch === "path") row.url = row.url.replace("S01E01","S01E02");
+    if (mismatch === "other origin") row.url = row.url.replace("media.invalid","other.invalid");
+    if (mismatch === "size") row.behaviorHints.videoSize++;
+    if (mismatch === "team") row.behaviorHints.filename = row.behaviorHints.filename.replace("Crew","Other");
+    if (mismatch === "sample") row.title = "Sample";
+    if (mismatch === "disabled") row.behaviorHints.notWebReady = true;
+    if (mismatch === "transport") row.url = row.url.replace("api/v1/proxy","redirect");
+    const reads = await startRepair(t,1,kind,() => mismatch === "duplicate" ? [row,{...row,url:row.url + "?sig=fresh"}] : [row]);
+    await interrupt(300,2,mismatch === "denied" ? "403 Forbidden" : "");
+    assert.deepEqual(reads,mismatch === "denied" ? [] : [1]);
+    assert.equal(route.opens.length,1);
+  });
+}
+
+for (const change of ["sample","other audio","access denied","unknown format","disabled","another group","duplicate"]) {
+  test("an unchanged proxy needs a confirmed network retry (" + change + ")", async t => {
+    const candidate = recoveryFile(1,"proxy mkv","old");
+    if (change === "sample") candidate.title = "Sample";
+    if (change === "other audio") candidate.description = "Audio: French";
+    if (change === "another group") candidate.behaviorHints.bingeGroup = "other";
+    if (change === "disabled") candidate.behaviorHints.notWebReady = true;
+    await startRepair(t,1,"proxy mkv",() => change === "duplicate" ? [candidate,{...candidate}] : [candidate]);
+    await interrupt(300,change === "unknown format" ? 4 : 2,change === "access denied" ? "403" : "");
+    assert.equal(route.opens.length,1);
+  });
+}
+for (const n of [0,1,2]) {
+  test("a measured proxy MKV with a masked failure can renew (" + n + ")", async t => {
+    const candidate = recoveryFile(n,"proxy mkv","new");
+    const reads = await startRepair(t,n,"proxy mkv",() => [candidate]);
+    await interrupt(300,4);
+    assert.deepEqual(reads,[n]);
+    assert.equal(video()?.src,candidate.url);
+    video().dispatchEvent(new FakeEvent("loadedmetadata"));
+    assert.equal(playing().currentTime,300);
+  });
+}
+
 for (const action of ["EOF","Next","drawer"]) for (const [label, language] of [
   ["Behind.the.Scenes",""], ["Behind.the.Scenes","French"],
   ["(Behind.the.Scenes)","English"], ["[Behind.the.Scenes]","English"],

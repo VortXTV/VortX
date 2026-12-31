@@ -14,7 +14,7 @@ registerHooks({ resolve(name, context, next) {
   }
   return next(name, context);
 } });
-const { directFileRecovery } = await import("./continueSource.ts");
+const { directFileRecovery, playedFile } = await import("./continueSource.ts");
 const base = "https://addon.invalid/manifest.json";
 const episode = { id: "show:1:2", season: 1, episode: 2 };
 const file = (signature, name = "[RD+]") => ({
@@ -33,6 +33,34 @@ function listing(selected, ...replies) {
   return { recovery, accepted, reads: () => reads, retire: () => { valid = false; },
     next: (floor = 2160) => recovery.next(floor, new AbortController().signal, () => true) };
 }
+
+test("an active proxy or MKV renewal never relaxes the Continue Watching key", async () => {
+  for (const route of ["api/v1/proxy/e.auth.old/","original/"]) {
+    const selected = file("old", "2160p");
+    selected.behaviorHints.filename = "show.S01E02.2160p.HEVC-Group.mkv";
+    selected.url = "https://media.invalid/" + route + selected.behaviorHints.filename;
+    const next = {...selected,url:selected.url.replace("old","new").replace("original","changed")};
+    const groups = [{transportUrl:base,streams:[selected]}];
+    assert.equal(playedFile(groups, selected, episode), undefined);
+    const f = listing(selected,[next]);
+    assert.ok(f.recovery);
+    assert.equal(await f.next(),next.url);
+    assert.equal(playedFile([{transportUrl:base,streams:[next]}],next,episode),undefined);
+  }
+});
+test("a movie can renew its mounted address again after verified progress", async () => {
+  const make = key => ({name:"2160p",url:"https://media.invalid/movie.mp4?sig=" + key,
+    behaviorHints:{filename:"movie.mp4",videoSize:876543210}});
+  const selected=make("initial"), replies=[make("one"),make("two")];
+  const repair=directFileRecovery({selected,episode:null,groups:[{transportUrl:base,streams:[selected]}],
+    current:()=>true,allowed:()=>true,accept:()=>{},refresh:async()=>[{transportUrl:base,streams:[replies.shift()]}]});
+  const signal=new AbortController().signal;
+  const first=await repair.next(2160,signal,()=>true);
+  assert.equal(first,make("one").url);
+  assert.equal(await repair.next(2160,signal,()=>true),null);
+  repair.rearm(first);
+  assert.equal(await repair.next(2160,signal,()=>true),make("two").url);
+});
 
 test("an unlabelled measured episode can renew its exact signed file, never a conflicting or lower one", async () => {
   const first = file("old"), next = file("fresh");

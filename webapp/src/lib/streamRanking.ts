@@ -1198,12 +1198,13 @@ export function matchesResumeFile(row: Stream, episode: Video | null): boolean {
 }
 
 // A played link supplies file identity only. It is never reopened after the episode ends.
-export function matchesDirectFile(row: Stream, episode: Video | null, use: "played" | "incoming"): boolean {
-  if ("archive" in row || !linkAvailability(row) || !isWebReady(row)) return false;
+export function matchesDirectFile(row: Stream, episode: Video | null, use: "played" | "incoming" | "renewal"): boolean {
+  if ("archive" in row || !linkAvailability(row) || row.behaviorHints?.notWebReady ||
+      (use !== "renewal" && !isWebReady(row))) return false;
   try {
     const url = new URL(row.url!);
     if (url.username || url.password || !matchesFileQuery(url, episode) ||
-        (use === "incoming" && sourceExpired(url, Date.now(), episode))) return false;
+        (use !== "played" && sourceExpired(url, Date.now(), episode))) return false;
     const members = [decodeURIComponent(url.pathname)];
     for (const [name, value] of url.searchParams) {
       if (/^(?:file(?:name)?|name|path)$/i.test(name)) members.push(value);
