@@ -8,6 +8,7 @@ import com.vortx.android.model.SourceInstallation
 import com.vortx.android.model.StreamGroup
 import com.vortx.android.model.StreamSource
 import com.vortx.android.player.PlaybackAudioIntent
+import com.vortx.android.sources.SeriesSourceSticky
 import com.vortx.android.sources.SourcePrefsSnapshot
 import com.vortx.android.ui.viewmodel.ContinueWatchingStart
 import com.vortx.android.ui.viewmodel.acceptsPlayback
@@ -43,6 +44,134 @@ class WatchedChoiceTest {
                 requireDecodedMain = true, allowOtherMain = !reading.preferredAudioOnly))) { false }
         return StreamRanking.rankedCandidates(eligible, StreamRanking.signature(watched), watched.bingeGroup,
             prefs = reading, automaticBinge = true).map { it.id }
+    }
+
+    @Test fun episodeCopiesKeepPictureAfterSpokenLanguageWithoutDroppingAlternatives() {
+        val failures = mutableListOf<String>()
+        for ((before, other) in listOf("" to "HDR10.", "HDR10." to "", "" to "DV.HDR10.",
+            "HDR10." to "DV.HDR10.", "DV.HDR10." to "HDR10.", "HLG." to "", "" to "DV.")) {
+            for (family in listOf("fixed", null, "comet|torbox|")) {
+                fun file(n: Int, mode: String, id: String, language: String = ""): StreamSource {
+                    val group = family?.let { if (it.endsWith('|')) it + (if (mode == before) "1" else "2").repeat(39) + n else it }
+                    return row(n, id = id, name = "Ghosts.S01E0$n.${language}2160p.WEB-DL.DDP5.1.${mode}H.265-NTb.mkv")
+                        .copy(title = "[TB+] 2160p", bingeGroup = group, videoSize = if (mode.isEmpty()) 5_000_000_000 else 7_400_000_000)
+                }
+                val source = file(1, before, "watched")
+                val played = Playable(source.url!!, detail.name, watchPartyVideoId = previous.id, mountIdentity = Any())
+                val proof = requireNotNull(WatchedRelease.capture(source, played, 2160, "en", 2L, observedEnglish = true))
+                val sticky = SeriesSourceSticky.Preference(source.addon, source.bingeGroup, 2160,
+                    SeriesSourceSticky.WatchedClass.INSTANT)
+                val live = EpisodePlaybackAccess(mainAudio = PlaybackAudioIntent("en", PlaybackAudioIntent.Role.MAIN,
+                    requireDecodedMain = true, allowOtherMain = true))
+                val same = file(2, before, "same")
+                val changed = file(2, other, "changed")
+                fun verify(input: List<StreamSource>, expected: List<StreamSource>) {
+                    val groups = listOf(StreamGroup(source.addon, input, "https://addon.invalid"))
+                    fun checkOrder(route: String, rows: List<StreamSource>) {
+                        if (rows != expected) failures += "$family [$before/$other] $route ${input.map { it.id }} -> ${rows.map { it.id }}"
+                    }
+                    checkOrder("rank", StreamRanking.rankedCandidates(groups, StreamRanking.signature(source),
+                        source.bingeGroup, sticky = sticky, prefs = prefs, keepInstantSource = true))
+                    for (path in listOf("next", "hand", "early")) {
+                        val picked = if (path == "hand") ManualEpisodeTarget(next) { true } else null
+                        val selected = proof.freshEpisode(groups, groups, detail, next, prefs, true,
+                            UsenetReleaseMemory.Snapshot.EMPTY, picked, if (path == "early") null else live) { false }
+                        val files = selected.flatMap { it.streams }
+                        // A cold read never speculatively opens a confirmed foreign-language fallback.
+                        if (path == "early" && expected.last().id == "German") assertEquals(expected.first(), files.firstOrNull())
+                        else checkOrder(path, files)
+                    }
+                }
+                verify(listOf(changed, same), listOf(same, changed))
+                verify(listOf(same, changed), listOf(same, changed))
+                verify(listOf(changed), listOf(changed))
+                val heard = file(2, other, "heard", "ENGLISH.")
+                val dub = file(2, before, "German", "GERMAN.")
+                verify(listOf(dub, heard), listOf(heard, dub))
+            }
+        }
+        assertTrue("${failures.size} failures: ${failures.take(10)}", failures.isEmpty())
+    }
+
+    @Test fun pictureDoesNotPromoteAnotherCodecOverTheUngroupedWatchedRelease() {
+        fun file(n: Int, tags: String) = row(n, id = tags,
+            name = "Ghosts.S01E0$n.ENGLISH.1080p.WEB-DL.DDP5.1.$tags-FLUX.mkv").copy(bingeGroup = null)
+        val source = file(1, "DV.H.264")
+        val watched = file(2, "DV.HDR10.H.264")
+        val alternative = file(2, "DV.H.265")
+        val signature = StreamRanking.signature(source)
+        val sticky = SeriesSourceSticky.Preference(source.addon, null, 1080, SeriesSourceSticky.WatchedClass.INSTANT)
+        fun ranked(vararg rows: StreamSource) = StreamRanking.rankedCandidates(
+            listOf(StreamGroup(source.addon, rows.toList(), "https://addon.invalid")), signature,
+            sticky = sticky, prefs = prefs, keepInstantSource = true)
+        assertTrue(StreamRanking.continuesWatchedRelease(watched, source.addon, sticky, null, signature))
+        assertFalse(StreamRanking.continuesWatchedRelease(alternative, source.addon, sticky, null, signature))
+        assertEquals(listOf(alternative), ranked(alternative))
+        assertEquals(listOf(watched, alternative), ranked(alternative, watched))
+        assertEquals(listOf(watched, alternative), ranked(watched, alternative))
+    }
+
+    @Test fun pictureNeverSwapsDifferentCountriesOrYearsInTheSameGroup() {
+        for ((series, other) in listOf("Ghosts.US" to "Ghosts.UK", "Ghosts.2021" to "Ghosts.1998")) {
+            val source = row(1, series)
+            val watched = row(2, series, label = "HDR10.", id = "watched")
+            val alternative = row(2, other, id = "alternative")
+            val offered = listOf(watched, alternative)
+            val ranked = StreamRanking.rankedCandidates(
+                listOf(StreamGroup(source.addon, offered, "https://addon.invalid")), StreamRanking.signature(source),
+                source.bingeGroup, prefs = prefs, automaticBinge = true)
+            assertEquals(series, offered, ranked)
+        }
+    }
+
+    @Test fun pictureIsAnEpisodeTieBreakNeverAnAdmissionOrAReplacementForAnExplicitOrder() {
+        val previous = row(1).copy(description = "HDR10 spot", title = "DV 1080p")
+        val same = row(2, id = "same")
+        val changed = row(2, id = "changed", name = same.filename!!.replace("H.264", "HDR10.H.264"))
+        val original = listOf(changed, same)
+        fun ranked(rows: List<StreamSource>, hint: String? = StreamRanking.signature(previous),
+                   reading: SourcePrefsSnapshot = prefs, binge: Boolean = true) = StreamRanking.rankedCandidates(
+            listOf(StreamGroup(previous.addon, rows, "https://addon.invalid")), hint, previous.bingeGroup,
+            prefs = reading, automaticBinge = binge)
+        assertEquals(listOf(same, changed), ranked(original))
+        assertEquals(original, ranked(original, binge = false))
+        assertEquals(original, ranked(original, hint = null))
+        assertEquals(original, ranked(original, hint = "1080p WEB-DL"))
+        assertEquals(original, ranked(original, reading = prefs.copy(useAddonOrder = true)))
+        assertEquals(original, ranked(original, reading = prefs.copy(preferTerms = listOf("hdr10"))))
+        assertEquals(listOf(changed), ranked(original, reading = prefs.copy(hdrOnly = true)))
+        assertEquals(original, WatchedRelease.preferPicture(original, StreamRanking.EpisodePicture.SDR, prefs, true) { 0 })
+        for (different in listOf(same.copy(sourceInstallation = SourceInstallation()), same.copy(bingeGroup = "other"),
+            row(2, team = "Other"), row(3), row(2, label = "Sample."), row(2, label = "Behind.The.Scenes."),
+            row(2, name = same.filename.replace("WEB-DL", "WEBRip")))) {
+            val offered = listOf(changed, different)
+            assertEquals(different.filename, offered, ranked(offered))
+        }
+        val proper = row(2, label = "Previously.On.")
+        val dub = row(2, label = "ITALIAN.", name = changed.filename!!.replace("1080p", "ITALIAN.1080p"))
+        assertEquals(listOf(proper, dub), WatchedRelease.preferPicture(listOf(proper, dub),
+            StreamRanking.EpisodePicture.HDR, prefs, false) { if (it == dub) 2 else 1 })
+        val expanded = row(2, id = "clip", label = "Behind.The.Scenes.")
+        assertEquals(listOf(changed, expanded), WatchedRelease.preferPicture(listOf(expanded, changed),
+            StreamRanking.EpisodePicture.SDR, prefs, false) { 0 })
+        val second = same.copy(id = "second", url = "https://media.invalid/fresh", nativePlaybackToken = "second")
+        val outsider = row(2, team = "Rival", id = "rival")
+        val mixed = listOf(changed, outsider, same, second)
+        assertEquals(listOf(same, outsider, second, changed),
+            WatchedRelease.preferPicture(mixed, StreamRanking.EpisodePicture.SDR, prefs, false) { 0 })
+    }
+
+    @Test fun pictureRequiresPositiveTagsOrACompleteNumberedRelease() {
+        fun mode(tags: String) = StreamRanking.episodePicture("Ghosts.S01E01.$tags.mkv")
+        assertNull(StreamRanking.episodePicture(null))
+        assertNull(StreamRanking.episodePicture("1080p Dolby Vision"))
+        assertNull(mode("1080p"))
+        assertEquals(StreamRanking.EpisodePicture.SDR, mode("2160p.WEB-DL.x265-NTb"))
+        assertEquals(StreamRanking.EpisodePicture.HDR, mode("No.DV.HDR10"))
+        assertEquals(StreamRanking.EpisodePicture.HDR, mode("HLG"))
+        assertEquals(StreamRanking.EpisodePicture.DV, mode("DoVi"))
+        assertEquals(StreamRanking.EpisodePicture.DV_HDR, mode("Dolby.Vision.HDR10+"))
+        assertEquals(StreamRanking.EpisodePicture.SDR, StreamRanking.episodePicture("DV.S01E01.SDR.mkv"))
     }
 
     @Test fun completeFilesAndKnownLanguageStillPass() {

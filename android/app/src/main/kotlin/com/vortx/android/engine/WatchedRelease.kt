@@ -7,6 +7,7 @@ import com.vortx.android.model.Episode
 import com.vortx.android.model.MetaDetail
 import com.vortx.android.model.Playable
 import com.vortx.android.model.PlaybackContext
+import com.vortx.android.model.SourceInstallation
 import com.vortx.android.model.StreamGroup
 import com.vortx.android.model.StreamSource
 import com.vortx.android.player.PlaybackAudioIntent
@@ -923,9 +924,13 @@ internal class WatchedRelease private constructor(
         }
         // Preparation retains the existing origin if it already supplies the best
         // copy. A different host can still win, but never initiates a background read.
-        val admitted = if (changedDelivery.isEmpty() || orderedFiles.firstOrNull() in changedDelivery)
+        val deliveries = if (changedDelivery.isEmpty() || orderedFiles.firstOrNull() in changedDelivery)
             orderedFiles else orderedFiles.filterNot { it in changedDelivery }
-        if (admitted.isEmpty()) return emptyList()
+        if (deliveries.isEmpty()) return emptyList()
+        val admitted = preferPicture(deliveries, StreamRanking.episodePicture(previous), prefs, pin != null) { row ->
+            if (row !in exact || row in extras || row in uncertainVersion || row in translatedHeading || row in variants) null
+            else if (row in otherAudio) 3 else languageRanks[row]
+        }
         val size = source.videoSize
         if (size == null || size <= 0 || knownCopies.size < 2) return listOf(group.copy(streams = admitted))
         // A provider can report a rounded size or even a whole pack. Only reorder independent
@@ -1913,6 +1918,55 @@ internal class WatchedRelease private constructor(
             return UpNextEdition(series, regions.firstOrNull(), years, family, file,
                 services.firstOrNull() ?: StreamRanking.ServiceProvider.UNKNOWN, independent,
                 services.size > 1 || regions.size > 1, original)
+        }
+
+        private data class PictureCopies(
+            val installation: SourceInstallation, val addon: String, val family: String?,
+            val episode: String, val file: StreamRanking.EpisodeFile, val service: StreamRanking.ServiceProvider,
+            val cached: Boolean,
+        )
+
+        private data class PictureOption(val slot: Int, val extra: Boolean, val voice: Int, val change: Int)
+
+        // Reorder only the slots of real, equivalent files. An unknown mode, a different team or a
+        // different installation keeps its place. The other picture stays available on failure.
+        internal fun preferPicture(
+            rows: List<StreamSource>, watched: StreamRanking.EpisodePicture?, prefs: SourcePrefsSnapshot,
+            pinned: Boolean, audio: (StreamSource) -> Int?,
+        ): List<StreamSource> {
+            if (watched == null || rows.size < 2 || pinned || prefs.useAddonOrder || prefs.preferTerms.isNotEmpty() ||
+                prefs.avoidBehavior == "rank" && prefs.keywordFilterActive) return rows
+            val slots = mutableMapOf<PictureCopies, MutableList<Int>>()
+            for ((i, row) in rows.withIndex()) {
+                val installation = row.sourceInstallation ?: continue
+                if (row.isTorrent || row.isUsenet || row.liveEvidence || row.isMediaServer || row.vortxProvider != null ||
+                    row.url.isNullOrBlank() || row.nativePlaybackToken.isNullOrBlank()) continue
+                val name = row.filename ?: continue
+                val marker = episodeMarker.find(name) ?: continue
+                val file = name.releaseTags()
+                if (file.team == null || file.height == null || file.grade == null || !name.isVideoMember()) continue
+                val copies = PictureCopies(installation, row.addon, row.fileFamily() ?: row.bingeGroup?.takeIf { it.isNotBlank() },
+                    name.take(marker.range.last + 1).lowercase(), file, row.deliveryService(true), StreamRanking.isCachedSource(row))
+                slots.getOrPut(copies) { mutableListOf() }.add(i)
+            }
+            val result = rows.toMutableList()
+            for (indices in slots.values) {
+                if (indices.size < 2) continue
+                val copies = indices.mapNotNull { i ->
+                    val name = rows[i].filename ?: return@mapNotNull null
+                    val mode = StreamRanking.episodePicture(name) ?: return@mapNotNull null
+                    val voice = audio(rows[i]) ?: return@mapNotNull null
+                    // Ambiguous captions ("Previously On") keep the result of the release check.
+                    if (name.isEpisodeSupplement(shortLabel, "") || name.isEpisodeSupplement(competingLabel, ""))
+                        return@mapNotNull null
+                    val extra = name.namesClip(seriesPrefix(name), null) || name.isEpisodeSupplement(supplementLabel, "")
+                    PictureOption(i, extra, voice, mode.changesFrom(watched))
+                }
+                if (copies.none { it.change != copies.first().change }) continue
+                val ordered = copies.sortedWith(compareBy({ it.extra }, { it.voice }, { it.change }))
+                copies.forEachIndexed { i, copy -> result[copy.slot] = rows[ordered[i].slot] }
+            }
+            return result
         }
 
         internal fun upNextAudioRank(row: StreamSource, heard: String?, caption: String, prefs: SourcePrefsSnapshot): Int? {

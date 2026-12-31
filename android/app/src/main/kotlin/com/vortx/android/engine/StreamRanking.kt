@@ -274,8 +274,16 @@ object StreamRanking {
         val keepsInstant = keepInstantSource || sticky?.keepsInstantSource == true
         // Several installations may return the same handle with different playback tokens. Preserve
         // the winning row and its token before collapsing duplicates for retries.
-        return ordered.sortedWith(compareBy({ it !in watched }, { keepsInstant && isPeerToPeer(it) }))
+        val ranked = ordered.sortedWith(compareBy({ it !in watched }, { keepsInstant && isPeerToPeer(it) }))
             .distinctBy(::handleOf)
+        return WatchedRelease.preferPicture(ranked, episodePicture(continuity), prefs, pin != null) { row ->
+            if (releaseVerdict(row, releases) == UsenetReleaseMemory.Verdict.DEAD ||
+                junkClass(qualityText(row)) != null || implausibleForResolution(qualityText(row))) null
+            else WatchedRelease.upNextAudioRank(row, null, "", prefs)?.let { voice ->
+                // Within each audio tier the watched signature still leads, even without a binge group.
+                voice * 2 + if (row in watched) 0 else 1
+            }
+        }
     }
 
     /// The full ranked candidate list, best-first, de-duplicated by playable handle and capped per add-on
@@ -1756,6 +1764,30 @@ object StreamRanking {
     private fun isDolbyVisionDisplayText(text: String): Boolean {
         if ("dv" !in text && "do" !in text && "rpu" !in text && "fel" !in text && "mel" !in text) return false
         return boundedMatch(positiveRangeText(text), DISPLAY_DOLBY_VISION)
+    }
+
+    internal enum class EpisodePicture(private val vision: Boolean, private val hdr: Boolean) {
+        SDR(false, false), HDR(false, true), DV(true, false), DV_HDR(true, true);
+
+        fun changesFrom(other: EpisodePicture) =
+            (if (vision == other.vision) 0 else 1) + (if (hdr == other.hdr) 0 else 1)
+    }
+
+    // signature() places the actual filename last. Ignore the add-on heading and the show name.
+    // An ordinary numbered release with a full technical suffix can identify SDR without an SDR tag.
+    internal fun episodePicture(text: String?): EpisodePicture? {
+        val marker = text?.let { episodeAudioMember.findAll(it).lastOrNull() } ?: return null
+        val tags = text.substring(marker.range.last + 1).lowercase()
+        val vision = isDolbyVisionDisplayText(tags)
+        val hdr = hdrTag(tags) != null
+        return when {
+            vision && hdr -> EpisodePicture.DV_HDR
+            vision -> EpisodePicture.DV
+            hdr -> EpisodePicture.HDR
+            boundedMatch(tags, "sdr") || knownResolution(tags) != null && sourceGrade(tags) != null &&
+                codecTag(tags) != null -> EpisodePicture.SDR
+            else -> null
+        }
     }
 
     private fun rangeTag(text: String): String? = if (isDolbyVisionDisplayText(text)) "DV" else hdrTag(text)

@@ -186,13 +186,15 @@ internal fun List<StreamSource>.orderedForUpNext(
     if (prior.installation == null || groups.count { LastStreamStore.installationKey(it, profile) == prior.installation } != 1)
         return this
     val hint = prior.withUpNextFormat(this, groups, profile, target.season, target.episode)
-    return mapNotNull { row ->
+    val team = mutableMapOf<StreamSource, Int>()
+    val ranked = mapNotNull { row ->
         val match = hint.upNextMatch(row, groups, profile, target.season, target.episode, seasonYear)
         if (match == LastStreamStore.UpNextMatch.CONFLICT) return@mapNotNull null
         val voice = WatchedRelease.upNextAudioRank(row, prior.dialogue, target.title, prefs) ?: return@mapNotNull null
         // A fitting or unlabelled copy of the saved format comes before the
         // watched team's other audio. Keep that team as the first fallback.
         if (voice == 2 && match != LastStreamStore.UpNextMatch.TEAM) return@mapNotNull null
+        if (match == LastStreamStore.UpNextMatch.TEAM) team[row] = voice
         row to when {
             pinned || prefs.useAddonOrder -> 0
             voice == 2 -> 4
@@ -201,4 +203,5 @@ internal fun List<StreamSource>.orderedForUpNext(
             else -> 5
         }
     }.sortedBy { it.second }.map { it.first }
+    return WatchedRelease.preferPicture(ranked, prior.format?.picture, prefs, pinned, team::get)
 }
