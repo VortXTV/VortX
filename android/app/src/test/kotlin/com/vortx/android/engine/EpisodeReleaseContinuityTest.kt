@@ -124,6 +124,30 @@ class EpisodeReleaseContinuityTest {
         }
     }
 
+    @Test fun numberedHeadingsAndIndependentFileNamesMustAgreeOnTheSeriesVersion() {
+        // The catalogue and opaque delivery paths supply no country or year.
+        fun tagged(n: Int, version: String, inFile: Boolean, key: String): StreamSource {
+            val plain = row(n, key = key).copy(url = "https://media.invalid/files/$key")
+            val tag = if (version.first().isDigit()) "($version)" else version
+            return if (inFile) plain.copy(filename = plain.filename!!.replace("Series.", "Series.$version."))
+            else plain.copy(description = "Test Series $tag S01E0$n")
+        }
+        for ((version, other) in listOf("US" to "UK", "UK" to "US", "2022" to "1998", "1998" to "2022"))
+            for (inFile in listOf(true, false)) for (manual in listOf(null, pick)) {
+                val from = tagged(1, version, inFile, "a1")
+                val wrong = tagged(2, other, !inFile, "b2")
+                val same = tagged(2, version, !inFile, "c2")
+                val plain = row(2)
+                val case = "$version to $other, watched filename=$inFile, manual=" + (manual != null)
+                assertTrue(case, select(from, wrong, manual = manual).isEmpty())
+                assertEquals(case, listOf(same), select(from, wrong, same, manual = manual))
+                assertEquals(case, listOf(plain), select(from, wrong, plain, manual = manual))
+                // A lone version marker is only a tie-breaker on an otherwise verified release.
+                assertEquals(case, listOf(wrong), select(row(1), wrong, manual = manual))
+                assertEquals(case, plain, select(row(1), wrong, plain, manual = manual).firstOrNull())
+            }
+    }
+
     @Test fun alternateTeamsCannotAlsoChangeTheSpokenLanguage() {
         val exact = row(2)
         for (word in listOf("FRENCH", "GERMAN", "ITALIAN", "HINDI", "SPANISH")) for (manual in listOf(null, pick)) {
