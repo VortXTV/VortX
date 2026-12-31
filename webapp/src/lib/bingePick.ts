@@ -59,7 +59,8 @@ export function sourceAnchor(groups: readonly StreamGroup[], stream: Stream, pre
     const candidate = incoming(row, next);
     if (!candidate) return 0;
     const short = current.named?.series !== candidate.named?.series;
-    const exactService = current.team && current.team === candidate.team && current.service && current.service === candidate.service;
+    const service = current.service || current.resolver?.provider;
+    const exactService = current.team && current.team === candidate.team && service && service === (candidate.service || candidate.resolver?.provider);
     return Number(preferredCut(current, candidate)) * 2 + (exactService ? 0.5 : 0) - Number(candidate.unusual) - Number(supplemental(row, candidate.file, next)) * 4 -
       Number(short) * 3 + dayPreference(current.named, candidate.named);
   } : undefined, otherAudio: allowDifferent && current.named ? (row, next) => {
@@ -716,6 +717,27 @@ function returnedService(url: URL, path: string, exactFile: boolean, hint: strin
   }
 }
 
+// Identify only the named routes used by the installed resolver. A store
+// link has no provider field, so both files must retain the same store.
+const resolverServices = new Map([["realdebrid","rd"], ["alldebrid","ad"], ["torbox","tb"],
+  ["premiumize","pm"], ["debridlink","dl"]]);
+function resolverRoute(url: URL, directory: string, verified: boolean) {
+  const resolver = /^\/resolve\/([^/]+)\//i.exec(directory);
+  const store = /^\/(?:v0\/store\/link|stremio\/store)\//.test(directory);
+  if (!resolver && !store) return;
+  const provider = resolver && resolverServices.get(resolver[1].toLowerCase());
+  // Even a weak or unrecognised route can contradict the previous service.
+  // Only a complete, named, unmodified route can authorize a badge change.
+  if (verified && !url.search && !url.port && publicMediaHost(url) && !/%2f|%5c|%25/i.test(url.pathname)) {
+    if (/^\/(?:v0\/store\/link\/[\w.=-]+|stremio\/store\/[\w.=-]+\/_\/strem)\/$/.test(directory)) {
+      return { scope:directory, provider };
+    }
+    const route = provider && /^\/resolve\/[^/]+\/([\w.=-]+)\/([a-f0-9]{40})\/(null|\d{1,10})\/(\d{1,10})\/$/i.exec(directory);
+    if (route) return { scope:"/resolve/"+route[1], provider, selector:route[2].toLowerCase()+"/"+route[3]+"/"+route[4] };
+  }
+  return { provider };
+}
+
 // A release may use several CDN hosts. Never take a new private destination,
 // downgrade HTTPS, forward a target or credentials, or change a file selector.
 function episodeAddress(row: Stream, episode: Video, incoming: boolean, advance?: string) {
@@ -789,9 +811,18 @@ function episodeAddress(row: Stream, episode: Video, incoming: boolean, advance?
     for (const id of directory.matchAll(/(?:^|\/)(tt\d+)(?=[:/]|$)/ig)) {
       if (episodeID && id[1].toLowerCase() !== episodeID.toLowerCase()) return;
     }
-    for (const part of directory.split("/")) {
+    const folders = directory.split("/");
+    for (const [index,part] of folders.entries()) {
       if (numberedFile && (part === file || part === titleFolder)) continue;
-      if (/^(?:delete|remove|add|account|transfer|upload|enqueue|download[._-]to)(?:[._-]|$)/i.test(part)) return;
+      if (/^(?:delete|remove|add|account|transfer|upload|enqueue|download[._-]to)(?:[._-]|$)/i.test(part)) {
+        // The release pack can be named after a series such as Upload.
+        // Require that precise title, season and technical suffix immediately
+        // above this file, including the checked inner file of a resolver.
+        const pack = numberedFile && !/%2f/i.test(url.pathname) && seasonHeading.exec(part);
+        if (!pack || !pack[1] || seriesName(pack[1]) !== advance || +pack[2] !== episode.season ||
+            !(index === folders.length - 2 || folders[index+1] === file) || !resolutionOf({name:pack[3]}) ||
+            !(" "+normalizedName(file)+" ").includes(" "+seriesName(pack[3])+" ")) return;
+      }
       if (mediaSuffix.test(part) && part !== file &&
           !(/\.easynews\.com$/i.test(url.hostname) && /^[a-f0-9]{32,64}\.\w+$/i.test(part) && part.slice(part.lastIndexOf(".")) === file.slice(file.lastIndexOf(".")))) return;
     }
@@ -952,7 +983,8 @@ function episodeAddress(row: Stream, episode: Video, incoming: boolean, advance?
     const publicHttpFile = url.protocol === "http:" && publicMediaName(url) && namedFile && !actionPath.test(path);
     if (headers && (!publicMediaHost(url) || !named?.series || proxy || endpoint)) return;
     const indexedTorbox = !!(namedTorbox && torbox && /^\d+$/.test(torbox[6]));
-    return { file, path, namedFile, namedTorbox, indexedTorbox, returned, linked, ...delivery, publicHost: publicMediaHost(url), publicHttpFile, proxy, endpoint, headers, origin: url.origin,
+    const resolver = namedTorbox ? undefined : resolverRoute(url, directory, namedFile && fullHint === file && !!named?.seasonal);
+    return { file, path, namedFile, namedTorbox, indexedTorbox, returned, resolver, linked, ...delivery, publicHost: publicMediaHost(url), publicHttpFile, proxy, endpoint, headers, origin: url.origin,
       playlist, rendition:!!rendition, hashIndex:hashRoute || url.searchParams.has("idx"), route: url.origin + path + (selector && !namedFile ? "?" + selector : "") };
   } catch { return; }
 }
@@ -1531,7 +1563,8 @@ function assessEpisodeMember(row: Stream, episode: Video, incoming: boolean, con
   const member = facts.mixed && (claims?.named || bareEpisode(file)) && mediaSuffix.test(file) ?
     episodeFileFacts({}, episode, file) : null;
   const audio = member && !member.mixed && member.languages.size === 1 ? member : facts;
-  const providerConflict = !!(address.returned && address.returned !== "comet" && facts.service && address.returned !== facts.service);
+  const provider = address.returned || address.resolver?.provider;
+  const providerConflict = !!(provider && provider !== "comet" && facts.service && provider !== facts.service);
   return claims && { ...facts, languages:audio.languages, mixed:audio.mixed, ...address, ...claims, ...edition,
     directReference, download, marked:!!marked, providerConflict };
 }
@@ -1883,9 +1916,16 @@ function namedDelivery(row: Stream, member: EpisodeMember, existingProxy = false
 // members of the same release. It cannot authorize a different endpoint,
 // a same-file renewal, a provider contradiction or a peer job.
 function sameServiceRoute(row: Stream, a: EpisodeMember, b: EpisodeMember, grade: number, nextGrade: number) {
-  if (a.service === b.service && a.tier === b.tier) return false;
+  if (a.service === b.service && a.tier === b.tier && a.resolver?.provider === b.resolver?.provider) return false;
   if (row.infoHash !== undefined || row.fileIdx !== undefined || peerOffer(row) || directDownload(row)) return false;
-  if (!a.delivery && !a.returned && (actionPath.test(a.path) || actionPath.test(b.path))) return false;
+  if (a.resolver || b.resolver) {
+    // An unchanged service may lose its badge. A provider switch needs
+    // positive availability on the target, never just a Web link.
+    if (!a.resolver?.scope || !b.resolver || a.resolver.scope !== b.resolver.scope ||
+        (a.resolver.selector && a.resolver.selector === b.resolver.selector)) return false;
+    const changed = a.resolver.provider !== b.resolver.provider || (a.service && b.service && a.service !== b.service);
+    if (changed && (b.tier !== "cached" || linkAvailability(row) !== "Instant per add-on")) return false;
+  } else if (!a.delivery && !a.returned && (actionPath.test(a.path) || actionPath.test(b.path))) return false;
   return !!a.team && a.team === b.team && a.namedFile && b.namedFile && a.named?.seasonal && b.named?.seasonal &&
     a.named.series === b.named.series && !!a.label && a.label === b.label && !!grade && nextGrade >= grade &&
     a.origin === b.origin && a.publicHost && b.publicHost && a.delivery === b.delivery && a.returned === b.returned &&
@@ -1909,8 +1949,11 @@ function sameDelivery(a: EpisodeMember, b: EpisodeMember, fixed: boolean, grade:
   if ((a.rendition || b.rendition) && (!fixed || !a.team || a.team !== b.team || !grade || grade !== nextGrade ||
       a.service !== b.service || a.tier !== b.tier || a.origin !== b.origin)) return false;
   const sameRoute = a.delivery === b.delivery && a.playlist === b.playlist && a.returned === b.returned;
+  // Keep contradictory service claims visible to the listing-level veto.
+  if (a.resolver && b.resolver && a.resolver.provider !== b.resolver.provider && !b.providerConflict) return verifiedRoute;
   if (a.service !== b.service || a.tier !== b.tier) {
     if (verifiedRoute) return true;
+    if (a.resolver || b.resolver) return false;
     // Preserve the existing direct-copy order and a formatter badge
     // appearing on the same add-on route. Neither can prove a transfer.
     if (!sameRoute || a.returned || a.namedTorbox || b.namedTorbox) return false;
@@ -2013,6 +2056,7 @@ export function episodeSource(groups: readonly StreamGroup[], stream: Stream, pr
       if (candidate.named?.series !== series || current.team !== candidate.team ||
           (candidate.label ?? 0) < (current.label ?? 0) ||
           candidate.service !== current.service || candidate.tier !== current.tier ||
+          (current.resolver && candidate.resolver && current.resolver.provider !== candidate.resolver.provider) ||
           sourceTypeOf(row) !== sourceTypeOf(stream) || (isWebReady(stream) && !isWebReady(row)) ||
           sameMedia(row) || supplemental(row, candidate.file, next) ||
           !(verifiedSource ??= uniqueReply(groups, minimum)(stream))) return;
@@ -2114,9 +2158,10 @@ export function episodeSource(groups: readonly StreamGroup[], stream: Stream, pr
     const inferred = next.season! > 1 && candidate.named?.ordinal !== undefined && !candidate.named.seasonal;
     // A proved running number loses to the same team's explicit chapter,
     // never to a different team solely for using another numbering scheme.
+    const service = current.service || current.resolver?.provider;
     const priority = Number(preferred) * 64 - Number(inferred) * 32 + Number(!!(sameRelease || changedLanguage)) * 32 +
       Number(action === "retry" && row.url !== stream.url) * 16 + matching * 4 + Number(transfer && current.delivery === candidate.delivery) +
-      Number(candidate.service === current.service) * (sameTeam && current.service ? 16 : 2) + Number(candidate.tier === current.tier) -
+      Number((candidate.service || candidate.resolver?.provider) === service) * (sameTeam && service ? 16 : 2) + Number(candidate.tier === current.tier) -
       Number(candidate.unusual) * 16 - (yearOnly ? 20 : short ? 128 : 0) - (supplement ? 256 : 0) + dayPreference(current.named, candidate.named);
     return { priority, route: candidate.route, opaque: action !== "retry" && !candidate.named, transfer: transfer || lastProxy, sameTeam, audio };
   } };

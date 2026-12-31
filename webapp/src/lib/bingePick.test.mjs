@@ -3329,3 +3329,121 @@ test("the labelled-only fallback never gains permission for a peer or pending wo
     }
   }
 });
+
+function resolverCopy(n, route, badge, team = "Crew") {
+  const file = chapterName(n).replace("Crew",team);
+  const directory = route === "store" ? "stremio/store/fixture/_/strem" :
+    route === "key" ? "v0/store/link/fixture" :
+    "resolve/" + route + "/fixture/" + String(n).repeat(40) + "/null/0";
+  return {...chapterFile(n,file,directory+"/"+file), name:(badge ? "["+badge+"+] " : "")+"1080p English"};
+}
+
+test("an established resolver keeps the verified team when its badge is missing or changes", () => {
+  for (const route of ["realdebrid","store","key"]) for (const action of ["next","drawer"]) {
+    const first = resolverCopy(1,route,"RD");
+    const exact = resolverCopy(2,route,"RD"), blank = resolverCopy(2,route,"");
+    const alternate = resolverCopy(2,route,"RD","Other");
+    const changed = resolverCopy(2,route === "realdebrid" ? "alldebrid" : route,"AD");
+    const earlier = {...exact,url:exact.url.replace("/22222222","/32222222")};
+    const select = (before, rows, settings = {}) => advanceChoice(before,rows,{action,settings});
+    assert.equal(select(resolverCopy(1,route,""),[exact])[0],exact,route);
+    for (const row of [blank,changed]) {
+      assert.equal(preloadEpisodeFile(row,[]),false);
+      assert.equal(select(first,[alternate,row])[0],row,route);
+      assert.equal(select(first,[row],{preferredAudioOnly:true})[0],row);
+      if (route === "realdebrid") assert.equal(select(first,[row,earlier])[0],earlier);
+      const french = {...row,name:row.name.replace("English","French")};
+      assert.deepEqual(select(first,[french]),[french]);
+      assert.deepEqual(select(first,[french,alternate]),[alternate,french]);
+      assert.deepEqual(select(first,[french],{preferredAudioOnly:true}),[]);
+    }
+  }
+});
+
+test("a change of resolver service needs independent instant availability, even without badges", () => {
+  for (const [before,after,code] of [["realdebrid","alldebrid","AD"],["alldebrid","realdebrid","RD"]]) {
+    const first = resolverCopy(1,before,"");
+    const foreign = resolverCopy(2,after,"");
+    assert.deepEqual(advanceChoice(first,[foreign]),[]);
+    const ready = resolverCopy(2,after,code);
+    assert.deepEqual(advanceChoice(first,[ready]),[ready]);
+    assert.deepEqual(advanceChoice(first,[{...foreign,name:"[HDR10+] 1080p English"}]),[]);
+    const conflict = resolverCopy(2,after,code === "RD" ? "AD" : "RD");
+    assert.deepEqual(advanceChoice({...first,name:conflict.name},[conflict]),[]);
+    assert.deepEqual(advanceChoice({...first,name:ready.name},[ready]),[]);
+  }
+});
+
+test("resolver badges never authorize a job, a peer, a different issuer or another member", () => {
+  for (const route of ["realdebrid","store","key"]) {
+    const first = resolverCopy(1,route,"RD"), row = resolverCopy(2,route,"");
+    const replace = (old,value) => ({...row,url:row.url.replace(old,value)});
+    for (const bad of [replace("fixture","other"),replace("fixture","fixture%2Fother"),replace("https:","http:"),
+      replace("media.invalid","another.invalid"),replace("media.invalid","127.0.0.1"),replace("E02","E03"),
+      replace("/fixture/","/upload/"),replace("media.invalid","user@media.invalid"),
+      {...row,url:row.url+"?redirect=true"}, {...row,url:row.url+"?url=https://other.invalid"},
+      {...row,behaviorHints:{...row.behaviorHints,bingeGroup:"other"}}, {...row,infoHash:packHash,fileIdx:2},
+      ...["P2P","Uncached","Download","Direct Download","Waiting","Pending","Not ready"].map(description=>({...row,description}))]) {
+      assert.deepEqual(advanceChoice(first,[bad]),[],bad.description || bad.url);
+    }
+    assert.deepEqual(advanceChoice(first,[row],{previous:[fixtureGroup([first],"b")]}),[]);
+    if (route === "realdebrid") {
+      assert.deepEqual(advanceChoice(first,[replace("2".repeat(40),"1".repeat(40))]),[]);
+      assert.deepEqual(advanceChoice(first,[replace("realdebrid","custom")]),[]);
+    }
+  }
+});
+
+test("an action word in an exact release pack is part of the series, never a bare command", () => {
+  for (const title of ["Upload","Transfer","Add Me","Delete Me","Remove","Account"]) {
+    const series = title.replaceAll(" ","."), folder = series+".S01.1080p.WEB-DL.HEVC-Crew";
+    const pack = (n,dir=folder,form="direct") => {
+      const file = chapterName(n).replace("Harbour",series);
+      const path = dir+"/"+file;
+      const digest = String(n).repeat(40);
+      const row = chapterFile(n,file,form === "direct" ? path :
+        "resolve/torbox/fixture/"+digest+"/"+path+"/"+n+"/"+file);
+      if (form !== "direct") row.name = "[TB+] 1080p";
+      return row;
+    };
+    for (const form of ["direct","two names"]) {
+      const first = pack(1,folder,form), right = pack(2,folder,form);
+      for (const action of ["next","drawer"]) assert.deepEqual(advanceChoice(first,[right],{title,action}),[right],title+" "+form);
+      for (const bad of [series,series+".Files","upload/"+folder,folder.replace("S01","S02"),folder.replace("S01","S01E03"),
+          folder.replace("1080p","720p"),folder.replace("Crew","Other"),folder+"/account",folder+".download",folder+".mkv"]) {
+        assert.deepEqual(advanceChoice(first,[pack(2,bad,form)],{title}),[],bad);
+      }
+    }
+  }
+});
+
+test("the service stated by a resolver outranks another ready service even when its badge is absent", () => {
+  for (const badge of ["RD",""]) {
+    const first = resolverCopy(1,"realdebrid",badge);
+    const same = resolverCopy(2,"realdebrid",badge ? "" : "RD"), changed = resolverCopy(2,"alldebrid","AD");
+    assert.deepEqual(advanceChoice(first,[changed,same]),[same,changed]);
+  }
+});
+
+test("anonymous or malformed resolver members cannot conceal a change of service", () => {
+  const first = resolverCopy(1,"realdebrid",""), changed = resolverCopy(2,"alldebrid","");
+  for (const row of [
+    {...changed,behaviorHints:{bingeGroup:"edition"}},
+    {...changed,url:changed.url+"?token=code"},
+    {...changed,url:changed.url.replace("fixture","other")},
+    {...changed,url:changed.url.replace("2".repeat(40),"invalid")},
+    {...changed,url:changed.url.replace("media.invalid","media.invalid:9843")},
+    {...changed,url:changed.url.replace("https:","http:")},
+  ]) assert.deepEqual(advanceChoice(first,[row]),[],row.url);
+  const plain = row => ({...row,behaviorHints:{...row.behaviorHints,bingeGroup:""}});
+  assert.deepEqual(advanceChoice(plain(first),[plain(changed)]),[]);
+});
+
+test("resolver conflicts cannot promote another team over a known release", () => {
+  const first = resolverCopy(1,"realdebrid","RD");
+  const conflict = resolverCopy(2,"alldebrid","RD");
+  const other = resolverCopy(2,"realdebrid","RD","Other");
+  const safe = resolverCopy(2,"realdebrid","");
+  assert.deepEqual(advanceChoice(first,[other,conflict]),[]);
+  assert.deepEqual(advanceChoice(first,[conflict,other,safe]),[safe,other]);
+});
