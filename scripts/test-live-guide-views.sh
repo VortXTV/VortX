@@ -242,7 +242,11 @@ check(repair.includes('!LiveStationPrivacy.settingsLocked') &&
 check(tv.includes('onChange(of: LiveStationAccess().catalogue?.id)') && tv.includes('access.accepts(item.channel)') &&
       tv.includes('focusModel.resetFocus(); seed()'),
       'same-rail membership changes revoke a focused station and its pending backdrop');
-check(bridge.includes('search.items.visibleSearch(') && bridge.includes('self.refreshLiveProtection(boardRefresh: true)') &&
+const titleFilter = slice(bridge, 'private func displayedTitleMatches(', '\n    }');
+check(titleFilter.includes('let visible = cards.visibleSearch(membership)') &&
+      titleFilter.includes('LiveTitleMatches.ranked(visible, for: query)') &&
+      bridge.includes('searchResults = displayedTitleMatches(search.items, token: searchToken, membership: LiveStationPrivacy.membership)') &&
+      bridge.includes('self.refreshLiveProtection(boardRefresh: true)') &&
       bridge.includes('stationViewer?.isCurrentViewer') && locks.includes('item.listingProvider'),
       'published searches keep provider ownership until filtering and replacements recheck stored rows');
 
@@ -263,7 +267,8 @@ check(slice(ios, 'private func playMovie(', '\n    }').includes('stationRevision
       'source and Watch callbacks cannot revive an earlier station permission');
 check(slice(shelfWriter, 'static func publishCurrent()', '\n    }').includes('rows.excludingUnboundLive(LiveStationPrivacy.membership'),
       'all system shelf selections apply known denials before warming');
-check(bridge.includes('stationSearch.items.visibleSearch(membership)') && bridge.includes('searchPublication.accepts(stationSearch.token)'),
+check(bridge.includes('if let stationSearch, stationSearch.viewer.isCurrentViewer, searchPublication.accepts(stationSearch.token)') &&
+      bridge.includes('searchResults = displayedTitleMatches(stationSearch.items, token: stationSearch.token, membership: membership)'),
       'a retained search rechecks both providers before choosing a newly permitted peer');
 const livePlay = slice(ios, 'private func playLiveStream(', '\n    }');
 check(ios.includes('playLiveStream(stream, url: url, sourceOrigin: origin, enginePreference: preference)') &&

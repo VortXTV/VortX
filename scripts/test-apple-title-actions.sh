@@ -68,6 +68,23 @@ assert phone.count('.contextMenu { alternateTrailerAction }') == 2
 assert 'PlaybackRequest(url: direct, title: title, isTrailer: true' in block(tv, 'private func playFullTrailerInApp(')
 assert 'TrailerRequest.from(meta: m)' in block(tv, 'private func heroTrailerTarget(')
 assert 'TrailerRequest.from(meta: m)' in block(phone, 'private var detailNativeTrailerURL:')
+manual = block(phone, 'static func resolveManualTrailer(')
+assert manual.index('DirectTrailerSource.shared.clip(') < manual.index('YouTubeDirectResolver.resolve(') < manual.index('TrailerLaunch.checked(')
+assert 'source: .player(clip.picture, audio: clip.sound)' in manual
+assert 'guard current(), let result' in manual
+assert 'page: alternate ? nil :' in block(phone, 'private func playTrailer(')
+extra = block(phone, 'private func playExtra(')
+assert 'resolveManualTrailer(title: label, videoID: video.key, current: isCurrent)' in extra
+for section in phone.split('struct iOSEpisodeStreams: View {'):
+    row = block(section, 'private func playTrailerStream(')
+    assert 'resolveTrailerLaunch(for: stream, title: name, current: isCurrent)' in row
+    assert 'generation == quickWatchRouteGeneration' in row and 'owner.stillOwnsCurrentContext' in row
+    assert 'stationRevision == LiveStationPrivacy.shared.revision' in row and 'isCurrent() else { return }' in row
+assert 'episodeTargetIsCurrent(' in row
+hero = Path('app/SourcesiOS/FeaturedHeroView.swift').read_text()
+button = block(hero, 'private func playHeroTrailer(')
+assert 'iOSDetailView.resolveManualTrailer(' in button and 'model.hero?.id == hero.id' in button
+assert '.onDisappear { trailerTask?.cancel()' in hero and '.onValueChange(of: model.hero?.id)' in hero
 print('Apple title controls use only public links and separate manual trailer playback')
 PY
 swiftc -j 2 -parse-as-library -swift-version 6 -warnings-as-errors "$dir/Models.swift" \

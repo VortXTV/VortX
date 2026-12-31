@@ -898,34 +898,66 @@ struct iOSDetailView: View {
         }
     }
 
-    /// A resolved TRAILER row ready to hand to PlayerScreen with `isTrailer: true` (Identifiable so the
-    /// cover can drive it). Carries no PlaybackMeta so a trailer never lands in Continue Watching; the
-    /// `audioSidecar` is set when a video-only adaptive yt pick rides mpv's --audio-file sidecar. Shared by
-    /// the movie source list (via the `Presentation.trailerPlayer` case) and `iOSEpisodeStreams` (#95).
-    struct TrailerLaunch: Identifiable {
-        let id = UUID()
-        let url: URL
-        let title: String
-        var audioSidecar: URL? = nil
+    typealias TrailerLaunch = ManualTrailerLaunch
+
+    /// Only the general Trailer action may substitute another official cut.
+    /// Extras and trailer rows keep the viewer's exact selection.
+    @MainActor static func resolveManualTrailer(
+        title: String, videoID: String?,
+        page: (id: String, type: String, localized: Bool)? = nil,
+        row: CoreStream? = nil, current: @MainActor () -> Bool
+    ) async -> TrailerLaunch? {
+        guard current() else { return nil }
+        let started = Date()
+        if let page {
+            let clip = await DirectTrailerSource.shared.clip(id: page.id, type: page.type,
+                                                            languages: TMDBClient.preferredTrailerLanguages,
+                                                            hasLocalized: page.localized)
+            guard current() else { return nil }
+            if let clip {
+                DirectTrailerSource.report(clip, since: started)
+                return TrailerLaunch(title: title, source: .player(clip.picture, audio: clip.sound))
+            }
+        }
+        let yt = TrailerRequest.videoID(videoID)
+        if let yt, let pair = await YouTubeDirectResolver.resolve(videoID: yt, maxHeight: 1080) {
+            guard current() else { return nil }
+            let result = await TrailerLaunch.checked(title: title, url: pair.videoURL, audio: pair.audioURL,
+                                                     videoID: yt, current: current)
+            guard current(), let result else { return nil }
+            if case .embed = result.source {
+                DirectTrailerSource.report("youtube", height: pair.height, seconds: pair.seconds, opening: "embed", since: started)
+            } else {
+                DirectTrailerSource.report("youtube", height: pair.height, seconds: pair.seconds, opening: "whole", since: started)
+            }
+            return result
+        }
+        guard current() else { return nil }
+        let lang = TMDBClient.trailerLanguageBaseCode
+        if let row {
+            guard let url = row.youTubeTrailerWorkerURL(languageCode: lang) ?? row.playableURL else { return nil }
+            return TrailerLaunch(title: title, source: .player(url, audio: nil))
+        }
+        guard let yt else { return nil }
+        let request = TrailerRequest(title: title, youTubeID: yt, directURL: nil)
+        if let url = request.nativeFullTrailerURL(languageCode: lang) {
+            return TrailerLaunch(title: title, source: .player(url, audio: nil))
+        }
+        return TrailerLaunch(title: title, source: .embed(yt))
     }
 
-    /// #95: resolve a source-list TRAILER row (an `isYouTubeTrailer` `ytId` stream) into a `TrailerLaunch`
-    /// the SAME reliable way the built-in Trailer button does: the YouTube id device-direct first (InnerTube
-    /// on the user's own IP, adaptive 1080p+ with an audio sidecar), and only on a miss the worker `/yt/{id}`
-    /// URL WITH a `?lang=` hint so the worker returns the user's dub. Shared by the movie source list and
-    /// `iOSEpisodeStreams` so the resolve logic lives in ONE place; each caller assigns the result to its own
-    /// trailer state. Returns nil only when there is no playable trailer URL at all.
-    static func resolveTrailerLaunch(for stream: CoreStream, title: String) async -> TrailerLaunch? {
-        if let yt = stream.youTubeTrailerID,
-           let resolved = await YouTubeDirectResolver.resolve(videoID: yt, maxHeight: 1080) {
-            NSLog("[yt-direct] trailer row: %@ h=%d", resolved.isMuxed ? "direct-muxed" : "direct-pair", resolved.height)
-            return TrailerLaunch(url: resolved.videoURL, title: title, audioSidecar: resolved.audioURL)
+    @MainActor static func resolveTrailerLaunch(for stream: CoreStream, title: String,
+                                                current: @MainActor () -> Bool) async -> TrailerLaunch? {
+        await resolveManualTrailer(title: title, videoID: stream.youTubeTrailerID, row: stream, current: current)
+    }
+
+    private func presentTrailer(_ launch: TrailerLaunch) {
+        switch launch.source {
+        case let .player(url, audio):
+            presentation = .trailerPlayer(url: url, title: launch.title, audioSidecar: audio)
+        case let .embed(videoID):
+            presentation = .trailerEmbed(youTubeID: videoID, title: launch.title)
         }
-        // Device-direct missed: the worker URL WITH the language hint (the plain `playableURL` appends none).
-        guard let url = stream.youTubeTrailerWorkerURL(languageCode: TMDBClient.trailerLanguageBaseCode)
-                ?? stream.playableURL else { return nil }
-        NSLog("[yt-direct] trailer row: fallback-worker")
-        return TrailerLaunch(url: url, title: title, audioSidecar: nil)
     }
 
     /// The LIVE page's fixed artwork band (the VOD hero scales with the viewport via `heroBandHeight`).
@@ -1485,36 +1517,16 @@ struct iOSDetailView: View {
                     presentation = .trailerPlayer(url: direct, title: title, audioSidecar: nil)
                     return
                 }
-                guard request?.youTubeID != nil || TrailerRequest.videoID(resolvedTrailerID) != nil else {
-                    showTrailerNotice()
-                    return
-                }
             }
             let preferred = await resolvedOrFreshPreferredTrailerID(m)
             guard isCurrent() else { return }
             let defaultYT = request?.youTubeID ?? TrailerRequest.videoID(resolvedTrailerID)
-            let lang = TMDBClient.trailerLanguageBaseCode
-            if let yt = preferred ?? defaultYT,
-               let resolved = await YouTubeDirectResolver.resolve(videoID: yt, maxHeight: 1080) {
-                guard isCurrent() else { return }
-                NSLog("[yt-direct] detail trailer button: %@ h=%d", resolved.isMuxed ? "direct-muxed" : "direct-pair", resolved.height)
-                presentation = .trailerPlayer(url: resolved.videoURL, title: title, audioSidecar: resolved.audioURL)
-                return
-            }
+            let launch = await Self.resolveManualTrailer(
+                title: title, videoID: preferred ?? defaultYT,
+                page: alternate ? nil : (m.id, m.type, preferred != nil), current: isCurrent
+            )
             guard isCurrent() else { return }
-            // 1) NATIVE /yt is the primary full-trailer fallback.
-            if let native = TrailerRequest(title: m.name, youTubeID: preferred ?? defaultYT, directURL: nil)
-                    .nativeFullTrailerURL(languageCode: lang) {
-                NSLog("[yt-direct] detail trailer button: fallback-worker")
-                presentation = .trailerPlayer(url: native, title: title, audioSidecar: nil)
-                return
-            }
-            // 2) iOS/Mac only: no server (Lite) but a YouTube id exists -> the keyless IFrame embed cover.
-            if let yt = preferred ?? defaultYT {
-                presentation = .trailerEmbed(youTubeID: yt, title: title)
-                return
-            }
-            showTrailerNotice()
+            if let launch { presentTrailer(launch) } else { showTrailerNotice() }
         }
     }
 
@@ -4443,18 +4455,21 @@ struct iOSDetailView: View {
                                             playbackQueueToken: playbackQueueToken))
     }
 
-    /// #95: play a source-list TRAILER row (an `isYouTubeTrailer` `ytId` stream) the SAME reliable way the
-    /// built-in Trailer button (`playTrailer`) does. The resolve logic is shared with `iOSEpisodeStreams` via
-    /// `resolveTrailerLaunch`; here it is presented through `.trailerPlayer` (isTrailer:true, meta:nil) so a
-    /// dead trailer shows "Trailer unavailable" and never hops to content.
     private func playTrailerStream(_ stream: CoreStream) async {
-        guard initialTraktNextEpisodeOffer == nil else { return }
+        guard initialTraktNextEpisodeOffer == nil, presentation == nil else { return }
         cancelPendingQuickWatch()
         let name = "\(moviePlaybackMeta.name) Trailer"
         let stationRevision = LiveStationPrivacy.shared.revision
-        guard let launch = await iOSDetailView.resolveTrailerLaunch(for: stream, title: name),
-              stationRevision == LiveStationPrivacy.shared.revision else { return }
-        presentation = .trailerPlayer(url: launch.url, title: launch.title, audioSidecar: launch.audioSidecar)
+        let generation = quickWatchRouteGeneration
+        let owner = PlaybackMutationTarget.capture(core: core)
+        func isCurrent() -> Bool {
+            !Task.isCancelled && stationRevision == LiveStationPrivacy.shared.revision
+                && generation == quickWatchRouteGeneration && presentation == nil
+                && owner.stillOwnsCurrentContext(core: core)
+        }
+        guard let launch = await iOSDetailView.resolveTrailerLaunch(for: stream, title: name, current: isCurrent),
+              isCurrent() else { return }
+        presentTrailer(launch)
     }
 
     /// Play an arbitrary chosen movie source (a tapped source-list row). `url` is the source's
@@ -6265,22 +6280,22 @@ struct iOSDetailView: View {
         #endif
     }
 
-    /// Plays one extra the same way the Trailer button plays a trailer: device-direct first, then the /yt
-    /// worker, then (Lite, no server) the embed.
     private func playExtra(_ video: TMDBClient.TitleVideo) {
+        guard let m = meta, presentation == nil else { return }
         cancelPendingQuickWatch()
-        let label = "\(meta?.name ?? title) · \(video.name)"
+        let label = "\(m.name) · \(video.name)"
+        let stationRevision = LiveStationPrivacy.shared.revision
+        let generation = quickWatchRouteGeneration
+        let owner = PlaybackMutationTarget.capture(core: core)
+        func isCurrent() -> Bool {
+            !Task.isCancelled && stationRevision == LiveStationPrivacy.shared.revision
+                && generation == quickWatchRouteGeneration && presentation == nil
+                && owner.stillOwnsCurrentContext(core: core) && meta?.hasSamePresentation(as: m) == true
+        }
         Task { @MainActor in
-            if let resolved = await YouTubeDirectResolver.resolve(videoID: video.key, maxHeight: 1080) {
-                presentation = .trailerPlayer(url: resolved.videoURL, title: label, audioSidecar: resolved.audioURL)
-                return
-            }
-            if let native = TrailerRequest(title: label, youTubeID: video.key, directURL: nil)
-                .nativeFullTrailerURL(languageCode: TMDBClient.trailerLanguageBaseCode) {
-                presentation = .trailerPlayer(url: native, title: label, audioSidecar: nil)
-                return
-            }
-            presentation = .trailerEmbed(youTubeID: video.key, title: label)
+            guard let launch = await Self.resolveManualTrailer(title: label, videoID: video.key, current: isCurrent),
+                  isCurrent() else { return }
+            presentTrailer(launch)
         }
     }
 
@@ -6981,12 +6996,7 @@ struct iOSEpisodeStreams: View {
                 .id(launch.id)
                 .onAppear { beginPlaybackReturn(launch) }
             case .trailer(let launch):
-                // #95: a tapped trailer row plays in the SAME native player as a stream but with isTrailer:true
-                // and no recordMeta, so a dead trailer shows "Trailer unavailable" and never hops to content.
-                PlayerScreen(url: launch.url, title: launch.title, headers: nil, resumeSeconds: 0,
-                             recordMeta: nil, isTrailer: true, audioSidecarURL: launch.audioSidecar,
-                             onClose: { presentation = nil })
-                    .ignoresSafeArea()
+                launch.player { presentation = nil }.ignoresSafeArea()
             }
         }
     }
@@ -7539,10 +7549,16 @@ struct iOSEpisodeStreams: View {
         if initialTraktNextEpisodeOffer != nil,
            !episodeTargetIsCurrent(target, generation: targetGeneration, quickWatchScope: quickWatchScope) { return }
         let stationRevision = LiveStationPrivacy.shared.revision
-        guard let launch = await iOSDetailView.resolveTrailerLaunch(for: stream, title: name),
-              stationRevision == LiveStationPrivacy.shared.revision else { return }
-        guard presentation == nil,
-              episodeTargetIsCurrent(target, generation: targetGeneration, quickWatchScope: quickWatchScope) else { return }
+        let generation = quickWatchRouteGeneration
+        let owner = PlaybackMutationTarget.capture(core: core)
+        func isCurrent() -> Bool {
+            !Task.isCancelled && stationRevision == LiveStationPrivacy.shared.revision
+                && generation == quickWatchRouteGeneration && presentation == nil
+                && owner.stillOwnsCurrentContext(core: core)
+                && episodeTargetIsCurrent(target, generation: targetGeneration, quickWatchScope: quickWatchScope)
+        }
+        guard let launch = await iOSDetailView.resolveTrailerLaunch(for: stream, title: name, current: isCurrent),
+              isCurrent() else { return }
         presentation = .trailer(launch)
     }
 

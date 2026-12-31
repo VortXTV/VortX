@@ -108,7 +108,7 @@ assert menu.index("TrailerOpening.choose(") < menu.index("if opening != .abandon
     "a press that was replaced while the end was read must not clear the newer one"
 assert menu.index("guard opening.plays else { return }") < menu.index("presenter.request = PlaybackRequest(")
 asks = sorted(str(path.relative_to(root)) for path in root.glob("Sources*/**/*.swift") if "DirectTrailerSource.shared.clip(" in path.read_text())
-assert asks == ["SourcesShared/PosterTrailer.swift", "SourcesTV/DetailView.swift"], asks
+assert asks == ["SourcesShared/PosterTrailer.swift", "SourcesTV/DetailView.swift", "SourcesiOS/iOSDetailView.swift"], asks
 assert detail.count("DirectTrailerSource.shared.clip(") == 1
 assert "|| DirectTrailerSource.serves(playURL)" in controller, "a short clip takes the small read ahead"
 
