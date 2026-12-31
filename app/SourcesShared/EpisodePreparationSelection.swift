@@ -1943,11 +1943,14 @@ extension WatchedRelease {
             }
             if let best { verified.append(best) }
         }
-        if verified.count > 1 || plainLiveMember {
-            // A folder label is a tie-breaker. It must not promote a clip,
-            // another audio track or a different release over the full file.
-            let full = Set(fullEpisodes(verified.map(\.row), watching: current).compactMap(\.url))
+        if candidates.count > 1 && !verified.isEmpty {
+            // Contradictory mirrors cannot be opened, but they still show
+            // that a much smaller file of this format is likely an extra.
+            let full = Set(fullEpisodes(candidates.map(\.row), watching: current).compactMap(\.url))
             verified.removeAll { !full.contains($0.row.url ?? "") }
+        }
+        if verified.count > 1 || plainLiveMember {
+            // A folder label is a tie-breaker after audio and release.
             if betterLiveMember || verified.contains(where: { !$0.delivery.otherAudio }) {
                 verified.removeAll { $0.delivery.otherAudio }
             }

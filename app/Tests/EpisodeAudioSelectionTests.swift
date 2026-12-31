@@ -1113,6 +1113,26 @@ extension EpisodeAudioSelectionTests {
                 }
             }
         }
+        do {
+            let prior = row(1, path: "dld", leaf: "before", query: "?token=zero")
+            let first = row(2, path: "dld", leaf: "first", query: "?token=one")
+            let clip = row(2, path: "dld", leaf: "interview", query: "?token=extra",
+                           extra: ["behaviorHints": ["filename": "Example.S01E02.Interview.2160p.WEB-DL.HEVC-Group.mkv",
+                               "bingeGroup": "watched", "videoSize": 300_000_000] as [String: Any]])
+            for host in [standard, "https://store2.example.org"] {
+                let second = row(2, server: host, path: "dld", leaf: "second", query: "?token=two", size: 3_500_000_000)
+                for pair in [[first, second], [second, first]] {
+                    for rows in [pair, [clip] + pair, pair + [clip]] {
+                        let ticket = live(rows[0], watching: prior, siblings: Array(rows.dropFirst()))
+                        check(picked(ticket).isEmpty && !opens(clip, ticket),
+                              "contradictory deliveries cannot promote a clip to the full episode")
+                    }
+                }
+            }
+            let conflict = row(2, path: "dld", leaf: "first", query: "?token=one", size: 3_500_000_000)
+            check(picked(live(first, watching: prior, siblings: [conflict])).isEmpty,
+                  "conflicting sizes on one opaque handle stay blocked")
+        }
         let previousHTTP = row(1, server: "http://a.example.org")
         let otherHTTP = row(2, server: "http://b.example.org")
         let longID = row(2, path: "movie/lookup", leaf: "19403859")
