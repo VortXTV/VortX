@@ -2678,7 +2678,7 @@ struct PlayerScreen: View {
     var downloadedPlayback: AppleDownloadedPlayback? = nil
     var ownsDownloadedPresentation: (() -> Bool)? = nil
     var onDownloadedAdvance: ((AppleDownloadedPlayback, @escaping @MainActor () -> Void) -> Void)? = nil
-    var onTrailerStartFailure: (() -> Void)? = nil
+    var onTrailerFailure: ((Double) -> Bool)? = nil
     let onClose: () -> Void
 
     // CoreBridge / account are read for in-player source switching (alternate loaded streams) and add-on
@@ -8350,6 +8350,9 @@ struct PlayerScreen: View {
     /// later dismissal can each call this. Same shape as the debrid-crash straddle root cause
     /// (stop-before-dismiss): engine down first, then the surface state change.
     private func presentTerminalLoadFailure() {
+        // Capture before retiring the decoder. A replacement that never produced a
+        // picture can still own the position held by the previous rendition.
+        let trailerPosition = isTrailer ? retryResumeTarget() : 0
         startDeferredEpisodeSourceHydration(for: pendingAdvance?.meta.videoId)
         // A retry can reach this point on the very task we retire below.
         observeSourceFailure()
@@ -8390,11 +8393,10 @@ struct PlayerScreen: View {
             },
             publish: {
                 subtitleTiming.closeTool(.ear)
-                if isTrailer, !playbackExited, !hasStartedPlaying, currentTime < 1,
-                   let onTrailerStartFailure, FullscreenPlaybackGate.shared.ownsOnlyPlayer(playbackGateToken) {
-                    onTrailerStartFailure()
-                    return
-                }
+                if isTrailer, !playbackExited, let onTrailerFailure,
+                   FullscreenPlaybackGate.shared.ownsOnlyPlayer(playbackGateToken),
+                   playbackMutationTarget.stillOwnsCurrentContext(core: core),
+                   onTrailerFailure(trailerPosition) { return }
                 withAnimation { loadFailed = true }
             }
         )

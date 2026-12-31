@@ -6,9 +6,12 @@ private enum TrailerEmbedStartTests {
     @MainActor static func main() {
         var failures = 0
         var checks = 0
-        func run(_ name: String, _ events: String, mode: YouTubeEmbedView.Mode = .interactive) {
+        func run(_ name: String, _ events: String, mode: YouTubeEmbedView.Mode = .interactive(startSeconds: 0)) {
             let page = YouTubeEmbedHTML.page(id: "testclip123", mode: mode)
             let script = page.components(separatedBy: "<script>")[1].components(separatedBy: "</script>")[0]
+            if name == "script fetch failed" {
+                precondition(page.contains("onerror=\"scriptFailed()\""), "the host script must report a load error")
+            }
             let context = JSContext()!
             let setup = """
                 var now = 0, next = 1, jobs = [], refusals = [], plays = 0, events, state = -1, time = 0;
@@ -31,6 +34,7 @@ private enum TrailerEmbedStartTests {
                 function host() {
                   window.YT = { PlayerState: { PLAYING:1, BUFFERING:3, PAUSED:2, CUED:5, ENDED:0 },
                     Player: function(_, options) {
+                      this.start = options.playerVars.start;
                       events = options.events;
                       this.getDuration = () => 102;
                       this.mute = this.seekTo = () => {};
@@ -56,6 +60,20 @@ private enum TrailerEmbedStartTests {
                 print("FAIL \(name) \(error)")
             }
         }
+        run("script fetch failed", "until(250); scriptFailed(); host(); until(16000); expect([250],0);")
+        run("resume exact clip", """
+            host(); signalReady();
+            if (player.start !== 60) throw Error("missing trailer start");
+            time = 60; change(3); until(13000); change(1); until(183000); expect([]);
+            """, mode: .interactive(startSeconds: 60))
+        run("resume never moves", """
+            host(); signalReady(); time = 60; change(3); until(28000); expect([27000]);
+            """, mode: .interactive(startSeconds: 60))
+        run("resume clock advances", """
+            host(); signalReady(); time = 60.1; until(92000); expect([]);
+            """, mode: .interactive(startSeconds: 60))
+        run("fresh start", "host(); signalReady(); if (player.start !== undefined) throw Error('stale start');")
+        run("script error after playback", "host(); signalReady(); change(1); scriptFailed(); until(92000); expect([]);")
         run("missing host", "until(14999); expect([],0); until(15001); expect([15000],0);")
         run("late callback", "host(); until(16000); signalReady(); change(1); until(40000); expect([15000],0);")
         run("host after timeout", """

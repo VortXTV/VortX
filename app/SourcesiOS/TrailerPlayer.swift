@@ -60,10 +60,12 @@ enum TrailerClipProbe {
 struct TrailerEmbedCover: View {
     let youTubeID: String
     let title: String
+    let startSeconds: Int
     let onClose: () -> Void
     var onPreview: (() -> Void)?
     @State private var token = UUID()
     @State private var failed = false
+    @State private var attempt = 0
 
     var body: some View {
         ZStack(alignment: .topLeading) {
@@ -71,14 +73,22 @@ struct TrailerEmbedCover: View {
             if failed {
                 VStack(spacing: Theme.Space.md) {
                     Text("Trailer unavailable").font(Theme.Typography.label)
-                    if let onPreview {
-                        Button("Preview", action: onPreview)
+                    HStack(spacing: Theme.Space.md) {
+                        Button("Try Again") {
+                            attempt += 1
+                            failed = false
+                        }
+                        if let onPreview {
+                            Button("Preview", action: onPreview)
+                        }
                     }
                 }
                 .foregroundStyle(.white)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                YouTubeEmbedView(youTubeID: youTubeID, mode: .interactive, onFailure: { failed = true })
+                YouTubeEmbedView(youTubeID: youTubeID, mode: .interactive(startSeconds: startSeconds), onFailure: { [attempt] in
+                    if self.attempt == attempt { failed = true }
+                })
                     .ignoresSafeArea()
                     .accessibilityLabel("\(title) trailer")
             }

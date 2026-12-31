@@ -35,7 +35,7 @@ import WebKit
 /// `SourcesiOS/` (iOS / iPad / Mac only) and is never built for tvOS (which uses the libmpv `/yt` route).
 struct YouTubeEmbedView: View {
     let youTubeID: String
-    var mode: Mode = .interactive
+    var mode: Mode = .interactive(startSeconds: 0)
     /// Called once if the embed cannot play (owner disabled embedding, removed/private video, or any
     /// IFrame API error). Always delivered on the main actor. Lets the hero hide the clip and the
     /// Trailer button hand off to YouTube instead of leaving an error card on screen.
@@ -43,7 +43,7 @@ struct YouTubeEmbedView: View {
 
     enum Mode: Equatable {
         /// Tappable player with native YouTube controls; autoplays on open.
-        case interactive
+        case interactive(startSeconds: Int)
         /// Muted, looping, controls-less full-trailer background clip for the hero.
         case background
         /// Muted, chromeless SHORT clip: plays a `windowSeconds` window starting `startSeconds` in and
@@ -234,8 +234,9 @@ private enum YouTubeEmbedHTML {
         let onReady: String
         let onStateChange: String
         switch mode {
-        case .interactive:
+        case let .interactive(seconds):
             vars = "autoplay: 1, controls: 1, playsinline: 1, rel: 0, modestbranding: 1, fs: 1"
+                + (seconds > 0 ? ", start: \(seconds)" : "")
             onReady = "e.target.playVideo();"
             onStateChange = ""
         case .background:
@@ -265,6 +266,7 @@ private enum YouTubeEmbedHTML {
                 """
         }
         let (start, win): (Int, Int) = {
+            if case let .interactive(s) = mode { return (max(0, s), 0) }
             if case let .clip(s, w) = mode { return (s, w) }
             return (0, 0)
         }()
@@ -296,6 +298,9 @@ private enum YouTubeEmbedHTML {
               if (failed) return; failed = true;
               log('fail');
               try { window.webkit.messageHandlers.\(YouTubeEmbedConfig.handlerName).postMessage('failed'); } catch (err) {}
+            }
+            function scriptFailed() {
+              if (!ready && !started) { fail(); }
             }
             function onYouTubeIframeAPIReady() {
               if (failed) { return; }
@@ -338,7 +343,8 @@ private enum YouTubeEmbedHTML {
             function checkStart(allowBuffering) {
               if (started || failed) { return; }
               try {
-                if (player && player.getCurrentTime && player.getCurrentTime() > 0) { return; }
+                // A restored playhead alone does not establish that decoding resumed.
+                if (player && player.getCurrentTime && player.getCurrentTime() > (interactive ? START : 0)) { return; }
                 if (interactive && player && player.getPlayerState && YT.PlayerState) {
                   var state = player.getPlayerState();
                   if (state === YT.PlayerState.PLAYING || state === YT.PlayerState.PAUSED || state === YT.PlayerState.CUED) { return; }
@@ -352,12 +358,12 @@ private enum YouTubeEmbedHTML {
               fail();
             }
             if (interactive) {
-              setTimeout(function () { if (!ready && !started) { fail(); } }, 15000);
+              setTimeout(scriptFailed, 15000);
             } else {
               setTimeout(function () { checkStart(false); }, 7000);
             }
           </script>
-          <script async src="https://www.youtube.com/iframe_api"></script>
+          <script async src="https://www.youtube.com/iframe_api" onerror="scriptFailed()"></script>
         </body>
         </html>
         """

@@ -65,6 +65,7 @@ struct PosterTrailer: Equatable {
         let audio: URL? = nil
         let youTubeID: String?
         let title: String
+        var lookup: (height: Int, seconds: Double, started: Date)?
         @MainActor func report(opening: String?) { PosterTrailer.openings.append(opening) }
     }
     @MainActor static var lookup: (([URL]) -> Bool)?
@@ -123,13 +124,17 @@ extension View {
 }
 
 struct YouTubeEmbedView: View {
-    enum Mode { case interactive }
+    enum Mode { case interactive(startSeconds: Int) }
     let youTubeID: String
     let mode: Mode
     let onFailure: () -> Void
     static var refuse: (() -> Void)?
+    static var starts: [Int] = []
     var body: some View {
-        Color.clear.onAppear { Self.refuse = onFailure }
+        Color.clear.onAppear {
+            Self.refuse = onFailure
+            if case .interactive(let start) = mode { Self.starts.append(start) }
+        }
     }
 }
 
@@ -177,20 +182,50 @@ struct YouTubeEmbedView: View {
     }
     check(hasMessage, "missing notice")
     // Send directly to this isolated panel. Do not activate the app or move the cursor.
-    for kind in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
-        let e = NSEvent.mouseEvent(with: kind, location: CGPoint(x: size.midX, y: size.midY - 15),
-            modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber,
-            context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!
-        panel.sendEvent(e)
+    func click(_ x: CGFloat) {
+        for kind in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            let e = NSEvent.mouseEvent(with: kind, location: CGPoint(x: size.midX + x, y: size.midY - 15),
+                modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber,
+                context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!
+            panel.sendEvent(e)
+        }
+        settle()
     }
+    let stale = YouTubeEmbedView.refuse
+    click(-45)
+    check(YouTubeEmbedView.starts == [0, 0] && gate.activePlayers == 1, "retry did not start a fresh embed")
+    stale?()
     settle()
+    click(45)
+    check(PlayerScreen.preview == nil, "a retired attempt replaced the current trailer")
+    YouTubeEmbedView.refuse?()
+    settle()
+    click(45)
     check(PlayerScreen.preview?.url == movie && PlayerScreen.preview?.audio == sound)
     check(gate.activePlayers == 0, "the retired embed still blocks the backdrop")
     host.rootView = AnyView(EmptyView())
     settle()
     check(gate.activePlayers == 0)
+    check(PlayerScreen.fail == nil, "a failed preview must not loop back to the embed")
+    let direct = ManualTrailerLaunch(title: "Same cut", source: .player(movie, audio: sound),
+                                     fallback: .embed("testclip123"), canResumeInEmbed: true)
+    host.rootView = AnyView(direct.player { preconditionFailure("a mid-play error dismissed the cover") })
+    settle()
+    let failOnce = PlayerScreen.fail
+    check(failOnce?(60.874) == true, "a stopped trailer did not switch to the exact clip")
+    settle()
+    check(YouTubeEmbedView.starts == [0, 0, 60] && gate.activePlayers == 1, "lost the trailer position")
+    check(failOnce?(0) == false, "a late duplicate failure restarted the trailer")
+    YouTubeEmbedView.refuse?()
+    settle()
+    click(0)
+    check(YouTubeEmbedView.starts == [0, 0, 60, 60], "retry lost the trailer position")
+    host.rootView = AnyView(EmptyView())
+    settle()
+    check(gate.activePlayers == 0)
     YouTubeEmbedView.refuse = nil
     PlayerScreen.preview = nil
+    PlayerScreen.fail = nil
     panel.contentView = nil
     print("Trailer refusal, user-selected preview with sound and presentation counter passed")
 }
@@ -209,10 +244,14 @@ struct YouTubeEmbedView: View {
 }
 struct PlayerScreen: View {
     let url: URL, title: String, headers: [String: String]?, resumeSeconds: Double, recordMeta: String?
-    let isTrailer: Bool, audioSidecarURL: URL?, onTrailerStartFailure: (() -> Void)?, onClose: () -> Void
+    let isTrailer: Bool, audioSidecarURL: URL?, onTrailerFailure: ((Double) -> Bool)?, onClose: () -> Void
     static var preview: (url: URL, audio: URL?)?
+    static var fail: ((Double) -> Bool)?
     var body: some View {
-        Color.clear.onAppear { Self.preview = (url, audioSidecarURL) }
+        Color.clear.onAppear {
+            Self.preview = (url, audioSidecarURL)
+            Self.fail = onTrailerFailure
+        }
     }
 }
 #endif

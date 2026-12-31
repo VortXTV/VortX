@@ -94,6 +94,8 @@ phone = (phone.partition(".modifier(BrowseAmbientHost")[2].partition("private va
 prefs = Path("app/SourcesiOS/iOSSettingsView.swift").read_text()
 phone_hero = Path("app/SourcesiOS/FeaturedHeroView.swift").read_text()
 preview = Path("app/SourcesShared/TrailerAutoplayView.swift").read_text()
+answer, publishes, _ = preview.rpartition("await YouTubeDirectResolver.resolve(")[2].partition("source = (")
+if not publishes or "await " in answer: failed.append("trailer must publish without a wait after its final guards")
 for label, text, required in (
         ("Home", phone, ("(allowed: browseAmbientAllowed,", "tab == .home", "!homeBrowse",
                         "launchReady", "shellVisible", "!controllerMenuOpen", "!playbackGate.playerActive", "quickViewPresenter.presentation == nil",
@@ -113,7 +115,7 @@ for label, text, required in (
         ("preview", preview, ("guard appeared, onScreen, isEnabled, !covered", ".onDisappear { appeared = false }",
                               ".id(request)", ".task { await resolve() }")),
         # What stands between the last wait and the picture: a late answer passes both guards first.
-        ("preview answer", preview.rpartition("await YouTubeDirectResolver.resolve(")[2].partition("source = (")[0],
+        ("preview answer", answer,
          ("guard isCurrent() else { return }",
           "guard !Task.isCancelled, !FullscreenPlaybackGate.shared.playerActive else { return }"))):
     for marker in required:
