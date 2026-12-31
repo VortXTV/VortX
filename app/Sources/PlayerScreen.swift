@@ -13111,7 +13111,6 @@ struct PlayerScreen: View {
             guard let replacement = loadRetryIntoPlayer(u, headers: curHeaders, live: isLive,
                                                         resumeTarget: saved) else { return false }
             pendingAdvance?.loadToken = replacement
-            pendingAdvance?.deferredSeekable = nil
             buffering = true
             startLoadTimeout()
         }
