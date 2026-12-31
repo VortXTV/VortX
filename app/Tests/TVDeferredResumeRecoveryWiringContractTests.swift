@@ -63,8 +63,8 @@ private enum TVDeferredResumeRecoveryWiringContractTests {
                          && client.contains("episodeStart.shouldResume(resolutionBudget, nextButton: nextButton)"),
                          "Next and Previous retain distinct starts across both inventory and preload waits")
         }
-        precondition(tv.contains("resumeEpisode ? localPreparedResumeOffset(for: newMeta) : 0")
-                     && tv.contains("if resumeEpisode {")
+        precondition(tv.contains("pendingAdvance?.resumeEpisode == true ? localPreparedResumeOffset(for: newMeta) : 0")
+                     && tv.contains("if pendingAdvance?.resumeEpisode == true {")
                      && tv.components(separatedBy: "resumeSeconds = resolvedResume").count == 3,
                      "prepared and freshly resolved episodes use the selected start")
         let seekability = body("case MPVProperty.seekable:", "case MPVProperty.videoParamsSigPeak:")
@@ -188,18 +188,34 @@ private enum TVDeferredResumeRecoveryWiringContractTests {
               && tv.contains("if !downloadHandoffProgressFlushed, !persistenceBlockedForExit"),
               "an older account lookup must neither release the new hold nor save the opening tick on Back")
         let earlySeek = body("private func handleDeferredResumeUserSeek(", "let decision = DeferredResumeUserSeekPolicy.decision(")
-        check(earlySeek.contains("initialResumeLookup = (pending.id, step)")
+        check(earlySeek.contains("initialResumeLookup?.step = step")
               && earlySeek.contains("startLoadTimeout()")
               && earlySeek.contains("resumeSeconds = max(0, value)")
-              && tv.contains("let requested = resumeSeconds + (initialResumeLookup?.step ?? 0)")
-              && accepted.contains("initialResumeLookup = nil"),
+              && tv.contains("let step = initialResumeLookup?.step ?? 0")
+              && tv.contains("let requested = (relative ? currentTime : resumeSeconds) + step"),
               "before AV or Aether mounts, taps need an origin and a fresh load timeout")
-        check(earlySeek.contains("case .relative(let delta) = intent, !appliedResume, pendingLibmpvResumeSeek == nil")
+        check(accepted.contains("if live || pendingAdvance != nil || initialResumeLookup?.route != url {\n                initialResumeLookup = nil")
+              && !accepted.contains("cancelEmptySourceRecovery()\n            initialResumeLookup = nil"),
+              "retrying the initial route preserves its lookup until another episode or address is admitted")
+        check(tv.contains("else if startFromZero || isCurrentLiveStream")
+              && tv.contains("!loadFailed, !isCurrentLiveStream,")
+              && tv.contains("session == playbackSessionID, curURL == route, curMeta == m,")
+              && !tv.contains("!loadFailed, pendingAdvance == nil, !switchingEpisode, !isCurrentLiveStream")
+              && tv.contains("resumeSeconds == 0 && hasStartedPlaying && step != 0")
+              && tv.contains("issueSeek(to: target, reason: \"relative\")"),
+              "a running title without a saved spot applies the accumulated taps to the playhead")
+        check(earlySeek.contains("case .relative(let delta) = intent, !isCurrentLiveStream, pendingLibmpvResumeSeek == nil")
               && earlySeek.contains("let target = max(0, saved + delta)")
               && earlySeek.contains("resumeSeconds = target")
               && earlySeek.contains("assetSanityAttempt.owner == owner")
               && earlySeek.contains("assetSanityRequestedResume = target"),
               "a relative tap before duration moves the unissued saved spot for this load")
+        check(earlySeek.contains("let mountedOrigin = isAetherEngineActive")
+              && earlySeek.contains("remuxStartupSignal.pendingOrMounted == true")
+              && earlySeek.contains("mountedOrigin && appliedResume && !hasStartedPlaying")
+              && earlySeek.contains("if mountedOrigin {\n                appliedResume = true")
+              && earlySeek.contains("coordinator.player?.seek(to: target)"),
+              "relative taps retarget the mounted origin before the first frame, even when repeated")
         let watchdog = body("private func armPostFrameResumeSeekWatchdog(", "private func stopTrailerResume(")
         check(watchdog.contains("postFrameResumeSeekWatchdogTarget == target")
               && watchdog.contains("postFrameResumeSeekWatchdogOwner == owner")

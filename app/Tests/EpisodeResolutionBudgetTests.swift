@@ -28,6 +28,16 @@ import Foundation
         precondition(!entry.promotesPick("episode2", origin: .manual, nextButton: true))
         precondition(!entry.promotesPick("episode2", origin: .retry, nextButton: false))
         precondition(!entry.promotesPick("episode3", origin: .manual, nextButton: false))
+        // A refused pick of another target cannot change Next's pending start.
+        let search = entry
+        precondition(!entry.resumesPending("episode2"))
+        precondition(entry.shouldResume(EpisodeResolutionBudget(episodeID: "episode8", origin: .manual, now: 110), nextButton: false))
+        entry = search
+        precondition(!entry.resumesPending("episode2"))
+        // A list pick of the same target changes the pending start without marking it viewed.
+        entry.restore("episode2", resume: true)
+        precondition(entry.resumesPending("episode2") && !entry.resumesOnNext("episode2"))
+        precondition(!entry.promotesPick("episode2", origin: .manual, nextButton: false))
         entry.restore("episode2", resume: false)
         let nextRetry = EpisodeResolutionBudget(episodeID: "episode2", origin: .retry, now: 111)
         precondition(!entry.shouldResume(nextRetry, nextButton: false))
@@ -48,14 +58,17 @@ import Foundation
         let playerRoutes = try! String(contentsOfFile: "app/Sources/PlayerScreen.swift", encoding: .utf8)
         let preparer = try! String(contentsOfFile: "app/SourcesiOS/iOSNextEpisodePreparer.swift", encoding: .utf8)
         for client in [playerRoutes, tvRoutes] {
-            let start = client.range(of: "let resumeEpisode = episodeStart.shouldResume(")!
+            let start = client.range(of: "episodeStart.shouldResume(")!
             let gate = client.range(of: "guard ownsRelease,", range: start.upperBound..<client.endIndex)
             precondition(gate != nil && client.contains("episodeStart.firstFrame(") && client.contains("episodeStart.restore("))
-            precondition(client.contains("replaceWaiting: pickingStart") && client.contains("if !pickingStart, let pending = pendingAdvance"))
+            let promote = client.range(of: "if pickingStart { return resumePendingPick(pending) }")!
+            precondition(promote.lowerBound < start.lowerBound && client.contains("replaceWaiting: pickingStart"))
+            precondition(client.contains("episodeStart = previousStart") && client.contains("pendingAdvance?.resumeEpisode = true")
+                         && client.contains("pendingAdvance?.loadToken = replacement"))
         }
-        precondition(playerRoutes.contains("if !pickingStart, origin != .retry") &&
-                     playerRoutes.contains("let requestedResume = resumeEpisode ? es.resume : 0") &&
-                     playerRoutes.contains("requestedResume: requestedResume,") &&
+        precondition(playerRoutes.contains("if pickingStart { episodeStart.restore(videoId, resume: true) }") &&
+                     playerRoutes.contains("resumeEpisode: episodeStart.resumesPending(videoId)") &&
+                     playerRoutes.contains("savedResume: es.resume,") &&
                      playerRoutes.contains("resumeOnNext: episodeStart.resumesOnNext(nextID)"))
         precondition(preparer.contains("startAtSeconds: request.resumeOnNext ? retained.resume : 0,") &&
                      preparer.contains("startAtSeconds: request.resumeOnNext ? resume : 0,") &&
@@ -216,7 +229,7 @@ import Foundation
         // A duplicate at 99 ms must join before either the preparation or the deadline is replaced.
         let advance = ios.components(separatedBy: "private func goToEpisode(_ videoId: String,").last!
         let beforeTake = advance.components(separatedBy: "let retainedPreparedEpisode = takePreparedEpisode(").first!
-        let join = beforeTake.components(separatedBy: "if !pickingStart, origin != .retry, origin != .languageRecovery,").last!
+        let join = beforeTake.components(separatedBy: "if origin != .retry, origin != .languageRecovery,").last!
         precondition(join != beforeTake && join.contains("owner.videoID == videoId")
                      && join.contains("episodeResolveGeneration == owner.episodeGeneration")
                      && join.contains("episodeResolutionTask?.isCancelled == false")

@@ -56,11 +56,11 @@ private enum BingeHandoffWiringTests {
             "retryResumeTarget falls back to the issued episode's start, not the launch resume"
         )
         expect(
-            player.contains("let requestedResume = resumeEpisode ? es.resume : 0")
-                && player.contains("requestedResume: requestedResume,")
-                && player.contains("resumeOverride: requestedResume, debridRef: es.debridRef")
+            player.contains("resumeEpisode: episodeStart.resumesPending(videoId)")
+                && player.contains("savedResume: es.resume,")
+                && player.contains("resumeOverride: incoming.requestedResume, debridRef: es.debridRef")
                 && player.contains("nudgeResume(to: resume, retryOwner: priorPending == nil ? nil : issuedToken)")
-                && player.contains("let requestedResume: Double"),
+                && player.contains("var requestedResume: Double { resumeEpisode ? savedResume : 0 }"),
             "an advance records its own requested start"
         )
         let commit = region(player, from: "private func commitPendingAdvanceOnFirstFrame(", to: "/// FOREGROUND RECONCILE")

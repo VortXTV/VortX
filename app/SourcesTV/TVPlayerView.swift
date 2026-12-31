@@ -465,7 +465,7 @@ struct TVPlayerView: View {
     private var mountedOrigin: (addon: String, installation: String)? {
         guard isEpisodePlaybackContext, seriesStickyKey != nil, downloadedPlayback == nil,
               let profile = ProfileStore.shared.activeID?.uuidString else { return nil }
-        let ref = pendingAdvance == nil ? curDebridRef : pendingAdvance?.debridRef
+        let ref = pendingAdvance?.issued == true ? pendingAdvance?.debridRef : curDebridRef
         return WatchedRelease.mountedOrigin(
             stream: currentStream, url: curURL, resolvedHash: ref?.infoHash ?? currentTorrentHash,
             groups: mountedSourceEvidence, profile: profile, selectedInstallation: mountedInstallation
@@ -487,6 +487,13 @@ struct TVPlayerView: View {
     }
 
     private var panelSourceEvidence: [CoreStreamSourceGroup] {
+        // Search changes the panel target before the player's file. Keep mount attribution
+        // scoped to the file that proved the release, without offering its rows for the target.
+        if let pending = pendingAdvance, !pending.issued {
+            guard pending.generation == episodeSwitchGeneration, pending.selectionReceipt?.owner.isCurrent == true,
+                  playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return [] }
+            return pending.outgoingEvidence
+        }
         guard let meta = pendingAdvance?.meta ?? curMeta else { return currentSourceGroups }
         if let panel = isolatedEpisodeSources[meta.videoId] {
             guard panel.titleID == meta.libraryId, isolatedEpisodeSourceOwner?.isCurrent == true else { return [] }
@@ -747,7 +754,7 @@ struct TVPlayerView: View {
     @State private var libmpvStartupNudgeIssued = false
     @State private var trackerAttempt = TrackerResumeAttempt<PlayerLoadToken>()
     @State private var appliedResume = false
-    @State private var initialResumeLookup: (id: UUID, step: Double)?
+    @State private var initialResumeLookup: (id: UUID, step: Double, route: URL?)?
     @State private var pendingAetherSeekProgressOwner: PlayerLoadToken?
     @State private var replayTools = PlayerReplayTools()
     @StateObject private var sceneCare = PlayerSceneCare()
@@ -1283,7 +1290,8 @@ struct TVPlayerView: View {
         let retryVideo: CoreVideo
         let title: String
         var generation: Int
-        let resumeEpisode: Bool
+        var resumeEpisode: Bool
+        var outgoingEvidence: [CoreStreamSourceGroup] = []
         var debridRef: DebridPlaybackRef? = nil
         var url: URL? = nil
         var issued = false
@@ -1860,7 +1868,7 @@ struct TVPlayerView: View {
                 // explicit offsets retain their original absolute start position.
                 resumeSeconds = trackerResume == nil ? explicit : trackerLaunchOffset
                 maybeResume()
-            } else if startFromZero {
+            } else if startFromZero || isCurrentLiveStream {
                 // "Play from start": begin at 0:00 without consulting the engine/account resume. The stored
                 // resume point is deliberately left untouched (only WHERE playback begins changes), so a later
                 // Resume still seeks to it. resumeSeconds = 0 makes maybeResume a no-op seek (its r > 5 guard).
@@ -1884,17 +1892,28 @@ struct TVPlayerView: View {
                     let session = playbackSessionID, route = curURL
                     let viewer = playbackMutationTarget
                     let lookup = UUID()
-                    initialResumeLookup = (lookup, 0)
+                    initialResumeLookup = (lookup, 0, route)
                     Task { @MainActor in
                         defer { if initialResumeLookup?.id == lookup { initialResumeLookup = nil } }
                         let resumeSeconds = await account.resumeOffset(for: m)
                         guard !leftPlayback, !Task.isCancelled, initialResumeLookup?.id == lookup, awaitingAccountResume,
+                              !loadFailed, !isCurrentLiveStream,
                               session == playbackSessionID, curURL == route, curMeta == m,
                               playbackMutationTarget == viewer, viewer.stillOwnsCurrentContext(core: core) else { return }
-                        let requested = resumeSeconds + (initialResumeLookup?.step ?? 0)
-                        self.resumeSeconds = requested.isFinite ? max(0, requested) : 0
+                        let step = initialResumeLookup?.step ?? 0
+                        // With no saved spot the picture can already be moving. Apply the remote
+                        // presses from there, including a rewind all the way to the beginning.
+                        let relative = resumeSeconds == 0 && hasStartedPlaying && step != 0
+                        let requested = (relative ? currentTime : resumeSeconds) + step
+                        let target = requested.isFinite ? max(0, requested) : 0
+                        self.resumeSeconds = target
                         startLoadTimeout()
-                        maybeResume()
+                        if relative {
+                            appliedResume = true
+                            issueSeek(to: target, reason: "relative")
+                        } else {
+                            maybeResume()
+                        }
                         maybeRouteToDefaultExternalPlayer()
                     }
                 }
@@ -7296,7 +7315,11 @@ struct TVPlayerView: View {
         }
         if let issuedToken {
             cancelEmptySourceRecovery()
-            initialResumeLookup = nil
+            // A retry can replace the player token before the account answers. Keep the
+            // pending position and its save hold only for the original episode and address.
+            if live || pendingAdvance != nil || initialResumeLookup?.route != url {
+                initialResumeLookup = nil
+            }
             let coverMetadata = pendingAdvance?.meta ?? curMeta ?? meta
             firstFrameCover.bind(owner: issuedToken,
                 mountGeneration: (player as? AVPlayerEngineController)?.currentItemGeneration ?? 0,
@@ -7326,6 +7349,7 @@ struct TVPlayerView: View {
             bindIncomingTransportIntent(to: issuedToken)
         }
         if let issuedToken, pendingAdvance != nil {
+            pendingAdvance?.outgoingEvidence = []
             pendingAdvance?.loadToken = issuedToken
             pendingAdvance?.issued = true
             pendingAdvance?.terminal = false
@@ -11455,7 +11479,7 @@ struct TVPlayerView: View {
             case .relative(let delta):
                 // AV and Aether have no host until the query supplies an origin.
                 let step = pending.step + delta
-                if step.isFinite { initialResumeLookup = (pending.id, step) }
+                if step.isFinite { initialResumeLookup?.step = step }
                 return true
             case .absolute(let value):
                 guard value.isFinite else { return true }
@@ -11470,10 +11494,13 @@ struct TVPlayerView: View {
                 }
             }
         }
-        // A frame can precede the duration. Move the unissued resume, not the decoder's
-        // opening position. maybeResume will issue the adjusted request exactly once.
-        if case .relative(let delta) = intent, !appliedResume, pendingLibmpvResumeSeek == nil,
-           let saved = resumeSeconds, saved.isFinite, saved > 5 {
+        // Remux and Aether can mount at the saved position before the first frame.
+        // Other players let maybeResume issue the first seek once the duration arrives.
+        let mountedOrigin = isAetherEngineActive
+            || (coordinator.player as? AVPlayerEngineController)?.remuxStartupSignal.pendingOrMounted == true
+        if case .relative(let delta) = intent, !isCurrentLiveStream, pendingLibmpvResumeSeek == nil,
+           let saved = resumeSeconds, saved.isFinite,
+           (!appliedResume && saved > 5) || (mountedOrigin && appliedResume && !hasStartedPlaying) {
             guard (saved + delta).isFinite else { return true }
             let target = max(0, saved + delta)
             retireAbandonedResumeForUserSeek()
@@ -11483,6 +11510,13 @@ struct TVPlayerView: View {
             }
             suppressedResumeFloor = nil
             currentTime = target; lastSaved = target
+            if mountedOrigin {
+                appliedResume = true
+                resumeIsMidPlayRecovery = false
+                inFlightSeekTarget = target
+                inFlightSeekIssuedAt = Date().timeIntervalSinceReferenceDate
+                coordinator.player?.seek(to: target)
+            }
             return true
         }
         let unsettled = postFrameResumeSeekWatchdogOwner == coordinator.player?.activeLoadToken
@@ -16416,6 +16450,33 @@ struct TVPlayerView: View {
             ?? 0
     }
 
+    /// A list pick during Next changes the requested start, not the source or deadline.
+    private func resumePendingPick(_ pending: PendingEpisodeAdvance) -> Bool {
+        guard !leftPlayback, !loadFailed, pending.generation == episodeSwitchGeneration,
+              pending.selectionReceipt?.owner.isCurrent == true, SeriesSourceSticky.admits(incomingEpisodeChoice),
+              playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return false }
+        if pending.issued {
+            guard !hasStartedPlaying, let u = pending.url, curURL == u,
+                  let token = pending.loadToken, token == coordinator.player?.activeLoadToken else { return false }
+            let saved = curIsLive ? 0 : localPreparedResumeOffset(for: pending.meta)
+            if saved.isFinite, saved > 0 {
+                guard let replacement = loadIntoPlayer(u, headers: curHeaders, live: curIsLive,
+                                                       resumeOrigin: saved) else { return false }
+                pendingAdvance?.loadToken = replacement
+                pendingAdvance?.deferredSeekable = nil
+                clearPostFrameResumeSeekWatchdog()
+                pendingLibmpvResumeSeek = nil
+                appliedResume = false
+                resumeSeconds = saved
+                buffering = true
+                startLoadTimeout()
+            }
+        }
+        pendingAdvance?.resumeEpisode = true
+        episodeStart.restore(pending.meta.videoId, resume: true)
+        return true
+    }
+
     /// Switch to another episode in place: flush progress, resolve an isolated episode-owned set,
     /// then reload mpv. If the next episode was prepared in the background, it issues its
     /// already-ranked best source without another source or debrid resolution. The single live player still
@@ -16441,9 +16502,8 @@ struct TVPlayerView: View {
         // selects the same target and cancels/restarts its slow resolve forever. A genuinely different episode
         // still falls through and supersedes as before.
         let pickingStart = episodeStart.promotesPick(v.id, origin: retryingAudio ? .languageRecovery : origin, nextButton: nextButton)
-        if !pickingStart, let pending = pendingAdvance,
-           pending.meta.videoId == v.id,
-           !pending.terminal {
+        if let pending = pendingAdvance, pending.meta.videoId == v.id, !pending.terminal {
+            if pickingStart { return resumePendingPick(pending) }
             DiagnosticsLog.log(
                 "binge",
                 "episode reentry ignored target=\(VXProbeRedaction.identityToken(v.id)); pending resolution retained"
@@ -16452,6 +16512,7 @@ struct TVPlayerView: View {
         }
         let resolutionBudget = inheritedBudget ?? EpisodeResolutionBudget(episodeID: v.id,
             origin: retryingAudio ? .languageRecovery : origin, now: ProcessInfo.processInfo.systemUptime)
+        let previousStart = episodeStart
         let resumeEpisode = episodeStart.shouldResume(resolutionBudget, nextButton: nextButton)
         if inheritedBudget == nil, watchPartyScenePhase == .active,
            resolutionBudget.origin == .manual || resolutionBudget.origin == .automatic,
@@ -16468,7 +16529,6 @@ struct TVPlayerView: View {
            }) {
             return true
         }
-        failedEpisodeResolutionTarget = v
         let choice = continuityChoice
         let sourceOwner = EpisodeSourceOwner(core: core, account: account)
         let handoff = EpisodeSourceReceipt(videoID: v.id, owner: sourceOwner)
@@ -16499,11 +16559,15 @@ struct TVPlayerView: View {
             v.id, after: m.videoId, route: automaticEpisodeRoute,
             releaseDate: automaticReleaseDate(v.id)
         ) else {
+            episodeStart = previousStart
+            if let pending = pendingAdvance, !pending.terminal, pending.meta.videoId != v.id { return false }
+            failedEpisodeResolutionTarget = v
             DiagnosticsLog.log("binge", "episode advance declined reason=" + (ownsRelease ? "successor" : "release missing=\(missingReleaseEvidence)"))
             loadErrorMsg = "Choose a source for this episode."
             presentTerminalLoadFailure()
             return false
         }
+        failedEpisodeResolutionTarget = v
         if languageRejectedEpisodeID != v.id || (!retryingAudio && openingRetry == nil) {
             languageRejectedEpisodeID = v.id
             languageRejectedStreams = []
@@ -16559,6 +16623,7 @@ struct TVPlayerView: View {
                 pending: pending, source: currentEpisodeSourceSnapshot()
             )
         }
+        let outgoingEvidence = mountedSourceEvidence
         switchingEpisode = true
         episodeSwitchGeneration &+= 1
         let episodeGeneration = episodeSwitchGeneration
@@ -16598,7 +16663,7 @@ struct TVPlayerView: View {
             meta: newMeta,
             retryVideo: v,
             title: "\(m.name) · S\(v.season ?? 0)E\(v.episodeNumber) · \(v.episodeTitle)",
-            generation: episodeGeneration, resumeEpisode: resumeEpisode)
+            generation: episodeGeneration, resumeEpisode: resumeEpisode, outgoingEvidence: outgoingEvidence)
         let resolutionOwner = EpisodeResolutionOwner(
             episodeGeneration: episodeGeneration,
             sourceGeneration: sourceGeneration,
@@ -16663,7 +16728,7 @@ struct TVPlayerView: View {
                 // The prepared source must issue immediately. Only device-local resume authorities are read
                 // here; optional two-way Stremio sync can perform a network fetch and must never put that fetch
                 // back in front of an already-warm player command.
-                let resolvedResume = resumeEpisode ? localPreparedResumeOffset(for: newMeta) : 0
+                let resolvedResume = pendingAdvance?.resumeEpisode == true ? localPreparedResumeOffset(for: newMeta) : 0
                 guard episodeSwitchIsCurrent(
                     generation: episodeGeneration, sourceGeneration: sourceGeneration,
                     videoID: v.id, choice: choice
@@ -16946,7 +17011,7 @@ struct TVPlayerView: View {
                         return
                     }
                     let resolvedResume: Double
-                    if resumeEpisode {
+                    if pendingAdvance?.resumeEpisode == true {
                         guard let saved = await BoundedPreloadWorkPool.valueBeforeDeadline(resolutionBudget.admissionDeadline, operation: {
                             await account.resumeOffset(for: newMeta)
                         }) else { return }
