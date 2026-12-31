@@ -1385,6 +1385,42 @@ internal class WatchedRelease private constructor(
                 .mapNotNull { languageNames[it.value.lowercase()] }.distinct().singleOrNull()
         }
 
+        // A device-only ordering hint for Up Next. Require an independently
+        // numbered, named file with a full edition, never a delivery URL or token.
+        internal fun editionFields(row: StreamSource, season: Int, number: Int): List<String>? {
+            val group = row.bingeGroup?.takeIf(String::isNotBlank) ?: return null
+            val name = row.filename ?: return null
+            if (row.isTorrent || row.isUsenet || row.liveEvidence || row.isMediaServer || row.vortxProvider != null ||
+                row.sourceInstallation == null || row.nativePlaybackToken.isNullOrBlank() ||
+                !name.isVideoMember() || name != row.member() || season <= 0 || number <= 0 ||
+                episodeFileClaim(name, DebridResolver.Episode(season, number)) != true) return null
+            val series = seriesPrefix(name) ?: return null
+            val link = row.url?.toHttpUrlOrNull() ?: return null
+            val leaf = link.pathSegments.lastOrNull(String::isNotEmpty) ?: return null
+            if (!link.episodeLinkAgrees(season, number) || leaf.isVideoMember() && leaf != name ||
+                name.namesClip(series, null) || behindScenes.containsMatchIn(name.episodeTags(null))) return null
+            val edition = StreamRanking.mediaFileTags(name)
+            val family = row.languageGroup()?.family ?: row.fileFamily() ?: group
+            return listOf(row.addon, family, series, (edition.height ?: return null).toString(),
+                (edition.grade ?: return null).toString(), edition.team ?: return null,
+                StreamRanking.provider(StreamRanking.signature(row)).name)
+        }
+
+        internal fun upNextAudioRank(row: StreamSource, heard: String?, caption: String, prefs: SourcePrefsSnapshot): Int? {
+            if (!row.groupAllows(prefs)) return null
+            val allowed = prefs.audioLanguages.mapNotNull(::playbackAudioLanguage)
+            if (prefs.preferredAudioOnly && allowed.isNotEmpty() && allowed.none { row.audioCompatible(true, it, caption) })
+                return null
+            if (heard == null) return 1
+            val series = seriesPrefix(row.filename.orEmpty()) ?: return null
+            return when {
+                !row.audioCompatible(true, heard, caption) -> 2
+                reportedLanguage(row) == heard || row.hasSingleLanguageLabel(heard, series, caption) ||
+                    row.hasLanguageOption(heard, series, caption) -> 0
+                else -> 1
+            }
+        }
+
         fun reportedLanguage(row: StreamSource) =
             StreamRanking.continuityLanguage(row) ?: row.memberLanguage() ?: row.groupLanguage()
         // A bare picture tag is not an audio declaration. Explicit Audio fields

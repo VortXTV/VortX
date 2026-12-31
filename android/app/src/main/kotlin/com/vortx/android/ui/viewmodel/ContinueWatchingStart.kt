@@ -1,21 +1,25 @@
 package com.vortx.android.ui.viewmodel
 
 import com.vortx.android.engine.StreamRanking
-import com.vortx.android.engine.automaticSuccessor
+import com.vortx.android.engine.WatchedRelease
 import com.vortx.android.engine.automaticEpisode
+import com.vortx.android.engine.automaticSuccessor
 import com.vortx.android.model.Episode
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaDetail
 import com.vortx.android.model.MetaItem
-import com.vortx.android.model.StreamSource
 import com.vortx.android.model.Playable
+import com.vortx.android.model.StreamGroup
+import com.vortx.android.model.StreamSource
 import com.vortx.android.player.warm.NextVideoBuffer
 import com.vortx.android.player.warm.episodeLabelAgrees
 import com.vortx.android.player.warm.episodePathLabels
 import com.vortx.android.player.warm.episodeQuery
 import com.vortx.android.player.warm.episodeRouteLabel
 import com.vortx.android.player.warm.namedFileFields
+import com.vortx.android.profile.LastStreamStore
 import com.vortx.android.sources.CanonicalContentIdentity
+import com.vortx.android.sources.SourcePrefsSnapshot
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import kotlin.math.roundToLong
 
@@ -160,4 +164,19 @@ internal fun continueWatchingSources(
             StreamRanking.meetsQualityFloor(it, floor) && episode.acceptsLink(it.url, floor) &&
             episode.acceptsLabel(it.filename, floor) && episode.acceptsLabel(it.title) && episode.acceptsLabel(it.description)
     }.distinctBy { it.nativePlaybackToken ?: it.id }
+}
+
+/** Order already admitted, current rows only. A resume or another installation cannot use this hint. */
+internal fun List<StreamSource>.orderedForUpNext(
+    prior: LastStreamStore.Record?, origin: String?, target: Episode?, groups: List<StreamGroup>,
+    profile: String, prefs: SourcePrefsSnapshot, pinned: Boolean,
+): List<StreamSource> {
+    if (origin == null || target == null || origin == target.id || pinned || prefs.useAddonOrder ||
+        prior?.editionKey == null || prior.mediaType != MediaType.SERIES || prior.videoKey == null ||
+        !prior.sameVideo(origin) || prior.sameVideo(target.id)) return this
+    return mapNotNull { row ->
+        if (!prior.followsEdition(row, groups, profile, target.season, target.episode)) return@mapNotNull row to 3
+        val rank = WatchedRelease.upNextAudioRank(row, prior.dialogue, target.title, prefs) ?: return@mapNotNull null
+        row to rank
+    }.sortedBy { it.second }.map { it.first }
 }

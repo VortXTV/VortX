@@ -5,7 +5,9 @@ import android.content.SharedPreferences
 import com.vortx.android.data.ContinueWatchingOwner
 import com.vortx.android.debrid.DebridCoordinator
 import com.vortx.android.debrid.DebridService
+import com.vortx.android.engine.WatchedRelease
 import com.vortx.android.model.MediaRef
+import com.vortx.android.player.playbackAudioLanguage
 import com.vortx.android.player.warm.EpisodeLinkQuery
 import com.vortx.android.player.warm.episodeQuery
 import com.vortx.android.model.MediaType
@@ -50,7 +52,13 @@ internal class LastStreamStore(
         val installation: String? = null,
         val videoKey: String? = null,
         val fileKey: String? = null,
+        val editionKey: String? = null,
+        val dialogue: String? = null,
     ) {
+        fun followsEdition(row: StreamSource, groups: List<StreamGroup>, profile: String, season: Int, episode: Int) =
+            editionKey != null && installation != null && installation == installationFor(groups, row, profile) &&
+                editionKey == editionFor(row, season, episode)
+
         fun matches(source: StreamSource): Boolean =
             releaseKey != null && releaseKey == releaseKeyFor(source)
 
@@ -116,6 +124,7 @@ internal class LastStreamStore(
         linkSavedAtMs: Long?,
         progressOwner: String,
         groups: List<StreamGroup>? = null,
+        dialogue: String? = null,
     ): Unit = synchronized(lock) {
         source ?: return
         if (playable.privateSession != null || progressOwner.isBlank() || playable.isTrailer || playable.isLive) return
@@ -144,7 +153,14 @@ internal class LastStreamStore(
             remove(prefix, digest(mediaType.id, mediaId))
             return
         }
-        write(saved, receipt)
+        val context = playable.playbackContext?.takeIf { it.isSeriesEpisode && it.hasExplicitSeason && it.hasExplicitEpisode &&
+            it.videoId == playable.watchPartyVideoId && it.contentId == mediaId }
+        val refEpisode = playable.mediaRef?.takeIf { it.isSeries && playable.playbackContext == null }
+        val season = context?.season ?: refEpisode?.season
+        val episode = context?.episode ?: refEpisode?.episode
+        val edition = if (mediaType == MediaType.SERIES && installation != null && video != null &&
+            season != null && episode != null) editionFor(source, season, episode) else null
+        write(saved.copy(editionKey = edition, dialogue = edition?.let { playbackAudioLanguage(dialogue) }), receipt)
         latestPosition = receipt
     }
 
@@ -199,7 +215,8 @@ internal class LastStreamStore(
         ))
     }
 
-    fun saveProgress(mediaId: String, progressOwner: String, positionMs: Long, force: Boolean = false): Unit = synchronized(lock) {
+    fun saveProgress(mediaId: String, progressOwner: String, positionMs: Long, force: Boolean = false,
+                     dialogue: String? = null): Unit = synchronized(lock) {
         val receipt = latestPosition ?: return
         if (progressOwner != receipt.mount || receipt.account != owner() || receipt.profile != activeProfileId()) return
         val now = System.currentTimeMillis()
@@ -207,7 +224,9 @@ internal class LastStreamStore(
         if (receipt.mediaId != mediaId) return
         val current = load(mediaId, receipt.mediaType) ?: return
         if (receipt !== latestPosition) return
-        write(current.copy(positionMs = positionMs.coerceAtLeast(0L), timestampMs = now), receipt)
+        val heard = current.editionKey?.let { playbackAudioLanguage(dialogue) }
+        write(current.copy(positionMs = positionMs.coerceAtLeast(0L), timestampMs = now,
+            dialogue = heard ?: current.dialogue), receipt)
     }
 
     private fun write(record: Record, receipt: PositionReceipt) {
@@ -301,6 +320,8 @@ internal class LastStreamStore(
         record.installation?.let { put("installation", it) }
         record.videoKey?.let { put("videoKey", it) }
         record.fileKey?.let { put("fileKey", it) }
+        record.editionKey?.let { put("editionKey", it) }
+        record.dialogue?.let { put("dialogue", it) }
         record.releaseKey?.let { put("releaseKey", it) }
         put("positionMs", record.positionMs)
         put("timestampMs", record.timestampMs)
@@ -382,6 +403,8 @@ internal class LastStreamStore(
             installation = json.digestOrNull("installation"),
             videoKey = json.digestOrNull("videoKey"),
             fileKey = json.digestOrNull("fileKey"),
+            editionKey = json.digestOrNull("editionKey"),
+            dialogue = playbackAudioLanguage(json.optStringOrNull("dialogue")),
         ).let { saved ->
             if (saved.releaseKey == null && !json.has("releaseKey")) saved.copy(releaseKey = releaseKeyFor(saved.source))
             else saved
@@ -441,6 +464,9 @@ internal class LastStreamStore(
 
         fun installationKey(group: StreamGroup, profile: String): String? =
             installationKey(group.pinOrigin, profile)?.takeIf { group.base.isNotBlank() }
+
+        private fun editionFor(row: StreamSource, season: Int, episode: Int): String? =
+            WatchedRelease.editionFields(row, season, episode)?.let { digest(*it.toTypedArray()) }
 
         private fun installationFor(groups: List<StreamGroup>, source: StreamSource, profile: String): String? {
             val instance = source.sourceInstallation ?: return null

@@ -3160,6 +3160,15 @@ class DetailViewModel(
         if (previous.restore(restored)) bingeAnchor?.takeIf { it.request === original }?.request = restored
     }
 
+    private fun presentedDialogue(progressOwner: String): String? {
+        val presentation = sourcePresentation?.takeIf { it.progressOwner == progressOwner } ?: return null
+        val mount = acceptedMount?.takeIf { it.source === presentation.source && it.owner == repo.continueWatchingOwner() }
+            ?: return null
+        val current = automaticAccess() ?: return null
+        if (!mount.access.sameOwner(current)) return null
+        return mount.access.carriedLanguage(current, mount.playable) ?: mount.heardLanguage?.invoke(mount.playable)
+    }
+
     fun confirmPresentedSource(video: Playable, progressOwner: String, heardLanguage: ((Playable) -> String?)? = null) {
         if (!titleActionsAllowed) return
         val presentation = sourcePresentation ?: return
@@ -3176,7 +3185,7 @@ class DetailViewModel(
         // A retired publication cannot confirm or invalidate the last presented file.
         if (!choosingDownloadSource) sourcePublicationBridge.currentGroups(presentation.request)?.let { groups ->
             lastStreamStore.saveReady(id, type, video, source, stored?.ref,
-                stored?.savedAtMs, progressOwner, groups)
+                stored?.savedAtMs, progressOwner, groups, presentedDialogue(progressOwner))
         }
         if (presentation.explicit) presentation.stickyWrite?.let {
             sourceSticky.record(it, source.addon, source.bingeGroup, StreamRanking.knownResolution(source))
@@ -5306,6 +5315,9 @@ class DetailViewModel(
         val best = if (early != null) null else bestSource()?.takeIf { row -> groups.any { row in it.streams } }
         val sticky = bingePreference()
         val upNext = item.preferredEpisode?.takeIf { it.upNext }
+        val prior = upNext?.videoIdentity?.let { origin ->
+            lastStreamStore.load(id, type)?.takeIf { it.editionKey != null && it.videoKey != null && it.sameVideo(origin) }
+        }
         val saved = if (upNext != null) null else lastStreamStore.load(id, type)?.takeIf { saved ->
             saved.releaseKey != null && saved.sameVideo(target.episode?.id ?: id) &&
                 when {
@@ -5329,7 +5341,7 @@ class DetailViewModel(
         val remembered = preparedRow ?: saved?.let { currentRememberedSource(groups, it, profile, raw) }
         if (saved == null && best == null) return null
         val floor = listOfNotNull(sticky?.resolution, saved?.source?.let(StreamRanking::knownResolution),
-            remembered?.let(StreamRanking::knownResolution)).maxOrNull()
+            prior?.source?.let(StreamRanking::knownResolution), remembered?.let(StreamRanking::knownResolution)).maxOrNull()
         val ranked = if (saved != null) emptyList() else StreamRanking.rankedCandidates(groups,
             continuity = null, pin = currentPin(), sticky = sticky,
             providerPenalty = { ProviderHealth.penaltyActive(it) }, prefs = manualSourcePreferences(),
@@ -5339,12 +5351,15 @@ class DetailViewModel(
         val candidates = continueWatchingSources(remembered, best, ranked, floor, target.episode, debridHash,
             requireRemembered = saved != null)
             .filter { StreamRanking.releaseVerdict(it, assembled.releases) != UsenetReleaseMemory.Verdict.DEAD }
+            .orderedForUpNext(prior, upNext?.videoIdentity, target.episode, raw, profile,
+                manualSourcePreferences(), pinned = currentPin() != null)
         val original = sourceModel.observationGuard(assembled)
         val publication = sourcePublicationBridge.publicationId(request)
         // Pool revocation withdraws only the pool rows. The bridge below filters those
         // synchronously, including when the optional pool was never enabled.
         fun acceptsPublication() = current(request) && (_meta.value as? UiState.Success)?.data === detail &&
             (saved == null || lastStreamStore.load(id, type) == saved) &&
+            (prior == null || lastStreamStore.load(id, type) == prior) &&
             (if (early == null) partySettlement.value === request && original()
              else earlySource(request, sourceModel.state.value) == early)
         fun accepts(source: StreamSource) = acceptsPublication() &&
@@ -5393,7 +5408,7 @@ class DetailViewModel(
     fun recordLastStreamProgress(point: PlayerProgressSnapshot?, force: Boolean = false) {
         if (!titleActionsAllowed) return
         if (point == null || seriesOwner == null || !PlaybackOwnerEpoch.isCurrent(seriesOwner)) return
-        lastStreamStore.saveProgress(id, point.owner, point.positionMs, force)
+        lastStreamStore.saveProgress(id, point.owner, point.positionMs, force, presentedDialogue(point.owner))
     }
 
     /** Proves, per playing source, that a usenet release really played (see [UsenetPlayedLatch]). */
