@@ -1171,6 +1171,105 @@ extension EpisodeContinuationTests {
                   StreamRanking.episodeAudioPriority(labelled, desired: "en") == -1,
                   "a standalone \(token) audio tag before the height identifies the audio")
         }
+        for (code, name) in [("nl", "Dutch"), ("pl", "Polish"), ("tr", "Turkish"), ("sv", "Swedish"),
+                             ("no", "Norwegian"), ("fi", "Finnish"), ("he", "Hebrew"), ("vi", "Vietnamese"),
+                             ("id", "Indonesian"), ("hr", "Croatian"), ("sr", "Serbian"), ("bg", "Bulgarian"),
+                             ("sk", "Slovak"), ("is", "Icelandic"), ("te", "Telugu"), ("ml", "Malayalam"),
+                             ("kn", "Kannada"), ("bn", "Bengali"), ("nl", "Flemish"), ("fr", "VF2")] {
+            let before = "Example.S01E02." + name + tags
+            let after = "Example.S01E02.2160p." + name + ".WEB-DL.HEVC-Group.mkv"
+            for file in [before, after] {
+                let tagged = row(file)
+                check(StreamRanking.episodeAudioPriority(tagged, desired: code) == 1 &&
+                      StreamRanking.episodeAudioPriority(tagged, desired: "en") == -1,
+                      "the written language in the release is evidence \(file)")
+                check(order([tagged, blank]) == [blank, tagged] && order([tagged]) == [tagged] &&
+                      order([blank, tagged], audio: code) == [tagged, blank],
+                      "prefer the heard language, keep the only matching copy \(file)")
+            }
+            initialWatch(before, preferred: ["en"], allowed: false)
+            initialWatch(before, preferred: [code], allowed: true)
+            for neutral in ["The.\(name).Show.S01E02", "Example.S01E02.The.\(name).Wedding",
+                            "Example.S01E02.Subs.\(name)", "Example.S01E02.\(name).Subs",
+                            "Example.S01E02.MULTi.\(name)", "Example.S01E02.English.\(name)"] {
+                check(StreamRanking.episodeAudioPriority(row(neutral + tags), desired: "en") == 0,
+                      "preserve titles, captions and multi-language copies \(neutral)")
+            }
+            let item = row(before)
+            let text = StreamRanking.EpisodeAudioText(item, series: "Example", episode: name)
+            check(StreamRanking.episodeAudioPriority(item, desired: "en", text: text) == 0,
+                  "do not treat a known episode title as audio \(name)")
+        }
+        // DL by itself after GERMAN marks a dual track release. In WEB-DL it describes the source.
+        for tag in ["GERMAN.DL", "GERMAN.WEB-DL", "GERMAN.DL2", "GERMAN"] {
+            let file = "Example.S01E02." + tag + tags
+            let dual = tag == "GERMAN.DL"
+            check(StreamRanking.episodeAudioPriority(row(file), desired: "en") == (dual ? 0 : -1),
+                  "German release convention \(tag)")
+            initialWatch(file, preferred: ["en"], allowed: dual)
+            initialWatch(file, preferred: ["de"], allowed: true)
+        }
+        let dualFile = "Example.S01E02.2160p.GERMAN.DL.WEB-DL.HEVC-Group.mkv"
+        check(StreamRanking.episodeAudioPriority(row(dualFile), desired: "en") == 0,
+              "dual track label after the height")
+        check(StreamRanking.episodeAudioPriority(row(dualFile, text: "Audio: German"), desired: "en") == -1,
+              "an explicit track list still wins")
+        for title in ["Going.Dutch", "Double.Dutch", "Good.Dutch", "My.Pol", "My.Tur", "Swe", "Heb", "Pol", "Bul", "Tur"] {
+            let file = "Example.S01E02." + title + tags
+            check(StreamRanking.episodeAudioPriority(row(file), desired: "en") == 0,
+                  "an uncorroborated episode name is not a language claim \(title)")
+        }
+        for code in ["SWE", "HEB", "POL", "BUL", "TUR"] {
+            for file in ["Example.S01E02.1080p." + code + ".WEB-DL.HEVC-Crew.mkv",
+                         "Example.S01E02.Audio." + code + tags] {
+                check(StreamRanking.episodeAudioPriority(row(file), desired: "en") == -1,
+                      "keep ISO codes with a technical marker \(file)")
+            }
+        }
+        for credit in ["Dutch", "Polish", "Turkish"] {
+            for prefix in [true, false] {
+                func named(_ episode: Int, _ team: String) -> String {
+                    let base = "Example.S01E0\(episode).2160p.WEB-DL.HEVC"
+                    return prefix ? "[\(team)] \(base).mkv" : "\(base)-\(team).mkv"
+                }
+                let old = named(1, credit), same = named(2, credit), other = named(2, "FLUX")
+                let watchedTeam = StreamRanking.episodeFile(row(old)).teamKey
+                for rows in [[other, same], [same, other]] {
+                    check(watchedTeam != nil && rows.filter { StreamRanking.episodeFile(row($0)).teamKey == watchedTeam } == [same],
+                          "a language-shaped credit stays distinct from other teams \(old)")
+                }
+                if !prefix {
+                    let a = StreamRanking.perFileTags(old.lowercased(), audioOnly: true)
+                    let b = StreamRanking.perFileTags(other.lowercased(), audioOnly: true)
+                    check(a != b, "fallback endings preserve team identity \(old)")
+                }
+            }
+        }
+        for credit in ["Dutch", "TUR", "Flemish", "POL", "Swe", "HEB", "Kannada", "Turkish"] {
+            for video in ["H.264", "HEVC", "x265", "AV1"] {
+                let release = "Example.S01E02.1080p.WEB-DL." + video + "-" + credit + ".mkv"
+                let item = row(release)
+                check(StreamRanking.episodeAudioPriority(item, desired: "en") == 0 &&
+                      StreamRanking.permitsPerFileAudio(item, language: "en", advertised: false,
+                          confirmingSelection: true, watchedMember: true),
+                      "a team credit alone cannot change the audio decision \(release)")
+                initialWatch(release, preferred: ["en"], allowed: true)
+            }
+        }
+        let taggedCredit = "Example.S01E02.DUTCH.1080p.WEB-DL.HEVC-Polish.mkv"
+        check(StreamRanking.episodeAudioPriority(row(taggedCredit), desired: "nl") == 1 &&
+              StreamRanking.episodeAudioPriority(row(taggedCredit), desired: "pl") == -1,
+              "keep a written dub even when a different language appears as the team")
+        initialWatch(taggedCredit, preferred: ["en"], allowed: false)
+        initialWatch(taggedCredit, preferred: ["nl"], allowed: true, displayed: true)
+        check(StreamRanking.episodeAudioPriority(row("Example.S01E02.1080p.WEB-DL.H.264-Dutch.mkv",
+                  text: "Audio: Turkish"), desired: "tr") == 1, "audio track metadata still wins over team names")
+        for caption in ["VOSTFR", "NORDiC"] {
+            let item = row("Example.S01E02." + caption + tags)
+            check(StreamRanking.episodeAudioPriority(item, desired: "fr") == 0 &&
+                  StreamRanking.episodeAudioPriority(item, desired: "en") == 0,
+                  "a subtitle or region alone is not a spoken language \(caption)")
+        }
         for name in ["The.Danish.Girl.S01E02", "Example.S01E02.The.Greek.Wedding", "Thai.Street.Food.S01E02"] {
             let episode = row(name + tags)
             check(StreamRanking.episodeAudioPriority(episode, desired: "en") == 0 &&

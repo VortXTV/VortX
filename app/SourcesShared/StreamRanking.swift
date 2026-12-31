@@ -408,11 +408,14 @@ enum StreamRanking {
         guard let episode = firstMatch(text, episodeMarker),
               let end = text.range(of: episode)?.upperBound else { return text }
         let suffix = String(text[end...])
-        guard audioOnly, let marker = technicalTagsStart(suffix) else { return suffix }
+        guard audioOnly else { return suffix }
+        guard let marker = technicalTagsStart(suffix) else { return suffix }
         // A descriptive episode title can intervene before the height. A
         // language alongside a release or encoding tag is technical evidence
         // regardless of which order the provider printed those tags in.
         let prefix = suffix[..<marker].trimmingCharacters(in: .punctuationCharacters.union(.whitespaces))
+        if bareEpisodeCodes.contains(prefix) { return String(suffix[marker...]) }
+        if prefix.hasPrefix("german"), matches(prefix, #"^german[._ -]+dl[0-9]+$"#) { return suffix }
         if declaredAudioCodes[prefix] != nil || episodeAudioLabels[prefix] != nil || sourceGrade(prefix) != nil || hdrTag(prefix) != nil
             || boundedMatch(prefix, #"audio|[xh][ ._-]?26[45]|hevc|avc|av1|[0-9]{1,2}bit|aac|e-?ac3|ac3|dts|truehd|atmos"#) {
             return suffix
@@ -426,12 +429,21 @@ enum StreamRanking {
         var words = prefix.split(whereSeparator: { " ._-+/([{".contains($0) })[...]
         if words.last == "repack" || words.last == "proper" { words = words.dropLast() }
         var start: String.Index?
-        while let word = words.last, word.count != 2 || word == "cz", sceneAudioLabels.contains(String(word)) {
+        while let word = words.last, word.count != 2 || word == "cz",
+              sceneAudioLabels.contains(String(word)) || episodeAudioLabels[String(word)] != nil {
             start = word.startIndex
             words = words.dropLast()
         }
         guard let start else { return technical }
         let labels = String(prefix[start...])
+        // Names such as "Pol" and phrases such as "Going Dutch" precede the
+        // height too. Keep explicit audio badges, lists and technical tags.
+        if bareEpisodeCodes.contains(labels)
+            || (!words.isEmpty && episodeAudioLabels[labels] != nil && sceneLanguages[labels] == nil
+                && declaredAudioCodes[labels] == nil
+                && labels.count > 3 && labels.first?.isLetter == true) {
+            return technical
+        }
         guard withoutSubtitleLabels(prefix, pattern: episodeSubtitleLabelPattern).hasSuffix(labels) else { return technical }
         return labels + "." + technical
     }
@@ -826,7 +838,7 @@ enum StreamRanking {
         WatchedSeries(watching: current, title: title).admits(stream)
     }
 
-    private static let sceneAudioLabels = Set(declaredAudioCodes.keys).union(episodeAudioLabels.keys)
+    private static let sceneAudioLabels = Set(declaredAudioCodes.keys).union(sceneLanguages.keys)
         .union(["multi", "dual", "multiaudio", "dualaudio", "vff", "vfq", "vfi"])
     private static let sceneTeamSuffix: String = {
         let audio = sceneAudioLabels.sorted().map { NSRegularExpression.escapedPattern(for: $0) }.joined(separator: "|")
@@ -1349,7 +1361,10 @@ enum StreamRanking {
 
     // Single-language labels help order continuation copies and enforce the
     // explicit audio filter on numbered files. They do not prove a decoded track.
-    private static let episodeAudioLabels = [
+    private static let bareEpisodeCodes: Set<String> = [
+        "nld", "dut", "pol", "tur", "swe", "heb", "hrv", "srp", "bul", "slk"
+    ]
+    private static let sceneLanguages = [
         "🇮🇹": "it", "🇪🇸": "es", "🇷🇺": "ru", "🇨🇿": "cs", "🇫🇷": "fr", "🇩🇪": "de",
         "🇹🇷": "tr", "🇳🇱": "nl", "🇵🇱": "pl", "🇸🇪": "sv", "🇵🇹": "pt", "🇧🇷": "pt",
         "🇯🇵": "ja", "🇰🇷": "ko", "🇨🇳": "zh", "czech": "cs", "čeština": "cs", "ces": "cs", "cze": "cs", "cz": "cs",
@@ -1358,17 +1373,30 @@ enum StreamRanking {
         "thai": "th", "tha": "th", "tamil": "ta", "tam": "ta"
     ]
 
-    private static let watchedAudioAliases = [
-        ("tr", "tr|tur|turkish|türkçe"), ("nl", "nl|nld|dut|dutch|nederlands"),
-        ("pl", "pl|pol|polish|polski"), ("sv", "sv|swe|swedish|svenska")
-    ]
+    // More audio names can occur in a track list than in a release suffix.
+    // A new alias must not invalidate a previously saved team fingerprint.
+    private static let episodeAudioLabels = sceneLanguages.merging([
+        "dutch": "nl", "nederlands": "nl", "flemish": "nl", "nld": "nl", "dut": "nl",
+        "polish": "pl", "polski": "pl", "pol": "pl", "turkish": "tr", "türkçe": "tr", "tur": "tr",
+        "swedish": "sv", "svenska": "sv", "swe": "sv", "norwegian": "no", "norsk": "no",
+        "finnish": "fi", "suomi": "fi", "hebrew": "he", "heb": "he",
+        "vietnamese": "vi", "indonesian": "id",
+        "croatian": "hr", "hrv": "hr", "serbian": "sr", "srp": "sr", "bulgarian": "bg", "bul": "bg",
+        "slovak": "sk", "slk": "sk", "icelandic": "is",
+        "telugu": "te", "malayalam": "ml",
+        "kannada": "kn", "bengali": "bn", "vf2": "fr"
+    ]) { existing, _ in existing }
+
+    // These short codes have historically been accepted on the watched member.
+    // Do not use two-letter words as general filename evidence.
+    private static let watchedAudioAliases = ["tr", "nl", "pl", "sv"]
 
     /// Read language claims without counting the show or episode name as a
     /// track. This is only a view of the text. The actual file, URL, group and
     /// identity checks continue to use the untouched provider response.
     struct EpisodeAudioText {
         private static let languageWords = Set(episodeAudioLabels.keys).union(declaredAudioCodes.keys)
-            .union(watchedAudioAliases.flatMap { $0.1.split(separator: "|").map(String.init) })
+            .union(watchedAudioAliases)
 
         let name: String?
         let description: String?
@@ -1467,13 +1495,30 @@ enum StreamRanking {
         return label == code ? 1 : -1
     }
 
+    private static func episodeAudioEvidence(_ line: String) -> String {
+        var suffix = perFileTags(line, audioOnly: true)
+        // A release credit after the picture codec is a team name, even if
+        // it happens to spell a language. Keep the untouched file for identity.
+        if suffix.contains("-"),
+           matches(suffix, #"(?:[xh][._ ]?26[45]|hevc|avc|av1)-[\p{L}\p{N}]+(?:\.(?:mkv|mp4|m4v|webm|mov))?\s*$"#),
+           let dash = suffix.lastIndex(of: "-") {
+            suffix = String(suffix[..<dash])
+        }
+        // GERMAN.DL denotes a dual-language release, with the other track
+        // unspecified. Do not infer a second track from WEB-DL or DL2.
+        if suffix.contains("german"), let pair = regex(#"(?<![\p{L}\p{N}])german[._ -]+dl(?![\p{L}\p{N}])"#) {
+            suffix = pair.stringByReplacingMatches(in: suffix, range: NSRange(suffix.startIndex..., in: suffix), withTemplate: " ")
+        }
+        return suffix
+    }
+
     private static func singleEpisodeAudio(in fields: [String?]) -> String? {
         var languages = Set<String>()
         for case let text? in fields {
             let audio = withoutSubtitleLabels(text.lowercased(), pattern: episodeSubtitleLabelPattern)
             for line in audio.split(whereSeparator: \.isNewline) {
                 if let tracks = declaredAudioTracks(in: line) { languages.formUnion(tracks); continue }
-                let tags = perFileTags(String(line), audioOnly: true)
+                let tags = episodeAudioEvidence(String(line))
                 if boundedMatch(tags, #"multi(?:lang|audio)?|dual(?:audio)?"#) { return nil }
                 for word in tags.split(whereSeparator: { !$0.isLetter && !$0.isNumber }) {
                     let key = String(word)
@@ -2074,7 +2119,7 @@ enum StreamRanking {
     // Only the exact watched release can rely on its upcoming track inventory.
     // A caption list or a codec is not an assertion about available dubs.
     private static func permitsWatchedAudio(_ line: String, code: String) -> Bool {
-        let text = withoutSubtitleLabels(perFileTags(line, audioOnly: true), pattern: episodeSubtitleLabelPattern)
+        let text = withoutSubtitleLabels(episodeAudioEvidence(line), pattern: episodeSubtitleLabelPattern)
         let raw = withoutSubtitleLabels(perFileTags(line), pattern: episodeSubtitleLabelPattern)
         // Short ISO codes in ordinary prose can be a pronoun or preposition.
         // Keep explicit track fields, language words, flags and technical labels.
@@ -2084,11 +2129,13 @@ enum StreamRanking {
             claimsAudioLanguage(text, $0) || (!prose && boundedMatch(text, audioAliases[$0] ?? $0))
         })
         if namesFrenchDub(raw) { labels.insert("fr") }
-        for (language, pattern) in watchedAudioAliases {
-            if boundedMatch(text, pattern) { labels.insert(language) }
+        for word in text.split(whereSeparator: { !$0.isLetter && !$0.isNumber }) {
+            let key = String(word)
+            if let language = episodeAudioLabels[key] { labels.insert(language) }
+            else if watchedAudioAliases.contains(key) { labels.insert(key) }
         }
-        for (label, language) in episodeAudioLabels {
-            if label.count == 1 ? text.contains(label) : boundedMatch(text, label) { labels.insert(language) }
+        for flag in text where !flag.isASCII && !flag.isLetter {
+            if let language = episodeAudioLabels[String(flag)] { labels.insert(language) }
         }
         if labels.isEmpty || labels.contains(code) { return true }
         return labels.count == 1 && boundedMatch(raw, #"multi(?:lang|[ ._-]?audio)?|dual(?:[ ._-]?audio)?"#)
@@ -2118,7 +2165,7 @@ enum StreamRanking {
                     guard permitsWatchedAudio(String(line), code: code) else { return false }
                     continue
                 }
-                let tags = perFileTags(String(line), audioOnly: true)
+                let tags = episodeAudioEvidence(String(line))
                 // Each independent claim must support the observed language. An
                 // English/French member does not override a French-only URL.
                 if advertisesTaggedAudio(in: tags, language: code) { continue }
