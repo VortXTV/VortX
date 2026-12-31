@@ -619,7 +619,7 @@ for (const mode of ["crosses end", "new sample", "reversed", "failed seek", "sto
     await flush();
     if (mode === "reversed") { skip("back10"); await flush(); }
     if (mode === "new sample") progress(155000);
-    if (mode === "expired") now += 5000;
+    if (mode === "expired") now += 61000;
     const written = [...f.recorded];
     f.readStatus = () => mode === "stopped" ? { ...eof(), reason: "stopped" } : eof(mode === "other session" ? "2" : "1");
     await pollStatus();
@@ -689,6 +689,34 @@ for (const [mode, advances] of [
     await flush();
     assert.deepEqual(f.requests, advances ? ["tt9:1:1", "tt9:1:2"] : ["tt9:1:1"]);
     assert.deepEqual(f.recorded, written);
+  });
+}
+
+for (const [position, elapsed, advances] of [
+  [178, 3000, true], [178, 6000, true], [178, 12000, true], [172, 9000, true],
+  [175, 60000, true], [165, 30000, true], [164, 16000, false], [165, 3000, false],
+]) {
+  test(`desktop jump from ${position}s then EOF after ${elapsed}ms without another position`, async t => {
+    const f = await setup();
+    await press();
+    let now = performance.now();
+    t.mock.method(performance, "now", () => now);
+    f.progress({ payload: { sessionId: "1", positionMs: position * 1000, durationMs: 185000 } });
+    f.player.onclick({ target: f.player.querySelector('[data-native-action="fwd10"]') });
+    await flush();
+    const written = [...f.recorded];
+    // The status channel stays responsive even when mpv is still seeking.
+    for (let ms = 2000; ms < elapsed; ms += 2000) {
+      now += 2000;
+      await pollStatus();
+      await flush();
+    }
+    now += elapsed % 2000 || 2000;
+    f.readStatus = () => eof("1");
+    await pollStatus();
+    await flush();
+    assert.deepEqual(f.requests, advances ? ["tt9:1:1", "tt9:1:2"] : ["tt9:1:1"]);
+    assert.deepEqual(f.recorded, written, "a loaded jump never earns a watched mark");
   });
 }
 

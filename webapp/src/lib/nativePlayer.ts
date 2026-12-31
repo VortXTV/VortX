@@ -1279,9 +1279,12 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     // A seek alone never earns completion credit. nativeStatus verifies the
     // EOF belongs to the active session before it reaches this handler.
     const elapsed = seekLanding ? playingTime() - seekLanding.at : 0;
-    const remaining = seekLanding ? (seekLanding.duration - seekLanding.seconds) * 1000 - elapsed : 0;
-    const seekEnd = status.reason === "eof" && seekLanding !== null && elapsed >= 0 && elapsed < MAX_PROGRESS_AGE_MS &&
-      remaining <= STATUS_POLL_MS && remaining > -2 * STATUS_POLL_MS;
+    // mpv can confirm EOF after buffering without sending a final position while seeking.
+    // Give a jump into the last step more time. A real sample or a missed status retires it.
+    const tail = seekLanding ? seekLanding.duration - seekLanding.seconds : 0;
+    const seekEnd = status.reason === "eof" && seekLanding !== null && elapsed >= 0 &&
+      (tail <= SEEK_STEP_SECONDS ? elapsed <= 60_000 : elapsed < MAX_PROGRESS_AGE_MS) &&
+      tail * 1000 <= elapsed + STATUS_POLL_MS;
     const automatic = (finished || seekEnd) && !requestedNext && options.onNextEpisode && !stayHere && !paused &&
       (options.upNext?.automatic() ?? true);
     const hide = (restore: boolean) => {
