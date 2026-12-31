@@ -169,6 +169,7 @@ export interface PlayerControlsCtx {
   onRetryEpisode?: () => boolean;
   onResumeFailedSource?: () => boolean;
   onViewerSeek?: (position: number) => void;
+  onAutomaticSeek?: (position: number) => void;
   speedMemory?: SpeedMemory;
   nightMemory?: NightMemory;
   live?: boolean;
@@ -530,9 +531,11 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     else video.currentTime = time;
     ctx.onViewerSeek?.(time);
   };
-  const skipTo = (time: number) => {
+  const skipTo = (time: number, automatic = false) => {
     replay?.stopManual();
     video.currentTime = time;
+    if (automatic) ctx.onAutomaticSeek?.(time);
+    else ctx.onViewerSeek?.(time);
   };
   $("pl-rew")!.addEventListener("click", () => {
     if (ownsVideo()) manualSeek(Math.max(0, video.currentTime - ctx.skipStep));
@@ -1004,7 +1007,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     }
     keepAutoSkip(step.state);
     if (step.decision.kind === "skip") {
-      skipTo(step.decision.targetSeconds);
+      skipTo(step.decision.targetSeconds, true);
       activeSeg = null;
     }
     lastDecision = step.decision;
@@ -2111,6 +2114,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       const kind = action === "player-moment-add" ? "add" : action === "player-moment-remove" ? "remove" : "seek";
       const success = shownMoments.act(kind, Number(value));
       if (success && kind === "seek") {
+        ctx.onViewerSeek?.(Number(value) / 1000);
         replay?.stopManual();
         closeMenus();
         $("pl-settings-btn")?.focus();
@@ -2590,6 +2594,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       seek(target) {
         if (!video.paused || video.seeking || !seekable(target)) return false;
         video.currentTime = target / 1000;
+        ctx.onViewerSeek?.(target / 1000);
         if (!video.seeking) return true;
         // A browser can accept the write before the final frame is known.
         return new Promise<boolean>(resolve => {

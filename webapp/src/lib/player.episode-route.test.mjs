@@ -1721,7 +1721,7 @@ for (const mode of ["duration correction", "no safe landing", "viewer override"]
   });
 }
 
-for (const action of ["drawer","Previous"]) for (const mode of ["short","no ranges","unknown duration","two copies","ignored seek","ended"]) {
+for (const action of ["drawer","Previous"]) for (const mode of ["short","no ranges","unknown duration","two copies","ignored seek","ended","forward","backward","gamepad","system","ignored manual"]) {
   test("an unreachable saved time keeps the live episode and its progress (" + action + ", " + mode + ")", async t => {
     const n = action === "drawer" ? 2 : 1;
     const serve = id => [{transportUrl:"a",addonName:"A",streams:(
@@ -1753,7 +1753,26 @@ for (const action of ["drawer","Previous"]) for (const mode of ["short","no rang
     v.seekable = {length:1,start:()=>0,end:()=>1500};
     v.dispatchEvent(new FakeEvent("progress"));
     assert.equal(v.currentTime,46,"no surprise late seek");
-    if (mode === "ended") {
+    if (["forward","backward","gamepad","system","ignored manual"].includes(mode)) {
+      if (mode === "ignored manual") Object.defineProperty(v,"currentTime",{get:()=>46,set:()=>{}});
+      if (mode === "gamepad") assert.equal(player.handlePlayerGamepad({action:"seekForward",multiplier:1}),true);
+      else if (mode === "system") v.currentTime = 100;
+      else host.querySelector(mode === "backward" ? "#pl-rew" : "#pl-ff").click();
+      const expected = mode === "backward" ? 36 : mode === "system" ? 100 : 56;
+      if (mode !== "ignored manual") {
+        assert.equal(v.currentTime,expected);
+        v.seeking = true;
+        v.dispatchEvent(new FakeEvent("seeking"));
+        v.dispatchEvent(new FakeEvent("timeupdate"));
+        assert.deepEqual(route.progress,[]);
+        v.seeking = false;
+        v.dispatchEvent(new FakeEvent("seeked"));
+      }
+      v.dispatchEvent(new FakeEvent("timeupdate"));
+      player.close();
+      if (mode === "ignored manual") assert.deepEqual(route.progress,[]);
+      else assert.deepEqual(route.progress.at(-1),[expected,540]);
+    } else if (mode === "ended") {
       Object.assign(v,{ended:true,currentTime:95});
       v.dispatchEvent(new FakeEvent("ended"));
       await flush();

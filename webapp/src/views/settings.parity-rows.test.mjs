@@ -102,6 +102,11 @@ test("Only show subtitles in my languages: the switch shows the saved state and 
   assert.equal(getSettings().subOnlyPreferred, false);
 });
 
+test("Trailer settings distinguish in-page sound from fullscreen previews", () => {
+  assert.ok(page.textContent.includes("After five seconds without input, trailers for featured titles and posters you hover over or focus on fill the screen. Move or press a key to return. On Details, the page stays visible. When connected, this also changes your account autoplay setting."));
+  assert.ok(page.textContent.includes("On Details, sound starts after five seconds without input. Elsewhere, it starts when the trailer fills the screen. A muted player or browser setting can keep it silent."));
+});
+
 test("Trailer language: choosing a language saves it, and a value the list does not offer reads as Automatic", () => {
   const select = () => find('select[data-select="trailer-lang"]');
   select().value = "ja";

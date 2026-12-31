@@ -753,9 +753,9 @@ function playbackSection(
         "Turn off to keep the manual Skip button for recaps.") : "") +
     stillWatchingRows(player.stillWatchingPrompt, player.stillWatchingAfterEpisodes) +
     row("Autoplay trailers", toggle("toggle-autoplay", autoplay && player.trailerAutoplayAllowed, false, "Autoplay trailers"),
-      "Trailers on Details, featured titles and posters you hover over or focus on TV fill the screen after five seconds of idle playback. Move or press a key to return. When connected, this also changes your account autoplay setting.") +
+      "After five seconds without input, trailers for featured titles and posters you hover over or focus on fill the screen. Move or press a key to return. On Details, the page stays visible. When connected, this also changes your account autoplay setting.") +
     row("Autoplay with sound", toggle("toggle-trailer-sound", player.trailerAutoplaySound, false, "Autoplay with sound"),
-      "Sound starts only while the preview fills the screen. A muted player or browser restriction keeps it silent.") +
+      "On Details, sound starts after five seconds without input. Elsewhere, it starts when the trailer fills the screen. A muted player or browser setting can keep it silent.") +
     row("Which trailer to play", segmented([
       { value: "any", label: "Any", on: player.trailerAutoplayOrder === "any" },
       { value: "oldest", label: "Oldest", on: player.trailerAutoplayOrder === "oldest" },

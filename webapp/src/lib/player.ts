@@ -580,6 +580,7 @@ async function mountAndLoad(
   const drawerResume = Number.isFinite(saved) && saved > 5;
   let positioned = start === undefined && !drawerResume;
   let viewerPosition = false, missedResume = false;
+  let manualAfterMiss: number | undefined, automaticSeek: number | undefined;
   let refused = false;
   const refuseSwitch = () => {
     if (refused || !isCurrentSource()) return;
@@ -1021,8 +1022,12 @@ async function mountAndLoad(
     // seek. A decoder clamp or an unsolicited seeked event still has to match.
     onViewerSeek: recovery || drawerResume || (automaticRetry && start !== undefined) ? time => {
       recovery?.viewerSeek(time);
-      if (!positioned && !refused && ownsPlay() && Number.isFinite(time) && time >= 0 &&
+      if ((!positioned || missedResume) && !refused && ownsPlay() && Number.isFinite(time) && time >= 0 &&
           (time < vid.duration || (drawerResume && !Number.isFinite(vid.duration)))) {
+        if (missedResume) {
+          manualAfterMiss = time;
+          return;
+        }
         goal = time;
         if (drawerResume) viewerPosition = true;
         if (interruptedEnd && !interruptedEnd.offered) {
@@ -1032,6 +1037,7 @@ async function mountAndLoad(
         if (episodeChain) episodeChain.start = time;
       }
     } : undefined,
+    onAutomaticSeek: drawerResume ? time => { automaticSeek = time; } : undefined,
     receiverSource: !protectedPlay && opts.receiverEligible && guard ? {
       url, current: () => ownsPlay() && credited() && playedHeight !== null && !!opts.receiverEligible?.(url),
     } : undefined,
@@ -1315,10 +1321,20 @@ async function mountAndLoad(
   // A sliding live window can have a finite duration. It is never a VOD
   // playhead or completion, even when the listing uses a movie or series ID.
   if (opts.item) {
+    const resumed = () => {
+      // Keep an unreachable saved spot until playback catches up or a
+      // deliberate replacement seek actually lands on this media element.
+      if (missedResume && !vid.error && !vid.seeking) {
+        if (vid.currentTime >= goal || (manualAfterMiss !== undefined && Math.abs(vid.currentTime - manualAfterMiss) <= 1))
+          missedResume = false;
+        manualAfterMiss = undefined;
+      }
+      return !missedResume || vid.ended;
+    };
     if (!opts.episodeStart) wireResume(vid, channel || opts.providerBound ? undefined : opts.item, ownsPlay,
       source.prepared, start !== undefined);
     if (!channel && !opts.providerBound && !opts.privatePlayback) controller.finishOnClose = wireProgress(vid, opts.item, ownsPlay,
-      () => (!missedResume || vid.ended || vid.currentTime >= goal) && !interruptedEnd?.offered && credited() &&
+      () => resumed() && !interruptedEnd?.offered && credited() &&
         (!guard || (playedHeight === null ? requiredHeight === null : acceptPicture(true))),
       () => {
         refreshTiming?.(true);
@@ -1529,8 +1545,14 @@ async function mountAndLoad(
     // A system transport can seek without using our buttons. A seek reported
     // after our own request still needs to land at the requested position.
     vid.addEventListener("seeking", () => {
-      if (requested || viewerPosition || positioned || refused || !ownsPlay() || vid.error ||
-          !Number.isFinite(vid.currentTime) || vid.currentTime < 0) return;
+      const automatic = automaticSeek;
+      automaticSeek = undefined;
+      if (requested || viewerPosition || refused || !ownsPlay() || vid.error ||
+          !Number.isFinite(vid.currentTime) || vid.currentTime < 0 || automatic === vid.currentTime) return;
+      if (positioned) {
+        if (missedResume && vid.seeking && manualAfterMiss === undefined) manualAfterMiss = vid.currentTime;
+        return;
+      }
       viewerPosition = true;
       goal = vid.currentTime;
       if (episodeChain) episodeChain.start = goal;
