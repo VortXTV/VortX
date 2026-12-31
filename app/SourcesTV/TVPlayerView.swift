@@ -466,9 +466,11 @@ struct TVPlayerView: View {
         guard isEpisodePlaybackContext, seriesStickyKey != nil, downloadedPlayback == nil,
               let profile = ProfileStore.shared.activeID?.uuidString else { return nil }
         let ref = pendingAdvance?.issued == true ? pendingAdvance?.debridRef : curDebridRef
+        let mounted = pendingAdvance?.issued == true ? pendingAdvance?.meta : curMeta
         return WatchedRelease.mountedOrigin(
             stream: currentStream, url: curURL, resolvedHash: ref?.infoHash ?? currentTorrentHash,
-            groups: mountedSourceEvidence, profile: profile, selectedInstallation: mountedInstallation
+            groups: mountedSourceEvidence, profile: profile, selectedInstallation: mountedInstallation,
+            season: mounted?.season, episode: mounted?.episode
         )
     }
 
@@ -482,8 +484,10 @@ struct TVPlayerView: View {
               mount.panel.resumeInstallation == mountedInstallation else { return panelSourceEvidence }
         guard mount.owner.isCurrent, playbackMutationTarget.stillOwnsCurrentContext(core: core),
               let profile = ProfileStore.shared.activeID?.uuidString else { return [] }
+        if let panel = isolatedEpisodeSources[meta.videoId], !panel.groups.isEmpty, panel.evidence.isEmpty { return [] }
         return WatchedRelease.refreshingPanel(panelSourceEvidence, previous: mount.panel.evidence,
-            stream: curSourceStream, url: curURL, resolvedHash: nil, profile: profile, installation: mountedInstallation)
+            stream: curSourceStream, url: curURL, resolvedHash: nil, profile: profile, installation: mountedInstallation,
+            season: meta.season, episode: meta.episode)
     }
 
     private var panelSourceEvidence: [CoreStreamSourceGroup] {
@@ -5941,7 +5945,8 @@ struct TVPlayerView: View {
         let panel = WatchedRelease.episodePanel(
             titleID: titleID, videoID: videoID, groups: groups, previous: prior,
             stream: curSourceStream, url: curURL, resolvedHash: ref?.infoHash ?? currentTorrentHash,
-            profile: ProfileStore.shared.activeID?.uuidString, installation: mountedInstallation)
+            profile: ProfileStore.shared.activeID?.uuidString, installation: mountedInstallation,
+            season: media?.season, episode: media?.episode)
         isolatedEpisodeSources = stillCurrent ? isolatedEpisodeSources.filter { $0.key == curMeta?.videoId } : [:]
         isolatedEpisodeSources[videoID] = panel
         isolatedEpisodeSourceOwner = owner
@@ -12393,7 +12398,8 @@ struct TVPlayerView: View {
               let meta = curMeta, let failed = curURL, let stream = curSourceStream,
               stream.url == failed.absoluteString,
               let installation = mountedInstallation ?? WatchedRelease.mountedOrigin(
-                stream: stream, url: failed, resolvedHash: nil, groups: mountedSourceEvidence, profile: profile
+                stream: stream, url: failed, resolvedHash: nil, groups: mountedSourceEvidence, profile: profile,
+                season: meta.season, episode: meta.episode
               )?.installation,
               let request = AppleDirectSourceRefresh(
                 type: meta.type, libraryID: meta.libraryId, videoID: meta.videoId, season: meta.season,
