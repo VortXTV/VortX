@@ -48,9 +48,11 @@ internal class Media3ReferenceExtractor(
     private val capture: Media3EmbeddedReferenceCapture,
 ) : Extractor by delegate {
     private class Tee(val downstream: TrackOutput, val output: Media3ReferenceTrackOutput)
+    private class DemuxTee(val downstream: TrackOutput, val output: Media3DemuxProgressTrackOutput)
     private val extractorIdentity = Any()
     private var dolby: Mp4DolbyVision? = null
     private val textOutputs = LinkedHashMap<Int, Tee>()
+    private val demuxOutputs = LinkedHashMap<Int, DemuxTee>()
     private var initialized = false
 
     override fun getUnderlyingImplementation(): Extractor = delegate.underlyingImplementation
@@ -59,19 +61,38 @@ internal class Media3ReferenceExtractor(
         dolby = (capture.loadIdentity as? ExoMetadataInputs.Load)?.dolby
             ?.takeIf { it.attach(delegate is Mp4Extractor ||
                 try { delegate.underlyingImplementation is Mp4Extractor } catch (_: RuntimeException) { false }) }
-        if (!capture.initialize(extractorIdentity)) {
-            capture.fail() // A replacement extractor must not reuse the former extractor's EOS witness.
+        // A subtitle parser may be unusable before init. The original audio/video
+        // extractor can still prove its own end, but a replacement never can.
+        val text = capture.initialize(extractorIdentity)
+        val playback = capture.playbackEndWitness.initialize(extractorIdentity)
+        if (!playback) capture.playbackEndWitness.fail()
+        if (!text && !playback) {
+            capture.fail()
             delegate.init(output)
             return
         }
         initialized = true
         val observingOutput = object : ExtractorOutput by output {
+            override fun seekMap(map: androidx.media3.extractor.SeekMap) {
+                output.seekMap(map)
+                capture.playbackEndWitness.seekMap(extractorIdentity, map.durationUs)
+            }
+
             override fun track(id: Int, type: Int): TrackOutput {
                 val downstream = output.track(id, type)
                 if (type != C.TRACK_TYPE_TEXT) {
-                    if (textOutputs.containsKey(id)) capture.fail()
-                    return downstream
+                    if (textOutputs.containsKey(id)) capture.failTransport()
+                    if (type != C.TRACK_TYPE_AUDIO && type != C.TRACK_TYPE_VIDEO) return downstream
+                    val existingDemux = demuxOutputs[id]
+                    if (existingDemux != null) {
+                        if (existingDemux.downstream === downstream) return existingDemux.output
+                        capture.failTransport()
+                        return downstream
+                    }
+                    return Media3DemuxProgressTrackOutput(downstream, capture.playbackEndWitness,
+                        extractorIdentity).also { demuxOutputs[id] = DemuxTee(downstream, it) }
                 }
+                if (demuxOutputs.containsKey(id)) capture.failTransport()
                 val existing = textOutputs[id]
                 if (existing != null) {
                     if (existing.downstream === downstream) return existing.output
@@ -87,23 +108,26 @@ internal class Media3ReferenceExtractor(
         try {
             delegate.init(observingOutput)
         } catch (error: RuntimeException) {
-            capture.fail()
+            capture.failTransport()
             throw error
         }
     }
 
     override fun read(input: ExtractorInput, seekPosition: PositionHolder): Int {
-        capture.beginRead(extractorIdentity, input.position)
+        val startPosition = input.position
+        capture.beginRead(extractorIdentity, startPosition)
+        val startLength = runCatching { input.length }.getOrDefault(C.LENGTH_UNSET.toLong())
+        if (initialized) capture.playbackEndWitness.beginRead(extractorIdentity, input, startPosition, startLength)
         val observer = dolby?.takeIf { it.reading }
         val result = try {
             delegate.read(if (observer == null) input else DolbyHeaderInput(input, observer), seekPosition)
         } catch (error: IOException) {
             dolby?.retire()
-            capture.fail()
+            capture.failTransport()
             throw error
         } catch (error: RuntimeException) {
             dolby?.retire()
-            capture.fail()
+            capture.failTransport()
             throw error
         }
         if (observer?.reading == true) {
@@ -119,17 +143,21 @@ internal class Media3ReferenceExtractor(
             }
             else -> { capture.fail(); Media3EmbeddedReferenceCapture.ReadResult.CONTINUE }
         }
-        val length = if (result == Extractor.RESULT_END_OF_INPUT) {
-            runCatching { input.length }.getOrDefault(C.LENGTH_UNSET.toLong())
-        } else C.LENGTH_UNSET.toLong()
-        capture.endRead(extractorIdentity, input.position, capturedResult, length)
+        val length = runCatching { input.length }.getOrDefault(C.LENGTH_UNSET.toLong())
+        val endPosition = input.position
+        if (initialized) {
+            capture.playbackEndWitness.endRead(extractorIdentity, input, endPosition, result,
+                seekPosition.position, length)
+        }
+        capture.endRead(extractorIdentity, endPosition, capturedResult, length)
         return result
     }
 
     override fun seek(position: Long, timeUs: Long) {
         dolby?.seek(position)
         if (initialized) capture.seek(extractorIdentity, position, timeUs)
-        delegate.seek(position, timeUs)
+        if (initialized) capture.playbackEndWitness.seek(extractorIdentity, position, timeUs)
+        capture.transport { delegate.seek(position, timeUs) }
     }
 
     override fun release() {
@@ -138,6 +166,7 @@ internal class Media3ReferenceExtractor(
             capture.retire()
             textOutputs.values.forEach { it.output.release() }
             textOutputs.clear()
+            demuxOutputs.clear()
         }
         delegate.release()
     }
