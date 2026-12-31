@@ -252,7 +252,7 @@ internal fun List<StreamSource>.orderedForUpNext(
             val matching = prior.ranksWithTeam(row, groups, profile, target.season, target.episode)
             val picture = prior.format.picture?.let { StreamRanking.episodePicture(row.filename)?.changesFrom(it) }
             // Preserve all three audio ranks. At most two picture attributes can differ.
-            row to if (matching) 3 * voice + (picture ?: 0) else 9
+            row to if (matching) 3 * voice + (picture ?: 0) else 9 + voice
         }.sortedBy { it.second }.map { it.first }
     }
     val hint = prior.withUpNextFormat(this, groups, profile, target.season, target.episode)

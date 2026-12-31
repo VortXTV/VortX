@@ -205,6 +205,27 @@ class ContinueWatchingLabelTest {
         }
     }
 
+    @Test fun heardAudioBreaksTiesBetweenOtherTeamsWithoutVetoingTheOnlyCopy() {
+        val detail = show("Fargo")
+        val english = SourcePrefsSnapshot.DEFAULT.copy(audioLanguages = listOf("en"))
+        for (news in listOf(true, false)) {
+            val saved = remembered(detail, release("Fargo", 5, "FLUX", "old", news), heard = "fr")
+            assertNull(saved.editionKey)
+            assertNull(saved.dialogue)
+            val en = release("Fargo", 6, "NTb", "en", news, audio = "English")
+            val fr = release("Fargo", 6, "NTb", "fr", news, audio = "French")
+            val unknown = release("Fargo", 6, "NTb", "unlabelled", news)
+            val same = release("Fargo", 6, "FLUX", "same", news, audio = "English")
+            assertEquals(listOf(fr, unknown, en), ordered(detail, saved, en, unknown, fr, prefs = english))
+            assertEquals(listOf(same, fr, unknown, en), ordered(detail, saved, en, unknown, fr, same, prefs = english))
+            assertEquals(listOf(en), ordered(detail, saved, en, prefs = english))
+            assertEquals(listOf(en), ordered(detail, saved, fr, en, prefs = english.copy(preferredAudioOnly = true)))
+            assertEquals(listOf(en, fr), ordered(detail, saved, en, fr, prefs = english, pin = true))
+            assertEquals(listOf(en, fr), ordered(detail, saved, en, fr, prefs = english.copy(useAddonOrder = true)))
+            assertEquals(listOf(en, fr), ordered(detail, saved, en, fr, prefs = english, origin = target.id))
+        }
+    }
+
     @Test fun heardMainAudioCanOrderTheSameTeamButCannotBecomePlaybackIntentOrBroadenTheFilter() {
         val detail = show("Fargo")
         val english = SourcePrefsSnapshot.DEFAULT.copy(audioLanguages = listOf("en"))
