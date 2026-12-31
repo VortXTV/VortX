@@ -1433,7 +1433,7 @@ fun PlayerScreen(
         val pending = pendingEpisodeSwitch ?: return@LaunchedEffect
         val resolver = currentOnSwitchEpisode
         val outgoingRevision = sourceSwitchState.revision
-        val playAdmission: (() -> Boolean)? = if (pending.automatic || pending.retry) null else {
+        val playAdmission: (() -> Boolean)? = if (pending.automaticResolution || pending.providerGesture == null) null else {
             { sourceSwitchCoordinator.isCurrent(pending.authority) && pending.providerGesture?.invoke() == true }
         }
         resolveAndApplyPlayerEpisodeSwitch(
@@ -3436,8 +3436,9 @@ fun PlayerScreen(
     @Composable
     @androidx.compose.runtime.NonRestartableComposable
     fun BindProgressEffects() {
-        var lastPlaying by remember(playbackSessionKey, engine) { mutableStateOf<PlayerState?>(null) }
-        SideEffect { lastPlaying = playerState.lastPlayingFrame(lastPlaying, effectiveError) }
+        val closing = remember(playbackSessionKey, engine) { EpisodeClosingFrames() }
+        val autoplay = episodeEnd != null && episodeEndOptions(captionSettings.viewer).first.autoplay
+        SideEffect { closing.observe(playerState, effectiveError, SystemClock.elapsedRealtime()) }
         BindEpisodeEnd(episodeEnd, playerState, engine, skipTimeline, waitingForMarkers, isTvPlayer,
             remaining = visiblePrompt?.remainingSeconds,
             keep = { visibleSkip?.let { cancelAutomaticSkip(it, skipOwner()) } },
@@ -3494,12 +3495,15 @@ fun PlayerScreen(
             ) return@LaunchedEffect
             if (currentPlayable.serverAccessEnded() || !progressTimeline.admitsEnd(s)) return@LaunchedEffect
             val lateCredits = queueCount == 0 && episodeEnd?.watchingCredits == false &&
-                skipTimeline.canHandoffLateCredits(s, lastPlaying, currentPlayable, waitingForMarkers) && recoveryNext() != null
+                (skipTimeline.canHandoffLateCredits(s, closing.last, currentPlayable, waitingForMarkers) ||
+                    !episodeEnd.holdsCredits && closing.canHandoff(s, currentPlayable, skipTimeline, waitingForMarkers,
+                        autoplay, SystemClock.elapsedRealtime()) { engine.completedEpisodeInput(currentPlayable, s) }) &&
+                recoveryNext() != null
             if (isJunkDuration(s.durationMs, currentPlayable) || isJunkEof(s.positionMs, s.durationMs, currentPlayable) ||
                 skipTimeline.endsBeforeStory(s.positionMs, s.durationMs, pending = waitingForMarkers)) {
                 if (!lateCredits && (isJunkDuration(s.durationMs, currentPlayable) ||
                     !progressTimeline.completedCreditsSkip(s, skipTimeline, waitingForMarkers))) {
-                    // A forced rejected file offers only manual recovery or a return to details.
+                    // Without proof, a forced rejected file offers manual recovery or a return to details.
                     engine.disarmNextEpisodePrefetch("junk")
                     if (episodeStopAction(recoveryNext() != null, true, currentPlayable.userForcedSource) ==
                         EpisodeStopAction.RETIRE) retirePlayer() else runtimeMismatch = true
@@ -5142,7 +5146,7 @@ fun PlayerScreen(
                         sourceSwitchCoordinator.beginEpisodeRequest(sourceSwitchState, failed)?.let { authority ->
                             cancelAddonSubtitlePreparation()
                             sourceTerminalFence.reopenManualRetry(sourceSwitchState.revision)
-                            sourceSwitchState = beginPlayerEpisodeSwitch(sourceSwitchState, failed, authority, retry = true)
+                            sourceSwitchState = beginPressedEpisodeRetry(sourceSwitchState, failed, authority)
                         }
                     }
                 }
@@ -6152,6 +6156,18 @@ internal class PlayerMountAdmission(
     fun decoded(state: PlayerState) = !verifyingDecoder ||
         state.hasPlaybackReceipt() && state.acceptsEpisodeMain(playable, intent?.language, intent?.mayUseOtherMain == true)
 
+    fun hasDecodedMain(state: PlayerState) = verifyingDecoder && state.hasPlaybackReceipt() &&
+        state.acceptsEpisodeMain(playable, preferred = null)
+
+    // A confirmed foreign main with no matching track can spend a held copy. An
+    // unfinished decoder or a selectable alternative in this file cannot.
+    fun settledAudio(state: PlayerState, decision: InheritedAudioDecision) = when {
+        decoded(state) -> decision.verdict
+        decision.verdict == MountedAudioVerdict.WRONG && decision.matches.isEmpty() &&
+            hasDecodedMain(state) -> MountedAudioVerdict.WRONG
+        else -> MountedAudioVerdict.UNVERIFIED
+    }
+
     fun reveal(engine: Any, state: PlayerState, terminal: Boolean, userMuted: Boolean, restore: (Boolean) -> Unit): Boolean {
         if (!verifyingDecoder || pendingPicture || terminal || audio != MountedAudioVerdict.ACCEPTED ||
             checked?.first !== engine || checked?.second != state.audioTracks || !decoded(state) ||
@@ -6202,7 +6218,8 @@ private fun MountedAudioEffect(
     val decodedLanguage = playerState.metadata.audioLanguage?.takeIf {
         intent?.mayUseOtherMain == true && playerState.matchesDecodedAudio()
     }
-    LaunchedEffect(admission, engine, tracks, phase(), intent, started, decoded, decodedLanguage) {
+    val decodedMain = !decoded && admission.hasDecodedMain(playerState)
+    LaunchedEffect(admission, engine, tracks, phase(), intent, started, decoded, decodedLanguage, decodedMain) {
         if (phase() == DefaultTrackPhase.HELD_BY_EXPLICIT_SELECTION ||
             phase() == DefaultTrackPhase.WAITING_FOR_INVENTORY && tracks.isNotEmpty()) return@LaunchedEffect
         if (engine.state.value.audioTracks != tracks) return@LaunchedEffect
@@ -6231,8 +6248,8 @@ private fun MountedAudioEffect(
         if (phase() == DefaultTrackPhase.HELD_BY_EXPLICIT_SELECTION || current.hasError ||
             current.audioTracks != tracks || admission.intent != intent) return@LaunchedEffect
         admission.audio = when {
+            intent != null -> admission.settledAudio(current, inheritedAudioDecision(intent, tracks))
             !admission.decoded(current) -> MountedAudioVerdict.UNVERIFIED
-            intent != null -> inheritedAudioDecision(intent, tracks).verdict
             knownWrongAutomaticAudio(tracks, preferences, matchAudioSub) -> MountedAudioVerdict.WRONG
             else -> MountedAudioVerdict.ACCEPTED
         }
@@ -6264,19 +6281,24 @@ private fun AutomaticSourceEffects(
     val currentPlayable = sourceSwitchState.playable
     val inherited = currentPlayable.inheritedAudioIntent != null
     val audioAlternates = remember(outerPlaybackSessionId, currentPlayable.playbackContext?.identityKey ?: currentPlayable.mediaRef, inherited) {
-        AutomaticAudioAlternates(maxAlternates = if (inherited) 1 else 2)
+        AutomaticAudioAlternates(currentPlayable.inheritedAudioIntent)
     }
     LaunchedEffect(playbackSessionKey, admission.audio, sourceSwitchState.pendingSwitch, sourceOptions, playerExitRequested) {
         val audioVerdict = admission.audio
         if (audioVerdict != MountedAudioVerdict.WRONG || qualityMismatch || sourceSwitchState.isSwitching || playerExitRequested) return@LaunchedEffect
         playbackIntent.setSourceTerminal(true)
         if (!canSwitch) return@LaunchedEffect
-        val options = currentAutomaticSwitches(sourceOptions).filter(sourceSwitchState::admitsAutomaticSource)
+        val offered = currentAutomaticSwitches(sourceOptions)
+        val verified = offered.singleOrNull()?.takeIf { currentPlayable.inheritedAudioIntent?.requireDecodedMain == true }
+            ?.let { candidate ->
+                VerifiedEpisodeCopy(sourceSwitchState, candidate) { currentAutomaticSwitches(listOf(candidate)) }
+            }
+        val options = offered.filter { sourceSwitchState.admitsAutomaticSource(it, verified) }
         if (inherited && options.size != 1) return@LaunchedEffect
         val alternate = audioAlternates.next(sourceSwitchState.currentSource, options) ?: return@LaunchedEffect
         cancelPreparation()
         sourceSwitchCoordinator.beginRequest(outerPlaybackSessionId)?.let { authority ->
-            sourceSwitchState = beginPlayerSourceSwitch(sourceSwitchState, alternate, authority, automatic = true)
+            sourceSwitchState = beginPlayerSourceSwitch(sourceSwitchState, alternate, authority, automatic = true, verified = verified)
         }
     }
 

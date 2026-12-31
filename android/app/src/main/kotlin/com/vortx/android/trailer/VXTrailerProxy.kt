@@ -45,6 +45,8 @@ object VXTrailerProxy {
 
     private val windows = TrailerWindowReader()
 
+    internal fun denied(track: String): Boolean = windows.denial(track) != null
+
     /// How long a client has to send a complete request header before its socket is dropped, so a client that
     /// connects then stalls cannot pin a worker thread forever.
     private const val HEADER_TIMEOUT_MS = 15_000

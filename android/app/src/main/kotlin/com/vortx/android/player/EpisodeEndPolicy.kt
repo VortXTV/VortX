@@ -165,3 +165,40 @@ internal fun SkipTimeline.canHandoffLateCredits(
         !canOfferCredits(played, waiting)) return false
     return SkipSegments.activeAt(segments, end.positionMs) == SkipSegments.activeAt(segments, played.positionMs)
 }
+
+/** Only a short gap in a long episode can be a duration overstatement. A live,
+ * moving decoder and the exact source's complete input are independent witnesses. */
+internal class EpisodeClosingFrames {
+    var last: PlayerState? = null
+        private set
+    private var movedAt: Long? = null
+
+    fun observe(state: PlayerState, failed: Boolean, nowMs: Long) {
+        val prior = last
+        val frame = state.lastPlayingFrame(prior, failed)
+        last = frame
+        if (state.isBuffering || prior == null || frame == null || prior.seekLoad != frame.seekLoad ||
+            prior.seekRevision != frame.seekRevision || prior.durationMs != frame.durationMs ||
+            prior.startupEvidence != frame.startupEvidence || frame.positionMs - prior.positionMs !in 0L..2_000L)
+            movedAt = null
+        else if (frame.positionMs > prior.positionMs) movedAt = nowMs
+    }
+
+    fun canHandoff(end: PlayerState, playable: Playable, timeline: SkipTimeline, waiting: Boolean,
+                   autoplay: Boolean, nowMs: Long, readToEnd: () -> Boolean): Boolean {
+        val played = last ?: return false
+        val movement = movedAt ?: return false
+        if (!autoplay || waiting || nowMs - movement !in 0L..2_000L || end.durationMs < 600_000L ||
+            !end.hasEnded || end.hasError || end.isBuffering || end.seekPending || end.seekLoad <= 0L ||
+            end.seekRevision != end.seekLoad || !end.isRejectedPlayerEnd(playable) ||
+            !end.canOfferRecoveryNext(playable, false, 0L) || end.startupEvidence != played.startupEvidence ||
+            end.durationMs != played.durationMs || end.seekLoad != played.seekLoad ||
+            end.seekRevision != played.seekRevision || end.positionMs - played.positionMs !in 0L..2_000L ||
+            played.isPaused || !played.hasPlaybackReceipt() || timeline.holdsAdvance(played.positionMs)) return false
+        if (timeline.segments.any { it.kind == SkipSegment.Kind.CREDITS || it.end * 1000.0 > played.positionMs } &&
+            (!timeline.canOfferCredits(played, waiting) ||
+                SkipSegments.activeAt(timeline.segments, end.positionMs) != SkipSegments.activeAt(timeline.segments, played.positionMs)))
+            return false
+        return readToEnd()
+    }
+}

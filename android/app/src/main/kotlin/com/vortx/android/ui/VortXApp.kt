@@ -1485,7 +1485,7 @@ fun VortXApp(
                             upNext = null
                             val identity = historyIdentity
                             val target = NextEpisodePreloadPolicy.Target(episodeId, identity.acceptedRevision)
-                            vm.resolveEpisodeSwitch(episodeId, playAdmission, automatic, advance, confirmedEnglish) { remaining, publication, current ->
+                            vm.resolveEpisodeSwitch(episodeId, playAdmission, automatic, advance, confirmedEnglish, requestCurrent) { remaining, publication, current ->
                                 preloadTaskOwner.handoff(preloadPolicy, target, publication, remaining) {
                                     requestCurrent() && ownsReplacement() && historyIdentity === identity &&
                                         !retryingSource && !manualSourcePick && current()

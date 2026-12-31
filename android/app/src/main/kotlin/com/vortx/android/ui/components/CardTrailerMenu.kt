@@ -1,5 +1,6 @@
 package com.vortx.android.ui.components
 
+import android.content.res.Configuration
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
@@ -15,6 +16,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.lifecycle.Lifecycle
@@ -33,6 +36,7 @@ import com.vortx.android.model.TrackPreferencesStore
 import com.vortx.android.person.TMDBPersonClient
 import com.vortx.android.player.PlaybackOwnerEpoch
 import com.vortx.android.profile.ProfileStore
+import com.vortx.android.trailer.ManualTrailerOffer
 import com.vortx.android.trailer.TrailerCoordinator
 import com.vortx.android.trailer.cardTrailerTarget
 import com.vortx.android.trailer.catalogueTrailerId
@@ -58,10 +62,12 @@ internal fun CardTrailerMenu(
     expanded: Boolean,
     onDismiss: () -> Unit,
     onlyTrailer: Boolean = false,
+    trigger: FocusRequester? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    var selected by remember(item) { mutableStateOf(false) }
-    if (!expanded && !selected) return
+    var visit by remember(item) { mutableStateOf<Any?>(null) }
+    var returning by remember(item) { mutableStateOf(false) }
+    if (!expanded && visit == null && !returning) return
 
     val app = LocalContext.current.applicationContext as? VortXApplication
     val player by rememberUpdatedState(LocalCardTrailerPlayer.current)
@@ -86,11 +92,18 @@ internal fun CardTrailerMenu(
             RemoteConfig.isFeatureOn("trailers", RemoteConfigDefaults.FEATURE_TRAILERS)
     }
 
+    if (returning && visit == null && !expanded) {
+        RestoreTrailerFocus(trigger, { visit == null && admitted() }) { returning = false }
+        return
+    }
     val available = canOfferCardTrailer(item) && admitted()
-    if (!available && (onlyTrailer || selected)) {
-        LaunchedEffect(item) {
-            selected = false
-            onDismiss()
+    val attempted = visit
+    if (!available && (onlyTrailer || attempted != null)) {
+        LaunchedEffect(item, attempted) {
+            if (visit === attempted) {
+                visit = null
+                onDismiss()
+            }
         }
         return
     }
@@ -98,35 +111,56 @@ internal fun CardTrailerMenu(
         if (available) DropdownMenuItem(
             text = { Text(stringResource(R.string.card_play_trailer)) },
             onClick = {
-                if (admitted()) selected = true
+                if (admitted()) {
+                    returning = false
+                    visit = Any()
+                }
                 onDismiss()
             },
         )
         content()
     }
-    if (!selected || app == null || repo == null || owner == null || epoch == null) return
-    var failed by remember { mutableStateOf(false) }
-    DisposableEffect(lifecycle) {
+    val tap = attempted ?: return
+    if (app == null || repo == null || owner == null || epoch == null) return
+    var failed by remember(tap) { mutableStateOf(false) }
+    var offer by remember(tap) { mutableStateOf<ManualTrailerOffer?>(null) }
+    fun close() {
+        if (visit !== tap) return
+        offer?.dismiss()
+        visit = null
+        returning = trigger != null
+    }
+    DisposableEffect(lifecycle, tap) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_PAUSE) selected = false
+            if (event == Lifecycle.Event.ON_PAUSE) close()
         }
         lifecycle.addObserver(observer)
         onDispose { lifecycle.removeObserver(observer) }
     }
+    val choice = offer
+    if (choice != null) {
+        val tv = (LocalConfiguration.current.uiMode and Configuration.UI_MODE_TYPE_MASK) == Configuration.UI_MODE_TYPE_TELEVISION
+        TrailerOfferDialog(choice, tv, { visit === tap && admitted() }, ::close)
+        return
+    }
     AlertDialog(
-        onDismissRequest = { selected = false },
+        onDismissRequest = ::close,
         text = { Text(stringResource(if (failed) R.string.card_trailer_unavailable else R.string.card_trailer_loading)) },
         confirmButton = {
-            TextButton(onClick = { selected = false }) {
+            TextButton(onClick = ::close) {
                 Text(stringResource(if (failed) android.R.string.ok else android.R.string.cancel))
             }
         },
     )
-    LaunchedEffect(item) {
-        fun current() = selected && admitted()
+    LaunchedEffect(tap) {
+        val preferences = TrackPreferencesStore(app)
+        val languages = preferences.trailerAudioLanguages
+        val languageSetting = preferences.trailerLanguage
+        fun current() = visit === tap && admitted() && preferences.trailerLanguage == languageSetting &&
+            preferences.trailerAudioLanguages == languages
+        var refused: String? = null
         val playable = try {
             withTimeoutOrNull(20_000L) {
-                val languages = TrackPreferencesStore(app).trailerAudioLanguages
                 val target = item.cardTrailerTarget(::current) { id, type ->
                     withTimeoutOrNull(6_000L) {
                         val request = currentCoroutineContext()
@@ -141,11 +175,12 @@ internal fun CardTrailerMenu(
                 }, youtube = { key ->
                     TrailerCoordinator.trailerPlayable(
                         app, key, target.name, target.id.takeIf { it.startsWith("tt") },
-                        target.year?.take(4), target.type.id, forcedAudioLanguage = languages.firstOrNull(),
+                        target.year?.take(4), target.type.id,
+                        onIncomplete = { refused = it },
                     )
                 }, discover = { title ->
                     catalogueTrailerId(title, languages.firstOrNull() ?: "en", ::current)
-                })
+                }, explicitLanguage = languageSetting.isNotBlank())
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -153,10 +188,13 @@ internal fun CardTrailerMenu(
             null
         }
         when {
-            !current() -> selected = false
-            playable == null -> failed = true
+            !current() -> if (visit === tap) visit = null
+            playable == null -> {
+                offer = refused?.let { key -> ManualTrailerOffer(key, ::current) }
+                failed = offer == null
+            }
             else -> {
-                selected = false
+                visit = null
                 player?.invoke(playable)
             }
         }

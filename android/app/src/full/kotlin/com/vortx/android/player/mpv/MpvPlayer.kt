@@ -26,6 +26,8 @@ import com.vortx.android.player.AudioOutputReading
 import com.vortx.android.player.currentSoundRules
 import com.vortx.android.player.mpvAudioReading
 import com.vortx.android.player.matchesPlaybackInfo
+import com.vortx.android.player.hasPlaybackReceipt
+import com.vortx.android.player.stillEnded
 import com.vortx.android.player.BingeHandoffMark
 import com.vortx.android.player.BingeHandoffTrace
 import com.vortx.android.player.BingePrefetchArmGate
@@ -340,6 +342,34 @@ class MpvPlayer private constructor(
     private var originalPlaybackOwner: PlaybackOwnerToken? = null
 
     private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+
+    override fun completedEpisodeInput(playable: Playable, end: PlayerState): Boolean = synchronized(subtitleGenerationGate) {
+        val mounted = playingIdentity ?: return@synchronized false
+        !released.get() && originalPlaybackOwner?.isActive == true && playable.mountIdentity != null &&
+            playable.mountIdentity === mounted.mountIdentity && mounted.url == playable.url && end.stillEnded(_state.value) &&
+            metadataLoadIdentity.readToEnd(subtitleLoadGeneration.get())
+    }
+
+    private var lastFileCheckMs = 0L
+
+    // Called only on the active native clock. No additional requests, streams or observers.
+    private fun observeEpisodeInput() {
+        val current = _state.value
+        if (current.durationMs < 600_000L || current.durationMs - current.positionMs !in 0L..30_000L ||
+            current.isPaused || current.seekLoad != current.seekRevision || !current.hasPlaybackReceipt() ||
+            released.get() || originalPlaybackOwner?.isActive != true) return
+        val mounted = playingIdentity ?: return
+        if (mounted.playbackContext?.isSeriesEpisode != true || mounted.isLive || mounted.isTrailer ||
+            mounted.headers.keys.any { it.trim().equals("Range", ignoreCase = true) }) return
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastFileCheckMs < 500L) return
+        lastFileCheckMs = now
+        try {
+            metadataLoadIdentity.observeFileEnd(subtitleLoadGeneration.get(), ::currentPlayingEntryID, mpv::getPropertyString)
+        } catch (_: RuntimeException) {
+            // An unavailable counter cannot interrupt playback or supply a file-end witness.
+        }
+    }
 
     override fun opensFinalTransport(playable: Playable): Boolean = prefetchTarget(playable) != playable.url
 
@@ -692,6 +722,7 @@ class MpvPlayer private constructor(
                             }
                             _state.update { it.copy(positionMs = (value * 1000).toLong(),
                                 isBuffering = it.isBuffering && !recovered) }
+                            observeEpisodeInput()
                         }
                     }
                     if (!accepted) return
@@ -741,7 +772,7 @@ class MpvPlayer private constructor(
                 if (event.reason == MpvTerminalReason.REDIRECT && redirect != null) {
                     metadataLoadIdentity.redirected(redirect.parentID, redirect.firstID, redirect.count)
                 } else {
-                    metadataLoadIdentity.ended()
+                    metadataLoadIdentity.ended(eof = event.reason == MpvTerminalReason.EOF)
                 }
                 resetMotionSamples()
                 sessionAudioPreset.loading()
@@ -801,6 +832,7 @@ class MpvPlayer private constructor(
                     finalTransportStarted = true
                 }
                 MPVLib.Event.SEEK -> withPlaybackClock {
+                    metadataLoadIdentity.seek()
                     resetMotionSamples()
                     seekReceipt.moving(_state.value)
                     synchronized(prefetchLock) { keptOpenPosition.observeSeek() }
