@@ -2366,10 +2366,47 @@ extension EpisodeSourceReceipt.DirectNext {
 extension WatchedRelease {
     // Only persistent direct media may survive from preparation to playback.
     // A short-lived provider action must come from this advance's own reply.
+    // An add-on can label each episode with a different file hash. Reuse only
+    // the proved direct member of the watched edition, never the changed group alone.
+    fileprivate func changedFileGroup(_ row: CoreStream) -> Bool {
+        guard usesPerFileGroups, let group = row.behaviorHints?.bingeGroup, group != release else { return false }
+        return Self.perFileNamespace(group) == Self.perFileNamespace(release)
+    }
+
+    fileprivate func directSuccessors(_ groups: [CoreStreamSourceGroup], watching current: CoreStream,
+                                      title: String, target: DebridEpisode) -> [CoreStreamSourceGroup] {
+        guard usesPerFileGroups, let prior = EpisodePreparationSelection(current)?.url, ownsCurrent(current),
+              sameAddonName, let grade, StreamRanking.episodeFile(current).grade == grade,
+              groups.contains(where: { $0.streams.contains(where: changedFileGroup) }) else { return [] }
+        // Check the original reply for contradictory members before applying any viewer filter.
+        let verified = directNextGroups(groups, title: title, season: target.season, episode: target.episode,
+                                        watching: current, audio: observedAudio, excluding: [prior])
+        return verified.compactMap { group in
+            guard group.addon == addon else { return nil }
+            let rows = group.streams.filter { row in
+                guard changedFileGroup(row), let url = EpisodePreparationSelection(row)?.url,
+                      Self.admitsDirectURL(url, signedQueryOnly: true),
+                      matchesFileEdition(row, watching: current),
+                      Self.confirmsEpisode(row, season: target.season, episode: target.episode),
+                      let host = url.host, SourceIndexContract.isPublicPooledHost(host),
+                      !url.pathComponents.contains(where: { ["redirect", "resolve", "unrestrict"].contains($0.lowercased()) })
+                else { return false }
+                return true
+            }
+            return rows.isEmpty ? nil : CoreStreamSourceGroup(id: group.id, addon: group.addon, streams: rows)
+        }
+    }
+
     func admitsRetainedMember(_ row: CoreStream, url: URL, base: String?, watching current: CoreStream?,
                               season: Int?, episode: Int?, title: String?) -> Bool {
         guard let target = EpisodePlaybackIdentity.provenEpisodeNumbers(season: season, episode: episode),
               Self.confirmsEpisode(row, season: target.season, episode: target.episode) else { return false }
+        if changedFileGroup(row) {
+            guard let base, let current, let title, EpisodePreparationSelection(row)?.url == url else { return false }
+            return !directSuccessors([.init(id: base, addon: addon, streams: [row])],
+                                     watching: current, title: title,
+                                     target: .init(season: target.season, episode: target.episode)).isEmpty
+        }
         if let current, requiresFileProof(row) || (!usesPerFileGroups && current.behaviorHints?.bingeGroup == release),
            EpisodePreparationSelection(current) != nil {
             return admitsWatchedMember(row, url: url, base: base, watching: current,
@@ -2516,7 +2553,7 @@ extension EpisodeSourceReceipt {
               meta.libraryId == choice.seriesKey,
               let proof = owner.watchedRelease(choice, watching: directNext?.current, seriesTitle: directNext?.title, episodeTitle: directNext?.episodeTitle)
         else { return false }
-        if proof.requiresFileProof(row) {
+        if proof.requiresFileProof(row) || (prepared && proof.changedFileGroup(row)) {
             guard !resolved, let target = directNext, target.numberedCurrent else { return false }
             if !prepared { return admitsFreshResolution(row, url: url, base: base, meta: meta, choice: choice) }
             // Revalidate the live player's retained pair. No stale reply,
@@ -2590,7 +2627,8 @@ extension EpisodeSourceReceipt {
             }
         }
         if resolved { return true } // DebridRef admission and cache evidence are checked by the resolver.
-        if proof.admitsRetainedMember(row, url: url, base: base, watching: directNext?.current,
+        if !proof.changedFileGroup(row),
+           proof.admitsRetainedMember(row, url: url, base: base, watching: directNext?.current,
                                       season: meta.season, episode: meta.episode, title: meta.name) { return true }
         return !prepared && admitsFreshResolution(row, url: url, base: base, meta: meta, choice: choice)
     }
@@ -3008,6 +3046,17 @@ extension EpisodeSourceOwner {
             } == true
         }
         if proof.usesPerFileGroups {
+            if directOnly, cold == nil, ordinary.isEmpty, let origin, origin.libraryId == choice?.seriesKey,
+               origin.name == target.title, WatchedRelease.confirmsEpisode(current, meta: origin) {
+                let rotated = proof.directSuccessors(groups, watching: current, title: target.title,
+                                                      target: .init(season: numbers.season, episode: numbers.episode))
+                let prepared = rotated.compactMap { group -> CoreStreamSourceGroup? in
+                    let rows = group.streams.filter { allowed($0) }
+                    guard !rows.isEmpty else { return nil }
+                    return .init(id: group.id, addon: group.addon, streams: proof.preferredFiles(rows, watching: current))
+                }
+                if !prepared.isEmpty { return prepared }
+            }
             // The watched release under a new file group goes before a copy without one.
             if !compareFiles || !ordinary.isEmpty { return ordinary }
             let own = proof.directNextGroups(groups, title: target.title, season: numbers.season, episode: numbers.episode,

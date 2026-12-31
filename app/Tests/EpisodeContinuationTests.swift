@@ -1429,6 +1429,59 @@ extension EpisodeContinuationTests {
         let meta = PlaybackMeta(libraryId: "series", videoId: "next", type: "series", name: "Example",
                                 poster: nil, season: 1, episode: 2)
         let chosen = choice(perFileCurrent, release: currentGroup)
+        // Torrentio may assign a new group per video file. Only a direct, persistent
+        // member from the same provider, series and edition can be prepared early.
+        func rotating(_ rows: [CoreStream], origin meta: PlaybackMeta? = origin,
+                      installation: String = base, allow: (CoreStream) -> Bool = { _ in true }) -> [CoreStream] {
+            owner.automaticGroups([.init(id: installation, addon: addon, streams: rows)],
+                choice: chosen, season: 1, episode: 2, directOnly: true,
+                watching: perFileCurrent, preparingFrom: meta, checkingAudioFor: "Example",
+                allowing: allow).flatMap(\.streams)
+        }
+        let secondName = "Example.S01E02.1080p.WEB-DL.HEVC-NTb.mkv"
+        let replacement = row(secondName, release: nextGroup, path: "next")
+        let rival = row("Example.S01E02.1080p.WEB-DL.HEVC-OTHER.mkv", release: nextGroup)
+        let competing = row("Example.S01E03.1080p.WEB-DL.HEVC-NTb.mkv", release: nextGroup, extra: ["url": replacement.url!])
+        check(rotating([rival, replacement]) == [replacement] && rotating([replacement, rival]) == [replacement],
+              "the same team's numbered direct file is ready before the episode ends")
+        check(rotating([replacement, notice]) == [replacement] && rotating([replacement, perFileNext]) == [perFileNext],
+              "a notice does not defeat early preparation and an existing same-group offer still wins")
+        check(rotating([replacement], origin: nil).isEmpty && rotating([replacement], installation: base + "/other").isEmpty &&
+              rotating([replacement], allow: { _ in false }).isEmpty,
+              "a missing origin, other installation or applied exclusion prevents early preparation")
+        check(rotating([competing, replacement], allow: { $0 == replacement }).isEmpty &&
+              rotating([replacement, competing]).isEmpty,
+              "a hidden conflicting file cannot authorize an early open on the same URL")
+        let mismatches = [
+            rival, competing, row(secondName, release: String(nextGroup.dropLast())),
+            row(secondName, release: "other|" + String(repeating: "2", count: 40)),
+            row(secondName, release: nextGroup, path: "proxy"), row(secondName, release: nextGroup, path: "resolve"),
+            row(secondName, release: nextGroup, path: "api/v1/debrid/playback"),
+            row(secondName, release: nextGroup, query: "?token=once"), row(secondName, release: nextGroup, query: "?e=1"),
+            row("Other.S01E02.1080p.WEB-DL.HEVC-NTb.mkv", release: nextGroup),
+            row("Example.S01E02.720p.WEB-DL.HEVC-NTb.mkv", release: nextGroup)
+        ]
+        let held = owner.watchedRelease(chosen, episodeTitle: nil)!
+        func retains(_ next: CoreStream) -> Bool {
+            held.admitsRetainedMember(next, url: next.playableURL!, base: base, watching: perFileCurrent,
+                                      season: 1, episode: 2, title: "Example")
+        }
+        for (n, wrong) in mismatches.enumerated() {
+            check(rotating([wrong]).isEmpty && !retains(wrong), "rotating group is not enough for early admission \(n)")
+        }
+        let warmed = EpisodeSourceReceipt(videoID: "next", owner: owner)
+        warmed.expectDirectNext(from: origin, route: .init(after: 0, rows: navigation), rows: navigation,
+            current: perFileCurrent, url: perFileCurrent.playableURL, exhausted: [], audio: "en")
+        func openPrepared(_ r: EpisodeSourceReceipt) -> Bool {
+            r.admitsMemberForPlayback(replacement, url: replacement.playableURL!, base: base, meta: meta,
+                                      choice: chosen, resolved: false, prepared: true)
+        }
+        check(retains(replacement) && openPrepared(warmed) && !openPrepared(warmed),
+              "the live player rechecks and consumes a prepared per-file successor only once")
+        check(!openPrepared(receipt(perFileCurrent, [replacement, competing])) &&
+              !openPrepared(EpisodeSourceReceipt(videoID: "next", owner: owner)),
+              "a stale inventory or a new player cannot claim a prepared per-file handoff")
+
         let rejected = row("Example.S01E02.German.1080p.WEB-DL.HEVC-NTb.mkv", release: nil, path: "blocked")
         for (otherInputs, rows) in [(false, [high, backup]), (true, [high, backup]), (true, [high, backup, rejected])] {
             let r = receipt(perFileCurrent, rows)
