@@ -3738,12 +3738,14 @@ for (const mode of ["FA labelled", "FB no language", "My audio", "manual Next", 
       assert.deepEqual(f.web[0].options.fallbacks, [direct.url]);
       assert.equal(f.web[0].options.continuity.minimumFloor, 2160);
       assert.equal(f.web[0].options.continuity.episodeSiblings, true);
+      assert.equal(f.web[0].options.episodeStart, mode === "direct drawer" ? "drawer" : "next");
       assert.equal(f.requests.filter(id => id === "tt9:1:" + target).length, 1);
     }
     assert.equal(f.creates.length, checked ? 2 : 1, f.requests.join(", "));
     assert.equal(f.urls.length, allowed ? 2 : 1);
     if (allowed) {
       assert.equal(f.urls[1], "http://127.0.0.1:49152/" + next.infoHash + "/" + next.fileIdx);
+      assert.equal(f.starts[1], mode === "drawer jump" ? 75 : null, "only the chosen episode sends a start to mpv");
       assert.equal(f.requests.filter(id => id === "tt9:1:" + target).length, 1);
     }
   });
@@ -3779,5 +3781,6 @@ for (const action of ["EOF","Next","drawer"]) for (const mode of ["direct","play
     assert.deepEqual(f.starts,[]);
     assert.deepEqual(f.creates,[]);
     assert.equal(f.web[1]?.url,["direct","playback","missing next"].includes(mode) ? next.url : undefined);
+    if (f.web[1]) assert.equal(f.web[1].options.episodeStart, action === "drawer" ? "drawer" : "next");
   });
 }

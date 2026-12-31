@@ -8,7 +8,7 @@ import { createFakeDom, FakeEvent } from "./fixtures/fakeDom.mjs";
 // Only the add-on response, account storage and browser media device are simulated.
 const route = globalThis.episodeRoute = {};
 const store = `export const installedUrls=()=>globalThis.episodeRoute.providers?.map(a=>a.transportUrl) ?? [], captureProgressAdmission=()=>()=>true,
-  recordProgress=(_,at,duration)=>globalThis.episodeRoute.progress?.push([at,duration]), cwPosition=()=>0, completedMovieIds=()=>null, completedEpisodeIds=()=>new Set(),
+  recordProgress=(_,at,duration)=>globalThis.episodeRoute.progress?.push([at,duration]), cwPosition=id=>globalThis.episodeRoute.saved?.[id] ?? 0, completedMovieIds=()=>null, completedEpisodeIds=()=>new Set(),
   cwProgressForEpisodes=ids=>ids.map(()=>0), cwResumeId=()=>null, inLibrary=()=>false, toggleLibrary=()=>{},
   hasNativeAccountProjection=()=>false, canEditAccountWatchlist=()=>false, inAccountWatchlist=()=>false, setAccountWatchlist=()=>false;`;
 const detailMocks = {
@@ -1555,5 +1555,161 @@ for (const kind of ["decoder failure","spent return","stall"]) {
     assert.deepEqual(route.progress,[]);
     assert.deepEqual(openings,[row(3,1).url]);
     assert.deepEqual(route.opens,[row(1,1).url,row(2,1).url,row(kind === "decoder failure" ? 3 : 2,1).url]);
+  });
+}
+
+for (const action of ["drawer", "jump", "Previous", "Next", "EOF", "Next sibling", "drawer sibling"]) {
+  test("episode start uses the requested action and target (" + action + ")", async t => {
+    const first = await start(t);
+    route.saved = { "tt7:1:1":227, "tt7:1:2":417.5, "tt7:1:3":809 };
+    t.after(() => { delete route.saved; });
+    if (action === "EOF") {
+      Object.assign(first, { currentTime:first.duration, ended:true });
+      first.dispatchEvent(new FakeEvent("ended"));
+    } else if (action === "jump") drawer(3);
+    else if (action.startsWith("drawer")) drawer(2);
+    else await next();
+    await flush();
+    if (action.endsWith("sibling")) await fail();
+    if (action === "Previous") {
+      playing();
+      assert.equal(player.handlePlayerGamepad({ action:"previous" }), true);
+      await flush();
+    }
+    const n = action === "Previous" ? 1 : action === "jump" ? 3 : 2;
+    const v = video();
+    assert.equal(v.src, row(n, action.endsWith("sibling") ? 2 : 1).url);
+    v.seekable = { length:1, start:() => 0, end:() => v.duration };
+    v.dispatchEvent(new FakeEvent("loadedmetadata"));
+    assert.equal(v.currentTime,0,"wait for a playing picture");
+    playing();
+    assert.equal(v.currentTime, action === "EOF" || action.startsWith("Next") ? 0 : route.saved["tt7:1:" + n]);
+  });
+}
+
+for (const mode of ["late duration", "late range", "early sample", "user zero", "user forward", "abandoned", "sibling", "changed source", "ignored seek", "late length", "user transport", "user before picture"]) {
+  test("episode start protects a pending drawer resume (" + mode + ")", async t => {
+    await start(t);
+    route.saved = { "tt7:1:2":417.5 };
+    route.progress = [];
+    t.after(() => { delete route.saved; delete route.progress; });
+    drawer(2);
+    await flush();
+    const v = video();
+    let ready = ["early sample", "ignored seek"].includes(mode), at = 0;
+    const accepted = [];
+    Object.defineProperty(v, "currentTime", {
+      get:() => at,
+      set:value => {
+        if (value === 417.5 && (!ready || mode === "ignored seek")) return;
+        accepted.push(value);
+        at = value;
+      },
+    });
+    v.duration = mode === "late duration" ? NaN : mode === "late length" ? 12 : 1500;
+    v.seekable = { length:1, start:() => 0, end:() => ready ? 1500 : 1 };
+    v.dispatchEvent(new FakeEvent("loadedmetadata"));
+    if (mode === "user before picture") host.querySelector("#pl-ff").click();
+    playing();
+    if (mode === "early sample") at = 0.5;
+    if (mode === "user transport") {
+      v.currentTime = 37;
+      v.dispatchEvent(new FakeEvent("seeking"));
+    } else if (mode === "user forward" || mode === "user zero") {
+      host.querySelector(mode === "user zero" ? "#pl-rew" : "#pl-ff").click();
+    } else if (mode !== "user before picture") {
+      if (mode === "ignored seek") at = 10.344;
+      else if (!ready) at = 1;
+      v.dispatchEvent(new FakeEvent("timeupdate"));
+      assert.deepEqual(route.progress, [], "an unconfirmed opening time cannot erase the saved position");
+    }
+    if (mode === "abandoned") player.close();
+    if (mode === "sibling") await fail();
+    if (mode === "changed source") v.currentSrc = "https://media.invalid/other.mp4";
+    ready = true;
+    if (mode === "early sample") at = 417.5;
+    v.duration = 1500;
+    for (const event of ["durationchange", "progress", "canplay", "seeked", "timeupdate"]) v.dispatchEvent(new FakeEvent(event));
+    if (["abandoned", "sibling", "changed source", "ignored seek"].includes(mode)) {
+      assert.deepEqual(accepted, []);
+      assert.deepEqual(route.progress, []);
+      if (mode === "sibling") {
+        const replacement = video();
+        assert.equal(replacement.src,row(2,2).url);
+        replacement.seekable = v.seekable;
+        replacement.dispatchEvent(new FakeEvent("loadedmetadata"));
+        playing();
+        assert.equal(replacement.currentTime,417.5);
+      }
+      return;
+    }
+    const expected = mode === "user zero" ? 0 : mode === "user transport" ? 37 : mode.startsWith("user") ? 10 : 417.5;
+    assert.deepEqual(accepted, [expected], "one accepted seek, with no late jump");
+    assert.deepEqual(route.progress, [[expected,1500]]);
+  });
+}
+
+for (const action of ["Next", "drawer"]) {
+  test("episode start adopts the prepared next element without losing the action (" + action + ")", async t => {
+    const first = await start(t);
+    const created = [];
+    const make = document.createElement.bind(document);
+    t.mock.method(document,"createElement",(...args) => {
+      const element = make(...args);
+      if (args[0] === "video") created.push(element);
+      return element;
+    });
+    t.mock.method(globalThis,"fetch",async () => new Response(new Uint8Array([1,2]),{ status:206,
+      headers:{ "Content-Range":"bytes 0-1/1000000", "Content-Length":"2" } }));
+    route.saved = { "tt7:1:2":417.5 };
+    t.after(() => { delete route.saved; });
+    first.buffered = { length:1, start:() => 0, end:() => first.duration };
+    first.currentTime = 1450;
+    first.dispatchEvent(new FakeEvent("timeupdate"));
+    await flush();
+    const prepared = created.find(v => v.preload === "auto");
+    assert.ok(prepared);
+    prepared.seekable = { length:1, start:() => 0, end:() => prepared.duration };
+    if (action === "drawer") drawer(2);
+    else await next();
+    await flush();
+    assert.ok(video() === prepared);
+    assert.equal(prepared.currentTime,0);
+    playing();
+    assert.equal(prepared.currentTime,action === "drawer" ? 417.5 : 0);
+    assert.deepEqual(route.opens,[row(1,1).url,row(2,1).url]);
+  });
+}
+
+for (const mode of ["duration correction", "no safe landing", "viewer override"]) {
+  test("episode start holds a saved place in the last ten seconds until confirmed (" + mode + ")", async t => {
+    await start(t);
+    route.saved = { "tt7:1:2":1495 };
+    route.progress = [];
+    t.after(() => { delete route.saved; delete route.progress; });
+    drawer(2);
+    await flush();
+    const v = video();
+    v.seekable = { length:1, start:() => 0, end:() => v.duration };
+    v.dispatchEvent(new FakeEvent("loadedmetadata"));
+    playing();
+    assert.equal(v.duration,1500);
+    assert.equal(v.currentTime,0);
+    v.dispatchEvent(new FakeEvent("timeupdate"));
+    assert.deepEqual(route.progress, [], "the opening clock is not a landing at 1495");
+    if (mode === "no safe landing") {
+      v.currentTime = 16;
+      v.dispatchEvent(new FakeEvent("timeupdate"));
+      await flush();
+      assert.notEqual(video(),v);
+      assert.deepEqual(route.progress,[]);
+      return;
+    }
+    if (mode === "viewer override") host.querySelector("#pl-ff").click();
+    v.duration = 1800;
+    v.dispatchEvent(new FakeEvent("durationchange"));
+    v.dispatchEvent(new FakeEvent("seeked"));
+    v.dispatchEvent(new FakeEvent("timeupdate"));
+    assert.deepEqual(route.progress,[[mode === "viewer override" ? 10 : 1495,1800]]);
   });
 }

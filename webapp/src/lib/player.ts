@@ -163,6 +163,8 @@ export interface PlayOptions {
   /** Where to start, in seconds, in place of the saved place. A source switch can explicitly request zero. Needs `item`. Used once, by the
    *  first source of this play that loads; a source that fails before loading passes it on to the next one. */
   startSeconds?: number;
+  /** Previous and a specific episode selection resume. Next and automatic advance start at zero. */
+  episodeStart?: "drawer" | "next";
   /** Find the next episode's sources and pick ahead of time (never opening a link). Asked once at forty percent
    *  of the play and once more near the credits (see nextEpisodeTiming); a fallback source is the same play. */
   onPrepareNextEpisode?: () => void;
@@ -567,7 +569,12 @@ async function mountAndLoad(
   const retryAllowed = () => recoveredPosition !== undefined
     ? opts.badSourceAutoRetry?.() === true && fileRecovery?.current()
     : !episodeChain || !automaticRetry || opts.badSourceAutoRetry?.() !== false;
-  let positioned = start === undefined;
+  const saved = opts.episodeStart === "drawer" && start === undefined && opts.startSeconds === undefined &&
+    !opts.live && !opts.providerBound && !opts.privatePlayback && !protectedPlay && opts.item?.type === "series" &&
+    opts.item.resumeId && ownsPlay() ? cwPosition(opts.item.resumeId) : 0;
+  const drawerResume = Number.isFinite(saved) && saved > 5;
+  let positioned = start === undefined && !drawerResume;
+  let viewerPosition = false;
   let refused = false;
   const refuseSwitch = () => {
     if (refused || !isCurrentSource()) return;
@@ -580,7 +587,7 @@ async function mountAndLoad(
       else if (!offerInterruptedEnd()) guard?.choose();
     } else if (isCurrentSource() && !(episodeAdvance === "requested" && sessionProgressAdmission() && guard?.changingEpisode?.())) close();
   };
-  let goal = start ?? 0;
+  let goal = start ?? (drawerResume ? saved : 0);
   if (start !== undefined) {
     const item = opts.item, id = item?.id, resumeId = item?.resumeId;
     // Only an automatic repair of this exact playhead may use the final
@@ -611,7 +618,7 @@ async function mountAndLoad(
   const waitForPicture = !isHls(url) && (guard?.allowUnknownAudio || guard?.requireMainEnglish || !!episodeChain);
   // Manual playback can save its position and look up a listing even on a
   // decoder that never exposes dimensions. Automatic media still needs proof.
-  const credited = () => !refused && (playedHeight !== null || (start === undefined && !episodeChain && requiredHeight === null));
+  const credited = () => positioned && !refused && (playedHeight !== null || (start === undefined && !episodeChain && requiredHeight === null));
   let acceptedAudio: string | undefined;
   const acceptPicture = (playing: boolean): boolean => {
     if (!guard) return true;
@@ -1003,9 +1010,11 @@ async function mountAndLoad(
     onResumeFailedSource: recovery?.resume,
     // Only a deliberate control movement can retarget an outstanding repair
     // seek. A decoder clamp or an unsolicited seeked event still has to match.
-    onViewerSeek: automaticRetry && start !== undefined ? time => {
-      if (!positioned && !refused && ownsPlay() && Number.isFinite(time) && time >= 0 && time < vid.duration) {
+    onViewerSeek: drawerResume || (automaticRetry && start !== undefined) ? time => {
+      if (!positioned && !refused && ownsPlay() && Number.isFinite(time) && time >= 0 &&
+          (time < vid.duration || (drawerResume && !Number.isFinite(vid.duration)))) {
         goal = time;
+        if (drawerResume) viewerPosition = true;
         if (interruptedEnd && !interruptedEnd.offered) {
           if (closingEpisode(time, vid.duration)) interruptedEnd.position = time;
           else interruptedEnd = undefined;
@@ -1296,7 +1305,8 @@ async function mountAndLoad(
   // A sliding live window can have a finite duration. It is never a VOD
   // playhead or completion, even when the listing uses a movie or series ID.
   if (opts.item) {
-    wireResume(vid, channel || opts.providerBound ? undefined : opts.item, ownsPlay, source.prepared, start !== undefined);
+    if (!opts.episodeStart) wireResume(vid, channel || opts.providerBound ? undefined : opts.item, ownsPlay,
+      source.prepared, start !== undefined);
     if (!channel && !opts.providerBound && !opts.privatePlayback) controller.finishOnClose = wireProgress(vid, opts.item, ownsPlay,
       () => !interruptedEnd?.offered && credited() && (!guard || (playedHeight === null ? requiredHeight === null : acceptPicture(true))),
       () => {
@@ -1469,6 +1479,48 @@ async function mountAndLoad(
     if (!positioned && vid.seeking) vid.addEventListener("seeked", firstFrame, { once: true });
     else firstFrame();
   }, { once: true });
+  if (drawerResume) {
+    // Wait for this file to present a picture, even on a prepared element.
+    // Metadata, the first picture and the seekable range can arrive in any order.
+    let requested = false;
+    const resume = () => {
+      if (positioned || refused || !firstAddress || !ownsPlay() || vid.error || vid.ended || vid.seeking ||
+          vid.srcObject || vid.mediaKeys || vid.currentSrc !== firstAddress || vid.src !== firstAddress ||
+          (hls ? hls.media !== vid || hls.url !== url || hls.latestLevelDetails?.live === true : firstAddress !== new URL(url).href)) return;
+      const at = vid.currentTime;
+      if ((requested || viewerPosition) && at >= goal - 0.25 && at <= goal + 1) {
+        positioned = true;
+        firstFrame();
+        return;
+      }
+      // An ignored seek must not authorize a write at the opening clock or a
+      // surprise jump much later. Use the existing failed-start path.
+      if (viewerPosition) return;
+      if (at >= 15) return refuseSwitch();
+      if (requested || vid.readyState < 2 || !Number.isFinite(vid.duration) ||
+          goal >= vid.duration - START_END_MARGIN_SECONDS) return;
+      try {
+        const ranges = vid.seekable;
+        for (let i = 0; i < ranges.length; i++) {
+          if (goal < ranges.start(i) || goal >= ranges.end(i)) continue;
+          requested = true;
+          vid.currentTime = goal;
+          return;
+        }
+      } catch { /* A range may disappear while the source is opening. */ }
+    };
+    // A system transport can seek without using our buttons. A seek reported
+    // after our own request still needs to land at the requested position.
+    vid.addEventListener("seeking", () => {
+      if (requested || viewerPosition || positioned || refused || !ownsPlay() || vid.error ||
+          !Number.isFinite(vid.currentTime) || vid.currentTime < 0) return;
+      viewerPosition = true;
+      goal = vid.currentTime;
+      if (episodeChain) episodeChain.start = goal;
+    });
+    for (const event of ["playing", "loadeddata", "durationchange", "canplay", "progress", "seeked", "timeupdate"])
+      vid.addEventListener(event, resume);
+  }
   if (episodeChain) vid.addEventListener("ended", () => {
     if (vid.ended && !vid.error && !vid.seeking && playedHeight === null && ownsPlay()) refuseSwitch();
   });
@@ -2085,7 +2137,8 @@ function wireFileRecovery(host: HTMLElement, video: HTMLVideoElement, owns: () =
     const label = sessionOptions.sourceFacts?.get(sessionFallbacks[sessionIndex])?.resolution ?? null;
     const floor = Math.max(requiredFloor, playedFloor, playingFloor(label, video.videoWidth, video.videoHeight) ?? 0);
     if (!floor || (direct && (label === null || direct.measuredOnly) && !playedHeight)) return choose(loading);
-    const saved = !sessionOptions.providerBound && position === null && !(at > 0) ? cwPosition(item.resumeId ?? item.id) : 0;
+    const saved = !sessionOptions.providerBound && !sessionOptions.episodeStart && position === null && !(at > 0)
+      ? cwPosition(item.resumeId ?? item.id) : 0;
     // A browser may report the partial seek position even when the requested resume never landed.
     const offset = pendingStart() ?? (Number.isFinite(at) && at > 0 ? at : position ?? (saved > 5 ? saved : 0));
     const canReturn = () => !chain && !!direct?.reopen && !!playedHeight && offset > 0 &&

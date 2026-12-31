@@ -295,6 +295,9 @@ interface DetailState {
 
 /** Who started a play: the viewer (a press, a row, a variant) or the binge (the next episode on its own). */
 type PlayHow = "viewer" | "binge";
+// A source change carries a clock. An episode change carries the action, even
+// when the viewer chose the very same episode that Next would have opened.
+type PlayPosition = number | "drawer" | "next";
 type ResumeStart = { position: number; current: () => boolean };
 
 // Aborts the in-flight backend-trailer probe when the user navigates to another title.
@@ -4045,7 +4048,7 @@ function cancelTorrentCheck(owner: DetailState): void {
 // Verify before spending the deep link or replacing the current player. A confirmation belongs
 // to the exact file, viewer and listing that rendered it, even across a slow native start.
 async function checkDesktopFile(owner: DetailState, stream: Stream,
-  file: ReturnType<typeof desktop.torrentFile>, how: PlayHow, position?: number, minimum?: WatchedSource | null): Promise<void> {
+  file: ReturnType<typeof desktop.torrentFile>, how: PlayHow, position?: PlayPosition, minimum?: WatchedSource | null): Promise<void> {
   cancelTorrentCheck(owner);
   const video = owner.openEpisode, meta = owner.meta, groups = owner.groups;
   const reject = () => {
@@ -4103,7 +4106,7 @@ async function checkDesktopFile(owner: DetailState, stream: Stream,
         if (!retained()) return;
         if (direct) {
           cancelTorrentCheck(owner);
-          return playStream(direct, "binge", minimum);
+          return playStream(direct, "binge", minimum, undefined, undefined, position);
         }
       }
       if (!proof) return reject();
@@ -4149,10 +4152,12 @@ function claimListing(owner: DetailState): boolean {
 /** A deliberate play always opens the chosen row. Automatic recovery and next-episode
  *  selection need separate evidence of continuity (see bingePick). */
 async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" | "cold" | ResumeStart = "viewer", minimum: WatchedSource | null = null, resumeAt?: number,
-  checkedFile?: desktop.CheckedTorrentFile & { priorLanguage?: string }, selectedPosition?: number,
+  checkedFile?: desktop.CheckedTorrentFile & { priorLanguage?: string }, position?: PlayPosition,
   privatePlayback = !!state?.privatePlayback): Promise<void> {
   // Watch/Resume is a user gesture, but the app still picked the actual row.
   const fromHome = typeof choice === "object" ? choice : undefined;
+  const selectedPosition = typeof position === "number" ? position : undefined;
+  const episodeStart = typeof position === "string" ? position : undefined;
   const refreshed = choice === "refound" || choice === "cold";
   const how: PlayHow = choice === "binge" || refreshed ? "binge" : "viewer";
   if (hasArchive(stream)) return;
@@ -4191,7 +4196,7 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
   const file = torrent ? desktop.torrentFile(checkedFile ? { ...stream, fileIdx: checkedFile.index } : stream) : null;
   if (owner && !claimListing(owner)) return;
   if (torrent && owner && !checkedFile && (movie || file)) {
-    return checkDesktopFile(owner, stream, file, how, selectedPosition, minimum);
+    return checkDesktopFile(owner, stream, file, how, position, minimum);
   }
   if (torrent && !file) {
     if (owner) {
@@ -4444,6 +4449,7 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
       } : undefined,
       checkedFile,
       canControl: () => ownsSelection() && ownsProfile() && currentPlayToken() === token,
+      episodeStart,
       startSeconds: how === "viewer" ? selectedPosition ?? useLinkOffer(episode?.id ?? nativeMeta?.id) : undefined,
       item: nativeMeta
         ? {
@@ -5162,6 +5168,7 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
         if (result) observeStart(owner, played, result);
       }
     },
+    episodeStart,
     startSeconds,
   });
 
@@ -5365,11 +5372,12 @@ function nextStream(groups: StreamGroup[], watched: WatchedSource | null, episod
  *  watched, nothing starts: the player gives way to the episode's sources and a note, focus (the TV remote's too)
  *  lands on the first source, and the note is read out once. With no rows, focus goes to Refresh on the incoming episode. */
 async function playNextPick(owner: DetailState, watched: (() => WatchedSource | null) | null, current: () => boolean,
-  cold?: () => ColdSource | null, retryAt?: number): Promise<void> {
+  action: "drawer" | "next" | "retry", cold?: () => ColdSource | null, retryAt?: number): Promise<void> {
   if (state !== owner || !current()) return;
   const episode = owner.openEpisode;
   let anchor = watched?.() ?? null;
   let top = nextStream(owner.groups, anchor, episode);
+  const position = action === "retry" ? undefined : action;
   let refound = retryAt !== undefined;
   // Skip the extra await on a warm hit. A miss gets one complete provider re-list for this viewer.
   // Without a witnessed source the native shell can still refresh an empty picker.
@@ -5385,11 +5393,11 @@ async function playNextPick(owner: DetailState, watched: (() => WatchedSource | 
     if (fallback) {
       const { preferredQuality, sourceOrder, preferKeywords } = getSettings();
       top = coldPick(owner.groups, continuityGroups(owner.groups), fallback, preferredQuality, sourceOrder, releases(), preferKeywords);
-      if (top) return playStream(top, "cold", fallback.minimum);
+      if (top) return playStream(top, "cold", fallback.minimum, undefined, undefined, position);
     }
   }
   if (top && anchor) return playStream(top, refound ? "refound" : "binge",
-    anchor.tier === "peer" ? { ...anchor, peerCurrent: current } : anchor, retryAt);
+    anchor.tier === "peer" ? { ...anchor, peerCurrent: current } : anchor, retryAt, undefined, position);
   const rows = desktop.isDesktop() ? displayedGroups(shownReleases()).flatMap(group => group.streams) : [];
   const unresolved = rows.length > 0 && rows.every(row => isTorrent(row) && !desktop.torrentFile(row));
   if (!unresolved && !qualityHeld(rankedFiltered())) useLinkOffer(owner.openEpisode?.id);
@@ -5567,7 +5575,7 @@ async function playEpisodeById(episode: Video | "choose", owner: DetailState, to
   // Dispatch the watched row before ranking the full manual list, in the same gesture on a warm hit.
   // A refresh or a held choice has already drawn the appropriate page and focus.
   const groups = owner.groups;
-  const starting = playNextPick(owner, anchor, current, cold, retryAt);
+  const starting = playNextPick(owner, anchor, current, action, cold, retryAt);
   if (state === owner && owner.openEpisode === episode && owner.groups === groups && !owner.bingeHeld) render();
   await starting;
   if (withdrawn()) return choose();
