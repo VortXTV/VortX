@@ -173,7 +173,24 @@ internal fun String.episodeRouteLabel(): String = if (length < 20) this else del
     }
 }
 
-internal fun HttpUrl.episodePathLabels(): List<String> = pathSegments.map { it.episodeRouteLabel() }
+internal fun HttpUrl.episodePathLabels(): List<String> {
+    val leaf = pathSegments.last()
+    // Only the known opaque fields of a named playback/proxy route can contain
+    // arbitrary labels, including a complete SxxEyy between two separators.
+    val start = when {
+        leaf.substringAfterLast('.', "").lowercase() !in mediaExtensions || !numberedFile.containsMatchIn(leaf) -> -1
+        pathSegments.take(4) == listOf("api", "v1", "debrid", "playback") -> 4
+        pathSegments.take(3) == listOf("api", "v1", "proxy") && pathSegments.size == 5 &&
+            pathSegments[3].startsWith("e.") -> 3
+        else -> -1
+    }
+    return pathSegments.mapIndexed { index, part ->
+        if (start < 0 || index < start || index == pathSegments.lastIndex) part.episodeRouteLabel()
+        else part.split('.').joinToString(".") { field ->
+            if (deliveryCode.matches(field) && field.isDeliveryCode()) "q" else field.episodeRouteLabel()
+        }
+    }
+}
 
 // Check isolated episode components as well as combined SxxEyy names. The last numeric
 // component can be an episode, while earlier numbers can be pack indexes and longer IDs opaque.
