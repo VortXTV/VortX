@@ -1116,6 +1116,10 @@ extension EpisodeAudioSelectionTests {
                   StreamRanking.isNamedLike(prior, interview, episodeTitles: ["Interview"]) &&
                   !StreamRanking.isNamedLike(prior, french, episodeTitles: []) &&
                   !StreamRanking.isNamedLike(prior, other, episodeTitles: []), "only the watched name counts")
+            let near = Int64(3_000_000_000)
+            check(StreamRanking.isExtra(row(2, size: 60_000_000), largest: near, watched: near, watchedFile: row(1)) &&
+                  !StreamRanking.isExtra(row(2, size: 300_000_000), largest: near, watched: near, watchedFile: row(1)),
+                  "a tiny file with the right name does not replace a full episode")
         }
         let nearest = row(2, path: "one", size: 3_010_000_000)
         let farther = row(2, path: "two", size: 3_100_000_000)

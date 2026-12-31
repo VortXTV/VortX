@@ -418,6 +418,9 @@ enum AppleCWSelectionTests {
                       "a pack size on another row cannot turn the right file into a clip " + wrong)
             }
             previousEntry.sourceRow = .init(filename: "Example.S01E01.2160p.WEB-DL.HEVC-TeamOne.mkv", videoSize: 4_000_000_000)
+            let junk = file(name, size: 60_000_000), full = file("Example.S01E02.2160p.WEB-DL.HEVC-TeamTwo.mkv", size: 4_000_000_000)
+            check(carryOn([junk, full], floor: 2160, oneName) == full && carryOn([full, junk], floor: 2160, oneName) == full,
+                  "a tiny file with the right name does not replace a full episode")
             let near = file(name, size: 4_000_000_000), loading = file(name, size: 4_000_000_000, path: "z", label: "[TB download] 2160p")
             let ready = file(name, size: 4_100_000_000, label: "[TB+] 2160p")
             check(carryOn([loading, ready], floor: 2160, oneName) == ready && carryOn([ready, loading], floor: 2160, oneName) == ready,

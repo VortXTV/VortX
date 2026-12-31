@@ -1310,7 +1310,8 @@ enum StreamRanking {
     }
 
     /// A clip has its own words in the name. A file that differs from the watched one only in the episode number, or in
-    /// the known episode title, is the episode, even when the other rows report the size of a whole pack.
+    /// the known episode title, is the episode, even when the other rows report the size of a whole pack. Below 100 MB
+    /// it is a sample or a broken upload under the right name.
     static func isNamedLike(_ watched: CoreStream, _ stream: CoreStream, episodeTitles: [String]) -> Bool {
         func parts(_ row: CoreStream) -> (words: String, technical: Substring)? {
             let name = episodeBasename(row)
@@ -1320,7 +1321,8 @@ enum StreamRanking {
             guard let start = technicalTagsStart(tags) else { return nil }
             return (SourceTitleMatch.normalized(String(tags[..<start])), tags[start...])
         }
-        guard let last = parts(watched), let next = parts(stream), last.technical == next.technical else { return false }
+        guard stream.behaviorHints?.videoSize ?? 0 >= 100_000_000, let last = parts(watched), let next = parts(stream),
+              last.technical == next.technical else { return false }
         return next.words.isEmpty || episodeTitles.contains { SourceTitleMatch.normalized($0) == next.words }
     }
 
