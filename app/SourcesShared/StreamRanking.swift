@@ -1036,7 +1036,7 @@ enum StreamRanking {
     /// The positive hints go through `callerBonuses`, whose ceiling is what keeps their SUM from crossing more
     /// than one step of the user's source-type order.
     static func best(_ groups: [CoreStreamSourceGroup], continuity hint: String?, binge: String? = nil,
-                     pin: ResolvedPin? = nil, sticky: (addon: String?, bingeGroup: String?)? = nil,
+                     pin: ResolvedPin? = nil, episodeTitle: String? = nil, sticky: (addon: String?, bingeGroup: String?)? = nil,
                      stickyAuthoritative: Bool = true,
                      preserveChosenRelease: Bool = false,
                      desiredAudioLanguage: String? = nil,
@@ -1051,7 +1051,7 @@ enum StreamRanking {
                                     keepInstantSource: keepInstantSource,
                                     providerPenalty: providerPenalty, debridCachedHashes: debridCachedHashes).first
         }
-        let groups = applyUserFilters(groups, debridCachedHashes: debridCachedHashes)
+        let groups = applyUserFilters(groups, debridCachedHashes: debridCachedHashes, episodeTitle: episodeTitle)
         if SourcePreferences.reading.useAddonOrder {
             // Add-on order is the user's explicit "don't re-rank" choice, but a pin is an even more
             // explicit "play THIS" - so an applicable pin still wins, falling back to add-on order.
@@ -1064,7 +1064,7 @@ enum StreamRanking {
         // alone must keep this scoring path instead of falling through to the plain best().
         let hasSticky = sticky?.addon?.isEmpty == false || sticky?.bingeGroup?.isEmpty == false
         guard hasHint || hasBinge || pin != nil || hasSticky || providerPenalty != nil else {
-            return best(groups, pin: pin, debridCachedHashes: debridCachedHashes)
+            return best(groups, pin: pin, episodeTitle: episodeTitle, debridCachedHashes: debridCachedHashes)
         }
         let candidates = playablePairs(groups)
         return candidates.max { lhs, rhs in
@@ -2513,8 +2513,8 @@ enum StreamRanking {
 
     /// The single best playable stream across all groups, for the one-press "Watch Now".
     static func best(_ groups: [CoreStreamSourceGroup], pin: ResolvedPin? = nil,
-                     debridCachedHashes: Set<String> = []) -> CoreStream? {
-        let groups = applyUserFilters(groups, debridCachedHashes: debridCachedHashes)
+                     episodeTitle: String? = nil, debridCachedHashes: Set<String> = []) -> CoreStream? {
+        let groups = applyUserFilters(groups, debridCachedHashes: debridCachedHashes, episodeTitle: episodeTitle)
         if SourcePreferences.reading.useAddonOrder {
             if pin != nil, let hit = firstPinned(groups, pin: pin) { return hit }
             return firstPlayable(groups)

@@ -613,6 +613,12 @@ enum AppleCWSelectionTests {
                 check(carryOn([linked("TeamTwo")], floor: 2160, known) == linked("TeamTwo"), "the episode \(episode) opens")
                 check(carryOn([silent, linked("TeamOne")], floor: 2160, known) == linked("TeamOne"), "the watched team keeps \(episode)")
                 check(carryOn([linked("TeamTwo", "French.")], floor: 2160, known) == nil, "a language after the picture still counts in \(episode)")
+                var onlyMine = StubPrefs()
+                onlyMine.preferredAudioOnly = true
+                SourcePreferences.$stub.withValue(onlyMine) { TrackPreferences.$audioLanguagesOverride.withValue(["en"]) {
+                    check(carryOn([silent, linked("TeamOne")], floor: 2160, known) == linked("TeamOne"), "the audio filter knows the episode name \(episode)")
+                    check(carryOn([linked("TeamOne", "French.")], floor: 2160, known) == nil, "the audio filter still refuses a dub of \(episode)")
+                } }
             }
             let french = file("Russian.Doll.S01E02.2160p.WEB-DL.French.HEVC-TeamTwo.mkv", about: "Russian Doll (2019)")
             let anyDoll = CWInstalledSource.Continuity(release: "addon|2160p|WEB-DL", language: "en", titles: ["Russian Doll", "Two"])
@@ -658,6 +664,32 @@ enum AppleCWSelectionTests {
             let overall = marked("[SubGroup] Example S2 - 14 [1080p].mkv")
             check(inSeasonTwo([third, second]) == second && inSeasonTwo([third]) == nil, "episode 3 of the named season is not the next one")
             check(inSeasonTwo([overall]) == overall && inSeasonTwo([overall, second]) == second, "a number over all seasons still counts")
+            // A new season can start its numbers again in a folder of its own.
+            func afterwards(_ season: Int, _ episode: Int, _ last: (season: Int, number: Int), _ rows: [CoreStream]) -> CoreStream? {
+                let old = previousEntry
+                defer { previousEntry = old }
+                previousEntry.season = last.season
+                previousEntry.episode = last.season == season ? episode - 1 : 12
+                watchedFile("[SubGroup] Example - \(last.number) (1080p).mkv", size: 4_000_000_000)
+                return lookup.select(in: group(lookup.transport, rows), card: previous,
+                                     target: .init(id: noOffset.id, seconds: nil, episode: .init(id: noOffset.id, season: season, episode: episode)),
+                                     saved: previousEntry, watched: nil, prepared: nil, pin: nil, cached: [],
+                                     title: .init(title: "Example", season: season, episode: episode), threshold: 0, floor: 1080,
+                                     continuing: numbered)
+            }
+            func filed(_ folder: String, _ number: String) -> CoreStream {
+                let name = "[SubGroup] Example - \(number) (1080p).mkv"
+                return file(name, path: number, label: "1080p", release: "addon|1080p|WEB-DL", about: folder + "\n" + name)
+            }
+            for folder in ["Example Season 2", "Example S2", "Example 2nd Season"] {
+                let first = filed(folder, "01")
+                check(afterwards(2, 1, (1, 12), [first]) == first, "the first file in \(folder) opens after the last one of season 1")
+                check(afterwards(2, 1, (1, 12), [filed(folder, "02")]) == nil && afterwards(2, 1, (1, 12), [filed("Example Season 1", "01")]) == nil
+                        && afterwards(2, 1, (1, 12), [running("01")]) == nil, "no other first file opens after season 1")
+                let next = filed(folder, "25"), again = filed(folder, "13")
+                check(afterwards(2, 13, (2, 24), [again]) == nil && afterwards(2, 13, (2, 24), [again, next]) == next,
+                      "inside a season the running number goes on in " + folder)
+            }
             // However the name joins the season and the number, they belong together, and later numbers do not count.
             for form in ["Example.S02.%@.1080p.mkv", "Example.S02.-.%@.1080p.mkv", "Example S02-%@ 1080p.mkv", "Example_S02_%@_1080p.mkv",
                          "Example S2   %@ 1080p.mkv", "Example S02 %@ - 2024 [1080p].mkv", "Example S02 - %@ - Part 2 - 45 (1080p).mkv",
