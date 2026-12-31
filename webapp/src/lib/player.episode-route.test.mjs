@@ -1313,7 +1313,7 @@ for (const n of [0,1]) for (const shape of ["no size","duplicate","no size chang
     t.mock.timers.enable({apis:["Date","setTimeout"],now:Date.now()});
     await interrupt(395,shape === "no size decode" ? 3 : 2,shape === "no size denied" ? "403" : "");
     await waitForRepair(t,5000);
-    if (shape !== "no size" && shape !== "duplicate") {
+    if (shape === "no size denied" || shape === "no size decode") {
       assert.deepEqual(route.opens,[opened]);
       return;
     }
@@ -2560,6 +2560,43 @@ for (const n of [0,1]) for (const kind of ["direct mp4","proxy mp4"]) {
         assert.equal(playing().currentTime,reason === "resume" ? 120 : 0);
         assert.equal(video(),active);
       }
+    });
+  }
+}
+
+for (const n of [0,1]) for (const kind of ["proxy mp4","playback mp4","direct mp4"]) {
+  for (const shape of ["duplicate","no size","changed name","stale","denied","conflicting original","conflicting new",
+      "incomplete","other host","expired","mixed route","new episode","new group","unrelated","filtered","empty"]) {
+    test("an ambiguous refresh keeps only the witnessed address (" + [n,kind,shape] + ")", async t => {
+      const original = recoveryFile(n,kind,"original");
+      const next = recoveryFile(n,kind,"replacement");
+      if (shape !== "duplicate") {
+        delete original.behaviorHints.videoSize;
+        delete next.behaviorHints.videoSize;
+      }
+      if (shape === "new group") next.behaviorHints.bingeGroup = "unrelated";
+      if (shape === "expired") next.url += "?expires=200";
+      if (shape === "changed name") next.behaviorHints.filename = next.behaviorHints.filename.replace("Crew","Other");
+      if (shape === "new episode") next.url = next.url.replace(n ? "S01E01" : "2026",n ? "S01E02" : "1999");
+      if (shape === "other host") next.url = next.url.replace("media.invalid","other.invalid");
+      if (shape === "mixed route") next.url = recoveryFile(n,kind === "proxy mp4" ? "direct mp4" : "proxy mp4","replacement").url;
+      if (shape === "filtered") next.description = "Audio: French";
+      const fresh = shape === "empty" ? [] : [next];
+      if (shape === "unrelated") fresh[0] = listedCopy(n,3,kind);
+      if (shape === "conflicting new") fresh.push({...next,name:"[TB+] 4K"});
+      if (shape === "conflicting original") fresh.push({...original,name:"[TB+] 4K"});
+      await startCopies(t,n,shape === "duplicate" ? [original,structuredClone(original)] : [original]);
+      route.read = () => [{transportUrl:"a",addonName:"A",streams:fresh,incompleteIdentity:shape === "incomplete"}];
+      t.mock.timers.enable({apis:["Date","setTimeout"],now:Date.now()});
+      await interrupt(320,2,shape === "denied" ? "HTTP 403" : "HTTP 503");
+      await waitForRepair(t,4999);
+      assert.deepEqual(route.opens,[original.url],"no new URL or speculative restart");
+      if (shape === "stale") updateSettings({audioLang:"de"});
+      await waitForRepair(t,1);
+      if (shape !== "no size" && shape !== "duplicate") return assert.deepEqual(route.opens,[original.url]);
+      assert.deepEqual(route.opens,[original.url,original.url]);
+      video().dispatchEvent(new FakeEvent("loadedmetadata"));
+      assert.equal(playing().currentTime,320);
     });
   }
 }

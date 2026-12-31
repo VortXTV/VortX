@@ -22,7 +22,7 @@ export function resumeProvider(key: string) {
   return provider ? (base: string) => providerKey(base) === provider : undefined;
 }
 
-function fileKey(base: string, row: Stream, episode: Video | null, at = Date.now(), renewing: boolean | "mounted" = false): string | undefined {
+function fileKey(base: string, row: Stream, episode: Video | null, at = Date.now(), renewing: boolean | "mounted" | "reopen" = false): string | undefined {
   if (row.infoHash !== undefined && (typeof row.infoHash !== "string" || /^0+$/.test(row.infoHash))) return;
   const path = directPath(row);
   if (!path || !row.url?.startsWith("https://") || row.url.includes("#") || /[\\\p{Cc}]/u.test(path)) return;
@@ -42,9 +42,10 @@ function fileKey(base: string, row: Stream, episode: Video | null, at = Date.now
   // A measured decoder can prove a container the initial picker cannot.
   // Keep these renewals on the same host and delivery type with independent
   // name and size evidence. Never issue this identity for Continue Watching.
-  const activeOnly = renewing && (proxy || !isWebReady(row));
-  // A size-less file can only be compared at the exact address already playing.
-  const mountedOnly = activeOnly && renewing === "mounted";
+  // "reopen" compares named files on the original host and delivery route.
+  // It can only authorise another read of the exact address already playing.
+  const activeOnly = renewing && (renewing === "reopen" || proxy || !isWebReady(row));
+  const mountedOnly = activeOnly && (renewing === "mounted" || renewing === "reopen");
   if (activeOnly && ((!videoSize && !mountedOnly) || !filename || leaf !== filename ||
       !/\.(?:mp4|m4v|webm|mov|mkv)$/i.test(filename))) return;
   const named = activeOnly || !!filename && /\.(?:mp4|m4v|webm|mov)$/i.test(filename);
@@ -250,7 +251,23 @@ export function directFileRecovery(input: {
         candidate => sameDelivery(candidate) && input.allowed(fresh, candidate), true) : undefined;
       if (!active()) return null;
       if (!row?.url) {
-        unchanged = listed(reply[0], mountedUrl, Date.now());
+        const now = Date.now();
+        unchanged = listed(reply[0], mountedUrl, now);
+        // A missing size or a repeated original row can make a rotated URL
+        // ineligible. Never mount it. If the same named member is still
+        // listed, permit a delayed read of the actual, unexpired original.
+        const originalAddress = canonicalAddress(mountedUrl);
+        if (!unchanged && originalAddress && (!renewable || !selected.behaviorHints?.videoSize) && mountedUrl === selected.url &&
+            !streams.some(row => row.url && canonicalAddress(row.url) === originalAddress)) {
+          const witness = fileKey(base, selected, episode, now, "reopen");
+          const matches = (row: Stream) => fileKey(base, row, episode, now, "reopen") === witness &&
+            sameDelivery(row) && input.allowed(reply, row);
+          const copy = witness ? streams.find(matches) : undefined;
+          if (copy?.url) {
+            const address = canonicalAddress(copy.url);
+            unchanged = !!address && streams.every(row => !row.url || canonicalAddress(row.url) !== address || matches(row));
+          }
+        }
         return null;
       }
       // A re-ordered signature must not disguise an address already attributed to a different file.
