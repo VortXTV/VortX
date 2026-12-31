@@ -1360,14 +1360,24 @@ enum StreamRanking {
             let seriesInFile = (file ?? last).flatMap { $0.utf8.count <= 1024 ? numberedTitle($0) : nil }
             // The add-on may join the words in the file (Dandadan) but
             // separate them in a heading (Dan Da Dan S01).
+            let packSuffix = #"(?=[ \t._-]+(?:(?:[\[(]?(?:19|20)\d{2}[\])]?|the|complete|series)[ \t._-]+){0,4}s(?:easons?[ \t._-]*)?\d{1,4}(?:e\d+)?(?![\p{L}\p{N}]))"#
             func heading(_ field: String?) -> String? {
                 guard let field, field.utf8.count <= 8192, field.contains(" "),
-                      let prefix = firstMatch(field, #"(?i)^[\p{L}\p{N}._ -]{2,160}?(?=[ ._-]+s(?:eason[ ._-]*)?\d{1,4}(?:e\d+)?\b)"#)
+                      let prefix = firstMatch(field, #"(?im)^[^\r\n]{2,240}?"# + packSuffix)
                 else { return nil }
-                let key = prefix.lowercased().filter { $0.isLetter || $0.isNumber }
-                return [series, seriesInFile].contains {
-                    $0?.lowercased().filter { $0.isLetter || $0.isNumber } == key
-                } ? prefix : nil
+                // Ignore provider credits before the name, even when the
+                // catalogue joins words that are split in this heading.
+                let words = prefix.lowercased().split { !$0.isLetter && !$0.isNumber }
+                for case let title? in [series, seriesInFile] where !title.isEmpty && title.utf8.count <= 256 {
+                    let key = title.lowercased().filter { $0.isLetter || $0.isNumber }
+                    var start = words.endIndex, length = 0
+                    while start > 0, length < key.count {
+                        start -= 1
+                        length += words[start].count
+                    }
+                    if length > 0, words[start...].joined() == key { return words[start...].joined(separator: " ") }
+                }
+                return nil
             }
             var names = Set<String>()
             var patterns = [NSRegularExpression]()
@@ -1383,7 +1393,10 @@ enum StreamRanking {
                 let phrase = words.map(NSRegularExpression.escapedPattern(for:))
                     .joined(separator: #"[^\p{L}\p{N}\r\n]+(?:and[^\p{L}\p{N}\r\n]+)?"#)
                 let position = #"((?:(?m:^(?:[^\p{L}\p{N}\n]*title[ \t]*:)?)|"# + episodeMarker + #")[^\p{L}\p{N}\n]*)"#
-                if let re = regex("(?i)" + position + phrase + #"(?![\p{L}\p{N}])"#) { patterns.append(re) }
+                let beforeSeason = #"(?<![\p{L}\p{N}])"# + phrase + packSuffix
+                let normal = position + phrase + #"(?![\p{L}\p{N}])"#
+                let pattern = (title == episode) ? normal : normal + "|" + beforeSeason
+                if let re = regex("(?i)" + pattern) { patterns.append(re) }
             }
             guard !patterns.isEmpty else { return nil }
             func read(_ field: String?) -> String? {

@@ -2016,6 +2016,26 @@ extension EpisodeAudioSelectionTests {
                     check(selected.first?.behaviorHints?.filename?.hasSuffix("-Group.mkv") == true,
                           "the watched group stays ahead when the heading contains Dan \(heading)")
                 }
+                for (heading, series, member) in [
+                    ("[www.Example.org] - DAN DA DAN S01", "Dandadan", "Dandadan"),
+                    ("[TGx] IT Welcome to Derry The Complete Series Seasons 1-2", "IT Welcome to Derry", "IT.Welcome.to.Derry"),
+                    ("www.Example.org - Russian Doll (2025) S01", "Russian Doll", "Russian.Doll"),
+                    ("[Archive] La Casa de Papel Complete Series Season 1", "La Casa de Papel", "La.Casa.de.Papel"),
+                    ("Source\n[Archive] The IT Crowd S01", "The IT Crowd", "The.IT.Crowd")
+                ] {
+                    check(pick(heading, series: series, member: member, prepared: prepared, manual: manual).count == 1,
+                          "a site credit cannot turn a show name into an audio claim \(heading)")
+                    let selected = pick(heading, series: series, member: member, strict: false, other: true,
+                                        prepared: prepared, manual: manual)
+                    check(selected.first?.behaviorHints?.filename?.hasSuffix("-Group.mkv") == true,
+                          "keep the watched team when the other heading has no site prefix \(heading)")
+                    check(pick(heading + "\nAudio: French", series: series, member: member,
+                               prepared: prepared, manual: manual).isEmpty,
+                          "a language line is independent of the credited show name \(heading)")
+                }
+                check(pick("[HD] Example S01", series: "Example", member: "Example",
+                           prepared: prepared, manual: manual).isEmpty,
+                      "the credited show name cannot conceal a lower resolution label")
                 for heading in ["Ron & Tammy", "Ron and Tammy", "Ron, Tammy", "Ron (Tammy)", "Ron! Tammy", "Ron/Tammy"] {
                     let selected = pick(heading, series: "Example", member: "Example", episodeTitle: "Ron and Tammy",
                                         prepared: prepared, manual: manual)
