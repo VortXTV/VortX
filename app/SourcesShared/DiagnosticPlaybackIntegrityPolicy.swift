@@ -125,6 +125,7 @@ struct PlaybackCompletionEvidence<Token: Equatable> {
     private var duration: Double?
     private var rejectedEOF = false
     private var endSeek: (time: TimeInterval, duration: Double)?
+    private var advancedWithoutLanding = false
     private var tailMotion: (start: TimeInterval, latest: TimeInterval)?
 
     // AVPlayer can replace its physical item while retaining a logical load token. Evidence and the
@@ -137,6 +138,7 @@ struct PlaybackCompletionEvidence<Token: Equatable> {
         settledPosition = nil
         duration = nil
         rejectedEOF = false
+        advancedWithoutLanding = false
         endSeek = nil
         tailMotion = nil
     }
@@ -148,7 +150,8 @@ struct PlaybackCompletionEvidence<Token: Equatable> {
         // its position decides whether this was a real end or a truncated source.
         if transportSettled { endSeek = nil }
         let previous = settledPosition
-        position = seconds
+        // An unconfirmed target must not replace the last clock used for recovery.
+        if endSeek == nil { position = seconds }
         settledPosition = transportSettled ? seconds : nil
         guard transportSettled, let duration, duration >= 600, seconds >= duration - 45,
               seconds < duration, now.isFinite else { tailMotion = nil; return }
@@ -165,20 +168,21 @@ struct PlaybackCompletionEvidence<Token: Equatable> {
     }
 
     /// A jump can deliver EOF before the first post-seek time sample. Remember only a
-    /// viewer command to the end of this mount, never a resume or an automated skip.
+    /// viewer command or fired closing skip to the end of this mount.
     mutating func noteSeek(to target: Double, reason: String, owner: Token?,
                            at now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         guard let owner, self.owner == owner else { return }
         endSeek = nil
         guard !rejectedEOF, let duration, now.isFinite, target.isFinite, target > 0,
               reason == "relative" || reason == "scrub" || reason == "system-seek"
+                || reason == "chapter" || reason == "automatic-credits"
                 || reason == "skip" || reason.hasPrefix("skip-") else { return }
         // tvOS intentionally clamps a long scrub five seconds before the end.
         let margin: Double = reason == "scrub" && duration > 30 ? 5 : 1
         if target >= duration - margin { endSeek = (now, duration) }
     }
 
-    /// Call only for a real EOF with an admitted next episode. A jump permits navigation,
+    /// Call only for a real EOF. A jump permits navigation or a clean exit,
     /// never a position write, watched mark or second transition.
     mutating func takeEndSeek(owner: Token, protectedUntil: Double, now: TimeInterval) -> Bool {
         // A seek into the last frames can buffer before EOF without another time sample.
@@ -187,8 +191,16 @@ struct PlaybackCompletionEvidence<Token: Equatable> {
               (0...60).contains(now - endSeek.time), abs(duration - endSeek.duration) <= 1,
               duration >= protectedUntil else { return false }
         rejectedEOF = true
+        advancedWithoutLanding = true
         self.endSeek = nil
         return true
+    }
+
+    /// Exiting or changing episodes can flush progress after EOF. Until the
+    /// mount changes, the requested position is not a watch receipt.
+    func holdsEndSeekProgress(owner: Token?) -> Bool {
+        guard let owner, owner == self.owner else { return false }
+        return endSeek != nil || advancedWithoutLanding
     }
 
     /// The caller has verified the committed episode, a real EOF, allowed autoplay and a
@@ -229,12 +241,22 @@ struct PlaybackCompletionEvidence<Token: Equatable> {
     }
 
     mutating func consumeEOF(owner: Token, isLive: Bool, isTrailer: Bool,
-                             knownDurationFallback: Double? = nil, protectedUntil: Double = 0) -> Decision {
+                             knownDurationFallback: Double? = nil, protectedUntil: Double = 0,
+                             decoderEOF: Bool = true, at now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Decision {
         guard self.owner == owner, !rejectedEOF else { return .ignore }
         // A same-source reopen can end before its duration notification arrives. Only a caller's
         // exact owned finite source receipt may provide this fallback; a current duration wins.
         let finiteFallback = knownDurationFallback.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
         guard !isLive, let duration = duration ?? finiteFallback else { return .allowCompletion }
+        // Without a successor the same seek can end playback once, with the same
+        // history hold. Decide before testing the tail, even if it was already close.
+        if endSeek != nil {
+            if decoderEOF, !isTrailer, takeEndSeek(owner: owner, protectedUntil: protectedUntil, now: now) {
+                return .allowCompletion
+            }
+            rejectedEOF = true
+            return .premature(position: position ?? 0, duration: duration)
+        }
         // A short source inside the usual tail can still cut off a scene. Allow only the decoder's
         // final tick margin until that scene ends, including a story with no declared end.
         guard let position = position ?? (isTrailer || protectedUntil > 0 ? 0 : nil) else { return .allowCompletion }

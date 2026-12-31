@@ -154,8 +154,11 @@ extension LastStreamStore.Entry {
     /// The file as its add-on listed it, for a press that is ahead of the list. A direct address, or without one
     /// the exact file of a torrent. A record from an earlier version knows only its quality and release group.
     /// Its title is no description of a file: every link of one episode would share a saved subtitle timing.
+    /// A link the app opened through a debrid key is `resolved`: it keeps the file it came from,
+    /// because its add-on lists that file and never the address.
     @MainActor
-    func replayRow(url: URL?) -> CoreStream? {
+    func replayRow(url: URL?, resolved: Bool = false) -> CoreStream? {
+        if resolved, let listed = replayRow(url: nil) { return listed }
         let row = sourceRow ?? .init(description: qualityText, bingeGroup: bingeGroup)
         if let url { return row.stream(["url": url.absoluteString]) }
         guard let infoHash, let fileIdx, fileIdx >= 0 else { return nil }
@@ -195,7 +198,8 @@ extension LastStreamStore.Entry {
               let profile = profileID?.uuidString, let token = releaseInstallation,
               playedRelease?.confirmsDirectEpisode(url: self.url, group: group) == true,
               debridService == nil, torrent != true, infoHash == nil, (headers ?? [:]).isEmpty,
-              !groups.contains(where: { PlaybackInstallation.token(for: $0.id, profile: profile) == token })
+              WatchedRelease.leavesMountOpen(groups, installation: token, profile: profile, release: group,
+                                             season: season, episode: episode, listing: { $0.url == self.url })
         else { return nil }
         let mounts = installed.filter { PlaybackInstallation.token(for: $0.base, profile: profile) == token }
         guard mounts.count == 1, let mount = mounts.first, !mount.name.isEmpty else { return nil }

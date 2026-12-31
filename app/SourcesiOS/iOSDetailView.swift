@@ -164,6 +164,7 @@ func iOSResolveEpisodeStream(videoId: String, in videos: [CoreVideo], seriesId: 
                              account: StremioAccount) async -> PlayerEpisodeStream? {
     guard !Task.isCancelled else { return nil }
     guard let v = videos.first(where: { $0.id == videoId }) else { return nil }
+    let targetTitle = v.episodeSourceTitle(for: seriesId)
     let resolutionBudget = EpisodeResolutionBudget.current
         ?? EpisodeResolutionBudget(episodeID: videoId, origin: .manual, now: ProcessInfo.processInfo.systemUptime)
     guard resolutionBudget.episodeID == videoId else { return nil }
@@ -195,7 +196,7 @@ func iOSResolveEpisodeStream(videoId: String, in videos: [CoreVideo], seriesId: 
             purpose: preserveChosenRelease ? .advance(EpisodeSourceCollection.receipt) : .all,
             refind: refind, isCurrent: admitted), admitted() else { return nil }
         let groups = preserveChosenRelease
-            ? sourceOwner.automaticGroups(settledGroups, choice: choice, season: v.season, episode: v.episode, episodeTitle: v.title,
+            ? sourceOwner.automaticGroups(settledGroups, choice: choice, season: v.season, episode: v.episode, episodeTitle: targetTitle,
                                           cachedHashes: EpisodeCacheWitness.eligibleHashes(
                                               in: providers, service: EpisodeSourceCollection.receipt?.directNext?.currentCachedService),
                                           directOnly: false, cold: EpisodeSourceCollection.receipt,
@@ -218,7 +219,7 @@ func iOSResolveEpisodeStream(videoId: String, in videos: [CoreVideo], seriesId: 
                                             desiredAudioLanguage: SeriesSourceSticky.resolvingChoice?.audioLanguage,
                                             qualityFloor: choice.resolution,
                                             keepInstantSource: preserveChosenRelease && choice.keepsInstantSource,
-                                            strictEpisode: preserveChosenRelease, episodeTitle: v.title,
+                                            strictEpisode: preserveChosenRelease, episodeTitle: targetTitle,
                                             providerPenalty: { ProviderHealth.penaltyActive(addonName: $0) },
                                             debridCachedHashes: providers?.hashes ?? [])
             .filter(allowEpisode)
@@ -2173,7 +2174,7 @@ struct iOSDetailView: View {
         if !autoplayTrailers { return "autoplay_off" }
         if reduceMotion { return "reduce_motion" }
         if LiveTypes.contains(type) || liveChannelPage != nil { return "live" }
-        if preparing || quickWatchTask != nil || moviePlaybackMessage != nil || movieFiles.question != nil
+        if preparing || quickWatchTask != nil || manualTrailerTask != nil || moviePlaybackMessage != nil || movieFiles.question != nil
             || movieFiles.message != nil || downloadPicker != nil || autoPlayEpisode != nil
             || randomEpisodePreview != nil || randomEpisodeRoute != nil || randomEpisodeUnavailable
             || supplementalChoice != nil || castMatchRoute != nil || recommendationNotice != nil
@@ -7569,7 +7570,7 @@ struct iOSEpisodeStreams: View {
                            startPoint: .leading, endPoint: .center)
         )
         .overlay {
-            if presentation == nil, !preparing, autoPickTask == nil, episodePlaybackMessage == nil,
+            if presentation == nil, !preparing, autoPickTask == nil, manualTrailerTask == nil, episodePlaybackMessage == nil,
                episodeTargetIsCurrent(shownVideo, generation: episodeTargetGeneration) {
                 EpisodeDetailTrailer(parent: meta, video: shownVideo, hidden: episodeHidden, height: height)
             }
@@ -8266,6 +8267,7 @@ struct iOSEpisodeStreams: View {
             guard let launchVideo = seasonEpisodes.first(where: { $0.id == videoId }) else { return nil }
             v = launchVideo
         }
+        let targetTitle = v.episodeSourceTitle(for: meta.id)
         // The source the viewer picked BY HAND for this show (`SeriesSourceSticky`, keyed on `meta.id`, the SAME
         // show id the pin uses and every episode shares). This is the binge auto-next lane (`goToEpisode` calls
         // it through `loadEpisode`), so `StreamRanking.best` applies it only after the complete-set gate closes.
@@ -8293,7 +8295,7 @@ struct iOSEpisodeStreams: View {
                 isSignedIn: VortXSyncManager.shared.isSignedIn, purpose: .advance(EpisodeSourceCollection.receipt),
                 refind: refind, isCurrent: admitted), admitted() else { return nil }
             // A source selected automatically for a different episode must still match the watched release.
-            let groups = sourceOwner.automaticGroups(settledGroups, choice: choice, season: v.season, episode: v.episode, episodeTitle: v.title,
+            let groups = sourceOwner.automaticGroups(settledGroups, choice: choice, season: v.season, episode: v.episode, episodeTitle: targetTitle,
                                                     cachedHashes: EpisodeCacheWitness.eligibleHashes(
                                                         in: providers, service: EpisodeSourceCollection.receipt?.directNext?.currentCachedService),
                                                     directOnly: false, cold: EpisodeSourceCollection.receipt,
@@ -8306,7 +8308,7 @@ struct iOSEpisodeStreams: View {
                                                 preserveChosenRelease: true,
                                                 desiredAudioLanguage: choice.audioLanguage,
                                                 qualityFloor: choice.resolution,
-                                                keepInstantSource: choice.keepsInstantSource, strictEpisode: true, episodeTitle: v.title,
+                                                keepInstantSource: choice.keepsInstantSource, strictEpisode: true, episodeTitle: targetTitle,
                                                 providerPenalty: { ProviderHealth.penaltyActive(addonName: $0) },
                                                 debridCachedHashes: providers.hashes)
                 .filter(allowEpisode)

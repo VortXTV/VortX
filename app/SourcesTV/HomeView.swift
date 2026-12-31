@@ -2049,7 +2049,7 @@ struct CoreContinueWatchingRow: View {
         if let direct = streams.first(where: { $0.url == entry.url || $0.url == url.absoluteString }) {
             return direct
         }
-        return entry.replayRow(url: forceDirect || entry.torrent != true ? url : nil)
+        return entry.replayRow(url: forceDirect || entry.torrent != true ? url : nil, resolved: forceDirect)
     }
 
     private func bindResumeEngine(_ bridge: CoreBridge, source: CoreStream,

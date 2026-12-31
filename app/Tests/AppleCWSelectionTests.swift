@@ -1076,6 +1076,7 @@ enum AppleCWSelectionTests {
         older.qualityText = nil
         check(older.replayRow(url: address).map(StreamRanking.signature) == "",
               "without any description there is no timing key, never one from the title")
+        let replayedAgain = immediateEpisode
         immediateEpisode.bingeGroup = "other"
         check(replay(immediateEpisode) == nil, "a mismatched stored group cannot create a synthetic row")
         let partial = [group(other, [better])]
@@ -1106,6 +1107,37 @@ enum AppleCWSelectionTests {
               && panel([group(primary, [seeded])], owner: nil)?.resumeInstallation == token
               && panel([group(primary, [successor, successor])])?.resumeInstallation == token,
               "a list that arrived before the press proves the same link, listed once or twice")
+        // Issue 372, the other order: the add-on signs every answer and had answered before the press.
+        let signed = repeated(["url": "https://cdn.example/signed-again/Example.S01E02.mkv"])
+        let signedList = [group(primary, [signed])]
+        check(replay(replayedAgain, groups: signedList)?.url == successor.url
+              && panel(signedList)?.evidence == [group(primary, [successor])],
+              "a list that only holds the same release under a new address leaves the opened link its add-on")
+        check(resumed([signed], opened: panel(signedList)) == token, "and the live list keeps it after the first frame")
+        for silent in [[prior], [prior, signed].map { row in
+                           stream(["url": row.url!, "name": "Example S01E02", "behaviorHints": ["bingeGroup": "elsewhere"]])
+                       }, [signed, successor], [stream(["url": signed.url!, "name": "Example S01E02"])]] {
+            let answer = [group(primary, silent)]
+            check(replay(replayedAgain, groups: answer) == nil,
+                  "another episode, another release, the address itself or a row without a release proves nothing")
+        }
+        var opened = replayedAgain
+        opened.debridService = "realdebrid"; opened.infoHash = peerHash; opened.fileIdx = 3
+        let fileInPack = stream(["infoHash": peerHash, "fileIdx": 3, "name": "Example S01E02 1080p",
+                             "behaviorHints": ["bingeGroup": "fixture"]])
+        let nextInPack = stream(["infoHash": peerHash, "fileIdx": 4, "name": "Example S01E03 1080p",
+                              "behaviorHints": ["bingeGroup": "fixture"]])
+        func credited(_ row: CoreStream?, _ rows: [CoreStream]) -> String? {
+            row.flatMap { WatchedRelease.mountedOrigin(stream: $0, url: URL(string: opened.url), resolvedHash: peerHash,
+                groups: [group(primary, rows)], profile: viewer, selectedInstallation: token, season: 1, episode: 2)?.installation }
+        }
+        let reopenedFile = opened.replayRow(url: URL(string: opened.url), resolved: true)
+        check(reopenedFile?.infoHash == peerHash && reopenedFile?.fileIdx == 3 && credited(reopenedFile, [fileInPack]) == token
+              && credited(reopenedFile, [nextInPack, fileInPack]) == token && credited(reopenedFile, [nextInPack]) == nil,
+              "a link opened through a debrid key keeps the file its add-on lists, never the next one of the pack")
+        opened.fileIdx = nil
+        check(opened.replayRow(url: URL(string: opened.url), resolved: true)?.url == opened.url,
+              "without a file number the opened link still plays")
         for wrong in [repeated(["name": "Example S01E03 1080p", "description": ""], hints: ["filename": ""]),
                       repeated([:], hints: ["filename": "Example.S01E03.1080p.mkv"]), repeated([:], hints: ["filename": "Example.S01E02.720p.Other.mkv"]),
                       repeated([:], hints: ["bingeGroup": "other"])] {

@@ -6538,7 +6538,8 @@ struct PlayerScreen: View {
                 return
             }
             // Mark watched if the 90% tick didn't already, then advance or finish.
-            if !markedWatched, !effectivelyLive, let m = curMeta {
+            if !markedWatched, !effectivelyLive, let m = curMeta,
+               !completionEvidence.holdsEndSeekProgress(owner: loadToken) {
                 markedWatched = true
                 completeMovieWatch(m, owner: loadToken, duration: historyDuration)
                 core.markPlaybackWatched(m, target: playbackMutationTarget, sessionToken: playbackSessionID,
@@ -6613,7 +6614,8 @@ struct PlayerScreen: View {
                         return
                     }
                     VXProbe.log("binge", "episode end stop reason=series_complete")
-                } else if let m = curMeta, terminalRewindGate.issueTerminalRewind() {
+                } else if let m = curMeta, !completionEvidence.holdsEndSeekProgress(owner: loadToken),
+                          terminalRewindGate.issueTerminalRewind() {
                     core.finishedWatching(libraryId: m.libraryId, target: playbackMutationTarget)
                 }
                 stagePostPlayIfEligible()
@@ -7826,7 +7828,7 @@ struct PlayerScreen: View {
         let now = ProcessInfo.processInfo.systemUptime
         if completionEvidence.takeEndSeek(owner: loadToken,
                 protectedUntil: skipTimeline.terminalBoundary(pending: skipTimingPending), now: now) {
-            DiagnosticsLog.log("binge", "viewer reached episode end before seek landing, advancing without completion")
+            DiagnosticsLog.log("binge", "episode ended before seek landing, advancing without completion")
             return target
         }
         guard !isPaused, !holdsSeekProgress(loadToken), !skipTimingPending, currentSkip?.manualOnly != true,
@@ -7861,7 +7863,8 @@ struct PlayerScreen: View {
         guard loadToken == coordinator.player?.activeLoadToken else { return true }
         switch completionEvidence.consumeEOF(owner: loadToken, isLive: !isTrailer && effectivelyLive, isTrailer: isTrailer,
                                              knownDurationFallback: seekEOF?.duration,
-                                             protectedUntil: skipTimeline.terminalBoundary(pending: skipTimingPending)) {
+                                             protectedUntil: skipTimeline.terminalBoundary(pending: skipTimingPending),
+                                             decoderEOF: seekEOF == nil) {
         case .allowCompletion:
             return false
         case .ignore:
@@ -11702,7 +11705,8 @@ struct PlayerScreen: View {
     private var allEpisodeRefs: [PlayerEpisodeRef] { episodeSnapshot.ordered }
 
     private func catalogueTitle(for id: String) -> String? {
-        allEpisodeRefs.first { $0.id == id }?.episodeTitle
+        guard let series = curMeta?.libraryId else { return nil }
+        return allEpisodeRefs.first { $0.id == id && $0.labelScope.allows(series) }?.episodeTitle
     }
 
     private var terminalEpisodeSource: [PlayerEpisodeRef] {
@@ -13442,16 +13446,16 @@ struct PlayerScreen: View {
         episodeSourceHydrationTask?.cancel()
         deferredEpisodeSourceHydration?.receipt.cancelPanelReads()
         if autoAdvance, resolutionBudget.origin == .automatic, let current = curMeta {
-            let selected = coordinator.player?.tracks(ofType: "audio").first { $0.selected && $0.isSelectable }
+            // The receipt and retained release must use the same local snapshot.
+            // A late player track tag alone cannot change its language from unknown.
             sourceReceipt.expectDirectNext(from: current, route: automaticEpisodeRoute,
                 rows: episodeSnapshot.navigation, current: currentStream, url: curURL, exhausted: exhaustedURLs,
-                audio: choice?.audioLanguage ?? selected?.lang ?? observedAudioLanguage,
-                verifiedCurrentHash: verifiedCurrentHash, currentService: currentCachedService)
+                audio: choice?.audioLanguage, episodeTitle: catalogueTitle(for: videoId), verifiedCurrentHash: verifiedCurrentHash, currentService: currentCachedService)
         } else if sourceReceipt.directNext == nil, let sourceMeta,
                   resolutionBudget.origin == .manual || resolutionBudget.origin == .retry {
             sourceReceipt.expectSelectedEpisode(from: sourceMeta, rows: episodeSnapshot.navigation, current: currentStream,
                 url: curURL, exhausted: exhaustedURLs, choice: choice, releaseDate: automaticReleaseDate(videoId),
-                verifiedCurrentHash: verifiedCurrentHash, currentService: currentCachedService)
+                episodeTitle: catalogueTitle(for: videoId), verifiedCurrentHash: verifiedCurrentHash, currentService: currentCachedService)
         }
         episodeViewerRetry = sourceReceipt.viewerRetry(from: curMeta, choice: choice)
         armEpisodeResolutionDeadline(owner: resolutionOwner, budget: resolutionBudget,
@@ -13488,6 +13492,17 @@ struct PlayerScreen: View {
                     )
                 }
             }
+            // A rejected retained pick falls through to normal source discovery.
+            // Admission consumes a single-use receipt, so check the winner only once.
+            @MainActor func admit(_ es: PlayerEpisodeStream, prepared: Bool) -> Bool {
+                !conflictingURLs.contains(es.url)
+                    && EpisodeRedirectVeto.permits(es.stream.url, excluding: conflictingURLs)
+                    && sourceReceipt.admitsMemberForPlayback(es.stream, url: es.url, base: es.engineAddonBase,
+                        meta: es.meta, choice: choice, resolved: es.debridRef != nil, prepared: prepared,
+                        verifiedCachedHash: EpisodeCacheWitness.hash(for: es.stream, url: es.url,
+                            ref: es.debridRef, providers: sourceCache?.providerSnapshot),
+                        verifiedCachedService: es.debridRef?.service)
+            }
             let resolved: PlayerEpisodeStream?
             var usingPreparedEpisode = false
             if !sourceOwner.isCurrent || !SeriesSourceSticky.admits(choice) {
@@ -13497,11 +13512,11 @@ struct PlayerScreen: View {
                preparedTorrentLeaseIsAdmissible(
                     retainedPreparedEpisode,
                     requestedEpisodeID: videoId
-               ) {
-                guard PreparedEpisodeRetentionPolicy.sourceIdentityTarget(
+               ),
+               PreparedEpisodeRetentionPolicy.sourceIdentityTarget(
                     requestedEpisodeID: videoId,
                     preparedEpisodeID: retainedPreparedEpisode.meta.videoId
-                ) != nil else { return }
+               ) != nil, admit(retainedPreparedEpisode, prepared: true) {
                 DiagnosticsLog.log(
                     "binge",
                     "next prepare admitted target=\(VXProbeRedaction.identityToken(videoId)); owned source retained without reselection"
@@ -13555,14 +13570,7 @@ struct PlayerScreen: View {
                 return
             }
             guard let es = resolved, resolutionBudget.canAdmit(at: ProcessInfo.processInfo.systemUptime),
-                  !conflictingURLs.contains(es.url),
-                  EpisodeRedirectVeto.permits(es.stream.url, excluding: conflictingURLs),
-                  sourceReceipt.admitsMemberForPlayback(es.stream, url: es.url, base: es.engineAddonBase,
-                      meta: es.meta, choice: choice, resolved: es.debridRef != nil,
-                      prepared: usingPreparedEpisode,
-                      verifiedCachedHash: EpisodeCacheWitness.hash(for: es.stream, url: es.url,
-                          ref: es.debridRef, providers: sourceCache?.providerSnapshot),
-                      verifiedCachedService: es.debridRef?.service) else {
+                  usingPreparedEpisode || admit(es, prepared: false) else {
                 invalidateEpisodeResolution()
                 episodeResolveGeneration = nil
                 srcProbe("goToEpisode(\(videoId)) resolve returned nil (autoAdvance=\(autoAdvance ? "Y" : "N"))")
@@ -13685,7 +13693,7 @@ struct PlayerScreen: View {
                     .acceptsBufferedVideo(es.url, stream: es.stream) == true))
                 && RemoteConfig.snapshot.isFeatureOn(PreparedTransportPolicy.remoteConfigKey,
                                                       default: PreparedTransportPolicy.bakedDefault)
-            let mounted = useBuffer ? nextVideo.open(buffered, episode: es.meta.videoId, source: es.url) : nil
+            let mounted = usingPreparedEpisode && useBuffer ? nextVideo.open(buffered, episode: es.meta.videoId, source: es.url) : nil
             let finalTransport = mounted ?? BingePrefetchArmRecord.advanceTransport(
                 bingePrefetchArm, reusableURL: (coordinator.player as? MPVMetalViewController)?.bingePrefetchReusableURL,
                 episodeID: es.meta.videoId, sourceURL: es.url, now: Date(), adopt: adoptTransport)
@@ -15012,6 +15020,7 @@ struct PlayerScreen: View {
         // A manual transport seek (and an automatic seek after its decision) retires any position-driven
         // countdown that was built from the old playhead. Cancelled/completed segment memory lives in the
         // policy, so this fencing does not make Back/X or a manual Skip forget the user's choice.
+        let completionReason = autoSkipCountdown.completionReason(for: reason)
         AutoSkipCountdownPolicy.invalidatePending(state: &autoSkipCountdown, position: currentTime)
         guard target.isFinite else { return }
         if reason != "personal-scene" { problemRecorder.accept(.seek, read: playbackProblemReading) }
@@ -15020,7 +15029,7 @@ struct PlayerScreen: View {
         let mpvOwner = (coordinator.player as? MPVMetalViewController)?.activeLoadToken
         let seekOwner = coordinator.player?.activeLoadToken
         let handled = handleDeferredResumeUserSeek(.absolute(target))
-        completionEvidence.noteSeek(to: target, reason: handled ? "resume" : reason, owner: seekOwner)
+        completionEvidence.noteSeek(to: target, reason: handled ? "resume" : completionReason, owner: seekOwner)
         if reason != "replay" { replayTools.seek(to: target, manual: handled ? nil : manualRewind) }
         if let owner = mpvOwner, coordinator.player?.activeLoadToken == owner {
             if reason == "scrub" || reason == "watch-party" || reason == "watch-party-sync" {
@@ -20317,7 +20326,8 @@ struct PlayerScreen: View {
     /// exit flush would overwrite the account resume with the restarted-low position. The floor clears once
     /// the playhead passes it (the viewer caught up) or on the next source/episode load.
     private func holdsSeekProgress(_ owner: PlayerLoadToken?) -> Bool {
-        pendingMPVPreview.holds(owner) || pendingPlayerStep?.holdsProgress(for: owner) == true
+        if completionEvidence.holdsEndSeekProgress(owner: owner) { return true }
+        return pendingMPVPreview.holds(owner) || pendingPlayerStep?.holdsProgress(for: owner) == true
     }
 
     private func admittedStopPosition(_ requested: Double, owner: PlayerLoadToken?) -> Double? {

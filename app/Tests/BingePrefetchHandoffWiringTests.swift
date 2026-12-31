@@ -226,10 +226,11 @@ private enum BingePrefetchHandoffWiringTests {
         let tvEOF = region(tv, from: "        case MPVProperty.endFileEof:", to: "        default: break")
         let park = region(tvEOF, from: "let endedWhilePlaying =", to: "autoAdvance()")
         expect(park.contains("coordinator.player is AVPlayerEngineController")
-               && park.contains("isEpisodePlaybackContext && allowsWholeEpisodeChoices")
+               && park.contains("(isEpisodePlaybackContext || completionEvidence.holdsEndSeekProgress(owner: loadToken))")
+               && park.contains("&& allowsWholeEpisodeChoices &&")
                && park.contains("!playbackDeadlineClock.isPaused") && park.contains("watchPartyScenePhase == .active")
                && precedes(park, "if isPaused && !endedWhilePlaying", "pendingBoundaryAdvanceAfterPlay = true"),
-               "a final AV rate-zero echo must not strand a playing episode or cancel an explicit pause")
+               "a final AV rate-zero echo must not strand an episode or film end seek, or cancel a viewer pause")
         for (host, route, advance) in [(player, eof, "keepsBingePrefetch = advanceToAiredEpisode(nextID)"),
                                        (tv, tvEOF, "if !autoAdvanceDecision()")] {
             let closing = region(host, from: "private func takeClosingEpisode(", to: "\n    }\n")
@@ -244,6 +245,12 @@ private enum BingePrefetchHandoffWiringTests {
                              "assetSanityAttempt.isAccepted", "episodeHasAired(target)", "automaticHistoryDuration(owner: loadToken)"] {
                 expect(precedes(closing, required, jump), "viewer end jump must check \(required) before advancing")
             }
+            let hold = region(host, from: "private func holdsSeekProgress(", to: "\n    }\n")
+            let save = region(host, from: "private func admittedProgressPosition(", to: "\n    }\n")
+            let stop = region(host, from: "private func admittedStopPosition(", to: "\n    }\n")
+            expect(hold.contains("completionEvidence.holdsEndSeekProgress(owner: owner)") &&
+                   [save, stop].allSatisfy { $0.contains("if holdsSeekProgress(owner) { return nil }") },
+                   "progress and stop saves withhold an unlanded seek even when the engine has no preview gate")
             let command = region(host, from: "private func issueSeek(", to: "\n    }\n")
             expect(precedes(command, "completionEvidence.noteSeek(", "coordinator.player?.seekExactly(")
                    && precedes(closing, jump, "!holdsSeekProgress(loadToken)"),

@@ -247,6 +247,16 @@ import Foundation
                      && tvAdvance.components(separatedBy: "suspendNextEpisodePreparationForAdmission(")
                          .first!.contains("pending resolution retained"),
                      "Apple TV holds the pending identity before scheduling resolution")
+        let tvTake = tv.components(separatedBy: "let preparedEpisode: PreloadedEpisode?").last!
+            .components(separatedBy: "let buffered = nextVideo.take(").first!
+        let phoneTake = advance.components(separatedBy: "else if let retainedPreparedEpisode,").last!
+            .components(separatedBy: "await AppleEpisodeResolverAdmission.resolve(resolverRoute)").first!
+        precondition(tvTake.contains("handoff.admitsMemberForPlayback(pre.stream,")
+                     && tvTake.contains("preparedEpisode = nil")
+                     && phoneTake.contains("admit(retainedPreparedEpisode, prepared: true)")
+                     && phoneTake.contains("retirePreparedTorrentEngine(")
+                     && advance.contains("usingPreparedEpisode || admit(es, prepared: false)"),
+                     "a refused preparation resolves normally without spending the winning receipt twice")
         let selector = try! String(contentsOfFile: "app/SourcesShared/EpisodePreparationSelection.swift", encoding: .utf8)
         for surface in [ios, tv] {
             precondition(surface.contains("let verifiedCurrentHash = EpisodeCacheWitness.hash(for: currentStream, url: curURL,")
@@ -262,7 +272,11 @@ import Foundation
             precondition(surface.contains(".expectDirectNext(from:") && selector.contains("guard !prepared, !resolved, admitsDirectNext(")
                          && selector.contains("directNext?.issuedInstallation = proof.installation")
                          && selector.contains("directNext?.issuedResolutionURL = url")
-                         && surface.contains("audio: choice?.audioLanguage ?? selected?.lang ?? observedAudioLanguage")
+                         && surface.contains("audio: choice?.audioLanguage, episodeTitle:")
+                         && !surface.contains("audio: choice?.audioLanguage ?? selected?.lang")
+                         && surface.components(separatedBy: surface == tv
+                            ? "episodeTitle: targetTitle, verifiedCurrentHash:"
+                            : "episodeTitle: catalogueTitle(for: videoId), verifiedCurrentHash:").count == 3
                          && surface.contains("exhausted: exhaustedURLs"),
                          "both cold players bind the recovery to watched tracks, blocked media and issue-time admission")
             // End-file and premature EOF mark the issued mount terminal before handleLoadFailure.

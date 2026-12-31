@@ -2782,6 +2782,13 @@ struct CoreVideo: Decodable, Identifiable, Equatable, Sendable {
     }
     let labelScope: LabelScope
     let releaseScope: LabelScope
+
+    /// Only a label belonging to this series can explain a language or
+    /// extras keyword in the filename of a candidate episode.
+    func episodeSourceTitle(for seriesID: String) -> String? {
+        labelScope.allows(seriesID) ? title : nil
+    }
+
     /// Specials can have their own warnings even when they are not numbered for automatic skipping.
     let advisoryScope: LabelScope
     /// Additional provider aliases affect shuffle only, never labels, advisories or Next.

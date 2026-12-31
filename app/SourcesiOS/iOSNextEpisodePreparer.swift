@@ -193,6 +193,7 @@ final class iOSNextEpisodePreparer: ObservableObject {
         guard !Task.isCancelled, attemptOwner.isCurrent(attemptID), context.isCurrent(),
               request.deadline > ProcessInfo.processInfo.systemUptime,
               let video = context.videos().first(where: { $0.id == request.episodeID }) else { return nil }
+        let targetTitle = video.episodeSourceTitle(for: context.seriesID)
         let choice = SeriesSourceSticky.snapshot(for: context.seriesID)
         let sticky = choice.source
         let sourceOwner = EpisodeSourceOwner(legacySources: context.sources,
@@ -209,7 +210,7 @@ final class iOSNextEpisodePreparer: ObservableObject {
         let groups = await warmFetchEpisodeSourceGroups(providers: providers, request: request, wantedAddon: sticky.addon)
         guard admitted() else { return nil }
         let displayGroups = sourceOwner.automaticGroups(iOSDisplayGroups(groups), choice: choice,
-                                                         season: video.season, episode: video.episode, episodeTitle: video.title,
+                                                         season: video.season, episode: video.episode, episodeTitle: targetTitle,
                                                          watching: EpisodeSourceCollection.preparingFrom?.stream,
                                                          preparingFrom: EpisodeSourceCollection.preparingFrom?.meta,
                                                          checkingAudioFor: context.seriesName)
@@ -221,7 +222,7 @@ final class iOSNextEpisodePreparer: ObservableObject {
         let candidates = StreamRanking.rankedCandidates(displayGroups, continuity: context.continuity,
             binge: context.binge, pin: context.pin, sticky: sticky, stickyAuthoritative: false,
             preserveChosenRelease: true, desiredAudioLanguage: choice.audioLanguage, qualityFloor: choice.resolution,
-            keepInstantSource: choice.keepsInstantSource, strictEpisode: true, episodeTitle: video.title,
+            keepInstantSource: choice.keepsInstantSource, strictEpisode: true, episodeTitle: targetTitle,
             providerPenalty: { ProviderHealth.penaltyActive(addonName: $0) }, debridCachedHashes: context.cachedHashes)
         // Decide on the first eligible ranked source. Do not skip a denied
         // candidate and silently prepare a lower-ranked release.
