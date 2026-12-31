@@ -26,9 +26,11 @@ final class URLSession: Sendable {
 
     func data(for request: URLRequest) async throws -> (Data, URLResponse) {
         precondition(request.cachePolicy == (isolated ? .reloadIgnoringLocalCacheData : .returnCacheDataElseLoad))
-        precondition(request.url?.absoluteString == "https://provider.invalid/current.png")
+        precondition(request.url?.absoluteString.hasPrefix("https://provider.invalid/current.png") == true)
         let status = await Self.requests.record(isolated)
-        let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 2, pixelsHigh: 2,
+        // An address can name the size of its picture, as in current.png?600x900.
+        let size = request.url?.query?.split(separator: "x").compactMap { Int($0) } ?? [2, 2]
+        let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: size[0], pixelsHigh: size[1],
             bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
             bytesPerRow: 0, bitsPerPixel: 0)!
         return (bitmap.representation(using: .png, properties: [:])!,
@@ -58,7 +60,31 @@ enum LandscapeBackdropCache {
     static func logo(id: String, type: String) async -> String? { nil }
 }
 
+struct NextEpisode { let artwork: URL? }
+
 @main enum TVBackdropImageCacheTests {
+    /// The prompt for the next episode only looks for a still. A player that opens leaves it, a memory warning does not.
+    /// The runner adds the prompt's own look-up.
+    @MainActor static func nextEpisodeStill() async {
+        let still = "https://provider.invalid/current.png?1280x720", poster = "https://provider.invalid/current.png?1000x1500"
+        let episode = NextEpisode(artwork: URL(string: still))
+        _ = await PosterImageLoader.load(still, maxPixel: 600)
+        _ = await PosterImageLoader.load(poster)
+        precondition(promptStill(episode) != nil)
+        for _ in 0..<100 where PosterImageLoader.cached(URL(string: poster)!) != nil {
+            PosterImageLoader.releaseDecodedImages(reason: "test", keepingStills: true)
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        precondition(PosterImageLoader.cached(URL(string: poster)!) == nil, "a poster nothing shows stayed beside the player")
+        precondition(promptStill(episode) != nil, "the prompt for the next episode lost its still")
+        for _ in 0..<100 where promptStill(episode) != nil {
+            PosterImageLoader.releaseDecodedImages(reason: "test")
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        precondition(promptStill(episode) == nil, "a memory warning kept a still")
+        print("PASS the prompt for the next episode keeps its still when a player opens")
+    }
+
     /// A memory warning, or a player that opens, while a poster and a wide card are on screen.
     @MainActor static func releaseWhileCardsAreVisible(_ address: String) async {
         let known = ShownCard.Request(id: "known", type: "movie", posters: [address])
@@ -114,5 +140,6 @@ enum LandscapeBackdropCache {
         precondition(miss == nil && repeatedMiss == nil && independent != nil && total == seen.count + 2)
         print("PASS grant-specific image bytes, decoded hits, failure suppression and default poster behavior")
         await releaseWhileCardsAreVisible(address)
+        await nextEpisodeStill()
     }
 }

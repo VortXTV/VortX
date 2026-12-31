@@ -13,6 +13,10 @@ if grep -Fq '.id(hero.id)' "$shared"; then
     echo 'Focused art still discards the decoded frame on every title change' >&2
     exit 1
 fi
+if ! grep -Fq 'releaseDecodedImages(reason: "player", keepingStills: true)' app/SourcesTV/VortXTVApp.swift; then
+    echo 'A player that opens no longer empties the poster caches, or takes the next episode still with them' >&2
+    exit 1
+fi
 {
     cat app/Tests/TVBackdropImageCacheTests.swift
     for card in Poster Landscape; do
@@ -21,6 +25,12 @@ fi
             | sed 's/private func/func/'
         echo '}'
     done
+    echo '@MainActor func promptStill(_ preview: NextEpisode) -> NSImage? {'
+    sed -n '/^            if let url = preview\.artwork, let image = /,/ {$/p' app/SourcesShared/EpisodeEndControls.swift
+    echo '                return image
+            }
+            return nil
+        }'
 } > "$scratch/ImageCache.swift"
 xcrun swiftc -parse-as-library -warnings-as-errors app/SourcesShared/PosterImageLoader.swift \
     app/SourcesShared/HeroArtworkQualityPolicy.swift app/SourcesShared/ArtworkFallbackPolicy.swift \

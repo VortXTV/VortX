@@ -210,13 +210,22 @@ final class DecodedImageLRU<Value>: @unchecked Sendable {
 
     /// Lets go of every image. One that a view still holds costs nothing more to keep, so it can still be looked
     /// up: a card that asks again while its picture is on screen gets that picture and not an empty frame.
-    func releaseAll() {
+    /// With a budget the most recently used images stay that cost no more than `each`, up to `total` together.
+    func releaseAll(keepingUpTo total: Int = 0, each: Int = 0) {
         lock.lock()
         defer { lock.unlock() }
+        var kept: [String: Entry] = [:]
+        var keptCost = 0
+        for (key, entry) in entries.filter({ $0.value.cost <= each }).sorted(by: { $0.value.tick > $1.value.tick }) {
+            guard entry.cost <= total - keptCost else { break }
+            kept[key] = entry
+            keptCost += entry.cost
+        }
         released = released.filter { $0.value.object != nil }
-            .merging(entries.mapValues { Released(object: $0.value as AnyObject, cost: $0.cost) }) { $1 }
-        entries.removeAll()
-        totalCost = 0
+            .merging(entries.filter { kept[$0.key] == nil }
+                .mapValues { Released(object: $0.value as AnyObject, cost: $0.cost) }) { $1 }
+        entries = kept
+        totalCost = keptCost
     }
 
     /// Called while the lock is held.
@@ -469,11 +478,15 @@ enum PosterImageLoader {
 
     /// Lets go of every decoded image, up to the whole budget of both caches. The bytes stay in the disk cache, and
     /// a picture on screen stays on screen because its view holds it.
-    static func releaseDecodedImages(reason: String) {
+    ///
+    /// `keepingStills` leaves the last thirty or so pictures that are no larger than an episode still, which is
+    /// decoded to 600 px. The prompt for the next episode only looks for a still that is already decoded.
+    static func releaseDecodedImages(reason: String, keepingStills: Bool = false) {
         let resident = memory.residentCost() + ultraHDMemory.residentCost()
-        memory.releaseAll()
+        memory.releaseAll(keepingUpTo: keepingStills ? 24 * 1024 * 1024 : 0, each: 600 * 600 * 4)
         ultraHDMemory.releaseAll()
-        VXProbe.log("poster", "decoded images released reason=\(reason) budget=\(resident / (1024 * 1024))MB")
+        let kept = memory.residentCost()
+        VXProbe.log("poster", "decoded images released reason=\(reason) budget=\(resident / (1024 * 1024))MB kept=\(kept / (1024 * 1024))MB")
     }
 
     /// The per-app memory warning of iPhone, iPad and Apple TV. A Mac app has no such warning and no limit it is

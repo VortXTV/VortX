@@ -7,6 +7,7 @@ import os
     static var root = URL(fileURLWithPath: NSTemporaryDirectory())
     static var group = TopShelfSnapshot.AppGroupSource.signer
     static var fetched: [String] = []
+    static var online = true
     /// Runs while an address is being fetched.
     static var duringFetch: (String) -> Void = { _ in }
     nonisolated(unsafe) static var container: URL? = nil
@@ -45,16 +46,18 @@ struct UIBackgroundTaskIdentifier: Equatable, Sendable { var id = 0; static let 
 }
 @MainActor final class CoreBridge {
     static let shared = CoreBridge()
-    var hasUnappliedTopShelfProfile = false, hasPendingTopShelfSync = false, acceptsWaiter = true, registrations = 0
+    var hasUnappliedTopShelfProfile = false, hasPendingTopShelfSync = false, acceptsWaiter = true, registrations = 0, refusals = 0
     var waiter: (@MainActor @Sendable () -> Void)?
     func deferTopShelfRefresh(profileID: UUID, matching: Never?, refresh: @escaping @MainActor @Sendable () -> Void) -> Bool {
-        guard acceptsWaiter, hasPendingTopShelfSync else { return false }
+        guard acceptsWaiter, hasPendingTopShelfSync else { refusals += 1; return false }
         registrations += 1
         waiter = refresh
         return true
     }
-    func finishMerge() {
-        hasPendingTopShelfSync = false
+    /// A merge that ends calls only its waiter, whether it succeeded or failed. With `next` another one is queued
+    /// before that waiter runs.
+    func finishMerge(next: Bool = false) {
+        hasPendingTopShelfSync = next
         let refresh = waiter
         waiter = nil
         refresh?()
@@ -64,7 +67,8 @@ struct UIBackgroundTaskIdentifier: Equatable, Sendable { var id = 0; static let 
 /// Stores a small file for every address, without a request.
 enum TopShelfWideArtFetcher {
     private static func store(_ address: String, _ file: URL, _ measured: (@Sendable (Int) -> Void)?) async -> TopShelfPlan.WideFetchEnd {
-        await MainActor.run { Device.fetched.append(address); Device.duringFetch(address) }
+        let online = await MainActor.run { Device.fetched.append(address); Device.duringFetch(address); return Device.online }
+        guard online else { return .transportError }
         measured?(3840)
         do { try Data([0xFF, 0xD8, 0xFF, 0xD9]).write(to: file) } catch { return .transportError }
         return .accepted
@@ -153,6 +157,7 @@ enum TopShelfSnapshotWriter {
         Device.caches = home.appendingPathComponent("caches")
         Writer.wideShelter = TopShelfWideShelter(home: Device.kept!)
         Device.duringFetch = { _ in }
+        Device.online = true
         ProfileStore.shared.activeID = UUID()
         Writer.stale = false; Writer.isKids = false; Writer.hasPIN = false
         Writer.slots = titles.map { slot($0) }
@@ -359,6 +364,16 @@ enum TopShelfSnapshotWriter {
         Writer.publishCurrent()
         check(shared.count == 1, "a title that left the shelf takes its picture out of the shared folder, even while the pass waits")
 
+        await start(titles: [1, 2], stored: false)
+        first = passes
+        Device.online = false
+        gate.playerDidAppear(player)
+        Writer.publishCurrent()
+        gate.playerDidDisappear(player)
+        await settle { passes > first && Writer.wideTask == nil }
+        await rest()
+        check(passes == first + 1 && shared.isEmpty, "a pass that waited and then finds no network runs once, not over and over")
+
         section("a moving preview")
         await start(titles: [1, 2], stored: false)
         first = passes
@@ -405,6 +420,45 @@ enum TopShelfSnapshotWriter {
         Writer.refreshPendingPublication()
         await settle { shared.count == 2 && Writer.wideTask == nil }
         check(passes == first + 1, "the profile update that follows it starts the pass")
+
+        section("a merge that begins just as a player or preview ends")
+        for (name, begin, end) in [("player", { gate.playerDidAppear(player) }, { gate.playerDidDisappear(player) }),
+                                   ("preview", { Writer.previewMoved(true, on: home) }, { Writer.previewMoved(false, on: home) })] {
+            await start(titles: [1, 2], stored: false)
+            first = passes
+            CoreBridge.shared.registrations = 0
+            begin()
+            Writer.publishCurrent()
+            end()
+            CoreBridge.shared.hasPendingTopShelfSync = true
+            await settle { CoreBridge.shared.registrations > 0 }
+            await rest()
+            check(passes == first && CoreBridge.shared.registrations == 1, "\(name): the pass now waits for the merge")
+            CoreBridge.shared.finishMerge(next: true)
+            check(passes == first && CoreBridge.shared.registrations == 2, "\(name): and for the one queued behind it")
+            CoreBridge.shared.finishMerge()
+            await settle { shared.count == 2 && Writer.wideTask == nil }
+            await rest()
+            check(passes == first + 1 && shared.count == 2, "\(name): their end alone starts the pass, once")
+        }
+
+        await start(titles: [1, 2], stored: false)
+        first = passes
+        CoreBridge.shared.acceptsWaiter = false
+        CoreBridge.shared.refusals = 0
+        gate.playerDidAppear(player)
+        Writer.publishCurrent()
+        gate.playerDidDisappear(player)
+        CoreBridge.shared.hasPendingTopShelfSync = true
+        await settle { CoreBridge.shared.refusals > 0 }
+        await rest()
+        check(passes == first && CoreBridge.shared.refusals == 1, "a merge that takes no waiter is asked once, not over and over")
+        gate.playerDidAppear(player)
+        await rest()
+        CoreBridge.shared.finishMerge()
+        gate.playerDidDisappear(player)
+        await settle { shared.count == 2 && Writer.wideTask == nil }
+        check(passes == first + 1 && shared.count == 2, "the next player that ends still starts the pass")
     }
 
     static func logLines() {

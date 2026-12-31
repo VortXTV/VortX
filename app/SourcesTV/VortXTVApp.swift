@@ -179,9 +179,11 @@ struct VortXTVApp: App {
             .environmentObject(ThemeManager.shared)
             .environmentObject(ProfileStore.shared)
             .environmentObject(VortXSyncManager.shared)
-            // The player needs the memory more than the pages under it. What they show, their cards hold themselves.
+            // The player needs the memory more than the pages under it. What a card shows, the card holds itself.
+            // The views that only look for a decoded poster and never load one (cards of private rows that come into
+            // view later, folder covers, the suggestions after the end) show their symbol until a page loads it again.
             .onChange(of: core.playerActive) { _, open in
-                if open { PosterImageLoader.releaseDecodedImages(reason: "player") }
+                if open { PosterImageLoader.releaseDecodedImages(reason: "player", keepingStills: true) }
             }
             .onChange(of: scenePhase) { _, phase in
                 if phase == .active {

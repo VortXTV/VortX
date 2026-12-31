@@ -1470,24 +1470,26 @@ enum TopShelfSnapshotWriter {
         if waitingWidePass != wait { DiagnosticsLog.log("topshelf", "picture pass waits for=\(wait.rawValue)") }
         waitingWidePass = wait
         if wideWaitObserver == nil {
-            wideWaitObserver = FullscreenPlaybackGate.shared.$activePlayers.map { _ in () }.merge(with: previewsChanged)
+            wideWaitObserver = FullscreenPlaybackGate.shared.$activePlayers.dropFirst().map { _ in () }.merge(with: previewsChanged)
                 .debounce(for: .seconds(wideWaitSettleDelay), scheduler: DispatchQueue.main)
                 .sink { _ in resumeWidePass() }
         }
         if wait == .merge, let profile = ProfileStore.shared.activeID,
            // One waiter is held at a time, so this also serves a publication that waited for the same merge.
            !CoreBridge.shared.deferTopShelfRefresh(profileID: profile, matching: nil, refresh: { refreshPendingPublication() }) {
-            // The merge ended just before this could wait for it.
-            DispatchQueue.main.async { resumeWidePass() }
+            // The merge ended just before this could wait for it. One that still runs but takes no waiter is not asked
+            // over and over: the profile update that follows it asks for the pass.
+            DispatchQueue.main.async { if widePassWait != .merge { resumeWidePass() } }
         }
         return true
     }
 
-    /// Asks once for the pass that waited, when nothing holds it any more. A pass that is still finishing its last
-    /// picture asks by itself when it ends, and an empty shelf asks with its next composition.
+    /// Asks once for the pass that waited. When something else holds it by now, such as a merge that began as the
+    /// player closed, the pass waits for that instead. A pass that is still finishing its last picture asks by itself
+    /// when it ends, and an empty shelf asks with its next composition.
     @MainActor
     private static func resumeWidePass() {
-        guard waitingWidePass != nil, widePassWait == nil, wideTask == nil, let parts = lastComposition else { return }
+        guard waitingWidePass != nil, wideTask == nil, let parts = lastComposition, !holdsWidePass() else { return }
         if ownsComposition(parts) { composeAndPublish(parts, ignoreCooldown: true) } else { publishCurrent() }
     }
 
