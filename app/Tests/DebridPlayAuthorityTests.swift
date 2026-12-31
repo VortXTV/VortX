@@ -1124,6 +1124,7 @@ enum DebridPlayAuthorityTests {
         }
         let third = DebridEpisode(season: 3, episode: 5)
         for folder in ["S01-S09", "Season 1-5", "S01, S02, S03", "S01 to S05", "S02 + S03",
+                       "Seasons 1, 2, and 3", "S01, S02, & S03", "Season 1, + 3", "S01,_and_S03",
                        "Season 1 2 3 4 5", "Seasons 1 through 5", "S01 thru S05", "S01 ~ S05",
                        "S01_S05", "S01 bis S05", "S01 (2008) - S05 (2013)", "S01 y S02 y S03",
                        "Seasons.1.2.3.4.5", "S01 (2008-2013) S01-S05", "S01.02.03.04", "1st to 5th Season", "S1 - 2 - 3 - 4", "S1.1999.S3.2001",
@@ -1143,6 +1144,7 @@ enum DebridPlayAuthorityTests {
                   "the season range cannot choose the episode \(folder)")
         }
         for folder in ["S02", "Season 2 (2004)", "S01-S02", "S01-S08/Season 2", "S01-S02/Season 3",
+                       "S01, S02, and 4", "Season 1, and 3 Episodes", "S01, and 3.1 audio",
                        "S01, S02, S04", "S01 and 4", "S01 5.1", "S01.5.1", "S01 - 2024",
                        "S01 - 8 Episodes", "S01.to.10.Eps", "S01 - 3 ep", "S1 - 03Episode", "S01 - 8-episodes",
                        "S01 03 Episodes", "S01 3-episodes", "S01 3.1", "S01 03.1", "Season 1 1080p",
