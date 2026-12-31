@@ -2,6 +2,7 @@ package com.vortx.android.ui.viewmodel
 
 import com.vortx.android.engine.StreamRanking
 import com.vortx.android.engine.WatchedRelease
+import com.vortx.android.engine.WatchedRelease.Companion.EpisodeLabelCheck
 import com.vortx.android.engine.automaticEpisode
 import com.vortx.android.engine.automaticSuccessor
 import com.vortx.android.model.Episode
@@ -23,7 +24,9 @@ import com.vortx.android.sources.SourcePrefsSnapshot
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import kotlin.math.roundToLong
 
-internal data class ContinueWatchingStart(val episode: Episode?, val offsetMs: Long)
+internal data class ContinueWatchingStart(
+    val episode: Episode?, val offsetMs: Long, val episodeCheck: EpisodeLabelCheck? = null,
+)
 
 /** The card names the target. A default selection made while opening Detail is never permission to play it. */
 internal fun continueWatchingStart(
@@ -104,10 +107,12 @@ private val extraFile = Regex("""(?i)(?<![\p{L}\p{N}])(?:samples?|trailers?|prev
 private val archiveFile = Regex("""(?i)[.](?:zip|rar|7z|r[0-9]{2}|tar|gz|bz2|xz|tgz|iso)(?:[.][0-9]+)?(?:$|[/\\])""")
 
 /** Unmarked files use the repository's exact request. Never let an explicit contradiction override it. */
-private fun Episode?.acceptsLabel(name: String?, floor: Int? = null): Boolean {
+private fun Episode?.acceptsLabel(name: String?, floor: Int? = null, check: EpisodeLabelCheck? = null): Boolean {
     if (name.isNullOrBlank()) return true
-    if (extraFile.containsMatchIn(name) || archiveFile.containsMatchIn(name.trim())) return false
-    if (!episodeLabelAgrees(name, this?.season, this?.episode)) return false
+    if (archiveFile.containsMatchIn(name.trim())) return false
+    if (check != null) {
+        if (!check.agrees(name)) return false
+    } else if (extraFile.containsMatchIn(name) || !episodeLabelAgrees(name, this?.season, this?.episode)) return false
     if (floor == null) return true
     val height = StreamRanking.mediaFileTags(name).height ?: return true
     // Ranking records 4K as 4000, file tags use the actual pixel height.
@@ -117,24 +122,25 @@ private fun Episode?.acceptsLabel(name: String?, floor: Int? = null): Boolean {
 internal fun StreamSource.currentContinueLink(): Boolean =
     url?.toHttpUrlOrNull()?.let { NextVideoBuffer.expiresAt(it) }?.let { it > System.currentTimeMillis() } ?: true
 
-private fun Episode?.acceptsLink(url: String?, floor: Int?): Boolean {
+private fun Episode?.acceptsLink(url: String?, floor: Int?, check: EpisodeLabelCheck? = null): Boolean {
     val link = url?.toHttpUrlOrNull() ?: return true // Non-HTTP sources are owned by their resolver.
     val target = this?.takeIf { it.hasExplicitSeason && it.hasExplicitEpisode }
     if (!link.episodeQuery().agreesWith(target?.season, target?.episode) ||
         NextVideoBuffer.expiresAt(link)?.let { it <= System.currentTimeMillis() } == true) return false
-    if (!acceptsLabel(link.episodePathLabels().joinToString("/"), floor)) return false
+    val path = link.episodePathLabels()
+    if (!acceptsLabel(path.joinToString("/"), floor, check) || check != null && !path.all(check::agrees)) return false
     // Check every decoded filename, including repeated fields. Opaque parameters are not media labels.
     for (index in 0 until link.querySize) {
         if (link.queryParameterName(index).lowercase() in namedFileFields &&
-            !acceptsLabel(link.queryParameterValue(index)?.episodeRouteLabel(), floor)) return false
+            !acceptsLabel(link.queryParameterValue(index)?.episodeRouteLabel(), floor, check)) return false
     }
     return true
 }
 
 internal fun ContinueWatchingStart.acceptsPlayback(playable: Playable, id: String, profile: String, floor: Int?): Boolean {
     if (playable.isTorrent || playable.isLive || playable.isTrailer || playable.privateSession != null ||
-        !episode.acceptsLink(playable.url, floor) || !episode.acceptsLink(playable.transportUrl, floor) ||
-        !episode.acceptsLabel(playable.title, floor)) return false
+        !episode.acceptsLink(playable.url, floor, episodeCheck) || !episode.acceptsLink(playable.transportUrl, floor, episodeCheck) ||
+        !episode.acceptsLabel(playable.title, floor, episodeCheck)) return false
     val video = episode?.id ?: id
     if (playable.watchPartyVideoId?.let { it != video } == true) return false
     val context = playable.playbackContext ?: return true
@@ -146,7 +152,7 @@ internal fun ContinueWatchingStart.acceptsPlayback(playable: Playable, id: Strin
 /** Only current, admitted rows enter here. A server version is selected exclusively by its own resolver. */
 internal fun continueWatchingSources(
     remembered: StreamSource?, best: StreamSource?, ranked: List<StreamSource>, floor: Int?, episode: Episode? = null,
-    rememberedDebridHash: String? = null, requireRemembered: Boolean = false,
+    rememberedDebridHash: String? = null, requireRemembered: Boolean = false, episodeCheck: EpisodeLabelCheck? = null,
 ): List<StreamSource> {
     val candidates = when {
         requireRemembered -> listOfNotNull(remembered)
@@ -161,30 +167,35 @@ internal fun continueWatchingSources(
             it.infoHash.equals(rememberedDebridHash, ignoreCase = true)
         it.isFeatureCandidate && (it.vortxProvider == null && !it.isMediaServer || it == best && it.isMediaServer) &&
             it.externalUrl == null && it.ytId == null && (debridMatch || !StreamRanking.isPeerToPeer(it)) &&
-            StreamRanking.meetsQualityFloor(it, floor) && episode.acceptsLink(it.url, floor) &&
-            episode.acceptsLabel(it.filename, floor) && episode.acceptsLabel(it.title) && episode.acceptsLabel(it.description)
+            episodeCheck?.permitsCaption(it) != false &&
+            episode.acceptsLabel(it.filename, floor, episodeCheck) && episode.acceptsLabel(it.title, check = episodeCheck) &&
+            episode.acceptsLabel(it.description, check = episodeCheck) && episode.acceptsLink(it.url, floor, episodeCheck) &&
+            (episodeCheck == null || it.usenetUrls.all { link -> episode.acceptsLink(link, floor, episodeCheck) }) &&
+            StreamRanking.meetsQualityFloor(it, floor)
     }.distinctBy { it.nativePlaybackToken ?: it.id }
 }
 
 /** Order already admitted, current rows only. A resume or another installation cannot use this hint. */
 internal fun List<StreamSource>.orderedForUpNext(
     prior: LastStreamStore.Record?, origin: String?, target: Episode?, groups: List<StreamGroup>,
-    profile: String, prefs: SourcePrefsSnapshot, pinned: Boolean,
+    profile: String, prefs: SourcePrefsSnapshot, pinned: Boolean, seasonYear: Int? = null,
 ): List<StreamSource> {
-    if (origin == null || target == null || origin == target.id || pinned || prefs.useAddonOrder ||
+    if (origin == null || target == null || origin == target.id ||
         prior?.editionKey == null || prior.mediaType != MediaType.SERIES || prior.videoKey == null ||
         !prior.sameVideo(origin) || prior.sameVideo(target.id)) return this
     if (prior.installation == null || groups.count { LastStreamStore.installationKey(it, profile) == prior.installation } != 1)
         return this
     val hint = prior.withUpNextFormat(this, groups, profile, target.season, target.episode)
     return mapNotNull { row ->
-        val match = hint.upNextMatch(row, groups, profile, target.season, target.episode)
+        val match = hint.upNextMatch(row, groups, profile, target.season, target.episode, seasonYear)
         if (match == LastStreamStore.UpNextMatch.CONFLICT) return@mapNotNull null
         val voice = WatchedRelease.upNextAudioRank(row, prior.dialogue, target.title, prefs) ?: return@mapNotNull null
         // A fitting or unlabelled copy of the saved format comes before the
         // watched team's other audio. Keep that team as the first fallback.
+        if (voice == 2 && match != LastStreamStore.UpNextMatch.TEAM) return@mapNotNull null
         row to when {
-            voice == 2 -> if (match == LastStreamStore.UpNextMatch.TEAM) 4 else 6
+            pinned || prefs.useAddonOrder -> 0
+            voice == 2 -> 4
             match == LastStreamStore.UpNextMatch.TEAM -> voice
             match == LastStreamStore.UpNextMatch.FORMAT -> 2 + voice
             else -> 5

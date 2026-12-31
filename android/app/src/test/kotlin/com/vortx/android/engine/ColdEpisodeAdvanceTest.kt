@@ -2074,7 +2074,8 @@ class ColdEpisodeAdvanceTest {
                     fresh(row, source = origin, picked = pick, language = "en".takeIf { tag.isNotEmpty() },
                         reading = prefs.copy(preferredAudioOnly = only), current = false)
                 for (label in listOf("Folder: Test Series S01E0#", "Title: Test Series S01E0#", "File S01E0# 3 GB",
-                    "$folder / FILE", "WEB-DL - 02 (GB)")) {
+                    "$folder / FILE", "WEB-DL - 02 (GB)", "Test.Series.S01.1080p.WEB-DL / FILE",
+                    "Test.Series.S01.2160p.WEBRip / FILE")) {
                     fun echo(row: StreamSource, n: Int) = row.copy(
                         description = label.replace("#", n.toString()).replace("FILE", row.filename!!) + "\n3 GB")
                     val one = echo(from, 1)
@@ -2085,7 +2086,6 @@ class ColdEpisodeAdvanceTest {
                 for (bad in listOf("Folder: Test Series S01E03", "Title: Other S01E02", "File S01E03 3 GB",
                     "File Another S01E02 3 GB", "Folder: Test Series S01E02 Audio: French", "$folder / ${from.filename}",
                     "Other.S01.2160p.WEB-DL / ${to.filename}", "Test.Series.S02.2160p.WEB-DL / ${to.filename}",
-                    "Test.Series.S01.1080p.WEB-DL / ${to.filename}", "Test.Series.S01.2160p.WEBRip / ${to.filename}",
                     "$folder / ${to.filename}\nFile: ${from.filename}", "$folder / ${direct(2, team = "-Other").filename}"))
                     assertTrue(bad, offer(to.copy(description = bad)).isEmpty())
             }

@@ -4090,13 +4090,18 @@ class DetailViewModel(
             currentCoroutineContext().ensureActive()
             if (!accepted || !current()) return Result.failure(IllegalStateException("Episode switch superseded"))
         }
+        // Capture the previous title while its presentation still owns the request.
+        val presented = sourcePresentation
+        val watched = presented?.presentedSource()
+        val from = presented?.request?.targetId
+        fun permitsMember(row: StreamSource) = WatchedRelease.permitsPickedMember(row, detail, target, watched, from)
         // Claim before startSourceLoad advances the outgoing request fence. A warm hit does not
         // load providers or resolve again; host acceptance alone installs its source-list context.
         preparedEpisodeSlot.claim(target.id)?.let { claimed ->
             // A switch without a live decoder receipt must resolve normally.
             val pickAllowed = selection != null || requestCurrent() && switchIsCurrent?.invoke() == true &&
                 !claimed.episode.playable.isTorrent &&
-                WatchedRelease.permitsPickedMember(claimed.episode.source, detail, target)
+                permitsMember(claimed.episode.source)
             if (pickAllowed && (claimed.episode.completePublication == null || selection?.canCheckComplete == true)) {
                 val prepared = claimed.episode
                 val start = when {
@@ -4217,10 +4222,12 @@ class DetailViewModel(
                 return selection.freshCandidates(raw, shown, current, target, prefs,
                     observedEnglish?.invoke(selection.mount.playable) == true, open)
             }
-            fun permitsPick(row: StreamSource) = selection != null ||
-                requestCurrent() && switchIsCurrent?.invoke() == true &&
-                WatchedRelease.permitsPickedMember(row, detail, target) &&
-                (!row.isTorrent || acceptedMount?.playable?.isTorrent == true && open.peerGrant(row) != null)
+            val pick = EpisodePickAdmission(
+                current = { requestCurrent() && switchIsCurrent?.invoke() == true && ownsTarget() },
+                member = ::permitsMember, watchedPeer = acceptedMount?.playable?.isTorrent == true,
+                peerGrant = open::peerGrant, accountCurrent = playAdmission, plan = ::torrentRoutePlan,
+            )
+            fun permitsPick(row: StreamSource) = selection != null || pick.route(row) != null
             fun refused(candidate: StreamSource) = if (recovered == null)
                 !permitsPick(candidate) || selection?.accepts(candidate) == false
                 else recovered?.none { it === candidate } != false || freshCandidates().none { it === candidate }
@@ -4300,10 +4307,10 @@ class DetailViewModel(
                 withBingeTransport(instantOnly) {
                     suspend fun resolveCandidate(candidate: StreamSource): Result<Playable> {
                         if (refused(candidate)) return Result.failure(CancellationException("Episode switch superseded"))
-                        if (selection?.proof?.stablePeerGroup == true || selection == null && candidate.isTorrent) {
-                            val grant = if (selection?.proof?.requiresHeldTorrent == true) null else open.peerGrant(candidate)
-                            if (selection == null && grant == null)
-                                return Result.failure(CancellationException("Episode switch superseded"))
+                        if (selection == null && candidate.isTorrent)
+                            return pick.resolveHash(candidate) { resolveForOwner(candidate, target, actionOwner) }
+                        if (selection?.proof?.stablePeerGroup == true) {
+                            val grant = if (selection.proof.requiresHeldTorrent) null else open.peerGrant(candidate)
                             return withBingeTransport(instantOnly || grant == null) {
                                 resolvePlaybackChoice(grant) { resolveForOwner(candidate, target, actionOwner) }
                             }
@@ -4342,8 +4349,7 @@ class DetailViewModel(
             val mediaRef = if (!titleActionsAllowed) null else buildMediaRef(type = type, metaId = id, episode = target, title = detail.name, year = year)
             val resolution = result.mapOwnedPlayable { resolved ->
                 if (resolved.url.isBlank() || (instantOnly && resolved.isTorrent) ||
-                    selection == null && (resolved.isTorrent && !source.isTorrent ||
-                        !WatchedRelease.permitsPickedMember(source.copy(url = resolved.url), detail, target)) ||
+                    selection == null && !pick.accepts(source, resolved) ||
                     recovered == null && selection?.proof?.permits(resolved) == false)
                     throw IllegalStateException()
                 if (recovered != null && (selection == null || selection.mount.owner.profileId != request.profileId ||
@@ -5437,11 +5443,16 @@ class DetailViewModel(
             releases = assembled.releases, keepInstantSource = true)
         val debridHash = if (preparedRow != null && !prepared.torrent) prepared.source.infoHash
             else saved?.takeIf { it.debridService != null }?.infoHash
+        val episodeCheck = target.episode?.takeIf { upNext != null }?.let { episode ->
+            val witness = prior?.takeIf { record -> record.installation != null &&
+                raw.count { LastStreamStore.installationKey(it, profile) == record.installation } == 1 }
+            WatchedRelease.Companion.EpisodeLabelCheck(detail, episode, remembered = witness?.let { it::rememberedSeries })
+        }
         val candidates = continueWatchingSources(remembered, best, ranked, floor, target.episode, debridHash,
-            requireRemembered = saved != null)
+            requireRemembered = saved != null, episodeCheck = episodeCheck)
             .filter { StreamRanking.releaseVerdict(it, assembled.releases) != UsenetReleaseMemory.Verdict.DEAD }
             .orderedForUpNext(prior, upNext?.videoIdentity, target.episode, raw, profile,
-                manualSourcePreferences(), pinned = currentPin() != null)
+                manualSourcePreferences(), pinned = currentPin() != null, seasonYear = episodeCheck?.seasonYear)
         val original = sourceModel.observationGuard(assembled)
         val publication = sourcePublicationBridge.publicationId(request)
         // Pool revocation withdraws only the pool rows. The bridge below filters those
@@ -5476,7 +5487,8 @@ class DetailViewModel(
         fun matchesWatchedTeam(source: StreamSource): Boolean {
             val episode = target.episode ?: return false
             val hint = prior?.withUpNextFormat(candidates, raw, profile, episode.season, episode.episode) ?: return false
-            return hint.upNextMatch(source, raw, profile, episode.season, episode.episode) == LastStreamStore.UpNextMatch.TEAM
+            return hint.upNextMatch(source, raw, profile, episode.season, episode.episode,
+                seasonYear = episodeCheck?.seasonYear) == LastStreamStore.UpNextMatch.TEAM
         }
         for (source in candidates.take(2)) {
             if (!accepts(source) || playbackResolveFence.attemptGeneration != generation ||
@@ -5485,7 +5497,8 @@ class DetailViewModel(
                 bingeQualityFloor = floor,
                 continueAudio = continueWatchingAudioIntent(saved != null && source === remembered,
                     matchesWatchedTeam(source), (saved ?: prior)?.dialogue, manualSourcePreferences()),
-                continueWatching = target, preparedAdmission = { accepts(source) && source.currentContinueLink() })
+                continueWatching = target.copy(episodeCheck = episodeCheck),
+                preparedAdmission = { accepts(source) && source.currentContinueLink() })
             generation++
             val result = _playback.first { it !is Playback.Resolving }
             if (playbackResolveFence.attemptGeneration != generation) return null

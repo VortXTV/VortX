@@ -19,6 +19,21 @@ class SourcePresentationTest {
             valid && fence.accepts(it, "viewer")
         }
 
+    @Test fun onlyTheCurrentPresentedMountCanSupplyItsSeriesTitle() {
+        val proof = pending()
+        assertNull(proof.presentedSource())
+        assertTrue(proof.confirms(video, "mount"))
+        assertSame(row, proof.presentedSource())
+        valid = false
+        assertNull(proof.presentedSource())
+        valid = true
+        provider = false
+        assertNull(proof.presentedSource())
+        provider = true
+        fence.begin("other", "ep3")
+        assertNull(proof.presentedSource())
+    }
+
     @Test fun delayedOldReceiptsNeverAdoptTheNextCutAtTheSameAddress() {
         repeat(100) { i ->
             val retired = video.copy(mountIdentity = Any())
