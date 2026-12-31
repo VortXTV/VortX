@@ -210,6 +210,29 @@ private enum BingeHandoffWiringTests {
                    && route.contains("currentVideoID: sourceMeta")
                    && route.contains("currentURL: curURL, targetURL:"),
                    "\(name) verifies the outgoing pick against the issued file while the old label is visible")
+            let jump = region(view, from: "private func handleDeferredResumeUserSeek(", to: "trackerAttempt.cancel()")
+            expect(precedes(jump, "(coordinator.player as? MPVMetalViewController)?.hasOpenFile != false,", "completedEpisodeLoad = nil"),
+                   "\(name) forgets an ended episode only while its file is still open")
+            let close = name == "tvOS" ? "withAnimation { showOptions = false }" : "withAnimation { panel = nil }"
+            let target = name == "tvOS" ? "v.id" : "videoId"
+            expect(precedes(stay, close, "clearPendingManualEpisodeNavigation(reason: \"keeping current episode\")"),
+                   "\(name) closes the list when the running episode is picked")
+            expect(route.contains("let sourceMeta = opening?.issued == true && opening?.meta.videoId != \(target)")
+                   && !route.contains("!advancesEpisode && opening?.issued == true"),
+                   "\(name) compares a pick of any other episode with the file that is opening")
+            expect(route.contains("held.") && precedes(route, "held.", "restoreSupersededAdvance()"),
+                   "\(name) gives an opening file back when its episode is picked again")
+            if name == "tvOS" {
+                expect(stay.contains("hasStartedPlaying || pendingAdvance == nil"),
+                       "tvOS keeps the running episode while its own file is still opening")
+                expect(precedes(route, "keepMountedEpisode(v.id)", "playbackDeadlineClock.setPaused(false"),
+                       "tvOS keeps the viewer's pause when the running episode is picked")
+                expect(route.contains("(openingRetry != nil && curURL != u) || EpisodePlaybackIdentity.canIssueEpisodeSwitch("),
+                       "tvOS opens the next copy of an episode when its first copy is dead")
+            } else {
+                expect(route.contains("episodeResolveGeneration == nil, !loadFailed, !hasStartedPlaying,"),
+                       "\(name) keeps the running episode while its own file is still opening")
+            }
             let declinedStart = region(view, from: "guard ownsRelease,", to: "episode advance declined reason=")
             let busy = name == "tvOS" ? "pending.meta.videoId != v.id" : "activeID != videoId"
             expect(precedes(declinedStart, busy, "episodeStart = previousStart")

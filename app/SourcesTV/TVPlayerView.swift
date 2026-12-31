@@ -11486,6 +11486,7 @@ struct TVPlayerView: View {
     private func handleDeferredResumeUserSeek(_ intent: DeferredResumeUserSeekPolicy.Intent) -> Bool {
         if let finished = completedEpisodeLoad, finished == committedLoadToken,
            finished == coordinator.player?.activeLoadToken,
+           (coordinator.player as? MPVMetalViewController)?.hasOpenFile != false,
            intent.leavesEnd(duration: duration, position: currentTime) {
             completedEpisodeLoad = nil
         }
@@ -12741,6 +12742,10 @@ struct TVPlayerView: View {
             // No new mount owns these resets or a load timeout. The previous surface, position,
             // selections and first-frame state remain authoritative until a replacement is accepted.
             DiagnosticsLog.log("playback", "retry load refused: retaining current surface")
+            if replayingEpisode {
+                loadErrorMsg = "The player could not issue this episode."
+                presentTerminalLoadFailure()
+            }
             return
         }
         if resetAutoRetries { autoRetryCount = 0; reconnecting = false; bufferGraceUsed = 0; lastBufferedAtWatchdog = -1; recoveryDeadline?.cancel(); recoveryDeadline = nil }
@@ -16531,9 +16536,11 @@ struct TVPlayerView: View {
     /// The label only changes at first frame. Until a replacement actually owns the
     /// player, choosing the mounted file withdraws Next without re-opening a good link.
     private func keepMountedEpisode(_ id: String) -> Bool {
-        guard !hasUncommittedIssuedMedia, !loadFailed, hasStartedPlaying,
+        // The same file may still be opening: a slow start, a reload or a replay. It is kept as well.
+        guard !hasUncommittedIssuedMedia, !loadFailed, hasStartedPlaying || pendingAdvance == nil,
               let owner = coordinator.player?.activeLoadToken, owner == committedLoadToken,
               playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return false }
+        withAnimation { showOptions = false }
         clearPendingManualEpisodeNavigation(reason: "keeping current episode")
         _ = nextSourceJoin?.withdraw()
         if pendingAdvance != nil {
@@ -16545,7 +16552,7 @@ struct TVPlayerView: View {
             episodeViewerRetry = nil
             switchingEpisode = false
             reconnecting = false
-            buffering = false
+            // A search never turned the loading sign on, so only the player may turn it off.
         }
         episodeStart.restore(id, resume: true)
         if completedEpisodeLoad == owner {
@@ -16592,18 +16599,18 @@ struct TVPlayerView: View {
                       nextButton: Bool = false) -> Bool {
         guard privatePlayback == nil else { return false }
         episodeInventoryUnavailable = false
-        if inheritedBudget == nil, nextSourceJoin?.isWaiting != true || nextSourceJoin?.episodeID != v.id {
-            playbackDeadlineClock.setPaused(false, now: ProcessInfo.processInfo.systemUptime)
-        }
         guard let m = curMeta, !leftPlayback else { return false }
         // Another episode reached in place is a binge pick; a retry or audio restart of this one keeps its scope.
         let advancesEpisode = v.id != m.videoId
         if !advancesEpisode, origin == .manual, !retryingAudio, !nextButton,
            keepMountedEpisode(v.id) { return true }
-        // If Next has already issued, curURL belongs to the opening file. Compare
-        // a pick of the outgoing title with that file, never with its stale label.
+        if inheritedBudget == nil, nextSourceJoin?.isWaiting != true || nextSourceJoin?.episodeID != v.id {
+            playbackDeadlineClock.setPaused(false, now: ProcessInfo.processInfo.systemUptime)
+        }
+        // If Next has already issued, curURL belongs to the opening file. Compare a pick
+        // of any other episode with that file, never with the stale label of the shown one.
         let opening = pendingAdvance?.issued == true ? pendingAdvance : supersededAdvance?.pending
-        let sourceMeta = !advancesEpisode && opening?.issued == true
+        let sourceMeta = opening?.issued == true && opening?.meta.videoId != v.id
             && PlayerLoadProvenanceState.accepts(callbackToken: opening?.loadToken, activeToken: coordinator.player?.activeLoadToken)
             ? (opening?.meta ?? m) : m
         cancelDirectResumeInventoryRefresh()
@@ -16613,7 +16620,19 @@ struct TVPlayerView: View {
         // selects the same target and cancels/restarts its slow resolve forever. A genuinely different episode
         // still falls through and supersedes as before.
         let pickingStart = episodeStart.promotesPick(v.id, origin: retryingAudio ? .languageRecovery : origin, nextButton: nextButton)
+        if origin == .manual, !nextButton, !retryingAudio, let held = supersededAdvance,
+           held.pending.meta.videoId == v.id, pendingAdvance?.meta.videoId != v.id {
+            // The opening file that a later pick had set aside is wanted after all.
+            invalidateEpisodeResolution()
+            episodeSwitchGeneration &+= 1
+            pendingAdvance = nil
+            if restoreSupersededAdvance(), let restored = pendingAdvance {
+                withAnimation { showOptions = false }
+                return resumePendingPick(restored)
+            }
+        }
         if let pending = pendingAdvance, pending.meta.videoId == v.id, !pending.terminal {
+            if pickingStart { withAnimation { showOptions = false } }
             if pickingStart { return resumePendingPick(pending) }
             DiagnosticsLog.log(
                 "binge",
@@ -17118,7 +17137,8 @@ struct TVPlayerView: View {
                     guard let selected else { break resolution }
                     let s = selected.stream
                     let u = selected.url
-                    guard EpisodePlaybackIdentity.canIssueEpisodeSwitch(
+                    // The next copy of the episode being opened is another file, not a reload of the shown one.
+                    guard (openingRetry != nil && curURL != u) || EpisodePlaybackIdentity.canIssueEpisodeSwitch(
                         currentVideoID: sourceMeta.videoId, targetVideoID: v.id,
                         currentURL: curURL, targetURL: u
                     ) else {
