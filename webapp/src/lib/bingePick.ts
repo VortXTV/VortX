@@ -8,6 +8,9 @@ import { isUsenetDirect, type ReleaseSnapshot } from "./usenetReleaseMemory";
 import { decodedFloor, lines } from "./sourceStall";
 import { episodeHasAired } from "./series";
 
+type CopyAudio = { languages: ReadonlySet<string>; mixed: boolean };
+type EpisodeListing = { providerConflict: () => void; audio?: CopyAudio };
+
 // Private to this visit. Compare the installation itself, never the displayed add-on name.
 // Neither its configured address nor a media URL belongs in a saved pin or a diagnostic.
 export interface WatchedSource {
@@ -22,13 +25,13 @@ export interface WatchedSource {
   /** A normalized picture mode only; never retain the source filename or URL. */
   readonly picture?: PictureMode;
   /** Bound to the exact episode requested while this file was playing. */
-  readonly member?: (row: Stream, episode: Video, checkedPath?: string, use?: "advance", onProviderConflict?: () => void) =>
+  readonly member?: (row: Stream, episode: Video, checkedPath?: string, use?: "advance", listing?: EpisodeListing) =>
     { priority: number; route: string; opaque?: boolean; transfer?: boolean; sameTeam?: boolean; audio?: "last" | "eligible" } | undefined;
   /** Extra proof for a labelled transfer. Keep unknown decoder tracks disabled. */
   readonly labelledTransfer?: WatchedSource["member"];
   /** A labelled-only or cold handoff has no sibling callback. */
   readonly otherAudio?: (row: Stream, episode: Video) => boolean;
-  readonly matchesDelivery?: (row: Stream, episode: Video) => boolean;
+  readonly matchesDelivery?: (row: Stream, episode: Video) => boolean | "verifiedBadge";
   readonly labelledPriority?: (row: Stream, episode: Video) => number;
   readonly peerCurrent?: () => boolean;
 }
@@ -39,7 +42,7 @@ export function sourceAnchor(groups: readonly StreamGroup[], stream: Stream, pre
   title?: string, allowDifferent = false): WatchedSource | null {
   const source = selectedSource(groups, stream, preference, continuityFacts(episodeListing(stream, episode), episode));
   if (!source || !episode) return source;
-  if (!episodeCopies(groups, episode)(stream)) return null;
+  if (episodeCopies(groups, episode).get(stream.url ?? "") === null) return null;
   // The labelled-only fallback has no live member callback. It must still
   // bind service actions to the exact endpoint and the same named series.
   const context = title && seriesName(title);
@@ -56,7 +59,8 @@ export function sourceAnchor(groups: readonly StreamGroup[], stream: Stream, pre
     const candidate = incoming(row, next);
     if (!candidate) return 0;
     const short = current.named?.series !== candidate.named?.series;
-    return Number(preferredCut(current, candidate)) * 2 - Number(candidate.unusual) - Number(supplemental(row, candidate.file, next)) * 4 -
+    const exactService = current.team && current.team === candidate.team && current.service && current.service === candidate.service;
+    return Number(preferredCut(current, candidate)) * 2 + (exactService ? 0.5 : 0) - Number(candidate.unusual) - Number(supplemental(row, candidate.file, next)) * 4 -
       Number(short) * 3 + dayPreference(current.named, candidate.named);
   } : undefined, otherAudio: allowDifferent && current.named ? (row, next) => {
     const candidate = incoming(row, next);
@@ -65,13 +69,17 @@ export function sourceAnchor(groups: readonly StreamGroup[], stream: Stream, pre
   } : undefined, matchesDelivery(row, next) {
     if (!current.named && requiresDeliveryMatch(row)) return false;
     const candidate = incoming(row, next);
-    return !!candidate && (candidate.named ? sameSeries(series, candidate.named.series) : !current.named) &&
+    if (!candidate) return false;
+    const nextGrade = episodeGrade(row, candidate.file);
+    const verified = episode.id !== next.id && !!context && current.named?.series === context &&
+      sameServiceRoute(row, current, candidate, grade, nextGrade);
+    return (candidate.named ? sameSeries(series, candidate.named.series) : !current.named) &&
       sameNumbering(current.named, candidate.named) &&
       (!row.infoHash || !!stream.infoHash) && (row.fileIdx === undefined || !!row.infoHash || stream.fileIdx !== undefined) &&
-      sameDelivery(current, candidate, true, grade, episodeGrade(row, candidate.file)) &&
+      sameDelivery(current, candidate, true, grade, nextGrade, verified) &&
       (candidate.publicHost || current.origin === candidate.origin || (current.publicHttpFile && candidate.publicHttpFile)) &&
       (!current.proxy || current.origin === candidate.origin) &&
-      episodeGrade(row, candidate.file) >= grade;
+      nextGrade >= grade && (verified ? "verifiedBadge" : true);
   } };
 }
 
@@ -130,10 +138,11 @@ export function admittedGroups(groups: readonly RankedGroup[], watched: WatchedS
     if (stream.behaviorHints?.bingeGroup !== watched.release || expiredEpisodeLink(stream, episode) || releases.verdict(stream) === "dead") return false;
     if (retry ? !sameFile(retry, stream) || peerOffer(stream) : watched.sameMedia(stream)) return false;
     if (episode && episodeBonus(stream, episode) !== (!!retry && episodeBonus(retry, episode))) return false;
-    if (!retry && episode && (watched.matchesDelivery ? !watched.matchesDelivery(stream, episode) : requiresDeliveryMatch(stream))) return false;
+    const delivery = !retry && episode ? watched.matchesDelivery?.(stream, episode) ?? !requiresDeliveryMatch(stream) : true;
+    if (!delivery) return false;
     const facts = continuityFacts(episodeListing(stream, episode), episode, "incoming");
     return !!facts && (facts.language === watched.language || !retry && !!episode && watched.otherAudio?.(stream, episode)) &&
-      facts.tier === watched.tier &&
+      (facts.tier === watched.tier || delivery === "verifiedBadge") &&
       lines(resolutionOf(stream)) >= watched.floor;
   });
   return streams.length ? [{ ...group, streams }] : [];
@@ -155,7 +164,14 @@ export function bingePick(
   }
   const cap = maxRes > 0 ? Math.max(lines(maxRes), watched.floor) : 0;
   const pool = admittedGroups(groups, watched, releases, undefined, episode);
-  if (episode && original && pool.length) pool[0].streams = pool[0].streams.filter(episodeCopies(original, episode));
+  if (episode && original && pool.length) {
+    const copies = episodeCopies(original, episode);
+    pool[0].streams = pool[0].streams.filter(row => {
+      const audio = copies.get(row.url ?? "");
+      return audio === undefined || !!audio && (audio.mixed || !audio.languages.size || audio.languages.has(watched.language) ||
+        !!watched.otherAudio?.(row, episode));
+    });
+  }
   if (!pool[0]?.streams.length) {
     if (watched.labelledTransfer && episode) {
       const named = { ...watched, member:watched.labelledTransfer };
@@ -199,13 +215,14 @@ export function episodeSiblings(groups: readonly RankedGroup[], watched: Watched
   let providerConflict = false;
   const holdAlternate = () => { providerConflict = true; };
   let unique: ((row: Stream) => boolean) | undefined;
-  const consistent = original && episodeCopies(original, episode, !watched.release);
+  const copies = original && episodeCopies(original, episode, !watched.release);
   // If this response repeats the watched file, other anonymous links in it
   // could be mirrors of the old episode. Named new members remain eligible.
   const repeats = installed[0].streams.some(row => row.behaviorHints?.bingeGroup === watched.release && watched.sameMedia(row));
   for (const row of installed[0].streams) {
-    if ((consistent && !consistent(row)) || releases.verdict(row) === "dead") continue;
-    const match = watched.member(row, episode, undefined, "advance", holdAlternate);
+    const audio = copies?.get(row.url ?? "");
+    if (audio === null || releases.verdict(row) === "dead") continue;
+    const match = watched.member(row, episode, undefined, "advance", { providerConflict:holdAlternate, audio });
     if (!match || (repeats && match.opaque)) continue;
     if (match.transfer && !(unique ??= uniqueReply(original, watched))(row)) continue;
     const withinCap = !cap || lines(resolutionOf(row)) <= cap;
@@ -373,25 +390,41 @@ function physicalKeys(row: Stream, mediaRoute?: string): string[] {
 // verified content hash may repeat across add-ons, but only for the same
 // named member. Check the raw reply, including rows hidden by filters.
 function episodeCopies(groups: readonly { streams: readonly Stream[] }[], episode: Video, ungrouped = false) {
-  const first = new Map<string, Stream>(), conflicts = new Set<string>();
+  const first = new Map<string, Stream>(), copies = new Map<string, CopyAudio | null>();
   for (const group of groups) {
     const releases = ungrouped ? new Map<string, string | undefined>() : undefined;
     for (const row of group.streams) {
-      if (!row.url) continue;
-      const previous = first.get(row.url);
-      if (!previous) first.set(row.url, row);
+      const url = row.url;
+      if (!url || copies.get(url) === null) continue;
+      const previous = first.get(url);
+      if (!previous) first.set(url, row);
       else {
-        const file = row.behaviorHints?.filename;
-        const evidence = (item: Stream) => episodeFileFacts(item, episode, file ?? "");
-        const a = evidence(previous), b = evidence(row);
-        if (previous.behaviorHints?.filename !== file || !a || !b || a.mixed !== b.mixed ||
-            a.languages.size !== b.languages.size || [...a.languages].some(code => !b.languages.has(code)) ||
-            (releases?.has(row.url) && releases.get(row.url) !== row.behaviorHints?.bingeGroup)) conflicts.add(row.url);
+        const before = previous.behaviorHints?.filename, after = row.behaviorHints?.filename;
+        const file = before || after || "";
+        const evidence = (item: Stream) => episodeFileFacts(item, episode, file);
+        if (typeof file !== "string" || (before && after && (typeof after !== "string" || before.toLowerCase() !== after.toLowerCase())) ||
+            (releases?.has(url) && releases.get(url) !== row.behaviorHints?.bingeGroup)) {
+          copies.set(url, null);
+          continue;
+        }
+        const a = copies.get(url) ?? evidence(previous), b = evidence(row);
+        const leaf = file.slice(file.lastIndexOf("/") + 1);
+        if (!a || !b) {
+          copies.set(url, null);
+          continue;
+        }
+        // A missing language on the preferred row cannot hide the only
+        // declared track on another copy. A named file still outranks a badge.
+        if (!before && after) first.set(url, row);
+        const member = leaf && episodeFileFacts({}, episode, leaf);
+        const languages = new Set([...a.languages, ...b.languages]);
+        copies.set(url, member && !member.mixed && member.languages.size === 1 ? member :
+          { languages, mixed:a.mixed || b.mixed || languages.size > 1 });
       }
-      releases?.set(row.url, row.behaviorHints?.bingeGroup);
+      releases?.set(url, row.behaviorHints?.bingeGroup);
     }
   }
-  return (row: Stream) => !row.url || !conflicts.has(row.url);
+  return copies;
 }
 
 function uniqueFiles(groups: readonly StreamGroup[], copies = false) {
@@ -405,8 +438,10 @@ function uniqueFiles(groups: readonly StreamGroup[], copies = false) {
         const hash = row.behaviorHints?.videoHash;
         const sameHash = typeof hash === "string" && /^(?!0+$)[a-f0-9]{16}$/i.test(hash) &&
           typeof prior.behaviorHints?.videoHash === "string" && hash.toLowerCase() === prior.behaviorHints.videoHash.toLowerCase();
-        if (!copies || !name || prior.behaviorHints?.filename !== name ||
-            (!sameHash && (!row.url || prior.url !== row.url))) conflicts.add(key);
+        // Exact URLs were checked as a set by episodeCopies. Different
+        // addresses still require a positive hash and the same named member.
+        if (!copies || ((!row.url || prior.url !== row.url) &&
+            (!sameHash || !name || prior.behaviorHints?.filename !== name))) conflicts.add(key);
       }
     }
   }
@@ -743,13 +778,20 @@ function episodeAddress(row: Stream, episode: Video, incoming: boolean, advance?
       !proxy && !headers && !url.port && !/[?#]/.test(path) && !/%(?:25|23|3f|5c)/i.test(url.pathname) &&
       !/(?:^|\/)\.\.?(?:\/|$)/.test(decodeURIComponent(address.split("?")[0]));
     const directory = path.slice(0,-leaf.length);
-    if (/(?:^|\/)(?:delete|remove|add|account|transfer|upload|enqueue|download[._-]to)(?:[./_-]|$)/i.test(directory)) return;
+    const numberedFile = checked && named?.seasonal && named.series === advance;
+    // A cached resolver repeats the filename. In a conventional TV
+    // library only the catalogue title can occupy the series slot.
+    const tv = numberedFile && !/%2f/i.test(url.pathname) &&
+      /^\/tv\/([^/]+)\/season[ ._-]+(\d{1,3})\/$/i.exec(directory);
+    const titleFolder = tv && +tv[2] === episode.season && seriesName(tv[1]) === advance ? tv[1] : undefined;
     // A delivery code is not a second selector. Explicit title ids,
     // season/episode pairs and other media members remain binding.
     for (const id of directory.matchAll(/(?:^|\/)(tt\d+)(?=[:/]|$)/ig)) {
       if (episodeID && id[1].toLowerCase() !== episodeID.toLowerCase()) return;
     }
     for (const part of directory.split("/")) {
+      if (numberedFile && (part === file || part === titleFolder)) continue;
+      if (/^(?:delete|remove|add|account|transfer|upload|enqueue|download[._-]to)(?:[._-]|$)/i.test(part)) return;
       if (mediaSuffix.test(part) && part !== file &&
           !(/\.easynews\.com$/i.test(url.hostname) && /^[a-f0-9]{32,64}\.\w+$/i.test(part) && part.slice(part.lastIndexOf(".")) === file.slice(file.lastIndexOf(".")))) return;
     }
@@ -787,14 +829,23 @@ function episodeAddress(row: Stream, episode: Video, incoming: boolean, advance?
     // Older Comet responses put an index before their final coordinate.
     // A played URL may retain the provider's original selection, so only
     // the newly requested path can use this three-number form as proof.
-    const indexed = /\/playback\/[a-f0-9]{40}\/\d+\/(\d+)\/(\d+)(?:\/[^/]+)?$/i.exec(path);
-    if (!coordinates && indexed && incoming && (+indexed[1] !== episode.season || +indexed[2] !== episode.episode)) return;
+    const indexed = /\/playback\/[a-f0-9]{40}\/(\d+)\/(\d+)\/(\d+)(?:\/[^/]+)?$/i.exec(path);
+    if (!coordinates && indexed && incoming) {
+      // Either index/season/episode or season/episode/index. Never disregard
+      // a contradictory selection for this season in the customary order.
+      const trailingIndex = numberedFile && +indexed[2] !== episode.season &&
+        +indexed[1] === episode.season && +indexed[2] === episode.episode;
+      if (!trailingIndex && (+indexed[2] !== episode.season || +indexed[3] !== episode.episode)) return;
+    }
     // /v/{episode}/{copy}/master.m3u8 names a rendition, not a season.
     // The file must independently identify the series, season and episode.
     const rendition = /^\/v\/([1-9]\d{0,4})\/[1-9]\d{0,4}\/master\.m3u8$/.exec(path);
     if (rendition && (!namedHint || fullHint !== file || !named?.explicit || !named.seasonal || +rendition[1] !== episode.episode ||
         !publicMediaHost(url) || url.port || url.pathname !== path || proxy || headers)) return;
     if (!rendition && !coordinates && !indexed && !selectorPair && returned !== "pm") for (const pair of directory.matchAll(/\/(\d{1,3})(?=\/(\d{1,5})\/)/g)) {
+      // A date or storage index outside the requested season is not a
+      // stronger claim than the exact named file. Explicit routes above are.
+      if (numberedFile && !directory.startsWith("/v/") && +pair[1] !== episode.season) continue;
       if (+pair[1] !== episode.season || +pair[2] !== episode.episode) return;
     }
     if (returned !== "tb" && /^\d{1,4}$/.test(leaf) && (!namedHint || (actionPath.test(path) && !hashRoute))) {
@@ -810,7 +861,7 @@ function episodeAddress(row: Stream, episode: Video, incoming: boolean, advance?
     if (checked && !delivery.labels) {
       // Hex CDN object keys can start with e followed by a digit.
       delivery.evidence = delivery.evidence.split("/").map(part =>
-        /^(?:[a-f0-9]{32}|[a-f0-9]{40}|[a-f0-9]{64})$/i.test(part) ? "~" : part).join("/");
+        /^(?:[a-f0-9]{32}|[a-f0-9]{40}|[a-f0-9]{64}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/i.test(part) ? "~" : part).join("/");
     }
     if (hashRoute) {
       if (!namedHint || !publicMediaHost(url) || delivery.delivery) return;
@@ -967,9 +1018,11 @@ export function noteEpisodeNumbers(series: string, rows: readonly Video[], video
   let season = 1, chapter = 0, running = 0, complete = !numbered.size;
   videos.forEach((video, index) => {
     if (complete && video.season !== 0) {
-      if (chapter && video.season === season + 1 && video.episode === 1) {
+      if (chapter && video.season === season + 1) {
+        // Some catalogues number continuously through the season break.
+        // Either restart at one or prove the next number without any gap.
         season++;
-        chapter = 0;
+        if (video.episode === 1) chapter = 0;
       }
       complete = video.season === season && video.episode === ++chapter;
       running++;
@@ -1126,13 +1179,22 @@ const seriesPrefix = (text: string) => seriesName(text).replace(/ (?:(?:the )?co
 // A numbered filename supplies the identity. Read the watched headings
 // once, then compare each incoming edition without guessing the formatter.
 class EpisodeHeadings {
-  private static years(name: string) {
-    const match = / ((?:19|20)\d\d)(?: ((?:19|20)\d\d))?$/.exec(name);
+  // If the premiere is different, a number in the catalogue title (e.g.
+  // Space: 1999) belongs to the series. Only the remaining text can date it.
+  private readonly numberedTitle: string;
+  private remainder(name: string) {
+    const title = this.numberedTitle;
+    return title && (name === title || name.startsWith(title + " ")) ? name.slice(title.length) : name;
+  }
+
+  private years(name: string) {
+    const match = / ((?:19|20)\d\d)(?: ((?:19|20)\d\d))?$/.exec(this.remainder(name));
     return match && { first:+match[1], last:+(match[2] || match[1]) };
   }
 
-  private static edition(name: string) {
-    return name.replace(/(?: (?:19|20)\d\d){1,2}$/, "").replace(/ usa$/, " us");
+  private edition(name: string) {
+    const rest = this.remainder(name);
+    return name.slice(0, name.length - rest.length) + rest.replace(/(?: (?:19|20)\d\d){1,2}$/, "").replace(/ usa$/, " us");
   }
 
   private static base(name: string) {
@@ -1171,7 +1233,7 @@ class EpisodeHeadings {
         /(?:^|[ ._[(])(?:\d{3,4}[pi]|[48]k|uhd|web(?:[ ._-]?dl|rip)?|blu[ ._-]?ray|hevc|[hx][ .]?26[45])(?![a-z0-9])/i,1)[0];
       const label = seriesPrefix(episodeLine(prefix));
       if (!label || /^(?:file|episode|folder|season|complete|pack|series|(?:19|20)\d\d)$/.test(label) || resolutionOf({ name:label })) continue;
-      const plain = EpisodeHeadings.edition(label);
+      const plain = this.edition(label);
       if (!this.names.has(plain) && / [a-z]{2}$/.test(plain) && !/ (?:tv|nf)$/.test(plain) && EpisodeHeadings.base(plain) === plain &&
           this.names.has(plain.slice(0,-3))) {
         labels.push(label);
@@ -1181,7 +1243,7 @@ class EpisodeHeadings {
           /^[\p{L}\p{N} ]+$/u.test(prefix.trim())) return null;
       if (!marker && !explicit && !joined && ![...this.names].some(name => {
         const base = EpisodeHeadings.base(name);
-        return base && EpisodeHeadings.base(EpisodeHeadings.edition(label)) === base;
+        return base && EpisodeHeadings.base(this.edition(label)) === base;
       })) continue;
       if ((explicit || joined) && episodeGroupLanguage(label.replace(/^(?:audio|folder|language) /,"")) !== undefined) continue;
       labels.push(label);
@@ -1196,15 +1258,15 @@ class EpisodeHeadings {
   private readonly file: string;
   private readonly catalogueYear?: number;
   constructor(title: string, file?: string, premiere?: number) {
-    this.file = EpisodeHeadings.edition(file || title);
-    this.catalogue = EpisodeHeadings.edition(title);
+    this.numberedTitle = premiere && / (?:19|20)\d\d$/.test(title) && Math.abs(+title.slice(-4) - premiere) > 1 ? title : "";
+    this.file = this.edition(file || title);
+    this.catalogue = this.edition(title || file || "");
     this.names = new Set([this.catalogue, this.file]);
-    this.catalogueYear = premiere ?? EpisodeHeadings.years(title)?.first;
-    this.year = EpisodeHeadings.years(file || "")?.first ?? this.catalogueYear;
+    this.catalogueYear = premiere ?? this.years(title || file || "")?.first;
+    this.year = this.years(file || "")?.first ?? this.catalogueYear;
   }
 
   match(row: Stream, file: string, path: string, named: string | undefined, incoming: boolean, episode: Video) {
-    const {edition, years} = EpisodeHeadings;
     const expected = this.catalogueYear ?? (incoming ? this.year : undefined);
     const airYears = episodeYears.get(episode)?.airYears;
     const compatible = (span: { first: number; last: number }) => {
@@ -1214,10 +1276,11 @@ class EpisodeHeadings {
       return holds(expected) || !!airYears && [...airYears].some(holds);
     };
     if (named) {
-      const name = edition(named), seen = incoming ? this.file : this.catalogue;
+      if (this.numberedTitle && this.remainder(named) === named) return "conflict";
+      const name = this.edition(named), seen = incoming ? this.file : this.catalogue;
       const base = EpisodeHeadings.base(name);
       if (base === EpisodeHeadings.base(seen)) {
-        const stated = years(named);
+        const stated = this.years(named);
         if (stated && !compatible(stated)) return "conflict";
         // A running number alone cannot identify a newly dated adaptation.
         if (incoming && stated && !expected && !airYears?.size && chapterClaims(file).dashed) return "conflict";
@@ -1230,29 +1293,29 @@ class EpisodeHeadings {
     let unfamiliar = false;
     for (const label of labels) {
       if (this.watched.has(label)) continue;
-      const name = edition(label), base = EpisodeHeadings.base(name);
+      const name = this.edition(label), base = EpisodeHeadings.base(name);
       const known = this.names.has(name);
       const editions = [...this.names].filter(other => EpisodeHeadings.base(other) === base);
       if (editions.length) {
         if (!known && base !== name && (incoming || editions.some(other => other !== base))) return "conflict";
-        const span = years(label);
+        const span = this.years(label);
         if (span && !compatible(span)) return "conflict";
       }
-      if (!known || (years(label) && !this.year)) unfamiliar = true;
+      if (!known || (this.years(label) && !this.year)) unfamiliar = true;
     }
     if (!incoming) for (const label of labels) {
       this.watched.add(label);
-      this.names.add(edition(label));
-      this.year ??= years(label)?.first;
+      this.names.add(this.edition(label));
+      this.year ??= this.years(label)?.first;
     }
     if (!unfamiliar) return "plain";
-    return named && mediaSuffix.test(file) && this.names.has(edition(named)) ? "unfamiliar" : "conflict";
+    return named && mediaSuffix.test(file) && this.names.has(this.edition(named)) ? "unfamiliar" : "conflict";
   }
 }
 
 function seriesEdition(row: Stream, episode: Video, file: string, path: string, incoming: boolean, title?: string | EpisodeHeadings) {
   const named = namedEpisode(file, episode)?.series;
-  const edition = title instanceof EpisodeHeadings ? title : new EpisodeHeadings(title || named || "", named, episodeYears.get(episode)?.premiere);
+  const edition = title instanceof EpisodeHeadings ? title : new EpisodeHeadings(title || "", named, episodeYears.get(episode)?.premiere);
   const match = edition.match(row, file, path, named, incoming, episode);
   if (match === "conflict") return null;
   return { edition, unusual:match === "unfamiliar" };
@@ -1816,7 +1879,22 @@ function namedDelivery(row: Stream, member: EpisodeMember, existingProxy = false
   return member.linked || (member.delivery ? member.path.startsWith("/api/v1/debrid/playback/") : !actionPath.test(member.path));
 }
 
-function sameDelivery(a: EpisodeMember, b: EpisodeMember, fixed: boolean, grade: number, nextGrade: number) {
+// A badge is advisory only between two positively identified, ready
+// members of the same release. It cannot authorize a different endpoint,
+// a same-file renewal, a provider contradiction or a peer job.
+function sameServiceRoute(row: Stream, a: EpisodeMember, b: EpisodeMember, grade: number, nextGrade: number) {
+  if (a.service === b.service && a.tier === b.tier) return false;
+  if (row.infoHash !== undefined || row.fileIdx !== undefined || peerOffer(row) || directDownload(row)) return false;
+  if (!a.delivery && !a.returned && (actionPath.test(a.path) || actionPath.test(b.path))) return false;
+  return !!a.team && a.team === b.team && a.namedFile && b.namedFile && a.named?.seasonal && b.named?.seasonal &&
+    a.named.series === b.named.series && !!a.label && a.label === b.label && !!grade && nextGrade >= grade &&
+    a.origin === b.origin && a.publicHost && b.publicHost && a.delivery === b.delivery && a.returned === b.returned &&
+    !a.playlist && !b.playlist && !a.endpoint && !b.endpoint && !a.headers && !b.headers && !a.proxy && !b.proxy &&
+    !a.download && !b.download && !a.marked && !b.marked && !a.providerConflict && !b.providerConflict;
+}
+
+function sameDelivery(a: EpisodeMember, b: EpisodeMember, fixed: boolean, grade: number, nextGrade: number,
+  verifiedRoute = false) {
   if (a.proxy !== b.proxy || a.endpoint !== b.endpoint || a.headers !== b.headers ||
       (b.processing && b.processing !== a.processing)) return false;
   if ((a.namedTorbox || b.namedTorbox) && /^\/resolve\//i.test(a.path) && /^\/resolve\//i.test(b.path)) {
@@ -1832,6 +1910,7 @@ function sameDelivery(a: EpisodeMember, b: EpisodeMember, fixed: boolean, grade:
       a.service !== b.service || a.tier !== b.tier || a.origin !== b.origin)) return false;
   const sameRoute = a.delivery === b.delivery && a.playlist === b.playlist && a.returned === b.returned;
   if (a.service !== b.service || a.tier !== b.tier) {
+    if (verifiedRoute) return true;
     // Preserve the existing direct-copy order and a formatter badge
     // appearing on the same add-on route. Neither can prove a transfer.
     if (!sameRoute || a.returned || a.namedTorbox || b.namedTorbox) return false;
@@ -1875,11 +1954,13 @@ export function episodeSource(groups: readonly StreamGroup[], stream: Stream, pr
       !groups.some(group => previous.installedAt(group.transportUrl) && group.streams.includes(stream)))) return null;
   const context = title && seriesName(title);
   const advance = !!frame && !!context && action !== "retry";
-  if (advance && !episodeCopies(groups, from)(stream)) return null;
+  const repeated = advance ? episodeCopies(groups, from).get(stream.url ?? "") : undefined;
+  if (repeated === null) return null;
   const current = episodeMember(stream, from, false, context, context, advance);
   if (!current || (frame && current.playlist !== !!frame.hls) ||
       (current.named?.absolute && seriesId && current.named.absolute !== seriesId)) return null;
-  const stated = !current.mixed && current.languages.size === 1 ? [...current.languages][0] : "";
+  const priorAudio = repeated ?? current;
+  const stated = !priorAudio.mixed && priorAudio.languages.size === 1 ? [...priorAudio.languages][0] : "";
   const language = ((frame ? frame.language : previous?.language) || stated || preference).trim().toLowerCase().split(/[-_]/)[0];
   if (labelledOnly && continuityFacts(episodeListing(stream, from), from, "played", "advance")?.language !== language) return null;
   const source = selectedSource(groups, stream, language, { language, tier: current.tier }, frame?.height ?? previous?.height);
@@ -1903,7 +1984,10 @@ export function episodeSource(groups: readonly StreamGroup[], stream: Stream, pr
   const previousFiles = new Set(groups.filter(group => minimum.installedAt(group.transportUrl))
     .flatMap(group => group.streams.flatMap(row => physicalKeys(row))));
   const sameMedia = (row: Stream) => minimum.sameMedia(row) || physicalKeys(row).some(key => previousFiles.has(key));
-  return { ...minimum, sameMedia, member(row, episode, _path, use, onProviderConflict) {
+  // Playback asks again for the admitted row's language policy. Keep its
+  // evidence local to this handoff and never alter the original listing.
+  const copyAudio = new WeakMap<Stream, CopyAudio>();
+  return { ...minimum, sameMedia, member(row, episode, _path, use, listing) {
     if (episode !== next) return;
     const tag = row.behaviorHints?.bingeGroup ?? "";
     if (typeof tag !== "string") return;
@@ -1917,6 +2001,8 @@ export function episodeSource(groups: readonly StreamGroup[], stream: Stream, pr
     const candidate = assessEpisodeMember(row, next, true, series, current.edition, proven && use === "advance");
     if (!candidate) return;
     const nextGrade = episodeGrade(row, candidate.file);
+    const verifiedRoute = proven && use === "advance" && sameRelease &&
+      sameServiceRoute(row, current, candidate, grade, nextGrade);
     // Renewals and retries use the original release and route checks.
     const transfer = use === "advance" && named && (!minimum.release || !group ||
       (sameRelease && current.delivery !== candidate.delivery && current.tier === candidate.tier &&
@@ -1930,13 +2016,13 @@ export function episodeSource(groups: readonly StreamGroup[], stream: Stream, pr
           sourceTypeOf(row) !== sourceTypeOf(stream) || (isWebReady(stream) && !isWebReady(row)) ||
           sameMedia(row) || supplemental(row, candidate.file, next) ||
           !(verifiedSource ??= uniqueReply(groups, minimum)(stream))) return;
-    } else if (!sameDelivery(current, candidate, sameRelease, grade, nextGrade)) return;
+    } else if (!sameDelivery(current, candidate, sameRelease, grade, nextGrade, verifiedRoute)) return;
     if (labelledOnly) {
       // The ordinary labelled rule stays strict for retry and recovery. A
       // measured, named title can also account for its own picture label.
       const title = namedTitle && sameRelease && current.team && current.team === candidate.team &&
         current.tier === candidate.tier && current.service === candidate.service;
-      if ((!transfer && !title) || continuityFacts(episodeListing(row, next), next, "incoming", "advance")?.language !== language) return;
+      if ((!transfer && !title && !verifiedRoute) || continuityFacts(episodeListing(row, next), next, "incoming", "advance")?.language !== language) return;
     }
     if ((candidate.processing && candidate.processing !== current.processing) ||
         (row.infoHash && !stream.infoHash && !candidate.directReference) || (row.fileIdx !== undefined && !row.infoHash && stream.fileIdx === undefined) ||
@@ -1978,9 +2064,12 @@ export function episodeSource(groups: readonly StreamGroup[], stream: Stream, pr
         (current.tier === "cached" && candidate.tier !== "cached"))) return;
     // A different main language is a last resort only on this same release.
     // A secondary team, a weaker delivery or a per-file guess has no such right.
-    const groupLanguage = !candidate.languages.size && suffix?.length === 1 ? suffix[0] : undefined;
-    const heard = candidate.languages.has(language) || groupLanguage === language;
-    const different = !!language && !candidate.mixed && !!(candidate.languages.size || groupLanguage) && !heard;
+    if (listing?.audio) copyAudio.set(row, listing.audio);
+    else if (listing) copyAudio.delete(row);
+    const tracks = (use === "advance" && copyAudio.get(row)) || candidate;
+    const groupLanguage = !tracks.languages.size && suffix?.length === 1 ? suffix[0] : undefined;
+    const heard = tracks.languages.has(language) || groupLanguage === language;
+    const different = !!language && !tracks.mixed && !!(tracks.languages.size || groupLanguage) && !heard;
     const unmarkedFile = sameRelease && sameTeam && grade &&
       candidate.publicHost && current.origin === candidate.origin && current.namedFile && candidate.namedFile &&
       !candidate.service && candidate.tier === "direct" && !candidate.proxy && !candidate.delivery &&
@@ -1996,12 +2085,12 @@ export function episodeSource(groups: readonly StreamGroup[], stream: Stream, pr
     const eligible = allowDifferent && !!(transfer || lastProxy || sameRelease || changedLanguage ||
       (rotating && sameTeam && grade && current.label === candidate.label)) &&
       (!candidate.team || !current.team || sameTeam) &&
-      (unmarkedFile || (candidate.service === current.service && candidate.tier === current.tier)) &&
+      (unmarkedFile || verifiedRoute || (candidate.service === current.service && candidate.tier === current.tier)) &&
       episodeGrade(row, candidate.file) >= grade;
     if (different && !eligible) return;
     const audio = eligible ? different ? "last" as const : "eligible" as const : undefined;
-    const matching = !language ? Number(!candidate.languages.size) :
-      heard ? (candidate.mixed ? 2 : 3) : Number(!candidate.languages.size);
+    const matching = !language ? Number(!tracks.languages.size) :
+      heard ? (tracks.mixed ? 2 : 3) : Number(!tracks.languages.size);
     // Keep a compatible short title and likely extras as alternatives, behind
     // the complete edition actually watched. Neither signal alone is a veto.
     const before = current.named?.series, after = candidate.named?.series;
@@ -2016,16 +2105,18 @@ export function episodeSource(groups: readonly StreamGroup[], stream: Stream, pr
       // The contradictory member itself is never a playable result.
       if (proven && use === "advance" && sameRelease && sameTeam && candidate.namedFile && candidate.named?.explicit &&
           !short && !different && !supplement && !candidate.unusual && current.label === candidate.label && grade && grade === nextGrade) {
-        onProviderConflict?.();
+        listing?.providerConflict();
       }
       return;
     }
     const preferred = sameStyle && !current.team && !sameUpload ? false : sameUpload && !current.team ? current.named?.ending === candidate.named?.ending :
       preferredCut(current, candidate);
     const inferred = next.season! > 1 && candidate.named?.ordinal !== undefined && !candidate.named.seasonal;
-    const priority = Number(preferred) * 64 - Number(inferred) * 128 + Number(!!(sameRelease || changedLanguage)) * 32 +
+    // A proved running number loses to the same team's explicit chapter,
+    // never to a different team solely for using another numbering scheme.
+    const priority = Number(preferred) * 64 - Number(inferred) * 32 + Number(!!(sameRelease || changedLanguage)) * 32 +
       Number(action === "retry" && row.url !== stream.url) * 16 + matching * 4 + Number(transfer && current.delivery === candidate.delivery) +
-      Number(candidate.service === current.service) * 2 + Number(candidate.tier === current.tier) -
+      Number(candidate.service === current.service) * (sameTeam && current.service ? 16 : 2) + Number(candidate.tier === current.tier) -
       Number(candidate.unusual) * 16 - (yearOnly ? 20 : short ? 128 : 0) - (supplement ? 256 : 0) + dayPreference(current.named, candidate.named);
     return { priority, route: candidate.route, opaque: action !== "retry" && !candidate.named, transfer: transfer || lastProxy, sameTeam, audio };
   } };
