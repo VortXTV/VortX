@@ -295,4 +295,98 @@ class EpisodeReleaseContinuityTest {
         }
         assertTrue(missing.toString(), missing.isEmpty())
     }
+
+    @Test fun decorativeOrTranslatedSeasonHeadingsNeedAnIndependentlyProvenNumberedEdition() {
+        val missing = mutableSetOf<String>()
+        for ((series, headings) in listOf(
+            "Test Series" to listOf("Test Series The Complete Season 1", "Test Series (Apple TV+) S01", "Test Series MULTi S01",
+                "[TGx] Test Series S01 1080p WEB-DL", "[ www.Torrenting.com ] - Test.Series.S01.1080p.WEB-DL",
+                "Test Series TV Show S01", "Test Series Series S01", "Test Series iNTERNAL S01",
+                "Test.Series.Integrale.S01", "Scissione S01", "Pack: S01", "Test Series Apple S01", "1.4 GB of S01"),
+            "House" to listOf("House M.D. S01"), "The Office" to listOf("The Office USA S01"),
+            "9-1-1" to listOf("911 S01"), "Marvel's Daredevil" to listOf("Daredevil S01"),
+            "Money Heist" to listOf("La Casa de Papel S01"), "Dark" to listOf("Dark (Netflix) S01"))) {
+            val meta = detail.copy(name = series)
+            fun member(n: Int, key: String = "pick$n", team: String = "NTb") =
+                row(n, row(n).filename!!.replace("Test.Series", series.replace(' ', '.')).replace("NTb", team), key)
+            for (manual in listOf(null, pick)) for (heading in headings) {
+                val before = member(1)
+                val offered = member(2)
+                val marked = offered.copy(description = "$heading\n" + offered.filename)
+                val decorated = before.copy(description = "$heading\n" + before.filename)
+                val other = member(2, "rival", "FLUX")
+                val verified = member(2, "plain")
+                val reversed = marked.copy(description = "$heading\n" + member(3).filename)
+                if (select(before, other, marked, manual = manual, meta = meta).firstOrNull() != marked ||
+                    select(decorated, marked, manual = manual, meta = meta).firstOrNull() != marked) missing += heading
+                assertEquals(heading, verified, select(before, reversed, verified, manual = manual, meta = meta).firstOrNull())
+                assertTrue(heading, select(before, marked.copy(filename = null, url = "https://media.invalid/files/no2",
+                    description = heading), manual = manual, meta = meta).isEmpty())
+            }
+        }
+        val original = row(1)
+        val nextFile = row(2)
+        for (contradiction in listOf("Test Series UK S01", "Test Series S02", "Other S01E02", "Title: Other Show",
+            "Test Series S01E03", "Test Series UK (2019) S01", "Other Show S01E03 1080p WEB-DL", "Other Show S01 720p"))
+            assertTrue(contradiction, select(original, nextFile.copy(description = "$contradiction\n" + nextFile.filename)).isEmpty())
+        val translated = nextFile.copy(description = "Scissione S01\n" + nextFile.filename)
+        val english = translated.copy(description = translated.description + "\nAudio: English")
+        val unknown = row(2, key = "other-copy")
+        assertEquals(english, select(original, unknown, english).first())
+        assertEquals(unknown, select(original, translated, unknown).first())
+        assertTrue(select(original, translated.copy(url = "https://media.invalid/files/opaque2")).isEmpty())
+        assertTrue(select(original, translated.copy(description = translated.description + "\nAudio: French"),
+            reading = prefs.copy(preferredAudioOnly = true)).isEmpty())
+        val us = detail.copy(name = "Test Series (US)")
+        assertEquals(1, select(original, nextFile.copy(description = "Test Series USA S01"), meta = us).size)
+        val withoutProof = row(2, "Test.Series.S01E02.1080p.WEB-DL.mkv", "weak").copy(description = "Other Show S01")
+        assertEquals(nextFile, select(original, withoutProof, nextFile).first())
+        assertTrue(select(original, withoutProof).isEmpty())
+        assertTrue(missing.toString(), missing.isEmpty())
+    }
+
+    @Test fun anInlinePackFolderStillHasToAgreeWithTheExactMemberAndQuality() {
+        val missing = mutableSetOf<String>()
+        val original = row(1)
+        val wanted = row(2)
+        for (separator in listOf("/", "\\", " | ", " > ", " → ", " ➡️ ", " - ")) {
+            for (manual in listOf(null, pick)) {
+                fun sent(folder: String, file: StreamSource = wanted) = file.copy(description = "📁 $folder$separator" + file.filename)
+                for (title in listOf("Test.Series.S01.1080p.WEB-DL.DDP5.1.H.264-NTb", "Test Series S01 1080p WEB-DL")) {
+                    val offered = sent(title)
+                    if (select(original, offered, manual = manual) != listOf(offered) ||
+                        select(sent(title, original), offered, manual = manual) != listOf(offered)) missing += title + separator
+                }
+                for (wrong in listOf("Test Series S02 1080p WEB-DL", "Test Series S01 720p WEB-DL",
+                    "Test Series S01 1080p BluRay", "Test Series S01E03 1080p WEB-DL", "Test Series UK S01 1080p WEB-DL",
+                    "Test Series S01 1080p WEB-DL-FLUX", "Test Series S01 1080p WEB-DL/sample.mkv"))
+                    assertTrue(wrong + separator, select(original, sent(wrong), manual = manual).isEmpty())
+            }
+        }
+        assertTrue(missing.toString(), missing.isEmpty())
+    }
+
+    @Test fun anInclusiveSeasonRangeOrListStillNeedsTheSelectedEpisodeInsideIt() {
+        val missing = mutableSetOf<String>()
+        for (season in 1..3) {
+            val before = first.copy(id = "series:$season:1", season = season)
+            val after = next.copy(id = "series:$season:2", season = season)
+            val meta = detail.copy(videos = listOf(before, after))
+            fun file(n: Int) = row(n, row(n).filename!!.replace("S01", "S0$season"))
+            for (manual in listOf(null, ManualEpisodeTarget(after) { true })) {
+                fun test(heading: String, accepted: Boolean) {
+                    val offered = file(2).copy(description = "$heading\n" + file(2).filename)
+                    val result = select(file(1), offered, origin = before, selected = after, manual = manual, meta = meta)
+                    if ((result == listOf(offered)) != accepted) missing += "$heading season $season"
+                }
+                for (heading in listOf("Test.Series.S01-S03.1080p.WEB-DL", "S01-S03", "Test Series Season 1-9",
+                    "Test Series S01-S03 COMPLETE", "Test Series S01 to S05", "Test Series S01 S02 S03",
+                    "Test Series S01, S02, S03", "Test Series (Season 1 - 4)", "Seasons 1-4")) test(heading, true)
+                for (heading in listOf("Test Series S04-S06", "Test Series Season 4-9", "Test Series S04, S05",
+                    "Test Series S03-S01", "Test Series S01E03", "Test Series UK S01-S03")) test(heading, false)
+                test("Test Series S01, S03", season != 2)
+            }
+        }
+        assertTrue(missing.toString(), missing.isEmpty())
+    }
 }
