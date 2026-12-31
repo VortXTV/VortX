@@ -4854,7 +4854,7 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
   const sourceForEpisode = (requested: Video | null | undefined, action: "next" | "drawer" | "retry",
     explicit = false, interrupted = false) => {
     if (!automatic() || !requested || ((explicit || !current()) && owner?.openEpisode !== requested)) return null;
-    const evidence = explicit && replacing ? replacing : frame;
+    const evidence = (explicit || interrupted) && replacing ? replacing : frame;
     if (!evidence) {
       if (explicit && episodeChain && minimum && episode && groupsAtPlay && episodeChecks?.valid() &&
           episodeChecks.title === meta?.name && member() === memberAtPlay && siblingRules === sourceRules(getSettings())) {
@@ -5060,7 +5060,8 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
         state === owner && owner.meta === meta && action === detailActionToken && token === currentPlayToken() &&
         ownsProfile() && (!startingResume || startingResume.current()),
       // Pin a witnessed direct member immediately before its element is
-      // retired. Only a deliberate episode request can use it during repair.
+      // retired. A viewer request or a previously verified end countdown
+      // can retain this exact picture during repair.
       replacing: () => {
         if (!frame || frame.hls || !episodeChecks?.valid() || !frame.current(true) || !current() ||
             token !== currentPlayToken() || !automatic() || !groupsAtPlay || owner.groups !== groupsAtPlay ||
@@ -5150,6 +5151,39 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
     onPrepareNextEpisode: owner && next && next !== "choose" ? () => {
       if (current() && automatic() && token === currentPlayToken() && exact()) prepareNextEpisode(owner, next,
         () => token === currentPlayToken() && ownsProfile() && exact(), nextSource);
+    } : undefined,
+    onPreparedFailure: owner && episode && target && episodeChecks && !liveProgramme ? opened => {
+      const complete = owner.prepared;
+      if (!complete || complete.episodeId !== target.id || !frame || frame.hls || replacing || !meta?.name) return;
+      const source = sourceForEpisode(target, "next", false, true);
+      const row = nextStream(complete.groups, source, target);
+      if (!source?.height || !row?.url || !source.member?.(row, target) || row.externalUrl || row.ytId || row.infoHash ||
+          row.behaviorHints?.notWebReady || isTorrent(row) || hasArchive(row) || declaresProtection(row)) return;
+      const url = row.url, address = new URL(url);
+      // Never pre-read a provider proxy. An exact answered member on the
+      // same proxy can be selected at actual playback without such a read.
+      if (!opened) {
+        const previous = frame.row;
+        if (!previous.url || !previous.behaviorHints?.bingeGroup?.trim() ||
+            row.behaviorHints?.bingeGroup !== previous.behaviorHints.bingeGroup ||
+            !address.pathname.startsWith("/api/v1/proxy/") ||
+            !previous.url.startsWith(address.origin + "/api/v1/proxy/") ||
+            !directRelease(previous, episode, meta.name, meta.releaseInfo) ||
+            !directRelease(row, target, meta.name, meta.releaseInfo)) return;
+      }
+      const snapshot = JSON.stringify(row);
+      const valid = () => {
+        if (!current() || !allowedAtEnd() || token !== currentPlayToken() || !owner.sourcesCurrent?.() ||
+            !owner.listingCurrent?.() || owner.openEpisode !== episode || (!frame && !replacing) ||
+            owner.prepared !== complete || !complete.request.current() || !preparedFresh(complete.at, Date.now()) ||
+            (complete.request.more && !complete.request.more.sufficient()) || JSON.stringify(row) !== snapshot ||
+            (owner.labels && (!owner.labels.current() || !owner.chartCurrent?.())) || sourceExpired(address, Date.now(), target)) return false;
+        const prior = sourceForEpisode(target, "next", false, true);
+        return prior?.height === source.height && prior.floor === source.floor && nextStream(complete.groups, prior, target) === row;
+      };
+      // Until a replacement actually retires the original element the
+      // live direct preload remains authoritative (including cancellation).
+      return valid() ? () => (!opened || !!replacing) && valid() : undefined;
     } : undefined,
     onPreloadNextEpisode: owner && episode && next && next !== "choose" && !liveProgramme ? async () => {
       const active = () => state === owner && token === currentPlayToken() && ownsProfile() && automatic() &&

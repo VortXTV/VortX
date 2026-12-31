@@ -2661,3 +2661,120 @@ for (const n of [0,1,2]) for (const action of ["plays","network again","empty te
     assert.deepEqual(reads,[n]);
   });
 }
+
+for (const n of [0,1]) for (const kind of ["direct mp4","proxy mp4"]) for (const strict of [false,true]) {
+  test("a dead first URL keeps the preferred duplicate ahead of a foreign copy (" + [n,kind,strict] + ")", async t => {
+    const first = listedCopy(n,1,kind);
+    const files = ["English","French","English"].map((audio,i) => ({
+      ...structuredClone(first), url:first.url.replace("copy1","copy"+(i+1)), description:"Audio: "+audio,
+    }));
+    const {useAddonOrder} = getSettings();
+    t.after(() => updateSettings({useAddonOrder}));
+    await startCopies(t,n,files,"Watch opening",[],"Harbour",{preferredAudioOnly:strict,useAddonOrder:true});
+    await interrupt(0,4,"HTTP 410");
+    assert.deepEqual(route.opens,[files[0].url,files[2].url]);
+    await interrupt(0,4,"HTTP 410");
+    assert.deepEqual(route.opens,strict ? [files[0].url,files[2].url] : [files[0].url,files[2].url,files[1].url]);
+  });
+}
+
+for (const kind of ["proxy mp4","direct mp4"]) for (const mode of ["decode","network","two","second episode","wrong episode",
+    "access denied","expired","no motion","mini","stale","protected","recovered","again","hidden","show hidden","hidden tick","mini tick","seek","failed opening"]) {
+  test("final seconds retain only a verified next release after exhausted repairs (" + [kind,mode] + ")", async t => {
+    t.mock.timers.enable({apis:["Date","setTimeout"],now:Date.now()});
+    const watches = new Set();
+    t.mock.method(window,"setInterval",(fn,ms) => {
+      if (ms === 1000) watches.add(fn);
+      return fn;
+    });
+    t.mock.method(window,"clearInterval",fn => watches.delete(fn));
+    async function tick(seconds) {
+      for (let i = 0; i < seconds; i++) {
+        t.mock.timers.tick(1000);
+        for (const fn of [...watches]) fn();
+        await flush();
+      }
+    }
+    const openings = [];
+    t.mock.method(globalThis,"fetch",async url => {
+      openings.push(url);
+      return mode === "failed opening" ? new Response(null,{status:503}) :
+        new Response(new Uint8Array([1,2]),{status:206,headers:{"Content-Range":"bytes 0-1/1000000","Content-Length":"2"}});
+    });
+    const provider = "https://addon.invalid/manifest.json";
+    route.providers = [{transportUrl:provider,manifest:{id:"a",name:"A",resources:["stream"]}}];
+    t.after(() => {
+      delete route.providers;
+      delete route.progress;
+      document.hidden = false;
+      host.classList.remove("pl-mini");
+    });
+    const n = mode === "second episode" ? 2 : 1;
+    const copies = mode === "two" ? [1,2] : [1];
+    const file = (n,i) => listedCopy(n,i,kind);
+    const target = file(mode === "wrong episode" ? n+2 : n+1,1);
+    if (mode === "expired") target.url += "?expires="+(Date.now()+12000);
+    const reads = [];
+    const serve = id => {
+      reads.push(id);
+      const episode = +id.at(-1);
+      return [{transportUrl:provider,addonName:"A",
+        streams:episode===n+1 ? [target] : copies.map(i => file(episode,i))}];
+    };
+    await start(t,file,{},undefined,false,playing,serve);
+    if (n === 2) { await next(); playing(); }
+    const first = video();
+    if (mode === "protected") first.textTracks = [{kind:"chapters",mode:"hidden",
+      cues:[{text:"Post-credits scene",startTime:1498,endTime:1499}]}];
+    first.buffered = {length:1,start:() => 0,end:() => 1500};
+    route.progress = [];
+    for (const at of mode === "no motion" ? [1489] : [1489,1490,1491,1492]) {
+      first.currentTime = at;
+      first.dispatchEvent(new FakeEvent("timeupdate"));
+      await tick(1);
+    }
+    if (mode === "mini") host.classList.add("pl-mini");
+    await interrupt(1493,mode === "decode" ? 3 : 2,mode === "access denied" ? "HTTP 403" : "HTTP 503");
+    if (mode === "recovered" || mode === "again") {
+      assert.notEqual(video(),first);
+      video().dispatchEvent(new FakeEvent("loadedmetadata"));
+      assert.equal(playing().currentTime,1493);
+      if (mode === "again") await interrupt(1494,3);
+      await tick(30);
+      assert.equal(route.opens.at(-1),file(n,1).url);
+      assert.equal(host.querySelector("#up-next-stay")?.textContent === "Retry this episode",mode === "again");
+      return;
+    }
+    // Each new media element receives its own definitive failure.
+    let failed = first;
+    for (let i = 0; i < 20; i++) {
+      if (video() && video() !== failed) {
+        failed = await interrupt(0,4,"HTTP 503");
+        if (mode === "seek") host.querySelector("#pl-rew").click();
+      }
+      if (!host.querySelector("#up-next")?.hidden && host.querySelector("#up-next-stay")?.textContent === "Retry this episode") break;
+      await tick(1);
+    }
+    const ok = ["decode","network","two","second episode","stale","hidden","show hidden","hidden tick","mini tick"].includes(mode) ||
+      (kind === "proxy mp4" && mode === "failed opening");
+    if (ok) {
+      assert.equal(host.querySelector("#up-next-time")?.textContent,"10s",JSON.stringify(route.opens));
+      assert.equal(host.querySelector("#up-next-time")?.hidden,false);
+      if (mode === "two") assert.ok(route.opens.includes(file(n,2).url));
+    }
+    const count = reads.length;
+    if (mode === "stale") target.behaviorHints.videoSize++;
+    if (mode === "hidden tick") document.hidden = true;
+    if (mode === "mini tick") host.classList.add("pl-mini");
+    if (mode === "hidden" || mode === "show hidden") {
+      document.hidden = true;
+      document.dispatchEvent(new FakeEvent("visibilitychange"));
+      if (mode === "show hidden") document.hidden = false;
+    }
+    await tick(11);
+    assert.equal(route.opens.includes(target.url),ok && !["stale","hidden","show hidden","hidden tick","mini tick"].includes(mode));
+    assert.equal(reads.length,count,"countdown must use the existing answer");
+    assert.deepEqual(route.progress,[]);
+    if (kind === "proxy mp4") assert.deepEqual(openings,[]);
+  });
+}
