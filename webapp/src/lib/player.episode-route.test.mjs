@@ -237,6 +237,97 @@ for (const n of [0,1,2]) {
   });
 }
 
+async function openingRepair(t, mode, seeking) {
+  const n = mode === "first" ? 1 : 2;
+  if (mode === "sibling") {
+    await start(t);
+    await next();
+    playing();
+    await interrupt(300,3);
+    assert.equal(video()?.src,row(n,2).url);
+  } else {
+    const fresh = recoveryFile(n,"proxy mkv",mode === "same" ? "old" : "new");
+    await startRepair(t,n,"proxy mkv",() => [fresh]);
+    await interrupt(300);
+    assert.equal(video()?.src,fresh.url);
+  }
+  const v = video();
+  if (seeking) {
+    v.seeking = true;
+    v.dispatchEvent(new FakeEvent("loadedmetadata"));
+    assert.equal(v.currentTime,300);
+  }
+  return v;
+}
+for (const mode of ["first","same","fresh","sibling"]) for (const seeking of [false,true]) {
+  for (const action of ["Next","drawer","Previous","Back"]) {
+    if (mode === "first" && action === "Previous") continue;
+    test("viewer navigates during repair (" + mode + ", " + action + ", seeking " + seeking + ")", async t => {
+      const v = await openingRepair(t,mode,seeking);
+      const serve = route.read;
+      const pending = [];
+      route.read = (id,opts) => new Promise(resolve => { pending.push(() => resolve(serve(id,opts))); });
+      const count = route.opens.length;
+      if (action === "Previous") assert.equal(player.handlePlayerGamepad({action:"previous"}),true);
+      else if (action === "Next") await next();
+      else drawer(3);
+      await flush();
+      assert.ok(pending.length,"the viewer requested a listing");
+      if (action === "Back") player.close();
+      v.seeking = false;
+      v.dispatchEvent(new FakeEvent(seeking ? "seeked" : "loadedmetadata"));
+      await flush();
+      assert.equal(player.isPlayerOpen(),action !== "Back","old seek completion cannot cancel a pending choice");
+      for (const finish of pending) finish();
+      await flush();
+      if (action === "Back") {
+        assert.equal(player.isPlayerOpen(),false);
+        assert.equal(route.opens.length,count);
+        return;
+      }
+      const target = action === "Previous" ? 1 : mode === "first" && action === "Next" ? 2 : 3;
+      assert.equal(video()?.src,mode === "sibling" ? row(target,1).url : recoveryFile(target,"proxy mkv","old").url);
+      assert.equal(route.opens.length,count + 1);
+    });
+  }
+  if (seeking) for (const skip of ["rew","ff","pause and rewind","unrequested clamp"]) {
+    test("resume target during repair (" + mode + ", " + skip + ")", async t => {
+      const v = await openingRepair(t,mode,true);
+      if (skip.startsWith("pause")) v.pause();
+      if (skip === "unrequested clamp") v.currentTime = 290;
+      else host.querySelector(skip === "ff" ? "#pl-ff" : "#pl-rew").click();
+      const goal = skip === "ff" ? 310 : 290;
+      assert.equal(v.currentTime,goal);
+      v.seeking = false;
+      v.dispatchEvent(new FakeEvent("seeked"));
+      if (skip.startsWith("pause")) host.querySelector("#pl-play")?.click();
+      await flush();
+      if (skip === "unrequested clamp") {
+        assert.notEqual(video(),v,"a bad seek still rejects the replacement");
+        return;
+      }
+      assert.equal(video()?.src,v.src);
+      assert.ok(video() === v);
+      assert.equal(playing().currentTime,goal);
+      assert.equal(player.isPlayerOpen(),true);
+    });
+  }
+}
+for (const changed of ["listing","filter","wrong episode","other owner"]) {
+  test("a viewer request during repair rejects a changed " + changed, async t => {
+    const picked = recoveryFile(2,"proxy mkv","new");
+    await startRepair(t,2,"proxy mkv",() => [picked]);
+    await interrupt(300);
+    assert.equal(video()?.src,picked.url);
+    const count = route.opens.length;
+    if (changed === "filter") updateSettings({audioLang:"it"});
+    const candidate = recoveryFile(changed === "wrong episode" ? 2 : 3,"proxy mkv","new");
+    if (changed === "listing") candidate.behaviorHints.bingeGroup = "different";
+    route.read = () => [{transportUrl:changed === "other owner" ? "b" : "a",addonName:"A",streams:[candidate]}];
+    await next();
+    assert.equal(route.opens.length,count);
+  });
+}
 for (const action of ["EOF","Next","drawer"]) for (const [label, language] of [
   ["Behind.the.Scenes",""], ["Behind.the.Scenes","French"],
   ["(Behind.the.Scenes)","English"], ["[Behind.the.Scenes]","English"],

@@ -168,6 +168,7 @@ export interface PlayerControlsCtx {
   onShowSources?: () => boolean;
   onRetryEpisode?: () => boolean;
   onResumeFailedSource?: () => boolean;
+  onViewerSeek?: (position: number) => void;
   speedMemory?: SpeedMemory;
   nightMemory?: NightMemory;
   live?: boolean;
@@ -519,6 +520,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   const manualSeek = (time: number) => {
     if (replay) replay.manualSeek(time);
     else video.currentTime = time;
+    ctx.onViewerSeek?.(time);
   };
   const skipTo = (time: number) => {
     replay?.stopManual();

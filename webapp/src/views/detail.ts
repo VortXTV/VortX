@@ -4508,6 +4508,7 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
     !sourcePreferences().hideUnknownAudio
     ? { title: meta?.name, valid: captureSourceChecks() } : null;
   let frame: { row: Stream; width: number; height: number; language: string; hls?: boolean; current: (explicit?: boolean) => boolean } | undefined;
+  let replacing: typeof frame;
   let watched: WatchedSource | null = null;
   let english: { width: number; height: number; current: () => boolean } | undefined;
   // A delayed seek still belongs to the original press. Once a picture is confirmed,
@@ -4754,7 +4755,8 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
   // pinned while reapplying current filters to the incoming episode's own rows.
   const sourceForEpisode = (requested: Video | null | undefined, action: "next" | "drawer" | "retry", explicit = false) => {
     if (!automatic() || !requested || ((explicit || !current()) && owner?.openEpisode !== requested)) return null;
-    if (!frame) {
+    const evidence = explicit && replacing ? replacing : frame;
+    if (!evidence) {
       if (explicit && episodeChain && minimum && episode && groupsAtPlay && episodeChecks?.valid() &&
           episodeChecks.title === meta?.name && member() === memberAtPlay && siblingRules === sourceRules(getSettings())) {
         return episodeSource(groupsAtPlay, stream, audio, episode, requested, null, minimum, action, meta?.name, meta?.id, allowDifferentAudio());
@@ -4762,8 +4764,8 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
       return action === "retry" ? null : watched;
     }
     if (!episodeChecks?.valid() || episodeChecks.title !== meta?.name || !episode || !groupsAtPlay ||
-        member() !== memberAtPlay || !frame.current(explicit)) return null;
-    const source = episodeSource(groupsAtPlay, frame.row, audio, episode, requested, frame, watched ?? minimum,
+        member() !== memberAtPlay || !evidence.current(explicit)) return null;
+    const source = episodeSource(groupsAtPlay, evidence.row, audio, episode, requested, evidence, watched ?? minimum,
       action, meta?.name, meta?.id, allowDifferentAudio());
     return source ?? (action === "retry" ? null : watched);
   };
@@ -4951,6 +4953,18 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
       changingEpisode: () => !!episode && owner.openEpisode !== episode && !!owner.openEpisode &&
         state === owner && owner.meta === meta && action === detailActionToken && token === currentPlayToken() &&
         ownsProfile() && (!startingResume || startingResume.current()),
+      // Pin a witnessed direct member immediately before its element is
+      // retired. Only a deliberate episode request can use it during repair.
+      replacing: () => {
+        if (!frame || frame.hls || !episodeChecks?.valid() || !frame.current(true) || !current() ||
+            token !== currentPlayToken() || !automatic() || !groupsAtPlay || owner.groups !== groupsAtPlay ||
+            !owner.sourcesCurrent?.() || !owner.listingCurrent?.() || owner.streamsLoading) return;
+        const { row, width, height, language } = frame;
+        const rules = sourceRules(getSettings());
+        replacing = { row, width, height, language, current: () => token === currentPlayToken() &&
+          sourceRules(getSettings()) === rules && recorded.has(row) && member(row) === recorded.get(row) &&
+          groupsAtPlay.some(group => group.streams.includes(row)) };
+      },
       automatic: () => automatic() && siblingsCurrent() && (resumeAt === undefined || episodeChain || !!watched || (!tvFocusOn() && !!sameListing())),
       requiredStart: startingResume?.position || resumeAt,
       reviewLower: resumeAt === undefined && anchor && checksCurrent && !tvFocusOn() ? reviewLower : undefined,
@@ -5128,6 +5142,7 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
         english = undefined;
         if (!recovery) watched = null;
       } else if (played) {
+        replacing = undefined;
         const width = outcome.width ?? 0, height = outcome.height ?? 0;
         if (width && height) watched = reanchor(identity, width, height, watched ?? minimum);
         if (episodeChecks) {

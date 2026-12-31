@@ -201,6 +201,7 @@ export interface PlayOptions {
     current: () => boolean;
     /** The player accepted an episode transition while this mount was current. */
     changingEpisode?: () => boolean;
+    replacing?: () => void;
     automatic: () => boolean;
     measured: (width: number, height: number) => void;
     choose: (reason?: "stall") => void;
@@ -576,27 +577,28 @@ async function mountAndLoad(
       if (defer && recovery) recovery.refusedWhilePaused();
       else if (episodeChain && !playedHeight) advanceSource(host, "decode");
       else guard?.choose();
-    } else if (isCurrentSource()) close();
+    } else if (isCurrentSource() && !(episodeAdvance === "requested" && sessionProgressAdmission() && guard?.changingEpisode?.())) close();
   };
+  let goal = start ?? 0;
   if (start !== undefined) {
     const item = opts.item, id = item?.id, resumeId = item?.resumeId;
     // A renewed link is the same file and may be resuming inside the closing seconds.
     const margin = recoveredPosition === undefined ? START_END_MARGIN_SECONDS : 0;
     const valid = () => ownsPlay() && guard?.automatic() && retryAllowed() && !!id && item === opts.item &&
       item.id === id && item.resumeId === resumeId && !vid.error &&
-      Number.isFinite(start) && (start > 0 || recoveredPosition === 0 || (episodeChain && start === 0)) &&
-      Number.isFinite(vid.duration) && start < vid.duration - margin;
+      Number.isFinite(goal) && (goal > 0 || (goal === 0 && (recoveredPosition !== undefined || episodeChain))) &&
+      Number.isFinite(vid.duration) && goal < vid.duration - margin;
     const settled = () => {
       // Browsers can round media times, or clamp a seek to a different part of a shorter file.
       if (!valid() || vid.seeking || vid.ended || !Number.isFinite(vid.currentTime) ||
-          vid.currentTime >= vid.duration - margin || Math.abs(vid.currentTime - start) > 0.25) {
+          vid.currentTime >= vid.duration - margin || Math.abs(vid.currentTime - goal) > 0.25) {
         return refuseSwitch();
       }
       positioned = true;
     };
     vid.addEventListener("loadedmetadata", () => {
       if (!valid()) return refuseSwitch();
-      try { if (vid.currentTime !== start) vid.currentTime = start; } catch { return refuseSwitch(); }
+      try { if (vid.currentTime !== goal) vid.currentTime = goal; } catch { return refuseSwitch(); }
       if (vid.seeking) vid.addEventListener("seeked", settled, { once: true });
       else settled();
     }, { once: true });
@@ -911,7 +913,7 @@ async function mountAndLoad(
   let maySkipScene: ((start: number, end: number, preview?: boolean) => boolean) | undefined;
   let refreshTiming: ((force: boolean) => SkipSegment[] | undefined) | undefined;
   const recovery = !protectedPlay && !opts.live && !isHls(url) && opts.item && guard && (fileRecovery || episodeChain) && subAbort
-    ? wireFileRecovery(host, vid, ownsPlay, opts.item, guard, fileRecovery, subAbort.signal, () => positioned ? undefined : start) : undefined;
+    ? wireFileRecovery(host, vid, ownsPlay, opts.item, guard, fileRecovery, subAbort.signal, () => positioned ? undefined : goal) : undefined;
   const replayId = item?.id, replayEpisode = item?.resumeId, replayType = item?.type;
   const liveStation = opts.liveChannel && opts.live && item && isLiveType(item.type) && item.id === item.resumeId &&
     !opts.subtitleEpisode && !opts.onNextEpisode && opts.startSeconds === undefined;
@@ -992,6 +994,14 @@ async function mountAndLoad(
     canSeek: ownsPlay,
     shortcutsAllowed: () => !dismissLower && episodeAdvance !== "requested",
     onResumeFailedSource: recovery?.resume,
+    // Only a deliberate control movement can retarget an outstanding repair
+    // seek. A decoder clamp or an unsolicited seeked event still has to match.
+    onViewerSeek: automaticRetry && start !== undefined ? time => {
+      if (!positioned && !refused && ownsPlay() && Number.isFinite(time) && time >= 0 && time < vid.duration) {
+        goal = time;
+        if (episodeChain) episodeChain.start = time;
+      }
+    } : undefined,
     receiverSource: !protectedPlay && opts.receiverEligible && guard ? {
       url, current: () => ownsPlay() && credited() && playedHeight !== null && !!opts.receiverEligible?.(url),
     } : undefined,
@@ -2169,6 +2179,7 @@ function replaceSource(host: HTMLElement, reason: "decode" | "silent" | "manual"
   const nextUrl = sessionFallbacks[sessionIndex];
   const myToken = playToken;
 
+  if (reason !== "manual" && sessionProgressAdmission()) guard?.replacing?.();
   // Tear down just the media (chrome/hls/subs/listeners), keep the overlay open, then rebuild on a new video.
   teardownMedia(host);
   subAbort = new AbortController();
