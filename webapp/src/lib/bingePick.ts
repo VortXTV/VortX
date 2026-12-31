@@ -1829,6 +1829,28 @@ function episodeGrade(row: Stream, file: string) {
 }
 
 type EpisodeMember = NonNullable<ReturnType<typeof episodeMember>>;
+
+/** Before the first picture a release has no measured anchor. An alternate
+ *  address must independently name the same installed, numbered member. */
+export function openingEpisodeCopies(stream: Stream, episode: Video, title: string, language: string, allowDifferent: boolean) {
+  const series = seriesName(title);
+  const first = episodeMember(stream, episode, false, series);
+  if (!first?.named?.seasonal || !first.named.explicit || !first.team || !first.label ||
+      !sameSeries(first.named.series, series) || !first.namedFile || first.download || first.playlist ||
+      episodeBonus(stream, episode, first.file)) return;
+  const grade = episodeGrade(stream, first.file);
+  return { member(row: Stream, requested: Video) {
+    const copy = requested === episode && episodeMember(row, episode, true, series, first.edition);
+    if (!copy || !copy.namedFile || !copy.named?.seasonal || !copy.named.explicit || !grade ||
+        copy.team !== first.team || copy.label !== first.label || copy.named.series !== first.named?.series ||
+        copy.origin !== first.origin || copy.service !== first.service || copy.tier !== first.tier ||
+        copy.delivery !== first.delivery || copy.download || copy.playlist || episodeBonus(row, episode, copy.file) ||
+        episodeGrade(row, copy.file) !== grade || !sameDelivery(first, copy, true, grade, grade)) return;
+    const different = language && !copy.mixed && copy.languages.size && !copy.languages.has(language);
+    if (different && !allowDifferent) return;
+    return { audio: allowDifferent ? different ? "last" as const : "eligible" as const : undefined };
+  } };
+}
 // A provider can assign each numbered file its own upload ID without
 // identifying a team or codec. Bind both the file and the surrounding
 // route to that reply. Only the matching upload ID may rotate.

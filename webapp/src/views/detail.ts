@@ -128,7 +128,7 @@ import { resolveBackendTrailer, userTrailerLang } from "../lib/trailer";
 import { trailerYouTubeID } from "../lib/trailerPlayback";
 import { hashFor, navigate, parseRoute, replaceRoute, type Route } from "../lib/router";
 import { detailLinkOf, linkLanding, playFromWords, type DetailLink } from "./detailLink";
-import { admittedGroups, allowAutomaticPlayback, bingePick, coldPick, coldSource, episodeBonus, episodeSiblings, episodeSource, expiredEpisodeLink, noteEpisodeNumbers, peerEpisodeSource, preloadEpisodeFile, reanchor, sourceAnchor,
+import { admittedGroups, allowAutomaticPlayback, bingePick, coldPick, coldSource, episodeBonus, episodeSiblings, episodeSource, expiredEpisodeLink, noteEpisodeNumbers, openingEpisodeCopies, peerEpisodeSource, preloadEpisodeFile, reanchor, sourceAnchor,
   type ColdSource, type WatchedSource } from "../lib/bingePick";
 import { upNextCard, upNextSettings, type UpNext } from "../lib/upNext";
 import { networkOffline, watchOffline } from "../lib/networkUse";
@@ -4701,12 +4701,14 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
         groupsAtPlay.filter(group => group.transportUrl === base).length === 1 &&
         source.streams.includes(stream) && JSON.stringify(source.streams) === snapshot;
       copies = (width, height, heard) => {
-        if (!valid() || !title || !width || !height) return [];
+        if (!valid() || !title) return [];
+        const opening = !width && !height;
         const release = directRelease(stream, episode ?? null, title, year);
-        if (!release) return [];
+        if (!release || (opening && !stream.behaviorHints?.bingeGroup?.trim())) return [];
         const language = heard || (release.languages.size === 1 ? [...release.languages][0] : audio);
-        const proof = episode && episodeSource(groupsAtPlay, stream, audio, episode, episode,
-          { width, height, language }, null, "retry", title, meta.id, allowDifferentAudio());
+        const proof = episode && (opening ? openingEpisodeCopies(stream, episode, title, language, allowDifferentAudio()) :
+          episodeSource(groupsAtPlay, stream, audio, episode, episode,
+            { width, height, language }, null, "retry", title, meta.id, allowDifferentAudio()));
         if (episode && !proof?.member) return [];
         const settings = getSettings(), memory = releases();
         // Check all declarations before the saved filters can hide a conflict.
@@ -4741,6 +4743,8 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
               (fromHome && !resumeSource(row, episode ?? null, memory)) || exceedsCopySizeLimit(row, settings.maxFileSizeGB)) continue;
           const candidate = directRelease(row, episode ?? null, title, year);
           if (candidate?.key !== release.key) continue;
+          if (opening && stream.behaviorHints?.videoHash && row.behaviorHints?.videoHash &&
+              stream.behaviorHints.videoHash !== row.behaviorHints.videoHash) continue;
           const member = episode && proof?.member?.(row, episode);
           if (episode && !member) continue;
           const last = member?.audio === "last" || !!(language && candidate.languages.size && !candidate.languages.has(language));

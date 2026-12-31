@@ -200,8 +200,8 @@ export interface PlayOptions {
     audioFallback?: (url: string) => "last" | "eligible" | undefined;
     /** The ordered direct links are admitted siblings for this exact episode and release. */
     episodeSiblings?: boolean;
-    /** An ordinary Watch, Resume or row press has no prior release proof.
-     *  Authorise its local copies only after the selected file has played. */
+    /** A zero width and height request only independently verified matches
+     *  for an opening file. A playing file supplies its decoded picture. */
     copies?: (width: number, height: number, language: string) => string[];
     requireMainEnglish?: boolean;
     audioChanged: () => void;
@@ -1366,7 +1366,7 @@ async function mountAndLoad(
     vid.addEventListener("timeupdate", prepareVideo);
   }
   if (!protectedPlay) wireStallHop(host, vid, opts, ownsPlay, recovery,
-    !!waitForPicture && (requiredHeight !== null || start !== undefined || !!episodeChain));
+    !!guard?.copies || (!!waitForPicture && (requiredHeight !== null || start !== undefined || !!episodeChain)));
   const trailer = opts.trailer && !opts.item && !opts.live && !protectedPlay;
   let offerTrailer: ReturnType<typeof trailerOffer> | undefined;
   if (trailer && subAbort) {
@@ -2179,18 +2179,29 @@ function wireFileRecovery(host: HTMLElement, video: HTMLVideoElement, owns: () =
     if (!current()) return;
     if (!failed && playedHeight && closingEpisode(video.currentTime, video.duration)) remember();
     rememberEnd(video.currentTime > 0 ? video.currentTime : position ?? 0);
-    if (!chain && guard.copies && playedHeight && direct?.current() && !sessionOptions.privatePlayback &&
-        (network || (failed && video.error?.code === 3)) && canRepair() && browserOnline()) {
+    const opening = !playedHeight && video.currentTime === 0 && !networkReturn;
+    const copyFailure = failed && [2,3,4].includes(video.error?.code ?? 0);
+    if (!chain && guard.copies && (playedHeight || opening) && direct?.current() && !sessionOptions.privatePlayback &&
+        (copyFailure || loading || network) && canRepair() && browserOnline()) {
       const live = episodeAudio(video);
       const heard = manualAudio?.language ?? (live === "" ? language ?? "" : live);
-      const copies = heard === undefined ? [] : guard.copies(width || video.videoWidth, playedHeight, heard)
+      const copies = heard === undefined ? [] : guard.copies(opening ? 0 : width || video.videoWidth, playedHeight ?? 0, heard)
         .filter(candidate => !sessionFallbacks.includes(candidate) && sessionOptions.sourceFacts?.has(candidate) &&
           episodeDirect(candidate, url, sessionOptions));
-      if (copies.length) {
+      const label = sessionOptions.sourceFacts?.get(url)?.resolution;
+      if (copies.length && (playedHeight || label)) {
         chain = episodeChain = { returned: false, renewals: new Map() };
+        if (opening) {
+          // Preserve Resume, including before metadata. The first actual
+          // decoder must meet the selected row's advertised picture class.
+          requiredFloor = playingFloor(label ?? null, 0, 0)!;
+          requiredHeight = 1;
+          chain.start = pendingStart() ?? sessionStartSeconds ?? undefined;
+        }
         sessionFallbacks.push(...new Set(copies.slice(0, 8)));
       }
     }
+    if (!chain && loading && !failed && guard.copies) return;
     if (chain) {
       if (!advanceSource(host, failed ? "decode" : "stall", { position, duration, loading, network, reconnect, expired: !!direct?.expired() })) {
         holding = true;
@@ -2210,11 +2221,13 @@ function wireFileRecovery(host: HTMLElement, video: HTMLVideoElement, owns: () =
     // The episode watch has already waited a full seek grace. WebKit can
     // report future data, or leave seeking set, throughout a genuine freeze.
     const stalled = () => !video.error && video.currentTime === at &&
-      (!!chain || (!video.paused && video.readyState < 3 && (!video.seeking || pendingStart() !== undefined)));
+      (!!chain || (!video.paused && (video.readyState < 3 || loading && !!guard.copies) &&
+        (!video.seeking || pendingStart() !== undefined)));
     // Visibility and connectivity govern starting and using a lookup. Losing
     // either mid-request does not change the file or revoke its valid reply.
     const mounted = () => current() && !video.ended && (failed || stalled());
     if (!mounted()) return;
+    if (loading && !at && guard.copies && !chain) return choose(true);
     if (failed && direct) {
       const message = video.error?.message?.slice(0, 1024) ?? "";
       const denied = fileAccessDenied(video.error);
@@ -2596,9 +2609,15 @@ function wireStallHop(host: HTMLElement, vid: HTMLVideoElement, opts: PlayOption
     const closing = !!recovery && !!playedHeight && !vid.seeking && closingEpisode(sample.currentTime, sample.duration);
     const step = observeStall(clock, episodeChain ? { ...sample, readyState: 2 } : sample, closing || recovery?.resuming());
     clock = step.clock;
-    if (waitForPicture && playedHeight === null) {
+    const initialCopies = !episodeChain && !!guard?.copies;
+    if (waitForPicture && (playedHeight === null || (initialCopies && sample.currentTime === 0))) {
       if (sample.paused || !sample.online || networkOffline() || sample.ended) openingAt = sample.now;
       else if (sample.now - openingAt >= LOAD_GRACE_SECONDS * 1000) {
+        if (initialCopies) {
+          openingAt = sample.now;
+          if (!sample.currentTime && !vid.seeking && opts.badSourceAutoRetry?.() === true) recovery?.stall(true);
+          return;
+        }
         if (opts.badSourceAutoRetry?.() === false) {
           if (sample.readyState >= 3 && guard?.current()) {
             window.clearInterval(watch);

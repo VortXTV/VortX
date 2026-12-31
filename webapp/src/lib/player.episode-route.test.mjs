@@ -1867,13 +1867,14 @@ async function startCopies(t, n, files, action = "Watch", others = [], name = "H
     if (oldLocation) globalThis.location = oldLocation;
     else delete globalThis.location;
   });
-  if (action === "Resume") {
+  if (action.startsWith("Resume")) {
     const { hashFor } = await import("./router.ts");
     globalThis.location = { hash:hashFor({name:"detail",type,id}) };
     const entry = { id,type,resumeId:n ? "tt7:1:1" : id, position:120,duration:1500,updatedAt:Date.now() };
     await openDetail(detail,route.providers,type,id,null,undefined,undefined,undefined,{entry,current:()=>true});
     await flush();
     assert.equal(video()?.src,files[0].url,"Continue Watching must launch the first file");
+    if (action === "Resume opening") return;
     video().dispatchEvent(new FakeEvent("loadedmetadata"));
     assert.equal(playing().currentTime,120);
   } else {
@@ -1895,10 +1896,17 @@ async function startCopies(t, n, files, action = "Watch", others = [], name = "H
       await handleDetailClick(reveal);
       await flush();
     } else if (action === "row" || action === "opening") { await handleDetailClick(detail.querySelector('[data-action="toggle-sources"]')); await flush(); }
+    if (action === "private opening") {
+      const button = detail.querySelector('[data-action="private-playback"]');
+      assert.ok(button);
+      await handleDetailClick(button);
+      await flush();
+      assert.equal(button.getAttribute("aria-pressed"),"true");
+    }
     await handleDetailClick(detail.querySelector(action === "row" || action === "opening" || action === "show filtered" ?
       '[data-action="play-stream"][data-base="a"][data-index="0"]' : '[data-action="play-best"]'));
     await flush();
-    if (action !== "opening") playing();
+    if (!action.endsWith("opening")) playing();
     if (n === 2) { await next(); playing(); }
   }
   assert.equal(video()?.src,files[0].url);
@@ -2467,6 +2475,91 @@ for (const n of [0,1]) for (const kind of ["direct mp4","proxy mp4"]) {
       video().audioTracks = [{enabled:true,language:"fr",kind:variant === "commentary" ? "commentary" : "main"}];
       assert.equal(playing().currentTime,300);
       assert.equal(player.isPlayerOpen(),variant !== "commentary");
+    });
+  }
+}
+
+for (const n of [0,1]) for (const kind of ["direct mp4","proxy mp4"]) {
+  for (const reason of ["410","404","empty","decode","network","silent","buffered","pause","hidden","live clock",
+      "lower","conflict","forbidden","explicit language","different language","no group","wrong service","no proof","wrong route",
+      "withdrawn","changed owner","restricted","bad filename","no code","resume","private","hash","expired","uncached","title","raw torrent","header","frozen frame","row","distinct version"]) {
+    test("first picture recovery (" + [n,kind,reason] + ")", async t => {
+      const a = listedCopy(n,1,kind);
+      a.description = "📁 2.79 GB\n" + a.behaviorHints.filename;
+      if (reason === "no group") delete a.behaviorHints.bingeGroup;
+      const b = structuredClone(a);
+      b.url = b.url.replace("copy1","copy2");
+      if (reason === "hash") {
+        a.behaviorHints.videoHash = "1".repeat(16);
+        b.behaviorHints.videoHash = "2".repeat(16);
+      }
+      if (reason === "expired") b.url += "?expires=10000";
+      if (reason === "uncached") b.description += "\n[RD Download]";
+      if (reason === "raw torrent") { delete b.url; b.infoHash = "1".repeat(40); b.fileIdx = 0; }
+      if (reason === "header") b.behaviorHints.proxyHeaders = {request:{Origin:"https://other.invalid"}};
+      if (reason === "title") b.description += "\nHarbour UK (2026)";
+      if (reason === "distinct version") {
+        b.behaviorHints.filename = b.behaviorHints.filename.replace("V1","V2");
+        b.url = b.url.replace("V1","V2");
+        b.description = b.description.replace("V1","V2");
+      }
+      if (reason === "wrong service") b.name = "[TB+] 4K";
+      if (reason === "no proof") delete b.behaviorHints.filename;
+      if (reason === "bad filename") b.behaviorHints.filename = b.behaviorHints.filename.replace("-Crew","-Other");
+      if (reason === "wrong route") b.url = b.url.replace("media.invalid","other.invalid");
+      if (reason.endsWith("language")) {
+        a.description += "\nAudio: English";
+        b.description += "\nAudio: French";
+      }
+      const files = [a,b];
+      if (reason === "conflict") files.push({...b,behaviorHints:{...b.behaviorHints,filename:"Other.mp4"}});
+      const watches = new Set();
+      let now = Date.now();
+      t.mock.method(Date,"now",() => now);
+      t.mock.method(window,"setInterval",(watch,ms) => {
+        if (ms === 1000) watches.add(watch);
+        return watch;
+      });
+      t.mock.method(window,"clearInterval",watch => watches.delete(watch));
+      const action = reason === "resume" ? "Resume opening" : reason === "row" ? "opening" :
+        reason === "private" ? "private opening" : "Watch opening";
+      await startCopies(t,n,files,action,[],"Harbour",
+        {preferredAudioOnly:reason === "explicit language"});
+      const original = video();
+      if (reason === "withdrawn") files.splice(1);
+      if (reason === "changed owner") closeDetail();
+      if (reason === "restricted") updateSettings({audioLang:"de"});
+      if (["silent","buffered","pause","hidden","live clock","frozen frame"].includes(reason)) {
+        if (reason === "frozen frame") playing();
+        original.readyState = reason === "buffered" || reason === "live clock" ? 4 : 0;
+        if (reason === "pause") original.pause();
+        if (reason === "hidden") document.hidden = true;
+        t.after(()=>{ document.hidden = false; });
+        for (let i = 0; i < 47; i++) {
+          if (reason === "live clock") original.currentTime += 1;
+          now += 1000;
+          for (const poll of [...watches]) poll();
+          await flush();
+          if (i < 44) assert.deepEqual(route.opens,[a.url]);
+        }
+      } else await interrupt(0,reason === "network" ? 2 : reason === "decode" ? 3 : reason === "no code" ? 1 : 4,
+        reason === "forbidden" ? "HTTP 403" : reason === "404" ? "HTTP 404" : reason === "empty" ? "" : "HTTP 410");
+      if (!["410","404","empty","decode","network","silent","buffered","lower","different language","resume","frozen frame","row","distinct version"].includes(reason)) {
+        assert.deepEqual(route.opens,[a.url]);
+        return;
+      }
+      assert.deepEqual(route.opens,[a.url,b.url]);
+      const active = video();
+      active.dispatchEvent(new FakeEvent("loadedmetadata"));
+      if (reason === "lower") {
+        Object.assign(active,{videoWidth:1280,videoHeight:720});
+        active.dispatchEvent(new FakeEvent("playing"));
+        assert.equal(player.isPlayerOpen(),false);
+      } else {
+        if (reason === "different language") active.audioTracks = [{enabled:true,kind:"main",language:"fr"}];
+        assert.equal(playing().currentTime,reason === "resume" ? 120 : 0);
+        assert.equal(video(),active);
+      }
     });
   }
 }
