@@ -1667,9 +1667,24 @@ internal class WatchedRelease private constructor(
                 fun base(name: String) =
                     if (name.substringAfterLast(' ') in regions) name.substringBeforeLast(' ') else name
 
+                private val numberedSize = Regex("""(?i)ep(?:isode)?[ ._-]+([0-9]{1,4})\s*\|\s*($DISPLAY_SIZE)""")
+                private val dayMonthYear = Regex("""([0-9]{2})\.([0-9]{2})\.((?:19|20)[0-9]{2})""")
+
+                // Only skip the edition inference. The original field still has
+                // to agree with the selected episode in displayClaimsAgree.
+                private fun listingFact(raw: String): Boolean {
+                    val text = raw.trim()
+                    numberedSize.matchEntire(text)?.let { match ->
+                        return match.groupValues[1].toInt() > 0 && match.groupValues[2].any { it in '1'..'9' }
+                    }
+                    val (day, month, year) = dayMonthYear.matchEntire(text)?.destructured ?: return false
+                    return runCatching { java.time.LocalDate.of(year.toInt(), month.toInt(), day.toInt()) }.isSuccess
+                }
+
                 fun labels(row: StreamSource): List<String> =
                     listOfNotNull(row.title, row.quality, row.description).flatMap { field ->
                         field.lineSequence().mapNotNull { raw ->
+                            if (listingFact(raw)) return@mapNotNull null
                             val display = raw.displayLabel(row.filename).withoutDisplaySite()
                             val line = headingCredit.replaceFirst(row.filename?.let { display.packFolder(it) } ?: display, "")
                             if (line == row.filename || line.isVideoMember() || episodeLabel.matches(line)) return@mapNotNull null

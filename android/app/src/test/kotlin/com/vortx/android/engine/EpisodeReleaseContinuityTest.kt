@@ -1500,4 +1500,31 @@ class EpisodeReleaseContinuityTest {
         }
         assertTrue(missing.toString(), missing.isEmpty())
     }
+
+    @Test fun anExactDottedCalendarDateOrNumberedSizeIsNotAShowOrItsCountry() {
+        val missed = mutableSetOf<String>()
+        val show = detail.copy(name = "Dandadan")
+        fun offer(n: Int, label: String): StreamSource {
+            val member = "[Judas] Dandadan - S01E0$n.mkv"
+            val escaped = java.net.URLEncoder.encode(member, "UTF-8").replace("+", "%20")
+            return row(n, member).copy(url = "https://media.invalid/files/row$n/$escaped", description = "$label\n$member")
+        }
+        for (manual in listOf(null, pick)) for (strict in listOf(false, true)) {
+            val reading = prefs.copy(preferredAudioOnly = strict, audioLanguages = listOf("ja"))
+            fun selected(before: String, after: String) =
+                select(offer(1, before), offer(3, after), offer(2, after), meta = show,
+                    manual = manual, hearing = "ja", reading = reading).firstOrNull()
+            for ((before, after) in listOf("EP 01 | 1.4 GB" to "EP 02 | 1.4 GB", "EP 01 | 940 MB" to "EP 02 | 0.7 GiB",
+                "12.10.2014" to "12.10.2024", "29.02.2012" to "29.02.2024")) {
+                if (selected(before, after) != offer(2, after)) missed += "held $after"
+            }
+            for (bad in listOf("EP 03 | 1.4 GB", "EP 02 | 0.000 GB", "EP 02 | broken GB",
+                "EP 02 | 1.4 GB\nOther Show S01E02", "12.10.2024\nS01E03", "12.10.2024\nDandadan UK S01E02"))
+                if (selected("EP 01 | 1.4 GB", bad) != null) missed += "opened $bad"
+            for (bad in listOf("29.02.2023", "31.04.2024", "11.13.2024", "00.10.2024"))
+                if (selected(bad.dropLast(4) + "2012", bad) != null) missed += "invalid $bad"
+            if (strict && selected("12.10.2014", "12.10.2024\nAudio: German") != null) missed += "audio"
+        }
+        assertTrue(missed.toString(), missed.isEmpty())
+    }
 }
