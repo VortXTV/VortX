@@ -1453,4 +1453,51 @@ class EpisodeReleaseContinuityTest {
         }
         assertTrue(missed.toString(), missed.isEmpty())
     }
+
+    @Test fun aNumberedHeadingSeparatesListingFactsFromAContradictoryTitle() {
+        val missed = mutableSetOf<String>()
+        for (manual in listOf(null, pick)) for (separator in listOf(" • ", " · ")) {
+            fun listed(n: Int, text: String) = row(n).let {
+                it.copy(description = text + separator + "S01 E0$n\n" + it.filename)
+            }
+            for (text in listOf("⏱ 52m", "1 h 20 min", "1.44 GB", "🔎 Index", "WEB-DL", "5.1", "1080p WEB-DL",
+                "NTb", "Dual Audio", "English, 1080p", "Test Series • Half Loop",
+                "AVC • WEB-DL • 1.4 GB", "1080p · WEB-DL")) {
+                val source = listed(1, text)
+                val actual = listed(2, text)
+                if (select(source, actual, manual = manual) != listOf(actual)) missed += text + separator
+            }
+            for (text in listOf("Other Show", "Other Show (UK)", "Other Show 1080p", "Other Show WEB-DL",
+                "Other Show • Half Loop", "Other Show • WEB-DL", "Other Show - ", "Test Series UK",
+                "Test Series • UK", "Test Series • 1998", "OTHER SHOW", "Extras", "Trailers", "Sample")) {
+                if (select(row(1), listed(2, text), manual = manual,
+                        meta = detail.copy(releaseInfo = "2022")).isNotEmpty()) missed += "wrong $text$separator"
+            }
+            val timed = listed(2, "⏱ 52m")
+            for (wrong in listOf("S01E03", "S02E02"))
+                if (select(row(1), timed.copy(description = "⏱ 52m" + separator + wrong), manual = manual)
+                        .isNotEmpty()) missed += wrong
+        }
+        assertTrue(missed.toString(), missed.isEmpty())
+    }
+
+    @Test fun aSeasonBundleCanListExtrasWithoutNamingTheSelectedMemberAsAnExtra() {
+        val missing = mutableSetOf<String>()
+        for (manual in listOf(null, pick)) for (separator in listOf("/", " ┈➤ ")) {
+            val other = row(2, row(2).filename!!.replace("-NTb", "-Other"), "other")
+            fun folder(n: Int, name: String) = row(n).let { it.copy(description = name + separator + it.filename) }
+            for (name in listOf("Test Series S01 1080p WEB-DL + Extras", "Test Series S01-S09 + Movie + Extras 1080p",
+                "Test Series S01-S09 + Movie + Extras 1080p/Season 1", "Test Series S01 VOSTFR 1080p WEB-DL")) {
+                val chosen = folder(2, name)
+                if (select(row(1), chosen, manual = manual).firstOrNull() != chosen ||
+                    select(folder(1, name), chosen, manual = manual).firstOrNull() != chosen ||
+                    select(row(1), other, chosen, manual = manual).firstOrNull() != chosen) missing += name + separator
+            }
+            for (name in listOf("Extras", "Trailers", "Other Show S01 + Extras", "Test Series S02 + Extras",
+                "Test Series S01 1080p WEB-DL + Extras/Trailers", "Test Series S01 720p + Extras",
+                "Test Series S01 + Extras/Other Show", "Test Series S01 + Extras/Season 2"))
+                if (select(row(1), folder(2, name), manual = manual).isNotEmpty()) missing += "wrong $name"
+        }
+        assertTrue(missing.toString(), missing.isEmpty())
+    }
 }

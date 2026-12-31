@@ -1723,6 +1723,35 @@ internal class WatchedRelease private constructor(
             catalogue != null && (spacedTitle(series) && (this == catalogue || series == catalogue) ||
                 ' ' in this && this == catalogue && series == "the $this")
 
+        private val displayDuration = Regex("""(?i)(?:[0-9]{1,3}\s*(?:h(?:rs?)?|m(?:ins?)?|s(?:ecs?)?)\s*){1,3}""")
+        private val displayFormat = Regex("""(?i)(?:$FORMAT[ ._-]*)+""")
+
+        // Before a numbered marker, a separator can follow either listing facts
+        // or a different show. The separator alone is never proof of identity.
+        private fun String.listingFacts(series: String, member: String?): Boolean {
+            val fields = dropLast(1).split('•', '·').map { it.trim() }
+            // Some listings explicitly separate the series from its caption.
+            if (fields.size == 2 && SourceTitleMatch.normalized(fields.first()) == series) {
+                val name = SourceTitleMatch.normalized(fields.last())
+                return name.none(Char::isDigit) && EpisodeHeadings.base("$series $name") == "$series $name" &&
+                    !extra.containsMatchIn(name)
+            }
+            return fields.all { it.listingFact(member) }
+        }
+
+        private fun String.listingFact(member: String?): Boolean {
+            val value = trimStart { !it.isLetterOrDigit() }
+            if (value.isEmpty() || displayDuration.matches(value) || folderSize.matches(value) ||
+                displayFormat.matches(value) || unknownAudio.matches(value)) return true
+            val tokens = labels.findAll(value).map { it.value }.toList()
+            if (tokens.isEmpty()) return true
+            val word = tokens.singleOrNull() ?: return false
+            if (extra.containsMatchIn(word.trimEnd('s', 'S'))) return false
+            return word.lowercase() in languageNames || word.all(Char::isUpperCase) || word.equals("episode", true) ||
+                word.equals(member?.let { StreamRanking.mediaFileTags(it).team }, true) ||
+                firstOrNull()?.isLetterOrDigit() == false || value.substringAfter(word).trimStart().startsWith(':')
+        }
+
         private val episodeLabel = Regex("""(?i)\s*episode\s*:\s*s[0-9]{1,4}e[0-9]{1,4}\s*""")
         private fun String.consistentSeries(series: String, season: Int, catalogue: String? = null,
                                             member: String? = null, alias: Boolean = false,
@@ -1753,9 +1782,12 @@ internal class WatchedRelease private constructor(
                             EpisodeHeadings.base(EpisodeHeadings.edition(series))
                     } != false) &&
                     seriesPrefix(label)?.let { it.sameSeries(series) || it.displayedTitle(series, heading) || namedTitle ||
-                        displayOnly && (label.take(episodeMarker.find(label)?.range?.first ?: 0).trimEnd().endsWith('•') ||
-                            it.endsWith(" $series") || it.sameSeries(catalogue.orEmpty()) || it.startsWith("$series ") ||
-                            it.startsWith(catalogue.orEmpty() + " ") || releaseStart.containsMatchIn(label.take(episodeMarker.find(label)?.range?.first ?: 0)) || label.contains(" - ")) } != false &&
+                        displayOnly && label.take(episodeMarker.find(label)?.range?.first ?: 0).trimEnd().let { prefix ->
+                            if (prefix.endsWith('•') || prefix.endsWith('·')) prefix.listingFacts(series, member)
+                            else it.endsWith(" $series") || it.sameSeries(catalogue.orEmpty()) || it.startsWith("$series ") ||
+                                it.startsWith(catalogue.orEmpty() + " ") || releaseStart.containsMatchIn(prefix) ||
+                                label.contains(" - ")
+                        } } != false &&
                     (episodeMarker.findAll(part).drop(1).none() ||
                         display && packTitle.find(label)?.groups?.get(4) != null)
             }
@@ -2539,7 +2571,7 @@ internal class WatchedRelease private constructor(
         private val folderBreak = Regex("""(?:\s*(?:📁?\s*[/\\|>•]|[┈─]*[\p{So}\p{Sm}»›])\uFE0F?\s*|\s+(?:\p{Pd}|::)\s+)$""")
         private val folderSize = Regex("""(?i)(?<![a-z0-9])$DISPLAY_SIZE(?![a-z0-9])""")
         private val episodeDirectory = Regex("""(?i)^([^/]+)/s([0-9]{1,4})/e([0-9]{1,4})$""")
-        private val packWithExtras = Regex("""(?i)\s*\+\s*extras\s*$""")
+        private val packWithExtras = Regex("""(?i)\s*(?:\+\s*movie\s*)?\+\s*extras\s*$""")
         private fun String.packFolder(member: String): String? {
             if (length <= member.length || !endsWith(member)) return null
             val prefix = dropLast(member.length)
@@ -2581,7 +2613,7 @@ internal class WatchedRelease private constructor(
             val name = if (season == null) seriesPart else {
                 val rest = seasonHeading.replace(packWithExtras.replace(seriesPart.drop(season.range.last + 1), ""), " ")
                 seriesPart.take(season.range.first) + " " + labels.replace(rest.replace('&', ' ')) {
-                    if (it.value.lowercase() in languageNames) " " else it.value
+                    if (it.value.lowercase() in languageNames || unknownAudio.matches(it.value)) " " else it.value
                 }
             }
             val label = collectionWords.replace(SourceTitleMatch.normalized(folderSize.replace(name, "")), "")
@@ -2590,7 +2622,7 @@ internal class WatchedRelease private constructor(
                     " " + SourceTitleMatch.normalized(afterSeason))) return null
             if (EpisodeHeadings.base(EpisodeHeadings.edition(label)) !=
                 EpisodeHeadings.base(EpisodeHeadings.edition(series))) return null
-            val facts = root.drop(split)
+            val facts = if (season != null) packWithExtras.replace(root.drop(split), "") else root.drop(split)
             if (facts.isEmpty()) return folder
             // A resolution cannot conceal a second title or an extras directory.
             // Keep words from the selected file plus recognised technical tags.
