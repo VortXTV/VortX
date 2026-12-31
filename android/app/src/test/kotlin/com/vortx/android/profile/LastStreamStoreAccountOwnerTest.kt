@@ -210,6 +210,29 @@ class LastStreamStoreAccountOwnerTest {
                 .map { it.id }
         }
 
+        for ((mode, other) in listOf("" to "HDR10.", "HDR10." to "", "DV.HDR10." to "HDR10.", "HDR10." to "DV.HDR10.")) {
+            fun file(n: Int, picture: String, speech: String = "") = "Show.S01E0$n.${speech}1080p.WEB-DL.${picture}x265-NTb.mkv"
+            watch(file(1, mode))
+            val same = row("same", file(2, mode))
+            val changed = row("changed", file(2, other))
+            assertEquals(listOf("same", "changed"), order(changed, same))
+            assertEquals(listOf("same", "changed"), order(same, changed))
+            assertEquals(listOf("changed"), order(changed))
+            assertEquals(listOf("changed", "same"), order(changed, same, reading = preferred.copy(useAddonOrder = true)))
+            assertEquals(listOf("heard", "dub"), order(row("dub", file(2, mode, "GERMAN.")), row("heard", file(2, other, "ENGLISH."))))
+            val saved = requireNotNull(store().load("tt0001", MediaType.SERIES))
+            val legacy = saved.copy(format = saved.format?.copy(picture = null))
+            val offered = listOf(changed, same)
+            assertEquals(offered, offered.orderedForUpNext(legacy, before, target, listOf(group(offered)), profile, preferred, false))
+            assertEquals(offered, offered.orderedForUpNext(saved, before, target, listOf(group(offered)), profile, preferred, true))
+            // Resuming the same episode still requires the recorded member.
+            val current = row("watched", file(1, mode))
+            val alternate = row("alternate", file(1, other))
+            assertNull(currentRememberedSource(listOf(group(listOf(alternate))), saved, profile))
+            assertEquals(current, currentRememberedSource(listOf(group(listOf(alternate, current))), saved, profile))
+            assertFalse(prefs.all.values.joinToString().contains("Show.S01E01"))
+        }
+
         val first = "Show.S01E01.1080p.WEB-DL.x265-NTb.mkv"
         val next = first.replace("E01", "E02")
         val exact = row("team", next)

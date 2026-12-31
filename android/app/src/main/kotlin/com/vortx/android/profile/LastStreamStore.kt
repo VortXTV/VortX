@@ -40,6 +40,7 @@ internal class LastStreamStore(
     data class UpNextFormat(
         val series: String, val family: String?, val country: String?, val service: String?,
         val height: Int?, val grade: Int?, val year: Int?, val independent: Boolean,
+        val picture: StreamRanking.EpisodePicture? = null,
     )
 
     enum class UpNextMatch { TEAM, FORMAT, OTHER, CONFLICT }
@@ -222,7 +223,8 @@ internal class LastStreamStore(
             WatchedRelease.editionFields(source, season, episode)?.takeIf {
                 !it.conflict && it.file.team != null && it.agreesWithYear(it.years.firstOrNull()?.first)
             } else null
-        write(saved.copy(editionKey = edition?.teamKey(source.addon), format = edition?.formatFor(source.addon),
+        val format = edition?.formatFor(source.addon)?.copy(picture = StreamRanking.episodePicture(source.filename))
+        write(saved.copy(editionKey = edition?.teamKey(source.addon), format = format,
             dialogue = edition?.let { playbackAudioLanguage(dialogue) }), receipt)
         latestPosition = receipt
     }
@@ -394,6 +396,7 @@ internal class LastStreamStore(
                 put("grade", format.grade)
                 put("year", format.year)
                 put("independent", format.independent)
+                format.picture?.let { put("picture", it.name) }
             })
         }
         record.dialogue?.let { put("dialogue", it) }
@@ -482,7 +485,8 @@ internal class LastStreamStore(
             format = json.optJSONObject("format")?.let {
                 UpNextFormat(requireNotNull(it.digestOrNull("series")), it.digestOrNull("family"),
                     it.digestOrNull("country"), it.digestOrNull("service"), it.optIntOrNull("height"),
-                    it.optIntOrNull("grade"), it.optIntOrNull("year"), it.optBoolean("independent"))
+                    it.optIntOrNull("grade"), it.optIntOrNull("year"), it.optBoolean("independent"),
+                    StreamRanking.EpisodePicture.entries.firstOrNull { mode -> mode.name == it.optStringOrNull("picture") })
             },
             dialogue = playbackAudioLanguage(json.optStringOrNull("dialogue")),
         ).let { saved ->
