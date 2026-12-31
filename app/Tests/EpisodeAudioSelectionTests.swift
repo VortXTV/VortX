@@ -1110,6 +1110,26 @@ extension EpisodeAudioSelectionTests {
                     check(select(rows, watching: prior).first == own, "the same for a list that is already loaded")
                 }
             }
+            func member(_ edition: String, team: String = "Group", size: Int = 3_000_000_000) -> CoreStream {
+                let name = "Example.S01E02.\(edition).2160p.WEB-DL.HEVC-\(team).mkv"
+                return row(2, path: "play", leaf: name, extra: ["behaviorHints":
+                    ["filename": name, "bingeGroup": "watched", "videoSize": size] as [String: Any]])
+            }
+            for edition in ["REPACK", "PROPER", "REAL", "RERIP", "INTERNAL", "MULTi", "DUAL",
+                            "ITA.ENG", "HDR", "Atmos", "PROPER.MULTi"] {
+                let revised = member(edition)
+                check(!StreamRanking.isExtra(revised, largest: Int64(pack), watched: Int64(pack), watchedFile: prior),
+                      "a revision label cannot turn a member of the watched pack into a sample \(edition)")
+                check(!StreamRanking.isNamedLike(prior, revised, episodeTitles: []),
+                      "a revision alone cannot renew a saved link \(edition)")
+                check(select([other, revised], watching: prior).first == revised,
+                      "choose the revised member over another team's pack \(edition)")
+            }
+            for stray in [member("Interview.REPACK"), member("MULTi", team: "Other"),
+                          member("REPACK", size: 95_000_000)] {
+                check(StreamRanking.isExtra(stray, largest: Int64(pack), watched: Int64(pack), watchedFile: prior),
+                      "a technical label cannot excuse a clip, foreign team or undersized file")
+            }
             check(StreamRanking.isExtra(interview, largest: Int64(pack), watched: Int64(pack), watchedFile: prior) &&
                   StreamRanking.isNamedLike(prior, own, episodeTitles: []) &&
                   !StreamRanking.isNamedLike(prior, interview, episodeTitles: ["Half Loop"]) &&

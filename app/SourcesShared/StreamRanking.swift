@@ -1306,13 +1306,15 @@ enum StreamRanking {
         if isEpisodeSupplement(stream, watched: watched, episodeTitle: episodeTitle) { return true }
         let size = stream.behaviorHints?.videoSize ?? 0
         guard size > 0 && size <= watched / 4 && size < largest / 4 else { return false }
-        return watchedFile.map { isNamedLike($0, stream, episodeTitles: [episodeTitle].compactMap { $0 }) } != true
+        guard let watchedFile else { return true }
+        let titles = [episodeTitle].compactMap { $0 }
+        return !isNamedLike(watchedFile, stream, episodeTitles: titles, allowRevisedEdition: true)
     }
 
-    /// A clip has its own words in the name. A file that differs from the watched one only in the episode number, or in
-    /// the known episode title, is the episode, even when the other rows report the size of a whole pack. Below 100 MB
-    /// it is a sample or a broken upload under the right name.
-    static func isNamedLike(_ watched: CoreStream, _ stream: CoreStream, episodeTitles: [String]) -> Bool {
+    /// A whole pack can dwarf an individual member. Keep a named episode, but
+    /// never rescue an apparent sample under 100 MB on the strength of its name.
+    static func isNamedLike(_ watched: CoreStream, _ stream: CoreStream, episodeTitles: [String],
+                            allowRevisedEdition: Bool = false) -> Bool {
         func parts(_ row: CoreStream) -> (words: String, technical: Substring)? {
             let name = episodeBasename(row)
             let file = name.isEmpty ? perFileURLLabel(row)?.lowercased() ?? "" : name
@@ -1321,9 +1323,20 @@ enum StreamRanking {
             guard let start = technicalTagsStart(tags) else { return nil }
             return (SourceTitleMatch.normalized(String(tags[..<start])), tags[start...])
         }
-        guard stream.behaviorHints?.videoSize ?? 0 >= 100_000_000, let last = parts(watched), let next = parts(stream),
-              last.technical == next.technical else { return false }
-        return next.words.isEmpty || episodeTitles.contains { SourceTitleMatch.normalized($0) == next.words }
+        guard stream.behaviorHints?.videoSize ?? 0 >= 100_000_000,
+              let last = parts(watched), let next = parts(stream) else { return false }
+        let named = next.words.isEmpty || episodeTitles.contains { SourceTitleMatch.normalized($0) == next.words }
+        if named && last.technical == next.technical { return true }
+        // The prior size may be the whole season. Allow a revised member from
+        // the same team only for Next, never to establish a remembered link.
+        guard allowRevisedEdition, let team = episodeFile(watched).teamKey, team == episodeFile(stream).teamKey else { return false }
+        if named { return true }
+        let revisions = ["repack", "proper", "real", "rerip", "internal", "hdr", "hdr10", "atmos"]
+        var words = next.words.split(separator: " ")
+        while let tag = words.last, revisions.contains(String(tag)) || (tag.count > 2 && sceneAudioLabels.contains(String(tag))) {
+            words.removeLast()
+        }
+        return words.isEmpty || episodeTitles.contains { SourceTitleMatch.normalized($0) == words.joined(separator: " ") }
     }
 
     // Single-language labels help order continuation copies and enforce the
