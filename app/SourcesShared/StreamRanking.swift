@@ -1275,12 +1275,14 @@ enum StreamRanking {
     private static let supplementLabel = #"behind[ ._-]+the[ ._-]+scenes|deleted[ ._-]+scenes?|featurettes?"#
     private static let shortLabel = #"recap|teaser|promo|preview|trailers?|sneak[ ._-]+peek|making[ ._-]+of|bloopers?"#
 
-    // Explicit supplements can be as large as an ordinary episode. Ambiguous
-    // labels need a size comparison, and the catalogue can name a real episode.
-    static func isEpisodeSupplement(_ stream: CoreStream, watched: Int64, episodeTitle: String? = nil) -> Bool {
+    // A short label needs a size comparison, or a competing full episode
+    // when sizes are missing. The catalogue can name a real episode.
+    static func isEpisodeSupplement(_ stream: CoreStream, watched: Int64, episodeTitle: String? = nil,
+                                    competing: Bool = false) -> Bool {
         let size = stream.behaviorHints?.videoSize ?? 0
-        let short = size > 0 && size <= watched / 2
-        let labels = short ? supplementLabel + "|" + shortLabel : supplementLabel
+        let short = competing || (size > 0 && size <= watched / 2)
+        var labels = short ? supplementLabel + "|" + shortLabel : supplementLabel
+        if competing { labels += #"|interviews?|inside[ ._-]+the[ ._-]+episode|previously[ ._-]+on"# }
         let name = episodeBasename(stream)
         let file = name.isEmpty ? perFileURLLabel(stream)?.lowercased() ?? "" : name
         guard boundedMatch(file, labels) else { return false }

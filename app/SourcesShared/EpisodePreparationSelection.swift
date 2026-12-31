@@ -890,6 +890,15 @@ struct WatchedRelease: Sendable {
     // A long pilot or the reported size of an entire pack can dwarf
     // a full episode. Compare only like formats and known byte counts.
     private func fullEpisodes(_ rows: [CoreStream], watching current: CoreStream?) -> [CoreStream] {
+        guard rows.count > 1 else { return rows }
+        // A missing byte count can leave a recap with the only exact suffix.
+        // Prefer a full episode, without excluding a lone or titled member.
+        let watchedSize = current?.behaviorHints?.videoSize ?? 0
+        let preferred = rows.filter { row in
+            if watchedSize > 0, (row.behaviorHints?.videoSize ?? 0) > 0 { return true }
+            return !StreamRanking.isEpisodeSupplement(row, watched: 0, episodeTitle: episodeTitle, competing: true)
+        }
+        let rows = preferred.isEmpty ? rows : preferred
         guard rows.count > 1, let watched = current?.behaviorHints?.videoSize, watched > 0,
               rows.contains(where: { row in
                   let size = row.behaviorHints?.videoSize ?? 0

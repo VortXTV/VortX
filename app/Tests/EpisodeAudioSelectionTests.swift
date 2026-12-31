@@ -1037,15 +1037,37 @@ extension EpisodeAudioSelectionTests {
                 addon: addon, bingeGroup: "watched", audioLanguage: "en", resolution: 2160, watchedClass: .instant,
                 installation: choice.installation, measuredResolution: 2160, displayedHeight: 2160,
                 sourceGrade: facts.grade?.rawValue, releaseTeamKey: facts.teamKey)
-            func chosen(_ rows: [CoreStream]) -> CoreStream? {
+            func chosen(_ rows: [CoreStream], episodeTitle: String? = nil) -> CoreStream? {
                 let ticket = live(rows[0], watching: playing, siblings: Array(rows.dropFirst()))
                 let groups = owner.automaticGroups(ticket.groups ?? [], choice: snapshot, season: 1, episode: 2,
-                    directOnly: false, cold: ticket, checkingAudioFor: meta.name)
+                    episodeTitle: episodeTitle, directOnly: false, cold: ticket, checkingAudioFor: meta.name)
                 guard let selected = groups.first?.streams.first,
                       ticket.admitsMemberForPlayback(selected, url: selected.playableURL!, base: base, meta: meta,
                           choice: snapshot, resolved: false, prepared: false) else { return nil }
                 return selected
             }
+            func unmeasured(_ title: String, label: String = "", team: String = "Ghost") -> CoreStream {
+                let file = "Example - S01E02 - \(title) (\(label)2160p WEB-DL x265 \(team)).mkv"
+                return row(2, leaf: file, extra: ["description": file,
+                    "behaviorHints": ["filename": file, "bingeGroup": "watched"]])
+            }
+            for label in ["MULTi ", "DUAL ", "ITA ENG ", "10bit "] {
+                let episode = unmeasured("The Next Day", label: label)
+                for title in ["Interview", "Recap", "Inside the Episode", "Previously On"] {
+                    let clip = unmeasured(title)
+                    check(chosen([clip, episode]) == episode && chosen([episode, clip]) == episode,
+                          "with no sizes the full \(label)episode should win over \(title)")
+                }
+            }
+            let ghost = unmeasured("The Next Day"), silence = unmeasured("The Next Day", team: "Silence")
+            for name in [nil, "Le lendemain"] {
+                check(chosen([silence, ghost], episodeTitle: name) == ghost &&
+                      chosen([ghost, silence], episodeTitle: name) == ghost,
+                      "a missing or translated catalogue title preserves the watched encoder")
+            }
+            let recap = unmeasured("Recap")
+            check(chosen([recap, silence], episodeTitle: "Recap") == recap && chosen([recap]) == recap,
+                  "keep a real episode called Recap and a sole unmeasured match")
             let exact = offered(2, "full", heading: "[ Archive ] Example S01")
             for rival in [offered(2, "different", team: "Silence"), offered(2, "dub", heading: "French"),
                           offered(2, "extra", prefix: "Interview - ", size: 130_000_000)] {
