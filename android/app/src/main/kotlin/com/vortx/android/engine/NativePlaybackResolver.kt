@@ -154,8 +154,18 @@ internal class AndroidNativePlaybackResolver(context: Context) : NativePlaybackR
         val direct = nativeDirectPlayable(source)
         var playbackMetadata = source
         val retry = currentCoroutineContext()[ProviderRenewal]
+        val held = currentCoroutineContext()[com.vortx.android.debrid.ExistingTorrentRequest]
         var localAdmission: (() -> Boolean)? = direct?.takeIf { it.communityJsTransport }?.let { it::providerIsCurrent }
         val playable = when {
+            held != null -> {
+                check(source === held.source && source.isTorrent && retry == null)
+                val target = source.debridResolveTarget(source.id.substringBefore('#'), episode)
+                val route = held.route
+                check(route.hash.equals(target.infoHash, true))
+                val opened = resolver.resolveExistingTorrent(source, route.service, target.episode,
+                    route.owner, route.revision, route.profile) { isCurrent() && playbackIsCurrent() && route.current() }
+                Playable(opened.url, source.title)
+            }
             retry != null -> {
                 val renewed = if (source.isUsenet) {
                     val target = source.usenetResolveTarget(episode)
@@ -300,6 +310,7 @@ internal class AndroidNativePlaybackResolver(context: Context) : NativePlaybackR
         }
         val provider = currentCoroutineContext()[ProviderSource]
         return playable.copy(providerRenewal = retry ?: provider?.renewal,
+            torrentFile = provider?.torrentFile?.takeIf { source.isTorrent && !playable.isTorrent && it.ref.url == playable.url },
             providerAdmission = mediaAdmission(provider?.admission, localAdmission, playbackIsCurrent),
             isDolbyVision = StreamRanking.isDolbyVision(playbackMetadata), isAtmos = StreamRanking.isAtmos(playbackMetadata),
             subtitleMetadata = SubtitleRequestMetadata(playbackMetadata.filename, playbackMetadata.videoHash, playbackMetadata.videoSize))

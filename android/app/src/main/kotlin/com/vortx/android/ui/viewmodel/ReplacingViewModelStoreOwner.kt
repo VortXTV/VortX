@@ -2,6 +2,7 @@ package com.vortx.android.ui.viewmodel
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.RememberObserver
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.remember
 import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.ViewModelStoreOwner
@@ -30,6 +31,16 @@ internal class ReplacingViewModelStoreOwner : ViewModelStoreOwner, RememberObser
 
 /** Keep one route store alive across Detail -> Player while bounding it to the current source generation. */
 @Composable
-internal fun rememberReplacingViewModelStoreOwner(generation: String): ViewModelStoreOwner {
-    return remember(generation) { ReplacingViewModelStoreOwner() }
+internal fun rememberReplacingViewModelStoreOwner(generation: String, viewer: Any? = null): ViewModelStoreOwner {
+    return remember(generation, viewer) { ReplacingViewModelStoreOwner() }
+}
+
+// Keep the model that actually mounted the file, including when the settings write and Play
+// land in one frame. Commit the latest list revision on return to Details. Each lookup still
+// reads current preferences, and account, access and route changes have their own lifetime.
+@Composable
+internal fun rememberDetailSourceRevision(latest: Long, playing: Boolean, route: Long, viewer: Any?): Long {
+    val applied = remember(route, viewer) { longArrayOf(latest) }
+    if (!playing) SideEffect { applied[0] = latest }
+    return if (playing) applied[0] else latest
 }

@@ -3,6 +3,7 @@ package com.vortx.android.debrid
 import com.vortx.android.model.SourceInstallation
 import com.vortx.android.ui.screens.landingAfter
 import com.vortx.android.usenet.AddonUsenetRoutes
+import com.vortx.android.usenet.AddonUsenetSelection
 import com.vortx.android.usenet.AddonUsenetStore
 import com.vortx.android.usenet.NativeNzbTransport
 import com.vortx.android.usenet.UsenetFallbackCreates
@@ -22,6 +23,7 @@ import com.vortx.android.ui.viewmodel.debridCandidateFor
 import com.vortx.android.ui.viewmodel.debridEpisodeForResolve
 import com.vortx.android.ui.viewmodel.episodeForResolve
 import com.vortx.android.ui.viewmodel.forOwner
+import com.vortx.android.ui.viewmodel.routeStillCurrent
 import com.vortx.android.ui.viewmodel.nativeDebridResumeRef
 import com.vortx.android.ui.viewmodel.ownerBoundResult
 import com.vortx.android.ui.viewmodel.torrentServicesFromCacheHits
@@ -486,6 +488,37 @@ class DebridPlaybackProvenanceTest {
     }
 
     @Test
+    fun heldEpisodeSurvivesOnlyEquivalentCurrentProbeResults() {
+        val owner = DebridOwnerToken(DebridOwnerScope.Account("account"), generation = 3L)
+        val fence = com.vortx.android.sources.SourceRequestFence("profile")
+        val token = fence.begin("profile", "episode")
+        val viewer = com.vortx.android.player.PlaybackOwnerToken()
+        val hash = "a".repeat(40)
+        val empty = DebridCacheEvidence(owner, 7L, emptyMap(), emptySet(), request = token,
+            eventRevision = 9L, playbackOwner = viewer)
+        val changed = empty.copy(competing = mapOf(hash to setOf(DebridService.REAL_DEBRID, DebridService.ALL_DEBRID)))
+        fun accepts(old: DebridCacheEvidence?, latest: DebridCacheEvidence?, selected: String? = hash) =
+            old.routeStillCurrent(latest, selected, owner, 7L, 9L, token, viewer)
+        assertTrue(accepts(null, empty))
+        for (hit in listOf(hash, "b".repeat(40))) {
+            assertTrue(accepts(null, empty.copy(torrentServices = mapOf(hit to DebridService.ALL_DEBRID))))
+        }
+        assertTrue(accepts(empty, changed, "b".repeat(40)))
+        assertTrue(accepts(changed, changed.copy()))
+        assertFalse(accepts(null, empty, null)) // other plans still require the exact observation
+        assertFalse(accepts(empty, null))
+        assertFalse(accepts(empty, changed))
+        assertFalse(accepts(changed, empty))
+        for (stale in listOf(empty.copy(owner = owner.copy(generation = 4L)),
+            empty.copy(credentialRevision = 8L), empty.copy(eventRevision = 10L),
+            empty.copy(request = fence.begin("profile", "episode")),
+            empty.copy(playbackOwner = com.vortx.android.player.PlaybackOwnerToken()))) {
+            assertFalse(accepts(null, stale))
+            assertFalse(accepts(stale, empty))
+        }
+    }
+
+    @Test
     fun lowerRankedFailoverWinnerRetainsExactSourceOnSecondPlayResume() {
         val owner = DebridOwnerToken(DebridOwnerScope.Account("account-a"), generation = 1)
         val labeledBest = StreamSource(
@@ -788,6 +821,253 @@ class DebridPlaybackProvenanceTest {
 
         suspend fun renew(id: Int? = 35, fileId: Int? = 7) =
             resolver.reresolveLink(DebridService.TOR_BOX, hash, id, fileId, 19, episode, owner, revision)
+    }
+
+    private class ExistingFixture(val service: DebridService) {
+        val fake = TorrentFixture()
+        init { if (service != DebridService.TOR_BOX) check(fake.keys.setKey(service, "fixture")) }
+        val revision = fake.keys.currentCredentialRevision()
+        var allowed = true
+        var playing = true
+        var current = true
+        val policy = AddonUsenetSelection("slot", AddonUsenetRoutes(services = setOf(service)), { allowed })
+        val row = StreamSource("row", "Fixture", "1080p", isTorrent = true, infoHash = fake.hash, fileIdx = 19,
+            filename = "Show.S02E07.mkv", videoSize = 1000L, nativePlaybackToken = "token",
+            bingeGroup = "torrentio|" + fake.hash, sourceInstallation = SourceInstallation("slot", policy))
+        val rd = service == DebridService.REAL_DEBRID
+        val listed = JSONObject().put("hash", fake.hash).put("id", if (rd) "transfer" else 35)
+            .put("status", "downloaded").put("statusCode", 4)
+        val rows = JSONArray().put(listed)
+        val file = JSONObject().put("id", 7).put("path", "/" + row.filename).put("bytes", 1000).put("selected", 1)
+            .put("filename", row.filename).put("size", 1000).put("link", "https://restricted.invalid/abc")
+        val info = JSONObject(listed.toString()).put("files", JSONArray().put(file))
+            .put("links", JSONArray().put(if (rd) file.getString("link") else file))
+        val unlocked = JSONObject().put("download", fake.link).put("link", fake.link)
+        var total: String? = null
+        val calls = fake.calls
+        val resolver = if (service == DebridService.TOR_BOX) fake.resolver else DebridResolver(fake.keys, connection = { address ->
+            object : HttpURLConnection(URL(address)) {
+                override fun connect() = Unit
+                override fun disconnect() = Unit
+                override fun usingProxy() = false
+                override fun getOutputStream() = ByteArrayOutputStream()
+                override fun getHeaderField(name: String?) = if (name == "X-Total-Count") total else null
+                override fun getResponseCode(): Int {
+                    check(!instanceFollowRedirects)
+                    check(requestMethod == if (rd && url.path.endsWith("/unrestrict/link")) "POST" else "GET")
+                    calls += url.path
+                    fake.onRequest(url.path)
+                    return 200
+                }
+                override fun getInputStream(): ByteArrayInputStream {
+                    fun ad(data: JSONObject) = JSONObject().put("status", "success").put("data", data)
+                    val reply = when (url.path) {
+                        "/rest/1.0/torrents" -> rows
+                        "/rest/1.0/torrents/info/transfer" -> info
+                        "/rest/1.0/unrestrict/link" -> unlocked
+                        "/v4/magnet/status" -> ad(JSONObject().put("magnets", if (url.query.endsWith("&id=35")) info else rows))
+                        "/v4/link/unlock" -> ad(unlocked)
+                        else -> error("Unexpected provider operation")
+                    }
+                    return ByteArrayInputStream(reply.toString().toByteArray())
+                }
+            }
+        })
+
+        var renewal: ProviderRenewal? = null
+        var fileProof: TorrentPlayback? = null
+        suspend fun open(source: StreamSource = row, episode: DebridResolver.Episode? = fake.episode,
+                         target: DebridService = service, profile: String = "viewer") =
+            withProviderSource({ current }, "viewer") {
+                resolver.resolveExistingTorrent(source, target, episode, fake.owner, revision, profile) { playing }.also {
+                    val context = kotlinx.coroutines.currentCoroutineContext()[ProviderSource]
+                    renewal = context?.renewal
+                    fileProof = context?.torrentFile
+                }
+            }
+    }
+
+    @Test fun anIndexedTransferCanUseOneRepeatedFilenameButNeverAnIndexAsAProviderFileId() = runBlocking {
+        for (service in listOf(DebridService.REAL_DEBRID, DebridService.ALL_DEBRID, DebridService.TOR_BOX)) {
+            val f = ExistingFixture(service)
+            val name = f.row.filename!!
+            fun row(text: String, index: Int? = 19) = f.row.copy(filename = null, description = text, fileIdx = index)
+                .withDeclaredIndex(index)
+            for (bad in listOf(row("1080p"), row(name, null), row("$name\nOther.S02E07.mkv"), row("Show.S02E08.mkv"))) {
+                assertTrue(runCatching { f.open(bad) }.isFailure)
+                assertTrue(f.calls.isEmpty())
+            }
+            val file = row("$name\n👤 10")
+            val receipt = f.open(file)
+            assertTrue(receipt.identifies(file, f.fake.episode, "viewer", f.fake.link))
+            assertFalse(receipt.identifies(row("Other.S02E07.mkv"), f.fake.episode, "viewer", f.fake.link))
+            assertTrue(f.fake.writes.isEmpty())
+        }
+    }
+
+    @Test fun existingPlayUsesOnlyTheFinishedTransferAndNeverConsumesTheCreatePermission() = runBlocking {
+        for (service in listOf(DebridService.REAL_DEBRID, DebridService.ALL_DEBRID, DebridService.TOR_BOX)) {
+            val f = ExistingFixture(service)
+            val proof = withProviderPlay({ true }) {
+                f.open().also { assertTrue(providerPlayIsCurrent()) }
+            }
+            assertEquals(when (service) {
+                DebridService.REAL_DEBRID -> listOf("/rest/1.0/torrents", "/rest/1.0/torrents/info/transfer", "/rest/1.0/unrestrict/link")
+                DebridService.ALL_DEBRID -> listOf("/v4/magnet/status", "/v4/magnet/status", "/v4/link/unlock")
+                else -> listOf("mylist", "mylist", "requestdl")
+            }, f.calls)
+            assertTrue(f.fake.writes.isEmpty())
+            assertEquals(if (service == DebridService.TOR_BOX) 35 else null, f.renewal?.transfer)
+            assertEquals(service, proof.service)
+            val provenance = requireNotNull(f.fileProof)
+            assertTrue(provenance.existing === proof)
+            assertEquals(f.fake.owner, provenance.ref.owner)
+            assertEquals(f.revision, provenance.ref.credentialRevision)
+            assertEquals(service, provenance.ref.service)
+            assertEquals(f.fake.episode, provenance.ref.episode)
+            assertEquals(proof.file.id, provenance.ref.fileId)
+            assertEquals(proof.index, provenance.ref.fileIdx)
+            assertEquals(19, proof.index)
+            assertEquals(1000L, proof.file.size)
+            fun accepts(row: StreamSource = f.row) = proof.identifies(row, f.fake.episode, "viewer", f.fake.link)
+            assertTrue(accepts())
+            assertFalse(accepts(f.row.copy(fileIdx = 7)))
+            assertFalse(accepts(f.row.copy(bingeGroup = "another")))
+            assertFalse(accepts(f.row.copy(nativePlaybackToken = "other")))
+            assertFalse(accepts(f.row.copy(sourceInstallation = SourceInstallation("slot", f.policy))))
+            assertFalse(proof.identifies(f.row, null, "viewer", f.fake.link))
+            assertFalse(proof.identifies(f.row, f.fake.episode, "viewer", f.fake.link + "2"))
+            f.allowed = false
+            assertFalse(accepts())
+        }
+    }
+
+    @Test fun ambiguousInventoriesSelectionsAndSizesCannotMintADirectLink() = runBlocking {
+        for (service in listOf(DebridService.REAL_DEBRID, DebridService.ALL_DEBRID)) {
+            for (problem in listOf("duplicate", "changed", "busy", "bytes", "name", "alias", "link", "incomplete")) {
+                val f = ExistingFixture(service)
+                when (problem) {
+                    "duplicate" -> f.rows.put(JSONObject(f.listed.toString()).put("id", 77))
+                    "changed" -> f.info.put("hash", "f".repeat(40))
+                    "busy" -> f.info.put("status", "downloading").put("statusCode", 2)
+                    "bytes" -> f.file.put("bytes", 999).put("size", 999)
+                    "name" -> f.file.put("path", "Other.S02E07.mkv").put("filename", "Other.S02E07.mkv")
+                    "alias" -> f.info.getJSONArray(if (f.rd) "files" else "links").put(
+                        JSONObject(f.file.toString()).put("id", 9).put("selected", 0).put("link", "https://restricted.invalid/def"))
+                    "link" -> {
+                        val wrong = "https://restricted.invalid/Show.S02E08.mkv"
+                        if (f.rd) f.info.getJSONArray("links").put(0, wrong) else f.file.put("link", wrong)
+                    }
+                    "incomplete" -> if (f.rd) f.total = "2" else f.file.put("size", 1000.5)
+                }
+                assertTrue(problem, runCatching { f.open() }.isFailure)
+                assertEquals(problem, if (problem == "duplicate" || f.rd && problem == "incomplete") 1 else 2, f.calls.size)
+            }
+            val f = ExistingFixture(service)
+            f.unlocked.put("filename", "Show.S02E08.mkv")
+            assertTrue(runCatching { f.open() }.isFailure)
+            assertEquals(3, f.calls.size)
+        }
+        val rd = ExistingFixture(DebridService.REAL_DEBRID)
+        rd.file.put("selected", 0)
+        assertTrue(runCatching { rd.open() }.isFailure)
+        assertEquals(2, rd.calls.size)
+    }
+
+    @Test fun aSavedFileKeepsItsRouteDespiteCompetingServicesOnlyUntilTheSwitchExpires() = runBlocking {
+        for (expire in listOf(false, true)) {
+            val x = ExistingFixture(DebridService.REAL_DEBRID)
+            val owner = x.fake.owner
+            val preferred = TorrentRoutePreference(DebridService.TOR_BOX, owner, x.revision, "viewer", x.fake.hash) { true }
+            val live = java.util.concurrent.atomic.AtomicBoolean(true)
+            val saved = TorrentRoutePreference(x.service, owner, x.revision, "viewer", x.fake.hash, live::get)
+            if (expire) x.fake.onRequest = { live.set(false) }
+            val both = AddonUsenetSelection("slot", AddonUsenetRoutes(services = setOf(x.service, preferred.service)), { true })
+            val source = x.row.copy(sourceInstallation = SourceInstallation("slot", both))
+            val request = ExistingTorrentRequest(source, saved)
+            val result = kotlinx.coroutines.withContext(preferred) {
+                val opened = runCatching {
+                    request.resolve {
+                        assertTrue(kotlinx.coroutines.currentCoroutineContext()[TorrentRoutePreference] === saved)
+                        assertTrue(kotlinx.coroutines.currentCoroutineContext()[ExistingTorrentRequest] === request)
+                        x.open(source)
+                    }
+                }
+                assertTrue(kotlinx.coroutines.currentCoroutineContext()[TorrentRoutePreference] === preferred)
+                opened
+            }
+            if (expire) {
+                assertTrue(result.isFailure)
+                assertEquals(listOf("/rest/1.0/torrents"), x.calls)
+            } else {
+                assertEquals(x.service, result.getOrThrow().service)
+                assertEquals(3, x.calls.size)
+            }
+            assertTrue(x.fake.writes.isEmpty())
+        }
+    }
+
+    @Test fun existingPlayRequiresTheOriginalRequestAndRouteAtEveryDispatch() = runBlocking {
+        val f = ExistingFixture(DebridService.TOR_BOX)
+        for (row in listOf(f.row.copy(filename = null), f.row.copy(filename = "Show.S02E08.mkv"),
+                f.row.copy(title = "[RD+]"), f.row.copy(filename = "Show.S02E07.Sample.mkv"),
+                f.row.copy(sourceInstallation = null), f.row.copy(bingeGroup = "torrentio|" + "a".repeat(40)))) {
+            assertTrue(runCatching { f.open(row) }.isFailure)
+        }
+        assertTrue(runCatching { f.open(target = DebridService.ALL_DEBRID) }.isFailure)
+        assertTrue(runCatching { f.open(profile = "sibling") }.isFailure)
+        f.playing = false
+        assertTrue(runCatching { f.open() }.isFailure)
+        assertTrue(f.calls.isEmpty())
+        val pm = ExistingFixture(DebridService.PREMIUMIZE)
+        assertTrue(runCatching { pm.open() }.isFailure)
+        assertTrue(pm.calls.isEmpty())
+        for (stop in listOf("owner", "back", "key", "policy", "last")) {
+            val x = ExistingFixture(DebridService.TOR_BOX)
+            x.fake.onRequest = {
+                when (stop) {
+                    "owner" -> x.current = false
+                    "key" -> check(x.fake.keys.setKey(x.service, "replacement"))
+                    "policy" -> x.allowed = false
+                    "last" -> if (it == "requestdl") x.playing = false
+                    else -> x.playing = false
+                }
+            }
+            assertTrue(stop, runCatching { x.open() }.isFailure)
+            assertEquals(stop, if (stop == "last") 3 else 1, x.calls.size)
+            assertTrue(x.fake.writes.isEmpty())
+        }
+    }
+
+    @Test fun existingPlayCannotSendAfterWorkerRevocationOrCancellation() = runBlocking {
+        val denied = ExistingFixture(DebridService.TOR_BOX)
+        denied.fake.onOpen = { denied.playing = false }
+        assertTrue(runCatching { denied.open() }.isFailure)
+        assertTrue(denied.calls.isEmpty())
+        val f = ExistingFixture(DebridService.TOR_BOX)
+        val task = async(start = kotlinx.coroutines.CoroutineStart.LAZY) { f.open() }
+        f.fake.onOpen = { task.cancel() }
+        task.join()
+        assertTrue(task.isCancelled)
+        assertTrue(f.calls.isEmpty())
+    }
+
+    @Test fun existingPlayRejectsStaleOrContradictoryDeliveryAndCanIdentifyAMovieByExactFile() = runBlocking {
+        for (url in listOf("https://media.invalid/x?exp=1", "https://media.invalid/x?episode=8&season=2",
+                "https://media.invalid/Other.S02E07.mkv", "https://media.invalid/video.zip", "https://127.0.0.1/file",
+                "https://media.invalid/S02E08/file", "https://media.invalid/video?target=https://other.invalid/file")) {
+            val f = ExistingFixture(DebridService.TOR_BOX)
+            f.fake.readyLink = url
+            assertTrue(runCatching { f.open() }.isFailure)
+            assertEquals(3, f.calls.size)
+        }
+        val f = ExistingFixture(DebridService.TOR_BOX)
+        val movie = f.row.copy(filename = "Movie.2024.mkv", fileIdx = null)
+        f.fake.file.put("name", movie.filename)
+        val proof = f.open(movie, null)
+        assertTrue(proof.identifies(movie, null, "viewer", f.fake.link))
+        check(f.fake.keys.setKey(f.service, "replacement"))
+        assertFalse(proof.identifies(movie, null, "viewer", f.fake.link))
     }
 
     @Test fun installedSourceOnlyUsesItsAllowedServiceAndWrongServiceNeverOpensASocket() = runBlocking {
@@ -1785,7 +2065,8 @@ class DebridPlaybackProvenanceTest {
         val capture = source(root + "debrid/DebridResolver.kt").substringAfter("fun captureProviderGesture(")
             .substringBefore("internal suspend fun")
         assertTrue(capture.contains("PlaybackOwnerEpoch.capture()"))
-        assertTrue(capture.contains("NativeProviderAccess.read(emptySet())"))
+        assertTrue(capture.contains("NativeProviderAccess.readDelivery(emptySet())"))
+        assertTrue(capture.contains("NativeProviderAccess.readDelivery(emptySet(), credentials.owner) == credentials"))
         assertTrue(screen.contains("withProviderPlay(current)"))
         assertTrue(screen.substringAfter("val result =").substringBefore("onPlay(playable)").contains("!current()"))
         val catalog = source(root + "engine/NativeCatalogRepository.kt").substringAfter("override suspend fun resolveMagnet(")

@@ -28,9 +28,7 @@ internal interface NativeProviderAdmission {
 
 /** One encrypted record is both the credential backing and its sync intent; there is no second-store gap. */
 internal class NativeProviderVault(private val secure: CredentialStoreAccess, private val qualifiedLegacy: ((SessionOwnerSnapshot.Account) -> JSONObject)? = null) {
-    private var observedOwner: SessionOwnerSnapshot.Account? = null
-    private var observedEvents: JSONObject? = null
-    private var revision = 0L
+    private val allEvents = EventRevision()
     private var writeGeneration = 0L
 
     /** Full sensitive record observation, not the selected-provider event revision. No toString. */
@@ -157,12 +155,21 @@ internal class NativeProviderVault(private val secure: CredentialStoreAccess, pr
         return pair.resolve(secure, value.scope, events, change, ::valid)
     }
 
-    fun revision(owner: SessionOwnerSnapshot.Account, value: NativeProviderCredentials): Long {
-        val events = value.events(NativeProviderCredentials.KEYS)
-        if (owner != observedOwner || !NativeProviderCredentials.same(events, observedEvents)) {
-            revision = revisions.incrementAndGet(); observedOwner = owner; observedEvents = events
+    fun revision(owner: SessionOwnerSnapshot.Account, value: NativeProviderCredentials): Long =
+        allEvents.current(owner, value.events(NativeProviderCredentials.KEYS))
+
+    // Called under the store lock. Distinct scopes cannot issue the same token.
+    class EventRevision {
+        private var observedOwner: SessionOwnerSnapshot.Account? = null
+        private var observedEvents: JSONObject? = null
+        private var revision = 0L
+
+        fun current(owner: SessionOwnerSnapshot.Account, events: JSONObject): Long {
+            if (owner != observedOwner || !NativeProviderCredentials.same(events, observedEvents)) {
+                revision = revisions.incrementAndGet(); observedOwner = owner; observedEvents = events
+            }
+            return revision
         }
-        return revision
     }
     companion object {
         private val revisions = java.util.concurrent.atomic.AtomicLong(0L)
@@ -173,12 +180,18 @@ internal class NativeProviderVault(private val secure: CredentialStoreAccess, pr
 
 /** Process binding is replaced only by the account manager. No signed-out or unscoped adoption. */
 internal object NativeProviderAccess {
-    private class Binding(val vault: NativeProviderVault, val admission: NativeProviderAdmission, val changed: (SessionOwnerSnapshot.Account) -> Unit)
+    private class Binding(val vault: NativeProviderVault, val admission: NativeProviderAdmission, val changed: (SessionOwnerSnapshot.Account) -> Unit) {
+        private val delivery = NativeProviderVault.EventRevision()
+        fun deliveryRevision(owner: SessionOwnerSnapshot.Account, value: NativeProviderCredentials) =
+            delivery.current(owner, value.deliveryEvents())
+    }
     @Volatile private var binding: Binding? = null
     private val storeLock = Any()
     private val outbound = mutableMapOf<ProviderCallTicket, OutboundCredential>()
     private val changes = MutableStateFlow(0L)
     val revision = changes.asStateFlow()
+    private val deliveryChanges = MutableStateFlow(0L)
+    val deliveryRevision = deliveryChanges.asStateFlow()
     private val changeLock = Any()
 
     fun bind(vault: NativeProviderVault, admission: NativeProviderAdmission, changed: (SessionOwnerSnapshot.Account) -> Unit) =
@@ -199,7 +212,10 @@ internal object NativeProviderAccess {
     }
 
     fun accountChanged() { notifyChanged() }
-    private fun notifyChanged() = synchronized(changeLock) { changes.value += 1 }
+    private fun notifyChanged(delivery: Boolean = true) = synchronized(changeLock) {
+        if (delivery) deliveryChanges.value += 1
+        changes.value += 1
+    }
 
     class RetryIdentity internal constructor(val vaultActor: String, val createdAt: String?)
 
@@ -398,8 +414,16 @@ internal object NativeProviderAccess {
         Read(keys.associateWith(value::value), selected.vault.revision(owner, value), owner)
     } }.getOrNull()
 
+    fun readDelivery(keys: Set<String>, expected: SessionOwnerSnapshot.Account? = null): Read? = runCatching {
+        require(keys.all { it in NativeProviderCredentials.DELIVERY })
+        access(expected) { selected, owner, value ->
+            Read(keys.associateWith(value::value), selected.deliveryRevision(owner, value), owner)
+        }
+    }.getOrNull()
+
     fun edit(values: Map<String, String?>, auxiliary: Map<String, String?> = emptyMap(),
              expected: SessionOwnerSnapshot.Account? = null): Boolean {
+        val delivery = values.keys.any { it in NativeProviderCredentials.DELIVERY }
         val success = runCatching { access(expected) { binding, owner, candidate ->
             candidate.edit(values, auxiliary)
             commit(binding, owner, candidate)
@@ -407,20 +431,21 @@ internal object NativeProviderAccess {
             binding.changed(owner)
             true
         } == true }.getOrDefault(false)
-        if (success) notifyChanged()
+        if (success) notifyChanged(delivery)
         return success
     }
     fun merge(owner: SessionOwnerSnapshot.Account, document: JSONObject): JSONObject? {
-        val (result, changed) = access(owner) { selected, captured, candidate ->
-            // Keep every durable write and its full-record fence. Only a new provider event
-            // (including a same-value relink) should retire the viewer's playback request.
+        val (result, changed, deliveryChanged) = access(owner) { selected, captured, candidate ->
             val before = candidate.events(NativeProviderCredentials.KEYS)
+            val delivery = selected.deliveryRevision(captured, candidate)
             candidate.merge(document)
             commit(selected, captured, candidate)
             val changed = !NativeProviderCredentials.same(before, candidate.events(NativeProviderCredentials.KEYS))
-            candidate.mirror(document) to changed
+            // Observe every legacy replacement under the same lock, even A -> B -> A between reads.
+            val deliveryChanged = changed && delivery != selected.deliveryRevision(captured, candidate)
+            Triple(candidate.mirror(document), changed, deliveryChanged)
         } ?: return null
-        if (changed) notifyChanged()
+        if (changed) notifyChanged(deliveryChanged)
         return result
     }
     fun acknowledge(owner: SessionOwnerSnapshot.Account, sent: JSONObject): Boolean = access(owner) { selected, captured, candidate ->
@@ -519,14 +544,15 @@ internal object NativeProviderAccess {
     fun reserveSubmission(owner: SessionOwnerSnapshot.Account, service: String, expectedRevision: Long,
                           profile: String, release: String): Boolean = runCatching {
         access(owner) { selected, captured, value ->
-            selected.vault.revision(captured, value) == expectedRevision &&
+            service in NativeProviderCredentials.DELIVERY && selected.deliveryRevision(captured, value) == expectedRevision &&
                 selected.vault.reserveSubmission(captured, value, service, profile, release, System.currentTimeMillis())
         } == true
     }.getOrDefault(false)
 
     fun authorize(key: String, expectedValue: String, expectedRevision: Long, issue: () -> Unit): Boolean =
         runCatching { access { selected, owner, value ->
-            if (expectedValue.isEmpty() || value.value(key) != expectedValue || selected.vault.revision(owner, value) != expectedRevision) false
+            if (key !in NativeProviderCredentials.DELIVERY || expectedValue.isEmpty() || value.value(key) != expectedValue ||
+                selected.deliveryRevision(owner, value) != expectedRevision) false
             else { issue(); true }
         } == true }.getOrDefault(false)
 

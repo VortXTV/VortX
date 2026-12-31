@@ -1,5 +1,17 @@
 package com.vortx.android.player.mpv
 
+import com.vortx.android.model.Playable
+import com.vortx.android.player.EpisodeClosingFrames
+import com.vortx.android.player.MpvEofDedupe
+import com.vortx.android.player.MpvPrefetchCommandSink
+import com.vortx.android.player.MpvPrefetchHandoff
+import com.vortx.android.player.PlaybackOwnerToken
+import com.vortx.android.player.PlaybackStartupEvidence
+import com.vortx.android.player.PlayerProgressSnapshot
+import com.vortx.android.player.PlayerProgressTimeline
+import com.vortx.android.player.PlayerState
+import com.vortx.android.player.isRejectedPlayerEnd
+import com.vortx.android.skip.SkipTimeline
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -143,6 +155,108 @@ class MpvMetadataLoadIdentityTest {
                     assertFalse(proof(format, "30740654", duration = bad, revision = revision))
             }
         }
+    }
+
+    // Real property shapes from 700 s of selected picture/sound and a 711 s embedded subtitle.
+    private val matroskaTracks = """[
+        {"type":"video","selected":true,"external":false,"metadata":{"DURATION":"00:11:40.000000000"}},
+        {"type":"audio","selected":true,"external":false,"metadata":{"DURATION":"00:11:40.032000000"}},
+        {"type":"sub","selected":false,"external":false,"metadata":{"DURATION":"00:11:51.000000000"}}
+    ]"""
+    private val mp4Tracks = """[
+        {"type":"video","selected":true,"external":false,"demux-duration":700},
+        {"type":"audio","selected":true,"external":false,"demux-duration":700.032},
+        {"type":"sub","selected":true,"external":false,"demux-duration":711}
+    ]"""
+
+    private fun handoff(mp4: Boolean, tracks: String? = if (mp4) mp4Tracks else matroskaTracks,
+                        lastMs: Long = 699_900L, startMs: Long? = null, cachedEof: Boolean = true,
+                        terminal: MpvTerminalReason = MpvTerminalReason.EOF, prepared: Boolean = true,
+                        headerMs: Long = 711_000L): Boolean {
+        val input = MpvMetadataLoadIdentity().apply {
+            begin(1); commandReturned(1, 41L); started(41L); loaded()
+        }
+        val file = Playable("https://fixture.invalid/one", "Episode", mountIdentity = Any())
+        val prefetch = MpvPrefetchHandoff<Long>(64L * 1024 * 1024)
+        if (prepared) {
+            val commands = object : MpvPrefetchCommandSink {
+                override fun setPrefetchOption(name: String, value: String) = true
+                override fun appendPrefetchEntry(url: String) = 42L
+                override fun removePrefetchEntry(id: Long) = true
+            }
+            prefetch.arm(1, "https://fixture.invalid/two", true, false, commands)
+            assertTrue(prefetch.keepsOpen(1))
+        }
+        val closing = EpisodeClosingFrames()
+        var live = PlayerState(positionMs = startMs ?: lastMs - 800, durationMs = headerMs,
+            startupEvidence = PlaybackStartupEvidence.MPV_CONFIGURED_SETTLED_CLOCK, seekLoad = 2, seekRevision = 2)
+        closing.observe(live, false, 0)
+        if (startMs != null) {
+            input.seek(3)
+            live = live.copy(seekRevision = 3, seekPending = true, seekTargetMs = 696_000L)
+            closing.observe(live, false, 100)
+            input.settledSeek(1, 3)
+            live = live.copy(seekPending = false, seekTargetMs = null, seekLandingMs = 696_000L)
+        }
+        live = live.copy(positionMs = lastMs - 500)
+        closing.observe(live, false, 1000)
+        val facts = mapOf("file-size" to if (mp4) "22714058" else "22602978",
+            "stream-pos" to if (mp4) "22523047" else "22597897",
+            "file-format" to if (mp4) "mov,mp4,m4a,3gp,3g2,mj2" else "mkv",
+            "time-pos" to (live.positionMs / 1000.0).toString(), "duration" to (headerMs / 1000.0).toString(),
+            "demuxer-cache-time" to (lastMs / 1000.0).toString(), "track-list" to tracks,
+            "demuxer-cache-state" to """{"eof":$cachedEof}""")
+        input.observeFileEnd(1, { 41L }, facts::get)
+        live = live.copy(positionMs = lastMs - 100)
+        closing.observe(live, false, 1400)
+        val writes = mutableListOf<PlayerProgressSnapshot>()
+        val history = PlayerProgressTimeline("one", PlaybackOwnerToken(), { true }, { _, _ -> true },
+            { writes += it }, mountedState = { live })
+        history.local(live.positionMs, live.durationMs)
+        val event = MpvTerminalEvent(terminal)
+        val result = MpvTerminalState().onTerminal(event)
+        if (prepared && result.hasEnded) {
+            val once = MpvEofDedupe<Long>()
+            assertTrue(once.keptOpenEnd(true, prefetch.armed?.owner, 1))
+            assertFalse(once.keptOpenEnd(true, prefetch.armed?.owner, 1))
+        } else input.ended(eof = result.hasEnded)
+        live = live.copy(positionMs = lastMs, hasEnded = result.hasEnded, hasError = result.hasError, isPaused = true)
+        closing.observe(live, false, 1500)
+        val advance = history.admitsEnd(live) && closing.canHandoff(live, file, SkipTimeline(emptyList(), 0.0),
+            waiting = false, autoplay = true, nowMs = 1500) {
+            input.readToEnd(1, live.seekRevision.takeUnless { it == live.seekLoad })
+        }
+        if (result.hasEnded) {
+            assertTrue(live.isRejectedPlayerEnd(file))
+            history.exit(live, file, viewerExit = true)
+            assertEquals(0.0, history.scrobbleStopProgress(false)!!, 0.0)
+            if (lastMs > headerMs * 95 / 100) assertTrue(writes.all { it.historyDurationMs == 0L })
+        }
+        return advance
+    }
+
+    @Test fun longerEmbeddedTrackAllowsNextWithOrWithoutPrefetchAndAfterEitherSeekDirection() {
+        for (mp4 in listOf(false, true)) for (prepared in listOf(false, true))
+            for (start in listOf(null, 40_000L, 699_600L))
+                assertTrue("mp4=$mp4 prepared=$prepared start=$start", handoff(mp4, startMs = start, prepared = prepared))
+    }
+
+    @Test fun truncationOrAnAbortedLoadCannotBecomeAnExplainedEndOrAWatch() {
+        for (mp4 in listOf(false, true)) {
+            assertFalse(handoff(mp4, lastMs = 530_000L))
+            assertFalse(handoff(mp4, lastMs = 689_000L, headerMs = 700_000L))
+            assertFalse(handoff(mp4, lastMs = 697_500L))
+            assertFalse(handoff(mp4, cachedEof = false))
+            assertFalse(handoff(mp4, tracks = null))
+            for (reason in listOf(MpvTerminalReason.STOP, MpvTerminalReason.ERROR, MpvTerminalReason.QUIT))
+                assertFalse(handoff(mp4, terminal = reason))
+        }
+        assertFalse(handoff(false, matroskaTracks.replace("00:11:40.000000000", "00:11:51.000000000")))
+        assertFalse(handoff(false, matroskaTracks.replace("00:11:51.000000000", "00:61:51.000000000")))
+        assertFalse(handoff(true, mp4Tracks.replace("700.032", "711")))
+        assertFalse(handoff(true, mp4Tracks.replace(""""type":"sub","selected":true,"external":false""",
+            """"type":"sub","selected":true,"external":true""")))
+        assertFalse(handoff(true, mp4Tracks.replace("711", "710.9"), lastMs = 689_000L))
     }
 
     @Test fun nativeSeekStillPermanentlyDisqualifiesTheTailWitness() {

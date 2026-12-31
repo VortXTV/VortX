@@ -140,6 +140,10 @@ class PlaybackOwnerWiringTest {
         val mediaSession = appSource("main", "player/PlayerMediaSession.kt")
         assertTrue(mediaSession.substringAfter("override fun handleSeek")
             .substringBefore("engine.seekTo").contains("onUserSeek()"))
+        val session = mediaSession.substringAfter("override fun handleSeek").substringBefore("override fun handleRelease")
+        assertTrue(session.substringAfter("} else seek()").contains("onSeekIssued(before, after)"))
+        assertTrue(screen.substringAfter("onSeekIssued = {").substringBefore("}").contains(
+            "viewerEndSeek.issued(before, after, playbackIntent.snapshot())"))
     }
 
     @Test fun mountedPhoneAndTvPlayerCaptureOnceUnderOriginalAccountAndProfileBeforeAsyncBuild() {

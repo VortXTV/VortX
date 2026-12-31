@@ -86,6 +86,82 @@ class PlaybackResolveFenceTest {
         }
     }
 
+    @Test fun aLateBadgeCannotInvalidateAContinueChoiceBeforeHandoff() = runBlocking {
+        val selected = "a".repeat(40)
+        val unrelated = "b".repeat(40)
+        val request = SourceRequestFence("viewer").begin("viewer", "episode")
+        val fence = PlaybackResolveFence()
+        for (hit in listOf(selected, unrelated)) {
+            val raw = listOf(StreamGroup("Fixture", listOf(selected, unrelated).map {
+                StreamSource(it, "Fixture", "[AD+] Show S01E02", isTorrent = true, infoHash = it)
+            }))
+            var published = raw
+            val state = MutableStateFlow<Playback>(Playback.Resolving)
+            val resolving = kotlinx.coroutines.Job()
+            val failed = fence.begin(request) { published === raw }
+            fence.holdContinueRows(request, resolving)
+            val probe = launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+                val decorated = com.vortx.android.sources.markAccountConfirmedCache(raw, setOf(hit), 9L)
+                fence.awaitContinueHandoff(request, state)
+                published = decorated
+            }
+            assertTrue(fence.accepts(failed))
+            state.value = Playback.Failed("First copy failed")
+            fence.finish(failed)
+            kotlinx.coroutines.yield()
+            assertTrue(probe.isActive)
+            state.value = Playback.Resolving
+            val lease = fence.begin(request) { published === raw }
+            assertTrue(fence.accepts(lease))
+            val ready = Playback.Ready(Playable("https://media.example.org/2.mkv", "Show"),
+                admission = lease.readyAdmission({ it === request }, { true }))
+            state.value = ready
+            fence.finish(lease)
+            resolving.complete()
+            kotlinx.coroutines.yield()
+            assertTrue(ready.isAdmitted())
+            assertTrue(probe.isActive)
+            state.value = Playback.Idle
+            kotlinx.coroutines.withTimeout(2000) { probe.join() }
+            assertEquals(9L, published.single().streams.single { it.infoHash == hit }.accountConfirmedCacheRevision)
+        }
+    }
+
+    @Test fun failedContinueAndOtherRequestsDoNotHoldBadges() = runBlocking {
+        val sources = SourceRequestFence("viewer")
+        val request = sources.begin("viewer", "episode")
+        val other = sources.begin("viewer", "next")
+        val fence = PlaybackResolveFence()
+        val state = MutableStateFlow<Playback>(Playback.Resolving)
+        kotlinx.coroutines.withTimeout(2000) {
+            for (cancelled in listOf(true, false)) {
+                val resolving = kotlinx.coroutines.Job()
+                fence.holdContinueRows(request, resolving)
+                fence.awaitContinueHandoff(other, state)
+                state.value = Playback.Failed("No copy")
+                if (cancelled) resolving.cancel() else resolving.complete()
+                fence.awaitContinueHandoff(request, state)
+                state.value = Playback.Resolving
+                fence.awaitContinueHandoff(request, state)
+            }
+        }
+    }
+
+    @Test fun aProviderCanCheckTheExactAttemptWithoutReadingTheScreen() {
+        val request = SourceRequestFence("a").begin("a", "episode")
+        val fence = PlaybackResolveFence()
+        var reads = 0
+        val first = fence.begin(request) { reads++; true }
+        assertTrue(fence.ownsAttempt(first))
+        val next = fence.begin(request) { reads++; true }
+        assertFalse(fence.ownsAttempt(first))
+        fence.finish(first)
+        assertTrue(fence.ownsAttempt(next))
+        assertTrue(fence.invalidateForSourceRequest(request))
+        assertFalse(fence.ownsAttempt(next))
+        assertEquals(0, reads)
+    }
+
     @Test fun stopIsRestrictedToTheDisplayedManualWatch() {
         val source = SourceRequestFence("a").begin("a", "movie")
         val fence = PlaybackResolveFence()

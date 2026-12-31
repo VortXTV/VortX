@@ -41,6 +41,15 @@ class EpisodeLinkQueryTest {
         assertFalse(link(other).episodeLinkAgrees(context, "another show"))
     }
 
+    @Test fun aBracketedTitleCanBeTheOnlyNameBeforeTheNumber() {
+        for (file in listOf("[Oshi no Ko] - S04E06 (1080p WEB-DL) [SubsPlease].mkv",
+            "[Erai-raws] [Oshi no Ko] 4th Season - 06 [1080p CR WEB-DL AVC AAC][MultiSub][AB12CD34].mkv")) {
+            assertEquals(file, true, episodeFileClaim(file, target))
+            assertTrue(file, link(file).episodeLinkAgrees(context.copy(title = "[Oshi no Ko]"), null))
+            assertFalse(file, link(file).episodeLinkAgrees(context, null))
+        }
+    }
+
     @Test fun aSecondClaimCannotHideInACaptionCreditOrRepeatedQueryField() {
         val good = "[Team] Dr. Stone Season 4 - 06 (BD 1080p).mkv"
         for (bad in listOf("S0 - 06", "S4 - 00", "S4 - 06-07", "S4 - 06 - 07", "S4 - 06 07",

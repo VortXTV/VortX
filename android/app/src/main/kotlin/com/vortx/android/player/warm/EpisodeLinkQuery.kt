@@ -112,10 +112,11 @@ internal fun String.withoutMemberCredit(): String? {
     if ('[' !in this) return this
     if (memberCredit.findAll(this).any { it.value.hasMemberClaim() }) return null
     return memberCredit.replace(this) { credits ->
-        // In "[Team] [Show] S4 - 06", the last bracket is the only possible title.
+        // Before a coordinate the last bracket is the only possible show name,
+        // including "[Show] - S04E06" with no leading fansub credit.
         val next = credits.range.last + 1
-        if (credits.value.lastIndexOf('[') > 0 && (seasonHeading.matchesAt(this, next) ||
-                episodeMarker.matchesAt(this, next) || ordinalSeason.matchesAt(this, next)))
+        if (seasonHeading.matchesAt(this, next) || episodeMarker.matchesAt(this, next) ||
+            ordinalSeason.matchesAt(this, next - 1))
             credits.value.substringAfterLast('[').substringBefore(']') + " "
         else ""
     }
@@ -141,7 +142,7 @@ private val timedTitle = Regex("""(?i)^[ _]+-[ _]+[1-9][0-9]?[ _]+(?:seconds?|mi
 
 // A release tag does not decide whether “Show - 06” is a running number.
 // A standard coordinate may itself be followed by a title such as “- 3 Days”.
-internal data class RunningEpisode(val title: String, val number: Int)
+internal data class RunningEpisode(val title: String, val number: Int, val suffixStart: Int)
 
 internal fun String.absoluteAnimeFile(): RunningEpisode? {
     if ('-' !in this || substringAfterLast('.', "").lowercase() !in animeExtensions) return null
@@ -149,7 +150,7 @@ internal fun String.absoluteAnimeFile(): RunningEpisode? {
     if (episodeMarker.containsMatchIn(this) || seasonHeading.containsMatchIn(this) || ordinalSeason.containsMatchIn(this))
         return null
     val title = take(ordinal.range.first)
-    return if (title.isBlank()) null else RunningEpisode(title, ordinal.groupValues[1].toInt())
+    return if (title.isBlank()) null else RunningEpisode(title, ordinal.groupValues[1].toInt(), ordinal.range.last + 1)
 }
 
 internal fun String.numberedLabel() = checkedNumberedLabel() ?: this
@@ -426,7 +427,8 @@ internal fun HttpUrl.episodeLinkAgrees(context: PlaybackContext?, watchedSeries:
     fun agreesWithShow(value: String): Boolean {
         val leaf = value.substringAfterLast('/').substringAfterLast('\\')
         val projected = leaf.numberedLabel()
-        if (projected == leaf && leaf.absoluteAnimeFile() == null) return true
+        val bracketTitle = memberCredit.matchAt(leaf, 0)?.let { numberedFile.matchesAt(leaf, it.range.last + 1) } == true
+        if (projected == leaf && !bracketTitle && leaf.absoluteAnimeFile() == null) return true
         val label = projected.withoutMemberCredit() ?: return false
         val name = numberedFile.find(label)?.let { label.take(it.range.first) }
             ?: label.absoluteAnimeFile()?.title ?: return false

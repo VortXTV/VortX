@@ -88,6 +88,19 @@ class SystemEpisodeNextDeviceTest {
         assertEquals(listOf(fixture.episode), fixture.requests)
     }
 
+    @Test fun systemForwardToTheEndDoesNotNeedAnotherPositionBeforeNext() = onPlayer { player, fixture ->
+        val before = PlayerState(positionMs = 180_000, durationMs = 185_000, seekLoad = 4, seekRevision = 4,
+            startupEvidence = PlaybackStartupEvidence.MPV_CONFIGURED_SETTLED_CLOCK)
+        fixture.state.value = before
+        player.publishFromEngine()
+        player.seekForward()
+        val pending = fixture.state.value
+        assertEquals(listOf(185_000L), fixture.seeks)
+        assertTrue(fixture.endSeek.holdsProgress(pending))
+        val end = pending.copy(hasEnded = true)
+        assertTrue(fixture.endSeek.reached(end, end, fixture.intent.copy(sourceTerminal = true)))
+    }
+
     private fun onPlayer(run: (EngineSessionPlayer, Fixture) -> Unit) {
         InstrumentationRegistry.getInstrumentation().runOnMainSync {
             val fixture = Fixture()
@@ -107,13 +120,18 @@ class SystemEpisodeNextDeviceTest {
         val requests = mutableListOf<Episode>()
         val seeks = mutableListOf<Long>()
 
-        private val state = MutableStateFlow(PlayerState(durationMs = 90_000))
+        val state = MutableStateFlow(PlayerState(durationMs = 90_000))
+        val endSeek = ViewerEndSeek()
+        val intent = PlaybackIntentState()
         private val engine = PlayerEngine::class.java.let { type ->
             Proxy.newProxyInstance(type.classLoader, arrayOf(type)) { _, method, args ->
                 when (method.name) {
                     "getState" -> state
                     "seekTo" -> {
-                        seeks.add(args.single() as Long)
+                        val target = args.single() as Long
+                        seeks.add(target)
+                        val before = state.value
+                        state.value = before.copy(seekPending = true, seekTargetMs = target, seekRevision = before.seekRevision + 1)
                         null
                     }
                     else -> error("Unexpected engine method: ${method.name}")
@@ -124,6 +142,7 @@ class SystemEpisodeNextDeviceTest {
         fun player(onNext: (Episode) -> Unit = { requests.add(it) }) = EngineSessionPlayer(
             engine, Playable("https://example.invalid/media", "Episode one"),
             setUserPlaying = {}, onUserSeek = {},
+            onSeekIssued = { before, after -> endSeek.issued(before, after, intent) },
             looper = Looper.getMainLooper(), rewindInput = RewindInput(),
             readNext = { offer }, playNext = onNext,
         )

@@ -272,6 +272,7 @@ import com.vortx.android.ui.viewmodel.Playback
 import com.vortx.android.ui.viewmodel.SearchViewModel
 import com.vortx.android.ui.viewmodel.StremioXViewModelFactory
 import com.vortx.android.ui.viewmodel.VortXAccountViewModel
+import com.vortx.android.ui.viewmodel.rememberDetailSourceRevision
 import com.vortx.android.ui.viewmodel.rememberReplacingViewModelStoreOwner
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -359,8 +360,8 @@ fun VortXApp(
     val debridOwnerEpoch = syncManager?.sessionOwnerPresentation?.collectAsStateWithLifecycle()
         ?.value?.presentationKey ?: "unknown"
     val debridCredentialRevision by DebridKeys.credentialRevision.collectAsStateWithLifecycle()
-    val sourceSettingsRevision by SourceSettingsRevision.observe(appContext).collectAsStateWithLifecycle()
-    val detailSourceEpoch = "$debridOwnerEpoch:$debridCredentialRevision:$sourceSettingsRevision"
+    val latestSourceRevision by SourceSettingsRevision.observe(appContext).collectAsStateWithLifecycle()
+    val detailViewer = profileStore?.preparedPlaybackChanges?.collectAsStateWithLifecycle()?.value
     val appearancePrefs = remember(appContext) { AppearancePrefs(appContext) }
     val tabBarPrefs = remember(appContext) { TabBarPrefs(appContext) }
     val appearance by appearancePrefs.state.collectAsStateWithLifecycle()
@@ -534,10 +535,15 @@ fun VortXApp(
             detailGeneration += 1
             pendingDirectResumeTarget = ContinueWatchingRequest.capture(appContext, item, detailGeneration)
         }
+        val sourceSettingsRevision = rememberDetailSourceRevision(
+            latestSourceRevision, playing?.isTrailer == false, detailGeneration, detailViewer,
+        )
+        val detailSourceEpoch = "$debridOwnerEpoch:$debridCredentialRevision:$sourceSettingsRevision"
         val detailVmOwner = rememberReplacingViewModelStoreOwner(
             (detail?.let {
                 "${it.type}:${it.id}:${detailEpisodeRouteKey(it.preferredEpisode)}:$detailSourceEpoch:${it.continueWatchingAdmission?.let(System::identityHashCode)}"
             } ?: "no-detail:$detailSourceEpoch") + ":route-$detailGeneration",
+            viewer = detailViewer,
         )
         var showGallery by remember { mutableStateOf(false) }
         var showAccount by remember { mutableStateOf(false) }

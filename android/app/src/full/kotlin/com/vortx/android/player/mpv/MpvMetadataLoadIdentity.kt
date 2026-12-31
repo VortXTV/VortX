@@ -1,7 +1,12 @@
 package com.vortx.android.player.mpv
 
 import com.vortx.android.player.MpvDemuxerCacheState
+import com.vortx.android.player.episodeClosingWindowMs
 import java.util.Locale
+import kotlin.math.abs
+import org.json.JSONArray
+import org.json.JSONException
+import org.json.JSONObject
 
 /** Caller owns subtitleGenerationGate. Native events arrive in FIFO order. */
 internal class MpvMetadataLoadIdentity {
@@ -97,18 +102,65 @@ internal class MpvMetadataLoadIdentity {
         val time = property("time-pos")?.toDoubleOrNull() ?: return
         val readAhead = property("demuxer-cache-time")?.toDoubleOrNull() ?: return
         if (!duration.isFinite() || duration <= 0.0 || !time.isFinite() || !readAhead.isFinite() ||
-            time < 0.0 || readAhead < 0.0 || kotlin.math.abs(time - readAhead) > MAX_READ_AHEAD_SKEW ||
-            kotlin.math.abs(duration - time) > MAX_END_SKEW || kotlin.math.abs(duration - readAhead) > MAX_END_SKEW) return
+            time < 0.0 || readAhead < 0.0 || abs(time - readAhead) > MAX_READ_AHEAD_SKEW) return
         val format = property("file-format")?.substringBefore(',')?.trim()?.lowercase(Locale.ROOT) ?: return
         if (format !in SUPPORTED_FORMATS) return
-        if (size - position > size / 1_000L) {
-            // In a non-fast-start MP4 the final index follows the media. Demand a native demuxer EOF
-            // and cached samples reaching the declared end before allowing this larger metadata tail.
-            if (format != "mp4" && format != "mov" || size - position > size / 50L ||
-                kotlin.math.abs(duration - readAhead) > 1.0 ||
-                !MpvDemuxerCacheState.atEof(property("demuxer-cache-state"))) return
+        val trailingIndex = size - position > size / 1_000L
+        if (trailingIndex && (format != "mp4" && format != "mov" || size - position > size / 50L)) return
+        val longerHeader = abs(duration - time) > MAX_END_SKEW || abs(duration - readAhead) > MAX_END_SKEW
+        if (longerHeader || trailingIndex) {
+            if (!MpvDemuxerCacheState.atEof(property("demuxer-cache-state"))) return
+            // A text or alternate audio track can outlast the selected picture and sound.
+            // The extra allowance is only for Next. Never promote this gap to a watched mark.
+            val mediaEnd = if (longerHeader) {
+                val limit = episodeClosingWindowMs((duration * 1000).toLong()) / 1000.0
+                if (duration < 600.0 || duration - readAhead !in 0.0..(limit + 1.0)) return
+                val selectedEnd = selectedMediaEnd(property("track-list"), duration) ?: return
+                if (duration - selectedEnd !in 0.0..limit) return
+                selectedEnd
+            } else duration
+            if (abs(mediaEnd - time) > MAX_END_SKEW || abs(mediaEnd - readAhead) > 1.0) return
         }
         readThrough = accepts(read, generation, playing())
+    }
+
+    private fun selectedMediaEnd(raw: String?, duration: Double): Double? {
+        if (raw == null || raw.length > 256 * 1024) return null
+        val tracks = try { JSONArray(raw) } catch (_: JSONException) { return null }
+        if (tracks.length() > 1024) return null
+        var video: Double? = null
+        var audio: Double? = null
+        var explained = false
+        for (index in 0 until tracks.length()) {
+            val track = tracks.optJSONObject(index) ?: return null
+            val type = track.opt("type")
+            val selected = track.opt("selected") as? Boolean ?: return null
+            if (selected && (type == "video" || type == "audio")) {
+                if (track.opt("external") != false) return null
+                val end = track.declaredEnd() ?: return null
+                if (type == "video") {
+                    if (video != null || track.opt("image") == true || track.opt("albumart") == true) return null
+                    video = end
+                } else {
+                    if (audio != null) return null
+                    audio = end
+                }
+            } else if ((type == "sub" || type == "audio") && track.opt("external") == false) {
+                val end = track.declaredEnd() ?: continue
+                if (abs(duration - end) <= 1.0) explained = true
+            }
+        }
+        if (!explained) return null
+        return maxOf(video ?: return null, audio ?: 0.0)
+    }
+
+    // MP4 reports seconds directly. Matroska commonly carries a per-track HH:MM:SS.nnnnnnnnn tag.
+    private fun JSONObject.declaredEnd(): Double? {
+        if (has("demux-duration")) return (opt("demux-duration") as? Number)?.toDouble()
+            ?.takeIf { it.isFinite() && it > 0.0 }
+        val value = optJSONObject("metadata")?.opt("DURATION") as? String ?: return null
+        val (hours, minutes, seconds) = DURATION_TAG.matchEntire(value)?.destructured ?: return null
+        return (hours.toInt() * 3600 + minutes.toInt() * 60 + seconds.toDouble()).takeIf { it > 0.0 }
     }
 
     fun readToEnd(generation: Long, revision: Long? = null) =
@@ -164,6 +216,7 @@ internal class MpvMetadataLoadIdentity {
     companion object {
         private const val MAX_READ_AHEAD_SKEW = 2.0
         private const val MAX_END_SKEW = 3.0
+        private val DURATION_TAG = Regex("""([0-9]{1,5}):([0-5][0-9]):([0-5][0-9](?:[.][0-9]{1,9})?)""")
         private val SUPPORTED_FORMATS = setOf("matroska", "mkv", "webm", "mov", "mp4", "avi")
     }
 }

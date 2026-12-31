@@ -89,11 +89,25 @@ internal class ManualEpisodeResume(private val targetMs: Long) {
         if (positionMs >= targetMs) retire() else opening = Opening.RECEIVER
     }
 
+    // The player can render a stale opening frame before a deferred or requested jump lands.
+    // While a decoder command is pending, the engine itself steps from its target.
+    fun deferredSeekBy(state: PlayerState, deltaMs: Long): Long? {
+        if (!protecting || state.seekPending) return null
+        val cursor = viewerTarget ?: targetMs.takeIf { pending && !attempted && abandonedRevision == null }
+        return cursor?.let { boundedSeekBy(it, deltaMs, state.durationMs) }
+    }
+
     // Record an accepted viewer command synchronously, even before the first duration or frame.
     fun viewerSeek(before: PlayerState, after: PlayerState, target: Long) {
         if (!protecting || before.seekLoad != after.seekLoad || before.seekRevision == after.seekRevision) return
         abandonedRevision = null
-        viewerTarget = after.seekTargetMs ?: after.seekLandingMs ?: target.coerceAtLeast(0L)
+        viewerTarget = after.seekTargetMs ?: target.coerceAtLeast(0L)
+    }
+
+    private fun PlayerState.landedAt(target: Long): Boolean {
+        val landing = seekLandingMs ?: return false
+        return (positionMs > 0L || target == 0L) && (kotlin.math.abs(positionMs - target) <= 2_000L ||
+            kotlin.math.abs(landing - target) <= 2_000L && positionMs >= target)
     }
 
     fun observe(token: Any, state: PlayerState, seek: (Long) -> PlayerState) {
@@ -107,19 +121,20 @@ internal class ManualEpisodeResume(private val targetMs: Long) {
         }
         if (passive && viewerTarget == null) {
             if (!state.hasPlaybackReceipt() || state.durationMs <= 0L) return
-            val landed = state.seekLandingMs
             if (state.positionMs >= targetMs || opening == Opening.ENGINE &&
-                (targetMs >= state.durationMs - 10_000L ||
-                    landed != null && kotlin.math.abs(landed - targetMs) <= 2_000L)) retire()
+                (targetMs >= state.durationMs - 10_000L || state.landedAt(targetMs))) retire()
             else if (!followingOnly) abandonedRevision = state.seekRevision
             return
         }
         if (state.seekRevision != state.seekLoad && state.seekRevision != issuedRevision) {
             // A viewer's own accepted seek, including a rewind to zero, supersedes this jump.
-            viewerTarget = state.seekTargetMs ?: state.seekLandingMs ?: viewerTarget
+            viewerTarget = state.seekTargetMs ?: viewerTarget
             if (state.hasPlaybackReceipt()) {
-                if (state.seekLandingMs != null || state.positionMs >= targetMs) retire()
-                else {
+                // An opening restart near zero can race the viewer's command. Keep the requested
+                // cursor until the measured clock reaches it or the original saved position.
+                val requested = viewerTarget
+                if (state.positionMs >= targetMs || requested != null && state.landedAt(requested)) retire()
+                else if (state.seekLandingMs == null) {
                     viewerTarget = null // No SEEK arrived. Keep the saved point until natural catch-up.
                     abandonedRevision = state.seekRevision
                 }
@@ -131,8 +146,7 @@ internal class ManualEpisodeResume(private val targetMs: Long) {
         if (override != null) {
             if (kotlin.math.abs(state.positionMs - override) <= 2_000L || state.positionMs >= override) retire()
         } else if (state.seekRevision != state.seekLoad) {
-            val landed = state.seekLandingMs
-            if (state.positionMs >= targetMs || landed != null && kotlin.math.abs(landed - targetMs) <= 2_000L) retire()
+            if (state.positionMs >= targetMs || state.landedAt(targetMs)) retire()
             else abandonedRevision = state.seekRevision
         } else if (targetMs >= state.durationMs - 10_000L || state.positionMs >= targetMs) {
             // The file is already over at this point, or normal playback has reached it.

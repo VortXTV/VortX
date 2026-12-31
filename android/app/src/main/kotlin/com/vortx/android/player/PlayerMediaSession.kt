@@ -73,10 +73,12 @@ internal class EngineSessionPlayer(
     private val playable: Playable,
     private val setUserPlaying: (Boolean) -> Unit,
     private val onUserSeek: () -> Unit,
+    private val onSeekIssued: (PlayerState, PlayerState) -> Unit,
     looper: Looper,
     private val rewindInput: RewindInput,
     private val readNext: () -> SystemNextOffer<Episode>?,
     private val playNext: (Episode) -> Unit,
+    private val episodeResume: ManualEpisodeResume? = null,
 ) : SimpleBasePlayer(looper) {
 
     private val next = SystemEpisodeNext<Episode>()
@@ -177,13 +179,27 @@ internal class EngineSessionPlayer(
             return Futures.immediateVoidFuture()
         }
         onUserSeek()
-        // TIME_UNSET is "the default position" (a seek-to-start class command); everything else is
-        // an absolute target, which the engine clamps against its own duration.
-        val target = if (positionMs == C.TIME_UNSET) 0L else positionMs.coerceAtLeast(0L)
+        // A system skip arrives with a position calculated from the displayed clock. During
+        // startup that can still be zero, so preserve the command's direction and increment.
+        val before = engine.state.value
+        val delta = when {
+            positionMs == C.TIME_UNSET || !before.seekPending && episodeResume?.protecting != true -> null
+            seekCommand == Player.COMMAND_SEEK_BACK -> -SESSION_SEEK_INCREMENT_MS
+            seekCommand == Player.COMMAND_SEEK_FORWARD -> SESSION_SEEK_INCREMENT_MS
+            else -> null
+        }
+        val deferred = delta?.let { episodeResume?.deferredSeekBy(before, it) }
+        val target = deferred ?: positionMs.coerceAtLeast(0L)
+        fun seek() {
+            if (delta != null && deferred == null) engine.seekBy(delta) else engine.seekTo(target)
+        }
         if (positionMs != C.TIME_UNSET && positionMs >= 0L &&
             (seekCommand == Player.COMMAND_SEEK_BACK || seekCommand == Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM)) {
-            rewindInput.manual { engine.seekTo(target) }
-        } else engine.seekTo(target)
+            rewindInput.manual { seek() }
+        } else seek()
+        val after = engine.state.value
+        onSeekIssued(before, after)
+        episodeResume?.viewerSeek(before, after, target)
         return Futures.immediateVoidFuture()
     }
 
@@ -285,6 +301,8 @@ internal fun PlayerMediaSessionEffect(
     speed: Float,
     setUserPlaying: (Boolean) -> Unit,
     onUserSeek: () -> Unit,
+    onSeekIssued: (PlayerState, PlayerState) -> Unit,
+    episodeResume: ManualEpisodeResume?,
     rewindInput: RewindInput,
     readNext: () -> SystemNextOffer<Episode>?,
     playNext: (Episode) -> Unit,
@@ -300,8 +318,9 @@ internal fun PlayerMediaSessionEffect(
     val windowPlayer = remember(engine, source) { AtomicReference<EngineSessionPlayer?>(null) }
     DisposableEffect(engine, source, rewindInput) {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-        val player = EngineSessionPlayer(engine, playable, setUserPlaying, onUserSeek, Looper.getMainLooper(), rewindInput,
-            readNext = { currentReadNext() }, playNext = { currentPlayNext(it) })
+        val player = EngineSessionPlayer(engine, playable, setUserPlaying, onUserSeek, onSeekIssued,
+            Looper.getMainLooper(), rewindInput,
+            readNext = { currentReadNext() }, playNext = { currentPlayNext(it) }, episodeResume = episodeResume)
         player.publishFromEngine()
         // Fail-soft: a session build failure (an OEM MediaSessionManager quirk) must never take
         // playback down with it; the player simply runs session-less, as it did before this file.
