@@ -2,7 +2,7 @@ import type { Stream, Video } from "./types";
 import { networkOffline } from "./networkUse";
 import type { StreamGroup } from "./addon";
 import { additionalEpisode, headingLines, seasonBadge, seasonAudio, automaticQualityAllowed, conflictingEpisode, continuityFacts, englishDirectEvidence, episodeFileFacts, episodeGroupLanguage, episodeMemberFacts, isTorrent, linkAvailability, matchesDirectFile, matchesFileQuery,
-  episodeSizeBytes, isPlayable, isWebReady, pickPreferred, playbackFallbacks, providerEpisodeFile, releaseClassScore, resolutionOf, score, sourceExpired, sourceTypeOf, webReadyPool, type RankedGroup } from "./streamRanking";
+  episodeSizeBytes, isPlayable, isWebReady, pickPreferred, pictureMode, playbackFallbacks, providerEpisodeFile, releaseClassScore, resolutionOf, score, sourceExpired, sourceTypeOf, webReadyPool, type PictureMode, type RankedGroup } from "./streamRanking";
 import { directPath } from "./sourceShortlist";
 import { isUsenetDirect, type ReleaseSnapshot } from "./usenetReleaseMemory";
 import { decodedFloor, lines } from "./sourceStall";
@@ -19,6 +19,8 @@ export interface WatchedSource {
   readonly floor: number;
   readonly height: number;
   readonly watchedSize?: number;
+  /** A normalized picture mode only; never retain the source filename or URL. */
+  readonly picture?: PictureMode;
   /** Bound to the exact episode requested while this file was playing. */
   readonly member?: (row: Stream, episode: Video, checkedPath?: string, use?: "advance", onProviderConflict?: () => void) =>
     { priority: number; route: string; opaque?: boolean; transfer?: boolean; sameTeam?: boolean; audio?: "last" | "eligible" } | undefined;
@@ -87,7 +89,7 @@ function selectedSource(groups: readonly StreamGroup[], stream: Stream, preferen
   return {
     installedAt: candidate => candidate === base,
     sameMedia: candidate => (!!stream.url && stream.url === candidate.url) || sameFile(stream, candidate),
-    release, ...facts, floor, height: 0, watchedSize: episodeSizeBytes(stream),
+    release, ...facts, floor, height: 0, watchedSize: episodeSizeBytes(stream), picture: pictureMode(stream),
   };
 }
 
@@ -193,7 +195,7 @@ export function episodeSiblings(groups: readonly RankedGroup[], watched: Watched
   const installed = groups.filter(group => watched.installedAt(group.base));
   if (!watched.member || installed.length !== 1) return [];
   const cap = maxRes > 0 ? Math.max(lines(maxRes), watched.floor) : 0;
-  const routes = new Map<string, Stream>(), matches = new Map<Stream, { priority: number; last: boolean; sameTeam?: boolean }>();
+  const routes = new Map<string, Stream>(), matches = new Map<Stream, EpisodeSiblingMatch>();
   let providerConflict = false;
   const holdAlternate = () => { providerConflict = true; };
   let unique: ((row: Stream) => boolean) | undefined;
@@ -231,11 +233,60 @@ export function episodeSiblings(groups: readonly RankedGroup[], watched: Watched
     const file = row.behaviorHints?.filename;
     return file && [row.title,row.description].some(text => text?.trimEnd().endsWith("\n" + file)) ? [] : [file];
   }));
-  return rows.sort((a, b) => {
+  rows.sort((a, b) => {
     const first = matches.get(a)!, second = matches.get(b)!;
     return Number(first.last) - Number(second.last) || Number(extras.has(a)) - Number(extras.has(b)) ||
-      second.priority - first.priority || Number(plain.has(b.behaviorHints?.filename)) - Number(plain.has(a.behaviorHints?.filename));
-  }).slice(0, 9);
+      second.priority - first.priority ||
+      Number(plain.has(b.behaviorHints?.filename)) - Number(plain.has(a.behaviorHints?.filename));
+  });
+  return preferPictureSiblings(rows.slice(0, 9), installed[0], watched, episode, matches, extras);
+}
+
+type EpisodeSiblingMatch = { priority: number; last: boolean; sameTeam?: boolean };
+
+/** Keep the original fallback order and slots. Picture continuity may swap only
+ * positively identified, same-evidence siblings; weak rows stay where ranked. */
+function preferPictureSiblings(rows: Stream[], installation: RankedGroup, watched: WatchedSource, episode: Video,
+  matches: ReadonlyMap<Stream, EpisodeSiblingMatch>, extras: ReadonlySet<Stream>): Stream[] {
+  if (!watched.picture || watched.picture === "unknown" || !watched.release) return rows;
+  const slots = new Map<string, number[]>();
+  rows.forEach((row, index) => {
+    if (pictureMode(row) === "unknown") return;
+    const match = matches.get(row);
+    const key = match && row.behaviorHints?.bingeGroup === watched.release
+      ? pictureSiblingKey(row, episode, installation, watched, match, extras.has(row)) : null;
+    if (!key) return;
+    const group = slots.get(key);
+    if (group) group.push(index);
+    else slots.set(key, [index]);
+  });
+  for (const indexes of slots.values()) {
+    if (indexes.length < 2) continue;
+    const ordered = indexes.map((index, order) => ({ row: rows[index], order })).sort((a, b) =>
+      pictureDistance(watched.picture!, pictureMode(a.row)) - pictureDistance(watched.picture!, pictureMode(b.row)) ||
+      a.order - b.order).map(({ row }) => row);
+    indexes.forEach((slot, index) => { rows[slot] = ordered[index]; });
+  }
+  return rows;
+}
+
+function pictureSiblingKey(row: Stream, episode: Video, installation: RankedGroup, watched: WatchedSource,
+  match: EpisodeSiblingMatch, supplement: boolean): string | null {
+  if (match.sameTeam !== true) return null;
+  const hinted = row.behaviorHints?.filename;
+  if (typeof hinted !== "string" || !hinted) return null;
+  const file = hinted.slice(hinted.lastIndexOf("/") + 1);
+  const named = namedEpisode(file, episode), team = episodeTeam(file), height = resolutionOf(row);
+  if (!named?.series || !team || !height) return null;
+  const facts = episodeMemberFacts(row, episode, hinted, named.series);
+  const tier = facts?.tier ?? continuityFacts(row, episode, "incoming")?.tier;
+  if (!tier) return null;
+  return [installation.base, installation.addon, watched.release, Number(match.last), Number(supplement),
+    match.priority, named.series, sourceTypeOf(row), team, height, facts?.service ?? "", tier].join("\0");
+}
+
+function pictureDistance(watched: PictureMode, candidate: PictureMode): number {
+  return candidate === watched ? 0 : 1;
 }
 
 // Some listings report a rounded size or the entire season for one mirror.

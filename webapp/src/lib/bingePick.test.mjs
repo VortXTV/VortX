@@ -16,7 +16,7 @@ registerHooks({ resolve(specifier, context, next) {
 } });
 
 const { admittedGroups, bingePick, coldPick, coldSource, episodeBonus, episodeSiblings, episodeSource, peerEpisodeSource, noteEpisodeNumbers, preloadEpisodeFile, reanchor, sourceAnchor } = await import("./bingePick.ts");
-const { pickPreferred, applyStreamFilters } = await import("./streamRanking.ts");
+const { pickPreferred, applyStreamFilters, pictureMode } = await import("./streamRanking.ts");
 const { EMPTY_RELEASES } = await import("./usenetReleaseMemory.ts");
 const timing = await import("./nextEpisodeTiming.ts");
 
@@ -2689,6 +2689,90 @@ function advanceChoice(first, rows, { from = chapter(1), next = chapter(2), titl
     {},undefined,undefined,{video:next,series:title});
   return episodeSiblings(filtered.map(g=>group(g.transportUrl,...g.streams)),source,next,0,[],EMPTY_RELEASES,"",original);
 }
+
+const pictureFile = (n, range = "") => chapterFile(n,
+  chapterName(n).replace("HEVC-Crew", "H265" + (range ? "." + range : "") + "-Crew"));
+
+test("automatic Next keeps the watched SDR picture before a stronger HDR score", () => {
+  const first = pictureFile(1, "SDR"), hdr = pictureFile(2, "HDR10"), sdr = pictureFile(2, "SDR");
+  const selected = advanceChoice(first, [hdr, sdr]);
+  assert.equal(selected.length, 2);
+  assert.equal(selected[0], sdr);
+});
+
+test("automatic Next keeps the watched HDR10 picture before a DV sibling", () => {
+  const first = pictureFile(1, "HDR10"), dv = pictureFile(2, "DV.HDR10"), hdr = pictureFile(2, "HDR10");
+  assert.equal(pictureMode(dv), "dv");
+  const selected = advanceChoice(first, [dv, hdr]);
+  assert.equal(selected.length, 2);
+  assert.equal(selected[0], hdr);
+});
+
+test("unknown picture metadata leaves a known mismatch in its existing slot", () => {
+  const first = pictureFile(1, "SDR"), mismatch = pictureFile(2, "HDR10"),
+    unknownFile = "Harbour.S01E02.1080p.WEB-DL-Crew.mkv",
+    unknown = { ...pictureFile(2), url: "https://media.invalid/" + encodeURIComponent(unknownFile),
+      behaviorHints: { ...pictureFile(2).behaviorHints, filename: unknownFile } };
+  const selected = advanceChoice(first, [mismatch, unknown]);
+  assert.equal(selected.length, 2);
+  assert.equal(selected[0], mismatch);
+  assert.equal(selected[1], unknown);
+});
+
+test("known DV HDR SDR siblings move only inside their occupied slots", () => {
+  const first = pictureFile(1, "SDR"), dv = pictureFile(2, "DV.HDR10"),
+    hdr = pictureFile(2, "HDR10"), sdr = pictureFile(2, "SDR"),
+    unknownFile = "Harbour.S01E02.1080p.WEB-DL-Crew.mkv",
+    unknown = { ...pictureFile(2), url: "https://media.invalid/" + encodeURIComponent(unknownFile),
+      behaviorHints: { ...pictureFile(2).behaviorHints, filename: unknownFile } };
+  const selected = advanceChoice(first, [dv, unknown, hdr, sdr]);
+  assert.equal(selected.length, 4);
+  assert.equal(selected[0], sdr);
+  assert.equal(selected[1], dv);
+  assert.equal(selected[2], unknown);
+  assert.equal(selected[3], hdr);
+});
+
+test("picture continuity cannot cross a cached versus direct source tier", () => {
+  const first = pictureFile(1, "SDR"), cachedMismatch = pictureFile(2, "HDR10"),
+    directMatch = { ...pictureFile(2, "SDR"), name: "1080p" };
+  const selected = advanceChoice(first, [cachedMismatch, directMatch]);
+  assert.equal(selected.length, 2);
+  assert.equal(selected[0], cachedMismatch);
+});
+
+test("picture continuity cannot jump to a different add-on installation", () => {
+  const first = pictureFile(1, "SDR"), local = pictureFile(2, "HDR10"), foreign = pictureFile(2, "SDR");
+  const source = {
+    installedAt: (base) => base === "a", sameMedia: (candidate) => candidate === first,
+    release: "edition", language: "en", tier: "cached", floor: 1080, height: 1080, picture: "sdr",
+    member: (row) => ({ priority: 1, route: row.url, sameTeam: true, audio: "eligible" }),
+  };
+  const selected = episodeSiblings([
+    { base: "a", addon: "Installed", streams: [local] },
+    { base: "b", addon: "Other", streams: [foreign] },
+  ], source, chapter(2), 0, [], EMPTY_RELEASES, "");
+  assert.ok(source.member?.(local, chapter(2), undefined, "advance"));
+  assert.deepEqual(selected, [local]);
+});
+
+test("heard language stays ahead of picture continuity", () => {
+  const first = pictureFile(1, "SDR"), foreign = { ...pictureFile(2, "HDR10"), description: "Audio: French" },
+    english = pictureFile(2, "SDR");
+  const selected = advanceChoice(first, [foreign, english]);
+  assert.equal(selected.length, 2);
+  assert.equal(selected[0], english);
+});
+
+test("picture mode infers plain SDR only from a qualified filename", () => {
+  assert.equal(pictureMode(pictureFile(1)), "sdr");
+  assert.equal(pictureMode(pictureFile(1, "DV.HDR10")), "dv");
+  assert.equal(pictureMode(pictureFile(1, "HLG")), "hlg");
+  assert.equal(pictureMode(pictureFile(1, "NO.HLG")), "sdr");
+  assert.equal(pictureMode(pictureFile(1, "HLGTest")), "sdr");
+  assert.equal(pictureMode({ behaviorHints: { filename: "Bedroom.2160p.WEB-DL.H265-Crew.mkv" } }), "sdr");
+  assert.equal(pictureMode({ name: "1080p", behaviorHints: { bingeGroup: "edition" } }), "unknown");
+});
 
 test("a terminal clip label survives release credit removal", () => {
   const first = chapterFile(1), full = chapterFile(2,chapterName(2).replace("Crew","Other"));
