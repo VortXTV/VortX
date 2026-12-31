@@ -737,7 +737,7 @@ struct RootView: View {
     }
 }
 
-/// A quiet Home row. Sign-in starts only on Select, using the existing same-account QR flow.
+/// The warning and the QR code share one focus scope. Only Select starts the sign-in request.
 private struct TVSyncSignInNotice: View {
     @EnvironmentObject private var sync: VortXSyncManager
     @EnvironmentObject private var profiles: ProfileStore
@@ -745,9 +745,10 @@ private struct TVSyncSignInNotice: View {
     @ObservedObject private var playback = FullscreenPlaybackGate.shared
     @Environment(\.tvShellCovered) private var shellCovered
     let available: () -> Bool
-    @Binding var showQR: Bool
-    @Binding var presentedFor: PlaybackMutationTarget?
-    @State private var presentingQR = false
+    @Binding var reservesShell: Bool
+    @Namespace private var noticeFocus
+    @State private var pairing = false
+    @State private var presentingNotice = false
     @State private var pendingSignIn: Request?
     @State private var signInSheet: Request?
 
@@ -777,26 +778,25 @@ private struct TVSyncSignInNotice: View {
     }
 
     private func queueSignIn(for viewer: PlaybackMutationTarget, owner: CoreBridge.NativeNavigationTarget) {
-        guard pendingSignIn == nil, available(), !showQR, noOtherPresentation else { return }
+        guard pendingSignIn == nil, available(), !reservesShell, noOtherPresentation else { return }
         pendingSignIn = Request(viewer: viewer, owner: owner)
     }
 
     private func presentSignIn(_ request: Request) async {
         defer { if pendingSignIn?.id == request.id { pendingSignIn = nil } }
         guard await CoreBridge.shared.settleSyncSignInViewer(request.owner),
-              !Task.isCancelled, pendingSignIn?.id == request.id, available(), !showQR,
+              !Task.isCancelled, pendingSignIn?.id == request.id, available(), !reservesShell,
               eligibleViewer == request.viewer, noOtherPresentation,
               CoreBridge.shared.nativeNavigationTargetIsCurrent(request.owner) else { return }
-        presentedFor = request.viewer
         signInSheet = request
-        showQR = true
-        presentingQR = true
+        reservesShell = true
+        presentingNotice = true
     }
 
-    private func dismissNotice() {
-        pendingSignIn = nil
-        sync.dismissSyncSignInNotice()
-        presentedFor = nil
+    private func beginPairing(_ request: Request) {
+        guard presentingNotice, !mustYieldScreen, signInSheet?.id == request.id,
+              CoreBridge.shared.nativeNavigationTargetIsCurrent(request.owner) else { return }
+        pairing = true
     }
 
     private var mustYieldScreen: Bool {
@@ -825,45 +825,31 @@ private struct TVSyncSignInNotice: View {
     }
 
     private func answerSignIn(_ request: Request) {
-        guard presentingQR, !mustYieldScreen, signInSheet?.id == request.id else { return }
-        dismissNotice()
-        presentingQR = false
+        guard presentingNotice, !mustYieldScreen, signInSheet?.id == request.id,
+              CoreBridge.shared.nativeNavigationTargetIsCurrent(request.owner) else { return }
+        sync.dismissSyncSignInNotice()
+        presentingNotice = false
     }
 
     private func finishSignIn() {
         // A system dismissal or a profile switch is not an answer. Keep the
         // shell reserved until the dismissal animation actually completes.
         signInSheet = nil
-        presentedFor = nil
-        showQR = false
+        pairing = false
+        reservesShell = false
     }
 
     var body: some View {
-        let viewer = showQR ? nil : eligibleViewer
+        let viewer = reservesShell ? nil : eligibleViewer
         let sheet = retainedSheet
-        VStack(spacing: 0) {
-            if let presentedFor, presentedFor == viewer, !showQR, noOtherPresentation,
-               let owner = CoreBridge.shared.captureNativeNavigationTarget() {
-                HStack(spacing: Theme.Space.md) {
-                    Label("This TV isn’t saving changes to your account.", systemImage: "exclamationmark.icloud.fill")
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    Button("Sign in again") {
-                        queueSignIn(for: presentedFor, owner: owner)
-                    }
-                    Button("Not now", action: dismissNotice)
-                }
-                .padding(Theme.Space.md)
-                .vortxGlassStrip(edge: .top)
-            }
-        }
+        Color.clear.frame(width: 0, height: 0)
         .task(id: viewer) {
-            guard !Task.isCancelled, !showQR, viewer == eligibleViewer else { return }
-            if presentedFor != viewer { presentedFor = nil }
-            guard let viewer, presentedFor == nil else { return }
-            // Let a picker or another launch presentation finish dismissing first.
+            guard let viewer, !Task.isCancelled, !reservesShell else { return }
+            // Give the picker and other launch presentations time to dismiss.
             do { try await Task.sleep(for: .milliseconds(450)) } catch { return }
-            guard !Task.isCancelled, !showQR, eligibleViewer == viewer, noOtherPresentation else { return }
-            presentedFor = viewer
+            guard !Task.isCancelled, !reservesShell, eligibleViewer == viewer, noOtherPresentation,
+                  let owner = CoreBridge.shared.captureNativeNavigationTarget() else { return }
+            queueSignIn(for: viewer, owner: owner)
         }
         .task(id: pendingSignIn?.id) {
             if let request = pendingSignIn { await presentSignIn(request) }
@@ -871,17 +857,37 @@ private struct TVSyncSignInNotice: View {
         .onChange(of: available()) { _, ready in
             if !ready { pendingSignIn = nil }
         }
-        .onChange(of: presentingQR && sheet == nil) { _, retired in
-            if retired { presentingQR = false }
+        .onChange(of: presentingNotice && sheet == nil) { _, retired in
+            if retired { presentingNotice = false }
         }
-        .sheet(isPresented: $presentingQR, onDismiss: finishSignIn) {
+        .sheet(isPresented: $presentingNotice, onDismiss: finishSignIn) {
             if let sheet {
                 VStack(spacing: Theme.Space.lg) {
-                    VortXAccountJoinerView(onSignedIn: { answerSignIn(sheet) })
-                    Button("Cancel") { answerSignIn(sheet) }
+                    if pairing {
+                        VortXAccountJoinerView(onSignedIn: {
+                            if signInSheet?.id == sheet.id { presentingNotice = false }
+                        })
+                        Button("Cancel") { pairing = false }
+                            .buttonStyle(ChipButtonStyle())
+                    } else {
+                        Label("This TV isn’t saving changes to your account.", systemImage: "exclamationmark.icloud.fill")
+                            .font(Theme.Typography.sectionTitle)
+                            .foregroundStyle(Theme.Palette.textPrimary)
+                            .multilineTextAlignment(.center)
+                        Button("Sign in again") { beginPairing(sheet) }
+                            .buttonStyle(PrimaryActionStyle())
+                            .prefersDefaultFocus(true, in: noticeFocus)
+                        Button("Not now") { answerSignIn(sheet) }
+                            .buttonStyle(ChipButtonStyle())
+                    }
                 }
+                .frame(maxWidth: 860)
+                .padding(Theme.Space.xl)
+                .focusScope(noticeFocus)
                 .vortxDialogSurface()
-                .onExitCommand { answerSignIn(sheet) }
+                .onExitCommand {
+                    if pairing { pairing = false } else { answerSignIn(sheet) }
+                }
             }
         }
     }
@@ -907,8 +913,7 @@ struct RootTabView: View {
     @EnvironmentObject private var presenter: PlayerPresenter
     /// Phase-0 seeding nag (com.vortx move): armed once per launch by MoveSeeding.armLaunchNag.
     @State private var showSeedingNag = false
-    @State private var showReconnectQR = false
-    @State private var syncNoticeViewer: PlaybackMutationTarget?
+    @State private var showReconnectNotice = false
     @State private var homeTrailerMoving = false
     @State private var homeTrailerExpanded = false
     @State private var selection = 0
@@ -1068,14 +1073,12 @@ struct RootTabView: View {
                 .padding(.horizontal, simpleViewOptions.tvHorizontalInset)
                 .padding(.vertical, simpleViewOptions.tvVerticalInset)
                 .environment(\.tvTabNavigation, navigation)
-                .environment(\.tvShellCovered, shellCovered || updates.prompt != nil || showSeedingNag || showReconnectQR)
-                .disablePosterTrailers(updates.prompt != nil || showSeedingNag || showReconnectQR)
-                .trailerAutoplayCovered(updates.prompt != nil || showSeedingNag || showReconnectQR)
+                .environment(\.tvShellCovered, shellCovered || updates.prompt != nil || showSeedingNag || showReconnectNotice)
+                .disablePosterTrailers(updates.prompt != nil || showSeedingNag || showReconnectNotice)
+                .trailerAutoplayCovered(updates.prompt != nil || showSeedingNag || showReconnectNotice)
             offlineBanner
             // The presenter stays mounted through dismissal, even if Home becomes covered.
-            TVSyncSignInNotice(available: { canOfferSyncSignIn }, showQR: $showReconnectQR, presentedFor: $syncNoticeViewer)
-                .fixedSize(horizontal: false, vertical: true)
-                .background(Theme.Palette.canvas)
+            TVSyncSignInNotice(available: { canOfferSyncSignIn }, reservesShell: $showReconnectNotice)
             if launchReady, presenter.request == nil {
                 VStack(spacing: 0) {
                     NativeWatchedMigrationNotice()
@@ -1108,7 +1111,7 @@ struct RootTabView: View {
         .onExitCommand(perform: navigation.exitAction(
             tab: selection,
             available: launchReady && !shellCovered && presenter.request == nil
-                && updates.prompt == nil && !showSeedingNag && !showReconnectQR && scenePhase == .active,
+                && updates.prompt == nil && !showSeedingNag && !showReconnectNotice && scenePhase == .active,
             returnHome: { selection = 0 }
         ))
         // Automatic update popup on the shell (never over the player, which replaces this view). Appears once
@@ -1144,7 +1147,7 @@ struct RootTabView: View {
             VXProbeState.shared.setRoute(name)
             VXProbe.event("nav", "tab \(name)")
         }
-        .onChange(of: canOfferSyncSignIn && !showReconnectQR) { _, ready in
+        .onChange(of: canOfferSyncSignIn && !showReconnectNotice) { _, ready in
             if ready { presentUpdateIfReady() }
         }
         .onChange(of: launchReady) { _, _ in presentUpdateIfReady() }
@@ -1231,7 +1234,7 @@ struct RootTabView: View {
     /// playing (the player covers the shell); MoveSeeding gates once-per-launch + needs-seeding.
     private func armSeedingNag() async {
         await MoveSeeding.armLaunchNag {
-            guard presenter.request == nil, updates.prompt == nil, !showReconnectQR,
+            guard presenter.request == nil, updates.prompt == nil, !showReconnectNotice,
                   !VortXSyncManager.shared.accountSignInAgainRequired else { return false }
             showSeedingNag = true
             return true
@@ -1240,7 +1243,7 @@ struct RootTabView: View {
 
     /// Present only after the real Home shell is visible, never behind the splash, picker, or player.
     private func presentUpdateIfReady(force: Bool = false) {
-        guard launchReady, selection == 0, !showSeedingNag, !showReconnectQR else { return }
+        guard launchReady, selection == 0, !showSeedingNag, !showReconnectNotice else { return }
         updates.presentAvailableIfNeeded(force: force)
     }
 

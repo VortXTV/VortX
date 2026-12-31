@@ -70,6 +70,24 @@ private enum VortxNativeSyncExportPolicy {
     var dataKey: Data? = Data(repeating: 1, count: 32)
     static let writeSyncDocV2 = false
     var pendingApply = false
+    func checkReminderWindow() {
+        let owner = UploadRejection(accountID: account!.id, token: token!)
+        let issued: UInt64 = 1_800_000_000_000
+        let week: UInt64 = 7 * 24 * 60 * 60 * 1_000
+        owner.deferReminder(at: issued)
+        precondition(owner.reminderDeferred(at: issued) && owner.reminderDeferred(at: issued + week - 1))
+        precondition(!owner.reminderDeferred(at: issued + week) && !owner.reminderDeferred(at: issued - 1))
+        let stored = UserDefaults.standard.data(forKey: "vortx.sync.signInReminder")!
+        precondition(stored.range(of: Data(token!.utf8)) == nil && stored.range(of: Data(account!.id.utf8)) == nil)
+        let unrelated = UserDefaults.standard.data(forKey: "vortx.sync.rejectedUpload")
+        UploadRejection.clearReminder()
+        precondition(!owner.reminderDeferred(at: issued))
+        precondition(unrelated == UserDefaults.standard.data(forKey: "vortx.sync.rejectedUpload"))
+        UserDefaults.standard.set(Data([1]), forKey: "vortx.sync.signInReminder")
+        precondition(!owner.reminderDeferred(at: issued))
+        UploadRejection.clearReminder()
+    }
+
     var token: String? = "fixture-bearer"
     var accountReconnectFailureCapture: CredentialScopeRegistry.Capture?
     var backupUploadReconnectFailureCapture: CredentialScopeRegistry.Capture?
@@ -334,7 +352,19 @@ private enum VortxNativeSyncExportPolicy {
                "a temporarily hidden reminder remains available on returning to Home")
         grace.dismissSyncSignInNotice()
         expect(!grace.shouldPresentSyncSignInNotice && grace.accountSignInAgainRequired,
-               "explicit dismissal suppresses the row for the launch without hiding the Settings warning")
+               "explicit dismissal keeps the warning available in Settings")
+        let restarted = UploadHarness()
+        restarted.account = grace.account
+        restarted.token = grace.token
+        restarted.backupUploadReconnectFailureCapture = restarted.credentialAuthority.capture()
+        expect(!restarted.shouldPresentSyncSignInNotice && restarted.accountSignInAgainRequired,
+               "Not now survives restarting the TV without hiding the warning in Settings")
+        restarted.token = "new-sign-in"
+        expect(restarted.shouldPresentSyncSignInNotice, "a new sign-in must not inherit another session's dismissal")
+        restarted.account = .init(id: "another-owner")
+        restarted.token = grace.token
+        expect(restarted.shouldPresentSyncSignInNotice, "a different owner must not inherit a dismissal")
+        grace.checkReminderWindow()
         let paused = await grace.send()
         expect(paused == "error" && grace.sentBodies.count == 1, "paused uploads do not contact the server again")
         grace.supplyBackup(Data("{}".utf8))

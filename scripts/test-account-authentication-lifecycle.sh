@@ -111,38 +111,42 @@ for gate in ['launchReady','presenter.request == nil','scenePhase == .active','s
     assert gate in shell, gate
 root=sources['tvroot']
 notice=root[root.index('private struct TVSyncSignInNotice: View {'):root.index('struct RootTabView: View {')]
-assert 'TVSyncSignInNotice(available: { canOfferSyncSignIn }, showQR: $showReconnectQR, presentedFor: $syncNoticeViewer)' in root
-assert '@State private var syncNoticeViewer: PlaybackMutationTarget?' in root
-assert '@Binding var presentedFor: PlaybackMutationTarget?' in notice
+assert 'TVSyncSignInNotice(available: { canOfferSyncSignIn }, reservesShell: $showReconnectNotice)' in root
+assert 'syncNoticeViewer' not in root and 'presentedFor' not in notice and 'vortxGlassStrip' not in notice
+assert 'Color.clear.frame(width: 0, height: 0)' in notice
+assert '!homeTrailerMoving && !homeTrailerExpanded' in root
 for gate in ['!playback.playerActive','!profiles.needsPicker','profiles.pickerPresentation().pinChallenge == nil',
              'profiles.nativeProfileError == nil','core.isUnrestrictedActiveAdult(target)','root.presentedViewController == nil',
              'eligibleViewer == viewer, noOtherPresentation','sync.shouldPresentSyncSignInNotice','eligibleViewer == request.viewer, noOtherPresentation']:
     assert gate in notice, gate
 for forbidden in ['.username','.email','DiagnosticsLog','VXProbe','sync.token','profiles.active?.name','\\(']:
     assert forbidden not in notice, forbidden
-assert notice.count('showQR = true') == 1 and notice.index('Button("Sign in again")') < notice.index('queueSignIn(for: presentedFor, owner: owner)')
+assert notice.count('reservesShell = true') == 1 and notice.index('queueSignIn(for: viewer, owner: owner)') < notice.index('.sheet(isPresented: $presentingNotice')
 assert 'let owner = CoreBridge.shared.captureNativeNavigationTarget()' in notice
 assert '.task(id: pendingSignIn?.id)' in notice and 'await presentSignIn(request)' in notice
 assert '.onChange(of: available())' in notice and 'if !ready { pendingSignIn = nil }' in notice
-assert '.onChange(of: presentingQR && sheet == nil)' in notice and 'if retired { presentingQR = false }' in notice
-assert 'if presentedFor != viewer { presentedFor = nil; presentingQR = false }' not in notice
-assert 'let viewer = showQR ? nil : eligibleViewer' in notice
+assert '.onChange(of: presentingNotice && sheet == nil)' in notice and 'if retired { presentingNotice = false }' in notice
+assert 'available()' not in notice[notice.index('private var retainedSheet'):notice.index('private func answerSignIn')]
+assert 'let viewer = reservesShell ? nil : eligibleViewer' in notice
 assert 'if case .native(nil) = target' in notice and 'core.isUnrestrictedActiveAdult(target)' in notice
 assert 'let sheet = retainedSheet' in notice and 'guard let request = signInSheet' in notice
-for action in ['.onExitCommand { answerSignIn(sheet) }', 'Button("Cancel") { answerSignIn(sheet) }',
-               'VortXAccountJoinerView(onSignedIn: { answerSignIn(sheet) })']:
-    assert action in notice, action
-assert 'Button("Not now", action: dismissNotice)' in notice and 'VortXAccountJoinerView(onSignedIn:' in notice
-assert '.sheet(isPresented: $presentingQR, onDismiss: finishSignIn)' in notice and notice.count('sync.dismissSyncSignInNotice()') == 1
-assert 'dismissNotice' not in notice[notice.index('.task(id: viewer)'):notice.index('.sheet(isPresented: $presentingQR')]
-assert notice.count('showQR = false') == 1 and 'showReconnectQR = false' not in root.replace('@State private var showReconnectQR = false', '')
+sheet=notice[notice.index('.sheet(isPresented: $presentingNotice'):]
+assert sheet.index('if pairing {') < sheet.index('VortXAccountJoinerView(onSignedIn:') < sheet.index('} else {')
+assert sheet.index('Button("Sign in again")') < sheet.index('Button("Not now")')
+for action in ['.onExitCommand', 'Button("Cancel") { pairing = false }', 'beginPairing(sheet)',
+               'Button("Not now") { answerSignIn(sheet) }', '.prefersDefaultFocus(true, in: noticeFocus)',
+               '.focusScope(noticeFocus)']:
+    assert action in sheet, action
+assert '.sheet(isPresented: $presentingNotice, onDismiss: finishSignIn)' in notice and notice.count('sync.dismissSyncSignInNotice()') == 1
+assert 'sync.dismissSyncSignInNotice()' not in notice[notice.index('.task(id: viewer)'):notice.index('.sheet(isPresented: $presentingNotice')]
+assert notice.count('reservesShell = false') == 1 and 'showReconnectNotice = false' not in root.replace('@State private var showReconnectNotice = false', '')
 fixture=(pathlib.Path.cwd()/'app/Tests/TVSyncSignInNoticeTests.swift').read_text()
 for label,key,marker in [
     ('FIFO_SETTLEMENT','bridge','    @MainActor func settleSyncSignInViewer('),
     ('REQUEST','tvroot','    private struct Request {'),
     ('QUEUE','tvroot','    private func queueSignIn('),
     ('PRESENT','tvroot','    private func presentSignIn('),
-    ('DISMISS','tvroot','    private func dismissNotice() {'),
+    ('BEGIN_PAIRING','tvroot','    private func beginPairing('),
     ('YIELD_SCREEN','tvroot','    private var mustYieldScreen: Bool {'),
     ('KEEP','tvroot','    private func keepsSheet('),
     ('ANSWER','tvroot','    private func answerSignIn('),
@@ -154,11 +158,11 @@ for label,key,marker in [
     declaration=method(key,marker)
     manifest['extractedSHA256']['TV_SYNC_'+label]=hashlib.sha256(declaration.encode()).hexdigest()
     fixture=fixture.replace(needle,declaration)
-retry='        .onChange(of: canOfferSyncSignIn && !showReconnectQR) { _, ready in\n'
+retry='        .onChange(of: canOfferSyncSignIn && !showReconnectNotice) { _, ready in\n'
 assert root.count(retry)==1
 body=root.split(retry)[1].split('\n        }',1)[0]
 manifest['extractedSHA256']['TV_SYNC_RETRY']=hashlib.sha256((retry+body).encode()).hexdigest()
-fixture=fixture.replace('    /* RETRY */','    func retryUpdateAfterSignIn() {\n        let ready = canOfferSyncSignIn && !showReconnectQR\n'+body+'\n    }')
+fixture=fixture.replace('    /* RETRY */','    func retryUpdateAfterSignIn() {\n        let ready = canOfferSyncSignIn && !showReconnectNotice\n'+body+'\n    }')
 (out/'ActualTVSyncSignInNotice.swift').write_text(fixture)
 (out/'extraction.json').write_text(json.dumps(manifest,indent=2)+'\n')
 print('PASS suppressed upload notice stays inside an unlocked adult Home with a deliberate pairing action')

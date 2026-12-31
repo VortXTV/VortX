@@ -40,7 +40,7 @@ const access = ['    private func backupUploadReconnectRequired(for capture:',
   '    var accountReconnectRequired: Bool {', '    var backupUploadReconnectRequired: Bool {',
   '    var pendingSettingsMessage: String? {', '    var syncWarningMessage: String? {',
   '    var shouldPresentSyncSignInNotice: Bool {', '    func dismissSyncSignInNotice()'].map(extractMethod);
-access.push(manager.split('\n').find(line => line.includes('private var didDismissSyncSignInNotice = false')));
+assert(manager.includes("withRemoteApplySuppressed { UploadRejection.clearReminder() }"));
 access.push(manager.split('\n').find(line => line.includes('var accountSignInAgainRequired: Bool')));
 const uploadStart = manager.indexOf('    func syncUp(afterUserChoseThisDevice:');
 const merge = manager.indexOf('        guard let initial = await mergeLocalIntoDoc(', uploadStart);

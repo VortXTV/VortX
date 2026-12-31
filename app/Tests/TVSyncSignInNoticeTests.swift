@@ -35,7 +35,7 @@ private struct PlaybackMutationTarget: Equatable {
 @MainActor private final class Harness {
     let viewer = PlaybackMutationTarget(profile: 1, credential: 1, installation: 1)
     var eligibleViewer: PlaybackMutationTarget?
-    var presentedFor: PlaybackMutationTarget?
+    var pairing = false
     var canOfferSyncSignIn = true
     func available() -> Bool { canOfferSyncSignIn }
     var covered = false
@@ -52,13 +52,13 @@ private struct PlaybackMutationTarget: Equatable {
     }
     private var pendingSignIn: Request?
     private var signInSheet: Request?
-    var presentingQR = false
-    var showQR = false
+    var presentingNotice = false
+    var reservesShell = false
     var noticeAnswered = false
     var launchReady = true
     var selection = 0
     var showSeedingNag = false
-    var showReconnectQR: Bool { showQR }
+    var showReconnectNotice: Bool { reservesShell }
     var sync: Harness { self }
     var updates: Harness { self }
     var updateAvailable = false
@@ -68,7 +68,7 @@ private struct PlaybackMutationTarget: Equatable {
     /* REQUEST */
     /* QUEUE */
     /* PRESENT */
-    /* DISMISS */
+    /* BEGIN_PAIRING */
     /* YIELD_SCREEN */
     /* KEEP */
     /* ANSWER */
@@ -79,19 +79,16 @@ private struct PlaybackMutationTarget: Equatable {
     func run(_ scenario: String) async {
         let core = CoreBridge.shared
         let owner = core.captureNativeNavigationTarget()
-        presentedFor = viewer
         eligibleViewer = nil
         queueSignIn(for: viewer, owner: owner)
-        guard let first = pendingSignIn else { preconditionFailure("lost Select during pending merge") }
+        guard let first = pendingSignIn else { preconditionFailure("lost notice during pending merge") }
         queueSignIn(for: viewer, owner: owner)
-        precondition(pendingSignIn?.id == first.id && !showQR, "coalesce repeated Select")
+        precondition(pendingSignIn?.id == first.id && !reservesShell, "coalesce repeated presentations")
         let work = Task { await presentSignIn(first) }
         let deadline = ContinuousClock.now.advanced(by: .seconds(2))
         while core.facade.waiting == nil && ContinuousClock.now < deadline { await Task.yield() }
-        precondition(core.facade.waiting != nil, "a pending merge must defer Select until settlement")
-        precondition(!presentingQR && !showQR, "do not display QR before FIFO settlement")
-        // A normal view refresh may have cleared the temporarily unacknowledged row.
-        presentedFor = nil
+        precondition(core.facade.waiting != nil, "a pending merge must defer presentation until settlement")
+        precondition(!presentingNotice && !reservesShell, "do not open the notice before FIFO settlement")
         eligibleViewer = viewer
         switch scenario {
         case "profile": eligibleViewer = .init(profile: 2, credential: 1, installation: 1)
@@ -102,7 +99,7 @@ private struct PlaybackMutationTarget: Equatable {
         case "covered": covered = true
         case "switch at presentation": switchOnPresentationCheck = true
         case "left Home": canOfferSyncSignIn = false
-        case "dismissed": dismissNotice()
+        case "dismissed": pendingSignIn = nil
         case "cancelled": work.cancel()
         case "replaced":
             pendingSignIn = nil
@@ -114,31 +111,51 @@ private struct PlaybackMutationTarget: Equatable {
         core.facade.finish()
         await work.value
         if scenario == "replaced" {
-            precondition(!showQR && !presentingQR && pendingSignIn != nil && pendingSignIn?.id != first.id,
+            precondition(!reservesShell && !presentingNotice && pendingSignIn != nil && pendingSignIn?.id != first.id,
                          "an old completion cannot consume a later request")
             print("PASS TV sign-in replaced")
             return
         }
         let success = scenario == "same viewer" || scenario.hasSuffix("during QR") || scenario == "system dismissal"
-        precondition(showQR == success && presentingQR == success && pendingSignIn == nil, scenario)
+        precondition(reservesShell == success && presentingNotice == success && pendingSignIn == nil, scenario)
         if success {
-            precondition(presentedFor == viewer, "only the captured viewer can open sign-in")
+            precondition(signInSheet?.viewer == viewer, "only the captured viewer can open sign-in")
             updateAvailable = true
             presentUpdateIfReady()
             precondition(offers == 0, "no concurrent update sheet")
             guard let sheet = signInSheet else { preconditionFailure("missing sheet owner") }
-            precondition(keepsSheet(sheet, eligible: viewer, blocked: false))
+            precondition(!pairing, "a warning must not request a QR code")
+            for _ in 0..<5 {
+                canOfferSyncSignIn = false
+                precondition(keepsSheet(sheet, eligible: viewer, blocked: false), "a preview cannot retire the notice")
+                canOfferSyncSignIn = true
+                precondition(keepsSheet(sheet, eligible: viewer, blocked: false))
+            }
+            for _ in 0..<2 {
+                precondition(keepsSheet(sheet, eligible: nil, blocked: false), "a merge cannot retire the notice")
+            }
+            beginPairing(Request(viewer: viewer, owner: owner))
+            precondition(!pairing, "an old button must not open pairing")
+            if scenario != "same viewer" {
+                beginPairing(sheet)
+                precondition(pairing && signInSheet?.id == sheet.id && !noticeAnswered,
+                             "Sign in again advances in the same sheet, with no dismissal")
+                pairing = false
+            }
             canOfferSyncSignIn = false
             precondition(keepsSheet(sheet, eligible: nil, blocked: false), "a pause or merge must not retire QR")
             canOfferSyncSignIn = true
             answerSignIn(Request(viewer: viewer, owner: owner))
-            precondition(!noticeAnswered && presentingQR, "an old callback cannot answer this prompt")
+            precondition(!noticeAnswered && presentingNotice, "an old callback cannot answer this prompt")
             let answered = scenario == "same viewer" || scenario == "merge during QR"
             if scenario == "changed during QR" {
                 let next = PlaybackMutationTarget(profile: 2, credential: 1, installation: 1)
                 precondition(!keepsSheet(sheet, eligible: next, blocked: false))
                 core.epoch += 1
                 precondition(!keepsSheet(sheet, eligible: nil, blocked: false))
+                beginPairing(sheet)
+                answerSignIn(sheet)
+                precondition(!pairing && !noticeAnswered, "never dismiss or sign in for a switched viewer")
             }
             if scenario == "restricted during QR" {
                 precondition(!keepsSheet(sheet, eligible: viewer, blocked: true))
@@ -153,21 +170,21 @@ private struct PlaybackMutationTarget: Equatable {
             }
             if answered {
                 answerSignIn(sheet)
-                precondition(noticeAnswered && !presentingQR && showQR, "wait for onDismiss before updates")
+                precondition(noticeAnswered && !presentingNotice && reservesShell, "wait for onDismiss before updates")
             } else {
-                presentingQR = false
+                presentingNotice = false
             }
             presentUpdateIfReady()
             precondition(offers == 0, "no update during the dismissal animation")
             finishSignIn()
-            precondition(noticeAnswered == answered && !showQR && signInSheet == nil,
+            precondition(noticeAnswered == answered && !reservesShell && !pairing && signInSheet == nil,
                          "system dismissal and owner changes leave the notice unanswered")
             canOfferSyncSignIn = false
             retryUpdateAfterSignIn()
             precondition(offers == 0, "wait until Home is available after dismissal")
             canOfferSyncSignIn = true
             retryUpdateAfterSignIn()
-            precondition(offers == 1, "offer the pending update when QR closes")
+            precondition(offers == 1, "offer the pending update when the notice closes")
         }
         print("PASS TV sign-in " + scenario)
     }

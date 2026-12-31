@@ -143,12 +143,16 @@ final class VortXSyncManager: ObservableObject {
     }
 
     /// An interrupted Home reminder is still pending until the viewer answers it.
-    private var didDismissSyncSignInNotice = false
     var shouldPresentSyncSignInNotice: Bool {
-        !didDismissSyncSignInNotice && accountSignInAgainRequired
+        guard accountSignInAgainRequired, let account, let token, !token.isEmpty else { return false }
+        return !UploadRejection(accountID: account.id, token: token)
+            .reminderDeferred(at: Self.sessionNowMilliseconds())
     }
+
     func dismissSyncSignInNotice() {
-        didDismissSyncSignInNotice = true
+        guard accountSignInAgainRequired, let account, let token, !token.isEmpty else { return }
+        let owner = UploadRejection(accountID: account.id, token: token)
+        withRemoteApplySuppressed { owner.deferReminder(at: Self.sessionNowMilliseconds()) }
     }
 
     /// Transport success does not mean every locally retained preference has converged.
@@ -2528,6 +2532,30 @@ final class VortXSyncManager: ObservableObject {
     /// A transient 401 pauses this process only. Keep all bearer material out of defaults.
     private struct UploadRejection {
         private static let key = "vortx.sync.rejectedUpload"
+        // A reminder is local to this installation and sign-in. Its lifetime
+        // is independent of the write pause and the status shown in Settings.
+        private static let reminderKey = "vortx.sync.signInReminder"
+        private struct Reminder: Codable {
+            let owner: Data
+            let since: UInt64
+        }
+
+        @MainActor func reminderDeferred(at now: UInt64) -> Bool {
+            guard let data = UserDefaults.standard.data(forKey: Self.reminderKey),
+                  let reminder = try? JSONDecoder().decode(Reminder.self, from: data),
+                  reminder.owner == digest, reminder.since > 0, reminder.since <= now else { return false }
+            return now - reminder.since < 7 * 24 * 60 * 60 * 1_000
+        }
+
+        @MainActor func deferReminder(at now: UInt64) {
+            guard now > 0, let data = try? JSONEncoder().encode(Reminder(owner: digest, since: now)) else { return }
+            UserDefaults.standard.set(data, forKey: Self.reminderKey)
+        }
+
+        @MainActor static func clearReminder() {
+            UserDefaults.standard.removeObject(forKey: reminderKey)
+        }
+
         private let digest: Data
 
         init(accountID: String, token: String) {
@@ -3983,6 +4011,7 @@ final class VortXSyncManager: ObservableObject {
         self.accountReconnectFailureCapture = nil
         self.accountRestoreState = .restoring
         self.isSignedIn = true
+        withRemoteApplySuppressed { UploadRejection.clearReminder() }
         reloadLastSyncStamp()   // a re-sign-in to a known account restores its persisted "last synced"
         // A fresh sign-in is a foreground action, so open the real-time channel immediately (if the app
         // is active it would also be opened by scenePhase, but adopting here covers the in-place sign-in
