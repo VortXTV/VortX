@@ -884,8 +884,11 @@ async function mountAndLoad(
     }
   };
   const hasNext = sessionIndex < sessionFallbacks.length - 1;
-  const advanceTo = (start: () => void) => {
-    if (!ownsPlay() || episodeAdvance === "requested") return;
+  const browse = !protectedPlay && !opts.live ? opts.browse : undefined;
+  const changingEpisode = () => episodeAdvance === "requested" && isCurrentSource() && !withdrawn &&
+    sessionProgressAdmission() && !!guard?.changingEpisode?.() && !!browse?.changingEpisode?.();
+  const advanceTo = (start: () => void, navigation = false) => {
+    if ((!ownsPlay() || episodeAdvance === "requested") && !(navigation && changingEpisode())) return;
     if (!episode && guard && requiredHeight !== null && playedHeight === null) return guard.choose();
     if (guard?.language && !liveAudio &&
         !matchesAudio(vid, guard.language, guard.allowUnknownAudio)) guard.audioChanged();
@@ -893,8 +896,11 @@ async function mountAndLoad(
     temporary.cancel();
     start();
   };
-  const nextEpisode = opts.onNextEpisode ? () => advanceTo(() => opts.onNextEpisode?.()) : undefined;
-  const browse = !protectedPlay && !opts.live ? opts.browse : undefined;
+  const nextEpisode = opts.onNextEpisode ? () => {
+    if ((!ownsPlay() && !changingEpisode()) ||
+        (!bingeAdvancePending && browse?.acceptNextPress?.(!initialSource || !!vid.error) === false)) return;
+    advanceTo(() => opts.onNextEpisode?.(), true);
+  } : undefined;
   const item = opts.item;
   const n = opts.subtitleEpisode?.episode;
   const season = !opts.privatePlayback && item && browse?.seasonFiles && n !== undefined &&
@@ -1079,7 +1085,7 @@ async function mountAndLoad(
       if (ownsPlay()) episodeAdvance = previous;
       return false;
     } : undefined,
-    browse: browse ? { ...browse, play: video => advanceTo(() => browse.play(video)) } : undefined,
+    browse: browse ? { ...browse, changingEpisode, play: video => advanceTo(() => browse.play(video), true) } : undefined,
     address: url,
     sourcePresentation: () => ownsPlay() ? opts.sourcePresentation?.(url) ?? null : null,
     skipStep: getSettings().skipStep,
@@ -1363,7 +1369,7 @@ async function mountAndLoad(
       }, sessionProgressAdmission.movieEnd ?? null, fileForProgress,
       time => { motion = time === undefined ? undefined : { time, at: Date.now() }; });
   }
-  wireKeyboard(host, vid, selectSubtitle, ownsPlay, nextEpisode);
+  wireKeyboard(host, vid, selectSubtitle, ownsPlay, changingEpisode, nextEpisode);
   wireMobileAudio(vid, ownsPlay);
   wireAudioFailure(host, vid, ownsPlay);
   wireNextEpisodePreparation(vid, opts, () => !host.classList.contains("pl-mini") && episodeAdvance === "ready" && credited() && ownsPlay());
@@ -3029,6 +3035,7 @@ function wireKeyboard(
   video: HTMLVideoElement,
   selectSubtitle: (track: TextTrack | null) => void,
   canControl: () => boolean,
+  changingEpisode: () => boolean,
   nextEpisode?: () => void,
 ): void {
   if (keyHandler) document.removeEventListener("keydown", keyHandler);
@@ -3053,8 +3060,9 @@ function wireKeyboard(
     // slider is a div role=slider, so its arrows intentionally continue to use the player shortcut.
     if (e.defaultPrevented || editingKey(e) || e.altKey || e.ctrlKey || e.metaKey ||
         e.shiftKey || (!isEscape && playerPopupOpen(host)) ||
-        (!isEscape && isPlayerControlTarget(e.target)) || !canControl()) return;
+        (!isEscape && isPlayerControlTarget(e.target))) return;
     const shortcut = keyboardShortcutKey(e);
+    if (!canControl() && (document.hidden || (shortcut !== "n" && shortcut !== "KeyN") || !changingEpisode())) return;
     if (controller?.shortcutKey?.(e, shortcut)) return;
     if (e.repeat && discreteKeys.has(shortcut)) return;
     let handled = true;
@@ -3989,7 +3997,8 @@ export function isPlayerOpen(): boolean {
 
 /** Changing the mounted source or modal requires a fresh press, even under the same player host. */
 export function playerGamepadTarget(): HTMLElement | null {
-  if (episodeAdvance === "requested" || (dismissLower && !controller?.isPrompting())) return null;
+  if ((episodeAdvance === "requested" && !sessionOptions.browse?.changingEpisode?.()) ||
+      (dismissLower && !controller?.isPrompting())) return null;
   return controller?.gamepadTarget() ?? null;
 }
 

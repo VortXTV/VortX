@@ -1836,7 +1836,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   const browser = ctx.browse && !ctx.live ? mountPlayerBrowser(stage, ctx.browse, {
     address: ctx.address, seconds: () => video.currentTime, show: () => show(), fromMenu,
     allowed: () => !disposed && !stillWatching.isPrompting() && !timing.earOpen() &&
-      !openMenu && previewTime === null && !pinch && (ctx.canSeek?.() ?? true),
+      !openMenu && previewTime === null && !pinch && ((ctx.canSeek?.() ?? true) || !!ctx.browse?.changingEpisode?.()),
   }) : undefined;
   const problem = "privatePlayback" in ctx && ctx.privatePlayback ? undefined :
     mountPlaybackProblem(stage, { video, live: ctx.live, failed: () => !!host.querySelector(".player-error") }, {
@@ -3164,9 +3164,27 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     !btn.matches('#pl-snap,#pl-pip,#pl-cast,#pl-fs,.trailer-alternative,[data-action="player-subtitle-file"]') &&
     (onDemand() || !btn.matches("#pl-ff,#pl-rew,#pl-next")) && btn.getBoundingClientRect().width > 0);
 
+  const previousEpisode = () => {
+    const browse = ctx.browse;
+    if (!browse?.current() || ctx.privatePlayback || ctx.protectedPlayback) return false;
+    const previous = browse.previous?.();
+    if (!previous || !browse.current() || (!ownsVideo() && !browse.changingEpisode?.())) return false;
+    browse.play(previous);
+    return true;
+  };
   const gamepad = ({ action, multiplier, repeat }: Pick<ControllerInputEvent, "action" | "multiplier" | "repeat">): boolean => {
     const root = gamepadTarget();
-    if (!root || !(ctx.canSeek?.() ?? true)) return false;
+    if (!root) return false;
+    if (!(ctx.canSeek?.() ?? true)) {
+      if (!ctx.browse?.changingEpisode?.()) return false;
+      if (browser?.panel()) return browser.gamepad({action, repeat});
+      if (root !== stage || repeat) return false;
+      try { if (Array.from(video.textTracks).some(track => track.kind === "chapters")) return false; }
+      catch { return false; }
+      if (action === "previous") return previousEpisode();
+      if (action === "next" && ctx.onNextEpisode) { requestNextEpisode(); return true; }
+      return action === "moveDown" && !!browser?.open("titles", true);
+    }
     if (seasonDialog) return seasonDialog.gamepad({ action, repeat });
     if (postPlay) return postPlay.gamepad({ action, repeat });
     if (problem?.gamepad(action, repeat)) return true;
@@ -3246,13 +3264,8 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     });
     if (target.kind === "none") return false;
     if (target.kind === "chapter") skipTo(target.seconds);
-    else if (action === "previous") {
-      const browse = ctx.browse;
-      if (!browse?.current() || ctx.privatePlayback || ctx.protectedPlayback || !ownsVideo()) return false;
-      const previous = browse.previous?.();
-      if (!previous || !browse.current() || !ownsVideo()) return false;
-      browse.play(previous);
-    } else requestNextEpisode();
+    else if (action === "previous") return ownsVideo() && previousEpisode();
+    else requestNextEpisode();
     return true;
   };
 

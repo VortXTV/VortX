@@ -718,6 +718,9 @@ for (const action of ["EOF","Next","drawer"]) for (const mode of ["known","unlab
     }
     if (mode === "use available track") assert.equal(video().audioTracks[1].enabled,true);
     assert.equal(getSettings().audioLang,"en");
+    // This is a deliberate second move, outside the double-press window.
+    const later = Date.now() + 1000;
+    t.mock.method(Date,"now",() => later);
     await next();
     assert.equal(video()?.src,third[1].url,"the fallback never changes the series language");
   });
@@ -2311,6 +2314,9 @@ for (const mode of ["Next", "automatic", "launch", "launch automatic", "prepared
     }
     playing();
     assert.equal(resumed.currentTime, ["closed","unseen","no dimensions"].includes(mode) ? 0 : mode === "interrupted seek" ? 191 : 485.5);
+    // This is a deliberate second move, outside the double-press window.
+    const later = Date.now() + 1000;
+    t.mock.method(Date,"now",() => later);
     await next();
     assert.equal(video()?.src,row(3,1).url);
     assert.equal(playing().currentTime,0,"a different, unwatched successor still starts from zero");
@@ -2778,3 +2784,95 @@ for (const kind of ["proxy mp4","direct mp4"]) for (const mode of ["decode","net
     if (kind === "proxy mp4") assert.deepEqual(openings,[]);
   });
 }
+
+for (const control of ["button","keyboard","controller"]) for (const delay of [150,400,1600]) {
+  test("a repeated Next on a fresh episode is a single press (" + [control,delay] + ")", async t => {
+    let now = Date.now();
+    t.mock.method(Date,"now",() => now);
+    await start(t);
+    async function press() {
+      if (control === "controller") player.handlePlayerGamepad({action:"next"});
+      else if (control === "keyboard") host.dispatchEvent(new FakeEvent("keydown",{key:"n",code:"KeyN",bubbles:true}));
+      else host.querySelector("#pl-next").click();
+      await flush();
+    }
+    await press();
+    assert.equal(video().src,row(2,1).url);
+    const second = playing();
+    now += delay;
+    second.currentTime = delay / 1000;
+    second.dispatchEvent(new FakeEvent("timeupdate"));
+    await press();
+    assert.equal(video()?.src,row(delay === 1600 ? 3 : 2,1).url);
+    if (delay < 1600) {
+      now += 1000;
+      second.currentTime += 1;
+      second.dispatchEvent(new FakeEvent("timeupdate"));
+      await press();
+      assert.equal(video()?.src,row(3,1).url);
+    }
+  });
+}
+
+for (const first of ["Next","drawer","Previous","repair"]) for (const last of ["Next","keyboard","Previous","drawer","Back","retired detail"]) {
+  test("the most recent episode choice owns a slow listing (" + [first,last] + ")", async t => {
+    if (first === "repair") await openingRepair(t,"fresh",true);
+    else await start(t,row,{},undefined,false,playing,undefined,2);
+    let now = Date.now();
+    t.mock.method(Date,"now",() => now);
+    const serve = route.read, pending = [], opened = route.opens.length;
+    route.read = (id,opts) => new Promise(resolve => pending.push({episode:+id.at(-1),finish:() => resolve(serve(id,opts))}));
+    const pick = async (action,n) => {
+      if (action === "Next") await next();
+      else if (action === "keyboard") host.dispatchEvent(new FakeEvent("keydown",{key:"n",code:"KeyN",bubbles:true}));
+      else if (action === "Previous") player.handlePlayerGamepad({action:"previous"});
+      else {
+        host.querySelector("#pl-browse").click();
+        const card = host.querySelectorAll(".pb-episode")[n - 1];
+        assert.ok(card,"the original playing episode still owns the list while the target loads");
+        card.onclick();
+        if (card.isConnected) card.onclick();
+      }
+      await flush();
+    };
+    const a = first === "Previous" ? 1 : 3;
+    await pick(first === "repair" ? "Next" : first,a);
+    assert.deepEqual(pending.map(p => p.episode),[a]);
+    now += 1600;
+    if (last === "Back" || last === "retired detail") {
+      if (last === "Back") player.close();
+      else closeDetail();
+      player.handlePlayerGamepad({action:"previous"});
+      pending[0].finish();
+      await flush();
+      assert.equal(route.opens.length,opened);
+      assert.equal(pending.length,1);
+      return;
+    }
+    const b = last === "Next" || last === "keyboard" ? 3 : last === "Previous" || a === 3 ? 1 : 3;
+    await pick(last,b);
+    assert.deepEqual(pending.map(p => p.episode),a === b ? [a] : [a,b],"coalesce a repeat, honour a different target");
+    if (pending.length > 1 && first === "Previous") {
+      pending[0].finish();
+      await flush();
+      assert.equal(route.opens.length,opened);
+    }
+    pending.at(-1).finish();
+    await flush();
+    pending[0].finish();
+    await flush();
+    assert.equal(route.opens.length,opened+1);
+    assert.equal(video()?.src,first === "repair" ? recoveryFile(b,"proxy mkv","old").url : row(b,1).url);
+  });
+}
+
+test("a deliberate return through Previous allows Next to the episode just left", async t => {
+  await start(t);
+  await next();
+  playing();
+  assert.equal(player.handlePlayerGamepad({action:"previous"}),true);
+  await flush();
+  assert.equal(playing().src,row(1,1).url);
+  await next();
+  assert.equal(video()?.src,row(2,1).url);
+});

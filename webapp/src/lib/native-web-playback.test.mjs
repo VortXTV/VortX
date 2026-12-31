@@ -3587,7 +3587,7 @@ test("desktop Intro menu lets a new opening act before the old position check re
 });
 
 for (const mode of ["EOF","manual","checked path","unlabelled","direct"]) {
-  test("a peer audio fallback cannot change the series language (" + mode + ")", async () => {
+  test("a peer audio fallback cannot change the series language (" + mode + ")", async t => {
     const f = await setup("#/detail/series/tt9");
     const member = (n,lang,hash) => ({name:("4K " + lang).trim(),infoHash:hash.repeat(40),fileIdx:0,
       behaviorHints:{bingeGroup:"watched",filename:"Title.S01E0" + n + ".2160p.WEB-DL.x264-Crew.mkv"}});
@@ -3615,7 +3615,13 @@ for (const mode of ["EOF","manual","checked path","unlabelled","direct"]) {
       for (const positionMs of [85000,90000,99000]) f.progress({payload:{sessionId,positionMs,durationMs:100000}});
       await flush();
       assert.equal(f.creates.length,Number(sessionId));
-      if (mode === "manual") f.player.onclick({target:f.player.querySelector('[data-native-action="next"]')});
+      if (mode === "manual") {
+        if (sessionId === "2") {
+          const later = Date.now()+1000;
+          t.mock.method(Date,"now",() => later);
+        }
+        f.player.onclick({target:f.player.querySelector('[data-native-action="next"]')});
+      }
       else { f.readStatus = () => eof(sessionId); await pollStatus(); }
       await flush(); await flush();
     }
@@ -3827,5 +3833,76 @@ for (const action of ["Next","EOF","viewer change"]) {
     } else next();
     await flush(); await flush();
     assert.deepEqual(f.starts,action === "viewer change" ? [75,null,75] : [75,null,75,42]);
+  });
+}
+
+for (const action of ["double Next","drawer","Previous","Back","changed account","delayed repeat"]) {
+  test("Desktop retains the mounted episode during a pending choice (" + action + ")", async t => {
+    const f = await setup("#/detail/series/tt9");
+    let now = Date.now();
+    t.mock.method(Date,"now",() => now);
+    const file = n => "Title.S01E0" + n + ".2160p.WEB-DL.x264-Crew.mkv";
+    const peer = n => ({name:"4K",infoHash:String(n).repeat(40),fileIdx:0,
+      behaviorHints:{filename:file(n),bingeGroup:"watched"}});
+    f.rows = async id => rows(peer(+id.at(-1)));
+    globalThis.fetch = async url => {
+      const n = [1,2,3].find(i => url.includes(peer(i).infoHash));
+      assert.equal(url,"http://127.0.0.1:49152/" + peer(n).infoHash + "/create");
+      const response = new Response(JSON.stringify({infoHash:peer(n).infoHash,files:[{name:file(n),length:2345678901}]}));
+      Object.defineProperty(response,"url",{value:url});
+      return response;
+    };
+    const advance = async id => {
+      for (const positionMs of [81000,84000,88000]) f.progress({payload:{sessionId:String(id),positionMs,durationMs:100000}});
+      await flush();
+    };
+    const next = () => f.player.onclick({target:f.player.querySelector('[data-native-action="next"]')});
+    await open();
+    await press();
+    await advance(1);
+    next();
+    await flush(); await flush();
+    assert.deepEqual(f.starts,[75,null]);
+    await advance(2);
+    if (action === "double Next") {
+      now += 400;
+      next();
+      await flush(); await flush();
+      assert.deepEqual(f.starts,[75,null]);
+      now += 1000;
+      next();
+      await flush(); await flush();
+      assert.deepEqual(f.starts,[75,null,null]);
+      return;
+    }
+    now += 1600;
+    const pending = [];
+    f.rows = id => new Promise(resolve => pending.push({id,finish:() => resolve(rows(peer(+id.at(-1))))}));
+    next();
+    await flush();
+    assert.equal(pending[0].id,"tt9:1:3");
+    now += 1600;
+    if (action === "Back") await native.closeNative();
+    else if (action === "changed account") f.account++;
+    else if (action === "delayed repeat") next();
+    else if (action === "Previous") assert.equal(native.nativeGamepadTarget()({action:"previous"}),true);
+    else {
+      f.player.querySelector("#pl-browse").click();
+      const episode = [...f.player.querySelectorAll(".pb-episode")].find(row => /S1 E1/.test(row.textContent));
+      assert.ok(episode);
+      episode.onclick();
+      if (episode.isConnected) episode.onclick();
+    }
+    await flush();
+    const back = action === "Previous" || action === "drawer";
+    assert.deepEqual(pending.map(x => x.id),back ? ["tt9:1:3","tt9:1:1"] : ["tt9:1:3"]);
+    pending[0].finish();
+    await flush(); await flush();
+    if (back) {
+      assert.deepEqual(f.starts,[75,null]);
+      pending[1].finish();
+      await flush(); await flush();
+    }
+    assert.deepEqual(f.starts,back ? [75,null,75] : action === "delayed repeat" ? [75,null,null] : [75,null]);
   });
 }

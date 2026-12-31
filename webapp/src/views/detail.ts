@@ -298,7 +298,12 @@ interface DetailState {
 type PlayHow = "viewer" | "binge";
 // A source change carries a clock. An episode change carries the action, even
 // when the viewer chose the very same episode that Next would have opened.
-type EpisodeRun = { current: () => boolean; shown: Map<Video, string> };
+type EpisodeRun = {
+  current: () => boolean;
+  shown: Map<Video, string>;
+  pending?: { token: number; from: Video; target: Video };
+  pressed?: { target: Video; at: number };
+};
 type PlayPosition = { seconds?: number; start?: "drawer" | "next"; run?: EpisodeRun };
 type ResumeStart = { position: number; current: () => boolean };
 
@@ -4222,6 +4227,7 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
     render();
   }
   const groupsAtPlay = owner?.groups;
+  const listingAtPlay = owner?.listingCurrent;
   const confirmQueue = (row: Stream) => {
     if (queued && owner?.queue === queued && !owner.privatePlayback && owner.groups === groupsAtPlay &&
         groupsAtPlay?.some(g => g.streams.includes(row)) && queueSource(row) && owner.sourcesCurrent?.() &&
@@ -4265,7 +4271,9 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
         !(item.type === "movie" && !episode || item.type === "series" && episode && !owner.liveEpisodes.has(episode))) return;
     const current = () => session() === currentPlayToken() && ownsSelection() && ownsProfile() && owner.meta === item &&
       owner.groups === groupsAtPlay && !!owner.sourcesCurrent?.() && !!owner.listingCurrent?.() && !owner.streamsLoading;
-    const episodes = () => current() && episode ? (item.videos ?? []).filter(v => !owner.liveEpisodes.has(v)) : [];
+    const changingEpisode = () => switching(session());
+    const canBrowse = () => current() || changingEpisode();
+    const episodes = () => canBrowse() && episode ? (item.videos ?? []).filter(v => !owner.liveEpisodes.has(v)) : [];
     const eligible = (video: Video) => !owner.incompleteEpisodes && !owner.liveChannel && !owner.liveEpisodes.has(video) &&
       !owner.ambiguousEpisodes?.has(video.id) && episodeHasAired(video) && !!item.videos?.includes(video) &&
       !item.videos.some(v => v !== video && (v.id === video.id || (v.season === video.season && v.episode === video.episode)));
@@ -4284,7 +4292,18 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
         !!owner.listingCurrent?.() && !owner.liveEpisodes.has(episode)) : undefined,
       timingAllowed: () => !scheduledSource && !owner.liveChannel && !isSchedule(item) &&
         (!episode || !owner.ambiguousEpisodes?.has(episode.id) && !owner.liveEpisodes.has(episode)),
-      item, episode, current, episodes, spoilerSafe: getSettings().spoilerSafe !== false,
+      item, episode, current: canBrowse, episodes, changingEpisode,
+      acceptNextPress(repairing) {
+        if (!run || !episode || !target) return true;
+        if (changingEpisode() && owner.openEpisode === target) return false;
+        // A fast answer can replace the controls between the two clicks
+        // of a double press. Do not delay a repair or a different choice.
+        const now = Date.now(), last = run.pressed;
+        if (!repairing && last?.target === episode && now >= last.at && now - last.at < 500) return false;
+        run.pressed = { target, at: now };
+        return true;
+      },
+      spoilerSafe: getSettings().spoilerSafe !== false,
       postPlay: end?.enabled ? () => {
         if (!current() || owner.mix || !end.permitted() || !owner.similarCurrent?.() ||
             (episode && (nextEpisode(episode) !== null || item.videos?.some(video => owner.liveEpisodes.has(video))))) return [];
@@ -4311,7 +4330,7 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
         if (ownsSelection() && ownsProfile()) navigate({ name: "detail", type: title.type, id: title.id });
       },
       previous: episode ? () => {
-        if (!current() || !eligible(episode)) return;
+        if (!canBrowse() || !eligible(episode)) return;
         const videos = sortedVideos(item.videos!);
         const previous = videos[videos.indexOf(episode) - 1];
         if (previous && eligible(previous) && (previous.season === 0) === (episode.season === 0) &&
@@ -4387,11 +4406,20 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
   // Only an in-player handoff carries this run. Reopening the same title starts
   // a fresh one. Keep frame receipts here and read the saved clock at playback.
   const series = meta?.id;
-  const run = owner && episode && meta?.type === "series" && !kids && !privatePlayback && !liveProgramme &&
+  const run: EpisodeRun | undefined = owner && episode && meta?.type === "series" && !kids && !privatePlayback && !liveProgramme &&
     !scheduledSource && !owner.onDemand ? position?.run?.current() ? position.run : {
       current: () => state === owner && owner.meta === meta && owner.id === series && meta.id === series && ownsProfile(),
       shown: new Map<Video, string>(),
     } : undefined;
+  // The title page displays the incoming episode while its list loads.
+  // The mounted player still owns the original catalogue for a newer
+  // episode choice, never for switching sources or writing progress.
+  const switching = (token: number) => {
+    const pending = run?.pending;
+    return !!pending && token === pending.token && token === currentPlayToken() && pending.from === episode &&
+      pending.target === owner?.openEpisode && !!owner.streamsLoading && state === owner && action === detailActionToken &&
+      !!owner.sourcesCurrent?.() && !!listingAtPlay?.() && !!run?.current();
+  };
   const episodeKey = () => JSON.stringify([episode?.id, episode?.season, episode?.episode]);
   const key = episodeKey();
   const markShown = () => {
@@ -4480,7 +4508,7 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
         : undefined,
       upNext: endPrompt(() => token),
       onNextEpisode: next && owner ? (current) => {
-        if (ownsSelection()) void playEpisodeById(run, next, owner, token, () => current() && ownsProfile(),
+        if (ownsSelection() || switching(token)) void playEpisodeById(run, next, owner, token, () => current() && ownsProfile(),
           started ? () => peer(target, "next") : null, "next", exact);
       } : undefined,
     });
@@ -5134,7 +5162,7 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
       return false;
     } : undefined,
     onNextEpisode: owner && next ? reason => {
-      if (!current()) return;
+      if (!current() && (reason === "eof" || !switching(token))) return;
       // A manual Next or preload never sees the observed-track exception. Pin the
       // original row before the episode switch replaces its listing.
       const claim = reason === "eof" && episode && target && groupsAtPlay && owner.groups === groupsAtPlay &&
@@ -5685,8 +5713,20 @@ async function playEpisodeById(run: EpisodeRun | undefined, episode: Video | "ch
       announceOnPage("Choose the next episode from the list.");
     }
   };
-  const previous = owner.openEpisode;
+  const pending = run?.pending;
+  const superseded = pending?.token === token && owner.streamsLoading && pending.target === owner.openEpisode ? pending : null;
+  const previous = superseded?.from ?? owner.openEpisode;
   if (episode === "choose" || !previous || (!fromDrawer && !exact?.())) return choose();
+  if (superseded?.target === episode) return;
+  if (superseded) owner.loading?.cancel();
+  if (superseded && owner.preparing?.episodeId === superseded.target.id) {
+    owner.preparing.request.cancel();
+    owner.preparing = null;
+  }
+  if (run && (fromDrawer || action === "next")) {
+    run.pending = { token, from: previous, target: episode };
+    if (fromDrawer) run.pressed = undefined;
+  }
   // Retire a pending lookup and its backup wave on a policy change. The drawer
   // is a deliberate selection and always retains the unfiltered episode list.
   const labels = fromDrawer || owner.mix || !previous.season ? undefined : owner.labels;
