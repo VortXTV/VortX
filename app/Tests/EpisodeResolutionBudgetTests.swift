@@ -20,8 +20,47 @@ import Foundation
         precondition(!entry.shouldResume(auto, nextButton: false))
         precondition(entry.shouldResume(EpisodeResolutionBudget(episodeID: "episode1", origin: .manual, now: 109), nextButton: false),
                      "Previous uses the target episode's saved position")
+        // Only the first frame in this player permits Next to reuse a previous position.
+        entry.firstFrame("episode1")
+        precondition(entry.resumesOnNext("episode1") && !entry.resumesOnNext("episode2"))
+        precondition(!entry.shouldResume(auto, nextButton: false))
+        precondition(entry.promotesPick("episode2", origin: .manual, nextButton: false))
+        precondition(!entry.promotesPick("episode2", origin: .manual, nextButton: true))
+        precondition(!entry.promotesPick("episode2", origin: .retry, nextButton: false))
+        precondition(!entry.promotesPick("episode3", origin: .manual, nextButton: false))
+        entry.restore("episode2", resume: false)
+        let nextRetry = EpisodeResolutionBudget(episodeID: "episode2", origin: .retry, now: 111)
+        precondition(!entry.shouldResume(nextRetry, nextButton: false))
+        entry.restore("episode2", resume: true)
+        precondition(entry.shouldResume(nextRetry, nextButton: false))
+        entry.firstFrame("episode2")
+        precondition(entry.shouldResume(auto, nextButton: false))
+        precondition(entry.shouldResume(manual, nextButton: true))
+        precondition(entry.shouldResume(nextRetry, nextButton: false))
+        precondition(!entry.shouldResume(EpisodeResolutionBudget(episodeID: "episode3", origin: .automatic, now: 115), nextButton: false))
+        entry.restore("episode2", resume: false)
+        precondition(entry.shouldResume(nextRetry, nextButton: false), "a restored attempt cannot erase a confirmed watch")
+        precondition(entry.resumesOnNext("episode1") && !entry.resumesOnNext("episode3"))
+        var secondPlayer = EpisodeStartPosition()
+        precondition(!secondPlayer.shouldResume(auto, nextButton: false))
         let detailRoutes = try! String(contentsOfFile: "app/SourcesiOS/iOSDetailView.swift", encoding: .utf8)
         let tvRoutes = try! String(contentsOfFile: "app/SourcesTV/TVPlayerView.swift", encoding: .utf8)
+        let playerRoutes = try! String(contentsOfFile: "app/Sources/PlayerScreen.swift", encoding: .utf8)
+        let preparer = try! String(contentsOfFile: "app/SourcesiOS/iOSNextEpisodePreparer.swift", encoding: .utf8)
+        for client in [playerRoutes, tvRoutes] {
+            let start = client.range(of: "let resumeEpisode = episodeStart.shouldResume(")!
+            let gate = client.range(of: "guard ownsRelease,", range: start.upperBound..<client.endIndex)
+            precondition(gate != nil && client.contains("episodeStart.firstFrame(") && client.contains("episodeStart.restore("))
+            precondition(client.contains("replaceWaiting: pickingStart") && client.contains("if !pickingStart, let pending = pendingAdvance"))
+        }
+        precondition(playerRoutes.contains("if !pickingStart, origin != .retry") &&
+                     playerRoutes.contains("let requestedResume = resumeEpisode ? es.resume : 0") &&
+                     playerRoutes.contains("requestedResume: requestedResume,") &&
+                     playerRoutes.contains("resumeOnNext: episodeStart.resumesOnNext(nextID)"))
+        precondition(preparer.contains("startAtSeconds: request.resumeOnNext ? retained.resume : 0,") &&
+                     preparer.contains("startAtSeconds: request.resumeOnNext ? resume : 0,") &&
+                     detailRoutes.contains("startAtSeconds: request.resumeOnNext ? resolvedResume : 0,") &&
+                     tvRoutes.contains("episodeStart.resumesOnNext($0.videoId) ? localPreparedResumeOffset(for: $0) : 0"))
         for (source, expected) in [(detailRoutes, 2), (tvRoutes, 1)] {
             precondition(source.components(separatedBy: "resolutionBudget.collectRanked(").count - 1 == expected)
             precondition(source.components(separatedBy: "refind: refind, isCurrent: admitted").count - 1 == expected)
@@ -177,7 +216,7 @@ import Foundation
         // A duplicate at 99 ms must join before either the preparation or the deadline is replaced.
         let advance = ios.components(separatedBy: "private func goToEpisode(_ videoId: String,").last!
         let beforeTake = advance.components(separatedBy: "let retainedPreparedEpisode = takePreparedEpisode(").first!
-        let join = beforeTake.components(separatedBy: "if origin != .retry, origin != .languageRecovery,").last!
+        let join = beforeTake.components(separatedBy: "if !pickingStart, origin != .retry, origin != .languageRecovery,").last!
         precondition(join != beforeTake && join.contains("owner.videoID == videoId")
                      && join.contains("episodeResolveGeneration == owner.episodeGeneration")
                      && join.contains("episodeResolutionTask?.isCancelled == false")

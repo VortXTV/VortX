@@ -149,7 +149,7 @@ final class iOSNextEpisodePreparer: ObservableObject {
             let owner = VortXPreparedRemuxOwnerIdentity(mediaID: retained.meta.videoId,
                 generation: request.preparedRemuxGeneration, sourceSignature: signature)
             guard let handle = await AVPlayerEngineController.prepareRemuxTransport(input: url,
-                headers: stream.requestHeaders, mode: remuxMode, startAtSeconds: retained.resume,
+                headers: stream.requestHeaders, mode: remuxMode, startAtSeconds: request.resumeOnNext ? retained.resume : 0,
                 ownerIdentity: owner,
                 initialAudioLanguages: PlayerAutomaticCaptionChoice.preparedAudio(retained.meta, episodeAudio: choice.audioLanguage)
             ) else { return unconfirmed }
@@ -266,7 +266,7 @@ final class iOSNextEpisodePreparer: ObservableObject {
             let owner = VortXPreparedRemuxOwnerIdentity(mediaID: playbackMeta.videoId,
                 generation: request.preparedRemuxGeneration, sourceSignature: signature)
             if let handle = await AVPlayerEngineController.prepareRemuxTransport(input: url, headers: best.requestHeaders,
-                mode: remuxMode, startAtSeconds: resume, ownerIdentity: owner,
+                mode: remuxMode, startAtSeconds: request.resumeOnNext ? resume : 0, ownerIdentity: owner,
                 initialAudioLanguages: PlayerAutomaticCaptionChoice.preparedAudio(playbackMeta, episodeAudio: choice.audioLanguage)
             ) {
                 attachment = VortXPreparedRemuxAttachment(handle: handle, ownerIdentity: owner)

@@ -1,14 +1,30 @@
 import Foundation
 
-/// Next starts a new watch. Retain that choice across source and language retries
-/// without changing how those attempts are ranked or which releases are allowed.
+/// A new episode starts at zero on Next. Going back and forward in this player
+/// preserves progress, as does choosing an episode explicitly in the list.
 struct EpisodeStartPosition: Equatable {
+    private var viewed = Set<String>()
     private var fromBeginning: String?
+
+    func resumesOnNext(_ id: String) -> Bool { viewed.contains(id) }
+
+    mutating func firstFrame(_ id: String) {
+        viewed.insert(id)
+        if fromBeginning == id { fromBeginning = nil }
+    }
+
+    func promotesPick(_ id: String, origin: EpisodeResolutionBudget.Origin, nextButton: Bool) -> Bool {
+        origin == .manual && !nextButton && fromBeginning == id
+    }
+
+    mutating func restore(_ id: String, resume: Bool) {
+        fromBeginning = resume || resumesOnNext(id) ? nil : id
+    }
 
     mutating func shouldResume(_ budget: EpisodeResolutionBudget, nextButton: Bool) -> Bool {
         switch budget.origin {
-        case .automatic: fromBeginning = budget.episodeID
-        case .manual: fromBeginning = nextButton ? budget.episodeID : nil
+        case .automatic: restore(budget.episodeID, resume: false)
+        case .manual: restore(budget.episodeID, resume: !nextButton)
         case .languageRecovery, .sourceRecovery, .retry: break
         }
         return fromBeginning != budget.episodeID

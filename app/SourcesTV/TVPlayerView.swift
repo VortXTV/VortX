@@ -1281,6 +1281,7 @@ struct TVPlayerView: View {
         let retryVideo: CoreVideo
         let title: String
         var generation: Int
+        let resumeEpisode: Bool
         var debridRef: DebridPlaybackRef? = nil
         var url: URL? = nil
         var issued = false
@@ -2632,6 +2633,11 @@ struct TVPlayerView: View {
         // Delayed acceptance must also reveal; keep this before the existing one-shot effects latch.
         if pendingAdvance == nil, assetSanityDeferredStartToken == loadToken,
            assetSanityAttempt.isAccepted(owner: loadToken) {
+            if !leftPlayback, privatePlayback == nil, !isTrailer, !isCurrentLiveStream,
+               coordinator.player?.activeLoadToken == loadToken, playbackMutationTarget.stillOwnsCurrentContext(core: core),
+               let id = curMeta?.videoId, !episodeStart.resumesOnNext(id) {
+                episodeStart.firstFrame(id)
+            }
             let firstStart = firstFrameCover.revealedMedia != firstFrameCoverMedia
             if firstFrameCover.acceptStart(callbackOwner: loadToken,
                 activeOwner: coordinator.player?.activeLoadToken,
@@ -7567,6 +7573,7 @@ struct TVPlayerView: View {
                 if let priorPending, priorPending.issued, !priorPending.terminal,
                    priorPending.loadToken == coordinator.player?.activeLoadToken {
                     pendingAdvance = priorPending
+                    episodeStart.restore(priorPending.meta.videoId, resume: priorPending.resumeEpisode)
                     switchingEpisode = true; reconnecting = true
                     return false
                 }
@@ -7580,6 +7587,7 @@ struct TVPlayerView: View {
                 ) {
                     previous.terminal = true
                     pendingAdvance = previous
+                    episodeStart.restore(previous.meta.videoId, resume: previous.resumeEpisode)
                 } else if let priorPending {
                     failedEpisodeResolutionTarget = priorPending.retryVideo
                 }
@@ -16251,6 +16259,7 @@ struct TVPlayerView: View {
         var restored = superseded.pending
         restored.generation = episodeSwitchGeneration
         pendingAdvance = restored
+        episodeStart.restore(restored.meta.videoId, resume: restored.resumeEpisode)
         failedEpisodeResolutionTarget = nil
         pendingAdvance?.generation = episodeSwitchGeneration
         restoreEpisodeSourceSnapshot(superseded.source, for: restored)
@@ -16347,7 +16356,8 @@ struct TVPlayerView: View {
         // deliberately remains on the outgoing episode until first frame, so recomputing the neighbour otherwise
         // selects the same target and cancels/restarts its slow resolve forever. A genuinely different episode
         // still falls through and supersedes as before.
-        if let pending = pendingAdvance,
+        let pickingStart = episodeStart.promotesPick(v.id, origin: retryingAudio ? .languageRecovery : origin, nextButton: nextButton)
+        if !pickingStart, let pending = pendingAdvance,
            pending.meta.videoId == v.id,
            !pending.terminal {
             DiagnosticsLog.log(
@@ -16358,13 +16368,14 @@ struct TVPlayerView: View {
         }
         let resolutionBudget = inheritedBudget ?? EpisodeResolutionBudget(episodeID: v.id,
             origin: retryingAudio ? .languageRecovery : origin, now: ProcessInfo.processInfo.systemUptime)
+        let resumeEpisode = episodeStart.shouldResume(resolutionBudget, nextButton: nextButton)
         if inheritedBudget == nil, watchPartyScenePhase == .active,
            resolutionBudget.origin == .manual || resolutionBudget.origin == .automatic,
            let flight = nextSourceJoin,
            flight.isWaiting || (preloaded == nil && preloadTask?.isCancelled == false),
            flight.join(episodeID: v.id, generation: preloadGeneration,
                        startedAt: resolutionBudget.startedAt, admissionDeadline: resolutionBudget.admissionDeadline,
-                       resume: { [weak flight] in
+                       replaceWaiting: pickingStart, resume: { [weak flight] in
                guard let flight, nextSourceJoin === flight,
                      allEpisodes.first(where: { $0.id == v.id }) == v,
                      resolutionBudget.canAdmit(at: ProcessInfo.processInfo.systemUptime) else { return }
@@ -16409,7 +16420,6 @@ struct TVPlayerView: View {
             presentTerminalLoadFailure()
             return false
         }
-        let resumeEpisode = episodeStart.shouldResume(resolutionBudget, nextButton: nextButton)
         if languageRejectedEpisodeID != v.id || (!retryingAudio && openingRetry == nil) {
             languageRejectedEpisodeID = v.id
             languageRejectedStreams = []
@@ -16504,7 +16514,7 @@ struct TVPlayerView: View {
             meta: newMeta,
             retryVideo: v,
             title: "\(m.name) · S\(v.season ?? 0)E\(v.episodeNumber) · \(v.episodeTitle)",
-            generation: episodeGeneration)
+            generation: episodeGeneration, resumeEpisode: resumeEpisode)
         let resolutionOwner = EpisodeResolutionOwner(
             episodeGeneration: episodeGeneration,
             sourceGeneration: sourceGeneration,
@@ -17327,7 +17337,7 @@ struct TVPlayerView: View {
                 )
             }
             let preparedResumeOrigin = preparedMeta.map {
-                localPreparedResumeOffset(for: $0)
+                episodeStart.resumesOnNext($0.videoId) ? localPreparedResumeOffset(for: $0) : 0
             } ?? 0
             let completion = preloadPolicy.complete(
                 attempt,

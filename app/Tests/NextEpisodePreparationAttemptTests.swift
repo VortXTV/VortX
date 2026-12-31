@@ -11,10 +11,12 @@ struct NextEpisodePreparationRequest: Equatable, Sendable {
     let nearCredits: Bool
     let protectedTorrentHash: String?
     let preparedRemuxGeneration: UInt64
+    let resumeOnNext: Bool
     let prepareLocalAVPlayerRemux: Bool
 
     init(episodeID: String, attemptSequence: Int, deadline: TimeInterval, nearCredits: Bool,
          protectedTorrentHash: String?, preparedRemuxGeneration: UInt64 = 0,
+         resumeOnNext: Bool = false,
          prepareLocalAVPlayerRemux: Bool = false) {
         self.episodeID = episodeID
         self.attemptSequence = attemptSequence
@@ -22,6 +24,7 @@ struct NextEpisodePreparationRequest: Equatable, Sendable {
         self.nearCredits = nearCredits
         self.protectedTorrentHash = protectedTorrentHash
         self.preparedRemuxGeneration = preparedRemuxGeneration
+        self.resumeOnNext = resumeOnNext
         self.prepareLocalAVPlayerRemux = prepareLocalAVPlayerRemux
     }
 }

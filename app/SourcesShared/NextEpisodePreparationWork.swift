@@ -14,6 +14,7 @@ struct NextEpisodePreparationRequest: Equatable, Sendable {
     /// Player-owned generation minted before source work begins. Unlike the source deadline, this
     /// identity survives while an already-selected local AVPlayer remux waits for the one producer slot.
     let preparedRemuxGeneration: UInt64
+    let resumeOnNext: Bool
     /// Snapshot of the mounted playback route. The detail resolver has no player controller of its own, so it
     /// may prepare an on-device AVPlayer transport only when the player that requested this work says so.
     let prepareLocalAVPlayerRemux: Bool
@@ -29,6 +30,7 @@ struct NextEpisodePreparationRequest: Equatable, Sendable {
         nearCredits: Bool,
         protectedTorrentHash: String?,
         preparedRemuxGeneration: UInt64 = 0,
+        resumeOnNext: Bool = false,
         prepareLocalAVPlayerRemux: Bool = false,
         retainedTorrentLease: PreparedTorrentEngineLease? = nil
     ) {
@@ -38,6 +40,7 @@ struct NextEpisodePreparationRequest: Equatable, Sendable {
         self.nearCredits = nearCredits
         self.protectedTorrentHash = protectedTorrentHash
         self.preparedRemuxGeneration = preparedRemuxGeneration
+        self.resumeOnNext = resumeOnNext
         self.prepareLocalAVPlayerRemux = prepareLocalAVPlayerRemux
         self.retainedTorrentLease = retainedTorrentLease
     }
