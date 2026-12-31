@@ -41,6 +41,7 @@ internal class LastStreamStore(
         val series: String, val family: String?, val country: String?, val service: String?,
         val height: Int?, val grade: Int?, val year: Int?, val independent: Boolean,
         val picture: StreamRanking.EpisodePicture? = null,
+        val rankingTeam: String? = null, val rankingLanguage: String? = null,
     )
 
     enum class UpNextMatch { TEAM, FORMAT, OTHER, CONFLICT }
@@ -99,6 +100,20 @@ internal class LastStreamStore(
             if (hint.series != digest(source.addon, series)) return null
             return hint.country == country?.let { digest(series, it) } && (years == null || hint.year == null ||
                 hint.year in years || years.first == years.last && kotlin.math.abs(hint.year - years.first) == 1)
+        }
+
+        // A file without a proven edition can affect order only. It cannot identify a resume,
+        // relax a title check, grant an audio intent or contradict an otherwise admissible row.
+        fun ranksWithTeam(row: StreamSource, groups: List<StreamGroup>, profile: String, season: Int, episode: Int): Boolean {
+            val team = format?.rankingTeam ?: return false
+            if (installation == null || source.addon != row.addon || installation != installationFor(groups, row, profile))
+                return false
+            val name = WatchedRelease.presentedName(row, season, episode) ?: return false
+            if (!allowsAlias(row) || rememberedSeries(name.series, name.country, name.year?.let { it..it }) != true)
+                return false
+            val file = StreamRanking.mediaFileTags(row.filename ?: return false)
+            return file.team != null && digest(row.addon, name.series, name.country, file.team) == team &&
+                (format.height == null || format.height == file.height) && (format.grade == null || format.grade == file.grade)
         }
 
         fun upNextMatch(
@@ -203,6 +218,7 @@ internal class LastStreamStore(
         progressOwner: String,
         groups: List<StreamGroup>? = null,
         dialogue: String? = null,
+        heardLanguage: String? = null,
     ): Unit = synchronized(lock) {
         source ?: return
         if (playable.privateSession != null || progressOwner.isBlank() || playable.isTrailer || playable.isLive) return
@@ -246,11 +262,14 @@ internal class LastStreamStore(
         val format = edition?.formatFor(source.addon)?.copy(picture = StreamRanking.episodePicture(source.filename))
             ?: if (mediaType == MediaType.SERIES && installation != null && video != null && season != null && episode != null)
                 WatchedRelease.presentedName(source, season, episode)?.let { name ->
-                    // Title evidence only. No edition key, team, service, picture or quality preference.
+                    val file = StreamRanking.mediaFileTags(source.filename.orEmpty())
                     UpNextFormat(digest(source.addon, name.series), null, name.country?.let { digest(name.series, it) },
-                        name.service.takeIf { it.isNotEmpty() }?.let { digest(source.addon, it) }, null, null, name.year, false)
+                        name.service.takeIf { it.isNotEmpty() }?.let { digest(source.addon, it) },
+                        file.height, file.grade, name.year, false, StreamRanking.episodePicture(source.filename),
+                        rankingTeam = file.team?.let { digest(source.addon, name.series, name.country, it) })
                 } else null
-        write(saved.copy(editionKey = edition?.teamKey(source.addon), format = format,
+        val rankingLanguage = playbackAudioLanguage(dialogue) ?: playbackAudioLanguage(heardLanguage)
+        write(saved.copy(editionKey = edition?.teamKey(source.addon), format = format?.copy(rankingLanguage = rankingLanguage),
             dialogue = edition?.let { playbackAudioLanguage(dialogue) }), receipt)
         latestPosition = receipt
     }
@@ -308,7 +327,7 @@ internal class LastStreamStore(
     }
 
     fun saveProgress(mediaId: String, progressOwner: String, positionMs: Long, force: Boolean = false,
-                     dialogue: String? = null): Unit = synchronized(lock) {
+                     dialogue: String? = null, heardLanguage: String? = null): Unit = synchronized(lock) {
         val receipt = latestPosition ?: return
         if (progressOwner != receipt.mount || receipt.account != owner() || receipt.profile != activeProfileId()) return
         val now = System.currentTimeMillis()
@@ -316,9 +335,11 @@ internal class LastStreamStore(
         if (receipt.mediaId != mediaId) return
         val current = load(mediaId, receipt.mediaType) ?: return
         if (receipt !== latestPosition) return
-        val heard = current.editionKey?.let { playbackAudioLanguage(dialogue) }
+        val chosen = playbackAudioLanguage(dialogue)
+        val rank = chosen ?: playbackAudioLanguage(heardLanguage) ?: current.format?.rankingLanguage
         write(current.copy(positionMs = positionMs.coerceAtLeast(0L), timestampMs = now,
-            dialogue = heard ?: current.dialogue), receipt)
+            format = current.format?.copy(rankingLanguage = rank),
+            dialogue = current.editionKey?.let { chosen } ?: current.dialogue), receipt)
     }
 
     private fun write(record: Record, receipt: PositionReceipt) {
@@ -424,6 +445,8 @@ internal class LastStreamStore(
                 put("year", format.year)
                 put("independent", format.independent)
                 format.picture?.let { put("picture", it.name) }
+                format.rankingTeam?.let { put("rankingTeam", it) }
+                format.rankingLanguage?.let { put("rankingLanguage", it) }
             })
         }
         record.dialogue?.let { put("dialogue", it) }
@@ -513,7 +536,8 @@ internal class LastStreamStore(
                 UpNextFormat(requireNotNull(it.digestOrNull("series")), it.digestOrNull("family"),
                     it.digestOrNull("country"), it.digestOrNull("service"), it.optIntOrNull("height"),
                     it.optIntOrNull("grade"), it.optIntOrNull("year"), it.optBoolean("independent"),
-                    StreamRanking.EpisodePicture.entries.firstOrNull { mode -> mode.name == it.optStringOrNull("picture") })
+                    StreamRanking.EpisodePicture.entries.firstOrNull { mode -> mode.name == it.optStringOrNull("picture") },
+                    it.digestOrNull("rankingTeam"), playbackAudioLanguage(it.optStringOrNull("rankingLanguage")))
             },
             dialogue = playbackAudioLanguage(json.optStringOrNull("dialogue")),
         ).let { saved ->
@@ -614,7 +638,13 @@ internal class LastStreamStore(
                     description = row.description?.withSavedCount(source.description),
                 ) == source
 
-        private val seeders = Regex("""(?i)(?<!\S)(?:👤|👥|seeders?[ \t]*[:=]|seeds?[ \t]*[:=])[ \t]*([0-9]{1,8})(?=\s|$|[|•·])""")
+        // A lone S is also used for season. Never fold a single digit, a padded season,
+        // a following episode field or a measured size into a changing count.
+        private val seeders = Regex(
+            """(?i)(?<!\S)(?:[👤👥🌱]\uFE0F?|seed(?:er)?s?(?:[ \t]*[:=]|[ \t]+)|s:[ \t]*(?=[1-9][0-9]))[ \t]*""" +
+                """([0-9]{1,3}(?:[,.][0-9]{3}){1,2}|[0-9]{1,8}(?:[.,][0-9]{1,2})?k|[0-9]{1,8})""" +
+                """(?=\s|$|[|•·])(?![ \t]*(?:[kmgt]i?b\b|e(?:p(?:isode)?)?[ ._:=0-9-]))""",
+        )
         private fun String.withSavedCount(saved: String?): String {
             if (saved == null || this == saved || length > 2048) return this
             val count = seeders.find(this)?.groups?.get(1) ?: return this

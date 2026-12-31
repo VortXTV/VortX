@@ -2,6 +2,7 @@ package com.vortx.android.player.warm
 
 import com.vortx.android.debrid.DebridFileSelection
 import com.vortx.android.debrid.DebridResolver
+import com.vortx.android.engine.SourceTitleMatch
 import com.vortx.android.engine.StreamRanking
 import com.vortx.android.model.PlaybackContext
 import okhttp3.HttpUrl
@@ -81,6 +82,74 @@ internal val namedFileFields = setOf("filename", "file", "path", "name")
 internal val absoluteAnimeFile = Regex(
     """(?i)^((?:\[[\p{L}\p{N}][\p{L}\p{N} ._-]{0,47}][ _]+)?[\p{L}\p{N}][\p{L}\p{N} ._'-]{0,120}?)[ _]+-[ _]+([0-9]{1,4})(?:v[0-9]{1,2})?[ _]+(?:\[(?:2160|1080|720)p]|\((?:2160|1080|720)p\))(?:[ _]*\[(?:[hx]\.?26[45]|hevc|av1|[a-f0-9]{8})]){0,4}\.(?:mkv|mp4|webm)$""",
 )
+
+internal val episodeMarker = Regex("""(?i)(?<![a-z0-9])(?:s[0-9]+[ ._-]*ep?[ ._-]*[0-9]+|[0-9]{1,2}x[0-9]{1,3}|season[ ._-]+[0-9]+[ ._-]+episode[ ._-]+[0-9]+)""")
+internal val seasonHeading = Regex(
+    """(?i)(?<![a-z0-9])s(?:easons?[ ._-]+)?([0-9]{1,4})(?![a-z0-9])""" +
+        """(?:[ ._]*(?:\p{Pd}|to|~)[ ._]*(?:s(?:easons?[ ._-]+)?)?([0-9]{1,4})(?![a-z0-9]))?""",
+)
+internal val ordinalSeason = Regex("""(?i)(?:^|[ ._-])([0-9]{1,4})(?:st|nd|rd|th)[ ._-]+season(?![a-z0-9])""")
+internal val episodeExtra = Regex("""(?i)(?<![\p{L}\p{N}])(?:samples?|trailers?|previews?|featurettes?)\d*(?![\p{L}\p{N}])""")
+
+// Credits can lead a named media member, including the leaf of a delivery URL.
+// Inspect the original bracket before any display formatting strips it.
+private val bracketEpisode = Regex("""(?i)(?<![a-z0-9])(?:ep(?:isode)?|e)[ ._-]*[0-9]{1,4}(?![a-z0-9])""")
+private const val MEMBER_TAG = """\[([\p{L}\p{N} ._-]{1,48})]"""
+private val memberTag = Regex(MEMBER_TAG)
+private val memberCredit = Regex("""(?<![^/\\])(?:$MEMBER_TAG[ ._-]*){1,8}(?=[\p{L}\p{N}])""")
+// "Bonus-Raws" and "PV-Subs" are teams. A stand-alone [Bonus] or [PV] is a clip.
+private val clipTag = Regex(
+    """(?:(?:teasers?|bonus|nced|ncop|making of|gag reels?|deleted scenes?|creditless|openings?|endings?|""" +
+        """promos?|pv|op|ed|extras?|menus?|interviews?|specials?|cm|clips?|recaps?|bloopers?|sp|bts|behind the scenes)(?: ?\d+)?(?: |$))+""",
+)
+internal fun String.withoutMemberCredit(): String? {
+    if ('[' !in this) return this
+    for (credits in memberCredit.findAll(this)) for (match in memberTag.findAll(credits.value)) {
+        val tag = match.groupValues[1]
+        if (episodeExtra.containsMatchIn(tag) || clipTag.matches(SourceTitleMatch.normalized(tag)) ||
+            episodeMarker.containsMatchIn(tag) || seasonHeading.containsMatchIn(tag) ||
+            ordinalSeason.containsMatchIn(tag) || bracketEpisode.containsMatchIn(tag) ||
+            tag.trim().all(Char::isDigit)) return null
+    }
+    return memberCredit.replace(this, "")
+}
+
+// Some fansub names put a season before a spaced episode ordinal. Only
+// project the coordinate for label checks. Delivery and release facts stay raw.
+private val animeExtensions = setOf("mkv", "mp4", "webm")
+private val animeSeason = Regex(
+    """(?i)[ _]+(?:s(?:eason[ _]+)?([0-9]{1,3})|([0-9]{1,3})(?:st|nd|rd|th)[ _]+season)[ _]+-[ _]+([0-9]{1,4})(?:v[0-9]{1,2})?""",
+)
+private val spacedNumber = Regex("""[ _]+-[ _]+[0-9]""")
+private val animeQuality = Regex(
+    """(?i)\[((?:2160|1080|720)p)(?:[ _]+(?:cr|nf|web[ ._-]?dl|avc|hevc|aac|[hx]\.?26[45]|av1)){1,8}](?:[ _]*\[multi[ _]?subs?])?""",
+)
+internal fun String.numberedLabel() = checkedNumberedLabel() ?: this
+
+// An unrecognized spelling is neutral. A conflicting season or a second
+// ordinal on a season-labelled member must veto even a named query field.
+private fun String.checkedNumberedLabel(): String? {
+    if (" - " !in this && "_-_" !in this) return this
+    val leaf = substringAfterLast('/').substringAfterLast('\\')
+    val extension = leaf.substringAfterLast('.', "").lowercase()
+    if (extension !in animeExtensions || episodeMarker.containsMatchIn(leaf) || !spacedNumber.containsMatchIn(leaf))
+        return this
+    if (leaf.withoutMemberCredit() == null) return null
+    val short = animeQuality.replace(leaf, "[$1]")
+    val episode = animeSeason.find(short)
+    if (episode == null) {
+        if (seasonHeading.containsMatchIn(short) || ordinalSeason.containsMatchIn(short)) return null
+        return if (short != leaf && absoluteAnimeFile.matches(short)) dropLast(leaf.length) + short else this
+    }
+    val name = short.take(episode.range.first)
+    if (name.isBlank() || seasonHeading.containsMatchIn(name) || ordinalSeason.containsMatchIn(name)) return null
+    val (season, ordinal, number) = episode.destructured
+    if (season.ifEmpty { ordinal }.toInt() == 0 || number.toInt() == 0) return null
+    val suffix = short.drop(episode.range.last + 1)
+    if (!suffix.equals(".$extension", true) && !absoluteAnimeFile.matches("$name - $number$suffix")) return null
+    return dropLast(leaf.length) + name + " S" + season.ifEmpty { ordinal } + "E" + number + suffix
+}
+
 // A spaced dash can introduce a numbered title or a zero-padded absolute number
 // followed by a title. Leave standalone/range continuations for the strict parser.
 private val numberInTitle = Regex(
@@ -128,7 +197,16 @@ private fun String.ordinalDisagrees(target: DebridResolver.Episode): Boolean {
 }
 
 internal fun episodeFileClaim(name: String, target: DebridResolver.Episode): Boolean? {
-    val coordinates = numberedFile.replace(storageDirectory.replace(name, "/"), "S$1E$2")
+    val projected = name.checkedNumberedLabel() ?: return false
+    val leaf = projected.substringAfterLast('/').substringAfterLast('\\')
+    if (projected != name && projected != leaf) {
+        for (part in projected.dropLast(leaf.length).split('/', '\\')) {
+            val season = standaloneSeason.matchEntire(part)?.groupValues?.get(1)?.toInt()
+            val episode = standaloneEpisode.matchEntire(part)?.groupValues?.get(1)?.toInt()
+            if (season != null && season != target.season || episode != null && episode != target.episode) return false
+        }
+    }
+    val coordinates = numberedFile.replace(storageDirectory.replace(projected, "/"), "S$1E$2")
     if (repeatedTitle.findAll(coordinates).any { it.groupValues[2].toIntOrNull() != it.groupValues[3].toInt() })
         return false
     val normalized = repeatedTitle.replace(coordinates, "$1")
@@ -148,7 +226,6 @@ internal fun episodeFileClaim(name: String, target: DebridResolver.Episode): Boo
         return false
     val standard = DebridFileSelection.episodeClaim(numberInTitle.replace(normalized, "$1 "), target)
     if (standard == false) return false
-    val leaf = name.substringAfterLast('/').substringAfterLast('\\')
     val anime = absoluteAnimeFile.matchEntire(leaf)
     if (anime != null) return target.season == 1 && anime.groupValues[2].toInt() == target.episode
     return if (standard == null && leaf.ordinalDisagrees(target)) false else standard
@@ -292,7 +369,22 @@ internal fun HttpUrl.episodeLinkAgrees(season: Int?, episode: Int?): Boolean {
 
 internal fun HttpUrl.episodeLinkAgrees(context: PlaybackContext?): Boolean {
     val episode = context?.takeIf { it.isSeriesEpisode && it.hasExplicitSeason && it.hasExplicitEpisode }
-    return episodeLinkAgrees(episode?.season, episode?.episode)
+    if (!episodeLinkAgrees(episode?.season, episode?.episode)) return false
+    if (episode == null) return true
+    // An ordinal can be checked against the mounted show at every redirect.
+    // Keep the actual URL and all named fields, including repeated parameters.
+    fun agreesWithShow(value: String): Boolean {
+        val leaf = value.substringAfterLast('/').substringAfterLast('\\')
+        val projected = leaf.numberedLabel()
+        if (projected == leaf) return true
+        val label = projected.withoutMemberCredit() ?: return false
+        val name = numberedFile.find(label)?.let { label.take(it.range.first) }
+            ?: absoluteAnimeFile.matchEntire(label)?.groupValues?.get(1) ?: return false
+        return SourceTitleMatch.normalized(name) == SourceTitleMatch.normalized(episode.title)
+    }
+    return agreesWithShow(pathSegments.last()) && (0 until querySize).all { index ->
+        queryParameterName(index).lowercase() !in namedFileFields || agreesWithShow(queryParameterValue(index).orEmpty())
+    }
 }
 
 internal val mediaExtensions = setOf("mkv", "mp4", "m4v", "webm", "mov", "avi", "ts", "m2ts", "m3u8", "mpd")

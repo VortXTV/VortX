@@ -14,6 +14,7 @@ import com.vortx.android.profile.LastStreamStore
 import com.vortx.android.profile.ProfileStore
 import com.vortx.android.profile.UserProfile
 import com.vortx.android.sources.SourcePinOrigin
+import com.vortx.android.sources.SourcePrefsSnapshot
 import com.vortx.android.sync.RevisionContext
 import org.json.JSONObject
 import org.junit.After
@@ -116,6 +117,128 @@ class ContinueWatchingLabelTest {
     }
 
     private fun store() = LastStreamStore(context) { profile }
+
+    private fun release(series: String, number: Int, team: String, key: String, news: Boolean,
+                        mode: String = "SDR", audio: String? = null): StreamSource {
+        val name = "$series.S01E0$number.1080p.WEB-DL.$mode.x265-$team.mkv"
+        return row(name, news).copy(id = key, nativePlaybackToken = "token-$key",
+            url = if (news) null else "https://media.invalid/open/$key?sig=private-$key",
+            nzbUrl = if (news) "https://news.invalid/entry/$key?sig=private-$key" else null,
+            description = audio?.let { "Audio: $it" })
+    }
+
+    private fun remembered(detail: MetaDetail, watched: StreamSource, choice: String? = null,
+                           heard: String? = null, progress: String? = null): LastStreamStore.Record {
+        val video = Playable(watched.url ?: "https://media.invalid/resolved", detail.name, watchPartyVideoId = previous.id,
+            mediaRef = MediaRef(true, detail.id, season = 1, episode = 5, title = detail.name))
+        store().saveReady(detail.id, detail.type, video, watched, null, null, "presented", listOf(group(watched)), choice, heard)
+        if (progress != null) store().saveProgress(detail.id, "presented", 10_000L, force = true, heardLanguage = progress)
+        store().saveProgress(detail.id, "stale", 11_000L, force = true, heardLanguage = "de")
+        LastStreamStore.resetOwnerForTest()
+        LastStreamStore.activateAccount("viewer")
+        return requireNotNull(store().load(detail.id, detail.type))
+    }
+
+    private fun ordered(detail: MetaDetail, saved: LastStreamStore.Record, vararg choices: StreamSource,
+                        prefs: SourcePrefsSnapshot = SourcePrefsSnapshot.DEFAULT, pin: Boolean = false,
+                        origin: String = previous.id, owner: String = profile): List<StreamSource> {
+        val groups = listOf(group(choices.first()).copy(streams = choices.toList()))
+        val labels = upNextLabels(detail, target, saved, groups, owner)
+        return continueWatchingSources(null, choices.first(), choices.toList(), null, target, episodeCheck = labels)
+            .orderedForUpNext(saved, origin, target, groups, owner, prefs, pin)
+    }
+
+    @Test fun aPreviouslyPlayedLongerTitleCannotDisplaceTheCatalogueShow() {
+        for (news in listOf(true, false)) for ((title, wrong) in listOf("Dark" to "Dark.Matter",
+            "Ghosts" to "Ghosts.of.Beirut", "You" to "You.Me.Her", "From" to "From.Dusk.Till.Dawn")) {
+            val detail = show(title)
+            val saved = remembered(detail, release(wrong, 5, "FLUX", "before", news))
+            val other = release(wrong, 6, "FLUX", "other", news)
+            val right = release(title, 6, "NTb", "right", news)
+            assertEquals(title, listOf(right), ordered(detail, saved, other, right))
+            check(other, detail, false, saved)
+        }
+    }
+
+    @Test fun aPlainRowWinsWithinTheSameReleaseButAnUnfamiliarHeadingIsStillUsable() {
+        val detail = show("Fargo")
+        for (news in listOf(true, false)) for (family in listOf(null, "fixed")) {
+            val saved = remembered(detail, release("Fargo", 5, "FLUX", "old", news).copy(bingeGroup = family))
+            val plain = release("Fargo", 6, "FLUX", "plain", news).copy(bingeGroup = family)
+            for (heading in listOf("Kitchen Show S01", "The Sopranos S01E06", "Fargo Extra S01", "Kitchen Show", "Best Match")) {
+                val odd = release("Fargo", 6, "FLUX", "odd", news).copy(bingeGroup = family,
+                    description = "$heading\n${plain.filename}")
+                assertEquals(heading, listOf(plain, odd), ordered(detail, saved, odd, plain))
+                assertEquals(listOf(odd), ordered(detail, saved, odd))
+                assertEquals(listOf(plain, odd), ordered(detail, saved, plain, odd))
+            }
+        }
+    }
+
+    @Test fun aPresentedUngroupedTeamOrdersOnlyAdmittedRowsFromItsOwnInstallation() {
+        for (news in listOf(true, false)) {
+            val detail = show("Money Heist")
+            val saved = remembered(detail, release("La.Casa.de.Papel", 5, "FLUX", "prior", news, "HDR10"))
+            val same = release("La.Casa.de.Papel", 6, "FLUX", "same", news, "HDR10")
+            val other = release("Money.Heist", 6, "NTb", "other", news)
+            val sdr = release("La.Casa.de.Papel", 6, "FLUX", "sdr", news)
+            assertNull(saved.editionKey)
+            assertNull(saved.dialogue)
+            assertEquals(listOf(same, sdr, other), ordered(detail, saved, other, sdr, same))
+            assertEquals(listOf(other), ordered(detail, saved, other))
+            assertEquals(listOf(other, same), ordered(detail, saved, other, same, pin = true))
+            assertEquals(listOf(other, same), ordered(detail, saved, other, same,
+                prefs = SourcePrefsSnapshot.DEFAULT.copy(useAddonOrder = true)))
+            assertEquals(listOf(other, same), ordered(detail, saved, other, same,
+                prefs = SourcePrefsSnapshot.DEFAULT.copy(preferTerms = listOf("NTb"))))
+            assertEquals(listOf(other, same), ordered(detail, saved, other, same, origin = target.id))
+            assertEquals(listOf(other), ordered(detail, saved, other, same, owner = "child"))
+            check(same.copy(filename = same.filename!!.replace("E06", "E07")), detail, false, saved)
+            check(same.copy(filename = same.filename.replace("Papel", "Papel.Other")), detail, false, saved)
+            val text = context.getSharedPreferences(ProfileStore.PREFS_FILE, android.content.Context.MODE_PRIVATE)
+                .all.values.joinToString()
+            assertFalse(text.contains("FLUX") || text.contains("Papel") || text.contains("media.invalid") ||
+                text.contains("news.invalid") || text.contains("private-prior") || text.contains("token-prior"))
+            LastStreamStore.activateAccount("another")
+            assertNull(store().load(detail.id, detail.type))
+            LastStreamStore.activateAccount("viewer")
+        }
+    }
+
+    @Test fun heardMainAudioCanOrderTheSameTeamButCannotBecomePlaybackIntentOrBroadenTheFilter() {
+        val detail = show("Fargo")
+        val english = SourcePrefsSnapshot.DEFAULT.copy(audioLanguages = listOf("en"))
+        for ((news, family) in listOf(true to null, false to null, false to "fixed")) {
+            val before = release("Fargo", 5, "FLUX", "old", news).copy(bingeGroup = family)
+            val en = release("Fargo", 6, "FLUX", "english", news, audio = "English").copy(bingeGroup = family)
+            val fr = release("Fargo", 6, "FLUX", "french", news, audio = "French").copy(bingeGroup = family)
+            for (saved in listOf(remembered(detail, before, heard = "fra"),
+                remembered(detail, before, heard = "en", progress = "fr"))) {
+                assertEquals("fr", saved.format?.rankingLanguage)
+                assertNull(saved.dialogue)
+                assertEquals(listOf(fr, en), ordered(detail, saved, en, fr, prefs = english))
+                val strict = english.copy(preferredAudioOnly = true)
+                assertEquals(listOf(en), ordered(detail, saved, fr, en, prefs = strict))
+                assertEquals(listOf(en), ordered(detail, saved, fr, en, prefs = strict, pin = true))
+                assertEquals(listOf(en), ordered(detail, saved, fr, en, prefs = strict.copy(useAddonOrder = true)))
+                assertEquals(listOf(en, fr), ordered(detail, saved, en, fr, prefs = english, pin = true))
+                assertEquals(listOf(en, fr), ordered(detail, saved, en, fr, prefs = english.copy(useAddonOrder = true)))
+                assertEquals(listOf(en, fr), ordered(detail, saved, en, fr, prefs = english.copy(preferTerms = listOf("English"))))
+            }
+            val chosen = remembered(detail, before, choice = "eng", heard = "fra")
+            assertEquals("en", chosen.format?.rankingLanguage)
+            assertEquals(listOf(en, fr), ordered(detail, chosen, fr, en, prefs = english))
+            assertNull(remembered(detail, before, heard = "https://media.invalid/?token=abc").format?.rankingLanguage)
+            if (family == null) {
+                assertNull(chosen.editionKey)
+                assertNull(chosen.dialogue)
+                assertEquals(LastStreamStore.UpNextMatch.OTHER,
+                    chosen.upNextMatch(en, listOf(group(en)), profile, target.season, target.episode))
+                val old = chosen.copy(format = chosen.format?.copy(rankingTeam = null, rankingLanguage = null))
+                assertEquals(listOf(fr, en), ordered(detail, old, fr, en, prefs = english))
+            }
+        }
+    }
 
     @Test fun knownTitleNumberSurvivesTheSavedEditionYearCheck() {
         val detail = show("Reply 1988", "2015")

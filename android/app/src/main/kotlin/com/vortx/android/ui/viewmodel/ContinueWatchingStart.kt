@@ -1,5 +1,6 @@
 package com.vortx.android.ui.viewmodel
 
+import com.vortx.android.engine.SourceTitleMatch
 import com.vortx.android.engine.StreamRanking
 import com.vortx.android.engine.WatchedRelease
 import com.vortx.android.engine.WatchedRelease.Companion.EpisodeLabelCheck
@@ -161,8 +162,27 @@ internal fun upNextLabels(detail: MetaDetail, episode: Episode, watched: LastStr
             ?.streams?.filter { it.addon == saved.source.addon && it.sourceInstallation != null &&
                 !it.nativePlaybackToken.isNullOrBlank() && saved.allowsAlias(it) }?.toSet()
     }
-    return if (rows == null) EpisodeLabelCheck(detail, episode)
-        else EpisodeLabelCheck(detail, episode, remembered = witness::rememberedSeries, witnessRows = rows)
+    if (rows == null) return EpisodeLabelCheck(detail, episode)
+    val catalogue = SourceTitleMatch.normalized(detail.name)
+    return EpisodeLabelCheck(detail, episode, remembered = { series, country, years ->
+        // A longer series starting with the full catalogue title may be a different show.
+        // Countries and years have already been separated from this stem by the label parser.
+        witness.rememberedSeries(series, country, years)?.takeUnless { it && series.startsWith("$catalogue ") }
+    }, witnessRows = rows)
+}
+
+private val plainHeading = Regex("""[\p{L}\p{M}]+(?:[ \t]+[\p{L}\p{M}]+){1,12}""")
+
+private fun EpisodeLabelCheck.unfamiliarHeading(row: StreamSource): Boolean {
+    val member = provenMember(row) ?: return false
+    if (listOfNotNull(row.title, row.quality, row.description).any { !agrees(it) }) return true
+    // A bare title above the repeated member may have no season marker to check.
+    // Use it only to break a tie, never to reject a row or replace its audio labels.
+    val text = row.description ?: return false
+    val line = text.substringBefore('\n').trim()
+    return text.substringAfter('\n', "").trim() == member && plainHeading.matches(line) &&
+        !SourceTitleMatch.normalized(member).startsWith(SourceTitleMatch.normalized(line) + " ") &&
+        WatchedRelease.reportedLanguage(row) == null
 }
 
 /** Only current, admitted rows enter here. A server version is selected exclusively by its own resolver. */
@@ -176,7 +196,7 @@ internal fun continueWatchingSources(
         best.isMediaServer -> listOfNotNull(remembered, best)
         else -> listOfNotNull(remembered, best) + ranked
     }
-    return candidates.filter {
+    val admitted = candidates.filter {
         // A previous instant result permits a fresh debrid lookup for that exact row only.
         // The transport and final handoff still reject peer playback on a cache miss.
         val debridMatch = it === remembered && !rememberedDebridHash.isNullOrBlank() &&
@@ -193,6 +213,20 @@ internal fun continueWatchingSources(
             (check == null || it.usenetUrls.all { link -> episode.acceptsLink(link, floor, check) }) &&
             StreamRanking.meetsQualityFloor(it, floor)
     }.distinctBy { it.nativePlaybackToken ?: it.id }
+    if (episodeCheck == null || remembered != null || admitted.size < 2) return admitted
+    // A display heading can describe a collection. Prefer the same file without an
+    // unrelated heading, without moving another release or another installation.
+    val result = admitted.toMutableList()
+    val copies = admitted.indices.groupBy { index ->
+        val row = admitted[index]
+        Triple(row.sourceInstallation, row.addon, row.filename)
+    }
+    for ((key, slots) in copies) {
+        if (slots.size < 2 || key.first == null || key.third == null) continue
+        val ordered = slots.map(admitted::get).sortedBy { episodeCheck.forSource(it).unfamiliarHeading(it) }
+        slots.forEachIndexed { i, slot -> result[slot] = ordered[i] }
+    }
+    return result
 }
 
 /** Order already admitted, current rows only. A resume or another installation cannot use this hint. */
@@ -201,22 +235,39 @@ internal fun List<StreamSource>.orderedForUpNext(
     profile: String, prefs: SourcePrefsSnapshot, pinned: Boolean, seasonYear: Int? = null,
 ): List<StreamSource> {
     if (origin == null || target == null || origin == target.id ||
-        prior?.editionKey == null || prior.mediaType != MediaType.SERIES || prior.videoKey == null ||
+        prior == null || prior.mediaType != MediaType.SERIES || prior.videoKey == null ||
         !prior.sameVideo(origin) || prior.sameVideo(target.id)) return this
     if (prior.installation == null || groups.count { LastStreamStore.installationKey(it, profile) == prior.installation } != 1)
         return this
+    val keepOrder = pinned || prefs.useAddonOrder || prefs.preferTerms.isNotEmpty() ||
+        prefs.avoidBehavior == "rank" && prefs.keywordFilterActive
+    val rankLanguage = prior.dialogue ?: prior.format?.rankingLanguage?.takeUnless { prefs.preferredAudioOnly || keepOrder }
+    if (prior.editionKey == null) {
+        if (prior.format?.rankingTeam == null) return this
+        if (keepOrder) return if (!prefs.preferredAudioOnly) this else filter {
+            WatchedRelease.upNextAudioRank(it, null, target.title, prefs) != null
+        }
+        return mapNotNull { row ->
+            val voice = WatchedRelease.upNextAudioRank(row, rankLanguage, target.title, prefs) ?: return@mapNotNull null
+            val matching = prior.ranksWithTeam(row, groups, profile, target.season, target.episode)
+            val picture = prior.format.picture?.let { StreamRanking.episodePicture(row.filename)?.changesFrom(it) }
+            // Preserve all three audio ranks. At most two picture attributes can differ.
+            row to if (matching) 3 * voice + (picture ?: 0) else 9
+        }.sortedBy { it.second }.map { it.first }
+    }
     val hint = prior.withUpNextFormat(this, groups, profile, target.season, target.episode)
     val team = mutableMapOf<StreamSource, Int>()
     val ranked = mapNotNull { row ->
         val match = hint.upNextMatch(row, groups, profile, target.season, target.episode, seasonYear)
         if (match == LastStreamStore.UpNextMatch.CONFLICT) return@mapNotNull null
-        val voice = WatchedRelease.upNextAudioRank(row, prior.dialogue, target.title, prefs) ?: return@mapNotNull null
+        val preferred = if (match == LastStreamStore.UpNextMatch.TEAM) rankLanguage else prior.dialogue
+        val voice = WatchedRelease.upNextAudioRank(row, preferred, target.title, prefs) ?: return@mapNotNull null
         // A fitting or unlabelled copy of the saved format comes before the
         // watched team's other audio. Keep that team as the first fallback.
         if (voice == 2 && match != LastStreamStore.UpNextMatch.TEAM) return@mapNotNull null
         if (match == LastStreamStore.UpNextMatch.TEAM) team[row] = voice
         row to when {
-            pinned || prefs.useAddonOrder -> 0
+            keepOrder -> 0
             voice == 2 -> 4
             match == LastStreamStore.UpNextMatch.TEAM -> voice
             match == LastStreamStore.UpNextMatch.FORMAT -> 2 + voice

@@ -433,6 +433,23 @@ class LastStreamStoreAccountOwnerTest {
         }
         assertNull(choose(file.copy(liveEvidence = true)))
         // The older saved digest is still usable. The presentation count is the only new exception.
+        for ((first, changed) in listOf("👤 1,204" to "👤 1,198", "👥 980" to "👥 1,012",
+            "🌱 1.2K" to "🌱 1.1K", "Seeders 41" to "Seeders 34", "Seeds 1.204" to "Seeds 1.198",
+            "Seeders: 1.2K" to "Seeders: 978", "S: 41" to "S: 32", "S: 12" to "S: 17",
+            "🌱 33" to "🌱 37", "👤 1,2K" to "👤 1,1K", "S: 1" to "S: 2", "S: 01" to "S: 02",
+            "S: 12 E: 03" to "S: 13 E: 03", "Size: 1.2K" to "Size: 1.1K", "Seeds 12 GB" to "Seeds 13 GB")) {
+            val original = file.copy(description = "$member\n$first")
+            store().saveReady("tt0001", MediaType.SERIES, mounted, original, null, null, "mount", listOf(group(original)))
+            val entry = requireNotNull(store().load("tt0001", MediaType.SERIES))
+            val fresh = original.copy(id = now, url = now, description = "$member\n$changed")
+            val allowed = first !in listOf("S: 1", "S: 01", "S: 12 E: 03", "Size: 1.2K", "Seeds 12 GB")
+            assertEquals(first, allowed, entry.sameFile(fresh))
+            assertEquals(first, allowed, LastStreamStore.sameEpisodeCopy(original, fresh.copy(id = before, url = before)))
+            assertFalse(entry.sameFile(fresh.copy(filename = member.replace("CREW", "NTb"))))
+            assertFalse(entry.sameFile(fresh.copy(filename = member.replace("E03", "E04"))))
+            assertFalse(entry.sameFile(fresh.copy(filename = member.replace("1080p", "720p"))))
+            assertFalse(entry.sameFile(fresh.copy(videoSize = 9L)))
+        }
         for (prefix in listOf("Seeders: ", "Seeds=", "👥 ")) {
             val original = file.copy(title = "[TB+] 1080p\n${prefix}31", description = null,
                 videoHash = "abcdef0123456789")

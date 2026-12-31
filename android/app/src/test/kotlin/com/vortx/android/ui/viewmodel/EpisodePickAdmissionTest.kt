@@ -198,6 +198,26 @@ class EpisodePickAdmissionTest {
             })
     }
 
+    @Test fun anExplicitAnimeSeasonCarriesAudioIntentAfterAdmission() {
+        val episode = Episode("show:3:6", "Friends", 3, 6)
+        val show = detail.copy(name = "Spy x Family", videos = listOf(episode))
+        val file = "[Erai-raws] Spy x Family Season 3 - 06 [1080p CR WEB-DL AVC AAC][MultiSub][AB12CD34].mkv"
+        fun member(leaf: String) = row.copy(filename = leaf, isTorrent = false, infoHash = null, fileIdx = null,
+            url = "https://media.invalid/" + java.net.URLEncoder.encode(leaf, "UTF-8").replace("+", "%20"))
+        val order = EpisodePickOrder(member(file.replace("06", "05")), episode, prefs,
+            PlaybackAudioIntent("en", PlaybackAudioIntent.Role.MAIN))
+        val wanted = member(file)
+        assertTrue(WatchedRelease.permitsPickedMember(wanted, show, episode))
+        assertEquals("en", order.audioFor(wanted)?.language)
+        for (bad in listOf(file.replace("3 - 06", "3 - 07"), file.replace("Season 3", "2nd Season"),
+            file.replace(" Season 3", ""), file.replace("06", "06-07"), file.replace("06", "05-06"),
+            file.replace("AB12CD34", "07"), file.replace("Season 3", "Season 2 Season 3"))) {
+            assertNull(bad, order.audioFor(member(bad)))
+            assertFalse(bad, WatchedRelease.permitsPickedMember(member(bad), show, episode))
+        }
+        assertFalse(WatchedRelease.permitsPickedMember(member(file.replace("Spy x Family", "Other")), show, episode))
+    }
+
     @Test fun panelPreviousAndRetryUseThePresentedCreditAndVoiceAfterAdmission() {
         for (news in listOf(false, true)) for (group in listOf(null, "fixture|1080p", "hash", "team")) {
             fun candidate(team: String, language: String = "", episode: String = "S01E05") =

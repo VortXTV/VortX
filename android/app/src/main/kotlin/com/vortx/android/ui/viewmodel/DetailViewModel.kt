@@ -3201,13 +3201,17 @@ class DetailViewModel(
         if (previous.restore(restored)) bingeAnchor?.takeIf { it.request === original }?.request = restored
     }
 
-    private fun presentedDialogue(progressOwner: String): String? {
+    private data class PresentedDialogue(val preferred: String?, val heard: String?)
+
+    private fun presentedDialogue(progressOwner: String): PresentedDialogue? {
         val presentation = sourcePresentation?.takeIf { it.progressOwner == progressOwner } ?: return null
         val mount = acceptedMount?.takeIf { it.source === presentation.source && it.owner == repo.continueWatchingOwner() }
             ?: return null
         val current = automaticAccess() ?: return null
         if (!mount.access.sameOwner(current)) return null
-        return mount.access.dialogueForRecord(current, mount.playable, mount.heardLanguage?.invoke(mount.playable))
+        val heard = mount.heardLanguage?.invoke(mount.playable)
+        return PresentedDialogue(mount.access.dialogueForRecord(current, mount.playable, heard),
+            playbackAudioLanguage(heard))
     }
 
     private var presentedInPlayer: ((Playable, Episode) -> Boolean)? = null
@@ -3232,8 +3236,9 @@ class DetailViewModel(
         val stored = presentation.resume
         // A retired publication cannot confirm or invalidate the last presented file.
         if (!choosingDownloadSource) sourcePublicationBridge.currentGroups(presentation.request)?.let { groups ->
+            val dialogue = presentedDialogue(progressOwner)
             lastStreamStore.saveReady(id, type, video, source, stored?.ref,
-                stored?.savedAtMs, progressOwner, groups, presentedDialogue(progressOwner))
+                stored?.savedAtMs, progressOwner, groups, dialogue?.preferred, heardLanguage = dialogue?.heard)
         }
         if (presentation.explicit) presentation.stickyWrite?.let {
             sourceSticky.record(it, source.addon, source.bingeGroup, StreamRanking.knownResolution(source))
@@ -5454,7 +5459,10 @@ class DetailViewModel(
         val watched = upNext?.videoIdentity?.let { origin ->
             lastStreamStore.load(id, type)?.takeIf { it.videoKey != null && it.sameVideo(origin) }
         }
-        val prior = watched?.takeIf { it.editionKey != null }
+        // A team-only hint can reorder eligible rows. Only a witnessed edition can set
+        // a quality floor or permit an automatic language fallback.
+        val prior = watched?.takeIf { it.editionKey != null || it.format?.rankingTeam != null }
+        val priorEdition = prior?.takeIf { it.editionKey != null }
         val saved = if (upNext != null) null else lastStreamStore.load(id, type)?.takeIf { saved ->
             saved.releaseKey != null && saved.sameVideo(target.episode?.id ?: id) &&
                 when {
@@ -5478,7 +5486,7 @@ class DetailViewModel(
         val remembered = preparedRow ?: saved?.let { currentRememberedSource(groups, it, profile, raw) }
         if (saved == null && best == null) return null
         val floor = listOfNotNull(sticky?.resolution, saved?.source?.let(StreamRanking::knownResolution),
-            prior?.source?.let(StreamRanking::knownResolution), remembered?.let(StreamRanking::knownResolution)).maxOrNull()
+            priorEdition?.source?.let(StreamRanking::knownResolution), remembered?.let(StreamRanking::knownResolution)).maxOrNull()
         val ranked = if (saved != null) emptyList() else StreamRanking.rankedCandidates(groups,
             continuity = null, pin = currentPin(), sticky = sticky,
             providerPenalty = { ProviderHealth.penaltyActive(it) }, prefs = manualSourcePreferences(),
@@ -5526,7 +5534,7 @@ class DetailViewModel(
         if (saved != null && remembered?.currentContinueLink() != true) return refresh()
         fun matchesWatchedTeam(source: StreamSource): Boolean {
             val episode = target.episode ?: return false
-            val hint = prior?.withUpNextFormat(candidates, raw, profile, episode.season, episode.episode) ?: return false
+            val hint = priorEdition?.withUpNextFormat(candidates, raw, profile, episode.season, episode.episode) ?: return false
             return hint.upNextMatch(source, raw, profile, episode.season, episode.episode,
                 seasonYear = episodeCheck?.seasonYear) == LastStreamStore.UpNextMatch.TEAM
         }
@@ -5536,7 +5544,7 @@ class DetailViewModel(
             play(source, manualPick = false, startPositionOverrideMs = target.offsetMs,
                 bingeQualityFloor = floor,
                 continueAudio = continueWatchingAudioIntent(saved != null && source === remembered,
-                    matchesWatchedTeam(source), (saved ?: prior)?.dialogue, manualSourcePreferences()),
+                    matchesWatchedTeam(source), (saved ?: priorEdition)?.dialogue, manualSourcePreferences()),
                 continueWatching = target.copy(episodeCheck = episodeCheck?.forSource(source)),
                 preparedAdmission = { accepts(source) && source.currentContinueLink() })
             generation++
@@ -5557,7 +5565,9 @@ class DetailViewModel(
     fun recordLastStreamProgress(point: PlayerProgressSnapshot?, force: Boolean = false) {
         if (!titleActionsAllowed) return
         if (point == null || seriesOwner == null || !PlaybackOwnerEpoch.isCurrent(seriesOwner)) return
-        lastStreamStore.saveProgress(id, point.owner, point.positionMs, force, presentedDialogue(point.owner))
+        val dialogue = presentedDialogue(point.owner)
+        lastStreamStore.saveProgress(id, point.owner, point.positionMs, force, dialogue?.preferred,
+            heardLanguage = dialogue?.heard)
     }
 
     /** Proves, per playing source, that a usenet release really played (see [UsenetPlayedLatch]). */

@@ -28,6 +28,23 @@ class NextVideoSlotTest {
         source: Playable = nowPlaying, enabled: Boolean = true) =
         start(scope, source, pos, dur, "VortX", enabled) { current }
 
+    @Test fun onlyTheMatchingSeasonOrdinalCanStartAPreload() = runBlocking {
+        val context = selected.playbackContext!!.copy(title = "Dr. Stone", season = 4, episode = 6)
+        fun candidate(member: String) = selected.copy(playbackContext = context, url = "https://addon.example/m/" +
+            java.net.URLEncoder.encode(member, "UTF-8").replace("+", "%20"))
+        val file = "[SubsPlease] Dr. Stone S4 - 06 (1080p) [AB12CD34].mkv"
+        origin.redirect = null
+        origin.edit = { code(404) } // Inspect the request without creating a playback reader.
+        for (bad in listOf(file.replace("S4", "S3"), file.replace("06", "07"), file.replace("Dr. Stone", "Wrong"),
+            file.replace(" S4", ""), file.replace("S4", "S3-S4"), file.replace("SubsPlease", "Teaser"),
+            file.replace("06", "06-07"), file.replace("AB12CD34", "07"))) {
+            slot(candidate(bad)).use { assertNull(bad, it.start(this)) }
+        }
+        assertTrue(origin.requests.isEmpty())
+        slot(candidate(file)).use { requireNotNull(it.start(this)).join() }
+        assertEquals(file, origin.requests.single().url.pathSegments.last())
+    }
+
     @Test fun justInsideSixMinutesStartsOnceAndOnlyTheRightMountGetsTheResult() = runBlocking {
         val slot = slot()
         assertNull(slot.start(this, pos = 179_999))
