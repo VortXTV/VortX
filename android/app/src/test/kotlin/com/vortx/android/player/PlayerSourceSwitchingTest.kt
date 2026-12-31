@@ -91,6 +91,44 @@ class PlayerSourceSwitchingTest {
         }
     }
 
+    @Test fun aGuestPickOrJoinDuringResolutionNeverArmsAPersonalJump() = runBlocking {
+        val from = openingState()
+        val episode = Episode("episode-3", "Next", 1, 3)
+        val file = from.playable.copy(watchPartyVideoId = episode.id, startPositionMs = 1_530_000L,
+            playbackContext = from.playable.playbackContext!!.copy(videoId = episode.id, episode = 3))
+        for (initial in listOf(true, false)) for (onReturn in listOf(true, false)) for (cancel in listOf(true, false)) {
+            val coordinator = PlayerSourceSwitchCoordinator()
+            val id = coordinator.replaceOuterSession()
+            var guest = initial
+            val request = beginPlayerEpisodeSwitch(from.copy(outerSessionId = id), episode,
+                requireNotNull(coordinator.beginRequest(id)))
+            var installed: PlayerSourceSwitchState? = null
+            resolveAndApplyPlayerEpisodeSwitch(coordinator, request.pendingEpisodeSwitch!!, resolver = {
+                guest = onReturn
+                if (cancel) coordinator.invalidateIfCurrent(id)
+                Result.success(PlayerSourceSwitchResolution(file, StreamSource("a", "Fixture", "1080p"),
+                    PlayerSourceSwitchCommitGate(), commitAuthorityIsCurrent = { true }, commitAccepted = {}))
+            }, currentState = { request }, followingHost = { guest }) { accepted, acknowledge ->
+                installed = accepted
+                acknowledge()
+            }
+            if (cancel) {
+                assertNull(installed)
+                continue
+            }
+            val mounted = requireNotNull(installed)
+            val follows = initial || onReturn
+            assertEquals(if (follows) 0L else 1_530_000L, mounted.playable.startPositionMs)
+            assertEquals(!follows, mounted.episodeResume?.protecting == true)
+            assertEquals(if (follows) 12_000L else 1_530_000L, mounted.retryPosition(12_000L))
+            assertEquals(0L, mounted.forEngine(-1L).startPositionMs)
+        }
+        val screen = File("src/main/kotlin/com/vortx/android/player/PlayerScreen.kt").readText()
+        assertTrue("followingHost = ::partyFollower" in screen)
+        val control = screen.substringAfter("val adjustment = control.adjustment(").substringBefore("when (control.action)")
+        assertTrue(control.indexOf("progressTimeline.followHostClock(current)") in 0 until control.indexOf("adjustment.seekToMs"))
+    }
+
     @Test fun onlyPicksAndPresentedEpisodesRequestTheTargetClockAndDeferItToTheMountedEngine() {
         val base = File("src/main/kotlin/com/vortx/android")
         val player = base.resolve("player/PlayerScreen.kt").readText()
@@ -1300,7 +1338,7 @@ class PlayerSourceSwitchingTest {
                 afterPublish(accepted)
             }
             if (episodeSwitch) resolveAndApplyPlayerEpisodeSwitch(coordinator,
-                requireNotNull(pendingState.pendingEpisodeSwitch), { resolver() }, { state }, publish)
+                requireNotNull(pendingState.pendingEpisodeSwitch), { resolver() }, { state }, publishState = publish)
             else resolveAndApplyPlayerSourceSwitch(coordinator,
                 requireNotNull(pendingState.pendingSwitch), { resolver() }, { state }, { 42_000L }, publish)
         }

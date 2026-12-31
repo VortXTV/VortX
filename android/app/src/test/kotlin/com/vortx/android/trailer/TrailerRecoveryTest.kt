@@ -149,6 +149,49 @@ class TrailerRecoveryTest {
         }
     }
 
+    @Test fun refusedPictureOrSoundClosesForKidsEvenOnAPlainEnd() {
+        for (audio in listOf(false, true)) {
+            val tracks = TrailerRefusals()
+            val picture = tracks.Track(video)
+            val soundTrack = tracks.Track(sound)
+            val clip = Playable(url = video, audioUrl = sound, title = "Trailer", isTrailer = true)
+            val delivery = clip.copy(mountIdentity = TrailerDelivery(clip, picture, soundTrack))
+            var kids = true
+            val bound = delivery.bindTrailerOffer(id) { trailerViewerAllowed(kids, needsPicker = false) }
+            assertFalse(bound.shouldCloseFailedTrailer(ended = true, failed = false))
+            assertTrue((if (audio) soundTrack else picture).record(403))
+            assertFalse(bound.shouldCloseFailedTrailer(ended = false, failed = false))
+            assertFalse(bound.copy(url = native).shouldCloseFailedTrailer(ended = true, failed = false))
+            assertFalse(bound.copy(audioUrl = null).shouldCloseFailedTrailer(ended = true, failed = false))
+            for (ended in listOf(true, false)) {
+                assertTrue(bound.shouldCloseFailedTrailer(ended, failed = !ended))
+                assertNull(bound.refusedTrailerOffer(ended, failed = !ended))
+            }
+            kids = false
+            val offer = requireNotNull(bound.refusedTrailerOffer(true, false))
+            kids = true
+            assertTrue(bound.shouldCloseFailedTrailer(true, false))
+            assertNull(offer.take())
+            assertNull(bound.refusedTrailerOffer(true, false))
+        }
+    }
+
+    @Test fun aFinalTrailerErrorClosesWithoutOfferingTheFilmOrAnOutsideLink() {
+        val direct = Playable(url = native, title = "Trailer", isTrailer = true)
+        assertTrue(direct.shouldCloseFailedTrailer(ended = false, failed = true))
+        assertFalse(direct.shouldCloseFailedTrailer(ended = true, failed = false))
+        assertNull(direct.refusedTrailerOffer(ended = false, failed = true))
+        assertFalse(direct.copy(isTrailer = false).shouldCloseFailedTrailer(ended = true, failed = true))
+        for (status in listOf(404, 416, 502, 503)) {
+            val track = TrailerRefusals().Track(video)
+            val bound = direct.copy(mountIdentity = TrailerDelivery(direct, track)).bindTrailerOffer(id) { true }
+            assertFalse(track.record(status))
+            assertTrue(bound.shouldCloseFailedTrailer(ended = false, failed = true))
+            assertNull(bound.refusedTrailerOffer(ended = false, failed = true))
+            assertFalse(bound.shouldCloseFailedTrailer(ended = true, failed = false))
+        }
+    }
+
     @Test fun equivalentAddOnLanguageNamesCanBeFirstChoice() {
         for ((label, code) in listOf("eng" to "en", "English" to "en", "ger" to "de", "deu" to "de", "fr-CA" to "fr")) {
             val row = detail(label)
@@ -164,7 +207,7 @@ class TrailerRecoveryTest {
         fun card(pass: ContinueWatchingAdmission? = watching, peer: Boolean = false, kids: Boolean? = false,
                  picker: Boolean = false, mix: Boolean = false, station: Boolean = false, allowed: Boolean = true,
                  shown: MetaDetail = page) =
-            shown.admittedTrailerCard(page.id, page.type, allowed, peer, station, mix, pass?.isCurrent() != false, kids, picker)
+            shown.manualTrailerAccess(page.id, page.type, allowed, peer, station, mix, pass?.isCurrent() != false, kids, picker)?.card
         assertNotNull(card())
         assertEquals(card(null), card())
         assertNull(card(peer = true))
@@ -183,6 +226,33 @@ class TrailerRecoveryTest {
         visible = false
         assertNull(card())
         assertNull(offer.take())
+    }
+
+    @Test fun kidsMayPlayTheSameTitlesVerifiedFileButNeverGetDiscoveryOrAnOutsideLink() = runBlocking {
+        val page = detail("en", "fr")
+        fun access(shown: MetaDetail = page, kids: Boolean? = true, picker: Boolean = false,
+                   current: Boolean = true, peer: Boolean = false) =
+            shown.manualTrailerAccess(page.id, page.type, true, peer, false, false, current, kids, picker)
+        val tap = requireNotNull(access())
+        assertNull(tap.card)
+        assertSame(page, tap.file)
+        assertEquals(native, chooseManualTrailer(tap.file, id, listOf("en"), true, null, { false }) {
+            error("the preferred file needs no host lookup")
+        }?.url)
+        assertNull(chooseManualTrailer(tap.file, id, listOf("en"), true, "ja", { true }) { null })
+        assertNull(chooseManualTrailer(tap.file, "trailer0002", listOf("en"), true, null, { true }) { null })
+        assertNull(access(kids = null))
+        assertNull(access(picker = true))
+        assertNull(access(current = false))
+        assertNull(access(peer = true))
+        assertNull(access(page.copy(id = "tt98765")))
+        assertNull(access(page.copy(liveEvidence = true)))
+        assertNull(access(page.copy(trailerYouTubeId = "trailer0002"))?.file)
+        assertNull(access(page.copy(directTrailer = null))?.card)
+        assertNotNull(access(kids = false)?.card)
+        PlaybackOwnerEpoch.invalidate()
+        assertNull(access()?.file)
+        assertNull(chooseManualTrailer(tap.file, id, listOf("en"), true, null, { true }) { null })
     }
 
     @Test fun aFreshButEquivalentReplyPreservesTheTapOnlyForTheSameViewerClipAndFiles() {
@@ -251,11 +321,14 @@ class TrailerRecoveryTest {
         val segment = "https://media.googlevideo.com/segment"
         preview.recordTrailerPlaylistError(403, segment)
         clip.copy(url = master).recordTrailerPlaylistError(403, segment)
-        clip.recordTrailerPlaylistError(500, segment)
         clip.recordTrailerPlaylistError(403, "https://media.googlevideo.com.example/x")
+        assertFalse(clip.shouldCloseFailedTrailer(true, false))
         current = false
         clip.recordTrailerPlaylistError(403, segment)
+        assertTrue(clip.shouldCloseFailedTrailer(true, false))
+        assertNull(clip.refusedTrailerOffer(true, false))
         current = true
+        clip.recordTrailerPlaylistError(500, segment)
         assertNull(clip.refusedTrailerOffer(false, true))
         clip.recordTrailerPlaylistError(403, segment)
         assertNull(preview.refusedTrailerOffer(false, true))
@@ -352,12 +425,22 @@ class TrailerRecoveryTest {
         fun source(name: String) = File("src/main/kotlin/com/vortx/android/$name.kt").readText()
         val player = source("player/PlayerScreen")
         val failed = player.substringAfter("var sourceFailureDispatched by").substringBefore("if (\n                !effectiveError")
-        assertTrue("refusedTrailerOffer(live.hasEnded, live.hasError || stallError)" in failed)
+        assertTrue("currentPlayable.isTrailer && playerState.hasEnded" in failed)
+        assertTrue("currentPlayable.shouldCloseFailedTrailer(live.hasEnded, failed)" in failed)
+        assertTrue("live.hasError || stallError" in failed)
+        assertTrue("val offer = currentPlayable.refusedTrailerOffer(live.hasEnded, failed)" in failed)
+        assertTrue("R.string.card_trailer_unavailable" in failed.substringBefore("currentOnError()"))
+        assertTrue("if (currentPlayable.shouldCloseFailedTrailer(s.hasEnded, failed = false)) return@LaunchedEffect" in player)
+        assertTrue("currentPlayable.isTrailer && effectiveError -> playerState.copy(hasError = false" in player)
         assertTrue("currentOnError()" in failed.substringAfter("sourceFailureDispatched = true"))
-        assertTrue("player.playerError === error && displayMediaGeneration() != null" in source("player/ExoPlayerEngine"))
+        val lite = source("player/ExoPlayerEngine")
+        assertTrue("player.playerError === error && displayMediaGeneration() != null" in lite)
+        assertTrue("original.recordTrailerPlaylistError(it.responseCode, it.dataSpec.uri.toString())" in lite)
         for (host in listOf("ui/VortXApp", "ui/tv/TvApp")) {
             val shell = source(host)
             assertTrue("rememberFailedTrailer(detailGeneration" in shell)
+            val admission = shell.substringAfter("val failedTrailer = rememberFailedTrailer").substringBefore("}")
+            assertTrue("playing == null && activeProfile?.isKids == false" in admission && "needsPicker == false" in admission)
             assertTrue("onTrailerRefused = { offer -> if (playing === playable) failedTrailer.value = offer }" in shell)
             assertTrue("reportRefusal?.invoke(offer)" in failed.substringBefore("currentOnError()"))
         }
@@ -372,10 +455,21 @@ class TrailerRecoveryTest {
         assertFalse("continueWatchingAdmission != null" in page)
         assertTrue("peer = choosingDownloadSource" in page && "routeCurrent = isRouteAdmissionCurrent()" in page)
         assertTrue("kids = profiles.active?.isKids" in page && "it.sameTrailerChoice(detail)" in page)
-        assertTrue("detail = detail.takeIf { onIncomplete != null && detailTrailerCard(it) != null }" in page)
+        assertTrue("detail = if (onIncomplete == null) null else detailTrailerAccess(detail)?.file" in page)
+        assertTrue(page.startsWith("(detail: MetaDetail): MetaItem? = detailTrailerAccess(detail)?.card"))
         assertTrue("forcedAudioLanguage = language" in page && "trackPrefs.trailerLanguage == languageSetting" in page)
+        assertTrue("resolveManualTrailer(detail, onIncomplete, language, ::mountedCurrent)" in page)
+        assertTrue("it.bindTrailerOffer(ytId, current)" in page)
+        val mounted = page.substringAfter("fun mountedCurrent()").substringBefore("var refused")
+        assertTrue("PlaybackOwnerEpoch.isCurrent(viewer)" in mounted && "detailTrailerCard(detail) != null" in mounted)
+        assertTrue("request.profileId == sourceSticky.currentProfileId()" in mounted)
+        assertFalse("sourceRequestFence" in mounted || "sameTrailerChoice" in mounted || "admission()" in mounted)
         val menu = source("ui/components/CardTrailerMenu")
         assertTrue("trailerViewerAllowed(profile.isKids, profiles.needsPicker)" in menu)
-        assertTrue("viewerCurrent() && sameLanguages()" in menu && "Lifecycle.Event.ON_PAUSE" in menu)
+        assertTrue("bindTrailerOffer(key, ::mountedViewerCurrent)" in menu && "Lifecycle.Event.ON_PAUSE" in menu)
+        val viewer = menu.substringAfter("fun mountedViewerCurrent()").substringBefore("fun admitted()")
+        assertTrue("PlaybackOwnerEpoch.isCurrent(epoch)" in viewer && "repo?.continueWatchingOwner() == owner" in viewer)
+        assertFalse("original?.invoke" in viewer || "watch?.current" in viewer)
+        assertTrue("original?.invoke(item, owner)" in menu && "visit === tap && admitted() && sameLanguages()" in menu)
     }
 }

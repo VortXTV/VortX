@@ -107,10 +107,12 @@ private val extraFile = Regex("""(?i)(?<![\p{L}\p{N}])(?:samples?|trailers?|prev
 private val archiveFile = Regex("""(?i)[.](?:zip|rar|7z|r[0-9]{2}|tar|gz|bz2|xz|tgz|iso)(?:[.][0-9]+)?(?:$|[/\\])""")
 
 /** Unmarked files use the repository's exact request. Never let an explicit contradiction override it. */
-private fun Episode?.acceptsLabel(name: String?, floor: Int? = null, check: EpisodeLabelCheck? = null): Boolean {
+private fun Episode?.acceptsLabel(name: String?, floor: Int? = null, check: EpisodeLabelCheck? = null,
+                                  member: String? = null): Boolean {
     if (name.isNullOrBlank()) return true
     if (archiveFile.containsMatchIn(name.trim())) return false
     if (check != null) {
+        if (member != null) return check.agreesDisplay(name, member)
         if (!check.agrees(name)) return false
     } else if (extraFile.containsMatchIn(name) || !episodeLabelAgrees(name, this?.season, this?.episode)) return false
     if (floor == null) return true
@@ -149,6 +151,20 @@ internal fun ContinueWatchingStart.acceptsPlayback(playable: Playable, id: Strin
         context.season == episode?.season && context.episode == episode?.episode
 }
 
+/** A remembered spelling belongs to one installed source. A filtered listing cannot resolve a duplicate. */
+internal fun upNextLabels(detail: MetaDetail, episode: Episode, watched: LastStreamStore.Record?,
+                         groups: List<StreamGroup>, profile: String): EpisodeLabelCheck {
+    val witness = watched?.takeIf { it.mediaId == detail.id && it.mediaType == MediaType.SERIES &&
+        it.format != null && it.installation != null && it.videoKey != null && !it.sameVideo(episode.id) }
+    val rows = witness?.let { saved ->
+        groups.singleOrNull { LastStreamStore.installationKey(it, profile) == saved.installation }
+            ?.streams?.filter { it.addon == saved.source.addon && it.sourceInstallation != null &&
+                !it.nativePlaybackToken.isNullOrBlank() && saved.allowsAlias(it) }?.toSet()
+    }
+    return if (rows == null) EpisodeLabelCheck(detail, episode)
+        else EpisodeLabelCheck(detail, episode, remembered = witness::rememberedSeries, witnessRows = rows)
+}
+
 /** Only current, admitted rows enter here. A server version is selected exclusively by its own resolver. */
 internal fun continueWatchingSources(
     remembered: StreamSource?, best: StreamSource?, ranked: List<StreamSource>, floor: Int?, episode: Episode? = null,
@@ -165,12 +181,16 @@ internal fun continueWatchingSources(
         // The transport and final handoff still reject peer playback on a cache miss.
         val debridMatch = it === remembered && !rememberedDebridHash.isNullOrBlank() &&
             it.infoHash.equals(rememberedDebridHash, ignoreCase = true)
+        val check = episodeCheck?.forSource(it)
+        if (check?.permitsCaption(it) == false || !episode.acceptsLabel(it.filename, floor, check)) return@filter false
+        val member = check?.provenMember(it)
         it.isFeatureCandidate && (it.vortxProvider == null && !it.isMediaServer || it == best && it.isMediaServer) &&
             it.externalUrl == null && it.ytId == null && (debridMatch || !StreamRanking.isPeerToPeer(it)) &&
-            episodeCheck?.permitsCaption(it) != false &&
-            episode.acceptsLabel(it.filename, floor, episodeCheck) && episode.acceptsLabel(it.title, check = episodeCheck) &&
-            episode.acceptsLabel(it.description, check = episodeCheck) && episode.acceptsLink(it.url, floor, episodeCheck) &&
-            (episodeCheck == null || it.usenetUrls.all { link -> episode.acceptsLink(link, floor, episodeCheck) }) &&
+            episode.acceptsLabel(it.title, check = check, member = member) &&
+            (check == null || episode.acceptsLabel(it.quality, check = check, member = member)) &&
+            episode.acceptsLabel(it.description, check = check, member = member) &&
+            episode.acceptsLink(it.url, floor, check) &&
+            (check == null || it.usenetUrls.all { link -> episode.acceptsLink(link, floor, check) }) &&
             StreamRanking.meetsQualityFloor(it, floor)
     }.distinctBy { it.nativePlaybackToken ?: it.id }
 }

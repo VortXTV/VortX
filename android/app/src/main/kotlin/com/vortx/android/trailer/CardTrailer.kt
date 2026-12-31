@@ -41,14 +41,18 @@ internal fun MetaDetail.publicTrailerCard(): MetaItem? {
 
 internal fun trailerViewerAllowed(kids: Boolean?, needsPicker: Boolean) = kids == false && !needsPicker
 
-/** An ordinary, current Continue Watching visit has the same public title as a catalogue visit. */
-internal fun MetaDetail.admittedTrailerCard(
+/** A manual tap can play a verified in-app file without granting discovery or an outside link. */
+internal class ManualTrailerAccess(val card: MetaItem?, val file: MetaDetail?)
+
+internal fun MetaDetail.manualTrailerAccess(
     expectedId: String, expectedType: MediaType, titleAllowed: Boolean, peer: Boolean,
     station: Boolean, mix: Boolean, routeCurrent: Boolean, kids: Boolean?, needsPicker: Boolean,
-): MetaItem? {
+): ManualTrailerAccess? {
     if (id != expectedId || type != expectedType || !titleAllowed || peer || station || mix ||
-        !routeCurrent || !trailerViewerAllowed(kids, needsPicker)) return null
-    return publicTrailerCard()
+        !routeCurrent || kids == null || needsPicker) return null
+    val title = publicTrailerCard() ?: return null
+    return ManualTrailerAccess(title.takeIf { trailerViewerAllowed(kids, needsPicker) },
+        takeIf { directTrailer?.accepts(it) == true })
 }
 
 internal fun MetaDetail.sameTrailerChoice(other: MetaDetail): Boolean {

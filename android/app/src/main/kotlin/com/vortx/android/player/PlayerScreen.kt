@@ -145,6 +145,7 @@ import com.vortx.android.model.Episode
 import com.vortx.android.model.Playable
 import com.vortx.android.trailer.ManualTrailerOffer
 import com.vortx.android.trailer.refusedTrailerOffer
+import com.vortx.android.trailer.shouldCloseFailedTrailer
 import com.vortx.android.model.StreamSource
 import com.vortx.android.model.TrackPreferences
 import com.vortx.android.model.TrackPreferencesStore
@@ -1250,6 +1251,7 @@ fun PlayerScreen(
         subtitleTimingSeeks.tryEmit(positionMs)
     }
 
+    val viewerEndSeek = remember(playbackSessionKey, engine) { ViewerEndSeek() }
     val rewindInput = remember(playbackSessionKey, engine) { RewindInput() }
     fun userSeekLocalBy(deltaMs: Long) {
         invalidateDownloadedEnd()
@@ -1258,6 +1260,7 @@ fun PlayerScreen(
         skipSeekRevision++
         if (deltaMs < 0) rewindInput.manual { engine.seekBy(deltaMs) } else engine.seekBy(deltaMs)
         val after = engine.state.value
+        viewerEndSeek.issued(state, after, playbackIntent.snapshot())
         if (after.seekRevision == state.seekRevision) return
         val predicted = (after.seekTargetMs ?: after.seekLandingMs
             ?: boundedSeekBy(state.positionMs, deltaMs, state.durationMs)).coerceIn(0L, 86_400_000L)
@@ -1268,7 +1271,9 @@ fun PlayerScreen(
     fun userSeekLocalTo(positionMs: Long) {
         val before = engine.state.value
         seekLocalTo(positionMs)
-        mountedSource.episodeResume?.viewerSeek(before, engine.state.value, positionMs)
+        val after = engine.state.value
+        viewerEndSeek.issued(before, after, playbackIntent.snapshot())
+        mountedSource.episodeResume?.viewerSeek(before, after, positionMs)
         partyPublisher.get()?.invoke("seek", positionMs)
     }
     fun userSetPlaying(playing: Boolean) {
@@ -1453,6 +1458,7 @@ fun PlayerScreen(
                 } ?: Result.failure(IllegalStateException())
             },
             currentState = { sourceSwitchState },
+            followingHost = ::partyFollower,
             publishState = { accepted, acknowledgePublished ->
                 val previous = sourceSwitchState
                 if (accepted.revision > previous.revision) {
@@ -1808,8 +1814,11 @@ fun PlayerScreen(
                     val adjustment = control.adjustment(current.positionMs, current.durationMs, timing)
                         ?: return@withCurrentSubtitleOwner true
                     // Still Watching blocks play separately. Leave progress alone until the next attended heartbeat.
-                    if (!stillWatchingPrompt) adjustment.seekToMs?.let(::seekLocalTo)
-                    if (!stillWatchingPrompt) partySession?.timingApplied(permit.owner, timing)
+                    if (!stillWatchingPrompt) {
+                        progressTimeline.followHostClock(current)
+                        adjustment.seekToMs?.let(::seekLocalTo)
+                        partySession?.timingApplied(permit.owner, timing)
+                    }
                     when (control.action) {
                         "play" -> playbackIntent.userPlay()
                         "pause" -> playbackIntent.userPause()
@@ -2004,7 +2013,7 @@ fun PlayerScreen(
         !engine.state.value.hasEnded && !engine.state.value.hasError && !castOwned &&
         withCurrentSubtitleOwnerState { true }
 
-    fun recoveryNext(): Episode? {
+    fun recoveryNext(requestedEnd: PlayerState? = null): Episode? {
         if (isLocalSession || currentOnSwitchEpisode == null || playerExitRequested || awaitingQuality ||
             knownAudioMismatch || qualityMismatch || sourceSwitchState.isSwitching ||
             sourceSwitchState.sessionKey != playbackSessionKey || sourceSwitchState.playable !== currentPlayable ||
@@ -2012,7 +2021,11 @@ fun PlayerScreen(
             engineHolder.get() !== engine || !currentPlayable.providerIsCurrent() || currentPlayable.serverAccessEnded() ||
             sleepAtEpisodeEnd || controlsLocked || pip.isInPip || stillWatchingPrompt || castChooserOpen ||
             castManager.state.value.isConnected || !canObserveLocalBuffering(partySession?.state?.value?.phase, partyPanelOwner != null) ||
-            !engine.state.value.canOfferRecoveryNext(currentPlayable, stallError, admission.position.positionMs)) return null
+            stallError && requestedEnd != null) return null
+        val live = engine.state.value
+        if (requestedEnd == null) {
+            if (!live.canOfferRecoveryNext(currentPlayable, stallError, admission.position.positionMs)) return null
+        } else if (!viewerEndSeek.reached(requestedEnd, live, playbackIntent.snapshot())) return null
         return episodeEnd?.next()
     }
 
@@ -2036,13 +2049,15 @@ fun PlayerScreen(
             // before the ordinary end path, and never dispatch the feature's source resolver.
             if (currentPlayable.isTrailer) {
                 val live = engine.state.value
-                val offer = currentPlayable.refusedTrailerOffer(live.hasEnded, live.hasError || stallError)
-                if (offer != null && reportRefusal != null && !sourceFailureDispatched && !playerExitRequested &&
+                val failed = live.hasError || stallError || runtimeMismatch || knownAudioMismatch || qualityMismatch
+                if (currentPlayable.shouldCloseFailedTrailer(live.hasEnded, failed) && !sourceFailureDispatched && !playerExitRequested &&
                     !sourceSwitchState.isSwitching && !castOwned && engineHolder.get() === engine &&
                     sourceSwitchState.playable === currentPlayable && originalPlaybackOwner?.isActive == true &&
                     sourceSwitchCoordinator.ownsOuterSession(outerPlaybackSessionId)) {
                     sourceFailureDispatched = true
-                    reportRefusal?.invoke(offer)
+                    val offer = currentPlayable.refusedTrailerOffer(live.hasEnded, failed)
+                    if (offer != null && reportRefusal != null) reportRefusal?.invoke(offer)
+                    else android.widget.Toast.makeText(context, R.string.card_trailer_unavailable, android.widget.Toast.LENGTH_SHORT).show()
                     currentOnError()
                 }
                 return@LaunchedEffect
@@ -3525,8 +3540,11 @@ fun PlayerScreen(
                     ) ||
                     playerExitRequested
             ) return@LaunchedEffect
-            if (onTrailerRefused != null && currentPlayable.refusedTrailerOffer(s.hasEnded, failed = false) != null) return@LaunchedEffect
+            if (currentPlayable.shouldCloseFailedTrailer(s.hasEnded, failed = false)) return@LaunchedEffect
             if (currentPlayable.serverAccessEnded() || !progressTimeline.admitsEnd(s)) return@LaunchedEffect
+            val requestedEnd = s.seekPending && queueCount == 0 && !currentPlayable.userForcedSource &&
+                episodeEnd?.watchingCredits == false && !episodeEnd.holdsCredits && replay?.looping != true &&
+                !waitingForMarkers && !skipTimeline.holdsAdvance(s.durationMs) && recoveryNext(s) != null
             val lateCredits = queueCount == 0 && episodeEnd?.watchingCredits == false &&
                 (skipTimeline.canHandoffLateCredits(s, closing.last, currentPlayable, waitingForMarkers) ||
                     !episodeEnd.holdsCredits && closing.canHandoff(s, currentPlayable, skipTimeline, waitingForMarkers,
@@ -3535,7 +3553,7 @@ fun PlayerScreen(
             if (isJunkDuration(s.durationMs, currentPlayable) || isJunkEof(s.positionMs, s.durationMs, currentPlayable) ||
                 skipTimeline.endsBeforeStory(s.positionMs, s.durationMs, pending = waitingForMarkers)) {
                 if (!lateCredits && (isJunkDuration(s.durationMs, currentPlayable) ||
-                    !progressTimeline.completedCreditsSkip(s, skipTimeline, waitingForMarkers))) {
+                    !requestedEnd && !progressTimeline.completedCreditsSkip(s, skipTimeline, waitingForMarkers))) {
                     // Without proof, a forced rejected file offers manual recovery or a return to details.
                     engine.disarmNextEpisodePrefetch("junk")
                     if (episodeStopAction(recoveryNext() != null, true, currentPlayable.userForcedSource) ==
@@ -3548,7 +3566,7 @@ fun PlayerScreen(
                 return@LaunchedEffect
             }
             // Queue and episode callbacks can retire the owner before disposal can confirm the last tick.
-            if (!lateCredits) progressTimeline.finish(s.positionMs, s.durationMs)
+            if (!lateCredits && !requestedEnd) progressTimeline.finish(s.positionMs, s.durationMs)
             // An explicit system window is permission for this source alone.
             if (pip.isInPip) {
                 engine.disarmNextEpisodePrefetch("picture")
@@ -4974,6 +4992,8 @@ fun PlayerScreen(
             // junk file may genuinely have EOF'd, but presenting "ended" for a wrong file would be
             // the exact lie this fix removes.
             state = when {
+                // A trailer closes with its own message. Never flash the movie's source recovery panel.
+                currentPlayable.isTrailer && effectiveError -> playerState.copy(hasError = false, hasEnded = false)
                 runtimeMismatch || knownAudioMismatch || qualityMismatch -> playerState.copy(hasError = true, hasEnded = false)
                 stallError -> playerState.copy(hasError = true)
                 else -> playerState

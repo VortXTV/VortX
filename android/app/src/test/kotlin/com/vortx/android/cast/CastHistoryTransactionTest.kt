@@ -224,6 +224,64 @@ class CastHistoryTransactionTest {
         assertTrue("localSeekProvider = { progressTimeline.localCastStart(engine.state.value.castSeekStamp(skipSeekRevision)) }" in screen)
     }
 
+    @Test fun acceptedHostClockCancelsAPersonalResumeEvenWhenNoSeekIsNeeded() {
+        for (early in listOf(true, false)) {
+            val host = Opening()
+            if (!early) host.step()
+            host.timeline.followHostClock(host.sample.copy(seekLoad = 32))
+            assertTrue(host.timeline.episodeResume!!.protecting)
+            host.timeline.followHostClock(host.sample)
+            host.sample = host.sample.copy(positionMs = 12_300L, seekPending = false)
+            host.step() // Leaving the room must not issue an old personal jump.
+            host.tickAndExit()
+            assertEquals(12_300L, host.writes.single().positionMs)
+            assertEquals(if (early) 0 else 1, host.commands.size)
+            assertTrue(host.timeline.localCastStart(host.sample.castSeekStamp(1)) != null)
+        }
+        for (closed in listOf(true, false)) {
+            val cancelled = Opening()
+            if (closed) cancelled.timeline.close() else cancelled.owner.retire()
+            cancelled.timeline.followHostClock(cancelled.sample)
+            assertTrue(cancelled.timeline.episodeResume!!.protecting)
+        }
+    }
+
+    @Test fun noSeekEventKeepsTheSavedSpotUntilTheClockCatchesUpAndAllowsNormalEnd() {
+        val host = Opening(1_530_000L)
+        host.step()
+        host.sample = host.sample.copy(seekPending = false, seekTargetMs = null, positionMs = 600_000L)
+        host.step()
+        host.tickAndExit()
+        assertTrue(host.writes.isEmpty())
+        host.sample = host.sample.copy(positionMs = 1_700_000L)
+        host.step()
+        host.tickAndExit()
+        assertEquals(1_700_000L, host.writes.single().positionMs)
+        assertEquals(listOf(1_530_000L), host.commands)
+        host.sample = host.sample.copy(hasEnded = true, positionMs = DURATION)
+        assertTrue(host.timeline.admitsEnd(host.sample))
+    }
+
+    @Test fun knownDurationBeforeFirstPresentationNeverOverwritesAnOlderSpotOnTickBackOrDisposal() {
+        for (start in listOf(0L, 1_530_000L)) for (proof in listOf(PlaybackStartupEvidence.AWAITING,
+            PlaybackStartupEvidence.UNAVAILABLE)) for (viewer in listOf(true, false)) {
+            val host = Opening(start)
+            host.timeline.episodeResume = null // Ordinary Next or Continue Watching
+            val file = Playable("https://fixture.invalid/episode", "Episode", startPositionMs = start)
+            host.sample = host.sample.copy(positionMs = 0, startupEvidence = proof)
+            host.timeline.local(0L, DURATION)
+            host.timeline.exit(host.sample, file, viewer)
+            assertTrue(host.writes.isEmpty())
+            val stale = host.sample
+            host.sample = stale.copy(positionMs = 35_000L,
+                startupEvidence = PlaybackStartupEvidence.MPV_CONFIGURED_SETTLED_CLOCK)
+            host.timeline.local(0L, DURATION)
+            assertTrue(host.writes.isEmpty())
+            host.timeline.exit(stale, file, viewer)
+            assertEquals(35_000L, host.writes.single().positionMs)
+        }
+    }
+
     private class Opening(target: Long = 83_000L) {
         var token = Any()
         val owner = PlaybackOwnerToken()
@@ -280,7 +338,8 @@ class CastHistoryTransactionTest {
     @Test fun `engine disposal and late errors cannot promote provisional progress on either host`() = runTest {
         val unexpected = mutableListOf<String>()
         for (tv in listOf(false, true)) for (error in listOf(false, true)) {
-            val s = PlayerState(positionMs = 2_605_000L, durationMs = 2_700_000L, hasError = error)
+            val s = PlayerState(positionMs = 2_605_000L, durationMs = 2_700_000L, hasError = error,
+                startupEvidence = PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME)
             val f = Fixture(this, tv, s.durationMs)
             f.begin(); runCurrent()
             f.timeline.local(2_600_000L, s.durationMs)

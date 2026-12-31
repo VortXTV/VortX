@@ -83,17 +83,18 @@ internal fun CardTrailerMenu(
     val repo = app?.catalogRepository as? NativeCatalogRepository
     val owner = remember(item, epoch) { repo?.continueWatchingOwner() }
     val profiles = ProfileStore.sharedOrNull()
-    fun viewerCurrent(): Boolean {
+    fun mountedViewerCurrent(): Boolean {
         val profile = profiles?.active ?: return false
         return trailerViewerAllowed(profile.isKids, profiles.needsPicker) && epoch != null && PlaybackOwnerEpoch.isCurrent(epoch) &&
             owner != null && continueWatchingOwnerIsKnown(owner, profile.id) && repo?.continueWatchingOwner() == owner &&
-            original?.invoke(item, owner) != false && item.continueWatchingAdmission?.isCurrent() != false &&
-            release?.accepts(item) != false &&
-            watch?.current?.invoke() != false && edits?.current() != false &&
             RemoteConfig.isFeatureOn("trailers", RemoteConfigDefaults.FEATURE_TRAILERS)
     }
 
-    fun admitted() = player != null && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && viewerCurrent()
+    // Keep the exact row and list admission through launch. Once playing, the shell owns the visit.
+    fun admitted() = player != null && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
+        mountedViewerCurrent() && owner != null && original?.invoke(item, owner) != false &&
+        item.continueWatchingAdmission?.isCurrent() != false && release?.accepts(item) != false &&
+        watch?.current?.invoke() != false && edits?.current() != false
 
     if (returning && visit == null && !expanded) {
         RestoreTrailerFocus(trigger, { visit == null && admitted() }) { returning = false }
@@ -180,7 +181,7 @@ internal fun CardTrailerMenu(
                         app, key, target.name, target.id.takeIf { it.startsWith("tt") },
                         target.year?.take(4), target.type.id,
                         onIncomplete = { refused = it },
-                    )?.bindTrailerOffer(key) { viewerCurrent() && sameLanguages() }
+                    )?.bindTrailerOffer(key, ::mountedViewerCurrent)
                 }, discover = { title ->
                     catalogueTrailerId(title, languages.firstOrNull() ?: "en", ::current)
                 }, explicitLanguage = languageSetting.isNotBlank(), refusedKey = { refused })

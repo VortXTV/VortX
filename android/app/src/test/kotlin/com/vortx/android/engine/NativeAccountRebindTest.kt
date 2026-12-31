@@ -69,6 +69,23 @@ class NativeAccountRebindTest {
     private suspend fun link(session: VortxNativeSession, journal: Journal, producer: NativeOwnAccountProducer = producer()) =
         NativeStreamingAccountLink(journal.credentials, producer).signIn(session, account, child.id, "fake@example.invalid", "fake-password", { it() }, { it() })
 
+    @Test fun `website add-on edit retires edits but leaves a separate viewer playing`() = runBlocking {
+        session(Store(), bindings()).use { session ->
+            NativeProfileAccess { session }.save(child, true)
+            link(session, Journal())
+            session.dispatch(listOf(JSONObject().put("type", "switch_profile").put("id", child.id)))
+            val read = session.read()
+            assertEquals(child.id, read.owner.profileID)
+            assertEquals("own", read.state.getJSONObject("roster").getJSONObject("profiles").getJSONObject(child.id).getString("addons"))
+            val event = WebsiteAddonFixtures.event().put("scope", scope.accountID)
+                .put("ownerProfileId", owner.id).put("profileId", owner.id)
+                .put("expectedBinding", NativeAccountBinding.read(read.state, owner.id).json())
+            assertTrue(session.applyWebsiteAddonEdit(event))
+            assertFalse(session.accepts(read.owner))
+            assertTrue(session.acceptsMediaOwner(read.owner))
+        }
+    }
+
     @Test fun `pending profile and verified native CAS commit together with proof and immutable selected credential`() = runBlocking {
         val bindings = bindings(); val store = Store(); val journal = Journal()
         session(store, bindings).use { session ->

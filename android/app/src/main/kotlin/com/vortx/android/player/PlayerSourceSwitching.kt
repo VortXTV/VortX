@@ -726,6 +726,7 @@ internal fun completePlayerEpisodeSwitch(
     state: PlayerSourceSwitchState,
     pending: PendingPlayerEpisodeSwitch,
     result: Result<PlayerSourceSwitchResolution>,
+    followingHost: Boolean = false,
 ): PlayerEpisodeSwitchCompletion {
     if (
         pending.authority.outerSessionId != state.outerSessionId ||
@@ -744,7 +745,7 @@ internal fun completePlayerEpisodeSwitch(
                     requestAccepted = true,
                 )
             } else {
-                val start = pending.resumeMs(state, resolution.playable)
+                val start = if (followingHost) 0L else pending.resumeMs(state, resolution.playable)
                 PlayerEpisodeSwitchCompletion(
                     state = state.copy(
                         playable = resolution.playable.copy(startPositionMs = start),
@@ -1053,9 +1054,11 @@ internal suspend fun resolveAndApplyPlayerEpisodeSwitch(
     pending: PendingPlayerEpisodeSwitch,
     resolver: suspend (Episode) -> Result<PlayerSourceSwitchResolution>,
     currentState: () -> PlayerSourceSwitchState,
+    followingHost: () -> Boolean = { false },
     publishState: (PlayerSourceSwitchState, acknowledgePublished: () -> Unit) -> Unit,
 ) {
     val resolutionContext = currentCoroutineContext()
+    val guestPick = followingHost()
     val result = try {
         val state = currentState()
         if (state.playable.privateSession != null) return
@@ -1073,7 +1076,7 @@ internal suspend fun resolveAndApplyPlayerEpisodeSwitch(
         coordinator.finishIfCurrent(pending.authority) {
             resolutionContext.ensureActive()
             val liveState = currentState()
-            val completion = completePlayerEpisodeSwitch(liveState, pending, result)
+            val completion = completePlayerEpisodeSwitch(liveState, pending, result, guestPick || followingHost())
             var published = false
             val accepted = applyPlayerEpisodeSwitchCompletion(
                 currentState = liveState,

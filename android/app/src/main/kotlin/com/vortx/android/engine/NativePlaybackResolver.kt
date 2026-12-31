@@ -98,7 +98,7 @@ internal class NativePlaybackLifetime(
     private val session: VortxNativeSession,
     private val owner: VortxNativeOwner,
 ) : () -> Boolean {
-    override fun invoke() = try { mounted() === session && session.acceptsSourceOwner(owner) } catch (_: Exception) { false }
+    override fun invoke() = try { mounted() === session && session.acceptsMediaOwner(owner) } catch (_: Exception) { false }
     fun retained() = mounted() === session && session.retainsPlaybackOwner(owner)
 }
 

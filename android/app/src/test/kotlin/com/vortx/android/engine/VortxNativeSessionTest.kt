@@ -23,6 +23,7 @@ import com.vortx.android.model.Episode
 import com.vortx.android.stats.WatchStatsModel
 import java.io.File
 import java.nio.file.Files
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import javax.crypto.KeyGenerator
@@ -1757,6 +1758,59 @@ class VortxNativeSessionTest {
             transport.release.countDown(); assertTrue(pending.await().isFailure)
             session.close(); stats.load()
             assertNotNull(stats.state.value.error); assertNull(stats.state.value.stats)
+        }
+    }
+
+    @Test fun preparedEpisodeSurvivesSameViewerSyncWithoutGrantingOldEdits() = runBlocking {
+        val requests = AtomicInteger()
+        val transport = Transport().apply {
+            observeRequest = { requests.incrementAndGet() }
+            fixture.getJSONObject("stream").getJSONArray("streams")
+                .put(JSONObject().put("url", "https://fixture.invalid/next.mp4"))
+            fixture.getJSONObject("meta").getJSONObject("meta").getJSONArray("videos")
+                .put(JSONObject().put("id", "tt-fixture:1:3").put("season", 1).put("episode", 3).put("title", "Next"))
+        }
+        catalogFixture(transport).use { session ->
+            val repo = NativeCatalogRepository { session }
+            val viewer = repo.continueWatchingOwner()
+            val episode = Episode("tt-fixture:1:2", "Episode", 1, 2)
+            val source = repo.streams(MediaType.SERIES, "tt-fixture", "tt-fixture:1:2").getOrThrow()
+                .flatMap { it.streams }.first { it.url != null }
+            val playable = repo.resolve(source, episode).getOrThrow()
+            val token = repo.beginPlaybackSession(playable.playbackContext, viewer).getOrThrow()
+            val installation = requireNotNull(source.sourceInstallation)
+            val original = session.read()
+            val merge = JSONObject().put("type", "merge_native_sync").put("document", original.state.getJSONObject("nativeSync"))
+            val preferences = original.state.getJSONObject("hostProfilePreferences")
+            preferences.put("owner", JSONObject().put("avatar", "new"))
+            session.dispatch(listOf(merge), original.owner, preferences, notifyMutation = false)
+            assertEquals(viewer, repo.continueWatchingOwner())
+            assertFalse(session.accepts(original.owner))
+            assertTrue(session.retainsPlaybackOwner(original.owner))
+            assertTrue(playable.providerIsCurrent())
+            repo.reportProgress(token, 5000, 12345).getOrThrow()
+            assertEquals(5000L, repo.resolve(source, episode).getOrThrow().startPositionMs)
+            val next = Episode("tt-fixture:1:3", "Next", 1, 3)
+            val preparation = requireNotNull(repo.openSourcePreparation(MediaType.SERIES, "tt-fixture", next, installation))
+            preparation.updates().toList()
+            val warm = preparation.groups.flatMap { it.streams }.first { it.url != null }
+            assertSame(installation, warm.sourceInstallation)
+            val calls = requests.get()
+            preferences.getJSONObject("owner").put("avatar", "newer")
+            session.dispatch(listOf(merge), hostProfiles = preferences, notifyMutation = false)
+            assertTrue(preparation.isCurrent())
+            val adopted = requireNotNull(preparation.adopt())
+            assertTrue(repo.resolve(warm, next).isSuccess)
+            assertEquals(calls, requests.get())
+            adopted.rollback()
+            preparation.close()
+            assertTrue(repo.resolve(source, episode).isSuccess)
+            preferences.getJSONObject("owner").put("playback", JSONObject().put("audioLang", "fr"))
+            session.dispatch(listOf(merge), hostProfiles = preferences, notifyMutation = false)
+            assertNotEquals(viewer, repo.continueWatchingOwner())
+            assertFalse(session.retainsPlaybackOwner(original.owner))
+            assertTrue(repo.resolve(source, episode).isFailure)
+            assertTrue(repo.reportProgress(token, 7500, 12345).isFailure)
         }
     }
 
