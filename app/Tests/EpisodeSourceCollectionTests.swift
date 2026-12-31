@@ -542,7 +542,7 @@ final class EpisodeFixtureProtocol: URLProtocol, @unchecked Sendable {
               "episode refresh without the expired original row still offers deliberate choice")
         check(refind.contains("defer {") && refind.contains("EpisodeRefindCompletionPolicy.action") && refind.contains("episodeRefindAttempt == attempt"), "TV refind installs attempt-owned cleanup on every return")
         for host in [player, tv] {
-            let reload = region(host, "private func retryLoad(resetAutoRetries: Bool = true, trailerRetry: TrailerRenditionRecovery.Retry? = nil)", "startLoadTimeout()")
+            let reload = region(host, "private func retryLoad(resetAutoRetries: Bool = true, trailerRetry: TrailerRenditionRecovery.Retry? = nil,", "startLoadTimeout()")
             check(reload.contains("!resetAutoRetries, decodedQualityGateApplies")
                   && reload.contains("!WatchedRelease.admitsDirectURL(curURL ?? url)")
                   && reload.contains("pendingAdvance == nil ? curDebridRef : pendingAdvance?.debridRef"),

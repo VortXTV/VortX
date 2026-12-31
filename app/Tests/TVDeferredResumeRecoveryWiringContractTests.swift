@@ -120,7 +120,7 @@ private enum TVDeferredResumeRecoveryWiringContractTests {
         check(failure.contains("recoveryResumeTarget(confirmedPositionOverride: resumeOverride)"),
               "mid-play failure uses the same authority, with proven EOF position overrides retained")
         let retry = body("private func retryLoad(", "private func handleLiveStreamEOF()")
-        check(retry.contains("let resume = trailerRetry?.position ?? recoveryResumeTarget()")
+        check(retry.contains("let resume = replayingEpisode ? 0 : (trailerRetry?.position ?? recoveryResumeTarget())")
               && retry.contains("resumeOrigin: resume, preservingAbandonedResume: true")
               && retry.contains("recoveryOwner: recoveryOwner, audioRecoveryOwner: recoveryOwner"),
               "repeated pre-frame retries cannot revive the saved floor")
