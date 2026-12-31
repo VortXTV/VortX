@@ -11,7 +11,7 @@ import Foundation
     }
     enum LastStreamStore {
         typealias Entry = String
-        static func entry(for: String, profileID: UUID?) -> Entry? { nil }
+        static func entry(for: String, videoID: String? = nil, profileID: UUID?) -> Entry? { nil }
     }
     struct DownloadStore {
         static let shared = Self()

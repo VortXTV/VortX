@@ -295,6 +295,8 @@ import Foundation
         }
         let full = await choose(page: true)
         precondition(full?.source == .player(official, audio: sound) && full?.fallback == .embed(yt))
+        precondition(full?.embedStart(after: 0) == 0 && full?.embedStart(after: 60) == nil,
+                     "a different cut is only a startup fallback")
         precondition(YouTubeDirectResolver.seen.isEmpty && DirectTrailerSource.shared.asked.count == 1)
         YouTubeDirectResolver.tailRefused = true
         let denied = await choose()
@@ -303,6 +305,10 @@ import Foundation
         YouTubeDirectResolver.tailRefused = false
         let whole = await choose()
         precondition(whole?.source == .player(picture, audio: sound) && whole?.fallback == .embed(yt))
+        precondition(whole?.embedStart(after: 60.874) == 60 && denied?.embedStart(after: 60) == nil)
+        for invalid in [-1.0, .infinity, .nan, .greatestFiniteMagnitude] {
+            precondition(whole?.embedStart(after: invalid) == nil)
+        }
         precondition(DirectTrailerSource.shared.reports == ["page", "youtube 1080 90 embed", "youtube 1080 90 whole"])
         YouTubeDirectResolver.afterTail = { active = false }
         for refused in [false, true] {

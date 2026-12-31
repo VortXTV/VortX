@@ -52,7 +52,16 @@ assert 'link: url.absoluteString' in tv and 'onClose: { sharing = false }' in tv
 manualPlayer = Path('app/SourcesShared/PosterTrailerMenu.swift').read_text()
 assert phone.count("launch.player { presentation = nil }") == 2
 assert 'recordMeta: nil, isTrailer: true, audioSidecarURL: audio' in manualPlayer.split('private struct ManualTrailerPlayer:')[1].split('#endif')[0]
-assert 'onTrailerStartFailure: canSwitch ?' in manualPlayer and 'onPreview: canSwitch ?' in manualPlayer
+assert 'onTrailerFailure: canSwitch ?' in manualPlayer and 'onPreview: canSwitch ?' in manualPlayer
+assert 'sameVideo: playback.lookup != nil' in manualPlayer
+assert 'videoID: yt, sameVideo: true' in block(phone, '@MainActor static func resolveManualTrailer(')
+failure = block(Path('app/Sources/PlayerScreen.swift').read_text(), 'private func presentTerminalLoadFailure()')
+assert failure.index('let trailerPosition = isTrailer ? retryResumeTarget() : 0') < failure.index('TerminalLoadFailurePolicy.presentTerminal(')
+fallback = failure.split('publish: {', 1)[1].split('withAnimation { loadFailed', 1)[0]
+assert 'hasStartedPlaying' not in fallback and 'currentTime <' not in fallback
+assert 'FullscreenPlaybackGate.shared.ownsOnlyPlayer(playbackGateToken)' in fallback
+assert 'playbackMutationTarget.stillOwnsCurrentContext(core: core)' in fallback
+assert 'onTrailerFailure(trailerPosition) { return }' in fallback
 assert 'var meta: PlaybackMeta? = nil' in host and 'isTrailer: req.isTrailer' in host
 assert 'TrailerRequest.from(meta: m, explicit: true)' in block(phone, 'private func playTrailer(')
 assert 'startTrailerAction(m, external: false)' in block(tv, 'private func trailerChip(')
@@ -78,11 +87,15 @@ assert 'guard current(), let result' in manual
 assert 'page: alternate ? nil :' in block(phone, 'private func playTrailer(')
 extra = block(phone, 'private func playExtra(')
 assert 'resolveManualTrailer(title: label, videoID: video.key, current: isCurrent)' in extra
-for section in phone.split('struct iOSEpisodeStreams: View {'):
+sections = phone.split('struct iOSEpisodeStreams: View {')
+assert len(sections) == 2
+for section, cancel in zip(sections, ('cancelPendingQuickWatch', 'cancelPendingAutoPick')):
     row = block(section, 'private func playTrailerStream(')
     assert 'resolveTrailerLaunch(for: stream, title: name, current: isCurrent)' in row
     assert 'manualTrailerTask = task' in row and 'if manualTrailerTask == task { manualTrailerTask = nil }' in row
-    assert 'manualTrailerTask?.cancel()' in section and 'ProgressView("Loading trailer…")' in section
+    assert 'manualTrailerTask?.cancel()' in block(section, 'private func ' + cancel + '(')
+    assert 'await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }' in row
+    assert 'ProgressView("Loading trailer…")' in section
     assert 'generation == quickWatchRouteGeneration' in row and 'owner.stillOwnsCurrentContext' in row
     assert 'stationRevision == LiveStationPrivacy.shared.revision' in row and 'isCurrent() else { return }' in row
 assert 'episodeTargetIsCurrent(' in row

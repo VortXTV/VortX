@@ -79,6 +79,7 @@ final class VortxNativeCoreFacade: Sendable {
     let sourceID = UUID()
     let isAvailable = true
     let registryBinding: RegistryBinding?
+    var viewerBinding: RegistryBinding? { registryBinding }
     let watchlistBinding: WatchlistBinding?
     init(binding: PlaybackMutationOwnershipPolicy.NativeBinding, account: UUID) {
         let scope = VortxAccountScope(account: binding.credential.namespace, ownerProfileID: binding.profileID.uuidString)

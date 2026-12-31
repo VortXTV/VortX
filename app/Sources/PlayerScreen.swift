@@ -2678,7 +2678,7 @@ struct PlayerScreen: View {
     var downloadedPlayback: AppleDownloadedPlayback? = nil
     var ownsDownloadedPresentation: (() -> Bool)? = nil
     var onDownloadedAdvance: ((AppleDownloadedPlayback, @escaping @MainActor () -> Void) -> Void)? = nil
-    var onTrailerStartFailure: (() -> Void)? = nil
+    var onTrailerFailure: ((Double) -> Bool)? = nil
     let onClose: () -> Void
 
     // CoreBridge / account are read for in-player source switching (alternate loaded streams) and add-on
@@ -8351,6 +8351,9 @@ struct PlayerScreen: View {
     /// (stop-before-dismiss): engine down first, then the surface state change.
     private func presentTerminalLoadFailure() {
         startDeferredEpisodeSourceHydration(for: pendingAdvance?.meta.videoId)
+        // Capture before retiring the decoder. A replacement that never produced a
+        // picture can still own the position held by the previous rendition.
+        let trailerPosition = isTrailer ? retryResumeTarget() : 0
         // A retry can reach this point on the very task we retire below.
         observeSourceFailure()
         failedEpisodeSources = captureEpisodeSourceRecovery()
@@ -8390,11 +8393,10 @@ struct PlayerScreen: View {
             },
             publish: {
                 subtitleTiming.closeTool(.ear)
-                if isTrailer, !playbackExited, !hasStartedPlaying, currentTime < 1,
-                   let onTrailerStartFailure, FullscreenPlaybackGate.shared.ownsOnlyPlayer(playbackGateToken) {
-                    onTrailerStartFailure()
-                    return
-                }
+                if isTrailer, !playbackExited, let onTrailerFailure,
+                   FullscreenPlaybackGate.shared.ownsOnlyPlayer(playbackGateToken),
+                   playbackMutationTarget.stillOwnsCurrentContext(core: core),
+                   onTrailerFailure(trailerPosition) { return }
                 withAnimation { loadFailed = true }
             }
         )
@@ -9376,6 +9378,7 @@ struct PlayerScreen: View {
     private func handleDeferredResumeUserSeek(_ intent: DeferredResumeUserSeekPolicy.Intent) -> Bool {
         if let finished = completedEpisodeLoad, finished == committedLoadToken,
            finished == coordinator.player?.activeLoadToken,
+           (coordinator.player as? MPVMetalViewController)?.hasOpenFile != false,
            intent.leavesEnd(duration: duration, position: currentTime) {
             completedEpisodeLoad = nil
         }
@@ -10900,8 +10903,10 @@ struct PlayerScreen: View {
     private var mountedOrigin: (addon: String, installation: String)? {
         guard isEpisodePlaybackContext, seriesStickyKey != nil, downloadedPlayback == nil,
               let profile = ProfileStore.shared.activeID?.uuidString else { return nil }
-        let ref = pendingAdvance == nil ? curDebridRef : pendingAdvance?.debridRef
-        let mounted = pendingAdvance?.meta ?? curMeta
+        // A later pick sets the opening file aside, but it is still the one in the player.
+        let opening = pendingAdvance ?? (supersededAdvance?.pending.issued == true ? supersededAdvance?.pending : nil)
+        let ref = opening == nil ? curDebridRef : opening?.debridRef
+        let mounted = opening?.meta ?? curMeta
         return WatchedRelease.mountedOrigin(
             stream: currentStream, url: curURL, resolvedHash: ref?.infoHash ?? currentTorrentHash,
             groups: mountedSourceEvidence, profile: profile, selectedInstallation: mountedInstallation,
@@ -10926,14 +10931,16 @@ struct PlayerScreen: View {
     }
 
     private var panelSourceEvidence: [CoreStreamSourceGroup] {
-        guard let meta = pendingAdvance?.meta ?? curMeta else { return currentSourceGroups }
+        guard let meta = pendingAdvance?.meta ?? (supersededAdvance?.pending.issued == true ? supersededAdvance?.pending.meta : nil)
+            ?? curMeta else { return currentSourceGroups }
         if let panel = isolatedEpisodeSources[meta.videoId] {
             guard panel.titleID == meta.libraryId, isolatedEpisodeSourceOwner?.isCurrent == true else { return [] }
             return panel.evidence
         }
         // Details can disappear before first frame, taking the shared source list with it.
         // Keep the launch receipt out of the selectable list and out of later loads.
-        guard let launchEvidence, pendingAdvance == nil, episodeSwitchGeneration == 0, sourceSwitchGeneration == 0,
+        // A search alone does not retire the launch proof. An issued load does, by its own number.
+        guard let launchEvidence, pendingAdvance == nil, sourceSwitchGeneration == 0,
               launchEvidence.panel.titleID == meta.libraryId, launchEvidence.panel.videoID == meta.videoId,
               curSourceStream == initialSourceStream, mountedInstallation == launchEvidence.panel.resumeInstallation
         else { return currentSourceGroups }
@@ -13183,6 +13190,9 @@ struct PlayerScreen: View {
         guard !hasUncommittedIssuedMedia, !loadFailed, hasStartedPlaying,
               let owner = coordinator.player?.activeLoadToken, owner == committedLoadToken,
               playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return false }
+        withAnimation { panel = nil }
+        // A search had started the clock. The file that stays may still be paused.
+        playbackDeadlineClock.setPaused(isPaused, now: ProcessInfo.processInfo.systemUptime)
         clearPendingManualEpisodeNavigation(reason: "keeping current episode")
         _ = nextSourceJoin?.withdraw()
         if episodeResolveGeneration != nil || pendingAdvance != nil {
@@ -13210,6 +13220,7 @@ struct PlayerScreen: View {
               pending.selectionReceipt?.owner.isCurrent == true, SeriesSourceSticky.admits(incomingEpisodeChoice),
               playbackMutationTarget.stillOwnsCurrentContext(core: core),
               let token = pending.loadToken, token == coordinator.player?.activeLoadToken else { return false }
+        withAnimation { panel = nil }
         let saved = pending.savedResume
         if !isLive, saved.isFinite, saved > 0 {
             guard let replacement = loadRetryIntoPlayer(u, headers: curHeaders, live: isLive,
@@ -13239,10 +13250,17 @@ struct PlayerScreen: View {
         let advancesEpisode = videoId != curMeta?.videoId
         if !advancesEpisode, requestedOrigin == .manual, !nextButton,
            keepMountedEpisode(videoId) { return true }
+        // The same episode is still opening: a slow start, a reload or another release of it.
+        if !advancesEpisode, requestedOrigin == .manual, !nextButton, pendingAdvance == nil, supersededAdvance == nil,
+           episodeResolveGeneration == nil, !loadFailed, !hasStartedPlaying,
+           let owner = committedLoadToken, owner == coordinator.player?.activeLoadToken {
+            withAnimation { panel = nil }
+            return true
+        }
         // If Next has already issued, curURL belongs to the opening file. Compare
         // a pick of the outgoing title with that file, never with its stale label.
         let opening = pendingAdvance?.issued == true ? pendingAdvance : supersededAdvance?.pending
-        let sourceMeta = !advancesEpisode && opening?.issued == true
+        let sourceMeta = opening?.issued == true && opening?.meta.videoId != videoId
             && PlayerLoadProvenanceState.accepts(callbackToken: opening?.loadToken, activeToken: coordinator.player?.activeLoadToken)
             ? (opening?.meta ?? curMeta) : curMeta
         // Between taking the preload and issuing the load there is no pendingAdvance yet.
@@ -13286,6 +13304,17 @@ struct PlayerScreen: View {
             return false
         }
         loadFailed = false
+        if pendingAdvance == nil, requestedOrigin == .manual, let held = supersededAdvance?.pending,
+           held.meta.videoId == videoId, held.issued, !held.terminal {
+            // The opening file that a later pick had set aside is wanted after all.
+            invalidateEpisodeResolution()
+            episodeSwitchGeneration &+= 1
+            episodeResolveGeneration = nil
+            if restoreSupersededAdvance(), let restored = pendingAdvance {
+                withAnimation { panel = nil }
+                if !nextButton { return resumePendingPick(restored) }
+            }
+        }
         if let pending = pendingAdvance,
            PreparedEpisodeRetentionPolicy.isPendingReentry(
             requestedEpisodeID: videoId,

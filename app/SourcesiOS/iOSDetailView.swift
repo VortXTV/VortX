@@ -942,7 +942,7 @@ struct iOSDetailView: View {
         if let yt, let pair = await YouTubeDirectResolver.resolve(videoID: yt, maxHeight: 1080) {
             guard current() else { return nil }
             let result = await TrailerLaunch.checked(title: title, url: pair.videoURL, audio: pair.audioURL,
-                                                     videoID: yt, current: current)
+                                                     videoID: yt, sameVideo: true, current: current)
             guard current(), let result else { return nil }
             if case .embed = result.source {
                 DirectTrailerSource.report("youtube", height: pair.height, seconds: pair.seconds, opening: "embed", since: started)

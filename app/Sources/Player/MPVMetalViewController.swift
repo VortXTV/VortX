@@ -5102,6 +5102,9 @@ final class MPVMetalViewController: PlatformViewController {
         return Int(value)
     }
 
+    /// mpv closes a file at its end unless the prefetch arm holds it open. Without a file no seek can land.
+    var hasOpenFile: Bool { diagnosticFlag("eof-reached") != nil }
+
     private func diagnosticFlag(_ name: String) -> Bool? {
         guard let handle = mpv else { return nil }
         return diagnosticFlag(name, handle: handle)

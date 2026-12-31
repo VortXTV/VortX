@@ -14,6 +14,15 @@ struct ManualTrailerLaunch: Identifiable {
     // A complete official cut can fall back to the host. If the host refuses
     // embedding, an incomplete direct pair is offered only as a preview.
     var fallback: Source?
+    // An official clip from another provider may be a different edit of this trailer.
+    var canResumeInEmbed = false
+
+    func embedStart(after seconds: Double) -> Int? {
+        guard case .embed? = fallback, seconds.isFinite, seconds >= 0 else { return nil }
+        if seconds < 1 { return 0 }
+        guard canResumeInEmbed else { return nil }
+        return Int(exactly: seconds.rounded(.down))
+    }
 
     @MainActor static var canPresent: Bool {
         guard !FullscreenPlaybackGate.shared.playerActive else { return false }
@@ -25,14 +34,15 @@ struct ManualTrailerLaunch: Identifiable {
     }
 
     @MainActor static func checked(title: String, url: URL, audio: URL?, videoID: String?,
-                                   current: @MainActor () -> Bool) async -> Self? {
+                                   sameVideo: Bool, current: @MainActor () -> Bool) async -> Self? {
         guard current() else { return nil }
         if let videoID, await YouTubeDirectResolver.stopsEarly(url) {
             guard current() else { return nil }
             return Self(title: title, source: .embed(videoID), fallback: .player(url, audio: audio))
         }
         guard current() else { return nil }
-        return Self(title: title, source: .player(url, audio: audio), fallback: videoID.map(Source.embed))
+        return Self(title: title, source: .player(url, audio: audio), fallback: videoID.map(Source.embed),
+                    canResumeInEmbed: sameVideo)
     }
 
     @MainActor @ViewBuilder func player(onClose: @escaping () -> Void) -> some View {
@@ -45,19 +55,24 @@ struct ManualTrailerLaunch: Identifiable {
 private struct ManualTrailerPlayer: View {
     let launch: ManualTrailerLaunch
     let onClose: () -> Void
-    @State private var switched = false
+    @State private var fallbackStart: Int?
 
     var body: some View {
+        let switched = fallbackStart != nil
         let source = switched ? (launch.fallback ?? launch.source) : launch.source
         let canSwitch = !switched && launch.fallback != nil
         switch source {
         case let .player(url, audio):
             PlayerScreen(url: url, title: launch.title, headers: nil, resumeSeconds: 0,
                          recordMeta: nil, isTrailer: true, audioSidecarURL: audio,
-                         onTrailerStartFailure: canSwitch ? { switched = true } : nil, onClose: onClose)
+                         onTrailerFailure: canSwitch ? { seconds in
+                             guard fallbackStart == nil, let start = launch.embedStart(after: seconds) else { return false }
+                             fallbackStart = start
+                             return true
+                         } : nil, onClose: onClose)
         case let .embed(videoID):
-            TrailerEmbedCover(youTubeID: videoID, title: launch.title, onClose: onClose,
-                              onPreview: canSwitch ? { switched = true } : nil)
+            TrailerEmbedCover(youTubeID: videoID, title: launch.title, startSeconds: fallbackStart ?? 0,
+                              onClose: onClose, onPreview: canSwitch ? { fallbackStart = 0 } : nil)
         }
     }
 }
@@ -176,7 +191,7 @@ private struct ManualTrailerPlayer: View {
             if let playback {
                 selection = await ManualTrailerLaunch.checked(title: playback.title, url: playback.url,
                                                               audio: playback.audio, videoID: playback.youTubeID,
-                                                              current: current)
+                                                              sameVideo: playback.lookup != nil, current: current)
                 if current(), let selection {
                     if case .embed = selection.source {
                         playback.report(opening: "embed")
