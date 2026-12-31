@@ -1,5 +1,7 @@
 import Foundation
 
+struct PlaybackMeta: Sendable {}
+
 enum SeriesSourceSticky {
     struct Snapshot: Equatable, Sendable {}
 }

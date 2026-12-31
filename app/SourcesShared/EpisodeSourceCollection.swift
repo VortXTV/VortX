@@ -173,6 +173,7 @@ struct EpisodeSourceProvider: Equatable, Sendable {
         // The player can mount the incoming file before the identity commits.
         // Retain the verified outgoing reference only for this transition.
         var watchedURL: URL?
+        var numberedCurrent = false
         var currentCachedService: DebridService?
         // A known hit vetoes raw fallback. Only a verified live reference can authorize it.
         var peerCachedHashes: Set<String> = []
@@ -266,7 +267,7 @@ enum EpisodeSourceCollection {
     @TaskLocal static var receipt: EpisodeSourceReceipt?
     /// The iOS and Mac preparer lives outside the player. Scope provider comparison
     /// to this one warm request, without adding the active URL to a saved pick.
-    @TaskLocal static var preparingFrom: CoreStream?
+    @TaskLocal static var preparingFrom: (stream: CoreStream?, meta: PlaybackMeta?)?
 
     enum Purpose {
         case all

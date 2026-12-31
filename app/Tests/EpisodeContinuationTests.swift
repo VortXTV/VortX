@@ -10,13 +10,14 @@ import Foundation
         let video = CoreVideo(id: "next", title: nil, released: nil, overview: nil, thumbnail: nil, season: 1, episode: 2)
         let meta = PlaybackMeta(libraryId: "series", videoId: video.id, type: "series", name: "Example",
                                 poster: nil, season: video.season, episode: video.episode)
-        func row(_ tags: String, release: String = "new", team: String = "Group", service: String = "[RD+]",
+        func row(_ tags: String, release: String? = "new", team: String = "Group", service: String = "[RD+]",
                  episode: Int = 2, title: String = "Example", path: String = "media", query: String = "",
                  hash: String? = nil, size: Int64? = 3_000_000_000, headers: [String: String]? = nil,
                  extra: [String: Any] = [:]) -> CoreStream {
             let suffix = team.isEmpty ? "" : "-\(team)"
             let name = "\(title).S01E0\(episode).\(tags).HEVC\(suffix).mkv"
-            var hints: [String: Any] = ["filename": name, "bingeGroup": release]
+            var hints: [String: Any] = ["filename": name]
+            hints["bingeGroup"] = release
             hints["videoSize"] = size
             hints["videoHash"] = hash
             if let headers { hints["proxyHeaders"] = ["request": headers] }
@@ -91,6 +92,146 @@ import Foundation
             let files = recover(input, snapshot: snapshot)
             check(files.count == expected.count && expected.allSatisfy(files.contains),
                   "\(name) after refind")
+        }
+        // A numbered file from the chosen installation can carry the
+        // release when the provider leaves out its optional group.
+        for (before, after) in [(nil, nil), ("", "  "), (nil, "watched"), ("watched", nil), ("watched", "watched")] as [(String?, String?)] {
+            let active = row("2160p.WEB-DL", release: before, episode: 1)
+            let chosen = SeriesSourceSticky.Snapshot(seriesKey: meta.libraryId, profile: profile, addon: addon,
+                bingeGroup: before, audioLanguage: "en", resolution: 2160, watchedClass: .instant,
+                installation: choice.installation, measuredResolution: 2160, displayedHeight: 1744,
+                sourceGrade: file.grade?.rawValue, releaseTeamKey: file.teamKey)
+            let proof = owner.watchedRelease(chosen, watching: active, seriesTitle: meta.name)
+            let label = "\(before ?? "-") to \(after ?? "-")"
+            func handoff(_ input: [CoreStream], mounted: CoreStream, manual: Bool = false) -> EpisodeSourceReceipt {
+                let r = receipt(input, from: mounted)
+                r.directNext = nil
+                let origin = PlaybackMeta(libraryId: meta.libraryId, videoId: "first", type: "series",
+                                          name: meta.name, poster: nil, season: 1, episode: 1)
+                let rows: [AppleManualEpisodeNavigationCandidate] = [
+                    .init(id: "first", season: 1, episode: 1), .init(id: video.id, season: 1, episode: 2)
+                ]
+                if manual {
+                    r.expectSelectedEpisode(from: origin, rows: rows, current: mounted, url: mounted.playableURL,
+                                            exhausted: [], choice: chosen)
+                } else {
+                    r.expectDirectNext(from: origin, route: .init(after: 0, rows: rows), rows: rows,
+                                       current: mounted, url: mounted.playableURL, exhausted: [], audio: "en")
+                }
+                return r
+            }
+            func fresh(_ r: EpisodeSourceReceipt) -> [CoreStream] {
+                owner.automaticGroups(r.groups ?? [], choice: chosen, season: 1, episode: 2,
+                    directOnly: false, cold: r, checkingAudioFor: meta.name).flatMap(\.streams)
+            }
+            for path in ["fresh", "api/v1/debrid/playback/provider/1234", "api/v1/proxy/second"] {
+                let active = path.hasSuffix("/second")
+                    ? row("2160p.WEB-DL", release: before, episode: 1, path: "api/v1/proxy/first")
+                    : active
+                let next = row("2160p.WEB-DL", release: after, path: path)
+                let dub = row("2160p.WEB-DL.French", release: after, path: path)
+                let heard = row("2160p.WEB-DL.English", release: after, path: path)
+                for input in [[next], [dub], [dub, next], [next, heard]] {
+                    let r = handoff(input, mounted: active, manual: input.count == 2)
+                    let expected = input.last!
+                    let groups = owner.automaticGroups(r.groups ?? [], choice: chosen, season: 1, episode: 2,
+                        directOnly: false, cold: r, checkingAudioFor: meta.name)
+                    let ranked = StreamRanking.rankedCandidates(groups, continuity: nil, binge: chosen.bingeGroup,
+                        sticky: chosen.source, stickyAuthoritative: false, preserveChosenRelease: true,
+                        desiredAudioLanguage: "en", qualityFloor: 2160, keepInstantSource: true, strictEpisode: true)
+                    check(ranked.first == expected, "named member \(label) \(path) chooses the best available audio")
+                    let issued = r.admitsMemberForPlayback(expected, url: expected.playableURL!, base: base,
+                        meta: meta, choice: chosen, resolved: false, prepared: false)
+                    let audio = proof.flatMap { owner.audioAdmission($0, row: expected, url: expected.playableURL,
+                        meta: meta, ref: nil, providers: nil, receipt: r, preparedLaunch: false, episode: 1, source: 2,
+                        committed: nil) }
+                    check(issued && audio != nil && (expected != dub || audio?.permitsOtherMain == true),
+                          "named member \(label) \(path) carries through player admission")
+                }
+                guard before == nil || after == nil else { continue }
+                // An in-memory next pick retains the same active episode.
+                // It never grants permission to pre-open a media URL.
+                let raw = CoreStreamSourceGroup(id: base, addon: addon, streams: [dub, next, heard])
+                func warm(_ group: CoreStreamSourceGroup, originEpisode: Int = 1) -> [CoreStream] {
+                    let origin = PlaybackMeta(libraryId: meta.libraryId, videoId: "first", type: "series",
+                                              name: meta.name, poster: nil, season: 1, episode: originEpisode)
+                    return owner.automaticGroups([group], choice: chosen, season: 1, episode: 2,
+                        watching: active, preparingFrom: origin, checkingAudioFor: meta.name).flatMap(\.streams)
+                }
+                if path == "fresh" {
+                    check(warm(raw).first == heard, "prepare the best named direct file \(label)")
+                    check(warm(raw, originEpisode: 3).isEmpty, "a different current episode cannot prime a group-less file")
+                    for selected in [next, heard, dub] {
+                        let group = CoreStreamSourceGroup(id: base, addon: addon, streams: [selected])
+                        let url = selected.playableURL!
+                        let prepared = EpisodeSourceReceipt(videoID: video.id, owner: owner)
+                        prepared.directNext = handoff([selected], mounted: active).directNext
+                        let held = proof?.admitsRetainedMember(selected, url: url, base: base,
+                            watching: active, season: 1, episode: 2, title: meta.name)
+                        check(warm(group) == [selected] && held == true && EpisodePreparationSelection(selected)?.speculativeURL == nil,
+                              "retain the selected file only in this player \(label)")
+                        check(prepared.admitsMemberForPlayback(selected, url: url, base: base, meta: meta,
+                              choice: chosen, resolved: false, prepared: true), "arm the prepared file \(label)")
+                        prepared.accept([group], videoID: video.id)
+                        let granted = proof.flatMap { owner.audioAdmission($0, row: selected, url: url,
+                            meta: meta, ref: nil, providers: nil, receipt: prepared, preparedLaunch: false,
+                            episode: 7, source: 2, committed: nil) }
+                        check(granted != nil && (selected != dub || granted?.permitsOtherMain == true),
+                              "prepared member reaches the decoder \(label)")
+                        check(!prepared.admitsMemberForPlayback(selected, url: url, base: base, meta: meta,
+                              choice: chosen, resolved: false, prepared: true), "one opening per prepared handoff \(label)")
+                        let bare = EpisodeSourceReceipt(videoID: video.id, owner: owner)
+                        check(!bare.admitsMemberForPlayback(selected, url: url, base: base, meta: meta,
+                              choice: chosen, resolved: false, prepared: true), "no current episode, no prepared file")
+                        let wrong = EpisodeSourceReceipt(videoID: video.id, owner: owner)
+                        wrong.directNext = handoff([selected], mounted: active).directNext
+                        check(!wrong.admitsMemberForPlayback(selected, url: url, base: base + "/other", meta: meta,
+                              choice: chosen, resolved: false, prepared: true), "cannot transfer a prepared file to another installation")
+                    }
+                } else {
+                    check(warm(raw).isEmpty, "routed named files still need a fresh answer")
+                }
+                for manual in [false, true] {
+                    let first = handoff([heard, next], mounted: active, manual: manual)
+                    let issued = first.admitsMemberForPlayback(heard, url: heard.playableURL!, base: base,
+                        meta: meta, choice: chosen, resolved: false, prepared: false)
+                    let again = manual ? first.audioRetry(after: heard, url: heard.playableURL, choice: chosen)
+                        : first.openingRetry(after: heard, url: heard.playableURL, choice: chosen, maxHops: 2)
+                    let retry = EpisodeSourceReceipt(videoID: video.id, owner: owner)
+                    check(issued && retry.resumeDirectNext(again, choice: chosen) &&
+                          retry.directNext?.numberedCurrent == true && retry.directNext?.issuedFreshResolution == nil,
+                          "retry keeps outgoing evidence without the spent link \(label)")
+                    retry.acceptWatched(.init(id: base, addon: addon, streams: [heard, next]), seriesID: meta.libraryId,
+                        provider: .init(source: .init(base: base, name: addon), videoID: video.id, streamID: video.id,
+                                        metadataID: nil, matchesWatchedInstallation: true), deadline: .infinity)
+                    check(fresh(retry) == [next] && retry.admitsMemberForPlayback(next, url: next.playableURL!,
+                          base: base, meta: meta, choice: chosen, resolved: false, prepared: false),
+                          "retry selects the other numbered file on the watched team \(label)")
+                }
+                let prior = row("2160p.WEB-DL", release: before, episode: 3)
+                check(fresh(handoff([next], mounted: prior)).isEmpty,
+                      "the file for a different outgoing episode cannot replace a group")
+                let stale = handoff([next], mounted: active)
+                check(!stale.admitsMemberForPlayback(next, url: next.playableURL!, base: base, meta: meta,
+                    choice: chosen, resolved: false, prepared: true), "an absent group cannot authorize a saved pick")
+                var strict = StubPrefs()
+                strict.preferredAudioOnly = true
+                SourcePreferences.$stub.withValue(strict) {
+                    check(fresh(handoff([dub], mounted: active)).isEmpty,
+                          "an absent group cannot bypass an explicit language filter")
+                }
+                for bad in [row("1080p.WEB-DL", release: after, path: path),
+                            row("2160p.WEBRip", release: after, path: path),
+                            row("2160p.WEB-DL", release: after, team: "Other", path: path),
+                            row("2160p.WEB-DL", release: after, episode: 3, path: path),
+                            row("2160p.WEB-DL", release: after, title: "Another", path: path),
+                            row("2160p.WEB-DL", release: after, path: path, headers: ["X-Test":"1"])] {
+                    let r = handoff([bad], mounted: active)
+                    check(fresh(r).isEmpty,
+                        "an absent group cannot hide a conflicting filename, delivery or grade")
+                    check(warm(.init(id: base, addon: addon, streams: [bad])).isEmpty, "no bad member retained")
+                }
+            }
         }
         for language in ["", ".English"] {
             let tags = "2160p.WEB-DL" + language

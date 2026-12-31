@@ -504,9 +504,9 @@ struct TVPlayerView: View {
     private var ownsWatchedRelease: Bool {
         guard let key = seriesStickyKey, let origin = mountedOrigin, seriesItemAnchored || decodedQualityGateApplies else { return false }
         let choice = SeriesSourceSticky.currentSnapshot(for: key)
-        guard origin.installation == choice.installation, currentStream?.behaviorHints?.bingeGroup == choice.bingeGroup,
-              choice.bingeGroup?.isEmpty == false else { return false }
-        return EpisodeSourceOwner(core: core, account: account).watchedRelease(choice, watching: currentStream) != nil
+        guard origin.installation == choice.installation, let currentStream else { return false }
+        let owner = EpisodeSourceOwner(core: core, account: account)
+        return owner.watchedRelease(choice, watching: currentStream)?.ownsCurrent(currentStream) == true
     }
 
     private var missingReleaseEvidence: String {
@@ -515,7 +515,7 @@ struct TVPlayerView: View {
         guard let origin = mountedOrigin else { return "origin" }
         let choice = SeriesSourceSticky.currentSnapshot(for: key)
         guard origin.installation == choice.installation else { return "installation" }
-        guard choice.bingeGroup?.isEmpty == false, stream.behaviorHints?.bingeGroup == choice.bingeGroup else { return "group" }
+        guard stream.behaviorHints?.bingeGroup == choice.bingeGroup else { return "group" }
         guard (choice.measuredResolution ?? 0) > 0, (choice.displayedHeight ?? 0) > 0 else { return "height" }
         return "eligibility"
     }
@@ -17084,7 +17084,7 @@ struct TVPlayerView: View {
         missingOrigin = nil
         guard !seriesItemAnchored, mountedInstallation == nil, pendingAdvance == nil,
               let key = seriesStickyKey, let meta = curMeta, let url = curURL,
-              curSourceStream?.behaviorHints?.bingeGroup?.isEmpty == false,
+              curSourceStream != nil,
               let entry = LastStreamStore.entry(for: key, videoID: meta.videoId, profileID: ProfileStore.shared.activeID),
               entry.url == url.absoluteString, entry.playedRelease == nil else { return }
         missingOrigin = (load, entry.savedAt)
@@ -17109,7 +17109,7 @@ struct TVPlayerView: View {
               automaticHistoryDuration(owner: owner) != nil, hasStartedPlaying, !isPaused, !buffering,
               playbackMutationTarget.stillOwnsCurrentContext(core: core), let key = seriesStickyKey,
               !seriesItemAnchored || (SeriesSourceSticky.currentSnapshot(for: key).measuredResolution ?? 0) <= 0,
-              currentStream?.behaviorHints?.bingeGroup?.isEmpty == false, mountedOrigin != nil,
+              currentStream != nil, mountedOrigin != nil,
               let summary = coordinator.player?.mediaSummary(),
               EpisodicAssetSanityPolicy.decodedFloor(width: summary.width, height: summary.height) != nil else { return }
         let receipt = canCompleteMissingOrigin ? missingOrigin : nil
@@ -17283,7 +17283,8 @@ struct TVPlayerView: View {
             guard admitsPreload() else { return }
             let selected = await Self.resolvePreloadedEpisode(
                 groups: sourceOwner.automaticGroups(completeGroups, choice: choice, season: next.season, episode: next.episode, episodeTitle: next.title,
-                                                    watching: currentStream, checkingAudioFor: currentMeta?.name),
+                                                    watching: currentStream, preparingFrom: currentMeta,
+                                                    checkingAudioFor: currentMeta?.name),
                 episodeTitle: next.title,
                 continuityHint: hint,
                 bingeGroup: binge,
