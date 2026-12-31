@@ -97,6 +97,32 @@ test("More like this puts a valid local score on the art, leaving unknowns blank
   } finally { drawer.dispose(); }
 });
 
+for (const mode of ["add-ons","same profile","selection","withdrawn","permission"]) {
+  test("episode drawer checks the local viewer before discarding focus (" + mode + ")", async () => {
+    const { host, mountPlayerBrowser } = await setup();
+    const episodes = [1,2].map(episode => ({ id:String(episode),season:1,episode }));
+    let current = true, allowed = true;
+    const drawer = mountPlayerBrowser(host, {
+      item: { type:"series", id:"series", name:"Show" },
+      current: () => current, metadataKey: () => "", episode:episodes[0], episodes: () => episodes,
+      watched: () => new Set(), related: async () => [], play: () => assert.fail("no unexpected play"),
+    }, { allowed: () => allowed, seconds: () => 20, show() {} });
+    try {
+      assert.ok(drawer.open("titles",true));
+      const opened = drawer.panel();
+      const focus = document.activeElement;
+      current = mode !== "withdrawn";
+      allowed = mode !== "permission";
+      window.dispatchEvent(mode === "add-ons" || mode === "permission" ? new Event("vortx:addons-changed") :
+        new CustomEvent("vortx:profile-changed",{detail:{fromSync:mode !== "selection"}}));
+      if (mode === "add-ons" || mode === "same profile") {
+        assert.equal(drawer.panel(),opened);
+        assert.equal(document.activeElement,focus);
+      } else assert.ok(!drawer.panel());
+    } finally { drawer.dispose(); }
+  });
+}
+
 test("Back during entrance reverses the moving drawer rather than starting a competing exit", async () => {
   const { host, FakeElement, mountPlayerBrowser } = await setup();
   const animations = [];

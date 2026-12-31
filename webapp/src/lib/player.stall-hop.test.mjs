@@ -1339,6 +1339,101 @@ test("an episode opening never exceeds nine distinct direct links and keeps the 
   assert.deepEqual(choices, [undefined]);
 }));
 
+for (const mode of ["film", "film with copies", "expired sibling", "revoked siblings"]) {
+  test("a temporary opening outage keeps control of the file (" + mode + ")", withClock(async () => {
+    const links = mode === "film" ? [CHAIN[0]] : [CHAIN[0], CHAIN[2], CHAIN[3]];
+    const film = mode.startsWith("film");
+    const { options, choices } = siblingOptions(links);
+    if (film) {
+      options.item = { type: "movie", id: "m", name: "Film" };
+      options.continuity.episodeSiblings = false;
+      options.fallbacks = [links[0]];
+      options.continuity.copies = () => links.slice(1);
+    }
+    const files = new Map(links.map(url => [url, {
+      current: () => true, expired: () => false, opening: address => address === url,
+      next: async () => null,
+    }]));
+    options.directRecovery = files.get(links[0]);
+    options.recoveryForEpisode = url => files.get(url);
+    await player.play(links[0], "Item", options);
+    const fail = async () => {
+      current().currentSrc = current().src;
+      expire();
+      await settle();
+    };
+    for (const link of links) {
+      assert.equal(current().src, link);
+      if (link === links[2] && !film) {
+        files.get(links[1]).expired = () => true;
+        if (mode === "revoked siblings") files.get(links[2]).opening = () => false;
+      }
+      await fail();
+    }
+    mock.timers.tick(1500);
+    await settle();
+    assert.equal(current().src, mode === "expired sibling" ? links[2] : mode === "film with copies" ? links[1] : links[0]);
+    if (!film) return;
+    for (const delay of [5000, 10000, 0]) {
+      await fail();
+      mock.timers.tick(delay);
+      await settle();
+    }
+    assert.deepEqual(choices, []);
+    const notice = state.host.children.find(child => child.attributes?.["aria-label"] === "Movie unavailable");
+    const retry = notice?.children.find(child => child.id === "pl-retry-episode");
+    assert.ok(retry);
+    retry.click();
+    await settle();
+    assert.deepEqual(choices, []);
+    assert.ok(links.includes(current().src));
+  }));
+}
+
+test("an opening outage retries admitted siblings without reviving the dead first copy", withClock(async () => {
+  const links = [CHAIN[0], CHAIN[2], CHAIN[3]];
+  const { options, choices } = siblingOptions(links);
+  const repairs = new Map(links.map(url => [url, {
+    current: () => true, expired: () => false, opening: candidate => candidate === url,
+    next: async () => null,
+  }]));
+  options.directRecovery = repairs.get(links[0]);
+  options.recoveryForEpisode = url => repairs.get(url);
+  let freshListing = 0;
+  options.onRetryEpisode = () => { freshListing++; return true; };
+  await player.play(links[0], "Episode", options);
+  const failOpening = async () => {
+    const video = current();
+    video.currentSrc = video.src;
+    expire(video);
+    await settle();
+  };
+  for (const link of links) {
+    assert.equal(current().src, link);
+    await failOpening();
+  }
+  assert.equal(current().src, links[2], "the first pass is exhausted without an immediate loop to copy one");
+  mock.timers.tick(1500);
+  await settle();
+  assert.equal(current().src, links[1], "the first retry uses the next admitted copy");
+  await failOpening();
+  mock.timers.tick(5000);
+  await settle();
+  assert.equal(current().src, links[2], "the next deadline uses a separate copy");
+  await failOpening();
+  mock.timers.tick(10000);
+  await settle();
+  assert.equal(current().src, links[2], "the retry budget remains bounded");
+  await failOpening();
+  const notice = state.host.children.find(child => child.attributes?.["aria-label"] === "Episode unavailable");
+  const retry = notice?.children.find(child => child.id === "pl-retry-episode");
+  assert.ok(retry);
+  retry.click();
+  assert.equal(freshListing, 1, "manual retry asks Detail for a fresh listing");
+  assert.equal(current().src, links[2], "the stale direct URL is not exposed to the fresh-list callback");
+  assert.deepEqual(choices, []);
+}));
+
 test("a sibling must retain the direct route and quality gates, including on a local HTTP origin", withClock(async () => {
   const local = "http://media.test/episode.mkv", good = "http://media.test/another.mkv";
   const links = [local, "http://other.test/file", "https://viewer@media.test/secret", "blob:unsafe",

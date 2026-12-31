@@ -1,7 +1,7 @@
 import { canonicalJSONHashSync } from "./nativeProfileEvents";
 import { activeProfile, localCaptionPresetsKey, localGlossaryKey, localRecommendationSlot, movieCountSlot } from "./profiles";
 import { captionStyleProfile } from "./store";
-import { seriesLocalKey } from "./profiles";
+import { browserUpNextSlot, retainedPlaybackRevision, seriesLocalKey } from "./profiles";
 import { canDisplaySavedPosters, captureSessionOwnership, sessionOwner } from "./vault";
 
 // A sync can redraw a different row or confirm the current viewer for the first
@@ -12,7 +12,7 @@ function syncIdentity(profile: Selection, revision: number, account?: string, ev
   try {
     // Reuse the caller's verified selection. activeProfile() would read the active
     // key again and populate a fallback roster even for a read-only guest.
-    let slot: string | null, badge: string | undefined;
+    let slot: string | null, badge: string | undefined, held: number | undefined;
     if (account && !profile.nativeScope) {
       const rows = JSON.parse(localStorage.getItem("vortx.web.profiles.v1") ?? "null");
       if (!Array.isArray(rows)) return;
@@ -20,17 +20,19 @@ function syncIdentity(profile: Selection, revision: number, account?: string, ev
       if (matching.length !== 1 || matching[0].kids || matching[0].restricted ||
           (rows[0]?.id === profile.id) !== profile.owner) return;
       badge = rows[0]?.badgeAccount;
-      slot = matching[0].recommendationSlot ?? "";
+      const browser = browserUpNextSlot(profile.id);
+      slot = browser ?? matching[0].recommendationSlot ?? "";
       // The first account confirmation can grant an existing slot. Library
       // updates alone never change the rights of an already ungranted viewer.
-      if (event && !(slot === "retired" && event.type === "vortx:addons-changed" &&
+      if (slot === "retired") held = retainedPlaybackRevision(profile.id);
+      if (event && !browser && held === undefined && !(slot === "retired" && event.type === "vortx:addons-changed" &&
           (event as CustomEvent).detail.libraryOnly === true) && localRecommendationSlot(profile.id) !== slot) return;
     } else {
       slot = localRecommendationSlot(profile.id);
       if (slot === null) return;
     }
     return JSON.stringify([revision, account, profile.nativeScope, profile.id,
-      profile.owner, profile.binding, badge, slot]);
+      profile.owner, profile.binding, badge, slot, held]);
   } catch { return; }
 }
 
@@ -69,8 +71,12 @@ export function viewerRefresh(retire: () => void, installations?: (search: boole
       if (!stamp) return;
       const held = grants.get(search) ?? issue(stamp);
       grants.set(search, held);
-      return () => {
+      return (transport?: string) => {
         const active = grants.get(search);
+        if (transport !== undefined) {
+          const [id] = digest([transport]);
+          return held.has(id) && active?.get(id) === held.get(id);
+        }
         return active === held || !!active && [...held].every(([id, token]) => active.get(id) === token);
       };
     },
@@ -97,10 +103,29 @@ export function viewerRefresh(retire: () => void, installations?: (search: boole
 // A visible A → B → A change must retire A's old controls even before a storage event arrives.
 let profileGeneration = 0;
 let observed: string | null = null;
+// Compare both event snapshots, not just today's selected id. A delayed
+// switch away and back must still invalidate every previous reader.
+export function profileLabelsOnly(event: StorageEvent): boolean {
+  const { key, oldValue, newValue } = event;
+  if (key !== "vortx.web.profiles.v1" || !oldValue || !newValue) return false;
+  try {
+    if (localStorage.getItem(key) !== newValue) return false;
+    const before = JSON.parse(oldValue), after = JSON.parse(newValue);
+    if (!Array.isArray(before) || !before.length || !Array.isArray(after) || before.length !== after.length) return false;
+    return before.every((row, i) => {
+      const next = after[i];
+      if (typeof row?.id !== "string" || !row.id || typeof row.name !== "string" ||
+          typeof next?.name !== "string" || (row.avatar !== undefined && typeof row.avatar !== "string") ||
+          (next.avatar !== undefined && typeof next.avatar !== "string")) return false;
+      return JSON.stringify({ ...row, name:next.name, avatar:next.avatar }) === JSON.stringify(next);
+    });
+  } catch { return false; }
+}
+
 export function viewerStorageChanged(event: StorageEvent): boolean {
   const key = event.key;
-  return key === null || key === "vortx.web.profiles.v1" || key === "vortx.web.activeProfile.v1" ||
-    key?.startsWith("vortx.web.activeProfile.v1.");
+  if (key === "vortx.web.profiles.v1") return !profileLabelsOnly(event);
+  return key === null || key === "vortx.web.activeProfile.v1" || key?.startsWith("vortx.web.activeProfile.v1.");
 }
 
 const refresh = viewerRefresh(() => profileGeneration++);
@@ -151,7 +176,9 @@ export function viewerLocal(namespace: "music" | "player-display" | "view-layout
   const display = namespace === "player-display";
   if (display && session?.dataKey?.length !== 32 || guarded && session && session.dataKey?.length !== 32) return null;
   const scoped = display || choice || guarded || namespace === "service-health";
-  const readSlot = display || namespace === "cinema-intro" || guarded ? movieCountSlot : localRecommendationSlot;
+  const browser = namespace === "up-next" ? browserUpNextSlot(profile.id) : null;
+  const readSlot = browser ? browserUpNextSlot :
+    display || namespace === "cinema-intro" || guarded ? movieCountSlot : localRecommendationSlot;
   const slot = scoped ? readSlot(profile.id) : undefined;
   if (slot === null) return null;
   const hash = canonicalJSONHashSync([accountId ?? null, profile.id, profile.binding ?? null, profile.slot], namespace + "-v1");
@@ -160,7 +187,7 @@ export function viewerLocal(namespace: "music" | "player-display" | "view-layout
     // Keep the purgeable slot stable. A reset can reuse the account, profile and binding IDs.
     localOwner: generationBound && session
       ? canonicalJSONHashSync([hash, Array.from(session.dataKey)], namespace + "-owner-v1") : undefined,
-    key: namespace === "service-health" ? hash + "." + slot : reading ? (profile.binding ? slot + ".reading" : localGlossaryKey(accountId, profile.id)) :
+    key: browser ? "vortx.web.up-next.browser." + browser : namespace === "service-health" ? hash + "." + slot : reading ? (profile.binding ? slot + ".reading" : localGlossaryKey(accountId, profile.id)) :
       presets ? (profile.binding ? slot + ".caption-presets" : localCaptionPresetsKey(accountId, profile.id)) :
       namespace === "detail-view" || namespace === "episode-choices" || series ? seriesLocalKey(namespace, session, profile.id, profile.binding) :
       choice && profile.binding ? slot + (namespace === "night-sound" ? ".sound" : namespace === "track-preferences" ? ".tracks" : namespace === "up-next" ? ".up-next" : namespace === "cinema-intro" ? ".cinema-intro" : namespace === "playback-shortcuts" ? ".shortcuts" : namespace === "source-shortlist" ? ".shortlist" : namespace === "source-filters" ? ".filters" : namespace === "post-play" ? ".post-play" : namespace === "scene-care" ? ".scenes" : namespace === "advisories" ? ".advisories" : namespace === "player-posters" ? ".posters" : ".choices") : "vortx.web." + namespace + "." + hash,

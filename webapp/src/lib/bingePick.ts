@@ -751,7 +751,7 @@ function resolverRoute(url: URL, directory: string, verified: boolean) {
 
 // A release may use several CDN hosts. Never take a new private destination,
 // downgrade HTTPS, forward a target or credentials, or change a file selector.
-function episodeAddress(row: Stream, episode: Video, incoming: boolean, advance?: string) {
+function episodeAddress(row: Stream, episode: Video, incoming: boolean, advance?: string, opening = false) {
   const address = row.url;
   const headers = requestHints(row);
   if (!address || !/^https?:\/\/[^\s/]/i.test(address) || /[\\#\p{Cc}]/u.test(address) || headers === undefined || peerOffer(row, !!advance)) return;
@@ -890,13 +890,17 @@ function episodeAddress(row: Stream, episode: Video, incoming: boolean, advance?
       if (numberedFile && !directory.startsWith("/v/") && +pair[1] !== episode.season) continue;
       if (+pair[1] !== episode.season || +pair[2] !== episode.episode) return;
     }
-    if (returned !== "tb" && /^\d{1,4}$/.test(leaf) && (!namedHint || (actionPath.test(path) && !hashRoute))) {
+    const slot = opening && namedHint === file && !namedFile && !returned && !headers && !proxy && !url.search &&
+      publicMediaHost(url) && !url.port && /^\/dl\/(?:\d+\/stream-s\d+e\d+|[\w=-]+)$/i.test(path) &&
+      printedMember(row, episode, path);
+    if (!slot && returned !== "tb" && /^\d{1,4}$/.test(leaf) && (!namedHint || (actionPath.test(path) && !hashRoute))) {
       const season = /\/(\d{1,3})\/\d+$/.exec(path)?.[1];
       if (+leaf !== episode.episode || (season && +season !== episode.season)) return;
     }
     const labels = (namedFile || namedHint) && named?.series ?
       providerEpisodeFile(row, url, episode, false, !!advance && sameSeries(advance, named.series))?.path : undefined;
-    const delivery = returned && path.startsWith("/dl/")
+    const delivery = slot ? { delivery: url.origin + "/dl/code", evidence: "", opaqueLeaf: true, labels: [] as string[] } :
+      returned && path.startsWith("/dl/")
       ? { delivery: url.origin + "/dl/" + returned, evidence:path }
       : episodeDelivery(url, labels ?? path, namedFile, namedHint, episode, checked);
     if (!delivery) return;
@@ -1539,8 +1543,8 @@ function displayNumbering(row: Stream, file: string, episode: Video, incoming: b
   if (changed) return { ...row, name, title, description };
 }
 
-function episodeMember(row: Stream, episode: Video, incoming: boolean, context?: string, title: string | EpisodeHeadings | undefined = context, advance = false) {
-  const address = episodeAddress(row, episode, incoming, advance ? context : undefined);
+function episodeMember(row: Stream, episode: Video, incoming: boolean, context?: string, title: string | EpisodeHeadings | undefined = context, advance = false, opening = false) {
+  const address = episodeAddress(row, episode, incoming, advance ? context : undefined, opening);
   if (!address) return;
   const { file, path } = address;
   const edition = seriesEdition(row, episode, file, address.evidence, incoming, title);
@@ -1857,18 +1861,36 @@ function episodeGrade(row: Stream, file: string) {
 
 type EpisodeMember = NonNullable<ReturnType<typeof episodeMember>>;
 
+// A small set of opaque download addresses carries no title of its own. On the
+// same listing, require the exact name twice and an independent byte count.
+export function printedMember(row: Stream, episode: Video | null, path: string): boolean {
+  const { filename, videoSize } = row.behaviorHints ?? {};
+  if (!filename || !videoSize || !Number.isSafeInteger(videoSize) || videoSize < 1 || !isWebReady(row) ||
+      ![row.title, row.description].some(field => typeof field === "string" &&
+        field.split(/[\r\n]/).some(line => line.trim() === filename))) return false;
+  const leaf = path.slice(path.lastIndexOf("/") + 1);
+  const number = /^stream-s(\d+)e(\d+)$/i.exec(leaf);
+  if (number) return !!episode && +number[1] === episode.season && +number[2] === episode.episode;
+  return /^(?:[\da-f]{16,64}|\d{1,12}|stream|watch|video|play)(?:\.(?:mp4|m4v|webm|mov|mkv))?$/i.test(leaf) ||
+    /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(leaf) ||
+    /^\/dl\/[\w=-]+$/.test(path) && !/(?:s\d+e\d+|\d+x\d+|(?:19|20)\d{2}|season|episode)/i.test(leaf);
+}
+
 /** Before the first picture a release has no measured anchor. An alternate
  *  address must independently name the same installed, numbered member. */
 export function openingEpisodeCopies(stream: Stream, episode: Video, title: string, language: string, allowDifferent: boolean) {
   const series = seriesName(title);
-  const first = episodeMember(stream, episode, false, series);
+  const first = episodeMember(stream, episode, false, series, series, false, true);
   if (!first?.named?.seasonal || !first.named.explicit || !first.label ||
-      !sameSeries(first.named.series, series) || !first.namedFile || first.download || first.playlist ||
+      !sameSeries(first.named.series, series) || !(first.namedFile || printedMember(stream, episode, first.path)) ||
+      first.download || first.playlist ||
       episodeBonus(stream, episode, first.file)) return;
   const grade = episodeGrade(stream, first.file);
   return { member(row: Stream, requested: Video) {
-    const copy = requested === episode && episodeMember(row, episode, true, series, first.edition);
-    if (!copy || !copy.namedFile || !copy.named?.seasonal || !copy.named.explicit || !grade ||
+    const copy = requested === episode && episodeMember(row, episode, true, series, first.edition, false, true);
+    if (!copy || !(copy.namedFile || printedMember(row, episode, copy.path)) ||
+        ((!first.namedFile || !copy.namedFile) && first.file !== copy.file) ||
+        !copy.named?.seasonal || !copy.named.explicit || !grade ||
         copy.team !== first.team || (!first.team && first.file !== copy.file) ||
         copy.label !== first.label || copy.named.series !== first.named?.series ||
         copy.origin !== first.origin || copy.service !== first.service || copy.tier !== first.tier ||

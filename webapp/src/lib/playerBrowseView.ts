@@ -929,8 +929,12 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
   opener?.addEventListener("click", onTitles);
   sources?.addEventListener("click", onSources);
   document.addEventListener("visibilitychange", retire);
-  window.addEventListener("vortx:addons-changed", retire);
-  window.addEventListener("vortx:profile-changed", retire);
+  // A background refresh can rename this profile or update its library while
+  // the user is choosing an episode. A deliberate switch always ends this panel.
+  const onProfile = (event: Event) =>
+    event instanceof CustomEvent && event.detail?.fromSync === true ? checkOwner() : retire();
+  window.addEventListener("vortx:addons-changed", checkOwner);
+  window.addEventListener("vortx:profile-changed", onProfile);
   return {
     open, key, dismiss, back, gamepad, panel: () => pane,
     dispose() {
@@ -940,8 +944,8 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
       sources?.removeEventListener("click", onSources);
       opener?.removeEventListener("click", onTitles);
       document.removeEventListener("visibilitychange", retire);
-      window.removeEventListener("vortx:addons-changed", retire);
-      window.removeEventListener("vortx:profile-changed", retire);
+      window.removeEventListener("vortx:addons-changed", checkOwner);
+      window.removeEventListener("vortx:profile-changed", onProfile);
     },
   };
 }

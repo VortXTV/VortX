@@ -157,7 +157,7 @@ export interface PlayOptions {
    *  near the end for a series). Undefined for movies / the last episode. */
   onNextEpisode?: (reason?: "eof") => void;
   /** Keep the mounted episode if the requested episode has no sources yet. */
-  onEpisodeListMiss?: (keep: (waiting?: EpisodeRequest) => boolean) => void;
+  onEpisodeListMiss?: (keep: (waiting?: EpisodeRequest, rateLimited?: boolean) => boolean) => void;
   /** Retain the manual Next target from Detail. Confirm its exact order only for a system press. */
   systemNextAllowed?: (url: string, confirm: boolean) => boolean;
   upNext?: UpNext;
@@ -351,10 +351,14 @@ let episodeChain: {
   requestedSeek?: number;
   proven?: { url: string; floor: number; height: number; network?: NetworkReturn };
   opening?: NetworkReturn;
+  // Chromium can report the same generic media error for a dead URL and a server outage.
+  // Keep the other admitted attempts, never every URL in the original list.
+  openingCopies?: NetworkReturn[];
   slow?: string;
   returned: boolean;
   renewals: Map<string, FileRecovery>;
 } | undefined;
+
 let sessionTitle = "";
 let playerLauncher: HTMLElement | null = null;
 let sessionOptions: PlayOptions = {};
@@ -545,15 +549,20 @@ function beginSource(host: HTMLElement, myToken: number, guard: PlayOptions["con
   const isCurrentSource = () => myToken === playToken && myGen === sourceGen &&
     el(PLAYER_HOST_ID) === host && host.querySelector("video") === v;
   const ownsPlay = () => isCurrentSource() && sessionProgressAdmission() && (!guard || guard.current());
-  if (sessionOptions.privatePlayback && subAbort) {
+  const privatePlayback = sessionOptions.privatePlayback;
+  if (subAbort && (privatePlayback || (sessionOptions.item && sessionProgressAdmission()))) {
     const retire = () => { if (isCurrentSource()) close(); };
-    const verify = () => { if (!ownsPlay()) retire(); };
+    // A new listing or a pending episode can outlive the Detail guard. Only
+    // loss of the admitted local viewer should interrupt ordinary playback.
+    const verify = () => {
+      if (privatePlayback ? !ownsPlay() : !sessionProgressAdmission()) retire();
+    };
     const events = ["vortx:profile-changed", "vortx:addons-changed", "storage"];
     for (const event of events) window.addEventListener(event, verify);
-    window.addEventListener("pagehide", retire);
+    if (privatePlayback) window.addEventListener("pagehide", retire);
     subAbort.signal.addEventListener("abort", () => {
       for (const event of events) window.removeEventListener(event, verify);
-      window.removeEventListener("pagehide", retire);
+      if (privatePlayback) window.removeEventListener("pagehide", retire);
     }, { once: true });
   }
   return { host, vid: v, isCurrentSource, ownsPlay, prepared: !!prepared };
@@ -603,6 +612,9 @@ async function mountAndLoad(
     !opts.live && !opts.providerBound && !opts.privatePlayback && !protectedPlay && opts.item?.type === "series" &&
     opts.item.resumeId && ownsPlay() ? cwPosition(opts.item.resumeId) : 0;
   const drawerResume = Number.isFinite(saved) && saved > 5;
+  // Carry the saved spot through an initial refusal just like a title-page
+  // Resume. An intentional seek clears it before it can affect a replacement.
+  if (drawerResume) localOpening = saved;
   let positioned = start === undefined && !drawerResume;
   let viewerPosition = false, missedResume = start !== undefined && keptSpot !== undefined;
   let manualAfterMiss: number | undefined, automaticSeek: number | undefined;
@@ -717,7 +729,7 @@ async function mountAndLoad(
       guard.measured(vid.videoWidth, height);
       if (episodeChain) {
         episodeChain.slow = undefined;
-        episodeChain.opening = undefined;
+        episodeChain.opening = episodeChain.openingCopies = undefined;
         // A newer clock must never inherit an earlier file's reconnect.
         if (episodeChain.proven?.network) episodeChain.proven = undefined;
       }
@@ -933,9 +945,9 @@ async function mountAndLoad(
     waitingForEpisode?.abort();
     waitingForEpisode = undefined;
   };
-  if (!protectedPlay && !opts.live) opts.onEpisodeListMiss?.(waiting => {
+  if (!protectedPlay && !opts.live) opts.onEpisodeListMiss?.((waiting, rateLimited) => {
     if (!isCurrentSource() || withdrawn || !sessionProgressAdmission() || episodeAdvance !== "requested" ||
-        (!playedHeight && !vid.error && !networkReturn) || !controller || interruptedEnd?.offered) return false;
+        vid.srcObject || vid.mediaKeys || !controller || interruptedEnd?.offered) return false;
     const error = vid.error;
     if (error) {
       // Detail restores this episode's selection and listing only after keep
@@ -943,21 +955,31 @@ async function mountAndLoad(
       const sameFailure = () => vid.error === error && transientFileFailure(error) && !vid.ended &&
         !vid.srcObject && !vid.mediaKeys && vid.currentSrc === vid.src && vid.currentSrc === new URL(url).href;
       if (!recovery || !fileRecovery || fileRecovery === opts.usenetRecovery || !sameFailure()) return false;
+      // Restore the interrupted file at its measured position. A competing
+      // listing timer would detach it just as recovery seeks back into place.
+      waiting = undefined;
       queueMicrotask(() => {
         if (ownsPlay() && episodeAdvance !== "requested" && sameFailure()) recovery.fail();
       });
     }
-    // Reserve delayed list retries for a genuine end and a temporary refusal.
-    // Manual Next keeps the episode running. Never spend retries while offline.
+    // A brief add-on outage should not cost either an explicit choice or
+    // automatic Next. Keep the current file mounted and wait out offline time.
     const automatic = bingeAdvancePending;
     const offline = networkOffline();
-    const delay = waiting && automatic && vid.ended && !offline ? [5000, 15000, 30000][endMisses] : undefined;
-    episodeAdvance = vid.ended || (waiting && offline) ? "stay" : previousAdvance;
+    const delays = rateLimited ? [30000, 60000] : [5000, 15000, 30000];
+    const delay = waiting && !offline && (!automatic || vid.ended) ? delays[endMisses] : undefined;
+    // Check at the end of discovery. The viewer can reach EOF while a
+    // manual Next is in flight. Offer the new episode’s sources in that case.
+    // At a real end, even an empty list must expose the next episode and
+    // its retry action once the bounded retries have run out.
+    if (vid.ended && !delay && !offline) return false;
+    if (!delay && !offline) endMisses = 0;
+    episodeAdvance = vid.ended || (waiting && (offline || delay)) ? "stay" : previousAdvance;
     bingeAdvancePending = false;
     cancelWait();
-    // A replay starts a fresh episode end even after the last retry or a
-    // permanent refusal. An extra ended event is never itself a replay.
-    const ended = automatic && vid.ended;
+    // A replay starts a fresh episode end. An extra ended event is never itself a replay.
+    // Manual Next can also have crossed EOF while the listing was loading.
+    const ended = vid.ended;
     if (subAbort && (ended || waiting && (offline || delay))) {
       const mount = subAbort.signal;
       const job = waitingForEpisode = new AbortController();
@@ -979,20 +1001,52 @@ async function mountAndLoad(
         vid.addEventListener(type, replayed);
         job.signal.addEventListener("abort", () => vid.removeEventListener(type, replayed), { once:true });
       }
+      if (!ended) {
+        // Taking control of the original episode supersedes a queued button
+        // press. Do not mistake the browser's own end-of-media pause for it.
+        const stayed = (event: Event) => {
+          if (job.signal.aborted || vid.ended) return;
+          if (event.type === "seeking" && networkReturn && !positioned && Math.abs(vid.currentTime - goal) <= 0.25) return;
+          cancelWait();
+          if (ownsPlay() && episodeAdvance === "stay") {
+            episodeAdvance = previousAdvance;
+            endMisses = 0;
+          }
+        };
+        for (const type of ["seeking", "pause"]) {
+          vid.addEventListener(type, stayed);
+          job.signal.addEventListener("abort", () => vid.removeEventListener(type, stayed), { once:true });
+        }
+      }
       if (!waiting || (!delay && !offline)) {
         controller.toast("No playable sources for that episode yet. Try again.");
         return true;
       }
       const retry = () => {
         if (job.signal.aborted || replayed()) return;
+        // A timed retry can coincide with a replacement file opening. Keep
+        // its resume valid until the seek lands, then honour the queued pick.
+        if (networkReturn && !positioned && !vid.ended && !vid.error && !refused) {
+          const landed = () => {
+            if (positioned || vid.ended) retry();
+          };
+          for (const type of ["seeked", "playing", "timeupdate", "ended"]) {
+            vid.addEventListener(type, landed);
+            job.signal.addEventListener("abort", () => vid.removeEventListener(type, landed), { once:true });
+          }
+          return;
+        }
         cancelWait();
         // Re-enter through the same gate as a button. An EOF was already
         // consumed and a newer drawer choice must not be replaced by it.
-        if (mount.aborted || !ownsPlay() || !waiting.current() || episodeAdvance !== "stay" ||
-            (automatic && (!vid.ended || opts.upNext?.automatic() === false))) return;
+        if (mount.aborted || !ownsPlay() || episodeAdvance !== "stay") return;
         episodeAdvance = previousAdvance;
+        if (!waiting.current() || (automatic && (!vid.ended || opts.upNext?.automatic() === false))) {
+          endMisses = 0;
+          return;
+        }
         bingeAdvancePending = automatic;
-        advanceTo(waiting.start, true);
+        advanceTo(waiting.start, true, true);
       };
       if (delay) {
         endMisses++;
@@ -1006,13 +1060,16 @@ async function mountAndLoad(
     } else controller.toast("No playable sources for that episode yet. Try again.");
     return true;
   });
-  const advanceTo = (start: () => void, navigation = false) => {
+  const advanceTo = (start: () => void, navigation = false, retry = false) => {
     if ((!ownsPlay() || episodeAdvance === "requested") && !(navigation && changingEpisode())) return;
     if (!episode && guard && requiredHeight !== null && playedHeight === null) return guard.choose();
     if (guard?.language && !liveAudio &&
         !matchesAudio(vid, guard.language, guard.allowUnknownAudio)) guard.audioChanged();
+    // A second choice replaces a queued retry. Its temporary hold was never a
+    // request to stay here, so keep the viewer's original autoplay decision.
+    if (!waitingForEpisode && episodeAdvance !== "requested") previousAdvance = episodeAdvance;
     cancelWait();
-    if (episodeAdvance !== "requested") previousAdvance = episodeAdvance;
+    if (!retry) endMisses = 0;
     episodeAdvance = "requested";
     temporary.cancel();
     start();
@@ -1711,7 +1768,11 @@ async function mountAndLoad(
     // Metadata, the first picture and the seekable range can arrive in any order.
     let requested = false;
     const resume = () => {
-      if (positioned || refused || !firstAddress || !ownsPlay() || vid.error || vid.ended || vid.seeking ||
+      // The first duration can describe just the opening segments. A longer
+      // duration in the startup window can make the protected spot reachable.
+      const corrected = missedResume && !requested && !viewerPosition && manualAfterMiss === undefined &&
+        keptSpot === goal && vid.currentTime < 15 && goal < vid.duration - START_END_MARGIN_SECONDS;
+      if ((positioned && !corrected) || refused || !firstAddress || !ownsPlay() || vid.error || vid.ended || vid.seeking ||
           vid.srcObject || vid.mediaKeys || vid.currentSrc !== firstAddress || vid.src !== firstAddress ||
           (hls ? hls.media !== vid || hls.url !== url || hls.latestLevelDetails?.live === true : firstAddress !== new URL(url).href)) return;
       const at = vid.currentTime;
@@ -1723,7 +1784,9 @@ async function mountAndLoad(
       // A short file or an ignored seek can still be playing correctly.
       // Keep that picture, but protect the saved spot until reached or ended.
       if (viewerPosition) return;
-      if (at >= 15) {
+      const beyondEnd = !requested && at > 0 && vid.readyState >= 2 && Number.isFinite(vid.duration) &&
+        vid.duration > 0 && goal >= vid.duration - START_END_MARGIN_SECONDS;
+      if (at >= 15 || beyondEnd) {
         missedResume = positioned = true;
         keptSpot = goal;
         firstFrame();
@@ -2312,6 +2375,13 @@ function fileAccessDenied(error: MediaError | null): boolean {
     .test(error?.message?.slice(0, 1024) ?? "");
 }
 
+// Some browsers label a refused range "source not supported" even after
+// playing the file. Only an explicit transient HTTP refusal qualifies then.
+function interruptedFileRead(error: MediaError | null): boolean {
+  return !!error && !fileAccessDenied(error) && (error.code === 2 ||
+    (error.code === 4 && /\b(?:408|5\d\d)\b/.test(error.message?.slice(0, 1024) ?? "")));
+}
+
 function transientFileFailure(error: MediaError | null): boolean {
   if (!error || fileAccessDenied(error)) return false;
   const message = error.message?.slice(0, 1024).trim() ?? "";
@@ -2427,7 +2497,7 @@ function wireFileRecovery(host: HTMLElement, video: HTMLVideoElement, owns: () =
           (request.opening && !timedOut && !transientFileFailure(video.error))) { choose(); return finished; }
       // Revalidate at the last deadline, never on the first refusal. Route
       // the reply back through this same pause, ownership and expiry check.
-      if (!delay && request.opening && chain && sessionOptions.episodeStart === "next" && !refreshed && file.refreshOpening) {
+      if (!delay && request.opening && request.url === url && chain && sessionOptions.episodeStart === "next" && !refreshed && file.refreshOpening) {
         refreshed = pending = true;
         const valid = () => current() && !video.ended && !playedHeight && canRepair(true) &&
           (timedOut ? unanswered() : transientFileFailure(video.error));
@@ -2569,22 +2639,31 @@ function wireFileRecovery(host: HTMLElement, video: HTMLVideoElement, owns: () =
       // real playback beyond the latest break. A failed read has no such credit.
       const wait = delay || (playedHeight && movingSeconds >= 15 && offset !== null &&
         offset >= networkReturn.spot + 15 ? 30_000 : 0);
-      if (wait && transient && offset !== null && offset >= 0 && allowed() &&
-          reconnect({ url, file: direct, at: Date.now() + wait, offset, opening: networkReturn.opening },
-            delay === 5000 ? 10000 : 0)) return;
+      if (wait && transient && offset !== null && offset >= 0 && allowed()) {
+        const time = { at: Date.now() + wait, offset, opening: networkReturn.opening };
+        const later = delay === 5000 ? 10000 : 0;
+        while (networkReturn.opening && chain?.openingCopies?.length) {
+          const other = chain.openingCopies.shift()!;
+          if (reconnect({ ...other, ...time }, later)) return;
+        }
+        if (reconnect({ url, file: direct, ...time }, later)) return;
+      }
       if (timedOut) video.pause();
       // A server outage can outlast all three reads. Keep a witnessed
-      // episode in the player with a manual retry, never a fabricated end.
+      // file in the player with a manual retry, never a fabricated end.
       const retryAt = viewerTime ?? offset ?? networkReturn.spot;
-      if (!delay && transient && networkReturn.opening && item.type === "series" &&
+      if (!delay && transient && networkReturn.opening && (item.type === "series" || item.type === "movie") &&
           !host.classList.contains("pl-mini") && allowed() && canRepair(true) && !direct.expired() && direct.opening?.(url)) {
         // The next episode may also be the finale. Without a first frame
         // there's no valid end clock and no reason to offer another Next.
         finished = true;
         const active = () => !signal.aborted && owns() && episodeAdvance !== "requested";
-        offerOpeningRetry(host, signal, () => {
+        offerOpeningRetry(host, signal, item.type === "movie", () => {
           if (!active() || !browserOnline() || !allowed() || !canRepair(true) || direct.expired() ||
               !direct.opening?.(url) || !(unanswered() || transientFileFailure(video.error)) || host.classList.contains("pl-mini")) return false;
+          // Detail's callback revalidates the same episode and fetches a fresh
+          // listing. It carries no URL or credential into this player.
+          if (chain?.openingCopies && sessionOptions.onRetryEpisode) return sessionOptions.onRetryEpisode(retryAt);
           return replaceSource(host, "decode", retryAt, true, networkReturn);
         }, () => { if (active()) chooseAfterFailure(guard); });
         return;
@@ -2609,10 +2688,11 @@ function wireFileRecovery(host: HTMLElement, video: HTMLVideoElement, owns: () =
       ? cwPosition(item.resumeId ?? item.id) : 0;
     // A browser may report the partial seek position even when the requested resume never landed.
     const requested = pendingStart() ?? (Number.isFinite(at) && at > 0 ? at : position ?? (saved > 5 ? saved : 0));
+    const readFailure = interruptedFileRead(video.error);
     const canReturn = () => (!chain || failed) && !!direct?.reopen && !!playedHeight && requested > 0 &&
       settled() && !video.srcObject && !video.mediaKeys && video.currentSrc === video.src &&
       video.currentSrc === new URL(url).href &&
-      (failed ? video.error?.code === 2 && !fileAccessDenied(video.error) : stalled());
+      (failed ? readFailure : stalled());
     const retryAt = Date.now() + 5000;
     const use = (target: string | null): boolean => {
       if (!mounted()) {
@@ -2645,7 +2725,7 @@ function wireFileRecovery(host: HTMLElement, video: HTMLVideoElement, owns: () =
         chain.renewals.set(target, recovery);
         sessionFallbacks.splice(++sessionIndex, 0, target);
       } else if (!reopen) sessionIndex = sessionFallbacks.push(target) - 1;
-      const outage = failed && !!playedHeight && video.error?.code === 2 && offset > 0;
+      const outage = failed && !!playedHeight && readFailure && offset > 0;
       return replaceSource(host, failed ? "decode" : "stall", offset, true, outage ? { delay: 5000, duration, spot: requested } : undefined);
     };
     pending = true;
@@ -2811,8 +2891,7 @@ function advanceSource(host: HTMLElement, reason: "decode" | "silent" | "manual"
       const url = sessionFallbacks[sessionIndex];
       // Only stalled or temporarily disconnected files can be revisited.
       // Silence, bad media and failed identity checks never earn another try.
-      const retryable = reason === "stall" || (old.error?.code === 2 && !fileAccessDenied(old.error) &&
-        !settled?.expired);
+      const retryable = reason === "stall" || (interruptedFileRead(old.error) && !settled?.expired);
       if (!retryable && episodeChain.proven?.url === url) episodeChain.proven = undefined;
       const previous = episodeChain.proven;
       if (playedHeight && retryable && (!previous ||
@@ -2828,10 +2907,26 @@ function advanceSource(host: HTMLElement, reason: "decode" | "silent" | "manual"
         });
         if (unlabelled >= 0) target = unlabelled;
       }
-      if (opening && settled?.network) episodeChain.opening ??= settled.network;
+      if (opening && settled?.network && !episodeChain.proven && !episodeChain.returned) {
+        if (!episodeChain.opening) {
+          episodeChain.opening = settled.network;
+          // A clear 503 deserves its normal same-file recovery. A generic browser
+          // error may hide a 404, so share the same three deadlines among copies.
+          if (settled.network.opening && (sessionOptions.item?.type === "series" || sessionOptions.item?.type === "movie") &&
+              !/\b(?:408|5\d\d)\b/.test(old.error?.message ?? "")) episodeChain.openingCopies = [];
+        } else if (settled.network.opening && episodeChain.openingCopies) {
+          episodeChain.openingCopies.push(settled.network);
+        }
+      }
       if (target < 0 && !episodeChain.proven && episodeChain.opening && !episodeChain.returned) {
         episodeChain.returned = true;
-        return settled?.reconnect(episodeChain.opening) || choose();
+        const first = episodeChain.opening;
+        while (episodeChain.openingCopies?.length) {
+          const other = episodeChain.openingCopies.shift()!;
+          if (settled?.reconnect({ ...other, at: first.at, offset: first.offset })) return true;
+        }
+        episodeChain.openingCopies = undefined;
+        return settled?.reconnect(first) || choose();
       }
       const best = episodeChain.proven?.url ?? episodeChain.slow;
       if (target < 0 && best && !episodeChain.returned && (best !== url || !!episodeChain.proven)) {
@@ -4314,15 +4409,15 @@ export const __playerTestHooks = {
 };
 
 /** After the bounded reads, only a viewer action can reopen the episode. */
-function offerOpeningRetry(host: HTMLElement, signal: AbortSignal, retry: () => boolean, sources: () => void): void {
+function offerOpeningRetry(host: HTMLElement, signal: AbortSignal, film: boolean, retry: () => boolean, sources: () => void): void {
   const notice = document.createElement("div");
   notice.className = "pl-notice";
   notice.setAttribute("role", "group");
-  notice.setAttribute("aria-label", "Episode unavailable");
+  notice.setAttribute("aria-label", film ? "Movie unavailable" : "Episode unavailable");
   notice.style.pointerEvents = "auto";
   const message = document.createElement("p");
   message.setAttribute("role", "status");
-  message.textContent = "This episode couldn’t start.";
+  message.textContent = film ? "This movie couldn’t start." : "This episode couldn’t start.";
   notice.appendChild(message);
   const action = (id: string, label: string, onPress: () => void) => {
     const button = document.createElement("button");
@@ -4335,7 +4430,7 @@ function offerOpeningRetry(host: HTMLElement, signal: AbortSignal, retry: () => 
     notice.appendChild(button);
     return button;
   };
-  const button = action("pl-retry-episode", "Retry this episode", () => {
+  const button = action("pl-retry-episode", film ? "Retry this movie" : "Retry this episode", () => {
     if (!signal.aborted && !retry()) message.textContent = "Check your connection or choose another source.";
   });
   action("pl-retry-sources", "Choose source", sources);
