@@ -585,6 +585,8 @@ struct CWInstalledSource: Sendable {
         return Int(filename[start..<field.upperBound]).map { (filename[..<start], $0) }
     }
 
+    private static let headedSeason = #"(?<![\p{L}\p{N}])(?:s[0-9]{1,2}|seasons?[ ._-]?[0-9]{1,2}|[0-9]{1,2}(?:st|nd|rd|th)[ ._-]season)(?![\p{L}\p{N}])"#
+
     /// The one season that the text above a file names when its own name has none, as in the folder "Example Season 2".
     /// Zero stands for an OVA. A list or a range of seasons says nothing about the file.
     static func headingSeason(name: String?, description: String?, filename: String?) -> Int? {
@@ -592,8 +594,7 @@ struct CWInstalledSource: Sendable {
         let text = [name, description].compactMap { $0 }.joined(separator: "\n").replacingOccurrences(of: filename, with: "")
         guard text.utf8.count <= 4096 else { return nil }
         var seasons = Set<Int>(), rest = text[...]
-        while let field = rest.range(of: #"(?i)(?<![\p{L}\p{N}])(?:s[0-9]{1,2}|seasons?[ ._-]?[0-9]{1,2}|[0-9]{1,2}(?:st|nd|rd|th)[ ._-]season)(?![\p{L}\p{N}])"#,
-                                     options: .regularExpression) {
+        while let field = rest.range(of: "(?i)" + headedSeason, options: .regularExpression) {
             let after = rest[field.upperBound...]
             // A year or the count of episodes behind the season is no second season.
             if after.range(of: #"(?i)^[ ]?[\p{Pd}+&,~/][ ]?(?!(?:19|20)[0-9]{2}(?![0-9])|[0-9]{1,4}[ ._-]*ep(?:isode)?s?(?![a-z]))[0-9]"#,
@@ -605,11 +606,42 @@ struct CWInstalledSource: Sendable {
         return text.range(of: #"(?i)(?<![\p{L}\p{N}])(?:ova|oad)s?(?![\p{L}\p{N}])"#, options: .regularExpression) == nil ? nil : 0
     }
 
-    /// Whether the text above a file names this season and no other. "Seasons 2 and 3" does not say whose file 01 is.
+    /// A season whose line names something that can start at 01 again: "Season 2 Part 2", "Season 2 (13-24)" or "Season 2 OVA".
+    /// "Part 1, Part 2" holds the start of the season as well, and an extra that is only added, as in "Season 2 + 2 OVAs", does no harm.
+    /// `folder` finds the same words as a folder of their own inside a pack, `file` finds them right behind the number of a file.
+    private static let restarts: (season: String, folder: String, file: String) = {
+        func word(after: String = "", _ forms: String...) -> String {
+            #"(?<![\p{L}\p{N}])"# + after + "(?:" + forms.joined(separator: "|") + #")(?![\p{L}\p{N}])"#
+        }
+        let count = "(?:(?:[0-9]{1,2}|all|bd|the)[ ._])?"
+        let notAdded = #"(?<![+&＋][ ._]{0,2}"# + count + #")(?<!(?<!\p{L})(?:and|with|plus|w/|incl\.?|inc\.?|including|et|con|und)[ ._]{0,2}"# + count + ")"
+        let ends = #"(?:0?[2-9]|1[0-9]|i{2,3}|ii|iv|v|Ⅱ|Ⅲ|two|three|four|five)"#
+        let part = "(?:part(?:e|ie)?|teil|част[ьи]|pt|cour)s?[ ._-]*", volume = "vol(?:ume)?s?[ ._-]*", first = "(?:0?1|i|one)"
+        let half = "(?:[2-9](?:nd|rd|th)|second|third|final|latter)[ ._-]+(?:part|cour|half)", short = #"(?<!dci[ -])p[ ._-]?0?[2-4]"#
+        let episode = #"(?:e(?:p(?:isode)?s?)?[ ._]{0,2})?"#
+        let range = #"(?<![0-9]\p{Pd})第?"# + episode + #"[ ._#]{0,3}0*(?:[2-9]|[1-9][0-9]{1,2})[ ]?(?:[\p{Pd}~～]|to)[ ]?#?"# + episode
+            + #"[0-9]{2,3}(?!\p{Pd}[0-9])(?![ ]?(?:bits?|fps|min|[mg]b|[mg]bps|k?hz))(?:end|fin|\p{Han}+)?"#
+        let extras = "(?:ova|oad|oav|ова|special|спешл|sp|ncop|nced|extra|bonus|movie|recap|short|omake|mini[ ._-]anime|picture[ ._-]drama|特典|特別編)(?:s|ы)?[0-9]*"
+        let line = "^(?>.*?" + headedSeason + ")"
+        return ("(?im)" + line + "(?:(?!.*" + word(part + first) + ").*?" + word(after: notAdded, part + ends, short, half, range, #"第?[2-9]クール"#)
+                    + "|(?!.*" + word(volume + first) + ").*?" + word(after: notAdded, volume + ends)
+                    + "|.*?" + word(after: notAdded + "(?<!,[ ._]?)", extras) + "|.*?" + #"[\[(【]0?[2-9]\p{Pd}0?[2-9][\])】]"# + ")|"
+                    + word("ovas?", "oads?", "specials", part + ends, half, range) + #"[ ._()\[\]\p{Pd}]{1,4}"# + headedSeason,
+                #"(?im)(?:^|(?<!w)[/➤>|])[^\p{L}\p{N}\n/]{0,4}(?:"# + part + ends + "|" + short + "|" + half + "|" + range + "|" + extras + #")[^\p{L}\p{N}\n/]{0,4}(?:/|$)"#,
+                #"(?i)[ _]\p{Pd}[ _]+[0-9]{1,3}[ _]*[\[(](?:"# + part + ends + "|" + half + "|" + extras + #")[\])]"#)
+    }()
+
+    /// Whether the text above a file names this season from its start and no other. "Seasons 2 and 3" does not say whose file 01 is.
     static func isFiled(_ row: CoreStream, underSeason season: Int) -> Bool {
         let filename = row.behaviorHints?.filename
         guard headingSeason(name: row.name, description: row.description, filename: filename) == season else { return false }
         let text = [row.name, row.description].compactMap { $0 }.joined(separator: "\n").replacingOccurrences(of: filename ?? "", with: "")
+        if season != 0 {
+            // The name of the file can say the same: "Season 2 Part 2 - 01" or "Example - 01 [OVA]".
+            let own = [looseNumber(filename).map { String($0.lead) }, filename].compactMap { $0 }
+            guard !StreamRanking.matches(text, restarts.season), !StreamRanking.matches(text, restarts.folder),
+                  !own.contains(where: { StreamRanking.matches($0, $0 == filename ? restarts.file : restarts.season) }) else { return false }
+        }
         return (1...40).allSatisfy { $0 == season || !DebridFile.permitsSeason($0, in: text) }
     }
 
@@ -655,6 +687,16 @@ struct CWInstalledSource: Sendable {
             return Self.seasonMark(name) == target.episode?.season && Self.runningNumber(name) == target.episode?.episode
         }
         let changesSeason = saved?.season.map { $0 != target.episode?.season } ?? false
+        // "Example - 01" in the folder "Example Season 2" starts the new season after "Example - 12". "Season 2 Part 2 - 01" does not.
+        // Worked out once for each row too, because the choice asks for the same rows many times.
+        var firstOfSeason: [[String?]: Bool] = [:]
+        func startsSeason(_ row: CoreStream, _ season: Int) -> Bool {
+            let name = row.behaviorHints?.filename, text = [row.name, row.description, name]
+            if let known = firstOfSeason[text] { return known }
+            let answer = Self.isFiled(row, underSeason: season)
+            firstOfSeason[text] = answer
+            return answer
+        }
         func continuesCount(_ row: CoreStream) -> Bool {
             let name = row.behaviorHints?.filename
             guard let episode = target.episode else { return true }
@@ -665,8 +707,7 @@ struct CWInstalledSource: Sendable {
             let sameSeason = saved?.season == episode.season, mark = Self.seasonMark(name)
             if let mark, mark != episode.season, !sameSeason || mark != Self.seasonMark(watchedName) { return false }
             if mark == episode.season, number == episode.episode { return true }
-            // "Example - 01" in the folder "Example Season 2" starts the new season after "Example - 12".
-            if changesSeason, mark == nil, number == episode.episode, Self.isFiled(row, underSeason: episode.season) { return true }
+            if changesSeason, mark == nil, number == episode.episode, startsSeason(row, episode.season) { return true }
             guard let count else {
                 guard episode.season != 1, mark == episode.season else { return episode.season != 1 || number == episode.episode }
                 // In the right season another number can only count over all seasons, and the episode's own number wins.
@@ -1123,7 +1164,8 @@ enum AppleCWSourceResolver {
                 return nil
             }
             target = exact
-            let proof = target.episode == nil ? nil : owner.watchedRelease(choice)
+            // A release without a group is only followed next to the file that plays. Here it proves nothing.
+            let proof = target.episode == nil ? nil : owner.watchedRelease(choice).flatMap { $0.release.isEmpty ? nil : $0 }
             // The add-on that played the last episode answers for the next one, also when some of the
             // release proof is missing. A different add-on is only for a series whose add-on is unknown.
             let token = target.seconds == nil
@@ -1237,7 +1279,7 @@ enum AppleCWSourceResolver {
             } else if let firstOffer {
                 selected = firstOffer.0
                 selectedOrigin = firstOffer.1
-            } else if target.episode != nil, let proof = owner.watchedRelease(choice) {
+            } else if target.episode != nil, let proof = owner.watchedRelease(choice), !proof.release.isEmpty {
                 let eligible = proof.groups(groups, cachedHashes: providers.hashes, advancing: target.seconds == nil,
                                             matchesTarget: { AppleCWCard.acceptsMedia($0, episode: target.episode) })
                 selected = StreamRanking.best(eligible, continuity: saved?.qualityText, binge: choice.bingeGroup,
