@@ -2115,16 +2115,21 @@ struct DetailView: View {
             && TrailerRequest.from(meta: m, explicit: explicit) != nil
     }
 
+    private func preferredTrailerYouTubeID(_ m: CoreMetaItem) async -> String? { await preferredTrailer(m)?.id }
+
     /// Resolve the preferred language once for both device and worker playback.
-    private func preferredTrailerYouTubeID(_ m: CoreMetaItem) async -> String? {
+    private func preferredTrailer(_ m: CoreMetaItem) async -> (id: String, isLocalized: Bool)? {
         // D11: prefer a genuinely localized YouTube id (non-English prefs only), else the meta's default id.
-        var yt = TrailerRequest.from(meta: m)?.youTubeID
+        var yt = TrailerRequest.from(meta: m)?.youTubeID, isLocalized = false
         let languages = TMDBClient.preferredTrailerLanguages.filter { $0 != "en" }
         if !languages.isEmpty {
             let pick = await TMDBClient.preferredTrailerPick(metaID: m.id, type: m.type, preferredLanguages: languages)
-            if pick.matchedPreferred, let localized = TrailerRequest.videoID(pick.key) { yt = localized }
+            if pick.matchedPreferred, let localized = TrailerRequest.videoID(pick.key) {
+                yt = localized
+                isLocalized = true
+            }
         }
-        return yt.flatMap { $0.isEmpty ? nil : $0 }
+        return yt.flatMap { $0.isEmpty ? nil : ($0, isLocalized) }
     }
 
     /// Trailer chip. Plays the meta's FULL trailer as a one-off through the player (no torrent, no meta,
@@ -2215,24 +2220,45 @@ struct DetailView: View {
         // A shelf claim starts its own action and may only use the original trailer sources.
         guard !Task.isCancelled, let action = tap ?? beginTrailerAction(m), ownsTrailerAction(action),
               let request = TrailerRequest.from(meta: m, explicit: tap != nil) else { return }
-        let title = "\(m.name) Trailer"
+        let title = "\(m.name) Trailer", started = Date()
         if let direct = request.directURL {
             let allowed = await AddonURLGuard.validate(direct, access: .publicNetwork) == nil
             guard ownsTrailerAction(action) else { return }
             if allowed {
+                DirectTrailerSource.report("addon", since: started)
                 presenter.request = PlaybackRequest(url: direct, title: title, isTrailer: true,
                                                     trailerYouTubeID: request.youTubeID)
                 return
             }
-            guard request.youTubeID != nil else { trailerUnavailable = true; return }
+            guard request.youTubeID != nil else {
+                DirectTrailerSource.report("none", since: started)
+                trailerUnavailable = true
+                return
+            }
         }
-        guard let yt = await preferredTrailerYouTubeID(m), ownsTrailerAction(action) else { return }
+        guard let (yt, isLocalized) = await preferredTrailer(m), ownsTrailerAction(action) else { return }
+        let clip = await DirectTrailerSource.shared.clip(id: m.id, type: m.type, languages: TMDBClient.preferredTrailerLanguages,
+                                                         hasLocalized: isLocalized)
+        guard ownsTrailerAction(action) else { return }
+        if let clip {
+            DirectTrailerSource.report(clip, since: started)
+            presenter.request = PlaybackRequest(url: clip.picture, title: title, isTrailer: true,
+                                                trailerYouTubeID: yt, audioSidecarURL: clip.sound)
+            return
+        }
         let resolved = await YouTubeDirectResolver.resolve(videoID: yt, maxHeight: 1080)
         guard ownsTrailerAction(action), let url = resolved?.videoURL
                 ?? TrailerRequest(title: title, youTubeID: yt, directURL: nil)
-                    .nativeFullTrailerURL(languageCode: TMDBClient.trailerLanguageBaseCode) else { return }
-        presenter.request = PlaybackRequest(url: url, title: title, isTrailer: true,
-                                            trailerYouTubeID: yt, audioSidecarURL: resolved?.audioURL)
+                    .nativeFullTrailerURL(languageCode: TMDBClient.trailerLanguageBaseCode) else {
+            if ownsTrailerAction(action) { DirectTrailerSource.report("none", since: started) }
+            return
+        }
+        DirectTrailerSource.report("youtube", height: resolved?.height ?? 0, seconds: resolved?.seconds ?? 0, since: started)
+        let opening = await TrailerOpening.choose(url, youTubeID: yt) { ownsTrailerAction(action) }
+        guard opening.plays, ownsTrailerAction(action) else { return }
+        let stopsEarly = opening == .firstMinute
+        presenter.request = PlaybackRequest(url: url, title: title, isTrailer: true, trailerYouTubeID: stopsEarly ? nil : yt,
+                                            trailerStopsEarly: stopsEarly, audioSidecarURL: resolved?.audioURL)
     }
 
     @MainActor private func openTrailerInYouTubeApp(_ action: TrailerAction) async {

@@ -176,7 +176,9 @@ function contracts(files) {
     fullTrailer.startsWith('guard !Task.isCancelled, let action = tap ?? beginTrailerAction(m), ownsTrailerAction(action),'),
     'TV full trailer requires the original tap or a new shelf claim');
   need(fullTrailer.includes('await AddonURLGuard.validate(direct, access: .publicNetwork) == nil guard ownsTrailerAction(action) else { return }') &&
-    fullTrailer.includes('await preferredTrailerYouTubeID(m), ownsTrailerAction(action) else { return }') &&
+    fullTrailer.includes('await preferredTrailer(m), ownsTrailerAction(action) else { return }') &&
+    fullTrailer.includes('hasLocalized: isLocalized) guard ownsTrailerAction(action) else { return } if let clip {') &&
+    fullTrailer.includes('guard opening.plays, ownsTrailerAction(action) else { return }') &&
     fullTrailer.includes('await YouTubeDirectResolver.resolve(videoID: yt, maxHeight: 1080) guard ownsTrailerAction(action), let url ='),
     'TV full trailer rechecks ownership after each asynchronous lookup');
   need(trailerBody('openTrailerInYouTubeApp').startsWith('guard let yt = await preferredTrailerYouTubeID(action.meta), ownsTrailerAction(action) else { return } ' +

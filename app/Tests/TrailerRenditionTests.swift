@@ -288,6 +288,45 @@ extension YouTubeDirectResolver {
     }
 
     /// Only the player asks for this, once, while a trailer the viewer started is already running.
+    /// The one look before a player opens on a device that has another app for the whole clip.
+    static func testOpening() async {
+        let wire = Wire.shared
+        func check(_ id: String, _ offer: Wire.Answer, languages: [String] = ["en"]) async -> Bool {
+            wire.script { _, _ in offer }
+            let clip = await resolve(videoID: id, preferredAudioLanguages: languages)!
+            return await stopsEarly(clip.videoURL)
+        }
+        let limited = await check("opening-limited", .init(limited: true))
+        precondition(limited && wire.clients == ["IOS"] && !isKept("opening-limited", after: 900), "a refusal, and no second question")
+        let whole = await check("opening-whole", .init())
+        precondition(!whole && isKept("opening-whole", after: 7000), "a whole clip need not be read twice")
+        let reads = wire.tails.count
+        let known = await stopsEarly(resolve(videoID: "opening-whole", preferredAudioLanguages: ["en"])!.videoURL)
+        precondition(!known && wire.tails.count == reads)
+        for (id, end) in [("opening-broken", 503), ("opening-moved", 302)] {
+            let odd = await check(id, .init(end: end))
+            precondition(!odd, "only a refusal closes the door")
+        }
+        for (id, offer) in [("opening-short", Wire.Answer(seconds: 45, limited: true)), ("opening-master", .init(limited: true, hls: true))] {
+            let safe = await check(id, offer)
+            precondition(!safe && wire.tails.isEmpty, "nothing to read")
+        }
+        let silence = Date()
+        let silent = await check("opening-silent", .init(end: nil))
+        precondition(!silent && (1.5..<3).contains(Date().timeIntervalSince(silence)), "two seconds at most")
+        let other = await stopsEarly(URL(string: "https://media.example/film.mp4")!)
+        precondition(!other, "an address of another source is not asked about")
+        let started = Date()
+        wire.script { _, _ in .init(end: nil) }
+        let left = await resolve(videoID: "opening-left", preferredAudioLanguages: ["en"])!
+        let look = Task { await stopsEarly(left.videoURL) }
+        try? await Task.sleep(for: .milliseconds(100))
+        look.cancel()
+        let gone = await look.value
+        precondition(!gone && Date().timeIntervalSince(started) < 1.5, "it ends when the viewer leaves")
+        print("Trailer end checked before the player opens passed")
+    }
+
     static func testReplacement() async {
         let wire = Wire.shared
         func started(_ id: String, _ languages: [String] = ["en"]) async -> Resolved {
@@ -347,44 +386,46 @@ extension YouTubeDirectResolver {
         swap = await replacement(for: mirrored.videoURL)
         precondition(swap == nil && isKept("mirrored", after: 7000), "another host may answer for the same track")
 
-        // Limited: ask the same client again, about once a second, until one answer reads to its end.
-        wire.script { client, turn in client == "IOS" ? .init(limited: turn < 4) : .init() }
+        // Limited: ask the same client once more.
+        wire.script { client, turn in client == "IOS" ? .init(limited: turn < 2) : .init() }
         let limited = await started("limited")
         swap = await replacement(for: limited.videoURL)
-        precondition(swap?.videoURL.absoluteString.contains("id=IOS4") == true)
-        precondition(swap?.audioURL?.absoluteString.contains("id=IOS4") == true, "both legs come from one answer")
-        precondition(wire.clients == ["IOS", "IOS", "IOS", "IOS"])
-        let gaps = zip(wire.times.dropFirst(), wire.times.dropFirst(2)).map { $1.timeIntervalSince($0) }
-        precondition(gaps.count == 2 && gaps.allSatisfy { $0 > 0.9 })
-        precondition(wire.log.last?.hasPrefix("replacement tail=limited answers=3 found=yes ms=") == true)
+        precondition(swap?.videoURL.absoluteString.contains("id=IOS2") == true)
+        precondition(swap?.audioURL?.absoluteString.contains("id=IOS2") == true, "both legs come from one answer")
+        precondition(wire.clients == ["IOS", "IOS"])
+        precondition(wire.log.last?.hasPrefix("replacement tail=limited answers=1 found=yes ms=") == true)
         let next = await started("limited")
         precondition(next.videoURL == swap?.videoURL && isKept("limited", after: 7000), "the next press starts on the whole pair")
 
         // The client that answered is asked again, not one that already refused.
-        wire.script { client, turn in client == "ANDROID" ? .init(limited: turn < 3) : nil }
+        wire.script { client, turn in client == "ANDROID" ? .init(limited: turn < 2) : nil }
         let second = await started("second-client")
         swap = await replacement(for: second.videoURL)
-        precondition(swap?.videoURL.absoluteString.contains("id=ANDROID3") == true && wire.clients == ["IOS", "ANDROID", "ANDROID", "ANDROID"])
+        precondition(swap?.videoURL.absoluteString.contains("id=ANDROID2") == true && wire.clients == ["IOS", "ANDROID", "ANDROID"])
 
-        // Never more than six, and never a pair that stops at the same place.
+        // Never more than one, and never a pair that stops at the same place.
         wire.script { _, _ in .init(limited: true) }
         let hopeless = await started("hopeless")
         swap = await replacement(for: hopeless.videoURL)
-        precondition(swap == nil && wire.clients.count == 7 && !isKept("hopeless", after: 900))
+        precondition(swap == nil && wire.clients == ["IOS", "IOS"] && !isKept("hopeless", after: 900))
 
-        // The dub the viewer chose is part of the clip.
+        // The dub the viewer chose is part of the clip. An answer without it is none, and neither is its master.
         wire.script { _, turn in .init(limited: turn == 1, hls: turn == 2, dubs: turn == 2 ? ["de", "es"] : ["de", "fr"]) }
+        let undubbed = await started("undubbed", ["fr"])
+        swap = await replacement(for: undubbed.videoURL)
+        precondition(swap == nil && wire.clients == ["IOS", "IOS"])
+        wire.script { _, turn in .init(limited: turn == 1, dubs: ["de", "fr"]) }
         let dubbed = await started("dubbed", ["fr"])
         swap = await replacement(for: dubbed.videoURL)
-        precondition(swap?.videoURL.absoluteString.contains("id=IOS3") == true)
+        precondition(swap?.videoURL.absoluteString.contains("id=IOS2") == true)
         precondition(swap?.audioURL?.absoluteString.contains("xtags=fr") == true)
 
         // The same when its address does not name the dub. The one that was listed for the viewer counts.
-        wire.script { _, turn in .init(limited: turn == 1, hls: turn == 2, dubs: turn == 2 ? ["de", "es"] : ["de", "fr"], tagged: false) }
+        wire.script { _, turn in .init(limited: turn == 1, dubs: ["de", "fr"], tagged: false) }
         let unnamed = await started("unnamed", ["fr"])
         precondition(unnamed.soundTrack == "fr.1" && field("xtags", in: unnamed.audioURL) == nil && unnamed.isTagged)
         swap = await replacement(for: unnamed.videoURL)
-        precondition(swap?.videoURL.absoluteString.contains("id=IOS3") == true && swap?.soundTrack == "fr.1")
+        precondition(swap?.videoURL.absoluteString.contains("id=IOS2") == true && swap?.soundTrack == "fr.1")
         precondition(swap?.audioURL?.absoluteString.contains("voice=fr") == true)
         wire.script { _, _ in .init(hls: true, dubs: ["de", "fr"], tagged: false) }
         let master = await started("unnamed-master", ["fr"])
@@ -493,6 +534,7 @@ extension YouTubeDirectResolver {
         await YouTubeDirectResolver.testFirstAnswer()
         await YouTubeDirectResolver.testLog()
         await YouTubeDirectResolver.testReplacement()
+        await YouTubeDirectResolver.testOpening()
         try YouTubeDirectResolver.testDelivery()
     }
 }

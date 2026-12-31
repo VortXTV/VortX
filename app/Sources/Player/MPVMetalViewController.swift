@@ -3012,6 +3012,7 @@ final class MPVMetalViewController: PlatformViewController {
             // manifest host (never proxied), so give it the small read-ahead for the same jetsam reason.
             // Never true with the flag off (no manifest URLs exist then).
             || (isGoogleVideo(playURL) && YouTubeDirectResolver.isManifestURL(playURL))
+            || DirectTrailerSource.serves(playURL)
         configureLiveMode(live)
         let readAhead: String
         if live {

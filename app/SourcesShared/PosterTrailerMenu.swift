@@ -101,6 +101,9 @@ import SwiftUI
         }
         work = Task { @MainActor [weak self] in
             let playback = await title.resolve(sources: endpoints, current: current)
+            #if os(tvOS)
+            let opening = await TrailerOpening.choose(playback?.url, youTubeID: playback?.youTubeID, current: current)
+            #endif
             guard let self, !Task.isCancelled, self.pending == card else { return }
             defer { self.work = nil; self.pending = nil }
             guard current() else { return }
@@ -111,8 +114,11 @@ import SwiftUI
             }
             VXProbe.log("trailer", "poster playback requested")
             #if os(tvOS)
+            guard opening.plays else { return }
+            let stopsEarly = opening == .firstMinute
             presenter.request = PlaybackRequest(url: playback.url, title: playback.title, isTrailer: true,
-                                                trailerYouTubeID: playback.youTubeID, audioSidecarURL: playback.audio)
+                                                trailerYouTubeID: stopsEarly ? nil : playback.youTubeID,
+                                                trailerStopsEarly: stopsEarly, audioSidecarURL: playback.audio)
             #else
             self.launch = playback
             #if os(macOS)

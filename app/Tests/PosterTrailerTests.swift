@@ -47,7 +47,7 @@ import Foundation
 }
 
 @MainActor enum YouTubeDirectResolver {
-    struct Resolved { let videoURL: URL; let audioURL: URL? }
+    struct Resolved { let videoURL: URL; let audioURL: URL?; var height = 1080, seconds = 90.0 }
     static var pair: Resolved?
     static var seen: [String] = []
     static var afterRead: (() -> Void)?
@@ -56,6 +56,25 @@ import Foundation
         seen.append(videoID)
         afterRead?()
         return pair
+    }
+}
+
+@MainActor enum DirectTrailerSource {
+    struct Clip { let picture: URL; let sound: URL? }
+    struct Lookup {
+        var clip: Clip?
+        var asked: [String] = [], reports: [String] = []
+        var afterRead: (() -> Void)?
+        @MainActor func clip(id: String, type: String, languages: [String], hasLocalized: Bool) async -> Clip? {
+            DirectTrailerSource.shared.asked.append("\(type) \(id) \(languages) \(hasLocalized)")
+            DirectTrailerSource.shared.afterRead?()
+            return DirectTrailerSource.shared.clip
+        }
+    }
+    static var shared = Lookup()
+    static func report(_ clip: Clip, since: Date) { shared.reports.append("page") }
+    static func report(_ source: String, height: Int = 0, seconds: Double = 0, since: Date) {
+        shared.reports.append("\(source) \(height) \(Int(seconds))")
     }
 }
 
@@ -89,12 +108,16 @@ import Foundation
             AddonURLGuard.payloads[second] = secondData
             AddonURLGuard.seen = []
             YouTubeDirectResolver.seen = []
+            DirectTrailerSource.shared.asked = []
+            DirectTrailerSource.shared.reports = []
             return await movie.resolve(sources: [first, second], current: { active })
         }
         precondition(AddonURLGuard.seen.isEmpty && YouTubeDirectResolver.seen.isEmpty)
         let direct = await run(combined)
         precondition(direct?.url.absoluteString == film && direct?.audio == nil && direct?.youTubeID == yt)
         precondition(AddonURLGuard.seen == [first] && YouTubeDirectResolver.seen.isEmpty)
+        precondition(DirectTrailerSource.shared.asked.isEmpty && DirectTrailerSource.shared.reports == ["addon 0 0"],
+                     "a trailer from an add-on comes first")
         AddonURLGuard.allowed = false
         let worker = await run(combined)
         precondition(worker?.url.path == "/yt/\(yt)" && worker?.url.query == "lang=fr")
@@ -176,7 +199,7 @@ import Foundation
             precondition(result == nil && YouTubeDirectResolver.seen.isEmpty)
         }
         let offline = await run(nil)
-        precondition(offline == nil)
+        precondition(offline == nil && DirectTrailerSource.shared.asked.isEmpty && DirectTrailerSource.shared.reports == ["none 0 0"])
         let video = URL(string: "https://video.invalid/full")!
         let audio = URL(string: "https://audio.invalid/full")!
         YouTubeDirectResolver.pair = .init(videoURL: video, audioURL: audio)
@@ -187,8 +210,30 @@ import Foundation
         TMDBClient.pick = (local, true)
         let localized = await run(fallback)
         precondition(localized?.youTubeID == local && YouTubeDirectResolver.seen == [local])
+        precondition(DirectTrailerSource.shared.asked == ["movie tt1234567 [\"fr\"] true"]
+            && DirectTrailerSource.shared.reports == ["youtube 1080 90"], "the lookup knows of the localized clip")
         let tmdbOnly = await run(nil)
         precondition(tmdbOnly?.youTubeID == local)
+        TMDBClient.pick = (local, false)
+        let picture = URL(string: "https://media.invalid/picture.m3u8")!, sound = URL(string: "https://media.invalid/sound.m3u8")!
+        DirectTrailerSource.shared.clip = .init(picture: picture, sound: sound)
+        let whole = await run(fallback)
+        precondition(whole?.url == picture && whole?.audio == sound && whole?.youTubeID == yt)
+        precondition(YouTubeDirectResolver.seen.isEmpty && DirectTrailerSource.shared.reports == ["page"]
+            && DirectTrailerSource.shared.asked == ["movie tt1234567 [\"fr\"] false"], "and only then YouTube")
+        DirectTrailerSource.shared.afterRead = { active = false }
+        let left = await run(fallback)
+        precondition(left == nil && YouTubeDirectResolver.seen.isEmpty && DirectTrailerSource.shared.reports.isEmpty)
+        active = true
+        DirectTrailerSource.shared.afterRead = nil
+        // An automatic preview never asks the pages.
+        _ = await run(nil)
+        DirectTrailerSource.shared.asked = []
+        AddonURLGuard.payloads = [first: fallback]
+        let automatic = await movie.request(sources: [first], explicit: false, current: { true })
+        precondition(automatic?.youTubeID != nil && DirectTrailerSource.shared.asked.isEmpty)
+        DirectTrailerSource.shared.clip = nil
+        TMDBClient.pick = (local, true)
         active = false
         let ignored = await run(fallback)
         precondition(ignored == nil && AddonURLGuard.seen.isEmpty)
