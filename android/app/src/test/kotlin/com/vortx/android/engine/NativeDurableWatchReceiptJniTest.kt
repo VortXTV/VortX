@@ -783,6 +783,23 @@ class NativeDurableWatchReceiptJniTest {
         }
     }
 
+    @Test fun `watched receipt survives presentation sync only for the original viewer and committed event`() = runBlocking {
+        open(Store()).use { session ->
+            val repo = repository { session }
+            val receipt = requireNotNull(finish(repo))
+            val initial = session.read()
+            val preferences = initial.state.getJSONObject("hostProfilePreferences")
+            preferences.put(initial.owner.profileID, JSONObject().put("avatar", "new"))
+            session.dispatch(listOf(JSONObject().put("type", "merge_native_sync")
+                .put("document", initial.state.getJSONObject("nativeSync"))), initial.owner, preferences, notifyMutation = false)
+            assertFalse(session.accepts(initial.owner))
+            var count = 0
+            assertTrue(repo.reclaimAfterDurableWatchedPlaybackReceipt(receipt) { count++; true })
+            assertFalse(repo.reclaimAfterDurableWatchedPlaybackReceipt(receipt) { count++; true })
+            assertEquals(1, count)
+        }
+    }
+
     @Test fun `superseded terminal tokens and same account cold reopen cannot reclaim`() = runBlocking {
         val store = Store(); var mounted: VortxNativeSession? = open(store)
         val repository = repository { requireNotNull(mounted) }

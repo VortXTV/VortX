@@ -15,54 +15,85 @@ internal fun nativePlaybackOwnerChanged(before: JSONObject, after: JSONObject): 
     return previousID != nextID || !previous.matches(next)
 }
 
-/** Compare only the acknowledged viewer's playback permissions and media configuration.
- * Library entries, watch events, presentation fields and sync clocks do not own an episode. */
-internal fun nativePlaybackBoundaryChanged(
+/** Sync can retire an edit, a prepared selection, or the viewer itself. Only the last
+ * one may interrupt the playing episode and its progress. */
+internal enum class NativePlaybackChange { NONE, SOURCES, INSTALLATIONS, VIEWER }
+
+private val selectionFields = listOf(
+    "audioLang", "safetyMode", "excludeKeywords", "includeKeywords", "preferKeywords", "avoidBehavior",
+    "useAddonOrder", "instantOnly", "hideDeadTorrents", "hdrOnly", "excludeAV1", "keywordsAreRegex",
+    "hideUnknownResolution", "preferredAudioOnly", "autoPickBest", "maxFileSizeGB", "maxResolution",
+    "minResolution", "titleMatchThreshold", "sourceTypeOrder", "addonOrder",
+)
+
+/** The native resolver lists live explicit members first, then additions by time and ID.
+ * Never use the clock itself, a removed row or the order document as install identity. */
+private fun activeRegistry(state: JSONObject, bucket: String): Map<String, JSONObject> {
+    val addons = state.getJSONObject("nativeSync").getJSONObject("addons")
+    if (!addons.has(bucket)) return emptyMap()
+    val registry = addons.getJSONObject(bucket)
+    val records = registry.getJSONObject("records")
+    val live = records.keys().asSequence().filter { id ->
+        val row = records.getJSONObject(id)
+        row.getLong("addedAt") > row.getLong("removedAt")
+    }.toMutableSet()
+    val ordered = linkedMapOf<String, JSONObject>()
+    fun add(id: String) {
+        if (live.remove(id)) ordered[id] = records.getJSONObject(id).getJSONObject("value")
+    }
+    if (registry.has("order")) {
+        val ids = registry.getJSONObject("order").getJSONArray("ids")
+        for (i in 0 until ids.length()) add(ids.getString(i))
+    }
+    live.sortedWith(compareBy({ records.getJSONObject(it).getLong("addedAt") }, { it })).forEach(::add)
+    return ordered
+}
+
+internal fun nativePlaybackChange(
     before: JSONObject, after: JSONObject, primaryID: String,
     previousProfiles: JSONObject? = before.optJSONObject("hostProfilePreferences"),
     previousHost: JSONObject? = before.optJSONObject("nativeHostPreferenceState"),
-): Boolean {
-    if (nativePlaybackOwnerChanged(before, after)) return true
+): NativePlaybackChange {
+    if (nativePlaybackOwnerChanged(before, after)) return NativePlaybackChange.VIEWER
     val viewer = before.getString("activeProfileId")
-    fun fields(value: JSONObject?, presentation: Set<String>) = JSONObject().also { result ->
-        if (value != null) for (key in value.keys()) if (key !in presentation) result.put(key, value.get(key))
-    }
-    fun projection(state: JSONObject, profiles: JSONObject?, host: JSONObject?): JSONObject {
-        val roster = state.getJSONObject("roster").getJSONObject("profiles")
-        val profile = roster.getJSONObject(viewer)
-        val policy = fields(profile, setOf("name", "avatar", "settings", "updatedAt", "modifiedAt", "revision"))
-        policy.put("settings", fields(profile.optJSONObject("settings"), setOf("accent", "oled", "textScale")))
-        val config = profiles?.optJSONObject(viewer)
-        policy.put("host", fields(config, setOf("id", "name", "email", "avatar", "accentID", "oled", "textScale", "modifiedSeconds")))
-        if (viewer != primaryID) {
-            // Even a profile with its own add-ons can inherit the owner's ranking and disable list.
-            val parent = roster.optJSONObject(primaryID)
-            policy.put("primaryDisabled", parent?.optJSONObject("settings")?.optJSONArray("disabledAddons"))
-            policy.put("primaryPrefs", profiles?.optJSONObject(primaryID)?.optJSONObject("addonPreferences"))
-        }
-        val global = host?.optJSONObject("document")?.optJSONObject("globals")?.optJSONObject("fields")
-        val choices = JSONObject()
-        if (global != null) for (key in global.keys()) {
-            if (key.startsWith(NativePlaylist.PREFIX) || key.startsWith("stremiox.theme.") ||
-                key.startsWith("vortx.home.") || key.startsWith("vortx.discover.")) continue
-            val value = global.getJSONObject(key).get("value")
-            if (value != JSONObject.NULL) choices.put(key, value)
-        }
-        policy.put("globals", choices)
-        return policy
-    }
-    // Keep this in step with NativeCatalogRepository.addonOwner. A sibling's private
-    // registry is not an input to this viewer's source selection.
-    val profile = before.getJSONObject("roster").getJSONObject("profiles").getJSONObject(viewer)
-    val bucket = when (profile.optString("addons")) {
+    fun profile(state: JSONObject) = state.getJSONObject("roster").getJSONObject("profiles").getJSONObject(viewer)
+    val old = profile(before)
+    val new = profile(after)
+    fun differs(a: Any?, b: Any?) = !NativeHostPreferences.equal(a, b)
+    if (listOf("id", "owner", "deleted", "account", "parental", "pin").any { differs(old.opt(it), new.opt(it)) })
+        return NativePlaybackChange.VIEWER
+
+    val profiles = after.optJSONObject("hostProfilePreferences")
+    val bucket = when (old.optString("addons")) {
         "own" -> viewer
         "share_primary" -> primaryID
-        else -> return true
+        else -> return NativePlaybackChange.VIEWER
     }
-    val previous = before.getJSONObject("nativeSync").getJSONObject("addons").opt(bucket)
-    val current = after.getJSONObject("nativeSync").getJSONObject("addons").opt(bucket)
-    if (previous != null && previous !is JSONObject || current != null && current !is JSONObject) return true
-    return !NativeHostPreferences.equal(previous, current) ||
-        !NativeHostPreferences.equal(projection(before, previousProfiles, previousHost),
-            projection(after, after.optJSONObject("hostProfilePreferences"), after.optJSONObject("nativeHostPreferenceState")))
+    if (new.optString("addons") !in setOf("own", "share_primary")) return NativePlaybackChange.VIEWER
+    if (old.getString("addons") != new.getString("addons") ||
+        NativeAddonPreferences.disabled(before, viewer, primaryID, previousProfiles) !=
+        NativeAddonPreferences.disabled(after, viewer, primaryID, profiles)) return NativePlaybackChange.INSTALLATIONS
+    val orderChanged = try {
+        val previous = activeRegistry(before, bucket)
+        val current = activeRegistry(after, bucket)
+        if (previous.keys != current.keys || previous.any { (id, value) -> differs(value, current[id]) })
+            return NativePlaybackChange.INSTALLATIONS
+        previous.keys.toList() != current.keys.toList()
+    } catch (_: org.json.JSONException) {
+        return NativePlaybackChange.VIEWER
+    }
+
+    fun ranking(host: JSONObject?): JSONObject? {
+        fun override(id: String) = host?.optJSONObject(id)?.optJSONObject("addonPreferences")?.optJSONObject("rankingOverride")
+        return override(viewer) ?: override(primaryID)
+    }
+    fun direct(host: JSONObject?) = host?.optJSONObject("document")?.optJSONObject("globals")?.optJSONObject("fields")
+        ?.optJSONObject("stremiox.directLinksOnly")?.opt("value")
+    val oldPlayback = previousProfiles?.optJSONObject(viewer)?.optJSONObject("playback")
+    val newPlayback = profiles?.optJSONObject(viewer)?.optJSONObject("playback")
+    if (orderChanged || differs(old.optJSONObject("settings")?.opt("languages"), new.optJSONObject("settings")?.opt("languages")) ||
+        differs(ranking(previousProfiles), ranking(profiles)) ||
+        differs(direct(previousHost), direct(after.optJSONObject("nativeHostPreferenceState"))) ||
+        selectionFields.any { differs(oldPlayback?.opt(it), newPlayback?.opt(it)) }) return NativePlaybackChange.SOURCES
+    return NativePlaybackChange.NONE
 }

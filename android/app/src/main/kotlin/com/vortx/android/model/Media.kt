@@ -958,7 +958,12 @@ data class Playable(
     @Transient val liveProgramme: com.vortx.android.iptv.LiveProgrammeAccess? = null,
     /** Bound once before launch and retained across decoder changes. Never serialized or restored. */
     @Transient val privateSession: com.vortx.android.player.PrivatePlaybackSession? = null,
+    /** Recheck only when publishing a new selection. A playing file outlives a ranking change. */
+    @Transient private val selectionAdmission: (() -> Boolean)? = null,
 ) {
+    internal fun selectionIsCurrent(): Boolean =
+        runCatching { selectionAdmission?.invoke() != false }.getOrDefault(false)
+
     internal fun providerIsCurrent(): Boolean =
         privateSession?.alive != false && runCatching { providerAdmission?.invoke() != false }.getOrDefault(false)
 

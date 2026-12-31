@@ -230,7 +230,7 @@ class PlayerSourceSwitchResolution internal constructor(
                 accepting = true
                 try {
                     if (!commitGate.isValid() || !playable.providerIsCurrent() ||
-                        !commitAuthorityIsCurrent() || !hostAuthorityIsCurrent()) {
+                        !commitAuthorityIsCurrent() || !hostAuthorityIsCurrent() || !playable.selectionIsCurrent()) {
                         discard()
                         return@synchronized false
                     }

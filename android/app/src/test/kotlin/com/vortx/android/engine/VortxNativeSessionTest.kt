@@ -1761,6 +1761,52 @@ class VortxNativeSessionTest {
         }
     }
 
+    @Test fun aReinstalledAddonCannotReopenThePreviousSelectionOrStreamSubtitles() = runBlocking {
+        catalogFixture(Transport()).use { session ->
+            val repo = NativeCatalogRepository { session }
+            val viewer = repo.continueWatchingOwner()
+            val first = session.read().owner
+            val lease = requireNotNull(repo.streamSubtitleLifetime(repo.addonManagementSnapshot().getOrThrow()))
+            val source = repo.streams(MediaType.SERIES, "tt-fixture", "tt-fixture:1:2").getOrThrow()
+                .flatMap { it.streams }.first { it.url != null }
+            val pending = repo.resolve(source).getOrThrow()
+            fun handoff() = com.vortx.android.player.PlayerSourceSwitchResolution(
+                playable = pending.copy(mountIdentity = Any()), resolvedSource = source,
+                commitGate = com.vortx.android.player.PlayerSourceSwitchCommitGate(),
+                commitAuthorityIsCurrent = { true }, commitAccepted = {},
+            )
+            val held = listOf(handoff(), handoff())
+            val ready = com.vortx.android.ui.viewmodel.Playback.Ready(pending)
+            fun merge(disabled: Boolean) {
+                val current = session.read()
+                val prefs = current.state.getJSONObject("hostProfilePreferences")
+                val installed = JSONArray()
+                if (disabled) installed.put("https://fixture.invalid/manifest.json")
+                prefs.put("owner", JSONObject().put("avatar", "new")
+                    .put("addonPreferences", JSONObject().put("disabledAddonURLsOverride", installed)))
+                session.dispatch(listOf(JSONObject().put("type", "merge_native_sync")
+                    .put("document", current.state.getJSONObject("nativeSync"))),
+                    current.owner, prefs, notifyMutation = false)
+            }
+            merge(false)
+            assertTrue(lease())
+            assertTrue(handoff().commitIfCurrent { true })
+            assertTrue(ready.isAdmitted())
+            assertTrue(session.acceptsSelectionOwner(first))
+            for ((i, disabled) in listOf(true, false).withIndex()) {
+                merge(disabled)
+                assertFalse(lease())
+                assertFalse(held[i].commitIfCurrent { true })
+                assertFalse(ready.isAdmitted())
+                assertFalse(session.acceptsSelectionOwner(first))
+                assertTrue(pending.providerIsCurrent())
+                assertEquals(viewer, repo.continueWatchingOwner())
+                assertTrue(repo.resolve(source).isFailure)
+            }
+            assertTrue(requireNotNull(repo.streamSubtitleLifetime(repo.addonManagementSnapshot().getOrThrow())).invoke())
+        }
+    }
+
     @Test fun preparedEpisodeSurvivesSameViewerSyncWithoutGrantingOldEdits() = runBlocking {
         val requests = AtomicInteger()
         val transport = Transport().apply {
@@ -1797,6 +1843,7 @@ class VortxNativeSessionTest {
             assertSame(installation, warm.sourceInstallation)
             val calls = requests.get()
             preferences.getJSONObject("owner").put("avatar", "newer")
+                .put("playback", JSONObject().put("subColor", "yellow").put("subtitleLang", "fr"))
             session.dispatch(listOf(merge), hostProfiles = preferences, notifyMutation = false)
             assertTrue(preparation.isCurrent())
             val adopted = requireNotNull(preparation.adopt())
@@ -1805,12 +1852,32 @@ class VortxNativeSessionTest {
             adopted.rollback()
             preparation.close()
             assertTrue(repo.resolve(source, episode).isSuccess)
+            val pending = requireNotNull(repo.openSourcePreparation(MediaType.SERIES, "tt-fixture", next, installation))
+            pending.updates().toList()
+            assertTrue(pending.isCurrent())
+            val prior = session.read().owner
             preferences.getJSONObject("owner").put("playback", JSONObject().put("audioLang", "fr"))
             session.dispatch(listOf(merge), hostProfiles = preferences, notifyMutation = false)
-            assertNotEquals(viewer, repo.continueWatchingOwner())
-            assertFalse(session.retainsPlaybackOwner(original.owner))
+
+            // A real change to selection retires pending links, never the same viewer's player.
+            assertEquals(viewer, repo.continueWatchingOwner())
+            assertTrue(session.acceptsMediaOwner(original.owner))
+            assertFalse(session.acceptsSelectionOwner(prior))
+            assertFalse(session.accepts(prior))
+            assertFalse(pending.isCurrent())
+            assertNull(pending.adopt())
+            pending.close()
             assertTrue(repo.resolve(source, episode).isFailure)
-            assertTrue(repo.reportProgress(token, 7500, 12345).isFailure)
+            for (position in listOf(6000L, 7000L, 7500L)) repo.reportProgress(token, position, 12345).getOrThrow()
+            val refreshed = requireNotNull(repo.openSourcePreparation(MediaType.SERIES, "tt-fixture", next, installation))
+            refreshed.updates().toList()
+            val replacement = refreshed.groups.flatMap { it.streams }.first { it.url != null }
+            assertSame(installation, replacement.sourceInstallation)
+            repo.endPlaybackSession(token, 8000, 12345).getOrThrow()
+            val renewed = requireNotNull(refreshed.adopt())
+            assertTrue(repo.resolve(replacement, next).isSuccess)
+            renewed.rollback()
+            refreshed.close()
         }
     }
 

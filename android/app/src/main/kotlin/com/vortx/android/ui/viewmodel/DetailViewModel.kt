@@ -2653,7 +2653,7 @@ class DetailViewModel(
             retireRejectedPlaybackResolve(lease)
             return false
         }
-        if (state is Playback.Ready && !state.playable.providerIsCurrent()) {
+        if (state is Playback.Ready && (!state.playable.providerIsCurrent() || !state.playable.selectionIsCurrent())) {
             state.playable.playbackLease?.close()
             retireRejectedPlaybackResolve(lease)
             return false
@@ -6572,7 +6572,8 @@ sealed interface Playback {
     data object Idle : Playback
     data object Resolving : Playback
     data class Ready(val playable: Playable, val admission: () -> Boolean = { true }) : Playback {
-        fun isAdmitted(): Boolean = playable.providerIsCurrent() && runCatching(admission).getOrDefault(false)
+        fun isAdmitted(): Boolean = playable.providerIsCurrent() && playable.selectionIsCurrent() &&
+            runCatching(admission).getOrDefault(false)
     }
     data class Failed(
         val message: String,

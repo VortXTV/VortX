@@ -738,6 +738,40 @@ class NativeProviderBatchTest {
         assertEquals(0L, episodePeerWaitMs(2_000, 500))
     }
 
+    @Test fun pendingEpisodeMetadataUsesTheLatestLocalPolicyAcrossSameViewerSync() = runBlocking {
+        for (kids in listOf(false, true)) for (changeSource in listOf(false, true)) {
+            Details(detail(), episodes(row()), kids = kids).use { fixture ->
+                val original = fixture.session.read()
+                val previous = original.state.getJSONObject("hostProfilePreferences")
+                val pending = async(Dispatchers.IO) { fixture.load() }
+                fixture.awaitFirst()
+                val prefs = JSONObject(previous.toString()).put("owner",
+                    JSONObject().put("playback", if (changeSource) JSONObject().put("hdrOnly", true)
+                        else JSONObject().put("subSize", "large")))
+                fixture.session.dispatch(emptyList(), original.owner, hostProfiles = prefs, notifyMutation = false,
+                    baselineHostProfiles = previous)
+                fixture.release.countDown()
+                val reply = withTimeout(2_000) { pending.await() }
+                assertFalse(fixture.session.accepts(original.owner))
+                assertTrue(fixture.session.acceptsMediaOwner(original.owner))
+                if (changeSource) {
+                    assertFalse(fixture.session.acceptsSelectionOwner(original.owner))
+                    assertTrue(reply.isFailure)
+                    assertNull(fixture.cached())
+                } else {
+                    assertTrue(fixture.session.acceptsSelectionOwner(original.owner))
+                    assertEquals(1, reply.getOrThrow().supplementalEpisodes.size)
+                    assertNotNull(fixture.cached())
+                    val current = fixture.session.read()
+                    fixture.session.dispatch(emptyList(), current.owner, hostProfiles = JSONObject(prefs.toString()).also {
+                        it.getJSONObject("owner").put("avatar", "changed")
+                    }, notifyMutation = false, baselineHostProfiles = prefs)
+                    assertNotNull(fixture.cached())
+                }
+            }
+        }
+    }
+
     @Test fun ownerRevocationRemovesAlreadyReturnedEpisodeChoices() = runBlocking {
         Details(detail(), episodes(row())).use { fixture ->
             val result = async(Dispatchers.IO) { fixture.load() }

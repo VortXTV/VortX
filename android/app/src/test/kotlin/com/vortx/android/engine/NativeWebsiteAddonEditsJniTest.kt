@@ -65,7 +65,8 @@ class NativeWebsiteAddonEditsJniTest {
                 val originalOwner = session.read().owner
                 assertTrue(session.applyWebsiteAddonEdit(event))
                 assertFalse(session.accepts(originalOwner))
-                assertFalse(session.acceptsMediaOwner(originalOwner))
+                assertTrue(session.acceptsMediaOwner(originalOwner))
+                assertFalse(session.acceptsSelectionOwner(originalOwner))
                 val state = session.read().state
                 assertEquals(5, state.getJSONObject("nativeSync").getInt("schemaVersion"))
                 assertEquals("4698bb16ec9581e729f9fd93e2f7922ae8ad2f07d409dca3ed08a38dc6190a6a", state.getJSONObject("nativeSync")
