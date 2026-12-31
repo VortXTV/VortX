@@ -31,6 +31,8 @@ final class CoreBridge {
     }
     var target = PlaybackMutationTarget()
     func captureNativePlaybackTarget() -> PlaybackMutationTarget { target }
+    // A sync of the same viewer keeps this answer; the fixtures here have no sync running.
+    func captureNativeViewerTarget() -> PlaybackMutationTarget { captureNativePlaybackTarget() }
 }
 // The shipping capture and order paths now use native ownership with or without the compiler flag.
 enum NativePreferenceGroup: Hashable { case playback, discovery, theme }

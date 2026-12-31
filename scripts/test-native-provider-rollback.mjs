@@ -29,7 +29,8 @@ const providerJoin = manager.slice(providerStart, providerEnd);
 const pulled = providerJoin.includes('pulled.doc')
   ? '        let pulled = (doc: doc, version: cloudVersion, plaintext: try JSONSerialization.data(withJSONObject: doc))\n' : '';
 const methods = ['    private func mergedNativeProviderState(', '    private func mirrorNativeProviderKeys(',
-  '    private func persistMergedNativeProviders(', '    private func acknowledgeNativeProviders(', '    func nativeMutationDidCommit('].map(method).join('\n')
+  '    private func persistMergedNativeProviders(', '    private func acknowledgeNativeProviders(', '    private func bindNativePushQueue(',
+  '    func nativeMutationDidCommit('].map(method).join('\n')
   + '\n' + current.split('\n').find(line => line.includes('private enum PushOutcome'))
   + '\n' + block(current, '    private static func sawDocV2(', '\n    }')
   + '\n' + ['    private struct RenewalClaims {', '    private static func decodeCanonicalBase64URL(',

@@ -2577,7 +2577,7 @@ struct CoreSeasonedEpisodes: View {
         guard core.metaDetails?.meta?.id == meta.id, core.metaDetails?.meta?.type == meta.type else { return false }
         if core.usesNativeProfileState {
             return core.metaDetails?.watchedVideoIds != nil
-                && core.nativePlaybackTargetIsCurrent(.capture(core: core))
+                && core.nativeViewerTargetIsCurrent(.capture(core: core))
         }
         return true
     }

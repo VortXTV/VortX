@@ -126,7 +126,7 @@ check(/static let minimumLogInterval: TimeInterval = \d/.test(hangPolicy), 'stal
 const pushQueue = slice(policy, '    struct PushQueue: Equatable {', '\n    }\n\n');
 check(/func waitsForPlayback\(at now: Date, foreground: Bool\) -> Bool/.test(pushQueue),
   'PushQueue exposes the playback hold, for a foreground app only');
-const worker = slice(sync, '    func requestSyncSoon(progressOnly: Bool = false) {', '\n    }\n');
+const worker = slice(sync, '    func requestSyncSoon(progressOnly: Bool = false, alreadyQueued: Bool = false) {', '\n    }\n');
 // Backgrounded playback (audio, Picture in Picture) keeps the ordinary progress windows: realtimeActive is
 // false between the scene's background and its next activation.
 const waits = worker.split('self.nativePushQueue.waitsForPlayback(at: Date(), foreground: self.realtimeActive)').length - 1;

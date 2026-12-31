@@ -16184,10 +16184,12 @@ struct TVPlayerView: View {
     /// True only when it hands the end to playNext.
     private func autoAdvanceDecision() -> Bool {
         guard automaticHistoryDuration(owner: coordinator.player?.activeLoadToken) != nil else {
+            if isEpisodePlaybackContext { VXProbe.log("binge", "episode end stop reason=history_ineligible") }
             leavePlayback()
             return false
         }
         if sleepAtEpisodeEnd {
+            VXProbe.log("binge", "episode end stop reason=sleep_timer")
             // Sleep timer set to "End of episode": this episode finished, so stop here instead of
             // auto-advancing. It is already marked watched (endFileEof), so Continue Watching rolls
             // forward on its own; do NOT finishedWatching (that would clear the whole series). Mirrors
@@ -16198,6 +16200,7 @@ struct TVPlayerView: View {
             return false
         }
         if upNextSuppressed {
+            VXProbe.log("binge", "episode end stop reason=watch_credits")
             // User chose Watch Credits: play through to the end, then stop here instead of auto-jumping.
             // The episode is marked watched, so Continue Watching rolls forward on its own.
             saveProgress(at: currentTime)
@@ -16216,7 +16219,12 @@ struct TVPlayerView: View {
             return false
         }
         if isEpisodePlaybackContext, !episodeEndAutoplay {
-            if nextSourceJoin?.isWaiting != true { leavePlayback() }
+            if nextSourceJoin?.isWaiting != true {
+                let reason = !episodeEndPreferences.autoplay ? "autoplay_off"
+                    : episodeSourceUnavailable ? "source_unavailable" : "viewer_unavailable"
+                VXProbe.log("binge", "episode end stop reason=\(reason)")
+                leavePlayback()
+            }
             return false
         }
         if downloadedPlayback != nil, isEpisodePlaybackContext {
@@ -16228,7 +16236,11 @@ struct TVPlayerView: View {
             return false
         }
         if hasNextEpisode {
-            guard hasAiredNextEpisode else { leavePlayback(); return false }
+            guard hasAiredNextEpisode else {
+                VXProbe.log("binge", "episode end stop reason=no_aired_target")
+                leavePlayback()
+                return false
+            }
             // "Still watching?" binge guard: after N back-to-back auto-advances with zero remote input,
             // pause at this boundary and ask instead of rolling straight on (Continue resumes the roll).
             consecutiveAutoAdvances += 1
@@ -16240,6 +16252,7 @@ struct TVPlayerView: View {
             return false
         }
         guard let m = curMeta else {
+            if isEpisodePlaybackContext { VXProbe.log("binge", "episode end stop reason=missing_metadata") }
             saveProgress(at: currentTime)
             leavePlayback()
             return false
@@ -16259,6 +16272,7 @@ struct TVPlayerView: View {
                 presentUnavailableEpisodeInventory()
                 return false
             }
+            VXProbe.log("binge", "episode end stop reason=series_complete")
         } else if terminalRewindGate.issueTerminalRewind() {
             core.finishedWatching(libraryId: m.libraryId, target: playbackMutationTarget)
         }

@@ -210,6 +210,7 @@ if (process.argv[2] === '--extract') {
     + slice(core, '    @MainActor private var libraryLoadInFlight:', '\n'));
   const coreMembers = ['func hasCertifiedNativeSession(', 'func captureNativePlaybackTarget(',
     'func nativePlaybackTargetIsCurrent(', 'private func currentNativePlaybackBinding(',
+    'func captureNativeViewerTarget(', 'func nativeViewerTargetIsCurrent(', 'private func currentNativeViewerBinding(', 'private func nativeViewerBinding(',
     'private func nativePlaybackBinding(', 'func mergeNativeAccountDocument(', 'func mergeNativeAccountDocumentReceipt(',
     'private func refreshNativeProfiles(', 'private func retainedLibraryRead(', 'private func nativeInstalledSourceOrigin(', 'func loadLibrary()',
     '@MainActor func nativeWatchlist()', 'struct NativeWatchlistTarget:', 'private func captureNativeWatchlistTarget()',

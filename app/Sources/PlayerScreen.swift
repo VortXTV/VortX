@@ -6531,7 +6531,10 @@ struct PlayerScreen: View {
                 completedEpisodeLoad = loadToken
             }
             guard let historyDuration = automaticHistoryDuration(owner: loadToken) else {
-                if !completionOnly { leavePlayback() }
+                if !completionOnly {
+                    if isEpisodePlaybackContext { VXProbe.log("binge", "episode end stop reason=history_ineligible") }
+                    leavePlayback()
+                }
                 return
             }
             // Mark watched if the 90% tick didn't already, then advance or finish.
@@ -6549,6 +6552,7 @@ struct PlayerScreen: View {
             // An interruption can park Next before the outgoing EOF or pause event arrives.
             if stillWatchingPrompt && pendingStillWatchingEpisodeId != nil { return }
             if sleepAtEpisodeEnd {
+                VXProbe.log("binge", "episode end stop reason=sleep_timer")
                 // Sleep timer set to "End of episode": this one finished, so stop here. Do NOT auto-advance,
                 // and do NOT finishedWatching (that would clear the whole series from Continue Watching).
                 sleepAtEpisodeEnd = false
@@ -6558,6 +6562,7 @@ struct PlayerScreen: View {
                 invalidateEpisodeWorkForExit()
                 onClose()
             } else if upNextSuppressed {
+                VXProbe.log("binge", "episode end stop reason=watch_credits")
                 // User chose "Watch Credits": play through to the end, then stop here instead of
                 // auto-advancing. The episode is already marked watched above, so Continue Watching
                 // rolls to the next episode on its own without yanking the viewer out of the credits.
@@ -6577,13 +6582,22 @@ struct PlayerScreen: View {
                     leavePlayback()
                 }
             } else if isEpisodePlaybackContext, !episodeEndAutoplay, !skipEditActive {
-                if episodeAdvanceInFlightTarget == nil { leavePlayback() }
+                if episodeAdvanceInFlightTarget == nil {
+                    let reason = !episodeEndPreferences.autoplay ? "autoplay_off"
+                        : episodeSourceUnavailable ? "source_unavailable" : "viewer_unavailable"
+                    VXProbe.log("binge", "episode end stop reason=\(reason)")
+                    leavePlayback()
+                }
             } else if downloadedPlayback != nil, isEpisodePlaybackContext, !skipEditActive {
                 let progress = loadToken.flatMap { completionEvidence.settledProgress(owner: $0) }
                 finishDownloadedEpisode(eligibleEOF: DownloadRecord.permitsDownloadedAdvance(
                     position: progress?.position, duration: progress?.duration ?? 0))
             } else if canNextEpisode, !skipEditActive {
-                guard let nextID = automaticEpisodeRoute.target, episodeHasAired(nextID) else { leavePlayback(); return }
+                guard let nextID = automaticEpisodeRoute.target, episodeHasAired(nextID) else {
+                    VXProbe.log("binge", "episode end stop reason=no_aired_target")
+                    leavePlayback()
+                    return
+                }
                 keepsBingePrefetch = advanceToAiredEpisode(nextID)
             } else if hasNext, !skipEditActive {
                 onNext()                                  // legacy non-episode caller (in-place)
@@ -6598,6 +6612,7 @@ struct PlayerScreen: View {
                         presentUnavailableEpisodeInventory()
                         return
                     }
+                    VXProbe.log("binge", "episode end stop reason=series_complete")
                 } else if let m = curMeta, terminalRewindGate.issueTerminalRewind() {
                     core.finishedWatching(libraryId: m.libraryId, target: playbackMutationTarget)
                 }

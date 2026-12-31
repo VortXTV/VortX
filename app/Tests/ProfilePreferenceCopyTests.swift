@@ -322,6 +322,7 @@ enum PlaybackMutationTarget {
     struct Registry: Equatable { let scope: Scope; let profileID: String }
     final class Facade {
         var registryBinding: Registry?
+        var viewerBinding: Registry? { registryBinding }
         var generation = UUID()
         var state = VortxJSON.null
         var host = VortxJSON.null
@@ -329,6 +330,7 @@ enum PlaybackMutationTarget {
     }
     var enginePublicationBlocked = false
     let facade = Facade()
+    func nativeViewerBinding(_ target: PlaybackMutationTarget) -> (Facade, UUID)? { nativePlaybackBinding(target) }
     func nativePlaybackBinding(_ target: PlaybackMutationTarget) -> (Facade, UUID)? {
         guard case .native(let binding?) = target else { return nil }
         return (facade, binding.profileID)

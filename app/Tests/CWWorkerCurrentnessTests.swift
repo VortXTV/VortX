@@ -120,6 +120,9 @@ final class CoreBridge: Sendable {
     }
     var legacyTarget: PlaybackMutationTarget? { get { state.value.legacyTarget } set { state.update { $0.legacyTarget = newValue } } }
     var beforeTarget: (@Sendable () -> Void)? { get { state.value.beforeTarget } set { state.update { $0.beforeTarget = newValue } } }
+    // A sync of the same viewer keeps this answer; the fixtures here have no sync running.
+    func captureNativeViewerTarget() -> PlaybackMutationTarget { captureNativePlaybackTarget() }
+    func nativeViewerTargetIsCurrent(_ target: PlaybackMutationTarget) -> Bool { nativePlaybackTargetIsCurrent(target) }
     func captureNativePlaybackTarget() -> PlaybackMutationTarget {
         state.update { $0.native ? .native($0.nativeBinding) : ($0.legacyTarget ?? .overlay(profileID: UUID())) }
     }

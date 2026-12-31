@@ -308,7 +308,7 @@ final class VortXSyncManager: ObservableObject {
         let host: VortxJSON
     }
     private func nativePreferenceContext(profileID: UUID, target: PlaybackMutationTarget) throws -> NativePreferenceContext {
-        guard case .native(let binding?) = target, isCurrent(binding.credential), target.stillOwnsCurrentContext(core: .shared),
+        guard case .native(let binding?) = target, isCurrent(binding.credential), CoreBridge.shared.nativePlaybackTargetIsCurrent(target),
               let registry = CoreBridge.shared.nativeRegistryBinding, registry.scope.account == binding.credential.namespace,
               let stateBytes = CoreBridge.shared.stateData("native_state"),
               let hostBytes = CoreBridge.shared.stateData("native_host_preferences") else { throw VortxNativeError.superseded }
@@ -317,7 +317,7 @@ final class VortXSyncManager: ObservableObject {
         guard let stateAgain = CoreBridge.shared.stateData("native_state"), let hostAgain = CoreBridge.shared.stateData("native_host_preferences"),
               state == (try? JSONDecoder().decode(VortxJSON.self, from: stateAgain)),
               host == (try? JSONDecoder().decode(VortxJSON.self, from: hostAgain)),
-              target.stillOwnsCurrentContext(core: .shared) else { throw VortxNativeError.superseded }
+              CoreBridge.shared.nativePlaybackTargetIsCurrent(target) else { throw VortxNativeError.superseded }
         return try Self.makeNativePreferenceContext(state: state, host: host, profileID: profileID, scope: registry.scope)
     }
     nonisolated private static func makeNativePreferenceContext(state: VortxJSON, host: VortxJSON, profileID: UUID,
@@ -2778,23 +2778,38 @@ final class VortXSyncManager: ObservableObject {
     private var pendingLocalRosterPush: CredentialScopeRegistry.Capture?
     private var pendingNativeMutationPush: CredentialScopeRegistry.Capture?
 
+    // Bind before recording a commit, including while a received document is being applied.
+    // Otherwise the first worker can discard the commit's priority or inherit another account's.
+    private func bindNativePushQueue(to capture: CredentialScopeRegistry.Capture) {
+        guard pendingSyncCapture != capture else { return }
+        pendingSync?.cancel()
+        pendingSync = nil
+        pendingSyncID = nil
+        pendingSyncAwaitsProgressWindow = false
+        nativePushQueue = nativePushQueue.resetKeepingPlaybackHolds()
+        pendingSyncCapture = capture
+    }
+
     /// Stronger than a defaults notification: a kernel mutation was committed to its checkpoint.
     /// A remote projection's notification-suppression turn must not drop this upload admission.
     func nativeMutationDidCommit(credentialCapture capture: CredentialScopeRegistry.Capture, progressOnly: Bool = false) {
         guard isSignedIn, isCurrent(capture) else { return }
+        bindNativePushQueue(to: capture)
         // Record the generation immediately, including the suppression turn. Otherwise an older
         // upload could clear the durable flag before this deferred admission reaches its worker.
         nativePushQueue.request(progressOnly: progressOnly)
         nativeDurablePushPending = true
         if isApplyingRemote { pendingNativeMutationPush = capture }
-        else { requestSyncSoon(progressOnly: progressOnly) }
+        else { requestSyncSoon(progressOnly: progressOnly, alreadyQueued: true) }
     }
 
     private func drainNativeMutationPush() {
         guard !isApplyingRemote, let capture = pendingNativeMutationPush else { return }
         pendingNativeMutationPush = nil
-        guard isSignedIn, isCurrent(capture) else { return }
-        requestSyncSoon()
+        // The commit already recorded its generation. A pull must not promote a position
+        // tick to an urgent edit or requeue work an intervening upload covered.
+        guard isSignedIn, isCurrent(capture), nativePushQueue.hasPendingPush else { return }
+        requestSyncSoon(progressOnly: !nativePushQueue.hasUrgentPush, alreadyQueued: true)
     }
 
     /// Explicit local persistence is stronger evidence than a queued defaults notification.
@@ -7940,7 +7955,7 @@ final class VortXSyncManager: ObservableObject {
     private var pendingSyncID: UUID?
     /// The worker is only waiting out a playback-progress window (no upload in flight).
     private var pendingSyncAwaitsProgressWindow = false
-    func requestSyncSoon(progressOnly: Bool = false) {
+    func requestSyncSoon(progressOnly: Bool = false, alreadyQueued: Bool = false) {
         guard isSignedIn else { return }
         // Universal "do not schedule a push from this write" gate. While syncDown is applying a remote pull
         // (isApplyingRemote), the writes it makes must NOT arm a push, or the receiving device re-pushes the
@@ -7951,12 +7966,8 @@ final class VortXSyncManager: ObservableObject {
         guard !isApplyingRemote else { return }
         let capture = credentialAuthority.capture()
         guard isCurrent(capture) else { return }
-        if pendingSyncCapture != capture {
-            pendingSync?.cancel()
-            pendingSync = nil
-            nativePushQueue = nativePushQueue.resetKeepingPlaybackHolds()
-        }
-        nativePushQueue.request(progressOnly: progressOnly)
+        bindNativePushQueue(to: capture)
+        if !alreadyQueued { nativePushQueue.request(progressOnly: progressOnly) }
         nativeDurablePushPending = true
         guard backupUploadFailure != .upgradeRequired, !backupUploadReconnectRequired(for: capture) else { return }
         // A real edit must not wait behind a playback-progress window. Only a worker that is
@@ -7971,7 +7982,6 @@ final class VortXSyncManager: ObservableObject {
         // will ACK only itself; the same worker exports the newer checkpoint next.
         guard pendingSync == nil else { return }
         let workerID = UUID()
-        pendingSyncCapture = capture
         pendingSyncID = workerID
         pendingSync = Task { @MainActor [weak self] in
             guard let self else { return }

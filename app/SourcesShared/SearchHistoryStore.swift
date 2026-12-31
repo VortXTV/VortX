@@ -38,7 +38,7 @@ struct SearchHistoryStore {
         else { return nil }
         if let id = profiles.activeID {
             guard let profile = profiles.active, profile.id == id, includingKids || !profile.isKids,
-                  case .native(let binding?) = CoreBridge.shared.captureNativePlaybackTarget(),
+                  case .native(let binding?) = CoreBridge.shared.captureNativeViewerTarget(),
                   binding.credential == credential, binding.profileID == id else { return nil }
             return Viewer(credential: credential, profile: id, session: binding.sessionGeneration, epoch: epoch,
                           kids: profile.isKids || ProfileStore.activeIsKids())

@@ -368,6 +368,16 @@ struct HomeView: View {
                 TraktNextEpisodeHomeDestination(offer: target.offer)
             }
         }
+        // The row must not depend on one refresh message arriving: while it waits on screen, read it
+        // again. The pauses grow, so a signed-out Home does no steady work.
+        .task(id: renderedContinueWatching.awaitsProducer && engineOpen) {
+            guard renderedContinueWatching.awaitsProducer, engineOpen else { return }
+            for pause in [1, 1, 2, 4, 8, 15, 30, 30, 30] {
+                try? await Task.sleep(for: .seconds(pause))
+                guard !Task.isCancelled else { return }
+                traktContinueWatchingRevision &+= 1
+            }
+        }
         .onChange(of: TopShelfSnapshotWriter.publicationKey(for: shelfContinueWatching)) {
             // Re-read and validate the CURRENT context; never publish rows captured by an older render.
             TopShelfSnapshotWriter.publishCurrent()

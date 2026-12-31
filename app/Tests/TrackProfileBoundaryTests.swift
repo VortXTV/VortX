@@ -45,6 +45,8 @@ enum PlaybackMutationTarget {
     var target = PlaybackMutationTarget.native(nil)
     var metaDetails: Details?
     func captureNativePlaybackTarget() -> PlaybackMutationTarget { target }
+    // A sync of the same viewer keeps this answer; the fixtures here have no sync running.
+    func captureNativeViewerTarget() -> PlaybackMutationTarget { captureNativePlaybackTarget() }
 }
 @MainActor final class ProfileStore {
     struct Profile { let id: UUID; var isKids = false }

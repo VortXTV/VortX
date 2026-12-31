@@ -61,7 +61,7 @@ struct EpisodeEndSettings: View {
     private let profile: UUID
 
     init?(core: CoreBridge) {
-        let viewer = core.captureNativePlaybackTarget()
+        let viewer = core.captureNativeViewerTarget()
         guard let profile = PlayerAutomaticCaptionChoice.preferenceProfile(viewer, core: core) else { return nil }
         self.core = core
         self.viewer = viewer

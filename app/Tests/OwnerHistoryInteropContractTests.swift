@@ -96,8 +96,8 @@ enum OwnerHistoryInteropContractTests {
         check(ownership.contains("case native(NativeBinding?)") &&
               ownership.contains("captured.accountGeneration != nil, binding.accountGeneration != nil") &&
               ownership.contains("return captured == binding") &&
-              account.contains("return core.captureNativePlaybackTarget()") &&
-              account.contains("return core.nativePlaybackTargetIsCurrent(self)") &&
+              account.contains("return core.captureNativeViewerTarget()") &&
+              account.contains("return core.nativeViewerTargetIsCurrent(self)") &&
               ownerHistoryContext.contains("return false"),
               "native playback cannot revive a retired owner or duplicate progress into legacy owner-history caches")
         let manualWatch = body(bridge, after: "func markPlaybackWatched", until: "private func drainPendingEpisodeWatched")

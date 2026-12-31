@@ -148,7 +148,7 @@ struct WatchHistoryTransferView: View {
 
     private func capture() -> Owner? {
         let core = CoreBridge.shared
-        guard !unavailable, let captured = core.captureNativePlaybackReadCapability(core.captureNativePlaybackTarget()),
+        guard !unavailable, let captured = core.captureNativePlaybackReadCapability(core.captureNativeViewerTarget()),
               captured.isCurrent() else { fail(History.Failure.unavailable); return nil }
         attempt = UUID()
         owner = captured

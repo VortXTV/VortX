@@ -190,7 +190,8 @@ final class CoreBridge: ObservableObject {
     @MainActor
     private var quitProgressObserver: NSObjectProtocol?
     #endif
-    var nativeRegistryBinding: VortxNativeCoreFacade.RegistryBinding? { nativeFacade?.registryBinding }
+    /// Which add-ons the current viewer reads from. A running merge of the same owner keeps it.
+    var nativeRegistryBinding: VortxNativeCoreFacade.RegistryBinding? { nativeFacade?.viewerBinding }
     var hasNativeSession: Bool { nativeFacade?.isAvailable == true }
 
     @MainActor private var hiddenProgressNotice: UUID?
@@ -250,20 +251,26 @@ final class CoreBridge: ObservableObject {
                                    metadataAction: metadata.2 == scope ? metadata.0 : nil, metadataGeneration: metadata.1))
     }
     func nativePlaybackSnapshot() -> VortxJSON? {
-        guard let binding = nativeFacadeLock.withLock({ currentNativePlaybackBinding() }),
-              let (facade, profile) = nativePlaybackBinding(.native(binding)),
+        guard let binding = nativeFacadeLock.withLock({ currentNativeViewerBinding() }),
+              let (facade, profile) = nativeViewerBinding(.native(binding)),
               let expected = facade.watchlistBinding,
               expected.profileID == profile.uuidString,
               expected.accountGeneration == binding.accountGeneration else { return nil }
         // Keep the captured install/credential owner until the typed value is accepted. The
         // facade also checks its profile generation, so A -> B -> A cannot revive this read.
         return nativeFacadeLock.withLock {
-            guard nativeFacadeStorage === facade, currentNativePlaybackBinding() == binding else { return nil }
+            guard nativeFacadeStorage === facade, currentNativeViewerBinding() == binding else { return nil }
             return facade.playbackSnapshot(expected: expected)
         }
     }
+    /// For profile, account and add-on edits: nil while any merge or profile change is running.
     func captureNativePlaybackTarget() -> PlaybackMutationTarget {
         nativeFacadeLock.withLock { .native(currentNativePlaybackBinding()) }
+    }
+    /// Who is watching. Playback, Home and watch history use this one: it is read from the local
+    /// acknowledged state, so a running merge of the same owner neither empties nor retires it.
+    func captureNativeViewerTarget() -> PlaybackMutationTarget {
+        nativeFacadeLock.withLock { .native(currentNativeViewerBinding()) }
     }
     /// Retire inside B BEFORE any install/published-account/source replacement.
     /// Worker reads release this short scalar lock before touching F or mirrors.
@@ -312,7 +319,7 @@ final class CoreBridge: ObservableObject {
             original == PlaybackMutationTarget.native(binding)
         }
         func isCurrent(registryGeneration: UUID) -> Bool {
-            isCurrent() && facade.registryBinding?.generation == registryGeneration
+            isCurrent() && facade.viewerBinding?.generation == registryGeneration
         }
         func isCurrent() -> Bool {
             guard originalInstallationIsCurrent(), originalEpochIsCurrent(),
@@ -325,7 +332,7 @@ final class CoreBridge: ObservableObject {
                   selection.activeID == binding.profileID,
                   selection.activeProfile?.id == binding.profileID,
                   facade.sourceID == sourceID, facade.isAvailable,
-                  facade.registryBinding?.profileID == facadeBinding.profileID,
+                  facade.viewerBinding?.profileID == facadeBinding.profileID,
                   facade.watchlistBinding == facadeBinding else { return false }
             // Never hold the lifetime/epoch mutex across F or a profile read.
             // Recheck the ORIGINAL witnesses, not a newly acquired owner.
@@ -333,7 +340,7 @@ final class CoreBridge: ObservableObject {
                 && CredentialScopeRegistry.shared.isCurrent(binding.credential)
                 && ProfileSelectionRead.snapshot() == selection
                 && facade.watchlistBinding == facadeBinding
-                && facade.registryBinding?.profileID == facadeBinding.profileID
+                && facade.viewerBinding?.profileID == facadeBinding.profileID
         }
     }
     /// Only an explicit initiating owner entry calls this BEFORE its worker hop.
@@ -344,7 +351,7 @@ final class CoreBridge: ObservableObject {
         let callbacks = nativeCallbackLifetime
         return nativeFacadeLock.withLock {
             guard case .native(let binding?) = target,
-                  currentNativePlaybackBinding() == binding,
+                  currentNativeViewerBinding() == binding,
                   let facade = nativeFacadeStorage,
                   nativeCredentialCapture == binding.credential,
                   let published = nativePublishedAccountGeneration,
@@ -366,11 +373,12 @@ final class CoreBridge: ObservableObject {
     }
 
     func nativePlaybackTargetIsCurrent(_ target: PlaybackMutationTarget) -> Bool { nativePlaybackBinding(target) != nil }
+    func nativeViewerTargetIsCurrent(_ target: PlaybackMutationTarget) -> Bool { nativeViewerBinding(target) != nil }
     /// Manual UI gestures acknowledge persistence, not merely admission to the native FIFO.
     @MainActor
     func setNativeLibraryMembership(id: String, type: String, name: String, poster: String?, genres: [String]? = nil, present: Bool,
                                     target: PlaybackMutationTarget) async throws {
-        guard let (facade, profile) = nativePlaybackBinding(target),
+        guard let (facade, profile) = nativeViewerBinding(target),
               case .native(let binding?) = target, let epoch = binding.accountGeneration else { throw VortxNativeError.superseded }
         let detail = (metaDetails?.meta).flatMap { $0.id == id && $0.type == type ? $0 : nil }
         let preview = boardRows.flatMap(\.items).first { $0.id == id && $0.type == type }
@@ -379,7 +387,7 @@ final class CoreBridge: ObservableObject {
             ?? LibraryGenreFacts.normalized(preview?.genres)
         try await facade.setLibraryMembership(id: id, type: type, name: name, poster: poster, genres: facts, present: present,
                                               profileID: profile.uuidString, expectedAccountGeneration: epoch)
-        guard nativePlaybackBinding(target)?.0 === facade else { throw VortxNativeError.superseded }
+        guard nativeViewerBinding(target)?.0 === facade else { throw VortxNativeError.superseded }
         // Mirror both directions only after the native checkpoint acknowledged persistence,
         // and while the exact owner/profile still owns this gesture. The coordinator keeps
         // its owner-profile, provider-session and opt-in gates; a failed/stale write sends nothing.
@@ -394,12 +402,12 @@ final class CoreBridge: ObservableObject {
         guard let resident = metaDetails?.meta,
               LibraryWatchedMutationPolicy.residentMatches(expected, residentID: resident.id, residentType: resident.type),
               resident.videos?.contains(where: { $0.id == video.id }) == true,
-              let (facade, profile) = nativePlaybackBinding(target),
+              let (facade, profile) = nativeViewerBinding(target),
               case .native(let binding?) = target, let epoch = binding.accountGeneration else { throw VortxNativeError.superseded }
         try await facade.setWatchedVideosAcknowledged(metaID: resident.id, videoIDs: [video.id], name: resident.name,
             type: resident.type, poster: resident.poster, watched: isWatched, profileID: profile.uuidString,
             expectedAccountGeneration: epoch)
-        guard nativePlaybackBinding(target)?.0 === facade else { throw VortxNativeError.superseded }
+        guard nativeViewerBinding(target)?.0 === facade else { throw VortxNativeError.superseded }
     }
     /// A review carries the original accepted episode list, history revision and viewer
     /// across the alert. The caller never supplies a replacement ID list on confirmation.
@@ -457,7 +465,7 @@ final class CoreBridge: ObservableObject {
                   self.nativeMetadataSelectionLifecycleIsCurrent(intent, selection: selection),
                   self.metaDetails?.selectedEpisodeProvider == provider,
                   self.metaDetails?.appleCWLaunchEpisodes(for: title) == videos,
-                  let (facade, profile) = self.nativePlaybackBinding(viewer.target),
+                  let (facade, profile) = self.nativeViewerBinding(viewer.target),
                   facade === reader.facade else { throw VortxNativeError.superseded }
             try await facade.setWatchedVideosAcknowledged(metaID: title, videoIDs: plan.ids, name: meta.name,
                 type: meta.type, poster: meta.poster, watched: true, profileID: profile.uuidString,
@@ -490,7 +498,9 @@ final class CoreBridge: ObservableObject {
             let target = self.captureNativePlaybackTarget()
             return self.nativePlaybackTargetIsCurrent(target) ? target : nil
         }, prepare: {
-            guard case .native(nil) = admission.target else { return }
+            // A tap during a merge waits for it. A viewer that is gone is never replaced.
+            if case .native(_?) = admission.target,
+               !self.nativeViewerTargetIsCurrent(admission.target) { return }
             if let facade = self.nativeFacade, facade.isAvailable {
                 // An admitted profile transaction owns the FIFO; do not replace its session.
                 await facade.settleNativeMutations()
@@ -522,12 +532,18 @@ final class CoreBridge: ObservableObject {
         // Static categories only: no names, UUIDs, credential slots, account IDs or raw errors.
         DiagnosticsLog.log("profiles", "operation=\(operation) result=rejected reason=\(reason) error=\(VortxNativeError.diagnosticCode(error)) checkpoint=\(VortXSyncManager.shared.nativeCheckpointStatus)")
     }
-    /// Called only under nativeFacadeLock; never substitute a new session into a captured target.
+    /// Called only under nativeFacadeLock. The viewer while no merge or profile change is running.
     private func currentNativePlaybackBinding() -> PlaybackMutationOwnershipPolicy.NativeBinding? {
+        guard let binding = currentNativeViewerBinding(),
+              nativeFacadeStorage?.registryBinding?.profileID == binding.profileID.uuidString else { return nil }
+        return binding
+    }
+    /// Called only under nativeFacadeLock; never substitute a new session into a captured target.
+    private func currentNativeViewerBinding() -> PlaybackMutationOwnershipPolicy.NativeBinding? {
         guard let selection = ProfileSelectionRead.snapshot(), let profile = selection.activeProfile?.id,
               selection.activeID == profile, let capture = nativeCredentialCapture,
               CredentialScopeRegistry.shared.isCurrent(capture), let facade = nativeFacadeStorage,
-              facade.isAvailable, facade.registryBinding?.profileID == profile.uuidString else { return nil }
+              facade.isAvailable, facade.viewerBinding?.profileID == profile.uuidString else { return nil }
         let epoch = facade.accountGeneration
         guard nativePublishedAccountGeneration == epoch else { return nil }
         return .init(profileID: profile, credential: capture, sessionGeneration: nativeInstallGeneration, accountGeneration: epoch)
@@ -576,6 +592,13 @@ final class CoreBridge: ObservableObject {
     }
     #endif
 
+    private func nativeViewerBinding(_ target: PlaybackMutationTarget) -> (VortxNativeCoreFacade, UUID)? {
+        return nativeFacadeLock.withLock {
+            guard let binding = currentNativeViewerBinding(),
+                  PlaybackMutationOwnershipPolicy.allowsNative(target, binding: binding), let facade = nativeFacadeStorage else { return nil }
+            return (facade, binding.profileID)
+        }
+    }
     private func nativePlaybackBinding(_ target: PlaybackMutationTarget) -> (VortxNativeCoreFacade, UUID)? {
         return nativeFacadeLock.withLock {
             guard let binding = currentNativePlaybackBinding(),
@@ -602,16 +625,16 @@ final class CoreBridge: ObservableObject {
         guard let reader = captureNativeWatchlistTarget(),
               let value = reader.facade.cachedResumeSeconds(id: id, expected: reader.binding),
               nativeWatchlistTargetIsCurrent(reader),
-              nativePlaybackBinding(.native(reader.owner))?.0 === reader.facade else { return nil }
+              nativeViewerBinding(.native(reader.owner))?.0 === reader.facade else { return nil }
         return value
     }
     @MainActor
     func nativeResumeSeconds(for meta: PlaybackMeta, target: PlaybackMutationTarget,
                              edition: VortxNativeSession.ServerEdition?) async -> Double? {
         let id = meta.usesSeriesLifecycle ? meta.videoId : meta.libraryId
-        guard let reader = captureNativeWatchlistTarget(), nativePlaybackBinding(target)?.0 === reader.facade,
+        guard let reader = captureNativeWatchlistTarget(), nativeViewerBinding(target)?.0 === reader.facade,
               let value = try? await reader.facade.resumeSeconds(id: id, expected: reader.binding, edition: edition),
-              nativeWatchlistTargetIsCurrent(reader), nativePlaybackBinding(target)?.0 === reader.facade else { return nil }
+              nativeWatchlistTargetIsCurrent(reader), nativeViewerBinding(target)?.0 === reader.facade else { return nil }
         return value
     }
     @MainActor
@@ -620,7 +643,7 @@ final class CoreBridge: ObservableObject {
     }
     func reportNativeProgress(for meta: PlaybackMeta, positionSeconds: Double, durationSeconds: Double,
                               target: PlaybackMutationTarget, edition: VortxNativeCoreFacade.EditionProgress? = nil) {
-        guard let (facade, profile) = nativePlaybackBinding(target),
+        guard let (facade, profile) = nativeViewerBinding(target),
               case .native(let binding?) = target, let epoch = binding.accountGeneration else {
             DiagnosticsLog.log("native-playback", "operation=report_progress result=rejected reason=owner_or_profile_unavailable"); return
         }
@@ -646,7 +669,7 @@ final class CoreBridge: ObservableObject {
     private func nativeWatchedIntent(id: String, videoID: String? = nil, name: String, type: String,
                                      poster: String?, watched: Bool, target: PlaybackMutationTarget? = nil) {
         let target = target ?? .capture(core: self)
-        guard let (facade, profile) = nativePlaybackBinding(target), case .native(let binding?) = target, let epoch = binding.accountGeneration else {
+        guard let (facade, profile) = nativeViewerBinding(target), case .native(let binding?) = target, let epoch = binding.accountGeneration else {
             DiagnosticsLog.log("native-playback", "operation=watched_intent result=rejected reason=owner_or_profile_unavailable"); return
         }
         var action: [String: VortxJSON] = ["type": .string(watched ? "mark_watched" : "reset_watched"), "metaId": .string(id),
@@ -729,7 +752,7 @@ final class CoreBridge: ObservableObject {
     @MainActor
     func applyJellyfinWatch(_ meta: PlaybackMeta, watched: Bool, target: PlaybackMutationTarget,
                             reviewed: JellyfinWatchMark, current: @escaping @Sendable () -> Bool) async -> Bool {
-        guard current(), let (facade, profile) = nativePlaybackBinding(target),
+        guard current(), let (facade, profile) = nativeViewerBinding(target),
               case .native(let binding?) = target, let expected = facade.watchlistBinding,
               expected.profileID == profile.uuidString, expected.accountGeneration == binding.accountGeneration,
               let reader = captureNativePlaybackReadCapability(target) else { return false }
@@ -756,7 +779,7 @@ final class CoreBridge: ObservableObject {
     private func nativeWatchedInventoryIntent(id: String, videoIDs: [String], name: String, type: String,
                                               poster: String?, watched: Bool, target: PlaybackMutationTarget? = nil) {
         let target = target ?? .capture(core: self)
-        guard let (facade, profile) = nativePlaybackBinding(target),
+        guard let (facade, profile) = nativeViewerBinding(target),
               case .native(let binding?) = target, let epoch = binding.accountGeneration else { return }
         _ = facade.setWatchedVideos(metaID: id, videoIDs: videoIDs, name: name, type: type, poster: poster,
                                     watched: watched, profileID: profile.uuidString, expectedAccountGeneration: epoch)
@@ -764,7 +787,7 @@ final class CoreBridge: ObservableObject {
     private func resolveNativeWatchedInventory(id: String, name: String, type: String, poster: String?, watched: Bool,
                                                season: Int? = nil, target: PlaybackMutationTarget? = nil) {
         let target = target ?? .capture(core: self)
-        guard let (facade, profile) = nativePlaybackBinding(target),
+        guard let (facade, profile) = nativeViewerBinding(target),
               case .native(let binding?) = target, let epoch = binding.accountGeneration else { return }
         Task { [weak facade] in
             _ = await facade?.resolveAndSetWatchedVideos(metaID: id, type: type, name: name, poster: poster,
@@ -774,7 +797,7 @@ final class CoreBridge: ObservableObject {
     }
     @MainActor private func nativeDismissContinueWatching(id: String, target: PlaybackMutationTarget? = nil) {
         let target = target ?? .capture(core: self)
-        guard let (facade, profile) = nativePlaybackBinding(target), case .native(let binding?) = target, let epoch = binding.accountGeneration else { return }
+        guard let (facade, profile) = nativeViewerBinding(target), case .native(let binding?) = target, let epoch = binding.accountGeneration else { return }
         if facade.dispatchForProfile(.object(["type": .string("remove_from_continue_watching"), "metaId": .string(id)]),
                                      profileID: profile.uuidString, expectedAccountGeneration: epoch) {
             LastStreamStore.forget([id], profileID: profile)
@@ -789,14 +812,14 @@ final class CoreBridge: ObservableObject {
               let profile = profiles.active, case .native(let binding?) = target,
               case .account = binding.credential.scope, profile.id == binding.profileID,
               profiles.nativePreferenceProjectionMatches(target),
-              let (facade, _) = nativePlaybackBinding(target), let registry = facade.registryBinding,
+              let (facade, _) = nativeViewerBinding(target), let registry = facade.viewerBinding,
               registry.profileID == profile.id.uuidString, registry.scope.account == binding.credential.namespace,
               let snapshot = facade.profileSnapshot(), snapshot.generation == binding.accountGeneration,
               snapshot.host["scope"] == .string(registry.scope.account),
               snapshot.host["ownerProfileId"] == .string(registry.scope.ownerProfileID),
               UnrestrictedProfileAccess.allows(profile, state: snapshot.state, host: snapshot.host)
         else { return false }
-        return nativePlaybackBinding(target)?.0 === facade && facade.registryBinding == registry
+        return nativeViewerBinding(target)?.0 === facade && facade.viewerBinding == registry
     }
 
     /// This admits a challenge, never an edit. Check the live, acknowledged owner
@@ -3883,13 +3906,13 @@ final class CoreBridge: ObservableObject {
     /// receipt. A changed result will arrive normally through the engine callback.
     @MainActor
     private func retainedLibraryRead() -> (VortxNativeCoreFacade.ChangeReceipt, NativeCallbackOrigin)? {
-        let target = captureNativePlaybackTarget()
-        guard case .native(let binding?) = target, let (producer, profile) = nativePlaybackBinding(target),
+        let target = captureNativeViewerTarget()
+        guard case .native(let binding?) = target, let (producer, profile) = nativeViewerBinding(target),
               let origin = nativeInstalledSourceOrigin(producer: producer,
                   installation: nativeFacadeLock.withLock { nativeCallbackGeneration }, credential: binding.credential),
               let receipt = producer.captureHostChange(fields: ["library"]),
               receipt.profileID == profile.uuidString, receipt.accountGeneration == binding.accountGeneration,
-              nativePlaybackBinding(target)?.0 === producer,
+              nativeViewerBinding(target)?.0 === producer,
               nativeLegacyReceiptIsCurrent(receipt, origin: origin, field: "library") else { return nil }
         return (receipt, origin)
     }
@@ -4044,7 +4067,7 @@ final class CoreBridge: ObservableObject {
         let profiles = ProfileStore.shared
         guard !enginePublicationBlocked, !profiles.needsPicker, profiles.active?.isKids == false,
               !profiles.isAddonDisabledForActive(base: transport),
-              let (facade, profile) = nativePlaybackBinding(captureNativePlaybackTarget()),
+              let (facade, profile) = nativeViewerBinding(captureNativeViewerTarget()),
               profile == profiles.activeID else { return nil }
         return facade.installedSearchChoice(for: transport)
     }
@@ -4073,7 +4096,7 @@ final class CoreBridge: ObservableObject {
     @MainActor
     func captureInstalledSearch(for transport: String) -> (@Sendable (String) -> Bool)? {
         guard let choice = installedSearchChoice(for: transport),
-              let reader = captureNativePlaybackReadCapability(captureNativePlaybackTarget()) else { return nil }
+              let reader = captureNativePlaybackReadCapability(captureNativeViewerTarget()) else { return nil }
         let identity = ProfileAddonPreferencesPolicy.identity(transport)
         return { type in
             choice.allows(type) && reader.isCurrent() && !ProfileStore.activeIsKids()
@@ -4567,7 +4590,7 @@ final class CoreBridge: ObservableObject {
     /// Management rows may be waiting for a just-replaced inventory to publish.
     @MainActor private func installedDebridGeneration() -> UUID? {
         guard let profile = ProfileStore.shared.activeID, !ProfileStore.shared.needsPicker,
-              let facade = nativeFacade, let registry = facade.registryBinding,
+              let facade = nativeFacade, let registry = facade.viewerBinding,
               registry.profileID == profile.uuidString,
               facade.addonOrderIsCurrent(addonsForManagement.map(\.transportUrl), registry: registry) else { return nil }
         return registry.generation
@@ -4602,14 +4625,14 @@ final class CoreBridge: ObservableObject {
     @MainActor private func installedDebridChoice(for transport: String, generation: UUID) -> InstalledDebridAccess.Selection? {
         let profiles = ProfileStore.shared
         let authority = CredentialScopeRegistry.shared.capture()
-        let target = captureNativePlaybackTarget()
+        let target = captureNativeViewerTarget()
         guard !profiles.needsPicker, let profile = profiles.activeID, !transport.isEmpty else { return nil }
         let current: @MainActor @Sendable () -> Bool = { [weak self] in
             guard let self, !profiles.needsPicker, profiles.activeID == profile,
                   !profiles.isAddonDisabledForActive(base: transport),
                   CredentialScopeRegistry.shared.isCurrent(authority),
-                  self.nativePlaybackTargetIsCurrent(target),
-                  self.nativeFacade?.registryBinding?.generation == generation else { return false }
+                  self.nativeViewerTargetIsCurrent(target),
+                  self.nativeFacade?.viewerBinding?.generation == generation else { return false }
             return self.addonsForManagement.lazy.filter { $0.transportUrl.utf8.elementsEqual(transport.utf8) }
                 .prefix(2).count == 1
         }
@@ -5937,12 +5960,12 @@ final class CoreBridge: ObservableObject {
                                  target: PlaybackMutationTarget? = nil) async -> Bool {
         let target = target ?? PlaybackMutationTarget.capture(core: self)
         if usesNativeProfileState {
-            guard let (facade, profile) = nativePlaybackBinding(target),
+            guard let (facade, profile) = nativeViewerBinding(target),
                   LibraryWatchedMutationPolicy.isCanonicalCatalogID(id),
                   let safeType = LibraryWatchedMutationPolicy.normalizedCatalogType(type),
                   case .native(let binding?) = target, let epoch = binding.accountGeneration,
                   let accepted = try? await facade.addCatalogItem(id: id, type: safeType, profileID: profile.uuidString, allowInsert: stampIntent, expectedAccountGeneration: epoch),
-                  nativePlaybackBinding(target)?.0 === facade else { return false }
+                  nativeViewerBinding(target)?.0 === facade else { return false }
             return accepted
         }
         guard !logoutAccountMutationPending,
@@ -6321,7 +6344,7 @@ final class CoreBridge: ObservableObject {
         // Every shipped target uses the native profile store. Do not revive the retired legacy
         // dispatch path from a delayed player callback or hop it onto a newly selected owner.
         guard usesNativeProfileState else { return }
-        guard let (facade, _) = nativePlaybackBinding(target),
+        guard let (facade, _) = nativeViewerBinding(target),
               case .native(let binding?) = target, let epoch = binding.accountGeneration,
               let data = try? JSONSerialization.data(withJSONObject: ["action": "Player", "args": ["action": "TimeChanged", "args": payload]]) else { return }
         _ = facade.dispatchCaptured(data: data, field: "player", expectedAccountGeneration: epoch)
@@ -7151,9 +7174,9 @@ final class CoreBridge: ObservableObject {
         if field == "search", topLevelAction == "Load" {
             let profiles = ProfileStore.shared
             guard !profiles.needsPicker, let viewer = profiles.active,
-                  let reader = captureNativePlaybackReadCapability(captureNativePlaybackTarget()),
+                  let reader = captureNativePlaybackReadCapability(captureNativeViewerTarget()),
                   viewer.id == reader.binding.profileID,
-                  reader.facade === nativeFacade, let registry = nativeFacade.registryBinding,
+                  reader.facade === nativeFacade, let registry = nativeFacade.viewerBinding,
                   registry.profileID == reader.binding.profileID.uuidString else { return false }
             let credential = reader.binding.credential, profile = reader.binding.profileID
             let installed = reader.originalInstallationIsCurrent, active = reader.originalEpochIsCurrent
@@ -7317,7 +7340,7 @@ final class CoreBridge: ObservableObject {
         // Wake the optional Home reader without widening the public presentation packet.
         guard receipt.fields.contains("native_history") || receipt.fields.contains("native_playback"),
               nativeCallbackOriginIsCurrent(origin), origin.producer.acceptsChange(receipt) else { return }
-        let target = captureNativePlaybackTarget()
+        let target = captureNativeViewerTarget()
         guard case .native(let binding?) = target, binding.profileID.uuidString == receipt.profileID,
               binding.accountGeneration == receipt.accountGeneration, binding.credential == origin.credential else { return }
         homeHistoryPublished.send(target)

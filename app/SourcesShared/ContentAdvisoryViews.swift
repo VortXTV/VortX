@@ -112,7 +112,7 @@ extension ContentAdvisory.Report {
         let profiles = ProfileStore.shared
         let sync = VortXSyncManager.shared
         let core = CoreBridge.shared
-        let target = core.captureNativePlaybackTarget()
+        let target = core.captureNativeViewerTarget()
         guard case .native(let binding?) = target, case .account(let account) = binding.credential.scope,
               let grant = RecommendationFeedback.shared.viewer, grant.target == target,
               sync.accountRestoreState == .ready, !sync.accountSignInAgainRequired,

@@ -27,6 +27,10 @@ private enum DiagnosticsLog { static func log(_ category: String, _ message: Str
     var nativePushQueue = NativeForegroundSyncPolicy.PushQueue()
     var nativeDurablePushPending = false
     var pendingNativeMutationPush: CredentialScopeRegistry.Capture?
+    var pendingSyncCapture: CredentialScopeRegistry.Capture?
+    var pendingSync: Task<Void, Never>?
+    var pendingSyncID: UUID?
+    var pendingSyncAwaitsProgressWindow = false
     var requests = 0
     let credentialAuthority = Authority()
     struct Account { let id = "synthetic.account" }
@@ -57,7 +61,7 @@ private enum DiagnosticsLog { static func log(_ category: String, _ message: Str
     }
     /// Production `requestSyncSoon(progressOnly:)` shape; a provider commit is never progress-only.
     var progressOnlyRequests = 0
-    func requestSyncSoon(progressOnly: Bool = false) { requests += 1; if progressOnly { progressOnlyRequests += 1 } }
+    func requestSyncSoon(progressOnly: Bool = false, alreadyQueued: Bool = false) { requests += 1; if progressOnly { progressOnlyRequests += 1 } }
     func hasPendingAccountDocApply(for capture: CredentialScopeRegistry.Capture) -> Bool { false }
     func rememberNativeBackup(capture: CredentialScopeRegistry.Capture) -> Bool { true }
     func persistLastSyncedVersion() {}
