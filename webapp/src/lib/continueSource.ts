@@ -22,7 +22,7 @@ export function resumeProvider(key: string) {
   return provider ? (base: string) => providerKey(base) === provider : undefined;
 }
 
-function fileKey(base: string, row: Stream, episode: Video | null, at = Date.now(), renewing: boolean | "mounted" = false): string | undefined {
+function fileKey(base: string, row: Stream, episode: Video | null, at = Date.now(), renewing: boolean | "mounted" | "reopen" = false): string | undefined {
   if (row.infoHash !== undefined && (typeof row.infoHash !== "string" || /^0+$/.test(row.infoHash))) return;
   const path = directPath(row);
   if (!path || !row.url?.startsWith("https://") || row.url.includes("#") || /[\\\p{Cc}]/u.test(path)) return;
@@ -42,9 +42,10 @@ function fileKey(base: string, row: Stream, episode: Video | null, at = Date.now
   // A measured decoder can prove a container the initial picker cannot.
   // Keep these renewals on the same host and delivery type with independent
   // name and size evidence. Never issue this identity for Continue Watching.
-  const activeOnly = renewing && (proxy || !isWebReady(row));
-  // A size-less file can only be compared at the exact address already playing.
-  const mountedOnly = activeOnly && renewing === "mounted";
+  // "reopen" compares named files on the original host and delivery route.
+  // It can only authorise another read of the exact address already playing.
+  const activeOnly = renewing && (renewing === "reopen" || proxy || !isWebReady(row));
+  const mountedOnly = activeOnly && (renewing === "mounted" || renewing === "reopen");
   if (activeOnly && ((!videoSize && !mountedOnly) || !filename || leaf !== filename ||
       !/\.(?:mp4|m4v|webm|mov|mkv)$/i.test(filename))) return;
   const named = activeOnly || !!filename && /\.(?:mp4|m4v|webm|mov)$/i.test(filename);
@@ -88,23 +89,41 @@ export function directRelease(row: Stream, episode: Video | null, title: string,
   if (!path || typeof file !== "string" || !file || !path.endsWith("/" + file) || row.infoHash || row.fileIdx !== undefined ||
       !fileKey("", row, episode, Date.now(), "mounted") || releaseClassScore({ name: file }) <= 0 ||
       !resolutionOf({ name: file }) || !/-(?!(?:dl|rip|ray|hdr|sdr|uhd|avc|hevc|av1|atmos|aac|[hx]26[45])\.)[a-z0-9][a-z0-9_]{1,39}\.(?:mp4|m4v|webm|mov|mkv)$/i.test(file)) return;
-  const words = (text: string) => text.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+  const words = (text: string) => text.normalize("NFKD").replace(/[\u0300-\u036f'\u2019]/g, "").replace(/&/g, " and ")
+    .toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
   const name = words(title), leaf = words(file);
   if (!name || !leaf.startsWith(name + " ")) return;
-  // Read the year after the complete catalogue title (which may itself end in a year).
-  const marker = leaf.slice(name.length + 1).split(" ", 1)[0];
+  // Read a year only after the complete title (including e.g. Space: 1999).
+  const catalogue = typeof year === "string" && year.match(/(?:19|20)\d\d/)?.[0];
+  const rest = leaf.slice(name.length + 1);
+  const dated = /^(?:19|20)\d\d(?= )/.exec(rest)?.[0];
+  if (dated && catalogue && dated !== catalogue) return;
+  const marker = dated ? rest.slice(5) : rest;
   if (episode) {
-    const number = /^s(\d+)e(\d+)$/.exec(marker);
+    const number = /^s(\d+)e(\d+)\b/.exec(marker);
     if (!number || +number[1] !== episode.season || +number[2] !== episode.episode) return;
-  } else {
-    const catalogue = typeof year === "string" && year.match(/(?:19|20)\d\d/)?.[0];
-    if (!/^(?:19|20)\d\d$/.test(marker) || (catalogue && marker !== catalogue)) return;
-  }
-  const headings = new Set([name, name + " " + marker, leaf]);
+  } else if (!dated) return;
+  const headings = new Set([name, leaf]);
+  if (dated) headings.add(name + " " + dated);
+  if (episode) headings.add(name + " " + rest.split(" ", dated ? 2 : 1).join(" "));
+  let unusual = false;
   for (const field of [row.title, row.description]) {
     if (field != null && typeof field !== "string") return;
-    for (const line of field?.split(/[\r\n]/) ?? []) {
-      if (line.trim() && !headings.has(words(line)) && !/^audio\s*[:=]/i.test(line.trim())) return;
+    for (const text of field?.split(/[\r\n]/) ?? []) {
+      const line = text.replace(file, " ");
+      const said = words(line);
+      if (!said || headings.has(said) || said === words(row.name ?? "")) continue;
+      // A provider can add size, quality, source and audio lines to an exact
+      // named file. A second member, transport or edition is not decoration.
+      if (/\.(?:mp4|m4v|webm|mov|mkv|avi)\b|\b(?:p2p|torrent|magnet|uncached|download|commentary)\b/i.test(line) ||
+          /\[(?:rd|ad|pm|tb|dl|oc|ed|st|db|pp|putio)[+⚡]?\]/i.test(line) ||
+          /\b(?:audio descriptions?|descriptive audio) only\b/.test(said)) return;
+      const suffix = (" " + said + " ").split(" " + name + " ")[1]?.trim();
+      const claim = /^(?:19|20)\d\d\b/.exec(suffix ?? "")?.[0];
+      if ((claim && (dated || catalogue) && claim !== (dated || catalogue)) ||
+          /^(?:uk|us|usa|au|ca|nz|in|jp|kr|fr|de|es|br|it)\b/.test(suffix ?? "")) return;
+      if (suffix === undefined && !/^(?:audio|size|quality|source)\s*[:=]/i.test(line.trim()) &&
+          /^.*\p{L}.* (?:19|20)\d\d\b/u.test(said)) unusual = true;
     }
   }
   const link = new URL(row.url!);
@@ -118,7 +137,7 @@ export function directRelease(row: Stream, episode: Video | null, title: string,
   if (group !== undefined && typeof group !== "string") return;
   const release = group?.trim() ? file.replace(/([._])v\d+(?=[._](?:[hx]\.?26[45]|hevc|av1)\b)/i, "$1v") : file;
   const key = JSON.stringify([link.origin, route, group, release.toLowerCase(), row.name, linkAvailability(row)]);
-  return { key, languages: statedAudio(row) };
+  return { key, languages: statedAudio(row, true), unusual };
 }
 
 export function canonicalAddress(address: string) {
@@ -163,7 +182,7 @@ export function directFileRecovery(input: {
   const selection = JSON.stringify(selected);
   let replacement: { row: Stream; receipt: string } | undefined;
   let prior: { url: string; row: typeof replacement } | undefined;
-  let requested = false, pending = false, unchanged = false, unavailable = false;
+  let requested = false, pending = false, unchanged = false, unavailable = false, retainedOnly = false;
   // Identical repeats cannot authorise a replacement. Every declaration of
   // the mounted address must still agree before it can be reopened in place.
   const listed = (group: StreamGroup, url: string, at: number) => {
@@ -178,19 +197,20 @@ export function directFileRecovery(input: {
     current,
     measuredOnly: !key || key !== fileKey(base, selected, episode, started),
     unavailable: () => unavailable,
+    retryNow: () => unchanged,
     expired: () => sourceExpired(new URL(mountedUrl), Date.now(), episode),
     // A transient connection loss can leave the installed file unchanged.
     // An unreachable provider gives no new file identity or permission to switch.
     reopen(url: string) {
-      if ((!unchanged && !unavailable) || pending || mountedUrl !== url || !current() || sourceExpired(new URL(url), Date.now(), episode)) return false;
-      unchanged = unavailable = false;
+      if ((!unchanged && !unavailable && !retainedOnly) || pending || mountedUrl !== url || !current() || sourceExpired(new URL(url), Date.now(), episode)) return false;
+      unchanged = unavailable = retainedOnly = false;
       return true;
     },
     // Only the player can confirm sustained playback on the most recent
     // address. An immediate second failure shares the first attempt's budget.
     rearm(url: string) {
       if (!pending && url === mountedUrl && current()) {
-        unchanged = unavailable = false;
+        unchanged = unavailable = retainedOnly = false;
         prior = undefined;
         requested = false;
       }
@@ -232,7 +252,23 @@ export function directFileRecovery(input: {
         candidate => sameDelivery(candidate) && input.allowed(fresh, candidate), true) : undefined;
       if (!active()) return null;
       if (!row?.url) {
-        unchanged = listed(reply[0], mountedUrl, Date.now());
+        const now = Date.now();
+        unchanged = listed(reply[0], mountedUrl, now);
+        // A missing size or a repeated original row can make a rotated URL
+        // ineligible. Never mount it. If the same named member is still
+        // listed, permit a delayed read of the actual, unexpired original.
+        const originalAddress = canonicalAddress(mountedUrl);
+        if (!unchanged && originalAddress && (!renewable || !selected.behaviorHints?.videoSize) && mountedUrl === selected.url &&
+            !streams.some(row => row.url && canonicalAddress(row.url) === originalAddress)) {
+          const witness = fileKey(base, selected, episode, now, "reopen");
+          const matches = (row: Stream) => fileKey(base, row, episode, now, "reopen") === witness &&
+            sameDelivery(row) && input.allowed(reply, row);
+          const copy = witness ? streams.find(matches) : undefined;
+          if (copy?.url) {
+            const address = canonicalAddress(copy.url);
+            retainedOnly = !!address && streams.every(row => !row.url || canonicalAddress(row.url) !== address || matches(row));
+          }
+        }
         return null;
       }
       // A re-ordered signature must not disguise an address already attributed to a different file.

@@ -16,7 +16,11 @@ export function affectsAddonOrder(key: string | null): boolean {
 let generation = 0;
 if (typeof window !== "undefined") {
   window.addEventListener?.("vortx:profile-changed", () => generation++);
-  window.addEventListener?.("vortx:addons-changed", () => generation++);
+  window.addEventListener?.("vortx:addons-changed", event => {
+    // A watch/library-only refresh does not revoke installed add-ons.
+    // Every captured grant still checks the actual viewer and installations.
+    if ((event as CustomEvent<{ libraryOnly?: boolean }>).detail?.libraryOnly !== true) generation++;
+  });
   window.addEventListener?.("storage", ({ key }) => {
     if (affectsAddonOrder(key)) {
       generation++;

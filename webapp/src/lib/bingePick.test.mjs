@@ -16,7 +16,7 @@ registerHooks({ resolve(specifier, context, next) {
 } });
 
 const { admittedGroups, bingePick, coldPick, coldSource, episodeBonus, episodeSiblings, episodeSource, peerEpisodeSource, noteEpisodeNumbers, preloadEpisodeFile, reanchor, sourceAnchor } = await import("./bingePick.ts");
-const { pickPreferred, applyStreamFilters } = await import("./streamRanking.ts");
+const { pickPreferred, applyStreamFilters, pictureMode } = await import("./streamRanking.ts");
 const { EMPTY_RELEASES } = await import("./usenetReleaseMemory.ts");
 const timing = await import("./nextEpisodeTiming.ts");
 
@@ -527,7 +527,13 @@ for (const shape of ["named","bare","numbered","episode only"]) for (const word 
     assert.deepEqual(select([foreign],true),[foreign]);
     assert.deepEqual(select([foreign],false),[]);
     assert.deepEqual(select([foreign,mixed],false),[mixed]);
-    assert.deepEqual(select([{...foreign,name:"[AD+] 1080p English"}],true),[]);
+    // A service badge can change only on a proven named member. The
+    // actual foreign track is still last, and never beats an explicit filter.
+    const changed = {...foreign,name:"[AD+] 1080p English"};
+    const allowed = shape === "named" ? [changed] : [];
+    assert.deepEqual(select([changed],true),allowed);
+    assert.deepEqual(select([changed,unknown],true),[unknown,...allowed]);
+    assert.deepEqual(select([changed],false),[]);
     assert.deepEqual(select([{...foreign,url:foreign.url.replace("media.invalid","other.invalid")}],true),[]);
   });
 }
@@ -2690,6 +2696,90 @@ function advanceChoice(first, rows, { from = chapter(1), next = chapter(2), titl
   return episodeSiblings(filtered.map(g=>group(g.transportUrl,...g.streams)),source,next,0,[],EMPTY_RELEASES,"",original);
 }
 
+const pictureFile = (n, range = "") => chapterFile(n,
+  chapterName(n).replace("HEVC-Crew", "H265" + (range ? "." + range : "") + "-Crew"));
+
+test("automatic Next keeps the watched SDR picture before a stronger HDR score", () => {
+  const first = pictureFile(1, "SDR"), hdr = pictureFile(2, "HDR10"), sdr = pictureFile(2, "SDR");
+  const selected = advanceChoice(first, [hdr, sdr]);
+  assert.equal(selected.length, 2);
+  assert.equal(selected[0], sdr);
+});
+
+test("automatic Next keeps the watched HDR10 picture before a DV sibling", () => {
+  const first = pictureFile(1, "HDR10"), dv = pictureFile(2, "DV.HDR10"), hdr = pictureFile(2, "HDR10");
+  assert.equal(pictureMode(dv), "dv");
+  const selected = advanceChoice(first, [dv, hdr]);
+  assert.equal(selected.length, 2);
+  assert.equal(selected[0], hdr);
+});
+
+test("unknown picture metadata leaves a known mismatch in its existing slot", () => {
+  const first = pictureFile(1, "SDR"), mismatch = pictureFile(2, "HDR10"),
+    unknownFile = "Harbour.S01E02.1080p.WEB-DL-Crew.mkv",
+    unknown = { ...pictureFile(2), url: "https://media.invalid/" + encodeURIComponent(unknownFile),
+      behaviorHints: { ...pictureFile(2).behaviorHints, filename: unknownFile } };
+  const selected = advanceChoice(first, [mismatch, unknown]);
+  assert.equal(selected.length, 2);
+  assert.equal(selected[0], mismatch);
+  assert.equal(selected[1], unknown);
+});
+
+test("known DV HDR SDR siblings move only inside their occupied slots", () => {
+  const first = pictureFile(1, "SDR"), dv = pictureFile(2, "DV.HDR10"),
+    hdr = pictureFile(2, "HDR10"), sdr = pictureFile(2, "SDR"),
+    unknownFile = "Harbour.S01E02.1080p.WEB-DL-Crew.mkv",
+    unknown = { ...pictureFile(2), url: "https://media.invalid/" + encodeURIComponent(unknownFile),
+      behaviorHints: { ...pictureFile(2).behaviorHints, filename: unknownFile } };
+  const selected = advanceChoice(first, [dv, unknown, hdr, sdr]);
+  assert.equal(selected.length, 4);
+  assert.equal(selected[0], sdr);
+  assert.equal(selected[1], dv);
+  assert.equal(selected[2], unknown);
+  assert.equal(selected[3], hdr);
+});
+
+test("picture continuity cannot cross a cached versus direct source tier", () => {
+  const first = pictureFile(1, "SDR"), cachedMismatch = pictureFile(2, "HDR10"),
+    directMatch = { ...pictureFile(2, "SDR"), name: "1080p" };
+  const selected = advanceChoice(first, [cachedMismatch, directMatch]);
+  assert.equal(selected.length, 2);
+  assert.equal(selected[0], cachedMismatch);
+});
+
+test("picture continuity cannot jump to a different add-on installation", () => {
+  const first = pictureFile(1, "SDR"), local = pictureFile(2, "HDR10"), foreign = pictureFile(2, "SDR");
+  const source = {
+    installedAt: (base) => base === "a", sameMedia: (candidate) => candidate === first,
+    release: "edition", language: "en", tier: "cached", floor: 1080, height: 1080, picture: "sdr",
+    member: (row) => ({ priority: 1, route: row.url, sameTeam: true, audio: "eligible" }),
+  };
+  const selected = episodeSiblings([
+    { base: "a", addon: "Installed", streams: [local] },
+    { base: "b", addon: "Other", streams: [foreign] },
+  ], source, chapter(2), 0, [], EMPTY_RELEASES, "");
+  assert.ok(source.member?.(local, chapter(2), undefined, "advance"));
+  assert.deepEqual(selected, [local]);
+});
+
+test("heard language stays ahead of picture continuity", () => {
+  const first = pictureFile(1, "SDR"), foreign = { ...pictureFile(2, "HDR10"), description: "Audio: French" },
+    english = pictureFile(2, "SDR");
+  const selected = advanceChoice(first, [foreign, english]);
+  assert.equal(selected.length, 2);
+  assert.equal(selected[0], english);
+});
+
+test("picture mode infers plain SDR only from a qualified filename", () => {
+  assert.equal(pictureMode(pictureFile(1)), "sdr");
+  assert.equal(pictureMode(pictureFile(1, "DV.HDR10")), "dv");
+  assert.equal(pictureMode(pictureFile(1, "HLG")), "hlg");
+  assert.equal(pictureMode(pictureFile(1, "NO.HLG")), "sdr");
+  assert.equal(pictureMode(pictureFile(1, "HLGTest")), "sdr");
+  assert.equal(pictureMode({ behaviorHints: { filename: "Bedroom.2160p.WEB-DL.H265-Crew.mkv" } }), "sdr");
+  assert.equal(pictureMode({ name: "1080p", behaviorHints: { bingeGroup: "edition" } }), "unknown");
+});
+
 test("a terminal clip label survives release credit removal", () => {
   const first = chapterFile(1), full = chapterFile(2,chapterName(2).replace("Crew","Other"));
   for (const suffix of ["-sample","_sample","-trailer","-preview","-extras","-bonus"]) {
@@ -2776,7 +2866,7 @@ test("a named delivery can change CDN or include a pack without hiding contradic
     assert.deepEqual(advanceChoice(first,[{...item,url:item.url.replace(chapterName(2),chapterName(3))}]),[]);
   }
   for (const prefix of ["dl/a3Key/1/3","strem/tt7:1:3/rd/k","download/series/tt9:1:2/Key-2",
-    "files/tt7:1:3-mirror/other","files/pack-tt7:1:3/other","files/1/2/3/other",
+    "files/tt7:1:3-mirror/other","files/pack-tt7:1:3/other","files/1/3/2/other",
     "dl/a3Key/S01E03","dl/a3Key/E03/next","dl/a3Key/2x08/next","dl/a3Key/" + chapterName(3),"dl/a3Key%2F1%2F3","delete","download/to/account"]) {
     assert.deepEqual(advanceChoice(first,[file(2,prefix)]),[],prefix);
   }
@@ -2933,35 +3023,41 @@ function serviceRoute(n, route, service) {
   return { ...chapterFile(n),url:"https://" + host + "/" + path + file,name };
 }
 
-test("changing worker requires consistent provider and delivery tier in both directions", () => {
+test("a badge can change on the same worker without granting access to another route", () => {
   for (const [before,after] of [["playback","worker"],["worker","playback"],["worker","unknown"],["worker","worker"]]) {
     for (const name of ["ad","rd","none","cached"]) {
       const first = serviceRoute(1,before,name), next = serviceRoute(2,after,name);
       assert.deepEqual(advanceChoice(first,[next]),[next],before + " to " + after + " " + name);
       for (const other of ["ad","rd","none","cached"].filter(value=>value!==name)) {
-        assert.deepEqual(advanceChoice(first,[serviceRoute(2,after,other)]),[],name + " to " + other);
+        const changed = serviceRoute(2,after,other);
+        assert.deepEqual(advanceChoice(first,[changed]),before === after ? [changed] : [],name + " to " + other);
+        assert.deepEqual(advanceChoice(first,[{...changed,description:"Uncached"}]),[]);
       }
     }
   }
 });
 
-test("a returned provider must match the service and cannot lend its identity to another route", () => {
+test("a verified returned service takes precedence over a badge only on the same route", () => {
   for (const route of ["returnedAD","returnedRD"]) {
     const service = route==="returnedAD" ? "ad" : "rd", other = service==="ad" ? "rd" : "ad";
     for (const [before,after] of [["playback",route],[route,"playback"],[route,route]]) {
       for (const name of [service,"none"]) {
         const first = serviceRoute(1,before,name), next = serviceRoute(2,after,name);
         assert.deepEqual(advanceChoice(first,[next]),[next]);
-        assert.deepEqual(advanceChoice(first,[serviceRoute(2,after,other)]),[]);
-        assert.deepEqual(advanceChoice(first,[serviceRoute(2,after,name==="none"?service:"none")]),[]);
+        const mislabelled = serviceRoute(2,after,other);
+        assert.deepEqual(advanceChoice(first,[mislabelled]),before === after ? [mislabelled] : []);
+        const oneBadge = serviceRoute(2,after,name==="none"?service:"none");
+        assert.deepEqual(advanceChoice(first,[oneBadge]),before === after ? [oneBadge] : []);
       }
-      assert.deepEqual(advanceChoice(serviceRoute(1,before,other),[serviceRoute(2,after,other)]),[]);
+      const mislabelled = serviceRoute(2,after,other);
+      assert.deepEqual(advanceChoice(serviceRoute(1,before,other),[mislabelled]),before === after ? [mislabelled] : []);
     }
     for (const after of ["worker", "direct",route==="returnedAD"?"returnedRD":"returnedAD"]) {
       assert.deepEqual(advanceChoice(serviceRoute(1,route,"none"),[serviceRoute(2,after,"none")]),[]);
     }
   }
-  assert.deepEqual(advanceChoice(serviceRoute(1,"playback","rd"),[serviceRoute(2,"playback","ad")]),[]);
+  const playback = serviceRoute(2,"playback","ad");
+  assert.deepEqual(advanceChoice(serviceRoute(1,"playback","rd"),[playback]),[playback]);
   const plain = serviceRoute(1,"direct","rd"), original = serviceRoute(2,"direct","rd");
   const other = { ...serviceRoute(2,"direct","ad"), url:original.url.replace("/files/","/mirror/") };
   assert.deepEqual(advanceChoice(plain,[other,original]),[original,other]);
@@ -2978,15 +3074,15 @@ test("a verified unbadged TorBox resolver can follow the add-on, never a conflic
 });
 
 for (const route of ["returnedAD","returnedPM","returnedPMRoot","returnedNews"]) {
-  test("a conflicting provider for the watched team cannot promote a different team (" + route + ")", () => {
+  test("a refused provider for the watched team leaves other verified copies available (" + route + ")", () => {
     const first = serviceRoute(1,"playback","rd"), right = serviceRoute(2,"playback","rd");
     const conflict = serviceRoute(2,route,"rd");
     const rename = (item,word,replacement) => JSON.parse(JSON.stringify(item).replaceAll(word,replacement));
     const alternate = rename(right,"Crew","Other");
     for (const action of ["next","drawer"]) for (const preferredAudioOnly of [false,true]) {
       const select = rows => advanceChoice(first,rows,{action,settings:{preferredAudioOnly}});
-      assert.deepEqual(select([alternate,conflict]),[]);
-      assert.deepEqual(select([conflict,alternate]),[]);
+      assert.deepEqual(select([alternate,conflict]),[alternate]);
+      assert.deepEqual(select([conflict,alternate]),[alternate]);
       assert.deepEqual(select([conflict]),[]);
       assert.deepEqual(select([alternate]),[alternate]);
       assert.deepEqual(select([alternate,conflict,right]),[right,alternate]);
@@ -3000,3 +3096,402 @@ for (const route of ["returnedAD","returnedPM","returnedPMRoot","returnedNews"])
     assert.deepEqual(advanceChoice(first,[alternate],{original}),[alternate]);
   });
 }
+
+test("episode copies agree on one file despite omitted hints or complementary language labels", () => {
+  for (const route of ["direct","playback"]) {
+    const first = serviceRoute(1,route,"rd"), own = serviceRoute(2,route,"rd");
+    const other = JSON.parse(JSON.stringify(own).replaceAll("Crew","Other"));
+    for (const description of ["English","MULTi","Dual Audio","🇬🇧 🇫🇷",undefined]) {
+      const duplicate = row => ({...row,description,behaviorHints:{...row.behaviorHints,
+        filename:description ? row.behaviorHints.filename.toLowerCase() : undefined}});
+      for (const swapped of [false,true]) {
+        const list = (row,extras = []) => {
+          const groups = [fixtureGroup([...extras,row]),fixtureGroup([duplicate(row)],"another")];
+          return swapped ? groups.reverse() : groups;
+        };
+        for (const action of ["next","drawer"]) {
+          const result = advanceChoice(first,[other,own],{action,previous:list(first),original:list(own,[other]),
+            settings:{preferredAudioOnly:true}});
+          assert.deepEqual(result,[own,other],route + " " + description);
+        }
+      }
+    }
+    const absent = {...own,behaviorHints:{bingeGroup:"edition"}};
+    for (const changed of ["Harbour","Crew","E02","1080p"]) {
+      const wrong = {...own,behaviorHints:{...own.behaviorHints,
+        filename:own.behaviorHints.filename.replace(changed,"Different")}};
+      const original = [fixtureGroup([absent,own,wrong])];
+      assert.deepEqual(advanceChoice(first,[own],{original}),[],changed);
+    }
+  }
+});
+
+test("episode copies combine audio before filtering and keep the same policy at playback", () => {
+  const first = chapterFile(1), own = chapterFile(2), next = chapter(2);
+  const other = chapterFile(2,chapterName(2).replace("Crew","Other"));
+  const prior = [fixtureGroup([first])], seen = [own,other];
+  const copy = description => ({...own,description});
+  const select = (copies,strict) => {
+    const source = episodeSource(prior,first,"en",chapter(1),next,{width:1920,height:1080,language:"en"},null,
+      "next","Harbour","tt7",!strict);
+    const original = [fixtureGroup(seen),fixtureGroup(copies,"b")];
+    const chosen = episodeSiblings([group("a",...seen)],source,next,0,[],EMPTY_RELEASES,"",original);
+    return [chosen,source.member(own,next,undefined,"advance")?.audio];
+  };
+  const foreign = copy("Audio: French");
+  assert.deepEqual(select([foreign],true)[0],[other]);
+  assert.deepEqual(select([foreign],false),[[other,own],"last"]);
+  for (const mixed of [copy("Audio: English"),copy("Multi")]) {
+    assert.deepEqual(select([foreign,mixed],true)[0],[own,other]);
+    assert.deepEqual(select([mixed,foreign],false),[[own,other],"eligible"]);
+  }
+  for (const bad of [{description:"S01E03"},{description:"Trailer"}]) {
+    assert.deepEqual(select([{...own,...bad}],false)[0],[other]);
+  }
+  // A malformed formatter line disqualifies its row. A separate clean row
+  // on the same address still proves the identical named member.
+  const bad = {...own,title:"Another.Show.S01E02.1080p.mkv"};
+  assert.deepEqual(advanceChoice(first,[bad]),[]);
+  assert.deepEqual(advanceChoice(first,[bad,own]),[own]);
+});
+
+test("a catalogue number belongs to its title before reading an additional edition year", () => {
+  const from = chapter(1), next = chapter(2);
+  for (const [title,stem,year] of [["Space: 1999","Space.1999","1975"],["Class of 2007","Class.of.2007","2023"],
+    ["Ghost in the Shell: SAC_2045","Ghost.in.the.Shell.SAC_2045","2020"],["Blade Runner 2099","Blade.Runner.2099","2026"]]) {
+    noteEpisodeNumbers("tt7",[from,next],[from,next],year);
+    const item = (n,series = stem) => chapterFile(n,chapterName(n).replace("Harbour",series));
+    const first = item(1), right = item(2), dated = item(2,stem + "." + year);
+    const options = {from,next,title};
+    assert.deepEqual(advanceChoice(first,[right],options),[right],title);
+    assert.deepEqual(advanceChoice(first,[dated],options),[dated],title);
+    assert.deepEqual(advanceChoice(first,[{...right,description:stem+" S01 1080p"}],options).length,1);
+    for (const name of [stem+".1961",stem+".UK",stem.slice(0,-5),stem.slice(0,-4)+"2023"]) {
+      assert.deepEqual(advanceChoice(first,[item(2,name)],options),[],name);
+    }
+    assert.deepEqual(advanceChoice(first,[{...right,title:stem+" (1961) S01"}],options),[]);
+  }
+});
+
+test("a verified running number stays with its team across season changes", () => {
+  const videos = [1,2,3].flatMap(s=>Array.from({length:12},(_,i)=>chapter(i+1,s)));
+  noteEpisodeNumbers("tt7",videos,videos);
+  const text = x => String(x).padStart(2,"0");
+  const ordinal = n => chapterFile(n,"[Crew] Harbour - " + text(n) + " (1080p).mkv");
+  for (const n of [12,13,24,26]) {
+    const from = videos[n-1], next = videos[n];
+    const explicit = team => chapterFile(2,"Harbour.S"+text(next.season)+"E"+text(next.episode)+".1080p.WEB-DL.HEVC-"+team+".mkv");
+    const own = ordinal(n+1), other = explicit("Other"), local = explicit("Crew");
+    for (const action of ["next","drawer"]) for (const preferredAudioOnly of [true,false]) {
+      const pick = rows => advanceChoice(ordinal(n),rows,{from,next,action,settings:{preferredAudioOnly}});
+      assert.equal(pick([other,own])[0],own);
+      assert.equal(pick([own,other])[0],own);
+      assert.equal(pick([own,other,local])[0],local);
+      assert.deepEqual(pick([ordinal(n+2)]),[]);
+    }
+  }
+});
+
+test("a catalogue counting continuously across seasons proves the new running chapter", () => {
+  const videos = Array.from({length:160},(_,i)=>chapter(i+1,i<65?1:i<130?2:3));
+  noteEpisodeNumbers("tt7",videos,videos);
+  const ordinal = n => chapterFile(n,"[Crew] Harbour - " + n + " (1080p).mkv");
+  for (const n of [130,150]) {
+    const from = videos[n-1], next = videos[n], action = n===130 ? "drawer" : "next";
+    const first = chapterFile(n,"[Crew] Harbour - S0"+from.season+"E"+n+" (1080p).mkv");
+    const right = ordinal(n+1);
+    assert.deepEqual(advanceChoice(first,[ordinal(n+2),right],{from,next,action}),[right]);
+  }
+  const broken = videos.filter(row=>row.episode!==53);
+  noteEpisodeNumbers("tt7",broken,broken);
+  const first = chapterFile(150,"[Crew] Harbour - S03E150 (1080p).mkv");
+  assert.deepEqual(advanceChoice(first,[ordinal(151)],{from:videos[149],next:videos[150]}),[]);
+});
+
+test("full named files distinguish ordinary folders, cached inner names and episode selectors", () => {
+  for (const title of ["Upload","Transfer","Add Me"]) {
+    const item = n => {
+      const stem = title.replaceAll(" ",".") + ".";
+      return JSON.parse(JSON.stringify(cachedTorbox(n)).replaceAll("Harbour%20",stem).replaceAll("Harbour ",stem));
+    };
+    const first = item(1), next = item(2);
+    assert.deepEqual(advanceChoice(first,[next],{title}),[next],title);
+    assert.deepEqual(advanceChoice(first,[{...next,url:next.url.replace("E02","E03")}],{title}),[]);
+    const tv = (n,folder = "tv/"+encodeURIComponent(title)+"/Season%201") => {
+      const file = chapterName(n).replace("Harbour",title.replaceAll(" ","."));
+      return chapterFile(n,file,folder+"/"+file);
+    };
+    const expected = tv(2);
+    assert.deepEqual(advanceChoice(tv(1),[expected],{title}),[expected]);
+    for (const folder of ["tv/Upload/Season%202","tv/Transfer/Season%201","upload","transfer","tv/upload/account"]) {
+      if (title === "Upload") assert.deepEqual(advanceChoice(tv(1),[tv(2,folder)],{title}),[],folder);
+    }
+  }
+  const first = chapterFile(1);
+  const item = (prefix,n=2) => chapterFile(n,chapterName(n),prefix+"/"+chapterName(n));
+  for (const folder of ["2024/12/31","files/1/2/3/other","files/12/341","e3939895-1b2c-4d3e-a567-0e02b2c3d479",
+    "playback/"+packHash+"/0/4","playback/"+packHash+"/1/2/14"]) {
+    const row = item(folder);
+    assert.deepEqual(advanceChoice(first,[row]),[row],folder);
+  }
+  for (const folder of ["1/3","files/2/1/3","delete","upload","transfer","account/1","Season.2","E03","S01E03",
+    "playback/"+packHash+"/1/3","playback/"+packHash+"/0/1/3","cfg/playback/"+packHash+"/0/1/2/2"]) {
+    assert.deepEqual(advanceChoice(first,[item(folder)]),[],folder);
+  }
+  const uuid = "e3939895-1b2c-4d3e-a567-0e02b2c3d479";
+  const next = chapterFile(2);
+  assert.deepEqual(advanceChoice(item(uuid,1),[next]),[next]);
+});
+
+test("episode badge changes stay on the verified team after exact-service copies and before other teams", () => {
+  for (const route of ["worker","playback","direct"]) {
+    const before = serviceRoute(1,route,"rd");
+    const target = serviceRoute(2,route,"rd");
+    const alt = JSON.parse(JSON.stringify(target).replaceAll("Crew","Other"));
+    const exact = {...target,url:target.url.replace("a2b/","a2c/").replace("/code/","/code2/").replace("/files/","/files2/")};
+    for (const service of ["none","tb"]) {
+      const changed = {...serviceRoute(2,route,service),description:"Audio: English"};
+      for (const action of ["next","drawer"]) for (const preferredAudioOnly of [true,false]) {
+        const select = rows => advanceChoice(before,rows,{action,settings:{preferredAudioOnly}});
+        assert.deepEqual(select([alt,changed]),[changed,alt],route);
+        assert.deepEqual(select([alt,changed,exact]),[exact,changed,alt]);
+        const foreign = {...changed,description:"Audio: French"};
+        assert.deepEqual(select([foreign]),preferredAudioOnly?[]:[foreign]);
+        assert.deepEqual(select([foreign,alt]),preferredAudioOnly?[alt]:[alt,foreign]);
+        for (const bad of [{description:"Uncached"},{name:"[TB+] 1080p P2P"},{description:"Downloading"},{description:"Waiting"},
+          {url:undefined,infoHash:"a".repeat(40),fileIdx:0},{url:changed.url.replace("E02","E03")}]) {
+          assert.deepEqual(select([{...changed,...bad}]),[]);
+        }
+      }
+    }
+  }
+});
+
+test("paired TorBox links retain the verified inner member even if one badge is absent", () => {
+  const item = n => cachedTorbox(n,{group:"edition"});
+  const first = item(1), next = item(2);
+  const blank = row => ({...row,name:"1080p"});
+  assert.deepEqual(advanceChoice(blank(first),[next]),[next]);
+  const missing = blank(next);
+  assert.deepEqual(advanceChoice(first,[missing]),[missing]);
+  const mislabelled = {...missing,name:"[RD+] 1080p"};
+  assert.deepEqual(advanceChoice(first,[mislabelled]),[mislabelled]);
+  assert.deepEqual(advanceChoice(first,[{...mislabelled,url:mislabelled.url.replace("E02","E03")}]),[]);
+  assert.deepEqual(advanceChoice(first,[{...mislabelled,url:mislabelled.url.replace("fixture","other")}]),[]);
+  assert.deepEqual(advanceChoice(first,[{...missing,url:missing.url.replace("E02","E03")}]),[]);
+  assert.deepEqual(advanceChoice(first,[{...missing,url:missing.url.replace("fixture","other")}]),[]);
+});
+
+test("labelled handoffs keep a proven English team member when the cached badge changes", () => {
+  for (const route of ["worker","playback","direct"]) {
+    const entry = (n,service) => ({...serviceRoute(n,route,service),description:"Audio: English"});
+    const first = entry(1,"rd"), next = chapter(2), groups = [fixtureGroup([first])];
+    const source = reanchor(sourceAnchor(groups,first,"en",chapter(1),"Harbour"),1920,1080);
+    const exact = entry(2,"rd");
+    const rival = JSON.parse(JSON.stringify(exact).replaceAll("Crew","Other"));
+    const pick = rows => bingePick([group("a",...rows)],source,0,[],EMPTY_RELEASES,"",next,[fixtureGroup(rows)]);
+    for (const badge of ["tb","none"]) {
+      const member = entry(2,badge);
+      member.url = member.url.replace("/code/","/copy/").replace("/a2b/","/a2d/").replace("/files/","/mirror/");
+      assert.equal(pick([rival,member]),member);
+      assert.equal(pick([member,exact]),exact);
+      for (const description of ["","French","Not cached","Pending"]) assert.equal(pick([{...member,description}]),undefined);
+    }
+  }
+});
+
+test("a badge change never grants an opaque service action or a different file renewal", () => {
+  const first = serviceRoute(1,"direct","rd"), changed = serviceRoute(2,"direct","tb");
+  for (const folder of ["resolve/other/config","redirect","requestdl","api/link","download"]) {
+    const row = {...changed,url:changed.url.replace("/files/","/"+folder+"/")};
+    assert.deepEqual(advanceChoice(first,[row]),[],folder);
+  }
+  const current = serviceRoute(1,"worker","rd"), from = chapter(1), next = chapter(2);
+  const source = episodeSource([fixtureGroup([current])],current,"en",from,next,
+    {width:1920,height:1080,language:"en"},null,"next","Harbour","tt7");
+  const member = serviceRoute(2,"worker","tb");
+  assert.ok(source.member(member,next,undefined,"advance"));
+  assert.equal(source.member(member,next),undefined);
+  assert.deepEqual(advanceChoice(current,[serviceRoute(1,"worker","tb")],{from,next:from,action:"retry"}),[]);
+});
+
+test("an explicit standalone audio line on a resolver preserves the same verified handoff", () => {
+  const entry = n => ({...cachedTorbox(n,{group:"edition"}),description:"Audio: English"});
+  const first = entry(1), next = {...entry(2),name:"1080p"};
+  for (const action of ["next","drawer"]) assert.deepEqual(advanceChoice(first,[next],{action}),[next]);
+});
+
+test("the labelled-only fallback never gains permission for a peer or pending worker", () => {
+  const first = {...serviceRoute(1,"worker","rd"),name:"[RD+] 1080p English"};
+  const from = chapter(1), next = chapter(2), groups = [fixtureGroup([first])];
+  const source = episodeSource(groups,first,"en",from,next,{width:1920,height:1080,language:"en"},null,
+    "next","Harbour","tt7",false,true);
+  for (const service of ["rd","tb","none"]) {
+    const candidate = serviceRoute(2,"worker",service);
+    candidate.name += " English";
+    for (const description of ["P2P","Not cached","Pending","Downloading"]) {
+      assert.equal(source.member({...candidate,description},next,undefined,"advance"),undefined,service+" "+description);
+    }
+  }
+});
+
+function resolverCopy(n, route, badge, team = "Crew") {
+  const file = chapterName(n).replace("Crew",team);
+  const directory = route === "store" ? "stremio/store/fixture/_/strem" :
+    route === "key" ? "v0/store/link/fixture" :
+    "resolve/" + route + "/fixture/" + String(n).repeat(40) + "/null/0";
+  return {...chapterFile(n,file,directory+"/"+file), name:(badge ? "["+badge+"+] " : "")+"1080p English"};
+}
+
+test("an established resolver keeps the verified team when its badge is missing or changes", () => {
+  for (const route of ["realdebrid","store","key"]) for (const action of ["next","drawer"]) {
+    const first = resolverCopy(1,route,"RD");
+    const exact = resolverCopy(2,route,"RD"), blank = resolverCopy(2,route,"");
+    const alternate = resolverCopy(2,route,"RD","Other");
+    const changed = resolverCopy(2,route === "realdebrid" ? "alldebrid" : route,"AD");
+    const earlier = {...exact,url:exact.url.replace("/22222222","/32222222")};
+    const select = (before, rows, settings = {}) => advanceChoice(before,rows,{action,settings});
+    assert.equal(select(resolverCopy(1,route,""),[exact])[0],exact,route);
+    for (const row of [blank,changed]) {
+      assert.equal(preloadEpisodeFile(row,[]),false);
+      assert.equal(select(first,[alternate,row])[0],row,route);
+      assert.equal(select(first,[row],{preferredAudioOnly:true})[0],row);
+      if (route === "realdebrid") assert.equal(select(first,[row,earlier])[0],earlier);
+      const french = {...row,name:row.name.replace("English","French")};
+      assert.deepEqual(select(first,[french]),[french]);
+      assert.deepEqual(select(first,[french,alternate]),[alternate,french]);
+      assert.deepEqual(select(first,[french],{preferredAudioOnly:true}),[]);
+    }
+  }
+});
+
+test("a change of resolver service needs independent instant availability, even without badges", () => {
+  for (const [before,after,code] of [["realdebrid","alldebrid","AD"],["alldebrid","realdebrid","RD"]]) {
+    const first = resolverCopy(1,before,"");
+    const foreign = resolverCopy(2,after,"");
+    assert.deepEqual(advanceChoice(first,[foreign]),[]);
+    const ready = resolverCopy(2,after,code);
+    assert.deepEqual(advanceChoice(first,[ready]),[ready]);
+    assert.deepEqual(advanceChoice(first,[{...foreign,name:"[HDR10+] 1080p English"}]),[]);
+    const conflict = resolverCopy(2,after,code === "RD" ? "AD" : "RD");
+    assert.deepEqual(advanceChoice({...first,name:conflict.name},[conflict]),[]);
+    assert.deepEqual(advanceChoice({...first,name:ready.name},[ready]),[ready]);
+  }
+});
+
+test("resolver badges never authorize a job, a peer, a different issuer or another member", () => {
+  for (const route of ["realdebrid","store","key"]) {
+    const first = resolverCopy(1,route,"RD"), row = resolverCopy(2,route,"");
+    const replace = (old,value) => ({...row,url:row.url.replace(old,value)});
+    for (const bad of [replace("fixture","other"),replace("fixture","fixture%2Fother"),replace("https:","http:"),
+      replace("media.invalid","another.invalid"),replace("media.invalid","127.0.0.1"),replace("E02","E03"),
+      replace("/fixture/","/upload/"),replace("media.invalid","user@media.invalid"),
+      {...row,url:row.url+"?redirect=true"}, {...row,url:row.url+"?url=https://other.invalid"},
+      {...row,behaviorHints:{...row.behaviorHints,bingeGroup:"other"}}, {...row,infoHash:packHash,fileIdx:2},
+      ...["P2P","Uncached","Download","Direct Download","Waiting","Pending","Not ready"].map(description=>({...row,description}))]) {
+      assert.deepEqual(advanceChoice(first,[bad]),[],bad.description || bad.url);
+    }
+    assert.deepEqual(advanceChoice(first,[row],{previous:[fixtureGroup([first],"b")]}),[]);
+    if (route === "realdebrid") {
+      assert.deepEqual(advanceChoice(first,[replace("2".repeat(40),"1".repeat(40))]),[]);
+      assert.deepEqual(advanceChoice(first,[replace("realdebrid","custom")]),[]);
+    }
+  }
+});
+
+test("an action word in an exact release pack is part of the series, never a bare command", () => {
+  for (const title of ["Upload","Transfer","Add Me","Delete Me","Remove","Account"]) {
+    const series = title.replaceAll(" ","."), folder = series+".S01.1080p.WEB-DL.HEVC-Crew";
+    const pack = (n,dir=folder,form="direct") => {
+      const file = chapterName(n).replace("Harbour",series);
+      const path = dir+"/"+file;
+      const digest = String(n).repeat(40);
+      const row = chapterFile(n,file,form === "direct" ? path :
+        "resolve/torbox/fixture/"+digest+"/"+path+"/"+n+"/"+file);
+      if (form !== "direct") row.name = "[TB+] 1080p";
+      return row;
+    };
+    for (const form of ["direct","two names"]) {
+      const first = pack(1,folder,form), right = pack(2,folder,form);
+      for (const action of ["next","drawer"]) assert.deepEqual(advanceChoice(first,[right],{title,action}),[right],title+" "+form);
+      for (const bad of [series,series+".Files","upload/"+folder,folder.replace("S01","S02"),folder.replace("S01","S01E03"),
+          folder.replace("1080p","720p"),folder.replace("Crew","Other"),folder+"/account",folder+".download",folder+".mkv"]) {
+        assert.deepEqual(advanceChoice(first,[pack(2,bad,form)],{title}),[],bad);
+      }
+    }
+  }
+});
+
+test("the service stated by a resolver outranks another ready service even when its badge is absent", () => {
+  for (const badge of ["RD",""]) {
+    const first = resolverCopy(1,"realdebrid",badge);
+    const same = resolverCopy(2,"realdebrid",badge ? "" : "RD"), changed = resolverCopy(2,"alldebrid","AD");
+    assert.deepEqual(advanceChoice(first,[changed,same]),[same,changed]);
+  }
+});
+
+test("anonymous or malformed resolver members cannot conceal a change of service", () => {
+  const first = resolverCopy(1,"realdebrid",""), changed = resolverCopy(2,"alldebrid","");
+  for (const row of [
+    {...changed,behaviorHints:{bingeGroup:"edition"}},
+    {...changed,url:changed.url+"?token=code"},
+    {...changed,url:changed.url.replace("fixture","other")},
+    {...changed,url:changed.url.replace("2".repeat(40),"invalid")},
+    {...changed,url:changed.url.replace("media.invalid","media.invalid:9843")},
+    {...changed,url:changed.url.replace("https:","http:")},
+  ]) assert.deepEqual(advanceChoice(first,[row]),[],row.url);
+  const plain = row => ({...row,behaviorHints:{...row.behaviorHints,bingeGroup:""}});
+  assert.deepEqual(advanceChoice(plain(first),[plain(changed)]),[]);
+});
+
+test("an unready service change refuses only that row, even among order-reversed alternatives", () => {
+  const first = resolverCopy(1,"realdebrid","RD");
+  const conflict = resolverCopy(2,"alldebrid","RD");
+  const other = resolverCopy(2,"realdebrid","RD","Other");
+  const safe = resolverCopy(2,"realdebrid","");
+  assert.deepEqual(advanceChoice(first,[conflict]),[]);
+  assert.deepEqual(advanceChoice(first,[other,conflict]),[other]);
+  assert.deepEqual(advanceChoice(first,[conflict,other]),[other]);
+  assert.deepEqual(advanceChoice(first,[conflict,other,safe]),[safe,other]);
+});
+
+test("a matching resolver link outranks a different team despite a contradictory service label", () => {
+  const correct = resolverCopy(1,"torbox","TB"), wrong = resolverCopy(2,"torbox","RD");
+  const other = resolverCopy(2,"torbox","TB","Other");
+  const ready = resolverCopy(2,"realdebrid","RD");
+  for (const action of ["next","drawer"]) {
+    for (const first of [correct,resolverCopy(1,"torbox",""),resolverCopy(1,"torbox","RD")]) {
+      const select = (rows,settings={}) => advanceChoice(first,rows,{action,settings});
+      assert.deepEqual(select([wrong]),[wrong]);
+      assert.equal(select([other,ready,wrong])[0],wrong);
+      assert.deepEqual(select([wrong],{preferredAudioOnly:true}),[wrong]);
+      const french = {...wrong,name:wrong.name.replace("English","French")};
+      assert.deepEqual(select([french]),[french]);
+      assert.deepEqual(select([french,ready]),[ready,french]);
+      assert.deepEqual(select([french],{preferredAudioOnly:true}),[]);
+      for (const bad of [wrong.url.replace("fixture","other"),wrong.url.replace("fixture","upload"),
+        wrong.url.replace("media.invalid","another.invalid"),wrong.url.replace("E02","E03"),
+        wrong.url.replace("2".repeat(40),"1".repeat(40)),wrong.url.replace("2".repeat(40),"invalid"),
+        wrong.url+"?redirect=true"]) assert.deepEqual(select([{...wrong,url:bad}]),[],bad);
+    }
+  }
+  assert.equal(preloadEpisodeFile(wrong,[]),false);
+});
+
+test("a contradictory label cannot supply a new resolver's cache evidence", () => {
+  const first = resolverCopy(1,"realdebrid","RD"), wrong = resolverCopy(2,"torbox","RD");
+  const other = resolverCopy(2,"realdebrid","RD","Other");
+  for (const description of ["[TB+]","[cached]","[instant]","(Instant TB)","⚡","TB ⚡","⚡ TorBox","⚡ HD"]) {
+    const marked = {...wrong,description};
+    assert.deepEqual(advanceChoice(first,[other,marked]),[marked,other],description);
+  }
+  for (const description of ["[RD+]","[AD+]","[RD⚡]","(Instant RD)","RD⚡","RD ⚡️","⚡ RD","⚡ Real-Debrid",
+    "[HDR10+]","[cached]\nWaiting",
+    "Uncached","P2P","Direct Download","Download","Queued"]) {
+    assert.deepEqual(advanceChoice(first,[{...wrong,description},other]),[other],description);
+  }
+  const bare = resolverCopy(2,"torbox","");
+  for (const name of ["[TB] [RD+] 1080p","(Instant RD) 1080p"]) {
+    assert.deepEqual(advanceChoice(first,[{...bare,name}]),[],name);
+  }
+});

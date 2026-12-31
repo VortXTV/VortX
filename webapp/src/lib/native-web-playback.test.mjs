@@ -599,6 +599,127 @@ test("native Next refreshes an empty listing once and still requires a viewer pi
   assert.equal(f.web.length, 1);
 });
 
+for (const mode of ["crosses end", "new sample", "reversed", "failed seek", "stopped", "other session", "expired"]) {
+  test("desktop forward step across EOF before the next progress sample (" + mode + ")", async t => {
+    const f = await setup();
+    await press();
+    let now = performance.now();
+    t.mock.method(performance, "now", () => now);
+    const progress = positionMs => f.progress({ payload: { sessionId: "1", positionMs, durationMs: 185000 } });
+    const skip = action => f.player.onclick({ target: f.player.querySelector('[data-native-action="' + action + '"]') });
+    progress(175000); // 94.6%. A ten-second step lands at the end, before the next five-second mpv report.
+    if (mode === "failed seek") {
+      const invoke = globalThis.__TAURI__.core.invoke;
+      globalThis.__TAURI__.core.invoke = async (command, args) => {
+        if (command === "mpv_seek_relative") throw new Error("fixture");
+        return invoke(command, args);
+      };
+    }
+    skip("fwd10");
+    await flush();
+    if (mode === "reversed") { skip("back10"); await flush(); }
+    if (mode === "new sample") progress(155000);
+    if (mode === "expired") now += 61000;
+    const written = [...f.recorded];
+    f.readStatus = () => mode === "stopped" ? { ...eof(), reason: "stopped" } : eof(mode === "other session" ? "2" : "1");
+    await pollStatus();
+    await flush();
+    assert.deepEqual(f.requests, mode === "crosses end" ? ["tt9:1:1", "tt9:1:2"] : ["tt9:1:1"]);
+    assert.deepEqual(f.recorded, written, "a jump alone never credits completion");
+  });
+}
+
+for (const [mode, advances] of [
+  ["three quick steps", true], ["two settled steps", true], ["plays the last three seconds", true],
+  ["step back and forward", true], ["reversed during burst", false], ["failed middle step", false],
+  ["premature end", false], ["lost status", false], ["paused time", false], ["resumed through end", true],
+]) {
+  test("desktop episode EOF between progress samples, " + mode, async t => {
+    const f = await setup();
+    await press();
+    let now = performance.now();
+    t.mock.method(performance, "now", () => now);
+    const skip = (action = "fwd10") => f.player.onclick({ target: f.player.querySelector('[data-native-action="' + action + '"]') });
+    const sample = seconds => f.progress({ payload: { sessionId: "1", positionMs: seconds * 1000, durationMs: 185000 } });
+    if (mode === "failed middle step") {
+      const invoke = globalThis.__TAURI__.core.invoke;
+      let step = 0;
+      globalThis.__TAURI__.core.invoke = async (command, args) => {
+        if (command === "mpv_seek_relative" && ++step === 2) throw new Error("fixture");
+        return invoke(command, args);
+      };
+    }
+    switch (mode) {
+      case "three quick steps":
+      case "failed middle step":
+        sample(160); skip(); skip(); skip();
+        break;
+      case "two settled steps":
+        sample(170); skip(); await flush(); now += 400; skip();
+        break;
+      case "plays the last three seconds":
+        sample(172); skip(); await flush(); now += 3000;
+        break;
+      case "step back and forward":
+        sample(175); skip("back10"); await flush(); skip(); skip();
+        break;
+      case "reversed during burst":
+        sample(170); skip(); skip(); skip("back10");
+        break;
+      case "premature end":
+        sample(140); skip(); await flush(); now += 10000;
+        break;
+      case "lost status":
+        sample(175); skip(); await flush();
+        f.readStatus = () => { throw new Error("fixture"); };
+        await pollStatus();
+        break;
+      case "paused time":
+      case "resumed through end":
+        sample(172); skip(); await flush(); skip("pause"); await flush();
+        now += mode === "paused time" ? 3000 : 20000;
+        skip("pause"); await flush();
+        if (mode === "resumed through end") now += 3000;
+        break;
+    }
+    await flush();
+    const written = [...f.recorded];
+    f.readStatus = () => eof("1");
+    await pollStatus();
+    await flush();
+    assert.deepEqual(f.requests, advances ? ["tt9:1:1", "tt9:1:2"] : ["tt9:1:1"]);
+    assert.deepEqual(f.recorded, written);
+  });
+}
+
+for (const [position, elapsed, advances] of [
+  [178, 3000, true], [178, 6000, true], [178, 12000, true], [172, 9000, true],
+  [175, 60000, true], [165, 30000, true], [164, 16000, false], [165, 3000, false],
+]) {
+  test(`desktop jump from ${position}s then EOF after ${elapsed}ms without another position`, async t => {
+    const f = await setup();
+    await press();
+    let now = performance.now();
+    t.mock.method(performance, "now", () => now);
+    f.progress({ payload: { sessionId: "1", positionMs: position * 1000, durationMs: 185000 } });
+    f.player.onclick({ target: f.player.querySelector('[data-native-action="fwd10"]') });
+    await flush();
+    const written = [...f.recorded];
+    // The status channel stays responsive even when mpv is still seeking.
+    for (let ms = 2000; ms < elapsed; ms += 2000) {
+      now += 2000;
+      await pollStatus();
+      await flush();
+    }
+    now += elapsed % 2000 || 2000;
+    f.readStatus = () => eof("1");
+    await pollStatus();
+    await flush();
+    assert.deepEqual(f.requests, advances ? ["tt9:1:1", "tt9:1:2"] : ["tt9:1:1"]);
+    assert.deepEqual(f.recorded, written, "a loaded jump never earns a watched mark");
+  });
+}
+
 test("a pre-seek end response cannot close the new playback position", async () => {
   const f = await setup();
   await press();
@@ -3587,7 +3708,7 @@ test("desktop Intro menu lets a new opening act before the old position check re
 });
 
 for (const mode of ["EOF","manual","checked path","unlabelled","direct"]) {
-  test("a peer audio fallback cannot change the series language (" + mode + ")", async () => {
+  test("a peer audio fallback cannot change the series language (" + mode + ")", async t => {
     const f = await setup("#/detail/series/tt9");
     const member = (n,lang,hash) => ({name:("4K " + lang).trim(),infoHash:hash.repeat(40),fileIdx:0,
       behaviorHints:{bingeGroup:"watched",filename:"Title.S01E0" + n + ".2160p.WEB-DL.x264-Crew.mkv"}});
@@ -3615,7 +3736,13 @@ for (const mode of ["EOF","manual","checked path","unlabelled","direct"]) {
       for (const positionMs of [85000,90000,99000]) f.progress({payload:{sessionId,positionMs,durationMs:100000}});
       await flush();
       assert.equal(f.creates.length,Number(sessionId));
-      if (mode === "manual") f.player.onclick({target:f.player.querySelector('[data-native-action="next"]')});
+      if (mode === "manual") {
+        if (sessionId === "2") {
+          const later = Date.now()+1000;
+          t.mock.method(Date,"now",() => later);
+        }
+        f.player.onclick({target:f.player.querySelector('[data-native-action="next"]')});
+      }
       else { f.readStatus = () => eof(sessionId); await pollStatus(); }
       await flush(); await flush();
     }
@@ -3827,5 +3954,76 @@ for (const action of ["Next","EOF","viewer change"]) {
     } else next();
     await flush(); await flush();
     assert.deepEqual(f.starts,action === "viewer change" ? [75,null,75] : [75,null,75,42]);
+  });
+}
+
+for (const action of ["double Next","drawer","Previous","Back","changed account","delayed repeat"]) {
+  test("Desktop retains the mounted episode during a pending choice (" + action + ")", async t => {
+    const f = await setup("#/detail/series/tt9");
+    let now = Date.now();
+    t.mock.method(Date,"now",() => now);
+    const file = n => "Title.S01E0" + n + ".2160p.WEB-DL.x264-Crew.mkv";
+    const peer = n => ({name:"4K",infoHash:String(n).repeat(40),fileIdx:0,
+      behaviorHints:{filename:file(n),bingeGroup:"watched"}});
+    f.rows = async id => rows(peer(+id.at(-1)));
+    globalThis.fetch = async url => {
+      const n = [1,2,3].find(i => url.includes(peer(i).infoHash));
+      assert.equal(url,"http://127.0.0.1:49152/" + peer(n).infoHash + "/create");
+      const response = new Response(JSON.stringify({infoHash:peer(n).infoHash,files:[{name:file(n),length:2345678901}]}));
+      Object.defineProperty(response,"url",{value:url});
+      return response;
+    };
+    const advance = async id => {
+      for (const positionMs of [81000,84000,88000]) f.progress({payload:{sessionId:String(id),positionMs,durationMs:100000}});
+      await flush();
+    };
+    const next = () => f.player.onclick({target:f.player.querySelector('[data-native-action="next"]')});
+    await open();
+    await press();
+    await advance(1);
+    next();
+    await flush(); await flush();
+    assert.deepEqual(f.starts,[75,null]);
+    await advance(2);
+    if (action === "double Next") {
+      now += 400;
+      next();
+      await flush(); await flush();
+      assert.deepEqual(f.starts,[75,null]);
+      now += 1000;
+      next();
+      await flush(); await flush();
+      assert.deepEqual(f.starts,[75,null,null]);
+      return;
+    }
+    now += 1600;
+    const pending = [];
+    f.rows = id => new Promise(resolve => pending.push({id,finish:() => resolve(rows(peer(+id.at(-1))))}));
+    next();
+    await flush();
+    assert.equal(pending[0].id,"tt9:1:3");
+    now += 1600;
+    if (action === "Back") await native.closeNative();
+    else if (action === "changed account") f.account++;
+    else if (action === "delayed repeat") next();
+    else if (action === "Previous") assert.equal(native.nativeGamepadTarget()({action:"previous"}),true);
+    else {
+      f.player.querySelector("#pl-browse").click();
+      const episode = [...f.player.querySelectorAll(".pb-episode")].find(row => /S1 E1/.test(row.textContent));
+      assert.ok(episode);
+      episode.onclick();
+      if (episode.isConnected) episode.onclick();
+    }
+    await flush();
+    const back = action === "Previous" || action === "drawer";
+    assert.deepEqual(pending.map(x => x.id),back ? ["tt9:1:3","tt9:1:1"] : ["tt9:1:3"]);
+    pending[0].finish();
+    await flush(); await flush();
+    if (back) {
+      assert.deepEqual(f.starts,[75,null]);
+      pending[1].finish();
+      await flush(); await flush();
+    }
+    assert.deepEqual(f.starts,back ? [75,null,75] : action === "delayed repeat" ? [75,null,null] : [75,null]);
   });
 }

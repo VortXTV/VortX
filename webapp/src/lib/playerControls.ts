@@ -168,7 +168,9 @@ export interface PlayerControlsCtx {
   onShowSources?: () => boolean;
   onRetryEpisode?: () => boolean;
   onResumeFailedSource?: () => boolean;
+  onReconnectSkip?: (delta: number) => boolean;
   onViewerSeek?: (position: number) => void;
+  onAutomaticSeek?: (position: number) => void;
   speedMemory?: SpeedMemory;
   nightMemory?: NightMemory;
   live?: boolean;
@@ -530,15 +532,17 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     else video.currentTime = time;
     ctx.onViewerSeek?.(time);
   };
-  const skipTo = (time: number) => {
+  const skipTo = (time: number, automatic = false) => {
     replay?.stopManual();
     video.currentTime = time;
+    if (automatic) ctx.onAutomaticSeek?.(time);
+    else ctx.onViewerSeek?.(time);
   };
   $("pl-rew")!.addEventListener("click", () => {
-    if (ownsVideo()) manualSeek(Math.max(0, video.currentTime - ctx.skipStep));
+    if (ownsVideo() && !ctx.onReconnectSkip?.(-ctx.skipStep)) manualSeek(Math.max(0, video.currentTime - ctx.skipStep));
   });
   $("pl-ff")!.addEventListener("click", () => {
-    if (ownsVideo()) manualSeek(Math.min(video.duration || Infinity, video.currentTime + ctx.skipStep));
+    if (ownsVideo() && !ctx.onReconnectSkip?.(ctx.skipStep)) manualSeek(Math.min(video.duration || Infinity, video.currentTime + ctx.skipStep));
   });
 
   // ---- seek (preview locally, commit only on release) ----
@@ -1004,7 +1008,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     }
     keepAutoSkip(step.state);
     if (step.decision.kind === "skip") {
-      skipTo(step.decision.targetSeconds);
+      skipTo(step.decision.targetSeconds, true);
       activeSeg = null;
     }
     lastDecision = step.decision;
@@ -1832,7 +1836,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   const browser = ctx.browse && !ctx.live ? mountPlayerBrowser(stage, ctx.browse, {
     address: ctx.address, seconds: () => video.currentTime, show: () => show(), fromMenu,
     allowed: () => !disposed && !stillWatching.isPrompting() && !timing.earOpen() &&
-      !openMenu && previewTime === null && !pinch && (ctx.canSeek?.() ?? true),
+      !openMenu && previewTime === null && !pinch && ((ctx.canSeek?.() ?? true) || !!ctx.browse?.changingEpisode?.()),
   }) : undefined;
   const problem = "privatePlayback" in ctx && ctx.privatePlayback ? undefined :
     mountPlaybackProblem(stage, { video, live: ctx.live, failed: () => !!host.querySelector(".player-error") }, {
@@ -2111,6 +2115,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       const kind = action === "player-moment-add" ? "add" : action === "player-moment-remove" ? "remove" : "seek";
       const success = shownMoments.act(kind, Number(value));
       if (success && kind === "seek") {
+        ctx.onViewerSeek?.(Number(value) / 1000);
         replay?.stopManual();
         closeMenus();
         $("pl-settings-btn")?.focus();
@@ -2338,7 +2343,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   let lastTap = 0;
   let tapTimer = 0;
   const seekBy = (delta: number) => {
-    if (!onDemand() || !canGesture() || !Number.isFinite(delta)) return;
+    if (!canGesture() || !Number.isFinite(delta) || ctx.onReconnectSkip?.(delta) || !onDemand()) return;
     manualSeek(Math.min(video.duration, Math.max(0, video.currentTime + delta)));
     flash(delta < 0 ? `« ${Math.abs(delta)}s` : `${delta}s »`);
   };
@@ -2590,6 +2595,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       seek(target) {
         if (!video.paused || video.seeking || !seekable(target)) return false;
         video.currentTime = target / 1000;
+        ctx.onViewerSeek?.(target / 1000);
         if (!video.seeking) return true;
         // A browser can accept the write before the final frame is known.
         return new Promise<boolean>(resolve => {
@@ -2876,6 +2882,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     e.preventDefault();
     const { total, step } = wheelStep(seekWheel, e.deltaY * scale);
     seekWheel = total;
+    if (step !== 0 && canSeek() && ctx.onReconnectSkip?.(step * ctx.skipStep)) return;
     if (step !== 0 && Number.isFinite(video.duration)) {
       cancelSeek();
       manualSeek(Math.min(video.duration, Math.max(0, video.currentTime + step * ctx.skipStep)));
@@ -3157,9 +3164,27 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     !btn.matches('#pl-snap,#pl-pip,#pl-cast,#pl-fs,.trailer-alternative,[data-action="player-subtitle-file"]') &&
     (onDemand() || !btn.matches("#pl-ff,#pl-rew,#pl-next")) && btn.getBoundingClientRect().width > 0);
 
+  const previousEpisode = () => {
+    const browse = ctx.browse;
+    if (!browse?.current() || ctx.privatePlayback || ctx.protectedPlayback) return false;
+    const previous = browse.previous?.();
+    if (!previous || !browse.current() || (!ownsVideo() && !browse.changingEpisode?.())) return false;
+    browse.play(previous);
+    return true;
+  };
   const gamepad = ({ action, multiplier, repeat }: Pick<ControllerInputEvent, "action" | "multiplier" | "repeat">): boolean => {
     const root = gamepadTarget();
-    if (!root || !(ctx.canSeek?.() ?? true)) return false;
+    if (!root) return false;
+    if (!(ctx.canSeek?.() ?? true)) {
+      if (!ctx.browse?.changingEpisode?.()) return false;
+      if (browser?.panel()) return browser.gamepad({action, repeat});
+      if (root !== stage || repeat) return false;
+      try { if (Array.from(video.textTracks).some(track => track.kind === "chapters")) return false; }
+      catch { return false; }
+      if (action === "previous") return previousEpisode();
+      if (action === "next" && ctx.onNextEpisode) { requestNextEpisode(); return true; }
+      return action === "moveDown" && !!browser?.open("titles", true);
+    }
     if (seasonDialog) return seasonDialog.gamepad({ action, repeat });
     if (postPlay) return postPlay.gamepad({ action, repeat });
     if (problem?.gamepad(action, repeat)) return true;
@@ -3205,6 +3230,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       gamepadButtons(subs ? subsMenu : settingsMenu)[0]?.focus();
       return true;
     }
+    if (seek && canSeek() && ctx.onReconnectSkip?.((action === "seekForward" ? 1 : -1) * ctx.skipStep * multiplier)) return true;
     if (!onDemand() || !canSeek() || !Number.isFinite(video.currentTime)) return false;
     if (seek) {
       const delta = ctx.skipStep * multiplier;
@@ -3238,13 +3264,8 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     });
     if (target.kind === "none") return false;
     if (target.kind === "chapter") skipTo(target.seconds);
-    else if (action === "previous") {
-      const browse = ctx.browse;
-      if (!browse?.current() || ctx.privatePlayback || ctx.protectedPlayback || !ownsVideo()) return false;
-      const previous = browse.previous?.();
-      if (!previous || !browse.current() || !ownsVideo()) return false;
-      browse.play(previous);
-    } else requestNextEpisode();
+    else if (action === "previous") return ownsVideo() && previousEpisode();
+    else requestNextEpisode();
     return true;
   };
 
@@ -3353,7 +3374,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     isPrompting: stillWatching.isPrompting,
     holdKey,
     stepSpeed,
-    seekKey: keys.press,
+    seekKey: (event, delta) => (canSeek() && ctx.onReconnectSkip?.(delta)) || keys.press(event, delta),
     manualSkip,
     retirePicture() {
       frameSave?.hide();

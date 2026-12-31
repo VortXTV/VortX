@@ -718,6 +718,7 @@ const DOLBY_VISION_DISPLAY_RE =
   /(?<![a-z0-9])(?:dolby[ ._-]?vision|dovi(?:hdr)?|dv(?:hdr)?|bl\+?rpu|dv[ ._-]?p?[578]|p(?:rofile[ ._-]?)?7(?:\.[0-9])?[ ._-]?(?:fel|mel))(?![a-z0-9])/g;
 const ATMOS_RE = /(?<![a-z0-9])(?:dolby[ ._-]?)?atmos(?![a-z0-9])/g;
 const HDR_RE = /(?<![a-z0-9])(?:dv|dovi)?hdr(10(?:\+|plus|p)?)?(?![a-z0-9])/g;
+const SDR_RE = /(?<![a-z0-9])sdr(?![a-z0-9])/g;
 
 function affirmed(text: string, pattern: RegExp): boolean {
   for (const match of text.matchAll(pattern)) if (!negated(text, match.index)) return true;
@@ -737,6 +738,22 @@ function hdrLabel(text: string): string | null {
 
 export function isDolbyVisionDisplay(text: string): boolean {
   return affirmed(text.toLowerCase(), DOLBY_VISION_DISPLAY_RE);
+}
+
+export type PictureMode = "dv" | "hdr10+" | "hdr10" | "hdr" | "hlg" | "sdr" | "unknown";
+
+/** The advertised display mode, with plain SDR inferred only from a real qualified filename. */
+export function pictureMode(s: Stream): PictureMode {
+  const text = qualityText(s);
+  if (isDolbyVisionDisplay(text)) return "dv";
+  const hdr = hdrLabel(text);
+  if (hdr) return hdr.toLowerCase() as PictureMode;
+  if (affirmed(text, /(?<![a-z0-9])hlg(?![a-z0-9])/g)) return "hlg";
+  if (affirmed(text, SDR_RE)) return "sdr";
+  const filename = s.behaviorHints?.filename;
+  if (typeof filename !== "string" || !/\.(?:mkv|mp4|m4v|webm|mov|avi)$/i.test(filename)) return "unknown";
+  const file = filename.toLowerCase();
+  return resolution(file) && releaseClass(file).tag && videoCodecTag(file) ? "sdr" : "unknown";
 }
 
 const DTS_HD_MA_RE = /dts[ .-]?hd[ .-]?ma/;

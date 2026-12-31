@@ -34,6 +34,10 @@ export interface PlayerBrowse {
   episodes: () => Video[];
   /** Resolve the previous aired episode against the current listing at the time of the press. */
   previous?: () => Video | undefined;
+  /** Only episode choices remain available while a different listing loads. */
+  changingEpisode?: () => boolean;
+  /** Reject a duplicate Next for this run without retiring the controls. */
+  acceptNextPress?: (repairing: boolean) => boolean;
   spoilerSafe?: boolean;
   watched: (episodes: Video[]) => ReadonlySet<string>;
   related: () => Promise<MetaItem[]>;

@@ -149,7 +149,7 @@ for (const shape of ["duplicate address","duplicate key","different address","di
     const recovery = directFileRecovery({selected,episode,groups,current:() => true,allowed:() => true,
       refresh:async () => [{transportUrl:base,streams:reply}],accept:() => assert.fail("no renewal")});
     assert.equal(await recovery.next(2160,new AbortController().signal,() => true),null);
-    assert.equal(recovery.reopen(selected.url),shape === "duplicate address" || shape === "duplicate key");
+    assert.equal(recovery.reopen(selected.url),shape === "duplicate address" || shape === "duplicate key" || shape === "different address");
     assert.equal(recovery.reopen(selected.url),false);
     assert.equal(playedFile(groups,selected,episode),undefined);
   });
