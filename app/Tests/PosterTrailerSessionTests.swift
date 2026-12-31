@@ -114,11 +114,88 @@ extension View {
     func platformFullScreenPlayerCover<Item: Identifiable, C: View>(
         item: Binding<Item?>, @ViewBuilder content: @escaping (Item) -> C) -> some View { self }
 }
-struct TrailerEmbedCover: View {
-    let youTubeID: String, title: String, onClose: () -> Void
-    let onPreview: (() -> Void)?
-    var body: some View { EmptyView() }
+enum Theme {
+    enum Space { static let md: CGFloat = 12 }
+    enum Typography { static let label: Font = .body }
 }
+extension View {
+    func vortxGlassDisc(in shape: Circle) -> some View { self }
+}
+
+struct YouTubeEmbedView: View {
+    enum Mode { case interactive }
+    let youTubeID: String
+    let mode: Mode
+    let onFailure: () -> Void
+    static var refuse: (() -> Void)?
+    var body: some View {
+        Color.clear.onAppear { Self.refuse = onFailure }
+    }
+}
+
+#if os(macOS)
+// Exercise both production covers. Only the network host and the movie player are doubles.
+@MainActor private func checkTrailerCover() {
+    NSApplication.shared.setActivationPolicy(.prohibited)
+    let size = CGRect(x: 0, y: 0, width: 640, height: 360)
+    let panel = NSPanel(contentRect: size, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+    let movie = URL(string: "https://media.invalid/video")!
+    let sound = URL(string: "https://media.invalid/sound")!
+    let launch = ManualTrailerLaunch(title: "Fixture", source: .embed("testclip123"),
+                                     fallback: .player(movie, audio: sound))
+    let host = NSHostingView(rootView: AnyView(launch.player { preconditionFailure("refusal closed the player") }))
+    host.frame = size
+    panel.setFrameOrigin(CGPoint(x: -6000, y: -5000))
+    panel.alphaValue = 0
+    panel.contentView = host
+    panel.orderBack(nil)
+    defer { panel.orderOut(nil) }
+    func settle() {
+        host.layoutSubtreeIfNeeded()
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.10))
+        host.layoutSubtreeIfNeeded()
+    }
+    func check(_ value: Bool, _ note: String = "", line: Int = #line) {
+        if !value { print("Cover assertion failed", line, note); exit(1) }
+    }
+    let gate = FullscreenPlaybackGate.shared
+    settle()
+    check(gate.activePlayers == 1 && YouTubeEmbedView.refuse != nil)
+    YouTubeEmbedView.refuse?()
+    settle()
+    check(gate.activePlayers == 1)
+    check(PlayerScreen.preview == nil, "a short preview must be explicitly requested")
+    // The title sits directly above the Preview button. Inspect only that strip
+    // of the offscreen view. The failed cover stays black outside its text.
+    let strip = CGRect(x: 225, y: 150, width: 190, height: 21)
+    let image = host.bitmapImageRepForCachingDisplay(in: strip)!
+    host.cacheDisplay(in: strip, to: image)
+    let hasMessage = (0..<image.pixelsHigh).contains { y in
+        (0..<image.pixelsWide).contains { x in
+            (image.colorAt(x: x, y: y)?.usingColorSpace(.sRGB)?.redComponent ?? 0) > 0.5
+        }
+    }
+    check(hasMessage, "missing notice")
+    // Send directly to this isolated panel. Do not activate the app or move the cursor.
+    for kind in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+        let e = NSEvent.mouseEvent(with: kind, location: CGPoint(x: size.midX, y: size.midY - 15),
+            modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber,
+            context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!
+        panel.sendEvent(e)
+    }
+    settle()
+    check(PlayerScreen.preview?.url == movie && PlayerScreen.preview?.audio == sound)
+    check(gate.activePlayers == 0, "the retired embed still blocks the backdrop")
+    host.rootView = AnyView(EmptyView())
+    settle()
+    check(gate.activePlayers == 0)
+    YouTubeEmbedView.refuse = nil
+    PlayerScreen.preview = nil
+    panel.contentView = nil
+    print("Trailer refusal, user-selected preview with sound and presentation counter passed")
+}
+#endif
+
 @MainActor enum YouTubeDirectResolver {
     static var denied = false
     static var afterRead: (() -> Void)?
@@ -133,7 +210,10 @@ struct TrailerEmbedCover: View {
 struct PlayerScreen: View {
     let url: URL, title: String, headers: [String: String]?, resumeSeconds: Double, recordMeta: String?
     let isTrailer: Bool, audioSidecarURL: URL?, onTrailerStartFailure: (() -> Void)?, onClose: () -> Void
-    var body: some View { EmptyView() }
+    static var preview: (url: URL, audio: URL?)?
+    var body: some View {
+        Color.clear.onAppear { Self.preview = (url, audioSidecarURL) }
+    }
 }
 #endif
 
@@ -158,6 +238,7 @@ struct PosterTrailerButtonFixture: View {
 @main enum PosterTrailerSessionTests {
     @MainActor static func main() async {
         #if os(macOS)
+        checkTrailerCover()
         let session = PosterTrailerSession()
         let core = CoreBridge.shared
         let viewer = PlaybackMutationTarget.capture(core: core)

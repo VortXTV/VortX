@@ -1642,7 +1642,7 @@ struct iOSDetailView: View {
         // The capsule is visual-only (allowsHitTesting false, no focus); speak it so a VoiceOver user who
         // tapped Trailer gets the same feedback instead of the tap appearing to do nothing.
         #if canImport(UIKit)
-        UIAccessibility.post(notification: .announcement, argument: "Trailer is preparing, try again shortly")
+        UIAccessibility.post(notification: .announcement, argument: String(localized: "Trailer unavailable"))
         #endif
         trailerNoticeTask?.cancel()
         trailerNoticeTask = Task { @MainActor in
@@ -4490,15 +4490,21 @@ struct iOSDetailView: View {
         let playerRevision = FullscreenPlaybackGate.shared.presentationRevision
         let generation = quickWatchRouteGeneration
         let owner = PlaybackMutationTarget.capture(core: core)
-        func isCurrent() -> Bool {
+        @MainActor func isCurrent() -> Bool {
             playerRevision == FullscreenPlaybackGate.shared.presentationRevision
                 && !Task.isCancelled && stationRevision == LiveStationPrivacy.shared.revision
                 && generation == quickWatchRouteGeneration && presentation == nil
                 && owner.stillOwnsCurrentContext(core: core) && TrailerLaunch.canPresent
         }
-        let launch = await iOSDetailView.resolveTrailerLaunch(for: stream, title: name, current: isCurrent)
-        guard isCurrent() else { return }
-        if let launch { presentTrailer(launch) } else { showTrailerNotice() }
+        let task = Task { @MainActor in
+            guard isCurrent() else { return }
+            let launch = await iOSDetailView.resolveTrailerLaunch(for: stream, title: name, current: isCurrent)
+            guard isCurrent() else { return }
+            if let launch { presentTrailer(launch) } else { showTrailerNotice() }
+        }
+        manualTrailerTask = task
+        await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
+        if manualTrailerTask == task { manualTrailerTask = nil }
     }
 
     /// Play an arbitrary chosen movie source (a tapped source-list row). `url` is the source's
@@ -6690,6 +6696,7 @@ struct iOSEpisodeStreams: View {
     @State private var preparation = PlaybackPreparationState()
     private var preparing: Bool { preparation.isActive }
     @State private var episodePlaybackMessage: String?
+    @State private var manualTrailerTask: Task<Void, Never>?
     @State private var retryServerSelection: UUID?
     /// The TorBox waits this page began for tapped NZB rows; leaving the page stops them and keeps the jobs.
     @State private var torBoxWaits = TorBoxUsenetWaitPage()
@@ -6810,6 +6817,13 @@ struct iOSEpisodeStreams: View {
         }
         .background(Theme.Palette.canvas.viewerBackground().ignoresSafeArea())
         .observeDetailTrailerCovers()
+        .overlay(alignment: .top) {
+            if manualTrailerTask != nil {
+                ProgressView("Loading trailer…")
+                    .padding().background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+                    .padding(.top, Theme.Space.xl).allowsHitTesting(false)
+            }
+        }
         // iOS-only: a macOS navigationTitle on this pushed episode-streams view crashes the shared NSToolbar.
         #if os(iOS)
         .navigationTitle(shownTitle.addonDisplayText)
@@ -7150,6 +7164,8 @@ struct iOSEpisodeStreams: View {
     /// owns that launch and the episode page's disappearance must not tear it down.
     private func cancelPendingAutoPick() {
         guard presentation == nil else { return }
+        manualTrailerTask?.cancel()
+        manualTrailerTask = nil
         downloadLaunchID = nil
         randomPickPlayIntent?.revoke()
         randomPickSourceReceipt = nil
@@ -7598,16 +7614,23 @@ struct iOSEpisodeStreams: View {
         let playerRevision = FullscreenPlaybackGate.shared.presentationRevision
         let generation = quickWatchRouteGeneration
         let owner = PlaybackMutationTarget.capture(core: core)
-        func isCurrent() -> Bool {
+        @MainActor func isCurrent() -> Bool {
             playerRevision == FullscreenPlaybackGate.shared.presentationRevision
                 && !Task.isCancelled && stationRevision == LiveStationPrivacy.shared.revision
                 && generation == quickWatchRouteGeneration && presentation == nil
                 && owner.stillOwnsCurrentContext(core: core) && ManualTrailerLaunch.canPresent
                 && episodeTargetIsCurrent(target, generation: targetGeneration, quickWatchScope: quickWatchScope)
         }
-        let launch = await iOSDetailView.resolveTrailerLaunch(for: stream, title: name, current: isCurrent)
-        guard isCurrent() else { return }
-        if let launch { presentation = .trailer(launch) } else { episodePlaybackMessage = "Trailer unavailable" }
+        manualTrailerTask?.cancel()
+        let task = Task { @MainActor in
+            guard isCurrent() else { return }
+            let launch = await iOSDetailView.resolveTrailerLaunch(for: stream, title: name, current: isCurrent)
+            guard isCurrent() else { return }
+            if let launch { presentation = .trailer(launch) } else { episodePlaybackMessage = "Trailer unavailable" }
+        }
+        manualTrailerTask = task
+        await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
+        if manualTrailerTask == task { manualTrailerTask = nil }
     }
 
     /// Play the tapped source: prime the engine + torrent (same path as the movie list), then present

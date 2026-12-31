@@ -288,6 +288,7 @@ private enum YouTubeEmbedHTML {
           <script>
             var interactive = \(interactive ? "true" : "false");
             var START = \(start), WIN = \(win), loop, failed = false, started = false, player = null;
+            var ready = false, sawBuffering = false;
             function log(m) {
               try { window.webkit.messageHandlers.\(YouTubeEmbedConfig.handlerName).postMessage('log:' + m); } catch (err) {}
             }
@@ -297,21 +298,24 @@ private enum YouTubeEmbedHTML {
               try { window.webkit.messageHandlers.\(YouTubeEmbedConfig.handlerName).postMessage('failed'); } catch (err) {}
             }
             function onYouTubeIframeAPIReady() {
+              if (failed) { return; }
               player = new YT.Player('player', {
                 videoId: \(videoIDLiteral),
                 playerVars: { \(vars), enablejsapi: 1, origin: '\(origin)' },
                 events: {
                   onReady: function (e) {
-                    // A removed / region-blocked video reports 0 duration on ready: treat as a failure so
-                    // the caller can fall back even when no onError fires.
-                    if (!e.target.getDuration || e.target.getDuration() === 0) { /* may still load; guarded by watchdog */ }
+                    if (failed || ready) { return; }
+                    ready = true;
+                    if (interactive) { setTimeout(function () { checkStart(true); }, 7000); }
                     \(onReady)
                   },
                   // Record that playback actually began so the watchdog can distinguish a real start from a
                   // stuck player that never errors (e.g. an embedder-verification block that shows the 152
                   // card without firing onError). Buffering can precede the first actual frame.
                   onStateChange: function (e) {
-                    if (e.data === YT.PlayerState.PLAYING || (!interactive && e.data === YT.PlayerState.BUFFERING)) { started = true; }
+                    if (failed) { return; }
+                    if (e.data === YT.PlayerState.BUFFERING) { sawBuffering = true; }
+                    if (e.data === YT.PlayerState.PLAYING || (!interactive && sawBuffering)) { started = true; }
                     \(onStateChange)
                   },
                   // 2 invalid param, 5 HTML5 error, 100 removed/private, 101 & 150 embedding disabled,
@@ -329,25 +333,29 @@ private enum YouTubeEmbedHTML {
                 }
               });
             }
-            // An interactive player may be waiting for its first frame long after
-            // the API is ready. Only an absent player has the short startup limit.
+            // The iframe can take longer to arrive than a loaded player takes to start.
+            // Remember short buffering events even when the next state is "unstarted".
             function checkStart(allowBuffering) {
               if (started || failed) { return; }
-              if (!window.YT || !window.YT.Player || !player) { fail(); return; }
               try {
-                if (player.getCurrentTime && player.getCurrentTime() > 0) { return; }
-                var state = player.getPlayerState && player.getPlayerState();
-                if (interactive && typeof state === 'number' && YT.PlayerState) {
-                  if (state === YT.PlayerState.PAUSED || state === YT.PlayerState.CUED) { return; }
-                  if (allowBuffering && state === YT.PlayerState.BUFFERING) {
-                    setTimeout(function () { checkStart(false); }, 20000);
-                    return;
-                  }
+                if (player && player.getCurrentTime && player.getCurrentTime() > 0) { return; }
+                if (interactive && player && player.getPlayerState && YT.PlayerState) {
+                  var state = player.getPlayerState();
+                  if (state === YT.PlayerState.PLAYING || state === YT.PlayerState.PAUSED || state === YT.PlayerState.CUED) { return; }
+                  if (state === YT.PlayerState.BUFFERING) { sawBuffering = true; }
                 }
               } catch (err) {}
+              if (allowBuffering && sawBuffering) {
+                setTimeout(function () { checkStart(false); }, 20000);
+                return;
+              }
               fail();
             }
-            setTimeout(function () { checkStart(true); }, 7000);
+            if (interactive) {
+              setTimeout(function () { if (!ready && !started) { fail(); } }, 15000);
+            } else {
+              setTimeout(function () { checkStart(false); }, 7000);
+            }
           </script>
           <script async src="https://www.youtube.com/iframe_api"></script>
         </body>

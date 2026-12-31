@@ -267,3 +267,9 @@ xcrun clang -fobjc-arc -fblocks -Werror -Iapp/Sources/Player \
     "$dir/check-window.m" -framework Foundation -framework Network -o "$dir/check-window"
 "$dir/check-window"
 echo "Trailer window validation, retries and Apple playback wiring passed"
+
+# Keep the embed page private in the app and execute its actual JavaScript offline.
+cat app/SourcesiOS/YouTubeEmbedView.swift app/Tests/TrailerEmbedStartTests.swift > "$dir/embed.swift"
+xcrun swiftc -swift-version 6 -warnings-as-errors -parse-as-library \
+  app/SourcesShared/WebEmbeddingSafety.swift "$dir/embed.swift" -o "$dir/embed"
+"$dir/embed"

@@ -81,10 +81,14 @@ assert 'resolveManualTrailer(title: label, videoID: video.key, current: isCurren
 for section in phone.split('struct iOSEpisodeStreams: View {'):
     row = block(section, 'private func playTrailerStream(')
     assert 'resolveTrailerLaunch(for: stream, title: name, current: isCurrent)' in row
+    assert 'manualTrailerTask = task' in row and 'if manualTrailerTask == task { manualTrailerTask = nil }' in row
+    assert 'manualTrailerTask?.cancel()' in section and 'ProgressView("Loading trailer…")' in section
     assert 'generation == quickWatchRouteGeneration' in row and 'owner.stillOwnsCurrentContext' in row
     assert 'stationRevision == LiveStationPrivacy.shared.revision' in row and 'isCurrent() else { return }' in row
 assert 'episodeTargetIsCurrent(' in row
 hero = Path('app/SourcesiOS/FeaturedHeroView.swift').read_text()
+for screen in [phone, hero]:
+    assert 'argument: String(localized: "Trailer unavailable")' in block(screen, 'private func showTrailerNotice(')
 button = block(hero, 'private func playHeroTrailer(')
 assert 'iOSDetailView.resolveManualTrailer(' in button and 'model.hero?.id == hero.id' in button
 assert '.onDisappear { cancelTrailerLookup() }' in hero and '.onValueChange(of: model.hero?.id)' in hero
@@ -153,5 +157,5 @@ print("Poster trailer actions and explicit full-player routing are wired on Appl
 PY
 swiftc -j 2 -parse-as-library -swift-version 6 -warnings-as-errors \
     app/SourcesShared/{ProfileAddonPreferences,FullscreenPlaybackGate,ValueChangeObservation,PosterTrailerMenu}.swift \
-    app/Tests/PosterTrailerSessionTests.swift -o "$dir/poster-session"
+    app/SourcesiOS/TrailerPlayer.swift app/Tests/PosterTrailerSessionTests.swift -o "$dir/poster-session"
 "$dir/poster-session"

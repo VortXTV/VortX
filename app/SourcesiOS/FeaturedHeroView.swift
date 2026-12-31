@@ -640,7 +640,7 @@ struct FeaturedHeroView: View {
         // The capsule is visual-only (allowsHitTesting false, no focus); speak it so a VoiceOver user who
         // tapped Trailer gets the same feedback instead of the tap appearing to do nothing.
         #if canImport(UIKit)
-        UIAccessibility.post(notification: .announcement, argument: "Trailer is preparing, try again shortly")
+        UIAccessibility.post(notification: .announcement, argument: String(localized: "Trailer unavailable"))
         #endif
         trailerNoticeTask?.cancel()
         trailerNoticeTask = Task { @MainActor in
