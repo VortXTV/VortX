@@ -689,7 +689,10 @@ enum AppleCWSelectionTests {
                            "Example S2 - 12 episodes", "Example.S2.1080p.WEB-DL.DDP5.1.H.264-SubGroup", "Example S2 [1080p]\n👤 12 💾 1.4 GB",
                            "Example S02 (01-12) [1080p]", "Example Season 2 12 Episodes", "Example Season 2 Part 1", "Example Season 2 (Part 1 + Part 2)",
                            "Example Season 2 (Parts 1-2)", "Example S2 Part 1, Part 2", "Example (Season 2 + OVA) [1080p]", "Example Season 2 [BD] + Specials",
-                           "Example Season 2 and OVA", "Example Season 2 (w/ Extras)", "Example Season 2, Movie", "Example S2 [DV P8] (2025-10-12)"] {
+                           "Example Season 2 and OVA", "Example Season 2 (w/ Extras)", "Example Season 2, Movie", "Example S2 [DV P8] (2025-10-12)",
+                           "Example Season 2 (12 + 1 OVA)", "Example Season 2 (13 Episodes + 3 Specials)", "Example Season 2 + All Extras",
+                           "Example Season 2 (w/OVA)", "Example Season 2 plus OVA", "Example Season 2 with 2 OVAs", "Example S2 [H 265 - 10 bit]",
+                           "Example S2 [8-10 Mbps]", "Example S2 [DCI-P3]", "Example Season 2 (24-25 min)", "Example Season 2 (Part 1 + Part 2)/Part 1"] {
                 let first = filed(folder, "01")
                 check(afterwards(2, 1, (1, 12), [first]) == first, "the first file in \(folder) opens after the last one of season 1")
                 check(afterwards(2, 1, (1, 12), [filed(folder, "02")]) == nil && afterwards(2, 1, (1, 12), [filed("Example Season 1", "01")]) == nil
@@ -708,12 +711,23 @@ enum AppleCWSelectionTests {
                            "Example 2nd Season Second Cour", "Example Season 2 Second Half", "Example Season 2 Vol. 3", "Example Season 2 Part 2 + OVA",
                            "Example Season 2 (13-24)", "Example S2 [1080p][E13-E24]", "Example Season 2 [13 ~ 24]", "Example Season 2 OVA", "Example S2 [1080p] (OVAs)",
                            "Example 2nd Season Specials", "Example Season 2/Extras", "Example Season 2 - Movie", "Example Season 2 Recap", "Example Season 2 Mini Anime",
-                           "Example Season 2 OVA Part 1", "Example OVA Season 2"] {
+                           "Example Season 2 OVA Part 1", "Example OVA Season 2", "Example Season 2 (Part 1 + Part 2)/Part 2",
+                           "Example Season 2 (Part 1 + Part 2) \u{2508}\u{27A4} Part 2", "Example Season 2 (Part 1 + Part 2)/OVA", "Example S02 Parte 2",
+                           "Example S02 Partie 2", "Example S02 Teil 2", "Example Season 2 [13-24END]", "Example Season 2 (13 to 24)", "Example Season 2 (Ep 13 - Ep 24)",
+                           "Example Season 2 (5-8)", "Example Season 2 Part 2 Vol. 1", "Example Season 2 Latter Half", "Example 2nd Cour [Season 2]",
+                           "Example Part 2 (S2)", "Example Season 2 Omake"] {
                 check(opensOnlyLabelled(filed(folder, "01")), "file 01 is not the first of season 2 in " + folder)
             }
-            for name in ["[SubGroup] Example Season 2 Part 2 - 01 (1080p).mkv", "[SubGroup] Example S2 OVA - 01 (1080p).mkv"] {
+            for name in ["[SubGroup] Example Season 2 Part 2 - 01 (1080p).mkv", "[SubGroup] Example S2 OVA - 01 (1080p).mkv",
+                         "[SubGroup] Example - 01 [OVA].mkv", "[SubGroup] Example - 01 (Part 2).mkv"] {
                 check(opensOnlyLabelled(file(name, path: "part", label: "1080p", release: "addon|1080p|WEB-DL", about: "Example Season 2\n" + name)),
                       "the season folder does not make this the first file of season 2: " + name)
+            }
+            // The season in the name of the file, with words that change nothing, does not stand in the way of its folder.
+            for name in ["[SubGroup] Example S2 (2025) - 01.mkv", "[SubGroup] Example S2 [1080p] - 01.mkv", "[SubGroup] Example Season 2 Dual Audio - 01.mkv",
+                         "[SubGroup] Example Season 2 Part 1 - 01.mkv", "[SubGroup] Example S2 v2 - 01.mkv"] {
+                let first = file(name, path: "named", label: "1080p", release: "addon|1080p|WEB-DL", about: "Example (Season 2)\n" + name)
+                check(afterwards(2, 1, (1, 12), [first]) == first, "the first file of its season folder opens: " + name)
             }
             // However the name joins the season and the number, they belong together, and later numbers do not count.
             for form in ["Example.S02.%@.1080p.mkv", "Example.S02.-.%@.1080p.mkv", "Example S02-%@ 1080p.mkv", "Example_S02_%@_1080p.mkv",

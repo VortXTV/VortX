@@ -607,20 +607,28 @@ struct CWInstalledSource: Sendable {
     }
 
     /// A season whose line names something that can start at 01 again: "Season 2 Part 2", "Season 2 (13-24)" or "Season 2 OVA".
-    /// "Part 1, Part 2" holds the start of the season as well, and an extra that is only added, as in "Season 2 + OVA", does no harm.
-    private static let restartedSeason: String = {
+    /// "Part 1, Part 2" holds the start of the season as well, and an extra that is only added, as in "Season 2 + 2 OVAs", does no harm.
+    /// `folder` finds the same words as a folder of their own inside a pack, `file` finds them right behind the number of a file.
+    private static let restarts: (season: String, folder: String, file: String) = {
         func word(after: String = "", _ forms: String...) -> String {
             #"(?<![\p{L}\p{N}])"# + after + "(?:" + forms.joined(separator: "|") + #")(?![\p{L}\p{N}])"#
         }
-        let notAdded = #"(?<![+&][ ._]?)(?<!(?:and|with|w/|incl\.|including)[ ._])"#
-        let part = "(?:part|pt|cour|vol(?:ume)?)s?[ ._-]*", firstPart = word(part + "(?:0?1|i|one)")
-        let later = word(after: notAdded, part + "(?:0?[2-9]|1[0-9]|i{2,3}|iv|two|three|four)", "p[ ._-]?0?[2-4]",
-                         "(?:[2-9](?:nd|rd|th)|second|third|final)[ ._-]+(?:part|cour|half)",
-                         #"(?<![0-9]\p{Pd})(?:ep?|episodes?)?[ ._]*0*(?:[2-9]|[1-9][0-9]{1,2})[ ]?[\p{Pd}~][ ]?(?:ep?)?[0-9]{2,3}(?!\p{Pd}[0-9])"#)
-        let extra = word(after: notAdded + "(?<!,[ ._]?)",
-                         "(?:ova|oad|special|sp|ncop|nced|extra|bonus|movie|recap|short|mini[ ._-]anime)s?[0-9]*")
-        return "(?im)^(?>.*?" + headedSeason + ")(?:(?!.*" + firstPart + ").*?" + later + "|.*?" + extra + ")|"
-            + word("ovas?", "oads?", "specials") + #"[ ._()\[\]\p{Pd}]{1,4}"# + headedSeason
+        let count = "(?:(?:[0-9]{1,2}|all|bd|the)[ ._])?"
+        let notAdded = #"(?<![+&＋][ ._]{0,2}"# + count + #")(?<!(?<!\p{L})(?:and|with|plus|w/|incl\.?|inc\.?|including|et|con|und)[ ._]{0,2}"# + count + ")"
+        let ends = #"(?:0?[2-9]|1[0-9]|i{2,3}|ii|iv|v|Ⅱ|Ⅲ|two|three|four|five)"#
+        let part = "(?:part(?:e|ie)?|teil|част[ьи]|pt|cour)s?[ ._-]*", volume = "vol(?:ume)?s?[ ._-]*", first = "(?:0?1|i|one)"
+        let half = "(?:[2-9](?:nd|rd|th)|second|third|final|latter)[ ._-]+(?:part|cour|half)", short = #"(?<!dci[ -])p[ ._-]?0?[2-4]"#
+        let episode = #"(?:e(?:p(?:isode)?s?)?[ ._]{0,2})?"#
+        let range = #"(?<![0-9]\p{Pd})第?"# + episode + #"[ ._#]{0,3}0*(?:[2-9]|[1-9][0-9]{1,2})[ ]?(?:[\p{Pd}~～]|to)[ ]?#?"# + episode
+            + #"[0-9]{2,3}(?!\p{Pd}[0-9])(?![ ]?(?:bits?|fps|min|[mg]b|[mg]bps|k?hz))(?:end|fin|\p{Han}+)?"#
+        let extras = "(?:ova|oad|oav|ова|special|спешл|sp|ncop|nced|extra|bonus|movie|recap|short|omake|mini[ ._-]anime|picture[ ._-]drama|特典|特別編)(?:s|ы)?[0-9]*"
+        let line = "^(?>.*?" + headedSeason + ")"
+        return ("(?im)" + line + "(?:(?!.*" + word(part + first) + ").*?" + word(after: notAdded, part + ends, short, half, range, #"第?[2-9]クール"#)
+                    + "|(?!.*" + word(volume + first) + ").*?" + word(after: notAdded, volume + ends)
+                    + "|.*?" + word(after: notAdded + "(?<!,[ ._]?)", extras) + "|.*?" + #"[\[(【]0?[2-9]\p{Pd}0?[2-9][\])】]"# + ")|"
+                    + word("ovas?", "oads?", "specials", part + ends, half, range) + #"[ ._()\[\]\p{Pd}]{1,4}"# + headedSeason,
+                #"(?im)(?:^|(?<!w)[/➤>|])[^\p{L}\p{N}\n/]{0,4}(?:"# + part + ends + "|" + short + "|" + half + "|" + range + "|" + extras + #")[^\p{L}\p{N}\n/]{0,4}(?:/|$)"#,
+                #"(?i)[ _]\p{Pd}[ _]+[0-9]{1,3}[ _]*[\[(](?:"# + part + ends + "|" + half + "|" + extras + #")[\])]"#)
     }()
 
     /// Whether the text above a file names this season from its start and no other. "Seasons 2 and 3" does not say whose file 01 is.
@@ -628,7 +636,12 @@ struct CWInstalledSource: Sendable {
         let filename = row.behaviorHints?.filename
         guard headingSeason(name: row.name, description: row.description, filename: filename) == season else { return false }
         let text = [row.name, row.description].compactMap { $0 }.joined(separator: "\n").replacingOccurrences(of: filename ?? "", with: "")
-        guard season == 0 || !StreamRanking.matches(text, restartedSeason) else { return false }
+        if season != 0 {
+            // The name of the file can say the same: "Season 2 Part 2 - 01" or "Example - 01 [OVA]".
+            let own = [looseNumber(filename).map { String($0.lead) }, filename].compactMap { $0 }
+            guard !StreamRanking.matches(text, restarts.season), !StreamRanking.matches(text, restarts.folder),
+                  !own.contains(where: { StreamRanking.matches($0, $0 == filename ? restarts.file : restarts.season) }) else { return false }
+        }
         return (1...40).allSatisfy { $0 == season || !DebridFile.permitsSeason($0, in: text) }
     }
 
@@ -680,7 +693,7 @@ struct CWInstalledSource: Sendable {
         func startsSeason(_ row: CoreStream, _ season: Int) -> Bool {
             let name = row.behaviorHints?.filename, text = [row.name, row.description, name]
             if let known = firstOfSeason[text] { return known }
-            let answer = Self.isFiled(row, underSeason: season) && Self.looseNumber(name) == nil
+            let answer = Self.isFiled(row, underSeason: season)
             firstOfSeason[text] = answer
             return answer
         }
