@@ -182,7 +182,7 @@ export function directFileRecovery(input: {
   const selection = JSON.stringify(selected);
   let replacement: { row: Stream; receipt: string } | undefined;
   let prior: { url: string; row: typeof replacement } | undefined;
-  let requested = false, pending = false, unchanged = false, unavailable = false;
+  let requested = false, pending = false, unchanged = false, unavailable = false, retainedOnly = false;
   // Identical repeats cannot authorise a replacement. Every declaration of
   // the mounted address must still agree before it can be reopened in place.
   const listed = (group: StreamGroup, url: string, at: number) => {
@@ -197,19 +197,20 @@ export function directFileRecovery(input: {
     current,
     measuredOnly: !key || key !== fileKey(base, selected, episode, started),
     unavailable: () => unavailable,
+    retryNow: () => unchanged,
     expired: () => sourceExpired(new URL(mountedUrl), Date.now(), episode),
     // A transient connection loss can leave the installed file unchanged.
     // An unreachable provider gives no new file identity or permission to switch.
     reopen(url: string) {
-      if ((!unchanged && !unavailable) || pending || mountedUrl !== url || !current() || sourceExpired(new URL(url), Date.now(), episode)) return false;
-      unchanged = unavailable = false;
+      if ((!unchanged && !unavailable && !retainedOnly) || pending || mountedUrl !== url || !current() || sourceExpired(new URL(url), Date.now(), episode)) return false;
+      unchanged = unavailable = retainedOnly = false;
       return true;
     },
     // Only the player can confirm sustained playback on the most recent
     // address. An immediate second failure shares the first attempt's budget.
     rearm(url: string) {
       if (!pending && url === mountedUrl && current()) {
-        unchanged = unavailable = false;
+        unchanged = unavailable = retainedOnly = false;
         prior = undefined;
         requested = false;
       }
@@ -265,7 +266,7 @@ export function directFileRecovery(input: {
           const copy = witness ? streams.find(matches) : undefined;
           if (copy?.url) {
             const address = canonicalAddress(copy.url);
-            unchanged = !!address && streams.every(row => !row.url || canonicalAddress(row.url) !== address || matches(row));
+            retainedOnly = !!address && streams.every(row => !row.url || canonicalAddress(row.url) !== address || matches(row));
           }
         }
         return null;

@@ -1802,9 +1802,14 @@ for (const n of [0,1,2]) for (const delivery of ["direct mp4","proxy mkv"]) {
       }
       const before = route.opens.slice();
       t.mock.timers.enable({apis:["Date","setTimeout"],now:Date.now()});
-      const first = await interrupt(300,2,"HTTP 503");
+      let first = await interrupt(300,2,"HTTP 503");
+      if (condition !== "unavailable") {
+        assert.deepEqual(route.opens,[...before,original.url],"one immediate read of the same verified address");
+        before.push(original.url);
+        first = await interrupt(0,4,condition === "empty text" ? "" : "HTTP 503");
+      }
       await waitForRepair(t,4999);
-      assert.deepEqual(route.opens,before,"do not spend the return on an immediate 503");
+      assert.deepEqual(route.opens,before,"the next read must wait for the server");
       assert.equal(video(),first);
       await waitForRepair(t,1);
       assert.deepEqual(route.opens,[...before,original.url]);
@@ -2039,9 +2044,10 @@ for (const n of [0,1,2]) for (const expires of [3,8]) {
     original.url += "?expires=" + (Date.now() + expires*1000);
     const source = i => i === n ? original : recoveryFile(i,"direct mp4","old");
     await startRepair(t,n,"direct mp4",() => [original],false,source);
-    const before = route.opens.length;
     t.mock.timers.enable({apis:["Date","setTimeout"],now:Date.now()});
     await interrupt(300,2,"503");
+    const before = route.opens.length;
+    await interrupt(0,4,"");
     await waitForRepair(t,5000);
     if (expires > 5) {
       assert.equal(route.opens.length,before+1);
@@ -2073,13 +2079,14 @@ for (const n of [0,1,2]) {
     test("interruption during the first file outage wait (" + n + ", " + action + ")", async t => {
       const original = recoveryFile(n,"direct mp4","old");
       await startRepair(t,n,"direct mp4",() => [original]);
-      const before = route.opens.length;
       t.mock.timers.enable({apis:["Date","setTimeout"],now:Date.now()});
-      const first = await interrupt(300,2,"HTTP 503");
+      await interrupt(300,2,"HTTP 503");
+      const before = route.opens.length;
+      const first = await interrupt(0,4,"");
       if (action === "seek") host.querySelector("#pl-rew").click();
       if (action === "skip") host.querySelector("#pl-ff").click();
       if (action === "seek" || action === "skip") {
-        assert.equal(first.currentTime,action === "seek" ? 290 : 310);
+        assert.equal(first.currentTime,0,"a failed reload has no usable playhead");
         // The failed media element never emits seeked in Chrome.
         first.seeking = true;
         first.dispatchEvent(new FakeEvent("seeking"));
@@ -2599,4 +2606,58 @@ for (const n of [0,1]) for (const kind of ["proxy mp4","playback mp4","direct mp
       assert.equal(playing().currentTime,320);
     });
   }
+}
+
+for (const n of [0,1,2]) for (const action of ["plays","network again","empty text","Back","seek twice","controller","stale","switch","pause","auth","expired"]) {
+  if (n === 0 && action === "switch") continue;
+  test("one fast read before the two bounded waits (" + [n,action] + ")", async t => {
+    const original = recoveryFile(n,"direct mp4","old");
+    const reads = await startRepair(t,n,"direct mp4",() => [original]);
+    const before = route.opens.slice();
+    t.mock.timers.enable({apis:["Date","setTimeout"],now:Date.now()});
+    const old = await interrupt(340,2,"HTTP 503");
+    assert.deepEqual(route.opens,[...before,original.url]);
+    assert.notEqual(video(),old);
+    if (action === "plays") {
+      video().dispatchEvent(new FakeEvent("loadedmetadata"));
+      assert.equal(playing().currentTime,340);
+      await waitForRepair(t,15000);
+      assert.equal(route.opens.length,before.length+1);
+      return;
+    }
+    Object.assign(video(),{duration:NaN,readyState:0});
+    const quick = await interrupt(0,action === "network again" ? 2 : 4,action === "auth" ? "403 Forbidden" : "");
+    if (action === "Back") player.close();
+    if (action === "switch") { await next(); await flush(); }
+    if (action === "stale") updateSettings({audioLang:"de"});
+    if (action === "pause") quick.dispatchEvent(new FakeEvent("pause"));
+    if (action === "expired") quick.error = {code:4,message:"HTTP 410 Link expired"};
+    if (action === "seek twice") for (const _ of [1,2]) host.querySelector("#pl-ff").click();
+    if (action === "controller") assert.equal(player.handlePlayerGamepad({action:"seekBack",multiplier:1}),true);
+    await waitForRepair(t,4999);
+    const requests = () => route.opens.filter(url => url === original.url).length;
+    assert.equal(requests(),2);
+    await waitForRepair(t,1);
+    if (["Back","switch","stale","pause","auth","expired"].includes(action)) {
+      await waitForRepair(t,20000);
+      assert.equal(requests(),2);
+      return;
+    }
+    assert.equal(requests(),3);
+    const delayed = await interrupt(0,4,"");
+    delayed.dispatchEvent(new FakeEvent("error"));
+    await waitForRepair(t,9999);
+    assert.equal(requests(),3);
+    await waitForRepair(t,1);
+    assert.equal(requests(),4);
+    if (action === "seek twice" || action === "controller") {
+      video().dispatchEvent(new FakeEvent("loadedmetadata"));
+      assert.equal(playing().currentTime,action === "controller" ? 330 : 360);
+    } else {
+      await interrupt(0,2,"503");
+      await waitForRepair(t,120000);
+      assert.equal(requests(),4,"an intermediate error cannot refill the budget");
+    }
+    assert.deepEqual(reads,[n]);
+  });
 }

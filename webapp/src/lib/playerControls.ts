@@ -168,6 +168,7 @@ export interface PlayerControlsCtx {
   onShowSources?: () => boolean;
   onRetryEpisode?: () => boolean;
   onResumeFailedSource?: () => boolean;
+  onReconnectSkip?: (delta: number) => boolean;
   onViewerSeek?: (position: number) => void;
   onAutomaticSeek?: (position: number) => void;
   speedMemory?: SpeedMemory;
@@ -538,10 +539,10 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     else ctx.onViewerSeek?.(time);
   };
   $("pl-rew")!.addEventListener("click", () => {
-    if (ownsVideo()) manualSeek(Math.max(0, video.currentTime - ctx.skipStep));
+    if (ownsVideo() && !ctx.onReconnectSkip?.(-ctx.skipStep)) manualSeek(Math.max(0, video.currentTime - ctx.skipStep));
   });
   $("pl-ff")!.addEventListener("click", () => {
-    if (ownsVideo()) manualSeek(Math.min(video.duration || Infinity, video.currentTime + ctx.skipStep));
+    if (ownsVideo() && !ctx.onReconnectSkip?.(ctx.skipStep)) manualSeek(Math.min(video.duration || Infinity, video.currentTime + ctx.skipStep));
   });
 
   // ---- seek (preview locally, commit only on release) ----
@@ -2342,7 +2343,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   let lastTap = 0;
   let tapTimer = 0;
   const seekBy = (delta: number) => {
-    if (!onDemand() || !canGesture() || !Number.isFinite(delta)) return;
+    if (!canGesture() || !Number.isFinite(delta) || ctx.onReconnectSkip?.(delta) || !onDemand()) return;
     manualSeek(Math.min(video.duration, Math.max(0, video.currentTime + delta)));
     flash(delta < 0 ? `« ${Math.abs(delta)}s` : `${delta}s »`);
   };
@@ -2881,6 +2882,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     e.preventDefault();
     const { total, step } = wheelStep(seekWheel, e.deltaY * scale);
     seekWheel = total;
+    if (step !== 0 && canSeek() && ctx.onReconnectSkip?.(step * ctx.skipStep)) return;
     if (step !== 0 && Number.isFinite(video.duration)) {
       cancelSeek();
       manualSeek(Math.min(video.duration, Math.max(0, video.currentTime + step * ctx.skipStep)));
@@ -3210,6 +3212,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       gamepadButtons(subs ? subsMenu : settingsMenu)[0]?.focus();
       return true;
     }
+    if (seek && canSeek() && ctx.onReconnectSkip?.((action === "seekForward" ? 1 : -1) * ctx.skipStep * multiplier)) return true;
     if (!onDemand() || !canSeek() || !Number.isFinite(video.currentTime)) return false;
     if (seek) {
       const delta = ctx.skipStep * multiplier;
@@ -3358,7 +3361,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     isPrompting: stillWatching.isPrompting,
     holdKey,
     stepSpeed,
-    seekKey: keys.press,
+    seekKey: (event, delta) => (canSeek() && ctx.onReconnectSkip?.(delta)) || keys.press(event, delta),
     manualSkip,
     retirePicture() {
       frameSave?.hide();
