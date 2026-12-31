@@ -1065,6 +1065,14 @@ extension EpisodeAudioSelectionTests {
                       chosen([ghost, silence], episodeTitle: name) == ghost,
                       "a missing or translated catalogue title preserves the watched encoder")
             }
+            for title in ["The Interview", "Inside the Episode", "Recap"] {
+                let match = unmeasured(title)
+                for name in [nil, "Le lendemain"] {
+                    check(chosen([silence, match], episodeTitle: name) == match &&
+                          chosen([match, silence], episodeTitle: name) == match,
+                          "another team cannot suppress an unmeasured episode named \(title)")
+                }
+            }
             let recap = unmeasured("Recap")
             check(chosen([recap, silence], episodeTitle: "Recap") == recap && chosen([recap]) == recap,
                   "keep a real episode called Recap and a sole unmeasured match")
@@ -1104,6 +1112,11 @@ extension EpisodeAudioSelectionTests {
                 for peers in [[other], [rounded], [other, rounded]] {
                     check(winner(peers + [exact]) == exact && winner([exact] + peers) == exact,
                           "the watched cut wins over another upload or a larger file \(path) \(suffix) \(peers.count)")
+                }
+                for label in ["Interview", "Previously.On", "Inside.The.Episode", "Bonus", "Extras"] {
+                    let clip = member(2, label + "." + suffix, "clip", size: 300_000_000)
+                    check(winner([clip, exact]) == exact && winner([exact, clip]) == exact,
+                          "a clip label after the height must not inherit the size exception \(label) \(path) \(suffix)")
                 }
                 let bonus = member(2, "Behind.the.Scenes." + suffix, "c", size: 18_000_000)
                 check(winner([bonus, other]) == other, "an extra must not defeat the complete episode")
@@ -2060,6 +2073,10 @@ extension EpisodeAudioSelectionTests {
                 }
                 for (heading, series, member) in [
                     ("[www.Example.org] - DAN DA DAN S01", "Dandadan", "Dandadan"),
+                    ("[Judas] IT Welcome to Derry (Season 1)", "IT Welcome to Derry", "IT.Welcome.to.Derry"),
+                    ("[Judas] IT Welcome to Derry [S01]", "IT Welcome to Derry", "IT.Welcome.to.Derry"),
+                    ("[Judas] IT Welcome to Derry: Season 1", "IT Welcome to Derry", "IT.Welcome.to.Derry"),
+                    ("[Judas] IT Welcome to Derry — Season 1", "IT Welcome to Derry", "IT.Welcome.to.Derry"),
                     ("[TGx] IT Welcome to Derry The Complete Series Seasons 1-2", "IT Welcome to Derry", "IT.Welcome.to.Derry"),
                     ("www.Example.org - Russian Doll (2025) S01", "Russian Doll", "Russian.Doll"),
                     ("[Archive] La Casa de Papel Complete Series Season 1", "La Casa de Papel", "La.Casa.de.Papel"),
@@ -2127,6 +2144,23 @@ extension EpisodeAudioSelectionTests {
                 owner.automaticGroups(ticket.groups ?? [], choice: chosen, season: 1, episode: 2,
                     episodeTitle: episodeTitle, directOnly: prepared, cold: prepared ? nil : ticket, watching: playing,
                     checkingAudioFor: meta.name).flatMap(\.streams)
+            }
+            let actual = titled("Previously.On", size: 0)
+            let dubbed = titled("ITALIAN", size: 0)
+            for prepared in [false, true] {
+                for pair in [[actual, dubbed], [dubbed, actual]] {
+                    let ticket = live(pair[0], watching: playing, siblings: [pair[1]])
+                    check(selected(ticket, prepared: prepared, episodeTitle: "Le lendemain").first == actual,
+                          "a different dub must not suppress a possible translated episode title")
+                }
+            }
+            for title in ["The.Interview", "Inside.The.Episode"] {
+                let match = titled(title, size: 0)
+                for prepared in [false, true] {
+                    let ticket = live(sibling, watching: playing, siblings: [match])
+                    check(selected(ticket, prepared: prepared, episodeTitle: "Le lendemain").first == match,
+                          "an unmeasured \(title) still belongs to the watched team")
+                }
             }
             let unexpected = row(2, release: format, extra: ["description": "Other Series S01"])
             let plainSibling = live(unexpected, watching: playing, siblings: [sibling])

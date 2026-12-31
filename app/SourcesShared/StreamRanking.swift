@@ -1273,6 +1273,7 @@ enum StreamRanking {
     }
 
     private static let supplementLabel = #"behind[ ._-]+the[ ._-]+scenes|deleted[ ._-]+scenes?|featurettes?"#
+    private static let competingLabel = #"interviews?|inside[ ._-]+the[ ._-]+episode|previously[ ._-]+on"#
     private static let shortLabel = #"recap|teaser|promo|preview|trailers?|sneak[ ._-]+peek|making[ ._-]+of|bloopers?"#
 
     // A short label needs a size comparison, or a competing full episode
@@ -1282,7 +1283,7 @@ enum StreamRanking {
         let size = stream.behaviorHints?.videoSize ?? 0
         let short = competing || (size > 0 && size <= watched / 2)
         var labels = short ? supplementLabel + "|" + shortLabel : supplementLabel
-        if competing { labels += #"|interviews?|inside[ ._-]+the[ ._-]+episode|previously[ ._-]+on"# }
+        if competing { labels += "|" + competingLabel }
         let name = episodeBasename(stream)
         let file = name.isEmpty ? perFileURLLabel(stream)?.lowercased() ?? "" : name
         guard boundedMatch(file, labels) else { return false }
@@ -1332,6 +1333,11 @@ enum StreamRanking {
         // The prior size may be the whole season. Allow a revised member from
         // the same team only for Next, never to establish a remembered link.
         guard allowRevisedEdition, let team = episodeFile(watched).teamKey, team == episodeFile(stream).teamKey else { return false }
+        // A real episode title precedes the height. A clip label among
+        // the technical tags cannot justify the season-pack size allowance.
+        let labels = supplementLabel + "|" + shortLabel + "|" + competingLabel + "|sample|bonus|extras?"
+        let suffix = withoutSubtitleLabels(String(next.technical), pattern: episodeSubtitleLabelPattern)
+        if matches(suffix, #"[ ._]+(?:[\[(]\s*)?(?:\#(labels))(?![a-z0-9])"#) { return false }
         if named { return true }
         let revisions = ["repack", "proper", "real", "rerip", "internal", "hdr", "hdr10", "atmos"]
         var words = next.words.split(separator: " ")
@@ -1375,22 +1381,33 @@ enum StreamRanking {
             let seriesInFile = (file ?? last).flatMap { $0.utf8.count <= 1024 ? numberedTitle($0) : nil }
             // The add-on may join the words in the file (Dandadan) but
             // separate them in a heading (Dan Da Dan S01).
-            let packSuffix = #"(?=[ \t._-]+(?:(?:[\[(]?(?:19|20)\d{2}[\])]?|the|complete|series)[ \t._-]+){0,4}s(?:easons?[ \t._-]*)?\d{1,4}(?:e\d+)?(?![\p{L}\p{N}]))"#
+            let packSuffix = #"(?=[^\p{L}\p{N}\r\n]++(?:(?:(?:19|20)\d{2}|the|complete|series)[^\p{L}\p{N}\r\n]++){0,4}s(?:easons?[ \t._-]*)?\d{1,4}(?:e\d+)?(?![\p{L}\p{N}]))"#
             func heading(_ field: String?) -> String? {
-                guard let field, field.utf8.count <= 8192, field.contains(" "),
-                      let prefix = firstMatch(field, #"(?im)^[^\r\n]{2,240}?"# + packSuffix)
-                else { return nil }
-                // Ignore provider credits before the name, even when the
-                // catalogue joins words that are split in this heading.
-                let words = prefix.lowercased().split { !$0.isLetter && !$0.isNumber }
-                for case let title? in [series, seriesInFile] where !title.isEmpty && title.utf8.count <= 256 {
-                    let key = title.lowercased().filter { $0.isLetter || $0.isNumber }
-                    var start = words.endIndex, length = 0
-                    while start > 0, length < key.count {
-                        start -= 1
-                        length += words[start].count
+                guard let field, field.utf8.count <= 8192, field.utf8.contains(32),
+                      let re = regex(#"(?i)(?<=[^\p{L}\p{N}\r\n])s(?:easons?[ \t._-]*+)?\d{1,4}(?:e\d++)?(?![\p{L}\p{N}])"#),
+                      let match = re.firstMatch(in: field, range: NSRange(field.startIndex..., in: field)),
+                      let start = Range(match.range, in: field)?.lowerBound else { return nil }
+                // Read only the line that actually names a season.
+                let prefix = field.utf8[..<start].suffix(256)
+                let lineStart = prefix.lastIndex { $0 == 10 || $0 == 13 }.map { prefix.index(after: $0) } ?? prefix.startIndex
+                let line = String(decoding: prefix[lineStart...], as: UTF8.self)
+                var words = line.lowercased().split { !$0.isLetter && !$0.isNumber }
+                let names = [series, seriesInFile].compactMap { name -> String? in
+                    guard let name, !name.isEmpty, name.utf8.count <= 256 else { return nil }
+                    return name.lowercased().filter { $0.isLetter || $0.isNumber }
+                }
+                for _ in 0...4 {
+                    for key in names {
+                        var start = words.endIndex, length = 0
+                        while start > 0, length < key.count {
+                            start -= 1
+                            length += words[start].count
+                        }
+                        if length > 0, words[start...].joined() == key { return words[start...].joined(separator: " ") }
                     }
-                    if length > 0, words[start...].joined() == key { return words[start...].joined(separator: " ") }
+                    guard let last = words.last, ["the","complete","series"].contains(String(last)) ||
+                            (last.count == 4 && (1900...2099).contains(Int(last) ?? 0)) else { break }
+                    words.removeLast()
                 }
                 return nil
             }
@@ -1407,17 +1424,31 @@ enum StreamRanking {
                 // and punctuation. Never join a title across metadata lines.
                 let phrase = words.map(NSRegularExpression.escapedPattern(for:))
                     .joined(separator: #"[^\p{L}\p{N}\r\n]+(?:and[^\p{L}\p{N}\r\n]+)?"#)
-                let position = #"((?:(?m:^(?:[^\p{L}\p{N}\n]*title[ \t]*:)?)|"# + episodeMarker + #")[^\p{L}\p{N}\n]*)"#
-                let beforeSeason = #"(?<![\p{L}\p{N}])"# + phrase + packSuffix
-                let normal = position + phrase + #"(?![\p{L}\p{N}])"#
-                let pattern = (title == episode) ? normal : normal + "|" + beforeSeason
-                if let re = regex("(?i)" + pattern) { patterns.append(re) }
+                // Search for the title first. Scanning every character with
+                // the full episode and season patterns stalls long catalogues.
+                let after = title == episode ? "" : "(?:(" + packSuffix + "))?"
+                if let re = regex(#"(?i)(?<![\p{L}\p{N}])"# + phrase + #"(?![\p{L}\p{N}])"# + after) {
+                    patterns.append(re)
+                }
             }
-            guard !patterns.isEmpty else { return nil }
+            let position = #"(?i)(?:(?m:^(?:[^\p{L}\p{N}\n]*+title[ \t]*+:)?)|"# + episodeMarker + #")[^\p{L}\p{N}\n]*+\z"#
+            guard !patterns.isEmpty, let prefix = regex(position) else { return nil }
             func read(_ field: String?) -> String? {
                 guard var text = field, text.utf8.count <= 8192 else { return field }
                 for pattern in patterns {
-                    text = pattern.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text), withTemplate: "$1")
+                    let hits = pattern.matches(in: text, range: NSRange(text.startIndex..., in: text))
+                    var previous = 0
+                    let remove = hits.filter { hit in
+                        // An earlier occurrence already contains a word, so
+                        // no longer prefix could lead up to this title.
+                        let window = NSRange(location: previous, length: hit.range.location - previous)
+                        previous = hit.range.location
+                        return (hit.numberOfRanges > 1 && hit.range(at: 1).location != NSNotFound) ||
+                            prefix.firstMatch(in: text, range: window) != nil
+                    }
+                    for hit in remove.reversed() {
+                        if let r = Range(hit.range, in: text) { text.removeSubrange(r) }
+                    }
                 }
                 return text
             }

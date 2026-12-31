@@ -898,7 +898,26 @@ struct WatchedRelease: Sendable {
             if watchedSize > 0, (row.behaviorHints?.videoSize ?? 0) > 0 { return true }
             return !StreamRanking.isEpisodeSupplement(row, watched: 0, episodeTitle: episodeTitle, competing: true)
         }
-        let rows = preferred.isEmpty ? rows : preferred
+        var rows = rows
+        if !preferred.isEmpty, preferred.count < rows.count {
+            // "The Interview" can be the actual episode title, even when
+            // the catalogue is translated. Compare within one credit only.
+            // An unparsed final credit is a tie-breaker, never proof of identity.
+            func credit(_ row: CoreStream) -> String? {
+                guard let leaf = Self.memberLeaf(row) else { return nil }
+                if let team = StreamRanking.perFileTeam(leaf) { return team }
+                let stem = (leaf as NSString).deletingPathExtension
+                return stem.split { !$0.isLetter && !$0.isNumber }.last.map(String.init)
+            }
+            let alternatives = Set(preferred.filter {
+                permitsAudio($0, confirmingSelection: true, verifiedEdition: true)
+            }.compactMap(credit))
+            let keep = Set(preferred.compactMap(\.url))
+            rows.removeAll {
+                guard let url = $0.url, !keep.contains(url), let team = credit($0) else { return false }
+                return alternatives.contains(team)
+            }
+        }
         guard rows.count > 1, let watched = current?.behaviorHints?.videoSize, watched > 0,
               rows.contains(where: { row in
                   let size = row.behaviorHints?.videoSize ?? 0
