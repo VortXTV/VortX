@@ -120,6 +120,7 @@ import com.vortx.android.downloads.refreshDownloadedPlaybackAdmission
 import com.vortx.android.model.PreferredEpisode
 import com.vortx.android.model.StreamSource
 import com.vortx.android.player.atSourceSwitchPosition
+import com.vortx.android.player.episodeRetryStart
 import com.vortx.android.player.AutoAddLibrarySetting
 import com.vortx.android.player.BadSourceAutoRetrySetting
 import com.vortx.android.player.BingePrefetchConfig
@@ -1316,6 +1317,8 @@ fun VortXApp(
             var recoveringNearEnd by remember(playable) { mutableStateOf(false) }
             var manualSourcePick by remember(playable) { mutableStateOf(false) }
             var retryResumePositionMs by remember(playable) { mutableStateOf(playable.startPositionMs) }
+            var retryOpening by remember(historyIdentity) { mutableStateOf(false) }
+            var openingMount by remember { mutableStateOf<Any?>(null) }
             val mountedVm = remember(playable) { advanceVm }
             fun ownsReplacement(): Boolean = playing === playable && mountedVm === advanceVm &&
                 repo.continueWatchingOwner() == historyOwnerToken && advanceVm?.isRouteAdmissionCurrent() == true
@@ -1604,10 +1607,12 @@ fun VortXApp(
                     // detail ViewModel exists (a local download / ad-hoc play) or the kill switch
                     // [BadSourceAutoRetrySetting] is off.
                     episodeRecoveryPending = retryingSource && recoveringNearEnd,
+                    resumePendingEpisode = openingMount != null && openingMount === playable.mountIdentity,
                     onSourceFailed = if (advanceVm != null && BadSourceAutoRetrySetting.isEnabled(appContext)) {
-                        failed@{ positionMs, failed, nearEnd ->
+                        failed@{ positionMs, failed, nearEnd, resumePending ->
                             if (!ownsReplacement() || retryingSource || manualSourcePick) return@failed
                             retryResumePositionMs = positionMs
+                            retryOpening = resumePending
                             recoveringNearEnd = nearEnd
                             // SAME-SOURCE TIER FIRST (audit 05.1): a fresh mount of the same source heals
                             // link-shaped failures without a quality/continuity downgrade; hop only after.
@@ -1767,11 +1772,14 @@ fun VortXApp(
                                 // A pick made on the MANUAL fallback is the viewer's own, warned
                                 // choice: mark it userForcedSource so the player lets it play
                                 // instead of condemning it again (the never-poison gates stay on).
-                                playing = if (manualSourcePick) {
+                                val replacement = if (manualSourcePick) {
                                     pb.playable.atSourceSwitchPosition(retryResumePositionMs, historyIdentity.playable).copy(userForcedSource = true)
                                 } else {
                                     pb.playable
                                 }
+                                val start = replacement.episodeRetryStart(historyIdentity.playable, retryResumePositionMs, retryOpening)
+                                openingMount = replacement.mountIdentity.takeIf { start != null && start > 0L }
+                                playing = if (start != null) replacement.copy(startPositionMs = start) else replacement
                             }
                             is Playback.Failed -> {
                                 advanceVm.clearPlayback()

@@ -12,6 +12,7 @@ import com.vortx.android.player.PlaybackOwnerToken
 import com.vortx.android.player.PlayerEpisodeHistoryIdentity
 import com.vortx.android.player.PlayerProgressSnapshot
 import com.vortx.android.player.PlayerProgressTimeline
+import com.vortx.android.player.ManualEpisodeResume
 import com.vortx.android.player.PlayerState
 import com.vortx.android.player.canReportPlayerProgress
 import com.vortx.android.player.isRejectedPlayerEnd
@@ -34,6 +35,228 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class CastHistoryTransactionTest {
+
+    @Test fun manualEpisodeProtectsRealHistoryUntilOneMeasuredSeekInEitherReceiptOrder() {
+        for (evidence in listOf(PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME,
+            PlaybackStartupEvidence.MPV_CONFIGURED_SETTLED_CLOCK)) for (durationFirst in listOf(false, true)) {
+            val host = Opening()
+            host.sample = host.sample.copy(durationMs = if (durationFirst) DURATION else 0L,
+                startupEvidence = if (durationFirst) PlaybackStartupEvidence.AWAITING else evidence)
+            host.step()
+            host.tickAndExit()
+            assertTrue(host.writes.isEmpty())
+            assertTrue(host.commands.isEmpty())
+            host.sample = host.sample.copy(durationMs = DURATION, startupEvidence = evidence)
+            host.tickAndExit()
+            assertTrue(host.writes.isEmpty())
+            host.step()
+            host.step()
+            assertEquals(listOf(83_000L), host.commands)
+            host.tickAndExit()
+            assertTrue(host.writes.isEmpty())
+            val pending = host.sample
+            host.sample = pending.copy(seekPending = false, positionMs = 82_850, seekLandingMs = 82_850)
+            host.step(pending)
+            host.tickAndExit()
+            assertTrue("A stale sample cannot acknowledge a newer clock", host.writes.isEmpty())
+            host.step()
+            host.tickAndExit()
+            assertEquals(listOf(82_850L), host.writes.map { it.positionMs })
+            assertEquals(1, host.trackerStarts)
+            assertEquals(1, host.commands.size)
+        }
+    }
+
+    @Test fun acceptedViewerSeekWinsBeforeTheFirstPictureOrDuringTheJump() {
+        for (duringJump in listOf(false, true)) {
+            val host = Opening()
+            if (duringJump) host.step()
+            host.sample = host.sample.copy(seekRevision = host.sample.seekRevision + 1,
+                seekTargetMs = 13_000, seekPending = true)
+            host.step()
+            host.tickAndExit()
+            assertTrue(host.writes.isEmpty())
+            host.sample = host.sample.copy(positionMs = 13_200, seekLandingMs = 13_200, seekPending = false)
+            host.step()
+            host.tickAndExit()
+            assertEquals(listOf(13_200L), host.writes.map { it.positionMs })
+            assertEquals(if (duringJump) 1 else 0, host.commands.size)
+        }
+    }
+
+    @Test fun failedOrStaleManualResumeNeverMakesTheOpeningSecondsTheSavedPoint() {
+        val refused = Opening()
+        refused.acceptSeek = false
+        refused.step()
+        refused.sample = refused.sample.copy(positionMs = 10_344)
+        refused.step()
+        refused.tickAndExit()
+        assertTrue(refused.writes.isEmpty())
+        assertEquals(listOf(83_000L), refused.commands)
+        assertEquals(0, refused.trackerStarts)
+        refused.sample = refused.sample.copy(positionMs = 83_050)
+        refused.step()
+        refused.tickAndExit()
+        assertEquals(83_050L, refused.writes.single().positionMs)
+        val wrong = Opening()
+        wrong.step()
+        wrong.sample = wrong.sample.copy(positionMs = 100, seekPending = false, seekLandingMs = 100)
+        wrong.step()
+        wrong.tickAndExit()
+        assertTrue(wrong.writes.isEmpty())
+        val retired = Opening()
+        retired.owner.retire()
+        retired.step()
+        retired.tickAndExit()
+        assertTrue(retired.commands.isEmpty())
+        assertTrue(retired.writes.isEmpty())
+        val stale = Opening()
+        stale.step(stale.sample.copy(seekLoad = 2, seekRevision = 2))
+        stale.timeline.close()
+        stale.step()
+        assertTrue(stale.commands.isEmpty())
+        val tail = Opening(DURATION - 10_000L)
+        tail.step()
+        tail.tickAndExit()
+        assertTrue(tail.commands.isEmpty())
+        assertEquals(42L, tail.writes.single().positionMs)
+    }
+
+    @Test fun aNewEngineLoadAfterAnUnlandedJumpGetsItsOwnSingleAttempt() {
+        val host = Opening()
+        host.step()
+        assertEquals(listOf(83_000L), host.commands)
+        host.sample = host.sample.copy(positionMs = 901L, seekLoad = 7, seekRevision = 7,
+            seekPending = false, seekLandingMs = null)
+        host.step()
+        host.step()
+        host.tickAndExit()
+        assertTrue(host.writes.isEmpty())
+        assertEquals(listOf(83_000L, 83_000L), host.commands)
+        host.sample = host.sample.copy(positionMs = 82_935, seekPending = false, seekLandingMs = 82_935)
+        host.step()
+        host.tickAndExit()
+        assertEquals(82_935L, host.writes.single().positionMs)
+    }
+
+    @Test fun physicalReplacementWithTheSameLoadNumberRearmsUntilLandingButNeverAfter() {
+        val host = Opening()
+        host.step()
+        host.token = Any()
+        host.sample = host.sample.copy(positionMs = 600, seekPending = false, seekRevision = host.sample.seekLoad)
+        host.step()
+        host.step()
+        assertEquals(listOf(83_000L, 83_000L), host.commands)
+        host.sample = host.sample.copy(positionMs = 83_080L, seekPending = false, seekLandingMs = 83_080L)
+        host.step()
+        host.token = Any()
+        host.sample = host.sample.copy(positionMs = 100, seekRevision = host.sample.seekLoad, seekLandingMs = null)
+        host.step()
+        assertEquals(2, host.commands.size)
+    }
+
+    @Test fun aRealViewerRewindSupersedesTheTargetEvenIfTheEngineIsRebuiltWhileSeeking() {
+        for (requested in listOf(0L, 42_000L, 83_000L)) {
+            val host = Opening()
+            host.step()
+            host.sample = host.sample.copy(seekRevision = host.sample.seekRevision + 1,
+                seekTargetMs = requested, seekPending = true)
+            host.step()
+            val opening = requireNotNull(host.timeline.episodeResume)
+            assertFalse(opening.pending)
+            assertEquals(requested, opening.protectedPositionMs)
+            host.tickAndExit()
+            assertTrue(host.writes.isEmpty())
+            host.token = Any()
+            host.sample = host.sample.copy(positionMs = requested, seekPending = false, seekRevision = host.sample.seekLoad)
+            host.step()
+            host.tickAndExit()
+            assertFalse(opening.protecting)
+            assertEquals(1, host.commands.size)
+            assertEquals(requested, host.writes.single().positionMs)
+        }
+    }
+
+    @Test fun viewerSeekBeforeDurationEvenWhenPermissionToSeekWasInitiallyDenied() {
+        val host = Opening()
+        val opening = requireNotNull(host.timeline.episodeResume)
+        val before = host.sample.copy(durationMs = 0, startupEvidence = PlaybackStartupEvidence.AWAITING)
+        opening.viewerSeek(before, before, 100)
+        assertTrue(opening.pending)
+        val after = before.copy(seekRevision = before.seekRevision + 1, seekPending = true, seekTargetMs = 0)
+        opening.viewerSeek(before, after, 0L)
+        assertFalse(opening.pending)
+        assertEquals(0L, opening.protectedPositionMs)
+        host.sample = after
+        host.step()
+        host.tickAndExit()
+        assertTrue(host.writes.isEmpty())
+        host.sample = after.copy(durationMs = DURATION, startupEvidence = PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME,
+            seekPending = false, seekLandingMs = 0L, positionMs = 0)
+        host.step()
+        host.tickAndExit()
+        assertEquals(0L, host.writes.single().positionMs)
+        assertTrue(host.commands.isEmpty())
+    }
+
+    @Test fun noCastLoadUsesAnEarlyClockBeforeDurationOrAfterTheOpeningCommandIsRejected() {
+        val host = Opening()
+        host.sample = host.sample.copy(durationMs = 0L, positionMs = 900L)
+        host.step()
+        assertTrue(host.timeline.episodeResume?.protecting == true)
+        assertFalse(host.sample.seekPending)
+        assertNull(host.timeline.localCastStart(host.sample.castSeekStamp(3L)))
+        host.sample = host.sample.copy(durationMs = DURATION)
+        host.acceptSeek = false
+        host.step()
+        assertFalse(host.sample.seekPending)
+        assertNull(host.timeline.localCastStart(host.sample.castSeekStamp(3L)))
+        host.sample = host.sample.copy(positionMs = 83_020L)
+        host.step()
+        assertEquals(CastSeekStamp(3L, host.sample.seekRevision), host.timeline.localCastStart(host.sample.castSeekStamp(3L)))
+        val normal = Opening()
+        normal.step()
+        assertNull(normal.timeline.localCastStart(normal.sample.castSeekStamp(4L)))
+        normal.sample = normal.sample.copy(positionMs = 82_840, seekLandingMs = 82_840, seekPending = false)
+        normal.step()
+        assertEquals(CastSeekStamp(4L, normal.sample.seekRevision), normal.timeline.localCastStart(normal.sample.castSeekStamp(4L)))
+        val screen = java.io.File("src/main/kotlin/com/vortx/android/player/PlayerScreen.kt").readText()
+        assertTrue("localSeekProvider = { progressTimeline.localCastStart(engine.state.value.castSeekStamp(skipSeekRevision)) }" in screen)
+    }
+
+    private class Opening(target: Long = 83_000L) {
+        var token = Any()
+        val owner = PlaybackOwnerToken()
+        private val playable = Playable("https://fixture.invalid/episode", "Episode", startPositionMs = target)
+        var sample = PlayerState(positionMs = 42, durationMs = DURATION, seekLoad = 4, seekRevision = 4,
+            startupEvidence = PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME)
+        val writes = mutableListOf<PlayerProgressSnapshot>()
+        val commands = mutableListOf<Long>()
+        var acceptSeek = true
+        var trackerStarts = 0
+        val timeline = PlayerProgressTimeline(OWNER, owner, { owner.isActive },
+            { pos, dur -> canReportPlayerProgress(playable, pos, dur) }, { writes += it }, { sample }).also {
+            it.episodeResume = ManualEpisodeResume(target)
+            it.tracker = lazy { trackerStarts++; null }
+        }
+
+        fun step(state: PlayerState = sample) {
+            timeline.resumeEpisode(state, token) { target ->
+                commands += target
+                if (acceptSeek) sample = sample.copy(seekPending = true, seekTargetMs = target,
+                    seekRevision = sample.seekRevision + 1)
+                sample
+            }
+        }
+
+        fun tickAndExit() {
+            timeline.local(sample.positionMs, sample.durationMs)
+            timeline.updateTracker()
+            timeline.exit(sample, playable)
+            timeline.exit(sample, playable, viewerExit = true)
+        }
+    }
+
     @Test fun `only the original live owner can send an external stop after exit or Cast retirement`() = runTest {
         for (tv in listOf(false, true)) for (cast in listOf(false, true)) {
             val f = Fixture(this, tv)

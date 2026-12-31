@@ -4030,6 +4030,7 @@ class DetailViewModel(
             advance && episodeAdvance == null && titleActionsAllowed && nextEpisode() == target &&
                 sourcePresentation?.progressOwner != null && ProfileStore.sharedOrNull()?.active?.isKids == false
         }
+        val resumePick = !automatic && !advance
         val selection = if (automatic || advance) automaticChoiceForAdvance(target.id, observedEnglish = observedEnglish)
             ?: (if (!automatic && episodeAdvance != null && switchIsCurrent != null)
                 automaticChoiceForAdvance(target.id, deliberate = true) else null)
@@ -4066,8 +4067,26 @@ class DetailViewModel(
             val pickAllowed = selection != null || requestCurrent() && switchIsCurrent?.invoke() == true &&
                 !claimed.episode.playable.isTorrent &&
                 WatchedRelease.permitsPickedMember(claimed.episode.source, detail, target)
-            if (pickAllowed && (claimed.episode.completePublication == null || selection?.canCheckComplete == true))
-                return preparedEpisodeResolution(claimed, target, detail, selection)
+            if (pickAllowed && (claimed.episode.completePublication == null || selection?.canCheckComplete == true)) {
+                val prepared = claimed.episode
+                val start = when {
+                    !resumePick -> 0L
+                    repo !is NativeCatalogRepository -> prepared.playable.startPositionMs
+                    else -> try {
+                        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                            repo.preparedEpisodePositionMs(prepared.preparation, prepared.source, prepared.playable, target)
+                        }
+                    } catch (cancelled: CancellationException) {
+                        prepared.close()
+                        throw cancelled
+                    }
+                }
+                if (start == null || !requestCurrent() || !preparedEpisodeSlot.accepts(claimed.ticket)) {
+                    prepared.close()
+                    return Result.failure(IllegalStateException("Episode switch superseded"))
+                }
+                return preparedEpisodeResolution(claimed, target, detail, selection, start)
+            }
             claimed.episode.close()
         }
         val previousTarget = episodeSwitchRollbackTarget(lastAcceptedEpisodeId, _selectedEpisodeId.value,
@@ -4305,7 +4324,7 @@ class DetailViewModel(
                         inheritedAudioIntent = selection?.inheritedAudioIntent?.copy(
                             requireDecodedMain = recovered != null && selection.proof.verifiedEpisodeGroup,
                             allowOtherMain = recovered != null && open.mainAudio != null && selection.proof.namedEpisode(source, target)),
-                        startPositionMs = 0L,
+                        startPositionMs = if (resumePick) resolved.startPositionMs else 0L,
                         mediaRef = mediaRef,
                         skipIdentity = if (!titleActionsAllowed) null else detail.skipIdentity(metaId, type, target.id, target),
                         contentAdvisories = detail.contentAdvisories,
@@ -4355,6 +4374,7 @@ class DetailViewModel(
         target: Episode,
         detail: MetaDetail,
         selection: AutomaticChoice?,
+        startPositionMs: Long,
     ): Result<PlayerSourceSwitchResolution> {
         val prepared = claimed.episode
         val preference = bingePreference()
@@ -4390,7 +4410,7 @@ class DetailViewModel(
         // The captured final URL opens only for this consumed episode and link, fresh, with the switch on.
         val adoptedTransport = PreparedTransportPolicy.adoptedUrl(claimed.transport, target.id, prepared.playable.url,
             finalTransportEnabled(), System.nanoTime() / 1_000_000L)
-        val original = prepared.playable.copy(startPositionMs = 0L, mountIdentity = Any(),
+        val original = prepared.playable.copy(startPositionMs = startPositionMs, mountIdentity = Any(),
                 bingeMeasuredHeight = selection?.proof?.measuredHeight,
                 inheritedAudioIntent = selection?.inheritedAudioIntent?.copy(
                     requireDecodedMain = prepared.completePublication != null && selection.proof.stableDirectGroup,

@@ -290,7 +290,17 @@ internal data class PlayerSourceSwitchState(
     val errorMessage: String? = null,
     val failedEpisode: Episode? = null,
     val failedEpisodeWasPick: Boolean = false,
+    val episodeResume: ManualEpisodeResume? = null,
 ) {
+    fun retryPosition(fallback: Long) = episodeResume?.protectedPositionMs ?: fallback.coerceAtLeast(0L)
+
+    // Only an in-player manual pick defers its initial seek to the first usable picture.
+    fun forEngine(resumeAt: Long): Playable = when {
+        episodeResume?.pending == true -> playable.copy(startPositionMs = 0L)
+        resumeAt >= 0L -> playable.copy(startPositionMs = retryPosition(resumeAt))
+        else -> playable
+    }
+
     val isSwitching: Boolean get() = pendingSwitch != null || pendingEpisodeSwitch != null
     val sessionKey: PlayerPlaybackSessionKey get() = PlayerPlaybackSessionKey(outerSessionId, playable, revision)
 }
@@ -662,10 +672,21 @@ private fun PlayerSourceSwitchState.episodeFailed(pending: PendingPlayerEpisodeS
     copy(pendingEpisodeSwitch = null, failedEpisode = pending.episode, failedEpisodeWasPick = pending.manualPick,
         errorMessage = message)
 
-/**
- * Accept only the result for the pending episode. Success advances the session key and starts the new
- * episode from the top; failure keeps the current [Playable] and revision so playback continues.
- */
+/** A saved clock belongs to the resolved episode and its authenticated viewer. Never borrow the
+ * outgoing clock, a title-level offset, or a position from a different owner or episode. */
+private fun PendingPlayerEpisodeSwitch.resumeMs(outgoing: Playable, incoming: Playable): Long {
+    if (!manualPick || incoming.isLive || incoming.isTrailer || incoming.startPositionMs <= 5_000L) return 0L
+    val from = outgoing.playbackContext ?: return 0L
+    val to = incoming.playbackContext ?: return 0L
+    if (to.owner.profileId.isBlank() || to.owner != from.owner || to.nativeSessionRevision == null ||
+        to.nativeSessionRevision != from.nativeSessionRevision || to.contentId.isBlank() ||
+        to.contentId != from.contentId || to.type != "series" || from.type != "series" ||
+        episode.id.isBlank() || to.videoId != episode.id || incoming.watchPartyVideoId != episode.id ||
+        to.season != null && to.season != episode.season || to.episode != null && to.episode != episode.episode) return 0L
+    return incoming.startPositionMs
+}
+
+/** Only the accepted manual pick can resume. A failed switch keeps the outgoing session intact. */
 internal fun completePlayerEpisodeSwitch(
     state: PlayerSourceSwitchState,
     pending: PendingPlayerEpisodeSwitch,
@@ -688,9 +709,11 @@ internal fun completePlayerEpisodeSwitch(
                     requestAccepted = true,
                 )
             } else {
+                val start = pending.resumeMs(state.playable, resolution.playable)
                 PlayerEpisodeSwitchCompletion(
                     state = state.copy(
-                        playable = resolution.playable.copy(startPositionMs = 0L),
+                        playable = resolution.playable.copy(startPositionMs = start),
+                        episodeResume = start.takeIf { it > 0L }?.let(::ManualEpisodeResume),
                         currentSource = resolution.resolvedSource,
                         revision = state.revision + 1L,
                         pendingEpisodeSwitch = null,
@@ -853,6 +876,8 @@ internal fun completePlayerSourceSwitch(
                     requestAccepted = true,
                 )
             } else {
+                val opening = resolution.playable.episodeRetryStart(state.playable,
+                    state.retryPosition(latestPositionMs), state.episodeResume?.pending == true)
                 resolution.automaticSelection = pending.automatic
                 val replacement = resolution.playable
                     .atSourceSwitchPosition(latestPositionMs, state.playable)
@@ -867,7 +892,13 @@ internal fun completePlayerSourceSwitch(
                     )
                 PlayerSourceSwitchCompletion(
                     state = state.copy(
-                        playable = replacement,
+                        playable = when {
+                            opening != null -> replacement.copy(startPositionMs = opening)
+                            state.episodeResume?.protecting == true ->
+                                replacement.atSourceSwitchPosition(state.retryPosition(latestPositionMs), state.playable)
+                            else -> replacement
+                        },
+                        episodeResume = opening?.takeIf { it > 0L }?.let(::ManualEpisodeResume),
                         currentSource = pending.source,
                         revision = state.revision + 1L,
                         pendingSwitch = null,
@@ -1026,6 +1057,23 @@ internal suspend fun resolveAndApplyPlayerEpisodeSwitch(
     } finally {
         result.getOrNull()?.discard()
     }
+}
+
+/** A source retry can re-arm an unfinished jump only on the same owner's exact episode and cut.
+ * Null leaves the normal retry policy in charge. Zero discards an incompatible opening clock. */
+internal fun Playable.episodeRetryStart(outgoing: Playable, requestedMs: Long, pending: Boolean): Long? {
+    if (!pending) return null
+    val from = outgoing.playbackContext ?: return 0L
+    val to = playbackContext ?: return 0L
+    val server = playbackLease as? MediaServerPlayback
+    if (server != null && server.editionHandle.isNullOrBlank()) return 0L
+    if (requestedMs <= 5_000L || requestedMs != outgoing.startPositionMs || isTrailer || isLive ||
+        privateSession != null || outgoing.privateSession != null || from.owner.profileId.isBlank() ||
+        to.owner != from.owner || from.nativeSessionRevision == null || to.nativeSessionRevision != from.nativeSessionRevision ||
+        from.type != "series" || to.type != from.type || from.contentId.isBlank() || to.contentId != from.contentId ||
+        from.videoId.isBlank() || to.videoId != from.videoId || watchPartyVideoId != to.videoId ||
+        outgoing.watchPartyVideoId != from.videoId || to.season != from.season || to.episode != from.episode) return 0L
+    return atSourceSwitchPosition(requestedMs, outgoing).startPositionMs
 }
 
 /** Preserve the live offset within an edition. A different cut may have a different timeline. */

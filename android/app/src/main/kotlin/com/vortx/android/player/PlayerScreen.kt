@@ -269,7 +269,8 @@ fun PlayerScreen(
     /// expected to auto-retry the next ranked source (the phone shell's bad-source ladder) WITHOUT
     /// bouncing the viewer out. Null (the default) keeps the pre-existing behavior exactly: the
     /// error overlay with its manual "Choose another source" action (the TV shell today).
-    onSourceFailed: ((positionMs: Long, renewable: Playable?, nearEnd: Boolean) -> Unit)? = null,
+    onSourceFailed: ((positionMs: Long, renewable: Playable?, nearEnd: Boolean, resumePending: Boolean) -> Unit)? = null,
+    resumePendingEpisode: Boolean = false,
     episodeRecoveryPending: Boolean = false,
     /// Ranked alternates and best-per-resolution choices for the in-player Sources / Quality sheets.
     /// Leave unset for trailers, downloads and ad-hoc links.
@@ -415,18 +416,11 @@ fun PlayerScreen(
     // flows). A viewer's Sources/Quality pick stays INSIDE this player: keep the old engine alive while the
     // replacement resolves, then accept it atomically. [sessionKey] re-keys every source-owned effect even
     // when two rows resolve to one URL; a failed resolve leaves both the engine and key unchanged.
-    val switchHost = remember(outerPlaybackSessionId) {
-        mutableStateOf(
-            PlayerSourceSwitchState(
-                outerSessionId = outerPlaybackSessionId,
-                playable = playable,
-                currentSource = currentSource,
-            ),
-        )
-    }
+    val switchHost = rememberPlayerSwitchHost(outerPlaybackSessionId, playable, currentSource, resumePendingEpisode)
     var sourceSwitchState by switchHost
-    val currentPlayable = sourceSwitchState.playable
-    val playbackSessionKey = sourceSwitchState.sessionKey
+    val mountedSource = sourceSwitchState
+    val currentPlayable = mountedSource.playable
+    val playbackSessionKey = mountedSource.sessionKey
     val partyVideoId = currentPlayable.playbackContext?.videoId ?: currentPlayable.watchPartyVideoId
     val partyTitleToken = remember(partyVideoId) { partyVideoId?.let(WatchPartyWire::titleToken) }
     val partyPlayback = !currentPlayable.isTrailer && !currentPlayable.isLive &&
@@ -828,8 +822,7 @@ fun PlayerScreen(
         // own resume point. Consume the pending resume once so a later surface-fail rebuild is unaffected.
         val resumeAt = engineSwitchResumeMs[0]
         engineSwitchResumeMs[0] = -1L
-        val playableForEngine =
-            if (resumeAt >= 0L) currentPlayable.copy(startPositionMs = resumeAt) else currentPlayable
+        val playableForEngine = mountedSource.forEngine(resumeAt)
         val wantsMpv = !forceExoPlayer &&
             PlayerEngineRouter.choose(currentPlayable, enginePreference) == PlayerEngineRouter.Engine.MPV
         // BINGE PREFETCH CARRY (BingePrefetchHandoff.kt): the accepted advance parked the engine that already
@@ -1264,11 +1257,14 @@ fun PlayerScreen(
         if (after.seekRevision == state.seekRevision) return
         val predicted = (after.seekTargetMs ?: after.seekLandingMs
             ?: boundedSeekBy(state.positionMs, deltaMs, state.durationMs)).coerceIn(0L, 86_400_000L)
+        mountedSource.episodeResume?.viewerSeek(state, after, predicted)
         subtitleTimingSeeks.tryEmit(predicted)
         partyPublisher.get()?.invoke("seek", predicted)
     }
     fun userSeekLocalTo(positionMs: Long) {
+        val before = engine.state.value
         seekLocalTo(positionMs)
+        mountedSource.episodeResume?.viewerSeek(before, engine.state.value, positionMs)
         partyPublisher.get()?.invoke("seek", positionMs)
     }
     fun userSetPlaying(playing: Boolean) {
@@ -1608,7 +1604,7 @@ fun PlayerScreen(
     ) {
         if (shouldDemoteEngine(playerState.engineFallbackReason, alreadyDemoted = forceExoPlayer)) {
             playbackIntent.setSourceTerminal(false)
-            engineSwitchResumeMs[0] = playerState.positionMs.coerceAtLeast(0L)
+            engineSwitchResumeMs[0] = mountedSource.retryPosition(playerState.positionMs)
             forceExoPlayer = true
         }
     }
@@ -1669,7 +1665,7 @@ fun PlayerScreen(
             mountedState = {
                 if (playbackSessionKey.ownsPlaybackReceipt(sourceSwitchState.sessionKey, engineHolder.get() === engine))
                     engine.state.value else null
-            })
+            }).also { it.episodeResume = mountedSource.episodeResume }
     }
     val streamCastable = CastEligibility.isCastable(currentPlayable)
     var castReturnPending by remember(castOwner) { mutableStateOf(false) }
@@ -1705,7 +1701,7 @@ fun PlayerScreen(
             playable = if (streamCastable) currentPlayable else null,
             positionProvider = { engine.state.value.positionMs.coerceAtLeast(0L) },
             localIntentProvider = playbackIntent::localIntentToken,
-            localSeekProvider = { engine.state.value.castSeekStamp(skipSeekRevision) },
+            localSeekProvider = { progressTimeline.localCastStart(engine.state.value.castSeekStamp(skipSeekRevision)) },
             autoplayProvider = { playbackIntent.snapshot().shouldPlay && !engine.state.value.isPaused && !engine.state.value.hasEnded },
             isCurrent = { currentCastOwner == castOwner && sourceSwitchState.sessionKey == playbackSessionKey &&
                 withCurrentSubtitleOwnerState { true } && currentPlayable.providerIsCurrent() && CastEligibility.isCastable(currentPlayable) },
@@ -1725,38 +1721,50 @@ fun PlayerScreen(
         val current = castManager.state.value
         if (current.isConnected && current.owner == castOwner) handleCastTransport(true)
     }
-    LaunchedEffect(castReturnPending, sourceSwitchState.isSwitching, castOwner, engine) {
-        if (castReturnPending && !sourceSwitchState.isSwitching) {
-            val current = castManager.state.value
-            handleCastTransport(current.isConnected && current.owner == castOwner)
+    @Composable
+    @androidx.compose.runtime.NonRestartableComposable
+    fun BindResumeEffects() {
+        LaunchedEffect(castReturnPending, sourceSwitchState.isSwitching, castOwner, engine) {
+            if (castReturnPending && !sourceSwitchState.isSwitching) {
+                val current = castManager.state.value
+                handleCastTransport(current.isConnected && current.owner == castOwner)
+            }
         }
-    }
-    val latestFailure by rememberUpdatedState(effectiveError)
-    DisposableEffect(castManager, castOwner, progressTimeline, playbackIntent, engine) {
-        val beforeExit: (Boolean) -> Unit = { viewerExit ->
-            castManager.leavePlayer(castOwner)
-            progressTimeline.exit(engine.state.value, currentPlayable, viewerExit && !latestFailure)
-            progressTimeline.close()
+        val latestFailure by rememberUpdatedState(effectiveError)
+        DisposableEffect(castManager, castOwner, progressTimeline, playbackIntent, engine) {
+            val beforeExit: (Boolean) -> Unit = { viewerExit ->
+                castManager.leavePlayer(castOwner)
+                progressTimeline.exit(engine.state.value, currentPlayable, viewerExit && !latestFailure)
+                progressTimeline.close()
+            }
+            preparePlayerExit.set(beforeExit)
+            onDispose {
+                // An exit consumed this hook already. Releasing CAST then would wake the outgoing decoder.
+                if (preparePlayerExit.compareAndSet(beforeExit, null)) {
+                    playbackIntent.setBlocked(PlaybackBlocker.CAST, false)
+                }
+            }
         }
-        preparePlayerExit.set(beforeExit)
-        onDispose {
-            // An exit consumed this hook already. Releasing CAST then would wake the outgoing decoder.
-            if (preparePlayerExit.compareAndSet(beforeExit, null)) {
-                playbackIntent.setBlocked(PlaybackBlocker.CAST, false)
+        // Seek acceptance is a current-engine telemetry event, not a throttled history tick. The ticket
+        // captures the mounted generation and exact pre-seek state; stale/buffering/old-engine samples fail.
+        LaunchedEffect(progressTimeline, engine, castOwner, awaitingQuality) {
+            engine.state.collect { sample ->
+                if (!playerExitRequested && !sourceSwitchState.isSwitching && !partyFollower() &&
+                    builtEngine === engine && engineHolder.get() === engine && currentCastOwner == castOwner) {
+                    progressTimeline.resumeEpisode(sample, engineHolder) { target ->
+                        engine.seekTo(target)
+                        engine.state.value
+                    }
+                }
+                val ticket = progressTimeline.localResumeTicket ?: return@collect
+                if (builtEngine !== engine || engineHolder.get() !== engine || currentCastOwner != castOwner) return@collect
+                if (sample.isRejectedPlayerEnd(currentPlayable)) return@collect
+                progressTimeline.acknowledgeLocalResume(ticket, engine, castOwner, sample,
+                    sample.positionMs, sample.durationMs, sample.isBuffering)
             }
         }
     }
-    // Seek acceptance is a current-engine telemetry event, not a throttled history tick. The ticket
-    // captures the mounted generation and exact pre-seek state; stale/buffering/old-engine samples fail.
-    LaunchedEffect(progressTimeline, engine, castOwner) {
-        engine.state.collect { sample ->
-            val ticket = progressTimeline.localResumeTicket ?: return@collect
-            if (builtEngine !== engine || engineHolder.get() !== engine || currentCastOwner != castOwner) return@collect
-            if (sample.isRejectedPlayerEnd(currentPlayable)) return@collect
-            progressTimeline.acknowledgeLocalResume(ticket, engine, castOwner, sample,
-                sample.positionMs, sample.durationMs, sample.isBuffering)
-        }
-    }
+    BindResumeEffects()
 
     // The shell retains the room. Only this exact engine and source revision may control playback.
     // Android has no activeLoadToken: this uses the real engine identity + source session/revision.
@@ -2033,6 +2041,7 @@ fun PlayerScreen(
             val ownsFailure = !castOwned && !partyFollower() && engineHolder.get() === engine &&
                 sourceSwitchState.playable === currentPlayable &&
                 sourceSwitchCoordinator.ownsOuterSession(outerPlaybackSessionId) && originalPlaybackOwner?.isActive == true
+            if (!ownsFailure && mountedSource.episodeResume?.protecting == true) return@LaunchedEffect
             if (ownsFailure) sourceOptions.observations?.failed(currentPlayable, runtimeMismatch, stallError)
             // Try a failed delivery once. A clean early EOF cannot be repaired by renewing its link.
             val nearEnd = recoveryNext() != null
@@ -2042,7 +2051,8 @@ fun PlayerScreen(
             // local decoder can authorize replacing its own delivery, including before first frame.
             val dispatch = currentOnSourceFailed?.let { failed ->
                 val renewable = if (ownsFailure && !runtimeMismatch && (stallError || latestState.hasError)) currentPlayable else null
-                { positionMs: Long -> failed(positionMs, renewable, nearEnd) }
+                { positionMs: Long -> failed(mountedSource.retryPosition(positionMs), renewable, nearEnd,
+                    mountedSource.episodeResume?.pending == true) }
             } ?: return@LaunchedEffect
             if (currentPlayable.privateSession != null || pip.isInPip) return@LaunchedEffect
             sourceFailureDispatched = true
@@ -2890,7 +2900,7 @@ fun PlayerScreen(
             trackSelectionPhases = trackSelectionPhases.apply(defaults)
         }
 
-        MountedAudioEffect(admission, engine, playerState, trackPreferences, matchAudioSub,
+        MountedAudioEffect(admission, mountedSource.episodeResume, engine, playerState, trackPreferences, matchAudioSub,
             effectiveError || admission.verifyingDecoder && !evidenceActive(), playerMuted) { trackSelectionPhases.audio }
         AutomaticSourceEffects(
             switchHost, sourceSwitchCoordinator, engine, playerState, playbackIntent,
@@ -3211,6 +3221,7 @@ fun PlayerScreen(
         skipSeekRevision++
         val before = engine.state.value
         engine.seekTo(target)
+        mountedSource.episodeResume?.viewerSeek(before, engine.state.value, target)
         progressTimeline.issuedSkip(before, engine.state.value, segment)
         subtitleTimingSeeks.tryEmit(target)
         partyPublisher.get()?.invoke("seek", target)
@@ -3291,7 +3302,8 @@ fun PlayerScreen(
             val positionMs = latestState.positionMs.coerceAtLeast(0L)
             val activeSegment = activeSkipSegment(skipSegments, positionMs)
             val tailSegment = activeSegment?.isReplayTail == true
-            val suppressAutomaticSkip = partySession?.state?.value?.followingHost == true ||
+            val suppressAutomaticSkip = mountedSource.episodeResume?.protecting == true ||
+                partySession?.state?.value?.followingHost == true ||
                 !canObserveLocalBuffering(partySession?.state?.value?.phase, partyPanelOwner != null) ||
                 controlSheet.value.editingTitleSkips ||
                 (activeSegment?.kind == SkipSegment.Kind.CREDITS && episodeEnd?.holdsCredits == true) ||
@@ -3337,6 +3349,7 @@ fun PlayerScreen(
                 val currentEngineState = expectedEngine.state.value
                 val currentPositionSec = currentEngineState.positionMs.coerceAtLeast(0L) / 1000.0
                 val stillCurrent = autoSkipCountdown.mediaId == expectedMedia &&
+                    mountedSource.episodeResume?.protecting != true &&
                     !activeSegment.manualOnly && activeSkipSegment(latestSkipSegments, currentEngineState.positionMs) == activeSegment &&
                     partySession?.state?.value?.followingHost != true &&
                     canObserveLocalBuffering(partySession?.state?.value?.phase, partyPanelOwner != null) &&
@@ -5314,7 +5327,7 @@ fun PlayerScreen(
                 )
                 if (effective != enginePreference) {
                     cancelAddonSubtitlePreparation()
-                    engineSwitchResumeMs[0] = latestState.positionMs.coerceAtLeast(0L)
+                    engineSwitchResumeMs[0] = mountedSource.retryPosition(latestState.positionMs)
                     enginePreference = effective
                 }
             },
@@ -6092,6 +6105,21 @@ private fun PlaybackScrobbleEffect(
 }
 
 @Composable
+private fun rememberPlayerSwitchHost(outerPlaybackSessionId: Long, playable: Playable, currentSource: StreamSource?,
+                                     resumePendingEpisode: Boolean): MutableState<PlayerSourceSwitchState> =
+    remember(outerPlaybackSessionId) {
+        mutableStateOf(
+            PlayerSourceSwitchState(
+                outerSessionId = outerPlaybackSessionId,
+                playable = playable,
+                currentSource = currentSource,
+                episodeResume = playable.startPositionMs.takeIf { resumePendingEpisode && it > 5_000L }
+                    ?.let(::ManualEpisodeResume),
+            ),
+        )
+    }
+
+@Composable
 private fun rememberPlayerAdmission(key: PlayerPlaybackSessionKey, playable: Playable, localSession: Boolean): PlayerMountAdmission {
     val sessionAudio = remember(key.outerSessionId) { mutableStateOf<PlaybackAudioIntent?>(null) }
     return remember(key) { PlayerMountAdmission(playable, localSession, sessionAudio) }
@@ -6191,6 +6219,7 @@ internal class PlayerMountAdmission(
 @Composable
 private fun MountedAudioEffect(
     admission: PlayerMountAdmission,
+    opening: ManualEpisodeResume?,
     engine: PlayerEngine,
     playerState: PlayerState,
     preferences: TrackPreferences,
@@ -6207,7 +6236,7 @@ private fun MountedAudioEffect(
     }
     SideEffect {
         admission.position.observe(playerState, admission.pending.value, terminal,
-            admission.intent.takeUnless { phase() == DefaultTrackPhase.HELD_BY_EXPLICIT_SELECTION })
+            admission.intent.takeUnless { phase() == DefaultTrackPhase.HELD_BY_EXPLICIT_SELECTION }, opening)
     }
     val context = LocalContext.current
     val tracks = playerState.audioTracks

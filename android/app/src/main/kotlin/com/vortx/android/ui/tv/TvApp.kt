@@ -52,6 +52,7 @@ import com.vortx.android.downloads.DownloadedContinueWatchingResult
 import com.vortx.android.model.Episode
 import com.vortx.android.VortXApplication
 import com.vortx.android.player.atSourceSwitchPosition
+import com.vortx.android.player.episodeRetryStart
 import com.vortx.android.player.queue.PlaybackQueueState
 import com.vortx.android.player.queue.PlaybackQueueToken
 import com.vortx.android.player.queue.PlaybackQueueAcceptedTarget
@@ -778,6 +779,8 @@ fun TvApp(
             var episodeResolveSequence by remember(playable) { mutableStateOf(0L) }
             var episodeHandoffRequest by remember(playable) { mutableStateOf<PlayerEpisodeHandoffRequest?>(null) }
             var retryResumePositionMs by remember(playable) { mutableStateOf(playable.startPositionMs) }
+            var retryOpening by remember(historyIdentity) { mutableStateOf(false) }
+            var openingMount by remember { mutableStateOf<Any?>(null) }
             val retryPlayback = if (playerVm != null) {
                 playerVm.playback.collectAsStateWithLifecycle().value
             } else {
@@ -819,9 +822,12 @@ fun TvApp(
                         playerVm.acceptPlayerMount(state.playable)
                         playerVm.clearPlayback()
                         retryingSource = false
-                        playing = if (manualSourcePick) {
+                        val replacement = if (manualSourcePick) {
                             state.playable.atSourceSwitchPosition(retryResumePositionMs, historyIdentity.playable).copy(userForcedSource = true)
                         } else state.playable
+                        val start = replacement.episodeRetryStart(historyIdentity.playable, retryResumePositionMs, retryOpening)
+                        openingMount = replacement.mountIdentity.takeIf { start != null && start > 0L }
+                        playing = if (start != null) replacement.copy(startPositionMs = start) else replacement
                         manualSourcePick = false
                     }
                     is Playback.Failed -> {
@@ -1089,14 +1095,16 @@ fun TvApp(
                     }
                 },
                 episodeRecoveryPending = retryingSource && recoveringNearEnd,
+                resumePendingEpisode = openingMount != null && openingMount === playable.mountIdentity,
                 onSourceFailed = if (playerVm != null && playerVm === launchedPlayerViewModel && !advancingEpisode && BadSourceAutoRetrySetting.isEnabled(appContext)) {
-                    { positionMs, failed, nearEnd ->
+                    { positionMs, failed, nearEnd, resumePending ->
                         if (!ownsReplacement()) {
                             exitPlayer()
                         } else if (!retryingSource) {
                             cancelPreload()
                             advancingEpisode = false
                             retryResumePositionMs = positionMs
+                            retryOpening = resumePending
                             recoveringNearEnd = nearEnd
                             retryingSource = true
                             if ((failed == null || !playerVm.retryDirectSource(failed, positionMs)) &&
