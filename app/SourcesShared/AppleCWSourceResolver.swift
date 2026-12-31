@@ -595,12 +595,22 @@ struct CWInstalledSource: Sendable {
         while let field = rest.range(of: #"(?i)(?<![\p{L}\p{N}])(?:s[0-9]{1,2}|seasons?[ ._-]?[0-9]{1,2}|[0-9]{1,2}(?:st|nd|rd|th)[ ._-]season)(?![\p{L}\p{N}])"#,
                                      options: .regularExpression) {
             let after = rest[field.upperBound...]
-            if after.range(of: #"^[ ]?[\p{Pd}+&,~/][ ]?[0-9]"#, options: .regularExpression) != nil { return nil }
+            // A year or the count of episodes behind the season is no second season.
+            if after.range(of: #"(?i)^[ ]?[\p{Pd}+&,~/][ ]?(?!(?:19|20)[0-9]{2}(?![0-9])|[0-9]{1,4}[ ._-]*ep(?:isode)?s?(?![a-z]))[0-9]"#,
+                           options: .regularExpression) != nil { return nil }
             if let season = Int(rest[field].filter(\.isNumber)) { seasons.insert(season) }
             rest = after
         }
         guard seasons.isEmpty else { return seasons.count == 1 ? seasons.first : nil }
         return text.range(of: #"(?i)(?<![\p{L}\p{N}])(?:ova|oad)s?(?![\p{L}\p{N}])"#, options: .regularExpression) == nil ? nil : 0
+    }
+
+    /// Whether the text above a file names this season and no other. "Seasons 2 and 3" does not say whose file 01 is.
+    static func isFiled(_ row: CoreStream, underSeason season: Int) -> Bool {
+        let filename = row.behaviorHints?.filename
+        guard headingSeason(name: row.name, description: row.description, filename: filename) == season else { return false }
+        let text = [row.name, row.description].compactMap { $0 }.joined(separator: "\n").replacingOccurrences(of: filename ?? "", with: "")
+        return (1...40).allSatisfy { $0 == season || !DebridFile.permitsSeason($0, in: text) }
     }
 
     /// The year that belongs to the name of the show, in front of the episode number.
@@ -656,8 +666,7 @@ struct CWInstalledSource: Sendable {
             if let mark, mark != episode.season, !sameSeason || mark != Self.seasonMark(watchedName) { return false }
             if mark == episode.season, number == episode.episode { return true }
             // "Example - 01" in the folder "Example Season 2" starts the new season after "Example - 12".
-            if changesSeason, mark == nil, number == episode.episode,
-               Self.headingSeason(name: row.name, description: row.description, filename: name) == episode.season { return true }
+            if changesSeason, mark == nil, number == episode.episode, Self.isFiled(row, underSeason: episode.season) { return true }
             guard let count else {
                 guard episode.season != 1, mark == episode.season else { return episode.season != 1 || number == episode.episode }
                 // In the right season another number can only count over all seasons, and the episode's own number wins.

@@ -681,7 +681,12 @@ enum AppleCWSelectionTests {
                 let name = "[SubGroup] Example - \(number) (1080p).mkv"
                 return file(name, path: number, label: "1080p", release: "addon|1080p|WEB-DL", about: folder + "\n" + name)
             }
-            for folder in ["Example Season 2", "Example S2", "Example 2nd Season"] {
+            for folder in ["Example Seasons 2 and 3", "Example Seasons 2 through 4", "Example Season 2 to 4", "Example Seasons 2, 3", "Example S2 3 4",
+                           "Example Season 2-4", "Example S2, S3", "Example S1 + S2", "Example Seasons 2 & 3"] {
+                check(afterwards(2, 1, (1, 12), [filed(folder, "01")]) == nil, "file 01 can belong to another season in " + folder)
+            }
+            for folder in ["Example Season 2", "Example S2", "Example 2nd Season", "Example Season 2 - 2025", "Example Season 2 (2025) 1080p",
+                           "Example S2 - 12 episodes", "Example.S2.1080p.WEB-DL.DDP5.1.H.264-SubGroup", "Example S2 [1080p]\n👤 12 💾 1.4 GB"] {
                 let first = filed(folder, "01")
                 check(afterwards(2, 1, (1, 12), [first]) == first, "the first file in \(folder) opens after the last one of season 1")
                 check(afterwards(2, 1, (1, 12), [filed(folder, "02")]) == nil && afterwards(2, 1, (1, 12), [filed("Example Season 1", "01")]) == nil
