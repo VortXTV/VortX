@@ -544,15 +544,14 @@ class MpvPlayer private constructor(
         withPlaybackClock {
             synchronized(prefetchLock) {
                 val state = _state.value
-                // A second relative command can run against the clock from before the first seek.
-                // Replace only that in-flight command with the accumulated absolute destination.
-                val followUp = if (relative) state.followUpSeekMs(milliseconds) else null
-                val nativeRelative = relative && followUp == null
+                // Read the saved cursor and the last accepted command together under the load gate.
+                val absolute = state.mpvAbsoluteSeekMs(milliseconds, relative, pendingResumeSeekMs)
+                val nativeRelative = absolute == null
                 val target = if (nativeRelative) {
                     mpv.getPropertyDouble(PROP_TIME_POS)?.takeIf { it.isFinite() && it >= 0.0 }
                         ?.let { boundedSeekBy((it * 1000).toLong(), milliseconds, state.durationMs) }
-                } else followUp ?: milliseconds
-                if (mpv.seek(followUp ?: milliseconds, nativeRelative)) {
+                } else absolute
+                if (mpv.seek(absolute ?: milliseconds, nativeRelative)) {
                     pendingResumeSeekMs = 0L // An accepted control can precede the first playback restart.
                     resetMotionSamples()
                     keptOpenPosition.commandAccepted()
@@ -1387,7 +1386,8 @@ class MpvPlayer private constructor(
 
     override fun seekBy(deltaMs: Long) {
         val state = _state.value
-        val destination = state.followUpSeekMs(deltaMs) ?: boundedSeekBy(state.positionMs, deltaMs, state.durationMs)
+        val destination = state.mpvAbsoluteSeekMs(deltaMs, true, pendingResumeSeekMs)
+            ?: boundedSeekBy(state.positionMs, deltaMs, state.durationMs)
         seekLeavesPrefetchCache(destination / 1000.0)
         issueSeek(deltaMs, relative = true)
     }
@@ -2525,13 +2525,9 @@ class MpvPlayer private constructor(
             if (audioHealthJob?.isActive == true) {
                 if (!replaceExisting) return
             }
-            // Begin the successor opportunity before cancelling its predecessor. A terminal racing the
-            // handoff therefore remains held continuously until one explicit health verdict wins.
-            val opportunity = failureCoordinator.beginOpportunity()
-            audioHealthJob?.cancel()
-            audioHealthJob = runtimePolicyScope.launch {
-                verifyAudioOutput(generation, opportunity)
-            }
+            audioHealthJob = runtimePolicyScope.launchMpvAudioCheck(
+                audioHealthJob, failureCoordinator, ::applyFailureResolution,
+            ) { opportunity -> verifyAudioOutput(generation, opportunity) }
         }
     }
 
@@ -3054,6 +3050,36 @@ class MpvPlayer private constructor(
             }
         }
     }
+}
+
+internal fun <T> CoroutineScope.launchMpvAudioCheck(
+    previous: Job?,
+    coordinator: EngineFailureCoordinator<T>,
+    publish: (EngineFailureResolution<T>) -> Unit,
+    verify: suspend (Long) -> Unit,
+): Job {
+    // Reserve the replacement first so cancelling its predecessor cannot release a held end.
+    val opportunity = coordinator.beginOpportunity()
+    previous?.cancel()
+    val job = launch { verify(opportunity) }
+    job.invokeOnCompletion { cause ->
+        // A cancelled launch can skip verifyAudioOutput's finally entirely. Once entered, its
+        // verdict wins and completing that token again (also after a source reset) is a no-op.
+        if (cause != null) {
+            val resolution = coordinator.completeOpportunity(opportunity)
+            if (resolution !== EngineFailureResolution.None) publish(resolution)
+        }
+    }
+    return job
+}
+
+/** Before the first picture the native clock can still be zero. After a press, the pending
+ * command takes precedence over the saved cursor. Only ordinary playing seeks stay relative. */
+internal fun PlayerState.mpvAbsoluteSeekMs(milliseconds: Long, relative: Boolean, resumeMs: Long): Long? = when {
+    !relative -> milliseconds
+    seekPending && seekTargetMs != null -> followUpSeekMs(milliseconds)
+    resumeMs > 0L -> boundedSeekBy(resumeMs, milliseconds, durationMs)
+    else -> null
 }
 
 private data class EngineTerminalVerdict(

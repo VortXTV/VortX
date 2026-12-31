@@ -39,7 +39,12 @@ class DetailSettingsRevisionContractTest {
         assertTrue(detail.contains("viewModelStoreOwner = nestedVmOwner"))
 
         val boundedOwner = source("src/main/kotlin/com/vortx/android/ui/viewmodel/ReplacingViewModelStoreOwner.kt")
-        assertTrue(boundedOwner.contains("remember(generation)"))
+        assertTrue(boundedOwner.contains("remember(generation, viewer)"))
+        for (shell in listOf(phone, tv)) {
+            assertTrue(shell.contains("preparedPlaybackChanges?.collectAsStateWithLifecycle()"))
+            assertTrue(shell.contains("latestSourceRevision, playing?.isTrailer == false, detailGeneration, detailViewer"))
+            assertTrue(shell.contains("viewer = detailViewer,"))
+        }
         assertTrue(boundedOwner.contains("override fun onForgotten() = clear()"))
         assertTrue(boundedOwner.contains("override fun onAbandoned() = clear()"))
 

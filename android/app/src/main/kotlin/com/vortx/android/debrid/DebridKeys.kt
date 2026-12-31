@@ -358,7 +358,7 @@ class DebridKeys private constructor(
         synchronized(CREDENTIAL_STATE_LOCK) {
             if (nativeMode) {
                 val owner = currentOwner()
-                val read = NativeProviderAccess.read(setOf(service.id))
+                val read = NativeProviderAccess.readDelivery(setOf(service.id))
                 val valid = (owner?.scope as? DebridOwnerScope.Account)?.id == read?.owner?.id && currentOwner() == owner
                 return@synchronized DebridCredentialSnapshot(if (valid) read?.values?.get(service.id).orEmpty() else "", read?.revision ?: -1, owner)
             }
@@ -401,7 +401,7 @@ class DebridKeys private constructor(
 
     /** Current revision after observing any account-owner transition. */
     internal fun currentCredentialRevision(): Long = synchronized(CREDENTIAL_STATE_LOCK) {
-        if (nativeMode) return@synchronized NativeProviderAccess.read(emptySet())?.revision ?: -1
+        if (nativeMode) return@synchronized NativeProviderAccess.readDelivery(emptySet())?.revision ?: -1
         observeOwnerLocked(currentOwner())
         credentialRevisionCounter.get()
     }
@@ -442,7 +442,7 @@ class DebridKeys private constructor(
         if (nativeMode) {
             val account = expected?.nativeAccount()
             if (expected != null && account == null) return DebridKeyStatus(false, false, true)
-            val read = NativeProviderAccess.read(setOf(service.id), expected = account)
+            val read = NativeProviderAccess.readDelivery(setOf(service.id), expected = account)
             val hasValue = !read?.values?.get(service.id).isNullOrEmpty()
             return DebridKeyStatus(hasValue, hasValue, read == null)
         }
@@ -618,7 +618,7 @@ class DebridKeys private constructor(
             val services = configuredServices(owner)
             return (revision to services).takeIf { revision >= 0 && isCurrent(owner) && currentCredentialRevision() == revision }
         }
-        val read = NativeProviderAccess.read(DebridService.entries.map { it.id }.toSet(), account) ?: return null
+        val read = NativeProviderAccess.readDelivery(DebridService.entries.map { it.id }.toSet(), account) ?: return null
         if (read.owner != account || read.revision < 0 || !isCurrent(owner)) return null
         return read.revision to DebridService.entries.filter { !read.values[it.id].isNullOrEmpty() }
     }
@@ -641,7 +641,7 @@ class DebridKeys private constructor(
 
     private fun keyFromStorage(service: DebridService, owner: DebridOwnerToken): String {
         if (nativeMode) {
-            val read = NativeProviderAccess.read(setOf(service.id)) ?: return ""
+            val read = NativeProviderAccess.readDelivery(setOf(service.id)) ?: return ""
             return read.values[service.id].orEmpty().takeIf {
                 (owner.scope as? DebridOwnerScope.Account)?.id == read.owner.id && isCurrent(owner)
             }.orEmpty()
@@ -1042,7 +1042,7 @@ class DebridKeys private constructor(
         private var didObserveCredentialOwner = false
 
         /** Visible key changes, successful mutations, and observed owner transitions publish one revision. */
-        internal val credentialRevision: StateFlow<Long> get() = NativeProviderAccess.revision
+        internal val credentialRevision: StateFlow<Long> get() = NativeProviderAccess.deliveryRevision
 
         private fun advanceCredentialRevisionLocked() {
             val next = credentialRevisionCounter.incrementAndGet()

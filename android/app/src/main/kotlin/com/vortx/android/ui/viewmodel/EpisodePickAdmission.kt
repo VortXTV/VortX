@@ -1,6 +1,7 @@
 package com.vortx.android.ui.viewmodel
 
 import com.vortx.android.debrid.DebridResolver
+import com.vortx.android.debrid.DebridService
 import com.vortx.android.debrid.TorrentRoutePlan
 import com.vortx.android.debrid.torrentRouteHash
 import com.vortx.android.engine.StreamRanking
@@ -27,6 +28,28 @@ internal class EpisodeCloudRoutes(private val plan: () -> TorrentRoutePlan?) {
         val route = snapshot?.takeIf { it.isCurrent() } ?: plan()?.also { snapshot = it } ?: return false
         return route.isCurrent() && route.service(hash, row) != null
     }
+}
+
+// The ordinary RD and AD paths require a submission gesture even when the transfer
+// already exists. A current badge can justify a lookup only, on this row's own route.
+internal fun StreamSource.heldUpNextPlan(plan: (String) -> TorrentRoutePlan?): TorrentRoutePlan? {
+    val hash = torrentRouteHash() ?: return null
+    if (sourceInstallation == null || nativePlaybackToken.isNullOrBlank() || !StreamRanking.hasCachedBadge(this)) return null
+    val current = plan(hash)?.takeIf { it.isCurrent() } ?: return null
+    return when (current.service(hash, this)) {
+        DebridService.REAL_DEBRID, DebridService.ALL_DEBRID -> current
+        else -> null // TorBox already looks for a finished transfer before asking to submit one.
+    }
+}
+
+// Two unavailable cloud copies should not hide a directly playable successor. Try at
+// most one extra admitted link, without skipping over the viewer's explicit order.
+internal fun continueWatchingAttempts(rows: List<StreamSource>, upNext: Boolean, keepOrder: Boolean): List<StreamSource> {
+    val first = rows.take(2)
+    if (!upNext || rows.size <= 2 || first.any { !it.isTorrent }) return first
+    val remaining = if (keepOrder) sequenceOf(rows[2]) else rows.asSequence().drop(2)
+    val direct = remaining.firstOrNull { !it.isTorrent && !it.isUsenet && !it.isMediaServer && !it.url.isNullOrBlank() }
+    return if (direct == null) first else first + direct
 }
 
 /** One live panel/Previous gesture. An installed cloud route can read a held file,
@@ -127,11 +150,13 @@ internal class EpisodePickOrder(
             if (keepOrder) return false
             val size = pick.size ?: return false
             val height = pick.height ?: return false
-            val prior = watchedSize?.takeIf { previous == height } ?: 0L
-            return size <= maxOf(prior, largest[height] ?: 0L) / 4
+            val prior = watchedSize?.takeIf { previous == height }
+            return WatchedRelease.shortEpisode(size, prior, largest[height] ?: 0L, sameTeam(pick.row))
         }
-        val ordered = choices.sortedWith(compareBy<Pick> { it.rank == 4 }
-            .thenBy { it.extra || short(it) }.thenBy { it.learned }.thenBy { it.cache }.thenBy { it.rank })
+        val ordered = choices.sortedWith(compareBy<Pick> { it.cache }.thenBy { it.rank == 4 }
+            .thenBy { it.extra || short(it) }
+            .thenBy { it.learned && !WatchedRelease.sameSeriesName(watched, it.row) }
+            .thenBy { it.rank }.thenBy { it.learned })
             .map { it.row }
         return StreamRanking.knownDeadLast(ordered) + sparse
     }

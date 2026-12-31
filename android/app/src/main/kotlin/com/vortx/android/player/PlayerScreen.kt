@@ -1260,11 +1260,14 @@ fun PlayerScreen(
         val state = engine.state.value
         invalidateAutoSkipPending(state.positionMs)
         skipSeekRevision++
-        if (deltaMs < 0) rewindInput.manual { engine.seekBy(deltaMs) } else engine.seekBy(deltaMs)
+        val deferred = mountedSource.episodeResume?.deferredSeekBy(state, deltaMs)
+        if (deferred != null) {
+            if (deltaMs < 0) rewindInput.manual { engine.seekTo(deferred) } else engine.seekTo(deferred)
+        } else if (deltaMs < 0) rewindInput.manual { engine.seekBy(deltaMs) } else engine.seekBy(deltaMs)
         val after = engine.state.value
         viewerEndSeek.issued(state, after, playbackIntent.snapshot())
         if (after.seekRevision == state.seekRevision) return
-        val predicted = (after.seekTargetMs ?: after.seekLandingMs
+        val predicted = (after.seekTargetMs ?: deferred ?: after.seekLandingMs
             ?: boundedSeekBy(state.positionMs, deltaMs, state.durationMs)).coerceIn(0L, 86_400_000L)
         mountedSource.episodeResume?.viewerSeek(state, after, predicted)
         subtitleTimingSeeks.tryEmit(predicted)
@@ -3799,10 +3802,14 @@ fun PlayerScreen(
             speed = speed,
             rewindInput = rewindInput,
             setUserPlaying = ::userSetPlaying,
+            episodeResume = mountedSource.episodeResume,
             onUserSeek = {
                 invalidateDownloadedEnd()
                 skipSeekRevision++
                 invalidateAutoSkipPending(engine.state.value.positionMs)
+            },
+            onSeekIssued = { before, after ->
+                viewerEndSeek.issued(before, after, playbackIntent.snapshot())
             },
             readNext = ::currentNext,
             playNext = ::playManualNext,

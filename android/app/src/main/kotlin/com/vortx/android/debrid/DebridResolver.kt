@@ -7,6 +7,19 @@ import com.vortx.android.diagnostics.healthExchangeResult
 import com.vortx.android.diagnostics.healthReply
 import com.vortx.android.diagnostics.healthTransportFailure
 import com.vortx.android.engine.SourceDecisions
+import com.vortx.android.engine.StreamRanking
+import com.vortx.android.engine.WatchedRelease
+import com.vortx.android.model.SourceInstallation
+import com.vortx.android.model.StreamSource
+import com.vortx.android.player.warm.NextVideoBuffer
+import com.vortx.android.player.warm.episodeDeliveryLabels
+import com.vortx.android.player.warm.episodeExtra
+import com.vortx.android.player.warm.episodeFileClaim
+import com.vortx.android.player.warm.episodeLinkAgrees
+import com.vortx.android.player.warm.episodePathLabels
+import com.vortx.android.player.warm.mediaExtensions
+import com.vortx.android.player.warm.namedFileFields
+import com.vortx.android.player.warm.withoutMemberCredit
 import com.vortx.android.usenet.AddonUsenetSelection
 import com.vortx.android.usenet.UsenetFallbackCreates
 import kotlin.coroutines.EmptyCoroutineContext
@@ -53,10 +66,10 @@ private class ProviderPlay(val current: () -> Boolean, val spent: AtomicBoolean 
 /** Capture at the gesture, before source loading or a pending player switch can change accounts. */
 internal fun captureProviderGesture(): () -> Boolean {
     val epoch = PlaybackOwnerEpoch.capture()
-    val credentials = NativeProviderAccess.read(emptySet())
+    val credentials = NativeProviderAccess.readDelivery(emptySet())
     return {
         epoch != null && PlaybackOwnerEpoch.isCurrent(epoch) && credentials != null &&
-            NativeProviderAccess.read(emptySet(), credentials.owner) == credentials
+            NativeProviderAccess.readDelivery(emptySet(), credentials.owner) == credentials
     }
 }
 
@@ -78,7 +91,22 @@ class ProviderRenewal internal constructor(
     internal companion object Key : CoroutineContext.Key<ProviderRenewal>
 }
 
+/** In-memory provenance only. Keep the service URL and account reference out of public diagnostics. */
+class TorrentPlayback internal constructor(
+    internal val ref: DebridCoordinator.DebridPlaybackRef,
+    internal val existing: ExistingTorrent? = null,
+)
+
+internal class ExistingTorrentRequest(val source: StreamSource, val route: TorrentRoutePreference) :
+    AbstractCoroutineContextElement(Key) {
+    companion object Key : CoroutineContext.Key<ExistingTorrentRequest>
+
+    // Install the request and its route together so a general list preference cannot split them.
+    suspend fun <T> resolve(block: suspend () -> T): T = withContext(this + route) { block() }
+}
+
 internal class ProviderSource(val profile: String?, val current: () -> Boolean) : AbstractCoroutineContextElement(Key) {
+    @Volatile var torrentFile: TorrentPlayback? = null
     companion object Key : CoroutineContext.Key<ProviderSource>
     @Volatile var renewal: ProviderRenewal? = null
     @Volatile var admission: (() -> Boolean)? = null
@@ -119,6 +147,66 @@ private class ProviderCredential(val service: DebridService, val snapshot: Debri
 }
 
 private fun String.mediaLeaf(): String = substring(maxOf(lastIndexOf('/'), lastIndexOf('\\')) + 1)
+
+/** One live opening of an already finished transfer. Never persist this or use it as a renewal ID. */
+internal class ExistingTorrent(
+    internal val url: String, internal val service: DebridService, internal val owner: DebridOwnerToken,
+    internal val revision: Long, internal val profile: String, internal val hash: String, internal val index: Int?,
+    internal val episode: DebridResolver.Episode?, internal val file: DebridResolver.DebridFile,
+    private val installation: SourceInstallation, private val token: String, private val group: String?,
+    private val current: () -> Boolean,
+) {
+    internal fun identifies(row: StreamSource, expected: DebridResolver.Episode?, profileId: String, address: String) =
+        expected == episode && profileId == profile && address == url && row.sourceInstallation === installation &&
+            row.nativePlaybackToken == token && row.bingeGroup == group && row.existingHash(service) == hash &&
+            row.fileIdx == index && row.existingMemberName() == file.shortName && (row.videoSize == null || row.videoSize == file.size) &&
+            validExistingLink(address, file.shortName, expected) && runCatching(current).getOrDefault(false)
+}
+
+// Some add-ons print the name in the description of an indexed file only.
+// Demand one exact name, then verify it against the actual provider member.
+// Never treat a torrent index as a provider file id or filtered list offset.
+private fun StreamSource.existingMemberName(): String? {
+    filename?.let { return it }
+    if (fileIdx == null || indexedTorrentEvidence != fileIdx) return null
+    return listOfNotNull(title, description, quality).asSequence().flatMap { it.lineSequence() }
+        .map(String::trim).filter { it.substringAfterLast('.', "").lowercase() in mediaExtensions }
+        .distinct().singleOrNull()
+}
+
+private fun StreamSource.existingHash(service: DebridService): String? {
+    val hash = torrentRouteHash() ?: return null
+    if (!isFeatureCandidate || liveEvidence || communityJsTransport || vortxProvider != null || ytId != null ||
+        addon.isBlank() || requestHeaders.isNotEmpty() || fileMustInclude != null || usenetKnownHash != null ||
+        usenetServers.isNotEmpty() || StreamRanking.reportsCacheMiss(this)) return null
+    val claim = WatchedRelease.aliasService(this) ?: return null
+    if (claim.isNotEmpty() && !claim.replace("_", "").equals(service.id, true)) return null
+    val suffix = bingeGroup?.substringAfterLast('|', "")
+    if (suffix != null && suffix.matches(Regex("[a-fA-F0-9]{40}")) && !suffix.equals(hash, true)) return null
+    return hash
+}
+
+private fun validExistingLink(address: String, name: String, episode: DebridResolver.Episode?): Boolean {
+    val link = WatchedRelease.episodeDelivery(address) ?: return false
+    val uri = runCatching { URI(address) }.getOrNull() ?: return false
+    val projected = link.episodeDeliveryLabels()
+    if (uri.rawUserInfo != null || !uri.host.equals(link.host, true) || link.pathSegments.last().isEmpty() ||
+        link.pathSegments.any { part -> part.any { it.isISOControl() || it == '\\' || it == '/' } } ||
+        projected.episodePathLabels().any { episodeFileClaim(it, episode ?: DebridResolver.Episode(-1, -1)) == false } ||
+        NextVideoBuffer.expiresAt(link)?.let { it <= System.currentTimeMillis() } == true ||
+        !projected.episodeLinkAgrees(episode?.season, episode?.episode)) return false
+    fun agrees(value: String): Boolean = when (value.substringAfterLast('.', "").lowercase()) {
+        in mediaExtensions, "wmv", "flv" -> value.mediaLeaf() == name
+        "rar", "zip", "7z", "exe", "html", "iso", "torrent", "nzb" -> false
+        else -> !episodeExtra.containsMatchIn(value.mediaLeaf())
+    }
+    return agrees(link.pathSegments.last()) && (0 until link.querySize).all { i ->
+        val key = link.queryParameterName(i).lowercase()
+        val value = link.queryParameterValue(i).orEmpty()
+        key !in setOf("url", "uri", "redirect", "target", "link", "src") && "://" !in value &&
+            (key !in namedFileFields || value.mediaLeaf() == name)
+    }
+}
 
 /** Charge every row before filtering. An independent alias also costs bytes, a derived basename does not. */
 private class ProviderInventory(initialBytes: Int = 0) {
@@ -452,6 +540,9 @@ internal class DebridResolver(
                     .also {
                         requireCurrentRequest(owner)
                         retainAdmission(owner, credential.revision)
+                        currentCoroutineContext()[ProviderSource]?.torrentFile = TorrentPlayback(
+                            DebridCoordinator.DebridPlaybackRef(it.url, service, owner, hash, it.torrentId,
+                                it.fileId, fileIdx, episode, credentialRevision = credential.revision))
                     }.copy(credentialRevision = credential.revision)
             }
         }
@@ -477,6 +568,165 @@ internal class DebridResolver(
         if (usenet) retainAdmission(owner, revision)
         source.renewal = ProviderRenewal(owner, revision, profile, usenet, hash, episode, index, pattern, id, file,
             if (usenet) context[AddonUsenetSelection] else context[TorrentInstallation]?.selection)
+    }
+
+    /** Active playback only. The caller owns the live viewer, online and playback-control checks.
+     * This path cannot select, submit or delete a transfer and never returns a peer fallback. */
+    internal suspend fun resolveExistingTorrent(
+        source: StreamSource, service: DebridService, episode: Episode?, expectedOwner: DebridOwnerToken,
+        expectedCredentialRevision: Long, expectedProfile: String, playbackIsCurrent: () -> Boolean,
+    ): ExistingTorrent = withTorrentInstallation(source) {
+        val context = currentCoroutineContext()
+        val parent = context[ProviderSource] ?: throw DebridException.OwnerChanged
+        val epoch = PlaybackOwnerEpoch.capture() ?: throw DebridException.OwnerChanged
+        val installation = source.sourceInstallation ?: throw DebridException.OwnerChanged
+        val token = source.nativePlaybackToken?.takeIf { it.isNotBlank() } ?: throw DebridException.OwnerChanged
+        val hash = source.existingHash(service) ?: throw DebridException.NoMatchingFile
+        val name = source.existingMemberName() ?: throw DebridException.NoMatchingFile
+        val member = name.withoutMemberCredit() ?: throw DebridException.NoMatchingFile
+        val claim = episodeFileClaim(name, episode ?: Episode(-1, -1))
+        if (service == DebridService.PREMIUMIZE || name != name.mediaLeaf() || name.any(Char::isISOControl) ||
+            name.substringAfterLast('.', "").lowercase() !in VIDEO_EXTENSIONS || episodeExtra.containsMatchIn(member) ||
+            source.videoSize?.let { it <= 0 } == true || claim == false ||
+            episode != null && (episode.season < 0 || episode.episode < 1 || claim != true))
+            throw DebridException.NoMatchingFile
+        val preference = context[TorrentRoutePreference]
+        val live = ProviderSource(expectedProfile) {
+            PlaybackOwnerEpoch.isCurrent(epoch) && parent.current() && playbackIsCurrent() &&
+                (preference == null || preference.service == service &&
+                    preference.accepts(expectedOwner, expectedCredentialRevision, expectedProfile, hash))
+        }
+        context.ensureActive()
+        if (context[ProviderRenewal] != null || parent.profile != expectedProfile || expectedProfile.isBlank() ||
+            !source.permitsDebrid(service) || !live.current()) throw DebridException.OwnerChanged
+        val snapshot = credential(service, expectedOwner)
+        if (snapshot.revision != expectedCredentialRevision) throw DebridException.OwnerChanged
+        val opened = withContext(Dispatchers.IO + ProviderCredential(service, snapshot) + live) {
+            requireCurrentRequest(expectedOwner)
+            withBreaker(service.id, hash, ProviderCircuitBreaker.Phase.DOWNLOAD,
+                isHealthyWork = { it === DebridException.NotCached || it === DebridException.NoMatchingFile ||
+                    it === DebridException.NotReady }) {
+                val (file, url) = existingMember(service, expectedOwner, snapshot.key, hash, name,
+                    source.videoSize, episode, source.fileIdx)
+                requireCurrentRequest(expectedOwner)
+                if (!validExistingLink(url, name, episode)) throw DebridException.NoMatchingFile
+                retainAdmission(expectedOwner, snapshot.revision)
+                val permitted = checkNotNull(live.admission)
+                ExistingTorrent(url, service, expectedOwner, snapshot.revision, expectedProfile, hash, source.fileIdx,
+                    episode, file, installation, token, source.bingeGroup) { PlaybackOwnerEpoch.isCurrent(epoch) && permitted() }
+            }
+        }
+        context.ensureActive()
+        if (context[ProviderPlay]?.current?.invoke() == false || !live.current() ||
+            !opened.identifies(source, episode, expectedProfile, opened.url)) throw DebridException.OwnerChanged
+        parent.admission = live.admission
+        parent.renewal = live.renewal
+        parent.torrentFile = TorrentPlayback(DebridCoordinator.DebridPlaybackRef(opened.url, service,
+            expectedOwner, hash, live.renewal?.transfer, opened.file.id, source.fileIdx, episode,
+            credentialRevision = expectedCredentialRevision), opened)
+        opened
+    }
+
+    private suspend fun existingMember(
+        service: DebridService, owner: DebridOwnerToken, key: String, hash: String, name: String,
+        bytes: Long?, episode: Episode?, index: Int?,
+    ): Pair<DebridFile, String> {
+        fun select(files: List<DebridFile>): DebridFile {
+            // A raw torrent index never indexes a filtered provider array. Count aliases
+            // before inspecting size, so a second same-name file cannot be hidden by filtering.
+            val file = files.singleOrNull {
+                it.name.mediaLeaf().equals(name, true) || it.shortName.mediaLeaf().equals(name, true)
+            } ?: throw DebridException.NoMatchingFile
+            val mime = file.mimetype?.lowercase().orEmpty()
+            if (!file.isVideo || file.size <= 0 || bytes != null && file.size != bytes ||
+                file.name.mediaLeaf() != name || file.shortName != name ||
+                mime.isNotBlank() && mime != "application/octet-stream" && !mime.startsWith("video/") ||
+                episodeFileClaim(file.name, episode ?: Episode(-1, -1)) == false) throw DebridException.NoMatchingFile
+            return file
+        }
+        fun listed(rows: JSONArray): JSONObject {
+            val ids = mutableSetOf<String>()
+            var match: JSONObject? = null
+            for (i in 0 until rows.length()) {
+                val item = rows.optJSONObject(i) ?: throw DebridException.NotReady
+                if (!ids.add(item.cloudId("id") ?: throw DebridException.NotReady)) throw DebridException.NotReady
+                val observed = item.opt("hash") as? String ?: throw DebridException.NotReady
+                if (!observed.equals(hash, true)) continue
+                if (match != null) throw DebridException.NoMatchingFile
+                match = item
+            }
+            return match ?: throw DebridException.NotCached
+        }
+        fun unlocked(file: DebridFile, restricted: String, data: JSONObject, field: String): Pair<DebridFile, String> {
+            val url = data.opt(field) as? String ?: throw DebridException.NotReady
+            if (WatchedRelease.episodeDelivery(url) == WatchedRelease.episodeDelivery(restricted) ||
+                !data.isNull("filename") && data.opt("filename") != name ||
+                listOf("filesize", "size").any { !data.isNull(it) && data.opt(it).toString().toLongOrNull() != file.size })
+                throw DebridException.NoMatchingFile
+            return file to url
+        }
+        return when (service) {
+            DebridService.REAL_DEBRID -> {
+                // A partial page cannot prove a unique transfer. Do not walk a large account during Next.
+                val (rows, total) = requestForOwner(owner) { getJsonArray("$RD_BASE/torrents?limit=200&offset=0", key) }
+                if (rows.length() > 200 || total == null && rows.length() == 200 || total != null && total != rows.length())
+                    throw DebridException.NotReady
+                ProviderInventory().files(rows, "filename")
+                val row = listed(rows)
+                val id = (row.opt("id") as? String)?.takeIf { it.matches(Regex("[a-zA-Z0-9_-]{1,256}")) }
+                    ?: throw DebridException.NotReady
+                if (row.opt("status") != "downloaded") throw DebridException.NotReady
+                val info = requestForOwner(owner) { getJson("$RD_BASE/torrents/info/$id", key) }
+                if (info.opt("id") != id || info.opt("status") != "downloaded" ||
+                    !(info.opt("hash") as? String).equals(hash, true)) throw DebridException.NotReady
+                val file = select(rdFiles(info))
+                val restricted = rdSelectedLinks(info).singleOrNull { it.first == file }?.second
+                    ?.takeIf { validExistingLink(it, name, episode) } ?: throw DebridException.NoMatchingFile
+                val data = requestForOwner(owner) { postForm("$RD_BASE/unrestrict/link", key, mapOf("link" to restricted)) }
+                unlocked(file, restricted, data, "download")
+            }
+            DebridService.ALL_DEBRID -> {
+                suspend fun status(vararg query: Pair<String, String>): Any {
+                    val env = requestForOwner(owner) { getJsonQueryAuth(adUrl(AD_BASE, "/magnet/status", key, *query)) }
+                    if (env.opt("status") != "success") throw DebridException.NotReady
+                    return env.optJSONObject("data")?.opt("magnets") ?: throw DebridException.NotReady
+                }
+                val rows = status() as? JSONArray ?: throw DebridException.NotReady
+                ProviderInventory().transfers(rows, "links", "filename")
+                val row = listed(rows)
+                val id = row.positiveId("id") ?: throw DebridException.NotReady
+                if (row.opt("statusCode") != 4) throw DebridException.NotReady
+                val item = status("id" to id.toString()) as? JSONObject ?: throw DebridException.NotReady
+                if (item.positiveId("id") != id || item.opt("statusCode") != 4 ||
+                    !(item.opt("hash") as? String).equals(hash, true)) throw DebridException.NotReady
+                ProviderInventory().files(item.optJSONArray("links"), "filename")
+                val links = adLinks(item) ?: throw DebridException.NoMatchingFile
+                val file = select(links.mapIndexed { i, link ->
+                    DebridFile(i, link.filename, link.filename.mediaLeaf(), link.size)
+                })
+                val entry = item.getJSONArray("links").getJSONObject(file.id)
+                if (entry.opt("filename") != file.name || entry.opt("size").toString().toLongOrNull() != file.size)
+                    throw DebridException.NoMatchingFile
+                val restricted = links[file.id].link
+                if (!validExistingLink(restricted, name, episode)) throw DebridException.NoMatchingFile
+                val env = requestForOwner(owner) { issueOnce(adUrl(AD_BASE, "/link/unlock", key, "link" to restricted)) }
+                if (env.opt("status") != "success") throw DebridException.NotReady
+                unlocked(file, restricted, env.optJSONObject("data") ?: throw DebridException.NotReady, "link")
+            }
+            DebridService.TOR_BOX -> {
+                val row = torBoxExisting(TORBOX_BASE, key, hash, owner) ?: throw DebridException.NotCached
+                val id = row.positiveId("id") ?: throw DebridException.NotReady
+                if (!torBoxReady(row)) throw DebridException.NotReady
+                val item = requestForOwner(owner) { torBoxItem(TORBOX_BASE, key, id) }
+                if (item.positiveId("id") != id || !torBoxReady(item) ||
+                    !(item.opt("hash") as? String).equals(hash, true)) throw DebridException.NotReady
+                val file = select(torBoxCachedFiles(item.optJSONArray("files")))
+                val url = requestForOwner(owner) { torBoxRequestDl(TORBOX_BASE, key, id, file.id) }
+                rememberPlaying(owner, false, hash, episode, index, null, id, file)
+                file to url
+            }
+            DebridService.PREMIUMIZE -> throw DebridException.NotCached
+        }
     }
 
     /** A player retry cannot adopt a replacement transfer simply because its release hash also matches. */

@@ -120,6 +120,7 @@ import com.vortx.android.ui.randompick.RandomTitlePlayRequest
 import com.vortx.android.ui.viewmodel.DetailViewModel
 import com.vortx.android.ui.viewmodel.Playback
 import com.vortx.android.ui.viewmodel.StremioXViewModelFactory
+import com.vortx.android.ui.viewmodel.rememberDetailSourceRevision
 import com.vortx.android.ui.viewmodel.rememberReplacingViewModelStoreOwner
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.collect
@@ -468,7 +469,11 @@ fun TvApp(
         val debridOwnerEpoch = syncManager?.sessionOwnerPresentation?.collectAsStateWithLifecycle()
             ?.value?.presentationKey ?: "unknown"
         val debridCredentialRevision by DebridKeys.credentialRevision.collectAsStateWithLifecycle()
-        val sourceSettingsRevision by SourceSettingsRevision.observe(appContext).collectAsStateWithLifecycle()
+        val latestSourceRevision by SourceSettingsRevision.observe(appContext).collectAsStateWithLifecycle()
+        val detailViewer = profileStore?.preparedPlaybackChanges?.collectAsStateWithLifecycle()?.value
+        val sourceSettingsRevision = rememberDetailSourceRevision(
+            latestSourceRevision, playing?.isTrailer == false, detailGeneration, detailViewer,
+        )
         val detailSourceEpoch = "$debridOwnerEpoch:$debridCredentialRevision:$sourceSettingsRevision"
         val partyRoom = com.vortx.android.party.rememberWatchPartyRoom(
             syncManager, repo, television = true, detail, playing != null, playingMeta, detailSourceEpoch,
@@ -477,6 +482,7 @@ fun TvApp(
             detail?.let {
                 "$detailGeneration:${it.type}:${it.id}:${detailEpisodeRouteKey(it.preferredEpisode)}:$detailSourceEpoch:${it.continueWatchingAdmission?.let(System::identityHashCode)}"
             } ?: "no-detail:$detailSourceEpoch",
+            viewer = detailViewer,
         )
         // A scope tied to the whole shell (not the player layer), so the end-of-playback engine write (final
         // progress tick + Player unload) still completes after the player leaves composition -- the same

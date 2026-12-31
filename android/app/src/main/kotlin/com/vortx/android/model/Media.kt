@@ -960,7 +960,9 @@ data class Playable(
     @Transient val privateSession: com.vortx.android.player.PrivatePlaybackSession? = null,
     /** Recheck only when publishing a new selection. A playing file outlives a ranking change. */
     @Transient private val selectionAdmission: (() -> Boolean)? = null,
+    @Transient internal val torrentFile: com.vortx.android.debrid.TorrentPlayback? = null,
 ) {
+    internal val existingTorrent get() = torrentFile?.existing
     internal fun selectionIsCurrent(): Boolean =
         runCatching { selectionAdmission?.invoke() != false }.getOrDefault(false)
 

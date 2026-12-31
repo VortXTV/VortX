@@ -366,6 +366,88 @@ class LastStreamStoreAccountOwnerTest {
         assertEquals("other", local.load(second.id, second.type)?.mediaId)
     }
 
+    @Test fun aFreshListingCanResumeOnlyThePresentedMovieAcrossChangingBadgesAndSignatures() {
+        LastStreamStore.activateAccount("account-a")
+        val base = "https://addon.invalid/manifest.json"
+        val member = "Night.Harbour.2024.1080p.BluRay.x264-CREW.mkv"
+        fun groups(vararg rows: StreamSource, configured: String = base): List<StreamGroup> {
+            val descriptor = JSONObject().put("transportUrl", configured).put("manifest", JSONObject().put("name", "Same"))
+            val origin = SourcePinOrigin.installed(profile, listOf(descriptor)).getValue(configured)
+            return listOf(StreamGroup("Same", rows.toList(), configured, origin))
+        }
+        for (kind in listOf("grouped", "direct", "nzb")) {
+            val news = kind == "nzb"
+            val before = "https://media.invalid/d/one/$member?sig=fixture-before"
+            val after = "https://other.invalid/d/two/$member?sig=fixture-after"
+            val file = StreamSource("one", "Same", "[RD download] 1080p", description = "$member\n12d | Seeders: 41",
+                filename = member, videoSize = 2_400_000_000L.takeIf { kind == "grouped" },
+                url = before.takeUnless { news }, nzbUrl = "https://news.invalid/one?sig=fixture-before".takeIf { news },
+                nativePlaybackToken = "fixture-one", sourceInstallation = SourceInstallation(),
+                bingeGroup = "family".takeIf { kind == "grouped" })
+            val played = Playable(before, "Night Harbour", watchPartyVideoId = "tt0001",
+                mediaRef = MediaRef(false, "tt0001", title = "Night Harbour", year = 2024))
+            store().saveReady("tt0001", MediaType.MOVIE, played, file, null, null, "mount", groups(file))
+            store().saveProgress("tt0001", "mount", 83_000L, force = true)
+            LastStreamStore.resetOwnerForTest()
+            LastStreamStore.activateAccount("account-b")
+            assertNull(store().load("tt0001", MediaType.MOVIE))
+            LastStreamStore.activateAccount("account-a")
+            val saved = requireNotNull(store().load("tt0001", MediaType.MOVIE))
+            assertTrue(kind, saved.movieMember != null && saved.episodeMember == null)
+            assertEquals(83_000L, saved.positionMs)
+            assertFalse(prefs.all.toString().contains("fixture-"))
+            val fresh = file.copy(id = "two", title = "[RD+] 1080p", description = "$member\n13d | Seeders: 34",
+                url = after.takeUnless { news }, nzbUrl = "https://news.invalid/two?sig=fixture-after".takeIf { news },
+                nativePlaybackToken = "fixture-two", sourceInstallation = SourceInstallation())
+            fun choose(vararg rows: StreamSource) = currentRememberedSource(groups(*rows), saved, profile)
+            for (row in listOf(fresh, fresh.copy(title = "1080p"), fresh.copy(description = null),
+                fresh.copy(description = "Seeders: 2025"))) {
+                assertTrue(kind, choose(row) === row)
+                assertEquals(listOf(row), continueWatchingSources(row, null, emptyList(), 1080, requireRemembered = true))
+                assertNull(currentRememberedSource(groups(row), saved, profile, allowFreshMember = false))
+            }
+            assertNull(currentRememberedSource(groups(), saved, profile, groups(fresh)))
+            assertNull(currentRememberedSource(groups(fresh), saved, "other-profile"))
+            assertNull(currentRememberedSource(groups(fresh, configured = "https://second.invalid/manifest.json"), saved, profile))
+            assertNull(currentRememberedSource(groups(fresh), saved.copy(mediaType = MediaType.SERIES), profile))
+            assertNull(currentRememberedSource(groups(fresh), saved.copy(mediaRef = played.mediaRef?.copy(year = 2017)), profile))
+            assertNull(choose(file.copy(filename = member.replace("2024", "1998"), title = "1080p")))
+            for (bad in listOf(fresh.copy(filename = member.replace("Harbour", "Sequel")),
+                fresh.copy(filename = member.replace("2024", "1998")), fresh.copy(filename = member.replace("CREW", "NTb")),
+                fresh.copy(filename = member.replace("1080p", "720p")), fresh.copy(filename = null),
+                fresh.copy(description = "Night Harbour (2017)"), fresh.copy(description = "Other Film (2024)"),
+                fresh.copy(description = "Night.Harbour.2024.Directors.Cut.mkv"),
+                fresh.copy(quality = "720p"), fresh.copy(title = "Clip"), fresh.copy(description = "Bonus"),
+                fresh.copy(title = "Behind the scenes"), fresh.copy(description = "Night Harbour S01E03"),
+                fresh.copy(title = "[TB+] 1080p"), fresh.copy(title = "[RD download] 1080p"),
+                fresh.copy(videoSize = 18L), fresh.copy(videoHash = "abcdef0123456789"), fresh.copy(bingeGroup = "other"),
+                fresh.copy(liveEvidence = true), fresh.copy(fileIdx = 4), fresh.copy(communityJsTransport = true),
+                fresh.copy(isTorrent = true), fresh.copy(infoHash = "a".repeat(40)), fresh.copy(sourceInstallation = null),
+                fresh.copy(nativePlaybackToken = null), fresh.copy(requestHeaders = mapOf("Origin" to "test")))) {
+                assertNull("$kind rejects $bad", choose(bad))
+                assertNull(choose(bad, fresh))
+                assertNull(choose(fresh, bad))
+            }
+            fun link(address: String) = if (news) fresh.copy(nzbUrl = address) else fresh.copy(url = address)
+            val address = requireNotNull(fresh.nzbUrl ?: fresh.url)
+            for (bad in listOf("$address&index=4", "$address&file=Other.mkv", "$address&s=1&e=2",
+                "$address&expires=1000000000", address.replace("https:", "http:"),
+                address.replace("https://", "https://user:password@"), address.replace("two", "bonus"),
+                address.replace("two", "S01E02"), address.replace("two", "Other.2024.1080p.mkv"),
+                address.replace("two", "dir%2Ffile"), "$address&token=https%3A%2F%2Felsewhere.invalid",
+                address.replace(if (news) "news.invalid" else "other.invalid", "127.0.0.1"))) {
+                assertNull(kind, choose(link(bad)))
+            }
+            if (news) assertNull(choose(link(address.replace("news.invalid", "other.invalid"))))
+            assertNull(choose(link("$address&sig=another"), fresh))
+            assertEquals(kind == "grouped", saved.fileKey != null)
+            val old = saved.copy(movieMember = null)
+            val originalHost = fresh.copy(url = before.replace("fixture-before", "fixture-after").takeUnless { news })
+            val match = currentRememberedSource(groups(originalHost), old, profile)
+            if (kind == "grouped") assertTrue(match === originalHost) else assertNull(match)
+        }
+    }
+
     @Test fun theSamePresentedEpisodeSurvivesNewLabelsSizesAndDeliveryAddresses() {
         LastStreamStore.activateAccount("account-a")
         val base = "https://addon.invalid/manifest.json"

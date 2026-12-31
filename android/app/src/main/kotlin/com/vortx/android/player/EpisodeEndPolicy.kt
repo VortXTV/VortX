@@ -135,6 +135,8 @@ internal fun PlayerState.lastPlayingFrame(previous: PlayerState?, failed: Boolea
     else -> null
 }
 
+internal fun episodeClosingWindowMs(durationMs: Long) = minOf(30_000L, durationMs / 50)
+
 /** A failed source can offer a deliberate Next near the end. Never use this to confirm progress or autoplay. */
 internal fun PlayerState.canOfferRecoveryNext(playable: Playable, stalled: Boolean, admittedPositionMs: Long): Boolean {
     if ((!hasEnded && !hasError && !stalled) || engineFallbackReason != null ||
@@ -144,7 +146,7 @@ internal fun PlayerState.canOfferRecoveryNext(playable: Playable, stalled: Boole
             startupEvidence != PlaybackStartupEvidence.MPV_CONFIGURED_SETTLED_CLOCK)) return false
     // A seek target or a reset error clock cannot replace a position the mounted player reached.
     val position = if (seekPending || positionMs == 0L) admittedPositionMs else positionMs
-    return position in 1..durationMs && durationMs - position <= minOf(30_000L, durationMs / 50)
+    return position in 1..durationMs && durationMs - position <= episodeClosingWindowMs(durationMs)
 }
 
 /** No percentage heuristic. A prompt before EOF needs the active, final, story-safe credits span. */

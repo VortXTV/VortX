@@ -5,12 +5,80 @@ import com.vortx.android.player.EngineFailureResolution
 import com.vortx.android.player.EngineFallbackReason
 import com.vortx.android.player.PlayerState
 import com.vortx.android.player.requestEngineFallback
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class MpvRuntimeSafetyTest {
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun replacingAudioCheckBeforeDispatchKeepsEofHeldUntilTheSuccessorDecides() =
+        runTest(StandardTestDispatcher()) {
+            for (failure in listOf(null, EngineFallbackReason.AUDIO_OUTPUT_FAILED)) {
+                val coordinator = EngineFailureCoordinator<PlayerState>()
+                val eof = PlayerState(hasEnded = true)
+                val events = mutableListOf<EngineFailureResolution<PlayerState>>()
+                val publish: (EngineFailureResolution<PlayerState>) -> Unit = { events.add(it) }
+                val first = launchMpvAudioCheck(null, coordinator, publish) {
+                    error("cancelled check must never start")
+                }
+                assertEquals(EngineFailureResolution.None, coordinator.onTerminal(eof))
+
+                val finish = CompletableDeferred<Unit>()
+                val second = launchMpvAudioCheck(first, coordinator, publish) { token ->
+                    try {
+                        finish.await()
+                    } finally {
+                        publish(coordinator.completeOpportunity(token, failure))
+                    }
+                }
+                runCurrent()
+                assertTrue(first.isCancelled && first.isCompleted)
+                assertTrue(second.isActive)
+                assertTrue(events.isEmpty())
+
+                finish.complete(Unit)
+                runCurrent()
+                assertTrue(second.isCompleted)
+                val expected = if (failure == null) EngineFailureResolution.CommitTerminal(eof)
+                    else EngineFailureResolution.Demote(failure)
+                assertEquals(listOf(expected), events)
+                assertEquals(EngineFailureResolution.None, coordinator.onTerminal(eof))
+            }
+        }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun cancellingTheOnlyQueuedCheckReleasesEofUnlessTheSourceWasReset() =
+        runTest(StandardTestDispatcher()) {
+            for (reset in listOf(false, true)) {
+                val coordinator = EngineFailureCoordinator<PlayerState>()
+                val eof = PlayerState(hasEnded = true)
+                val events = mutableListOf<EngineFailureResolution<PlayerState>>()
+                val check = launchMpvAudioCheck(null, coordinator, { events.add(it) }) {
+                    error("cancelled check must never start")
+                }
+                assertEquals(EngineFailureResolution.None, coordinator.onTerminal(eof))
+                if (reset) coordinator.reset()
+                check.cancel()
+                runCurrent()
+                assertTrue(check.isCancelled && check.isCompleted)
+                if (reset) {
+                    assertTrue(events.isEmpty())
+                    assertEquals(EngineFailureResolution.CommitTerminal(eof), coordinator.onTerminal(eof))
+                } else {
+                    assertEquals(listOf(EngineFailureResolution.CommitTerminal(eof)), events)
+                    assertEquals(EngineFailureResolution.None, coordinator.onTerminal(eof))
+                }
+            }
+        }
+
     @Test
     fun `audio health remains pending until an observed track list proves audio presence`() {
         assertEquals(

@@ -64,6 +64,49 @@ class EpisodePickAdmissionTest {
     private fun local(index: Int) = Playable("http://127.0.0.1:7654/$hash/$index", "1080p",
         viaStreamingServer = true, isTorrent = true)
 
+    @Test fun upNextReadsAnAlreadyCachedMemberOnlyOnItsCurrentInstalledRoute() {
+        val cached = row.copy(title = "⚡ Cached 1080p").withDeclaredIndex(2)
+        fun routes(service: DebridService) =
+            TorrentRoutePlan(listOf(service), emptyMap(), emptyList(), true, { null }, { planned })
+        for (service in listOf(DebridService.REAL_DEBRID, DebridService.ALL_DEBRID)) {
+            val route = routes(service)
+            val captured = requireNotNull(cached.heldUpNextPlan { assertEquals(hash, it); route })
+            assertSame(route, captured)
+            assertEquals(service, captured.service(hash, cached))
+            planned = false
+            assertFalse(captured.isCurrent())
+            assertNull(cached.heldUpNextPlan { route })
+            planned = true
+            installed = false
+            assertNull(cached.heldUpNextPlan { route })
+            installed = true
+        }
+        assertNull(cached.heldUpNextPlan { null })
+        assertNull(cached.heldUpNextPlan { routes(DebridService.TOR_BOX) })
+        assertNull(cached.heldUpNextPlan { routes(DebridService.PREMIUMIZE) })
+        for (bad in listOf(row, cached.copy(title = "⚡ Uncached"), cached.copy(infoHash = "broken"),
+            cached.copy(sourceInstallation = null), cached.copy(nativePlaybackToken = ""),
+            cached.copy(url = cloud.url), cached.copy(isTorrent = false))) {
+            assertNull(bad.heldUpNextPlan { error("No provider lookup for this row") })
+        }
+    }
+
+    @Test fun twoCloudMissesAllowOneAdmittedDirectSuccessorWithoutOverridingExplicitOrder() {
+        val first = row.copy(title = "[RD+] 1080p")
+        val second = first.copy(id = "second", infoHash = "b".repeat(40), nativePlaybackToken = "second")
+        val third = second.copy(id = "third", infoHash = "c".repeat(40), nativePlaybackToken = "third")
+        val direct = first.copy(id = "direct", isTorrent = false, infoHash = null, fileIdx = null, url = cloud.url)
+        val prefix = listOf(first, second)
+        val choices = prefix + direct
+        assertEquals(choices, continueWatchingAttempts(choices, upNext = true, keepOrder = true))
+        assertEquals(prefix, continueWatchingAttempts(choices, upNext = false, keepOrder = false))
+        val more = prefix + third + direct + direct.copy(id = "extra")
+        assertEquals(choices, continueWatchingAttempts(more, upNext = true, keepOrder = false))
+        assertEquals(prefix, continueWatchingAttempts(more, upNext = true, keepOrder = true))
+        assertEquals(prefix, continueWatchingAttempts(prefix + third, upNext = true, keepOrder = false))
+        assertEquals(listOf(direct, first), continueWatchingAttempts(listOf(direct) + choices, true, false))
+    }
+
     @Test fun onePlanPerLiveListStillChecksEveryInstallationAndEpoch() = runBlocking {
         val manual = pick()
         for (i in 1..48) {
@@ -271,7 +314,19 @@ class EpisodePickAdmissionTest {
             val panel = EpisodePickOrder(old, target, prefs, PlaybackBingeAudioPreference().inherited("en"), "Ghosts")
             fun first(vararg choices: StreamSource) = panel.ordered(choices.toList(), pinned = false).firstOrNull()
             assertEquals(same, first(other, same))
-            for (worse in listOf(same.copy(title = "[RD download] 1080p"), same.copy(title = "[RD] 1080p"),
+            val remux = other.copy(videoSize = 14_000_000_000L)
+            val compact = same.copy(videoSize = 550_000_000L)
+            assertEquals(compact, first(remux, compact))
+            fun longer(row: StreamSource) = row.copy(filename = row.filename!!.replace("Ghosts.", "Ghosts.of.Beirut."))
+            val learned = EpisodePickOrder(longer(old), target, prefs, PlaybackBingeAudioPreference().inherited("en"), "Ghosts")
+            assertEquals(longer(same), learned.ordered(listOf(other, longer(same)), false).first())
+            assertEquals(same, learned.ordered(listOf(longer(same), same), false).first())
+            for (title in listOf("[RD] 1080p", "1080p")) {
+                val unmarked = same.copy(title = title)
+                assertEquals(unmarked, first(other, unmarked))
+                assertEquals(unmarked, first(unmarked, other))
+            }
+            for (worse in listOf(same.copy(title = "[RD download] 1080p"),
                 same.copy(videoSize = 90_000_000L), same.copy(title = "[RD+] 1080p 90 MB", videoSize = null),
                 same.copy(filename = same.filename!!.replace("Ghosts.", "Ghosts.of.Beirut.")),
                 same.copy(filename = same.filename.replace("1080p", "Commentary.1080p")))) {

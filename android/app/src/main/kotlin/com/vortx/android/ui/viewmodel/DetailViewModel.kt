@@ -357,7 +357,27 @@ internal class PlaybackResolveFence {
     fun begin(request: SourceRequestFence.Token, admission: () -> Boolean = { true }): Lease =
         Lease(request, ++attemptGeneration, admission).also { activeLease = it }
 
-    fun accepts(lease: Lease): Boolean = activeLease == lease && runCatching(lease.admission).getOrDefault(false)
+    // A single Continue action may try several rows. A failed candidate is
+    // not the end of the action, and Ready is rechecked by the screen.
+    private var continueRows: Pair<SourceRequestFence.Token, Job>? = null
+
+    fun holdContinueRows(request: SourceRequestFence.Token, resolving: Job) {
+        // Do not retain the coroutine's result (including the playable URL).
+        val finished = Job()
+        resolving.invokeOnCompletion { finished.complete() }
+        continueRows = request to finished
+    }
+
+    suspend fun awaitContinueHandoff(request: SourceRequestFence.Token, playback: StateFlow<Playback>) {
+        val held = continueRows?.takeIf { it.first === request } ?: return
+        held.second.join()
+        if (continueRows === held) playback.first { it !is Playback.Ready }
+    }
+
+    // Network callbacks must not evaluate a screen or catalogue admission on the I/O dispatcher.
+    fun ownsAttempt(lease: Lease): Boolean = activeLease === lease
+
+    fun accepts(lease: Lease): Boolean = ownsAttempt(lease) && runCatching(lease.admission).getOrDefault(false)
 
     /** Revokes the active attempt only when it belongs to the target about to be invalidated. */
     fun invalidateForSourceRequest(request: SourceRequestFence.Token): Boolean {
@@ -463,6 +483,21 @@ internal fun torrentServicesFromCacheHits(
 ): Map<String, DebridService> =
     hits.entries.associate { (hash, hit) -> hash.trim().lowercase() to hit.service }
 
+// A cold Up Next lookup can outlive a background cache probe. Only that
+// selected hash may ignore a new observation, and only while the route agrees.
+internal fun DebridCacheEvidence?.routeStillCurrent(
+    latest: DebridCacheEvidence?, heldHash: String?, owner: DebridOwnerToken, revision: Long, event: Long,
+    request: SourceRequestFence.Token, epoch: com.vortx.android.player.PlaybackOwnerToken,
+): Boolean {
+    if (latest === this) return true
+    if (heldHash == null || latest == null || revision < 0) return false
+    fun matches(observation: DebridCacheEvidence) = observation.owner == owner &&
+        observation.credentialRevision == revision && observation.eventRevision == event &&
+        observation.request === request && observation.playbackOwner === epoch
+    return matches(latest) && (this == null || matches(this)) &&
+        latest.competing[heldHash].orEmpty() == this?.competing?.get(heldHash).orEmpty()
+}
+
 internal fun DebridCacheEvidence?.forOwner(
     owner: DebridOwnerToken?,
     credentialRevision: Long,
@@ -529,9 +564,11 @@ internal fun currentRememberedSource(
     // A provider may publish an expired address alongside its replacement. Never
     // break an ambiguous choice by letting a filter hide a conflicting publication.
     val current = matches.filter { it.currentContinueLink() }
-    if (current.isEmpty() && allowFreshMember && (saved.directEpisodeFile || saved.episodeMember != null)) {
+    if (allowFreshMember && (saved.movieMember != null || current.isEmpty() &&
+            (saved.directEpisodeFile || saved.episodeMember != null || saved.hasMovieEvidence))) {
         val shown = groups.singleOrNull { it.base == group.base && it.pinOrigin == group.pinOrigin }
-        currentEpisodeMember(group, shown, raw, saved)?.let { return it }
+        val member = currentPresentedMember(group, shown, raw, saved, current)
+        if (member != null || saved.movieMember != null) return member
     }
     val match = matches.singleOrNull() ?: current.firstOrNull() ?: return null
     if (saved.installation != null && (match.sourceInstallation == null || match.nativePlaybackToken.isNullOrBlank()))
@@ -557,18 +594,21 @@ internal fun currentRememberedSource(
 
 /** A changed label gets no say in choosing a new release. Use the complete
  * installation first, then recheck the admitted rows and the playback token. */
-private fun currentEpisodeMember(
+private fun currentPresentedMember(
     group: StreamGroup, shown: StreamGroup?, raw: List<StreamGroup>, saved: LastStreamStore.Record,
+    exact: List<StreamSource>,
 ): StreamSource? {
     if (shown == null || saved.installation == null) return null
     val before = StreamRanking.episodeSizeBytes(saved.source)
     val candidates = group.streams.filter { row ->
-        row.currentContinueLink() && saved.samePresentedMember(row) &&
+        row.currentContinueLink() && (if (saved.hasMovieEvidence) saved.sameMovieMember(row)
+            else saved.samePresentedMember(row)) &&
             (before == null || StreamRanking.episodeSizeBytes(row)?.let { bytes ->
                 kotlin.math.abs(before - bytes) <= maxOf(1L, before / 100)
             } != false)
     }
-    val match = candidates.minWithOrNull(compareBy<StreamSource> { WatchedRelease.cacheRank(it) }.thenBy { row ->
+    val eligible = if (exact.isEmpty()) candidates else candidates.filter { it in exact }
+    val match = eligible.minWithOrNull(compareBy<StreamSource> { WatchedRelease.cacheRank(it) }.thenBy { row ->
         val bytes = StreamRanking.episodeSizeBytes(row)
         if (before == null || bytes == null) Long.MAX_VALUE else kotlin.math.abs(before - bytes)
     }) ?: return null
@@ -712,7 +752,7 @@ internal class SourceIndexPublicationBridge(
         if (expected == null || publicationId(request) != expected) return false
         val visible = visibleGroups(request, groups)
         val group = visible.singleOrNull { source in it.streams } ?: return false
-        if (saved != null && (saved.directEpisodeFile || saved.episodeMember != null))
+        if (saved != null && (saved.directEpisodeFile || saved.episodeMember != null || saved.hasMovieEvidence))
             return currentRememberedSource(visible, saved, request.profileId,
                 currentGroups(request) ?: return false, allowFreshMember = true) == source
         // Server and optional contributor rows are independently held by the assembly guard.
@@ -3447,6 +3487,15 @@ class DetailViewModel(
         val stored = resumeRef?.takeIf {
             it.targetId == playable.watchPartyVideoId && it.url == playable.url &&
                 it.source === source && it.ref.owner == actionOwner
+        } ?: playable.torrentFile?.ref?.takeIf {
+            source.isTorrent && !playable.isTorrent && it.url == playable.url && it.owner == actionOwner &&
+                it.credentialRevision == revision && it.fileIdx == source.fileIdx &&
+                it.infoHash.equals(source.torrentRouteHash(), true) && source.permitsDebrid(it.service) &&
+                playable.providerIsCurrent()
+        }?.let { ref ->
+            playable.watchPartyVideoId?.let { video ->
+                NativeDebridResumeRef(video, ref, source, ref.url, System.currentTimeMillis())
+            }
         }
         sourcePresentation = SourcePresentation(source, playable, stickyWrite, explicit, continuation, stored, request) { activeRequest ->
             lastPlayedSource === source && sourceSwitchCommitGate.isValid() && PlaybackOwnerEpoch.isCurrent(epoch) &&
@@ -3682,7 +3731,7 @@ class DetailViewModel(
             val decorated = com.vortx.android.sources.markAccountConfirmedCache(
                 decorateCached(raw, torrentServices.keys), torrentServices.keys, cacheDisplayRevision,
             )
-            if (decorated !== raw) retainIndexedTorrentEvidence(raw, decorated, CACHED_MARKER, CACHED_ID_SUFFIX)
+            if (decorated !== raw) playbackResolveFence.awaitContinueHandoff(request, _playback)
             if (
                 episodeId == _selectedEpisodeId.value &&
                 sourceRequestFence.accepts(request, sourceSticky.currentProfileId()) &&
@@ -3693,6 +3742,7 @@ class DetailViewModel(
             ) {
                 if (decorated !== raw) {
                     val latest = sourcePublicationBridge.currentGroups(request) ?: return@launch
+                    retainIndexedTorrentEvidence(raw, decorated, CACHED_MARKER, CACHED_ID_SUFFIX)
                     val rows = if (latest === raw) decorated else keepSourceDecorations(latest, decorated)
                     sourceModel.setRawGroups(sourcePublicationBridge.recordDecoration(request, rows))
                 }
@@ -4073,6 +4123,8 @@ class DetailViewModel(
         automaticChoice: AutomaticChoice? = null,
         randomPlay: (() -> Boolean)? = null,
         continueWatching: ContinueWatchingStart? = null,
+        rememberedService: DebridService? = null,
+        heldUpNext: TorrentRoutePlan? = null,
         continueAudio: PlaybackAudioIntent? = null,
         directRetry: Playable? = null,
         preparedAdmission: (() -> Boolean)? = null,
@@ -4130,7 +4182,7 @@ class DetailViewModel(
             (picker == null || continueMount.picker === picker) && tappedRoutes?.invoke() != false &&
                 (manualDetail == null || manualDetail.supplementalEpisodes.any { it == manualEpisode }) &&
                 selection?.accepts(source) != false && (randomAdmission == null || acceptsRandomEpisodePlayback(randomAdmission)) &&
-                preparedAdmission?.invoke() != false
+                heldUpNext?.isCurrent() != false && preparedAdmission?.invoke() != false
         }
         if (preparedAdmission == null && providerRetry == null && randomAdmission == null &&
             continueWatching == null && directRetry == null && manualDetail == null &&
@@ -4169,7 +4221,13 @@ class DetailViewModel(
                         // Only the tapped row carries the manual permission; a fallback row resolves as an automatic pick.
                         resolvePlaybackChoice(playAdmission.takeIf { candidate === source }) {
                             withTappedRoutes(source, tappedRoutes) {
-                                if (candidate === source) resolveForOwner(source, episode, actionOwner, explicitPick = manualPick,
+                                if (candidate === source && continueWatching != null && source.isTorrent &&
+                                    (rememberedService != null || heldUpNext != null))
+                                    resolveHeldFile(source, episode, actionOwner, rememberedService, upNextPlan = heldUpNext,
+                                        canDispatch = { playbackResolveFence.ownsAttempt(resolveLease) }) {
+                                        canPublishPlaybackResolve(resolveLease) && preparedAdmission?.invoke() != false
+                                    }
+                                else if (candidate === source) resolveForOwner(source, episode, actionOwner, explicitPick = manualPick,
                                     serverStartMs = requestedServerStart(manualPick, false, startPositionOverrideMs))
                                 else resolveForOwner(candidate, episode, actionOwner)
                             }
@@ -4556,6 +4614,9 @@ class DetailViewModel(
         }, owns = { receipt ->
             receipt.owner == actionOwner && receipt.profile == request.profileId &&
                 receipt.revision == debridKeys.currentCredentialRevision() && isActionOwnerCurrent(actionOwner)
+        }, existing = { file ->
+            file.owner == actionOwner && file.profile == request.profileId &&
+                file.revision == debridKeys.currentCredentialRevision() && isActionOwnerCurrent(actionOwner)
         }, cloud = EpisodeCloudRoutes(::torrentRoutePlan)::allows,
             mainAudio = selection?.inheritedAudioIntent?.takeUnless { prefs.preferredAudioOnly }, permitsCleartext = { host ->
             android.security.NetworkSecurityPolicy.getInstance().isCleartextTrafficPermitted(host)
@@ -4597,10 +4658,12 @@ class DetailViewModel(
         return budget.outer(discard = { it.getOrNull()?.discard() }) { withEpisodeSwitchCancellationRollback(::restorePreviousTargetIfCurrent) {
             val preference = bingePreference()
             val instantOnly = preference?.keepsInstantSource == true
+            // Keep this cheap enough for every provider request. Re-ranking belongs on the caller.
+            fun canDispatch() = audioRevision == playbackAudioPreference.revision &&
+                requestCurrent() && switchIsCurrent?.invoke() != false
             fun ownsTarget() = sourceRequestFence.accepts(request, sourceSticky.currentProfileId()) &&
                 _selectedEpisodeId.value == target.id && sourceSwitchCommitGate.isValid() &&
-                isActionOwnerCurrent(actionOwner) && audioRevision == playbackAudioPreference.revision &&
-                selection?.current() != false
+                isActionOwnerCurrent(actionOwner) && canDispatch() && selection?.current() != false
             // A cold Next may use the same direct-file proof as a complete preparation.
             // No retry, unrelated episode, provider job or persisted pick can inherit this permission.
             var recovered: List<StreamSource>? = null
@@ -4625,7 +4688,7 @@ class DetailViewModel(
                     observedEnglish?.invoke(selection.mount.playable) == true, open)
             }
             val pick = EpisodePickAdmission(
-                current = { requestCurrent() && switchIsCurrent?.invoke() == true && ownsTarget() },
+                current = { switchIsCurrent != null && ownsTarget() },
                 member = ::permitsMember, watchedPeer = acceptedMount?.playable?.isTorrent == true,
                 peerGrant = open::peerGrant, accountCurrent = playAdmission, plan = ::torrentRoutePlan,
             )
@@ -4712,10 +4775,22 @@ class DetailViewModel(
                     suspend fun resolveCandidate(candidate: StreamSource): Result<Playable> {
                         if (refused(candidate)) return Result.failure(CancellationException("Episode switch superseded"))
                         if (selection == null && candidate.isTorrent)
-                            return pick.resolveHash(candidate) { resolveForOwner(candidate, target, actionOwner) }
+                            return pick.resolveHash(candidate) {
+                                when (pick.route(candidate)) {
+                                    EpisodePickAdmission.Route.CLOUD -> resolveHeldFile(candidate, target, actionOwner, canDispatch = ::canDispatch) {
+                                        ownsTarget() && pick.route(candidate) == EpisodePickAdmission.Route.CLOUD
+                                    }
+                                    EpisodePickAdmission.Route.PEER -> resolveForOwner(candidate, target, actionOwner)
+                                    else -> Result.failure(CancellationException("Episode switch superseded"))
+                                }
+                            }
                         if (recovered != null && selection?.proof?.stablePeerGroup == false &&
                             (candidate.isTorrent || candidate.isUsenet)) return withBingeTransport(true) {
-                            resolvePlaybackChoice(null) { resolveForOwner(candidate, target, actionOwner) }
+                            resolvePlaybackChoice(null) {
+                                if (candidate.isTorrent) resolveHeldFile(candidate, target, actionOwner, canDispatch = ::canDispatch) {
+                                    ownsTarget() && !refused(candidate)
+                                } else resolveForOwner(candidate, target, actionOwner)
+                            }
                         }
                         if (selection?.proof?.stablePeerGroup == true) {
                             val grant = if (selection.proof.requiresHeldTorrent) null else open.peerGrant(candidate)
@@ -5470,7 +5545,9 @@ class DetailViewModel(
             isRouteAdmissionCurrent() && viewModelScope.coroutineContext[Job]?.isActive == true
     }
 
-    internal fun torrentRoutePlan(): TorrentRoutePlan? {
+    internal fun torrentRoutePlan(): TorrentRoutePlan? = torrentRoutePlanForHash(null)
+
+    private fun torrentRoutePlanForHash(heldHash: String?): TorrentRoutePlan? {
         val epoch = PlaybackOwnerEpoch.capture() ?: return null
         val request = sourceRequestFence.currentToken() ?: return null
         val profile = request.profileId
@@ -5496,7 +5573,8 @@ class DetailViewModel(
         return TorrentRoutePlan(configured, proof?.competing.orEmpty(), order, type == MediaType.SERIES, ::peerRoute) {
             val profiles = ProfileStore.sharedOrNull()
             PlaybackOwnerEpoch.isCurrent(epoch) && DebridKeys.credentialRevision.value == event &&
-                TorrentCacheOrder.changes.value == orderRevision && debridCacheEvidence === evidence &&
+                TorrentCacheOrder.changes.value == orderRevision &&
+                evidence.routeStillCurrent(debridCacheEvidence, heldHash, owner, revision, event, request, epoch) &&
                 sourceRequestFence.accepts(request, sourceSticky.currentProfileId()) &&
                 request.targetId == _selectedEpisodeId.value && profiles != null &&
                 !profiles.needsPicker && profiles.active?.id == profile
@@ -5545,6 +5623,9 @@ class DetailViewModel(
 
     private suspend fun <T> withTorrentPreference(source: StreamSource, owner: DebridOwnerToken?,
                                                  action: suspend () -> T): T {
+        // Reopening a verified file is bound to its original service, even if another service
+        // now heads the list. The route is already installed by resolveHeldFile.
+        if (currentCoroutineContext()[com.vortx.android.debrid.ExistingTorrentRequest] != null) return action()
         val hash = source.torrentRouteHash() ?: return action()
         val evidence = debridCacheEvidence ?: return action()
         if (owner == null || evidence.owner != owner || hash !in evidence.competing ||
@@ -5568,6 +5649,38 @@ class DetailViewModel(
             return Result.failure(IllegalStateException("Check this add-on’s Usenet routes and select the source again."))
         }
         return kotlinx.coroutines.withContext(tapped) { resolve() }
+    }
+
+    /** A repeat play may reopen the exact completed file. Never create a transfer or switch accounts. */
+    private suspend fun resolveHeldFile(
+        source: StreamSource, episode: Episode?, owner: DebridOwnerToken?, saved: DebridService? = null,
+        upNextPlan: TorrentRoutePlan? = null, canDispatch: () -> Boolean, current: () -> Boolean,
+    ): Result<Playable> {
+        fun refused() = Result.failure<Playable>(IllegalStateException("This saved file is no longer available."))
+        val request = sourceRequestFence.currentToken() ?: return refused()
+        if (owner == null || !current() || !playbackOnline()) return refused()
+        val hash = source.torrentRouteHash() ?: return refused()
+        val (revision, services) = debridKeys.torrentServices(owner) ?: return refused()
+        val plan = upNextPlan ?: torrentRoutePlan() ?: return refused()
+        val service = saved ?: plan.service(hash, source) ?: return refused()
+        if (service !in services || !source.permitsDebrid(service)) return refused()
+        val route = TorrentRoutePreference(service, owner, revision, request.profileId, hash) {
+            canDispatch() && plan.isCurrent() && playbackOnline() && sourceSwitchCommitGate.isValid() &&
+                sourceRequestFence.accepts(request, sourceSticky.currentProfileId())
+        }
+        if (!route.current()) return refused()
+        val result = com.vortx.android.debrid.ExistingTorrentRequest(source, route).resolve {
+            resolveForOwner(source, episode, owner)
+        }
+        val video = result.getOrNull() ?: return result
+        val expected = episode?.let { DebridResolver.Episode(it.season, it.episode) }
+        val file = video.existingTorrent
+        if (!current() || !route.current() || file == null || file.owner != owner || file.revision != revision ||
+            file.service != service || !file.identifies(source, expected, request.profileId, video.url)) {
+            video.playbackLease?.close()
+            return refused()
+        }
+        return result
     }
 
     private suspend fun resolveForOwner(
@@ -5937,10 +6050,17 @@ class DetailViewModel(
             return hint.upNextMatch(source, raw, profile, episode.season, episode.episode,
                 seasonYear = episodeCheck?.seasonYear) == LastStreamStore.UpNextMatch.TEAM
         }
-        for (source in candidates.take(2)) {
+        // The timed resolver owns the observed rows through all its candidates.
+        // Only the background badge pass waits, never Continue or the service checks.
+        playbackResolveFence.holdContinueRows(request, checkNotNull(currentCoroutineContext()[Job]))
+        for (source in continueWatchingAttempts(candidates, upNext != null, pinned || orderPrefs.useAddonOrder)) {
             if (!accepts(source) || playbackResolveFence.attemptGeneration != generation ||
                 _playback.value is Playback.Resolving || _playback.value is Playback.Ready) return null
             play(source, manualPick = false, startPositionOverrideMs = target.offsetMs,
+                rememberedService = saved?.takeIf {
+                    source === remembered && source.isTorrent && source.torrentRouteHash()?.equals(it.infoHash, true) == true
+                }?.debridService,
+                heldUpNext = if (upNext != null && target.episode != null) source.heldUpNextPlan(::torrentRoutePlanForHash) else null,
                 bingeQualityFloor = floor,
                 continueAudio = continueWatchingAudioIntent(saved != null && source === remembered,
                     matchesWatchedTeam(source), (saved ?: priorEdition)?.dialogue, manualSourcePreferences()),
