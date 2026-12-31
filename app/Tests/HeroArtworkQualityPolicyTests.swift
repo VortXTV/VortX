@@ -121,16 +121,17 @@ private enum DecodedImageLRUConcurrencyProbe {
 
         let budgetLRU = DecodedImageLRU<NSObject>(countCapacity: 9, byteCapacity: 100)
         autoreleasepool {
-            for (key, cost) in [("oldest", 2), ("middle", 2), ("large", 9), ("newest", 2)] {
+            for (key, cost) in [("oldest", 2), ("middle", 2), ("large", 9), ("newest", 2), ("poster", 1)] {
                 _ = budgetLRU.insert(NSObject(), forKey: key, cost: cost)
             }
             _ = budgetLRU.value(forKey: "oldest")
-            budgetLRU.releaseAll(keepingUpTo: 5, each: 2)
+            budgetLRU.releaseAll(keepingUpTo: 5) { $0 != "poster" && $0 != "large" }
         }
-        check("a budget keeps the small images used last and lets go of the rest",
+        check("a budget keeps the chosen images used last and lets go of the rest",
               budgetLRU.residentCount() == 2 && budgetLRU.residentCost() == 4
                 && budgetLRU.value(forKey: "oldest") != nil && budgetLRU.value(forKey: "newest") != nil
-                && budgetLRU.value(forKey: "middle") == nil && budgetLRU.value(forKey: "large") == nil)
+                && budgetLRU.value(forKey: "middle") == nil && budgetLRU.value(forKey: "large") == nil
+                && budgetLRU.value(forKey: "poster") == nil)
 
         let detailSource = try? String(contentsOfFile: "app/SourcesTV/DetailView.swift", encoding: .utf8)
         check("series poster fallback explicitly opts out of ultra-HD",

@@ -50,6 +50,12 @@ enum HeroArtworkQualityPolicy {
 
     /// Variant identity keeps a smaller warm decode from satisfying a large hero request.
     static func decodedCacheIdentity(url: URL, maxPixel: Int) -> String {
-        "\(url.absoluteString)#px=\(maxPixel)"
+        url.absoluteString + decodedCacheSuffix(maxPixel: maxPixel)
     }
+
+    /// The end of the identity of every image decoded at `maxPixel`.
+    static func decodedCacheSuffix(maxPixel: Int) -> String { "#px=\(maxPixel)" }
+
+    /// What the episode list decodes its stills at: 300 pt wide at the 2x render scale.
+    static let episodeStillLongEdge = 600
 }

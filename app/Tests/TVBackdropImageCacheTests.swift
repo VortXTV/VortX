@@ -29,7 +29,7 @@ final class URLSession: Sendable {
         precondition(request.url?.absoluteString.hasPrefix("https://provider.invalid/current.png") == true)
         let status = await Self.requests.record(isolated)
         // An address can name the size of its picture, as in current.png?600x900.
-        let size = request.url?.query?.split(separator: "x").compactMap { Int($0) } ?? [2, 2]
+        let size = request.url?.query?.prefix { $0 != "&" }.split(separator: "x").compactMap { Int($0) } ?? [2, 2]
         let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: size[0], pixelsHigh: size[1],
             bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
             bytesPerRow: 0, bitsPerPixel: 0)!
@@ -71,6 +71,10 @@ struct NextEpisode { let artwork: URL? }
         _ = await PosterImageLoader.load(still, maxPixel: 600)
         _ = await PosterImageLoader.load(poster)
         precondition(promptStill(episode) != nil)
+        // The viewer goes on through rows of small posters and logos before they resume.
+        for tile in 0..<40 {
+            _ = await PosterImageLoader.load("https://provider.invalid/current.png?342x513&tile=\(tile)")
+        }
         for _ in 0..<100 where PosterImageLoader.cached(URL(string: poster)!) != nil {
             PosterImageLoader.releaseDecodedImages(reason: "test", keepingStills: true)
             try? await Task.sleep(nanoseconds: 10_000_000)

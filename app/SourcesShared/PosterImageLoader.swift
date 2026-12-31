@@ -210,13 +210,13 @@ final class DecodedImageLRU<Value>: @unchecked Sendable {
 
     /// Lets go of every image. One that a view still holds costs nothing more to keep, so it can still be looked
     /// up: a card that asks again while its picture is on screen gets that picture and not an empty frame.
-    /// With a budget the most recently used images stay that cost no more than `each`, up to `total` together.
-    func releaseAll(keepingUpTo total: Int = 0, each: Int = 0) {
+    /// With a budget the most recently used images whose key `keeps` accepts stay, up to `total` together.
+    func releaseAll(keepingUpTo total: Int = 0, where keeps: (String) -> Bool = { _ in false }) {
         lock.lock()
         defer { lock.unlock() }
         var kept: [String: Entry] = [:]
         var keptCost = 0
-        for (key, entry) in entries.filter({ $0.value.cost <= each }).sorted(by: { $0.value.tick > $1.value.tick }) {
+        for (key, entry) in entries.filter({ keeps($0.key) }).sorted(by: { $0.value.tick > $1.value.tick }) {
             guard entry.cost <= total - keptCost else { break }
             kept[key] = entry
             keptCost += entry.cost
@@ -479,11 +479,13 @@ enum PosterImageLoader {
     /// Lets go of every decoded image, up to the whole budget of both caches. The bytes stay in the disk cache, and
     /// a picture on screen stays on screen because its view holds it.
     ///
-    /// `keepingStills` leaves the last thirty or so pictures that are no larger than an episode still, which is
-    /// decoded to 600 px. The prompt for the next episode only looks for a still that is already decoded.
+    /// `keepingStills` leaves the last thirty or so pictures decoded at the size of an episode still. The prompt for
+    /// the next episode only looks for one that is already decoded. The size is asked for by name, because small
+    /// posters and logos the viewer passed later would otherwise push the still out.
     static func releaseDecodedImages(reason: String, keepingStills: Bool = false) {
         let resident = memory.residentCost() + ultraHDMemory.residentCost()
-        memory.releaseAll(keepingUpTo: keepingStills ? 24 * 1024 * 1024 : 0, each: 600 * 600 * 4)
+        let still = HeroArtworkQualityPolicy.decodedCacheSuffix(maxPixel: HeroArtworkQualityPolicy.episodeStillLongEdge)
+        memory.releaseAll(keepingUpTo: keepingStills ? 24 * 1024 * 1024 : 0) { $0.hasSuffix(still) }
         ultraHDMemory.releaseAll()
         let kept = memory.residentCost()
         VXProbe.log("poster", "decoded images released reason=\(reason) budget=\(resident / (1024 * 1024))MB kept=\(kept / (1024 * 1024))MB")
