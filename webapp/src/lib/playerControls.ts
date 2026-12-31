@@ -269,6 +269,7 @@ export interface PlayerController {
   manualSkip?(): boolean;
   /** The episode ended and `next` would start the following one: roll on, or ask "Still watching?" first. */
   atEpisodeEnd(next: () => void): void;
+  atEpisodeFailure?(position: number, duration: number): boolean;
   atFeatureEnd(): void;
   /** Remove listeners + timers. */
   dispose(): void;
@@ -800,14 +801,16 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   nextButton?.addEventListener("click", requestNextEpisode);
   const skipCorner = host.querySelector<HTMLElement>(".pl-corner");
   let upcoming: ReturnType<typeof mountUpNext> | undefined;
+  let interrupted: { position: number; duration: number } | undefined;
   if (skipCorner && ctx.upNext && ctx.autoAdvance) {
     upcoming = mountUpNext(skipCorner, ctx.upNext, {
       clock(confirm) {
         if (confirm) skipSegments = ctx.refreshSkipTiming?.(true) ?? skipSegments;
         const state = ctx.autoAdvance?.status();
         if ((state !== "ready" && !(state === "stay" && upcoming?.held())) ||
-            !ownsVideo() || !onDemand() || video.seeking || video.error || previewTime !== null ||
-            stillWatching.isPrompting() || document.hidden || video.readyState < 2) return null;
+            !ownsVideo() || previewTime !== null || stillWatching.isPrompting() || document.hidden) return null;
+        if (interrupted) return { ...interrupted, paused: true, interrupted: true };
+        if (!onDemand() || video.seeking || video.error || video.readyState < 2) return null;
         const position = video.currentTime;
         return { position, duration: video.duration, rate: video.playbackRate, ended: video.ended,
           paused: video.paused || video.readyState < 3,
@@ -3398,6 +3401,12 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
         postPlay = undefined;
         if (restore && ownsVideo()) { stage.focus({ preventScroll: true }); show(); }
       });
+    },
+    atEpisodeFailure(position, duration) {
+      if (!ownsVideo() || !upcoming || !ctx.onRetryEpisode) return false;
+      interrupted = { position, duration };
+      renderStay();
+      return document.hidden || upcoming.visible();
     },
     atEpisodeEnd(next: () => void) {
       stillWatching.atEpisodeEnd(next);

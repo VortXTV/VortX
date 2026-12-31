@@ -4809,7 +4809,7 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
         !owner.ambiguousEpisodes?.has(episode.id) && !owner.liveEpisodes.has(episode) && episodeHasAired(episode) &&
         episode.id === from.id && episode.season === from.season && episode.episode === from.number &&
         !!meta?.videos?.includes(episode) && !!owner.sourcesCurrent?.();
-      const source = () => sourceForEpisode(episode, "retry");
+      const source = () => sourceForEpisode(episode, "retry", true);
       if (!selected() || owner.groups !== groupsAtPlay || !owner.listingCurrent?.() || !source() || !Number.isFinite(seconds)) return false;
       void playEpisodeById(episode, owner, token, ownsProfile, source, "retry", selected, undefined, Math.max(0, seconds - 10));
       return true;

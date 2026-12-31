@@ -8,7 +8,7 @@ import { createFakeDom, FakeEvent } from "./fixtures/fakeDom.mjs";
 // Only the add-on response, account storage and browser media device are simulated.
 const route = globalThis.episodeRoute = {};
 const store = `export const installedUrls=()=>globalThis.episodeRoute.providers?.map(a=>a.transportUrl) ?? [], captureProgressAdmission=()=>()=>true,
-  recordProgress=()=>{}, cwPosition=()=>0, completedMovieIds=()=>null, completedEpisodeIds=()=>new Set(),
+  recordProgress=(_,at,duration)=>globalThis.episodeRoute.progress?.push([at,duration]), cwPosition=()=>0, completedMovieIds=()=>null, completedEpisodeIds=()=>new Set(),
   cwProgressForEpisodes=ids=>ids.map(()=>0), cwResumeId=()=>null, inLibrary=()=>false, toggleLibrary=()=>{},
   hasNativeAccountProjection=()=>false, canEditAccountWatchlist=()=>false, inAccountWatchlist=()=>false, setAccountWatchlist=()=>false;`;
 const detailMocks = {
@@ -357,6 +357,139 @@ for (const n of [2,1,0]) for (const visibility of ["active PiP","other PiP","hid
     video().dispatchEvent(new FakeEvent("loadedmetadata"));
     assert.equal(playing().currentTime,321);
     assert.equal(player.isPlayerOpen(),true);
+  });
+}
+for (const remaining of [3,7]) for (const code of [2,3]) for (const phase of ["works","shorter","restart","Next","Back"]) {
+  test("closing seconds preserve the same episode before " + phase + " (" + remaining + "s, " + code + ")", async t => {
+    route.progress = [];
+    t.after(() => { delete route.progress; });
+    await start(t);
+    await next();
+    const original = playing();
+    const at = original.duration - remaining;
+    await interrupt(at,code);
+    const alternate = video();
+    assert.equal(alternate?.src,row(2,2).url);
+    if (phase === "works" || phase === "shorter") {
+      if (phase === "shorter") alternate.duration = at - 1;
+      alternate.dispatchEvent(new FakeEvent("loadedmetadata"));
+      await flush();
+      if (phase === "shorter") {
+        assert.equal(video()?.src,row(2,3).url,"a shorter copy cannot satisfy the seek");
+        video().dispatchEvent(new FakeEvent("loadedmetadata"));
+      } else assert.ok(video() === alternate);
+      const resumed = playing();
+      assert.equal(resumed.currentTime,at);
+      assert.equal(route.progress.length,0);
+      resumed.currentTime = resumed.duration;
+      resumed.ended = true;
+      resumed.dispatchEvent(new FakeEvent("ended"));
+      await flush();
+      assert.equal(video()?.src,row(3,1).url);
+      assert.deepEqual(route.progress,[[resumed.duration,resumed.duration]]);
+      return;
+    }
+    await fail();
+    assert.equal(video()?.src,row(2,3).url);
+    await fail();
+    if (code === 2) {
+      assert.equal(video()?.src,row(2,1).url,"one bounded return to the last playable file");
+      await fail();
+    }
+    assert.equal(player.isPlayerOpen(),true);
+    assert.equal(host.querySelector("#up-next")?.hidden,false);
+    assert.equal(host.querySelector("#up-next-stay")?.textContent,"Retry this episode");
+    assert.equal(host.querySelector("#up-next-time")?.hidden,true);
+    const count = route.opens.length;
+    if (phase === "restart") route.read = id => [{transportUrl:"a",addonName:"A",streams:[row(+id.at(-1),4)]}];
+    if (phase === "Back") player.close();
+    else host.querySelector(phase === "Next" ? "#up-next-play" : "#up-next-stay").click();
+    await flush();
+    assert.deepEqual(route.progress,[],"an error never marks the episode watched");
+    assert.equal(route.opens.length,count + (phase === "Back" ? 0 : 1));
+    if (phase === "Next") assert.equal(video()?.src,row(3,1).url);
+    if (phase === "restart") {
+      assert.equal(video()?.src,row(2,4).url);
+      video().dispatchEvent(new FakeEvent("loadedmetadata"));
+      assert.equal(playing().currentTime,at - 10);
+    }
+  });
+}
+for (const n of [1,2]) for (const replacement of ["new","none"]) {
+  test("one closing episode uses the same-file listing before offering actions (" + n + ", " + replacement + ")", async t => {
+    const fresh = recoveryFile(n,"proxy mkv","fresh");
+    const reads = await startRepair(t,n,"proxy mkv",() => replacement === "new" ? [fresh] : []);
+    await interrupt(1497,4);
+    assert.deepEqual(reads,[n]);
+    if (replacement === "new") {
+      assert.equal(video()?.src,fresh.url);
+      video().dispatchEvent(new FakeEvent("loadedmetadata"));
+      assert.equal(playing().currentTime,1497);
+    } else {
+      assert.equal(player.isPlayerOpen(),true);
+      assert.equal(host.querySelector("#up-next-stay")?.textContent,"Retry this episode");
+      host.querySelector("#up-next-play").click();
+      await flush();
+      assert.equal(video()?.src,recoveryFile(n + 1,"proxy mkv","old").url);
+    }
+  });
+}
+for (const n of [1,2]) for (const action of ["Back","Next","Retry"]) {
+  test("exhausted closing freeze keeps manual " + action + " without crediting episode " + n, async t => {
+    const watches = new Set();
+    let now = Date.now();
+    t.mock.method(Date,"now",() => now);
+    t.mock.method(window,"setInterval",(watch,ms) => {
+      if (ms === 1000) watches.add(watch);
+      return watch;
+    });
+    t.mock.method(window,"clearInterval",watch => watches.delete(watch));
+    route.progress = [];
+    t.after(() => { delete route.progress; });
+    const kind = "proxy mkv";
+    const reads = await startRepair(t,n,kind,() => []);
+    const first = video();
+    first.currentTime = 1497;
+    first.dispatchEvent(new FakeEvent("timeupdate"));
+    first.readyState = 2;
+    const stalled = async () => {
+      for (let i = 0; i < 46; i++) {
+        now += 1000;
+        for (const poll of [...watches]) poll();
+      }
+      await flush();
+    };
+    await stalled();
+    assert.deepEqual(reads,[n]);
+    if (n === 2) {
+      assert.ok(video() && video() !== first);
+      video().dispatchEvent(new FakeEvent("loadedmetadata"));
+      assert.equal(playing().currentTime,1497);
+      video().dispatchEvent(new FakeEvent("timeupdate"));
+      video().readyState = 2;
+      await stalled();
+    }
+    assert.equal(host.querySelector("#up-next-stay")?.textContent,"Retry this episode");
+    assert.equal(host.querySelector("#up-next")?.hidden,false);
+    const count = route.opens.length;
+    await stalled();
+    assert.equal(route.opens.length,count,"no endless retry");
+    video().readyState = 3;
+    if (action === "Back") player.close();
+    else if (action === "Next") host.querySelector("#up-next-play").click();
+    else {
+      route.read = id => [{transportUrl:"a",addonName:"A",streams:[recoveryFile(+id.at(-1),kind,"new")]}];
+      host.querySelector("#up-next-stay").click();
+    }
+    await flush();
+    assert.deepEqual(route.progress,[]);
+    assert.equal(route.opens.length,count + (action === "Back" ? 0 : 1));
+    if (action === "Next") assert.equal(video()?.src,recoveryFile(n + 1,kind,"old").url);
+    if (action === "Retry") {
+      assert.equal(video()?.src,recoveryFile(n,kind,"new").url);
+      video().dispatchEvent(new FakeEvent("loadedmetadata"));
+      assert.equal(playing().currentTime,1487);
+    }
   });
 }
 for (const action of ["EOF","Next","drawer"]) for (const [label, language] of [

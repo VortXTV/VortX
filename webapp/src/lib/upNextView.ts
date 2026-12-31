@@ -9,6 +9,7 @@ interface Clock {
   rate?: number;
   credits?: boolean;
   ended?: boolean;
+  interrupted?: boolean;
 }
 
 interface Actions {
@@ -68,7 +69,7 @@ export function mountUpNext(host: HTMLElement, model: UpNext, actions: Actions) 
     if (!clock || !Number.isFinite(clock.position) || !Number.isFinite(clock.duration) || clock.duration <= 0 ||
         clock.position <= 0 || clock.position > clock.duration + 0.25 ||
         (!clock.ended && !clock.credits && !nearCredits(clock.position, clock.duration))) return clear();
-    const early = clock.ended && clock.position + 0.25 < clock.duration;
+    const early = clock.interrupted || (clock.ended && clock.position + 0.25 < clock.duration);
     const card = model.read();
     if (!card || (clock.ended && !early && card.autoplay && !held)) return clear();
     const auto = card.autoplay && !held && !early;

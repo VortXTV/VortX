@@ -575,14 +575,16 @@ async function mountAndLoad(
     if (ownsPlay()) {
       if (defer && recovery) recovery.refusedWhilePaused();
       else if (episodeChain && !playedHeight) advanceSource(host, "decode");
-      else guard?.choose();
+      else if (!offerInterruptedEnd()) guard?.choose();
     } else if (isCurrentSource() && !(episodeAdvance === "requested" && sessionProgressAdmission() && guard?.changingEpisode?.())) close();
   };
   let goal = start ?? 0;
   if (start !== undefined) {
     const item = opts.item, id = item?.id, resumeId = item?.resumeId;
-    // A renewed link is the same file and may be resuming inside the closing seconds.
-    const margin = recoveredPosition === undefined ? START_END_MARGIN_SECONDS : 0;
+    // Only an automatic repair of this exact playhead may use the final
+    // seconds. An ordinary resume still needs the full end margin.
+    const repairingEnd = automaticRetry && episodeChain && start === interruptedEnd?.position;
+    const margin = recoveredPosition === undefined && !repairingEnd ? START_END_MARGIN_SECONDS : 0;
     const valid = () => ownsPlay() && guard?.automatic() && retryAllowed() && !!id && item === opts.item &&
       item.id === id && item.resumeId === resumeId && !vid.error &&
       Number.isFinite(goal) && (goal > 0 || (goal === 0 && (recoveredPosition !== undefined || episodeChain))) &&
@@ -655,6 +657,7 @@ async function mountAndLoad(
       if (policy && (!matches || !actual || policy === "last")) acceptedAudio = actual;
     }
     if (playing && measured && (lines > (playedHeight ?? 0) || floor > playedFloor)) {
+      if (!interruptedEnd?.offered) interruptedEnd = undefined;
       guard.measured(vid.videoWidth, height);
       if (episodeChain) episodeChain.slow = undefined;
       playedHeight = Math.max(playedHeight ?? 0, lines);
@@ -991,6 +994,10 @@ async function mountAndLoad(
     onViewerSeek: automaticRetry && start !== undefined ? time => {
       if (!positioned && !refused && ownsPlay() && Number.isFinite(time) && time >= 0 && time < vid.duration) {
         goal = time;
+        if (interruptedEnd && !interruptedEnd.offered) {
+          if (closingEpisode(time, vid.duration)) interruptedEnd.position = time;
+          else interruptedEnd = undefined;
+        }
         if (episodeChain) episodeChain.start = time;
       }
     } : undefined,
@@ -1004,11 +1011,13 @@ async function mountAndLoad(
         vid.currentTime >= 0 && vid.currentTime < vid.duration - START_END_MARGIN_SECONDS ? vid.currentTime : undefined,
     ) : undefined,
     onRetryEpisode: !channel && !opts.privatePlayback && !protectedPlay && item?.type === "series" && opts.onRetryEpisode ? () => {
-      if (!ownsPlay() || episodeAdvance === "requested" || !vid.ended || vid.error || vid.seeking ||
-          !(vid.currentTime > 0 && vid.currentTime + 0.25 < vid.duration) || !Number.isFinite(vid.duration)) return false;
+      if (!ownsPlay() || episodeAdvance === "requested") return false;
+      const stoppedAt = interruptedEnd?.offered ? interruptedEnd.position : undefined;
+      if (stoppedAt === undefined && (!vid.ended || vid.error || vid.seeking ||
+          !(vid.currentTime > 0 && vid.currentTime + 0.25 < vid.duration) || !Number.isFinite(vid.duration))) return false;
       const previous = episodeAdvance;
       episodeAdvance = "requested";
-      if (opts.onRetryEpisode?.(vid.currentTime)) return true;
+      if (opts.onRetryEpisode?.(stoppedAt ?? vid.currentTime)) return true;
       if (ownsPlay()) episodeAdvance = previous;
       return false;
     } : undefined,
@@ -1039,7 +1048,7 @@ async function mountAndLoad(
       choose: () => advanceTo(() => opts.upNext?.choose()),
     } : undefined,
     autoAdvance: opts.item && nextEpisode ? {
-      status: () => ownsPlay() && (vid.currentTime >= protectedUntil ||
+      status: () => ownsPlay() && (interruptedEnd?.offered || vid.currentTime >= protectedUntil ||
         (vid.ended && vid.currentTime + 0.25 < vid.duration)) ? episodeAdvance : null,
       staying: () => ownsPlay() && episodeAdvance === "stay",
       stay: keepWarm => {
@@ -1267,7 +1276,7 @@ async function mountAndLoad(
   if (opts.item) {
     wireResume(vid, channel || opts.providerBound ? undefined : opts.item, ownsPlay, source.prepared, start !== undefined);
     if (!channel && !opts.providerBound && !opts.privatePlayback) controller.finishOnClose = wireProgress(vid, opts.item, ownsPlay,
-      () => credited() && (!guard || (playedHeight === null ? requiredHeight === null : acceptPicture(true))),
+      () => !interruptedEnd?.offered && credited() && (!guard || (playedHeight === null ? requiredHeight === null : acceptPicture(true))),
       () => {
         refreshTiming?.(true);
         return vid.currentTime < protectedUntil;
@@ -1923,7 +1932,7 @@ function wireFileRecovery(host: HTMLElement, video: HTMLVideoElement, owns: () =
   let position = pendingStart() ?? sessionStartSeconds;
   let duration = video.duration;
   let resumedAt: number | null = null;
-  const current = () => !finished && !signal.aborted && owns() && episodeAdvance !== "requested";
+  const current = () => !finished && !signal.aborted && owns() && !interruptedEnd?.offered && episodeAdvance !== "requested";
   const remember = () => {
     if (!signal.aborted && !video.error && !video.seeking && video.readyState > 0 &&
         Number.isFinite(video.currentTime) && video.currentTime >= 0) {
@@ -1946,15 +1955,24 @@ function wireFileRecovery(host: HTMLElement, video: HTMLVideoElement, owns: () =
       paused = true;
     }
   });
+  const rememberEnd = (at: number) => {
+    const length = Number.isNaN(video.duration) && video.error ? duration : video.duration;
+    if (playedHeight && !video.seeking && closingEpisode(at, length)) {
+      interruptedEnd = { position: at, duration: length, offered: false };
+    }
+  };
   const choose = (loading = false) => {
     if (!current()) return;
+    rememberEnd(video.currentTime > 0 ? video.currentTime : position ?? 0);
     if (chain) {
       if (!advanceSource(host, failed ? "decode" : "stall", { position, duration, loading })) {
         holding = true;
         return;
       }
-    } else if (failed) chooseAfterFailure(guard);
-    else guard.choose("stall");
+    } else if (!offerInterruptedEnd()) {
+      if (failed) chooseAfterFailure(guard);
+      else guard.choose("stall");
+    }
     finished = true;
   };
   const retry = async (loading = false) => {
@@ -2009,6 +2027,7 @@ function wireFileRecovery(host: HTMLElement, video: HTMLVideoElement, owns: () =
         choose(loading);
         return finished;
       }
+      rememberEnd(offset);
       finished = true;
       requiredHeight = Math.max(requiredHeight ?? 1, playedHeight ?? 1);
       requiredFloor = floor;
@@ -2093,6 +2112,7 @@ function advanceSource(host: HTMLElement, reason: "decode" | "silent" | "manual"
   const choose = () => {
     if (!guard) return false;
     if (sessionProgressAdmission() && guard.current()) {
+      if (reason !== "manual" && offerInterruptedEnd()) return true;
       if (reason === "decode") chooseAfterFailure(guard);
       else guard.choose(reason === "stall" ? "stall" : undefined);
     }
@@ -2112,7 +2132,8 @@ function advanceSource(host: HTMLElement, reason: "decode" | "silent" | "manual"
   const position = old && old.currentTime > 0 ? old.currentTime : settled?.position ?? old?.currentTime ?? 0;
   const duration = old?.error && Number.isNaN(old.duration) ? settled?.duration ?? NaN : old?.duration ?? NaN;
   if (guard && !opening && (!old || !Number.isFinite(position) || position < 0 ||
-    !Number.isFinite(duration) || position >= duration - 5 || !playbackAudioAllowed(old, guard))) return choose();
+    !Number.isFinite(duration) || position >= duration - (position === interruptedEnd?.position ? 0 : 5) ||
+    !playbackAudioAllowed(old, guard))) return choose();
   if (guard || reason === "stall" || (reason !== "manual" && sessionStallFloor !== null)) {
     // A failed hop target must not send a later automatic retry to a source the hop rejected. Keep
     // those sources in order for the viewer's Try Next Source button.
@@ -2148,7 +2169,7 @@ function advanceSource(host: HTMLElement, reason: "decode" | "silent" | "manual"
         episodeChain.returned = true;
         target = sessionFallbacks.push(best) - 1;
       }
-      if (target < 0 && opening && reason === "stall" && settled?.loading && !old.error) {
+      if (target < 0 && opening && !interruptedEnd && reason === "stall" && settled?.loading && !old.error) {
         controller?.toast("This source keeps buffering. Try another in Sources.");
         return false;
       }
@@ -2304,7 +2325,8 @@ function wireStallHop(host: HTMLElement, vid: HTMLVideoElement, opts: PlayOption
     if (blocked || (vid.playbackRate ?? 1) <= 0) sample.paused = true;
     // Some WebKit network failures leave HAVE_FUTURE_DATA set forever.
     // For an admitted episode, require the playhead itself to advance.
-    const step = observeStall(clock, episodeChain ? { ...sample, readyState: 2 } : sample, recovery?.resuming());
+    const closing = !!recovery && !!playedHeight && !vid.seeking && closingEpisode(sample.currentTime, sample.duration);
+    const step = observeStall(clock, episodeChain ? { ...sample, readyState: 2 } : sample, closing || recovery?.resuming());
     clock = step.clock;
     if (waitForPicture && playedHeight === null) {
       if (sample.paused || !sample.online || networkOffline() || sample.ended) openingAt = sample.now;
@@ -2585,6 +2607,26 @@ let bingeAdvancePending = false;
 // Per play, including all its fallback sources. An explicit Next remains available after Stay here.
 let episodeAdvance: "ready" | "stay" | "requested" = "ready";
 let hadUpNextCard = false;
+// Carry only a measured episode's interrupted playhead across rejected
+// mirrors. This permits an exact repair seek, never completion or autoplay.
+let interruptedEnd: { position: number; duration: number; offered: boolean } | undefined;
+function closingEpisode(position: number, duration: number): boolean {
+  return sessionOptions.item?.type === "series" && !!sessionOptions.onNextEpisode && !!sessionOptions.onRetryEpisode &&
+    Number.isFinite(duration) && duration >= 600 && position >= duration - END_HOLD_SECONDS && position < duration;
+}
+function offerInterruptedEnd(): boolean {
+  const end = interruptedEnd;
+  if (!end || !controller || episodeAdvance === "requested" || !sessionProgressAdmission() ||
+      !sessionOptions.continuity?.current() || !sessionOptions.upNext?.read()) return false;
+  if (end.offered) return true;
+  end.offered = true;
+  if (!controller.atEpisodeFailure?.(end.position, end.duration)) {
+    end.offered = false;
+    return false;
+  }
+  controller.video.pause();
+  return true;
+}
 let sessionSpeed: SpeedMemory = {};
 let sessionNight: NightMemory = {};
 let sessionAutoSkip: AutoSkipState = autoSkipState();
@@ -2598,6 +2640,7 @@ const sessionAutoSkipMemory = {
 /** A play session starts: no automatic skip memory yet, and a new run unless the last episode rolled on to this. */
 function beginSessionMemory(item: CWItem | undefined): void {
   hadUpNextCard = false;
+  interruptedEnd = undefined;
   sessionSpeed = {};
   sessionNight = {};
   sessionAutoSkip = autoSkipState();
@@ -2613,6 +2656,7 @@ function beginSessionMemory(item: CWItem | undefined): void {
 /** The viewer left the player (Back, Escape, the TV remote's Back, a route or account change): the next title starts
  *  a new run, and this one's automatic skip memory goes. */
 function endSessionMemory(): void {
+  interruptedEnd = undefined;
   sessionSpeed = {};
   sessionNight = {};
   sessionAutoSkip = autoSkipState();

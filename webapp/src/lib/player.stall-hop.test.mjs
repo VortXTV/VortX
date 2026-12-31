@@ -982,6 +982,38 @@ for (const viewer of ["this video","other video","no video"]) {
     }
   }));
 }
+for (const mode of ["sibling","renew","paused","seeking","short clip","hidden"]) {
+  test("an episode freeze in the closing seconds respects " + mode, withClock(async () => {
+    const { options, choices } = siblingOptions(CHAIN.slice(0,2));
+    options.onNextEpisode = () => assert.fail("a freeze is not an end");
+    options.onRetryEpisode = () => assert.fail("no inferred viewer request");
+    if (mode === "renew") options.directRecovery = {
+      current: () => true, expired: () => false, next: async () => CHAIN[2],
+    };
+    await player.play(CHAIN[0],"Episode",options);
+    const first = current();
+    loadedNews(first);
+    first.duration = mode === "short clip" ? 60 : 1200;
+    first.currentTime = first.duration - 13;
+    playFor(10);
+    try {
+      if (mode === "paused") first.pause();
+      if (mode === "seeking") first.seeking = true;
+      if (mode === "hidden") document.hidden = true;
+      stallFor(25);
+      await settle();
+      assert.ok(current() === first);
+      stallFor(12);
+      await settle();
+      if (mode === "sibling" || mode === "renew") {
+        assert.equal(current().src,mode === "renew" ? CHAIN[2] : CHAIN[1]);
+        loadedNews(current());
+        assert.equal(current().currentTime,1197);
+      } else assert.ok(current() === first);
+      assert.deepEqual(choices,[]);
+    } finally { document.hidden = false; }
+  }));
+}
 for (const condition of ["hidden", "offline", "both", "paused as well", "retired viewer", "switched episode"]) {
   test("an answered renewal waits without a second request while " + condition, withClock(async () => {
     let admitted = true, requests = 0, finish;
