@@ -231,6 +231,60 @@ private enum PlaybackCompletionEvidenceTests {
         expect(keptOpenEnd(keptOpen: true, skipTarget: .nan, mpvSeeksToEnd: false, lastPlayed: 1_200)
                == .premature(position: 1_200, duration: 2_700),
                "a truncated file that plays out to its cut is premature with or without the prefetch")
+        // On some engines a direct jump to the end delivers EOF without a final time sample.
+        func jump(_ reason: String = "relative", _ target: Double = 3300) -> Evidence {
+            var result = Evidence()
+            result.begin(owner: 11, mountGeneration: 1)
+            result.recordDuration(3300, owner: 11)
+            result.recordPosition(45, owner: 11, at: 2)
+            result.noteSeek(to: target, reason: reason, owner: 11, at: 3)
+            return result
+        }
+        func handoff(_ value: inout Evidence, at now: Double = 4) -> Bool {
+            value.takeEndSeek(owner: 11, protectedUntil: 0, now: now)
+        }
+        for (reason, target) in [("relative", 3299.0), ("scrub", 3295.0), ("skip", 3300.0),
+                                 ("system-seek", 3300.0), ("skip-credits", 3300.0)] {
+            var issued = jump(reason, target)
+            expect(issued.settledProgress(owner: 11)?.position == 45, "a command is not watched time")
+            expect(!issued.takeEndSeek(owner: 12, protectedUntil: 0, now: 4), "another load cannot claim the seek")
+            issued.recordPosition(target, owner: 11, transportSettled: false, at: 3.1)
+            expect(handoff(&issued) && !handoff(&issued), "one handoff on real EOF for \(reason)")
+            expect(issued.consumeEOF(owner: 11, isLive: false, isTrailer: false) == .ignore,
+                   "no second chance to write completion after \(reason)")
+        }
+        for reason in ["automatic-skip", "personal-scene", "resume", "watch-party-sync", "chapter", "editor-end"] {
+            var other = jump(reason)
+            expect(!handoff(&other), "only an explicit jump to the end can stand in for a missing sample")
+        }
+        var mid = jump("skip", 3225)
+        expect(!handoff(&mid), "a jump in the middle cannot turn a truncated file into a handoff")
+        var back = jump()
+        back.noteSeek(to: 0, reason: "relative", owner: 11, at: 3.5)
+        expect(!handoff(&back), "a rewind retires the jump")
+        back.recordPosition(3299, owner: 11)
+        expect(back.consumeEOF(owner: 11, isLive: false, isTrailer: false) == .allowCompletion,
+               "rewinding never forbids the eventual end")
+        var staleJump = jump()
+        expect(!handoff(&staleJump, at: 15), "an old seek cannot excuse a later source failure")
+        var otherMount = jump()
+        otherMount.begin(owner: 11, mountGeneration: 2)
+        otherMount.recordDuration(3300, owner: 11)
+        expect(!handoff(&otherMount), "an item replacement retires the jump even with the same runtime")
+        var failedJump = jump()
+        failedJump.recordPosition(50, owner: 11)
+        expect(!handoff(&failedJump), "a landing elsewhere is authoritative")
+        var landed = jump()
+        landed.recordPosition(3300, owner: 11)
+        expect(!handoff(&landed) && landed.consumeEOF(owner: 11, isLive: false, isTrailer: false) == .allowCompletion,
+               "a real landing still uses ordinary completion")
+        var pending = jump()
+        expect(!pending.takeEndSeek(owner: 11, protectedUntil: .infinity, now: 4),
+               "never infer the end of a protected scene")
+        var changedDuration = jump()
+        changedDuration.recordDuration(3600, owner: 11)
+        expect(!handoff(&changedDuration), "runtime correction supersedes an old boundary")
+
         var keptOpenRule = MPVSeekSettlementPolicy<Int>()
         keptOpenRule.reset(owner: 3)
         let unsettled = keptOpenRule.evidence(owner: 3, seeking: true, eofReached: true)

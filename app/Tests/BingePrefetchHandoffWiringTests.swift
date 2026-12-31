@@ -224,6 +224,12 @@ private enum BingePrefetchHandoffWiringTests {
                            + " reusableURL: (coordinator.player as? MPVMetalViewController)?.bingePrefetchReusableURL,"),
                "the Apple TV advance reuses the frozen URL only while mpv can and it is fresh")
         let tvEOF = region(tv, from: "        case MPVProperty.endFileEof:", to: "        default: break")
+        let park = region(tvEOF, from: "let endedWhilePlaying =", to: "autoAdvance()")
+        expect(park.contains("coordinator.player is AVPlayerEngineController")
+               && park.contains("isEpisodePlaybackContext && allowsWholeEpisodeChoices")
+               && park.contains("!playbackDeadlineClock.isPaused") && park.contains("watchPartyScenePhase == .active")
+               && precedes(park, "if isPaused && !endedWhilePlaying", "pendingBoundaryAdvanceAfterPlay = true"),
+               "a final AV rate-zero echo must not strand a playing episode or cancel an explicit pause")
         for (host, route, advance) in [(player, eof, "keepsBingePrefetch = advanceToAiredEpisode(nextID)"),
                                        (tv, tvEOF, "if !autoAdvanceDecision()")] {
             let closing = region(host, from: "private func takeClosingEpisode(", to: "\n    }\n")
@@ -232,6 +238,16 @@ private enum BingePrefetchHandoffWiringTests {
                 && precedes(short, advance, "return") && !short.contains("markPlaybackWatched(")
                 && !short.contains("playbackStopped("),
                 "only a claimed short tail may hand off before completion, and it must return")
+            let jump = "completionEvidence.takeEndSeek("
+            for required in ["allowsWholeEpisodeChoices", "!playbackDeadlineClock.isPaused", "!sleepAtEpisodeEnd",
+                             "!upNextSuppressed", "episodeEndAutoplay", "kind: .error) == .handleCommitted",
+                             "assetSanityAttempt.isAccepted", "episodeHasAired(target)", "automaticHistoryDuration(owner: loadToken)"] {
+                expect(precedes(closing, required, jump), "viewer end jump must check \(required) before advancing")
+            }
+            let command = region(host, from: "private func issueSeek(", to: "\n    }\n")
+            expect(precedes(command, "completionEvidence.noteSeek(", "coordinator.player?.seekExactly(")
+                   && precedes(closing, jump, "!holdsSeekProgress(loadToken)"),
+                   "a jump is bound before dispatch and may end before its position settles")
             for required in ["allowsWholeEpisodeChoices", "!isPaused", "!sleepAtEpisodeEnd", "!upNextSuppressed",
                              "episodeEndAutoplay", "kind: .error) == .handleCommitted", "!holdsSeekProgress(loadToken)",
                              "assetSanityAttempt.isAccepted", "!skipTimeline.holdsAdvance", "episodeHasAired(target)",

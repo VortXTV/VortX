@@ -7797,21 +7797,26 @@ struct PlayerScreen: View {
         recoverCurrentNativeDebridLink(reason: "resume")
     }
 
-    /// A stream ending a little before its declared runtime can still hand off to Next.
+    /// Real EOF after a viewer jump or a slightly short file can still hand off to Next.
     /// Never turn an exhausted seek, protected scene or missing successor into a completion.
     private func takeClosingEpisode(loadToken: PlayerLoadToken) -> String? {
         guard loadToken == coordinator.player?.activeLoadToken, isEpisodePlaybackContext,
-              allowsWholeEpisodeChoices, acceptsPlayerCommand(), !isPaused, !sleepAtEpisodeEnd,
+              allowsWholeEpisodeChoices, acceptsPlayerCommand(), !playbackDeadlineClock.isPaused, !sleepAtEpisodeEnd,
               !upNextSuppressed, !showPlaybackProblem, subtitleTiming.earTool == nil,
-              watchPartyScenePhase == .active, !holdsSeekProgress(loadToken), !skipTimingPending,
-              currentSkip?.manualOnly != true, episodeEndAutoplay,
+              watchPartyScenePhase == .active, episodeEndAutoplay,
               terminalAction(for: loadToken, kind: .error) == .handleCommitted,
               assetSanityAttempt.isAccepted(owner: loadToken), automaticHistoryDuration(owner: loadToken) != nil,
-              let progress = completionEvidence.settledProgress(owner: loadToken),
-              !skipTimeline.holdsAdvance(at: progress.position),
               let target = automaticEpisodeRoute.target, target != curMeta?.videoId,
               episodeHasAired(target) else { return nil }
         let now = ProcessInfo.processInfo.systemUptime
+        if completionEvidence.takeEndSeek(owner: loadToken,
+                protectedUntil: skipTimeline.terminalBoundary(pending: skipTimingPending), now: now) {
+            DiagnosticsLog.log("binge", "viewer reached episode end before seek landing, advancing without completion")
+            return target
+        }
+        guard !isPaused, !holdsSeekProgress(loadToken), !skipTimingPending, currentSkip?.manualOnly != true,
+              let progress = completionEvidence.settledProgress(owner: loadToken),
+              !skipTimeline.holdsAdvance(at: progress.position) else { return nil }
         let tail = (coordinator.player as? MPVMetalViewController)?.episodeFileTailReached(
             owner: loadToken, seconds: progress.position, now: now)
         guard completionEvidence.takeClosingEpisode(owner: loadToken,
@@ -14969,7 +14974,9 @@ struct PlayerScreen: View {
         noteTorrentReadSeek()
         subtitleTiming.playbackSeeked()   // the line tool's anchor and the ear tool's presses end here
         let mpvOwner = (coordinator.player as? MPVMetalViewController)?.activeLoadToken
+        let seekOwner = coordinator.player?.activeLoadToken
         let handled = handleDeferredResumeUserSeek(.absolute(target))
+        completionEvidence.noteSeek(to: target, reason: handled ? "resume" : reason, owner: seekOwner)
         if reason != "replay" { replayTools.seek(to: target, manual: handled ? nil : manualRewind) }
         if let owner = mpvOwner, coordinator.player?.activeLoadToken == owner {
             if reason == "scrub" || reason == "watch-party" || reason == "watch-party-sync" {
@@ -15016,6 +15023,7 @@ struct PlayerScreen: View {
         #endif
         guard delta.isFinite, currentTime.isFinite else { return }
         if handleDeferredResumeUserSeek(.relative(delta)) {
+            completionEvidence.noteSeek(to: currentTime, reason: "resume", owner: coordinator.player?.activeLoadToken)
             replayTools.seek(to: currentTime)
             problemRecorder.accept(.seek, read: playbackProblemReading)
             noteTorrentReadSeek()

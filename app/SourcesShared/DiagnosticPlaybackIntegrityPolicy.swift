@@ -124,6 +124,7 @@ struct PlaybackCompletionEvidence<Token: Equatable> {
     private var settledPosition: Double?
     private var duration: Double?
     private var rejectedEOF = false
+    private var endSeek: (time: TimeInterval, duration: Double)?
     private var tailMotion: (start: TimeInterval, latest: TimeInterval)?
 
     // AVPlayer can replace its physical item while retaining a logical load token. Evidence and the
@@ -136,12 +137,16 @@ struct PlaybackCompletionEvidence<Token: Equatable> {
         settledPosition = nil
         duration = nil
         rejectedEOF = false
+        endSeek = nil
         tailMotion = nil
     }
 
     mutating func recordPosition(_ seconds: Double, owner: Token, transportSettled: Bool = true,
                                  at now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         guard self.owner == owner, seconds.isFinite, seconds >= 0 else { return }
+        // An optimistic thumb update is not a landing. Once a physical clock arrives
+        // its position decides whether this was a real end or a truncated source.
+        if transportSettled { endSeek = nil }
         let previous = settledPosition
         position = seconds
         settledPosition = transportSettled ? seconds : nil
@@ -157,6 +162,31 @@ struct PlaybackCompletionEvidence<Token: Equatable> {
             }
         }
         tailMotion = (now, now)
+    }
+
+    /// A jump can deliver EOF before the first post-seek time sample. Remember only a
+    /// viewer command to the end of this mount, never a resume or an automated skip.
+    mutating func noteSeek(to target: Double, reason: String, owner: Token?,
+                           at now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        guard let owner, self.owner == owner else { return }
+        endSeek = nil
+        guard !rejectedEOF, let duration, now.isFinite, target.isFinite, target > 0,
+              reason == "relative" || reason == "scrub" || reason == "system-seek"
+                || reason == "skip" || reason.hasPrefix("skip-") else { return }
+        // tvOS intentionally clamps a long scrub five seconds before the end.
+        let margin: Double = reason == "scrub" && duration > 30 ? 5 : 1
+        if target >= duration - margin { endSeek = (now, duration) }
+    }
+
+    /// Call only for a real EOF with an admitted next episode. A jump permits navigation,
+    /// never a position write, watched mark or second transition.
+    mutating func takeEndSeek(owner: Token, protectedUntil: Double, now: TimeInterval) -> Bool {
+        guard self.owner == owner, !rejectedEOF, let endSeek, let duration,
+              (0...10).contains(now - endSeek.time), abs(duration - endSeek.duration) <= 1,
+              duration >= protectedUntil else { return false }
+        rejectedEOF = true
+        self.endSeek = nil
+        return true
     }
 
     /// The caller has verified the committed episode, a real EOF, allowed autoplay and a
