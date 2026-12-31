@@ -1250,6 +1250,16 @@ extension EpisodeAudioSelectionTests {
             check(onePlay(next, watching: prior), "changing a sealed delivery key cannot change the numbered episode")
             check(picked(live(conflict, watching: prior)).isEmpty && !opens(conflict, live(conflict, watching: prior)),
                   "a separate episode label inside a sealed key remains a contradiction")
+            for season in ["-S3-", "_s08_", "-S2019_", "-S3_07-"] {
+                let sealed = row(2, path: routed + prefix + keyB + season + keyA + "." + keyA)
+                let watched = row(1, path: routed + prefix + keyA + season + keyB + "." + keyB)
+                check(onePlay(sealed, watching: prior) && onePlay(next, watching: watched),
+                      "a season spelled by a sealed key names no folder")
+            }
+            for label in ["-S3-E7-", "-S3E7-"] {
+                let sealed = row(2, path: routed + prefix + keyB + label + keyA + "." + keyA)
+                check(picked(live(sealed, watching: prior)).isEmpty, "a full episode label inside a sealed key remains a contradiction")
+            }
         }
         let directory = row(2, path: "media/3f2a91bc-e123-4c1d-9a7e-0b1c2d3e4f52")
         let identified = live(directory, watching: previous)

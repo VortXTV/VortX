@@ -53,6 +53,7 @@ struct AppleCWCard: Hashable {
     /// An encrypted or signed part of an address spells "2x04" or "S1E7" by chance, more often the longer it is.
     /// Its letters and digits keep changing kind, which those of a readable name rarely do. Blank such a part, but
     /// leave every episode label that stands on its own, or is a complete S02E04, with the separators around it.
+    /// A season without an episode, such as "_S3_", names nothing there.
     static func withoutCodes(_ path: String) -> String {
         func kind(_ byte: UInt8) -> Int {
             switch byte {
@@ -78,6 +79,7 @@ struct AppleCWCard: Hashable {
             return result + rest
         }
         let label = "(?i)^(?:(?:s[0-9]{1,4})?(?:e[0-9]{1,4})*|[0-9]{1,4}(?:x[0-9]{1,4})?|(?:season|episode|ep)[0-9]{0,4})$"
+        let episodeNext = "(?i)^[_+/=-]+e(?:p(?:isode)?)?[_+/=-]*[0-9]{1,4}(?![a-z0-9])"
         // Decode each part on its own. An escaped slash belongs to the code, not to the address.
         return path.split(separator: "/", omittingEmptySubsequences: false).map { part -> String in
             let text = part.removingPercentEncoding ?? String(part)
@@ -85,6 +87,8 @@ struct AppleCWCard: Hashable {
             return replacing(text[...], "[A-Za-z0-9_+/=-]{20,}") { run in
                 guard isCode(run) else { return String(run) }
                 return replacing(run, "[A-Za-z0-9]+") { piece in
+                    if piece.range(of: "(?i)^s[0-9]{1,4}$", options: .regularExpression) != nil,
+                       run[piece.endIndex...].range(of: episodeNext, options: .regularExpression) == nil { return "q" }
                     if piece.range(of: label, options: .regularExpression) != nil { return String(piece) }
                     // "q" stands for the unreadable rest. It cannot complete a label or join two numbers.
                     var kept = "q"
