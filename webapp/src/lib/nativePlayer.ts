@@ -767,11 +767,12 @@ export async function playNative(stream: Stream, title: string, options: NativeP
   // Back must remain available during startup or when the bridge disappears, never for a replacement file.
   const ownsControls = () => mounted() && (!playbackCurrent || playbackCurrent() || !nativePlaybackOwned());
   let nearEnd: { at: number; duration: number } | null = null;
+  let seekEndAt: number | undefined;
   const coverage = admitted.movieEnd ? desktopMovieCoverage() : null;
   let seekRevision = 0;
   let seeksPending = 0;
   let previousSample: number | undefined;
-  let episodeClock: typeof position = null;
+  let episodeClock: { seconds: number; duration: number; at: number } | null = null;
   let stayHere = false;
   let atEnd = false;
   const ownsEnd = () => session === nextGeneration && el("player") === host && host.isConnected &&
@@ -790,6 +791,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
   let failedMount: (() => boolean) | undefined;
   const move = async <T>(action: () => Promise<T>) => {
     nearEnd = null;
+    seekEndAt = undefined;
     coverage?.interrupt();
     seekRevision++;
     intro?.clear();
@@ -818,8 +820,15 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     together?.interrupt();
     const tools = replay;
     const settled = tools?.seek();
+    // mpv may emit EOF before the next five-second sample. Only an acknowledged
+    // forward step across the measured end can bridge that gap for Next.
+    const crossesEnd = options.onNextEpisode && !options.live && !paused && !seeksPending && !misses &&
+      episodeClock && seconds > 0 && episodeClock.seconds + seconds >= episodeClock.duration &&
+      performance.now() - episodeClock.at < MAX_PROGRESS_AGE_MS;
+    const revision = seekRevision + 1;
     const transport = () => canControl() ? seekNative(seconds) : Promise.resolve(false);
     return move(() => tools ? tools.manualSeek(seconds, transport) : transport()).then(moved => {
+      if (crossesEnd && moved === true && revision === seekRevision && !episodeClock && canControl()) seekEndAt = performance.now();
       settled?.();
       return moved;
     });
@@ -1136,9 +1145,10 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     position = { seconds: progress.positionMs / 1000, duration: progress.durationMs / 1000 };
     renderTime(host);
     if (!sessionBound || requestedNext) return;
+    seekEndAt = undefined;
     if (awaitingResume && position.seconds < initialTime - 0.25) return;
     awaitingResume = false;
-    episodeClock = position;
+    episodeClock = { ...position, at: performance.now() };
     intro?.progress({ ...progress, paused });
     upcoming?.refresh();
     // A launch or saved position alone says nothing about actual progress.
@@ -1184,6 +1194,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
   let pending: { expired: boolean } | null = null;
   const missed = () => {
     nearEnd = null;
+    seekEndAt = undefined;
     coverage?.interrupt();
     if (++misses === 2) {
       retireWindow?.();
@@ -1252,7 +1263,10 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     }
     const offer = finished && !requestedNext && !options.live && !options.onNextEpisode && browse?.postPlay &&
       !document.hidden && !browser?.panel() && !controlsMenu?.active() && !info && !problem?.panel();
-    const automatic = finished && !requestedNext && options.onNextEpisode && !stayHere && !paused &&
+    // A seek alone never earns completion credit. nativeStatus verifies the
+    // EOF belongs to the active session before it reaches this handler.
+    const seekEnd = status.reason === "eof" && seekEndAt !== undefined && performance.now() - seekEndAt < 2 * STATUS_POLL_MS;
+    const automatic = (finished || seekEnd) && !requestedNext && options.onNextEpisode && !stayHere && !paused &&
       (options.upNext?.automatic() ?? true);
     const hide = (restore: boolean) => {
       postPlay = undefined;

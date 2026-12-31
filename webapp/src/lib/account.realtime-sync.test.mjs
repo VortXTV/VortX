@@ -83,6 +83,7 @@ Object.defineProperty(crypto, "randomUUID", { configurable: true, value: undefin
 let vault = await import("./vault.ts");
 let account = await import("./account.ts");
 let store = await import("./store.ts");
+let { addonOrder, captureMetadataScope } = await import("./addonOrder.ts");
 let settings = await import("./settings.ts");
 let profiles = await import("./profiles.ts");
 let player = await import("./player.ts");
@@ -109,6 +110,7 @@ async function reloadAccountGraph(bootSession) {
   vault = await import("./vault.ts" + query);
   account = await import("./account.ts" + query);
   store = await import("./store.ts" + query);
+  ({ addonOrder, captureMetadataScope } = await import("./addonOrder.ts" + query));
   settings = await import("./settings.ts" + query);
   profiles = await import("./profiles.ts" + query);
   player = await import("./player.ts" + query);
@@ -612,9 +614,37 @@ test("automatic encrypted account sync uses sockets, clocks, network and durable
     assert.equal(settings.getSettings().accentID, "royal"); assert.equal(local.get(key), undefined);
   });
 
+  function episodeGrant() {
+    const order = addonOrder(store.installedUrls().map(transportUrl => ({ transportUrl })), "stream");
+    const scope = captureMetadataScope();
+    assert.ok(scope?.() && order.current());
+    return () => scope() && order.current();
+  }
+  await t.test("a clock-only account merge keeps the current episode grants but provider changes retire them", async () => {
+    await clean();
+    const s = makeSession();
+    const native = structuredClone(nativeFixture.cases[0].document);
+    native.nativeSync.scope = native.nativeHostPreferences.scope = `account.${s.account.id}`;
+    const server = await serverFor(s, native);
+    await admit(vault, s, account);
+    stop = account.startAccountSync();
+    await until(() => account.accountSyncStatus().appliedVersion === 20, "native episode grant");
+    const current = episodeGrant();
+    const row = native.nativeSync.watches[native.nativeSync.ownerProfileId].log["tt-saved:1:2"];
+    row.resume_at += 30;
+    row.resume_ms = 240000;
+    await server.remote(native);
+    FakeSocket.instances.at(-1).update(server.version);
+    await until(() => store.cwPosition("tt-saved:1:2") === 240, "owner clock advanced");
+    assert.ok(current());
+    window.dispatchEvent(new Event("vortx:addons-changed"));
+    assert.equal(current(), false);
+  });
+
   await t.test("an owner-library-only receive signals a live UI refresh without echoing an upload", async () => {
     await clean(); const s = makeSession(); const server = await serverFor(s);
     await admit(vault, s, account); stop = account.startAccountSync(); await settle();
+    const current = episodeGrant();
     let changes = 0; const changed = () => changes++;
     window.addEventListener("vortx:addons-changed", changed);
     const doc = legacyDoc(); doc.vortx.library = [{ id: "remote-library-only", type: "movie", name: "Synced title" }];
@@ -622,6 +652,7 @@ test("automatic encrypted account sync uses sockets, clocks, network and durable
     await until(() => changes === 1, "owner library UI refresh event");
     window.removeEventListener("vortx:addons-changed", changed);
     assert.ok(store.libraryItems().some((item) => item.id === "remote-library-only"));
+    assert.ok(current(), "a library refresh leaves episode metadata and stream ownership intact");
     assert.equal(server.puts.length, 0);
   });
 

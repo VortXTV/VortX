@@ -386,8 +386,17 @@ function nativeSettingsPatch(profile: NativeSyncProjection["profiles"][number]):
   return profileBadgeRevision(profile) === undefined ? patch : { ...patch, ...badgeLookFromProfile(profile.settings) };
 }
 
+// Watch and library updates still refresh the page, but do not replace
+// the viewer's installed sources while an episode is playing.
+function nativeSourceState(view: NativeSyncProjection): string {
+  const { libraryByProfile, continueByProfile, episodeAlternatesByProfile, watchBasisByProfile,
+    watchRemovalsByProfile, watchlistByProfile, ...sources } = view;
+  return JSON.stringify(sources);
+}
+
 function applyNativeProjection(view: NativeSyncProjection, doc: Record<string, unknown>): void {
-  const changed = JSON.stringify(appliedNativeProjection) !== JSON.stringify(view);
+  const previous = appliedNativeProjection;
+  const changed = JSON.stringify(previous) !== JSON.stringify(view);
   appliedNativeProjection = view;
   // A legacy look edit cannot migrate into a native profile with a different binding.
   // Keep its local profile snapshot and retire only the unsupported outbound fields.
@@ -464,7 +473,10 @@ function applyNativeProjection(view: NativeSyncProjection, doc: Record<string, u
   const activeLook: Partial<Settings> = localProfiles().find((profile) => profile.id === active.id)?.look ?? nativeSettingsPatch(active);
   const look = Object.fromEntries(PROFILE_SCOPED_SETTING_KEYS.filter((key) => key in activeLook).map((key) => [key, activeLook[key]]));
   applySettingsSnapshot(active.main ? ownerSettings : { ...sharedSettingsPatch(ownerSettings), ...look });
-  if (changed || rosterChanged) window.dispatchEvent(new Event("vortx:addons-changed"));
+  if (changed || rosterChanged) {
+    const libraryOnly = !rosterChanged && !!previous && nativeSourceState(previous) === nativeSourceState(view);
+    window.dispatchEvent(new CustomEvent("vortx:addons-changed", { detail: { libraryOnly } }));
+  }
   if (rosterChanged) window.dispatchEvent(new CustomEvent("vortx:profile-changed", { detail: { fromSync: true } }));
 }
 
@@ -607,7 +619,8 @@ function applySyncDocLocally(doc: Record<string, unknown>, firstReview: boolean,
   // and the scoped Home/Library/Continue-Watching for the active profile.
   if (typeof window !== "undefined") {
     if (addonsChanged || orderChanged || libraryChanged || cwChanged || rosterChanged || byProfileChanged) {
-      window.dispatchEvent(new Event("vortx:addons-changed"));
+      const libraryOnly = !addonsChanged && !orderChanged && !rosterChanged;
+      window.dispatchEvent(new CustomEvent("vortx:addons-changed", { detail: { libraryOnly } }));
     }
     if (rosterChanged || grantArrived) window.dispatchEvent(new CustomEvent("vortx:profile-changed", { detail: { fromSync: true } }));
   }

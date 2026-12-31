@@ -599,6 +599,36 @@ test("native Next refreshes an empty listing once and still requires a viewer pi
   assert.equal(f.web.length, 1);
 });
 
+for (const mode of ["crosses end", "new sample", "reversed", "failed seek", "stopped", "other session", "expired"]) {
+  test("desktop forward step across EOF before the next progress sample (" + mode + ")", async t => {
+    const f = await setup();
+    await press();
+    let now = performance.now();
+    t.mock.method(performance, "now", () => now);
+    const progress = positionMs => f.progress({ payload: { sessionId: "1", positionMs, durationMs: 185000 } });
+    const skip = action => f.player.onclick({ target: f.player.querySelector('[data-native-action="' + action + '"]') });
+    progress(175000); // 94.6%. A ten-second step lands at the end, before the next five-second mpv report.
+    if (mode === "failed seek") {
+      const invoke = globalThis.__TAURI__.core.invoke;
+      globalThis.__TAURI__.core.invoke = async (command, args) => {
+        if (command === "mpv_seek_relative") throw new Error("fixture");
+        return invoke(command, args);
+      };
+    }
+    skip("fwd10");
+    await flush();
+    if (mode === "reversed") { skip("back10"); await flush(); }
+    if (mode === "new sample") progress(155000);
+    if (mode === "expired") now += 5000;
+    const written = [...f.recorded];
+    f.readStatus = () => mode === "stopped" ? { ...eof(), reason: "stopped" } : eof(mode === "other session" ? "2" : "1");
+    await pollStatus();
+    await flush();
+    assert.deepEqual(f.requests, mode === "crosses end" ? ["tt9:1:1", "tt9:1:2"] : ["tt9:1:1"]);
+    assert.deepEqual(f.recorded, written, "a jump alone never credits completion");
+  });
+}
+
 test("a pre-seek end response cannot close the new playback position", async () => {
   const f = await setup();
   await press();
