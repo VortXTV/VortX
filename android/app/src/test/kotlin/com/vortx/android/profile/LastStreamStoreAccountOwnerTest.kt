@@ -109,10 +109,43 @@ class LastStreamStoreAccountOwnerTest {
         assertEquals(listOf(rival), choose(rival, exact.copy(url = exact.url!!.replace("4102444800", "1"))))
         val english = row(2, "NTb", "english", text = "Audio: English")
         val french = row(2, "NTb", "french", text = "Audio: French")
+        val preferred = SourcePrefsSnapshot.DEFAULT.copy(audioLanguages = listOf("en"))
+        fun checkVoices(heard: Boolean) {
+            val failures = mutableListOf<String>()
+            for (word in listOf("German", "French", "Italian", "Hindi")) {
+                val foreign = row(2, "NTb", "foreign", text = "Audio: $word")
+                val otherForeign = row(2, "FLUX", "other", text = "Audio: $word")
+                val suitable = listOf(rival, rival.copy(description = "Audio: English"), rival.copy(description = "MULTi"))
+                for (candidate in suitable) {
+                    if (choose(foreign, candidate, reading = preferred).firstOrNull() != candidate) failures += "$word first"
+                    if (choose(otherForeign, foreign, candidate, reading = preferred).firstOrNull() != candidate)
+                        failures += "$word budget"
+                }
+                if (choose(otherForeign, foreign, reading = preferred).firstOrNull() != foreign) failures += "$word fallback"
+                if (choose(otherForeign, foreign, rival, reading = preferred.copy(preferredAudioOnly = true)) != listOf(rival))
+                    failures += "$word strict"
+            }
+            val unlabelled = rival.copy(filename = null, url = "https://media.invalid/download/opaque")
+            val keep = preferred.copy(preferredAudioOnly = true)
+            if (choose(unlabelled, french, reading = keep) != listOf(unlabelled)) failures += "unknown without filename"
+            if (choose(unlabelled.copy(description = "Audio: French"), exact, reading = keep) != listOf(exact))
+                failures += "foreign without filename"
+            val voice = row(2, "FLUX", "fitting", text = "Audio: English")
+            val mixed = row(2, "NTb", "mixed", text = "MULTi")
+            val order = listOf(english, exact, mixed, voice, rival, french)
+            val shuffled = listOf(french, rival, voice, exact, mixed, english)
+            if (choose(*shuffled.toTypedArray(), reading = preferred) != order) failures += "five ranks"
+            if (choose(french, voice, exact, reading = preferred).firstOrNull() != exact) failures += "watched before other"
+            if (choose(french, voice, rival, reading = preferred.copy(audioLanguages = listOf("fr"))).firstOrNull() !=
+                (if (heard) voice else french)) failures += "active preference"
+            assertTrue("heard=$heard $failures", failures.isEmpty())
+        }
+        checkVoices(false)
         store().saveProgress("tt0001", "presented", 15_000L, true, "eng")
         store().saveProgress("tt0001", "retired", 16_000L, true, "fr")
         LastStreamStore.resetOwnerForTest()
         LastStreamStore.activateAccount("account-a")
+        checkVoices(true)
         assertEquals(listOf(english, exact, french), choose(french, exact, english))
         val strict = SourcePrefsSnapshot.DEFAULT.copy(preferredAudioOnly = true, audioLanguages = listOf("en"))
         assertEquals(listOf(rival), choose(french, rival, reading = strict))

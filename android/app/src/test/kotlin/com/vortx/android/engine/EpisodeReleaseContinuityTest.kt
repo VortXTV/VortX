@@ -4,6 +4,7 @@ import com.vortx.android.model.Episode
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaDetail
 import com.vortx.android.model.Playable
+import com.vortx.android.model.PlaybackContext
 import com.vortx.android.model.SourceInstallation
 import com.vortx.android.model.StreamGroup
 import com.vortx.android.model.StreamSource
@@ -628,5 +629,103 @@ class EpisodeReleaseContinuityTest {
                     errors += "kids $key"
             }
         assertTrue("failed " + errors.size + " " + errors.take(6), errors.isEmpty())
+    }
+
+    @Test fun foregroundHttpRequiresAnIndependentNumberedMemberOnTheSamePublicOrigin() {
+        val owner = "cdn.example.org"
+        val group = "aio|1080p|WEB-DL|English"
+        val live = EpisodePlaybackAccess(mainAudio = PlaybackAudioIntent("en", PlaybackAudioIntent.Role.MAIN),
+            permitsCleartext = { it == owner || it == "93.184.216.34" })
+        fun file(n: Int, path: String, host: String = owner, family: String? = group): StreamSource {
+            val key = path.replace("@", n.toString())
+            val member = row(n, group = group).copy(description = "Audio: ENG")
+            return member.copy(bingeGroup = family, url = "http://$host/" + key.substringBefore('?') + "/" +
+                member.filename + key.substringAfter('?', "").let { if (it.isEmpty()) "" else "?$it" })
+        }
+        fun proof(from: StreamSource, origin: Episode = first): WatchedRelease? {
+            val context = PlaybackContext(PlaybackContext.Owner("viewer", true), detail.id, origin.id, detail.type.id,
+                origin.season, origin.episode, detail.name, null, PlaybackContext.Provenance(null, null, false, null, null), 1L)
+            return WatchedRelease.capture(from, Playable(from.url!!, detail.name,
+                watchPartyVideoId = origin.id, mountIdentity = Any(), playbackContext = context), 1080, "en", 2L)
+        }
+        fun offer(from: StreamSource, to: StreamSource, access: EpisodePlaybackAccess? = live,
+                  manual: ManualEpisodeTarget? = null, only: Boolean = false): List<StreamSource> {
+            val raw = listOf(StreamGroup(from.addon, listOf(to), "https://addon.invalid"))
+            return proof(from)?.freshEpisode(raw, raw, detail, next, prefs.copy(preferredAudioOnly = only), true,
+                UsenetReleaseMemory.Snapshot.EMPTY, manual, access) { false }.orEmpty().flatMap { it.streams }
+        }
+        val mistakes = mutableListOf<String>()
+        val routes = listOf("f@", "dl/stamp@", "Test.Series/Season%2001", "media?token=stamp@",
+            "api/v1/debrid/playback/config/-/FHBlQSm@", "api/v1/proxy/e.SYNTHETIC@", "media")
+        for ((i, path) in routes.withIndex()) for (host in listOf(owner, "$owner:8080", "93.184.216.34")) {
+            val from = file(1, path, host)
+            val to = file(2, path, host)
+            val mounted = listOf(StreamGroup(from.addon, listOf(from), "https://addon.invalid"))
+            if (proof(from)?.eligible(mounted, null, 2L, UsenetReleaseMemory.Snapshot.EMPTY) { false }
+                    ?.singleOrNull()?.streams != listOf(from)) mistakes += "retry $i $host"
+            for (manual in listOf(null, pick)) for (strict in listOf(false, true)) {
+                if (offer(from, to, manual = manual, only = strict) != listOf(to)) mistakes += "open $i $host"
+            }
+            val previous = proof(to, next)?.freshEpisode(mounted, mounted, detail, first, prefs, true,
+                UsenetReleaseMemory.Snapshot.EMPTY, ManualEpisodeTarget(first) { true }, live) { false }
+            if (previous?.singleOrNull()?.streams != listOf(from)) mistakes += "previous $i $host"
+            if (offer(from, to, null).isNotEmpty() || offer(from, to, EpisodePlaybackAccess()).isNotEmpty())
+                mistakes += "no gate $i"
+        }
+        val from = file(1, "f@")
+        val good = file(2, "dl/file@")
+        val bad = listOf(file(3, "f@"), file(2, "f@", "$owner:7777"), file(2, "f@", "other.example.org"),
+            file(2, "f@", "127.0.0.1"), file(2, "f@", "localhost"), file(2, "f@", "user@$owner"),
+            file(2, "resolve"), file(2, "api/v1/proxy/url"), file(2, "api/v1/proxy/e.stamp?redirect=true"),
+            file(2, "media?token=next"), file(2, "dl?source=other"), file(2, "dl?redirect=https%3A%2F%2Fsite.invalid"),
+            good.copy(requestHeaders = mapOf("Cookie" to "synthetic")), good.copy(sourceInstallation = SourceInstallation()),
+            good.copy(url = good.url!!.replace("http:", "https:")), good.copy(url = good.url.replace("Test.Series", "Other.Show")),
+            good.copy(url = null, infoHash = "a".repeat(40)), good.copy(nativePlaybackToken = from.nativePlaybackToken))
+        for ((i, row) in bad.withIndex()) if (offer(from, row).isNotEmpty() || offer(from, row, manual = pick).isNotEmpty())
+            mistakes += "unsafe $i"
+        for (unsafe in listOf("127.0.0.1", "localhost", "169.254.1.1", "100.64.0.1", "0.0.0.0", "192.0.2.1", "224.0.0.1"))
+            if (proof(file(1, "f@", unsafe)) != null) mistakes += "reserved $unsafe"
+        val expiring = file(1, "media?token=a&expires=9999999999")
+        for (route in listOf("media?token=a&expires=1234567890", "media?token=x&token=y", "dl?auth=key",
+            "dl?token=http%3A%2F%2Fexample.org", "dl?token=foo&redirect=true"))
+            if (offer(expiring, file(2, route)).isNotEmpty()) mistakes += route
+        val hashed = from.copy(videoHash = "a".repeat(16), videoSize = 400_000_000L)
+        val current = proof(hashed)
+        if (current == null) mistakes += "retry capture"
+        for (badRetry in listOf(hashed.url!!.replace(owner, "other.example.org"), hashed.url.replace(owner, "$owner:8080"),
+            hashed.url.replace("http:", "https:"), hashed.url.replace("/f1/", "/f2/"), hashed.url.replace("S01E01", "S01E02"))) {
+            val alternate = hashed.copy(url = badRetry, nativePlaybackToken = "renewed")
+            val raw = listOf(StreamGroup(hashed.addon, listOf(alternate), "https://addon.invalid"))
+            if (current?.eligible(raw, null, 2L, UsenetReleaseMemory.Snapshot.EMPTY) { false }?.isNotEmpty() == true)
+                mistakes += "different retry"
+        }
+        if (offer(from, good) != listOf(good)) mistakes += "new folder"
+        if (offer(from.copy(bingeGroup = null), good) != listOf(good)) mistakes += "missing group"
+        assertTrue("failures " + mistakes.size + " " + mistakes.take(12), mistakes.isEmpty())
+    }
+
+    @Test fun explicitPicksAndRetriesRejectContraryMembersOnUngroupedAndUsenetRows() {
+        val target = Episode("series:1:3", "Three", 1, 3)
+        val meta = detail.copy(videos = listOf(first, next, target))
+        val item = row(3).copy(bingeGroup = null)
+        val name = requireNotNull(item.filename)
+        val news = item.copy(url = null, nzbUrl = "https://news.invalid/$name.nzb")
+        for (good in listOf(item, item.copy(filename = null), news, news.copy(filename = null),
+            item.copy(url = null, isTorrent = true, infoHash = "a".repeat(40)))) {
+            assertTrue(WatchedRelease.permitsPickedMember(good, meta, target))
+            for (wrong in listOf(name.replace("S01E03", "S01E04"), name.replace("Test.Series", "Another.Show"))) {
+                for (bad in listOf(good.copy(filename = wrong), good.copy(title = wrong), good.copy(description = wrong),
+                    good.copy(url = "https://media.invalid/$wrong"), good.copy(nzbUrl = "https://news.invalid/$wrong.nzb"),
+                    good.copy(url = "https://media.invalid/file?filename=$wrong")))
+                    assertFalse(wrong, WatchedRelease.permitsPickedMember(bad, meta, target))
+            }
+            assertTrue(WatchedRelease.permitsPickedMember(good.copy(title = "E03 · 1080p"), meta, target))
+            for (wrong in listOf("E04", "Show.E04v2.1080p", "Episode 4")) {
+                assertFalse(WatchedRelease.permitsPickedMember(good.copy(title = wrong), meta, target))
+                assertFalse(WatchedRelease.permitsPickedMember(good.copy(filename = "$wrong.mkv"), meta, target))
+            }
+            assertFalse(WatchedRelease.permitsPickedMember(good, meta, next))
+            assertFalse(WatchedRelease.permitsPickedMember(good, meta.copy(videos = meta.videos + target), target))
+        }
     }
 }

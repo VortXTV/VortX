@@ -546,7 +546,10 @@ class BingeQualityAdmissionTest {
     @Test
     fun bothShellsGuardAutomaticCandidatesAndReturnToAChoiceAfterRefusal() {
         val player = source("player/PlayerScreen.kt")
-        assertTrue(player.contains("currentAutomaticSwitches(sourceOptions).filter(sourceSwitchState::admitsAutomaticSource)"))
+        assertTrue(player.contains("val offered = currentAutomaticSwitches(sourceOptions)"))
+        assertTrue(player.contains("VerifiedEpisodeCopy(sourceSwitchState, candidate)"))
+        assertTrue(player.contains("sourceSwitchState.admitsAutomaticSource(it, verified)"))
+        assertTrue(player.contains("automatic = true, verified = verified"))
         assertTrue(player.contains("val admitted = currentAutomaticSwitches(sourceOptions)"))
         assertTrue(player.contains("source !in currentAutomaticSwitches("))
         val automatic = source("ui/viewmodel/DetailViewModel.kt").substringAfter("fun admittedAutomaticSwitches()")
@@ -644,7 +647,9 @@ class BingeQualityAdmissionTest {
         assertTrue(vm.contains("mounted(prepared.source, incoming, deliveries)"))
         assertTrue(next.contains("receipt.owner == actionOwner && receipt.profile == request.profileId"))
         assertTrue(next.contains("receipt.revision == debridKeys.currentCredentialRevision()"))
-        assertTrue(next.contains("val grant = if (selection.proof.requiresHeldTorrent) null else open.peerGrant(candidate)"))
+        assertTrue(next.contains("selection?.proof?.stablePeerGroup == true || selection == null && candidate.isTorrent"))
+        assertTrue(next.contains("val grant = if (selection?.proof?.requiresHeldTorrent == true) null else open.peerGrant(candidate)"))
+        assertTrue(next.contains("if (selection == null && grant == null)"))
         assertTrue(vm.contains("allowDebridResolution = proof.stablePeerGroup && open?.held?.invoke(it) == true"))
         assertTrue(next.contains("withBingeTransport(instantOnly || grant == null)"))
         assertTrue(next.contains("resolvePlaybackChoice(grant) { resolveForOwner(candidate, target, actionOwner) }"))

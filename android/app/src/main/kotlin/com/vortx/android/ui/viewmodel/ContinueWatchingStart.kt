@@ -174,9 +174,20 @@ internal fun List<StreamSource>.orderedForUpNext(
     if (origin == null || target == null || origin == target.id || pinned || prefs.useAddonOrder ||
         prior?.editionKey == null || prior.mediaType != MediaType.SERIES || prior.videoKey == null ||
         !prior.sameVideo(origin) || prior.sameVideo(target.id)) return this
+    if (prior.installation == null || groups.count { LastStreamStore.installationKey(it, profile) == prior.installation } != 1)
+        return this
+    val edition = filter { prior.followsEdition(it, groups, profile, target.season, target.episode) }.toSet()
+    val watched = edition.firstOrNull()
     return mapNotNull { row ->
-        if (!prior.followsEdition(row, groups, profile, target.season, target.episode)) return@mapNotNull row to 3
-        val rank = WatchedRelease.upNextAudioRank(row, prior.dialogue, target.title, prefs) ?: return@mapNotNull null
-        row to rank
+        val same = row in edition
+        val voice = WatchedRelease.upNextAudioRank(row, prior.dialogue, target.title, prefs) ?: return@mapNotNull null
+        // A different team with a fitting or unknown main track is preferable
+        // to spending both attempts on known incompatible copies.
+        row to when {
+            voice == 2 -> if (same) 4 else 6
+            same -> voice
+            watched != null && WatchedRelease.sameUpNextFormat(watched, row) -> 2 + voice
+            else -> 5
+        }
     }.sortedBy { it.second }.map { it.first }
 }

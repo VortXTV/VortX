@@ -4062,7 +4062,10 @@ class DetailViewModel(
         // load providers or resolve again; host acceptance alone installs its source-list context.
         preparedEpisodeSlot.claim(target.id)?.let { claimed ->
             // A switch without a live decoder receipt must resolve normally.
-            if (claimed.episode.completePublication == null || selection?.canCheckComplete == true)
+            val pickAllowed = selection != null || requestCurrent() && switchIsCurrent?.invoke() == true &&
+                !claimed.episode.playable.isTorrent &&
+                WatchedRelease.permitsPickedMember(claimed.episode.source, detail, target)
+            if (pickAllowed && (claimed.episode.completePublication == null || selection?.canCheckComplete == true))
                 return preparedEpisodeResolution(claimed, target, detail, selection)
             claimed.episode.close()
         }
@@ -4164,7 +4167,12 @@ class DetailViewModel(
                 return selection.freshCandidates(raw, shown, current, target, prefs,
                     observedEnglish?.invoke(selection.mount.playable) == true, open)
             }
-            fun refused(candidate: StreamSource) = if (recovered == null) selection?.accepts(candidate) == false
+            fun permitsPick(row: StreamSource) = selection != null ||
+                requestCurrent() && switchIsCurrent?.invoke() == true &&
+                WatchedRelease.permitsPickedMember(row, detail, target) &&
+                (!row.isTorrent || acceptedMount?.playable?.isTorrent == true && open.peerGrant(row) != null)
+            fun refused(candidate: StreamSource) = if (recovered == null)
+                !permitsPick(candidate) || selection?.accepts(candidate) == false
                 else recovered?.none { it === candidate } != false || freshCandidates().none { it === candidate }
             val ranked = budget.collectRanked(
                 advance = selection != null,
@@ -4226,7 +4234,7 @@ class DetailViewModel(
                     prefs = prefs,
                     keepInstantSource = instantOnly,
                     automaticBinge = true,
-                )
+                ).filter(::permitsPick)
             } ?: run {
                 restorePreviousTargetIfCurrent()
                 return@withEpisodeSwitchCancellationRollback Result.failure(IllegalStateException(OWNER_CHANGED_MESSAGE))
@@ -4242,8 +4250,10 @@ class DetailViewModel(
                 withBingeTransport(instantOnly) {
                     suspend fun resolveCandidate(candidate: StreamSource): Result<Playable> {
                         if (refused(candidate)) return Result.failure(CancellationException("Episode switch superseded"))
-                        if (selection?.proof?.stablePeerGroup == true) {
-                            val grant = if (selection.proof.requiresHeldTorrent) null else open.peerGrant(candidate)
+                        if (selection?.proof?.stablePeerGroup == true || selection == null && candidate.isTorrent) {
+                            val grant = if (selection?.proof?.requiresHeldTorrent == true) null else open.peerGrant(candidate)
+                            if (selection == null && grant == null)
+                                return Result.failure(CancellationException("Episode switch superseded"))
                             return withBingeTransport(instantOnly || grant == null) {
                                 resolvePlaybackChoice(grant) { resolveForOwner(candidate, target, actionOwner) }
                             }
@@ -4282,6 +4292,8 @@ class DetailViewModel(
             val mediaRef = if (!titleActionsAllowed) null else buildMediaRef(type = type, metaId = id, episode = target, title = detail.name, year = year)
             val resolution = result.mapOwnedPlayable { resolved ->
                 if (resolved.url.isBlank() || (instantOnly && resolved.isTorrent) ||
+                    selection == null && (resolved.isTorrent && !source.isTorrent ||
+                        !WatchedRelease.permitsPickedMember(source.copy(url = resolved.url), detail, target)) ||
                     recovered == null && selection?.proof?.permits(resolved) == false)
                     throw IllegalStateException()
                 if (recovered != null && (selection == null || selection.mount.owner.profileId != request.profileId ||

@@ -1433,7 +1433,7 @@ fun PlayerScreen(
         val pending = pendingEpisodeSwitch ?: return@LaunchedEffect
         val resolver = currentOnSwitchEpisode
         val outgoingRevision = sourceSwitchState.revision
-        val playAdmission: (() -> Boolean)? = if (pending.automatic || pending.retry) null else {
+        val playAdmission: (() -> Boolean)? = if (pending.automaticResolution || pending.providerGesture == null) null else {
             { sourceSwitchCoordinator.isCurrent(pending.authority) && pending.providerGesture?.invoke() == true }
         }
         resolveAndApplyPlayerEpisodeSwitch(
@@ -5146,7 +5146,7 @@ fun PlayerScreen(
                         sourceSwitchCoordinator.beginEpisodeRequest(sourceSwitchState, failed)?.let { authority ->
                             cancelAddonSubtitlePreparation()
                             sourceTerminalFence.reopenManualRetry(sourceSwitchState.revision)
-                            sourceSwitchState = beginPlayerEpisodeSwitch(sourceSwitchState, failed, authority, retry = true)
+                            sourceSwitchState = beginPressedEpisodeRetry(sourceSwitchState, failed, authority)
                         }
                     }
                 }
@@ -6288,12 +6288,17 @@ private fun AutomaticSourceEffects(
         if (audioVerdict != MountedAudioVerdict.WRONG || qualityMismatch || sourceSwitchState.isSwitching || playerExitRequested) return@LaunchedEffect
         playbackIntent.setSourceTerminal(true)
         if (!canSwitch) return@LaunchedEffect
-        val options = currentAutomaticSwitches(sourceOptions).filter(sourceSwitchState::admitsAutomaticSource)
+        val offered = currentAutomaticSwitches(sourceOptions)
+        val verified = offered.singleOrNull()?.takeIf { currentPlayable.inheritedAudioIntent?.requireDecodedMain == true }
+            ?.let { candidate ->
+                VerifiedEpisodeCopy(sourceSwitchState, candidate) { currentAutomaticSwitches(listOf(candidate)) }
+            }
+        val options = offered.filter { sourceSwitchState.admitsAutomaticSource(it, verified) }
         if (inherited && options.size != 1) return@LaunchedEffect
         val alternate = audioAlternates.next(sourceSwitchState.currentSource, options) ?: return@LaunchedEffect
         cancelPreparation()
         sourceSwitchCoordinator.beginRequest(outerPlaybackSessionId)?.let { authority ->
-            sourceSwitchState = beginPlayerSourceSwitch(sourceSwitchState, alternate, authority, automatic = true)
+            sourceSwitchState = beginPlayerSourceSwitch(sourceSwitchState, alternate, authority, automatic = true, verified = verified)
         }
     }
 

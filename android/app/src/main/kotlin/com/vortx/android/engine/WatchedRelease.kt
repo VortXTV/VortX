@@ -26,6 +26,7 @@ import com.vortx.android.player.warm.episodeLinkAgrees
 import com.vortx.android.player.warm.episodePathLabels
 import com.vortx.android.player.warm.episodeQuery
 import com.vortx.android.player.warm.mediaExtensions
+import com.vortx.android.player.warm.namedFileFields
 import com.vortx.android.player.warm.namesEpisode
 import com.vortx.android.sources.ResolvedPin
 import com.vortx.android.sources.SourcePrefsSnapshot
@@ -680,8 +681,7 @@ internal class WatchedRelease private constructor(
             val named = seriesPrefix(member)?.sameSeries(qualifiedSeries) == true && episodeFileClaim(member, expected) == true
             if (numberedPair != null && (!named || row.filename != member)) return@filter false
             if (plain && (!named || changedFile || file != edition || member != row.filename || link == null ||
-                    !link.plainFile(row) || link.host != played.host ||
-                    link.pathSegments.dropLast(1) != played.pathSegments.dropLast(1))) return@filter false
+                    !link.plainFile(row) || !played.samePlainOrigin(link))) return@filter false
             if (wrapped && (!named || file.height != edition.height)) return@filter false
             if (voice != wantedAudio) {
                 if (!named) return@filter false
@@ -1039,7 +1039,7 @@ internal class WatchedRelease private constructor(
         }
         if (pathSegments.take(3) == listOf("api", "v1", "proxy")) {
             val from = playedUrl.toHttpUrlOrNull() ?: return false
-            if (!active || !stableDirectGroup || !ordinaryDelivery() && !home || from.host != host ||
+            if (!active || !stableDirectGroup || !ordinaryDelivery() && !home && !plainFile(row) || from.host != host ||
                 from.scheme != scheme || from.port != port || from.pathSegments.take(3) != pathSegments.take(3) ||
                 query != null || pathSegments.size != 5 || !opaqueParameter.matches(pathSegments[3]) ||
                 !named || leaf != member) return false
@@ -1163,6 +1163,12 @@ internal class WatchedRelease private constructor(
 
     private fun sameFile(row: StreamSource): Boolean {
         if (!clientHeadersAgree(row, true)) return false
+        val before = playedUrl.toHttpUrlOrNull()
+        if (before != null && !before.isHttps && !before.homeAddress() && tier == Tier.DIRECT) {
+            val link = row.url?.toHttpUrlOrNull() ?: return false
+            if (!link.plainFile(row) || !before.samePlainOrigin(link) || before.encodedPath != link.encodedPath ||
+                source.filename != row.filename) return false
+        }
         if (source.fileIdx != row.fileIdx || source.fileMustInclude != row.fileMustInclude) return false
         if (source.nativePlaybackToken == row.nativePlaybackToken) return source == row
         // Different signed links require independent proof of the same file, never a guessed same-height cut.
@@ -1294,12 +1300,13 @@ internal class WatchedRelease private constructor(
             val name = filename ?: return null
             if (requestHeaders.isNotEmpty() || accessTier(this, -1L) != Tier.DIRECT || seriesPrefix(name) == null)
                 return null
-            return numberedTags(name)?.takeIf { it.team != null }
+            return numberedTags(name, allowPlain = true)?.takeIf { it.team != null }
         }
 
-        private fun StreamSource.numberedTags(name: String): StreamRanking.EpisodeFile? {
+        private fun StreamSource.numberedTags(name: String, allowPlain: Boolean = false): StreamRanking.EpisodeFile? {
             val link = url?.toHttpUrlOrNull() ?: return null
-            if (!link.ordinaryDelivery() || link.port != 443 || link.username.isNotEmpty() ||
+            if ((!link.ordinaryDelivery() || link.port != 443) && !(allowPlain && link.plainFile(this)) ||
+                link.username.isNotEmpty() ||
                 link.password.isNotEmpty() || link.fragment != null || link.pathSegments.lastOrNull() != name ||
                 !name.isVideoMember() || name != member() || episodeMarker.findAll(name).singleOrNull() == null) return null
             val credit = audioBeforeTeam.find(name)?.takeIf {
@@ -1538,19 +1545,38 @@ internal class WatchedRelease private constructor(
                 row.deliveryService(stable = true).name)
         }
 
+        // Compare only the freshly witnessed release. The saved key never
+        // authorizes a new installation or a different cut on its own.
+        internal fun sameUpNextFormat(watched: StreamSource, row: StreamSource): Boolean {
+            val prior = watched.filename ?: return false
+            val member = row.filename ?: return false
+            if (watched.sourceInstallation !== row.sourceInstallation || watched.addon != row.addon ||
+                watched.deliveryService(true) != row.deliveryService(true) || seriesPrefix(prior) != seriesPrefix(member))
+                return false
+            val before = StreamRanking.mediaFileTags(prior)
+            val after = StreamRanking.mediaFileTags(member)
+            return before.height != null && before.grade != null && before.height == after.height && before.grade == after.grade
+        }
+
         internal fun upNextAudioRank(row: StreamSource, heard: String?, caption: String, prefs: SourcePrefsSnapshot): Int? {
             if (!row.groupAllows(prefs)) return null
             val allowed = prefs.audioLanguages.mapNotNull(::playbackAudioLanguage)
+            val wanted = listOfNotNull(heard).ifEmpty { allowed }
+            val series = seriesPrefix(row.filename.orEmpty())
+            if (series == null) {
+                // A row without a numbered name has no file audio to contradict the viewer.
+                val label = reportedLanguage(row) ?: return 1
+                if (prefs.preferredAudioOnly && allowed.isNotEmpty() && label !in allowed) return null
+                return if (wanted.isEmpty()) 1 else if (label in wanted) 0 else 2
+            }
             if (prefs.preferredAudioOnly && allowed.isNotEmpty() && allowed.none { row.audioCompatible(true, it, caption) })
                 return null
-            if (heard == null) return 1
-            val series = seriesPrefix(row.filename.orEmpty()) ?: return null
-            return when {
-                !row.audioCompatible(true, heard, caption) -> 2
-                reportedLanguage(row) == heard || row.hasSingleLanguageLabel(heard, series, caption) ||
-                    row.hasLanguageOption(heard, series, caption) -> 0
-                else -> 1
-            }
+            if (wanted.isEmpty()) return 1
+            if (wanted.none { row.audioCompatible(true, it, caption) }) return 2
+            return if (wanted.any { language ->
+                reportedLanguage(row) == language || row.hasSingleLanguageLabel(language, series, caption) ||
+                    row.hasLanguageOption(language, series, caption)
+            }) 0 else 1
         }
 
         fun reportedLanguage(row: StreamSource) =
@@ -1625,11 +1651,44 @@ internal class WatchedRelease private constructor(
 
         private fun HttpUrl.ordinaryDelivery() = isHttps && publicDeliveryName()
 
-        private fun HttpUrl.plainFile(row: StreamSource) =
-            scheme == "http" && port == 80 && publicDeliveryName() && !host.endsWith('.') &&
-                username.isEmpty() && password.isEmpty() && fragment == null && query == null && row.url == toString() &&
-                row.fixedGroup() && row.requestHeaders.isEmpty() && pathSegments.last() == row.filename &&
-                (pathSegments.size == 1 || pathSegments.size == 2 && pathSegments.first() in setOf("m", "media", "files", "video", "videos"))
+        private fun HttpUrl.plainFile(row: StreamSource): Boolean {
+            val name = row.filename ?: return false
+            if (scheme != "http" || host.endsWith('.') || host == "localhost" || host.endsWith(".localhost") ||
+                !publicDeliveryName() && !host.all { it.isDigit() || it == '.' } ||
+                runCatching { PublicAddressPolicy.requireLiteralPublicOrHostname(host) }.isFailure ||
+                username.isNotEmpty() || password.isNotEmpty() || fragment != null || row.url != toString() ||
+                !row.fixedGroup() || row.requestHeaders.isNotEmpty() || pathSegments.last() != name ||
+                !name.isVideoMember() || seriesPrefix(name) == null || episodeMarker.findAll(name).singleOrNull() == null)
+                return false
+            val tags = StreamRanking.mediaFileTags(name)
+            if (tags.height == null || tags.grade == null || tags.team == null) return false
+            // A delivery signature comes from this row. Never copy a parameter from
+            // the mounted request or allow a second target in the query or folder.
+            if (querySize != queryParameterNames.size || (0 until querySize).any {
+                    queryParameterName(it) !in setOf("token", "sig", "signature", "exp", "expires") ||
+                        !opaqueParameter.matches(queryParameterValue(it).orEmpty()) ||
+                        ".." in queryParameterValue(it).orEmpty()
+                }) return false
+            val folder = pathSegments.dropLast(1)
+            if (folder.take(3) == listOf("api", "v1", "proxy"))
+                return query == null && folder.size == 4 && folder.last().startsWith("e.") &&
+                    opaqueParameter.matches(folder.last().drop(2))
+            if (playbackRoute())
+                return query == null && folder.size in 7..8 && folder[5] == "-" &&
+                    folder.drop(4).all { opaqueParameter.matches(it) && ".." !in it }
+            return folder.none { part ->
+                part.isBlank() || part.any { it in "/\\?#%;:&@" || it.isISOControl() } ||
+                    part.lowercase() in setOf("api", "proxy", "resolve", "resolver", "redirect", "playback", "debrid") ||
+                    part.isVideoMember()
+            }
+        }
+
+        private fun HttpUrl.samePlainOrigin(other: HttpUrl) =
+            scheme == other.scheme && host == other.host && port == other.port &&
+                playbackRoute() == other.playbackRoute() &&
+                (pathSegments.take(3) == listOf("api", "v1", "proxy")) ==
+                    (other.pathSegments.take(3) == listOf("api", "v1", "proxy")) &&
+                queryParameterNames == other.queryParameterNames
 
         private fun HttpUrl.publicDeliveryName(): Boolean {
             val name = host.trimEnd('.')
@@ -1661,6 +1720,31 @@ internal class WatchedRelease private constructor(
             return origin.isHttps && origin.username.isEmpty() && origin.password.isEmpty() && origin.encodedPath == "/" &&
                 origin.query == null && origin.fragment == null && header.value.trimEnd('/') == origin.toString().trimEnd('/') &&
                 runCatching { PublicAddressPolicy.requireLiteralPublicOrHostname(origin.host) }.isSuccess
+        }
+
+        private val pickedEpisodeNumber = Regex("""(?i)(?<![a-z0-9])e([0-9]{1,4})(?:v[0-9]+)?(?![a-z0-9])""")
+
+        // An explicit pick can use an ungrouped or Usenet publication. No label,
+        // filename, URL or named query member may contradict the requested title.
+        fun permitsPickedMember(row: StreamSource, detail: MetaDetail, episode: Episode): Boolean {
+            if (!row.isFeatureCandidate || row.liveEvidence || detail.episodeForPick(episode.id) != episode) return false
+            val series = SourceTitleMatch.normalized(detail.name)
+            val expected = DebridResolver.Episode(episode.season, episode.episode)
+            fun agrees(label: String): Boolean = label.lineSequence().all { line ->
+                val name = line.displayLabel()
+                pickedEpisodeNumber.findAll(name).none { it.groupValues[1].toInt() != episode.episode } &&
+                    episodeFileClaim(name, expected) != false &&
+                    name.consistentSeries(series, episode.season, series, row.filename)
+            }
+            if (!listOfNotNull(row.filename, row.title, row.description, row.quality).all(::agrees)) return false
+            return (listOfNotNull(row.url) + row.usenetUrls).all { url ->
+                val link = url.toHttpUrlOrNull() ?: return@all true
+                link.episodeLinkAgrees(episode.season, episode.episode) &&
+                    link.episodePathLabels().all(::agrees) && (0 until link.querySize).all { index ->
+                        link.queryParameterName(index).lowercase() !in namedFileFields ||
+                            agrees(link.queryParameterValue(index).orEmpty())
+                    }
+            }
         }
 
         fun supportsEpisodePick(row: StreamSource?, servedPeer: Boolean = false, held: Boolean = false) =
