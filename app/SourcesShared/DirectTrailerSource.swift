@@ -332,8 +332,8 @@ actor DirectTrailerSource {
     }
 
     /// An entry of the page's list that is a real trailer of this title. For a series that is the first season or the
-    /// series as a whole, because a later season gives the story away. Whole ones come first, then those that are
-    /// called nothing but Trailer, and a cinema return comes last. Among equals the page's own name goes first.
+    /// series as a whole, because a later season gives the story away. Whole ones come first, then those under the
+    /// page's own name, then those that are called nothing but Trailer. A cinema return comes last.
     /// `isUsed` says that the page has entries under that name.
     private static func trailer(_ entry: Any, of name: [Word], isUsed: Bool, isFilm: Bool)
         -> (file: URL, seconds: Double, rank: (Int, Int, Int, Int))? {
@@ -357,7 +357,8 @@ actor DirectTrailerSource {
                   && !says("\\bseasons?\\b(?! (1|one)\\b)|\\b(part|volume) ([2-9]|two|three)\\b") else { return nil }
         let isPlain = !matches("^(season (1|one) |[a-z]*[- ]?series )?trailer( #?[0-9]+)?$", in: kind).isEmpty
         let addition = isPlain ? 0 : says("\\banniversary\\b|\\bre-?release\\b") ? 2 : 1
-        return (file, seconds, (seconds >= wholeSeconds ? 0 : 1, addition, says("\\btrailer( #?[0-9]+)?$") ? 0 : 1, own == nil ? 1 : 0))
+        return (file, seconds, (seconds >= wholeSeconds ? 0 : 1, addition == 2 ? 2 : own == nil ? 1 : 0, addition,
+                                says("\\btrailer( #?[0-9]+)?$") ? 0 : 1))
     }
 
     private static func parts(_ title: String) -> [String] { title.lowercased().components(separatedBy: ": ") }
@@ -371,20 +372,21 @@ actor DirectTrailerSource {
     /// with the other, and a mark sets the rest off. So "Leon: The Professional" is "The Professional", but "The Dark
     /// Knight" is not "The Dark Knight Rises". A number or a part is a sequel, and 3D another version. One word in
     /// common, or a subtitle the page does not have, may be another title too. They count only where no entry has the
-    /// page's own name.
+    /// page's own name. "The Movie" at the end of a page's name is no subtitle: "F1" is "F1 The Movie".
     private static func extra(in own: [Word], beside name: [Word], isUsed: Bool) -> String? {
         let isLonger = own.count > name.count, (short, long) = isLonger ? (name, own) : (own, name)
         let leads = long.starts(with: short) { $0.text == $1.text }
         let rest = leads ? long.dropFirst(short.count) : long.dropLast(short.count), edge = leads ? short.count : rest.count
+        let isMovie = leads && !isLonger && rest.map(\.text) == ["the", "movie"]
         guard !short.isEmpty, !rest.isEmpty, leads || long.suffix(short.count).elementsEqual(short, by: { $0.text == $1.text }),
-              long[edge].isSetOff,
+              long[edge].isSetOff || isMovie,
               !rest.contains(where: { !matches("^([0-9]+d?|part|chapter|vol|volume|episode|[ivx]{2,})$", in: $0.text).isEmpty }),
-              !isUsed || short.count > 1 && !(isLonger && leads) else { return nil }
+              !isUsed || isMovie || short.count > 1 && !(isLonger && leads) else { return nil }
         return isLonger ? rest.map { $0.text + " " }.joined() : ""
     }
 
     private struct Word {
-        /// The letters and digits. The page and its entries do not agree on accents and signs.
+        /// The letters and digits. The page and its entries do not agree on accents and signs, nor on "&" and "and".
         let text: String
         /// Behind a colon, a dash or a bracket, or behind whose film it is: "Marvel's The Avengers".
         let isSetOff: Bool
@@ -392,7 +394,8 @@ actor DirectTrailerSource {
 
     private static func words(_ name: String) -> [Word] {
         var isSetOff = false
-        return name.replacingOccurrences(of: "&[a-z0-9#]+;", with: "", options: .regularExpression)
+        return name.replacingOccurrences(of: "&(amp;)?(?=\\s)", with: "and", options: .regularExpression)
+            .replacingOccurrences(of: "&[a-z0-9#]+;", with: "", options: .regularExpression)
             .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil).split(whereSeparator: \.isWhitespace).compactMap { piece in
                 let text = piece.filter { $0.isLetter || $0.isNumber }, wasSetOff = isSetOff
                 isSetOff = [":", "-", "\u{2013}", "'s", "\u{2019}s"].contains { piece.hasSuffix($0) }

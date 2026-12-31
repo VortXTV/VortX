@@ -88,6 +88,7 @@ for name, video, owns in [("playExtra(_ video", "video.key", "ownsTrailerAction(
         assert step in rest, f"{name}: {step}"
         rest = rest.split(step, 1)[1]
     assert "DirectTrailerSource" not in picked and "preferredTrailer(" not in picked, name
+assert "?? stream.playableURL, isCurrent() else { return }" in picked, "the way without a direct answer asks once more"
 assert "LiveStationPrivacy.shared.revision && presenter.request == nil" in picked and "targetIsCurrent(videoID: targetVideoID" in picked
 # Its lookup takes seconds. Leaving the page, a second press and every other choice of the viewer end it.
 assert "guard !Task.isCancelled else { return false }" in detail.split("private func targetIsCurrent(", 1)[1].split("if let randomAttempt", 1)[0]

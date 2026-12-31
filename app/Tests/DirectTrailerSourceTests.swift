@@ -409,7 +409,15 @@ private func find(_ pages: [(String, Pages.Reply)], in place: DirectTrailerSourc
             // What is refused is refused before the name as well, but never inside it.
             ("The Making of: A Film: Trailer", "A Film", "movie", false), ("Making: A Film: Trailer", "A Film", "movie", false),
             ("Behind the Scenes: A Film: Trailer", "A Film", "movie", false), ("Special: Trailer 1", "Special", "movie", true),
-            ("The Clip: Trailer 1", "The Clip: A Story", "movie", true), ("The Clip: Teaser Trailer", "The Clip: A Story", "movie", false)
+            ("The Clip: Trailer 1", "The Clip: A Story", "movie", true), ("The Clip: Teaser Trailer", "The Clip: A Story", "movie", false),
+            // A part or a number that a mark sets off is a sequel all the same. Other words behind a dash are a subtitle.
+            ("It: Trailer 1", "It: Chapter Two", "movie", false), ("Kill Bill: Trailer 1", "Kill Bill: Vol. 2", "movie", false),
+            ("A Film: Trailer 1", "A Film: IV", "movie", false), ("A Film: Trailer 1", "A Film: 2", "movie", false),
+            ("A Film: Trailer 1", "A Film: Volume One", "movie", false), ("A Film: Trailer 1", "A Film: Vol. Two", "movie", false), ("A Film: Trailer 1", "A Film: Episode One", "movie", false),
+            ("A Film - More: Trailer 1", "A Film", "movie", true), ("A Film \u{2013} More: Trailer 1", "A Film", "movie", true),
+            // The sign and the word are the same name.
+            ("Marvel's Cloak & Dagger: Season 1 Trailer 2", "Cloak and Dagger", "series", true),
+            ("Deadpool and Wolverine: Trailer 1", "Deadpool &amp; Wolverine", "movie", true), ("A & B: Trailer 1", "A or B", "movie", false)
         ] {
             let found = await plays([(title, "120.5")], on: name, type)
             precondition((found != nil) == isSame, "\(title) on the page of \(name)")
@@ -418,7 +426,8 @@ private func find(_ pages: [(String, Pages.Reply)], in place: DirectTrailerSourc
         for (titles, wanted, why) in [
             ([(near + ": Trailer 2", "120.5"), (own + ": Trailer 1", "120.5")], "1", "the own name first among equals"),
             ([(own + ": Trailer 1", "30.5"), (near + ": Trailer 2", "120.5")], "1", "but whole before short"),
-            ([(own + ": International Trailer", "120.5"), (near + ": Trailer 2", "120.5")], "1", "and plain before an addition")
+            ([(near + ": Trailer 2", "120.5"), (own + ": International Trailer", "120.5")], "1", "the own name before a plain clip of the first film"),
+            ([(own + ": 10th Anniversary Trailer", "120.5"), (near + ": Trailer 2", "120.5")], "1", "but a cinema return last")
         ] {
             let found = await plays(titles, on: own)
             precondition(found == wanted, why)
@@ -427,6 +436,10 @@ private func find(_ pages: [(String, Pages.Reply)], in place: DirectTrailerSourc
         let clip = ("Alien: Romulus: Movie Clip - Run", "60"), first = ("Alien: Trailer 1", "120.5")
         let alone = await plays([first], on: "Alien: Romulus"), beside = await plays([first, clip], on: "Alien: Romulus")
         precondition(alone == "0" && beside == nil)
+        // Pages add "The Movie" to a short name. That is no subtitle.
+        let run = ("F1 The Movie: Movie Clip - Run", "60")
+        let movie = await plays([run, ("F1: Trailer 2", "120.5")], on: "F1 The Movie"), other = await plays([run, ("F1: Trailer 2", "120.5")], on: "F1 The Movies")
+        precondition(movie == "1" && other == nil)
         print("Direct trailer names near the page's own passed")
     }
 
