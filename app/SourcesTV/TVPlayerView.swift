@@ -1325,6 +1325,7 @@ struct TVPlayerView: View {
     @State private var episodeResolutionAdmitted = false
     @State private var failedEpisodeResolutionTarget: CoreVideo?
     @State private var episodeViewerRetry: EpisodeSourceReceipt.ViewerRetry?
+    @State private var episodeStart = EpisodeStartPosition()
     @Environment(\.chooseEpisodeSources) private var chooseEpisodeSources
     @Environment(\.choosePlayerTitle) private var choosePlayerTitle
     @Environment(\.offerPostPlay) private var offerPostPlay
@@ -11396,6 +11397,13 @@ struct TVPlayerView: View {
     private func cancelPendingLibmpvResumeForUserSeek() {
         if trackerResume != nil { trackerAttempt.cancel() }
         retireAbandonedResumeForUserSeek()
+        // A seek can arrive after the first picture but before duration or the
+        // account offset. That late reply must not undo the viewer's choice.
+        if !appliedResume {
+            appliedResume = true
+            resumeSeconds = nil
+            resumeIsMidPlayRecovery = false
+        }
         let oldTarget = pendingLibmpvResumeSeek ?? postFrameResumeSeekWatchdogTarget
         guard let oldTarget else { return }
         pendingLibmpvResumeSeek = nil
@@ -15889,7 +15897,7 @@ struct TVPlayerView: View {
                 return false
             }
             clearPendingManualEpisodeNavigation(reason: "manual target available")
-            return play(episode: episode)
+            return play(episode: episode, nextButton: intent.direction == .next)
         case .waitForInventory:
             pendingManualEpisodeNavigation = intent
             plog.info("manual episode navigation queued direction=\(direction == .next ? "next" : "previous")")
@@ -15932,7 +15940,7 @@ struct TVPlayerView: View {
             }
             pendingManualEpisodeNavigation = nil
             plog.info("manual episode navigation consumed target=\(target)")
-            play(episode: episode)
+            play(episode: episode, nextButton: intent.direction == .next)
         case .waitForInventory:
             return
         default:
@@ -16323,7 +16331,8 @@ struct TVPlayerView: View {
     private func play(episode v: CoreVideo, retryingAudio: Bool = false,
                       origin: EpisodeResolutionBudget.Origin = .manual,
                       openingRetry: EpisodeSourceReceipt.MemberRetry? = nil,
-                      inheritedBudget: EpisodeResolutionBudget? = nil) -> Bool {
+                      inheritedBudget: EpisodeResolutionBudget? = nil,
+                      nextButton: Bool = false) -> Bool {
         guard privatePlayback == nil else { return false }
         episodeInventoryUnavailable = false
         if inheritedBudget == nil, nextSourceJoin?.isWaiting != true || nextSourceJoin?.episodeID != v.id {
@@ -16360,7 +16369,7 @@ struct TVPlayerView: View {
                      allEpisodes.first(where: { $0.id == v.id }) == v,
                      resolutionBudget.canAdmit(at: ProcessInfo.processInfo.systemUptime) else { return }
                _ = play(episode: v, retryingAudio: retryingAudio, origin: origin,
-                                 inheritedBudget: resolutionBudget)
+                                 inheritedBudget: resolutionBudget, nextButton: nextButton)
            }) {
             return true
         }
@@ -16400,6 +16409,7 @@ struct TVPlayerView: View {
             presentTerminalLoadFailure()
             return false
         }
+        let resumeEpisode = episodeStart.shouldResume(resolutionBudget, nextButton: nextButton)
         if languageRejectedEpisodeID != v.id || (!retryingAudio && openingRetry == nil) {
             languageRejectedEpisodeID = v.id
             languageRejectedStreams = []
@@ -16559,7 +16569,7 @@ struct TVPlayerView: View {
                 // The prepared source must issue immediately. Only device-local resume authorities are read
                 // here; optional two-way Stremio sync can perform a network fetch and must never put that fetch
                 // back in front of an already-warm player command.
-                let resolvedResume = localPreparedResumeOffset(for: newMeta)
+                let resolvedResume = resumeEpisode ? localPreparedResumeOffset(for: newMeta) : 0
                 guard episodeSwitchIsCurrent(
                     generation: episodeGeneration, sourceGeneration: sourceGeneration,
                     videoID: v.id, choice: choice
@@ -16841,9 +16851,15 @@ struct TVPlayerView: View {
                         presentTerminalLoadFailure()
                         return
                     }
-                    guard let resolvedResume = await BoundedPreloadWorkPool.valueBeforeDeadline(resolutionBudget.admissionDeadline, operation: {
-                        await account.resumeOffset(for: newMeta)
-                    }) else { return }
+                    let resolvedResume: Double
+                    if resumeEpisode {
+                        guard let saved = await BoundedPreloadWorkPool.valueBeforeDeadline(resolutionBudget.admissionDeadline, operation: {
+                            await account.resumeOffset(for: newMeta)
+                        }) else { return }
+                        resolvedResume = saved
+                    } else {
+                        resolvedResume = 0
+                    }
                     guard admitted(), resolutionBudget.canAdmit(at: ProcessInfo.processInfo.systemUptime) else { return }
                     guard handoff.admitsMemberForPlayback(s, url: u, base: engineAddonBase(for: s, groups: groups),
                                                            meta: newMeta, choice: choice, resolved: selected.ref != nil,
@@ -18475,14 +18491,20 @@ struct TVPlayerView: View {
             }
             recoveryPauseTarget = target
             pendingLibmpvResumeSeek = nil
-        } else if shortResumeAdmitted, hasStartedPlaying {
-            // Duration may arrive after this replacement's first frame. Its one-shot callback
-            // has already run, so issue the warm seek now instead of leaving an unconsumed stash.
-            coordinator.player?.seekForResume(to: target)
-            if let owner = coordinator.player?.activeLoadToken {
-                armPostFrameResumeSeekWatchdog(target: target, owner: owner)
-            }
+        } else if hasStartedPlaying, let player = coordinator.player, let owner = player.activeLoadToken {
+            // An episode's duration can be replayed after its first frame commits.
+            // There will be no second first-frame callback to consume a cold seek.
             pendingLibmpvResumeSeek = nil
+            if isTrailer {
+                guard let mpv = player as? MPVMetalViewController else {
+                    stopTrailerResume(target: target, owner: owner)
+                    return
+                }
+                mpv.seekForTrailerResume(to: target)
+            } else {
+                player.seekForResume(to: target)
+            }
+            armPostFrameResumeSeekWatchdog(target: target, owner: owner)
         } else {
             pendingLibmpvResumeSeek = target
             startLibmpvResumeWatchdog(target: target)
@@ -18504,7 +18526,12 @@ struct TVPlayerView: View {
     /// never race ahead of the write it needs to fetch. Exit-only: the periodic 20s / pause saves must
     /// not each trigger an API library sync.
     private func holdsSeekProgress(_ owner: PlayerLoadToken?) -> Bool {
-        pendingMPVPreview.holds(owner) || pendingPlayerStep?.holdsProgress(for: owner) == true
+        // The stale-tick screen expires sooner than the resume watchdog. Never
+        // save the opening seconds over a resume that the decoder still owns.
+        if let owner, owner == coordinator.player?.activeLoadToken, !isCurrentLiveStream, !isTrailer,
+           (!appliedResume && (resumeSeconds ?? 0) > 5) || pendingLibmpvResumeSeek != nil
+            || postFrameResumeSeekWatchdogOwner == owner { return true }
+        return pendingMPVPreview.holds(owner) || pendingPlayerStep?.holdsProgress(for: owner) == true
     }
 
     private func admittedStopPosition(_ requested: Double, owner: PlayerLoadToken?) -> Double? {

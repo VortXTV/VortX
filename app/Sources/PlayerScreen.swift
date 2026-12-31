@@ -3353,6 +3353,7 @@ struct PlayerScreen: View {
     /// that exact episode, not reload the outgoing episode's URL or offer its stale source list.
     @State private var failedEpisodeResolutionID: String?
     @State private var episodeViewerRetry: EpisodeSourceReceipt.ViewerRetry?
+    @State private var episodeStart = EpisodeStartPosition()
     @Environment(\.chooseEpisodeSources) private var chooseEpisodeSources
     @Environment(\.choosePlayerTitle) private var choosePlayerTitle
     @Environment(\.offerPostPlay) private var offerPostPlay
@@ -11598,7 +11599,7 @@ struct PlayerScreen: View {
             if shouldRearm { warmNextIfNeeded() }
         }
         startLoadTimeout()
-        if resume > 5 { nudgeResume(to: resume) }
+        if resume > 5 { nudgeResume(to: resume, retryOwner: priorPending == nil ? nil : issuedToken) }
         return true
     }
 
@@ -12222,7 +12223,7 @@ struct PlayerScreen: View {
         ) {
         case .navigate(let target):
             clearPendingManualEpisodeNavigation(reason: "manual target available")
-            return goToEpisode(target)
+            return goToEpisode(target, nextButton: intent.direction == .next)
         case .waitForInventory:
             pendingManualEpisodeNavigation = intent
             DiagnosticsLog.log("binge", "manual episode navigation queued direction=\(direction == .next ? "next" : "previous")")
@@ -12261,7 +12262,7 @@ struct PlayerScreen: View {
         case .navigate(let target):
             pendingManualEpisodeNavigation = nil
             DiagnosticsLog.log("binge", "manual episode navigation consumed target=\(VXProbeRedaction.identityToken(target))")
-            _ = goToEpisode(target)
+            _ = goToEpisode(target, nextButton: intent.direction == .next)
         case .waitForInventory:
             return
         case .unavailable:
@@ -13085,7 +13086,8 @@ struct PlayerScreen: View {
     private func goToEpisode(_ videoId: String, autoAdvance: Bool = false,
                              origin: EpisodeResolutionBudget.Origin? = nil,
                              openingRetry: EpisodeSourceReceipt.MemberRetry? = nil,
-                             inheritedBudget: EpisodeResolutionBudget? = nil) -> Bool {
+                             inheritedBudget: EpisodeResolutionBudget? = nil,
+                             nextButton: Bool = false) -> Bool {
         guard privatePlayback == nil else { return false }
         guard downloadedPlayback == nil else { return false }
         // Between taking the preload and issuing the load there is no pendingAdvance yet.
@@ -13153,7 +13155,7 @@ struct PlayerScreen: View {
                      loadedSeriesVideoMetadata.first(where: { $0.id == videoId }) == refreshedMetadata,
                      resolutionBudget.canAdmit(at: ProcessInfo.processInfo.systemUptime) else { return }
                _ = goToEpisode(videoId, autoAdvance: autoAdvance, origin: origin,
-                                 inheritedBudget: resolutionBudget)
+                                 inheritedBudget: resolutionBudget, nextButton: nextButton)
            }) {
             return true
         }
@@ -13199,6 +13201,7 @@ struct PlayerScreen: View {
             presentTerminalLoadFailure()
             return false
         }
+        let resumeEpisode = episodeStart.shouldResume(resolutionBudget, nextButton: nextButton)
         let heldGeneration = nextEpisodePreparationGeneration
         let conflictingURLs = nextVideo.beginAdvance(episode: videoId, generation: heldGeneration)
         let rejectedStreams = languageRejectedStreams
@@ -13433,10 +13436,11 @@ struct PlayerScreen: View {
                     pending: pending, source: currentEpisodeSourceSnapshot()
                 )
             }
+            let requestedResume = resumeEpisode ? es.resume : 0
             pendingAdvance = PendingEpisodeAdvance(meta: es.meta, title: es.title,
                                                    binge: es.stream.behaviorHints?.bingeGroup,
                                                    generation: episodeGeneration,
-                                                   requestedResume: es.resume,
+                                                   requestedResume: requestedResume,
                                                    debridRef: es.debridRef,
                                                    url: es.url, issued: false)
             pendingAdvance?.selectionReceipt = sourceReceipt
@@ -13487,7 +13491,7 @@ struct PlayerScreen: View {
             }
             let issued = switchStream(
                 to: es.stream, url: es.url, userInitiated: true,
-                resumeOverride: es.resume, debridRef: es.debridRef,
+                resumeOverride: requestedResume, debridRef: es.debridRef,
                 engineAlreadyBound: false,
                 engineAddonBaseOverride: es.engineAddonBase,
                 mediaGenerationAlreadyClaimed: true,
