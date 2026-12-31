@@ -389,4 +389,76 @@ class EpisodeReleaseContinuityTest {
         }
         assertTrue(missing.toString(), missing.isEmpty())
     }
+
+    @Test fun shortEpisodeTitlesAndNonAdjacentNumbersCannotNameAnotherMember() {
+        val missed = mutableSetOf<String>()
+        fun named(title: String): StreamSource {
+            val name = row(2).filename!!.replace("E02.", "E02." + title.replace(' ', '.') + ".")
+            val encoded = java.net.URLEncoder.encode(name, "UTF-8").replace("+", "%20")
+            return row(2, name).copy(url = "https://media.invalid/files/$encoded")
+        }
+        for (manual in listOf(false, true)) for (strict in listOf(false, true)) {
+            fun offer(offered: StreamSource, caption: String): List<StreamSource> {
+                val episode = next.copy(title = caption)
+                return select(row(1), offered, manual = if (manual) ManualEpisodeTarget(episode) { true } else null,
+                    selected = episode, meta = detail.copy(videos = listOf(first, episode)),
+                    reading = prefs.copy(preferredAudioOnly = strict))
+            }
+            for (title in listOf("99", "42", "24", "Sub", "The Dub", "Multiple Choice", "The Only Way", "Me;You")) {
+                val show = named(title)
+                for (caption in listOf(title, "Episode 2"))
+                    if (offer(show, caption) != listOf(show)) missed += "$title ($caption)"
+            }
+            for (title in listOf("03", "E03", "S01E03", "03.E04", "Sample", "Trailer", "No English",
+                "Title;redirect=true", "Title;url", "A/B", "E02E03"))
+                if (offer(named(title), "Episode 2").isNotEmpty()) missed += "unsafe " + title
+            for (suffix in listOf("E02-E03", "E02E03", "E02-E12", "E02.03"))
+                assertTrue(suffix, offer(row(2, row(2).filename!!.replace("E02", suffix)), "Episode 2").isEmpty())
+        }
+        assertTrue(missed.toString(), missed.isEmpty())
+    }
+
+    @Test fun aLiveNamedLinkCanRepeatAServiceWordAndAnOpaquePrefixButNeverRedirectOrRetarget() {
+        val missing = mutableSetOf<String>()
+        fun file(n: Int, end: String = "", folder: String = "files", label: String = "[RD+] 1080p"): StreamSource {
+            val item = row(n, label = label, route = folder)
+            return item.copy(url = item.url + end)
+        }
+        for (manual in listOf(null, pick)) for (strict in listOf(true, false)) {
+            val settings = prefs.copy(preferredAudioOnly = strict)
+            fun test(from: StreamSource, to: StreamSource, tag: String, ok: Boolean) {
+                val offered = select(from, to, manual = manual, reading = settings)
+                if (ok && offered != listOf(to)) missing += tag
+                if (!ok) assertTrue(tag, offered.isEmpty())
+            }
+            for (word in listOf("?source=rd", "?src=rd", "?source=realdebrid", "/")) {
+                val from = file(1, word)
+                val to = file(2, word)
+                test(from, to, word, true)
+                test(from, to.copy(url = to.url!!.replace("media.invalid", "other.invalid")), "$word host", false)
+                test(from, file(3, word), "$word wrong", false)
+            }
+            val prefix = "a%2Fb%2Fc/play"
+            test(file(1, folder = prefix), file(2, folder = prefix), "prefix", true)
+            test(file(1, folder = prefix), file(2), "lost prefix", false)
+            test(file(1, "?source=rd", label = "[TB+] 1080p"), file(2, "?source=rd", label = "[TB+] 1080p"),
+                "wrong declared service", false)
+            for (item in listOf(file(2, folder = prefix), file(2, "/"), file(2, "?source=rd"))) {
+                val before = item.copy(id = "previous", nativePlaybackToken = "previous", filename = file(1).filename,
+                    url = item.url!!.replace("S01E02", "S01E01"))
+                assertTrue(select(before, item, prepare = true).isEmpty())
+            }
+            test(file(1, folder = prefix), file(2, folder = "a%2Fb%2Fd/play"), "changed prefix", false)
+            for (wrong in listOf("a%2F..%2Fb", "a%2FS01E03%2Fb", "a%2F%2Fb", "a%2Fother.mkv%2Fb",
+                "a%2Fredirect%2Fb", "a%252Fb", "https%3A%2F%2Fother.invalid", "a%2F1%2F3"))
+                test(file(1, folder = "$wrong/play"), file(2, folder = "$wrong/play"), wrong, false)
+            for (bad in listOf("?source=tb", "?source=other", "?source=rd&source=rd", "?source=rd&redirect=true",
+                "?source=rd&episode=1", "?redirect=true", "?src=https%3A%2F%2Fother.invalid", "?episode=1",
+                "?source=rd%26url%3Dother", "?action=rd"))
+                test(file(1, bad), file(2, bad), bad, false)
+            for (change in listOf("", "?source=tb", "?src=rd"))
+                test(file(1, "?source=rd"), file(2, change), "selector changed", false)
+        }
+        assertTrue(missing.toString(), missing.isEmpty())
+    }
 }

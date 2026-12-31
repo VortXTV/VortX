@@ -884,7 +884,8 @@ internal class WatchedRelease private constructor(
 
     // A delivery field can repeat facts about a fully identified file. Require the exact
     // same field on the mounted delivery. Never use one to select a member of a pack.
-    private fun HttpUrl.echoesMember(row: StreamSource, member: String, series: String, episode: Int): Boolean {
+    private fun HttpUrl.echoesMember(row: StreamSource, member: String, series: String, episode: Int,
+                                     service: StreamRanking.ServiceProvider): Boolean {
         val prior = playedUrl.toHttpUrlOrNull() ?: return false
         if (querySize != 1 || prior.querySize != 1 || !ordinaryDelivery() || host != prior.host ||
             port != prior.port || scheme != prior.scheme || row.filename != member || pathSegments.last() != member ||
@@ -892,6 +893,13 @@ internal class WatchedRelease private constructor(
             row.bingeGroup != source.bingeGroup || queryParameterName(0) != prior.queryParameterName(0)) return false
         val value = queryParameterValue(0) ?: return false
         return when (queryParameterName(0).lowercase()) {
+            "source", "src" -> {
+                if (prior.encodedQuery != encodedQuery || !providerWord.matches(value) ||
+                    encodedQuery != queryParameterName(0) + "=" + value) return false
+                val claim = StreamRanking.provider(if (value.length == 2) "[$value+]" else value)
+                claim != StreamRanking.ServiceProvider.UNKNOWN &&
+                    (service == StreamRanking.ServiceProvider.UNKNOWN || service == claim)
+            }
             "name" -> value == prior.queryParameterValue(0) && value.none { it in "/\\?#%;&:=" || it.isISOControl() } &&
                 SourceTitleMatch.normalized(value) == series
             "response-content-disposition" -> member.none { it in "/\\?#%;&:=\"" || it.isISOControl() } &&
@@ -939,7 +947,26 @@ internal class WatchedRelease private constructor(
         // A local address is admissible only for the identical mounted origin. The origin
         // check above includes the scheme and port. This never authorizes a preload request.
         val home = stableDirectGroup && homeAddress()
-        val labels = episodePathLabels()
+        val prior = playedUrl.toHttpUrlOrNull() ?: return false
+        val trailing = pathSegments.last().isEmpty() && pathSegments.lastOrNull(String::isNotEmpty)?.isVideoMember() == true
+        val paths = if (trailing) pathSegments.dropLastWhile(String::isEmpty) else pathSegments
+        val escaped = paths.any { '/' in it } || prior.pathSegments.any { '/' in it }
+        if (prior.hasServiceSelector() && !hasServiceSelector()) return false
+        if (trailing || escaped) {
+            // These forms can corroborate only an existing, named HTTPS delivery.
+            // Never interpret a new origin, embedded route, selector or filename.
+            if (!active || !stableDirectGroup || !ordinaryDelivery() || host != prior.host || port != prior.port ||
+                scheme != prior.scheme || row.bingeGroup != source.bingeGroup || query != null ||
+                source.requestHeaders.isNotEmpty() || row.requestHeaders.isNotEmpty() ||
+                row.filename != member || paths.lastOrNull() != member ||
+                prior.pathSegments.lastOrNull(String::isNotEmpty) != source.filename ||
+                pathSegments.size - paths.size > 1 || episodeFileClaim(member, expected) != true) return false
+            if (escaped && (paths.dropLast(1) != prior.pathSegments.dropLastWhile(String::isEmpty).dropLast(1) ||
+                    paths.filter { '/' in it }.any { part ->
+                        !encodedFolder.matches(part) || part.split('/').any { selector.matches(it.lowercase()) }
+                    })) return false
+        }
+        val labels = episodePathLabels().take(paths.size)
         if (!isHttps && !home && !(active && stableDirectGroup && plainFile(row)) ||
             username.isNotEmpty() || password.isNotEmpty() || fragment != null ||
             name.isEmpty() || name == "localhost" || name.endsWith(".localhost") || !home && name.endsWith(".local") ||
@@ -954,14 +981,14 @@ internal class WatchedRelease private constructor(
         // evidence, so it cannot silently select a different movie, edition or track.
         val delivered = pathSegments.lastOrNull(String::isNotEmpty) ?: return false
         val leaf = if (stableDirectGroup && delivered == member.substringBeforeLast('.')) member else delivered
-        if (pathSegments.any { part -> part.any { it in "/\\" || it.isISOControl() } ||
+        if (paths.any { part -> part.any { it == '\\' || it.isISOControl() } ||
                 part.any { it in "?#%;" } && !(active && stableDirectGroup && part == delivered && part == row.filename &&
                     part == member && part.hasOnlyTitlePunctuation()) ||
                 '&' in part && (part != delivered || part != member || '=' in part) ||
                 !part.agreesWith(service) || part.namesClip(series, caption, row.featureName()) } ||
             labels.any { !it.consistentSeries(series, expected.season) || episodeFileClaim(it, expected) == false } ||
             labels.audioLabels().any { !it.compatibleAudio(stableDirectGroup, voice, caption) } ||
-            pathSegments.dropLast(1).withIndex().any { (index, part) ->
+            paths.dropLast(1).withIndex().any { (index, part) ->
                 !(namedTorBox && index == 4) && part.substringAfterLast('.', "").lowercase() in mediaExtensions
             } ||
             labels.dropLast(1).any { !edition.accepts(StreamRanking.mediaFileTags(it), floor) }) return false
@@ -994,20 +1021,19 @@ internal class WatchedRelease private constructor(
         }
         val request = requestFile()
         if (active && stableDirectGroup && request != null) {
-            val from = playedUrl.toHttpUrlOrNull() ?: return false
-            val prior = from.requestFile() ?: return false
-            if (host != from.host || encodedPath != from.encodedPath ||
-                queryParameter("token") != from.queryParameter("token") ||
-                queryParameter("redirect") != from.queryParameter("redirect") ||
+            val previousFile = prior.requestFile() ?: return false
+            if (host != prior.host || encodedPath != prior.encodedPath ||
+                queryParameter("token") != prior.queryParameter("token") ||
+                queryParameter("redirect") != prior.queryParameter("redirect") ||
                 episodeFileClaim(member, expected) != true) return false
-            if (prior.first == request.first) return true
+            if (previousFile.first == request.first) return true
             // Separate transfers can each contain a single file at index zero.
             val before = StreamRanking.mediaFileTags(source.member() ?: return false)
             val after = StreamRanking.mediaFileTags(member)
-            return prior.second == 0 && request.second == 0 && before.team != null && after.team == before.team &&
+            return previousFile.second == 0 && request.second == 0 && before.team != null && after.team == before.team &&
                 before.grade != null && after.grade == before.grade
         }
-        if (active && stableDirectGroup && named && querySize == 1 && echoesMember(row, member, series, expected.episode))
+        if (active && stableDirectGroup && named && querySize == 1 && echoesMember(row, member, series, expected.episode, service))
             return true
         val numbered = episodeQuery() is EpisodeLinkQuery.Numbered
         val seen = hashSetOf<String>()
@@ -1149,6 +1175,9 @@ internal class WatchedRelease private constructor(
         private val deliveryField = Regex("""token|auth|sig|signature|policy|key-pair-id|expires|expire|expiry|exp|e|x-(?:amz|goog)-(?:algorithm|credential|date|expires|signedheaders|signature|security-token)""")
         private val webDownload = StreamRanking.mediaFileTags("WEB-DL").grade
         private val webRip = StreamRanking.mediaFileTags("WEBRip").grade
+        private val providerWord = Regex("""rd|ad|tb|pm|oc|dl|realdebrid|alldebrid|torbox|premiumize|offcloud|debridlink""")
+        private fun HttpUrl.hasServiceSelector() = queryParameterNames.any { it.equals("source", true) || it.equals("src", true) }
+        private val encodedFolder = Regex("""(?:[a-zA-Z]{1,24}/){1,5}[a-zA-Z]{1,24}""")
         private val deliveryKey = Regex("""[a-z][a-z0-9._-]{0,63}""")
         private val selector = Regex("""(?:.*[._-])?(?:file(?:name|id|idx)?|name|path|link|src|source|video|audio|track|lang(?:uage)?|url|uri|host|redirect|target|episode|season|id|action|command)(?:[._-].*)?""")
         private val opaqueParameter = Regex("""[A-Za-z0-9._~-]+={0,2}""")
@@ -1335,6 +1364,8 @@ internal class WatchedRelease private constructor(
                 this[i] !in "?#%;" || i in start until end && when (this[i]) {
                     '#' -> this[i + 1].isDigit()
                     '%' -> this[i - 1].isDigit() && this[i + 1] in " ._-"
+                    ';' -> this[i + 1] in " ._-" || this[i - 1].isLetter() && this[i + 1].isLetter() &&
+                        !selector.matches(substring(i + 1, end).lowercase().trim(' ', '.', '-', '_'))
                     else -> this[i + 1] in " ._-"
                 }
             }
@@ -1753,13 +1784,18 @@ internal class WatchedRelease private constructor(
 
         // A catalogued title between the coordinate and the technical tags is not a
         // track declaration or a sample. Never strip a standalone "Trailer" or language.
+        private val multipleWord = Regex("""(?i)(?<![a-z0-9])multiple(?=[ ._-]+[a-z]{2,})""")
         private fun String.episodeTags(caption: String?): String {
             val start = episodeMarker.find(this)?.range?.last ?: return this
             val tail = substring(start + 1)
-            if (caption.isNullOrBlank()) return tail
             val technical = tail.audioBoundary()
             if (technical < 2) return tail
-            val title = SourceTitleMatch.normalized(tail.take(technical))
+            val prefix = tail.take(technical)
+            // A title word such as "Multiple" is not the MULTi audio marker.
+            if (technical < tail.length && multipleWord.containsMatchIn(prefix) && !prefix.contains("audio", true))
+                return multipleWord.replace(prefix, "") + tail.drop(technical)
+            if (caption.isNullOrBlank()) return tail
+            val title = SourceTitleMatch.normalized(prefix)
             if (title.isEmpty() || title.endsWith(" only") || title.startsWith("no ") || "audio" in title ||
                 ' ' !in title && (tagLanguage(title) != null || extra.matches(title))) return tail
             return if (title == SourceTitleMatch.normalized(caption)) tail.drop(technical) else tail
