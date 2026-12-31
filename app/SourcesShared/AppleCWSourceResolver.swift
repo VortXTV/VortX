@@ -549,11 +549,16 @@ struct CWInstalledSource: Sendable {
         return numbers.count == 2 ? (numbers[0], numbers[1]) : nil
     }
 
+    /// "S02E03", "Season 2 Episode 3" and "2x03" say it all. Other numbers in that name mean nothing.
+    private static func namesEpisode(_ filename: String) -> Bool {
+        filename.range(of: #"(?i)(?<![a-z0-9])(?:(?:s|season[ ._]{0,3})[0-9]{1,4}[ ._-]{0,3}(?:episode|ep?)[ ._-]{0,2}[0-9]{1,4}|[0-9]{1,2}x[0-9]{2,3})(?![a-z0-9])"#,
+                       options: .regularExpression) != nil
+    }
+
     /// The number in "[Group] Example - 02 (1080p).mkv", for a file that has no season and episode label. A number right
     /// after the season comes first, and the episode name can follow the number, as in "Example - 02 - Title".
     static func runningNumber(_ filename: String?) -> Int? {
-        guard let filename, filename.range(of: #"(?i)(?<![a-z0-9])s[0-9]{1,4}[ ._-]?ep?[0-9]{1,4}(?![a-z0-9])"#, options: .regularExpression) == nil
-        else { return nil }
+        guard let filename, !namesEpisode(filename) else { return nil }
         if let field = seasonNumber(filename) { return field.number }
         for form in [#"[ _]\p{Pd}[ _]+[0-9]{1,4}(?=v[0-9]|$|\.(?![0-9])|[ _]*[\[(]|[ _]+(?:[0-9]{3,4}[pi]|4k))"#,
                      #"[ _]\p{Pd}[ _]+[0-9]{1,3}(?=[ _]+\p{Pd}[ _])"#] {
@@ -572,7 +577,7 @@ struct CWInstalledSource: Sendable {
 
     /// The text before the number and the number in "Example Season 2 Part 2 - 02" or "Example S2 Chapter 02".
     static func looseNumber(_ filename: String?) -> (lead: Substring, number: Int)? {
-        guard let filename, let field = filename.range(
+        guard let filename, !namesEpisode(filename), seasonNumber(filename) == nil, let field = filename.range(
             of: namedSeason + #"[^\n]{1,40}?(?:[ _]\p{Pd}[ _]+|chapter[ ._]+)[0-9]{1,3}(?![\p{L}\p{N}]|\.[0-9](?![0-9.]))"#,
             options: .regularExpression) else { return nil }
         let digits = filename[field].reversed().prefix { $0.isNumber }.count
@@ -631,14 +636,15 @@ struct CWInstalledSource: Sendable {
         // A season in the name, as in "Example S2 - 02", counts too, also when files and catalogue number them differently.
         let watchedName = target.seconds == nil ? saved?.sourceRow?.filename : nil
         let count = Self.runningNumber(watchedName), watchedYear = Self.seriesYear(watchedName)
+        let watchedLoose = Self.looseNumber(watchedName)
+        let step = saved?.season == target.episode?.season
+            ? saved?.episode.flatMap { last in target.episode.map { $0.episode - last } } ?? 1 : 1
         func continuesCount(_ row: CoreStream) -> Bool {
             let name = row.behaviorHints?.filename
             guard let episode = target.episode else { return true }
-            // After a season and other words the number can start again. The same name with the right number still wins.
-            if Self.seasonNumber(name) == nil, let loose = Self.looseNumber(name), loose.number != episode.episode,
-               group.streams.contains(where: {
-                   Self.looseNumber($0.behaviorHints?.filename).map { $0.lead == loose.lead && $0.number == episode.episode } == true
-               }) { return false }
+            if let watchedLoose, let loose = Self.looseNumber(name), loose.lead == watchedLoose.lead {
+                return loose.number == watchedLoose.number + step
+            }
             guard let number = Self.runningNumber(name) else { return true }
             let sameSeason = saved?.season == episode.season, mark = Self.seasonMark(name)
             if let mark, mark != episode.season, !sameSeason || mark != Self.seasonMark(watchedName) { return false }
@@ -651,7 +657,7 @@ struct CWInstalledSource: Sendable {
                     return Self.seasonMark(name) == mark && Self.runningNumber(name) == episode.episode
                 }
             }
-            return number == count + (sameSeason ? saved?.episode.map { episode.episode - $0 } ?? 1 : 1)
+            return number == count + step
         }
         func keepsYear(_ row: CoreStream) -> Bool {
             guard let watchedYear, let own = Self.seriesYear(row.behaviorHints?.filename) else { return true }
@@ -747,6 +753,15 @@ struct CWInstalledSource: Sendable {
                                                   filename: row.behaviorHints?.filename) else { return false }
             return season != target.episode?.season && season != watchedFolder
         }
+        // "Season 2 Part 2 - 03" and "Example - 03" can be another episode. Without the watched file's number to count on
+        // from, they come after every file that is sure. A number ten or more ahead counts over all seasons.
+        func hasUnclearNumber(_ row: CoreStream) -> Bool {
+            let name = row.behaviorHints?.filename, loose = Self.looseNumber(name)
+            guard let episode = target.episode?.episode, let number = loose?.number ?? Self.runningNumber(name),
+                  number != episode else { return false }
+            if let loose { return loose.lead != watchedLoose?.lead }
+            return count == nil && number < episode + 10
+        }
         func nextEpisode(in answer: [CoreStream], after continuing: Continuity) -> CoreStream? {
             // The add-on answered for exactly this episode. A missing label never refuses a file of the watched
             // release, and neither does a series name that the last file spelled the same way.
@@ -794,7 +809,7 @@ struct CWInstalledSource: Sendable {
                 }))
         }
         if target.seconds == nil, target.episode != nil, let continuing {
-            let settled = group.streams.filter { !isInOtherSeason($0) }
+            let settled = group.streams.filter { !isInOtherSeason($0) && !hasUnclearNumber($0) }
             return nextEpisode(in: settled, after: continuing)
                 ?? (settled.count < group.streams.count ? nextEpisode(in: group.streams, after: continuing) : nil)
         }

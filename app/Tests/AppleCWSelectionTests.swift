@@ -663,6 +663,21 @@ enum AppleCWSelectionTests {
                 let right = marked(form.replacingOccurrences(of: "%@", with: "02")), wrong = marked(form.replacingOccurrences(of: "%@", with: "03"))
                 check(inSeasonTwo([wrong, right]) == right && inSeasonTwo([right, wrong]) == right, "episode 2 comes before episode 3 in " + form)
                 check(inSeasonTwo([wrong]) == wrong, "alone it still opens: " + form)
+                let labelled = marked("Example.S02E02.1080p.WEB-DL.HEVC-TeamTwo.mkv")
+                check(inSeasonTwo([wrong, second]) == second && inSeasonTwo([wrong, labelled]) == labelled
+                        && inSeasonTwo([labelled, wrong]) == labelled, "a file that names the episode comes before " + form)
+                // Next to the watched file of the same name the number is clear again.
+                watchedFile(form.replacingOccurrences(of: "%@", with: "01"), size: 4_000_000_000)
+                check(carryOn([wrong, right], numbered) == right && carryOn([wrong], numbered) == nil, "it counts on from the watched " + form)
+            }
+            let plainThird = marked("[SubGroup] Example - 03 (1080p).mkv")
+            check(inSeasonTwo([plainThird, second]) == second && inSeasonTwo([plainThird]) == plainThird,
+                  "a number without a season comes after the file that names season and episode")
+            let label = marked("Example.S02E02.Part.1.-.Chapter.3.1080p.mkv")
+            check(inSeasonTwo([label, marked("[OtherGroup] Example - 04 (1080p).mkv")]) == label, "the label counts before a chapter number")
+            for form in ["Example.S02E02.Part.1.-.Chapter.3.1080p.mkv", "Example S02E02 - 45 - Title [1080p].mkv",
+                         "Example Season 2 Episode 02 - 45 [1080p].mkv", "Example 2x02 - 45 (1080p).mkv"] {
+                check(CWInstalledSource.runningNumber(form) == nil && CWInstalledSource.looseNumber(form) == nil, "no other number in " + form)
             }
             // These numbers are no episode: sound, a range, a half episode, the year, the picture.
             for name in ["Example.S02.5.1.1080p.mkv", "Example S02 - 01-12 (1080p).mkv", "Example S02 03.5 [1080p].mkv",
