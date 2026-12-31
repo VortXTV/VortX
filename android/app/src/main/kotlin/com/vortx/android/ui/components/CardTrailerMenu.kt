@@ -40,7 +40,9 @@ import com.vortx.android.trailer.ManualTrailerOffer
 import com.vortx.android.trailer.TrailerCoordinator
 import com.vortx.android.trailer.cardTrailerTarget
 import com.vortx.android.trailer.catalogueTrailerId
+import com.vortx.android.trailer.bindTrailerOffer
 import com.vortx.android.trailer.resolveCardTrailer
+import com.vortx.android.trailer.trailerViewerAllowed
 import com.vortx.android.trailer.supportsCardTrailer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
@@ -81,16 +83,17 @@ internal fun CardTrailerMenu(
     val repo = app?.catalogRepository as? NativeCatalogRepository
     val owner = remember(item, epoch) { repo?.continueWatchingOwner() }
     val profiles = ProfileStore.sharedOrNull()
-    fun admitted(): Boolean {
+    fun viewerCurrent(): Boolean {
         val profile = profiles?.active ?: return false
-        return !profile.isKids && !profiles.needsPicker && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
-            player != null && epoch != null && PlaybackOwnerEpoch.isCurrent(epoch) &&
+        return trailerViewerAllowed(profile.isKids, profiles.needsPicker) && epoch != null && PlaybackOwnerEpoch.isCurrent(epoch) &&
             owner != null && continueWatchingOwnerIsKnown(owner, profile.id) && repo?.continueWatchingOwner() == owner &&
             original?.invoke(item, owner) != false && item.continueWatchingAdmission?.isCurrent() != false &&
             release?.accepts(item) != false &&
             watch?.current?.invoke() != false && edits?.current() != false &&
             RemoteConfig.isFeatureOn("trailers", RemoteConfigDefaults.FEATURE_TRAILERS)
     }
+
+    fun admitted() = player != null && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && viewerCurrent()
 
     if (returning && visit == null && !expanded) {
         RestoreTrailerFocus(trigger, { visit == null && admitted() }) { returning = false }
@@ -156,8 +159,8 @@ internal fun CardTrailerMenu(
         val preferences = TrackPreferencesStore(app)
         val languages = preferences.trailerAudioLanguages
         val languageSetting = preferences.trailerLanguage
-        fun current() = visit === tap && admitted() && preferences.trailerLanguage == languageSetting &&
-            preferences.trailerAudioLanguages == languages
+        fun sameLanguages() = preferences.trailerLanguage == languageSetting && preferences.trailerAudioLanguages == languages
+        fun current() = visit === tap && admitted() && sameLanguages()
         var refused: String? = null
         val playable = try {
             withTimeoutOrNull(20_000L) {
@@ -177,10 +180,10 @@ internal fun CardTrailerMenu(
                         app, key, target.name, target.id.takeIf { it.startsWith("tt") },
                         target.year?.take(4), target.type.id,
                         onIncomplete = { refused = it },
-                    )
+                    )?.bindTrailerOffer(key) { viewerCurrent() && sameLanguages() }
                 }, discover = { title ->
                     catalogueTrailerId(title, languages.firstOrNull() ?: "en", ::current)
-                }, explicitLanguage = languageSetting.isNotBlank())
+                }, explicitLanguage = languageSetting.isNotBlank(), refusedKey = { refused })
             }
         } catch (cancelled: CancellationException) {
             throw cancelled

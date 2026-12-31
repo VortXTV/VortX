@@ -7,19 +7,28 @@ import java.net.HttpURLConnection
 import java.nio.ByteBuffer
 import java.security.MessageDigest
 
+internal fun trailerTrackKey(track: String): ByteBuffer =
+    ByteBuffer.wrap(MessageDigest.getInstance("SHA-256").digest(track.toByteArray()))
+
 /** A refused track stays refused when a player reopens its local connection. Store no URLs or headers. */
 internal class TrailerRefusals {
     private val denied = LinkedHashMap<ByteBuffer, Int>()
 
-    private fun trackKey(track: String): ByteBuffer =
-        ByteBuffer.wrap(MessageDigest.getInstance("SHA-256").digest(track.toByteArray()))
+    /** This handle follows one delivery to the player without retaining its signed address. */
+    inner class Track(track: String) {
+        private val key = trailerTrackKey(track)
+        fun denied() = synchronized(denied) { key in denied }
+        fun record(code: Int) = record(key, code)
+    }
 
-    fun denial(track: String): Int? = synchronized(denied) { denied[trackKey(track)] }
+    fun denial(track: String): Int? = synchronized(denied) { denied[trailerTrackKey(track)] }
 
-    fun record(track: String, code: Int): Boolean {
+    fun record(track: String, code: Int) = record(trailerTrackKey(track), code)
+
+    private fun record(key: ByteBuffer, code: Int): Boolean {
         when (code) {
             401, 403, 407, 410, 429, 451 -> synchronized(denied) {
-                denied[trackKey(track)] = code
+                denied[key] = code
                 if (denied.size > 128) denied.remove(denied.keys.first())
             }
             else -> return false
@@ -34,6 +43,7 @@ internal class TrailerWindowReader(
 ) {
     private val refusals = TrailerRefusals()
     fun denial(track: String): Int? = refusals.denial(track)
+    fun track(track: String) = refusals.Track(track)
 
     data class Window(val next: Long, val framed: Boolean)
 

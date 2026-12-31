@@ -143,6 +143,8 @@ import com.vortx.android.downloads.refreshMountedDownloadSeasonBoundaries
 import com.vortx.android.integrations.ScrobbleService
 import com.vortx.android.model.Episode
 import com.vortx.android.model.Playable
+import com.vortx.android.trailer.ManualTrailerOffer
+import com.vortx.android.trailer.refusedTrailerOffer
 import com.vortx.android.model.StreamSource
 import com.vortx.android.model.TrackPreferences
 import com.vortx.android.model.TrackPreferencesStore
@@ -328,6 +330,8 @@ fun PlayerScreen(
     /// dismisses the pill without leaving the player).
     shareLink: String? = null,
     isTvPlayer: Boolean = false,
+    /// Report a confirmed refusal to the original host just before the normal error exit.
+    onTrailerRefused: ((ManualTrailerOffer) -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -2025,9 +2029,24 @@ fun PlayerScreen(
         // it would resolve and play foreign sources over this session's file (AND-DL-01). The error
         // overlay remains the recovery surface.
         var sourceFailureDispatched by remember(playbackSessionKey) { mutableStateOf(false) }
-        LaunchedEffect(playbackSessionKey, effectiveError, sourceSwitchState.isSwitching, playerExitRequested) {
-            // A manual trailer belongs to its own player. The detail resolver would start the feature.
-            if (currentPlayable.isTrailer) return@LaunchedEffect
+        val reportRefusal by rememberUpdatedState(onTrailerRefused)
+        LaunchedEffect(playbackSessionKey, effectiveError, sourceSwitchState.isSwitching, playerExitRequested,
+            currentPlayable.isTrailer && playerState.hasEnded) {
+            // A refused trailer can end without an engine error. Close only this mounted delivery,
+            // before the ordinary end path, and never dispatch the feature's source resolver.
+            if (currentPlayable.isTrailer) {
+                val live = engine.state.value
+                val offer = currentPlayable.refusedTrailerOffer(live.hasEnded, live.hasError || stallError)
+                if (offer != null && reportRefusal != null && !sourceFailureDispatched && !playerExitRequested &&
+                    !sourceSwitchState.isSwitching && !castOwned && engineHolder.get() === engine &&
+                    sourceSwitchState.playable === currentPlayable && originalPlaybackOwner?.isActive == true &&
+                    sourceSwitchCoordinator.ownsOuterSession(outerPlaybackSessionId)) {
+                    sourceFailureDispatched = true
+                    reportRefusal?.invoke(offer)
+                    currentOnError()
+                }
+                return@LaunchedEffect
+            }
             if (
                 !effectiveError || knownAudioMismatch || qualityMismatch || sourceFailureDispatched || isLocalSession ||
                     sourceTerminalFence.suppress(
@@ -3506,6 +3525,7 @@ fun PlayerScreen(
                     ) ||
                     playerExitRequested
             ) return@LaunchedEffect
+            if (onTrailerRefused != null && currentPlayable.refusedTrailerOffer(s.hasEnded, failed = false) != null) return@LaunchedEffect
             if (currentPlayable.serverAccessEnded() || !progressTimeline.admitsEnd(s)) return@LaunchedEffect
             val lateCredits = queueCount == 0 && episodeEnd?.watchingCredits == false &&
                 (skipTimeline.canHandoffLateCredits(s, closing.last, currentPlayable, waitingForMarkers) ||

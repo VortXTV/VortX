@@ -91,6 +91,7 @@ import com.vortx.android.profile.profilePickerEntry
 import com.vortx.android.ui.profilepicker.PickerProfilesUnavailable
 import com.vortx.android.ui.profilepicker.isPickerRosterCurrent
 import com.vortx.android.ui.components.LocalCardTrailerPlayer
+import com.vortx.android.ui.components.rememberFailedTrailer
 import com.vortx.android.ui.components.LocalSavedPosters
 import com.vortx.android.ui.components.rememberSavedPosters
 import com.vortx.android.ui.profilepicker.rememberAdmittedPickerRoster
@@ -492,6 +493,10 @@ fun TvApp(
         // returns to the detail page underneath. The begin/report/end-playback-session calls mirror
         // VortXApp exactly, so Continue Watching + resume track on TV the same way they do on the phone.
         val playable = playing
+        val failedTrailer = rememberFailedTrailer(detailGeneration, tv = true) {
+            nativePickerHost && playing == null && activeProfile?.isKids == false &&
+                profileStore?.needsPicker == false && !fileRecoveryPausedNow()
+        }
         val onImportedItem: (MetaItem) -> Unit = { item ->
             retireLibraryPlayRoute()
             if (item.continueWatchingAdmission?.isCurrent() != false) {
@@ -1087,6 +1092,7 @@ fun TvApp(
                     null
                 },
                 onBack = ::exitPlayer,
+                onTrailerRefused = { offer -> if (playing === playable) failedTrailer.value = offer },
                 onError = ::exitPlayer,
                 onEnded = {
                     if (!advancingEpisode && episodeHandoffRequest == null && playing === playable) {

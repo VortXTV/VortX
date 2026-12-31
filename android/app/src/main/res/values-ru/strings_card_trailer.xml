@@ -2,4 +2,5 @@
     <string name="card_play_trailer">Смотреть трейлер</string>
     <string name="card_trailer_loading">Загрузка трейлера…</string>
     <string name="card_trailer_unavailable">Этот трейлер сейчас недоступен.</string>
+    <string name="card_trailer_youtube_audio">Язык звуковой дорожки выбирает YouTube. Он может отличаться от выбранного в приложении.</string>
 </resources>

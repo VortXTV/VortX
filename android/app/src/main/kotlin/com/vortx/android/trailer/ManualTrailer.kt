@@ -1,6 +1,8 @@
 package com.vortx.android.trailer
 
+import com.vortx.android.model.Playable
 import com.vortx.android.model.TrailerRequest
+import java.net.URI
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONObject
 
@@ -21,6 +23,58 @@ class ManualTrailerOffer internal constructor(private val id: String, private va
     internal fun dismiss() { closed = true }
 
     override fun toString() = "ManualTrailerOffer"
+}
+
+/** Scoped to a manual delivery. Only digests follow the player, never a second copy of a signed URL. */
+internal class TrailerDelivery(
+    playable: Playable,
+    private val video: TrailerRefusals.Track,
+    private val audio: TrailerRefusals.Track? = null,
+    private val master: TrailerRefusals.Track? = null,
+) {
+    private val pictureKey = trailerTrackKey(playable.url)
+    private val audioKey = playable.audioUrl?.let(::trailerTrackKey)
+
+    fun matches(playable: Playable) = playable.isTrailer && !playable.isLive && playable.privateSession == null &&
+        playable.mediaRef == null && playable.playbackContext == null && pictureKey == trailerTrackKey(playable.url) &&
+        audioKey == playable.audioUrl?.let(::trailerTrackKey)
+
+    fun refused() = video.denied() || audio?.denied() == true
+
+    fun playlistError(status: Int, failedUrl: String) {
+        if (master != null && runCatching { URI(failedUrl).providerMedia() }.getOrDefault(false) && video.record(status))
+            master.record(status)
+    }
+}
+
+private class ManualTrailerMount(val delivery: TrailerDelivery, val offer: ManualTrailerOffer)
+
+internal fun Playable.bindTrailerOffer(id: String, current: () -> Boolean): Playable {
+    val delivery = mountIdentity as? TrailerDelivery ?: return this
+    if (!delivery.matches(this) || !trailerKey.matches(id)) return this
+    return copy(mountIdentity = ManualTrailerMount(delivery, ManualTrailerOffer(id, current)))
+}
+
+internal fun Playable.recordTrailerPlaylistError(status: Int, failedUrl: String) {
+    val mount = mountIdentity as? ManualTrailerMount ?: return
+    if (mount.delivery.matches(this) && mount.offer.current()) mount.delivery.playlistError(status, failedUrl)
+}
+
+internal fun Playable.refusedTrailerOffer(ended: Boolean, failed: Boolean): ManualTrailerOffer? {
+    if (!isTrailer || !ended && !failed) return null
+    val mount = mountIdentity as? ManualTrailerMount ?: return null
+    return mount.offer.takeIf { mount.delivery.refused() && mount.delivery.matches(this) && it.current() }
+}
+
+/** Use the response clock and age including device sleep. With no Date, retain the wall-clock check. */
+internal fun YouTubeDirectResolver.Resolved.receivedAt(dateMs: Long, elapsedMs: Long): YouTubeDirectResolver.Resolved =
+    if (dateMs <= 0L) this else copy(hostDateMs = dateMs, receivedElapsedMs = elapsedMs,
+        manualFile = manualFile?.copy(hostDateMs = dateMs, receivedElapsedMs = elapsedMs))
+
+internal fun YouTubeDirectResolver.Resolved.trailerTime(elapsedMs: Long, wallMs: Long = System.currentTimeMillis()): Long {
+    if (hostDateMs <= 0L) return wallMs
+    if (elapsedMs < receivedElapsedMs) return Long.MAX_VALUE
+    return hostDateMs + (elapsedMs - receivedElapsedMs).coerceAtMost(Long.MAX_VALUE - hostDateMs)
 }
 
 /** URL lifetimes apply independently to a master, a progressive file and both adaptive tracks. */
@@ -65,5 +119,6 @@ internal fun partialTrailer(
     val shortest = lengths.minOrNull() ?: return false
     val expected = expectedSeconds?.takeIf { it in 1..86_400L }?.times(1000) ?: 0L
     val longest = maxOf(expected, lengths.maxOrNull() ?: 0L)
-    return longest - shortest > 2_000L
+    val gap = longest - shortest
+    return gap > 10_000L && gap * 10 > longest
 }

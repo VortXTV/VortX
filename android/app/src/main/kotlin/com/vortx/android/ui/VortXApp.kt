@@ -162,6 +162,7 @@ import com.vortx.android.profile.profilePickerEntry
 import com.vortx.android.ui.profilepicker.PickerProfilesUnavailable
 import com.vortx.android.ui.profilepicker.isPickerRosterCurrent
 import com.vortx.android.ui.components.LocalCardTrailerPlayer
+import com.vortx.android.ui.components.rememberFailedTrailer
 import com.vortx.android.ui.components.LocalSavedPosters
 import com.vortx.android.ui.components.rememberSavedPosters
 import com.vortx.android.ui.profilepicker.rememberAdmittedPickerRoster
@@ -1081,6 +1082,10 @@ fun VortXApp(
         // Player is the topmost layer: when a source resolves to a Playable, it covers everything and
         // back returns to the detail page underneath.
         val playable = playing
+        val failedTrailer = rememberFailedTrailer(detailGeneration, tv = false) {
+            nativePickerHost && playing == null && activeProfile?.isKids == false &&
+                profileStore?.needsPicker == false && !fileRecoveryPausedNow()
+        }
         importedCollectionsEntry?.let { originalEntry -> key(originalEntry) {
             XperienceCollectionsEntry(
                 entryId = originalEntry,
@@ -1585,6 +1590,7 @@ fun VortXApp(
                         advanceVm?.abandonPlaybackRoute()
                         playing = null
                     },
+                    onTrailerRefused = { offer -> if (playing === playable) failedTrailer.value = offer },
                     onError = {
                         advanceVm?.abandonPlaybackRoute()
                         playing = null

@@ -68,26 +68,28 @@ object TrailerCoordinator {
 
         // Preshow and autoplay never open another app or borrow a manual file.
         val manual = onIncomplete?.takeUnless { autoplay }
-        if (manual != null && requestedLanguage == null && detail?.trailerYouTubeId == id) {
-            detail.directTrailer?.preferred(detail, storedLanguages.firstOrNull(), preferences.trailerLanguage.isNotBlank())
-                ?.let { return it }
+        var refused = false
+        val playable = chooseManualTrailer(detail.takeIf { manual != null }, id, storedLanguages,
+            preferences.trailerLanguage.isNotBlank(), requestedLanguage, { refused }) {
+            val started = TimeSource.Monotonic.markNow()
+            val resolved = if (TrailerFlags.clientResolverEnabled(context)) {
+                withTimeoutOrNull(RESOLVE_BUDGET_MS) { YouTubeDirectResolver.resolve(id, prefLangs, manual = manual != null) }
+            } else null
+            if (manual != null && requestedLanguage != null && resolved?.selectedAudioLanguage != null &&
+                !resolved.selectedAudioLanguage.equals(requestedLanguage, ignoreCase = true)) {
+                currentCoroutineContext().ensureActive()
+                refused = true
+                return@chooseManualTrailer null
+            }
+            selectPlayback(resolved, title, RESOLVE_BUDGET_MS - started.elapsedNow().inWholeMilliseconds,
+                onIncomplete = manual?.let { { refused = true } }) {
+                val request = TrailerRequest(title = title, youTubeID = id, year = year, mediaType = mediaType, imdbID = imdbId)
+                val workerUrl = request.nativeFullTrailerURL(languageCode = prefLangs.firstOrNull()) ?: return@selectPlayback null
+                Playable(url = VortXEdgeAuth.signedUrl(workerUrl), title = title, isTrailer = true)
+            }
         }
-        val started = TimeSource.Monotonic.markNow()
-        val resolved = if (TrailerFlags.clientResolverEnabled(context)) {
-            withTimeoutOrNull(RESOLVE_BUDGET_MS) { YouTubeDirectResolver.resolve(id, prefLangs, manual = manual != null) }
-        } else null
-        if (manual != null && requestedLanguage != null && resolved?.selectedAudioLanguage != null &&
-            !resolved.selectedAudioLanguage.equals(requestedLanguage, ignoreCase = true)) {
-            currentCoroutineContext().ensureActive()
-            manual(id)
-            return null
-        }
-        return selectPlayback(resolved, title, RESOLVE_BUDGET_MS - started.elapsedNow().inWholeMilliseconds,
-            onIncomplete = manual?.let { offer -> { offer(id) } }) {
-            val request = TrailerRequest(title = title, youTubeID = id, year = year, mediaType = mediaType, imdbID = imdbId)
-            val workerUrl = request.nativeFullTrailerURL(languageCode = prefLangs.firstOrNull()) ?: return@selectPlayback null
-            Playable(url = VortXEdgeAuth.signedUrl(workerUrl), title = title, isTrailer = true)
-        }
+        if (playable == null && refused) manual?.invoke(id)
+        return playable
     }
 
     internal suspend fun selectPlayback(
