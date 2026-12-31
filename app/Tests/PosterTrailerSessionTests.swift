@@ -116,6 +116,7 @@ extension View {
 }
 struct TrailerEmbedCover: View {
     let youTubeID: String, title: String, onClose: () -> Void
+    let onPreview: (() -> Void)?
     var body: some View { EmptyView() }
 }
 @MainActor enum YouTubeDirectResolver {
@@ -131,7 +132,7 @@ struct TrailerEmbedCover: View {
 }
 struct PlayerScreen: View {
     let url: URL, title: String, headers: [String: String]?, resumeSeconds: Double, recordMeta: String?
-    let isTrailer: Bool, audioSidecarURL: URL?, onClose: () -> Void
+    let isTrailer: Bool, audioSidecarURL: URL?, onTrailerStartFailure: (() -> Void)?, onClose: () -> Void
     var body: some View { EmptyView() }
 }
 #endif
@@ -230,6 +231,11 @@ struct PosterTrailerButtonFixture: View {
                                               { LiveStationPrivacy.shared.revision = UUID() },
                                               { core.addons = [] }, { profiles.active?.isKids = true },
                                               { MacPlayerHost.shared.content = AnyView(Text("Another movie")) },
+                                              {
+                                                  let screen = UUID()
+                                                  FullscreenPlaybackGate.shared.playerDidAppear(screen)
+                                                  FullscreenPlaybackGate.shared.playerDidDisappear(screen)
+                                              },
                                               { session.cancel(card: old) }]
         for revoke in changes {
             PosterTrailer.lookup = { _ in revoke(); return true }
@@ -251,11 +257,13 @@ struct PosterTrailerButtonFixture: View {
         press()
         await completed()
         precondition(session.launch?.source == .embed(picked), "use the same clip in the interactive player")
+        precondition(session.launch?.fallback == .player(URL(string: "https://media.invalid/film.mp4")!, audio: nil))
         session.close(session.launch!)
         YouTubeDirectResolver.denied = false
         press()
         await completed()
         precondition(session.launch?.source == .player(URL(string: "https://media.invalid/film.mp4")!, audio: nil))
+        precondition(session.launch?.fallback == .embed(picked))
         session.close(session.launch!)
         precondition(YouTubeDirectResolver.probes == 2)
         for revoke in changes {

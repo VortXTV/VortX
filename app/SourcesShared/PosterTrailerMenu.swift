@@ -11,25 +11,53 @@ struct ManualTrailerLaunch: Identifiable {
     let id = UUID()
     let title: String
     let source: Source
+    // A complete official cut can fall back to the host. If the host refuses
+    // embedding, an incomplete direct pair is offered only as a preview.
+    var fallback: Source?
+
+    @MainActor static var canPresent: Bool {
+        guard !FullscreenPlaybackGate.shared.playerActive else { return false }
+        #if os(macOS)
+        return MacPlayerHost.shared.content == nil
+        #else
+        return true
+        #endif
+    }
 
     @MainActor static func checked(title: String, url: URL, audio: URL?, videoID: String?,
                                    current: @MainActor () -> Bool) async -> Self? {
         guard current() else { return nil }
         if let videoID, await YouTubeDirectResolver.stopsEarly(url) {
             guard current() else { return nil }
-            return Self(title: title, source: .embed(videoID))
+            return Self(title: title, source: .embed(videoID), fallback: .player(url, audio: audio))
         }
         guard current() else { return nil }
-        return Self(title: title, source: .player(url, audio: audio))
+        return Self(title: title, source: .player(url, audio: audio), fallback: videoID.map(Source.embed))
     }
 
     @MainActor @ViewBuilder func player(onClose: @escaping () -> Void) -> some View {
+        ManualTrailerPlayer(launch: self, onClose: onClose).id(id)
+    }
+}
+
+/// Keep the cover in place through one change of player. A refused embed
+/// never automatically starts the same short rendition from the beginning.
+private struct ManualTrailerPlayer: View {
+    let launch: ManualTrailerLaunch
+    let onClose: () -> Void
+    @State private var switched = false
+
+    var body: some View {
+        let source = switched ? (launch.fallback ?? launch.source) : launch.source
+        let canSwitch = !switched && launch.fallback != nil
         switch source {
         case let .player(url, audio):
-            PlayerScreen(url: url, title: title, headers: nil, resumeSeconds: 0,
-                         recordMeta: nil, isTrailer: true, audioSidecarURL: audio, onClose: onClose)
+            PlayerScreen(url: url, title: launch.title, headers: nil, resumeSeconds: 0,
+                         recordMeta: nil, isTrailer: true, audioSidecarURL: audio,
+                         onTrailerStartFailure: canSwitch ? { switched = true } : nil, onClose: onClose)
         case let .embed(videoID):
-            TrailerEmbedCover(youTubeID: videoID, title: title, onClose: onClose)
+            TrailerEmbedCover(youTubeID: videoID, title: launch.title, onClose: onClose,
+                              onPreview: canSwitch ? { switched = true } : nil)
         }
     }
 }
@@ -47,6 +75,9 @@ struct ManualTrailerLaunch: Identifiable {
     func player(_ playback: ManualTrailerLaunch) -> some View {
         playback.player { [weak self] in self?.close(playback) }
             .id(playback.id).ignoresSafeArea()
+            #if os(macOS)
+            .onDisappear { [weak self] in self?.close(playback) }
+            #endif
     }
 
     func close(_ playback: ManualTrailerLaunch) {
@@ -112,9 +143,11 @@ struct ManualTrailerLaunch: Identifiable {
         let generation = presenter.requestGeneration
         #endif
         let stationRevision = LiveStationPrivacy.shared.revision
+        let revision = FullscreenPlaybackGate.shared.presentationRevision
         let permitted: @MainActor @Sendable () -> Bool = { [weak self] in
             guard let self, !Task.isCancelled, stillVisible(), stationRevision == LiveStationPrivacy.shared.revision,
                   viewer.stillOwnsCurrentContext(core: .shared), Self.permitted(.shared),
+                  revision == FullscreenPlaybackGate.shared.presentationRevision,
                   !FullscreenPlaybackGate.shared.playerActive else { return false }
             #if os(tvOS)
             return self.presenter?.requestGeneration == generation && self.presenter?.request == nil

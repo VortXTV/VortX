@@ -127,8 +127,12 @@ struct PosterTrailer: Equatable, Sendable {
             DirectTrailerSource.report("none", since: started)
             return nil
         }
-        return Playback(title: label, url: url, audio: resolved?.audioURL, youTubeID: videoID,
-                        lookup: (resolved?.height ?? 0, resolved?.seconds ?? 0, started))
+        if let resolved {
+            return Playback(title: label, url: url, audio: resolved.audioURL, youTubeID: videoID,
+                            lookup: (resolved.height, resolved.seconds, started))
+        }
+        DirectTrailerSource.report("server", since: started)
+        return Playback(title: label, url: url, audio: nil, youTubeID: videoID)
     }
 }
 

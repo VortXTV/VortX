@@ -2678,6 +2678,7 @@ struct PlayerScreen: View {
     var downloadedPlayback: AppleDownloadedPlayback? = nil
     var ownsDownloadedPresentation: (() -> Bool)? = nil
     var onDownloadedAdvance: ((AppleDownloadedPlayback, @escaping @MainActor () -> Void) -> Void)? = nil
+    var onTrailerStartFailure: (() -> Void)? = nil
     let onClose: () -> Void
 
     // CoreBridge / account are read for in-player source switching (alternate loaded streams) and add-on
@@ -8347,6 +8348,11 @@ struct PlayerScreen: View {
             },
             publish: {
                 subtitleTiming.closeTool(.ear)
+                if isTrailer, !playbackExited, !hasStartedPlaying, currentTime < 1,
+                   let onTrailerStartFailure, FullscreenPlaybackGate.shared.ownsOnlyPlayer(playbackGateToken) {
+                    onTrailerStartFailure()
+                    return
+                }
                 withAnimation { loadFailed = true }
             }
         )

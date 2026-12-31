@@ -761,7 +761,14 @@ struct iOSDetailView: View {
     @State private var detailSeason: DetailSeasonSelection?
     @State private var recommendationNotice: RecommendationNotice?
     /// The title's trailers, featurettes, clips and behind-the-scenes videos (Trailers & Extras).
-    @State private var titleVideos: [TMDBClient.TitleVideo] = []
+    private struct VideoKey: Equatable {
+        let id, type: String
+    }
+    private var videoKey: VideoKey? {
+        guard !LiveTypes.contains(type), !LiveTypes.contains(effectiveType) else { return nil }
+        return VideoKey(id: metaRequestID, type: effectiveType)
+    }
+    @State private var extras: (key: VideoKey, videos: [TMDBClient.TitleVideo])?
     /// Franchise/collection this movie belongs to (TMDB belongs_to_collection -> parts, in release order),
     /// rendered as the "Part of the … Collection" rail. Nil for a standalone film / series / any miss, which
     /// hides the row. `collectionKey` de-dupes the fetch per imdb id.
@@ -807,6 +814,7 @@ struct iOSDetailView: View {
     @State private var preferredTrailer: (lookup: TrailerLookup, id: String)?
     /// A6: transient "trailer is preparing" notice for the rare both-paths-out case (no full YouTube trailer
     /// AND no /clip): a small auto-dismissing capsule over the hero, never the full source-error screen.
+    @State private var manualTrailerTask: Task<Void, Never>?
     @State private var trailerNotice = false
     @State private var trailerNoticeTask: Task<Void, Never>?
     /// Dynamic dominant-color backdrop: the page art's average color (PosterImageLoader.averageColor),
@@ -830,25 +838,17 @@ struct iOSDetailView: View {
     private static let langChipsDebounceMs = 400   // settle window before the off-main name/regex parse, mirrors coalesceMs intent
 
     /// The one thing presented full-screen at a time: a resolved player stream or the trailer. Both play
-    /// IN-APP through the native libmpv player; there is no longer a YouTube web-embed presentation.
+    /// in place, with a host player available for a trailer that cannot play to the end.
     private enum Presentation: Identifiable {
         case player(PlayerLaunch)
         case privatePlayback(PrivatePlaybackSession)
-        /// The trailer, played in the SAME native mpv player as a stream (`isTrailer: true`). The url is a
-        /// direct (non-YouTube) trailer stream, a DEVICE-DIRECT yt stream (yt-direct; `audioSidecar` set
-        /// when it is a video-only adaptive pick whose audio rides mpv's --audio-file sidecar), OR the
-        /// server's `/yt/{id}` route. recordMeta is nil for these so a trailer never lands in Continue Watching.
-        case trailerPlayer(url: URL, title: String, audioSidecar: URL?)
-        /// A YouTube trailer played via the keyless IFrame embed (`TrailerEmbedCover`) - the reliable,
-        /// official-Stremio-style path, and the one that needs no streaming server (works on Lite too).
-        /// iOS/iPad/Mac only (WKWebView); tvOS keeps `/yt` via its own DetailView.
-        case trailerEmbed(youTubeID: String, title: String)
+        case trailer(TrailerLaunch)
+        var requiresVacancy: Bool { if case .trailer = self { true } else { false } }
         var id: String {
             switch self {
             case .privatePlayback(let session): "private-\(session.id)"
             case .player(let l): "player-\(l.id)"
-            case .trailerPlayer(_, let t, _): "trailer-\(t)"
-            case .trailerEmbed(let yt, _): "trailerEmbed-\(yt)"
+            case .trailer(let launch): "trailer-\(launch.id)"
             }
         }
     }
@@ -900,6 +900,24 @@ struct iOSDetailView: View {
 
     typealias TrailerLaunch = ManualTrailerLaunch
 
+    /// When the language catalogue is slow, keep the title's own trailer usable.
+    @MainActor static func preferredManualID(id: String, type: String) async -> String? {
+        let languages = TMDBClient.preferredTrailerLanguages.filter { $0 != "en" }
+        guard !languages.isEmpty else { return nil }
+        return await withTaskGroup(of: String?.self) { group in
+            group.addTask {
+                let pick = await TMDBClient.preferredTrailerPick(metaID: id, type: type, preferredLanguages: languages)
+                return pick.matchedPreferred ? TrailerRequest.videoID(pick.key) : nil
+            }
+            group.addTask {
+                try? await Task.sleep(for: .seconds(4))
+                return nil
+            }
+            defer { group.cancelAll() }
+            return await group.next() ?? nil
+        }
+    }
+
     /// Only the general Trailer action may substitute another official cut.
     /// Extras and trailer rows keep the viewer's exact selection.
     @MainActor static func resolveManualTrailer(
@@ -909,6 +927,7 @@ struct iOSDetailView: View {
     ) async -> TrailerLaunch? {
         guard current() else { return nil }
         let started = Date()
+        let yt = TrailerRequest.videoID(videoID)
         if let page {
             let clip = await DirectTrailerSource.shared.clip(id: page.id, type: page.type,
                                                             languages: TMDBClient.preferredTrailerLanguages,
@@ -916,10 +935,10 @@ struct iOSDetailView: View {
             guard current() else { return nil }
             if let clip {
                 DirectTrailerSource.report(clip, since: started)
-                return TrailerLaunch(title: title, source: .player(clip.picture, audio: clip.sound))
+                return TrailerLaunch(title: title, source: .player(clip.picture, audio: clip.sound),
+                                     fallback: yt.map(TrailerLaunch.Source.embed))
             }
         }
-        let yt = TrailerRequest.videoID(videoID)
         if let yt, let pair = await YouTubeDirectResolver.resolve(videoID: yt, maxHeight: 1080) {
             guard current() else { return nil }
             let result = await TrailerLaunch.checked(title: title, url: pair.videoURL, audio: pair.audioURL,
@@ -935,14 +954,24 @@ struct iOSDetailView: View {
         guard current() else { return nil }
         let lang = TMDBClient.trailerLanguageBaseCode
         if let row {
-            guard let url = row.youTubeTrailerWorkerURL(languageCode: lang) ?? row.playableURL else { return nil }
-            return TrailerLaunch(title: title, source: .player(url, audio: nil))
+            let server = row.youTubeTrailerWorkerURL(languageCode: lang)
+            guard let url = server ?? row.playableURL else {
+                DirectTrailerSource.report("none", since: started)
+                return nil
+            }
+            DirectTrailerSource.report(server == nil ? "addon" : "server", since: started)
+            return TrailerLaunch(title: title, source: .player(url, audio: nil), fallback: yt.map(TrailerLaunch.Source.embed))
         }
-        guard let yt else { return nil }
+        guard let yt else {
+            DirectTrailerSource.report("none", since: started)
+            return nil
+        }
         let request = TrailerRequest(title: title, youTubeID: yt, directURL: nil)
         if let url = request.nativeFullTrailerURL(languageCode: lang) {
-            return TrailerLaunch(title: title, source: .player(url, audio: nil))
+            DirectTrailerSource.report("server", since: started)
+            return TrailerLaunch(title: title, source: .player(url, audio: nil), fallback: .embed(yt))
         }
+        DirectTrailerSource.report("youtube", opening: "embed", since: started)
         return TrailerLaunch(title: title, source: .embed(yt))
     }
 
@@ -952,12 +981,7 @@ struct iOSDetailView: View {
     }
 
     private func presentTrailer(_ launch: TrailerLaunch) {
-        switch launch.source {
-        case let .player(url, audio):
-            presentation = .trailerPlayer(url: url, title: launch.title, audioSidecar: audio)
-        case let .embed(videoID):
-            presentation = .trailerEmbed(youTubeID: videoID, title: launch.title)
-        }
+        presentation = .trailer(launch)
     }
 
     /// The LIVE page's fixed artwork band (the VOD hero scales with the viewport via `heroBandHeight`).
@@ -1160,8 +1184,12 @@ struct iOSDetailView: View {
         // A6: the rare "no trailer available right now" notice (no full YouTube trailer AND no /clip). A small
         // capsule, auto-dismissed by `showTrailerNotice`, so the Trailer button never opens the source-error screen.
         .overlay(alignment: .top) {
-            if trailerNotice {
-                Text("Trailer is preparing, try again shortly")
+            if manualTrailerTask != nil {
+                ProgressView("Loading trailer…")
+                    .padding().background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+                    .padding(.top, Theme.Space.xl).allowsHitTesting(false)
+            } else if trailerNotice {
+                Text("Trailer unavailable")
                     .font(Theme.Typography.label)
                     .foregroundStyle(Theme.Palette.textPrimary)
                     .padding(.horizontal, Theme.Space.md)
@@ -1423,7 +1451,7 @@ struct iOSDetailView: View {
         } message: {
             Text(moviePlaybackMessage ?? "")
         }
-        .episodePlayerCover(item: $presentation) { item in
+        .episodePlayerCover(item: $presentation, requiresVacancy: \.requiresVacancy) { item in
             switch item {
             case .privatePlayback(let session):
                 PlayerScreen(url: session.url, title: String(localized: "Private playback"), headers: session.headers,
@@ -1480,14 +1508,8 @@ struct iOSDetailView: View {
                 )
                 .ignoresSafeArea()
                 .id(launch.id)
-            case .trailerPlayer(let url, let title, let audioSidecar):
-                PlayerScreen(url: url, title: title, headers: nil, resumeSeconds: 0,
-                             recordMeta: nil, isTrailer: true, audioSidecarURL: audioSidecar,
-                             onClose: { presentation = nil })
-                    .ignoresSafeArea()
-            case .trailerEmbed(let youTubeID, let title):
-                TrailerEmbedCover(youTubeID: youTubeID, title: title, onClose: { presentation = nil })
-                    .ignoresSafeArea()
+            case .trailer(let launch):
+                launch.player { presentation = nil }.ignoresSafeArea()
             }
         }
     }
@@ -1500,21 +1522,28 @@ struct iOSDetailView: View {
         cancelPendingQuickWatch()
         let title = "\(m.name) Trailer"
         let request = TrailerRequest.from(meta: m, explicit: true)
+        let expectedID = metaRequestID
         let stationRevision = LiveStationPrivacy.shared.revision
+        let playerRevision = FullscreenPlaybackGate.shared.presentationRevision
         let generation = quickWatchRouteGeneration
         let owner = PlaybackMutationTarget.capture(core: core)
         func isCurrent() -> Bool {
-            stationRevision == LiveStationPrivacy.shared.revision && !Task.isCancelled
+            playerRevision == FullscreenPlaybackGate.shared.presentationRevision
+                && stationRevision == LiveStationPrivacy.shared.revision && !Task.isCancelled
                 && generation == quickWatchRouteGeneration && presentation == nil
-                && owner.stillOwnsCurrentContext(core: core) && meta?.hasSamePresentation(as: m) == true
+                && owner.stillOwnsCurrentContext(core: core) && TrailerLaunch.canPresent
+                && expectedID == metaRequestID && meta?.id == m.id && meta?.type == m.type
+                && meta.map(LiveStationPrivacy.permitsTrailer) == true
         }
-        Task { @MainActor in
+        manualTrailerTask = Task { @MainActor in
+            defer { if !Task.isCancelled { manualTrailerTask = nil } }
             guard isCurrent() else { return }
             if let direct = request?.directURL, !alternate {
                 let allowed = await AddonURLGuard.validate(direct, access: .publicNetwork) == nil
                 guard isCurrent() else { return }
                 if allowed {
-                    presentation = .trailerPlayer(url: direct, title: title, audioSidecar: nil)
+                    presentTrailer(.init(title: title, source: .player(direct, audio: nil),
+                                         fallback: request?.youTubeID.map(TrailerLaunch.Source.embed)))
                     return
                 }
             }
@@ -1535,11 +1564,7 @@ struct iOSDetailView: View {
     /// only, else nil so the default id plays). Fail-soft throughout: no TMDB key / no localized trailer -> nil.
     private func resolvedOrFreshPreferredTrailerID(_ m: CoreMetaItem) async -> String? {
         if let id = TrailerRequest.videoID(resolvedPreferredTrailerID) { return id }
-        let languages = TMDBClient.preferredTrailerLanguages.filter { $0 != "en" }
-        guard !languages.isEmpty else { return nil }
-        let pick = await TMDBClient.preferredTrailerPick(metaID: m.id, type: m.type, preferredLanguages: languages)
-        guard pick.matchedPreferred, let yt = TrailerRequest.videoID(pick.key) else { return nil }
-        return yt
+        return await Self.preferredManualID(id: m.id, type: m.type)
     }
 
     /// Any trailer source resolves: the engine meta's own trailer OR the Cinemeta/TMDB fallback id
@@ -3939,6 +3964,8 @@ struct iOSDetailView: View {
     private func cancelPendingQuickWatch(revokingRandomPlay: Bool = true) {
         guard presentation == nil else { return }
         if revokingRandomPlay { randomPickPlayIntent?.revoke() }
+        manualTrailerTask?.cancel()
+        manualTrailerTask = nil
         downloadLaunchID = nil
         randomPickSourceReceipt = nil
         quickWatchRouteGeneration &+= 1
@@ -4460,16 +4487,18 @@ struct iOSDetailView: View {
         cancelPendingQuickWatch()
         let name = "\(moviePlaybackMeta.name) Trailer"
         let stationRevision = LiveStationPrivacy.shared.revision
+        let playerRevision = FullscreenPlaybackGate.shared.presentationRevision
         let generation = quickWatchRouteGeneration
         let owner = PlaybackMutationTarget.capture(core: core)
         func isCurrent() -> Bool {
-            !Task.isCancelled && stationRevision == LiveStationPrivacy.shared.revision
+            playerRevision == FullscreenPlaybackGate.shared.presentationRevision
+                && !Task.isCancelled && stationRevision == LiveStationPrivacy.shared.revision
                 && generation == quickWatchRouteGeneration && presentation == nil
-                && owner.stillOwnsCurrentContext(core: core)
+                && owner.stillOwnsCurrentContext(core: core) && TrailerLaunch.canPresent
         }
-        guard let launch = await iOSDetailView.resolveTrailerLaunch(for: stream, title: name, current: isCurrent),
-              isCurrent() else { return }
-        presentTrailer(launch)
+        let launch = await iOSDetailView.resolveTrailerLaunch(for: stream, title: name, current: isCurrent)
+        guard isCurrent() else { return }
+        if let launch { presentTrailer(launch) } else { showTrailerNotice() }
     }
 
     /// Play an arbitrary chosen movie source (a tapped source-list row). `url` is the source's
@@ -6243,14 +6272,15 @@ struct iOSDetailView: View {
     /// Every video TMDB lists for the title, each playing in VortX's own player like the Trailer button.
     private var extrasSection: some View {
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
-            if !titleVideos.isEmpty {
+            if let extras, extras.key == videoKey, !extras.videos.isEmpty {
+                let titleVideos = extras.videos
                 iOSRailHeader(eyebrow: "\(titleVideos.count) video\(titleVideos.count == 1 ? "" : "s")",
                               title: "Trailers & Extras")
                     .padding(.horizontal, Theme.Space.md)
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(alignment: .top, spacing: Theme.Space.md) {
                         ForEach(titleVideos) { video in
-                            Button { playExtra(video) } label: {
+                            Button { if extras.key == videoKey { playExtra(video) } } label: {
                                 TitleExtraCard(video: video, width: extraCardWidth,
                                                artwork: AnyView(iOSEpisodeThumbImage(url: video.thumbnail?.absoluteString)))
                             }
@@ -6262,13 +6292,12 @@ struct iOSDetailView: View {
                 }
             }
         }
-        .task(id: LiveTypes.contains(type) ? nil : metaRequestID) {
-            titleVideos = []
-            guard !LiveTypes.contains(type) else { return }
-            let id = metaRequestID
-            let videos = await TMDBClient.titleVideos(metaID: id, type: type)
-            guard !Task.isCancelled, metaRequestID == id else { return }
-            titleVideos = videos
+        .task(id: videoKey) {
+            extras = nil
+            guard let key = videoKey else { return }
+            let videos = await TMDBClient.titleVideos(metaID: key.id, type: key.type)
+            guard !Task.isCancelled, key == videoKey else { return }
+            extras = (key, videos)
         }
     }
 
@@ -6281,21 +6310,28 @@ struct iOSDetailView: View {
     }
 
     private func playExtra(_ video: TMDBClient.TitleVideo) {
-        guard let m = meta, presentation == nil else { return }
+        guard presentation == nil, !LiveTypes.contains(type), !LiveTypes.contains(effectiveType) else { return }
         cancelPendingQuickWatch()
-        let label = "\(m.name) · \(video.name)"
+        // The extras task is keyed to the requested title, independent of add-on metadata.
+        let label = "\(meta?.name ?? title) · \(video.name)"
+        let expectedID = metaRequestID, expectedType = effectiveType
         let stationRevision = LiveStationPrivacy.shared.revision
+        let playerRevision = FullscreenPlaybackGate.shared.presentationRevision
         let generation = quickWatchRouteGeneration
         let owner = PlaybackMutationTarget.capture(core: core)
         func isCurrent() -> Bool {
-            !Task.isCancelled && stationRevision == LiveStationPrivacy.shared.revision
+            playerRevision == FullscreenPlaybackGate.shared.presentationRevision
+                && !Task.isCancelled && stationRevision == LiveStationPrivacy.shared.revision
                 && generation == quickWatchRouteGeneration && presentation == nil
-                && owner.stillOwnsCurrentContext(core: core) && meta?.hasSamePresentation(as: m) == true
+                && owner.stillOwnsCurrentContext(core: core) && TrailerLaunch.canPresent
+                && expectedID == metaRequestID && expectedType == effectiveType
+                && meta.map(LiveStationPrivacy.permitsTrailer) != false
         }
-        Task { @MainActor in
-            guard let launch = await Self.resolveManualTrailer(title: label, videoID: video.key, current: isCurrent),
-                  isCurrent() else { return }
-            presentTrailer(launch)
+        manualTrailerTask = Task { @MainActor in
+            defer { if !Task.isCancelled { manualTrailerTask = nil } }
+            let launch = await Self.resolveManualTrailer(title: label, videoID: video.key, current: isCurrent)
+            guard isCurrent() else { return }
+            if let launch { presentTrailer(launch) } else { showTrailerNotice() }
         }
     }
 
@@ -6620,6 +6656,7 @@ struct iOSEpisodeStreams: View {
         case player(iOSDetailView.PlayerLaunch)
         case privatePlayback(PrivatePlaybackSession)
         case trailer(iOSDetailView.TrailerLaunch)
+        var requiresVacancy: Bool { if case .trailer = self { true } else { false } }
         var id: String {
             switch self {
             case .privatePlayback(let session): "private-\(session.id)"
@@ -6902,7 +6939,8 @@ struct iOSEpisodeStreams: View {
         } message: {
             Text(episodePlaybackMessage ?? "")
         }
-        .episodePlayerCover(item: $presentation, willChooseSources: { handingOffToSources = true }) { item in
+        .episodePlayerCover(item: $presentation, willChooseSources: { handingOffToSources = true },
+                            requiresVacancy: \.requiresVacancy) { item in
             switch item {
             case .privatePlayback(let session):
                 PlayerScreen(url: session.url, title: String(localized: "Private playback"), headers: session.headers,
@@ -7549,17 +7587,19 @@ struct iOSEpisodeStreams: View {
         if initialTraktNextEpisodeOffer != nil,
            !episodeTargetIsCurrent(target, generation: targetGeneration, quickWatchScope: quickWatchScope) { return }
         let stationRevision = LiveStationPrivacy.shared.revision
+        let playerRevision = FullscreenPlaybackGate.shared.presentationRevision
         let generation = quickWatchRouteGeneration
         let owner = PlaybackMutationTarget.capture(core: core)
         func isCurrent() -> Bool {
-            !Task.isCancelled && stationRevision == LiveStationPrivacy.shared.revision
+            playerRevision == FullscreenPlaybackGate.shared.presentationRevision
+                && !Task.isCancelled && stationRevision == LiveStationPrivacy.shared.revision
                 && generation == quickWatchRouteGeneration && presentation == nil
-                && owner.stillOwnsCurrentContext(core: core)
+                && owner.stillOwnsCurrentContext(core: core) && ManualTrailerLaunch.canPresent
                 && episodeTargetIsCurrent(target, generation: targetGeneration, quickWatchScope: quickWatchScope)
         }
-        guard let launch = await iOSDetailView.resolveTrailerLaunch(for: stream, title: name, current: isCurrent),
-              isCurrent() else { return }
-        presentation = .trailer(launch)
+        let launch = await iOSDetailView.resolveTrailerLaunch(for: stream, title: name, current: isCurrent)
+        guard isCurrent() else { return }
+        if let launch { presentation = .trailer(launch) } else { episodePlaybackMessage = "Trailer unavailable" }
     }
 
     /// Play the tapped source: prime the engine + torrent (same path as the movie list), then present

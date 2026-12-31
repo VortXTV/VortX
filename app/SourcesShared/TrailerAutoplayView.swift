@@ -6,7 +6,7 @@ private enum TrailerAutoplayCoveredKey: EnvironmentKey {
     static let defaultValue = false
 }
 
-private extension EnvironmentValues {
+extension EnvironmentValues {
     var trailerAutoplayCovered: Bool {
         get { self[TrailerAutoplayCoveredKey.self] }
         set { self[TrailerAutoplayCoveredKey.self] = newValue }

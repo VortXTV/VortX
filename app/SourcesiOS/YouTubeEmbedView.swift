@@ -228,6 +228,8 @@ private enum YouTubeEmbedHTML {
         let origin = embedOrigin
         let videoIDLiteral = WebEmbeddingSafety.javaScriptStringLiteral(id)
         // Mode -> player vars + the onReady body (clip windowing vs plain autoplay).
+        let interactive: Bool
+        if case .interactive = mode { interactive = true } else { interactive = false }
         let vars: String
         let onReady: String
         let onStateChange: String
@@ -283,8 +285,8 @@ private enum YouTubeEmbedHTML {
         </head>
         <body>
           <div id="player"></div>
-          <script src="https://www.youtube.com/iframe_api"></script>
           <script>
+            var interactive = \(interactive ? "true" : "false");
             var START = \(start), WIN = \(win), loop, failed = false, started = false, player = null;
             function log(m) {
               try { window.webkit.messageHandlers.\(YouTubeEmbedConfig.handlerName).postMessage('log:' + m); } catch (err) {}
@@ -307,9 +309,9 @@ private enum YouTubeEmbedHTML {
                   },
                   // Record that playback actually began so the watchdog can distinguish a real start from a
                   // stuck player that never errors (e.g. an embedder-verification block that shows the 152
-                  // card without firing onError). PLAYING (1) or BUFFERING (3) both count as a live start.
+                  // card without firing onError). Buffering can precede the first actual frame.
                   onStateChange: function (e) {
-                    if (e.data === YT.PlayerState.PLAYING || e.data === YT.PlayerState.BUFFERING) { started = true; }
+                    if (e.data === YT.PlayerState.PLAYING || (!interactive && e.data === YT.PlayerState.BUFFERING)) { started = true; }
                     \(onStateChange)
                   },
                   // 2 invalid param, 5 HTML5 error, 100 removed/private, 101 & 150 embedding disabled,
@@ -327,17 +329,27 @@ private enum YouTubeEmbedHTML {
                 }
               });
             }
-            // Watchdog: if the API never loads, OR the player loaded but never actually started playing
-            // within the window (the embedder-verification 152 card can sit there WITHOUT firing onError),
-            // fail soft so the caller restores the still backdrop / hands off to the YouTube app instead of
-            // leaving the error card on screen. A non-zero getCurrentTime() also counts as a real start.
-            setTimeout(function () {
-              if (!window.YT || !window.YT.Player) { fail(); return; }
-              var playing = started;
-              try { if (player && player.getCurrentTime && player.getCurrentTime() > 0) { playing = true; } } catch (err) {}
-              if (!playing) { fail(); }
-            }, 7000);
+            // An interactive player may be waiting for its first frame long after
+            // the API is ready. Only an absent player has the short startup limit.
+            function checkStart(allowBuffering) {
+              if (started || failed) { return; }
+              if (!window.YT || !window.YT.Player || !player) { fail(); return; }
+              try {
+                if (player.getCurrentTime && player.getCurrentTime() > 0) { return; }
+                var state = player.getPlayerState && player.getPlayerState();
+                if (interactive && typeof state === 'number' && YT.PlayerState) {
+                  if (state === YT.PlayerState.PAUSED || state === YT.PlayerState.CUED) { return; }
+                  if (allowBuffering && state === YT.PlayerState.BUFFERING) {
+                    setTimeout(function () { checkStart(false); }, 20000);
+                    return;
+                  }
+                }
+              } catch (err) {}
+              fail();
+            }
+            setTimeout(function () { checkStart(true); }, 7000);
           </script>
+          <script async src="https://www.youtube.com/iframe_api"></script>
         </body>
         </html>
         """

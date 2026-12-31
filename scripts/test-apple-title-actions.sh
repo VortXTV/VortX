@@ -49,7 +49,10 @@ for marker in ['private var heroChrome:', 'private var shareChip:']:
     assert 'Pasteboard' not in part and 'ShareLink(item: m.name)' not in part
 assert tv.count('TVTitleShareChip(url: titleShareURL)') == 2
 assert 'link: url.absoluteString' in tv and 'onClose: { sharing = false }' in tv
-assert 'recordMeta: nil, isTrailer: true' in phone
+manualPlayer = Path('app/SourcesShared/PosterTrailerMenu.swift').read_text()
+assert phone.count("launch.player { presentation = nil }") == 2
+assert 'recordMeta: nil, isTrailer: true, audioSidecarURL: audio' in manualPlayer.split('private struct ManualTrailerPlayer:')[1].split('#endif')[0]
+assert 'onTrailerStartFailure: canSwitch ?' in manualPlayer and 'onPreview: canSwitch ?' in manualPlayer
 assert 'var meta: PlaybackMeta? = nil' in host and 'isTrailer: req.isTrailer' in host
 assert 'TrailerRequest.from(meta: m, explicit: true)' in block(phone, 'private func playTrailer(')
 assert 'startTrailerAction(m, external: false)' in block(tv, 'private func trailerChip(')
@@ -84,12 +87,28 @@ assert 'episodeTargetIsCurrent(' in row
 hero = Path('app/SourcesiOS/FeaturedHeroView.swift').read_text()
 button = block(hero, 'private func playHeroTrailer(')
 assert 'iOSDetailView.resolveManualTrailer(' in button and 'model.hero?.id == hero.id' in button
-assert '.onDisappear { trailerTask?.cancel()' in hero and '.onValueChange(of: model.hero?.id)' in hero
+assert '.onDisappear { cancelTrailerLookup() }' in hero and '.onValueChange(of: model.hero?.id)' in hero
+assert 'trailerTask?.cancel()' in block(hero, 'private func cancelTrailerLookup(')
+assert '.onValueChange(of: trailerCovered)' in hero and '!trailerCovered' in button
+assert 'model.beginTrailerLookup(' in button and 'model.endTrailerLookup(' in button
+assert 'hasSamePresentation' not in extra and 'hasSamePresentation' not in block(phone, 'private func playTrailer(')
+assert 'expectedID == metaRequestID' in extra and 'showTrailerNotice()' in extra
 print('Apple title controls use only public links and separate manual trailer playback')
+# Exercise the real asynchronous chooser and its end check with the same offline
+# provider doubles as the poster action. Leave the SwiftUI presentation out.
+menu = manualPlayer
+launch = menu[menu.index("struct ManualTrailerLaunch:"):menu.index("    @MainActor static var canPresent:")]
+launch += menu[menu.index("    @MainActor static func checked("):menu.index("    @MainActor @ViewBuilder func player(")]
+chooser = block(phone, "    @MainActor static func resolveManualTrailer(")
+import os
+(Path(os.environ["TMPDIR"]) / "Manual.swift").write_text(
+    "import Foundation\n" + launch + "}\n"
+    + "enum DetailTrailer { typealias TrailerLaunch = ManualTrailerLaunch\n"
+    + chooser + "\n    }\n}\n")
 PY
 swiftc -j 2 -parse-as-library -swift-version 6 -warnings-as-errors "$dir/Models.swift" \
     app/SourcesShared/{TrailerRequest,UsenetStreamValidation,PosterTrailer,TrailerAutoplay}.swift \
-    app/Tests/{ProviderResourceHostStubs,PosterTrailerTests}.swift -o "$dir/poster"
+    "$dir/Manual.swift" app/Tests/{ProviderResourceHostStubs,PosterTrailerTests}.swift -o "$dir/poster"
 "$dir/poster"
 
 python3 - <<'PY'

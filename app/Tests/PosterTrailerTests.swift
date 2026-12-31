@@ -49,6 +49,13 @@ import Foundation
 @MainActor enum YouTubeDirectResolver {
     struct Resolved { let videoURL: URL; let audioURL: URL?; var height = 1080, seconds = 90.0 }
     static var pair: Resolved?
+    static var tailRefused = false
+    static var afterTail: (() -> Void)?
+    static func stopsEarly(_ url: URL) async -> Bool {
+        precondition(url == pair?.videoURL)
+        afterTail?()
+        return tailRefused
+    }
     static var seen: [String] = []
     static var afterRead: (() -> Void)?
     static func resolve(videoID: String, maxHeight: Int) async -> Resolved? {
@@ -267,6 +274,47 @@ import Foundation
         YouTubeDirectResolver.afterRead = { active = false }
         let closed = await run(fallback)
         precondition(closed == nil && YouTubeDirectResolver.seen == [local])
+        await manualActions(movie: movie, film: film, yt: yt)
         print("Poster trailer identity, direct, language, audio, fallback, failure and cancellation passed")
+    }
+
+    @MainActor static func manualActions(movie: PosterTrailer, film: String, yt: String) async {
+        YouTubeDirectResolver.afterRead = nil
+        // The general action can substitute a full cut. Named extras and rows
+        // must retain the selected id and both tracks even after a refused end.
+        let picture = URL(string: film)!
+        let sound = URL(string: "https://media.invalid/sound.m4a")!
+        let official = URL(string: "https://media.invalid/full.m3u8")!
+        DirectTrailerSource.shared = .init(clip: .init(picture: official, sound: sound))
+        YouTubeDirectResolver.seen = []
+        YouTubeDirectResolver.pair = .init(videoURL: picture, audioURL: sound)
+        var active = true
+        func choose(page: Bool = false) async -> ManualTrailerLaunch? {
+            await DetailTrailer.resolveManualTrailer(title: "Trailer", videoID: yt,
+                page: page ? (movie.id, movie.type, true) : nil, current: { active })
+        }
+        let full = await choose(page: true)
+        precondition(full?.source == .player(official, audio: sound) && full?.fallback == .embed(yt))
+        precondition(YouTubeDirectResolver.seen.isEmpty && DirectTrailerSource.shared.asked.count == 1)
+        YouTubeDirectResolver.tailRefused = true
+        let denied = await choose()
+        precondition(denied?.source == .embed(yt) && denied?.fallback == .player(picture, audio: sound))
+        precondition(YouTubeDirectResolver.seen == [yt] && DirectTrailerSource.shared.asked.count == 1)
+        YouTubeDirectResolver.tailRefused = false
+        let whole = await choose()
+        precondition(whole?.source == .player(picture, audio: sound) && whole?.fallback == .embed(yt))
+        precondition(DirectTrailerSource.shared.reports == ["page", "youtube 1080 90 embed", "youtube 1080 90 whole"])
+        YouTubeDirectResolver.afterTail = { active = false }
+        for refused in [false, true] {
+            active = true
+            YouTubeDirectResolver.tailRefused = refused
+            let retired = await choose()
+            precondition(retired == nil && DirectTrailerSource.shared.reports.count == 3)
+        }
+        active = true
+        DirectTrailerSource.shared.afterRead = { active = false }
+        let superseded = await choose(page: true)
+        precondition(superseded == nil && DirectTrailerSource.shared.reports.count == 3)
+        print("Manual trailer source, exact clip, both tracks, fallback, and stale owner passed")
     }
 }

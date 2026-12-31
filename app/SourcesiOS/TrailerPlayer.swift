@@ -61,13 +61,27 @@ struct TrailerEmbedCover: View {
     let youTubeID: String
     let title: String
     let onClose: () -> Void
+    var onPreview: (() -> Void)?
+    @State private var token = UUID()
+    @State private var failed = false
 
     var body: some View {
         ZStack(alignment: .topLeading) {
             Color.black.ignoresSafeArea()
-            YouTubeEmbedView(youTubeID: youTubeID, mode: .interactive, onFailure: openOnYouTube)
-                .ignoresSafeArea()
-                .accessibilityLabel("\(title) trailer")
+            if failed {
+                VStack(spacing: Theme.Space.md) {
+                    Text("Trailer unavailable").font(Theme.Typography.label)
+                    if let onPreview {
+                        Button("Preview", action: onPreview)
+                    }
+                }
+                .foregroundStyle(.white)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                YouTubeEmbedView(youTubeID: youTubeID, mode: .interactive, onFailure: { failed = true })
+                    .ignoresSafeArea()
+                    .accessibilityLabel("\(title) trailer")
+            }
 
             Button(action: onClose) {
                 Image(systemName: "xmark")
@@ -79,13 +93,12 @@ struct TrailerEmbedCover: View {
             .buttonStyle(.plain)
             .padding(Theme.Space.md)
             .accessibilityLabel("Close trailer")
+            #if os(macOS)
+            .keyboardShortcut(.cancelAction)
+            .padding(.top, 32)
+            #endif
         }
-    }
-
-    /// The embed reported it cannot play. NEVER hand off to a browser - that is the "Trailer flashes a YouTube
-    /// error then Safari opens" report. The in-app trailer must stay in-app: just dismiss the cover, the detail
-    /// page keeps its still backdrop. The native libmpv /clip path (preferred in playTrailer) is the real source.
-    private func openOnYouTube() {
-        onClose()
+        .onAppear { FullscreenPlaybackGate.shared.playerDidAppear(token) }
+        .onDisappear { FullscreenPlaybackGate.shared.playerDidDisappear(token) }
     }
 }
