@@ -922,15 +922,22 @@ struct WatchedRelease: Sendable {
             let same = features.filter { StreamRanking.episodeFile($0).teamKey == teamKey }
             if !same.isEmpty { return current.map { StreamRanking.sameSeriesSpelling(same, watching: $0) } ?? same }
         }
-        guard let current, let name = Self.memberLeaf(current) else { return features }
-        let full = StreamRanking.sameSeriesSpelling(features, watching: current)
-        let suffix = StreamRanking.perFileTags(name)
-        guard suffix != name, StreamRanking.minimumEpisodeHeight(suffix) != nil else { return full }
-        let same = full.filter { row in
+        guard let current else { return features }
+        let matched = matchingEnding(features, watching: current)
+        return StreamRanking.sameSeriesSpelling(matched, watching: current)
+    }
+
+    // The episode title often sits between the number and the technical
+    // suffix. Preserve unparsed credits such as "(1080p WEB-DL x265 Ghost)".
+    private func matchingEnding(_ rows: [CoreStream], watching current: CoreStream) -> [CoreStream] {
+        guard rows.count > 1, let name = Self.memberLeaf(current) else { return rows }
+        let suffix = Self.ending(name)
+        guard suffix != name, StreamRanking.minimumEpisodeHeight(suffix) != nil else { return rows }
+        let same = rows.filter { row in
             guard let leaf = Self.memberLeaf(row) else { return false }
-            return StreamRanking.perFileTags(leaf) == suffix
+            return Self.ending(leaf) == suffix
         }
-        return same.isEmpty ? full : same
+        return same.isEmpty ? rows : same
     }
 
     // A filename alone cannot prove two addresses carry the same media.
@@ -1911,8 +1918,6 @@ extension WatchedRelease {
                       return Self.memberLeaf(row) != name
                   }) else { continue }
             let best = copies.max { a, b in
-                let firstPlain = series.hasPlainHeading(a.row)
-                if firstPlain != series.hasPlainHeading(b.row) { return !firstPlain }
                 if a.delivery.otherAudio != b.delivery.otherAudio { return a.delivery.otherAudio }
                 let left = StreamRanking.episodeAudioPriority(a.row, desired: confirmedLanguage, text: audioText(a.row))
                 let right = StreamRanking.episodeAudioPriority(b.row, desired: confirmedLanguage, text: audioText(b.row))
@@ -1925,19 +1930,29 @@ extension WatchedRelease {
                 }
                 let sized = (a.row.behaviorHints?.videoSize ?? 0) > 0
                 if sized != ((b.row.behaviorHints?.videoSize ?? 0) > 0) { return !sized }
+                let firstPlain = series.hasPlainHeading(a.row)
+                if firstPlain != series.hasPlainHeading(b.row) { return !firstPlain }
                 return StreamRanking.score(a.row) < StreamRanking.score(b.row)
             }
             if let best { verified.append(best) }
         }
         if verified.count > 1 || plainLiveMember {
-            // A provider's display heading only breaks ties inside the
-            // watched team. Apply it after verifying each candidate.
+            // A folder label is a tie-breaker. It must not promote a clip,
+            // another audio track or a different release over the full file.
+            let full = Set(fullEpisodes(verified.map(\.row), watching: current).compactMap(\.url))
+            verified.removeAll { !full.contains($0.row.url ?? "") }
+            if betterLiveMember || verified.contains(where: { !$0.delivery.otherAudio }) {
+                verified.removeAll { $0.delivery.otherAudio }
+            }
             if teamKey != nil {
-                let own = verified.filter { !$0.delivery.otherAudio && watchedTeam($0.row) }
+                let own = verified.filter { watchedTeam($0.row) }
                 if !own.isEmpty || plainLiveTeam {
                     verified = own
                     plainLiveMember = plainLiveTeam
                 }
+            } else if verified.count > 1 {
+                let matching = Set(matchingEnding(verified.map(\.row), watching: current).compactMap(\.url))
+                verified.removeAll { !matching.contains($0.row.url ?? "") }
             }
             let plain = verified.filter { series.hasPlainHeading($0.row) }
             if !plain.isEmpty || plainLiveMember { verified = plain }

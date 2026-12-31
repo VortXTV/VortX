@@ -421,7 +421,9 @@ enum StreamRanking {
         guard !prefix.isEmpty, matches(technical, #"^(?:2160|1080|720|480)p?(?![0-9])"#) else { return technical }
         // Keep a run of language tags next to the height, including a
         // trailing REPACK. Earlier words still belong to the episode title.
-        var words = prefix.split(whereSeparator: { " ._-+/".contains($0) })[...]
+        // The first language can be inside a technical block following
+        // the episode title, e.g. "Half Loop (FRENCH 1080p WEB-DL)".
+        var words = prefix.split(whereSeparator: { " ._-+/([{".contains($0) })[...]
         if words.last == "repack" || words.last == "proper" { words = words.dropLast() }
         var start: String.Index?
         while let word = words.last, word.count != 2 || word == "cz", sceneAudioLabels.contains(String(word)) {

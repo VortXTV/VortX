@@ -1022,6 +1022,37 @@ extension EpisodeAudioSelectionTests {
                 check(numberedPick([bad]).isEmpty, "an absolute filename cannot override the title, team or episode")
             }
         }
+        do {
+            func offered(_ number: Int, _ id: String, heading: String = "", team: String = "Ghost",
+                         prefix: String = "", size: Int = 1_400_000_000) -> CoreStream {
+                let title = number == 1 ? "An Old Friend" : "The Next Day"
+                let file = "Example - S01E0\(number) - \(prefix)\(title) (2160p WEB-DL x265 \(team)).mkv"
+                return row(number, path: id, leaf: file, extra: [
+                    "description": heading.isEmpty ? file : heading + "\n" + file,
+                    "behaviorHints": ["filename": file, "bingeGroup": "watched", "videoSize": size] as [String: Any]])
+            }
+            let playing = offered(1, "old")
+            let facts = StreamRanking.episodeFile(playing)
+            let snapshot = SeriesSourceSticky.Snapshot(seriesKey: meta.libraryId, profile: profile,
+                addon: addon, bingeGroup: "watched", audioLanguage: "en", resolution: 2160, watchedClass: .instant,
+                installation: choice.installation, measuredResolution: 2160, displayedHeight: 2160,
+                sourceGrade: facts.grade?.rawValue, releaseTeamKey: facts.teamKey)
+            func chosen(_ rows: [CoreStream]) -> CoreStream? {
+                let ticket = live(rows[0], watching: playing, siblings: Array(rows.dropFirst()))
+                let groups = owner.automaticGroups(ticket.groups ?? [], choice: snapshot, season: 1, episode: 2,
+                    directOnly: false, cold: ticket, checkingAudioFor: meta.name)
+                guard let selected = groups.first?.streams.first,
+                      ticket.admitsMemberForPlayback(selected, url: selected.playableURL!, base: base, meta: meta,
+                          choice: snapshot, resolved: false, prepared: false) else { return nil }
+                return selected
+            }
+            let exact = offered(2, "full", heading: "[ Archive ] Example S01")
+            for rival in [offered(2, "different", team: "Silence"), offered(2, "dub", heading: "French"),
+                          offered(2, "extra", prefix: "Interview - ", size: 130_000_000)] {
+                check(chosen([rival, exact]) == exact && chosen([exact, rival]) == exact,
+                      "the heading cannot promote another cut, language or short clip over the watched release \(rival.url ?? "")")
+            }
+        }
         for path in ["api/debrid/playback", "api/proxy", "direct"] {
             func member(_ episode: Int, _ suffix: String, _ id: String, size: Int = 1_400_000_000) -> CoreStream {
                 let name = "Example.S01E0\(episode).2160p.WEB-DL.\(suffix).mkv"
