@@ -2,7 +2,7 @@ import type { StreamGroup } from "./addon";
 import { canonicalJSONHashSync } from "./nativeProfileEvents";
 import { directPath } from "./sourceShortlist";
 import { cwSource } from "./store";
-import { isWebReady, linkAvailability, matchesFileQuery, providerEpisodeFile, resolutionOf, sourceExpired, statedAudio } from "./streamRanking";
+import { isWebReady, linkAvailability, matchesFileQuery, providerEpisodeFile, releaseClassScore, resolutionOf, sourceExpired, statedAudio } from "./streamRanking";
 import type { Stream, Video } from "./types";
 
 // Compare freshly returned rows. Neither a configured add-on address nor a signed
@@ -79,7 +79,49 @@ export function preferredFile(groups: StreamGroup[], key: string, episode: Video
   return matches.length === 1 && allowed(row) && playedFile(groups, row, episode, now, renewing) === key ? row : undefined;
 }
 
-function canonicalAddress(address: string) {
+/** A retry may change the address, never the named edition. Require the
+ *  actual leaf, release credit and quality on both copies. Version counters
+ *  on otherwise identical encodes vary within a single add-on release. */
+export function directRelease(row: Stream, episode: Video | null, title: string, year?: string) {
+  const path = directPath(row);
+  const file = row.behaviorHints?.filename;
+  if (!path || typeof file !== "string" || !file || !path.endsWith("/" + file) || row.infoHash || row.fileIdx !== undefined ||
+      !fileKey("", row, episode, Date.now(), "mounted") || releaseClassScore({ name: file }) <= 0 ||
+      !resolutionOf({ name: file }) || !/-(?!(?:dl|rip|ray|hdr|sdr|uhd|avc|hevc|av1|atmos|aac|[hx]26[45])\.)[a-z0-9][a-z0-9_]{1,39}\.(?:mp4|m4v|webm|mov|mkv)$/i.test(file)) return;
+  const words = (text: string) => text.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+  const name = words(title), leaf = words(file);
+  if (!name || !leaf.startsWith(name + " ")) return;
+  // Read the year after the complete catalogue title (which may itself end in a year).
+  const marker = leaf.slice(name.length + 1).split(" ", 1)[0];
+  if (episode) {
+    const number = /^s(\d+)e(\d+)$/.exec(marker);
+    if (!number || +number[1] !== episode.season || +number[2] !== episode.episode) return;
+  } else {
+    const catalogue = typeof year === "string" && year.match(/(?:19|20)\d\d/)?.[0];
+    if (!/^(?:19|20)\d\d$/.test(marker) || (catalogue && marker !== catalogue)) return;
+  }
+  const headings = new Set([name, name + " " + marker, leaf]);
+  for (const field of [row.title, row.description]) {
+    if (field != null && typeof field !== "string") return;
+    for (const line of field?.split(/[\r\n]/) ?? []) {
+      if (line.trim() && !headings.has(words(line)) && !/^audio\s*[:=]/i.test(line.trim())) return;
+    }
+  }
+  const link = new URL(row.url!);
+  const route = path.startsWith("/api/v1/proxy/") ? "proxy" : path.startsWith("/api/v1/debrid/playback/") ? "playback" : "direct";
+  // An opaque routing component is not a title. Any explicit film heading
+  // naming a second year or media file is contradictory evidence.
+  if (!episode) for (const folder of path.split("/").slice(0, -1)) {
+    if (/(?:^|\W)(?:19|20)\d\d(?:\W|$)|\.(?:mp4|m4v|webm|mov|mkv)$/i.test(folder) && !headings.has(words(folder))) return;
+  }
+  const group = row.behaviorHints?.bingeGroup;
+  if (group !== undefined && typeof group !== "string") return;
+  const release = group?.trim() ? file.replace(/([._])v\d+(?=[._](?:[hx]\.?26[45]|hevc|av1)\b)/i, "$1v") : file;
+  const key = JSON.stringify([link.origin, route, group, release.toLowerCase(), row.name, linkAvailability(row)]);
+  return { key, languages: statedAudio(row) };
+}
+
+export function canonicalAddress(address: string) {
   try {
     const url = new URL(address);
     url.searchParams.sort();

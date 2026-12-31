@@ -393,7 +393,8 @@ test("only a full trailer can seek once in place on a stall and its old timer ca
   const full = async () => {
     await player.play("https://media.test/trailer.mp4", "Film · Trailer", { trailer: true });
     const video = state.controls.at(-1).video;
-    Object.assign(video, { currentTime: 32, seekable: { length: 1, start: () => 0, end: () => 100 } });
+    const range = { length: 1, start: () => 0, end: () => 100 };
+    Object.assign(video, { currentTime: 32, seekable: range, buffered: range });
     video.dispatchEvent(new Event("playing"));
     return video;
   };
@@ -1751,7 +1752,7 @@ test("picture controls follow the admitted direct video, retire on a switch and 
   } finally { player.close(); }
 });
 
-async function brokenTrailer(t, kind = "error") {
+async function brokenTrailer(t, kind = "error", beforeFailure, options = {}) {
   const original = { document, location: globalThis.location, host: state.host, top: window.top };
   let watch;
   const dom = createFakeDom({ Base: globalThis.HTMLElement, createElement(tag) {
@@ -1779,7 +1780,7 @@ async function brokenTrailer(t, kind = "error") {
   let current = true;
   const url = "https://media.test/public-trailer.mp4";
   const trailerChoice = { id: "abcdefghijk", current: () => current };
-  await player.play(url, "Film · Trailer", { trailer: true, trailerChoice });
+  await player.play(url, "Film · Trailer", { trailer: true, trailerChoice, ...options });
   // This suite stubs the controls. Use their actual host structure for the trailer choice.
   const stage = host.appendChild(document.createElement("div"));
   stage.id = "pl-stage";
@@ -1787,17 +1788,25 @@ async function brokenTrailer(t, kind = "error") {
   const clip = state.controls.at(-1).video;
   Object.assign(clip, { currentSrc: url, currentTime: kind === "initial error" ? 0 : 59.72, seekable: { length: 0 } });
   if (kind !== "initial error") clip.dispatchEvent(new FakeEvent("playing"));
-  if (kind !== "stall") {
+  beforeFailure?.(clip, host);
+  if (kind === "correction") {
+    clip.seekable = clip.buffered = { length: 1, start: () => 0, end: () => 90 };
+    watch();
+    assert.ok(clip.currentTime > 59.72 && clip.currentTime < 59.82);
+    clip.seeking = true;
+    clip.dispatchEvent(new FakeEvent("seeking"));
+    watch();
+  } else if (kind !== "stall") {
     clip.error = { code: 2 };
     clip.dispatchEvent(new FakeEvent("error"));
   } else watch();
   assert.equal(host.querySelector("iframe"), null);
   const choice = host.querySelector(".trailer-alternative");
-  assert.ok(choice);
+  if (!beforeFailure) assert.ok(choice);
   return { clip, host, choice, retire() { current = false; } };
 }
 
-for (const kind of ["error", "stall"]) {
+for (const kind of ["error", "stall", "correction"]) {
   test("title-only " + kind + " at 59s keeps Back and offers a different cut only on a fresh click", async t => {
     const f = await brokenTrailer(t, kind);
     f.choice.click();
@@ -1853,4 +1862,189 @@ test("a user-started trailer that fails before first picture can offer its confi
   assert.equal(f.clip.currentTime, 0);
   f.choice.click();
   assert.equal(f.host.querySelector("iframe")?.src, "https://www.youtube-nocookie.com/embed/abcdefghijk?autoplay=0&rel=0");
+});
+
+for (const state of ["unchanged", "hidden", "new seek", "moved", "profile", "source", "stage"]) {
+  test("a late media error after a stuck trailer correction (" + state + ")", async t => {
+    const f = await brokenTrailer(t, "correction");
+    const { clip, host, choice } = f;
+    const position = clip.currentTime, source = clip.currentSrc;
+    if (state === "hidden") {
+      document.hidden = true;
+      document.dispatchEvent(new FakeEvent("visibilitychange"));
+    }
+    if (state === "new seek") clip.dispatchEvent(new FakeEvent("seeking"));
+    if (state === "moved") clip.currentTime += 0.05;
+    if (state === "profile") {
+      f.retire();
+      window.dispatchEvent(new Event("vortx:profile-changed"));
+    }
+    if (state === "source") clip.currentSrc += "?changed";
+    if (state === "stage") {
+      const stage = host.querySelector("#pl-stage");
+      stage.remove();
+      const replacement = host.appendChild(document.createElement("div"));
+      replacement.id = "pl-stage";
+      replacement.appendChild(document.createElement("div")).className = "pl-corner";
+    }
+    clip.error = { code: 2 };
+    clip.dispatchEvent(new FakeEvent("error"));
+    if (state === "hidden") {
+      assert.equal(host.querySelector(".trailer-alternative"), null);
+      document.hidden = false;
+      document.dispatchEvent(new FakeEvent("visibilitychange"));
+    }
+    clip.currentTime = position;
+    if (state === "source") clip.currentSrc = source;
+    window.dispatchEvent(new Event("focus"));
+    assert.equal(host.querySelector("iframe"), null);
+    const eligible = state === "unchanged" || state === "hidden";
+    const actions = host.querySelectorAll(".trailer-alternative");
+    assert.equal(actions.length, eligible ? 1 : 0);
+    if (state === "unchanged") assert.equal(actions[0], choice);
+    if (eligible) {
+      actions[0].click();
+      assert.match(host.querySelector("iframe")?.src, /autoplay=0/);
+    } else {
+      choice.click();
+      assert.equal(host.querySelector("iframe"), null);
+    }
+  });
+}
+
+test("a manual trailer offer follows Remote Playback changes and stops observing on close", async t => {
+  const remote = new EventTarget();
+  remote.state = "disconnected";
+  const f = await brokenTrailer(t, "error", clip => { clip.remote = remote; });
+  assert.ok(f.choice);
+  remote.state = "connecting";
+  remote.dispatchEvent(new Event("connecting"));
+  assert.equal(f.choice.isConnected, false);
+  remote.state = "disconnected";
+  remote.dispatchEvent(new Event("disconnect"));
+  assert.ok(f.host.querySelector(".trailer-alternative"));
+  player.close();
+  remote.dispatchEvent(new Event("disconnect"));
+  assert.equal(f.host.querySelector(".trailer-alternative"), null);
+});
+
+test("a suspended manual offer cannot follow a replay", async t => {
+  const f = await brokenTrailer(t);
+  document.hidden = true;
+  document.dispatchEvent(new FakeEvent("visibilitychange"));
+  f.clip.dispatchEvent(new FakeEvent("play"));
+  document.hidden = false;
+  document.dispatchEvent(new FakeEvent("visibilitychange"));
+  assert.equal(f.host.querySelector(".trailer-alternative"), null);
+});
+
+for (const reason of ["changed target", "new seek"]) {
+  test("a stuck picture correction cannot hide a later " + reason, async t => {
+    const f = await brokenTrailer(t, "correction");
+    if (reason === "changed target") f.clip.currentTime += 1;
+    else f.clip.dispatchEvent(new FakeEvent("seeking"));
+    f.choice.click();
+    assert.equal(f.host.querySelector("iframe"), null);
+  });
+}
+
+for (const edge of ["hidden", "PiP", "unfocused", "offline", "wireless", "mini", "TV", "controller"]) {
+  for (const during of [true, false]) test("a manual trailer offer follows " + edge + (during ? " at failure" : " after failure"), async t => {
+    let focused = true;
+    t.after(() => { delete navigator.onLine; });
+    const change = (clip, host, blocked) => {
+      document.hasFocus = () => focused;
+      if (edge === "hidden") document.hidden = blocked;
+      if (edge === "PiP") document.pictureInPictureElement = blocked ? clip : null;
+      if (edge === "unfocused") focused = !blocked;
+      if (edge === "offline") navigator.onLine = !blocked;
+      if (edge === "wireless") clip.webkitCurrentPlaybackTargetIsWireless = blocked;
+      if (edge === "mini") host.classList.toggle("pl-mini", blocked);
+      if (edge === "TV" || edge === "controller")
+        document.documentElement.classList.toggle(edge === "TV" ? "tv" : "controller-focus", blocked);
+      if (edge === "hidden") document.dispatchEvent(new FakeEvent("visibilitychange"));
+      else if (edge === "PiP") clip.dispatchEvent(new FakeEvent(blocked ? "enterpictureinpicture" : "leavepictureinpicture"));
+      else if (edge === "offline") window.dispatchEvent(new Event(blocked ? "offline" : "online"));
+      else if (edge === "wireless") clip.dispatchEvent(new FakeEvent("webkitcurrentplaybacktargetiswirelesschanged"));
+      else window.dispatchEvent(new Event(edge === "unfocused" && blocked ? "blur" : "focus"));
+    };
+    const f = await brokenTrailer(t, "error", (clip, host) => change(clip, host, during));
+    const offers = () => f.host.querySelectorAll(".trailer-alternative");
+    if (!during) {
+      assert.ok(f.choice);
+      change(f.clip, f.host, true);
+    }
+    assert.equal(offers().length, 0);
+    assert.equal(f.host.querySelector(".trailer-choice"), null);
+    change(f.clip, f.host, false);
+    change(f.clip, f.host, false);
+    assert.equal(offers().length, 1);
+    f.choice?.click(); // an old action cannot open or dismiss a replacement
+    assert.equal(f.host.querySelector("iframe"), null);
+    assert.equal(offers().length, 1);
+    offers()[0].click();
+    assert.match(f.host.querySelector("iframe")?.src, /autoplay=0/);
+  });
+}
+
+for (const edge of ["seeking", "ended", "hidden", "PiP", "mini", "TV", "controller", "owner"]) {
+  test("an unannounced " + edge + " change vetoes the current manual trailer action", async t => {
+    const f = await brokenTrailer(t);
+    if (edge === "seeking") f.clip.seeking = true;
+    if (edge === "ended") f.clip.ended = true;
+    if (edge === "hidden") document.hidden = true;
+    if (edge === "PiP") document.pictureInPictureElement = f.clip;
+    if (edge === "mini") f.host.classList.add("pl-mini");
+    if (edge === "TV" || edge === "controller") document.documentElement.classList.add(edge === "TV" ? "tv" : "controller-focus");
+    if (edge === "owner") f.retire();
+    f.choice.click();
+    assert.equal(f.host.querySelector("iframe"), null);
+  });
+}
+
+for (const event of ["storage", "vortx:profile-changed", "vortx:addons-changed"]) {
+  test("a stale trailer action disappears on " + event + " without a press", async t => {
+    const f = await brokenTrailer(t);
+    f.retire();
+    window.dispatchEvent(new Event(event));
+    assert.equal(f.choice.isConnected, false);
+    window.dispatchEvent(new Event("online"));
+    assert.equal(f.host.querySelector(".trailer-alternative"), null);
+    f.choice.click();
+    assert.equal(f.host.querySelector("iframe"), null);
+  });
+}
+
+for (const reason of ["kids", "restricted", "privatePlayback", "providerBound"]) {
+  test("the manual trailer frame is unavailable for " + reason, async t => {
+    const profile = (await import("./profiles.ts")).activeProfile();
+    if (reason === "kids" || reason === "restricted") {
+      const before = profile[reason];
+      profile[reason] = true;
+      t.after(() => { profile[reason] = before; });
+    }
+    const f = await brokenTrailer(t, "error", () => {}, { [reason]: true });
+    assert.equal(f.choice, null);
+    window.dispatchEvent(new Event("focus"));
+    assert.equal(f.host.querySelector(".trailer-alternative"), null);
+  });
+}
+
+test("the paused trailer frame keeps keyboard focus with Close while mounted", async t => {
+  const f = await brokenTrailer(t);
+  const outside = document.body.appendChild(document.createElement("a"));
+  f.choice.click();
+  const close = f.host.querySelector(".trailer-close");
+  assert.equal(document.activeElement, close);
+  const frame = f.host.querySelector("iframe");
+  frame.focus();
+  frame.dispatchEvent(new FakeEvent("focusin", { bubbles: true }));
+  assert.equal(document.activeElement, frame);
+  outside.focus();
+  outside.dispatchEvent(new FakeEvent("focusin", { bubbles: true }));
+  assert.equal(document.activeElement, close);
+  close.click();
+  outside.focus();
+  outside.dispatchEvent(new FakeEvent("focusin", { bubbles: true }));
+  assert.equal(document.activeElement, outside);
 });

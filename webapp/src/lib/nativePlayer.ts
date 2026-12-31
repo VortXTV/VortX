@@ -85,6 +85,8 @@ export interface NativePlayOptions {
   providerBound?: boolean;
   item?: NativeItem;
   startSeconds?: number;
+  /** Previous and a specific episode selection resume. Next and automatic advance start at zero. */
+  episodeStart?: "drawer" | "next";
   canControl?: () => boolean;
   checkedFile?: CheckedTorrentFile;
   introSuggestions?: boolean;
@@ -788,7 +790,11 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     seeksPending++;
     seasonFiles?.setSeeking(true);
     problem?.sample();
-    try { return await action(); } finally {
+    try {
+      const moved = await action();
+      if (moved === true) awaitingResume = false;
+      return moved;
+    } finally {
       seeksPending--;
       if (!seeksPending && canControl()) {
         seasonFiles?.setSeeking(false);
@@ -863,9 +869,11 @@ export async function playNative(stream: Stream, title: string, options: NativeP
 
   const item = options.item;
   const replayId = item?.id, replayType = item?.type, replayEpisode = item?.resumeId;
-  const resume = item && !live && !options.providerBound ? cwPosition(item.resumeId ?? item.id) : 0;
+  const resume = item && !live && !options.providerBound && options.episodeStart !== "next" ? cwPosition(item.resumeId ?? item.id) : 0;
   const start = options.startSeconds;
   const initialTime = start !== undefined && Number.isFinite(start) && start >= 0 ? start : resume > 5 ? resume : 0;
+  // mpv may publish the opening clock before --start has taken effect.
+  let awaitingResume = options.episodeStart === "drawer" && initialTime > 0;
   const soundViewer = viewerLocal("night-sound");
   let initialSound: PlaybackSound | undefined;
   try {
@@ -1107,6 +1115,8 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     position = { seconds: progress.positionMs / 1000, duration: progress.durationMs / 1000 };
     renderTime(host);
     if (!sessionBound || requestedNext) return;
+    if (awaitingResume && position.seconds < initialTime - 0.25) return;
+    awaitingResume = false;
     episodeClock = position;
     intro?.progress({ ...progress, paused });
     upcoming?.refresh();

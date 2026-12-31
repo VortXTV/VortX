@@ -193,7 +193,7 @@ const FILE_SIZE = /(?<![a-z0-9,+-])(?<!\d[._'’])((?:\d{1,3}(?:\p{Zs}\d{3}){1,2
 // recognised labels before parsing, retaining the decimal and grouping
 // guards for all other numbers. A year or layout needs an actual space.
 const NUMERIC_LABEL_BEFORE_SIZE = /(?<![a-z0-9])(?:(?:[xh][._-]?26[45]|av1|\d{3,5}\s*[x×]\s*\d{3,5}[pi]?)(?=[._\p{Zs}]+\d)|(?:(?:19|20)\d\d|[257]\.[01])(?=\p{Zs}+\d))/gu;
-function statedSize(text: string, mode: "preferGB" | "onlyGB" | "first" = "preferGB") {
+function statedSize(text: string, mode: "preferGB" | "onlyGB" | "first" = "preferGB", above = 0) {
   if (!/[mg]i?b/.test(text)) return null;
   const measures = text.replace(NUMERIC_LABEL_BEFORE_SIZE, "|");
   let mb = null;
@@ -206,7 +206,7 @@ function statedSize(text: string, mode: "preferGB" | "onlyGB" | "first" = "prefe
       !/(?<!\d)(?:2160|1440|1080|720|576|540|480)\p{Zs}+$/u.test(before)) continue;
     const amount = Number(match[1].replace(/\p{Zs}/gu, ""));
     const gb = amount / (isMB ? 1024 : 1);
-    if (!(gb > 0 && gb <= SIZE_SORT_CEILING_GB)) continue;
+    if (!(gb > above && gb <= SIZE_SORT_CEILING_GB)) continue;
     const base = match[0].endsWith("ib") ? 1024 : 1000;
     const size = { gb, bytes: Math.round(amount * base ** (isMB ? 2 : 3)), label: match[0].toUpperCase().replace("IB", "B") };
     if (!isMB || mode === "first") return size;
@@ -901,6 +901,13 @@ export function sizeForSort(s: Stream): number {
   return statedSize(measurementText(s))?.gb ?? 0;
 }
 
+/** A second file must respect every stated size. Sorting still shows one
+ *  label, and byte hints use the existing decimal GB limit. */
+export function exceedsCopySizeLimit(s: Stream, maxGB: number): boolean {
+  return maxGB > 0 && ((s.behaviorHints?.videoSize ?? 0) > maxGB * 1e9 ||
+    !!statedSize(measurementText(s), "first", maxGB));
+}
+
 /** Byte hints and human-readable labels must be compared in the same unit across episode mirrors. */
 export function episodeSizeBytes(s: Stream): number {
   const bytes = s.behaviorHints?.videoSize;
@@ -1027,9 +1034,13 @@ const AUDIO_ISO_CODES: Readonly<Record<string, string>> = {
 
 // A link or a positive add-on claim can inform the instant filter. Neither proves an account cache hit.
 function negativeCacheClaim(text: string): boolean {
-  return text.includes("⏳") || text.includes("⬇") || text.includes("uncached") || text.includes("not ready") ||
+  // Affirmative download labels describe a ready link. Leave every
+  // other negative signal visible, including a transfer to a service.
+  const pendingDownload = text.includes("download") && /(?<![a-z0-9])download(?![a-z0-9])/.test(text.replace(
+    /\b(?:ready[ \t]+to[ \t]+download|direct[ \t]+download|download[ \t]+ready)\b(?![ \t]+(?:to|into|on)\b)/g, ""));
+  return pendingDownload || text.includes("⏳") || text.includes("⬇") || text.includes("uncached") || text.includes("not ready") ||
     text.includes("❌") || text.includes("🎟") || PENDING_SERVICE.test(text) ||
-    /(?<![a-z0-9])(?:download|not[ ._-]+(?:yet[ ._-]+)?(?:in[ ._-]+)?(?:cached?|available|ready|instant)|cache[: ._-]+miss)(?![a-z0-9])/.test(text) ||
+    /(?<![a-z0-9])(?:not[ ._-]+(?:yet[ ._-]+)?(?:in[ ._-]+)?(?:cached?|available|ready|instant)|cache[: ._-]+miss)(?![a-z0-9])/.test(text) ||
     /(?:^|[⚡\]|:·{\n])[ \t]*(?:downloading|waiting|pending|queued|unavailable)[ \t]*(?=$|[|:·}\n])/u.test(text) ||
     /(?:^|[^a-z0-9])(?:not|non|no|un)[\s_-]*(?:yet[\s_-]*)?(?:cached?|instant|ready)(?![a-z0-9])/.test(text) ||
     /(?:^|[^a-z0-9])(?:cache[\s_-]*(?:miss|pending)|(?:cached?|instant)[:\s=_-]*[\[(]?\s*(?:false|no|0))(?![a-z0-9])/.test(text);
@@ -1602,6 +1613,9 @@ export function episodeFileFacts(stream: Stream, episode: Video, path: string, s
   const badges = chapterBadges(stream, path);
   let bonus = false;
   const tags = text.split(/[\r\n/]/).map(line => {
+    // A trailing clip marker may look like the release team's credit.
+    // Check the original member before stripping that credit for audio.
+    if (AUDIO_CHAPTER.test(line) && /[-_](?:samples?|trailers?|preview|extras?|bonus)\.(?:mkv|mp4|m4v|webm|avi|mov)$/.test(line)) bonus = true;
     const audio = read(withoutSecondaryLanguages(line), stream.behaviorHints?.filename ?? tail[tail.length-1]);
     // A show name can itself include a year or a language.
     const numbered = AUDIO_CHAPTER.exec(audio);

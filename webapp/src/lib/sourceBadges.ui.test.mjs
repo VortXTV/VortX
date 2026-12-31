@@ -13,7 +13,7 @@ const mocks = {
   "../lib/addon": 'export const supportsResource=()=>false, fetchMeta=async()=>globalThis.seriesFixture??{type:"movie",id:"fixture",name:"Film"}, fetchStreams=async()=>globalThis.groups, fetchSubtitles=async()=>[], fetchSimilar=async()=>[];',
   "../lib/player": 'export const play=async(url,title,options)=>{globalThis.plays++;globalThis.lastPlay={url,options}}, close=()=>{globalThis.playing=false},isPlayerOpen=()=>globalThis.playing,currentPlayToken=()=>0,setSkipSegments=()=>{};',
   "../lib/nativePlayer": 'export const playNative=async()=>{},releaseNative=()=>{};',
-  "../lib/trailer": 'export const resolveBackendTrailer=async()=>null,userTrailerLang=()=>"en";',
+  "../lib/trailer": 'export const resolveBackendTrailer=async()=>null,userTrailerLang=()=>"en",backendTrailerVideoUrl=()=>null;',
   "../lib/skip": 'export const fetchSkipSegments=async()=>[];',
   "../lib/account": 'export const currentSession=()=>null,signOut=()=>{},accountSyncStatus=()=>({}),retryAccountSync=()=>{};',
   "../lib/vault": 'export const sessionOwner=()=>({}),onSessionAuthority=()=>()=>{};',

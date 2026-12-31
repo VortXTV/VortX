@@ -2589,17 +2589,25 @@ test("editing personal scenes erases old pictures and guards the entire preview 
 });
 
 for (const surface of ["TV", "controller"]) {
-  test(surface + " reaches the current trailer recovery action without activating it on a held key", async t => {
+  test(surface + " keeps the paused cross-origin trailer out of remote navigation", async t => {
     const { trailerOffer } = await import("./trailerPlayback.ts");
     const saved = { create: document.createElement, location: globalThis.location, top: window.top };
     const ui = mount({ paused: true, media: { error: { code: 2 } } });
+    const original = globalThis.MutationObserver;
+    const observers = new Map();
+    globalThis.MutationObserver = class {
+      constructor(refresh) { this.refresh = refresh; }
+      observe(node) { observers.set(node, this); }
+      disconnect() { observers.clear(); }
+    };
+    t.after(() => { globalThis.MutationObserver = original; });
     const request = new AbortController();
     t.after(() => {
       request.abort();
       document.createElement = saved.create;
       globalThis.location = saved.location;
       window.top = saved.top;
-      document.documentElement.classList.remove("tv");
+      document.documentElement.classList.remove(mode);
       ui.dispose();
     });
     window.top = window;
@@ -2608,36 +2616,30 @@ for (const surface of ["TV", "controller"]) {
       saved.create.call(document, tag);
     const opened = [];
     ui.stage.focus();
+    const mode = surface === "TV" ? "tv" : "controller-focus";
+    document.documentElement.classList.add(mode);
     trailerOffer(ui.host, ui.video, "abcdefghijk", () => true, request.signal, frame => opened.push(frame))();
+    assert.equal(ui.stage.querySelector(".trailer-alternative"), null);
+    assert.equal(document.activeElement, ui.stage);
+    assert.equal(opened.length, 0);
+    document.documentElement.classList.remove(mode);
+    observers.get(document.documentElement)?.refresh();
     const choice = ui.stage.querySelector(".trailer-alternative");
     assert.ok(choice?.closest(".pl-corner.trailer-choice"));
-    if (surface === "TV") {
-      document.documentElement.classList.add("tv");
-      const press = (name, repeat = false) => {
-        const event = keydown(name, { repeat });
-        document.activeElement.dispatchEvent(event);
-        assert.ok(event.defaultPrevented);
-      };
-      press("ArrowUp");
-      assert.equal(document.activeElement, choice);
-      press("ArrowDown");
-      assert.equal(document.activeElement, ui.stage);
-      press("ArrowUp");
-      press("Select", true);
+    choice.focus();
+    if (surface === "controller") {
+      // The first press is delivered before controller-focus is set.
+      ui.controller.gamepad({ action: "select", repeat: false, multiplier: 1 });
       assert.equal(opened.length, 0);
-      press("Select");
-    } else {
-      const press = (action, repeat = false) => ui.controller.gamepad({ action, repeat, multiplier: 1 });
-      assert.equal(ui.controller.gamepadTarget(), ui.stage);
-      assert.ok(press("moveUp"));
-      assert.equal(document.activeElement, choice);
-      press("select", true);
-      assert.equal(opened.length, 0);
-      assert.ok(press("select"));
+      choice.focus();
     }
-    assert.equal(opened.length, 1);
+    document.documentElement.classList.add(mode);
+    observers.get(document.documentElement)?.refresh();
     assert.equal(document.activeElement, ui.stage);
-    assert.equal(ui.stage.querySelector(".trailer-alternative"), null);
-    assert.equal(ui.stage.querySelector(".trailer-choice"), null);
+    assert.equal(choice.isConnected, false);
+    choice.click();
+    assert.equal(opened.length, 0);
+    request.abort();
+    assert.equal(observers.size, 0);
   });
 }
