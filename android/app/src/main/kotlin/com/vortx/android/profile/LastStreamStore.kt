@@ -86,8 +86,17 @@ internal class LastStreamStore(
             return this
         }
 
+        // An alias can be corroborated without persisting a show name, file or playback URL.
+        fun rememberedSeries(series: String, country: String?, years: IntRange?): Boolean? {
+            val hint = format ?: return null
+            if (hint.series != digest(source.addon, series)) return null
+            return hint.country == country?.let { digest(series, it) } && (years == null || hint.year == null ||
+                hint.year in years || years.first == years.last && kotlin.math.abs(hint.year - years.first) == 1)
+        }
+
         fun upNextMatch(
             row: StreamSource, groups: List<StreamGroup>, profile: String, season: Int, episode: Int,
+            seasonYear: Int? = null,
         ): UpNextMatch {
             if (editionKey == null || format == null || installation == null ||
                 installation != installationFor(groups, row, profile)) return UpNextMatch.OTHER
@@ -96,11 +105,10 @@ internal class LastStreamStore(
             val candidate = next.formatFor(row.addon)
             if (candidate.series != format.series) return UpNextMatch.OTHER
             if (candidate.service != null && format.service != null && candidate.service != format.service ||
-                candidate.country != null && candidate.country != format.country ||
-                !next.agreesWithYear(mediaRef?.year) || !next.agreesWithYear(format.year) ||
-                !next.agreesWithYear(candidate.year)) return UpNextMatch.CONFLICT
-            if (candidate.country != format.country ||
-                format.height != null && candidate.height != null && format.height != candidate.height ||
+                candidate.country != format.country || !next.agreesWithYear(mediaRef?.year, seasonYear) ||
+                !next.agreesWithYear(format.year, seasonYear) || !next.agreesWithYear(candidate.year, seasonYear))
+                return UpNextMatch.CONFLICT
+            if (format.height != null && candidate.height != null && format.height != candidate.height ||
                 format.grade != null && candidate.grade != null && format.grade != candidate.grade) return UpNextMatch.OTHER
             val missingGroup = format.family == null || candidate.family == null
             if (missingGroup && (!format.independent || !candidate.independent)) return UpNextMatch.OTHER

@@ -44,6 +44,9 @@ internal class SourcePresentation(
         return true
     }
 
+    /** Only the current, already presented file can supply an alternate series title. */
+    fun presentedSource() = source.takeIf { progressOwner != null && accepts(expected) }
+
     /** Failure may precede the first playback receipt. It must still belong to this mount. */
     fun failedRow(video: Playable): StreamSource? = source.takeIf { accepts(video) }
 

@@ -70,8 +70,9 @@ internal class AdmittedPlayerPosition(private val playable: Playable) {
     var positionMs: Long = playable.startPositionMs.coerceAtLeast(0L)
         private set
 
-    fun observe(state: PlayerState, pending: Boolean, terminal: Boolean, required: PlaybackAudioIntent?) {
-        if (pending || terminal || state.hasError || state.hasEnded || state.engineFallbackReason != null ||
+    fun observe(state: PlayerState, pending: Boolean, terminal: Boolean, required: PlaybackAudioIntent?,
+                opening: ManualEpisodeResume? = null) {
+        if (opening?.protecting == true || pending || terminal || state.hasError || state.hasEnded || state.engineFallbackReason != null ||
             state.startupEvidence == PlaybackStartupEvidence.AWAITING ||
             !canReportPlayerProgress(playable, state.positionMs, state.durationMs)) return
         // Inventory changes can arrive before the asynchronous audio verdict is reflected in the UI.

@@ -16,11 +16,13 @@ internal class MpvMetadataLoadIdentity {
     private var clockUncertain = false
     private var readThrough = false
     private var discontinuity = false
+    private var inputSeekRevision: Long? = null
 
     fun begin(generation: Long) {
         this.generation = generation
         readThrough = false
         discontinuity = false
+        inputSeekRevision = null
         expected = null; expectClock(null); started = null; loaded = null; uncertain = false
         clockUncertain = false
     }
@@ -99,11 +101,20 @@ internal class MpvMetadataLoadIdentity {
         readThrough = accepts(read, generation, playing())
     }
 
-    fun readToEnd(generation: Long) = this.generation == generation && !uncertain && readThrough
+    fun readToEnd(generation: Long, revision: Long? = null) =
+        this.generation == generation && !uncertain && readThrough && inputSeekRevision == revision
 
-    fun seek() {
-        if (loaded != null) discontinuity = true
+    fun seek(revision: Long? = null) {
+        if (loaded != null) {
+            discontinuity = true
+            inputSeekRevision = revision
+        }
         readThrough = false
+    }
+
+    // Only the receipt for this commanded seek can open a fresh sampling window.
+    fun settledSeek(generation: Long, revision: Long) {
+        if (inputSeekRevision == revision && ownsLoadedEvent(generation)) discontinuity = false
     }
 
     fun ended(eof: Boolean = false) {

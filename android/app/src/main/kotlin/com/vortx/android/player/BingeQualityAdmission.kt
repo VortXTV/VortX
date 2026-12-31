@@ -9,7 +9,6 @@ import com.vortx.android.diagnostics.DiagnosticsLog
 import com.vortx.android.engine.StreamRanking
 import com.vortx.android.model.Playable
 import com.vortx.android.model.StreamSource
-import com.vortx.android.sources.SeriesSourceSticky
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -98,14 +97,13 @@ internal object BingeQualityAdmission {
     }
 
     /** Recheck the release and transport within the host's already admitted installation and file set. */
-    fun alternate(current: StreamSource?, options: List<StreamSource>, floor: Int, currentIsPeerToPeer: Boolean): StreamSource? {
-        if (current == null) return null
-        val preference = SeriesSourceSticky.Preference(current.addon, current.bingeGroup, floor)
+    fun alternate(state: PlayerSourceSwitchState, options: List<StreamSource>, floor: Int,
+                  verified: VerifiedEpisodeCopy? = null): StreamSource? {
+        val current = state.currentSource ?: return null
         return options.firstOrNull { option ->
             !playerSourceIsCurrent(option, current) &&
-                current.sameAutomaticRelease(option) &&
                 StreamRanking.meetsQualityFloor(option, floor) &&
-                StreamRanking.admitsBingeSource(option, preference, keepInstantSource = !currentIsPeerToPeer)
+                state.admitsAutomaticSource(option, verified)
         }
     }
 }

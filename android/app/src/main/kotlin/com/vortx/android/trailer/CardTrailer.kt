@@ -22,7 +22,7 @@ internal fun Catalog.offersReadOnlyTrailers() = readOnly && (isHomeWatchRail(id)
 
 /** Safe to evaluate while drawing the card. Only a menu selection may resolve metadata or media. */
 internal fun MetaItem.supportsCardTrailer(): Boolean {
-    if (type != MediaType.MOVIE && type != MediaType.SERIES || serverTitleOnly || inferredEditorialType ||
+    if (type != MediaType.MOVIE && type != MediaType.SERIES || liveEvidence || serverTitleOnly || inferredEditorialType ||
         continueWatchingUnavailableMessage != null || continueWatchingAdmission?.peerTarget != null ||
         continueWatchingPermit != null && continueWatchingAdmission == null) return false
     if (CanonicalContentIdentity.imdb(id) != null) return id.any { it in '1'..'9' }
@@ -37,6 +37,39 @@ internal fun MetaDetail.publicTrailerCard(): MetaItem? {
     val card = MetaItem(id, type, name, year = releaseInfo?.take(4), trailerYouTubeId = trailerYouTubeId)
     if (!card.supportsCardTrailer()) return null
     return card.takeIf { trailerYouTubeId != null || id.startsWith("tmdb:") || CanonicalContentIdentity.imdb(id) != null }
+}
+
+internal fun trailerViewerAllowed(kids: Boolean?, needsPicker: Boolean) = kids == false && !needsPicker
+
+/** An ordinary, current Continue Watching visit has the same public title as a catalogue visit. */
+internal fun MetaDetail.admittedTrailerCard(
+    expectedId: String, expectedType: MediaType, titleAllowed: Boolean, peer: Boolean,
+    station: Boolean, mix: Boolean, routeCurrent: Boolean, kids: Boolean?, needsPicker: Boolean,
+): MetaItem? {
+    if (id != expectedId || type != expectedType || !titleAllowed || peer || station || mix ||
+        !routeCurrent || !trailerViewerAllowed(kids, needsPicker)) return null
+    return publicTrailerCard()
+}
+
+internal fun MetaDetail.sameTrailerChoice(other: MetaDetail): Boolean {
+    if (id != other.id || type != other.type || trailerYouTubeId != other.trailerYouTubeId ||
+        liveEvidence != other.liveEvidence || queueBlocked != other.queueBlocked ||
+        hasEpisodeChoices != other.hasEpisodeChoices) return false
+    val files = directTrailer ?: return other.directTrailer == null
+    return other.directTrailer?.let(files::sameChoice) == true
+}
+
+/** Use only the files from this title response. A specifically requested dub never changes clips. */
+internal suspend fun chooseManualTrailer(
+    detail: MetaDetail?, key: String, languages: List<String>, explicitLanguage: Boolean, selectedDub: String?,
+    refused: () -> Boolean, host: suspend () -> Playable?,
+): Playable? {
+    val same = detail?.takeIf { selectedDub == null && it.trailerYouTubeId == key && !it.liveEvidence }
+    same?.directTrailer?.preferred(same, languages.firstOrNull(), explicitLanguage)?.let { return it }
+    val result = host()
+    currentCoroutineContext().ensureActive()
+    if (result != null || !refused()) return result
+    return same?.directTrailer?.afterRefusal(same, languages)
 }
 
 /** TMDB movie and series numbers overlap. A failed mapping can only fall back to the original typed id. */
@@ -62,6 +95,7 @@ internal suspend fun resolveCardTrailer(
     youtube: suspend (String) -> Playable?,
     discover: suspend (MetaItem) -> String? = { null },
     explicitLanguage: Boolean = false,
+    refusedKey: () -> String? = { null },
 ): Playable? {
     suspend fun admitted(): Boolean {
         currentCoroutineContext().ensureActive()
@@ -70,7 +104,7 @@ internal suspend fun resolveCardTrailer(
     if (!item.supportsCardTrailer() || !admitted()) return null
     val detail = if (item.trailerYouTubeId != null) null else {
         val loaded = metadata(item) ?: return null
-        if (!admitted() || loaded.type != item.type || loaded.id != item.id) return null
+        if (!admitted() || loaded.type != item.type || loaded.id != item.id || loaded.liveEvidence) return null
         loaded
     }
     val result = if (detail?.directTrailer != null && detail.trailerYouTubeId == null) {
@@ -80,7 +114,7 @@ internal suspend fun resolveCardTrailer(
         // invalid response, a rejected direct file, a private title or an owner change.
         val key = item.trailerYouTubeId ?: detail?.trailerYouTubeId ?: discover(item) ?: return null
         if (!admitted() || !trailerKey.matches(key)) return null
-        detail?.directTrailer?.preferred(detail, languages.firstOrNull(), explicitLanguage) ?: youtube(key)
+        chooseManualTrailer(detail, key, languages, explicitLanguage, null, { refusedKey() == key }) { youtube(key) }
     } ?: return null
     return result.takeIf { admitted() && it.isTrailer && it.mediaRef == null && it.playbackContext == null }
 }

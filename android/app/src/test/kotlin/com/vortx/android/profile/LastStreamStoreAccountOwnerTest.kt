@@ -93,6 +93,12 @@ class LastStreamStoreAccountOwnerTest {
         val proxy = exact.copy(url = exact.url!!.replace("/debrid/playback/", "/proxy/"))
         assertEquals(proxy, choose(rival, proxy).first())
         val resume = store().load("tt0001", MediaType.SERIES)
+        val replacement = exact.copy(sourceInstallation = SourceInstallation())
+        val installations = listOf(group(listOf(exact)), group(listOf(replacement), base + "-changed"))
+        assertEquals(LastStreamStore.UpNextMatch.TEAM,
+            resume!!.upNextMatch(exact, installations, profile, episode.season, episode.episode))
+        assertEquals(LastStreamStore.UpNextMatch.OTHER,
+            resume.upNextMatch(replacement, installations, profile, episode.season, episode.episode))
         assertEquals(rival, listOf(rival, exact).orderedForUpNext(resume, null, episode,
             listOf(group(listOf(rival, exact))), profile, SourcePrefsSnapshot.DEFAULT, false).first())
         assertEquals(rival, choose(rival, exact, pin = true).first())
@@ -121,7 +127,9 @@ class LastStreamStoreAccountOwnerTest {
                     if (choose(otherForeign, foreign, candidate, reading = preferred).firstOrNull() != candidate)
                         failures += "$word budget"
                 }
-                if (choose(otherForeign, foreign, reading = preferred).firstOrNull() != foreign) failures += "$word fallback"
+                if (choose(otherForeign, foreign, reading = preferred) != listOf(foreign)) failures += "$word fallback"
+                if (choose(otherForeign, reading = preferred).isNotEmpty()) failures += "$word alternate"
+                if (choose(otherForeign, reading = preferred, pin = true).isNotEmpty()) failures += "$word pinned"
                 if (choose(otherForeign, foreign, rival, reading = preferred.copy(preferredAudioOnly = true)) != listOf(rival))
                     failures += "$word strict"
             }
@@ -268,6 +276,8 @@ class LastStreamStoreAccountOwnerTest {
         watch(first, year = 2024)
         assertEquals(listOf("team", "rival"), order(rival, exact.copy(description = "Show (2022-2025) S01")))
         watch(first.replace("Show.", "Show.US.2022."))
+        assertTrue(order(exact).isEmpty())
+        assertTrue(order(rival).isEmpty())
         assertEquals(listOf("team"), order(row("wrong", next.replace("Show.", "Show.UK.2022.")),
             row("wrong-year", next.replace("Show.", "Show.US.1998.")),
             row("team", next.replace("Show.", "Show.US."))))

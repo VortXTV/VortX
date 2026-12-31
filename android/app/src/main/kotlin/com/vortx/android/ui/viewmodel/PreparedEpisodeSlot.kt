@@ -125,7 +125,7 @@ internal class PreparedEpisode(
 /** Both automatic and manual hosts consume the same prepared value through the acknowledged handoff. */
 internal fun preparedEpisodeHandoff(
     prepared: PreparedEpisode,
-    playable: Playable = prepared.playable,
+    playable: Playable = prepared.playable.copy(startPositionMs = 0L),
     commitGate: PlayerSourceSwitchCommitGate,
     isCurrent: () -> Boolean,
     install: (List<StreamGroup>) -> Unit,
@@ -133,7 +133,7 @@ internal fun preparedEpisodeHandoff(
     onPublished: () -> Unit = {},
 ): PlayerSourceSwitchResolution {
     var adoption: com.vortx.android.data.SourcePreparationAdoption? = null
-    return PlayerSourceSwitchResolution(playable.copy(startPositionMs = 0L), prepared.source, commitGate,
+    return PlayerSourceSwitchResolution(playable, prepared.source, commitGate,
         commitAuthorityIsCurrent = { isCurrent() && prepared.preparation.isCurrent() },
         commitAccepted = {
             adoption = checkNotNull(prepared.preparation.adopt()) { "Prepared episode expired" }

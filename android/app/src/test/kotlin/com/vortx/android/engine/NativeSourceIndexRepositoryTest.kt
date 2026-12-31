@@ -71,6 +71,8 @@ class NativeSourceIndexRepositoryTest {
         private val manifestName: String = "Fixture",
     ) : VortxRuntimeBindings {
         @Volatile var blockedMeta = false
+        var resume: Pair<String, Long>? = null
+        var resumeQueries = 0
         private var sequence = 0L
         private val states = mutableMapOf<Long, JSONObject>()
         private fun profile(id: String, owner: Boolean) = JSONObject().put("id", id).put("name", id)
@@ -104,7 +106,12 @@ class NativeSourceIndexRepositoryTest {
                     .put("addons", JSONArray().also { array -> addons.forEach { url -> array.put(JSONObject()
                         .put("transportUrl", url).put("manifest", JSONObject().put("id", "same-manifest-id").put("name", manifestName)
                             .put("catalogs", JSONArray()).put("resources", JSONArray(listOf("meta", "stream"))))) } }).toString()
-                "resume_point" -> JSONObject().put("kind", "resume_point").put("resume", JSONObject.NULL).toString()
+                "resume_point" -> {
+                    resumeQueries++
+                    val saved = resume?.takeIf { it.first == input.getString("id") }
+                    JSONObject().put("kind", "resume_point").put("resume",
+                        saved?.let { JSONObject().put("offsetMs", it.second) } ?: JSONObject.NULL).toString()
+                }
                 "meta" -> JSONObject().put("kind", "meta").put("meta", if (blockedMeta) JSONObject.NULL else input.get("meta")).toString()
                 else -> "{\"kind\":\"error\"}"
             }
@@ -1118,6 +1125,38 @@ class NativeSourceIndexRepositoryTest {
                 assertTrue(generateSequence { updates.tryReceive().getOrNull() }.all { update -> update.groups.none { it.base == SourceIndexClient.GROUP_ID } })
             } finally { gate.countDown(); pending.cancelAndJoin(); updates.close() }
         } }
+    }
+
+    @Test fun preparedEpisodeRefreshesOnlyItsCurrentOwnersExactSavedSpotWithoutAnotherFetch() = runBlocking {
+        val transport = Transport()
+        val runtime = Runtime(defaultAddons).apply { resume = episode.id to 36_000L }
+        open(transport, runtime).use { session ->
+            val repo = NativeCatalogRepository(sessionProvider = { session })
+            val prep = requireNotNull(repo.openSourcePreparation(MediaType.SERIES, "tt123456", episode))
+            try {
+                prep.updates().collect {}
+                val row = prep.groups.ordinary().single()
+                val video = prep.resolve(row).getOrThrow()
+                assertEquals(36_000L, video.startPositionMs)
+                val fetches = transport.streamCalls.get()
+                runtime.resume = episode.id to 83_000L
+                assertEquals(83_000L, repo.preparedEpisodePositionMs(prep, row, video, episode))
+                runtime.resume = "other" to 400_000L
+                assertEquals(0L, repo.preparedEpisodePositionMs(prep, row, video, episode))
+                val reads = runtime.resumeQueries
+                assertNull(repo.preparedEpisodePositionMs(prep, row, video, episode.copy(id = "other")))
+                assertNull(repo.preparedEpisodePositionMs(prep, row, video, episode.copy(season = 8)))
+                assertNull(repo.preparedEpisodePositionMs(prep, row, video, episode.copy(episode = 4)))
+                val identity = requireNotNull(video.playbackContext)
+                assertNull(repo.preparedEpisodePositionMs(prep, row,
+                    video.copy(playbackContext = identity.copy(nativeSessionRevision = -1)), episode))
+                assertNull(repo.preparedEpisodePositionMs(prep, row.copy(nativePlaybackToken = null), video, episode))
+                session.dispatch(listOf(JSONObject().put("type", "switch_profile").put("id", "guest")))
+                assertNull(repo.preparedEpisodePositionMs(prep, row, video, episode))
+                assertEquals(reads, runtime.resumeQueries)
+                assertEquals(fetches, transport.streamCalls.get())
+            } finally { prep.close() }
+        }
     }
 
     @Test fun preparedPoolUsesFreshExactEpisodeAndRejectsMismatchedCoordinates() = runBlocking {

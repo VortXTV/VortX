@@ -6,6 +6,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -69,6 +70,18 @@ internal fun DetailTrailerOffer(
     }
 }
 
+/** The player has closed. Keep a failed tap only for the original visit on the foreground shell. */
+@Composable
+internal fun rememberFailedTrailer(visit: Long, tv: Boolean, current: () -> Boolean): MutableState<ManualTrailerOffer?> {
+    val failed = remember(visit) { mutableStateOf<ManualTrailerOffer?>(null) }
+    failed.value?.let { offer ->
+        TrailerOfferDialog(offer, tv, { failed.value === offer && current() }) {
+            if (failed.value === offer) failed.value = null
+        }
+    }
+    return failed
+}
+
 /** Only the confirmation button may open the official app. Back and pause retire this tap. */
 @Composable
 internal fun TrailerOfferDialog(offer: ManualTrailerOffer, tv: Boolean, current: () -> Boolean, close: () -> Unit) {
@@ -89,7 +102,7 @@ internal fun TrailerOfferDialog(offer: ManualTrailerOffer, tv: Boolean, current:
             offer.dismiss()
         }
     }
-    if (!active() || !unavailable && !offer.available()) {
+    if (!lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) || !active() || !unavailable && !offer.available()) {
         LaunchedEffect(offer) { stop() }
         return
     }
@@ -105,6 +118,7 @@ internal fun TrailerOfferDialog(offer: ManualTrailerOffer, tv: Boolean, current:
     AlertDialog(
         onDismissRequest = ::stop,
         properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
+        title = { if (!unavailable) Text(stringResource(R.string.card_trailer_unavailable)) },
         text = { Text(stringResource(if (unavailable) R.string.video_shelf_unavailable else R.string.card_trailer_youtube_audio)) },
         confirmButton = {
             if (unavailable) TextButton(onClick = ::stop, modifier = Modifier.focusRequester(focus)) { Text(stringResource(android.R.string.ok)) }

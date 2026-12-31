@@ -7,7 +7,9 @@ import com.vortx.android.model.Playable
 import com.vortx.android.model.StreamSource
 import com.vortx.android.player.PlaybackOwnerEpoch
 import com.vortx.android.player.PlaybackOwnerToken
+import com.vortx.android.singularity.LanguageIndexClient
 import java.net.URI
+import java.util.Locale
 import org.json.JSONObject
 
 /** Only the selected detail may offer these files, and only on an explicit Trailer tap. */
@@ -25,10 +27,16 @@ class DirectTrailer private constructor(
     internal fun accepts(detail: MetaDetail) = detail.id == id && detail.type == type &&
         detail.directTrailer === this && detail.trailerYouTubeId == youtube && PlaybackOwnerEpoch.isCurrent(owner)
 
+    internal fun sameChoice(other: DirectTrailer): Boolean =
+        owner === other.owner && PlaybackOwnerEpoch.isCurrent(owner) && id == other.id && type == other.type &&
+            youtube == other.youtube && files.size == other.files.size && files.indices.all { i ->
+                files[i].url == other.files[i].url && files[i].language == other.files[i].language
+            }
+
     internal fun playable(detail: MetaDetail, languages: List<String>): Playable? {
         if (youtube != null || !accepts(detail)) return null
         val selected = languages.firstNotNullOfOrNull { code ->
-            files.firstOrNull { it.language == code.substringBefore('-').lowercase() }
+            files.firstOrNull { it.language == languageCode(code) }
         } ?: files.first()
         return native(detail, selected)
     }
@@ -37,10 +45,19 @@ class DirectTrailer private constructor(
      * cannot silently switch clips or be replaced by an unlabelled provider file. */
     internal fun preferred(detail: MetaDetail, language: String?, explicit: Boolean): Playable? {
         if (youtube == null || !accepts(detail)) return null
-        val code = language?.substringBefore('-')?.substringBefore('_')?.lowercase()
+        val code = language?.let(::languageCode)
         val selected = files.firstOrNull { code != null && it.language == code }
             ?: files.firstOrNull { !explicit && it.language == null } ?: return null
         return native(detail, selected)
+    }
+
+    /** Only a confirmed refusal permits the next preferred language or an unlabelled file. */
+    internal fun afterRefusal(detail: MetaDetail, languages: List<String>): Playable? {
+        if (youtube == null || !accepts(detail)) return null
+        val file = languages.firstNotNullOfOrNull { language ->
+            files.firstOrNull { it.language == languageCode(language) }
+        } ?: files.firstOrNull { it.language == null } ?: return null
+        return native(detail, file)
     }
 
     private fun native(detail: MetaDetail, selected: File): Playable? {
@@ -50,6 +67,15 @@ class DirectTrailer private constructor(
     }
 
     internal companion object {
+        private val languageNames by lazy {
+            Locale.getISOLanguages().associateBy { Locale.forLanguageTag(it).getDisplayLanguage(Locale.ENGLISH).lowercase() }
+        }
+
+        private fun languageCode(raw: String): String {
+            val value = raw.trim().lowercase()
+            return LanguageIndexClient.foldLanguage(value) ?: languageNames[value] ?: value
+        }
+
         private val restricted = setOf("ytId", "infoHash", "fileIdx", "nzbUrl", "nzbUrls", "servers",
             "externalUrl", "vortxProvider", "headers", "requestHeaders", "proxyHeaders",
             "drm", "drmInfo", "license", "licenseUrl")
@@ -96,7 +122,7 @@ class DirectTrailer private constructor(
                         continue
                     }
                     val language = (row.opt("language") as? String ?: row.opt("lang") as? String)
-                        ?.substringBefore('-')?.substringBefore('_')?.lowercase()
+                        ?.let(::languageCode)
                     candidates.add(File(url, key, language))
                 }
             }

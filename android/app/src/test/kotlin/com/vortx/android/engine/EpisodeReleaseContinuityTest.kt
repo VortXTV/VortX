@@ -377,20 +377,21 @@ class EpisodeReleaseContinuityTest {
         assertTrue(missing.toString(), missing.isEmpty())
     }
 
-    @Test fun anInlinePackFolderStillHasToAgreeWithTheExactMemberAndQuality() {
+    @Test fun anInlinePackFolderCannotOverrideTheMembersQualityOrChangeItsIdentity() {
         val missing = mutableSetOf<String>()
         val original = row(1)
         val wanted = row(2)
         for (separator in listOf("/", "\\", " | ", " > ", " → ", " ➡️ ", " - ")) {
             for (manual in listOf(null, pick)) {
                 fun sent(folder: String, file: StreamSource = wanted) = file.copy(description = "📁 $folder$separator" + file.filename)
-                for (title in listOf("Test.Series.S01.1080p.WEB-DL.DDP5.1.H.264-NTb", "Test Series S01 1080p WEB-DL")) {
+                for (title in listOf("Test.Series.S01.1080p.WEB-DL.DDP5.1.H.264-NTb", "Test Series S01 1080p WEB-DL",
+                    "Test Series S01 720p WEB-DL", "Test Series S01 1080p BluRay")) {
                     val offered = sent(title)
                     if (select(original, offered, manual = manual) != listOf(offered) ||
                         select(sent(title, original), offered, manual = manual) != listOf(offered)) missing += title + separator
                 }
-                for (wrong in listOf("Test Series S02 1080p WEB-DL", "Test Series S01 720p WEB-DL",
-                    "Test Series S01 1080p BluRay", "Test Series S01E03 1080p WEB-DL", "Test Series UK S01 1080p WEB-DL",
+                for (wrong in listOf("Test Series S02 1080p WEB-DL", "Test Series S01E03 1080p WEB-DL",
+                    "Test Series UK S01 1080p WEB-DL",
                     "Test Series S01 1080p WEB-DL-FLUX", "Test Series S01 1080p WEB-DL/sample.mkv"))
                     assertTrue(wrong + separator, select(original, sent(wrong), manual = manual).isEmpty())
             }
@@ -659,7 +660,7 @@ class EpisodeReleaseContinuityTest {
         }
         val mistakes = mutableListOf<String>()
         val routes = listOf("f@", "dl/stamp@", "Test.Series/Season%2001", "media?token=stamp@",
-            "api/v1/debrid/playback/config/-/FHBlQSm@", "api/v1/proxy/e.SYNTHETIC@", "media")
+            "api/v1/debrid/playback/config/-/FHBlQSm@", "api/v1/proxy/e.SYNTHETIC@", "api/v1/proxy/SYNTHETIC@", "media")
         for ((i, path) in routes.withIndex()) for (host in listOf(owner, "$owner:8080", "93.184.216.34")) {
             val from = file(1, path, host)
             val to = file(2, path, host)
@@ -686,7 +687,23 @@ class EpisodeReleaseContinuityTest {
             good.copy(url = null, infoHash = "a".repeat(40)), good.copy(nativePlaybackToken = from.nativePlaybackToken))
         for ((i, row) in bad.withIndex()) if (offer(from, row).isNotEmpty() || offer(from, row, manual = pick).isNotEmpty())
             mistakes += "unsafe $i"
-        for (unsafe in listOf("127.0.0.1", "localhost", "169.254.1.1", "100.64.0.1", "0.0.0.0", "192.0.2.1", "224.0.0.1"))
+        val proxy = file(1, "api/v1/proxy/SYNTHETIC@")
+        for (badProxy in listOf(file(2, "api/v1/proxy/SYNTHETIC@", "$owner:7777"),
+            file(2, "api/v1/proxy/SYNTHETIC@", "other.example.org"), file(3, "api/v1/proxy/SYNTHETIC@"),
+            file(2, "api/v1/proxy/SYNTHETIC@?redirect=true"), file(2, "api/v1/proxy/second/target"),
+            file(2, "api/v1/proxy/some.mkv"), file(2, "api/v1/proxy/SYNTHETIC@").copy(filename = null)))
+            if (offer(proxy, badProxy).isNotEmpty()) mistakes += "proxy"
+        for (host in listOf("100.64.0.1:3000", "100.127.255.254:3000")) {
+            for (path in listOf("media", "api/v1/debrid/playback/config/-/FHBlQSm@")) {
+                val prior = file(1, path, host)
+                val wanted = file(2, path, host)
+                if (offer(prior, wanted) != listOf(wanted) || offer(prior, file(3, path, host)).isNotEmpty() ||
+                    offer(prior, file(2, path, "100.64.1.1:3000")).isNotEmpty()) mistakes += "home $host"
+            }
+        }
+        for (host in listOf("100.63.255.255:3000", "100.128.0.1:3000"))
+            if (offer(file(1, "media", host), file(2, "media", host)).isNotEmpty()) mistakes += "public $host"
+        for (unsafe in listOf("127.0.0.1", "localhost", "169.254.1.1", "0.0.0.0", "192.0.2.1", "224.0.0.1"))
             if (proof(file(1, "f@", unsafe)) != null) mistakes += "reserved $unsafe"
         val expiring = file(1, "media?token=a&expires=9999999999")
         for (route in listOf("media?token=a&expires=1234567890", "media?token=x&token=y", "dl?auth=key",
@@ -881,12 +898,13 @@ class EpisodeReleaseContinuityTest {
         for (manual in listOf(null, pick)) for (separator in listOf("/", " ┈➤ ", " ➜ ", " ⤷ ", " ⟶ ", " ➡️ ")) {
             fun sent(folder: String, row: StreamSource) = row.copy(description = "📁 $folder$separator" + row.filename)
             for (folder in listOf("Test Series", "Test Series S01", "Test Series S01 1080p", "Test Series S01 WEB-DL",
-                "Test Series/Season 1", "Test.Series.S01.COMPLETE", "Test Series S01-S04", "Test Series S01 1080p WEB-DL")) {
+                "Test Series/Season 1", "Test.Series.S01.COMPLETE", "Test Series S01-S04", "Test Series S01 1080p WEB-DL",
+                "Test Series S01 720p", "Test Series S01 BluRay")) {
                 val offered = sent(folder, target)
                 if (select(sent(folder, before), offered, manual = manual) != listOf(offered)) failures += folder + separator
             }
             for (wrong in listOf("Other Show", "Trailers", "Extras", "Test Series Extras", "Test Series S02",
-                "Test Series S01 720p", "Test Series S01 BluRay", "Test Series S01 1080p WEB-DL-FLUX",
+                "Test Series S01 1080p WEB-DL-FLUX",
                 "Test Series S01E03", "Test Series/Other Show", "Test Series UK S01", "Test Series/Season 2"))
                 if (select(before, sent(wrong, target), manual = manual).isNotEmpty()) failures += "wrong $wrong"
         }
@@ -1487,14 +1505,15 @@ class EpisodeReleaseContinuityTest {
             val other = row(2, row(2).filename!!.replace("-NTb", "-Other"), "other")
             fun folder(n: Int, name: String) = row(n).let { it.copy(description = name + separator + it.filename) }
             for (name in listOf("Test Series S01 1080p WEB-DL + Extras", "Test Series S01-S09 + Movie + Extras 1080p",
-                "Test Series S01-S09 + Movie + Extras 1080p/Season 1", "Test Series S01 VOSTFR 1080p WEB-DL")) {
+                "Test Series S01-S09 + Movie + Extras 1080p/Season 1", "Test Series S01 VOSTFR 1080p WEB-DL",
+                "Test Series S01 720p + Extras")) {
                 val chosen = folder(2, name)
                 if (select(row(1), chosen, manual = manual).firstOrNull() != chosen ||
                     select(folder(1, name), chosen, manual = manual).firstOrNull() != chosen ||
                     select(row(1), other, chosen, manual = manual).firstOrNull() != chosen) missing += name + separator
             }
             for (name in listOf("Extras", "Trailers", "Other Show S01 + Extras", "Test Series S02 + Extras",
-                "Test Series S01 1080p WEB-DL + Extras/Trailers", "Test Series S01 720p + Extras",
+                "Test Series S01 1080p WEB-DL + Extras/Trailers",
                 "Test Series S01 + Extras/Other Show", "Test Series S01 + Extras/Season 2"))
                 if (select(row(1), folder(2, name), manual = manual).isNotEmpty()) missing += "wrong $name"
         }

@@ -129,7 +129,8 @@ class BingePrefetchScreenWiringTest {
         val retry = screen.substringAfter("val dispatch = currentOnSourceFailed?.let", "")
             .substringBefore("// The auto-hide countdown")
         assertTrue(retry.contains("ownsFailure && !runtimeMismatch && (stallError || latestState.hasError)"))
-        assertTrue(retry.contains("failed(positionMs, renewable, nearEnd)"))
+        assertTrue(retry.contains("failed(mountedSource.retryPosition(positionMs), renewable, nearEnd,"))
+        assertTrue(retry.contains("mountedSource.episodeResume?.pending == true)"))
         assertTrue("retry still forwards the discarded terminal sample",
             retry.contains("dispatch(progressTimeline.retryPositionMs(latestState, currentPlayable, admission.position.positionMs))"))
         assertFalse(retry.contains("dispatch(latestState.positionMs"))

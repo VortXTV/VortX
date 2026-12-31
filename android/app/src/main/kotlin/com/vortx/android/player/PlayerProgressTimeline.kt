@@ -1,6 +1,7 @@
 package com.vortx.android.player
 
 import com.vortx.android.cast.CastConfirmedProgress
+import com.vortx.android.cast.CastSeekStamp
 import com.vortx.android.integrations.PlaybackScrobbler
 import com.vortx.android.integrations.TrackerPosition
 import com.vortx.android.model.Playable
@@ -52,6 +53,59 @@ private fun PlayerState.hasPresentedSource(): Boolean {
 internal fun PlayerPlaybackSessionKey.ownsPlaybackReceipt(current: PlayerPlaybackSessionKey, engineMatches: Boolean) =
     engineMatches && outerSessionId == current.outerSessionId && revision == current.revision && playable === current.playable
 
+/** One opening seek per physical decoder load. Only measured telemetry can confirm it. */
+internal class ManualEpisodeResume(private val targetMs: Long) {
+    var protecting = true
+        private set
+    private var engineToken: Any? = null
+    private var load = 0L
+    private var attempted = false
+    private var issuedRevision: Long? = null
+    private var viewerTarget: Long? = null
+    val pending get() = protecting && viewerTarget == null
+    val protectedPositionMs get() = (viewerTarget ?: targetMs).takeIf { protecting }
+
+    fun retire() { protecting = false }
+
+    // Record an accepted viewer command synchronously, even before the first duration or frame.
+    fun viewerSeek(before: PlayerState, after: PlayerState, target: Long) {
+        if (!protecting || before.seekLoad != after.seekLoad || before.seekRevision == after.seekRevision) return
+        viewerTarget = after.seekTargetMs ?: after.seekLandingMs ?: target.coerceAtLeast(0L)
+    }
+
+    fun observe(token: Any, state: PlayerState, seek: (Long) -> PlayerState) {
+        if (!protecting) return
+        if (engineToken !== token || load != state.seekLoad) {
+            engineToken = token
+            load = state.seekLoad
+            attempted = false
+            issuedRevision = null
+        }
+        if (state.seekRevision != state.seekLoad && state.seekRevision != issuedRevision) {
+            // A viewer's own accepted seek, including a rewind to zero, supersedes this jump.
+            viewerTarget = state.seekTargetMs ?: state.seekLandingMs ?: viewerTarget
+            if (state.hasPlaybackReceipt() && state.seekLandingMs != null) retire()
+            return
+        }
+        if (!state.hasPlaybackReceipt() || state.durationMs <= 0L) return
+        val override = viewerTarget
+        if (override != null) {
+            if (kotlin.math.abs(state.positionMs - override) <= 2_000L || state.positionMs >= override) retire()
+        } else if (state.seekRevision != state.seekLoad) {
+            val landed = state.seekLandingMs ?: return
+            if (kotlin.math.abs(landed - targetMs) <= 2_000L || state.positionMs >= targetMs) retire()
+        } else if (targetMs >= state.durationMs - 10_000L || state.positionMs >= targetMs) {
+            // The file is already over at this point, or normal playback has reached it.
+            retire()
+        } else if (!attempted) {
+            attempted = true
+            val issued = seek(targetMs)
+            if (issued.seekLoad == state.seekLoad && issued.seekRevision > state.seekRevision)
+                issuedRevision = issued.seekRevision
+        }
+    }
+}
+
 /** Shared by the production Cast callback, local tick and final-dispose/intentional-exit paths. */
 internal class PlayerProgressTimeline(
     private val owner: String,
@@ -61,6 +115,18 @@ internal class PlayerProgressTimeline(
     private val emit: (PlayerProgressSnapshot) -> Unit,
     private val mountedState: (() -> PlayerState?)? = null,
 ) {
+    var episodeResume: ManualEpisodeResume? = null
+
+    // Cast asks for this both at LOAD and at the receiver's first acknowledgment.
+    fun localCastStart(stamp: CastSeekStamp?) = stamp.takeUnless { episodeResume?.protecting == true }
+
+    fun resumeEpisode(sample: PlayerState, token: Any, seek: (Long) -> PlayerState) {
+        val opening = episodeResume?.takeIf { it.protecting } ?: return
+        if (closed || remoteActive || remoteProtected || originalPlaybackOwner?.isActive != true ||
+            mountedState?.invoke() !== sample || !admitted() || !valid(sample.positionMs, sample.durationMs)) return
+        opening.observe(token, sample, seek)
+    }
+
     private var remote: PlayerProgressSnapshot? = null
     private var remoteActive = false
     private var awaitingLocalResume: Long? = null
@@ -117,6 +183,7 @@ internal class PlayerProgressTimeline(
             }
             return
         }
+        if (point != null) episodeResume?.retire()
         if (active && !remoteActive && point == null) remote = null
         if (point != null) remote = PlayerProgressSnapshot(owner, point.positionMs, point.durationMs,
             resumeOnly = beforeReceiverStoryEnd(point.positionMs) && point.durationMs > 0 &&
@@ -139,7 +206,7 @@ internal class PlayerProgressTimeline(
     }
     private fun flushRemote() { remote?.let(::publish) }
     private fun publish(point: PlayerProgressSnapshot, confirmed: Boolean = false) {
-        if (closed || !admitted() || !valid(point.positionMs, point.durationMs)) return
+        if (closed || episodeResume?.protecting == true || !admitted() || !valid(point.positionMs, point.durationMs)) return
         confirmedLocal = point.takeIf { confirmed }
         // The terminal callback, an explicit exit and disposal can all see the same mounted point.
         // A promotion at the same position is distinct because resumeOnly changes.
@@ -269,7 +336,8 @@ internal class PlayerProgressTimeline(
 
     private fun track(playing: Boolean, positionMs: Long, durationMs: Long) {
         val session = tracker ?: return
-        if (closed || originalPlaybackOwner?.isActive != true || !admitted() || !valid(positionMs, durationMs)) return
+        if (closed || episodeResume?.protecting == true || originalPlaybackOwner?.isActive != true ||
+            !admitted() || !valid(positionMs, durationMs)) return
         val point = TrackerPosition(positionMs, durationMs)
         if (playing) session.value?.start(point)
         else if (session.isInitialized()) session.value?.pause(point)

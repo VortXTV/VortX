@@ -32,6 +32,7 @@ import androidx.media3.exoplayer.hls.HlsManifest
 import androidx.media3.exoplayer.hls.playlist.HlsMediaPlaylist
 import com.vortx.android.engine.ArchiveReplayPolicy
 import com.vortx.android.trailer.TrailerPictureProgress
+import com.vortx.android.trailer.recordTrailerPlaylistError
 import com.vortx.android.iptv.LiveProgrammeAccess
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.DefaultDataSource
@@ -441,6 +442,13 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
                 load(origin.copy(transportUrl = null), playWhenReady = player.playWhenReady,
                     remountPositionMs = _state.value.seekTargetMs, retryOrigin = origin)
                 return
+            }
+            // A playlist runs outside the file proxy. Attribute only a terminal HTTP response
+            // to the current tagged delivery, never a timeout or an outgoing player callback.
+            if (original?.isTrailer == true && player.playerError === error && displayMediaGeneration() != null) {
+                generateSequence<Throwable>(error) { it.cause }.take(8)
+                    .filterIsInstance<androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException>()
+                    .firstOrNull()?.let { original.recordTrailerPlaylistError(it.responseCode, it.dataSpec.uri.toString()) }
             }
             retireOwnedSubtitle()
             embeddedReference?.retire(); embeddedReference = null; embeddedReferenceLoad = null

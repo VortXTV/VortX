@@ -71,7 +71,8 @@ class EpisodeEndWiringTest {
         assertTrue(recovery.contains("engineHolder.get() !== engine"))
         val ladder = screen.substringAfter("var sourceFailureDispatched").substringBefore("dispatch(admission.position.positionMs)")
         assertTrue(ladder.indexOf("episodeStopAction(") in 0 until ladder.indexOf("currentOnSourceFailed"))
-        assertTrue(ladder.contains("failed(positionMs, renewable, nearEnd)"))
+        assertTrue(ladder.contains("failed(mountedSource.retryPosition(positionMs), renewable, nearEnd,"))
+        assertTrue(ladder.contains("mountedSource.episodeResume?.pending == true)"))
         for (path in listOf("ui/VortXApp", "ui/tv/TvApp")) {
             val host = source(path)
             assertTrue(path, host.contains("episodeRecoveryPending = retryingSource && recoveringNearEnd"))
