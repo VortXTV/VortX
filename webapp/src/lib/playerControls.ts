@@ -199,7 +199,14 @@ export interface PlayerControlsCtx {
   /** The main browser player still owns a confirmed manual Next target. */
   systemNextAllowed?: (confirm: boolean) => boolean;
   /** A single episode's automatic advance. A retired source has no authority. */
-  autoAdvance?: { status(): "ready" | "stay" | "requested" | null; staying?(): boolean; stay(keepWarm?: boolean): void };
+  autoAdvance?: {
+    status(): "ready" | "stay" | "requested" | null;
+    interrupted?(): { position: number; duration: number } | undefined;
+    readyAfterFailure?(): boolean;
+    afterFailure?(): void;
+    staying?(): boolean;
+    stay(keepWarm?: boolean): void;
+  };
   upNext?: UpNext;
   /** Manually advance to the next fallback source (present only when a fallback exists). */
   onTryNextSource?: () => void;
@@ -269,7 +276,7 @@ export interface PlayerController {
   manualSkip?(): boolean;
   /** The episode ended and `next` would start the following one: roll on, or ask "Still watching?" first. */
   atEpisodeEnd(next: () => void): void;
-  atEpisodeFailure?(position: number, duration: number): boolean;
+  atEpisodeFailure?(): boolean;
   atFeatureEnd(): void;
   /** Remove listeners + timers. */
   dispose(): void;
@@ -801,7 +808,34 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   nextButton?.addEventListener("click", requestNextEpisode);
   const skipCorner = host.querySelector<HTMLElement>(".pl-corner");
   let upcoming: ReturnType<typeof mountUpNext> | undefined;
-  let interrupted: { position: number; duration: number } | undefined;
+  let failureSeconds = 0, failureTimer: number | undefined;
+  const cancelFailureTimer = () => {
+    if (failureTimer === undefined) return;
+    window.clearInterval(failureTimer);
+    failureTimer = undefined;
+    failureSeconds = 0;
+    document.removeEventListener("visibilitychange", cancelFailureTimer);
+    window.removeEventListener("pagehide", cancelFailureTimer);
+    renderStay();
+  };
+  const canAdvanceAfterFailure = () => !disposed && !mini?.active() && !panelOpen() && actions.panel.hidden &&
+    !stillWatching.isPrompting() && !document.pictureInPictureElement && !document.hidden &&
+    !!upcoming?.visible() && upcoming.root.isConnected && !upcoming.root.hasAttribute("inert") &&
+    !!ctx.autoAdvance?.readyAfterFailure?.();
+  const startFailureTimer = () => {
+    if (!canAdvanceAfterFailure()) return;
+    failureSeconds = 10;
+    failureTimer = window.setInterval(() => {
+      if (failureTimer === undefined) return;
+      if (!canAdvanceAfterFailure()) return cancelFailureTimer();
+      if (--failureSeconds > 0) return renderStay();
+      cancelFailureTimer();
+      ctx.autoAdvance?.afterFailure?.();
+    }, 1000);
+    document.addEventListener("visibilitychange", cancelFailureTimer);
+    window.addEventListener("pagehide", cancelFailureTimer);
+    renderStay();
+  };
   if (skipCorner && ctx.upNext && ctx.autoAdvance) {
     upcoming = mountUpNext(skipCorner, ctx.upNext, {
       clock(confirm) {
@@ -809,13 +843,15 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
         const state = ctx.autoAdvance?.status();
         if ((state !== "ready" && !(state === "stay" && upcoming?.held())) ||
             !ownsVideo() || previewTime !== null || stillWatching.isPrompting() || document.hidden) return null;
-        if (interrupted) return { ...interrupted, paused: true, interrupted: true };
+        const interrupted = ctx.autoAdvance?.interrupted?.();
+        if (interrupted) return { ...interrupted, paused: true, interrupted: true, failureSeconds };
         if (!onDemand() || video.seeking || video.error || video.readyState < 2) return null;
         const position = video.currentTime;
         return { position, duration: video.duration, rate: video.playbackRate, ended: video.ended,
           paused: video.paused || video.readyState < 3,
           credits: skipSegments.some(s => s.kind === "credits" && position >= s.start && position < s.end) };
       },
+      cancelFailureTimer,
       hold: keepWarm => { ctx.autoAdvance?.stay(keepWarm); renderSkip(); },
       restore: () => { if (mounted()) stage.focus({ preventScroll: true }); },
       sourcesOnly: !ctx.onRetryEpisode,
@@ -847,7 +883,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   const dismissUpcoming = (action: "back" | "stay"): boolean => {
     if (upcoming?.visible()) {
       // Back leaves an ended file. Hiding its only recovery actions would strand the viewer.
-      if (action === "back" && video.ended) return false;
+      if (action === "back" && (video.ended || ctx.autoAdvance?.interrupted?.())) return false;
       if (action === "back" && activeSeg?.kind !== "credits" && cancelCountdown()) return true;
       return upcoming.dismiss();
     }
@@ -1103,7 +1139,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       host.querySelector<HTMLElement>(".pl-back")?.click();
     },
   });
-  const noteStillHere = () => stillWatching.noteInteraction();
+  const noteStillHere = () => { cancelFailureTimer(); stillWatching.noteInteraction(); };
   host.addEventListener("pointerdown", noteStillHere);
   document.addEventListener("keydown", noteStillHere);
   // One chained timeout, the same timer idiom as the rest of the controls; dispose stops the chain.
@@ -1860,6 +1896,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   // listener; stopPropagation() alone does not prevent another listener on the same target from closing the
   // whole player too.
   const onDocKeydown = (e: KeyboardEvent) => {
+    cancelFailureTimer();
     if (e.defaultPrevented) return;
     if (mini?.active()) {
       if (e.key === "Escape" && !editingKey(e) && !e.altKey && !e.ctrlKey && !e.metaKey &&
@@ -1911,6 +1948,23 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     // TV remotes without an Info key can reach Playback info via OK on the neutral picture.
     const tvOK = (e.key === "Enter" || e.key === "Select") && document.documentElement.classList.contains("tv") &&
       !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey;
+    if (!panelOpen() && !info && !stillWatching.isPrompting() && actions.panel.hidden &&
+        document.documentElement.classList.contains("tv") && e.target instanceof HTMLElement &&
+        !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey) {
+      const trailer = stage.querySelector<HTMLButtonElement>(".trailer-alternative");
+      const enter = e.key === "ArrowUp" && (e.target === stage || e.target.matches(".pl-bar button"));
+      if (trailer && (enter || (e.target === trailer && (tvOK || e.key === "ArrowDown")))) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        if (!e.repeat) {
+          show();
+          if (enter) trailer.focus({ preventScroll: true });
+          else if (tvOK) trailer.click();
+          else stage.focus({ preventScroll: true });
+        }
+        return;
+      }
+    }
     if (openMenu === "station" && station?.key(e)) {
       e.preventDefault();
       e.stopImmediatePropagation();
@@ -3140,6 +3194,11 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     const hidden = root === stage && stage.classList.contains("pl-hidden");
     noteStillHere();
     show();
+    if (root === stage && action === "moveUp" && !repeat &&
+        (document.activeElement === stage || stage.querySelector(".pl-bottom")?.contains(document.activeElement))) {
+      const trailer = stage.querySelector<HTMLButtonElement>(".trailer-alternative");
+      if (trailer) { trailer.focus(); return true; }
+    }
     if (root === stage && upcoming?.visible() && action === "moveUp" && !repeat &&
         (document.activeElement === stage || stage.querySelector(".pl-bottom")?.contains(document.activeElement))) {
       upcoming.buttons[0].focus();
@@ -3402,10 +3461,10 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
         if (restore && ownsVideo()) { stage.focus({ preventScroll: true }); show(); }
       });
     },
-    atEpisodeFailure(position, duration) {
+    atEpisodeFailure() {
       if (!ownsVideo() || !upcoming || !ctx.onRetryEpisode) return false;
-      interrupted = { position, duration };
       renderStay();
+      startFailureTimer();
       return document.hidden || upcoming.visible();
     },
     atEpisodeEnd(next: () => void) {
@@ -3426,6 +3485,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       dropPreview();
       document.removeEventListener("visibilitychange", hidePreview);
       mini?.dispose();
+      cancelFailureTimer();
       upcoming?.dispose();
       document.removeEventListener("visibilitychange", renderStay);
       sound.dispose();

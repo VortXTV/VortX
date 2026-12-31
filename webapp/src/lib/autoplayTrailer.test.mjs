@@ -1640,3 +1640,149 @@ test("returning to the same hero waits for visibility and ignores a retired play
   assert.equal(f.video(), next);
   assert.equal(f.starts.length, 2);
 });
+
+test("Details preserves a public trailer choice only while the original viewer and title are current", async t => {
+  const f = await detailSurface(t, { ...movie, trailerStreams: [{ ytId: "bad/id" }, { ytId: "abcdefghijk" }] });
+  await f.openDetail();
+  await f.detail.handleDetailClick(f.host.querySelector('[data-action="play-trailer"]'));
+  const { trailerChoice } = window.manual[0].opts;
+  assert.equal(trailerChoice.id, "abcdefghijk");
+  assert.equal(trailerChoice.current(), true);
+  f.detail.closeDetail();
+  assert.equal(trailerChoice.current(), false);
+});
+
+async function expandedTest(t, exact = true) {
+  const original = globalThis.location;
+  globalThis.location = { origin: "https://web.vortx.tv", hash: "#/" };
+  t.after(() => { globalThis.location = original; });
+  const f = await hero(t, { ...prefs, trailerAutoplaySound: true, trailerAutoplayOrder: exact ? "latest" : "any" }, clip => {
+    instrumentFrames(clip);
+    clip.currentSrc = clip.src;
+  });
+  const query = "?auth-fixture=preview" + realm;
+  localStorage.setItem("vortx.web.profiles.v1", JSON.stringify([{ id: "a", name: "A", look: {} }]));
+  localStorage.setItem("vortx.web.activeProfile.v1", "a");
+  (await import("./vault.ts" + query)).startSessionAuthority();
+  const { viewerLocal } = await import("./viewerLocal.ts" + query);
+  const night = viewerLocal("night-sound").key;
+  const create = document.createElement.bind(document);
+  document.createElement = tag => tag === "iframe" ? Object.assign(create(tag), { sandbox: {} }) : create(tag);
+  window.top = window;
+  await f.open([{ ...movie, trailerStreams: [{ ytId: "abcdefghijk", title: "Official Trailer" }] }]);
+  const clip = f.video();
+  clip.present(54.5);
+  f.tickFor(5000);
+  assert.equal(clip.muted, false);
+  assert.equal(clip.volume, 1);
+  clip.present(59.92);
+  const expand = () => {
+    f.host.querySelector("[data-expand-trailer]").click();
+    if (clip.muted) f.host.querySelector("[data-trailer-sound]").click();
+    assert.equal(clip.muted, false);
+  };
+  const fail = () => { clip.error = { code: 2 }; clip.dispatchEvent(new FakeEvent("error")); };
+  return { ...f, clip, expand, fail, night, frame: () => f.host.querySelector("iframe") };
+}
+
+for (const kind of ["error", "stuck"]) {
+  test("explicit expansion of the same known cut carries its position once after " + kind, async t => {
+    const f = await expandedTest(t);
+    f.expand();
+    f.clip.present(60.72);
+    if (kind === "error") f.fail();
+    else {
+      f.tickFor(8000); // One interval with a moving picture.
+      f.tickFor(8000); // Then one stalled interval prompts the correction.
+      assert.ok(f.clip.currentTime > 60.72 && f.clip.currentTime < 60.82);
+      assert.equal(f.frame(), null, "first try the existing in-place recovery");
+      f.clip.dispatchEvent(new FakeEvent("seeking"));
+      f.clip.dispatchEvent(new FakeEvent("seeked"));
+      f.tickFor(8000);
+      f.tickFor(8000);
+    }
+    assert.equal(f.frame()?.src, "https://www.youtube-nocookie.com/embed/abcdefghijk?autoplay=1&rel=0&start=60");
+    assert.equal(f.frame().getAttribute("referrerpolicy"), "strict-origin");
+    assert.equal(f.frame().getAttribute("sandbox"), "allow-scripts allow-same-origin allow-presentation");
+    assert.equal(f.clip.paused, true);
+    assert.equal(f.clip.callbacks.size, 0);
+    f.clip.dispatchEvent(new FakeEvent("ended"));
+    assert.equal(f.host.querySelectorAll("iframe").length, 1, "late end on the abandoned video cannot dismiss the iframe");
+    if (kind === "error") f.host.querySelector("[data-trailer-back]").click();
+    else window.dispatchEvent(new Event("vortx:profile-changed"));
+    assert.equal(f.frame(), null);
+  });
+}
+
+test("withdrawing sound permission also stops the official embedded player", async t => {
+  const f = await expandedTest(t);
+  f.expand();
+  f.fail();
+  assert.ok(f.frame());
+  f.settings.updateSettings({ trailerAutoplaySound: false });
+  assert.equal(f.frame(), null);
+});
+
+for (const reason of ["ambient", "unknown cut", "pause", "seek", "muted", "limited", "hidden", "wireless", "embedded", "offline", "Back", "source", "origin"]) {
+  test("a trailer failure cannot take over after " + reason, async t => {
+    const f = await expandedTest(t, reason !== "unknown cut");
+    if (reason !== "ambient") f.expand();
+    if (reason === "pause") f.host.querySelector("[data-trailer-pause]").click();
+    if (reason === "seek") f.host.querySelector("[data-trailer-seek]").click();
+    if (reason === "muted") f.clip.muted = true;
+    if (reason === "limited") f.clip.volume = 0.3;
+    if (reason === "hidden") document.hidden = true;
+    if (reason === "source") f.clip.currentSrc = "https://media.test/other-trailer.mp4";
+    if (reason === "origin") location.origin = "https://other.test";
+    if (reason === "wireless") f.clip.webkitCurrentPlaybackTargetIsWireless = true;
+    if (reason === "embedded") window.top = {};
+    if (reason === "offline") {
+      const old = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+      Object.defineProperty(globalThis, "navigator", { configurable: true, value: { onLine: false } });
+      t.after(() => Object.defineProperty(globalThis, "navigator", old));
+    }
+    if (reason === "Back") f.host.querySelector("[data-trailer-back]").click();
+    f.fail();
+    assert.equal(f.frame(), null);
+  });
+}
+
+for (const reason of ["system pause and resume", "external seek", "seek after correction",
+    "saved mute", "saved level", "Night Sound ceiling", "fixed volume"]) {
+  test("exact trailer transfer honours " + reason + " before any queued settings update", async t => {
+    const f = await expandedTest(t);
+    f.expand();
+    if (reason === "system pause and resume") {
+      f.clip.pause();
+      f.clip.dispatchEvent(new FakeEvent("pause"));
+      f.clip.paused = false;
+      f.clip.dispatchEvent(new FakeEvent("playing"));
+    }
+    if (reason === "seek after correction") {
+      f.clip.present(60.72);
+      f.tickFor(8000);
+      f.tickFor(8000);
+      assert.ok(f.clip.currentTime > 60.72 && f.clip.currentTime < 60.82);
+      f.clip.dispatchEvent(new FakeEvent("seeking"));
+      f.clip.dispatchEvent(new FakeEvent("seeked"));
+    }
+    if (reason.includes("seek")) {
+      f.clip.currentTime = 42;
+      f.clip.dispatchEvent(new FakeEvent("seeking"));
+      f.clip.dispatchEvent(new FakeEvent("seeked"));
+    }
+    if (reason === "saved mute" || reason === "saved level") localStorage.setItem("vortx.web.player.volume.v2",
+      JSON.stringify({ muted: reason === "saved mute", volume: reason === "saved mute" ? 1 : .25 }));
+    if (reason === "Night Sound ceiling") localStorage.setItem(f.night,
+      JSON.stringify({ enabled: false, start: 1320, end: 420, ceiling: 35, codecs: 0 }));
+    if (reason === "fixed volume") {
+      const create = document.createElement.bind(document);
+      document.createElement = tag => tag === "audio" ? { get volume() { return 1; }, set volume(_) {} } : create(tag);
+    }
+    assert.equal(f.clip.paused, false);
+    assert.equal(f.clip.muted, false);
+    assert.equal(f.clip.volume, 1);
+    f.fail();
+    assert.equal(f.frame(), null);
+  });
+}

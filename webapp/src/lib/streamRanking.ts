@@ -1067,13 +1067,21 @@ const episodeLanguages: Readonly<Record<string, string>> = {
   hungarian: "hu", ukrainian: "uk", greek: "el", romanian: "ro",
 };
 
+// Extra file labels are episode evidence, not global preferences for films.
+const episodeAudioLabels: Readonly<Record<string,string>> = {
+  ...episodeLanguages,
+  croatian:"hr", serbian:"sr", bulgarian:"bg", slovak:"sk", icelandic:"is", hebrew:"he", flemish:"nl",
+  vff:"fr", vfi:"fr", vfq:"fr", vf2:"fr"
+};
+const episodeAudioCodes = new Set(Object.values(episodeAudioLabels));
+
 // A configurable episode group can omit its language column entirely. Only
 // whole language labels can account for that difference, never arbitrary tags.
 export function episodeGroupLanguage(field: string): string | undefined {
   const token = field.trim().toLowerCase();
   if (/^(?:unknown|und|multi|dual(?: audio)?)$/.test(token)) return "";
   if (SUBTITLE_CONTEXT_TOKENS.has(token)) return;
-  if (Object.prototype.hasOwnProperty.call(episodeLanguages, token)) return episodeLanguages[token];
+  if (Object.prototype.hasOwnProperty.call(episodeAudioLabels, token)) return episodeAudioLabels[token];
   if (Object.prototype.hasOwnProperty.call(AUDIO_ISO_CODES, token)) return AUDIO_ISO_CODES[token];
   return LANGUAGE_TOKENS.find(([code, tokens]) => code === token || tokens.includes(token))?.[0];
 }
@@ -1116,9 +1124,16 @@ export function additionalEpisode(text: string): boolean {
 
 // Independently of the audio marker, reject a different episode in the listing
 // or URL. A separately verified pack is handled by exactAudioMember instead.
-export function conflictingEpisode(text: string, episode: Video): boolean {
+export function conflictingEpisode(text: string, episode: Video, allowTitle = false): boolean {
+  let titleStart: number | undefined;
   for (const claim of text.matchAll(/(?:s[ ._-]*(\d+)[ ._-]*e(?:p(?:isode)?)?[ ._-]*|(?<![a-z0-9])(\d{1,3})x|(?<![a-z0-9])(?:e|ep|episode)[ ._-]*)(\d+)/gi)) {
     const season = claim[1] ?? claim[2];
+    // A numbered file can end its title with "Episode" or "Ep" before a
+    // picture tag. Keep bare numbers, E markers and full coordinates strict.
+    if (titleStart !== undefined && !season &&
+        /^ep(?:isode)?[ ._-]+(?:(?:2160|1440|1080|720|576|540|480|360|240)[pi]|[48]k)(?![a-z0-9])/i.test(text.slice(claim.index)) &&
+        !/[\r\n/]/.test(text.slice(titleStart, claim.index))) continue;
+    if (allowTitle && season) titleStart = claim.index! + claim[0].length;
     const tail = text.slice(claim.index! + claim[0].length);
     if ((season && +season !== episode.season) || +claim[3] !== episode.episode ||
         /^(?:e\d|[ ._]*(?:[-+&]|to)[ ._]*(?:e|\d))/i.test(tail) || additionalEpisode(tail)) return true;
@@ -1191,34 +1206,72 @@ export function sourceExpired(url: URL, now = Date.now(), episode?: Video | null
   return false;
 }
 
-// Only these provider routes have fixed code fields before the actual file.
-// Require a second file receipt and the exact, independently numbered member.
-// This is label evidence only. Address, delivery and query checks use the URL.
-export function providerEpisodeFile(row: Stream, url: URL, episode: Video) {
+// A long signed code changes letter case and digit runs much more often than
+// a readable title. An initial capital followed by lowercase is not a change.
+function opaqueSeasonCode(value: string) {
+  if (value.length < 20) return false;
+  const changes = value.match(/[a-z](?=[A-Z0-9])|[A-Z](?=\d)|\d(?=[a-zA-Z])/g)?.length ?? 0;
+  return changes * 100 >= (value.length - 1) * 28;
+}
+
+// Interpret only the labels. Keep the returned URL and every independent
+// episode, identity, delivery and signed query check on the original address.
+export function providerEpisodeFile(row: Stream, url: URL, episode: Video, renewal = false, advance = false) {
   const end = url.pathname.lastIndexOf("/") + 1;
   const directory = url.pathname.slice(0, end);
-  if (!directory.startsWith("/api/v1/") || url.protocol !== "https:" || url.port || url.search || url.hash ||
-      url.username || url.password || row.url !== url.href || /%(?:25|2f|5c|23|3f)/i.test(url.pathname)) return;
-  const proxy = /^\/api\/v1\/proxy\/[eu]\.([\w-]+={0,2})\.([\w-]+={0,2})\/$/.exec(directory);
-  const playback = /^\/api\/v1\/debrid\/playback\/([\w-]+={0,2})\/-\/([\w-]+={0,2})\/(?:([\w-]+={0,2})\/)?$/.exec(directory);
-  if ((!proxy && !playback) || directory.split("/").some(part => part.length > 4096)) return;
+  if (url.protocol !== "https:" || url.port || url.hash || url.username || url.password ||
+      row.url !== url.href || /%(?:25|2f|5c|23|3f)/i.test(url.pathname) ||
+      directory.split("/").some(part => part.length > 4096)) return;
+  const proxy = /^\/api\/v1\/proxy\/[eu]\.[\w-]+={0,2}\.[\w-]+={0,2}\/$/.test(directory);
+  const playback = /^\/api\/v1\/debrid\/playback\/[\w-]+={0,2}\/-\/[\w-]+={0,2}\/(?:[\w-]+={0,2}\/)?$/.test(directory);
+  const engine = !renewal && /^\/api\/v1\/engine\/stream\/[\w-]{20,4096}$/.test(url.pathname);
   const { filename, bingeGroup, videoSize, videoHash } = row.behaviorHints ?? {};
   const sized = typeof videoSize === "number" && Number.isSafeInteger(videoSize) && videoSize > 0;
   const hashed = typeof videoHash === "string" && /^(?!0+$)[a-f0-9]{16}$/i.test(videoHash);
-  if ((!sized && !hashed) || typeof bingeGroup !== "string" || !bingeGroup.trim() ||
-      typeof filename !== "string" || filename.length > 1024 || !/\.(?:mp4|m4v|mkv|webm|mov)$/i.test(filename) ||
-      decodeURIComponent(url.pathname.slice(end)) !== filename) return;
+  if (typeof filename !== "string" || filename.length > 1024 || !/\.(?:mp4|m4v|mkv|webm|mov)$/i.test(filename) ||
+      (!engine && decodeURIComponent(url.pathname.slice(end)) !== filename)) return;
   const member = /^(.+?)[ ._-]s(\d{1,3})e(\d{1,4})(?=[ ._])/i.exec(filename);
   if (!member || +member[2] !== episode.season || +member[3] !== episode.episode) return;
-  // Ignore only isolated season and sample fragments inside a mixed code.
-  // Keep actual folders, full episode coordinates, audio and all other labels.
-  const labels = directory.replace(/[\w-]+/g, code => {
-    if (proxy && code === "sample") return "______";
-    if (!/[a-z][A-Z]/.test(code) && !/[a-z]\d+[A-Z]|[A-Z]\d+[a-z]/.test(code)) return code;
-    return code.replace(/(?<=[a-z0-9][_-])(?:s\d{1,3}|sample)(?=[_-][a-z0-9])/gi, word => "_".repeat(word.length));
+  const direct = !/(?:^|\/)(?:api|proxy|resolve|redirect|play(?:back)?|debrid|stream|download|requestdl)(?:[./_-]|$)/i.test(directory);
+  const kind = proxy ? "proxy" : playback ? "playback" : "direct";
+  const webKind = renewal && (playback || direct) && /\.(?:mp4|m4v|mov|webm)$/i.test(filename) &&
+    !url.hostname.endsWith(".stremio.rocks") && isWebReady(row) ? kind : undefined;
+  // Other browser containers can veto a delivery switch, but only MP4 may
+  // move a masked route across hosts or interpret a signed provider code.
+  const progressive = !!webKind && /\.mp4$/i.test(filename);
+  if (url.search && (!webKind || !matchesFileQuery(url, episode, "signed"))) return;
+  // A hash alone can identify a mounted file. Knowing the delivery kind
+  // can veto a switch even without permission to ignore a code fragment.
+  const numbered = advance && !renewal && (proxy || playback) && !url.search;
+  const labelled = numbered && videoSize === undefined && videoHash === undefined &&
+    !!resolutionOf({name:filename}) && !!releaseClassScore({name:filename});
+  const verified = typeof bingeGroup === "string" && !!bingeGroup.trim() &&
+    (sized || (hashed && (proxy || playback) && !url.search) || labelled);
+  if (!verified || (url.search && !progressive)) return webKind ? { path: decodeURIComponent(url.pathname), webKind } : undefined;
+  // Sentences and readable folders are never codes. Only the two explicit
+  // provider formats also have short mixed-case fields and sample-like keys.
+  const prefix = engine ? url.pathname : decodeURIComponent(directory);
+  let sample = false;
+  const labels = prefix.replace(/[\w-]+/g, code => {
+    if (!labelled && proxy && code === "sample") { sample = true; return "______"; }
+    if (!/(?:s\d{1,4}|sample)(?:[_-]|$)/i.test(code)) return code;
+    const compact = (proxy || playback) && /(?:^|[_-])(?:[a-z]\d*[A-Z]|[A-Z]\d+[a-z])[a-zA-Z0-9]?(?=[_-]|$)/.test(code);
+    if (!(compact && code.length < 20) && !opaqueSeasonCode(code)) return code;
+    // Only the known slots of a fully named new episode can place a
+    // random season fragment against either edge of a provider code.
+    if (numbered) code = code.replace(/(?<=^|[_-])s\d{1,4}(?![_-]+e(?:p(?:isode)?)?(?![a-z]))(?=[_-]|$)/gi,
+      word => "_".repeat(word.length));
+    if (labelled) return code;
+    return code.replace(/(?<=[a-z0-9][_-])(?:s\d{1,4}(?![_-]+e(?:p(?:isode)?)?(?![a-z]))|sample)(?=[_-][a-z0-9])/gi, word => {
+      if (/^sample$/i.test(word)) {
+        if (!compact) return word;
+        sample = true;
+      }
+      return "_".repeat(word.length);
+    });
   });
-  const route = url.origin + (proxy ? "/api/v1/proxy/" : "/api/v1/debrid/playback/");
-  return { path: labels + filename, route, masked: labels !== directory };
+  return { path: labels + (engine ? "" : filename), route: url.origin + "/" + kind, webKind,
+    masked: labels !== prefix, movable: progressive && sized && !sample };
 }
 
 /** A deliberate resume names the video but not a release. Refuse contradictory file labels
@@ -1228,14 +1281,15 @@ export function matchesResumeFile(row: Stream, episode: Video | null): boolean {
 }
 
 // A played link supplies file identity only. It is never reopened after the episode ends.
-export function matchesDirectFile(row: Stream, episode: Video | null, use: "played" | "incoming" | "renewal"): boolean {
+export function matchesDirectFile(row: Stream, episode: Video | null, use: "played" | "incoming" | "renewal",
+  action?: "advance"): boolean {
   if ("archive" in row || !linkAvailability(row) || row.behaviorHints?.notWebReady ||
       (use !== "renewal" && !isWebReady(row))) return false;
   try {
     const url = new URL(row.url!);
     if (url.username || url.password || !matchesFileQuery(url, episode) ||
         (use !== "played" && sourceExpired(url, Date.now(), episode))) return false;
-    const member = episode && providerEpisodeFile(row, url, episode);
+    const member = episode && providerEpisodeFile(row, url, episode, use === "renewal");
     const members = [member?.path ?? decodeURIComponent(url.pathname)];
     for (const [name, value] of url.searchParams) {
       if (/^(?:file(?:name)?|name|path)$/i.test(name)) members.push(value);
@@ -1246,7 +1300,7 @@ export function matchesDirectFile(row: Stream, episode: Video | null, use: "play
     for (const match of text.matchAll(/(?<![a-z0-9])(?:season|s)[ ._-]*(\d+)(?![a-z0-9])/g)) {
       if (Number(match[1]) !== episode?.season) return false;
     }
-    return episode ? !conflictingEpisode(text, episode) : !EPISODE_LABEL.test(text);
+    return episode ? !conflictingEpisode(text, episode, action === "advance" && use !== "renewal") : !EPISODE_LABEL.test(text);
   } catch { return false; }
 }
 
@@ -1287,8 +1341,8 @@ function exactAudioMember(stream: Stream, episode: Video, language: string, path
 /** Only unambiguous, instant rows can be considered for automatic playback. A cache
  *  marker on a raw torrent never turns it into a ready HTTP file. */
 export function continuityFacts(stream: Stream, episode?: Video | null,
-  use: "played" | "incoming" = "played"): { language: string; tier: "direct" | "cached" } | null {
-  return continuityEvidence(stream, episode, false, use);
+  use: "played" | "incoming" = "played", action?: "advance"): { language: string; tier: "direct" | "cached" } | null {
+  return continuityEvidence(stream, episode, false, use, undefined, action);
 }
 
 // Only a genuinely absent declaration can use an observed track. Keep every veto
@@ -1299,7 +1353,7 @@ export function englishDirectEvidence(stream: Stream, episode: Video, path: stri
   const file = seriesPrefix && stream.behaviorHints?.filename?.toLowerCase();
   const audioText = (text: string) => file && seriesPrefix
     ? text.replaceAll(file, () => file.slice(seriesPrefix.length)) : text;
-  const facts = continuityEvidence(stream, episode, true, "played", audioText);
+  const facts = continuityEvidence(stream, episode, true, "played", audioText, "advance");
   if (!facts || facts.tier !== "direct" || (facts.language && facts.language !== "en")) return null;
   const text = audioText(reportedText(stream, "\n") + "\n" + path.toLowerCase());
   const outsideName = [stream.title, stream.description, stream.behaviorHints?.filename, path].join("\n").toLowerCase();
@@ -1319,71 +1373,190 @@ export function englishDirectEvidence(stream: Stream, episode: Video, path: stri
 // of the main audio. Use the same evidence for My audio and episode handoffs.
 function withoutSecondaryLanguages(text: string): string {
   return text.replace(/(?<![a-z0-9])it(?=[ ._-]+web[ ._-]*(?:dl|rip|[hx]26[45]|hevc|avc))/g, "")
-    .replace(/(?:\b(?:subs?|subtitles?|captions?)|💬)\s+[a-z]{2,12}(?![a-z0-9])/gu, "")
-    .replace(/(?<![a-z0-9])(?:subs?|subtitles?|captions?)[._-]+([a-z]{2,12})(?![a-z0-9])/g,
+    .replace(/(?:\b(?:subs?|subtitles?|captions?)|💬)\s+(?:[a-z]{2,12}|vf2)(?![a-z0-9])/gu, "")
+    .replace(/(?<![a-z0-9])(?:subs?|subtitles?|captions?)[._-]+((?:[a-z]{2,12}|vf2))(?![a-z0-9])/g,
       (match, token) => episodeGroupLanguage(token) ? "" : match)
     // Providers may print the next audio field on the same line without a separator.
     .replace(/(?<![a-z0-9])(?:sub(?:s|titles?)?|captions?)\s*[:=][^\r\n]*?(?=[\r\n]|(?<![a-z0-9])(?:audio|languages?)\s*[:=]|$)/g, "")
-    .replace(/(?<![a-z0-9])(?:sub(?:bed)?[ ._-]*[a-z]{2,12}|[a-z]{2,12}[ ._-]+(?:subbed|subs?|subtitles?|captions?|commentary))(?![a-z0-9])/g, "");
+    .replace(/(?<![a-z0-9])(?:sub(?:bed)?[ ._-]*(?:[a-z]{2,12}|vf2)|(?:[a-z]{2,12}|vf2)[ ._-]+(?:subbed|subs?|subtitles?|captions?|commentary))(?![a-z0-9])/g, "");
 }
 
 const AUDIO_CHAPTER = /(?:s[ ._-]*\d+[ ._-]*e(?:p(?:isode)?)?[ ._-]*\d+|\d{1,3}x\d+| - \d+)(?![a-z0-9])/i;
 
-function titleWords(title?: string): RegExp | undefined {
-  const words = title?.toLowerCase().match(/[\p{L}\p{N}]+/gu);
+// Only split a formatter heading from the exact, independently identified
+// final member. Keep each folder visible to the ordinary episode checks.
+export function headingLines(field: string | undefined, file?: string) {
+  if (!field || !file || !/\.(?:mp4|m4v|mkv|webm|avi|mov)$/i.test(file)) return field;
+  // An aggregate heading may name the show in several languages before
+  // the season and chapter spans. Keep each name visible for edition checks.
+  if (/\bs\d+-\d+e\d+-\d+/i.test(field)) field = field.replace(/\s+\/\s+(?=[^\r\n]*\bs\d+-\d+e\d+-\d+)/ig,"\n");
+  if (!field.includes(file)) return field;
+  return field.split(/\r?\n/).map(line => {
+    const text = line.trimEnd();
+    if (!text.endsWith(file)) return line;
+    const before = text.slice(0, -file.length);
+    const heading = before.replace(/(?:\s*(?:\/|┈*➤|→|»|>|[|•·])|\s+-)\s*$/u, "");
+    if (!heading || heading === before) return line;
+    return heading.replace(/\/(?=\s*(?:season\s*\d|s\d+|specials?\b|featurettes?\b))/ig, "\n") + "\n" + file;
+  }).join("\n");
+}
+
+const foldTitle = (text: string) => text.normalize("NFD").replace(/\p{M}/gu, "").replace(/['’]/g,"").replace(/&/g," and ");
+function titleWords(title?: string, episode = false): RegExp | undefined {
+  if (!title) return;
+  const name = episode ? title.replace(/\s+(?:\(\d+\)|part\s+\d+)$/i, "") : title;
+  const words = foldTitle(name.toLowerCase()).match(/[\p{L}\p{N}]+/gu);
   if (words?.length) return new RegExp("(?<![\\p{L}\\p{N}])" + words.join("[^\\p{L}\\p{N}]+") + "(?![\\p{L}\\p{N}])", "u");
 }
 
 function episodeAudioLabel(word: string) {
-  const code = /^(?:vff|vfi|vfq|vf2)$/.test(word) ? "fr" : episodeGroupLanguage(word);
+  const code = episodeGroupLanguage(word);
   if (code !== undefined) return LANGUAGE_TOKENS.find(([id]) => id === code)?.[1][0] ?? word;
 }
 
-// A language immediately before the picture label can be a release tag.
-// Ignore earlier words (The French Connection) and the actual chapter title.
-function episodeAudioSuffix(prefix: string, suffix: string, title?: RegExp): string {
-  const named = title?.exec(suffix);
-  if (named && !/[\p{L}\p{N}]/u.test(suffix.slice(0, named.index))) suffix = suffix.slice(named.index + named[0].length);
-  const height = /(?<![a-z0-9])(?:2160|1080|720|480)[pi]?(?![a-z0-9])/.exec(suffix);
-  const words = height ? suffix.slice(0, height.index).match(/[\p{L}\p{N}]+/gu) ?? [] : [];
+// The shared audio parser folds case. Keep the release badges in the slot
+// after a chapter number distinct from ordinary words in that chapter's title.
+function chapterBadges(row: Stream, file?: string) {
+  const badges = new Set<string>();
+  for (const field of [row.name, row.title, row.description, row.behaviorHints?.filename, file]) {
+    if (typeof field !== "string") continue;
+    for (const line of field.split(/[\r\n/]/)) {
+      const chapter = AUDIO_CHAPTER.exec(line);
+      if (!chapter) continue;
+      const tail = line.slice(chapter.index + chapter[0].length).split(TECHNICAL_TAGS_START_RE,1)[0];
+      for (const word of tail.match(/[\p{L}\p{N}]+/gu) ?? []) {
+        if (/^[a-z]?[A-Z][A-Z0-9]{1,14}$/.test(word)) badges.add(word.toLowerCase());
+      }
+    }
+  }
+  return badges;
+}
+
+function pictureAudio(text: string, badges?: ReadonlySet<string>) {
+  const height = /(?<![a-z0-9])(?:2160|1080|720|480)[pi]?(?![a-z0-9])/.exec(text);
   const labels: string[] = [];
+  if (height) {
+    // Retain dotted codecs and channel layouts as one technical tag.
+    const words = text.slice(0, height.index).match(/[hx]\.26[45]|(?:aac|e?ac3|ddp?)?[1-9]\.[01](?:\.[246])?|[\p{L}\p{N}]+/gu) ?? [];
+    let technical = false, phrase = false, claim = "";
+    for (const word of words.reverse()) {
+      const label = word.length >= 3 && episodeAudioLabel(word);
+      if (label) {
+        labels.push(label);
+        claim = word;
+      } else if (badges?.has(word) || AUDIO_FORMAT.test(word) || audioFormatTag(word) || videoCodecTag(word) ||
+          hdrLabel(word) || isDolbyVisionDisplay(word) || /^(?:proper|repack|sdr|(?:8|10|12)bit|audio|languages?)$/.test(word) ||
+          /^(?:amzn|nf|dsnp|atvp|hulu|hmax|web|dl|webrip|bluray)$/.test(word)) {
+        technical = true;
+      } else {
+        phrase = true;
+        break;
+      }
+    }
+    // A phrase like "Going Dutch" or a name like "Ben" needs independent
+    // evidence. Keep release badges, technical context and mixed audio.
+    if (badges && !technical && labels.length === 1 && !badges.has(claim) &&
+        (phrase || Object.prototype.hasOwnProperty.call(AUDIO_ISO_CODES, claim))) labels.length = 0;
+  }
+  return { tags:height ? text.slice(height.index) : text, labels };
+}
+
+// Keep the original technical and episode evidence in the season heading.
+export function seasonAudio(tail: string) {
+  const { labels } = pictureAudio(withoutSecondaryLanguages(tail.toLowerCase()));
+  return [tail, ...labels].join(" ");
+}
+
+function episodeAudioSuffix(prefix: string, suffix: string, title: RegExp | undefined, badges: ReadonlySet<string>): string {
+  if (title) {
+    const folded = foldTitle(suffix), named = title.exec(folded);
+    if (named && !/[\p{L}\p{N}]/u.test(folded.slice(0, named.index))) suffix = folded.slice(named.index + named[0].length);
+  }
+  // GERMAN.DL states dual audio with only German identified. WEB-DL
+  // is a source tag and says nothing about a second spoken language.
+  const { tags, labels } = pictureAudio(suffix.replace(/(?<![a-z0-9])german\.dl(?![a-z0-9])/g, "german.dual"), badges);
   // Only an explicit, separated field may contribute a language from
   // ahead of the series name, as in "Audio: French > Show.S01E02...".
   const leading = /^[\s\p{Extended_Pictographic}\uFE0F]*(?:folder|audio|languages?)\b[\s:=]*([\p{L}\p{N}]+)\s*[>»→|•·]/u.exec(prefix);
   const field = leading && episodeAudioLabel(leading[1]);
   if (field) labels.push(field);
-  for (const word of words.reverse()) {
-    if (/^(?:proper|repack|hdr(?:10)?)$/.test(word)) continue;
-    if (word.length < 3) break;
-    const label = episodeAudioLabel(word);
-    if (!label) break;
-    labels.push(label);
-  }
-  return [height ? suffix.slice(height.index) : suffix, ...labels].join(" ");
+  return [tags, ...labels].join(" ");
 }
 
 type EpisodeContext = { video: Video; series?: string };
 
+// Match a whole title in a presentation position, not in an Audio field
+// or in a technical suffix. A formatter can join or separate its words.
+function episodeAudioText({series, video}: EpisodeContext) {
+  const key = (value: string) => foldTitle(value.toLowerCase()).replace(/^[^\p{L}\p{N}]+/u,"").replace(/^the[ ._-]+/,"")
+    .replace(/[^\p{L}\p{N}]+/gu,"");
+  const withoutYear = (text: string) => text.replace(/[ ._(-]+(?:19|20)\d\d\)?[ ._-]*$/,"");
+  const show = key(withoutYear(series ?? "")), title = key(video.title || video.name || "");
+  return (line: string, file?: string) => {
+    // The credit after the technical tags is not an audio field.
+    // A preceding .Dutch-Team language slot remains visible.
+    if (AUDIO_CHAPTER.test(line)) line = line.replace(/-[a-z][a-z0-9_]{1,39}(?=\.(?:mkv|mp4|m4v|webm|avi|mov)$)/i, "");
+    line = line.replace(/(?<![a-z0-9])(?:vostfr|korsub|legendado)(?![a-z0-9])/gi, " ");
+    if (/^\s*🔊/u.test(line)) return line.replace(/^\s*🔊\s*/u,"audio: ");
+    const marker = /(?<![a-z0-9])(?:s(?:easons?[ ._:-]*)?\d+(?:[ ._-]*ep?\d+)?|\d+x\d+|ep?\d+)(?![a-z0-9])/i.exec(line);
+    const before = line.slice(0,marker?.index);
+    const prefix = before.replace(/^[^\p{L}\p{N}]*?(?:title\s*:|🎬|📺)\s*/iu,"").trim();
+    const name = key(withoutYear(prefix));
+    if (!marker) {
+      if (name && (name === show || name === title) && (prefix !== line.trim() || /\p{L}\s+\p{L}/u.test(prefix))) return "";
+      return line;
+    }
+    const after = line.slice(marker.index+marker[0].length);
+    // The printed title may join the catalogue and the verified member's
+    // local name. Only suppress a pair of whole names in the title slot.
+    if (typeof file === "string" && show && name !== show && name.includes(show)) {
+      const leaf = file.slice(file.lastIndexOf("/") + 1);
+      const chapter = AUDIO_CHAPTER.exec(leaf);
+      const local = chapter && key(withoutYear(leaf.slice(0,chapter.index)));
+      if (local && (name === local + show || name === show + local ||
+          name === local + "aka" + show || name === show + "aka" + local)) return marker[0] + after;
+    }
+    const repeated = show && name === show && /^\s*[•·|]/.test(after) && key(after) === show;
+    return (show && name === show ? "" : before) + marker[0] + (repeated ? "" : after);
+  };
+}
+
+// A bracketed language on a season heading is independent of any
+// translated show name. Never read the team's credit in a filename.
+export function seasonBadge(line: string) {
+  const tag = /^(?:www\.\S+\s+-\s+)?\[([\p{L}]{3,})\]\s+.*?(?<![a-z0-9])s(?:easons?[ ._-]*)?\d+(?![a-z0-9])/iu.exec(line.trim());
+  return tag && episodeAudioLabel(tag[1].toLowerCase());
+}
+
 // Keep the catalogue context local to My audio. Other filters and the visible
 // source list must still receive the provider's original text.
 function episodeAudioFields(context: EpisodeContext) {
+  const read = episodeAudioText(context);
   const series = titleWords(context.series);
-  const title = titleWords(context.video.title || context.video.name);
-  return (field: string) => field.split(/\r?\n/).map(line => {
+  const title = titleWords(context.video.title || context.video.name, true);
+  return (field: string, file: string | undefined, badges: ReadonlySet<string>) => headingLines(field, file)!.split(/\r?\n/).map(line => {
+    const badge = seasonBadge(line);
+    line = read(line, file);
     const chapter = AUDIO_CHAPTER.exec(line);
-    if (!chapter) return line;
-    const prefix = line.slice(0, chapter.index);
+    const prefix = line.slice(0, chapter?.index);
+    const clean = chapter && series ? foldTitle(prefix).replace(series, "") : prefix;
+    if (!chapter) {
+      const season = /(?<![a-z0-9])s(?:eason[ ._-]*)?\d+(?![a-z0-9])/.exec(clean);
+      return season ? clean.slice(0, season.index) + seasonAudio(clean.slice(season.index)) +
+        (badge ? " audio: " + badge : "") : line;
+    }
     const suffix = line.slice(chapter.index + chapter[0].length);
-    return [series ? prefix.replace(series, "") : prefix, chapter[0], episodeAudioSuffix(prefix, suffix, title)].join(" ");
+    const tag = clean.trim(), label = tag.length >= 3 && clean !== prefix && episodeAudioLabel(tag);
+    return [clean, chapter[0], episodeAudioSuffix(prefix, suffix, title, badges), label ? "audio: " + label : ""].join(" ");
   }).join("\n");
 }
 
 // This release has already played. Read only technical tags and explicit audio fields:
 // an episode title, subtitle language or unreadable rendition is not an audio veto.
-export function episodeMemberFacts(stream: Stream, episode: Video, path: string) {
+export function episodeMemberFacts(stream: Stream, episode: Video, path: string, series?: string) {
   const tier = instantTier(stream, qualityText(stream));
   if (!tier || !linkAvailability(stream)) return null;
-  const file = episodeFileFacts(stream, episode, path);
+  const file = episodeFileFacts(stream, episode, path, series);
   return file && { ...file, tier };
 }
 
@@ -1395,7 +1568,7 @@ function withoutChapterAnnotation(text: string, episode?: Video) {
 }
 
 /** Coordinates and audio declarations shared with a separately verified desktop file. */
-export function episodeFileFacts(stream: Stream, episode: Video, path: string) {
+export function episodeFileFacts(stream: Stream, episode: Video, path: string, series?: string) {
   const parts = path.toLowerCase().split("/");
   const tail = parts.slice(-2);
   // A hex storage folder can start with an E. Never strip versioned episode
@@ -1417,17 +1590,19 @@ export function episodeFileFacts(stream: Stream, episode: Video, path: string) {
     // Between a chapter number and a title, "-" and "To" need not be
     // range markers. Leave other chapter numbers and bare ranges visible.
     .replace(/(s[ ._-]*\d+[ ._-]*e\d+|\b\d{1,3}x\d+)[ ._]*(?:-|to)[ ._]*(?=e(?!\d)|\d{3,4}[pi]|\d+(?:[.,]\d+)?[ \t]*[kmgt]i?b\b|\d[ \t]+\p{L}|\d{3,5}[ \t]+-[ \t]+\p{L})/gu, "$1 "));
-  if (conflictingEpisode(coordinates, episode)) return null;
+  if (conflictingEpisode(coordinates, episode, true)) return null;
   for (const claim of coordinates.matchAll(/(?<![a-z0-9])(?:(\d+)(?:st|nd|rd|th)[ ._-]+season|(?:season|s)[ ._-]*(\d+))(?![a-z0-9])/g)) {
     if (+(claim[1] ?? claim[2]) !== episode.season) return null;
   }
   const title = (episode.title || episode.name)?.trim().toLowerCase();
   const extra = /^[ ._-]+(samples?|trailers?|preview|extras?|bonus)(?![a-z0-9])/;
   const standalone = /^(?:[ ._()[\]-]*(?:\d{3,4}[pi]?|4k|uhd|web|blu[ ._-]*ray|[hx]26[45]|hevc|mp4|mkv|m4v|webm|avi|mov)(?![a-z0-9])|[ ._-]*$)/;
-  const episodeTitle = titleWords(title);
+  const episodeTitle = titleWords(title, true);
+  const read = episodeAudioText({ video:episode, series });
+  const badges = chapterBadges(stream, path);
   let bonus = false;
   const tags = text.split(/[\r\n/]/).map(line => {
-    const audio = withoutSecondaryLanguages(line);
+    const audio = read(withoutSecondaryLanguages(line), stream.behaviorHints?.filename ?? tail[tail.length-1]);
     // A show name can itself include a year or a language.
     const numbered = AUDIO_CHAPTER.exec(audio);
     let suffix = numbered ? audio.slice(numbered.index + numbered[0].length) : audio;
@@ -1436,7 +1611,7 @@ export function episodeFileFacts(stream: Stream, episode: Video, path: string) {
       suffix = suffix.slice(heading[0].length);
       if (standalone.test(suffix) && title !== heading[1]) bonus = true;
     }
-    if (numbered) suffix = episodeAudioSuffix(audio.slice(0, numbered.index), suffix, episodeTitle);
+    if (numbered) suffix = episodeAudioSuffix(audio.slice(0, numbered.index), suffix, episodeTitle, badges);
     // Unpunctuated prose may contain "It" or "de". A full language name
     // still counts unless it belongs to a distinct episode title.
     if (!/\b(?:audio|lang(?:uage)?|dub(?:bed)?|multi|dual|only|subs?|commentary)\b/.test(suffix)) {
@@ -1454,13 +1629,12 @@ export function episodeFileFacts(stream: Stream, episode: Video, path: string) {
     ["🇧🇷", "pt"], ["🇰🇷", "ko"], ["🇷🇺", "ru"], ["🇨🇳", "zh"]]) if (tags.includes(flag)) languages.add(code);
   // A service can put the language badge before the height. Require the
   // entire prefix to be labels, so title words never become a track claim.
-  const prefix = (stream.name ?? "").toLowerCase().split(TECHNICAL_TAGS_START_RE, 1)[0]
+  const prefix = read((stream.name ?? "").toLowerCase()).split(TECHNICAL_TAGS_START_RE, 1)[0]
     .replace(DEBRID_TAG_RE, "").replace(/[✅⚡🌐•]/gu, " ").trim();
   const labels = prefix.split(/[\s,|+]+/).map(episodeGroupLanguage);
   if (!labels.includes(undefined)) for (const code of labels) if (code) languages.add(code);
-  if (bounded(tags, "vff|vfi|vfq|vf2")) languages.add("fr");
-  for (const [token] of tags.matchAll(/(?<![a-z0-9])[a-z]{2,12}(?![a-z0-9])/g)) {
-    if (Object.prototype.hasOwnProperty.call(episodeLanguages, token)) languages.add(episodeLanguages[token]);
+  for (const [token] of tags.matchAll(/(?<![a-z0-9])[a-z][a-z0-9]{1,11}(?![a-z0-9])/g)) {
+    if (Object.prototype.hasOwnProperty.call(episodeAudioLabels, token)) languages.add(episodeAudioLabels[token]);
     else if (Object.prototype.hasOwnProperty.call(AUDIO_ISO_CODES, token)) languages.add(AUDIO_ISO_CODES[token]);
     else if (LANGUAGE_TOKENS.some(([code]) => code === token)) languages.add(token);
   }
@@ -1470,7 +1644,7 @@ export function episodeFileFacts(stream: Stream, episode: Video, path: string) {
 }
 
 function continuityEvidence(stream: Stream, episode: Video | null | undefined, allowAbsent: boolean,
-  use: "played" | "incoming", audioText?: (text: string) => string) {
+  use: "played" | "incoming", audioText?: (text: string) => string, action?: "advance") {
   if (hasArchive(stream)) return null;
   const text = qualityText(stream);
   const tier = instantTier(stream, text);
@@ -1502,8 +1676,8 @@ function continuityEvidence(stream: Stream, episode: Video | null | undefined, a
     if (track?.standalone && (!languages.length || EPISODE_LABEL.test(text))) {
       if (!exactAudioMember(stream, episode, track.language, path)) return null;
       if (!languages.length) languages.push(track.language);
-    } else if (conflictingEpisode(withoutChapterAnnotation(text, episode), episode) ||
-        conflictingEpisode(withoutChapterAnnotation(path, episode), episode)) return null;
+    } else if (conflictingEpisode(withoutChapterAnnotation(text, episode), episode, action === "advance") ||
+        conflictingEpisode(withoutChapterAnnotation(path, episode), episode, action === "advance")) return null;
   }
   if (allowAbsent && !languages.length) {
     return { language: "", tier };
@@ -1720,14 +1894,15 @@ function singleForeignAudio(s: Stream, viewerLang: string, episodeFields?: (text
     return field;
   });
   const audio = name + " " + rest;
-  if (!viewer || claimed(viewer[1], audio) || isMultiLanguage(audio)) return false;
+  if ((!viewer && !episodeFields) || (viewer && claimed(viewer[1], audio)) || isMultiLanguage(audio)) return false;
   const tags = [releaseTags(name, rest), ...labels].join(" ");
-  if (!UNSUPPORTED_LANGUAGE.test(tags)) {
+  if (!episodeFields && !UNSUPPORTED_LANGUAGE.test(tags)) {
     return AUDIO_LANGUAGE_MATCHERS.some(([code, matchers]) => code !== viewerLang && claimed(matchers, tags));
   }
   const languages = new Set(audioLanguageCodes(tags));
-  for (const [token] of tags.matchAll(/(?<![a-z0-9])[a-z]{2,12}(?![a-z0-9])/g)) {
-    if (Object.prototype.hasOwnProperty.call(episodeLanguages, token)) languages.add(episodeLanguages[token]);
+  const names = episodeFields ? episodeAudioLabels : episodeLanguages;
+  for (const [token] of tags.matchAll(/(?<![a-z0-9])[a-z][a-z0-9]{1,11}(?![a-z0-9])/g)) {
+    if (Object.prototype.hasOwnProperty.call(names, token)) languages.add(names[token]);
   }
   return languages.size === 1 && !languages.has(viewerLang);
 }
@@ -1758,7 +1933,7 @@ const SHORT_QUALITY_TAG = /(?<![a-z0-9])(?:sd|cam|ts|tc|scr|wp)(?![a-z0-9])/g;
 const RELEASE_START = /(?<![a-z0-9])(?:(?:19|20)\d\d|(?:2160|1440|1080|720|576|540|480|360|240)[pi]|4k|uhd)(?![a-z0-9])/;
 
 /** Automatic choices only. Short markers inside a title, a .ts container, a size and SDR are not release tags. */
-export function automaticQualityAllowed(stream: Stream): boolean {
+export function automaticQualityAllowed(stream: Stream, episode?: Video): boolean {
   if (hasArchive(stream)) return false;
   for (const field of [stream.name, stream.title, stream.description, stream.behaviorHints?.filename]) {
     if (typeof field !== "string") continue;
@@ -1772,6 +1947,11 @@ export function automaticQualityAllowed(stream: Stream): boolean {
     for (const tag of text.matchAll(SHORT_QUALITY_TAG)) {
       if (negated(text, tag.index)) continue;
       const rest = text.slice(tag.index + tag[0].length);
+      // A chapter can be called "Cam". Match only its complete catalogue
+      // title between the episode number and an independent picture tag.
+      if (episode && tag[0] === (episode.title || episode.name)?.trim().toLowerCase() &&
+          /s\d+e\d+[ ._-]+$/.test(text.slice(0,tag.index)) && /^[ ._-]+(?:2160|1440|1080|720)p\b/.test(rest)) continue;
+      if (episode && /(?:^|\n)\s*$/.test(text.slice(0,tag.index)) && /^\s*\n/.test(rest)) return false;
       const technical = start >= 0 ? tag.index >= start : !rest;
       if (technical || /^[ ._-]+(?:2160|1440|1080|720)p\b/.test(rest)) return false;
     }
@@ -1789,6 +1969,7 @@ function statedSizeGB(stream: Stream): number | null {
 const audioLabels = LANGUAGE_TOKENS.flatMap(([code, tokens]) => tokens
   .filter(token => !SUBTITLE_CONTEXT_TOKENS.has(token) && !flagCount(token) && token !== "dublado")
   .map(token => ({ code, pattern: boundedPattern(escapeRegExp(token)) })));
+const episodeLabels = [...audioLabels, ...Object.entries(episodeAudioLabels).map(([name,code]) => ({ code, pattern:boundedPattern(name) }))];
 
 const SUBTITLE_LABEL = boundedPattern("(?:hard|soft)?sub(?:s|bed|titles?)?|vostfr|korsub|legendado|中字|字幕|简体|繁體");
 const AUDIO_LABEL = boundedPattern("audio|dubbed");
@@ -1808,7 +1989,7 @@ export function statedAudio(stream: Stream, separateSubtitles = false, episodeFi
       const tags = start < 0 ? text : text.slice(audio >= 0 ? Math.min(start, audio) : start);
       if (!tags || SUBTITLE_LABEL.test(tags) || (hasSubtitleList && !AUDIO_LABEL.test(tags))) continue;
       const explicit = start >= 0 || AUDIO_LABEL.test(tags);
-      for (const { code, pattern } of audioLabels) {
+      for (const { code, pattern } of episodeFields ? episodeLabels : audioLabels) {
         const match = pattern.exec(tags);
         if (match && (explicit || match[0] === tags) && !negated(tags, match.index)) languages.add(code);
       }
@@ -1839,8 +2020,9 @@ export function applyStreamFilters(groups: StreamGroup[], s: Settings,
   const hidePattern = patterns ? userPattern(s.hideWords) : null;
   const needPattern = patterns ? userPattern(s.requireWords) : null;
   const viewerLang = s.preferredAudioOnly ? rowViewerLanguage(s.audioLang ?? "") : "";
-  const supportedLanguage = !!viewerLang && LANGUAGE_TOKENS.some(([code]) => code === viewerLang);
-  const audioFields = supportedLanguage && episode ? episodeAudioFields(episode) : undefined;
+  const supportedLanguage = !!viewerLang && (LANGUAGE_TOKENS.some(([code]) => code === viewerLang) ||
+    (!!episode && episodeAudioCodes.has(viewerLang)));
+  const readAudio = supportedLanguage && episode ? episodeAudioFields(episode) : undefined;
   const exclude = (stream: Stream, reason: string) => {
     rejected?.set(stream, reason);
     return false;
@@ -1869,10 +2051,20 @@ export function applyStreamFilters(groups: StreamGroup[], s: Settings,
     }
     // When both filters apply, subtitles cannot supply the viewer's
     // language or erase a real audio label on the same file.
+    const file = stream.behaviorHints?.filename;
+    const badges = readAudio && chapterBadges(stream);
+    const audioFields = readAudio && badges &&
+      ((text: string) => readAudio(text, typeof file === "string" ? file.toLowerCase() : undefined, badges));
     const languages = local?.hideUnknownAudio ? statedAudio(stream, supportedLanguage, audioFields) : null;
-    if (supportedLanguage && (languages
-      ? languages.size === 1 && !languages.has(viewerLang)
-      : singleForeignAudio(stream, viewerLang, audioFields))) return exclude(stream, "Only another audio language reported");
+    if (supportedLanguage) {
+      // Match the measured episode choice. A generic language badge cannot
+      // turn a single-language numbered file into a multilingual release.
+      const member = episode && typeof file === "string" && AUDIO_CHAPTER.test(file) &&
+        /\.(?:mkv|mp4|m4v|webm|avi|mov)$/i.test(file) ? episodeFileFacts({},episode.video,file,episode.series) : null;
+      const foreign = member?.languages.size ? !member.mixed && !member.languages.has(viewerLang) :
+        languages ? languages.size === 1 && !languages.has(viewerLang) : singleForeignAudio(stream, viewerLang, audioFields);
+      if (foreign) return exclude(stream, "Only another audio language reported");
+    }
     if (hide.length && hide.some((w) => t.includes(w))) return exclude(stream, "Matches a Hide rule");
     if (need.length && !need.some((w) => t.includes(w))) return exclude(stream, "No required term found");
     if (hidePattern?.test(t)) return exclude(stream, "Matches a Hide rule");

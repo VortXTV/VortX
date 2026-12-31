@@ -1750,3 +1750,107 @@ test("picture controls follow the admitted direct video, retire on a switch and 
     assert.equal(state.controls.at(-1).ctx.canAdjustPicture, undefined);
   } finally { player.close(); }
 });
+
+async function brokenTrailer(t, kind = "error") {
+  const original = { document, location: globalThis.location, host: state.host, top: window.top };
+  let watch;
+  const dom = createFakeDom({ Base: globalThis.HTMLElement, createElement(tag) {
+    if (tag === "iframe") return Object.assign(new dom.FakeElement(tag), { sandbox: {} });
+    if (tag !== "video") return;
+    const clip = Object.assign(new dom.FakeElement(tag), new Video());
+    for (const key of ["play", "pause", "load", "canPlayType"]) clip[key] = Video.prototype[key];
+    return clip;
+  } });
+  globalThis.document = dom.document;
+  globalThis.location = { origin: "https://web.vortx.tv" };
+  window.top = window;
+  window.setInterval = fn => { watch = fn; return 3; };
+  window.clearInterval = () => { watch = undefined; };
+  const host = state.host = document.body.appendChild(document.createElement("div"));
+  t.after(() => {
+    player.close();
+    state.host = original.host;
+    globalThis.document = original.document;
+    globalThis.location = original.location;
+    window.top = original.top;
+    delete window.setInterval;
+    delete window.clearInterval;
+  });
+  let current = true;
+  const url = "https://media.test/public-trailer.mp4";
+  const trailerChoice = { id: "abcdefghijk", current: () => current };
+  await player.play(url, "Film · Trailer", { trailer: true, trailerChoice });
+  // This suite stubs the controls. Use their actual host structure for the trailer choice.
+  const stage = host.appendChild(document.createElement("div"));
+  stage.id = "pl-stage";
+  stage.appendChild(document.createElement("div")).className = "pl-corner";
+  const clip = state.controls.at(-1).video;
+  Object.assign(clip, { currentSrc: url, currentTime: kind === "initial error" ? 0 : 59.72, seekable: { length: 0 } });
+  if (kind !== "initial error") clip.dispatchEvent(new FakeEvent("playing"));
+  if (kind !== "stall") {
+    clip.error = { code: 2 };
+    clip.dispatchEvent(new FakeEvent("error"));
+  } else watch();
+  assert.equal(host.querySelector("iframe"), null);
+  const choice = host.querySelector(".trailer-alternative");
+  assert.ok(choice);
+  return { clip, host, choice, retire() { current = false; } };
+}
+
+for (const kind of ["error", "stall"]) {
+  test("title-only " + kind + " at 59s keeps Back and offers a different cut only on a fresh click", async t => {
+    const f = await brokenTrailer(t, kind);
+    f.choice.click();
+    const frame = f.host.querySelector("iframe");
+    assert.equal(frame?.src, "https://www.youtube-nocookie.com/embed/abcdefghijk?autoplay=0&rel=0");
+    assert.match(frame.getAttribute("allow"), /autoplay 'none'/);
+    assert.equal(f.clip.paused, true);
+    assert.equal(f.host.querySelector("video"), null);
+    f.choice.click();
+    assert.equal(f.host.querySelectorAll("iframe").length, 1);
+    f.host.querySelector(".trailer-close").click();
+    assert.equal(f.host.querySelector("iframe"), null);
+    assert.equal(player.isPlayerOpen(), false);
+  });
+}
+for (const edge of ["seek", "play", "owner", "Back", "muted", "source", "profile", "stage replacement"]) {
+  test("a manual fallback respects " + edge + " between failure and confirmation", async t => {
+    const f = await brokenTrailer(t);
+    if (edge === "owner") f.retire();
+    if (edge === "source") f.clip.currentSrc = "https://media.test/replaced.mp4";
+    if (edge === "Back") player.close();
+    if (edge === "stage replacement") {
+      f.host.querySelector("#pl-stage").remove();
+      f.host.appendChild(document.createElement("div")).id = "pl-stage";
+    }
+    if (edge === "seek") f.clip.dispatchEvent(new FakeEvent("seeking"));
+    if (edge === "play") f.clip.dispatchEvent(new FakeEvent("play"));
+    if (edge === "muted") f.clip.muted = true;
+    f.choice.click();
+    if (edge === "profile") {
+      assert.ok(f.host.querySelector("iframe"));
+      f.retire();
+      window.dispatchEvent(new Event("vortx:profile-changed"));
+    }
+    assert.equal(f.host.querySelector("iframe")?.src, edge === "muted" ?
+      "https://www.youtube-nocookie.com/embed/abcdefghijk?autoplay=0&rel=0" : undefined);
+  });
+}
+
+test("manual trailer recovery never grants autoplay on a fixed-volume device", async t => {
+  const f = await brokenTrailer(t);
+  Object.defineProperty(f.clip, "volume", { get: () => 1, set() {} });
+  f.clip.volume = .2;
+  assert.equal(f.clip.volume, 1);
+  f.choice.click();
+  const frame = f.host.querySelector("iframe");
+  assert.equal(new URL(frame.src).searchParams.get("autoplay"), "0");
+  assert.match(frame.getAttribute("allow"), /autoplay 'none'/);
+});
+
+test("a user-started trailer that fails before first picture can offer its confirmed metadata key without autoplay", async t => {
+  const f = await brokenTrailer(t, "initial error");
+  assert.equal(f.clip.currentTime, 0);
+  f.choice.click();
+  assert.equal(f.host.querySelector("iframe")?.src, "https://www.youtube-nocookie.com/embed/abcdefghijk?autoplay=0&rel=0");
+});

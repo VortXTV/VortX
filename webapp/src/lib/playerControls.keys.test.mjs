@@ -2587,3 +2587,57 @@ test("editing personal scenes erases old pictures and guards the entire preview 
   }, { context: { replay: { current: () => true, captions },
     scene: { identity: ["movie", "scene-check"], maySkip: () => true } } });
 });
+
+for (const surface of ["TV", "controller"]) {
+  test(surface + " reaches the current trailer recovery action without activating it on a held key", async t => {
+    const { trailerOffer } = await import("./trailerPlayback.ts");
+    const saved = { create: document.createElement, location: globalThis.location, top: window.top };
+    const ui = mount({ paused: true, media: { error: { code: 2 } } });
+    const request = new AbortController();
+    t.after(() => {
+      request.abort();
+      document.createElement = saved.create;
+      globalThis.location = saved.location;
+      window.top = saved.top;
+      document.documentElement.classList.remove("tv");
+      ui.dispose();
+    });
+    window.top = window;
+    globalThis.location = { origin: "https://web.vortx.tv" };
+    document.createElement = tag => tag === "iframe" ? Object.assign(new dom.FakeElement(tag), { sandbox: {} }) :
+      saved.create.call(document, tag);
+    const opened = [];
+    ui.stage.focus();
+    trailerOffer(ui.host, ui.video, "abcdefghijk", () => true, request.signal, frame => opened.push(frame))();
+    const choice = ui.stage.querySelector(".trailer-alternative");
+    assert.ok(choice?.closest(".pl-corner.trailer-choice"));
+    if (surface === "TV") {
+      document.documentElement.classList.add("tv");
+      const press = (name, repeat = false) => {
+        const event = keydown(name, { repeat });
+        document.activeElement.dispatchEvent(event);
+        assert.ok(event.defaultPrevented);
+      };
+      press("ArrowUp");
+      assert.equal(document.activeElement, choice);
+      press("ArrowDown");
+      assert.equal(document.activeElement, ui.stage);
+      press("ArrowUp");
+      press("Select", true);
+      assert.equal(opened.length, 0);
+      press("Select");
+    } else {
+      const press = (action, repeat = false) => ui.controller.gamepad({ action, repeat, multiplier: 1 });
+      assert.equal(ui.controller.gamepadTarget(), ui.stage);
+      assert.ok(press("moveUp"));
+      assert.equal(document.activeElement, choice);
+      press("select", true);
+      assert.equal(opened.length, 0);
+      assert.ok(press("select"));
+    }
+    assert.equal(opened.length, 1);
+    assert.equal(document.activeElement, ui.stage);
+    assert.equal(ui.stage.querySelector(".trailer-alternative"), null);
+    assert.equal(ui.stage.querySelector(".trailer-choice"), null);
+  });
+}

@@ -1,4 +1,4 @@
-import { watchTrailerPlayback } from "./trailerPlayback";
+import { trailerOffer, watchTrailerPlayback, type TrailerChoice } from "./trailerPlayback";
 import { changeVolume, setPlayerVolume } from "./playerVolume";
 import { playedMovie } from "./movieCoverage";
 import type { StartAdvisory } from "./contentAdvisories";
@@ -95,6 +95,7 @@ export interface PlayOptions {
   advisory?: StartAdvisory;
   /** Explicit full trailer from Details or the title menu. */
   trailer?: boolean;
+  trailerChoice?: TrailerChoice;
   /** Restore a redacted guide only after the private player has left the screen. */
   onPrivateEnded?: () => void;
   /** Resolve the current title control for a one-press Home launch. */
@@ -133,6 +134,7 @@ export interface PlayOptions {
     expired: () => boolean;
     measuredOnly?: boolean;
     reopen?: (url: string) => boolean;
+    unavailable?: () => boolean;
     rearm?: (url: string) => void;
     discard?: (url: string) => void;
   };
@@ -907,6 +909,16 @@ async function mountAndLoad(
   let protectedUntil = timingPending ? Infinity : 0;
   let maySkipScene: ((start: number, end: number, preview?: boolean) => boolean) | undefined;
   let refreshTiming: ((force: boolean) => SkipSegment[] | undefined) | undefined;
+  const readyAfterFailure = () => {
+    const end = interruptedEnd;
+    if (!end?.offered || !initialSource || !playedHeight || !ownsPlay() || !guard?.automatic() ||
+        episodeAdvance !== "ready" || !nextEpisode || document.hidden || !browserOnline() || host.classList.contains("pl-mini") ||
+        !opts.upNext?.automatic() || !opts.upNext.read()?.countdown || vid.seeking || vid.ended ||
+        (vid.error?.code !== 2 && vid.error?.code !== 3) || fileAccessDenied(vid.error) ||
+        !closingEpisode(end.position, vid.duration) || vid.duration !== end.duration) return false;
+    refreshTiming?.(true);
+    return end.position >= protectedUntil && episodeVideo?.readyAfterFailure() === true;
+  };
   const recovery = !protectedPlay && !opts.live && !isHls(url) && opts.item && guard && (fileRecovery || episodeChain) && subAbort
     ? wireFileRecovery(host, vid, ownsPlay, opts.item, guard, fileRecovery, subAbort.signal, () => positioned ? undefined : goal) : undefined;
   const replayId = item?.id, replayEpisode = item?.resumeId, replayType = item?.type;
@@ -1050,6 +1062,16 @@ async function mountAndLoad(
     autoAdvance: opts.item && nextEpisode ? {
       status: () => ownsPlay() && (interruptedEnd?.offered || vid.currentTime >= protectedUntil ||
         (vid.ended && vid.currentTime + 0.25 < vid.duration)) ? episodeAdvance : null,
+      interrupted: () => interruptedEnd?.offered ? interruptedEnd : undefined,
+      readyAfterFailure,
+      afterFailure: () => {
+        if (!readyAfterFailure()) return;
+        controller?.atEpisodeEnd(() => {
+          if (!readyAfterFailure()) return;
+          bingeAdvancePending = true;
+          nextEpisode();
+        });
+      },
       staying: () => ownsPlay() && episodeAdvance === "stay",
       stay: keepWarm => {
         if (ownsPlay() && episodeAdvance !== "requested") {
@@ -1307,13 +1329,44 @@ async function mountAndLoad(
   if (!protectedPlay) wireStallHop(host, vid, opts, ownsPlay, recovery,
     !!waitForPicture && (requiredHeight !== null || start !== undefined || !!episodeChain));
   const trailer = opts.trailer && !opts.item && !opts.live && !protectedPlay;
+  let offerTrailer: (() => void) | undefined;
   if (trailer && subAbort) {
     const { signal } = subAbort;
+    const choice = opts.trailerChoice;
+    if (choice && !opts.privatePlayback && !opts.providerBound) {
+      const admitted = () => sessionProgressAdmission() && !activeProfile().kids && !activeProfile().restricted &&
+        !nativePlaybackOwned() && choice.current();
+      const current = () => ownsPlay() && admitted() && vid.src === url && (!vid.currentSrc || vid.currentSrc === url);
+      offerTrailer = trailerOffer(host, vid, choice.id, current, signal, frame => {
+        const token = playToken;
+        sourceGen++;
+        teardownMedia(host);
+        if (token !== playToken) return;
+        if (!admitted()) return close();
+        const lifetime = subAbort = new AbortController();
+        host.innerHTML = '<div class="trailer-overlay"><button type="button" class="back trailer-close">Close</button></div>';
+        const overlay = host.querySelector<HTMLElement>(".trailer-overlay")!;
+        const back = overlay.querySelector<HTMLButtonElement>("button")!;
+        const leave = () => { if (token === playToken && !lifetime.signal.aborted) close(); };
+        const verify = () => { if (!admitted()) leave(); };
+        const events = ["storage", "vortx:profile-changed", "vortx:addons-changed"];
+        for (const event of events) window.addEventListener(event, verify);
+        window.addEventListener("pagehide", leave);
+        lifetime.signal.addEventListener("abort", () => {
+          for (const event of events) window.removeEventListener(event, verify);
+          window.removeEventListener("pagehide", leave);
+        }, { once: true });
+        back.addEventListener("click", leave);
+        overlay.appendChild(frame);
+        back.focus({ preventScroll: true });
+      });
+    }
     vid.addEventListener("playing", () => {
       if (signal.aborted || !ownsPlay()) return;
       const stop = watchTrailerPlayback(vid, ownsPlay, () => {
         vid.pause();
         if (ownsPlay()) controller?.toast("Trailer stopped. Press Play to try again.");
+        offerTrailer?.();
       });
       signal.addEventListener("abort", stop, { once: true });
     }, { once: true });
@@ -1338,8 +1391,8 @@ async function mountAndLoad(
         (engine ? engine === hls && engine === episodeManifest && engine.media === vid &&
           engine.url === url && engine.latestLevelDetails?.live === false : attached === new URL(url).href);
       const current = (explicit = false) => {
-        // A viewer can leave a broken file using the picture already witnessed
-        // on this exact mount. A failure is never an automatic episode end.
+        // A manual move or a verified, already prepared next file may use the
+        // picture witnessed on this mount. A failure never proves completion.
         if (!retired && matches()) return !vid.error || (explicit === true && episode && ownsEpisode());
         if (playlist) retired = true;
         return false;
@@ -1421,7 +1474,10 @@ async function mountAndLoad(
     }
     reportOutcome({ kind: "failed", code: vid.error?.code ?? 0 });
     if (!ownsPlay()) return; // the outcome observer can start another play synchronously
-    if (trailer) return showError(host, "Trailer unavailable.");
+    if (trailer) {
+      showError(host, "Trailer unavailable.");
+      return offerTrailer?.();
+    }
     if (recovery) return recovery.fail();
     if (!advanceSource(host, "decode"))
       showError(host, "This source could not be played. It may be offline or an unsupported format. Try another source.");
@@ -1940,12 +1996,23 @@ function wireFileRecovery(host: HTMLElement, video: HTMLVideoElement, owns: () =
       if (Number.isFinite(video.duration) && video.duration > 0) duration = video.duration;
     }
   };
+  let seeking = false;
   video.addEventListener("timeupdate", () => {
     if (resumedAt !== video.currentTime) resumedAt = null;
-    if (!paused) remember();
+    // Leave an exhausted stall loading. Only a moving picture on this mount
+    // can restore the ordinary end path. A Play event or seek is not proof.
+    if (interruptedEnd?.offered && !signal.aborted && owns() && episodeAdvance !== "requested" &&
+        playedHeight && !video.error && !video.paused && !video.ended && !seeking && !video.seeking &&
+        !deferred() && video.readyState >= 2 && !video.srcObject && !video.mediaKeys &&
+        video.currentSrc === video.src && video.currentSrc === new URL(url).href &&
+        position !== null && video.currentTime > position && video.currentTime - position <= video.playbackRate * 2) {
+      interruptedEnd = undefined;
+      finished = paused = false;
+    }
+    if (!paused || interruptedEnd?.offered) remember();
   });
-  video.addEventListener("seeking", () => { resumedAt = null; });
-  video.addEventListener("seeked", remember);
+  video.addEventListener("seeking", () => { seeking = true; resumedAt = null; });
+  video.addEventListener("seeked", () => { seeking = false; remember(); });
   video.addEventListener("pause", () => {
     // Chrome may have already marked a failed element paused before the
     // error listener runs, then queue a pause of its own behind that error.
@@ -1963,6 +2030,7 @@ function wireFileRecovery(host: HTMLElement, video: HTMLVideoElement, owns: () =
   };
   const choose = (loading = false) => {
     if (!current()) return;
+    if (!failed && playedHeight && closingEpisode(video.currentTime, video.duration)) remember();
     rememberEnd(video.currentTime > 0 ? video.currentTime : position ?? 0);
     if (chain) {
       if (!advanceSource(host, failed ? "decode" : "stall", { position, duration, loading })) {
@@ -2012,14 +2080,17 @@ function wireFileRecovery(host: HTMLElement, video: HTMLVideoElement, owns: () =
     const saved = !sessionOptions.providerBound && position === null && !(at > 0) ? cwPosition(item.resumeId ?? item.id) : 0;
     // A browser may report the partial seek position even when the requested resume never landed.
     const offset = pendingStart() ?? (Number.isFinite(at) && at > 0 ? at : position ?? (saved > 5 ? saved : 0));
+    const canReturn = () => !chain && !!direct?.reopen && !!playedHeight && offset > 0 &&
+      !video.seeking && !video.srcObject && !video.mediaKeys && video.currentSrc === video.src &&
+      video.currentSrc === new URL(url).href &&
+      (failed ? video.error?.code === 2 && !fileAccessDenied(video.error) : stalled());
     const use = (target: string | null): boolean => {
       if (!mounted()) {
         if (target && current()) direct?.discard?.(target);
         return false;
       }
       if (paused || deferred()) { heldReply = () => use(target); return true; }
-      const reopen = !target && !chain && failed && video.error?.code === 2 && !fileAccessDenied(video.error) &&
-        !!playedHeight && offset > 0 && allowed() && direct?.reopen?.(url);
+      const reopen = !target && canReturn() && allowed() && direct?.reopen?.(url);
       if (reopen) target = url;
       if (!target || !allowed() || (!reopen && sessionFallbacks.includes(target)) ||
           (chain && !episodeDirect(target, sessionFallbacks[0], sessionOptions)) ||
@@ -2041,7 +2112,25 @@ function wireFileRecovery(host: HTMLElement, video: HTMLVideoElement, owns: () =
     };
     pending = true;
     movingSeconds = 0;
-    try { use(await recovery.next(floor, signal, mounted)); }
+    try {
+      const retryAt = Date.now() + 5000;
+      const target = await recovery.next(floor, signal, mounted);
+      // The listing and the file can share a server. Give a short outage
+      // time to clear before spending the one return to this exact file.
+      const wait = retryAt - Date.now();
+      if (wait > 0 && !target && failed && direct?.unavailable?.() && mounted() && canReturn()) {
+        await new Promise<void>(resolve => {
+          const finish = () => {
+            clearTimeout(timer);
+            signal.removeEventListener("abort", finish);
+            resolve();
+          };
+          const timer = setTimeout(finish, wait);
+          signal.addEventListener("abort", finish, { once: true });
+        });
+      }
+      use(target);
+    }
     catch { use(null); }
     finally { pending = false; }
   };
@@ -2620,11 +2709,11 @@ function offerInterruptedEnd(): boolean {
       !sessionOptions.continuity?.current() || !sessionOptions.upNext?.read()) return false;
   if (end.offered) return true;
   end.offered = true;
-  if (!controller.atEpisodeFailure?.(end.position, end.duration)) {
+  if (!controller.atEpisodeFailure?.()) {
     end.offered = false;
     return false;
   }
-  controller.video.pause();
+  if (controller.video.error) controller.video.pause();
   return true;
 }
 let sessionSpeed: SpeedMemory = {};

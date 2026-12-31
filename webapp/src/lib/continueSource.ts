@@ -22,7 +22,7 @@ export function resumeProvider(key: string) {
   return provider ? (base: string) => providerKey(base) === provider : undefined;
 }
 
-function fileKey(base: string, row: Stream, episode: Video | null, at = Date.now(), renewing = false): string | undefined {
+function fileKey(base: string, row: Stream, episode: Video | null, at = Date.now(), renewing: boolean | "mounted" = false): string | undefined {
   if (row.infoHash !== undefined && (typeof row.infoHash !== "string" || /^0+$/.test(row.infoHash))) return;
   const path = directPath(row);
   if (!path || !row.url?.startsWith("https://") || row.url.includes("#") || /[\\\p{Cc}]/u.test(path)) return;
@@ -43,13 +43,15 @@ function fileKey(base: string, row: Stream, episode: Video | null, at = Date.now
   // Keep these renewals on the same host and delivery type with independent
   // name and size evidence. Never issue this identity for Continue Watching.
   const activeOnly = renewing && (proxy || !isWebReady(row));
-  if (activeOnly && (!videoSize || !filename || leaf !== filename ||
+  // A size-less file can only be compared at the exact address already playing.
+  const mountedOnly = activeOnly && renewing === "mounted";
+  if (activeOnly && ((!videoSize && !mountedOnly) || !filename || leaf !== filename ||
       !/\.(?:mp4|m4v|webm|mov|mkv)$/i.test(filename))) return;
   const named = activeOnly || !!filename && /\.(?:mp4|m4v|webm|mov)$/i.test(filename);
   const stable = row.infoHash || videoHash || (named && (videoSize || /^torrentio\|[a-f0-9]{40}$/i.test(bingeGroup ?? "")));
   if (named && leaf !== filename && /\.(?:mp4|m4v|webm|mov)$/i.test(leaf) &&
       !/^(?:\d+|[a-f0-9]{16,64})\./i.test(leaf)) return;
-  if (!stable && !/\.(?:mp4|m4v|webm|mov)$/i.test(leaf)) return;
+  if (!stable && !mountedOnly && !/\.(?:mp4|m4v|webm|mov)$/i.test(leaf)) return;
   const route = activeOnly ? [link.origin, proxy ? "proxy" : path.startsWith("/api/v1/debrid/playback/") ? "playback" : "direct"] :
     stable ? null : link.origin + link.pathname;
   return canonicalJSONHashSync(JSON.stringify([base, route, row.infoHash?.toLowerCase(), row.fileIdx, filename,
@@ -103,40 +105,50 @@ export function directFileRecovery(input: {
   const base = owner.transportUrl;
   const started = Date.now();
   const key = fileKey(base, selected, episode, started, true);
-  if (!key) return;
-  // A known provider's code is not a chapter label. A fresh code still
-  // belongs to the same installation, origin and delivery route.
-  const delivery = (row: Stream) => episode && row.url ? providerEpisodeFile(row, new URL(row.url), episode) : undefined;
+  const mountedKey = key ?? fileKey(base, selected, episode, started, "mounted");
+  if (!mountedKey) return;
+  // A confirmed web file can move across CDN hosts on the same delivery
+  // route. The file key above and the unique reply still have to agree.
+  const delivery = (row: Stream) => episode && row.url ? providerEpisodeFile(row, new URL(row.url), episode, true) : undefined;
   const original = delivery(selected);
   const sameDelivery = (row: Stream) => {
     const fresh = delivery(row);
-    return (!original?.masked && !fresh?.masked) || original?.route === fresh?.route;
+    if (original?.webKind && fresh?.webKind && original.webKind !== fresh.webKind) return false;
+    return (!original?.masked && !fresh?.masked) || (original?.movable && fresh?.movable) || original?.route === fresh?.route;
   };
   let mountedUrl = selected.url;
   const used = new Set([canonicalAddress(mountedUrl)]);
   const selection = JSON.stringify(selected);
   let replacement: { row: Stream; receipt: string } | undefined;
   let prior: { url: string; row: typeof replacement } | undefined;
-  let requested = false, pending = false, unchanged = false;
+  let requested = false, pending = false, unchanged = false, unavailable = false;
+  // Identical repeats cannot authorise a replacement. Every declaration of
+  // the mounted address must still agree before it can be reopened in place.
+  const listed = (group: StreamGroup, url: string, at: number) => {
+    const copies = group.streams.filter(row => row.url === url);
+    return !group.incompleteIdentity && !!copies.length && copies.every(row =>
+      fileKey(base, row, episode, at, "mounted") === mountedKey && input.allowed([group], row));
+  };
   const current = () => input.current() && groups.includes(owner) && owner.transportUrl === base &&
     owner.streams.includes(selected) && JSON.stringify(selected) === selection &&
     (!replacement || JSON.stringify(replacement.row) === replacement.receipt);
   return {
     current,
-    measuredOnly: key !== fileKey(base, selected, episode, started),
+    measuredOnly: !key || key !== fileKey(base, selected, episode, started),
+    unavailable: () => unavailable,
     expired: () => sourceExpired(new URL(mountedUrl), Date.now(), episode),
     // A transient connection loss can leave the installed file unchanged.
-    // Spend this one return only on the exact address the listing confirmed.
+    // An unreachable provider gives no new file identity or permission to switch.
     reopen(url: string) {
-      if (!unchanged || pending || mountedUrl !== url || !current() || sourceExpired(new URL(url), Date.now(), episode)) return false;
-      unchanged = false;
+      if ((!unchanged && !unavailable) || pending || mountedUrl !== url || !current() || sourceExpired(new URL(url), Date.now(), episode)) return false;
+      unchanged = unavailable = false;
       return true;
     },
     // Only the player can confirm sustained playback on the most recent
     // address. An immediate second failure shares the first attempt's budget.
     rearm(url: string) {
       if (!pending && url === mountedUrl && current()) {
-        unchanged = false;
+        unchanged = unavailable = false;
         prior = undefined;
         requested = false;
       }
@@ -155,19 +167,30 @@ export function directFileRecovery(input: {
       if (requested || !active()) return null;
       requested = true;
       // Check uniqueness at the original press. The signed URL may since have expired.
-      if (!(floor > 0) || !Number.isFinite(floor) || (resolution !== null && resolution < floor) ||
-          playedFile(groups, selected, episode, started, true) !== key) return null;
+      if (!(floor > 0) || !Number.isFinite(floor) || (resolution !== null && resolution < floor)) return null;
+      const renewable = key && playedFile(groups, selected, episode, started, true) === key;
+      if (!renewable && (groups.some(group => group !== owner && (group.transportUrl === base ||
+          group.streams.some(other => other.url === selected.url))) || !listed(owner, selected.url!, started))) return null;
       let reply: StreamGroup[];
       pending = true;
       try { reply = await input.refresh(base, signal, active); }
       finally { pending = false; }
-      if (!active() || reply.length !== 1 || reply[0].transportUrl !== base) return null;
+      if (!active() || reply.length !== 1 || reply[0].transportUrl !== base || reply[0].incompleteIdentity) return null;
+      const { streams, issue } = reply[0];
+      if (!streams.length || issue) {
+        // Only transport failures from fetchStreams qualify. A successful empty
+        // listing, denial, cancellation or malformed reply is not an outage.
+        unavailable = !streams.length && (issue === "Could not reach this add-on" ||
+          issue === "Request timed out" || /^HTTP (?:408|5\d\d)$/.test(issue ?? ""));
+        return null;
+      }
       const fresh = [{ ...reply[0], streams: reply[0].streams.filter(row => row.url &&
         !used.has(canonicalAddress(row.url))) }];
-      const row = preferredFile(fresh, key, episode, candidate => sameDelivery(candidate) && input.allowed(fresh, candidate), true);
+      const row = renewable ? preferredFile(fresh, key, episode,
+        candidate => sameDelivery(candidate) && input.allowed(fresh, candidate), true) : undefined;
       if (!active()) return null;
       if (!row?.url) {
-        unchanged = !!preferredFile(reply, key, episode, candidate => candidate.url === mountedUrl && input.allowed(reply, candidate), true);
+        unchanged = listed(reply[0], mountedUrl, Date.now());
         return null;
       }
       // A re-ordered signature must not disguise an address already attributed to a different file.

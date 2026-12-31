@@ -4569,7 +4569,7 @@ for (const mode of ["Next","EOF","drawer","labelled"]) for (const shape of ["day
       start.onNextEpisode(mode === "EOF" ? "eof" : undefined);
     }
     await flush();
-    assert.equal(f.played[1]?.url,right.url);
+    assert.equal(f.played[1]?.url,shape === "country alone" ? undefined : right.url);
   });
 }
 
@@ -4630,7 +4630,7 @@ for (const mode of ["Next","drawer","My audio"]) for (const prefix of ["Other Sh
     const foreign = /^(Folder|Audio)/.test(prefix);
     const clean = formattedEpisode(2,{code:"mirror2"});
     const choices = foreign && mode !== "My audio" ? [item,clean] : [item];
-    const expected = prefix.startsWith("Other") ? undefined : foreign ? choices[1]?.url : item.url;
+    const expected = foreign ? choices[1]?.url : item.url;
     assert.equal((await fromFormat(t,formattedEpisode(1),choices,mode))?.url,expected);
   });
 }
@@ -4689,8 +4689,9 @@ for (const route of ["proxy", "playback", "engine", "worker"]) for (const mode o
       if (shape === "wrong origin") next.url = next.url.replace(/\/\/[^/]+/, "//unrelated.invalid");
       if (shape === "missing hint") delete next.behaviorHints.filename;
       const play = await fromFormat(t, first, [next], mode);
-      const opaqueSeason = shape === "s03" && (route === "proxy" || route === "playback");
-      const allowed = opaqueSeason || ["embedded E7", "2x", "fr"].includes(shape) || (shape === "missing hint" && route !== "engine");
+      const opaqueSeason = shape === "s03";
+      const movedPlayback = route === "playback" && shape === "wrong origin";
+      const allowed = opaqueSeason || movedPlayback || ["embedded E7", "2x", "fr"].includes(shape) || (shape === "missing hint" && route !== "engine");
       assert.equal(play?.url, allowed ? next.url : undefined);
     });
   }
@@ -5105,7 +5106,7 @@ function reviewVariation(shape, n) {
 for (const shape of ["HA","HB","HC","HD","HE","HF","HG","HH","HI","HJ","HK","HL","HM","HN","HO","HQ","HR",
   "HS","HT","HU","HV","HW","HX","HY","HZ","IA","IB","IC","ID","IF","IG","territory","spaces",
   "empty header","subs icon","title text","French story","The French Connection","technical description","seed count","store","display title"]) {
-  test("labelled release variation keeps a verified member (" + shape + ")", async t => {
+  test("labelled release variation checks the verified edition (" + shape + ")", async t => {
     const from = reviewVariation(shape, 1), next = reviewVariation(shape, 2);
     const f = fixture(id => [addon("a", id.endsWith(":1") ? from : next)]);
     const audio = shape === "IC" ? "es" : "en";
@@ -5116,8 +5117,8 @@ for (const shape of ["HA","HB","HC","HD","HE","HF","HG","HH","HI","HJ","HK","HL"
     start.onPrepareNextEpisode(); await flush();
     if (["HO","HS","HR"].includes(shape)) assert.equal(await start.onPreloadNextEpisode(), null);
     start.onNextEpisode("eof"); await flush();
-    assert.equal(f.played[1]?.url, next.url);
-    assert.deepEqual(f.refreshes, []);
+    assert.equal(f.played[1]?.url, shape === "territory" ? undefined : next.url);
+    assert.deepEqual(f.refreshes, shape === "territory" ? [series.videos[1].id] : []);
   });
 }
 const reviewCases = {
@@ -5280,5 +5281,606 @@ for (const change of ["new proxy", "new destination", "new password", "changed p
     assert.equal(await start.onPreloadNextEpisode(), null);
     start.onNextEpisode("eof"); await flush();
     assert.equal(f.played.length, 1);
+  });
+}
+
+function namedSuccessor(n, kind, host, brand, group, level = "1080p", grade = "WEB-DL") {
+  const file = "Harbour.S01E0" + n + "." + level + "." + grade + ".H.264-Group.mkv";
+  const path = kind === "playback" ? "api/v1/debrid/playback/config/-/FHBlQSm" + n : "f/" + n;
+  const behaviorHints = { filename:file };
+  if (group !== undefined) behaviorHints.bingeGroup = group;
+  return { name:brand + level, url:"https://" + host + ".invalid/" + path + "/" + file, behaviorHints };
+}
+
+for (const [left,right] of [[undefined,"edition"],["   ","edition"],["edition",undefined],["edition"," "],
+  [undefined,undefined],["edition","edition"]]) for (const before of ["direct","playback"]) for (const after of ["direct","playback"]) {
+  for (const mode of ["Next","prepared","jump","labelled"]) {
+    test("named successor follows the release (" + [left ?? "-",right ?? "-",before,after,mode].join(",") + ")", async t => {
+      const destination = mode === "jump" ? 3 : 2;
+      const make = (n,route,group) => namedSuccessor(n,route,"cdn"+n,"[RD+] ",group);
+      const first = make(1,before,left), next = make(destination,after,right), wrong = make(4,after,right);
+      if (mode === "labelled") {
+        first.name += " English"; next.name += " English"; wrong.name += " English";
+        globalThis.detailLocal = {hideUnknownAudio:true};
+        globalThis.detailSettings = {preferredAudioOnly:true,audioLang:"en"};
+      }
+      t.after(() => { closeDetail(); globalThis.detailLocal = {}; globalThis.detailSettings = {}; });
+      const f = fixture(id => [addon("a",...(id.endsWith(":1") ? [first] : [wrong,next]))]);
+      await watchEpisode(newHost(),1);
+      const {url,options} = f.played[0];
+      options.onSourceOutcome(url,{kind:"played",width:1920,height:1080},{language:"en",current:()=>true});
+      if (mode === "jump") options.browse.play(options.browse.episodes()[2]);
+      else if (mode === "prepared") {
+        options.onPrepareNextEpisode(); await flush();
+        if (after === "playback") assert.equal(await options.onPreloadNextEpisode(),null);
+        options.onNextEpisode("eof");
+      } else options.onNextEpisode();
+      await flush();
+      assert.equal(f.played[1]?.url,next.url);
+    });
+  }
+}
+for (const mode of ["Next","automatic"]) for (const control of ["direct","Usenet","higher grade","higher picture","different service",
+  "source class","other team","foreign only","strict foreign","labelled unknown","labelled French","other group",
+  "replayed","stale","lower resolution","lower grade","hidden duplicate","incomplete reply","dead","invalid owner","ambiguous",
+  "ambiguous title","no team","anonymous","private","port","credential","untrusted action","link selector","lookalike","worse file",
+  "mismatched member","headers","expired","preload private","raw peer","role only","other series","recent owner","new filename only"]) {
+  test("named successor keeps playback safeguards (" + mode + ", " + control + ")", async t => {
+    const brand = control === "direct" ? "" : control === "Usenet" ? "Usenet " : "[RD+] ";
+    const first = namedSuccessor(1,"direct","before",brand,undefined);
+    const next = namedSuccessor(2,"playback","after",brand,"edition",control === "higher picture" ? "2160p" : "1080p",
+      control === "higher grade" ? "BluRay.REMUX" : "WEB-DL");
+    const target = addon("a",next);
+    const change = (a,b) => {
+      next.url = next.url.replace(a,b);
+      next.behaviorHints.filename = next.behaviorHints.filename.replace(a,b);
+    };
+    switch(control) {
+      case "different service": next.name = "[TB+] 1080p"; break;
+      case "source class": next.name = "1080p"; break;
+      case "other team": change("-Group","-Someone"); break;
+      case "strict foreign": case "foreign only": next.description = "Audio: French"; break;
+      case "labelled unknown": case "labelled French":
+        first.name += " English"; if (control === "labelled French") next.name += " French"; break;
+      case "other group": first.behaviorHints.bingeGroup = "other"; break;
+      case "replayed": first.behaviorHints.videoHash = next.behaviorHints.videoHash = "0123456789abcdef"; break;
+      case "lower resolution": change("1080p","720p"); next.name = "[RD+] 720p"; break;
+      case "lower grade": change("WEB-DL","WEBRip"); break;
+      case "hidden duplicate": target.streams.push({...next,description:"Audio: French"}); break;
+      case "incomplete reply": target.incompleteIdentity = true; break;
+      case "dead": next.name = "[RD download] 1080p"; break;
+      case "invalid owner": target.transportUrl = "b"; break;
+      case "ambiguous": target.streams.push({...next,behaviorHints:{...next.behaviorHints,bingeGroup:"other"}}); break;
+      case "ambiguous title": change("Harbour","Harbour.UK"); break;
+      case "no team": change("-Group",""); break;
+      case "anonymous": delete next.behaviorHints.filename; next.url = "https://after.invalid/abcdef"; break;
+      case "private": next.url = next.url.replace("after.invalid","127.0.0.1"); break;
+      case "port": next.url = next.url.replace("after.invalid","after.invalid:8443"); break;
+      case "credential": next.url = next.url.replace("after.invalid","user@after.invalid"); break;
+      case "untrusted action": next.url = next.url.replace("api/v1/debrid/playback","unknown/resolve"); break;
+      case "link selector": next.url += "?file_id=3"; break;
+      case "lookalike": next.url = next.url.replace("api/v1/debrid/playback","unknown/playback"); break;
+      case "worse file": change("WEB-DL","CAM"); break;
+      case "mismatched member": next.url = next.url.replace("E02","E03"); break;
+      case "headers": next.behaviorHints.proxyHeaders = {request:{"User-Agent":"synthetic"}}; break;
+      case "expired": next.url = "https://after.invalid/files/"+next.behaviorHints.filename+"?expires=100"; break;
+      case "preload private": next.url = "https://after.local/files/"+next.behaviorHints.filename; break;
+      case "raw peer": delete next.url; next.infoHash = "d".repeat(40); next.fileIdx = 0; break;
+      case "role only": next.description = "Audio description only"; break;
+      case "other series": change("Harbour","Another"); break;
+      case "new filename only": delete next.behaviorHints.filename; break;
+    }
+    globalThis.detailLocal = {hideUnknownAudio:control.startsWith("labelled")};
+    globalThis.detailSettings = {audioLang:"en",preferredAudioOnly:control.startsWith("labelled") ||
+      control === "strict foreign" || control === "hidden duplicate"};
+    const f = fixture(id => id.endsWith(":1") ? [addon("a",first)] : [target]);
+    t.after(() => {closeDetail(); globalThis.detailLocal = {}; globalThis.detailSettings = {};});
+    await watchEpisode(newHost(),1);
+    const {url,options} = f.played[0];
+    options.onSourceOutcome(url,{kind:"played",width:1920,height:1080},{language:"en",current:()=>control !== "stale"});
+    if (control === "recent owner") f.account++;
+    options.onNextEpisode(mode === "automatic" ? "eof" : undefined);
+    await flush();
+    const positive = ["direct","Usenet","higher grade","higher picture","foreign only","new filename only"].includes(control);
+    assert.equal(f.played[1]?.url,positive ? next.url : undefined);
+  });
+}
+
+for (const mode of ["direct","previous","jump","season edge","handoff","mixed audio","withdrawn autoplay"]) {
+  test("named successor rechecks the exact watched file for " + mode, async t => {
+    const prior = mode === "previous" ? 2 : mode === "season edge" ? 3 : 1;
+    const target = mode === "previous" ? 1 : mode === "jump" ? 3 : mode === "season edge" ? 1 : 2;
+    const first = releaseMember(prior,"",{path:"api/v1/debrid/playback/config/-/FHBlQSm"});
+    const right = releaseMember(target), language = releaseMember(target,"French."), other = releaseMember(target,"",{team:"-Other"});
+    delete first.behaviorHints.bingeGroup;
+    for (const row of [right,language,other]) {
+      row.url = row.url.replace("media.invalid","later.invalid");
+      if (mode === "season edge") {
+        row.url = row.url.replace("S01","S02");
+        row.behaviorHints.filename = row.behaviorHints.filename.replace("S01","S02");
+      }
+    }
+    if (mode === "mixed audio") right.description = "Audio: Multi";
+    if (mode === "handoff") right.description = "Audio: English";
+    if (mode === "direct") first.url = first.url.replace("api/v1/debrid/playback/config/-/FHBlQSm","files");
+    const rows = [language,other,right];
+    const f = fixture(id => [addon("a",...(id === "tt7:1:"+prior ? [first] : rows))]);
+    if (mode === "season edge") f.meta = async () => ({...series,videos:[...series.videos,{id:"tt7:2:1",season:2,episode:1,title:"Pilot"}]});
+    t.after(() => { closeDetail(); globalThis.detailSettings = {}; });
+    globalThis.detailSettings = {preferredAudioOnly:false};
+    await watchEpisode(newHost(),prior);
+    const options = episodeFrame(f,0,"en");
+    if (mode === "previous") options.browse.play(options.browse.previous());
+    else if (mode === "jump") options.browse.play(options.browse.episodes()[2]);
+    else {
+      options.onPrepareNextEpisode(); await flush();
+      assert.equal(await options.onPreloadNextEpisode(),null,"metadata may be prepared but no new media read");
+      if (mode === "withdrawn autoplay") f.checksRetired = true;
+      options.onNextEpisode("eof");
+    }
+    await flush();
+    if (mode === "withdrawn autoplay") return assert.equal(f.played.length,1);
+    assert.equal(f.played[1]?.url,right.url);
+    assert.deepEqual(f.played[1].options.fallbacks,[right.url,language.url]);
+    assert.equal(f.played[1].options.continuity.audioFallback?.(language.url),"last");
+  });
+}
+
+
+function episodeWord(n,route,word,level = "1080p",label = "") {
+  const height = /^(?:4k|8k|2160)/i.test(level) ? 2160 : 1080;
+  const item = formattedEpisode(n,{route,height,label});
+  const raw = item.behaviorHints.filename;
+  const file = raw.replace(height+"p", (word ? word+"." : "")+level);
+  item.behaviorHints.filename = file;
+  item.url = item.url.replace(raw,encodeURIComponent(file));
+  item.description = item.description.replace(raw,file);
+  return item;
+}
+
+for (const route of ["direct","playback","proxy"]) for (const mode of ["Next","drawer"]) {
+  for (const [word,level] of [["Inside.The.Episode","1080p"],["The.Last.Episode","2160p"],
+    ["The.Final.Ep","1080i"],["Episode","1080p"],["Ep","4K"],["Episode","8K"]]) {
+    test("title before a picture label identifies one episode ("+[route,mode,word,level].join(", ")+")",async t=>{
+      const from = episodeWord(1,route,""), right = episodeWord(2,route,word,level), wrong = episodeWord(3,route,word,level);
+      const play = await fromFormat(t,from,[wrong,right],mode,route !== "direct");
+      assert.equal(play?.url,right.url);
+      assert.deepEqual(play.options.fallbacks,[right.url]);
+    });
+  }
+  for (const word of ["Ep.03","Episode.1080","Ep.720","Episode 1080 [1080p]","Episode.1111p","Episode.1080pE03","E.1080p","Episode.1080p.Ep.03"]) {
+    test("title with a second chapter still conflicts ("+[route,mode,word].join(", ")+")",async t=>{
+      const play = await fromFormat(t,episodeWord(1,route,""),[episodeWord(2,route,word)],mode,route !== "direct");
+      assert.equal(play?.url,undefined);
+    });
+  }
+}
+
+for (const mode of ["manual","labelled","unlabelled","no group","retired","protected"]) {
+  for (const shape of ["current title","next title","denied"]) {
+    test("episode word belongs to the named title ("+mode+", "+shape+")",async t=>{
+      const current = episodeWord(1,"direct",shape==="current title"?"The.Last.Episode":"","1080p","English");
+      const candidate = episodeWord(2,mode==="no group"?"playback":"direct",
+        shape==="current title"?"":shape==="next title"?"The.Last.Episode":"The.Last.Episode.1080","1080p",mode==="unlabelled"||mode==="protected"?"":"English");
+      if(mode==="no group") delete current.behaviorHints.bingeGroup;
+      if(mode==="protected") candidate.description+="\nAudio: French";
+      if(mode==="labelled") {
+        current.name = candidate.name = "[RD+] 1080p English";
+        current.description = current.behaviorHints.filename;
+        candidate.description = candidate.behaviorHints.filename;
+        globalThis.detailLocal={hideUnknownAudio:true};
+      }
+      globalThis.detailSettings={audioLang:"en",preferredAudioOnly:["labelled","protected"].includes(mode)};
+      const f=fixture(id=>[addon("a",id.endsWith(":1")?current:candidate)]);
+      t.after(()=>{closeDetail();globalThis.detailLocal={};globalThis.detailSettings={};});
+      await watchEpisode(newHost(),1);
+      const {url,options}=f.played[0];
+      options.onSourceOutcome(url,{kind:"played",width:1920,height:1080},
+        {language:"en",current:()=>mode!=="retired"});
+      options.onNextEpisode(mode==="manual"?undefined:"eof");await flush();
+      assert.equal(f.played[1]?.url,["protected","retired"].includes(mode)||shape==="denied"?undefined:candidate.url);
+    });
+  }
+}
+
+
+for (const mode of ["automatic","labelled","drawer"]) for (const change of ["current","next","mislabelled","lower","matching"]) {
+  test("picture labels in episode titles keep the source floor ("+mode+", "+change+")",async t=>{
+    const first = episodeWord(1,"direct",change==="current"?"Inside.The.Episode":"");
+    const target = episodeWord(2,"direct",change==="current"?"":"The.Final.Ep");
+    first.name = target.name = "[RD+] 1080p English";
+    if (change!=="matching") {
+      const replace = text => change==="lower" ? text.replace("1080p","720p") : text.replace("WEB-DL","WEBRip");
+      target.url = replace(target.url);
+      target.behaviorHints.filename = replace(target.behaviorHints.filename);
+      if (change==="mislabelled") target.name += " WEB-DL";
+    }
+    first.description = first.behaviorHints.filename;
+    target.description = target.behaviorHints.filename;
+    globalThis.detailLocal = {hideUnknownAudio:mode==="labelled"};
+    const f = fixture(id=>[addon("a",id.endsWith(":1")?first:target)]);
+    t.after(()=>{closeDetail();globalThis.detailLocal={};});
+    await watchEpisode(newHost(),1);
+    const {url,options} = f.played[0];
+    options.onSourceOutcome(url,{kind:"played",width:1920,height:1080},{language:"en",current:()=>true});
+    if (mode==="drawer") options.browse.play(options.browse.episodes()[1]);
+    else options.onNextEpisode("eof");
+    await flush();
+    assert.equal(f.played[1]?.url,change==="matching"?target.url:undefined);
+  });
+}
+
+
+for (const mode of ["Next","drawer"]) for (const route of ["direct","playback","proxy"]) {
+  for (const variation of ["all","mixed","unlabelled","other heard","other unknown","foreign only","missing prior","missing next","none"]) {
+    test("episode order respects the heard language within each team ("+[mode,route,variation].join(", ")+")",async t=>{
+      const make = (n,team,label,slot) => {
+        const row = formattedEpisode(n,{route,team,label,code:"e.auth.K8abc"+slot});
+        if (route === "direct") row.url = row.url.replace("/f"+n+"/","/f"+n+slot+"/");
+        if (variation==="none" || variation===(n===1?"missing prior":"missing next")) delete row.behaviorHints.bingeGroup;
+        return row;
+      };
+      const first = make(1,"Group","English",0), heard = make(2,"Group","English",1);
+      const unknown = make(2,"Group",variation==="mixed"?"Multi":"",2);
+      const alternative = make(2,"First","English",3), fallback = make(2,"Second","",4);
+      const last = make(2,"Group","French",5);
+      const missing = ["missing prior","missing next","none"].includes(variation);
+      const skip = {"mixed":1,"unlabelled":1,"other heard":2,"other unknown":3,"foreign only":4}[variation] ?? 0;
+      const rows = [heard,unknown,alternative,fallback,last].slice(skip);
+      const expected = missing ? [heard,unknown,last] : rows;
+      const result = await fromFormat(t,first,[...rows].reverse(),mode,route !== "direct");
+      assert.equal(result?.url,expected[0].url);
+      assert.deepEqual(result.options.fallbacks,expected.map(row=>row.url));
+    });
+  }
+}
+
+for (const mode of ["Next","drawer","My audio"]) for (const shape of ["absent","blank","other installation","changed origin",
+  "different delivery","different team","lower grade","wrong episode","retired member","bad file","protected","duplicate"]) {
+  test("a last main language on an ungrouped proxy keeps its original proofs ("+mode+", "+shape+")",async t=>{
+    const first = formattedEpisode(1,{label:"English",code:"e.auth.first"});
+    const row = formattedEpisode(shape==="wrong episode"?3:2,{label:"French",code:"e.auth.second",
+      team:shape==="different team"?"First":"Group",grade:shape==="lower grade"?"WEBRip":"WEB-DL",
+      route:shape==="different delivery"?"playback":"proxy"});
+    if (shape==="blank") row.behaviorHints.bingeGroup = "   ";
+    else delete row.behaviorHints.bingeGroup;
+    if (shape==="changed origin") row.url=row.url.replace("aggregate.invalid","other.invalid");
+    if (shape==="bad file") row.url=row.url.replace("S01E02","S01E03");
+    if (shape==="protected") row.behaviorHints.proxyHeaders={request:{Accept:"*/*"}};
+    const target = addon(shape==="other installation"?"b":"a",row);
+    if (shape==="duplicate") target.streams.push({...row});
+    globalThis.detailSettings={preferredAudioOnly:mode==="My audio",audioLang:"en"};
+    const f=fixture(id=>id.endsWith(":1")?[addon("a",first)]:[target]);
+    t.after(()=>{closeDetail();globalThis.detailSettings={};});
+    await watchEpisode(newHost(),1);
+    const {url,options}=f.played[0];
+    options.onSourceOutcome(url,{kind:"played",width:1920,height:1080},{language:"en",current:()=>true});
+    if (shape==="retired member") f.account++;
+    if (mode==="drawer") options.browse.play(options.browse.episodes()[1]);
+    else options.onNextEpisode("eof");
+    await flush();
+    assert.equal(f.played[1]?.url,mode!=="My audio"&&["absent","blank"].includes(shape)?row.url:undefined);
+  });
+}
+
+for (const route of ["playback","proxy","direct"]) for (const mode of ["EOF","drawer","My audio"]) {
+  test("Detail keeps the watched release across formatter folders (" + route + ", " + mode + ")", async t => {
+    const first = formattedEpisode(1,{route}), right = formattedEpisode(2,{route});
+    first.description = "📂 Harbour S01E01 ┈➤ " + first.behaviorHints.filename;
+    right.description = "Harbour Season 1-9 S01-S09/Season 1/" + right.behaviorHints.filename;
+    const heading = (code,heading) => {
+      const row = formattedEpisode(2,{route,code});
+      if (route === "direct") row.url = row.url.replace("/f2/","/" + code + "/");
+      row.description = heading + " / " + right.behaviorHints.filename;
+      return row;
+    };
+    const others = [formattedEpisode(2,{route,team:"Other"}),heading("dup1","Harbour S01E03"),heading("dup2","Harbour OVA")];
+    const play = await fromFormat(t,first,[...others,right],mode,route !== "direct");
+    assert.equal(play?.url,right.url);
+    assert.ok(!play.options.fallbacks.includes(others[1].url));
+  });
+}
+
+for (const route of ["playback","proxy"]) for (const mode of ["Next","drawer","My audio"]) {
+  for (const scenario of ["foreign alone","foreign first","repeated title"]) {
+    test("Detail ranks a labelled season under the exact series (" + route + ", " + mode + ", " + scenario + ")", async t => {
+      const first = formattedEpisode(1,{route}), item = formattedEpisode(2,{route});
+      const name = scenario === "repeated title" ? "Greek" : "Harbour";
+      for (const row of [first,item]) {
+        const file = row.behaviorHints.filename.replace("Harbour",name);
+        row.url = row.url.replace("Harbour",name);
+        row.behaviorHints.filename = file;
+        const label = row === item && scenario !== "repeated title" ? "FRENCH.AMZN." : "";
+        row.description = "📂 " + name + ".S01." + label + "1080p.WEB-DL ┈➤ " + file;
+      }
+      const other = formattedEpisode(2,{route,team:"Other"});
+      const rows = scenario === "foreign first" ? [item,other] : [item];
+      const f = fixture(id => [addon("a",...(id.endsWith(":1") ? [first] : rows))]);
+      f.meta = async () => ({...series,name});
+      globalThis.detailSettings = {preferredAudioOnly:mode === "My audio",audioLang:"en"};
+      t.after(() => { globalThis.detailSettings = {}; closeDetail(); });
+      await watchEpisode(newHost(),1);
+      assert.equal(f.played[0]?.url,first.url);
+      const play = f.played[0].options;
+      play.onSourceOutcome(first.url,{kind:"played",width:1920,height:1080},{language:"en",current:()=>true});
+      if (mode === "drawer") play.browse.play(play.browse.episodes()[1]);
+      else if (mode === "Next") play.onNextEpisode();
+      else { play.onPrepareNextEpisode(); await flush(); play.onNextEpisode("eof"); }
+      await flush();
+      const wanted = scenario === "foreign first" ? other : scenario === "foreign alone" && mode === "My audio" ? undefined : item;
+      assert.equal(f.played[1]?.url,wanted?.url);
+    });
+  }
+}
+
+for (const route of ["proxy","playback"]) for (const mode of ["Next","drawer","My audio"]) {
+  for (const shape of ["Comet","Comet by number","TorBox","no size","season prefix","season suffix"]) {
+    test("Detail accepts the proven service reply without preparing its media (" + route + ", " + shape + ", " + mode + ")", async t => {
+      const first = formattedEpisode(1,{route});
+      const provider = shape.startsWith("Comet") || shape === "TorBox";
+      const code = shape === "season prefix" ? "S08-" + routeCode(3,86) :
+        shape === "season suffix" ? routeCode(3,86) + "-S08_" : "yH_s3_Njs";
+      const item = provider ? suppliedEpisode(shape,2) : formattedEpisode(2,{route,code:route === "proxy" ? "e.auth." + code : code});
+      if (shape === "no size") { delete first.behaviorHints.videoSize; delete item.behaviorHints.videoSize; }
+      if (shape.startsWith("Comet")) item.url += "?name=Harbour";
+      if (shape === "TorBox") item.url = item.url.replace("?token=","/" + item.behaviorHints.filename + "?token=");
+      const other = formattedEpisode(2,{route,team:"Other"});
+      const play = await fromFormat(t,first,[other,item],mode);
+      assert.equal(play?.url,item.url);
+    });
+  }
+}
+for (const mode of ["Next","drawer","My audio"]) for (const index of ["null","undefined"]) {
+  test("Detail accepts the cached named resolver with a missing single-file index (" + mode + ", " + index + ")", async t => {
+    const answer = n => {
+      const row = formattedEpisode(n,{route:"direct"});
+      row.name = "[TB+] Torrentio 1080p";
+      const hash = String(n).repeat(40), file = row.behaviorHints.filename;
+      row.behaviorHints.bingeGroup = "torrentio|" + hash;
+      row.url = "https://torrentio.invalid/resolve/torbox/config/" + hash + "/" + file + "/" + index + "/" + file;
+      return row;
+    };
+    const first = answer(1), right = answer(2), wrong = {...right,url:right.url.replace("E02","E03")};
+    assert.equal((await fromFormat(t,first,[wrong,right],mode))?.url,right.url);
+  });
+}
+
+for (const mode of ["Next","drawer","My audio"]) for (const route of ["proxy","playback"]) {
+  test("Detail uses the same numbered release under new formatter captions (" + mode + ", " + route + ")", async t => {
+    const first = formattedEpisode(1,{route}), right = formattedEpisode(2,{route});
+    const other = formattedEpisode(2,{route,team:"Other"});
+    first.description = "⚙ Updated · S01E01\n" + first.behaviorHints.filename;
+    right.description = "🌐 Formatter #22 ▸ S01E02\n" + right.behaviorHints.filename;
+    assert.equal((await fromFormat(t,first,[other,right],mode))?.url,right.url);
+  });
+}
+
+for (const mode of ["Next","drawer","My audio"]) for (const role of ["Inside.the.Episode","Interview"]) {
+  test("Detail keeps the full cut ahead of competing clips (" + mode + ", " + role + ")", async t => {
+    const first = formattedEpisode(1), full = formattedEpisode(2,{code:"e.real.second"}), extra = formattedEpisode(2);
+    first.behaviorHints.videoSize = 14_000_000_000;
+    extra.behaviorHints.videoSize = 300_000_000;
+    const old = extra.behaviorHints.filename, name = old.replace("1080p",role + ".1080p");
+    extra.behaviorHints.filename = name;
+    extra.url = extra.url.replace(old,name);
+    extra.description = name;
+    const other = formattedEpisode(2,{team:"Other"});
+    assert.equal((await fromFormat(t,first,[extra,other,full],mode))?.url,full.url);
+  });
+}
+
+for (const mode of ["Next","drawer","EOF","My audio"]) for (const heading of ["Russian Doll (S01 • E02)","Title: Russian Doll\nSeason: 1\nEpisode: 2"]) {
+  test("Detail keeps the watched team when a title resembles audio (" + heading.split("\n")[0] + ", " + mode + ")", async t => {
+    const make = (n,team="Group") => reviewFile(reviewName(n).replace("Harbour","Russian.Doll").replace("Group",team));
+    const first = make(1), next = make(2), other = make(2,"Other");
+    next.description = heading;
+    const f = fixture(id => [addon("a",...(id.endsWith(":1") ? [first] : [other,next]))]);
+    f.meta = async () => ({...series,name:"Russian Doll"});
+    globalThis.detailSettings = {preferredAudioOnly:mode === "My audio",audioLang:"en"};
+    t.after(() => {globalThis.detailSettings = {};closeDetail();});
+    await watchEpisode(newHost(),1);
+    const start = episodeFrame(f,0,"en");
+    if (mode === "drawer") start.browse.play(start.browse.episodes()[1]);
+    else {
+      if (mode === "EOF") { start.onPrepareNextEpisode(); await flush(); }
+      start.onNextEpisode(mode === "EOF" ? "eof" : undefined);
+    }
+    await flush();
+    assert.equal(f.played[1]?.url,next.url);
+  });
+}
+
+for (const mode of ["Next","drawer","EOF","My audio"]) for (const heading of ["💾 1.4 GB S 31","S01-S03"]) {
+  test("Detail keeps the watched team when a separate pack total accompanies the file (" + heading.split("\n")[0] + ", " + mode + ")", async t => {
+    const make = (n,team="Group") => reviewFile(reviewName(n).replace("Harbour","Russian.Doll").replace("Group",team));
+    const first = make(1), next = make(2), other = make(2,"Other");
+    next.description = heading.startsWith("S") ? heading + "\n" + next.behaviorHints.filename : next.behaviorHints.filename + "\n" + heading;
+    const f = fixture(id => [addon("a",...(id.endsWith(":1") ? [first] : [other,next]))]);
+    f.meta = async () => ({...series,name:"Russian Doll"});
+    globalThis.detailSettings = {preferredAudioOnly:mode === "My audio",audioLang:"en"};
+    t.after(() => {globalThis.detailSettings = {};closeDetail();});
+    await watchEpisode(newHost(),1);
+    const start = episodeFrame(f,0,"en");
+    if (mode === "drawer") start.browse.play(start.browse.episodes()[1]);
+    else {
+      if (mode === "EOF") { start.onPrepareNextEpisode(); await flush(); }
+      start.onNextEpisode(mode === "EOF" ? "eof" : undefined);
+    }
+    await flush();
+    assert.equal(f.played[1]?.url,next.url);
+  });
+}
+
+for (const mode of ["Next","drawer","EOF","My audio"]) for (const heading of ["CAM/","CAM\n"]) {
+  test("Detail refuses a low quality source declaration before the episode (" + heading.split("\n")[0] + ", " + mode + ")", async t => {
+    const make = (n,team="Group") => reviewFile(reviewName(n).replace("Harbour","Russian.Doll").replace("Group",team));
+    const first = make(1), next = make(2), other = make(2,"Other");
+    next.description = heading + next.behaviorHints.filename;
+    const f = fixture(id => [addon("a",...(id.endsWith(":1") ? [first] : [other,next]))]);
+    f.meta = async () => ({...series,name:"Russian Doll"});
+    globalThis.detailSettings = {preferredAudioOnly:mode === "My audio",audioLang:"en"};
+    t.after(() => {globalThis.detailSettings = {};closeDetail();});
+    await watchEpisode(newHost(),1);
+    const start = episodeFrame(f,0,"en");
+    if (mode === "drawer") start.browse.play(start.browse.episodes()[1]);
+    else {
+      if (mode === "EOF") { start.onPrepareNextEpisode(); await flush(); }
+      start.onNextEpisode(mode === "EOF" ? "eof" : undefined);
+    }
+    await flush();
+    assert.equal(f.played[1]?.url,other.url);
+  });
+}
+
+for (const mode of ["Next","drawer","EOF","My audio"]) for (const [label,language] of [["Dutch","nl"],["Hebrew","he"],["VF2","fr"]]) {
+  test("Detail uses a verified main language beside the resolution (" + label + ", " + mode + ")", async t => {
+    t.after(() => {globalThis.detailSettings = {};closeDetail();});
+    for (const tag of [label + ".2160p","2160p." + label]) for (const heard of ["en",language]) {
+      const first = reviewFile(reviewName(1)), clean = reviewFile(reviewName(2));
+      const marked = reviewFile(reviewName(2).replace("2160p",tag));
+      const rows = heard === "en" ? [marked,clean] : [clean,marked];
+      const f = fixture(id => [addon("a",...(id.endsWith(":1") ? [first] : rows))]);
+      globalThis.detailSettings = {preferredAudioOnly:mode === "My audio",audioLang:heard};
+      await watchEpisode(newHost(),1);
+      const start = episodeFrame(f,0,heard);
+      if (mode === "drawer") start.browse.play(start.browse.episodes()[1]);
+      else {
+        if (mode === "EOF") { start.onPrepareNextEpisode(); await flush(); }
+        start.onNextEpisode(mode === "EOF" ? "eof" : undefined);
+      }
+      await flush();
+      assert.equal(f.played[1]?.url,heard === "en" ? clean.url : marked.url,tag + " after " + heard);
+      closeDetail();
+    }
+  });
+}
+
+for (const mode of ["Next","drawer","EOF"]) {
+  test("a translated title with a two-letter word does not block strict audio in Detail (" + mode + ")", async t => {
+    const make = n => reviewFile(reviewName(n).replace("Harbour","La.Casa.de.Papel"));
+    const first = make(1), next = make(2);
+    next.description = "La Casa De Papel AKA Money Heist S01\n" + next.behaviorHints.filename;
+    const f = fixture(id => [addon("a",id.endsWith(":1") ? first : next)]);
+    f.meta = async () => ({...series,name:"Money Heist"});
+    globalThis.detailSettings = {preferredAudioOnly:true,audioLang:"en"};
+    t.after(() => {globalThis.detailSettings = {};closeDetail();});
+    await watchEpisode(newHost(),1);
+    const start = episodeFrame(f,0,"en");
+    if (mode === "drawer") start.browse.play(start.browse.episodes()[1]);
+    else {
+      if (mode === "EOF") { start.onPrepareNextEpisode(); await flush(); }
+      start.onNextEpisode(mode === "EOF" ? "eof" : undefined);
+    }
+    await flush();
+    assert.equal(f.played[1]?.url,next.url);
+  });
+}
+
+for (const mode of ["Next","drawer","EOF"]) {
+  test("a rotating cached episode with a mixed-audio tag stays eligible in Detail (" + mode + ")", async t => {
+    const make = (n,tag) => {
+      const file = "Harbour.S01E0" + n + ".2160p.WEB-DL." + tag + "H.264-NTb.mkv";
+      const row = reviewFile(file);
+      row.name = "[TB⚡] Comet 2160p";
+      row.url = "https://worker.example.workers.dev/dl/a" + n + "b/" + file;
+      row.description = file;
+      row.behaviorHints.bingeGroup = "comet|torbox|" + String(n).repeat(40);
+      return row;
+    };
+    const first = make(1,""), next = make(2,"MULTi.");
+    const f = fixture(id => [addon("a",id.endsWith(":1") ? first : next)]);
+    globalThis.detailSettings = {preferredAudioOnly:true,audioLang:"en"};
+    t.after(() => {globalThis.detailSettings = {};closeDetail();});
+    await watchEpisode(newHost(),1);
+    const start = episodeFrame(f,0,"en");
+    if (mode === "drawer") start.browse.play(start.browse.episodes()[1]);
+    else {
+      if (mode === "EOF") { start.onPrepareNextEpisode(); await flush(); }
+      start.onNextEpisode(mode === "EOF" ? "eof" : undefined);
+    }
+    await flush();
+    assert.equal(f.played[1]?.url,next.url);
+  });
+}
+
+for (const mode of ["Next","drawer","EOF"]) for (const index of ["null","undefined","0"]) {
+  test("Detail distinguishes a TorBox single file from a selected pack member (" + mode + ", " + index + ")", async t => {
+    const member = (n,hash) => {
+      const row = releaseMember(n,"",{label:"[TB+] Torrentio 4K",release:"torrentio|" + hash});
+      const file = row.behaviorHints.filename;
+      row.url = "https://media.invalid/resolve/torbox/fixture/" + hash + "/" + file + "/" + index + "/" + file;
+      return row;
+    };
+    const first = member(1,"1".repeat(40)), same = member(2,"1".repeat(40)), other = member(2,"2".repeat(40));
+    const f = fixture(id => [addon("a",...(id.endsWith(":1") ? [first] : [same,other]))]);
+    t.after(closeDetail);
+    await watchEpisode(newHost(),1);
+    const start = episodeFrame(f,0,"en");
+    if (mode === "drawer") start.browse.play(start.browse.episodes()[1]);
+    else {
+      if (mode === "EOF") {
+        start.onPrepareNextEpisode();
+        await flush();
+        assert.equal(await start.onPreloadNextEpisode(),null);
+      }
+      start.onNextEpisode(mode === "EOF" ? "eof" : undefined);
+    }
+    await flush();
+    assert.equal(f.played[1]?.url,index === "0" ? same.url : other.url);
+    if (index !== "0") assert.equal(f.played[1].options.fallbacks?.includes(same.url) ?? false,false);
+  });
+}
+
+for (const mode of ["Next","drawer","EOF"]) for (const alternate of [false,true]) {
+  for (const tag of ["AMZN","DDP5.1","DV.10bit","HD","iNTERNAL","MAX"]) test("Detail respects a main language before a provider tag in a numbered heading (" + mode + ", " + tag + ", alternate=" + alternate + ")", async t => {
+    const first = releaseMember(1), marked = releaseMember(2), other = releaseMember(2,"ENGLISH.",{team:"-Other"});
+    marked.description = "Harbour S01E02 FRENCH." + tag + ".2160p ┈➤ " + marked.behaviorHints.filename;
+    const f = fixture(id => [addon("a",...(id.endsWith(":1") ? [first] : alternate ? [marked,other] : [marked]))]);
+    globalThis.detailSettings = {preferredAudioOnly:true,audioLang:"en"};
+    t.after(() => {globalThis.detailSettings = {};closeDetail();});
+    await watchEpisode(newHost(),1);
+    const start = episodeFrame(f,0,"en");
+    if (mode === "drawer") start.browse.play(start.browse.episodes()[1]);
+    else {
+      if (mode === "EOF") { start.onPrepareNextEpisode(); await flush(); }
+      start.onNextEpisode(mode === "EOF" ? "eof" : undefined);
+    }
+    await flush();
+    assert.equal(f.played[1]?.url,alternate ? other.url : undefined);
+  });
+}
+
+for (const title of ["Going.Dutch","Big.Ben","Ben","The.Spanish","Max"]) {
+  test("Detail preserves a chapter phrase without spoken audio evidence (" + title + ")", async t => {
+    const first = releaseMember(1), named = releaseMember(2), other = releaseMember(2,"ENGLISH.",{team:"-Other"});
+    named.url = named.url.replace("2160p",title + ".2160p");
+    named.behaviorHints.filename = named.url.split("/").pop();
+    const f = fixture(id => [addon("a",...(id.endsWith(":1") ? [first] : [other,named]))]);
+    globalThis.detailSettings = {preferredAudioOnly:true,audioLang:"en"};
+    t.after(() => {globalThis.detailSettings = {};closeDetail();});
+    await watchEpisode(newHost(),1);
+    const start = episodeFrame(f,0,"en");
+    start.onPrepareNextEpisode(); await flush();
+    start.onNextEpisode("eof"); await flush();
+    assert.equal(f.played[1]?.url,named.url);
+  });
+}
+
+for (const mode of ["Next","drawer","EOF"]) {
+  test("Detail keeps a GERMAN.DL member of the watched team (" + mode + ")", async t => {
+    const first = releaseMember(1), mixed = releaseMember(2), other = releaseMember(2,"",{team:"-Other"});
+    mixed.url = mixed.url.replace("2160p","GERMAN.DL.2160p");
+    mixed.behaviorHints.filename = mixed.url.split("/").pop();
+    const f = fixture(id => [addon("a",...(id.endsWith(":1") ? [first] : [other,mixed]))]);
+    t.after(closeDetail);
+    await watchEpisode(newHost(),1);
+    const start = episodeFrame(f,0,"en");
+    if (mode === "drawer") start.browse.play(start.browse.episodes()[1]);
+    else {
+      if (mode === "EOF") { start.onPrepareNextEpisode(); await flush(); }
+      start.onNextEpisode(mode === "EOF" ? "eof" : undefined);
+    }
+    await flush();
+    assert.equal(f.played[1]?.url,mixed.url);
   });
 }

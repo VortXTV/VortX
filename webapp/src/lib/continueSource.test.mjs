@@ -138,3 +138,19 @@ test("a reply overtaken by a seek keeps the previous file and the one-attempt li
   assert.equal(await f.next(), last.url);
   assert.equal(f.reads(), 3);
 });
+
+for (const shape of ["duplicate address","duplicate key","different address","different file","incomplete","other provider"]) {
+  test("ambiguous original file never authorises a new link (" + shape + ")", async () => {
+    const selected = file("old"), copy = file(shape === "duplicate key" ? "other" : "old");
+    if (shape === "different file") copy.behaviorHints.videoSize++;
+    const groups = [{transportUrl:base,streams:[selected,copy],incompleteIdentity:shape === "incomplete"}];
+    if (shape === "other provider") groups.push({transportUrl:"other",streams:[copy]});
+    const reply = shape === "different address" ? [file("new")] : [selected,file("new")];
+    const recovery = directFileRecovery({selected,episode,groups,current:() => true,allowed:() => true,
+      refresh:async () => [{transportUrl:base,streams:reply}],accept:() => assert.fail("no renewal")});
+    assert.equal(await recovery.next(2160,new AbortController().signal,() => true),null);
+    assert.equal(recovery.reopen(selected.url),shape === "duplicate address" || shape === "duplicate key");
+    assert.equal(recovery.reopen(selected.url),false);
+    assert.equal(playedFile(groups,selected,episode),undefined);
+  });
+}

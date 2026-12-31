@@ -10,6 +10,7 @@ import { viewerStorageChanged } from "./viewerLocal";
 import { liveLocks, LIVE_LOCKS_KEY } from "./liveLocks";
 import { resolveBackendTrailer, trailerTitle, userTrailerLang } from "./trailer";
 import { getSettings } from "./settings";
+import { validTrailerID } from "./trailerPlayback";
 import { nativePlaybackOwned } from "./desktop";
 
 const LONG_PRESS_MS = 450;
@@ -19,7 +20,7 @@ interface CardRef {
   href: string;
   poster: HTMLElement;
   item: MetaItem;
-  current: () => boolean;
+  current: (playing?: boolean) => boolean;
 }
 
 function readCard(poster: HTMLElement): CardRef | null {
@@ -35,12 +36,12 @@ function readCard(poster: HTMLElement): CardRef | null {
   const route = location.hash;
   // A menu lives on the body, outside the surface that owns the original card.
   // Recheck at action time too. A storage change can precede its notification.
-  const current = () => {
+  const current = (playing = false) => {
     const detail = document.getElementById("detail-host");
     return owns() && liveLocks().allowsTitle({ type, id }) && location.hash === route && !document.hidden &&
       !poster.closest('[hidden], [inert], [aria-hidden="true"]') &&
       (!detail?.classList.contains("active") || detail.contains(poster)) &&
-      document.getElementById("player")?.getAttribute("aria-hidden") !== "false" &&
+      (playing || document.getElementById("player")?.getAttribute("aria-hidden") !== "false") &&
       !document.getElementById("discover-preview") && !document.getElementById("source-badge-chooser") &&
       poster.isConnected && posterCurrent(poster) && poster.getAttribute("href") === href;
   };
@@ -70,12 +71,12 @@ function closeMenu(restore = false): void {
 }
 
 // A saved poster can be shown to a local Kids profile. That alone never grants a remote lookup.
-function canPlayTrailer(card: CardRef): boolean {
+function canPlayTrailer(card: CardRef, playing = false): boolean {
   const detail = document.getElementById("detail-host");
   return card.poster.hasAttribute("data-trailer-title") && trailerTitle(card.item) &&
     !document.pictureInPictureElement && !nativePlaybackOwned() &&
     !(detail?.classList.contains("active") && detail.querySelector('[data-action="private-playback"][aria-pressed="true"], .trailer-overlay')) &&
-    !!sourcePreferenceProfile(sessionOwner().session?.account.id) && card.current();
+    !!sourcePreferenceProfile(sessionOwner().session?.account.id) && card.current(playing);
 }
 
 /** Dwell and the long-press action share the exact same title and viewer restrictions. */
@@ -93,6 +94,7 @@ async function playTrailer(card: CardRef): Promise<void> {
   document.body.appendChild(status);
   status.textContent = "Loading trailer…";
   const lang = userTrailerLang(getSettings().audioLang);
+  const id = card.poster.getAttribute("data-trailer-title");
   const current = () => !request.signal.aborted && status.isConnected && canPlayTrailer(card) &&
     lang === userTrailerLang(getSettings().audioLang);
   const cancel = () => {
@@ -122,7 +124,9 @@ async function playTrailer(card: CardRef): Promise<void> {
     if (!url) return unavailable();
     cancel();
     // Detail uses this same full-trailer path. No progress item, movie sources or episode actions.
-    await player.play(url, item.name + " · Trailer", { trailer: true });
+    const trailerChoice = validTrailerID(id) ? { id, current: () => canPlayTrailer(card, true) &&
+      card.poster.getAttribute("data-trailer-title") === id && lang === userTrailerLang(getSettings().audioLang) } : undefined;
+    await player.play(url, item.name + " · Trailer", trailerChoice ? { trailer: true, trailerChoice } : { trailer: true });
   } catch { unavailable(); }
 }
 

@@ -9,6 +9,8 @@ export interface EpisodeVideoOffer {
   /** Cheap per-clock invalidation without ranking the source list again. */
   retained: () => boolean;
   current: () => boolean;
+  /** Recheck a completed next listing against the outgoing file's last good picture. */
+  afterFailure?: () => boolean;
 }
 
 function hasHeadroom(video: HTMLVideoElement): boolean {
@@ -169,6 +171,17 @@ export class PreparedEpisodeVideo {
         if (!this.staged) this.cancel();
       }
     }
+  }
+
+  /** Observe only a successful bounded range read. This never starts or adopts media. */
+  readyAfterFailure(): boolean {
+    const entry = this.staged;
+    if (!entry?.ready || networkOffline()) return false;
+    const { video, offer } = entry;
+    try {
+      return !video.getAttribute("src") && !video.srcObject && !video.error && !video.mediaKeys && video.paused &&
+        !video.ended && !video.seeking && video.currentTime === 0 && offer.afterFailure?.() === true;
+    } catch { return false; }
   }
 
   take(row: object, episodeId: string, url: string): HTMLVideoElement | undefined {
