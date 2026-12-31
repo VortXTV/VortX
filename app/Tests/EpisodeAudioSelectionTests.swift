@@ -1667,6 +1667,11 @@ extension EpisodeAudioSelectionTests {
                     check(!confirms(next, at: current.playableURL!)
                           && !confirms(row(3, release: following), at: next.playableURL!),
                           "no other file, episode or address can use the same receipt")
+                    if SourcePreferences.reading.preferredAudioOnly {
+                        check(!ticket.owner.canPlayOtherMain(proof, row: next, url: next.playableURL, meta: meta,
+                              ref: nil, providers: nil, receipt: ticket), "My audio still forbids another main track")
+                        return !issue() && ticket.confirmsIssuedResolution(next, url: next.playableURL!, meta: meta)
+                    }
                     check(ticket.owner.canPlayOtherMain(proof, row: next, url: next.playableURL, meta: meta,
                         ref: nil, providers: nil, receipt: ticket) == (language != nil),
                         "a proven per-file release can play its only real main track")
@@ -1736,6 +1741,29 @@ extension EpisodeAudioSelectionTests {
                 func follows(_ from: String, _ to: String, audio: String? = "en", before: [CoreStream] = []) -> Bool {
                     runRequest(audio, manual: manual, offer: row(2, release: following, credit: to),
                                before: before, priorCredit: from)
+                }
+                func beforeHeight(_ labels: String, team: String = "", note: String = "") -> CoreStream {
+                    let filename = "Example.S01E02.\(labels).2160p.WEB-DL\(codec)\(team).mkv"
+                    return row(2, leaf: filename, extra: [
+                        "description": note, "behaviorHints": ["filename": filename, "bingeGroup": following,
+                        "videoSize": 3_000_000_000] as [String: Any]])
+                }
+                SourcePreferences.$stub.withValue(languageOnly) {
+                    for labels in ["MULTi", "Half.Loop.MULTi", "dual", "ITA.ENG", "ENG.HIN", "ENG"] {
+                        for team in ["", "-FLUX"] {
+                            check(runRequest("en", manual: manual, offer: beforeHeight(labels, team: team),
+                                             priorCredit: codec + team),
+                                  "the same numbered file can gain a leading audio list \(labels) \(team)")
+                        }
+                    }
+                    for labels in ["ITA.HIN", "French", "ITA.ENG.SUBS"] {
+                        check(!runRequest("en", manual: manual, offer: beforeHeight(labels), priorCredit: codec),
+                              "a foreign file or subtitles alone cannot satisfy My audio \(labels)")
+                    }
+                    for field in ["Audio: French", "Audio: Italian | Subs: English"] {
+                        check(!runRequest("en", manual: manual, offer: beforeHeight("ITA.ENG", note: field),
+                                          priorCredit: codec), "an explicit different track is checked independently")
+                    }
                 }
                 let plain = codec + "-FLUX"
                 for label in ["MULTi", "DUAL", "English", "French", "English.French"] {

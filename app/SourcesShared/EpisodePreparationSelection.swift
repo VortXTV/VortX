@@ -1093,12 +1093,14 @@ struct WatchedRelease: Sendable {
         guard confirmedLanguage != nil else { return true }
         let before = Self.ending(current), after = Self.ending(next)
         if before == after { return true }
-        // A single mixed-audio marker may appear or disappear. Leave the
+        // A mixed-audio label may appear or disappear. Leave the
         // original endings intact for exact-copy preference in preferredFiles.
         let (marked, plain) = before.utf8.count > after.utf8.count ? (before, after) : (after, before)
-        guard let marker = marked.range(of: #"[ ._](?:multi|dual)(?=[ ._])"#, options: .regularExpression) else { return false }
-        return marked.replacingCharacters(in: marker, with: "") == plain &&
-            permitsAudio(row, confirmingSelection: true, verifiedEdition: true)
+        if StreamRanking.afterAudioList(marked, including: language) != plain {
+            guard let marker = marked.range(of: #"^(?:multi|dual)[ ._]|[ ._](?:multi|dual)(?=[ ._])"#, options: .regularExpression),
+                  marked.replacingCharacters(in: marker, with: "") == plain else { return false }
+        }
+        return permitsAudio(row, confirmingSelection: true, verifiedEdition: true)
     }
 
     private static func ending(_ name: String) -> String {

@@ -436,6 +436,23 @@ enum StreamRanking {
         return labels + "." + technical
     }
 
+    // A prefix such as ITA.ENG.1080p can name the audio, even when a bare
+    // three-letter token elsewhere could be the release team. Only strip a
+    // complete language list containing the requested track, before height.
+    static func afterAudioList(_ tags: String, including language: String) -> String? {
+        guard let digit = tags.firstIndex(where: \.isNumber), digit != tags.startIndex,
+              matches(String(tags[digit...]), #"^(?:2160|1080|720|480)p?(?![0-9])"#) else { return nil }
+        let labels = tags[..<digit].split(whereSeparator: { " ._-+/".contains($0) })
+        guard !labels.isEmpty, let code = TrackLanguage(language)?.base else { return nil }
+        var heard = false
+        for word in labels {
+            let label = String(word)
+            guard word.count >= 3, let track = declaredAudioCodes[label] ?? episodeAudioLabels[label] else { return nil }
+            if track == code { heard = true }
+        }
+        return heard ? String(tags[digit...]) : nil
+    }
+
     static func perFileTags(_ stream: CoreStream) -> String {
         [stream.name, stream.description, stream.behaviorHints?.filename].compactMap { $0 }
             .flatMap { $0.lowercased().split(whereSeparator: \.isNewline) }
@@ -2024,6 +2041,8 @@ enum StreamRanking {
                 // Each independent claim must support the observed language. An
                 // English/French member does not override a French-only URL.
                 if advertisesTaggedAudio(in: tags, language: code) { continue }
+                if tags != line, let tail = afterAudioList(tags, including: code),
+                   permitsWatchedAudio(tail, code: code) { continue }
                 if !advertised {
                     // A known service may omit its track list or say MULTi. Actual
                     // selection must still be observed. Never infer audio from subtitles.
