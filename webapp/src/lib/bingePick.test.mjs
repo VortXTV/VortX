@@ -1305,6 +1305,64 @@ for (const [without, withAudio] of [["ITA.FRE","ENG.ITA"], ["MULTi.FRENCH","MULT
     assert.deepEqual(recheck(chapterFile(1), [a,d,b,c]), [c,b,d,a]);
   });
 }
+for (const path of ["/api/v1/proxy/e.auth.$code/", "/api/v1/proxy/u.$code.key/",
+  "/api/v1/debrid/playback/key/-/$code/", "/api/v1/debrid/playback/$code/-/data/key/",
+  "/api/v1/debrid/playback/key/-/$code/data/", "/api/v1/debrid/playback/key/-/data/$code/"]) {
+  const item = (n, code) => {
+    const member = serviceFile(n,path.replace("$code",code) + "$file");
+    member.behaviorHints.videoSize = 3_000_000_000;
+    return member;
+  };
+  test("verified provider slots keep the exact public episode member (" + path + ")", () => {
+    const control = item(2,"FHBlQSm");
+    const accepts = serviceSelector(control);
+    for (const token of ["aA-S2-pZ","yH_s3_Njs","vT9wY5TqB1N-S03-a3sKf2YmL92","agg_sample_bCD"]) {
+      const incoming = item(3,token);
+      assert.ok(accepts(incoming),token);
+      assert.ok(serviceSelector(item(2,token))(item(3,"FHBlQSm")),token);
+      assert.equal(preloadEpisodeFile(incoming,[]),false);
+      assert.equal(accepts(item(4,token)),undefined);
+      assert.equal(accepts({...incoming,description:"Harbour S02E04"}),undefined);
+      assert.equal(accepts({...incoming,title:"Sample"}),undefined);
+    }
+  });
+  test("verified provider slots preserve standalone audio and installation checks (" + path + ")", () => {
+    const current = {...item(2,"yH_s3_Njs"),description:"Audio: English"};
+    const next = {...item(3,"yH_s3_Njs"),description:"Audio: English"};
+    const from = {season:2,episode:2,id:"tt7:2:2"};
+    const anchor = reanchor(sourceAnchor([{transportUrl:"a",streams:[current]}],current,"en",from),1920,1080);
+    assert.ok(anchor);
+    const listed = base => admittedGroups([group(base,next)],anchor,EMPTY_RELEASES,undefined,nextServiceEpisode);
+    assert.deepEqual(listed("a"),[group("a",next)]);
+    assert.deepEqual(listed("b"),[]);
+    next.description = "Audio: French";
+    assert.deepEqual(listed("a"),[]);
+  });
+  test("verified provider slots keep real path and file contradictions (" + path + ")", () => {
+    const accepts = serviceSelector(item(2,"FHBlQSm"));
+    const next = item(3,"wc_S09_rKf");
+    const url = next.url;
+    for (const changed of [url.replace("media.invalid","another.invalid"),url.replace("https:","http:"),
+      url.replace(codeFile(3),codeFile(4)),url.replace("Harbour.","Another.Show."),url + "?season=2&episode=4",
+      url + "?redirect=https%3A%2F%2Fother.invalid",url.replace("wc_","wc%2F"),url.replace("wc_","wc%252F"),
+      url.replace("wc_","wc%5C"),url.replace("/api/","/custom/"),url.replace("/api/","/S02E04/api/"),
+      url.replace("/Harbour","/secret/../Harbour"),url.replace("/Harbour","/secret/%2e%2e/Harbour")]) {
+      assert.equal(accepts({...next,url:changed}),undefined,changed);
+    }
+    for (const field of ["name","title","description"]) {
+      assert.equal(accepts({...next,[field]:"Harbour S02E04 1080p"}),undefined);
+    }
+    for (const code of ["S02E04","Episode-4","Season-4","2x04","S03","wc_S09E07_rKf","nJ-Ep4-kU","kK-5x1-Mf",
+      "aB_S07dZ_random-3x4-4rE","2mQ_S2E3-vY_S2E04_3K","yH_s3_Njs_E7_rKf","Harbour-S03-Complete"]) {
+      assert.equal(accepts(item(3,code)),undefined,code);
+    }
+    for (const missing of ["filename","videoSize","bingeGroup"]) {
+      const unproven = item(3,"yH_s3_Njs");
+      delete unproven.behaviorHints[missing];
+      assert.equal(accepts(unproven),undefined,missing);
+    }
+  });
+}
 for (const address of ["/api/v1/engine/stream/$code", "/api/v1/proxy/e.z0Ww4kQj17D.$code/$file",
   "/api/v1/debrid/playback/key/-/data/$code/$file", "/dl/$code/$file", "/dl/$code.mkv"]) {
   test("compressed route data is neither a chapter nor permission for another file (" + address + ")", () => {

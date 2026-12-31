@@ -2,7 +2,7 @@ import type { Stream, Video } from "./types";
 import { networkOffline } from "./networkUse";
 import type { StreamGroup } from "./addon";
 import { additionalEpisode, automaticQualityAllowed, conflictingEpisode, continuityFacts, englishDirectEvidence, episodeFileFacts, episodeGroupLanguage, episodeMemberFacts, isTorrent, linkAvailability, matchesDirectFile, matchesFileQuery,
-  episodeSizeBytes, isPlayable, pickPreferred, playbackFallbacks, releaseClassScore, resolutionOf, score, sourceExpired, sourceTypeOf, webReadyPool, type RankedGroup } from "./streamRanking";
+  episodeSizeBytes, isPlayable, pickPreferred, playbackFallbacks, providerEpisodeFile, releaseClassScore, resolutionOf, score, sourceExpired, sourceTypeOf, webReadyPool, type RankedGroup } from "./streamRanking";
 import { directPath } from "./sourceShortlist";
 import { isUsenetDirect, type ReleaseSnapshot } from "./usenetReleaseMemory";
 import { decodedFloor, lines } from "./sourceStall";
@@ -597,9 +597,10 @@ function episodeAddress(row: Stream, episode: Video, incoming: boolean) {
       const season = /\/(\d{1,3})\/\d+$/.exec(path)?.[1];
       if (+leaf !== episode.episode || (season && +season !== episode.season)) return;
     }
+    const labels = namedFile && named?.series ? providerEpisodeFile(row, url, episode)?.path : undefined;
     const delivery = returned && path.startsWith("/dl/")
       ? { delivery: url.origin + "/dl/" + returned, evidence:path }
-      : episodeDelivery(url, path, namedFile, namedHint, episode);
+      : episodeDelivery(url, labels ?? path, namedFile, namedHint, episode);
     if (!delivery) return;
     if (hashRoute) {
       if (!namedHint || !publicMediaHost(url) || delivery.delivery) return;

@@ -132,11 +132,10 @@ function recoveryFile(n, kind, key) {
   item.url = "https://media.invalid/" + path + "/" + file;
   return item;
 }
-async function startRepair(t, n, kind, fresh, manual = false) {
+async function startRepair(t, n, kind, fresh, manual = false, source = episode => recoveryFile(episode,kind,"old")) {
   route.quality = "";
   route.providers = [{ transportUrl:"a",manifest:{id:"a",name:"A",resources:["stream"]} }];
   t.after(() => { delete route.providers; });
-  const source = episode => recoveryFile(episode,kind,"old");
   const reads = [];
   const serve = (id, opts) => {
     const episode = n === 0 ? 0 : +id.at(-1);
@@ -490,6 +489,82 @@ for (const n of [1,2]) for (const action of ["Back","Next","Retry"]) {
       video().dispatchEvent(new FakeEvent("loadedmetadata"));
       assert.equal(playing().currentTime,1487);
     }
+  });
+}
+for (const kind of ["proxy mp4","playback mp4"]) for (const side of ["selected","reply"]) {
+  for (const change of ["other origin","sample label","wrong episode","other audio","other group","index","query","encoded separator","custom folder","new route","other add-on"]) {
+    test("token renewal requires the same admitted file (" + kind + ", " + side + ", " + change + ")", async t => {
+      const bits = "yH_s3_Njs";
+      const initial = n => tokenFile(n,kind,side === "selected" ? bits : "old");
+      const fresh = tokenFile(1,kind,side === "reply" ? bits : "new");
+      if (change === "other origin") fresh.url = fresh.url.replace("media.invalid","other.invalid");
+      if (change === "sample label") fresh.description = "Sample";
+      if (change === "wrong episode") fresh.title = "Harbour S01E03";
+      if (change === "other audio") fresh.description = "Audio: French";
+      if (change === "other group") fresh.behaviorHints.bingeGroup = "other";
+      if (change === "index") fresh.fileIdx = 2;
+      if (change === "query") fresh.url += "?season=1&episode=2";
+      if (change === "encoded separator") fresh.url = fresh.url.replace("/Harbour","%2FHarbour");
+      if (change === "custom folder") fresh.url = fresh.url.replace("/api/v1/","/other/S01E04/");
+      if (change === "new route") fresh.url = "https://media.invalid/original/" + (side === "selected" ? "new" : bits) + "/" + fresh.behaviorHints.filename;
+      await startRepair(t,1,kind,() => [fresh],false,initial);
+      if (change === "other add-on") route.read = () => [{transportUrl:"b",addonName:"B",streams:[fresh]}];
+      await interrupt(300,4);
+      assert.equal(route.opens.length,1);
+    });
+  }
+}
+function tokenFile(n, kind, bits) {
+  const item = recoveryFile(n,kind,bits);
+  if (bits === "sample") item.url = item.url.replace("/e.auth.sample/","/e.sample.first/");
+  return item;
+}
+for (const kind of ["proxy mp4","playback mp4"]) {
+  for (const action of ["EOF","Next","drawer"]) for (const which of [1,2]) {
+    for (const token of ["FHBlQSm","yH_s3_Njs","yH-S07-Njs","agg_sample_bCD"]) {
+      test("a provider code does not label the episode (" + kind + ", " + action + ", E" + which + ", " + token + ")", async t => {
+        const item = n => tokenFile(n,kind,n === which ? token : "xFaTQ6d" + n);
+        const first = await start(t,item);
+        route.read = id => [{transportUrl:"a",addonName:"A",streams:[item(+id.at(-1))]}];
+        if (action === "EOF") {
+          Object.assign(first,{currentTime:first.duration,ended:true});
+          first.dispatchEvent(new FakeEvent("ended"));
+        } else if (action === "drawer") drawer(2);
+        else await next();
+        await flush();
+        assert.deepEqual(route.opens,[item(1).url,item(2).url]);
+      });
+    }
+  }
+  for (const token of ["vT9wY5TqB1N-S03-a3sKf2YmL92","yH_s3_Njs",kind.startsWith("proxy") ? "sample" : "agg_sample_bCD"]) for (const side of ["selected","reply"]) {
+    test("a measured renewal ignores a provider code (" + kind + ", " + side + ", " + token + ")", async t => {
+      const fresh = tokenFile(1,kind,side === "reply" ? token : "new");
+      const initial = n => tokenFile(n,kind,side === "selected" ? token : "old");
+      const reads = await startRepair(t,1,kind,() => [fresh],false,initial);
+      await interrupt(300,4);
+      assert.deepEqual(reads,[1]);
+      assert.equal(video()?.src,fresh.url);
+      video().dispatchEvent(new FakeEvent("loadedmetadata"));
+      assert.equal(playing().currentTime,300);
+    });
+  }
+}
+for (const kind of ["proxy mp4","playback mp4"]) for (const claim of ["audio","filename","heading","language allowed","mixed"]) {
+  test("a provider code keeps My audio and real labels (" + kind + ", " + claim + ")", async t => {
+    const first = tokenFile(1,kind,"kL_S07_rKf");
+    const incoming = tokenFile(2,kind,"yH_s3_Njs");
+    if (claim === "audio" || claim === "language allowed") incoming.description = "Audio: French";
+    if (claim === "heading") incoming.title = "Harbour S01E03";
+    if (claim === "mixed") incoming.description = "Audio: English, French";
+    if (claim === "filename") {
+      incoming.name += " English";
+      incoming.behaviorHints.filename = incoming.behaviorHints.filename.replace(".V1.",".French.V1.");
+      incoming.url = incoming.url.replace(".V1.",".French.V1.");
+    }
+    await start(t,() => tokenFile(1,kind,"kL_S07_rKf"),{preferredAudioOnly:claim !== "language allowed"});
+    route.read = () => [{transportUrl:"a",addonName:"A",streams:[incoming]}];
+    await next();
+    assert.deepEqual(route.opens,["language allowed","mixed"].includes(claim) ? [first.url,incoming.url] : [first.url]);
   });
 }
 for (const action of ["EOF","Next","drawer"]) for (const [label, language] of [

@@ -1191,6 +1191,36 @@ export function sourceExpired(url: URL, now = Date.now(), episode?: Video | null
   return false;
 }
 
+// Only these provider routes have fixed code fields before the actual file.
+// Require a second file receipt and the exact, independently numbered member.
+// This is label evidence only. Address, delivery and query checks use the URL.
+export function providerEpisodeFile(row: Stream, url: URL, episode: Video) {
+  const end = url.pathname.lastIndexOf("/") + 1;
+  const directory = url.pathname.slice(0, end);
+  if (!directory.startsWith("/api/v1/") || url.protocol !== "https:" || url.port || url.search || url.hash ||
+      url.username || url.password || row.url !== url.href || /%(?:25|2f|5c|23|3f)/i.test(url.pathname)) return;
+  const proxy = /^\/api\/v1\/proxy\/[eu]\.([\w-]+={0,2})\.([\w-]+={0,2})\/$/.exec(directory);
+  const playback = /^\/api\/v1\/debrid\/playback\/([\w-]+={0,2})\/-\/([\w-]+={0,2})\/(?:([\w-]+={0,2})\/)?$/.exec(directory);
+  if ((!proxy && !playback) || directory.split("/").some(part => part.length > 4096)) return;
+  const { filename, bingeGroup, videoSize, videoHash } = row.behaviorHints ?? {};
+  const sized = typeof videoSize === "number" && Number.isSafeInteger(videoSize) && videoSize > 0;
+  const hashed = typeof videoHash === "string" && /^(?!0+$)[a-f0-9]{16}$/i.test(videoHash);
+  if ((!sized && !hashed) || typeof bingeGroup !== "string" || !bingeGroup.trim() ||
+      typeof filename !== "string" || filename.length > 1024 || !/\.(?:mp4|m4v|mkv|webm|mov)$/i.test(filename) ||
+      decodeURIComponent(url.pathname.slice(end)) !== filename) return;
+  const member = /^(.+?)[ ._-]s(\d{1,3})e(\d{1,4})(?=[ ._])/i.exec(filename);
+  if (!member || +member[2] !== episode.season || +member[3] !== episode.episode) return;
+  // Ignore only isolated season and sample fragments inside a mixed code.
+  // Keep actual folders, full episode coordinates, audio and all other labels.
+  const labels = directory.replace(/[\w-]+/g, code => {
+    if (proxy && code === "sample") return "______";
+    if (!/[a-z][A-Z]/.test(code) && !/[a-z]\d+[A-Z]|[A-Z]\d+[a-z]/.test(code)) return code;
+    return code.replace(/(?<=[a-z0-9][_-])(?:s\d{1,3}|sample)(?=[_-][a-z0-9])/gi, word => "_".repeat(word.length));
+  });
+  const route = url.origin + (proxy ? "/api/v1/proxy/" : "/api/v1/debrid/playback/");
+  return { path: labels + filename, route, masked: labels !== directory };
+}
+
 /** A deliberate resume names the video but not a release. Refuse contradictory file labels
  *  without requiring an add-on to supply language or binge metadata for a first selection. */
 export function matchesResumeFile(row: Stream, episode: Video | null): boolean {
@@ -1205,7 +1235,8 @@ export function matchesDirectFile(row: Stream, episode: Video | null, use: "play
     const url = new URL(row.url!);
     if (url.username || url.password || !matchesFileQuery(url, episode) ||
         (use !== "played" && sourceExpired(url, Date.now(), episode))) return false;
-    const members = [decodeURIComponent(url.pathname)];
+    const member = episode && providerEpisodeFile(row, url, episode);
+    const members = [member?.path ?? decodeURIComponent(url.pathname)];
     for (const [name, value] of url.searchParams) {
       if (/^(?:file(?:name)?|name|path)$/i.test(name)) members.push(value);
     }
@@ -1462,7 +1493,7 @@ function continuityEvidence(stream: Stream, episode: Video | null | undefined, a
     try {
       const url = new URL(stream.url);
       if (!matchesFileQuery(url, episode) || (use === "incoming" && sourceExpired(url, Date.now(), episode))) return null;
-      if (episode) path = decodeURIComponent(url.pathname);
+      if (episode) path = providerEpisodeFile(stream, url, episode)?.path ?? decodeURIComponent(url.pathname);
     } catch { return null; }
   }
   if (episode) {

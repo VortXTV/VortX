@@ -4689,7 +4689,8 @@ for (const route of ["proxy", "playback", "engine", "worker"]) for (const mode o
       if (shape === "wrong origin") next.url = next.url.replace(/\/\/[^/]+/, "//unrelated.invalid");
       if (shape === "missing hint") delete next.behaviorHints.filename;
       const play = await fromFormat(t, first, [next], mode);
-      const allowed = ["embedded E7", "2x", "fr"].includes(shape) || (shape === "missing hint" && route !== "engine");
+      const opaqueSeason = shape === "s03" && (route === "proxy" || route === "playback");
+      const allowed = opaqueSeason || ["embedded E7", "2x", "fr"].includes(shape) || (shape === "missing hint" && route !== "engine");
       assert.equal(play?.url, allowed ? next.url : undefined);
     });
   }

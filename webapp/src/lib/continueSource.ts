@@ -2,7 +2,7 @@ import type { StreamGroup } from "./addon";
 import { canonicalJSONHashSync } from "./nativeProfileEvents";
 import { directPath } from "./sourceShortlist";
 import { cwSource } from "./store";
-import { isWebReady, linkAvailability, matchesFileQuery, resolutionOf, sourceExpired, statedAudio } from "./streamRanking";
+import { isWebReady, linkAvailability, matchesFileQuery, providerEpisodeFile, resolutionOf, sourceExpired, statedAudio } from "./streamRanking";
 import type { Stream, Video } from "./types";
 
 // Compare freshly returned rows. Neither a configured add-on address nor a signed
@@ -104,6 +104,14 @@ export function directFileRecovery(input: {
   const started = Date.now();
   const key = fileKey(base, selected, episode, started, true);
   if (!key) return;
+  // A known provider's code is not a chapter label. A fresh code still
+  // belongs to the same installation, origin and delivery route.
+  const delivery = (row: Stream) => episode && row.url ? providerEpisodeFile(row, new URL(row.url), episode) : undefined;
+  const original = delivery(selected);
+  const sameDelivery = (row: Stream) => {
+    const fresh = delivery(row);
+    return (!original?.masked && !fresh?.masked) || original?.route === fresh?.route;
+  };
   let mountedUrl = selected.url;
   const used = new Set([canonicalAddress(mountedUrl)]);
   const selection = JSON.stringify(selected);
@@ -156,7 +164,7 @@ export function directFileRecovery(input: {
       if (!active() || reply.length !== 1 || reply[0].transportUrl !== base) return null;
       const fresh = [{ ...reply[0], streams: reply[0].streams.filter(row => row.url &&
         !used.has(canonicalAddress(row.url))) }];
-      const row = preferredFile(fresh, key, episode, candidate => input.allowed(fresh, candidate), true);
+      const row = preferredFile(fresh, key, episode, candidate => sameDelivery(candidate) && input.allowed(fresh, candidate), true);
       if (!active()) return null;
       if (!row?.url) {
         unchanged = !!preferredFile(reply, key, episode, candidate => candidate.url === mountedUrl && input.allowed(reply, candidate), true);
