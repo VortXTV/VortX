@@ -9353,6 +9353,11 @@ struct PlayerScreen: View {
     }
 
     private func handleDeferredResumeUserSeek(_ intent: DeferredResumeUserSeekPolicy.Intent) -> Bool {
+        if let finished = completedEpisodeLoad, finished == committedLoadToken,
+           finished == coordinator.player?.activeLoadToken,
+           intent.leavesEnd(duration: duration, position: currentTime) {
+            completedEpisodeLoad = nil
+        }
         if trackerResume != nil { trackerAttempt.cancel() }
         watchedDwell.reset()
         let initialTarget = InitialResumeUserIntentPolicy.target(

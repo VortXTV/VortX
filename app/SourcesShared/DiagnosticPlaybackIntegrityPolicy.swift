@@ -392,7 +392,20 @@ enum InitialResumeUserIntentPolicy {
 }
 
 enum DeferredResumeUserSeekPolicy {
-    enum Intent { case relative(Double), absolute(Double) }
+    enum Intent {
+        case relative(Double), absolute(Double)
+
+        /// After EOF the viewer can move back into the file before choosing the same row.
+        func leavesEnd(duration: Double, position: Double) -> Bool {
+            switch self {
+            case .relative(let delta):
+                return delta.isFinite && delta < 0
+            case .absolute(let target):
+                let end = duration.isFinite && duration > 0 ? duration : position
+                return target.isFinite && target >= 0 && end.isFinite && target < end
+            }
+        }
+    }
     enum Decision: Equatable {
         case normal
         case ignore
