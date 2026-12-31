@@ -107,25 +107,29 @@ for key in ['tvsettings','touchsettings']:
 shell=method('tvroot','    private var canOfferSyncSignIn: Bool {')
 for gate in ['launchReady','presenter.request == nil','scenePhase == .active','selection == 0',
              '!navigation.homeHasDestination','!navigation.hasDestination(tab: 0)','!shellCovered','updates.prompt == nil',
-             '!showSeedingNag','!homeTrailerMoving','!homeTrailerExpanded']:
+             '!showSeedingNag','!homeTrailerExpanded']:
     assert gate in shell, gate
 root=sources['tvroot']
 notice=root[root.index('private struct TVSyncSignInNotice: View {'):root.index('struct RootTabView: View {')]
 assert 'TVSyncSignInNotice(available: { canOfferSyncSignIn }, reservesShell: $showReconnectNotice)' in root
 assert 'syncNoticeViewer' not in root and 'presentedFor' not in notice and 'vortxGlassStrip' not in notice
 assert 'Color.clear.frame(width: 0, height: 0)' in notice
-assert '!homeTrailerMoving && !homeTrailerExpanded' in root
+assert 'homeTrailerMoving' not in shell, 'a silent preview must not prevent a sign-in offer'
+assert 'AmbientActivityProbe(onActivity: interacted)' in notice
+assert 'UIFocusSystem.didUpdateNotification' in notice and 'update.previouslyFocusedItem !== update.nextFocusedItem' in notice
+assert '.task(id: quiet)' in notice and 'await waitForQuietHome(quiet)' in notice
+assert '.onAppear { sheetAppeared = true }' in notice
 for gate in ['!playback.playerActive','!profiles.needsPicker','profiles.pickerPresentation().pinChallenge == nil',
              'profiles.nativeProfileError == nil','core.isUnrestrictedActiveAdult(target)','root.presentedViewController == nil',
-             'eligibleViewer == viewer, noOtherPresentation','sync.shouldPresentSyncSignInNotice','eligibleViewer == request.viewer, noOtherPresentation']:
+             'eligibleViewer == quiet.viewer','sync.shouldPresentSyncSignInNotice','eligibleViewer == request.viewer, core.nativeNavigationTargetIsCurrent(request.owner)']:
     assert gate in notice, gate
 for forbidden in ['.username','.email','DiagnosticsLog','VXProbe','sync.token','profiles.active?.name','\\(']:
     assert forbidden not in notice, forbidden
-assert notice.count('reservesShell = true') == 1 and notice.index('queueSignIn(for: viewer, owner: owner)') < notice.index('.sheet(isPresented: $presentingNotice')
+assert notice.count('reservesShell = true') == 1 and notice.index('queueSignIn(for: quiet.viewer, owner: owner)') < notice.index('.sheet(isPresented: $presentingNotice')
 assert 'let owner = CoreBridge.shared.captureNativeNavigationTarget()' in notice
 assert '.task(id: pendingSignIn?.id)' in notice and 'await presentSignIn(request)' in notice
 assert '.onChange(of: available())' in notice and 'if !ready { pendingSignIn = nil }' in notice
-assert '.onChange(of: presentingNotice && sheet == nil)' in notice and 'if retired { presentingNotice = false }' in notice
+assert '.onChange(of: presentingNotice && sheet == nil)' in notice and 'if retired { retireSignIn() }' in notice
 assert 'available()' not in notice[notice.index('private var retainedSheet'):notice.index('private func answerSignIn')]
 assert 'let viewer = reservesShell ? nil : eligibleViewer' in notice
 assert 'if case .native(nil) = target' in notice and 'core.isUnrestrictedActiveAdult(target)' in notice
@@ -138,12 +142,16 @@ for action in ['.onExitCommand', 'Button("Cancel") { pairing = false }', 'beginP
                '.focusScope(noticeFocus)']:
     assert action in sheet, action
 assert '.sheet(isPresented: $presentingNotice, onDismiss: finishSignIn)' in notice and notice.count('sync.dismissSyncSignInNotice()') == 1
-assert 'sync.dismissSyncSignInNotice()' not in notice[notice.index('.task(id: viewer)'):notice.index('.sheet(isPresented: $presentingNotice')]
+assert 'sync.dismissSyncSignInNotice()' not in notice[notice.index('.task(id: quiet)'):notice.index('.sheet(isPresented: $presentingNotice')]
 assert notice.count('reservesShell = false') == 1 and 'showReconnectNotice = false' not in root.replace('@State private var showReconnectNotice = false', '')
 fixture=(pathlib.Path.cwd()/'app/Tests/TVSyncSignInNoticeTests.swift').read_text()
 for label,key,marker in [
     ('FIFO_SETTLEMENT','bridge','    @MainActor func settleSyncSignInViewer('),
     ('REQUEST','tvroot','    private struct Request {'),
+    ('QUIET','tvroot','    private struct QuietHome: Equatable {'),
+    ('INPUT','tvroot','    private func interacted() {'),
+    ('WAIT','tvroot','    private func waitForQuietHome('),
+    ('RETIRE','tvroot','    private func retireSignIn() {'),
     ('QUEUE','tvroot','    private func queueSignIn('),
     ('PRESENT','tvroot','    private func presentSignIn('),
     ('BEGIN_PAIRING','tvroot','    private func beginPairing('),

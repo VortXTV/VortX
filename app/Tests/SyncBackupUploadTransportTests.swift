@@ -30,6 +30,8 @@ private enum VortxNativeSyncExportPolicy {
 @MainActor private final class UploadHarness {
     var isSignedIn = true
     var mergeCount = 0
+    var acceptedSyncUp: (id: UUID, generation: UInt64)?
+    var nativePushQueue = NativeForegroundSyncPolicy.PushQueue()
     var lastSyncAt: Date?
     func lastSyncKey(for accountID: String?) -> String { "fixture.lastSync" }
     func reload() { reloadLastSyncStamp() }
@@ -248,6 +250,17 @@ private enum VortxNativeSyncExportPolicy {
                && reopened.accountReconnectFailureCapture == nil, "the reopened rejection still allows a receive")
         expect(UserDefaults.standard.values.count == 1 && UserDefaults.standard.values.values.allSatisfy { $0.count == 32 && $0 != Data(refusedSession.token!.utf8) },
                "only a digest can be stored in the device-local upload receipt")
+        do {
+            let saved = UserDefaults.standard.values
+            defer { UserDefaults.standard.values = saved }
+            reopened.dismissSyncSignInNotice()
+            let nextLaunch = UploadHarness()
+            nextLaunch.account = reopened.account
+            nextLaunch.token = reopened.token
+            nextLaunch.reload()
+            expect(!nextLaunch.shouldPresentSyncSignInNotice && nextLaunch.accountSignInAgainRequired,
+                   "Not now survives reloading the rejected session and Settings still offers sign-in")
+        }
         let anotherAccount = UploadHarness()
         anotherAccount.token = refusedSession.token
         anotherAccount.reload()
@@ -358,7 +371,7 @@ private enum VortxNativeSyncExportPolicy {
         restarted.token = grace.token
         restarted.backupUploadReconnectFailureCapture = restarted.credentialAuthority.capture()
         expect(!restarted.shouldPresentSyncSignInNotice && restarted.accountSignInAgainRequired,
-               "Not now survives restarting the TV without hiding the warning in Settings")
+               "dismissing the notice applies to the same account and credential")
         restarted.token = "new-sign-in"
         expect(restarted.shouldPresentSyncSignInNotice, "a new sign-in must not inherit another session's dismissal")
         restarted.account = .init(id: "another-owner")

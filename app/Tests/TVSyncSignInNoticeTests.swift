@@ -25,7 +25,7 @@ private struct PlaybackMutationTarget: Equatable {
     }
     let facade = Facade()
     var epoch = 1
-    func captureNativeNavigationTarget() -> NativeNavigationTarget {
+    func captureNativeNavigationTarget() -> NativeNavigationTarget? {
         .init(owner: .init(facade: facade), epoch: epoch)
     }
     func nativeNavigationTargetIsCurrent(_ viewer: NativeNavigationTarget) -> Bool { viewer.epoch == epoch }
@@ -34,8 +34,15 @@ private struct PlaybackMutationTarget: Equatable {
 
 @MainActor private final class Harness {
     let viewer = PlaybackMutationTarget(profile: 1, credential: 1, installation: 1)
-    var eligibleViewer: PlaybackMutationTarget?
+    private var viewerAtHome: PlaybackMutationTarget?
+    var eligibleViewer: PlaybackMutationTarget? {
+        get { available() ? viewerAtHome : nil }
+        set { viewerAtHome = newValue }
+    }
     var pairing = false
+    var lastActivity = UUID()
+    var sheetAppeared = false
+    var checks = 0
     var canOfferSyncSignIn = true
     func available() -> Bool { canOfferSyncSignIn }
     var covered = false
@@ -47,6 +54,7 @@ private struct PlaybackMutationTarget: Equatable {
     var switchOnPresentationCheck = false
     var noOtherPresentation: Bool {
         // An acknowledged A -> B -> A switch can preserve the displayed profile ID.
+        checks += 1
         if switchOnPresentationCheck { CoreBridge.shared.epoch += 1 }
         return !covered
     }
@@ -66,6 +74,10 @@ private struct PlaybackMutationTarget: Equatable {
     func presentAvailableIfNeeded(force: Bool) { if updateAvailable { offers += 1 } }
     func dismissSyncSignInNotice() { noticeAnswered = true }
     /* REQUEST */
+    /* QUIET */
+    /* INPUT */
+    /* WAIT */
+    /* RETIRE */
     /* QUEUE */
     /* PRESENT */
     /* BEGIN_PAIRING */
@@ -76,15 +88,60 @@ private struct PlaybackMutationTarget: Equatable {
     /* UPDATE */
     /* RETRY */
 
+    func checkQuietHome() async {
+        eligibleViewer = viewer
+        covered = true
+        let first = QuietHome(viewer: viewer, input: lastActivity)
+        let wait = Task { await waitForQuietHome(first) }
+        try? await Task.sleep(for: .milliseconds(550))
+        precondition(pendingSignIn == nil && checks == 0, "do not offer after one animation delay")
+        interacted()
+        let later = QuietHome(viewer: viewer, input: lastActivity)
+        let began = ContinuousClock.now
+        let next = Task { await waitForQuietHome(later) }
+        await wait.value
+        precondition(pendingSignIn == nil && checks == 0, "the press restarts the quiet window")
+        let deadline = began.advanced(by: .seconds(6))
+        while checks < 2 && ContinuousClock.now < deadline { try? await Task.sleep(for: .milliseconds(20)) }
+        precondition(checks >= 2 && pendingSignIn == nil && began.duration(to: .now) >= .seconds(3),
+                     "check again if the picker is still dismissing")
+        covered = false
+        await next.value
+        precondition(pendingSignIn?.viewer == viewer, "the same viewer can now see the offer")
+        interacted()
+        precondition(pendingSignIn == nil, "a press during settlement withdraws the pending request")
+        print("PASS TV sign-in waits for quiet and dismissal, then honors fresh input")
+    }
+
+    func checkRetirement() {
+        for appeared in [false, true] {
+            signInSheet = Request(viewer: viewer, owner: CoreBridge.shared.captureNativeNavigationTarget()!)
+            sheetAppeared = appeared
+            reservesShell = true
+            presentingNotice = true
+            retireSignIn()
+            precondition(!presentingNotice && reservesShell == appeared && !noticeAnswered,
+                         "only a sheet which appeared will receive onDismiss")
+            if appeared { finishSignIn() }
+            precondition(!reservesShell && !sheetAppeared && signInSheet == nil)
+        }
+        print("PASS TV sign-in handles a link arriving before the sheet appears")
+    }
+
     func run(_ scenario: String) async {
         let core = CoreBridge.shared
-        let owner = core.captureNativeNavigationTarget()
+        let owner = core.captureNativeNavigationTarget()!
         eligibleViewer = nil
         queueSignIn(for: viewer, owner: owner)
         guard let first = pendingSignIn else { preconditionFailure("lost notice during pending merge") }
         queueSignIn(for: viewer, owner: owner)
         precondition(pendingSignIn?.id == first.id && !reservesShell, "coalesce repeated presentations")
         let work = Task { await presentSignIn(first) }
+        let timeout = Task {
+            try await Task.sleep(for: .seconds(4))
+            preconditionFailure("sign-in held after leaving Home in \(scenario)")
+        }
+        defer { timeout.cancel() }
         let deadline = ContinuousClock.now.advanced(by: .seconds(2))
         while core.facade.waiting == nil && ContinuousClock.now < deadline { await Task.yield() }
         precondition(core.facade.waiting != nil, "a pending merge must defer presentation until settlement")
@@ -96,7 +153,7 @@ private struct PlaybackMutationTarget: Equatable {
         case "installation": eligibleViewer = .init(profile: 1, credential: 1, installation: 2)
         case "profile switch back": core.epoch += 1
         case "locked": eligibleViewer = nil
-        case "covered": covered = true
+        case "covered", "covered then cleared": covered = true
         case "switch at presentation": switchOnPresentationCheck = true
         case "left Home": canOfferSyncSignIn = false
         case "dismissed": pendingSignIn = nil
@@ -108,7 +165,15 @@ private struct PlaybackMutationTarget: Equatable {
              "link during QR", "play during QR", "player during QR": break
         default: preconditionFailure()
         }
+        let earlier = checks
         core.facade.finish()
+        if covered {
+            while checks == earlier && ContinuousClock.now < deadline { await Task.yield() }
+            precondition(checks > earlier && !reservesShell && pendingSignIn?.id == first.id,
+                         "a new modal during settlement keeps the notice waiting")
+            if scenario == "covered then cleared" { covered = false }
+            else { canOfferSyncSignIn = false }
+        }
         await work.value
         if scenario == "replaced" {
             precondition(!reservesShell && !presentingNotice && pendingSignIn != nil && pendingSignIn?.id != first.id,
@@ -116,7 +181,8 @@ private struct PlaybackMutationTarget: Equatable {
             print("PASS TV sign-in replaced")
             return
         }
-        let success = scenario == "same viewer" || scenario.hasSuffix("during QR") || scenario == "system dismissal"
+        let success = scenario == "same viewer" || scenario.hasSuffix("during QR")
+            || scenario == "system dismissal" || scenario == "covered then cleared"
         precondition(reservesShell == success && presentingNotice == success && pendingSignIn == nil, scenario)
         if success {
             precondition(signInSheet?.viewer == viewer, "only the captured viewer can open sign-in")
@@ -192,10 +258,12 @@ private struct PlaybackMutationTarget: Equatable {
 
 @main @MainActor private enum Tests {
     static func main() async {
+        await Harness().checkQuietHome()
+        Harness().checkRetirement()
         for scenario in ["same viewer", "merge during QR", "system dismissal", "changed during QR",
                          "link during QR", "play during QR", "player during QR",
                          "restricted during QR", "profile", "credential", "installation", "profile switch back",
-                         "locked", "covered", "left Home", "dismissed", "cancelled", "replaced", "switch at presentation"] {
+                         "locked", "covered", "covered then cleared", "left Home", "dismissed", "cancelled", "replaced", "switch at presentation"] {
             await Harness().run(scenario)
         }
     }

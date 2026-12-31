@@ -749,6 +749,8 @@ private struct TVSyncSignInNotice: View {
     @Namespace private var noticeFocus
     @State private var pairing = false
     @State private var presentingNotice = false
+    @State private var sheetAppeared = false
+    @State private var lastActivity = UUID()
     @State private var pendingSignIn: Request?
     @State private var signInSheet: Request?
 
@@ -777,6 +779,32 @@ private struct TVSyncSignInNotice: View {
         return root.presentedViewController == nil && !root.isBeingDismissed
     }
 
+    private struct QuietHome: Equatable {
+        let viewer: PlaybackMutationTarget
+        let input: UUID
+    }
+
+    private func interacted() {
+        guard !reservesShell else { return }
+        lastActivity = UUID()
+        pendingSignIn = nil
+    }
+
+    private func waitForQuietHome(_ quiet: QuietHome) async {
+        do {
+            try await Task.sleep(for: .seconds(3))
+            while !Task.isCancelled, !reservesShell, lastActivity == quiet.input, eligibleViewer == quiet.viewer {
+                if noOtherPresentation {
+                    guard let owner = CoreBridge.shared.captureNativeNavigationTarget() else { return }
+                    queueSignIn(for: quiet.viewer, owner: owner)
+                    return
+                }
+                // The picker or update prompt can still be dismissing after its binding clears.
+                try await Task.sleep(for: .milliseconds(250))
+            }
+        } catch { return }
+    }
+
     private func queueSignIn(for viewer: PlaybackMutationTarget, owner: CoreBridge.NativeNavigationTarget) {
         guard pendingSignIn == nil, available(), !reservesShell, noOtherPresentation else { return }
         pendingSignIn = Request(viewer: viewer, owner: owner)
@@ -784,13 +812,20 @@ private struct TVSyncSignInNotice: View {
 
     private func presentSignIn(_ request: Request) async {
         defer { if pendingSignIn?.id == request.id { pendingSignIn = nil } }
-        guard await CoreBridge.shared.settleSyncSignInViewer(request.owner),
-              !Task.isCancelled, pendingSignIn?.id == request.id, available(), !reservesShell,
-              eligibleViewer == request.viewer, noOtherPresentation,
-              CoreBridge.shared.nativeNavigationTargetIsCurrent(request.owner) else { return }
-        signInSheet = request
-        reservesShell = true
-        presentingNotice = true
+        let core = CoreBridge.shared
+        guard await core.settleSyncSignInViewer(request.owner) else { return }
+        // A second sheet can appear while the account settles. Keep waiting only for this viewer.
+        while !Task.isCancelled, pendingSignIn?.id == request.id, !reservesShell,
+              eligibleViewer == request.viewer, core.nativeNavigationTargetIsCurrent(request.owner) {
+            if noOtherPresentation {
+                guard core.nativeNavigationTargetIsCurrent(request.owner) else { return }
+                signInSheet = request
+                reservesShell = true
+                presentingNotice = true
+                return
+            }
+            do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+        }
     }
 
     private func beginPairing(_ request: Request) {
@@ -831,25 +866,39 @@ private struct TVSyncSignInNotice: View {
         presentingNotice = false
     }
 
+    private func retireSignIn() {
+        presentingNotice = false
+        // A player or deep link can take the slot before SwiftUI presents the sheet.
+        // No dismissal callback is guaranteed in that case.
+        if !sheetAppeared { finishSignIn() }
+    }
+
     private func finishSignIn() {
         // A system dismissal or a profile switch is not an answer. Keep the
         // shell reserved until the dismissal animation actually completes.
         signInSheet = nil
+        sheetAppeared = false
         pairing = false
         reservesShell = false
     }
 
     var body: some View {
         let viewer = reservesShell ? nil : eligibleViewer
+        let quiet = viewer.map { QuietHome(viewer: $0, input: lastActivity) }
         let sheet = retainedSheet
         Color.clear.frame(width: 0, height: 0)
-        .task(id: viewer) {
-            guard let viewer, !Task.isCancelled, !reservesShell else { return }
-            // Give the picker and other launch presentations time to dismiss.
-            do { try await Task.sleep(for: .milliseconds(450)) } catch { return }
-            guard !Task.isCancelled, !reservesShell, eligibleViewer == viewer, noOtherPresentation,
-                  let owner = CoreBridge.shared.captureNativeNavigationTarget() else { return }
-            queueSignIn(for: viewer, owner: owner)
+        .background {
+            if viewer != nil {
+                AmbientActivityProbe(onActivity: interacted)
+                    .onReceive(NotificationCenter.default.publisher(for: UIFocusSystem.didUpdateNotification)) { note in
+                        guard let update = note.userInfo?[UIFocusSystem.focusUpdateContextUserInfoKey] as? UIFocusUpdateContext,
+                              update.previouslyFocusedItem !== update.nextFocusedItem else { return }
+                        interacted()
+                    }
+            }
+        }
+        .task(id: quiet) {
+            if let quiet { await waitForQuietHome(quiet) }
         }
         .task(id: pendingSignIn?.id) {
             if let request = pendingSignIn { await presentSignIn(request) }
@@ -858,7 +907,7 @@ private struct TVSyncSignInNotice: View {
             if !ready { pendingSignIn = nil }
         }
         .onChange(of: presentingNotice && sheet == nil) { _, retired in
-            if retired { presentingNotice = false }
+            if retired { retireSignIn() }
         }
         .sheet(isPresented: $presentingNotice, onDismiss: finishSignIn) {
             if let sheet {
@@ -885,6 +934,7 @@ private struct TVSyncSignInNotice: View {
                 .padding(Theme.Space.xl)
                 .focusScope(noticeFocus)
                 .vortxDialogSurface()
+                .onAppear { sheetAppeared = true }
                 .onExitCommand {
                     if pairing { pairing = false } else { answerSignIn(sheet) }
                 }
@@ -914,7 +964,6 @@ struct RootTabView: View {
     /// Phase-0 seeding nag (com.vortx move): armed once per launch by MoveSeeding.armLaunchNag.
     @State private var showSeedingNag = false
     @State private var showReconnectNotice = false
-    @State private var homeTrailerMoving = false
     @State private var homeTrailerExpanded = false
     @State private var selection = 0
     @StateObject private var navigation = TVTabNavigation()
@@ -926,7 +975,7 @@ struct RootTabView: View {
         launchReady && presenter.request == nil && scenePhase == .active && selection == 0
             && !navigation.homeHasDestination && !navigation.hasDestination(tab: 0)
             && !shellCovered && updates.prompt == nil && !showSeedingNag
-            && !homeTrailerMoving && !homeTrailerExpanded
+            && !homeTrailerExpanded
     }
 
     // Per-tab identity token. Each tab owns its own NavigationStack whose pushed pages persist
@@ -1013,7 +1062,6 @@ struct RootTabView: View {
     private var browsingTabs: some View {
         TabView(selection: selectionBinding) {
             HomeView(isActive: selection == 0).id(resetTokens[0])
-                .onPreferenceChange(TrailerBackdropMovingKey.self) { [binding = $homeTrailerMoving] in binding.wrappedValue = $0 }
                 .onPreferenceChange(TrailerExpandedKey.self) { [binding = $homeTrailerExpanded] in binding.wrappedValue = $0 }
                 .environment(\.tvHomePartyActivation, launchReady && presenter.request == nil ? $homePartyActivation : nil)
                 .environment(\.engineObservationActive, engineVisible(0))
