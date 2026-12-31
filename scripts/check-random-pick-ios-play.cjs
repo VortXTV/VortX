@@ -57,7 +57,9 @@ function contract(text) {
     need(!admission.includes('await '), name + ': atomic synchronous handoff');
     const cancellation = method(view, cancel);
     before(cancellation, 'guard presentation == nil else { return }', 'randomPickPlayIntent?.revoke()', name + ': cancellation preserves admitted player');
-    need(cancellation.includes('quickWatchRouteGeneration &+= 1') && cancellation.includes('Task?.cancel()'), name + ': retire existing queued generation/task');
+    const task = name === 'movie' ? 'quickWatchTask' : 'autoPickTask';
+    need(cancellation.includes('quickWatchRouteGeneration &+= 1'), name + ': retire queued generation');
+    before(cancellation, task + '?.cancel()', task + ' = nil', name + ': stop queued work before releasing its task');
     need(cancellation.includes('randomPickSourceReceipt = nil'), name + ': cancellation retires old source receipt');
     need(cancellation.includes('if hadTask { preparation.cancel() }'), name + ': cancellation retires preparation ownership');
     need(view.includes('@State private var preparation = PlaybackPreparationState()') &&
@@ -95,7 +97,20 @@ function contract(text) {
         need(body.includes('let preparingAttempt: UUID? = torBoxWait == nil ? preparation.begin() : nil') &&
           body.includes('defer { if let preparingAttempt { preparation.finish(preparingAttempt) } }') &&
           body.includes('defer { torBoxWaits.finished(torBoxWait) }'), name + ': ticket or attempt owns cleanup');
+        const route = name === 'playStream' ? 'movieRoute' : 'episodeRoute';
+        const retire = name === 'playStream' ? 'cancelPendingQuickWatch()' : 'cancelPendingAutoPick()';
+        const resolver = 'let result = await DebridCoordinator.shared.resolveExplicitUsenetPlayback(';
+        before(body, 'guard !torBoxWaits.isWaiting(for: stream) else { return }', retire,
+          name + ': duplicate tap preserves the original launch');
+        before(body, retire, 'let ' + route + ' = quickWatchRouteGeneration', name + ': capture the new route');
+        before(body, 'let ' + route + ' = quickWatchRouteGeneration', resolver, name + ': capture before waiting');
+        const reply = body.slice(body.indexOf(resolver), body.indexOf('switch result {'));
+        before(reply, 'guard torBoxWait == nil || (' + route + ' == quickWatchRouteGeneration && presentation == nil)',
+          'if case .ready(let rejected) = result { rejected.nativeUsenetLease?.close() }',
+          name + ': superseded reply releases its lease without playing or alerting');
         const resumed = body.slice(body.indexOf('let resumeProposal = await proposedResume'));
+        before(resumed, 'guard torBoxWait == nil || ' + route + ' == quickWatchRouteGeneration else { return }',
+          name === 'playStream' ? 'initialResumeGate.admit' : 'core.loadEnginePlayer', name + ': recheck launch after resume lookup');
         before(resumed, 'guard torBoxWaits.permitsPlayback(torBoxWait) else { return }',
           name === 'playStream' ? 'initialResumeGate.admit' : 'core.loadEnginePlayer', name + ': check ticket after resume lookup');
         need(body.includes('if !didTransferPlayback { ref?.nativeUsenetLease?.close(); attemptPrime?.cancel() }'),
@@ -169,7 +184,10 @@ const mutations = [
   ['ref?.nativeUsenetLease?.close()\n            return false', 'return false', 'rejected lease cleanup'],
   ['guard presentation == nil else { return }\n        if revokingRandomPlay', 'if revokingRandomPlay', 'cancel tears down accepted player'],
   ['quickWatchRouteGeneration &+= 1\n        let hadTask = quickWatchTask', 'let hadTask = quickWatchTask', 'cancel fails to retire generation'],
-  ['quickWatchTask?.cancel()', '// obsolete task retained', 'cancel fails to stop work'],
+  ...[['cancelPendingQuickWatch', 'quickWatchTask'], ['cancelPendingAutoPick', 'autoPickTask']].map(([name, task]) => {
+    const body = method(source, name);
+    return [body, body.replace(task + '?.cancel()', 'manualTrailerTask?.cancel()'), name + ' cancels the wrong task'];
+  }),
   ['autoPlayOnAppear: true,\n                            randomPickPlayIntent: randomPickPlayIntent', 'autoPlayOnAppear: true', 'series drops shared grant'],
   ['cancelPendingQuickWatch(revokingRandomPlay: autoPlayEpisode == nil)', 'cancelPendingQuickWatch()', 'parent revokes forwarded series grant'],
   ['guard admitRandomPickPlayback(quickWatchScope: quickWatchScope, ref: nil, meta: pm) else { return }', '', 'fast resume skips admission'],
@@ -183,6 +201,14 @@ const mutations = [
   [movieHandoff, movieHandoff.replace('didTransferPlayback = true', 'await Task.yield()\n        didTransferPlayback = true'), 'manual movie suspends after final admission'],
   ['torBoxWait == nil ? preparation.begin() : nil', 'preparation.begin()', 'row wait takes the page spinner'],
   ['defer { torBoxWaits.finished(torBoxWait) }', '', 'page keeps a finished ticket'],
+  ...[['playStream', 'movieRoute'], ['play', 'episodeRoute']].flatMap(([name, route]) => {
+    const body = method(source, name);
+    return [
+      [body, body.replace('guard !torBoxWaits.isWaiting(for: stream) else { return }', ''), name + ': duplicate tap retires launch'],
+      [body, body.replace('(' + route + ' == quickWatchRouteGeneration && presentation == nil)', 'presentation == nil'), name + ': old reply wins during lookup'],
+      [body, body.replace('guard torBoxWait == nil || ' + route + ' == quickWatchRouteGeneration else { return }', ''), name + ': old reply wins during resume'],
+    ];
+  }),
   ['if torBoxWait == nil, let currentOrigin { core.loadEnginePlayer', 'if let currentOrigin { core.loadEnginePlayer', 'pending movie replaces progress owner early'],
   ['if torBoxWait != nil, let launchOrigin { core.loadEnginePlayer', 'if false, let launchOrigin { core.loadEnginePlayer', 'waiting movie never binds progress'],
   ['guard torBoxWait == nil || presentation == nil else { return }', '', 'waiting movie overwrites another presentation'],

@@ -4511,6 +4511,8 @@ struct iOSDetailView: View {
         enginePreference: PlayerEngineRouter.Override? = nil,
         partyLaunch: WatchPartySourceLaunch? = nil
     ) async {
+        // A repeat tap must not retire the launch already waiting on this row.
+        guard !torBoxWaits.isWaiting(for: stream) else { return }
         if partyLaunch == nil {
             WatchPartyLobby.shared.sources.manualPick(videoID: moviePlaybackMeta.videoId)
         }
@@ -4557,6 +4559,11 @@ struct iOSDetailView: View {
             let result = await DebridCoordinator.shared.resolveExplicitUsenetPlayback(
                 for: stream, titleID: id, torBoxCachedUsenetURLs: debridCache.cachedUsenetURLs, wait: torBoxWait?.wait)
             DiagnosticsLog.log("usenet", "explicit play surface=movie_row \(UsenetPlaybackDiagnostics.outcome(result, stream: stream, startedAt: started))")
+            // Other releases keep polling independently. Only the latest tap may open a player or show an error.
+            guard torBoxWait == nil || (movieRoute == quickWatchRouteGeneration && presentation == nil) else {
+                if case .ready(let rejected) = result { rejected.nativeUsenetLease?.close() }
+                return
+            }
             switch result {
             case .ready(let resolved):
                 guard torBoxWaits.permitsPlayback(torBoxWait) else { resolved.nativeUsenetLease?.close(); return }
@@ -4640,6 +4647,7 @@ struct iOSDetailView: View {
         guard torBoxWaits.permitsPlayback(torBoxWait) else { return }
         // A wait that finished while something else is playing keeps its Play now offer on the row.
         guard torBoxWait == nil || presentation == nil else { return }
+        guard torBoxWait == nil || movieRoute == quickWatchRouteGeneration else { return }
         if let partyLaunch {
             guard partyLaunch.isCurrent, presentation == nil, playbackQueueToken == nil,
                   let chosen = SourceOrigin.current(for: stream, clicked: sourceOrigin, groups: sourceList.groups) else { return }
@@ -7622,6 +7630,8 @@ struct iOSEpisodeStreams: View {
         partyLaunch: WatchPartySourceLaunch? = nil,
         automaticChoice: ServerEditionPlayback.Automatic? = nil
     ) async {
+        // A repeat tap must not retire the launch already waiting on this row.
+        guard !torBoxWaits.isWaiting(for: stream) else { return }
         if partyLaunch == nil, explicit, quickWatchScope == nil {
             WatchPartyLobby.shared.sources.manualPick(videoID: shownVideo.id)
         }
@@ -7630,6 +7640,7 @@ struct iOSEpisodeStreams: View {
         let stationRevision = LiveStationPrivacy.shared.revision
         let target = shownVideo
         let targetGeneration = episodeTargetGeneration
+        let episodeRoute = quickWatchRouteGeneration
         guard sourceOrigin == nil || SourceOrigin.current(for: stream, clicked: sourceOrigin, groups: sourceList.groups) != nil else { return }
         guard mediaServers.admits(stream, for: mediaServerTarget, url: url) else {
             episodePlaybackMessage = MediaServerSource.staleSelectionMessage
@@ -7676,7 +7687,8 @@ struct iOSEpisodeStreams: View {
                 for: stream, episode: ep, titleID: meta.id, torBoxCachedUsenetURLs: debridCache.cachedUsenetURLs,
                 wait: torBoxWait?.wait)
             DiagnosticsLog.log("usenet", "explicit play surface=episode \(UsenetPlaybackDiagnostics.outcome(result, stream: stream, startedAt: started))")
-            guard episodeTargetIsCurrent(target, generation: targetGeneration, quickWatchScope: quickWatchScope) else {
+            guard torBoxWait == nil || (episodeRoute == quickWatchRouteGeneration && presentation == nil),
+                  episodeTargetIsCurrent(target, generation: targetGeneration, quickWatchScope: quickWatchScope) else {
                 if case .ready(let rejected) = result { rejected.nativeUsenetLease?.close() }
                 DiagnosticsLog.log("usenet", "explicit play surface=episode dropped reason=page_changed"); return
             }
@@ -7742,6 +7754,7 @@ struct iOSEpisodeStreams: View {
         let editionIsCurrent = automaticChoice?.isCurrent ?? ServerEditionPlayback.shared.launchAdmission(stream, meta: pm)
         let resumeProposal = await proposedResume(pm, source: stream)
         guard torBoxWaits.permitsPlayback(torBoxWait) else { return }
+        guard torBoxWait == nil || episodeRoute == quickWatchRouteGeneration else { return }
         guard stationRevision == LiveStationPrivacy.shared.revision, partyLaunch?.isCurrent != false, presentation == nil,
               episodeTargetIsCurrent(target, generation: targetGeneration, quickWatchScope: quickWatchScope) else { return }
         guard sourceOrigin == nil || SourceOrigin.current(for: stream, clicked: sourceOrigin, groups: sourceList.groups) != nil else { return }
