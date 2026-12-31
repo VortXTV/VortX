@@ -1092,6 +1092,31 @@ extension EpisodeAudioSelectionTests {
                 }
             }
         }
+        do {
+            // Some rows report the size of the whole season pack. The right file with its own size is not a clip.
+            let pack = 30_000_000_000
+            let prior = row(1, size: pack), own = row(2, path: "play", size: 3_000_000_000)
+            let other = row(2, path: "play", size: pack, credit: ".HEVC-Other")
+            let french = row(2, label: ".FRENCH", path: "play", size: pack)
+            let interview = row(2, label: ".Clip", path: "play", size: 300_000_000, extra: ["behaviorHints":
+                ["filename": "Example.S01E02.Interview.2160p.WEB-DL.HEVC-Group.mkv", "bingeGroup": "watched",
+                 "videoSize": 300_000_000] as [String: Any]])
+            for peers in [[other], [french], [other, french], [interview, other]] {
+                for rows in [peers + [own], [own] + peers] {
+                    let ticket = live(rows[0], watching: prior, siblings: Array(rows.dropFirst()))
+                    let chosen = owner.automaticGroups(ticket.groups ?? [], choice: choice, season: 1, episode: 2,
+                        directOnly: false, cold: ticket, watching: prior, checkingAudioFor: meta.name).flatMap(\.streams)
+                    check(chosen.first == own, "a pack size on the other rows cannot turn the right file into a clip")
+                    check(select(rows, watching: prior).first == own, "the same for a list that is already loaded")
+                }
+            }
+            check(StreamRanking.isExtra(interview, largest: Int64(pack), watched: Int64(pack), watchedFile: prior) &&
+                  StreamRanking.isNamedLike(prior, own, episodeTitles: []) &&
+                  !StreamRanking.isNamedLike(prior, interview, episodeTitles: ["Half Loop"]) &&
+                  StreamRanking.isNamedLike(prior, interview, episodeTitles: ["Interview"]) &&
+                  !StreamRanking.isNamedLike(prior, french, episodeTitles: []) &&
+                  !StreamRanking.isNamedLike(prior, other, episodeTitles: []), "only the watched name counts")
+        }
         let nearest = row(2, path: "one", size: 3_010_000_000)
         let farther = row(2, path: "two", size: 3_100_000_000)
         for preparing in [false, true] {

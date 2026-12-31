@@ -1301,10 +1301,27 @@ enum StreamRanking {
         return matches(technical, #"[ ._]+\#(extraTitle)"#)
     }
 
-    static func isExtra(_ stream: CoreStream, largest: Int64, watched: Int64, episodeTitle: String? = nil) -> Bool {
+    static func isExtra(_ stream: CoreStream, largest: Int64, watched: Int64, watchedFile: CoreStream? = nil,
+                        episodeTitle: String? = nil) -> Bool {
         if isEpisodeSupplement(stream, watched: watched, episodeTitle: episodeTitle) { return true }
         let size = stream.behaviorHints?.videoSize ?? 0
-        return size > 0 && size <= watched / 4 && size < largest / 4
+        guard size > 0 && size <= watched / 4 && size < largest / 4 else { return false }
+        return watchedFile.map { isNamedLike($0, stream, episodeTitles: [episodeTitle].compactMap { $0 }) } != true
+    }
+
+    /// A clip has its own words in the name. A file that differs from the watched one only in the episode number, or in
+    /// the known episode title, is the episode, even when the other rows report the size of a whole pack.
+    static func isNamedLike(_ watched: CoreStream, _ stream: CoreStream, episodeTitles: [String]) -> Bool {
+        func parts(_ row: CoreStream) -> (words: String, technical: Substring)? {
+            let name = episodeBasename(row)
+            let file = name.isEmpty ? perFileURLLabel(row)?.lowercased() ?? "" : name
+            guard let marker = firstMatch(file, episodeMarker), let end = file.range(of: marker)?.upperBound else { return nil }
+            let tags = String(file[end...])
+            guard let start = technicalTagsStart(tags) else { return nil }
+            return (SourceTitleMatch.normalized(String(tags[..<start])), tags[start...])
+        }
+        guard let last = parts(watched), let next = parts(stream), last.technical == next.technical else { return false }
+        return next.words.isEmpty || episodeTitles.contains { SourceTitleMatch.normalized($0) == next.words }
     }
 
     // Single-language labels help order continuation copies and enforce the

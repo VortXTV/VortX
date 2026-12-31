@@ -694,9 +694,13 @@ struct CWInstalledSource: Sendable {
         func isClip(_ row: CoreStream) -> Bool {
             !namedLikeClip && StreamRanking.isEpisodeSupplement(row, watched: size > 0 ? size : .max)
         }
+        let watchedFile = saved.flatMap { $0.replayRow(url: URL(string: "https://watched.invalid/")) }
+        func isNamedLikeWatched(_ row: CoreStream) -> Bool {
+            watchedFile.map { StreamRanking.isNamedLike($0, row, episodeTitles: Array(titles.dropFirst())) } ?? false
+        }
         func isExtra(_ row: CoreStream) -> Bool {
             let own = row.behaviorHints?.videoSize ?? 0
-            return own > 0 && own <= size / 4 && own < (largest[kind(row)] ?? 0) / 4 || isClip(row)
+            return own > 0 && own <= size / 4 && own < (largest[kind(row)] ?? 0) / 4 && !isNamedLikeWatched(row) || isClip(row)
         }
         func withoutExtras(_ rows: [CoreStream]) -> [CoreStream] {
             let full = rows.filter { !isExtra($0) }
@@ -730,13 +734,12 @@ struct CWInstalledSource: Sendable {
         }
         // A line above the file name can say that it belongs to another show, country or year. An older record does
         // not hold the text of the watched file, so there a translated heading only comes after a plain one.
-        let watchedRow = saved.flatMap { $0.replayRow(url: URL(string: "https://watched.invalid/")) }
         func bestHeaded(_ rows: [CoreStream], _ best: ([CoreStream]) -> CoreStream?) -> CoreStream? {
             let permitted = rows.filter {
                 StreamRanking.permitsEpisodeHeadings($0, title: title.title, watchedFilename: saved?.sourceRow?.filename,
-                                                     watching: watchedRow)
+                                                     watching: watchedFile)
             }
-            let plain = StreamRanking.preferringPlainHeadings(permitted, watching: watchedRow, title: title.title)
+            let plain = StreamRanking.preferringPlainHeadings(permitted, watching: watchedFile, title: title.title)
             return best(plain) ?? best(permitted)
                 ?? (saved?.sourceRow == nil && permitted.count < rows.count ? best(rows) : nil)
         }
@@ -789,7 +792,7 @@ struct CWInstalledSource: Sendable {
             // A row that shows the name of the series is safer than one that only repeats the last file's spelling.
             let checked = team.filter { eligible($0, remembered: true) }
             let known = checked.isEmpty ? team.filter(spelled) : checked
-            let own = watchedRow.map { StreamRanking.sameSeriesSpelling(known, watching: $0) } ?? known
+            let own = watchedFile.map { StreamRanking.sameSeriesSpelling(known, watching: $0) } ?? known
             let named = own.filter { $0.behaviorHints?.bingeGroup == continuing.release }
             // Another team's file of the same source and picture follows, in the heard language first. The last choice is
             // the watched release in another language. That is better than no next episode.

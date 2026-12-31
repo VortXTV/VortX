@@ -409,6 +409,15 @@ enum AppleCWSelectionTests {
                       "the copy nearest to the watched size goes first, not \(size)")
                 check(carryOn([copy], floor: 2160, oneName) == copy, "a copy of \(size) alone still plays")
             }
+            // The other rows can report the pack while the right one reports itself.
+            previousEntry.sourceRow = .init(filename: "Example.S01E01.2160p.WEB-DL.HEVC-TeamOne.mkv", videoSize: 40_000_000_000)
+            let real = file(name, size: 4_000_000_000), clip = file("Example.S01E02.Interview.2160p.WEB-DL.HEVC-TeamOne.mkv", size: 300_000_000)
+            for wrong in ["Example.S01E02.2160p.WEB-DL.HEVC-TeamTwo.mkv", "Example.S01E02.FRENCH.2160p.WEB-DL.HEVC-TeamOne.mkv"] {
+                let pack = file(wrong, size: 40_000_000_000)
+                check(carryOn([pack, clip, real], floor: 2160, oneName) == real && carryOn([real, clip, pack], floor: 2160, oneName) == real,
+                      "a pack size on another row cannot turn the right file into a clip " + wrong)
+            }
+            previousEntry.sourceRow = .init(filename: "Example.S01E01.2160p.WEB-DL.HEVC-TeamOne.mkv", videoSize: 4_000_000_000)
             let near = file(name, size: 4_000_000_000), loading = file(name, size: 4_000_000_000, path: "z", label: "[TB download] 2160p")
             let ready = file(name, size: 4_100_000_000, label: "[TB+] 2160p")
             check(carryOn([loading, ready], floor: 2160, oneName) == ready && carryOn([ready, loading], floor: 2160, oneName) == ready,

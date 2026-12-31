@@ -249,12 +249,14 @@ import Foundation
         let fresh = opaque("?token=1")
         // A season-pack size cannot veto an episode when the original
         // size was never supplied or when the old episode was a long pilot.
-        for (size, own, other, keep) in [(nil as Int64?, Int64(4_000_000_000), Int64(20_000_000_000), true),
-                                          (9_000_000_000, 2_500_000_000, 11_000_000_000, true),
-                                          (9_000_000_000, 4_000_000_000, 60_000_000_000, true),
-                                          (9_000_000_000, 1_000_000_000, 8_000_000_000, false)] {
+        // The watched name is never a clip. A name with other words is one when both sizes say so.
+        for (size, own, other, words, keep) in [(nil as Int64?, Int64(4_000_000_000), Int64(20_000_000_000), "", true),
+                                          (9_000_000_000, 2_500_000_000, 11_000_000_000, "Interview.", true),
+                                          (9_000_000_000, 4_000_000_000, 60_000_000_000, "Interview.", true),
+                                          (9_000_000_000, 1_000_000_000, 8_000_000_000, "", true),
+                                          (9_000_000_000, 1_000_000_000, 8_000_000_000, "Interview.", false)] {
             let previous = row("2160p.WEB-DL.English", release: "watched", episode: 1, size: size)
-            let ours = row("2160p.WEB-DL.English", release: "watched", size: own)
+            let ours = row(words + "2160p.WEB-DL.English", release: "watched", size: own)
             let larger = row("2160p.WEB-DL.English.Atmos", release: "watched", size: other)
             for order in [[ours, larger], [larger, ours]] {
                 let input = receipt(order, from: previous)

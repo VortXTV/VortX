@@ -909,7 +909,8 @@ struct WatchedRelease: Sendable {
         }
         return zip(rows, formats).compactMap { row, format in
             guard let format, let limit = largest[format] else { return row }
-            return StreamRanking.isExtra(row, largest: limit, watched: watched, episodeTitle: episodeTitle) ? nil : row
+            return StreamRanking.isExtra(row, largest: limit, watched: watched, watchedFile: current,
+                                         episodeTitle: episodeTitle) ? nil : row
         }
     }
 
