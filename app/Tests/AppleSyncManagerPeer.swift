@@ -110,6 +110,10 @@ enum Keychain {
         session != nil && capture.generation == generation && profileID == ProfileStore.shared.activeID
     }
     func settleResidentNativeSession(capture: CredentialScopeRegistry.Capture) async {}
+    // MERGE PROBE START
+    var completedMerges = 0
+    var afterFirstMerge: (() -> Void)?
+    // MERGE PROBE END
     struct FixtureHostAccountReceipt { let presentation: VortxJSON; let rawHost: Data }
     func mergeNativeAccountDocumentReceipt(_ remote: VortxJSON?, hostRemote: VortxJSON?, capture: CredentialScopeRegistry.Capture,
         legacyMaterial: Data?, hostEdits: [VortxNativeHostPreferences.Edit] = [], websiteEvents: [Int], websiteAddonEvents: [Int],
@@ -136,6 +140,10 @@ enum Keychain {
         let host = publication.presentation
         snapshots["native_state"] = try JSONEncoder().encode(state)
         snapshots["native_host_preferences"] = try JSONEncoder().encode(host)
+        // MERGE PROBE START
+        completedMerges += 1
+        if completedMerges == 1 { afterFirstMerge?() }
+        // MERGE PROBE END
         return .init(presentation: .object(["nativeSync": state["nativeSync"]!, "nativeHostPreferences": host,
                         "profileEditResults": .object([:])]), rawHost: publication.rawDocument)
     }
@@ -599,6 +607,24 @@ enum Keychain {
     func run() async throws -> [String: VortxJSON] {
         if let scenario = command.globalScenario {
             try UserDefaults.standard.open(command.directory)
+            // MERGE PROBE START
+            // The first native receipt is already frozen. Change exactly one input
+            // before the manager decides whether it needs another native merge.
+            if scenario.hasPrefix("merge-") {
+                let key = "stremiox.autoSkip"
+                UserDefaults.standard.set(false, forKey: key)
+                dirtySettings[key] = 11
+                CoreBridge.shared.afterFirstMerge = { [unowned self] in
+                    switch scenario {
+                    case "merge-unchanged": break
+                    case "merge-value": UserDefaults.standard.set(true, forKey: key)
+                    case "merge-stamp": dirtySettings[key] = 12
+                    case "merge-generation": nativePushQueue.request()
+                    default: preconditionFailure("unknown merge fixture")
+                    }
+                }
+            }
+            // MERGE PROBE END
             if scenario == "malformed" {
                 let seeds: [(String, Any, Double)] = [
                     ("stremiox.autoSkip", "malformed-bool", 11),
@@ -1003,6 +1029,9 @@ enum Keychain {
         result["lastVersion"] = .integer(Int64(lastSyncedVersion))
         result["stamped"] = .integer(Int64(stamped))
         result["ensureCalls"] = .integer(Int64(ensureCalls))
+        // MERGE PROBE START
+        result["completedMerges"] = .integer(Int64(CoreBridge.shared.completedMerges))
+        // MERGE PROBE END
         result["preferenceSaves"] = .integer(Int64(ProfileStore.shared.saves))
         result["preferenceIntentStatus"] = .string(nativePreferenceIntentStatus)
         result["nativeUnsupportedSettings"] = .array(nativeUnsupportedSettings.map(VortxJSON.string))

@@ -2855,7 +2855,15 @@ final class VortXSyncManager: ObservableObject {
         }
     }
     private var activeSyncUp: (id: UUID, capture: CredentialScopeRegistry.Capture)?
+    // Evidence for a manual tap that actually waited for this particular upload.
+    // Only an accepted upload (including a confirmed first seed) can cover that tap.
+    private var acceptedSyncUp: (id: UUID, generation: UInt64)?
     private var syncCompletionWaiters: [UUID: [UUID: CheckedContinuation<Void, Never>]] = [:]
+
+    private func rememberAcceptedUpload(_ operationID: UUID, generation: UInt64) {
+        guard activeSyncUp?.id == operationID, nativePushQueue.generation == generation else { return }
+        acceptedSyncUp = (operationID, generation)
+    }
 
     private func finishSyncUp(_ operationID: UUID) {
         if activeSyncUp?.id == operationID { activeSyncUp = nil }
@@ -5948,6 +5956,8 @@ final class VortXSyncManager: ObservableObject {
             return false
         }
         activeSyncUp = (operationID, capture)
+        acceptedSyncUp = nil
+        let coveredGeneration = nativePushQueue.generation
         defer { finishSyncUp(operationID) }
         // An already-restored account may have lost its resident native session. A queued
         // upload must repair that binding itself: ordinary pulls defer to this pending push.
@@ -5992,7 +6002,9 @@ final class VortXSyncManager: ObservableObject {
                 guard isCurrent(capture), frozen.sourceIsCurrent(), !hasPendingAccountDocApply(for: capture) else { return false }
                 acknowledgeNativePreferenceCloud(frozen.document, receipts: preferenceReceipts, capture: capture,
                     sentPreferenceAckData: frozen.nativePreferenceAckData)
-                clearPushedDirtySettings(initial.nativeDirtySettings); return true
+                clearPushedDirtySettings(initial.nativeDirtySettings)
+                rememberAcceptedUpload(operationID, generation: coveredGeneration)
+                return true
             case .upgradeRequired: return false
             case .rejected, .error:
                 await recoverInitialBackupWinner(operationID: operationID, capture: capture)
@@ -6016,6 +6028,7 @@ final class VortXSyncManager: ObservableObject {
                     self.publishAppliedAddonOrder(order)
                 }
             }
+            self.rememberAcceptedUpload(operationID, generation: coveredGeneration)
         }) { [weak self] in
             guard let self, self.isCurrent(capture), !self.hasPendingAccountDocApply(for: capture) else { return nil }
             return await self.mergeLocalIntoDoc(orderIntent: orderIntent, credentialCapture: capture)
@@ -6127,9 +6140,10 @@ final class VortXSyncManager: ObservableObject {
                 guard isCurrent(capture), sourceIsCurrent() else { throw VortxNativeError.superseded }
             }
             // Snapshot edits after validation so an edit made during the read keeps its own stamp.
-            exportedDirtySettings = dirtySettings
-            var globalEdits = try nativeGlobalEdits()
-            exportedDirtySettings = nativeDirtySettingsForExport(globalEdits, snapshot: exportedDirtySettings)
+            let initialGeneration = nativePushQueue.generation
+            let initialStamps = dirtySettings
+            let globalEdits = try nativeGlobalEdits()
+            exportedDirtySettings = nativeDirtySettingsForExport(globalEdits, snapshot: initialStamps)
             let websiteEvents = website.profiles
             let websiteAddonEvents = website.addons
             let hostRemoteRaw = read.slices.host
@@ -6149,14 +6163,20 @@ final class VortXSyncManager: ObservableObject {
             // Only still-owned warm projections are eligible; unknown cold stamps stay quarantined.
             _ = await ProfileStore.shared.retryNativePreferenceProjection(keys: Set(dirtySettings.keys.filter { nativePreferenceStampIsAttributed($0) }))
             guard isCurrent(capture), sourceIsCurrent() else { return nil }
-            // Export the acknowledged state after replay, never the pre-replay merge snapshot.
-            if replayed || !dirtySettings.isEmpty {
-                exportedDirtySettings = dirtySettings
-                globalEdits = try nativeGlobalEdits()
-                exportedDirtySettings = nativeDirtySettingsForExport(globalEdits, snapshot: exportedDirtySettings)
+            // A stamp stays dirty until the server accepts it. It does not by itself
+            // mean the first merge missed an edit. Compare both eligibility and the
+            // actual values, including edits made during the actor hops above.
+            let currentStamps = dirtySettings
+            let currentEdits = try nativeGlobalEdits()
+            let eligible = nativeDirtySettingsForExport(currentEdits, snapshot: currentStamps)
+            let sameEdits = globalEdits.elementsEqual(currentEdits) {
+                $0.profileID == $1.profileID && $0.fields == $1.fields && $0.rawFields == $1.rawFields
+            }
+            if replayed || nativePushQueue.generation != initialGeneration || eligible != exportedDirtySettings || !sameEdits {
+                exportedDirtySettings = eligible
                 exportStage = "native_remerge"
                 receipt = try await CoreBridge.shared.mergeNativeAccountDocumentReceipt(nil, hostRemote: nil, capture: capture,
-                    legacyMaterial: prepared?.material, hostEdits: globalEdits, websiteEvents: [], websiteAddonEvents: [],
+                    legacyMaterial: prepared?.material, hostEdits: currentEdits, websiteEvents: [], websiteAddonEvents: [],
                     legacyWatchlists: [:], sourceAuthority: cloudAuthority.including(prepared?.authority),
                     authenticatedSourceArchive: prepared?.sourceArchive, publicationSource: cloudAuthority)
                 merged = receipt.presentation
@@ -7422,8 +7442,8 @@ final class VortXSyncManager: ObservableObject {
     }
 
     /// Settings Sync now, once rosterConflictWithAccount() found no conflict. An upload or receive this
-    /// account already runs is not a failure: wait for that exact operation, then upload this device and
-    /// acknowledge the generation it captured, as flushBackgroundSync does, so the worker does not repeat
+    /// account already runs can finish first. Reuse a verified upload that covered every pending edit.
+    /// Otherwise upload and acknowledge its generation as flushBackgroundSync does, so the worker does not repeat
     /// it. The whole wait, this device's own upload included, is bounded (Android's manual sync uses the same
     /// 20 seconds) because the Settings screen holds its Back button for the whole action; at the limit the
     /// request stays queued and the outcome is `.pending`, never `.failed`. A slow own upload is never
@@ -7452,13 +7472,38 @@ final class VortXSyncManager: ObservableObject {
                     DiagnosticsLog.log("sync", "upload result=deferred reason=\(reason)")
                 }
                 deferralLogged = false
+                let queuedAtTap = pendingSyncCapture == capture && nativePushQueue.hasPendingPush
+                    ? nativePushQueue.generation : nil
                 let waitStarted = clock.now
                 let remaining = deadline - waitStarted
                 var finished = false
                 if remaining > .zero { finished = await awaitSyncCompletion(operationID, upTo: remaining) }
                 waited += clock.now - waitStarted
                 guard isCurrent(capture), dataKey == capturedDataKey, !Task.isCancelled else { break }
-                if finished { continue }
+                if finished {
+                    // A waiter can resume before its worker acknowledges this exact generation.
+                    // Only finish that same acknowledgement. An import always publishes its own add-ons.
+                    let workerPending = pendingSyncCapture == capture && nativePushQueue.hasPendingPush
+                        && queuedAtTap == nativePushQueue.generation
+                    if !reserveAddonUploadTime, !requestQueued, isSignedIn, let accepted = acceptedSyncUp,
+                       accepted.id == operationID, accepted.generation == nativePushQueue.generation,
+                       activeSyncOperation(for: capture) == nil,
+                       workerPending || (!nativePushQueue.hasPendingPush && !nativeDurablePushPending),
+                       pendingNativeMutationPush != capture, pendingLocalRosterPush != capture,
+                       nativeUnsupportedSettings.isEmpty, nativeLegacyWatchlistPending.isEmpty,
+                       !isApplyingRemote, !accountFileRestoreBusy,
+                       !hasPendingAccountDocApply(for: capture), !backupUploadReconnectRequired(for: capture),
+                       dirtySettings.isEmpty, pendingAddonOrderIntent == nil,
+                       !nativePreferenceIntentsNeedReplay(), nativePreferenceIntentStatus == "idle" {
+                        if workerPending {
+                            nativePushQueue.acknowledge(accepted.generation, accepted: true)
+                            nativeDurablePushPending = false
+                        }
+                        outcome = .completed
+                        break
+                    }
+                    continue
+                }
                 // Still running at the limit: its worker uploads this request after it.
                 if !requestQueued { nativeMutationDidCommit(credentialCapture: capture) }
                 outcome = .pending

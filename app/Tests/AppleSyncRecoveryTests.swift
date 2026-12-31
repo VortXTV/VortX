@@ -57,6 +57,10 @@ private enum UploadFailure { case upgradeRequired }
     var accountSignInAgainRequired = false
     var isSignedIn = true
     var dataKey: Data? = Data([1])
+    var isApplyingRemote = false
+    var pendingSyncCapture: CredentialScopeRegistry.Capture?
+    var pendingNativeMutationPush: CredentialScopeRegistry.Capture?
+    private func backupUploadReconnectRequired(for capture: CredentialScopeRegistry.Capture) -> Bool { false }
     var pendingAddonOrderIntent: String?
     private var activeSyncUp: (id: UUID, capture: CredentialScopeRegistry.Capture)?
     private var activeSyncDown: (id: UUID, capture: CredentialScopeRegistry.Capture)?
@@ -74,6 +78,15 @@ private enum UploadFailure { case upgradeRequired }
     var duringUpload: (() -> Void)?
     var nativePushQueue = NativeForegroundSyncPolicy.PushQueue()
     var nativeDurablePushPending = false
+    var accountFileRestoreBusy = false
+    var pendingApply = false
+    var dirtySettings: [String: Double] = [:]
+    var nativePreferenceIntentStatus = "idle"
+    var pendingLocalRosterPush: CredentialScopeRegistry.Capture?
+    var nativeLegacyWatchlistPending = Set<String>()
+    var nativeUnsupportedSettings: [String] = []
+    func nativePreferenceIntentsNeedReplay() -> Bool { nativePreferenceIntentStatus == "pending" }
+    func hasPendingAccountDocApply(for capture: CredentialScopeRegistry.Capture) -> Bool { pendingApply }
 
     func isCurrent(_ capture: CredentialScopeRegistry.Capture) -> Bool { capture == credentialAuthority.capture() }
     func withRemoteApplySuppressed(_ body: () -> Void) { body() }
@@ -113,6 +126,12 @@ private enum UploadFailure { case upgradeRequired }
     func occupyReceive() -> UUID {
         let id = UUID(); activeSyncDown = (id, credentialAuthority.capture()); return id
     }
+    func acknowledge(_ operationID: UUID, covering coveredGeneration: UInt64, deferQueue: Bool = false) {
+        /* PRODUCTION_ACCEPTED_UPLOAD */
+        if deferQueue { return }
+        nativePushQueue.acknowledge(coveredGeneration, accepted: true)
+        if !nativePushQueue.hasPendingPush { nativeDurablePushPending = false }
+    }
     func releaseUpload(_ id: UUID) { finishSyncUp(id) }
     func releaseReceive(_ id: UUID) { finishSyncDown(id) }
     func recoverSeed(_ id: UUID, capture: CredentialScopeRegistry.Capture) async {
@@ -132,10 +151,20 @@ private typealias VortXSyncManager = Manager
     var isSignedIn = true
     var dataKey: Data? = Data([1])
     var isApplyingRemote = false
+    var pendingAddonOrderIntent: String?
     var realtimeActive = true
     var backupUploadFailure: UploadFailure?
     var nativePushQueue = NativeForegroundSyncPolicy.PushQueue()
     var nativeDurablePushPending = false
+    var accountFileRestoreBusy = false
+    var pendingApply = false
+    var dirtySettings: [String: Double] = [:]
+    var nativePreferenceIntentStatus = "idle"
+    var pendingLocalRosterPush: CredentialScopeRegistry.Capture?
+    var nativeLegacyWatchlistPending = Set<String>()
+    var nativeUnsupportedSettings: [String] = []
+    func nativePreferenceIntentsNeedReplay() -> Bool { nativePreferenceIntentStatus == "pending" }
+    func hasPendingAccountDocApply(for capture: CredentialScopeRegistry.Capture) -> Bool { pendingApply }
     private var pendingNativeMutationPush: CredentialScopeRegistry.Capture?
     var pendingSync: Task<Void, Never>?
     private var pendingSyncCapture: CredentialScopeRegistry.Capture?
@@ -249,6 +278,61 @@ private typealias VortXSyncManager = Manager
                "Sync now uploads once after the in-flight upload finishes")
         expect(DiagnosticsLog.manualLines.count == 1 && isManualLine(DiagnosticsLog.manualLines[0], "completed"),
                "each Sync now writes exactly one manual result line")
+
+        DiagnosticsLog.lines = []
+        for scenario in ["clean", "already queued", "late", "after", "dirty", "intent", "order", "import",
+                         "durable", "earlier id", "pending apply", "unsupported", "failed", "different before tap",
+                         "delayed worker", "late worker edit", "owner changed", "unsupported key", "watchlist", "roster"] {
+            let server = Manager()
+            let delayed = ["delayed worker", "late worker edit", "owner changed"].contains(scenario)
+            if scenario == "already queued" || delayed {
+                server.pendingSyncCapture = server.credentialAuthority.capture()
+                server.nativePushQueue.request()
+                server.nativeDurablePushPending = true
+            }
+            let operation = server.occupyUpload()
+            let generation = server.nativePushQueue.generation
+            if scenario == "different before tap" { server.nativePushQueue.request() }
+            let tap = Task { @MainActor in
+                await server.pushThisDeviceForSyncNow(reserveAddonUploadTime: scenario == "import")
+            }
+            await waitForJoin(server)
+            if scenario == "late" { server.nativePushQueue.request() }
+            if scenario != "failed" {
+                server.acknowledge(scenario == "earlier id" ? UUID() : operation, covering: generation, deferQueue: delayed)
+            }
+            server.releaseUpload(operation)
+            // Interleave after completion but before the waiting task gets the main actor.
+            switch scenario {
+            case "owner changed": server.pendingSyncCapture = nil
+            case "unsupported key": server.nativeUnsupportedSettings = ["legacy"]
+            case "watchlist": server.nativeLegacyWatchlistPending = ["profile"]
+            case "roster": server.pendingLocalRosterPush = server.credentialAuthority.capture()
+            case "after", "late worker edit": server.nativePushQueue.request()
+            case "dirty": server.dirtySettings["subtitles"] = 2
+            case "intent": server.nativePreferenceIntentStatus = "pending"
+            case "unsupported": server.nativePreferenceIntentStatus = "unavailable"
+            case "order": server.pendingAddonOrderIntent = "second"
+            case "durable": server.nativeDurablePushPending = true
+            case "pending apply": server.pendingApply = true
+            default: break
+            }
+            let result = await tap.value
+            let reuse = ["clean", "already queued", "delayed worker"].contains(scenario)
+            if scenario == "delayed worker" {
+                expect(!server.nativePushQueue.hasPendingPush && !server.nativeDurablePushPending,
+                       "manual waiter acknowledges the same accepted generation before its worker runs")
+                server.nativePushQueue.request()
+                server.nativePushQueue.acknowledge(generation, accepted: true)
+                expect(server.nativePushQueue.hasPendingPush, "a delayed acknowledgement leaves a newer edit queued")
+            }
+            expect(result == .completed && server.writes == (reuse ? 0 : 1),
+                   "only the verified upload the tap waited for can cover Sync now: \(scenario)")
+            if reuse {
+                let later = await server.pushThisDeviceForSyncNow()
+                expect(later == .completed && server.writes == 1, "a later manual tap still makes its own upload")
+            }
+        }
 
         DiagnosticsLog.lines = []
         let busyReceive = Manager()

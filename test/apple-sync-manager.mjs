@@ -39,7 +39,7 @@ if (process.argv[2] === '--extract') {
   const hasCompletePull = source.includes('case doc(doc: [String: Any], version: Int, plaintext: Data, observation: UUID?');
   const hasPreparedRead = source.includes('prepared: VortxNativeOwnerHistoryIngress.Legacy?');
   const reconnectMembers = ['accountReconnectRequired', 'clearAccountReconnectFailure', 'backupUploadReconnectRequired',
-    'finishSyncWaiters', 'recoverInitialBackupWinner', 'activeSyncOperation']
+    'finishSyncWaiters', 'recoverInitialBackupWinner', 'activeSyncOperation', 'rememberAcceptedUpload']
     .filter(name => source.includes(`${name}(`));
   const activeMembers = [...members, ...(hasCompleteReceiptFeature ? [...receiptMembers, ...receiptDependencies] : []), ...reconnectMembers];
   const selected = activeMembers.flatMap(name => {
@@ -71,6 +71,7 @@ if (process.argv[2] === '--extract') {
   if (source.includes('private func nativeLegacyWatchlists(_ document: [String: Any]) throws')) {
     selected.push(`    func nativeLegacyWatchlists(_ doc: [String: Any]) throws -> [UUID: [VortxNativeWatchlist.Entry]] { [:] }`);
   }
+  const checksWebsite = source.includes('    private func checkedWebsiteEdits(');
   const usesWebsiteAdoption = selected.some(value => value.includes('authorizedWebsiteAccountAdoption('));
   if (usesWebsiteAdoption) {
     selected.push(block(source, '    private struct NativeWebsiteAccountAdoption {'));
@@ -92,7 +93,9 @@ if (process.argv[2] === '--extract') {
         let strict = try Self.decodeDecryptedSyncDocument(sourcePlaintext)
         precondition((carriers.native != nil) == (strict["nativeSync"] != nil))
         precondition((carriers.host != nil) == (strict["nativeHostPreferences"] != nil))
-        return try await prepareNativeLegacyMaterial(document, capture: capture)
+        ${checksWebsite ? `let (archiveCapture, _, website) = try await LegacyArchiveWorker.shared.project(sourcePlaintext)
+        return NativeLegacyPreparation(website: website, material: Data(), archiveCapture: archiveCapture, authority: nil, sourceArchive: nil)`
+          : 'return try await prepareNativeLegacyMaterial(document, capture: capture)'}
     }`);
     }
   }
@@ -124,6 +127,28 @@ if (process.argv[2] === '--extract') {
       block(backup, '    static func fileDomain(')
     ] : [])].join('\n');
   let peerSource = await readFile('app/Tests/AppleSyncManagerPeer.swift', 'utf8');
+  // Keep historical peers byte-identical. The current worker needs the original bytes,
+  // real event admission and a mounted owner on both sides of the actor hop.
+  if (checksWebsite) {
+    selected.push(...['    private actor LegacyArchiveWorker {', '    private func checkedLegacyRead<Value: Sendable>(',
+      '    nonisolated private static func nativeWebsiteEvents(', '    nonisolated private static func nativeWebsiteAddonEvents(',
+      '    nonisolated private static func decodeDecryptedSyncDocument(', '    private func checkedWebsiteEdits(']
+      .map(marker => block(source, marker)));
+    for (const marker of ['    private func prepareNativeLegacyMaterial(', '    static func nativeWebsiteEvents(',
+      '    static func nativeWebsiteAddonEvents(', '    nonisolated static func decodeDecryptedSyncDocument(']) {
+      peerSource = peerSource.replace(block(peerSource, marker), '');
+    }
+    peerSource = peerSource.replaceAll('websiteEvents: [Int], websiteAddonEvents: [Int]',
+      'websiteEvents: [VortxJSON], websiteAddonEvents: [VortxJSON]')
+      + '\nprivate typealias VortXSyncManager = ManagerHarness\n'
+      + 'extension ContinueWatchingPreferences { static var selectionEpoch: UInt64 { 0 } }\n';
+    commitGeneration += '\n' + exactDeclaration(source, /^    private var nativeCheckpointGeneration = UUID\(\)$/gm, 'checkpoint generation');
+  }
+  if (!selected.some(value => value.includes('acceptedSyncUp'))) {
+    peerSource = peerSource.replace(/^[ \t]*\/\/ MERGE PROBE START\n[\s\S]*?^[ \t]*\/\/ MERGE PROBE END\n/gm, '');
+  } else {
+    commitGeneration += '\n' + exactDeclaration(source, /^    private var acceptedSyncUp: \(id: UUID, generation: UInt64\)\?$/gm, 'accepted upload');
+  }
   if (!legacyPreparation.includes('let archiveCapture: VortxNativeBootstrapArchive.LegacyCapture')) {
     const currentFixture = '        let archiveCapture = try VortxNativeBootstrapArchive.captureLegacyDocument(doc)\n'
       + '        return NativeLegacyPreparation(material: Data(), archiveCapture: archiveCapture, authority: nil, sourceArchive: nil)';
@@ -635,6 +660,18 @@ try {
 
     // Actual extracted manager receipt methods over the same loopback CAS transport.
     if (process.env.VORTX_SYNC_TEST_BASELINE !== '1') {
+    check(preferences.completedMerges === 2 && preferences.putVersions.length === 1,
+      'real preference replay refreshes the native receipt exactly once before upload');
+    for (const [scenario, count] of [['merge-unchanged', 1], ['scalar', 1], ['merge-value', 2], ['merge-stamp', 2], ['merge-generation', 2]]) {
+      stored = null; replyMode = 'normal';
+      const result = await peer(scenario, 'push', { globalScenario: scenario });
+      const key = 'stremiox.autoSkip';
+      check(result.accepted && result.completedMerges === count && result.putVersions.length === 1
+        && (scenario === 'scalar'
+          ? result.globalDirtyStamps[key] === 11 && result.host.globals.fields[key] === undefined
+          : !(key in result.globalDirtyStamps) && result.host.globals.fields[key]?.value === (scenario === 'merge-value')),
+        `${scenario} performs ${count} native merge(s) and acknowledges exactly the exported global`);
+    }
     stored = null; replyMode = 'normal';
     const receiptSeed = await peer('playlist-receipt-seed', 'playlist-receipt', { playlistReceiptCase: 'accepted' });
     check(receiptSeed.receiptUploadAccepted && receiptSeed.receiptFirstSaved && receiptSeed.lastVersion === 0,
