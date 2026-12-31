@@ -310,7 +310,8 @@ private enum PlaybackCompletionEvidenceTests {
         expect(optimisticFilm.consumeEOF(owner: 11, isLive: false, isTrailer: false, at: 5) == .ignore,
                "optimistic end exits once")
         for mode in ["expired", "trailer", "exhausted", "protected"] {
-            var optimistic = jump("chapter")
+            // Only the app's own skip answers to a protected scene.
+            var optimistic = jump(mode == "protected" ? "automatic-credits" : "chapter")
             optimistic.recordPosition(3300, owner: 11, transportSettled: false, at: 3.1)
             expect(optimistic.consumeEOF(owner: 11, isLive: false, isTrailer: mode == "trailer",
                                          protectedUntil: mode == "protected" ? .infinity : 0,
@@ -333,9 +334,18 @@ private enum PlaybackCompletionEvidenceTests {
             expect(film.consumeEOF(owner: 11, isLive: false, isTrailer: false, at: label == "a jump long ago" ? 64 : 5) != .allowCompletion,
                    "\(label) leaves a cut file a source failure")
         }
-        var guarded = jump()
+        var guarded = jump("automatic-credits")
         expect(guarded.consumeEOF(owner: 11, isLive: false, isTrailer: false, protectedUntil: .infinity, at: 4) != .allowCompletion,
-               "a protected scene is never skipped by its end")
+               "the app never skips a protected scene by itself")
+        // Skip times still loading or a scene without a known end cannot overrule the viewer.
+        for reason in ["relative", "scrub", "system-seek", "skip", "skip-credits", "chapter"] {
+            var next = jump(reason), film = jump(reason)
+            expect(next.takeEndSeek(owner: 11, protectedUntil: .infinity, now: 4), "\(reason) to the end still starts Next")
+            expect(film.consumeEOF(owner: 11, isLive: false, isTrailer: false, protectedUntil: .infinity, at: 4) == .allowCompletion,
+                   "\(reason) to the end still ends a film")
+            expect(next.holdsEndSeekProgress(owner: 11) && film.holdsEndSeekProgress(owner: 11),
+                   "\(reason) past an unknown scene is no watch receipt")
+        }
         var staleJump = jump()
         expect(!handoff(&staleJump, at: 64), "an old seek cannot excuse a later source failure")
         var delayedFailure = jump()
@@ -355,7 +365,7 @@ private enum PlaybackCompletionEvidenceTests {
         landed.recordPosition(3300, owner: 11)
         expect(!handoff(&landed) && landed.consumeEOF(owner: 11, isLive: false, isTrailer: false) == .allowCompletion,
                "a real landing still uses ordinary completion")
-        var pending = jump()
+        var pending = jump("automatic-credits")
         expect(!pending.takeEndSeek(owner: 11, protectedUntil: .infinity, now: 4),
                "never infer the end of a protected scene")
         var changedDuration = jump()
