@@ -595,12 +595,22 @@ struct CWInstalledSource: Sendable {
         while let field = rest.range(of: #"(?i)(?<![\p{L}\p{N}])(?:s[0-9]{1,2}|seasons?[ ._-]?[0-9]{1,2}|[0-9]{1,2}(?:st|nd|rd|th)[ ._-]season)(?![\p{L}\p{N}])"#,
                                      options: .regularExpression) {
             let after = rest[field.upperBound...]
-            if after.range(of: #"^[ ]?[\p{Pd}+&,~/][ ]?[0-9]"#, options: .regularExpression) != nil { return nil }
+            // A year or the count of episodes behind the season is no second season.
+            if after.range(of: #"(?i)^[ ]?[\p{Pd}+&,~/][ ]?(?!(?:19|20)[0-9]{2}(?![0-9])|[0-9]{1,4}[ ._-]*ep(?:isode)?s?(?![a-z]))[0-9]"#,
+                           options: .regularExpression) != nil { return nil }
             if let season = Int(rest[field].filter(\.isNumber)) { seasons.insert(season) }
             rest = after
         }
         guard seasons.isEmpty else { return seasons.count == 1 ? seasons.first : nil }
         return text.range(of: #"(?i)(?<![\p{L}\p{N}])(?:ova|oad)s?(?![\p{L}\p{N}])"#, options: .regularExpression) == nil ? nil : 0
+    }
+
+    /// Whether the text above a file names this season and no other. "Seasons 2 and 3" does not say whose file 01 is.
+    static func isFiled(_ row: CoreStream, underSeason season: Int) -> Bool {
+        let filename = row.behaviorHints?.filename
+        guard headingSeason(name: row.name, description: row.description, filename: filename) == season else { return false }
+        let text = [row.name, row.description].compactMap { $0 }.joined(separator: "\n").replacingOccurrences(of: filename ?? "", with: "")
+        return (1...40).allSatisfy { $0 == season || !DebridFile.permitsSeason($0, in: text) }
     }
 
     /// The year that belongs to the name of the show, in front of the episode number.
@@ -639,6 +649,12 @@ struct CWInstalledSource: Sendable {
         let watchedLoose = Self.looseNumber(watchedName)
         let step = saved?.season == target.episode?.season
             ? saved?.episode.flatMap { last in target.episode.map { $0.episode - last } } ?? 1 : 1
+        // Worked out once. A search of the whole answer for every row stops the screen when the list is long.
+        lazy var offersOwnNumber = group.streams.contains {
+            let name = $0.behaviorHints?.filename
+            return Self.seasonMark(name) == target.episode?.season && Self.runningNumber(name) == target.episode?.episode
+        }
+        let changesSeason = saved?.season.map { $0 != target.episode?.season } ?? false
         func continuesCount(_ row: CoreStream) -> Bool {
             let name = row.behaviorHints?.filename
             guard let episode = target.episode else { return true }
@@ -649,13 +665,12 @@ struct CWInstalledSource: Sendable {
             let sameSeason = saved?.season == episode.season, mark = Self.seasonMark(name)
             if let mark, mark != episode.season, !sameSeason || mark != Self.seasonMark(watchedName) { return false }
             if mark == episode.season, number == episode.episode { return true }
+            // "Example - 01" in the folder "Example Season 2" starts the new season after "Example - 12".
+            if changesSeason, mark == nil, number == episode.episode, Self.isFiled(row, underSeason: episode.season) { return true }
             guard let count else {
                 guard episode.season != 1, mark == episode.season else { return episode.season != 1 || number == episode.episode }
                 // In the right season another number can only count over all seasons, and the episode's own number wins.
-                return number >= episode.episode + 10 && !group.streams.contains {
-                    let name = $0.behaviorHints?.filename
-                    return Self.seasonMark(name) == mark && Self.runningNumber(name) == episode.episode
-                }
+                return number >= episode.episode + 10 && !offersOwnNumber
             }
             return number == count + step
         }
@@ -689,7 +704,7 @@ struct CWInstalledSource: Sendable {
         let largest = size > 0 ? Dictionary(group.streams.map { (kind($0), $0.behaviorHints?.videoSize ?? 0) }, uniquingKeysWith: max) : [:]
         // An episode can be called "The Trailer" or "Behind the Scenes". Its own name in the catalogue says so, and for the
         // shorter words a size near the watched one does too. Without that size the word alone counts.
-        let titles = (continuing ?? edition)?.titles ?? []
+        let titles = (continuing ?? edition)?.titles ?? [], episodeTitle = titles.dropFirst().first
         let namedLikeClip = titles.contains { $0.range(of: Self.clipWords, options: .regularExpression) != nil }
         func isClip(_ row: CoreStream) -> Bool {
             !namedLikeClip && StreamRanking.isEpisodeSupplement(row, watched: size > 0 ? size : .max)
@@ -728,7 +743,7 @@ struct CWInstalledSource: Sendable {
                     && row.behaviorHints?.bingeGroup == chosen.behaviorHints?.bingeGroup
                     && StreamRanking.episodeAudioPriority(row, desired: heard)
                         == StreamRanking.episodeAudioPriority(chosen, desired: heard)
-                    && StreamRanking.passesUserFilters(row, debridCachedHashes: cached)
+                    && StreamRanking.passesUserFilters(row, debridCachedHashes: cached, episodeTitle: episodeTitle)
             }
             return ([chosen] + copies).min { distance($0) < distance($1) }
         }
@@ -773,7 +788,7 @@ struct CWInstalledSource: Sendable {
             func ranked(_ rows: [CoreStream]) -> CoreStream? {
                 nearestCopy(of: StreamRanking.best([.init(id: group.id, addon: group.addon, streams: rows)],
                                                    continuity: saved?.qualityText, binge: continuing.release,
-                                                   pin: pin, debridCachedHashes: cached),
+                                                   pin: pin, episodeTitle: episodeTitle, debridCachedHashes: cached),
                             in: rows, heard: continuing.language)
             }
             func spelled(_ row: CoreStream) -> Bool {
@@ -845,7 +860,7 @@ struct CWInstalledSource: Sendable {
         func best(_ groups: [CoreStreamSourceGroup]) -> CoreStream? {
             func ranked(_ groups: [CoreStreamSourceGroup]) -> CoreStream? {
                 StreamRanking.best(groups, continuity: saved?.qualityText, binge: watched.release,
-                                   pin: pin, debridCachedHashes: cached)
+                                   pin: pin, episodeTitle: episodeTitle, debridCachedHashes: cached)
             }
             guard target.seconds == nil else { return ranked(groups) }
             // Every group here is the installed add-on's one answer.

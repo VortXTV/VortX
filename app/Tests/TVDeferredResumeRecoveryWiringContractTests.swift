@@ -46,6 +46,27 @@ private enum TVDeferredResumeRecoveryWiringContractTests {
         precondition(manual.range(of: "retireAbandonedResumeForUserSeek()")!.lowerBound
                      < manual.range(of: "guard let oldTarget else")!.lowerBound,
                      "an explicit user destination must retire abandonment even after its timer is gone")
+        let late = body("private func maybeResume()", "private func holdsSeekProgress(")
+        let progress = body("private func holdsSeekProgress(", "private func admittedStopPosition(")
+        precondition(late.contains("else if hasStartedPlaying, let player = coordinator.player, let owner = player.activeLoadToken")
+                     && late.contains("player.seekForResume(to: target)")
+                     && late.contains("armPostFrameResumeSeekWatchdog(target: target, owner: owner)")
+                     && manual.contains("appliedResume = true"),
+                     "duration can arrive after episode commit, and a prior user seek must win")
+        precondition(progress.contains("!appliedResume && (resumeSeconds ?? 0) > 5")
+                     && progress.contains("postFrameResumeSeekWatchdogOwner == owner")
+                     && progress.contains("pendingLibmpvResumeSeek != nil"),
+                     "the first ticks cannot replace a saved spot before its jump settles")
+        for client in [tv, apple] {
+            precondition(client.components(separatedBy: "nextButton: intent.direction == .next").count == 3
+                         && client.contains("inheritedBudget: resolutionBudget, nextButton: nextButton")
+                         && client.contains("episodeStart.shouldResume(resolutionBudget, nextButton: nextButton)"),
+                         "Next and Previous retain distinct starts across both inventory and preload waits")
+        }
+        precondition(tv.contains("resumeEpisode ? localPreparedResumeOffset(for: newMeta) : 0")
+                     && tv.contains("if resumeEpisode {")
+                     && tv.components(separatedBy: "resumeSeconds = resolvedResume").count == 3,
+                     "prepared and freshly resolved episodes use the selected start")
         let seekability = body("case MPVProperty.seekable:", "case MPVProperty.videoParamsSigPeak:")
         precondition(seekability.contains("loadToken == coordinator.player?.activeLoadToken"),
                      "an old source cannot change the new mount's runtime seekability")

@@ -36,7 +36,7 @@ nice -n 15 xcrun swiftc -swift-version 6 -strict-concurrency=complete -j 1 -num-
   app/Sources/Player/{AudioLanguagePolicy,StreamRequestHeaderPolicy}.swift \
   "$shared"/{ReleaseAgenda,DetailMetaRecoveryPolicy,CatalogRowResolution,SubtitleReleaseFingerprint,UsenetStreamValidation}.swift \
   "$shared"/{DiagnosticPlaybackIntegrityPolicy,ProfileAddonPreferences,InstalledDebridAccess,CoreModels}.swift \
-  "$shared"/{SourceSettlementPolicy,RankingMemo,StreamRanking,UsenetReleaseMemory,SourceTitleMatch}.swift \
+  "$shared"/{SourceIndexContract,SourceSettlementPolicy,RankingMemo,StreamRanking,UsenetReleaseMemory,SourceTitleMatch}.swift \
   "$shared"/{NextEpisodePreparationWork,PreparedEpisodeRetentionPolicy,PreparedEpisodePickStore}.swift \
   "$shared/DownloadSourcePolicy.swift" app/SourcesiOS/BatchDownloadMirror.swift "$out/Choices.swift" app/Tests/DownloadSourceChoiceTests.swift \
   -o "$out/choices"

@@ -115,7 +115,10 @@ struct AppleCWCard: Hashable {
         let labels = (parts.dropLast().map {
             DebridFile.packCovers(String($0), season: season, episode: episode) ? "" : $0
         } + parts.suffix(1)).joined(separator: "/")
-        if let field = labels.range(of: #"(?i)(?:^|[\\/._ -])ep(?:isode)?[ ._-]*[0-9]{1,4}(?![0-9])"#,
+        // The number after "The.Last.Episode" can be a picture height.
+        // A bare "Episode 1080" still identifies the episode.
+        let resolution = #"(?:(?:144|240|360|480|540|576|720|768|1080|1440|2160|4320)[pi]|[48]k)(?![a-z0-9])"#
+        if let field = labels.range(of: #"(?i)(?:^|[\\/._ -])ep(?:isode)?[ ._-]*(?!\#(resolution))[0-9]{1,4}(?![0-9])"#,
                                     options: .regularExpression),
            Int(labels[field].filter(\.isNumber)) != episode { return false }
         // "Example.S01.E03" and "S01/E03.mkv" name one episode too. A range is judged with the other labels.

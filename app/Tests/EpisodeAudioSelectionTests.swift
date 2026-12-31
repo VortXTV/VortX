@@ -19,7 +19,7 @@ extension SeriesSourceSticky {
     static func admits(_ choice: Snapshot) -> Bool { true }
 }
 
-extension PlaybackSettings { static var directLinksOnly: Bool { false } }
+extension PlaybackSettings { @TaskLocal static var directLinksOnly = false }
 extension SourcePreferences {
     static var shared: Self.Type { Self.self }
     static var titleMatchThreshold: Int { 90 }
@@ -1037,15 +1037,52 @@ extension EpisodeAudioSelectionTests {
                 addon: addon, bingeGroup: "watched", audioLanguage: "en", resolution: 2160, watchedClass: .instant,
                 installation: choice.installation, measuredResolution: 2160, displayedHeight: 2160,
                 sourceGrade: facts.grade?.rawValue, releaseTeamKey: facts.teamKey)
-            func chosen(_ rows: [CoreStream]) -> CoreStream? {
+            func chosen(_ rows: [CoreStream], episodeTitle: String? = nil) -> CoreStream? {
                 let ticket = live(rows[0], watching: playing, siblings: Array(rows.dropFirst()))
                 let groups = owner.automaticGroups(ticket.groups ?? [], choice: snapshot, season: 1, episode: 2,
-                    directOnly: false, cold: ticket, checkingAudioFor: meta.name)
+                    episodeTitle: episodeTitle, directOnly: false, cold: ticket, checkingAudioFor: meta.name)
                 guard let selected = groups.first?.streams.first,
                       ticket.admitsMemberForPlayback(selected, url: selected.playableURL!, base: base, meta: meta,
                           choice: snapshot, resolved: false, prepared: false) else { return nil }
                 return selected
             }
+            func unmeasured(_ title: String, label: String = "", team: String = "Ghost") -> CoreStream {
+                let file = "Example - S01E02 - \(title) (\(label)2160p WEB-DL x265 \(team)).mkv"
+                return row(2, leaf: file, extra: ["description": file,
+                    "behaviorHints": ["filename": file, "bingeGroup": "watched"]])
+            }
+            for label in ["MULTi ", "DUAL ", "ITA ENG ", "10bit "] {
+                let episode = unmeasured("The Next Day", label: label)
+                for title in ["Interview", "Recap", "Inside the Episode", "Previously On"] {
+                    let clip = unmeasured(title)
+                    check(chosen([clip, episode]) == episode && chosen([episode, clip]) == episode,
+                          "with no sizes the full \(label)episode should win over \(title)")
+                }
+            }
+            let ghost = unmeasured("The Next Day"), silence = unmeasured("The Next Day", team: "Silence")
+            for name in [nil, "Le lendemain"] {
+                check(chosen([silence, ghost], episodeTitle: name) == ghost &&
+                      chosen([ghost, silence], episodeTitle: name) == ghost,
+                      "a missing or translated catalogue title preserves the watched encoder")
+            }
+            for title in ["The Interview", "Inside the Episode", "Recap"] {
+                let match = unmeasured(title)
+                for name in [nil, "Le lendemain"] {
+                    if title == "Inside the Episode" {
+                        check(chosen([silence, match], episodeTitle: name) != match &&
+                              chosen([match, silence], episodeTitle: name) != match &&
+                              chosen([match], episodeTitle: title) == match,
+                              "an explicit companion feature needs a matching catalogue title")
+                        continue
+                    }
+                    check(chosen([silence, match], episodeTitle: name) == match &&
+                          chosen([match, silence], episodeTitle: name) == match,
+                          "another team cannot suppress an unmeasured episode named \(title)")
+                }
+            }
+            let recap = unmeasured("Recap")
+            check(chosen([recap, silence], episodeTitle: "Recap") == recap && chosen([recap]) == recap,
+                  "keep a real episode called Recap and a sole unmeasured match")
             let exact = offered(2, "full", heading: "[ Archive ] Example S01")
             for rival in [offered(2, "different", team: "Silence"), offered(2, "dub", heading: "French"),
                           offered(2, "extra", prefix: "Interview - ", size: 130_000_000)] {
@@ -1083,6 +1120,11 @@ extension EpisodeAudioSelectionTests {
                     check(winner(peers + [exact]) == exact && winner([exact] + peers) == exact,
                           "the watched cut wins over another upload or a larger file \(path) \(suffix) \(peers.count)")
                 }
+                for label in ["Interview", "Previously.On", "Inside.The.Episode", "Bonus", "Extras"] {
+                    let clip = member(2, label + "." + suffix, "clip", size: 300_000_000)
+                    check(winner([clip, exact]) == exact && winner([exact, clip]) == exact,
+                          "a clip label after the height must not inherit the size exception \(label) \(path) \(suffix)")
+                }
                 let bonus = member(2, "Behind.the.Scenes." + suffix, "c", size: 18_000_000)
                 check(winner([bonus, other]) == other, "an extra must not defeat the complete episode")
                 for reported in [1_360_000_000, 14_000_000_000] {
@@ -1109,6 +1151,26 @@ extension EpisodeAudioSelectionTests {
                     check(chosen.first == own, "a pack size on the other rows cannot turn the right file into a clip")
                     check(select(rows, watching: prior).first == own, "the same for a list that is already loaded")
                 }
+            }
+            func member(_ edition: String, team: String = "Group", size: Int = 3_000_000_000) -> CoreStream {
+                let name = "Example.S01E02.\(edition).2160p.WEB-DL.HEVC-\(team).mkv"
+                return row(2, path: "play", leaf: name, extra: ["behaviorHints":
+                    ["filename": name, "bingeGroup": "watched", "videoSize": size] as [String: Any]])
+            }
+            for edition in ["REPACK", "PROPER", "REAL", "RERIP", "INTERNAL", "MULTi", "DUAL",
+                            "ITA.ENG", "HDR", "Atmos", "PROPER.MULTi"] {
+                let revised = member(edition)
+                check(!StreamRanking.isExtra(revised, largest: Int64(pack), watched: Int64(pack), watchedFile: prior),
+                      "a revision label cannot turn a member of the watched pack into a sample \(edition)")
+                check(!StreamRanking.isNamedLike(prior, revised, episodeTitles: []),
+                      "a revision alone cannot renew a saved link \(edition)")
+                check(select([other, revised], watching: prior).first == revised,
+                      "choose the revised member over another team's pack \(edition)")
+            }
+            for stray in [member("Interview.REPACK"), member("MULTi", team: "Other"),
+                          member("REPACK", size: 95_000_000)] {
+                check(StreamRanking.isExtra(stray, largest: Int64(pack), watched: Int64(pack), watchedFile: prior),
+                      "a technical label cannot excuse a clip, foreign team or undersized file")
             }
             check(StreamRanking.isExtra(interview, largest: Int64(pack), watched: Int64(pack), watchedFile: prior) &&
                   StreamRanking.isNamedLike(prior, own, episodeTitles: []) &&
@@ -2016,6 +2078,30 @@ extension EpisodeAudioSelectionTests {
                     check(selected.first?.behaviorHints?.filename?.hasSuffix("-Group.mkv") == true,
                           "the watched group stays ahead when the heading contains Dan \(heading)")
                 }
+                for (heading, series, member) in [
+                    ("[www.Example.org] - DAN DA DAN S01", "Dandadan", "Dandadan"),
+                    ("[Judas] IT Welcome to Derry (Season 1)", "IT Welcome to Derry", "IT.Welcome.to.Derry"),
+                    ("[Judas] IT Welcome to Derry [S01]", "IT Welcome to Derry", "IT.Welcome.to.Derry"),
+                    ("[Judas] IT Welcome to Derry: Season 1", "IT Welcome to Derry", "IT.Welcome.to.Derry"),
+                    ("[Judas] IT Welcome to Derry — Season 1", "IT Welcome to Derry", "IT.Welcome.to.Derry"),
+                    ("[TGx] IT Welcome to Derry The Complete Series Seasons 1-2", "IT Welcome to Derry", "IT.Welcome.to.Derry"),
+                    ("www.Example.org - Russian Doll (2025) S01", "Russian Doll", "Russian.Doll"),
+                    ("[Archive] La Casa de Papel Complete Series Season 1", "La Casa de Papel", "La.Casa.de.Papel"),
+                    ("Source\n[Archive] The IT Crowd S01", "The IT Crowd", "The.IT.Crowd")
+                ] {
+                    check(pick(heading, series: series, member: member, prepared: prepared, manual: manual).count == 1,
+                          "a site credit cannot turn a show name into an audio claim \(heading)")
+                    let selected = pick(heading, series: series, member: member, strict: false, other: true,
+                                        prepared: prepared, manual: manual)
+                    check(selected.first?.behaviorHints?.filename?.hasSuffix("-Group.mkv") == true,
+                          "keep the watched team when the other heading has no site prefix \(heading)")
+                    check(pick(heading + "\nAudio: French", series: series, member: member,
+                               prepared: prepared, manual: manual).isEmpty,
+                          "a language line is independent of the credited show name \(heading)")
+                }
+                check(pick("[HD] Example S01", series: "Example", member: "Example",
+                           prepared: prepared, manual: manual).isEmpty,
+                      "the credited show name cannot conceal a lower resolution label")
                 for heading in ["Ron & Tammy", "Ron and Tammy", "Ron, Tammy", "Ron (Tammy)", "Ron! Tammy", "Ron/Tammy"] {
                     let selected = pick(heading, series: "Example", member: "Example", episodeTitle: "Ron and Tammy",
                                         prepared: prepared, manual: manual)
@@ -2065,6 +2151,29 @@ extension EpisodeAudioSelectionTests {
                 owner.automaticGroups(ticket.groups ?? [], choice: chosen, season: 1, episode: 2,
                     episodeTitle: episodeTitle, directOnly: prepared, cold: prepared ? nil : ticket, watching: playing,
                     checkingAudioFor: meta.name).flatMap(\.streams)
+            }
+            let actual = titled("Previously.On", size: 0)
+            let dubbed = titled("ITALIAN", size: 0)
+            for prepared in [false, true] {
+                for pair in [[actual, dubbed], [dubbed, actual]] {
+                    let ticket = live(pair[0], watching: playing, siblings: [pair[1]])
+                    check(selected(ticket, prepared: prepared, episodeTitle: "Le lendemain").first == actual,
+                          "a different dub must not suppress a possible translated episode title")
+                }
+            }
+            for title in ["The.Interview", "Inside.The.Episode"] {
+                let match = titled(title, size: 0)
+                for prepared in [false, true] {
+                    let ticket = live(sibling, watching: playing, siblings: [match])
+                    if title == "Inside.The.Episode" {
+                        check(!selected(ticket, prepared: prepared, episodeTitle: "Le lendemain").contains(match) &&
+                              selected(ticket, prepared: prepared, episodeTitle: "Inside the Episode").first == match,
+                              "keep a feature label only when the catalogue confirms that episode name")
+                        continue
+                    }
+                    check(selected(ticket, prepared: prepared, episodeTitle: "Le lendemain").first == match,
+                          "an unmeasured \(title) still belongs to the watched team")
+                }
             }
             let unexpected = row(2, release: format, extra: ["description": "Other Series S01"])
             let plainSibling = live(unexpected, watching: playing, siblings: [sibling])

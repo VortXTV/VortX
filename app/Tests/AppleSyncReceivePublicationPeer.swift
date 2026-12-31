@@ -348,7 +348,8 @@ final class TraktNextEpisodeConsumer<Owner: Hashable & Sendable>: Sendable {}
     func mergedNativeProviderState(_ doc: [String: Any], capture: CredentialScopeRegistry.Capture) throws -> VortxNativeProviderCredentials { try nativeProviderState(capture: capture) }
     func persistMergedNativeProviders(_ providers: VortxNativeProviderCredentials, capture: CredentialScopeRegistry.Capture) throws -> VortxNativeProviderCredentials { providers }
     func mirrorNativeProviderKeys(_ providers: VortxNativeProviderCredentials, original: Any?) throws -> [String: Any] { [:] }
-    private func prepareNativeLegacyMaterial(_ doc: [String: Any], capture: CredentialScopeRegistry.Capture) async throws -> NativeLegacyPreparation {
+    private func prepareNativeLegacyMaterial(_ doc: [String: Any], capture: CredentialScopeRegistry.Capture,
+                                             sourcePlaintext: Data) async throws -> NativeLegacyPreparation {
         if failPreparation { throw VortxNativeError.invalidSnapshot }
         guard isCurrent(capture),
               Set(doc.keys).isSubset(of: ["nativeSync", "nativeHostPreferences", "nativeProviderCredentials",
@@ -357,11 +358,23 @@ final class TraktNextEpisodeConsumer<Owner: Hashable & Sendable>: Sendable {}
         // input imported at first creation. Never manufacture or reset an existing baseline.
         let material = try AppleSyncReceivePublicationPeer.legacyMaterial(document: doc)
         guard material == (try AppleSyncReceivePublicationPeer.legacyMaterial()) else { throw VortxNativeError.invalidSnapshot }
-        let archiveCapture = try VortxNativeBootstrapArchive.captureLegacyDocument(doc)
-        return NativeLegacyPreparation(material: material, archiveCapture: archiveCapture, authority: nil, sourceArchive: nil)
+        let (archiveCapture, _, website) = try await LegacyArchiveWorker.shared.project(sourcePlaintext)
+        return NativeLegacyPreparation(website: website, material: material, archiveCapture: archiveCapture, authority: nil, sourceArchive: nil)
     }
-    static func nativeWebsiteEvents(_ doc: [String: Any]) throws -> [VortxJSON] { [] }
-    static func nativeWebsiteAddonEvents(_ doc: [String: Any]) throws -> [VortxJSON] { [] }
+    func verifyWebsiteSource() async throws {
+        let bytes = Data("{}".utf8)
+        let prepared = try await prepareNativeLegacyMaterial([:], capture: credentialAuthority.capture(), sourcePlaintext: bytes)
+        _ = try await checkedWebsiteEdits(bytes, prepared: prepared)
+        do {
+            _ = try await checkedWebsiteEdits(Data("{ }".utf8), prepared: prepared)
+            preconditionFailure("a different read cannot reuse a validated queue")
+        } catch VortxNativeError.superseded {}
+        let invalid = Data(#"{"profileEditEvents":{"schemaVersion":1,"events":[]}}"#.utf8)
+        do {
+            _ = try await checkedWebsiteEdits(invalid, prepared: nil)
+            preconditionFailure("unsupported profile queue passed validation")
+        } catch VortxNativeError.invalidSnapshot {}
+    }
     func nativeLegacyWatchlists(_ doc: [String: Any], validating: () throws -> Void) async throws -> [UUID: [VortxNativeWatchlist.Entry]] {
         try validating()
         return [:]
@@ -582,6 +595,11 @@ final class TraktNextEpisodeConsumer<Owner: Hashable & Sendable>: Sendable {}
         do {
             let command = try JSONDecoder().decode(Command.self, from: Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1])))
             let manager = VortXSyncManager(directory: URL(fileURLWithPath: command.directory), baseURL: URL(string: command.baseURL)!)
+            if command.mode == "website-source" {
+                try await manager.verifyWebsiteSource()
+                try emit(["mismatch": true, "invalid": true])
+                return
+            }
             let checkpoint = try makeCheckpoint(directory: manager.directory)
             let hostActor = command.mode.hasPrefix("upload") ? actor : "00000000-0000-4000-8000-000000000042"
             let session = try makeSession(checkpoint: checkpoint, hostActor: hostActor)

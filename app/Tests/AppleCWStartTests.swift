@@ -123,6 +123,22 @@ enum AppleCWStartTests {
         precondition(!AppleCWCard.permitsMedia("/Season%201/Episode%203.mp4", season: 1, episode: 2))
         precondition(AppleCWCard.permitsMedia("/Season%201/Episode%202.mp4", season: 1, episode: 2))
         precondition(AppleCWCard.permitsMedia("/Trailer.Park.Boys.S01E02.mp4", season: 1, episode: 2))
+        for title in ["The.Last.Episode", "Inside.The.Episode", "The.Final.Ep", "Episode"] {
+            for resolution in ["480p", "720p", "1080i", "1080p", "2160P", "4K", "8k"] {
+                let suffix = "\(title).\(resolution).WEB-DL-Group.mkv"
+                let right = URL(string: "https://example.invalid/Example.S01E02." + suffix)!
+                precondition(AppleCWCard.permitsMediaLocation(right, season: 1, episode: 2))
+                precondition(!AppleCWCard.permitsMediaLocation(right, season: 1, episode: 3))
+                precondition(!AppleCWCard.permitsMedia("Example.S01E02." + suffix + "/EP03.mp4", season: 1, episode: 2))
+            }
+        }
+        for (file, number) in [("One Piece - Episode 1080 [1080p].mkv", 1080), ("Example.Ep.720.mkv", 720)] {
+            precondition(AppleCWCard.permitsMedia(file, season: 1, episode: number))
+            precondition(!AppleCWCard.permitsMedia(file, season: 1, episode: 2))
+        }
+        precondition(!AppleCWCard.permitsMedia("Example.Ep.333p.mkv", season: 1, episode: 2))
+        precondition(!AppleCWCard.permitsMedia("Example.Episode.1080.720p.mkv", season: 1, episode: 2))
+        precondition(!AppleCWCard.permitsMedia("Example.Episode.3.1080p.mkv", season: 1, episode: 2))
         precondition(AppleCWCard.permitsMedia("/media/1080p.mkv", season: nil, episode: nil))
         func acceptsMember(_ query: String) -> Bool {
             let location = URL(string: "https://example.invalid/stream?" + query)!
