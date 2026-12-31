@@ -959,6 +959,29 @@ for (const mode of ["signed episode", "next sibling", "film", "Chrome format err
   }));
 }
 
+for (const viewer of ["this video","other video","no video"]) {
+  test("Picture in Picture only repairs the visible frozen video (" + viewer + ")", withClock(async () => {
+    let reads = 0;
+    const {options,choices} = siblingOptions(CHAIN.slice(0,2));
+    options.directRecovery = { current:() => true, expired:() => false, next:async () => { reads++; return CHAIN[2]; } };
+    await player.play(CHAIN[0],"Episode",options);
+    const first = current();
+    loadedNews(first);
+    playFor(90);
+    try {
+      document.hidden = true;
+      document.pictureInPictureElement = viewer === "this video" ? first : viewer === "other video" ? {} : null;
+      stallFor(60);
+      await settle();
+      assert.equal(reads,viewer === "this video" ? 1 : 0);
+      assert.equal(current()?.src,viewer === "this video" ? CHAIN[2] : CHAIN[0]);
+      assert.deepEqual(choices,[]);
+    } finally {
+      document.pictureInPictureElement = null;
+      document.hidden = false;
+    }
+  }));
+}
 for (const condition of ["hidden", "offline", "both", "paused as well", "retired viewer", "switched episode"]) {
   test("an answered renewal waits without a second request while " + condition, withClock(async () => {
     let admitted = true, requests = 0, finish;

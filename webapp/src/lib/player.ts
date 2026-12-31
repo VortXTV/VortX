@@ -2049,9 +2049,11 @@ function wireFileRecovery(host: HTMLElement, video: HTMLVideoElement, owns: () =
     };
     window.addEventListener("online", recheck);
     document.addEventListener("visibilitychange", recheck);
+    video.addEventListener("enterpictureinpicture", recheck);
     signal.addEventListener("abort", () => {
       window.removeEventListener("online", recheck);
       document.removeEventListener("visibilitychange", recheck);
+      video.removeEventListener("enterpictureinpicture", recheck);
     }, { once: true });
   }
   return {
@@ -2285,7 +2287,8 @@ function wireStallHop(host: HTMLElement, vid: HTMLVideoElement, opts: PlayOption
       readyState: vid.readyState,
       online: browserOnline(),
     };
-    const blocked = !!document.hidden || !!vid.error || !!dismissLower ||
+    const hidden = document.hidden && (!recovery || document.pictureInPictureElement !== vid);
+    const blocked = hidden || !!vid.error || !!dismissLower ||
       playerPopupOpen(host) || !!host.querySelector("#pl-still:not([hidden])");
     // A hidden tab may still be playing. It can earn back a retry through
     // actual media movement, without authorizing any background lookup.

@@ -4667,7 +4667,9 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
           // A completed response can survive a hidden tab. Only the start of
           // a new lookup requires an active, online viewer.
           const providers = addons.filter(addon => addon.transportUrl === base);
-          if (providers.length !== 1 || !valid() || document.hidden || networkOffline()) return [];
+          const visible = !document.hidden || (!!document.pictureInPictureElement &&
+            document.pictureInPictureElement === document.getElementById("player-video"));
+          if (providers.length !== 1 || !valid() || !visible || networkOffline()) return [];
           return fetchStreams(providers, meta.type, episodeID, { current: valid, refind: true, foreground: true, signal,
             titleId: meta.id, movieVideoID: movieVideoID(meta.type, episodeID, meta, episode ?? null, false) });
         },

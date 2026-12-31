@@ -328,6 +328,37 @@ for (const changed of ["listing","filter","wrong episode","other owner"]) {
     assert.equal(route.opens.length,count);
   });
 }
+for (const n of [2,1,0]) for (const visibility of ["active PiP","other PiP","hidden","PiP after failure","PiP retired"]) {
+  for (const code of [2,4]) test("only the current Picture in Picture can renew hidden media (" + n + ", " + visibility + ", " + code + ")", async t => {
+    const kind = "proxy mkv", fresh = recoveryFile(n,kind,"new");
+    const reads = await startRepair(t,n,kind,() => [fresh]);
+    const first = video();
+    const pip = visibility === "active PiP" || visibility === "PiP retired";
+    document.hidden = true;
+    document.pictureInPictureElement = pip ? first : visibility === "other PiP" ? document.createElement("video") : null;
+    t.after(() => { document.hidden = false; document.pictureInPictureElement = null; });
+    const pending = interrupt(321,code);
+    if (visibility === "PiP retired") document.pictureInPictureElement = null;
+    await pending;
+    assert.deepEqual(reads,pip ? [n] : []);
+    if (visibility !== "active PiP") {
+      assert.ok(video() === first);
+      if (visibility === "PiP after failure") {
+        document.pictureInPictureElement = first;
+        first.dispatchEvent(new FakeEvent("enterpictureinpicture"));
+      } else {
+        document.hidden = false;
+        document.dispatchEvent(new FakeEvent("visibilitychange"));
+      }
+      await flush();
+    }
+    assert.deepEqual(reads,[n]);
+    assert.equal(video()?.src,fresh.url);
+    video().dispatchEvent(new FakeEvent("loadedmetadata"));
+    assert.equal(playing().currentTime,321);
+    assert.equal(player.isPlayerOpen(),true);
+  });
+}
 for (const action of ["EOF","Next","drawer"]) for (const [label, language] of [
   ["Behind.the.Scenes",""], ["Behind.the.Scenes","French"],
   ["(Behind.the.Scenes)","English"], ["[Behind.the.Scenes]","English"],
