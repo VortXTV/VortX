@@ -1211,8 +1211,13 @@ struct DetailView: View {
             let result = await YouTubeDirectResolver.resolve(videoID: video.key, maxHeight: 1080)
             guard ownsTrailerAction(action) else { return }
             if let resolved = result {
+                // The viewer picked this very clip, so nothing else stands in for it.
+                let opening = await TrailerOpening.choose(resolved.videoURL, youTubeID: video.key) { ownsTrailerAction(action) }
+                guard opening.plays, ownsTrailerAction(action) else { return }
+                let stopsEarly = opening == .firstMinute
                 presenter.request = PlaybackRequest(url: resolved.videoURL, title: label, isTrailer: true,
-                                                    trailerYouTubeID: video.key, audioSidecarURL: resolved.audioURL)
+                                                    trailerYouTubeID: stopsEarly ? nil : video.key,
+                                                    trailerStopsEarly: stopsEarly, audioSidecarURL: resolved.audioURL)
                 return
             }
             guard let url = TrailerRequest(title: label, youTubeID: video.key, directURL: nil)
@@ -2115,16 +2120,21 @@ struct DetailView: View {
             && TrailerRequest.from(meta: m, explicit: explicit) != nil
     }
 
+    private func preferredTrailerYouTubeID(_ m: CoreMetaItem) async -> String? { await preferredTrailer(m)?.id }
+
     /// Resolve the preferred language once for both device and worker playback.
-    private func preferredTrailerYouTubeID(_ m: CoreMetaItem) async -> String? {
+    private func preferredTrailer(_ m: CoreMetaItem) async -> (id: String, isLocalized: Bool)? {
         // D11: prefer a genuinely localized YouTube id (non-English prefs only), else the meta's default id.
-        var yt = TrailerRequest.from(meta: m)?.youTubeID
+        var yt = TrailerRequest.from(meta: m)?.youTubeID, isLocalized = false
         let languages = TMDBClient.preferredTrailerLanguages.filter { $0 != "en" }
         if !languages.isEmpty {
             let pick = await TMDBClient.preferredTrailerPick(metaID: m.id, type: m.type, preferredLanguages: languages)
-            if pick.matchedPreferred, let localized = TrailerRequest.videoID(pick.key) { yt = localized }
+            if pick.matchedPreferred, let localized = TrailerRequest.videoID(pick.key) {
+                yt = localized
+                isLocalized = true
+            }
         }
-        return yt.flatMap { $0.isEmpty ? nil : $0 }
+        return yt.flatMap { $0.isEmpty ? nil : ($0, isLocalized) }
     }
 
     /// Trailer chip. Plays the meta's FULL trailer as a one-off through the player (no torrent, no meta,
@@ -2215,24 +2225,48 @@ struct DetailView: View {
         // A shelf claim starts its own action and may only use the original trailer sources.
         guard !Task.isCancelled, let action = tap ?? beginTrailerAction(m), ownsTrailerAction(action),
               let request = TrailerRequest.from(meta: m, explicit: tap != nil) else { return }
-        let title = "\(m.name) Trailer"
+        let title = "\(m.name) Trailer", started = Date()
         if let direct = request.directURL {
             let allowed = await AddonURLGuard.validate(direct, access: .publicNetwork) == nil
             guard ownsTrailerAction(action) else { return }
             if allowed {
+                DirectTrailerSource.report("addon", since: started)
                 presenter.request = PlaybackRequest(url: direct, title: title, isTrailer: true,
                                                     trailerYouTubeID: request.youTubeID)
                 return
             }
-            guard request.youTubeID != nil else { trailerUnavailable = true; return }
+            guard request.youTubeID != nil else {
+                DirectTrailerSource.report("none", since: started)
+                trailerUnavailable = true
+                return
+            }
         }
-        guard let yt = await preferredTrailerYouTubeID(m), ownsTrailerAction(action) else { return }
+        guard let (yt, isLocalized) = await preferredTrailer(m), ownsTrailerAction(action) else { return }
+        let clip = await DirectTrailerSource.shared.clip(id: m.id, type: m.type, languages: TMDBClient.preferredTrailerLanguages,
+                                                         hasLocalized: isLocalized)
+        guard ownsTrailerAction(action) else { return }
+        if let clip {
+            DirectTrailerSource.report(clip, since: started)
+            presenter.request = PlaybackRequest(url: clip.picture, title: title, isTrailer: true,
+                                                trailerYouTubeID: yt, audioSidecarURL: clip.sound)
+            return
+        }
         let resolved = await YouTubeDirectResolver.resolve(videoID: yt, maxHeight: 1080)
         guard ownsTrailerAction(action), let url = resolved?.videoURL
                 ?? TrailerRequest(title: title, youTubeID: yt, directURL: nil)
-                    .nativeFullTrailerURL(languageCode: TMDBClient.trailerLanguageBaseCode) else { return }
-        presenter.request = PlaybackRequest(url: url, title: title, isTrailer: true,
-                                            trailerYouTubeID: yt, audioSidecarURL: resolved?.audioURL)
+                    .nativeFullTrailerURL(languageCode: TMDBClient.trailerLanguageBaseCode) else {
+            if ownsTrailerAction(action) { DirectTrailerSource.report("none", since: started) }
+            return
+        }
+        let opening = await TrailerOpening.choose(url, youTubeID: yt) { ownsTrailerAction(action) }
+        if opening != .abandoned {
+            DirectTrailerSource.report("youtube", height: resolved?.height ?? 0, seconds: resolved?.seconds ?? 0,
+                                       opening: opening.rawValue, since: started)
+        }
+        guard opening.plays, ownsTrailerAction(action) else { return }
+        let stopsEarly = opening == .firstMinute
+        presenter.request = PlaybackRequest(url: url, title: title, isTrailer: true, trailerYouTubeID: stopsEarly ? nil : yt,
+                                            trailerStopsEarly: stopsEarly, audioSidecarURL: resolved?.audioURL)
     }
 
     @MainActor private func openTrailerInYouTubeApp(_ action: TrailerAction) async {
@@ -4038,6 +4072,8 @@ struct CoreStreamList: View {
     @State private var didAutoPick = false
     @State private var initialStartGate = OneShotResumeAdmissionGate<TraktSessionID>()
     @State private var trackerPlaybackTask: Task<Void, Never>?
+    /// The lookup of a trailer row. It takes seconds, so whatever the viewer does next ends it.
+    @State private var trailerPlaybackTask: Task<Void, Never>?
 
     private var coversDetailTrailer: Bool {
         showAllSources || watchPreparation.isActive || usenetResolutionInFlight
@@ -4067,6 +4103,7 @@ struct CoreStreamList: View {
     /// plain re-Load would be an engine eq_update no-op; the Unload -> Load is what re-queries the add-ons.
     private func refindSources() {
         trackerPlaybackTask?.cancel()
+        trailerPlaybackTask?.cancel()
         randomPlayIntent?.revoke()
         if initialTraktNextEpisodeOffer != nil,
            !targetIsCurrent(videoID: episodeStreamId, generation: episodeTargetGeneration) { return }
@@ -4348,6 +4385,7 @@ struct CoreStreamList: View {
                     didAutoPick = true
                     randomPlayIntent?.revoke()
                     trackerPlaybackTask?.cancel()
+                    trailerPlaybackTask?.cancel()
                     await playResolving(stream, explicit: !grant.automatic, startProposal: proposedInitialStart(fromStart: false),
                                         sourceOrigin: origin, partyLaunch: grant)
                 }, chooseAnother: {
@@ -4368,6 +4406,7 @@ struct CoreStreamList: View {
                         downloadLaunchID = launchID
                         sourceHandoff.retire()
                         trackerPlaybackTask?.cancel()
+                        trailerPlaybackTask?.cancel()
                         watchPreparation.cancel()
                         randomPlayIntent?.revoke()
                         presenter.presentDownloaded(copy, core: core, stillCurrent: {
@@ -4836,6 +4875,7 @@ struct CoreStreamList: View {
             sourceHandoff.retire()
             sourceSort = .addon
             trackerPlaybackTask?.cancel()
+            trailerPlaybackTask?.cancel()
             watchPreparation.cancel()
             sourceWindow = SourceResultWindow()
         }
@@ -4843,6 +4883,7 @@ struct CoreStreamList: View {
             sourceHandoff.retire()
             sourceSort = .addon
             trackerPlaybackTask?.cancel()
+            trailerPlaybackTask?.cancel()
             watchPreparation.cancel()
             sourceWindow = SourceResultWindow()
         }
@@ -4890,6 +4931,7 @@ struct CoreStreamList: View {
             if active {
                 sourceHandoff.retire()
                 trackerPlaybackTask?.cancel()
+                trailerPlaybackTask?.cancel()
                 sourceRefreshPlaybackGate.playbackStarted()
                 sourceRefreshDebounce?.cancel()
                 sourceRefreshDebounce = nil
@@ -4904,6 +4946,7 @@ struct CoreStreamList: View {
             sourceRefreshDebounce = nil
             sourceRefreshPlaybackGate.reset()
             trackerPlaybackTask?.cancel()
+            trailerPlaybackTask?.cancel()
             trackerPlaybackTask = nil
             watchPreparation.cancel()
             cancelSourceContribution(reason: "detail disappeared")
@@ -5400,13 +5443,14 @@ struct CoreStreamList: View {
         sourceHandoff.retire()
         WatchPartyLobby.shared.sources.manualPick(videoID: meta?.videoId)
         trackerPlaybackTask?.cancel()
+        trailerPlaybackTask?.cancel()
         randomPlayIntent?.revoke() // A manual source/trailer selection wins over pending auto Play.
         // #95: a tapped TRAILER row (a Streailer/YouTube `ytId` source) is NOT a content stream. Route it to
         // the trailer path (isTrailer:true, meta:nil) so a dead trailer hits TVPlayerView's isTrailer guard
         // ("Trailer unavailable") and STOPS, instead of failing over to the title's content streams and
         // playing the actual movie. Every normal content stream still goes through `playResolving` unchanged.
         if stream.isYouTubeTrailer {
-            Task { @MainActor in await playTrailerStream(stream) }
+            trailerPlaybackTask = Task { @MainActor in await playTrailerStream(stream) }
             return
         }
         if stream.isUsenet {
@@ -5436,24 +5480,28 @@ struct CoreStreamList: View {
         let stationRevision = LiveStationPrivacy.shared.revision
         let targetVideoID = episodeStreamId
         let targetGeneration = episodeTargetGeneration
-        guard targetIsCurrent(videoID: targetVideoID, generation: targetGeneration) else { return }
+        func isCurrent() -> Bool {
+            stationRevision == LiveStationPrivacy.shared.revision && presenter.request == nil
+                && targetIsCurrent(videoID: targetVideoID, generation: targetGeneration)
+        }
+        guard isCurrent() else { return }
         let name = title.isEmpty ? "Trailer" : "\(title) Trailer"
         if let yt = stream.youTubeTrailerID,
            let resolved = await YouTubeDirectResolver.resolve(videoID: yt, maxHeight: 1080) {
-            guard stationRevision == LiveStationPrivacy.shared.revision, targetIsCurrent(
-                videoID: targetVideoID, generation: targetGeneration
-            ) else { return }
+            guard isCurrent() else { return }
             NSLog("[yt-direct] tvOS trailer row: %@ h=%d", resolved.isMuxed ? "direct-muxed" : "direct-pair", resolved.height)
+            // The viewer picked this very clip, so nothing else stands in for it.
+            let opening = await TrailerOpening.choose(resolved.videoURL, youTubeID: yt) { isCurrent() }
+            guard opening.plays, isCurrent() else { return }
+            let stopsEarly = opening == .firstMinute
             presenter.request = PlaybackRequest(url: resolved.videoURL, title: name,
-                                                isTrailer: true, trailerYouTubeID: yt,
-                                                audioSidecarURL: resolved.audioURL)
+                                                isTrailer: true, trailerYouTubeID: stopsEarly ? nil : yt,
+                                                trailerStopsEarly: stopsEarly, audioSidecarURL: resolved.audioURL)
             return
         }
         // Device-direct missed: the worker URL WITH the language hint (the plain `playableURL` appends none).
         guard let url = stream.youTubeTrailerWorkerURL(languageCode: TMDBClient.trailerLanguageBaseCode)
-                ?? stream.playableURL else { return }
-        guard stationRevision == LiveStationPrivacy.shared.revision,
-              targetIsCurrent(videoID: targetVideoID, generation: targetGeneration) else { return }
+                ?? stream.playableURL, isCurrent() else { return }
         NSLog("[yt-direct] tvOS trailer row: fallback-worker")
         // #95: the id rides along so a dead /yt route is rescued by the YouTube app before the note.
         presenter.request = PlaybackRequest(url: url, title: name, isTrailer: true,
@@ -5472,6 +5520,7 @@ struct CoreStreamList: View {
         downloadLaunchID = nil
         randomPlayIntent?.revoke()
         trackerPlaybackTask?.cancel()
+        trailerPlaybackTask?.cancel()
         watchPreparation.cancel()
         WatchPartyLobby.shared.sources.manualPick(videoID: videoID)
     }
@@ -5497,6 +5546,7 @@ struct CoreStreamList: View {
             }) else { return false }
         sourceHandoff.retire()
         trackerPlaybackTask?.cancel()
+        trailerPlaybackTask?.cancel()
         cinemaIntro.wrappedValue = session
         return true
     }
@@ -5525,6 +5575,7 @@ struct CoreStreamList: View {
         if explicitSourceChoice { didAutoPick = true }
         sourceHandoff.retire()
         trackerPlaybackTask?.cancel()
+        trailerPlaybackTask?.cancel()
         let target = episodeStreamId, generation = episodeTargetGeneration
         let stillCurrent = earlyWatch == nil ? nil : sourceHandoff.activate {
             presenter.request == nil && targetIsCurrent(videoID: target, generation: generation)
@@ -6175,6 +6226,7 @@ struct CoreStreamList: View {
                     didAutoPick = true
                     downloadLaunchID = nil
                     trackerPlaybackTask?.cancel()
+                    trailerPlaybackTask?.cancel()
                     randomPlayIntent?.revoke()
                     presenter.request = PlaybackRequest(
                         url: session.url, title: String(localized: "Private playback"),

@@ -138,6 +138,7 @@ internal data class PendingPlayerSourceSwitch(
     val authority: PlayerSourceSwitchAuthority,
     val source: StreamSource,
     val automatic: Boolean = false,
+    val verified: VerifiedEpisodeCopy? = null,
 ) {
     val sourceHandle: String = playerSourceHandle(source)
     val providerGesture = if (automatic) null else captureProviderGesture()
@@ -600,8 +601,16 @@ internal fun beginPlayerSourceSwitch(
     source: StreamSource,
     authority: PlayerSourceSwitchAuthority,
     automatic: Boolean,
+): PlayerSourceSwitchState = beginPlayerSourceSwitch(state, source, authority, automatic, null)
+
+internal fun beginPlayerSourceSwitch(
+    state: PlayerSourceSwitchState,
+    source: StreamSource,
+    authority: PlayerSourceSwitchAuthority,
+    automatic: Boolean,
+    verified: VerifiedEpisodeCopy?,
 ): PlayerSourceSwitchState = if (state.playable.privateSession != null) state else state.copy(
-    pendingSwitch = PendingPlayerSourceSwitch(authority, source, automatic),
+    pendingSwitch = PendingPlayerSourceSwitch(authority, source, automatic, verified),
     pendingEpisodeSwitch = null,
     errorMessage = null,
 )
@@ -621,6 +630,21 @@ internal fun beginPlayerEpisodeSwitch(
         retryingPick = retry && !advance && state.failedEpisode == episode && state.failedEpisodeWasPick),
     errorMessage = null,
 )
+
+/** Only the Retry button can capture a new Play, and only for the exact failed
+ * manual pick. A retry scheduled by recovery cannot reuse this authority. */
+internal fun beginPressedEpisodeRetry(
+    state: PlayerSourceSwitchState,
+    episode: Episode,
+    authority: PlayerSourceSwitchAuthority,
+    capture: () -> (() -> Boolean) = ::captureProviderGesture,
+): PlayerSourceSwitchState {
+    if (authority.outerSessionId != state.outerSessionId || state.failedEpisode != episode ||
+        state.isSwitching || state.playable.privateSession != null || state.playable.serverAccessEnded()) return state
+    val retry = beginPlayerEpisodeSwitch(state, episode, authority, retry = true)
+    val pending = retry.pendingEpisodeSwitch?.takeIf { it.manualPick } ?: return retry
+    return retry.copy(pendingEpisodeSwitch = pending.copy(providerGesture = capture()))
+}
 
 internal data class PlayerSourceSwitchCompletion(
     val state: PlayerSourceSwitchState,
@@ -764,9 +788,34 @@ internal fun acceptedEpisodeReplacement(
 internal fun StreamSource.sameAutomaticRelease(candidate: StreamSource): Boolean =
     addon.isNotBlank() && addon == candidate.addon && !bingeGroup.isNullOrBlank() && bingeGroup == candidate.bingeGroup
 
-internal fun PlayerSourceSwitchState.admitsAutomaticSource(candidate: StreamSource): Boolean {
+/** The live player callback exposes one verified delivery only while its publication
+ * and language policy are current. Keep that authority on this pending switch alone. */
+internal class VerifiedEpisodeCopy(
+    private val before: PlayerSourceSwitchState,
+    private val offered: StreamSource,
+    private val current: () -> List<StreamSource>,
+) {
+    fun permits(state: PlayerSourceSwitchState, candidate: StreamSource): Boolean {
+        val from = before.currentSource ?: return false
+        val video = before.playable
+        return state.outerSessionId == before.outerSessionId && state.revision == before.revision &&
+            state.playable === video && state.currentSource === from && candidate === offered &&
+            video.inheritedAudioIntent?.requireDecodedMain == true && video.mountIdentity != null &&
+            !video.watchPartyVideoId.isNullOrBlank() && !video.isTorrent && !from.isTorrent && !candidate.isTorrent &&
+            !candidate.isUsenet && !candidate.url.isNullOrBlank() && candidate.url != from.url &&
+            from.addon.isNotBlank() && from.addon == candidate.addon && from.sourceInstallation != null &&
+            from.sourceInstallation === candidate.sourceInstallation && current().singleOrNull() == candidate
+    }
+}
+
+internal fun PlayerSourceSwitchState.admitsAutomaticSource(candidate: StreamSource): Boolean =
+    admitsAutomaticSource(candidate, null)
+
+internal fun PlayerSourceSwitchState.admitsAutomaticSource(candidate: StreamSource, verified: VerifiedEpisodeCopy?): Boolean {
     val current = currentSource ?: return false
-    if (playable.serverAccessEnded() || !current.sameAutomaticRelease(candidate)) return false
+    if (playable.serverAccessEnded()) return false
+    val admitted = verified?.permits(this, candidate) ?: current.sameAutomaticRelease(candidate)
+    if (!admitted) return false
     val preference = SeriesSourceSticky.Preference(
         current.addon, current.bingeGroup, playable.bingeQualityFloor ?: StreamRanking.knownResolution(current),
     )
@@ -795,7 +844,7 @@ internal fun completePlayerSourceSwitch(
         onSuccess = { resolution ->
             val incompatible = pending.automatic && (
                 (!state.playable.isTorrent && resolution.playable.isTorrent) ||
-                    !state.admitsAutomaticSource(pending.source)
+                    !state.admitsAutomaticSource(pending.source, pending.verified)
                 )
             if (resolution.playable.url.isBlank() || incompatible) {
                 resolution.discard()
@@ -884,7 +933,7 @@ internal suspend fun resolveAndApplyPlayerSourceSwitch(
         val state = currentState()
         if (state.playable.privateSession != null) return
         val binge = pending.automatic
-        if (binge && !state.admitsAutomaticSource(pending.source)) {
+        if (binge && !state.admitsAutomaticSource(pending.source, pending.verified)) {
             Result.failure(IllegalStateException("Choose another source to continue."))
         } else {
             withBingeTransport(binge && !state.playable.isTorrent) { resolver(pending.source) }

@@ -92,6 +92,61 @@ class EpisodeEndTest {
         }
     }
 
+    @Test fun anUninterruptedReadToTheDeclaredEndMayHandoffButNeverReportsCompletion() {
+        val empty = SkipTimeline(emptyList(), 0.0)
+        for (evidence in listOf(PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME,
+            PlaybackStartupEvidence.MPV_CONFIGURED_SETTLED_CLOCK)) for (manual in listOf(true, false)) {
+            val file = Playable("https://video.invalid/episode.mkv", "Episode", userForcedSource = manual,
+                watchPartyVideoId = "second", mountIdentity = Any())
+            val stop = end.copy(positionMs = 1_699_531, durationMs = 1_723_723, startupEvidence = evidence,
+                seekLoad = 2, seekRevision = 2)
+            val prior = stop.copy(positionMs = 1_699_120, hasEnded = false, isPaused = false)
+            val earlier = prior.copy(positionMs = 1_698_910)
+            fun checkEnd(terminal: PlayerState = stop, played: PlayerState = prior, before: PlayerState = earlier,
+                         clip: Playable = file, markers: SkipTimeline = empty, pending: Boolean = false,
+                         autoplay: Boolean = true, complete: Boolean = true, now: Long = 2_000): Boolean {
+                val closing = EpisodeClosingFrames()
+                closing.observe(before, false, 1_000)
+                closing.observe(played, false, 1_500)
+                closing.observe(terminal, false, now)
+                return closing.canHandoff(terminal, clip, markers, pending, autoplay, now) { complete }
+            }
+            assertTrue(stop.isRejectedPlayerEnd(file))
+            assertTrue(checkEnd())
+            assertTrue(checkEnd(terminal = stop.copy(positionMs = prior.positionMs)))
+            val writes = mutableListOf<PlayerProgressSnapshot>()
+            val progress = PlayerProgressTimeline("episode", null, { true }, { _, _ -> true }, { writes.add(it) })
+            progress.local(prior.positionMs, prior.durationMs)
+            progress.exit(stop, file)
+            progress.exit(stop, file, viewerExit = true)
+            assertEquals(prior.positionMs, writes.single().positionMs)
+            assertTrue(writes.single().resumeOnly)
+            assertEquals(0L, writes.single().historyDurationMs)
+            assertFalse(checkEnd(complete = false))
+            assertFalse(checkEnd(autoplay = false))
+            assertFalse(checkEnd(pending = true))
+            assertFalse(checkEnd(now = 4_001))
+            assertFalse(checkEnd(before = prior))
+            assertFalse(checkEnd(before = earlier.copy(seekLoad = 1)))
+            assertFalse(checkEnd(played = prior.copy(isPaused = true)))
+            assertFalse(checkEnd(played = prior.copy(isBuffering = true)))
+            assertFalse(checkEnd(played = prior.copy(positionMs = 1_690_000)))
+            assertFalse(checkEnd(markers = empty.copy(protectedUntil = 1_710.0)))
+            assertFalse(checkEnd(markers = empty.copy(segments = listOf(credits.copy(start = 1690.0, end = 1705.0)))))
+            for (bad in listOf(stop.copy(hasError = true), stop.copy(hasEnded = false), stop.copy(isBuffering = true),
+                stop.copy(seekPending = true), stop.copy(seekLoad = 3), stop.copy(seekRevision = 3),
+                stop.copy(durationMs = 1_724_500), stop.copy(startupEvidence = PlaybackStartupEvidence.AWAITING),
+                stop.copy(engineFallbackReason = EngineFallbackReason.SURFACE_ATTACH_FAILED))) assertFalse(checkEnd(bad))
+            for ((duration, position) in listOf(1_320_000L to 1_303_000L, 1_440_000L to 1_412_000L,
+                600_000L to 588_000L, 599_999L to 589_999L, 1_000_000L to 979_999L, 1_720_000L to 1_689_999L)) {
+                val last = prior.copy(positionMs = position - 100L, durationMs = duration)
+                val finished = checkEnd(stop.copy(positionMs = position, durationMs = duration), last,
+                    last.copy(positionMs = position - 500L))
+                assertEquals(duration >= 600_000L && duration - position <= minOf(30_000L, duration / 50), finished)
+            }
+        }
+    }
+
     @Test fun aLateDropoutCanOfferManualNextWithoutCertifyingCompletion() {
         val file = Playable("https://video.invalid/file", "Episode", userForcedSource = true)
         for (frame in listOf(PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME,

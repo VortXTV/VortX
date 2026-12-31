@@ -975,8 +975,8 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
         transportFallback.clear()
         embeddedReference = reference
         // A request scoped to a provider-selected byte range is not a complete reference resource.
-        // Playback keeps the exact existing headers; only the optional timing witness is refused.
-        if (playable.headers.keys.any { it.trim().equals("Range", ignoreCase = true) }) reference.fail()
+        // Keep all playback headers. Neither timing nor whole-file evidence is available for a range.
+        if (playable.headers.keys.any { it.trim().equals("Range", ignoreCase = true) }) reference.failTransport()
         val presentation = if (remountPositionMs != null && priorPresentation != PlaybackStartupEvidence.AWAITING &&
             priorPresentation != PlaybackStartupEvidence.UNAVAILABLE) PlaybackStartupEvidence.SAME_MEDIA_REMOUNT
             else PlaybackStartupEvidence.AWAITING
@@ -1048,7 +1048,7 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
             val item = MediaItem.Builder().setUri(conversion?.handle ?: playable.url).setTag(metadataLoad).build()
             val policy = com.vortx.android.mediaserver.ServerReadPolicy(server, conversion)
             if (conversion != null) {
-                reference.fail()
+                reference.failTransport()
                 // A private VOD manifest contains only local segment handles. No fallback HTTP transport.
                 val source = HlsMediaSource.Factory(input.metered { JellyfinVideoSource(conversion) })
                     .setLoadErrorHandlingPolicy(policy).createMediaSource(item)
@@ -1061,7 +1061,7 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
             } else {
                 // A single window keeps all player seeks, progress, remounts and terminal events on one clock.
                 // Per-file timing references and single-period external media sources cannot span this window.
-                reference.fail()
+                reference.failTransport()
                 val stack = ConcatenatingMediaSource2.Builder().setMediaItem(item)
                 val factory = ProgressiveMediaSource.Factory(reader).setLoadErrorHandlingPolicy(policy)
                 for (part in server.periods) {
@@ -1184,6 +1184,17 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
                 DefaultDataSource.Factory(appContext, http)
             },
         )
+    }
+
+    override fun completedEpisodeInput(playable: Playable, end: PlayerState): Boolean {
+        val mounted = lastPlayable ?: return false
+        val load = embeddedReferenceLoad ?: return false
+        return !subtitleReleased && Looper.myLooper() === player.applicationLooper && canControlPlayback() &&
+            playable.mountIdentity != null && mounted.mountIdentity === playable.mountIdentity && mounted.url == playable.url &&
+            end.stillEnded(_state.value) && player.playbackState == Player.STATE_ENDED &&
+            player.currentMediaItem?.localConfiguration?.tag === load && !player.isPlayingAd &&
+            !player.isCurrentMediaItemLive && !player.isCurrentMediaItemDynamic && player.currentTimeline.periodCount == 1 &&
+            embeddedReference?.playbackEndWitness?.readToEnd(load) == true
     }
 
     override fun opensFinalTransport(playable: Playable): Boolean =

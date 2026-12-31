@@ -351,7 +351,7 @@ let nativeCommit = section(syncSource, from: "private func commitNativePulledDoc
 check(!ownPreparation.contains("VortxSyncSignpost.carrier(")
       && ownPreparation.contains("nativeSync: carriers.native, abi: VortxCABI()")
       && ownPreparation.contains("legacyNativeProjection(ownerHistoryRead.snapshotData)")
-      && ownPreparation.contains("try await LegacyArchiveWorker.shared.project(sourcePlaintext)")
+      && ownPreparation.contains("try await LegacyArchiveWorker.shared.project(sourcePlaintext, validated: validated)")
       && nativeBootstrap.contains("sourcePlaintext: documentBytes, cloudAuthority: cloudAuthority, carriers: carriers)")
       && nativeCommit.contains("sourcePlaintext: originalPlaintext, cloudAuthority: cloudAuthority, carriers: carriers)")
       && [nativeBootstrap, nativePush, nativeCommit].allSatisfy {

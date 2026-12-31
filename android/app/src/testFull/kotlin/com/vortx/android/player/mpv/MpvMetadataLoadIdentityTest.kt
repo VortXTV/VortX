@@ -5,6 +5,103 @@ import org.junit.Test
 
 /** Calls the actual production correlation primitive. Authored, UNRUN; no native playback claim. */
 class MpvMetadataLoadIdentityTest {
+    @Test fun onlyExactNativeFileBytesOnThisEntryCanSurviveACleanEnd() {
+        fun loaded() = MpvMetadataLoadIdentity().apply {
+            begin(1); commandReturned(1, 41L); started(41L); this.loaded()
+        }
+        fun probe(gate: MpvMetadataLoadIdentity, offset: String? = "5000000000", size: String? = "5000000000",
+                  format: String = "matroska,webm", time: String? = "1699.5", readAhead: String? = "1699.5",
+                  playing: () -> Long? = { 41L }) {
+            gate.observeFileEnd(1L, playing) { key ->
+                when (key) {
+                    "file-size" -> size
+                    "stream-pos" -> offset
+                    "file-format" -> format
+                    "time-pos" -> time
+                    "demuxer-cache-time" -> readAhead
+                    else -> throw AssertionError(key)
+                }
+            }
+        }
+        for (value in listOf(null, "0", "-1", "5000000000.0", "unknown")) {
+            val gate = loaded()
+            probe(gate, value)
+            probe(gate, size = value)
+            assertFalse(gate.readToEnd(1))
+        }
+        for (type in listOf("hls", "dash", "unknown", "")) {
+            val gate = loaded(); probe(gate, format = type)
+            assertFalse(gate.readToEnd(1))
+        }
+        val interrupted = loaded()
+        probe(interrupted)
+        interrupted.seek()
+        probe(interrupted)
+        interrupted.ended(eof = true)
+        assertFalse(interrupted.readToEnd(1))
+        val replaced = loaded()
+        var entry = 41L
+        probe(replaced) { entry++ }
+        assertFalse(replaced.readToEnd(1))
+        val ended = loaded()
+        probe(ended)
+        assertTrue(ended.readToEnd(1))
+        assertFalse(ended.readToEnd(2))
+        ended.ended(eof = true)
+        assertTrue(ended.readToEnd(1))
+        ended.begin(2)
+        assertFalse(ended.readToEnd(1))
+        assertFalse(ended.readToEnd(2))
+        for (stop in listOf<(MpvMetadataLoadIdentity) -> Unit>({ it.ended() }, { it.started(42) },
+            { it.retire() }, { it.seek() }, { it.queueOverflow() }, { it.redirected(41, 42, 1) })) {
+            val gate = loaded(); probe(gate); stop(gate)
+            assertFalse(gate.readToEnd(1))
+        }
+    }
+
+    @Test fun acceptsSmallTailAndMkvOnlyWhenReadAheadStaysAtPicture() {
+        fun loaded() = MpvMetadataLoadIdentity().apply {
+            begin(1); commandReturned(1, 41L); started(41L); this.loaded()
+        }
+        fun probe(gate: MpvMetadataLoadIdentity, offset: String, size: String,
+                  format: String = "mkv", time: String? = "1699.5", readAhead: String? = "1699.5") {
+            gate.observeFileEnd(1L, { 41L }) { key -> when (key) {
+                "file-size" -> size
+                "stream-pos" -> offset
+                "file-format" -> format
+                "time-pos" -> time
+                "demuxer-cache-time" -> readAhead
+                else -> error(key)
+            } }
+        }
+        val mkv = loaded(); probe(mkv, "30711572", "30712569"); assertTrue(mkv.readToEnd(1)); mkv.ended(eof = true); assertTrue(mkv.readToEnd(1))
+        val longFast = loaded(); probe(longFast, "30740631", "30740638", "mp4"); assertTrue(longFast.readToEnd(1))
+        val exactBoundary = loaded(); probe(exactBoundary, "999000", "1000000", "mp4"); assertTrue(exactBoundary.readToEnd(1))
+        val tooManyBytes = loaded(); probe(tooManyBytes, "30471271", "30740654", "mp4"); assertFalse(tooManyBytes.readToEnd(1))
+        val oneTooMany = loaded(); probe(oneTooMany, "998999", "1000000", "mp4"); assertFalse(oneTooMany.readToEnd(1))
+        val twoSeconds = loaded(); probe(twoSeconds, "999000", "1000000", time = "1697.5"); assertTrue(twoSeconds.readToEnd(1))
+        val late = loaded(); probe(late, "999000", "1000000", time = "1697.499"); assertFalse(late.readToEnd(1))
+        val missingTime = loaded(); probe(missingTime, "999000", "1000000", time = null); assertFalse(missingTime.readToEnd(1))
+        val malformed = loaded(); probe(malformed, "999000", "1000000", format = "mkv,webm"); assertTrue(malformed.readToEnd(1))
+        val negativePosition = loaded(); probe(negativePosition, "-1", "1000000"); assertFalse(negativePosition.readToEnd(1))
+    }
+
+    @Test fun nativeSeekStillPermanentlyDisqualifiesTheTailWitness() {
+        val gate = MpvMetadataLoadIdentity().apply {
+            begin(1); commandReturned(1, 41L); started(41L); this.loaded()
+        }
+        gate.observeFileEnd(1L, { 41L }) { key -> when (key) {
+            "file-size" -> "1000000"
+            "stream-pos" -> "999000"
+            "file-format" -> "mkv"
+            "time-pos" -> "1699.5"
+            "demuxer-cache-time" -> "1699.5"
+            else -> error(key)
+        } }
+        gate.seek()
+        assertFalse(gate.readToEnd(1))
+    }
+
     @Test fun startAndLoadedBeforeReturnStillAdmitExactLongID() {
         val gate = MpvMetadataLoadIdentity()
         val id = Int.MAX_VALUE.toLong() + 100L

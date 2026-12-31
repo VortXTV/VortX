@@ -988,7 +988,7 @@ fun TvApp(
                         val target = NextEpisodePreloadPolicy.Target(episodeId, identity.acceptedRevision)
                         advancingEpisode = true
                         try {
-                            vm.resolveEpisodeSwitch(episodeId, playAdmission, automatic, advance, confirmedEnglish) { remaining, publication, current ->
+                            vm.resolveEpisodeSwitch(episodeId, playAdmission, automatic, advance, confirmedEnglish, requestCurrent) { remaining, publication, current ->
                                 preloadTaskOwner.handoff(preloadPolicy, target, publication, remaining) {
                                     requestCurrent() && ownsReplacement() && historyIdentity === identity &&
                                         sequence == episodeResolveSequence && !retryingSource && !manualSourcePick && current()

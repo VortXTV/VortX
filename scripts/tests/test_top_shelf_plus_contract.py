@@ -3351,6 +3351,7 @@ SHELF_PLAY_BODY = ("guard let claim = shelfTrailerClaim, let m = fencedMeta, has
                    "await playFullTrailerInApp(m)")
 SHELF_TASK = ".task(id: shelfTrailerTaskID) { await playShelfTrailerIfClaimed() }"
 TRAILER_RESOLVERS = ("YouTubeDirectResolver", "resolveFullTrailerURL", "preferredTrailerYouTubeID", "directTrailerURL",
+                     "DirectTrailerSource",
                      "PlaybackRequest", "StremioServer", "presenter", "openTrailerInYouTubeApp")
 LEDGER_READ = ("let ledger = UserDefaults.standard.stringArray(forKey: trailerLedgerKey) ?? [] "
                "return ledger.prefix(TopShelfSnapshot.maxSpotlightPool).contains(trailerLedgerEntry(type: type, id: id))")

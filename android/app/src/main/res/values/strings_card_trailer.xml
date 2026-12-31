@@ -2,4 +2,5 @@
     <string name="card_play_trailer">Play Trailer</string>
     <string name="card_trailer_loading">Loading trailer…</string>
     <string name="card_trailer_unavailable">This trailer isn\'t available right now.</string>
+    <string name="card_trailer_youtube_audio">YouTube controls the audio language and may use a different one.</string>
 </resources>

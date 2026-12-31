@@ -58,6 +58,60 @@ for owner, following in [("func hopToNextSource(", "The playing source is being 
                          ("func stopTrailerResume(", "func recoverFromUnsettledResume(")]:
     assert "finishUnplayableTrailer()" in tv.split(owner, 1)[1].split(following, 1)[0], owner
 
+# The first minute of a clip nothing else can play ends like a finished one: no offer, no note, no other lookup.
+early = ending.split("if trailerStopsEarly, hasStartedPlaying {", 1)[1].split("return", 1)[0]
+assert "leavePlayback()" in early and ending.index("if trailerStopsEarly") < ending.index("YouTubeAppOpener.openTrailer(")
+# A seek past that minute ends it as well, while it still counts as a clip that played.
+seek = tv.split("private func handleExhaustedSeekEOFRecovery(", 1)[1].split("\n    }\n", 1)[0]
+assert seek.index("terminalAction(for: loadToken, kind: .error)") \
+    < seek.index("if trailerStopsEarly, hasStartedPlaying { finishUnplayableTrailer(); return true }") \
+    < seek.index("hasStartedPlaying = false") < seek.index("presentTerminalLoadFailure()")
+given = tv.split("func recoverTrailer(", 1)[1]
+assert given.index("if trailerStopsEarly, hasStartedPlaying { finishUnplayableTrailer(); return }") < given.index("trailerReplacement.isAnswering")
+assert tv.index("guard !trailerStopsEarly else { return }") < tv.index("trailerReplacement.prepare(for: playing) { await")
+# A trailer the viewer starts: the add-on's own, then a whole one from the title's pages, then YouTube with a look
+# at its end. A preview, an extra and a named clip never ask the pages.
+detail = (root / "SourcesTV/DetailView.swift").read_text()
+started = detail.split("private func playFullTrailerInApp(", 1)[1].split("private func openTrailerInYouTubeApp(", 1)[0]
+order = ["request.directURL", "await preferredTrailer(m)", "DirectTrailerSource.shared.clip(", "presenter.request = PlaybackRequest(url: clip.picture",
+         "YouTubeDirectResolver.resolve(", "TrailerOpening.choose(", "if opening != .abandoned {", 'DirectTrailerSource.report("youtube"',
+         "opening: opening.rawValue", "guard opening.plays, ownsTrailerAction(action)"]
+assert [started.index(step) for step in order] == sorted(started.index(step) for step in order), "trailer sources out of order"
+# A clip the viewer picked by name is looked at the same way, and stays that clip.
+for name, video, owns in [("playExtra(_ video", "video.key", "ownsTrailerAction(action)"), ("playTrailerStream(", "yt", "isCurrent()")]:
+    picked = detail.split("private func " + name, 1)[1].split("\n    }\n", 1)[0]
+    steps = [f"YouTubeDirectResolver.resolve(videoID: {video}, maxHeight: 1080)", f"guard {owns} else {{ return }}",
+             f"TrailerOpening.choose(resolved.videoURL, youTubeID: {video}) {{ {owns} }}", f"guard opening.plays, {owns} else {{ return }}",
+             "presenter.request = PlaybackRequest(url: resolved.videoURL", f"trailerYouTubeID: stopsEarly ? nil : {video}", "trailerStopsEarly: stopsEarly"]
+    rest = picked
+    for step in steps:
+        assert step in rest, f"{name}: {step}"
+        rest = rest.split(step, 1)[1]
+    assert "DirectTrailerSource" not in picked and "preferredTrailer(" not in picked, name
+assert "LiveStationPrivacy.shared.revision && presenter.request == nil" in picked and "targetIsCurrent(videoID: targetVideoID" in picked
+# Its lookup takes seconds. Leaving the page, a second press and every other choice of the viewer end it.
+assert "guard !Task.isCancelled else { return false }" in detail.split("private func targetIsCurrent(", 1)[1].split("if let randomAttempt", 1)[0]
+assert "@State private var trailerPlaybackTask: Task<Void, Never>?" in detail and detail.count("await playTrailerStream(stream)") == 1
+pressed = detail.split("        didAutoPick = true\n        downloadLaunchID = nil\n        sourceHandoff.retire()\n", 1)[1]
+assert pressed.index("trailerPlaybackTask?.cancel()") < pressed.index("if stream.isYouTubeTrailer {") \
+    < pressed.index("trailerPlaybackTask = Task { @MainActor in await playTrailerStream(stream) }")
+ends = detail.split("trackerPlaybackTask?.cancel()\n")[1:]
+assert len(ends) == 12 and all(end.lstrip().startswith("trailerPlaybackTask?.cancel()\n") for end in ends), "a late trailer must not open over a newer choice"
+left = detail.split("sourceHandoff.disappear()", 1)[1].split("leaveTorBoxWaits()", 1)[0]
+assert "trailerPlaybackTask?.cancel()" in left
+opens = {str(path.relative_to(root)): path.read_text().count("TrailerOpening.choose(") for path in root.glob("Sources*/**/*.swift")}
+assert {path: count for path, count in opens.items() if count} == {"SourcesTV/DetailView.swift": 3, "SourcesShared/PosterTrailerMenu.swift": 1}, \
+    "a pasted link, a cinema intro and a preview play as before"
+menu = (root / "SourcesShared/PosterTrailerMenu.swift").read_text().split("let playback = await title.resolve(", 1)[1]
+assert menu.index("TrailerOpening.choose(") < menu.index("if opening != .abandoned { playback?.report(opening: opening.rawValue) }") \
+    < menu.index("self.pending == card else { return }") < menu.index("defer {"), \
+    "a press that was replaced while the end was read must not clear the newer one"
+assert menu.index("guard opening.plays else { return }") < menu.index("presenter.request = PlaybackRequest(")
+asks = sorted(str(path.relative_to(root)) for path in root.glob("Sources*/**/*.swift") if "DirectTrailerSource.shared.clip(" in path.read_text())
+assert asks == ["SourcesShared/PosterTrailer.swift", "SourcesTV/DetailView.swift"], asks
+assert detail.count("DirectTrailerSource.shared.clip(") == 1
+assert "|| DirectTrailerSource.serves(playURL)" in controller, "a short clip takes the small read ahead"
+
 phone = (root / "Sources/PlayerScreen.swift").read_text()
 recovery = phone.split("func retryLoad(resetAutoRetries:", 1)[1].split("func presentTerminalLoadFailure", 1)[0]
 assert "guard loadRetryIntoPlayer(" in recovery and "presentTerminalLoadFailure()" in recovery
@@ -107,6 +161,7 @@ for path in ["SourcesTV/TVPlayerView.swift", "Sources/PlayerScreen.swift"]:
     # A slow or silent clip that plays on is opened from the same address again. Only a real failure gives it up at once.
     assert "if !slow { giveUp() }" in bounded and bounded.count("YouTubeDirectResolver.playbackFailed(") == 1
     assert bounded.index("if !slow { giveUp() }") < bounded.index("alternateRendition(for: playing)")
+    assert "DirectTrailerSource.shared.forget(playing)" in bounded, "a clip that failed is not opened again"
     assert bounded.count("giveUp()") == 3, "a taken alternative and the end of the tries give the clip up too"
     assert "giveUp: giveUp)" in fresh and "stalled: true" in fresh
     paused = fresh.split("if slow, !trailerReplacement.isLost, isPaused, hasStartedPlaying", 1)[1].split("let next =", 1)[0]
@@ -127,7 +182,8 @@ for path in ["SourcesTV/TVPlayerView.swift", "Sources/PlayerScreen.swift"]:
     if player == tv:
         handoff = player.split("private func finishUnplayableTrailer()", 1)[1].split("@discardableResult", 1)[0]
         assert handoff.index("guard !openingYouTubeApp else { return }") < handoff.index("YouTubeAppOpener.openTrailer(")
-        assert handoff.index("guard !leftPlayback, (coordinator.player?.activeLoadToken ?? load) == load else") < handoff.index("leavePlayback()")
+        answer = handoff.split("YouTubeAppOpener.openTrailer(", 1)[1]
+        assert answer.index("guard !leftPlayback, (coordinator.player?.activeLoadToken ?? load) == load else") < answer.index("leavePlayback()")
     assert "guard isTrailer else" in started and "trailerReplacement.prepare(" in started
     assert "keepTrailer()" not in started, "a running clock is not yet a picture"
     for event in ["func handleMidPlayFailure(", "func handleLoadFailure(", "func handleStartTimeout(", "func recoverFromStall("]:
@@ -148,6 +204,10 @@ xcrun swiftc -j 2 -swift-version 6 -warnings-as-errors -parse-as-library \
     app/SourcesShared/TrailerPlaybackPolicy.swift app/SourcesShared/VXTrailerProxy.swift \
     app/Tests/TrailerPlaybackPolicyTests.swift -o "$dir/fixture"
 "$dir/fixture"
+
+xcrun swiftc -swift-version 6 -warnings-as-errors -parse-as-library \
+    app/SourcesShared/DirectTrailerSource.swift app/Tests/DirectTrailerSourceTests.swift -o "$dir/pages"
+"$dir/pages"
 
 # Compile the production Objective-C range validator in the same translation unit.
 cat app/Sources/Player/VXTrailerNetworkOwner.m > "$dir/check-window.m"

@@ -18,8 +18,14 @@ check_step VortXSyncManager.swift 'VortxSyncSignpost.interval("SyncOpen"' 1
 check_step VortXSyncManager.swift 'VortxSyncSignpost.interval("SyncParse"' 1
 # Decode each carrier once in the existing response worker. Only initial seeds have no prior read.
 check_step VortXSyncManager.swift 'VortxSyncSignpost.carrier(' 0
-check_step VortXSyncManager.swift 'try await LegacyArchiveWorker.shared.project(sourcePlaintext)' 1
-check_step VortXSyncManager.swift 'sourcePlaintext: documentBytes, cloudAuthority: cloudAuthority, carriers: carriers)' 2
+check_step VortXSyncManager.swift 'await checkedWebsiteEdits(' 3
+check_step VortXSyncManager.swift 'await self.checkedWebsiteEdits(' 1
+check_step VortXSyncManager.swift 'nativeWebsiteEvents(' 2
+check_step VortXSyncManager.swift 'nativeWebsiteAddonEvents(' 2
+check_step VortXSyncManager.swift 'try await LegacyArchiveWorker.shared.website(bytes)' 1
+check_step VortXSyncManager.swift 'try await LegacyArchiveWorker.shared.project(sourcePlaintext, validated: validated)' 1
+check_step VortXSyncManager.swift 'sourcePlaintext: documentBytes, cloudAuthority: cloudAuthority, carriers: carriers)' 1
+check_step VortXSyncManager.swift 'sourcePlaintext: documentBytes, cloudAuthority: cloudAuthority, carriers: carriers, validated: website)' 1
 check_step VortXSyncManager.swift 'sourcePlaintext: originalPlaintext, cloudAuthority: cloudAuthority, carriers: carriers)' 2
 check_step VortXSyncManager.swift 'sourcePlaintext: hostBytes, cloudAuthority: cloudAuthority, carriers: nil)' 1
 check_step VortXSyncManager.swift 'try await LegacyArchiveWorker.shared.bootstrap(hostBytes)' 1
@@ -91,9 +97,9 @@ grep -q 'static func baselines' "$budget_dir/Baselines.swift" || { echo "baselin
     printf '%s\n' 'enum VortxNativeWebsiteAddonEdits {'
     sed -n '/^    static let maximum/p; /^    static func events(/,/^    }$/p; /^    static func validateSource(/,/^    }$/p; /^    static func validateIncomingIdentities(/,/^    }$/p' app/SourcesShared/VortxNativeWebsiteAddonEdits.swift
     printf '%s\n' '}' 'enum VortXSyncManager {'
-    sed -n '/^    nonisolated private static func decodeDecryptedSyncDocument(/,/^    }$/p' app/SourcesShared/VortXSyncManager.swift | sed 's/nonisolated private static/nonisolated static/'
+    sed -n '/^    nonisolated private static func decodeDecryptedSyncDocument(/,/^    }$/p; /^    nonisolated private static func nativeWebsiteEvents(/,/^    }$/p; /^    nonisolated private static func nativeWebsiteAddonEvents(/,/^    }$/p' app/SourcesShared/VortXSyncManager.swift | sed 's/nonisolated private static/nonisolated static/'
     printf '%s\n' '}' 'extension MergeBudget {'
-    sed -n '/^    private static let nativeExportKeys = /,+1p; /^    private func nativeLegacyConversionDigest(/,/^    }$/p; /^    static func resolveRoster(/,/^    }$/p; /^    private static func nativeWebsiteEvents(/,/^    }$/p; /^    private static func nativeWebsiteAddonEvents(/,/^    }$/p; /^    private actor LegacyArchiveWorker {$/,/^    }$/p; /^    private func checkedLegacyRead</,/^    }$/p; /^    private actor LegacyWatchlistReader {$/,/^    }$/p; /^    private func nativeLegacyWatchlists(/,/^    }$/p' app/SourcesShared/VortXSyncManager.swift | sed 's/    private /    /'
+    sed -n '/^    private static let nativeExportKeys = /,+1p; /^    private func nativeLegacyConversionDigest(/,/^    }$/p; /^    static func resolveRoster(/,/^    }$/p; /^    private func checkedWebsiteEdits(/,/^    }$/p; /^    private actor LegacyArchiveWorker {$/,/^    }$/p; /^    private func checkedLegacyRead</,/^    }$/p; /^    private actor LegacyWatchlistReader {$/,/^    }$/p; /^    private func nativeLegacyWatchlists(/,/^    }$/p' app/SourcesShared/VortXSyncManager.swift | sed 's/    private /    /'
     printf '%s\n' '}'
 } > "$budget_dir/MergeBudget.swift"
 

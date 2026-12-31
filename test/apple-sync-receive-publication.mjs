@@ -71,6 +71,9 @@ if (process.argv[2] === '--extract') {
     '    static func receivedProviderSettingsExclusions(', '    private func receivedProviderSettingsAreCovered(',
     '    private func settleReceivedProviders(', '    private func fileRestoreStatusOwnerIsCurrent(',
     '    private func openSyncDocument(', '    nonisolated private static func decodeDecryptedSyncDocument(', '    private static func documentVersion(',
+    '    private actor LegacyArchiveWorker {', '    private func checkedLegacyRead<Value: Sendable>(',
+    '    nonisolated private static func nativeWebsiteEvents(', '    nonisolated private static func nativeWebsiteAddonEvents(',
+    '    private func checkedWebsiteEdits(',
     '    private func pullDocVersionedResult(', '    private func pullDocVersionedRetrying(',
     '    private struct RenewalClaims {', '    private static func decodeCanonicalBase64URL(',
     '    private static func exactSafeUnsignedInteger(', '    private static func sessionNowMilliseconds()',
@@ -117,7 +120,7 @@ if (process.argv[2] === '--extract') {
         let strict = try Self.decodeDecryptedSyncDocument(sourcePlaintext)
         precondition((carriers.native != nil) == (strict["nativeSync"] != nil))
         precondition((carriers.host != nil) == (strict["nativeHostPreferences"] != nil))
-        return try await prepareNativeLegacyMaterial(document, capture: capture)
+        return try await prepareNativeLegacyMaterial(document, capture: capture, sourcePlaintext: sourcePlaintext)
     }`);
   }
   if (manager.text.includes('private func promoteUnpublishedWebsiteRoster(')) {
@@ -607,6 +610,10 @@ try {
       'a paused upload does not invalidate a complete receive or acknowledge an unsent edit');
     await conditional.close();
   } catch (error) { conditional.abort(); throw error; }
+  const beforeWebsiteCheck = wire.length;
+  const website = await peer('website-source', 'website-source');
+  check(website.mismatch && website.invalid && wire.length === beforeWebsiteCheck,
+    'validated website edits reject a byte-different source and malformed profile queues before publication');
   const baselineChecks = baseline.checks;
   await writeFile(join(root, 'receipt.json'), JSON.stringify({ result: 'PASS', checks, baselineChecks, extendedChecks: checks - baselineChecks,
     baseline, wire: sequenceWire, conditionalWire: wire, conditionalResults, revisions, stale, receiverActor: receiver.ready.actor,

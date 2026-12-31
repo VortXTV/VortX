@@ -19,7 +19,7 @@ extension SeriesSourceSticky {
     static func admits(_ choice: Snapshot) -> Bool { true }
 }
 
-extension PlaybackSettings { static var directLinksOnly: Bool { false } }
+extension PlaybackSettings { @TaskLocal static var directLinksOnly = false }
 extension SourcePreferences {
     static var shared: Self.Type { Self.self }
     static var titleMatchThreshold: Int { 90 }
@@ -1068,6 +1068,13 @@ extension EpisodeAudioSelectionTests {
             for title in ["The Interview", "Inside the Episode", "Recap"] {
                 let match = unmeasured(title)
                 for name in [nil, "Le lendemain"] {
+                    if title == "Inside the Episode" {
+                        check(chosen([silence, match], episodeTitle: name) != match &&
+                              chosen([match, silence], episodeTitle: name) != match &&
+                              chosen([match], episodeTitle: title) == match,
+                              "an explicit companion feature needs a matching catalogue title")
+                        continue
+                    }
                     check(chosen([silence, match], episodeTitle: name) == match &&
                           chosen([match, silence], episodeTitle: name) == match,
                           "another team cannot suppress an unmeasured episode named \(title)")
@@ -2158,6 +2165,12 @@ extension EpisodeAudioSelectionTests {
                 let match = titled(title, size: 0)
                 for prepared in [false, true] {
                     let ticket = live(sibling, watching: playing, siblings: [match])
+                    if title == "Inside.The.Episode" {
+                        check(!selected(ticket, prepared: prepared, episodeTitle: "Le lendemain").contains(match) &&
+                              selected(ticket, prepared: prepared, episodeTitle: "Inside the Episode").first == match,
+                              "keep a feature label only when the catalogue confirms that episode name")
+                        continue
+                    }
                     check(selected(ticket, prepared: prepared, episodeTitle: "Le lendemain").first == match,
                           "an unmeasured \(title) still belongs to the watched team")
                 }

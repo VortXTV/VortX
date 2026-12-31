@@ -116,11 +116,26 @@ struct WatchedRelease: Sendable {
         release.isEmpty || Self.group(row.behaviorHints?.bingeGroup).isEmpty
     }
 
+    fileprivate func keepsWatchedAudio(_ row: CoreStream) -> Bool {
+        guard let language = confirmedLanguage else { return true }
+        let text = audioText(row)
+        return StreamRanking.episodeAudioPriority(row, desired: language, text: text) >= 0 &&
+            !StreamRanking.continuityLanguageMismatch(row, desired: language, text: text)
+    }
+
+    /// Only a playable file of the watched team can pass `provesFiles`.
+    fileprivate func offersFile(_ row: CoreStream) -> Bool {
+        guard requiresFileProof(row), !row.isTorrent, row.playableURL != nil, let teamKey, let name = Self.memberLeaf(row) else { return false }
+        let file = StreamRanking.episodeFile(row, basename: name)
+        return file.teamKey == teamKey && (file.height ?? 0) >= floor
+    }
+
     private func provesFiles(_ row: CoreStream, watching current: CoreStream, title: String, fileProxy: Bool) -> Bool {
         guard let teamKey, let grade, let name = Self.memberLeaf(row), let last = Self.memberLeaf(current),
               let old = current.playableURL, let url = row.playableURL, Self.mediaPath(old) != Self.mediaPath(url),
               !row.isTorrent, !current.isTorrent, name != last, !title.isEmpty else { return false }
-        for (source, leaf) in [(current, last), (row, name)] {
+        // The file that plays now was admitted before. Its link may have run out since.
+        for (source, leaf, now) in [(current, last, Date.distantPast), (row, name, Date())] {
             let file = StreamRanking.episodeFile(source, basename: leaf)
             guard StreamRanking.numberedTitle(leaf) != nil,
                   StreamRanking.perFileSeries(source, title: title, required: true),
@@ -130,7 +145,7 @@ struct WatchedRelease: Sendable {
                   let owner = direct.host, SourceIndexContract.isPublicPooledHost(owner),
                   direct.port == nil || direct.port == 443,
                   fileProxy || !direct.pathComponents.contains(where: { ["redirect", "resolve", "unrestrict", "proxy"].contains($0.lowercased()) }),
-                  fileProxy || Self.playbackRoute(direct)?.last?.lowercased() == "playback" || Self.admitsDirectURL(direct),
+                  fileProxy || Self.playbackRoute(direct)?.last?.lowercased() == "playback" || Self.admitsDirectURL(direct, now: now),
                   StreamRanking.perFileURLLabel(source)?.lowercased() == leaf else { return false }
         }
         return true
@@ -937,7 +952,8 @@ struct WatchedRelease: Sendable {
         // A missing byte count can leave a recap with the only exact suffix.
         // Prefer a full episode, without excluding a lone or titled member.
         let watchedSize = current?.behaviorHints?.videoSize ?? 0
-        let preferred = rows.filter { row in
+        let preferred = rows.indices.filter { index in
+            let row = rows[index]
             if watchedSize > 0, (row.behaviorHints?.videoSize ?? 0) > 0 { return true }
             return !StreamRanking.isEpisodeSupplement(row, watched: 0, episodeTitle: episodeTitle, competing: true)
         }
@@ -947,18 +963,30 @@ struct WatchedRelease: Sendable {
             // the catalogue is translated. Compare within one credit only.
             // An unparsed final credit is a tie-breaker, never proof of identity.
             func credit(_ row: CoreStream) -> String? {
-                guard let leaf = Self.memberLeaf(row) else { return nil }
+                guard var leaf = Self.memberLeaf(row) else { return nil }
+                let end = (leaf as NSString).pathExtension
+                // An uploader can add its own tail behind the team.
+                leaf = (leaf as NSString).deletingPathExtension.replacingOccurrences(
+                    of: #"(?:\[[^\]]*\]|-(?:postbot|asrequested|rakuv[a-z0-9]*|obfuscated|xpost|buymore|chamele0n))+$"#, with: "", options: .regularExpression) + "." + end
                 if let team = StreamRanking.perFileTeam(leaf) { return team }
                 let stem = (leaf as NSString).deletingPathExtension
                 return stem.split { !$0.isLetter && !$0.isNumber }.last.map(String.init)
             }
-            let alternatives = Set(preferred.filter {
+            // Use the row index since two files can have the same URL or no URL at all.
+            let keep = Set(preferred)
+            let full = preferred.map { rows[$0] }
+            let alternatives = Set(full.filter {
                 permitsAudio($0, confirmingSelection: true, verifiedEdition: true)
             }.compactMap(credit))
-            let keep = Set(preferred.compactMap(\.url))
-            rows.removeAll {
-                guard let url = $0.url, !keep.contains(url), let team = credit($0) else { return false }
-                return alternatives.contains(team)
+            // Some providers put sizes only in the description.
+            let smallest = full.map(StreamRanking.sizeForSort).filter { $0 > 0 }.min()
+            let last = current.map(StreamRanking.sizeForSort) ?? 0
+            rows = rows.enumerated().compactMap { index, row in
+                if keep.contains(index) { return row }
+                let size = StreamRanking.sizeForSort(row)
+                if size > 0, let smallest, size <= smallest / 4, last <= 0 || size <= last / 4 { return nil }
+                guard let team = credit(row) else { return row }
+                return alternatives.contains(team) ? nil : row
             }
         }
         guard rows.count > 1, let watched = current?.behaviorHints?.videoSize, watched > 0,
@@ -2811,8 +2839,34 @@ extension EpisodeSourceOwner {
         let series = current.flatMap { source in title.map { StreamRanking.WatchedSeries(watching: source, title: $0) } }
         cold?.checkedMembers = nil
         var filtered = false
+        // A supplemental clip can share the watched team's release. Look across
+        // teams only for a small labelled file, and scan the reply at most once.
+        lazy var largestEpisode: Int64 = {
+            var largest: Int64 = 0
+            for group in groups {
+                for row in group.streams {
+                    guard let size = row.behaviorHints?.videoSize, size > largest, row.playableURL != nil,
+                          !StreamRanking.isEpisodeSupplement(row, watched: 0, episodeTitle: name, competing: true),
+                          WatchedRelease.matchesEpisode(row, season: numbers.season, episode: numbers.episode) else { continue }
+                    largest = size
+                }
+            }
+            return largest
+        }()
+        func isClip(_ row: CoreStream) -> Bool {
+            guard let watched = current?.behaviorHints?.videoSize, let size = row.behaviorHints?.videoSize,
+                  size > 0, size <= watched / 4,
+                  StreamRanking.isEpisodeSupplement(row, watched: 0, episodeTitle: name, competing: true) else { return false }
+            return size <= largestEpisode / 4
+        }
         func allowed(_ row: CoreStream) -> Bool {
-            guard allowing(row) else { filtered = true; return false }
+            guard allowing(row) else {
+                // A file-specific group can affect preference, but witnessedDelivery
+                // never includes it in the comparison of ungrouped members.
+                if !proof.usesPerFileGroups || proof.requiresFileProof(row) { filtered = true }
+                return false
+            }
+            if isClip(row) { return false }
             return cold?.directNext?.permitsRetry(row) != false
         }
         let ordinary = proof.groups(groups, cachedHashes: cachedHashes, directOnly: directOnly, advancing: true, audioCheck: target, report: { counts in
@@ -2850,6 +2904,10 @@ extension EpisodeSourceOwner {
         }
         guard let current, let target else { return ordinary }
         let fresh = freshReply()
+        // A notice, a torrent, another team or another episode without a group is no reason to compare files.
+        func needsFileProof(_ row: CoreStream) -> Bool {
+            proof.offersFile(row) && WatchedRelease.matchesEpisode(row, season: numbers.season, episode: numbers.episode)
+        }
         // Compare only the watched installation's reply. Preparation
         // can retain a stable direct file but never a live resolver grant.
         let compareFiles: Bool
@@ -2858,23 +2916,54 @@ extension EpisodeSourceOwner {
                 meta.libraryId == choice?.seriesKey && meta.name == target.title &&
                     groups.contains(where: { group in
                         PlaybackInstallation.token(for: group.id, profile: proof.profile) == proof.installation &&
-                            group.streams.contains(where: proof.requiresFileProof)
+                            group.streams.contains(where: needsFileProof)
                     }) && WatchedRelease.confirmsEpisode(current, meta: meta)
             } == true
         } else {
-            compareFiles = pending?.numberedCurrent == true && fresh.map {
-                groups.contains($0) && $0.streams.contains(where: proof.requiresFileProof)
+            compareFiles = pending?.numberedCurrent == true && fresh.map { reply in
+                (groups.contains(reply) || EpisodeSourceCollection.displayGroups([reply]).contains(where: groups.contains)) &&
+                    reply.streams.contains(where: needsFileProof)
             } == true
         }
-        if proof.usesPerFileGroups && !compareFiles { return ordinary }
+        if proof.usesPerFileGroups {
+            // The watched release under a new file group goes before a copy without one.
+            if !compareFiles || !ordinary.isEmpty { return ordinary }
+            let own = proof.directNextGroups(groups, title: target.title, season: numbers.season, episode: numbers.episode,
+                                             watching: current, audio: proof.observedAudio, excluding: pending?.excluded ?? [])
+            if !own.isEmpty, let choice {
+                // A grouped file can only take priority if recovery can actually play it.
+                let pin = SourcePinStore.shared.effectivePin(.init(metaId: choice.seriesKey, isSeries: true))
+                let eligible = StreamRanking.automaticEpisodeGroups(own, qualityFloor: choice.resolution,
+                                                                     keepInstantSource: choice.keepsInstantSource)
+                func playable(_ row: CoreStream, in group: CoreStreamSourceGroup) -> Bool {
+                    guard allowed(row), proof.keepsWatchedAudio(row), let host = row.playableURL?.host,
+                          SourceIndexContract.isPublicPooledHost(host),
+                          SourceTitleMatch.passes(texts: [row.behaviorHints?.filename, row.description], target: target,
+                                                  threshold: SourcePreferences.shared.titleMatchThreshold) else { return false }
+                    if let pin, !SourcePinStore.matches(row, addon: proof.addon, groupID: group.id, pin: pin) { return false }
+                    return true
+                }
+                func canRecover() -> Bool {
+                    StreamRanking.applyUserFilters(eligible, debridCachedHashes: cachedHashes, episodeTitle: name)
+                        .contains { group in group.streams.contains { playable($0, in: group) } }
+                }
+                if let language = proof.confirmedLanguage {
+                    if TrackPreferences.$audioLanguagesOverride.withValue([language], operation: canRecover) { return ordinary }
+                } else if canRecover() { return ordinary }
+            }
+        }
         // A file under an unfamiliar heading can play alone. Before committing
         // to it, give a normally labelled sibling the same full delivery checks.
-        if !compareFiles, let group = ordinary.first {
-            guard groups.contains(where: { $0.id == group.id && $0.streams.count > group.streams.count }),
-                  group.streams.allSatisfy({ $0.playableURL != nil && series?.hasPlainHeading($0) == false })
-            else { return ordinary }
-        }
-        let selected = proof.watchedMembers(groups, watching: current, target: target, directOnly: directOnly, fresh: fresh) { row in
+        let settled = ordinary.first.map { group in
+            !groups.contains(where: { $0.id == group.id && $0.streams.count > group.streams.count }) ||
+                !group.streams.allSatisfy({ $0.playableURL != nil && series?.hasPlainHeading($0) == false })
+        } == true
+        if settled, !compareFiles { return ordinary }
+        // Compare the complete watched reply, even when the display hid torrents.
+        // A rejected grouped rival must not reappear on the last check before opening.
+        let fileReply = proof.usesPerFileGroups && compareFiles ? fresh : nil
+        let members = fileReply.map { raw in groups.map { $0.id == raw.id && $0.addon == raw.addon ? raw : $0 } } ?? groups
+        let selected = proof.watchedMembers(members, watching: current, target: target, directOnly: directOnly, fresh: fresh) { row in
             guard allowed(row) else { return false }
             if proof.requiresFileProof(row) {
                 return compareFiles
@@ -2882,11 +2971,23 @@ extension EpisodeSourceOwner {
             return WatchedRelease.memberLeaf(row) != nil || fresh?.streams.contains(row) == true
         }
         if selected.isEmpty && !directOnly { return ordinary }
+        // Only a file without a group that wins itself may change the choice for the others.
+        if settled, selected.first?.streams.contains(where: proof.requiresFileProof) != true { return ordinary }
         // Reuse only the full, unfiltered reply's duplicate and ordering work.
         // Issue still proves ownership, deadline, file, URL, filters and pin.
-        if let cold, let choice, let fresh, !filtered, cachedHashes.isEmpty, groups == [fresh],
-           let rows = selected.first?.streams, !rows.isEmpty {
-            cold.checkedMembers = (choice, rows)
+        if let cold, let choice, let fresh, let rows = selected.first?.streams, !rows.isEmpty {
+            if let fileReply, filtered {
+                // Re-prove membership with all claims present. A caller may reject a
+                // rival without erasing a conflicting hash, address or file size.
+                let raw = proof.watchedMembers([fileReply], watching: current, target: target,
+                                               directOnly: false, fresh: fileReply) { row in
+                    proof.requiresFileProof(row) && !isClip(row) && pending?.permitsRetry(row) != false
+                }
+                let byURL = Dictionary(grouping: raw.first?.streams ?? [], by: \.url)
+                cold.checkedMembers = (choice, rows.filter { byURL[$0.url]?.contains($0) == true })
+            } else if !filtered && (fileReply != nil || (cachedHashes.isEmpty && groups == [fresh])) {
+                cold.checkedMembers = (choice, rows)
+            }
         }
         return selected
     }

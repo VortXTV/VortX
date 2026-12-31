@@ -48,11 +48,14 @@ class EpisodeEndWiringTest {
         assertTrue(guard.contains("!controlsLocked && !pip.isInPip"))
     }
 
-    @Test fun onlyAProvenLateCreditSpanCanReachTheExistingHandoffWithoutProgress() {
+    @Test fun onlyProvenFinalCreditsOrAnEntireFileCanHandoffEarlyWithoutProgress() {
         val screen = source("player/PlayerScreen")
         val body = screen.substringAfter("fun BindProgressEffects()").substringBefore("// Periodic progress writeback")
         assertTrue(body.contains("remember(playbackSessionKey, engine)"))
         assertTrue(body.contains("skipTimeline.canHandoffLateCredits("))
+        assertTrue(body.contains("episodeEndOptions(captionSettings.viewer).first.autoplay"))
+        assertTrue(body.contains("!episodeEnd.holdsCredits && closing.canHandoff("))
+        assertTrue(body.contains("engine.completedEpisodeInput(currentPlayable, s)"))
         assertTrue(body.contains("recoveryNext() != null"))
         assertTrue(body.contains("if (!lateCredits) progressTimeline.finish(s.positionMs, s.durationMs)"))
         assertTrue(body.contains("episodeEnd?.capture(s, engine"))

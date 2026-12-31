@@ -1,9 +1,10 @@
-import { watchTrailerPlayback } from "../lib/trailerPlayback";
+import { canEmbedTrailer, trailerFrame, watchTrailerPlayback } from "../lib/trailerPlayback";
 
 /** Expand the exact live element in place. Moving a video between parents can restart it
  *  on a TV. Only the presentation changes, without a second player or a progress entry. */
 export function expandTrailer(layer: HTMLElement, clip: HTMLVideoElement, title: string,
-  current: () => boolean, soundAllowed: () => boolean, back: () => void, stop: () => void) {
+  current: () => boolean, soundAllowed: () => boolean, back: () => void, stop: () => void,
+  exact?: { id: string; allowed(): boolean }) {
   const bar = document.createElement("div");
   bar.className = "trailer-controls";
   bar.innerHTML = `
@@ -21,8 +22,35 @@ export function expandTrailer(layer: HTMLElement, clip: HTMLVideoElement, title:
   let retired = false;
   let resuming = false;
   const live = () => !retired && layer.isConnected && current();
-  const stopWatch = watchTrailerPlayback(clip, live, stop);
+  let frame: HTMLIFrameElement | undefined;
+  let viewerInterrupted = false;
+  const stopWatch = watchTrailerPlayback(clip, live, () => { if (!recover()) stop(); },
+    () => { viewerInterrupted = true; });
+  function recover() {
+    if (frame) return true;
+    // An iframe cannot inherit the local gain limit. Never unmute, boost or
+    // initiate an automatic load after the viewer has paused or sought.
+    if (!exact || viewerInterrupted || !live() || !canEmbedTrailer(clip) || clip.paused ||
+        !exact.allowed() || clip.muted || clip.volume !== 1 || !Number.isFinite(clip.currentTime) ||
+        clip.currentTime <= 0 || clip.currentTime >= clip.duration) return false;
+    frame = trailerFrame(exact.id, true, clip.currentTime);
+    if (!frame) return false;
+    stopWatch();
+    clip.pause();
+    clip.removeAttribute("src");
+    clip.load();
+    clip.style.display = "none";
+    layer.insertBefore(frame, bar);
+    bar.textContent = "";
+    bar.appendChild(close);
+    close.focus({ preventScroll: true });
+    return true;
+  }
   function refreshSound() {
+    if (frame) {
+      if (!live() || !soundAllowed() || clip.muted || clip.volume !== 1) stop();
+      return;
+    }
     const focused = document.activeElement === sound;
     sound.hidden = !soundAllowed();
     if (sound.hidden) {
@@ -42,6 +70,7 @@ export function expandTrailer(layer: HTMLElement, clip: HTMLVideoElement, title:
   }
   const playing = () => {
     if (!live()) return stop();
+    if (frame) return clip.pause();
     progress();
   };
   const key = (event: KeyboardEvent) => {
@@ -49,7 +78,7 @@ export function expandTrailer(layer: HTMLElement, clip: HTMLVideoElement, title:
       event.preventDefault();
       event.stopPropagation();
       if (!event.repeat) back();
-    } else if (event.key === "Tab") {
+    } else if (event.key === "Tab" && !frame) {
       const buttons = Array.from(bar.querySelectorAll<HTMLButtonElement>("button:not([hidden])"));
       const index = buttons.findIndex(button => button === document.activeElement);
       event.preventDefault();
@@ -61,7 +90,8 @@ export function expandTrailer(layer: HTMLElement, clip: HTMLVideoElement, title:
   };
   close.addEventListener("click", back);
   toggle.addEventListener("click", async () => {
-    if (!live() || resuming) return;
+    if (frame || !live() || resuming) return;
+    viewerInterrupted = true;
     if (!clip.paused) { clip.pause(); progress(); return; }
     resuming = true;
     try {
@@ -74,12 +104,13 @@ export function expandTrailer(layer: HTMLElement, clip: HTMLVideoElement, title:
     finally { resuming = false; }
   });
   for (const button of seeks) button.addEventListener("click", () => {
-    if (!live() || !Number.isFinite(clip.duration) || clip.duration <= 0) return;
+    if (frame || !live() || !Number.isFinite(clip.duration) || clip.duration <= 0) return;
+    viewerInterrupted = true;
     try { clip.currentTime = Math.max(0, Math.min(clip.duration, clip.currentTime + Number(button.dataset.trailerSeek))); }
     catch { button.disabled = true; }
   });
   sound.addEventListener("click", () => {
-    if (!live() || !soundAllowed()) return;
+    if (frame || !live() || !soundAllowed()) return;
     try { clip.muted = !clip.muted; } catch { sound.disabled = true; }
     refreshSound();
   });
@@ -100,7 +131,10 @@ export function expandTrailer(layer: HTMLElement, clip: HTMLVideoElement, title:
   close.focus({ preventScroll: true });
   return {
     refreshSound,
+    recover,
+    get embedded() { return !!frame; },
     dispose() {
+      frame?.remove();
       retired = true;
       stopWatch();
       document.removeEventListener("keydown", key, true);

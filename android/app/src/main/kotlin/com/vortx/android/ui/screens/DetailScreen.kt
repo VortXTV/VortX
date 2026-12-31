@@ -748,6 +748,7 @@ fun DetailScreen(
 
     // When a source resolves, hand the Playable up to navigation and reset, so returning from the
     // player lands back on detail rather than immediately re-launching.
+    com.vortx.android.ui.components.DetailTrailerOffer(viewModel, playback, tv = false)
     LaunchedEffect(playback, metaState) {
         val ready = playback as? Playback.Ready
         if (ready != null && !ready.isAdmitted()) {
@@ -1043,9 +1044,7 @@ fun DetailScreen(
                         onTrailer = { beginUnqueuedPlayback { viewModel.playTrailer() } },
                         trailerLanguageChips = trailerLanguageChips,
                         onTrailerLanguage = { language ->
-                            // Queue the override, then use the exact same ViewModel entry point as Trailer.
-                            TrailerCoordinator.forceNextAudioLanguage(m.data.trailerYouTubeId.orEmpty(), language)
-                            beginUnqueuedPlayback { viewModel.playTrailer() }
+                            beginUnqueuedPlayback { viewModel.playTrailer(m.data.trailerYouTubeId, language) }
                         },
                     )
                     if (viewModel.titleActionsAllowed) com.vortx.android.ui.components.MoviePlayDetail(m.data, viewModel,

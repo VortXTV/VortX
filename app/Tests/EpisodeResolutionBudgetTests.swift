@@ -6,6 +6,20 @@ import Foundation
         let auto = EpisodeResolutionBudget(episodeID: "episode2", origin: .automatic, now: 100)
         let manual = EpisodeResolutionBudget(episodeID: "episode2", origin: .manual, now: 100)
         precondition(auto.deadline == 165 && auto.deadline == manual.deadline)
+        var entry = EpisodeStartPosition()
+        for origin in [EpisodeResolutionBudget.Origin.automatic, .manual] {
+            let next = EpisodeResolutionBudget(episodeID: "episode2", origin: origin, now: 100)
+            precondition(!entry.shouldResume(next, nextButton: origin == .manual))
+            for retry in [EpisodeResolutionBudget.Origin.languageRecovery, .retry, .sourceRecovery] {
+                let retryBudget = EpisodeResolutionBudget(episodeID: "episode2", origin: retry, now: 105)
+                precondition(!entry.shouldResume(retryBudget, nextButton: false))
+            }
+            precondition(entry.shouldResume(manual, nextButton: false), "selecting the same episode in the panel takes priority")
+            precondition(entry.shouldResume(EpisodeResolutionBudget(episodeID: "episode2", origin: .retry, now: 106), nextButton: false))
+        }
+        precondition(!entry.shouldResume(auto, nextButton: false))
+        precondition(entry.shouldResume(EpisodeResolutionBudget(episodeID: "episode1", origin: .manual, now: 109), nextButton: false),
+                     "Previous uses the target episode's saved position")
         let detailRoutes = try! String(contentsOfFile: "app/SourcesiOS/iOSDetailView.swift", encoding: .utf8)
         let tvRoutes = try! String(contentsOfFile: "app/SourcesTV/TVPlayerView.swift", encoding: .utf8)
         for (source, expected) in [(detailRoutes, 2), (tvRoutes, 1)] {

@@ -255,10 +255,18 @@ struct PlaybackProgressHoldTests {
         queue.holdForPlayback(owner: player, at: t0)
         queue.request(progressOnly: true, at: at(20))
         var reset = queue.resetKeepingPlaybackHolds()
-        precondition(!reset.hasPendingPush && reset.generation == 0, "an account change drops the old account's work")
+        precondition(!reset.hasPendingPush && reset.generation == queue.generation, "forget old work without reusing its receipt")
         reset.request(progressOnly: true, at: at(40))
+        reset.acknowledge(queue.generation, accepted: true)
+        precondition(reset.hasPendingPush, "a late upload from the prior sign-in must not clear new progress")
         precondition(reset.waitsForPlayback(at: at(40), foreground: true), "the device is still playing")
         precondition(reset.releasePlayback(owner: player, at: at(50)))
+        var relogin = queue.resetKeepingPlaybackHolds()
+        relogin.request()
+        relogin.acknowledge(queue.generation, accepted: true)
+        precondition(relogin.hasPendingPush, "a new edit during the old upload must still travel")
+        relogin.acknowledge(relogin.generation, accepted: true)
+        precondition(!relogin.hasPendingPush)
     }
 
     static func aPlayingPlayerIsVisibleToTheQuitUpload() {

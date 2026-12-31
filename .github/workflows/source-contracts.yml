@@ -129,6 +129,8 @@ on:
       - "scripts/test-source-row-views.sh"
       - "scripts/test-source-search.sh"
       - "scripts/test-sync-main-actor-budget.sh"
+      - "scripts/test-sync-backup-upload-transport.mjs"
+      - "app/Tests/SyncBackupUploadTransportTests.swift"
       - "scripts/test-theme-file.sh"
       - "scripts/test-torbox-usenet-recovery.sh"
       - "scripts/test-torbox-usenet-wait-presentation.sh"
@@ -405,6 +407,8 @@ on:
       - "scripts/test-source-row-views.sh"
       - "scripts/test-source-search.sh"
       - "scripts/test-sync-main-actor-budget.sh"
+      - "scripts/test-sync-backup-upload-transport.mjs"
+      - "app/Tests/SyncBackupUploadTransportTests.swift"
       - "scripts/test-theme-file.sh"
       - "scripts/test-torbox-usenet-recovery.sh"
       - "scripts/test-torbox-usenet-wait-presentation.sh"
@@ -886,6 +890,8 @@ jobs:
       - run: python3 -B scripts/tests/test_player_time_label_twins.py
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
       - run: bash scripts/test-sync-main-actor-budget.sh
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: node scripts/test-sync-backup-upload-transport.mjs
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
       - run: node scripts/test-native-provider-rollback.mjs
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}

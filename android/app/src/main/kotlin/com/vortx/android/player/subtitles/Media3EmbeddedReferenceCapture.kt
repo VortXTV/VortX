@@ -15,6 +15,9 @@ internal class Media3EmbeddedReferenceCapture(
     val loadIdentity: Any,
     private val originalOwnerLiveness: AtomicBoolean,
 ) {
+    /** Independent playback EOF evidence; subtitle rejection never mutates this witness. */
+    internal val playbackEndWitness = Media3PlaybackEndWitness(loadIdentity, originalOwnerLiveness)
+
     class Track internal constructor(
         internal val owner: Any,
         internal val extractor: Any,
@@ -61,6 +64,7 @@ internal class Media3EmbeddedReferenceCapture(
     private var expectedPosition = 0L
     private var readStartPosition = 0L
     private var reachedEnd = false
+    private var wholeFile = false
     private var sourceCreationRequested = false
     private var originalDataSource: Any? = null
     private var responseOpenRequested = false
@@ -69,18 +73,19 @@ internal class Media3EmbeddedReferenceCapture(
 
     /** Reserve BEFORE factory callouts: every later creation permanently rejects optional evidence. */
     fun dataSourceCreationStarted() = synchronized(lock) {
-        if (!admitted() || sourceCreationRequested) rejectAll()
-        else sourceCreationRequested = true
+        if (sourceCreationRequested) failTransport() else sourceCreationRequested = true
     }
 
-    /** Bind the actual one created delegate; no URL, header or guessed entity identity is retained. */
+    /** Bind the actual delegate even when text capture was declined. No URL or headers are retained. */
     fun dataSourceCreated(actualDataSource: Any) = synchronized(lock) {
-        if (!admitted() || !sourceCreationRequested || originalDataSource != null) rejectAll()
+        if (!sourceCreationRequested || originalDataSource != null) failTransport()
         else originalDataSource = actualDataSource
     }
 
     /** Called before the real open, so retry/reopen denial precedes delegate callbacks. */
     fun responseOpened(actualDataSource: Any, position: Long, requestedLength: Long) = synchronized(lock) {
+        if (originalDataSource !== actualDataSource) playbackEndWitness.fail()
+        else playbackEndWitness.open(position, requestedLength)
         if (!admitted() || originalDataSource !== actualDataSource || responseOpenRequested || responseClosed ||
             position != 0L || requestedLength != UNBOUNDED_LENGTH) rejectAll()
         else responseOpenRequested = true
@@ -152,7 +157,8 @@ internal class Media3EmbeddedReferenceCapture(
     }
 
     /** Must be called only after that same real read returns; exceptions call fail instead. */
-    fun endRead(actualExtractor: Any, absolutePosition: Long, result: ReadResult) = synchronized(lock) {
+    fun endRead(actualExtractor: Any, absolutePosition: Long, result: ReadResult,
+                inputLength: Long = UNBOUNDED_LENGTH) = synchronized(lock) {
         if (!admitted() || !hasResponse() || responseClosed || extractor !== actualExtractor || !insideRead || absolutePosition < readStartPosition) {
             rejectAll()
             return@synchronized
@@ -162,7 +168,10 @@ internal class Media3EmbeddedReferenceCapture(
         when (result) {
             ReadResult.CONTINUE -> Unit
             ReadResult.SEEK_REQUIRED -> rejectAll()
-            ReadResult.END_OF_INPUT -> reachedEnd = true
+            ReadResult.END_OF_INPUT -> {
+                reachedEnd = true
+                wholeFile = inputLength > 0L && absolutePosition == inputLength
+            }
         }
     }
 
@@ -205,6 +214,9 @@ internal class Media3EmbeddedReferenceCapture(
             .also { selected.issuedSnapshot = it }
     }
 
+    // Independent of subtitle tracks. A normal extractor EOF alone can follow a short read.
+    fun readToEnd(load: Any): Boolean = synchronized(lock) { load === loadIdentity && wholeFile && isComplete }
+
     /** Scalar readiness only. It does not assert that a requested track has enough valid occurrences. */
     val isComplete: Boolean get() = synchronized(lock) { admitted() && hasResponse() && reachedEnd && !insideRead && readStarted }
 
@@ -222,7 +234,13 @@ internal class Media3EmbeddedReferenceCapture(
     }
 
     fun fail() = synchronized(lock) { rejectAll() }
-    fun retire() = synchronized(lock) { retired = true; rejectAll() }
+
+    fun failTransport() {
+        playbackEndWitness.fail()
+        fail()
+    }
+
+    fun retire() = synchronized(lock) { retired = true; rejectAll(); playbackEndWitness.retire() }
 
     private fun admitted(): Boolean = !retired && !rejected && originalOwnerLiveness.get()
     private fun hasResponse(): Boolean = originalDataSource != null && responseOpenRequested && responseEstablished

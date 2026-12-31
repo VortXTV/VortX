@@ -375,3 +375,21 @@ test("readable poster and menu labels never replace the original Library title",
   assert.equal(browserLibraryItems()[0].name, item.name);
   assert.deepEqual(f.calls, []);
 });
+
+test("a manual card retains only the validated trailer key and cannot hand off after a card or profile swap", async t => {
+  const f = await setup(t);
+  const card = f.render({ ...movie, trailerStreams: [{ ytId: "bad&url=bad" }, { ytId: "abcdefghijk" }] });
+  assert.equal(card.getAttribute("data-trailer-title"), "abcdefghijk");
+  f.open(card);
+  f.trailer().click();
+  await tick();
+  const { trailerChoice } = f.plays[0][2];
+  document.getElementById("player").setAttribute("aria-hidden", "false");
+  assert.equal(trailerChoice.id, "abcdefghijk");
+  assert.equal(trailerChoice.current(), true);
+  card.setAttribute("data-trailer-title", "otherTrailer");
+  assert.equal(trailerChoice.current(), false);
+  card.setAttribute("data-trailer-title", "abcdefghijk");
+  f.local.setItem(chosen, "two");
+  assert.equal(trailerChoice.current(), false);
+});

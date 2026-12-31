@@ -42,6 +42,9 @@ interface PlayerEngine {
     /** Whether [load] would open [playable]'s prepared final URL. Only libmpv does; Media3 opens the add-on link. */
     fun opensFinalTransport(playable: com.vortx.android.model.Playable): Boolean = false
 
+    /** Only a completed input belonging to this exact load may corroborate a short episode EOF. */
+    fun completedEpisodeInput(playable: com.vortx.android.model.Playable, end: PlayerState): Boolean = false
+
     /**
      * The next episode's prefetch handoff ([BingePrefetchConfig]): whether this engine can open the prepared next
      * episode ahead of the advance. Off for an engine that cannot; the player screen's arm gate reads it.

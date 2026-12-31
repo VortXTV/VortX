@@ -1,5 +1,20 @@
 import Foundation
 
+/// Next starts a new watch. Retain that choice across source and language retries
+/// without changing how those attempts are ranked or which releases are allowed.
+struct EpisodeStartPosition: Equatable {
+    private var fromBeginning: String?
+
+    mutating func shouldResume(_ budget: EpisodeResolutionBudget, nextButton: Bool) -> Bool {
+        switch budget.origin {
+        case .automatic: fromBeginning = budget.episodeID
+        case .manual: fromBeginning = nextButton ? budget.episodeID : nil
+        case .languageRecovery, .sourceRecovery, .retry: break
+        }
+        return fromBeginning != budget.episodeID
+    }
+}
+
 /// One monotonic budget, minted before episode discovery and inherited through callback-based
 /// resolvers. A nested local NNTP/cloud wait cannot silently start a new full request window.
 struct EpisodeResolutionBudget: Equatable, Sendable {

@@ -61,6 +61,7 @@ internal suspend fun resolveCardTrailer(
     metadata: suspend (MetaItem) -> MetaDetail?,
     youtube: suspend (String) -> Playable?,
     discover: suspend (MetaItem) -> String? = { null },
+    explicitLanguage: Boolean = false,
 ): Playable? {
     suspend fun admitted(): Boolean {
         currentCoroutineContext().ensureActive()
@@ -79,7 +80,7 @@ internal suspend fun resolveCardTrailer(
         // invalid response, a rejected direct file, a private title or an owner change.
         val key = item.trailerYouTubeId ?: detail?.trailerYouTubeId ?: discover(item) ?: return null
         if (!admitted() || !trailerKey.matches(key)) return null
-        youtube(key)
+        detail?.directTrailer?.preferred(detail, languages.firstOrNull(), explicitLanguage) ?: youtube(key)
     } ?: return null
     return result.takeIf { admitted() && it.isTrailer && it.mediaRef == null && it.playbackContext == null }
 }

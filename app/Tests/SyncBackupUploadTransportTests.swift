@@ -30,6 +30,8 @@ private enum VortxNativeSyncExportPolicy {
 @MainActor private final class UploadHarness {
     var isSignedIn = true
     var mergeCount = 0
+    var acceptedSyncUp: (id: UUID, generation: UInt64)?
+    var nativePushQueue = NativeForegroundSyncPolicy.PushQueue()
     var lastSyncAt: Date?
     func lastSyncKey(for accountID: String?) -> String { "fixture.lastSync" }
     func reload() { reloadLastSyncStamp() }
@@ -40,8 +42,8 @@ private enum VortxNativeSyncExportPolicy {
     var hasAppliedAccountDoc = true
     var activeSyncUp: (id: UUID, capture: CredentialScopeRegistry.Capture)?
     var activeSyncDown: (id: UUID, capture: CredentialScopeRegistry.Capture)?
-    let nativeUnsupportedSettings: [String] = []
-    let dirtySettings: [String: Double] = [:]
+    var nativeUnsupportedSettings: [String] = []
+    var dirtySettings: [String: Double] = [:]
     let nativePreferenceIntentStatus = "idle"
     var pendingAddonOrderIntent: Int?
     func requestSyncSoon() {}
@@ -70,6 +72,24 @@ private enum VortxNativeSyncExportPolicy {
     var dataKey: Data? = Data(repeating: 1, count: 32)
     static let writeSyncDocV2 = false
     var pendingApply = false
+    func checkReminderWindow() {
+        let owner = UploadRejection(accountID: account!.id, token: token!)
+        let issued: UInt64 = 1_800_000_000_000
+        let week: UInt64 = 7 * 24 * 60 * 60 * 1_000
+        owner.deferReminder(at: issued)
+        precondition(owner.reminderDeferred(at: issued) && owner.reminderDeferred(at: issued + week - 1))
+        precondition(!owner.reminderDeferred(at: issued + week) && !owner.reminderDeferred(at: issued - 1))
+        let stored = UserDefaults.standard.data(forKey: "vortx.sync.signInReminder")!
+        precondition(stored.range(of: Data(token!.utf8)) == nil && stored.range(of: Data(account!.id.utf8)) == nil)
+        let unrelated = UserDefaults.standard.data(forKey: "vortx.sync.rejectedUpload")
+        UploadRejection.clearReminder()
+        precondition(!owner.reminderDeferred(at: issued))
+        precondition(unrelated == UserDefaults.standard.data(forKey: "vortx.sync.rejectedUpload"))
+        UserDefaults.standard.set(Data([1]), forKey: "vortx.sync.signInReminder")
+        precondition(!owner.reminderDeferred(at: issued))
+        UploadRejection.clearReminder()
+    }
+
     var token: String? = "fixture-bearer"
     var accountReconnectFailureCapture: CredentialScopeRegistry.Capture?
     var backupUploadReconnectFailureCapture: CredentialScopeRegistry.Capture?
@@ -230,6 +250,17 @@ private enum VortxNativeSyncExportPolicy {
                && reopened.accountReconnectFailureCapture == nil, "the reopened rejection still allows a receive")
         expect(UserDefaults.standard.values.count == 1 && UserDefaults.standard.values.values.allSatisfy { $0.count == 32 && $0 != Data(refusedSession.token!.utf8) },
                "only a digest can be stored in the device-local upload receipt")
+        do {
+            let saved = UserDefaults.standard.values
+            defer { UserDefaults.standard.values = saved }
+            reopened.dismissSyncSignInNotice()
+            let nextLaunch = UploadHarness()
+            nextLaunch.account = reopened.account
+            nextLaunch.token = reopened.token
+            nextLaunch.reload()
+            expect(!nextLaunch.shouldPresentSyncSignInNotice && nextLaunch.accountSignInAgainRequired,
+                   "Not now survives reloading the rejected session and Settings still offers sign-in")
+        }
         let anotherAccount = UploadHarness()
         anotherAccount.token = refusedSession.token
         anotherAccount.reload()
@@ -307,6 +338,18 @@ private enum VortxNativeSyncExportPolicy {
         _ = await forbidden.syncUp()
         forbidden.reload()
         expect(!forbidden.accountSignInAgainRequired, "a 403 does not create a rejected-session receipt")
+        let pending = UploadHarness()
+        for key in ["stremiox.library.removedAt", "stremiox.library.addedAt", "stremiox.library.deleted",
+                    "stremiox.autoAddedLibrary.native.account.synthetic.profile"] {
+            pending.dirtySettings[key] = 1
+            pending.nativeUnsupportedSettings.append(key)
+            expect(pending.pendingSettingsMessage == nil, "library bookkeeping is not a pending viewer preference")
+        }
+        pending.dirtySettings["stremiox.seekStep"] = 2
+        expect(pending.pendingSettingsMessage != nil, "unsent viewer choices stay visible")
+        pending.dirtySettings.removeValue(forKey: "stremiox.seekStep")
+        pending.nativeUnsupportedSettings.append("stremiox.library.deleted.other")
+        expect(pending.pendingSettingsMessage != nil, "an unrelated pending record is not a library stamp")
         let healthy = UploadHarness()
         expect(!healthy.shouldPresentSyncSignInNotice, "a healthy session cannot consume the launch notice")
         healthy.account = refusedSession.account
@@ -334,7 +377,19 @@ private enum VortxNativeSyncExportPolicy {
                "a temporarily hidden reminder remains available on returning to Home")
         grace.dismissSyncSignInNotice()
         expect(!grace.shouldPresentSyncSignInNotice && grace.accountSignInAgainRequired,
-               "explicit dismissal suppresses the row for the launch without hiding the Settings warning")
+               "explicit dismissal keeps the warning available in Settings")
+        let restarted = UploadHarness()
+        restarted.account = grace.account
+        restarted.token = grace.token
+        restarted.backupUploadReconnectFailureCapture = restarted.credentialAuthority.capture()
+        expect(!restarted.shouldPresentSyncSignInNotice && restarted.accountSignInAgainRequired,
+               "dismissing the notice applies to the same account and credential")
+        restarted.token = "new-sign-in"
+        expect(restarted.shouldPresentSyncSignInNotice, "a new sign-in must not inherit another session's dismissal")
+        restarted.account = .init(id: "another-owner")
+        restarted.token = grace.token
+        expect(restarted.shouldPresentSyncSignInNotice, "a different owner must not inherit a dismissal")
+        grace.checkReminderWindow()
         let paused = await grace.send()
         expect(paused == "error" && grace.sentBodies.count == 1, "paused uploads do not contact the server again")
         grace.supplyBackup(Data("{}".utf8))
