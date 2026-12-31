@@ -4053,7 +4053,8 @@ struct TVPlayerView: View {
                 if !completionOnly { leavePlayback() }
                 return
             }
-            if !markedWatched, let m = curMeta {
+            if !markedWatched, let m = curMeta,
+               !completionEvidence.holdsEndSeekProgress(owner: loadToken) {
                 markedWatched = true
                 completeMovieWatch(m, owner: loadToken, duration: historyDuration)
                 core.markPlaybackWatched(
@@ -4087,7 +4088,8 @@ struct TVPlayerView: View {
             // already-ended paused item on Play without another playing-state callback.
             // Both are real ends. Only a viewer pause or an interruption can park Next.
             let endedWhilePlaying = coordinator.player is AVPlayerEngineController
-                && isEpisodePlaybackContext && allowsWholeEpisodeChoices && !playbackDeadlineClock.isPaused
+                && (isEpisodePlaybackContext || completionEvidence.holdsEndSeekProgress(owner: loadToken))
+                && allowsWholeEpisodeChoices && !playbackDeadlineClock.isPaused
                 && watchPartyScenePhase == .active && !showPlaybackProblem && subtitleTiming.earTool == nil
             if isPaused && !endedWhilePlaying {
                 pendingBoundaryAdvanceAfterPlay = true
@@ -12320,7 +12322,8 @@ struct TVPlayerView: View {
         guard loadToken == coordinator.player?.activeLoadToken else { return true }
         switch completionEvidence.consumeEOF(owner: loadToken, isLive: !isTrailer && isCurrentLiveStream, isTrailer: isTrailer,
                                              knownDurationFallback: seekEOF?.duration,
-                                             protectedUntil: skipTimeline.terminalBoundary(pending: skipTimingPending)) {
+                                             protectedUntil: skipTimeline.terminalBoundary(pending: skipTimingPending),
+                                             decoderEOF: seekEOF == nil) {
         case .allowCompletion:
             return false
         case .ignore:
@@ -16280,7 +16283,8 @@ struct TVPlayerView: View {
                 return false
             }
             VXProbe.log("binge", "episode end stop reason=series_complete")
-        } else if terminalRewindGate.issueTerminalRewind() {
+        } else if !completionEvidence.holdsEndSeekProgress(owner: coordinator.player?.activeLoadToken),
+                  terminalRewindGate.issueTerminalRewind() {
             core.finishedWatching(libraryId: m.libraryId, target: playbackMutationTarget)
         }
         // A movie/explicit owner rewind owns the final state. Do not write a stale end-position

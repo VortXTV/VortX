@@ -292,6 +292,50 @@ private enum PlaybackCompletionEvidenceTests {
             expect(delayed.consumeEOF(owner: 11, isLive: false, isTrailer: false) == .ignore,
                    "a slow jump does not also earn completion credit")
         }
+        // Without a next episode nobody claims the jump. The end is still a finish, once.
+        for reason in ["relative", "scrub", "skip", "chapter", "automatic-credits"] {
+            var film = jump(reason)
+            expect(film.consumeEOF(owner: 11, isLive: false, isTrailer: false, at: 4) == .allowCompletion,
+                   "a film that ends right after \(reason) finished")
+            expect(film.holdsEndSeekProgress(owner: 11), "an unanswered jump cannot write position on exit")
+            expect(film.consumeEOF(owner: 11, isLive: false, isTrailer: false, at: 5) == .ignore,
+                   "the same film end cannot close or complete twice")
+        }
+        var optimisticFilm = jump("chapter")
+        optimisticFilm.recordPosition(3300, owner: 11, transportSettled: false, at: 3.1)
+        expect(optimisticFilm.consumeEOF(owner: 11, isLive: false, isTrailer: false, at: 4) == .allowCompletion,
+               "optimistic end before a landing can exit cleanly")
+        optimisticFilm.recordPosition(3300, owner: 11, at: 4.1)
+        expect(optimisticFilm.holdsEndSeekProgress(owner: 11), "late position cannot credit a movie after exit")
+        expect(optimisticFilm.consumeEOF(owner: 11, isLive: false, isTrailer: false, at: 5) == .ignore,
+               "optimistic end exits once")
+        for mode in ["expired", "trailer", "exhausted", "protected"] {
+            var optimistic = jump("chapter")
+            optimistic.recordPosition(3300, owner: 11, transportSettled: false, at: 3.1)
+            expect(optimistic.consumeEOF(owner: 11, isLive: false, isTrailer: mode == "trailer",
+                                         protectedUntil: mode == "protected" ? .infinity : 0,
+                                         decoderEOF: mode != "exhausted", at: mode == "expired" ? 100 : 4)
+                   == .premature(position: 45, duration: 3300), "ignore the requested position after \(mode)")
+        }
+        var failedSeek = jump()
+        expect(failedSeek.consumeEOF(owner: 11, isLive: false, isTrailer: false, decoderEOF: false, at: 4)
+               == .premature(position: 45, duration: 3300), "a seek recovery failure is not a decoder end")
+        var trailerJump = jump()
+        expect(trailerJump.consumeEOF(owner: 11, isLive: false, isTrailer: true, at: 4)
+               == .premature(position: 45, duration: 3300), "a truncated trailer still needs recovery")
+        for (label, change) in [
+            ("a jump long ago", { (_: inout Evidence) in }),
+            ("a rewind", { $0.noteSeek(to: 0, reason: "relative", owner: 11, at: 4) }),
+            ("a landing elsewhere", { $0.recordPosition(1800, owner: 11, at: 4) }),
+            ("a new runtime", { $0.recordDuration(3600, owner: 11) })
+        ] as [(String, (inout Evidence) -> Void)] {
+            var film = jump(); change(&film)
+            expect(film.consumeEOF(owner: 11, isLive: false, isTrailer: false, at: label == "a jump long ago" ? 64 : 5) != .allowCompletion,
+                   "\(label) leaves a cut file a source failure")
+        }
+        var guarded = jump()
+        expect(guarded.consumeEOF(owner: 11, isLive: false, isTrailer: false, protectedUntil: .infinity, at: 4) != .allowCompletion,
+               "a protected scene is never skipped by its end")
         var staleJump = jump()
         expect(!handoff(&staleJump, at: 64), "an old seek cannot excuse a later source failure")
         var delayedFailure = jump()

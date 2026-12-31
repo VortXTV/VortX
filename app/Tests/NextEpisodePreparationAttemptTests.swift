@@ -64,6 +64,7 @@ struct ResolvedPin: Sendable {}
 
 struct CoreVideo: Sendable {
     var title: String? { nil }
+    func episodeSourceTitle(for seriesID: String) -> String? { title }
     let id: String
     let season: Int?
     let episode: Int?

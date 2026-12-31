@@ -311,8 +311,8 @@ enum AutoSkipCountdownPolicyTests {
                 check(false, "the prompt fires and clamps to the end")
                 continue
             }
-            let reason = kind == .credits ? "automatic-credits" : "automatic-skip"
-            check(state.completionReason(for: "automatic-skip") == reason, "only a fired credits skip can advance")
+            let reason = kind == .credits || kind == .preview ? "automatic-credits" : "automatic-skip"
+            check(state.completionReason(for: "automatic-skip") == reason, "only a fired credits or preview skip can advance")
             check(state.completionReason(for: "resume") == "resume", "a resume cannot borrow a credits decision")
             AutoSkipCountdownPolicy.invalidatePending(state: &state, position: 91)
             check(state.completionReason(for: "automatic-skip") == "automatic-skip", "an old credit cue cannot authorize a later seek")

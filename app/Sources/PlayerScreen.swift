@@ -6538,7 +6538,8 @@ struct PlayerScreen: View {
                 return
             }
             // Mark watched if the 90% tick didn't already, then advance or finish.
-            if !markedWatched, !effectivelyLive, let m = curMeta {
+            if !markedWatched, !effectivelyLive, let m = curMeta,
+               !completionEvidence.holdsEndSeekProgress(owner: loadToken) {
                 markedWatched = true
                 completeMovieWatch(m, owner: loadToken, duration: historyDuration)
                 core.markPlaybackWatched(m, target: playbackMutationTarget, sessionToken: playbackSessionID,
@@ -6613,7 +6614,8 @@ struct PlayerScreen: View {
                         return
                     }
                     VXProbe.log("binge", "episode end stop reason=series_complete")
-                } else if let m = curMeta, terminalRewindGate.issueTerminalRewind() {
+                } else if let m = curMeta, !completionEvidence.holdsEndSeekProgress(owner: loadToken),
+                          terminalRewindGate.issueTerminalRewind() {
                     core.finishedWatching(libraryId: m.libraryId, target: playbackMutationTarget)
                 }
                 stagePostPlayIfEligible()
@@ -7861,7 +7863,8 @@ struct PlayerScreen: View {
         guard loadToken == coordinator.player?.activeLoadToken else { return true }
         switch completionEvidence.consumeEOF(owner: loadToken, isLive: !isTrailer && effectivelyLive, isTrailer: isTrailer,
                                              knownDurationFallback: seekEOF?.duration,
-                                             protectedUntil: skipTimeline.terminalBoundary(pending: skipTimingPending)) {
+                                             protectedUntil: skipTimeline.terminalBoundary(pending: skipTimingPending),
+                                             decoderEOF: seekEOF == nil) {
         case .allowCompletion:
             return false
         case .ignore:

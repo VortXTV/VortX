@@ -241,10 +241,11 @@ struct AutoSkipCountdownState: Equatable {
     init(mediaID: String? = nil) { self.mediaID = mediaID }
 
     /// The transport uses the same exact seek for every automatic skip. Only
-    /// the credits cue that just fired can explain an EOF without another frame.
+    /// the closing cue that just fired, credits or the preview behind them, can
+    /// explain an EOF without another frame.
     func completionReason(for reason: String) -> String {
         guard reason == "automatic-skip", let activeSegment,
-              activeSegment.kind == SkipSegment.Kind.credits.rawValue,
+              [SkipSegment.Kind.credits, .preview].contains(where: { $0.rawValue == activeSegment.kind }),
               completedSegments.contains(activeSegment) else { return reason }
         return "automatic-credits"
     }
