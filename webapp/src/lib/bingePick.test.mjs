@@ -1848,7 +1848,7 @@ function namedRoute(n, kind = "direct", host = "origin") {
 }
 
 for (const [action, n] of [["next",2],["drawer",3],["retry",1]]) {
-  for (const variation of ["expected","unchanged host","one receipt","alternate installation","incomplete","ambiguous source",
+  for (const variation of ["expected","unchanged host","one receipt","alternate installation","incomplete","duplicate source","ambiguous source",
     "invalid label height","inferior grade in file","reference episode","other service","other class","other filename",
     "other title","plain directory","encoded divider","credentials","conflicting group","no team","no prior team",
     "current no file","mismatched season","shared content hash","duplicate signature","positive signed","expired signed",
@@ -1868,7 +1868,8 @@ for (const [action, n] of [["next",2],["drawer",3],["retry",1]]) {
         case "one receipt": first.behaviorHints.videoHash = "1234567890abcdef"; break;
         case "alternate installation": target.transportUrl = "b"; break;
         case "incomplete": source.incompleteIdentity = true; break;
-        case "ambiguous source": source.streams.push({...first}); break;
+        case "duplicate source": source.streams.push({...first}); break;
+        case "ambiguous source": source.streams.push({...first,behaviorHints:{filename:chapterName(3)}}); break;
         case "invalid label height": rename(row,"1080p","720p"); break;
         case "inferior grade in file": rename(row,"WEB-DL","WEBRip"); row.name += " WEB-DL"; break;
         case "reference episode": row.description = "Harbour.S01E09.1080p.WEB-DL.H.264-Crew.mp4"; break;
@@ -1896,7 +1897,7 @@ for (const [action, n] of [["next",2],["drawer",3],["retry",1]]) {
       const frame = variation === "no prior frame" ? null : {width:1920,height:1080,language:"en"};
       const watched = episodeSource([source],first,"en",from,next,frame,null,action,title);
       const actual = watched && episodeSiblings([group(target.transportUrl,...target.streams)],watched,next,0,[],EMPTY_RELEASES,"",[target]);
-      const expected = action !== "retry" && ["expected","unchanged host","one receipt","positive signed","later fresh member"].includes(variation);
+      const expected = action !== "retry" && ["expected","unchanged host","one receipt","positive signed","duplicate source","later fresh member"].includes(variation);
       assert.deepEqual(actual ?? [],expected ? [row] : []);
       assert.equal(watched?.member?.(row,next),undefined,"the same-file renewal check cannot use the route change");
     });
@@ -2035,7 +2036,8 @@ test("nearby heading years are compatible while named files and countries stay d
   const first = chapterFile(1), other = chapterFile(2,chapterName(2).replace("Crew","Other"));
   const year = chapterFile(2,chapterName(2).replace("Harbour","Harbour.2022")), clean = chapterFile(2);
   assert.deepEqual(recheck(first,[other,year,clean]),[clean,year,other]);
-  assert.deepEqual(recheck(first,[year],{title:"Harbour (2021)"}),[]);
+  assert.deepEqual(recheck(first,[year],{title:"Harbour (2021)"}),[year]);
+  assert.deepEqual(recheck(first,[year],{title:"Harbour (2020)"}),[]);
 });
 
 function myAudioRows(series,video,rows,hideUnknownAudio = false) {
@@ -2214,7 +2216,7 @@ test("the catalogue, watched file and watched heading all contribute edition evi
   for (const region of ["UK","DE","FR","PL","AU","BR"]) {
     const first = heading(1,region), right = heading(2,region), other = heading(2,"US");
     assert.deepEqual(recheck(first,[other,right],{title:"Harbour"}),[right],region);
-    assert.deepEqual(recheck(chapterFile(1),[right],{title:"Harbour (US)"}),[],region);
+    assert.deepEqual(recheck(chapterFile(1),[right],{title:"Harbour (US)"}),["UK","AU"].includes(region) ? [] : [right],region);
   }
   const first = chapterFile(1,chapterName(1).replace("Harbour","Harbour.US"));
   const right = chapterFile(2,chapterName(2).replace("Harbour","Harbour.US"));
@@ -2427,7 +2429,8 @@ test("an absolute number cannot introduce an uncorroborated edition year", () =>
   assert.deepEqual(recheck(file(1),[dated,plain]),[plain]);
   assert.deepEqual(recheck(file(1),[dated],{title:"Harbour (2024)"}),[dated]);
   assert.deepEqual(recheck(file(1," 2024"),[dated]),[dated]);
-  assert.deepEqual(recheck(file(1," 2023"),[dated]),[]);
+  assert.deepEqual(recheck(file(1," 2023"),[dated]),[dated]);
+  assert.deepEqual(recheck(file(1," 2022"),[dated]),[]);
 });
 test("a separate low quality source folder cannot inherit the picture label of its file", () => {
   const first = chapterFile(1), clean = chapterFile(2);
@@ -2640,5 +2643,327 @@ for (const position of ["before","after"]) {
     assert.equal(recheck(first,[mixed,german],{language:"de"})[0],german);
     assert.deepEqual(myAudioRows("Harbour",chapter(2),[german,mixed,make("French.DL")]),[mixed]);
     assert.deepEqual(myAudioRows("Harbour",chapter(2),[make("GERMAN.WEB.DL")]),[]);
+  });
+}
+
+const fixtureGroup = (streams, transportUrl = "a") => ({ transportUrl, addonName:"Provider", streams });
+function advanceChoice(first, rows, { from = chapter(1), next = chapter(2), title = "Harbour", previous = [fixtureGroup([first])],
+  original = [fixtureGroup(rows)], settings = {}, action = "next" } = {}) {
+  const source = episodeSource(previous, first, "en", from, next,
+    { width:1920, height:1080, language:"en" }, null, action, title, "tt7", !settings.preferredAudioOnly);
+  if (!source) return [];
+  const filtered = applyStreamFilters([fixtureGroup(rows)], { hideWords:"", requireWords:"", safetyFilter:"off", audioLang:"en", ...settings },
+    {},undefined,undefined,{video:next,series:title});
+  return episodeSiblings(filtered.map(g=>group(g.transportUrl,...g.streams)),source,next,0,[],EMPTY_RELEASES,"",original);
+}
+
+test("a terminal clip label survives release credit removal", () => {
+  const first = chapterFile(1), full = chapterFile(2,chapterName(2).replace("Crew","Other"));
+  for (const suffix of ["-sample","_sample","-trailer","-preview","-extras","-bonus"]) {
+    for (const size of [undefined,60_000_000]) {
+      const clip = chapterFile(2,chapterName(2).replace(".mkv",suffix + ".mkv"));
+      clip.behaviorHints.videoSize = size;
+      assert.deepEqual(advanceChoice(first,[clip]),[],suffix);
+      assert.deepEqual(advanceChoice(first,[clip,full]),[full],suffix);
+    }
+  }
+});
+
+test("special folders need a full matching S00 coordinate on the file", () => {
+  const special = (n,folder,filename = chapterName(n).replace("S01","S00")) =>
+    ({ ...chapterFile(n,filename),description:folder + "/" + filename });
+  const from = chapter(1,0), next = chapter(2,0);
+  for (const folder of ["Harbour/Specials","Specials","OVA","Harbour/OVA"]) {
+    const first = special(1,folder), right = special(2,folder);
+    assert.deepEqual(advanceChoice(first,[right],{from,next}),[right],folder);
+    assert.deepEqual(advanceChoice(chapterFile(1),[right],{next,action:"drawer"}),[right]);
+    for (const file of [chapterName(2),"[Crew] Harbour - 02 (1080p).mkv",chapterName(3).replace("S01","S00")]) {
+      assert.deepEqual(advanceChoice(first,[special(2,folder,file)],{from,next}),[],file);
+    }
+    assert.deepEqual(advanceChoice(chapterFile(1),[special(2,folder,chapterName(2))]),[]);
+  }
+});
+
+test("a duplicate address or matching named hash is one file across installations", () => {
+  for (const mirrored of [false,true]) for (const addon of [false,true]) {
+    const first = namedRoute(1,"playback"), next = namedRoute(2);
+    const copies = item => {
+      const other = structuredClone(item);
+      if (mirrored) {
+        other.url = item.url.replace("origin","mirror");
+        other.behaviorHints.videoHash = item.behaviorHints.videoHash = item === first ? "1234567890abcdef" : "fedcba0987654321";
+      }
+      return addon ? [fixtureGroup([item]),fixtureGroup([other],"b")] : [fixtureGroup([item,other])];
+    };
+    const previous = copies(first), original = copies(next);
+    assert.equal(advanceChoice(first,original[0].streams,{previous,original})[0],next);
+    for (const name of [namedRoute(3).behaviorHints.filename,next.behaviorHints.filename.replace("Crew","Rival")]) {
+      const conflict = { ...next, behaviorHints:{ ...next.behaviorHints,filename:name } };
+      assert.deepEqual(advanceChoice(first,[next],{original:[fixtureGroup([next]),fixtureGroup([conflict],"b")]}),[]);
+    }
+  }
+});
+
+test("a display abbreviation orders copies but cannot invent a country", () => {
+  const first = chapterFile(1), clean = chapterFile(2);
+  for (const tag of ["BD","CR","SD","MD","LA","IT","FR","DE","ES","JP","PT","AI","TO"]) {
+    const item = {...chapterFile(2,chapterName(2),"mirror/" + chapterName(2)),description:"Harbour [" + tag + "] S01 1080p"};
+    assert.deepEqual(advanceChoice(first,[item]),[item],tag);
+    assert.equal(advanceChoice(first,[item,clean])[0],clean,tag);
+  }
+  for (const tag of ["US","UK","AU","NZ","CA"]) {
+    assert.deepEqual(advanceChoice(first,[{...clean,description:"Harbour " + tag}]),[],tag);
+  }
+  assert.deepEqual(advanceChoice(first,[chapterFile(2,chapterName(2).replace("Harbour","Harbour.MD"))]),[]);
+});
+
+test("a catalogue premiere, its range and the air year of the requested season identify the edition", () => {
+  const from = {...chapter(1),released:"2022-04-03"}, next = {...chapter(1,2),released:"2025-11-06"};
+  const first = chapterFile(1), item = year => chapterFile(1,chapterName(1).replace("S01","S02").replace("Harbour.","Harbour." + year + "."));
+  noteEpisodeNumbers("tt7",[from,next],[from,next],"2022–2025");
+  for (const year of ["2021","2022","2023","2024","2025","2026","2020-2022","2024-2028"]) {
+    const candidate = item(year);
+    assert.deepEqual(advanceChoice(first,[candidate],{from,next}),[candidate],year);
+  }
+  for (const year of ["1999","2015-2018","2027"]) {
+    assert.deepEqual(advanceChoice(first,[item(year)],{from,next}),[],year);
+    const clean = chapterFile(1,chapterName(1).replace("S01","S02"));
+    assert.deepEqual(advanceChoice(first,[{...clean,description:"Harbour (" + year + ")"}],{from,next}),[],year);
+  }
+});
+
+test("a named delivery can change CDN or include a pack without hiding contradictory path selectors", () => {
+  const file = (n,folder,host = "origin") => ({...chapterFile(n),url:"https://" + host + ".invalid/" + folder + "/" + chapterName(n)});
+  const first = file(1,"dl/a1ZAbc");
+  for (const folder of ["dl/b2ZDef","dld/Key02","a%2Fb%2Fc/play/k2","strem/tt7:1:2/rd/Key-2",
+    "download/series/tt7:1:2/Key-2","api/v1/debrid/playback/user/-/code/" + encodeURIComponent("Harbour S01-S03 1080p WEB-DL")]) {
+    const item = file(2,folder,"mirror");
+    assert.deepEqual(advanceChoice(first,[item]),[item],folder);
+    assert.equal(preloadEpisodeFile(item,[]),false,folder);
+    assert.deepEqual(advanceChoice(first,[{...item,url:item.url.replace(chapterName(2),chapterName(3))}]),[]);
+  }
+  for (const prefix of ["dl/a3Key/1/3","strem/tt7:1:3/rd/k","download/series/tt9:1:2/Key-2",
+    "files/tt7:1:3-mirror/other","files/pack-tt7:1:3/other","files/1/2/3/other",
+    "dl/a3Key/S01E03","dl/a3Key/E03/next","dl/a3Key/2x08/next","dl/a3Key/" + chapterName(3),"dl/a3Key%2F1%2F3","delete","download/to/account"]) {
+    assert.deepEqual(advanceChoice(first,[file(2,prefix)]),[],prefix);
+  }
+});
+
+test("opaque provider slots never supply chapters, but readable names and full ids still do", () => {
+  for (const middle of ["-e5-","_E05_","-ep3-","-3x88-","-S02E07-"]) {
+    const code = "jYcfqFgarc89Lk5" + middle + "erT5Fpr7SbyR";
+    for (const folder of ["api/v1/proxy/e." + code + ".zY79Lq","api/v1/debrid/playback/" + code + "/-/cfg"]) {
+      const item = n => chapterFile(n,chapterName(n),folder + "/" + chapterName(n));
+      const next = item(2);
+      assert.deepEqual(advanceChoice(item(1),[next]),[next],middle);
+      assert.deepEqual(advanceChoice(item(1),[item(3)]),[]);
+    }
+  }
+});
+
+test("P2P release credits and ready downloads do not override the actual transport or a pending badge", () => {
+  for (const description of ["P2P","Group: P2P","Not P2P","Harbour S01 1080p WEB-DL-P2P","Download ready","Ready to download","Direct download"]) {
+    const next = {...chapterFile(2),description};
+    assert.deepEqual(advanceChoice(chapterFile(1),[next]),[next],description);
+  }
+  for (const extra of [{name:"[P2P] 1080p"},{name:"[RD U] 1080p"},{description:"Ready to download ⏳"},
+    {description:"Not ready to download"},{description:"Download ready\n[RD download]"},
+    {description:"Download ready\nUncached"},{description:"Direct download to service"},{description:"Downloading"},
+    {sources:["dht:tracker"],infoHash:packHash}]) {
+    assert.deepEqual(advanceChoice(chapterFile(1),[{...chapterFile(2),...extra}]),[]);
+  }
+});
+
+test("per-upload groups may continue an independently named style only with matching service, picture and language", () => {
+  for (const name of [n=>"Harbour.S01E0" + n + ".mkv",n=>"Harbour.S01E0" + n + ".1080p.WEB-DL.mkv",
+    n=>"[Crew] Harbour - 0" + n + ".mkv", n=>"Harbour - 1x0" + n + " - " + (n===1?"One":"Two") + ".mkv"]) {
+    const item = n => {
+      const row = chapterFile(n,name(n),"dl/a" + n + "b/" + encodeURIComponent(name(n)));
+      row.behaviorHints.bingeGroup = "comet|realdebrid|" + String(n).repeat(40);
+      return row;
+    };
+    const first = item(1), next = item(2);
+    assert.deepEqual(advanceChoice(first,[next]),[next],name(2));
+    for (const bad of [{...next,name:"[TB+] 1080p"},{...next,name:"[RD+] 720p"},{...next,description:"Audio: French"},item(3)]) {
+      assert.deepEqual(advanceChoice(first,[bad]),[],name(2));
+    }
+    assert.deepEqual(advanceChoice(first,[next],{settings:{hideWords:"harbour"}}),[]);
+  }
+});
+
+test("a separate running count orders the listing, while another media filename remains a veto", () => {
+  const from = chapter(1,2), next = chapter(2,2);
+  const file = n => chapterFile(n,chapterName(n).replace("S01","S02"));
+  for (const caption of ["E14","Episode 14","Harbour - 14","Harbour S01","Harbour Part 2"]) {
+    const first = {...file(1),description:"E13"}, item = {...file(2),description:caption};
+    assert.deepEqual(advanceChoice(first,[item],{from,next}),[item],caption);
+    assert.deepEqual(advanceChoice(first,[{...item,description:"S02E03.mkv"}],{from,next}),[]);
+    assert.deepEqual(advanceChoice(first,[{...item,description:caption + "\nAudio: French"}],
+      {from,next,settings:{preferredAudioOnly:true}}),[]);
+  }
+});
+
+test("an explicit episode leads a verified running count, never a guessed season-local number", () => {
+  const videos = [1,2].flatMap(s=>Array.from({length:12},(_,i)=>chapter(i+1,s)));
+  noteEpisodeNumbers("tt7",videos,videos);
+  const from = videos[12], next = videos[13];
+  const file = id => chapterFile(1,"[Crew] Harbour - " + id + " (1080p).mkv");
+  const first = file("S02E01"), full = file("S02E02"), local = file("02"), running = file("14");
+  assert.deepEqual(advanceChoice(first,[local],{from,next}),[]);
+  assert.deepEqual(advanceChoice(first,[local,running],{from,next}),[running]);
+  assert.deepEqual(advanceChoice(first,[running,local,full],{from,next}),[full,running]);
+  assert.deepEqual(advanceChoice(file("13"),[local,full],{from,next}),[full]);
+  assert.deepEqual(advanceChoice(file("01"),[local],{from,next}),[local]);
+  assert.deepEqual(advanceChoice(first,[file("S2 - 02")],{from,next}).length,1);
+});
+
+test("a ready named HTTPS member retains its file identity without enabling a peer or preload", () => {
+  const item = n => {
+    const row = chapterFile(n,chapterName(n),"api/v1/debrid/playback/key/-/code/" + chapterName(n));
+    row.name = "1080p";
+    return {...row,infoHash:String(n).repeat(40),fileIdx:0};
+  };
+  const first = item(1), next = item(2);
+  assert.deepEqual(advanceChoice(first,[next]),[next]);
+  assert.equal(preloadEpisodeFile(next,[]),false);
+  const bad = [{...next,name:"[P2P] 1080p"},{...next,sources:["dht:"+next.infoHash]},
+    {...next,url:undefined},{...next,description:"Uncached"},{...next,fileIdx:-1},
+    {...next,url:next.url.replace("E02","E03")},{...next,url:next.url.replace("https:","http:")}];
+  for (const row of bad) assert.deepEqual(advanceChoice(first,[row]),[]);
+});
+
+test("opaque delivery exceptions do not apply to a standalone chapter or a readable folder", () => {
+  const row = (n,code) => chapterFile(n,chapterName(n),"api/v1/debrid/playback/key/-/" + code + "/" + chapterName(n));
+  const first = row(1,"code");
+  for (const code of ["2x08","S02E07","Harbour-Lights-2x08-Release-Pack","OtherShow-S02E07-1080p-WEB-DL","E03",
+    "HarbourLights2-2x08-OtherShow7","AnotherShow1-S02E07-NewRelease2"]) {
+    assert.deepEqual(advanceChoice(first,[row(2,code)]),[],code);
+  }
+});
+
+test("contradictory episode or service claims on another copy invalidate an address before filtering", () => {
+  const first = namedRoute(1,"playback"), next = namedRoute(2);
+  for (const extra of [{description:"S01E03.mkv"},{title:"Harbour S01E03"},{description:"Audio: French"}]) {
+    const original = [fixtureGroup([next]),fixtureGroup([{...next,...extra}],"b")];
+    assert.deepEqual(advanceChoice(first,[next],{original,settings:{preferredAudioOnly:true}}),[]);
+  }
+});
+
+test("a TorBox pack folder preserves the selected name, index and named season", () => {
+  const item = (n,folder = "Harbour S01",index = String(n)) => {
+    const hint = cachedTorbox(n).behaviorHints.filename;
+    const inner = encodeURIComponent(folder + "/" + hint);
+    return {...cachedTorbox(n,{index,inner,group:"torrentio|" + packHash,digest:packHash}),name:"1080p"};
+  };
+  const first = item(1), next = item(2);
+  assert.deepEqual(advanceChoice(first,[next]),[next]);
+  for (const bad of [item(2,"Harbour S02"),item(2,"Harbour S01E03"),item(2,"Harbour S01","null"),
+    {...next,url:next.url.replace("E02","E03")},{...next,url:next.url.replace("fixture","2x08")}]) {
+    assert.deepEqual(advanceChoice(first,[bad]),[]);
+  }
+});
+
+test("the selected coordinate stays authoritative over duplicate display names in a Comet address", () => {
+  const item = n => chapterFile(n,chapterName(n),"config/playback/" + packHash + "/0/1/1/" + n +
+    "/" + chapterName(n) + "?name=Harbour&torrent_name=" + chapterName(n));
+  const first = item(1), next = item(2);
+  assert.deepEqual(advanceChoice(first,[next]),[next]);
+  for (const url of [next.url.replace("/1/2/","/1/3/"),next.url.replace("torrent_name=Harbour","torrent_name=Another"),
+    next.url.replace("name=Harbour","name=Another"),next.url + "&torrent_name=" + chapterName(3)]) {
+    assert.deepEqual(advanceChoice(first,[{...next,url}]),[]);
+  }
+});
+
+test("an invalid absolute count cannot drop independent catalogue year evidence", () => {
+  const from = {...chapter(1),absoluteNumber:1}, next = {...chapter(2),absoluteNumber:1};
+  noteEpisodeNumbers("tt7",[from,next],[from,next],"2022");
+  const first = chapterFile(1), right = chapterFile(2);
+  const other = chapterFile(2,chapterName(2).replace("Harbour.","Harbour.1999."));
+  assert.deepEqual(advanceChoice(first,[other],{from,next}),[]);
+  assert.deepEqual(advanceChoice(first,[other,right],{from,next}),[right]);
+});
+
+function serviceRoute(n, route, service) {
+  const file = chapterName(n);
+  const [host,path] = {
+    direct:["static.invalid","files/"],
+    playback:["aggregate.invalid","api/v1/debrid/playback/key/-/code/"],
+    worker:["worker.invalid","dl/a" + n + "b/"],
+    unknown:["edge.invalid","dl/Blc" + n + "a/"],
+    returnedAD:["ab1c.debrid.it","dl/cdA" + n + "abc/"],
+    returnedPM:["cdn2.energycdn.com","dl/key" + n + "/999/0/code.01/"],
+    returnedPMRoot:["premiumize.me","dl/key" + n + "/999/0/code.01/"],
+    returnedNews:["members.easynews.com","dl/auto/auto/" + packHash + n + ".mkv/"],
+    returnedRD:["fusion.invalid","streaming_provider/cfg/playback/realdebrid/" + packHash + "/1/" + n + "/"],
+  }[route];
+  const name = service === "none" ? "1080p" : service === "cached" ? "⚡ 1080p" : "[" + service.toUpperCase() + "+] 1080p";
+  return { ...chapterFile(n),url:"https://" + host + "/" + path + file,name };
+}
+
+test("changing worker requires consistent provider and delivery tier in both directions", () => {
+  for (const [before,after] of [["playback","worker"],["worker","playback"],["worker","unknown"],["worker","worker"]]) {
+    for (const name of ["ad","rd","none","cached"]) {
+      const first = serviceRoute(1,before,name), next = serviceRoute(2,after,name);
+      assert.deepEqual(advanceChoice(first,[next]),[next],before + " to " + after + " " + name);
+      for (const other of ["ad","rd","none","cached"].filter(value=>value!==name)) {
+        assert.deepEqual(advanceChoice(first,[serviceRoute(2,after,other)]),[],name + " to " + other);
+      }
+    }
+  }
+});
+
+test("a returned provider must match the service and cannot lend its identity to another route", () => {
+  for (const route of ["returnedAD","returnedRD"]) {
+    const service = route==="returnedAD" ? "ad" : "rd", other = service==="ad" ? "rd" : "ad";
+    for (const [before,after] of [["playback",route],[route,"playback"],[route,route]]) {
+      for (const name of [service,"none"]) {
+        const first = serviceRoute(1,before,name), next = serviceRoute(2,after,name);
+        assert.deepEqual(advanceChoice(first,[next]),[next]);
+        assert.deepEqual(advanceChoice(first,[serviceRoute(2,after,other)]),[]);
+        assert.deepEqual(advanceChoice(first,[serviceRoute(2,after,name==="none"?service:"none")]),[]);
+      }
+      assert.deepEqual(advanceChoice(serviceRoute(1,before,other),[serviceRoute(2,after,other)]),[]);
+    }
+    for (const after of ["worker", "direct",route==="returnedAD"?"returnedRD":"returnedAD"]) {
+      assert.deepEqual(advanceChoice(serviceRoute(1,route,"none"),[serviceRoute(2,after,"none")]),[]);
+    }
+  }
+  assert.deepEqual(advanceChoice(serviceRoute(1,"playback","rd"),[serviceRoute(2,"playback","ad")]),[]);
+  const plain = serviceRoute(1,"direct","rd"), original = serviceRoute(2,"direct","rd");
+  const other = { ...serviceRoute(2,"direct","ad"), url:original.url.replace("/files/","/mirror/") };
+  assert.deepEqual(advanceChoice(plain,[other,original]),[original,other]);
+});
+
+test("a verified unbadged TorBox resolver can follow the add-on, never a conflicting badge", () => {
+  const item = n => ({...cachedTorbox(n,{group:"edition"}),name:"1080p"});
+  const direct = item(1), right = item(2);
+  const first = {...direct,url:"https://aggregate.invalid/api/v1/debrid/playback/key/-/code/" + direct.behaviorHints.filename};
+  assert.deepEqual(advanceChoice(first,[right]),[right]);
+  assert.deepEqual(advanceChoice({...first,name:"[RD+] 1080p"},[right]),[]);
+  assert.deepEqual(advanceChoice(first,[{...right,name:"[RD+] 1080p"}]),[]);
+  assert.deepEqual(advanceChoice(first,[{...right,name:"[TB+] 1080p"}]),[]);
+});
+
+for (const route of ["returnedAD","returnedPM","returnedPMRoot","returnedNews"]) {
+  test("a conflicting provider for the watched team cannot promote a different team (" + route + ")", () => {
+    const first = serviceRoute(1,"playback","rd"), right = serviceRoute(2,"playback","rd");
+    const conflict = serviceRoute(2,route,"rd");
+    const rename = (item,word,replacement) => JSON.parse(JSON.stringify(item).replaceAll(word,replacement));
+    const alternate = rename(right,"Crew","Other");
+    for (const action of ["next","drawer"]) for (const preferredAudioOnly of [false,true]) {
+      const select = rows => advanceChoice(first,rows,{action,settings:{preferredAudioOnly}});
+      assert.deepEqual(select([alternate,conflict]),[]);
+      assert.deepEqual(select([conflict,alternate]),[]);
+      assert.deepEqual(select([conflict]),[]);
+      assert.deepEqual(select([alternate]),[alternate]);
+      assert.deepEqual(select([alternate,conflict,right]),[right,alternate]);
+      for (const unrelated of [rename(conflict,"Crew","Third"),rename(conflict,"Harbour","Other"),
+        rename(conflict,"E02","E03"),rename(conflict,"1080p","720p"),rename(conflict,"edition","another")]) {
+        assert.deepEqual(select([alternate,unrelated]),[alternate]);
+      }
+    }
+    assert.deepEqual(advanceChoice(first,[alternate,conflict],{settings:{hideWords:"crew"}}),[alternate]);
+    const original = [fixtureGroup([alternate]),fixtureGroup([conflict],"another")];
+    assert.deepEqual(advanceChoice(first,[alternate],{original}),[alternate]);
   });
 }

@@ -4240,7 +4240,7 @@ for (const mode of ["prepared","Next","drawer"]) for (const style of ["P2P title
     const f = fixture(id => [addon("a",sample(Number(id.at(-1))))]);
     f.meta = async () => ({ ...series,videos:series.videos.map((v,i) => ({ ...v,released:dates[i+1],
       absoluteNumber:absolute ? numbers[i+1] : style.startsWith("unique") ? 1 : undefined })) });
-    const allowed = ["cached size","resolved","explicit","unique despite invalid absolute","absolute despite shared day"].includes(style);
+    const allowed = ["P2P title","P2P description","cached size","resolved","explicit","unique despite invalid absolute","absolute despite shared day"].includes(style);
     t.after(() => closeDetail());
     await watchEpisode(newHost(),1);
     const start = episodeFrame(f,0,"en");
@@ -4252,7 +4252,7 @@ for (const mode of ["prepared","Next","drawer"]) for (const style of ["P2P title
     if (mode === "drawer") start.browse.play(start.browse.episodes()[1]);
     else start.onNextEpisode(mode === "prepared" ? "eof" : undefined);
     await flush();
-    assert.deepEqual([offer?.url,f.played[1]?.url],[allowed && mode === "prepared" && style !== "resolved" ?
+    assert.deepEqual([offer?.url,f.played[1]?.url],[allowed && mode === "prepared" && !["P2P title","P2P description","resolved"].includes(style) ?
       sample(2).url : undefined, allowed ? sample(2).url : undefined]);
   });
 }
@@ -4576,7 +4576,9 @@ for (const mode of ["Next","EOF","drawer","labelled"]) for (const shape of ["day
 function suppliedEpisode(provider, n, patch = {}) {
   const row = formattedEpisode(n,{route:"direct",...patch});
   const file = encodeURIComponent(row.behaviorHints.filename);
-  const hash = String(n).repeat(40), id = "Synthetic" + n + "87";
+  // Opaque services must supply distinct addresses for distinct files.
+  const key = patch.team ? 8 : patch.grade ? 9 : n;
+  const hash = String(key).repeat(40), id = "Synthetic" + key + "87";
   row.url = {
     "Comet": "https://comet.invalid/cfg/playback/" + hash + "/0/1/1/" + n + "/" + file,
     "Comet by number": "https://comet.invalid/cfg/playback/" + hash + "/0/1/1/" + n,
@@ -4690,8 +4692,9 @@ for (const route of ["proxy", "playback", "engine", "worker"]) for (const mode o
       if (shape === "missing hint") delete next.behaviorHints.filename;
       const play = await fromFormat(t, first, [next], mode);
       const opaqueSeason = shape === "s03";
-      const movedPlayback = route === "playback" && shape === "wrong origin";
-      const allowed = opaqueSeason || movedPlayback || ["embedded E7", "2x", "fr"].includes(shape) || (shape === "missing hint" && route !== "engine");
+      const movedPlayback = (route === "playback" || route === "worker") && shape === "wrong origin";
+      const embedded = (route === "proxy" || route === "playback") && ["2x08","full conflict"].includes(shape);
+      const allowed = opaqueSeason || movedPlayback || embedded || ["embedded E7", "2x", "fr"].includes(shape) || (shape === "missing hint" && route !== "engine");
       assert.equal(play?.url, allowed ? next.url : undefined);
     });
   }
@@ -5049,14 +5052,14 @@ for (const style of ["dashed", "tight", "resolution note", "size note", "size un
       if (style === "explicit foreign audio" && n === 2) item.description = "French Audio Only";
       return item;
     };
-    const accepted = ["dashed","tight","resolution note","size note","size unit","Direct Download","The Pack","The Pack unknown",
+    const accepted = ["dashed","tight","resolution note","size note","size unit","Direct Download","new download","The Pack","The Pack unknown",
       "explicit foreign audio"].includes(style);
     const f = fixture(id => [addon("a", entry(id.endsWith(":1") ? 1 : 2))]);
     t.after(() => closeDetail());
     await watchEpisode(newHost(), 1);
     const start = episodeFrame(f);
     start.onPrepareNextEpisode(); await flush();
-    if (!accepted || style === "Direct Download") assert.equal(await start.onPreloadNextEpisode(), null);
+    if (!accepted || style === "Direct Download" || style === "new download") assert.equal(await start.onPreloadNextEpisode(), null);
     start.onNextEpisode("eof"); await flush();
     assert.equal(f.played[1]?.url, accepted ? entry(2).url : undefined);
   });
@@ -5559,7 +5562,7 @@ for (const mode of ["Next","drawer","My audio"]) for (const shape of ["absent","
     if (mode==="drawer") options.browse.play(options.browse.episodes()[1]);
     else options.onNextEpisode("eof");
     await flush();
-    assert.equal(f.played[1]?.url,mode!=="My audio"&&["absent","blank"].includes(shape)?row.url:undefined);
+    assert.equal(f.played[1]?.url,mode!=="My audio"&&["absent","blank","duplicate"].includes(shape)?row.url:undefined);
   });
 }
 
@@ -5882,5 +5885,38 @@ for (const mode of ["Next","drawer","EOF"]) {
     }
     await flush();
     assert.equal(f.played[1]?.url,mixed.url);
+  });
+}
+
+for (const provider of ["Comet by number","TorBox"]) {
+  test("one opaque provider address cannot stand for two files (" + provider + ")", async t => {
+    const first = formattedEpisode(1,{route:"playback"}), right = suppliedEpisode(provider,2);
+    const other = { ...suppliedEpisode(provider,3),url:right.url };
+    assert.equal((await fromFormat(t,first,[right,other]))?.url,undefined);
+  });
+}
+
+for (const mode of ["Next","drawer","EOF","My audio"]) {
+  test("the catalogue premiere vetoes a different edition in Detail (" + mode + ")",async t => {
+    const first = formattedEpisode(1), older = formattedEpisode(2), right = formattedEpisode(2,{team:"Other"});
+    older.url = older.url.replace("/Harbour.","/Harbour.1999.");
+    older.behaviorHints.filename = older.behaviorHints.filename.replace("Harbour.","Harbour.1999.");
+    older.description = older.behaviorHints.filename;
+    const f = fixture(id => [addon("a",...(id.endsWith(":1") ? [first] : [older,right]))]);
+    f.meta = async () => ({...series,releaseInfo:"2022–2026"});
+    globalThis.detailSettings = {preferredAudioOnly:mode === "My audio",audioLang:"en"};
+    t.after(() => { closeDetail(); globalThis.detailSettings = {}; });
+    await watchEpisode(newHost(),1);
+    const start = f.played[0].options;
+    start.onSourceOutcome(first.url,{kind:"played",width:1920,height:1080},{language:"en",current:()=>true});
+    if (mode === "drawer") start.browse.play(start.browse.episodes()[1]);
+    else if (mode === "Next") start.onNextEpisode();
+    else {
+      start.onPrepareNextEpisode(); await flush();
+      assert.equal(await start.onPreloadNextEpisode(),null);
+      start.onNextEpisode("eof");
+    }
+    await flush();
+    assert.equal(f.played[1]?.url,right.url);
   });
 }

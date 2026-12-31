@@ -786,7 +786,7 @@ function listedEpisodes(owner: DetailState, meta: MetaItem, source: "original" |
       if (typeof row?.id === "string" && withheldForResume(row)) (owner.withheldResumeEpisodes ??= new Set()).add(row.id);
     }
     flagEpisodeConflicts(owner.id, meta.videos, videos, owner.ambiguousEpisodes);
-    if (source === "original" && !owner.ambiguousEpisodes.size && owner.id === meta.id) noteEpisodeNumbers(owner.id, meta.videos, videos);
+    if (source === "original" && !owner.ambiguousEpisodes.size && owner.id === meta.id) noteEpisodeNumbers(owner.id, meta.videos, videos, meta.releaseInfo);
     if (owner.chartCurrent) {
       noteEpisodeLengths(meta.videos, videos);
       owner.shuffleBlocked = shuffleVetoes(owner.id, meta.videos);

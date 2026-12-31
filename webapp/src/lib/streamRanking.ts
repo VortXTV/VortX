@@ -1034,9 +1034,13 @@ const AUDIO_ISO_CODES: Readonly<Record<string, string>> = {
 
 // A link or a positive add-on claim can inform the instant filter. Neither proves an account cache hit.
 function negativeCacheClaim(text: string): boolean {
-  return text.includes("⏳") || text.includes("⬇") || text.includes("uncached") || text.includes("not ready") ||
+  // Affirmative download labels describe a ready link. Leave every
+  // other negative signal visible, including a transfer to a service.
+  const pendingDownload = text.includes("download") && /(?<![a-z0-9])download(?![a-z0-9])/.test(text.replace(
+    /\b(?:ready[ \t]+to[ \t]+download|direct[ \t]+download|download[ \t]+ready)\b(?![ \t]+(?:to|into|on)\b)/g, ""));
+  return pendingDownload || text.includes("⏳") || text.includes("⬇") || text.includes("uncached") || text.includes("not ready") ||
     text.includes("❌") || text.includes("🎟") || PENDING_SERVICE.test(text) ||
-    /(?<![a-z0-9])(?:download|not[ ._-]+(?:yet[ ._-]+)?(?:in[ ._-]+)?(?:cached?|available|ready|instant)|cache[: ._-]+miss)(?![a-z0-9])/.test(text) ||
+    /(?<![a-z0-9])(?:not[ ._-]+(?:yet[ ._-]+)?(?:in[ ._-]+)?(?:cached?|available|ready|instant)|cache[: ._-]+miss)(?![a-z0-9])/.test(text) ||
     /(?:^|[⚡\]|:·{\n])[ \t]*(?:downloading|waiting|pending|queued|unavailable)[ \t]*(?=$|[|:·}\n])/u.test(text) ||
     /(?:^|[^a-z0-9])(?:not|non|no|un)[\s_-]*(?:yet[\s_-]*)?(?:cached?|instant|ready)(?![a-z0-9])/.test(text) ||
     /(?:^|[^a-z0-9])(?:cache[\s_-]*(?:miss|pending)|(?:cached?|instant)[:\s=_-]*[\[(]?\s*(?:false|no|0))(?![a-z0-9])/.test(text);
@@ -1609,6 +1613,9 @@ export function episodeFileFacts(stream: Stream, episode: Video, path: string, s
   const badges = chapterBadges(stream, path);
   let bonus = false;
   const tags = text.split(/[\r\n/]/).map(line => {
+    // A trailing clip marker may look like the release team's credit.
+    // Check the original member before stripping that credit for audio.
+    if (AUDIO_CHAPTER.test(line) && /[-_](?:samples?|trailers?|preview|extras?|bonus)\.(?:mkv|mp4|m4v|webm|avi|mov)$/.test(line)) bonus = true;
     const audio = read(withoutSecondaryLanguages(line), stream.behaviorHints?.filename ?? tail[tail.length-1]);
     // A show name can itself include a year or a language.
     const numbered = AUDIO_CHAPTER.exec(audio);
