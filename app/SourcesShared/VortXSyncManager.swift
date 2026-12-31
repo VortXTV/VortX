@@ -809,20 +809,58 @@ final class VortXSyncManager: ObservableObject {
     private actor LegacyArchiveWorker {
         static let shared = LegacyArchiveWorker()
 
-        private func capture(_ plaintext: Data) throws -> VortxNativeBootstrapArchive.LegacyCapture {
+        struct WebsiteEdits: Sendable {
+            // A short-lived, copy-on-write reference to just this authenticated read.
+            let plaintext: Data
+            func checked(for source: Data) throws -> Self {
+                try Task.checkCancellation()
+                guard source == plaintext else { throw VortxNativeError.superseded }
+                return self
+            }
+            let profiles: [VortxJSON]
+            let addons: [VortxJSON]
+        }
+
+        private func decode(_ plaintext: Data) throws -> [String: Any] {
             guard !Thread.isMainThread else { throw VortxNativeError.unavailable }
             try Task.checkCancellation()
             let source = try VortXSyncManager.decodeDecryptedSyncDocument(plaintext)
             try Task.checkCancellation()
-            return try VortxNativeBootstrapArchive.captureLegacyDocument(source, diagnostics: {
+            return source
+        }
+
+        // Process only the immutable bytes of this response. Do not cache edits
+        // across pulls, profiles or accounts, or relax either admission check.
+        private func website(_ source: [String: Any], plaintext: Data) throws -> WebsiteEdits {
+            let start = DispatchTime.now().uptimeNanoseconds
+            let profiles = try VortXSyncManager.nativeWebsiteEvents(source)
+            try Task.checkCancellation()
+            let middle = DispatchTime.now().uptimeNanoseconds
+            let addons = try VortXSyncManager.nativeWebsiteAddonEvents(source)
+            try Task.checkCancellation()
+            let finish = DispatchTime.now().uptimeNanoseconds
+            if finish - start >= 8_000_000 {
+                DiagnosticsLog.log("sync", "operation=native_account_merge stage=website_edits profilesMs=\((middle - start) / 1_000_000) addonsMs=\((finish - middle) / 1_000_000)")
+            }
+            return .init(plaintext: plaintext, profiles: profiles, addons: addons)
+        }
+
+        func website(_ plaintext: Data) throws -> WebsiteEdits {
+            try website(decode(plaintext), plaintext: plaintext)
+        }
+
+        private func capture(_ source: [String: Any]) throws -> VortxNativeBootstrapArchive.LegacyCapture {
+            try VortxNativeBootstrapArchive.captureLegacyDocument(source, diagnostics: {
                 DiagnosticsLog.log("native-profiles", $0)
             })
         }
 
-        func project(_ plaintext: Data) throws -> (VortxNativeBootstrapArchive.LegacyCapture, VortxJSON) {
-            let captured = try capture(plaintext)
+        func project(_ plaintext: Data, validated: WebsiteEdits? = nil) throws -> (VortxNativeBootstrapArchive.LegacyCapture, VortxJSON, WebsiteEdits) {
+            let source = try decode(plaintext)
+            let captured = try capture(source)
             try Task.checkCancellation()
-            return (captured, try JSONDecoder().decode(VortxJSON.self, from: captured.document))
+            let edits = try validated?.checked(for: plaintext) ?? website(source, plaintext: plaintext)
+            return (captured, try JSONDecoder().decode(VortxJSON.self, from: captured.document), edits)
         }
 
         func encode(_ capture: VortxNativeBootstrapArchive.LegacyCapture, material: Data?, authenticatedSourceArchive: Data?) throws -> Data {
@@ -833,7 +871,7 @@ final class VortXSyncManager: ObservableObject {
         }
 
         func bootstrap(_ hostProjection: Data) throws -> Data {
-            try encode(capture(hostProjection), material: nil, authenticatedSourceArchive: nil)
+            try encode(capture(decode(hostProjection)), material: nil, authenticatedSourceArchive: nil)
         }
     }
 
@@ -886,6 +924,16 @@ final class VortXSyncManager: ObservableObject {
                 }
             }
             return (result, pending)
+        }
+    }
+
+    /// Migration has already validated these edits from the same plaintext.
+    /// Otherwise read them before watchlist validation and before snapshotting edits.
+    private func checkedWebsiteEdits(_ plaintext: Data, prepared: NativeLegacyPreparation?,
+                                     enforceMountedFence: Bool = true) async throws -> LegacyArchiveWorker.WebsiteEdits {
+        if let prepared { return try prepared.website.checked(for: plaintext) }
+        return try await checkedLegacyRead(enforceMountedFence: enforceMountedFence) {
+            try await LegacyArchiveWorker.shared.website(plaintext)
         }
     }
 
@@ -1009,17 +1057,18 @@ final class VortXSyncManager: ObservableObject {
         return actor
     }
 
-    private static func nativeLegacyMaterial(_ document: [String: Any]) throws -> Data {
+    private static func nativeLegacyMaterial(_ document: [String: Any]) async throws -> Data {
         guard let roster = resolveRoster(from: document, fullOnly: true),
               roster.profiles.filter(\.isOwner).count == 1,
               let owner = roster.profiles.first(where: \.isOwner) else { throw VortxNativeError.invalidSnapshot }
-        _ = try nativeWebsiteEvents(document)
-        _ = try nativeWebsiteAddonEvents(document)
-        return try VortxLegacyBootstrapMaterial.encode(document: JSONSerialization.data(withJSONObject: document),
+        let bytes = try JSONSerialization.data(withJSONObject: document)
+        _ = try await LegacyArchiveWorker.shared.website(bytes)
+        return try VortxLegacyBootstrapMaterial.encode(document: bytes,
                                                        roster: roster.profiles, ownerProfileID: owner.id,
                                                        rosterModifiedSeconds: roster.modified, deferProfileEdits: true)
     }
     private struct NativeLegacyPreparation {
+        let website: LegacyArchiveWorker.WebsiteEdits
         let material: Data
         let archiveCapture: VortxNativeBootstrapArchive.LegacyCapture
         let authority: VortxNativeOwnAccountProducer.Authority?
@@ -1161,7 +1210,8 @@ final class VortXSyncManager: ObservableObject {
                                              enforceMountedFence: Bool = true,
                                              ownerHistoryRead: VortxNativeSession.OwnerHistoryCheckpointRead? = nil,
                                              sourcePlaintext: Data, cloudAuthority: ReceivedProviderCloudAuthority,
-                                             carriers: VortxNativeOwnerHistoryIngress.Carriers?) async throws -> NativeLegacyPreparation {
+                                             carriers: VortxNativeOwnerHistoryIngress.Carriers?,
+                                             validated: LegacyArchiveWorker.WebsiteEdits? = nil) async throws -> NativeLegacyPreparation {
         // Consume only this authenticated read or the typed checkpoint. A missing carrier
         // in a valid legacy read is distinct from having no read to authorize the conversion.
         guard isCurrent(capture), let roster = Self.resolveRoster(from: document, fullOnly: true),
@@ -1273,8 +1323,8 @@ final class VortXSyncManager: ObservableObject {
         // legacy source. Keep it out of every source receipt and the credential-free archive.
         let projectionStarted = DispatchTime.now().uptimeNanoseconds
         try cloudAuthority.withActive {}
-        let (archiveCapture, sourceDocument) = try await checkedLegacyRead(enforceMountedFence: enforceMountedFence) {
-            try await LegacyArchiveWorker.shared.project(sourcePlaintext)
+        let (archiveCapture, sourceDocument, website) = try await checkedLegacyRead(enforceMountedFence: enforceMountedFence) {
+            try await LegacyArchiveWorker.shared.project(sourcePlaintext, validated: validated)
         }
         try cloudAuthority.withActive {}
         try ownerHistoryRead?.originalRead.withActive {}
@@ -1379,8 +1429,6 @@ final class VortXSyncManager: ObservableObject {
             guard isCurrent(capture), ProfileStore.shared.activeID == selectedProfile else { throw VortxNativeError.superseded }
         }
         try authority.withActive {}
-        _ = try Self.nativeWebsiteEvents(document)
-        _ = try Self.nativeWebsiteAddonEvents(document)
         let freshIDs = Set(sources.map(\.profileID))
         let envelopes = retainedEnvelopes.filter { !freshIDs.contains($0.profileID) }
         let deferred = try VortxLegacyBootstrapMaterial.classifyDeferredOwnAccountOverlays(document: documentBytes,
@@ -1488,10 +1536,10 @@ final class VortXSyncManager: ObservableObject {
             guard let binding = captured.first(where: { $0.profileID == source.profileID }) else { throw VortxNativeError.invalidSnapshot }
             try CoreBridge.stageNativeCredential(token: binding.token, source: source, transactionID: nil, capture: capture, authority: authority)
         }
-        return .init(material: preparation.material, archiveCapture: archiveCapture, authority: authority, sourceArchive: preparedArchive,
+        return .init(website: website, material: preparation.material, archiveCapture: archiveCapture, authority: authority, sourceArchive: preparedArchive,
                      initialPendingOwnProfileIDs: missingOwn)
     }
-    private static func nativeWebsiteEvents(_ document: [String: Any]) throws -> [VortxJSON] {
+    nonisolated private static func nativeWebsiteEvents(_ document: [String: Any]) throws -> [VortxJSON] {
         let carrier = try document["profileEditEvents"].map { try JSONDecoder().decode(VortxJSON.self, from: JSONSerialization.data(withJSONObject: $0)) }
         var events = try VortxNativeProfileEditHost.events(carrier)
         if let raw = document["profileEdits"] {
@@ -1508,7 +1556,7 @@ final class VortXSyncManager: ObservableObject {
         try VortxNativeProfileEditHost.validateSource(events)
         return events
     }
-    private static func nativeWebsiteAddonEvents(_ document: [String: Any]) throws -> [VortxJSON] {
+    nonisolated private static func nativeWebsiteAddonEvents(_ document: [String: Any]) throws -> [VortxJSON] {
         let carrier = try document["webAddonEdits"].map {
             try JSONDecoder().decode(VortxJSON.self, from: JSONSerialization.data(withJSONObject: $0, options: [.fragmentsAllowed]))
         }
@@ -1821,9 +1869,15 @@ final class VortXSyncManager: ObservableObject {
         let probe = try VortxEncryptedCheckpointStore(directory: directory, key: SymmetricKey(data: keyBytes), installationKey: VortxNativeInstallationKey.loadOrCreate())
         // Preserve historical, already-mounted provisional checkpoints and every edit in them.
         if try probe.authenticatedCheckpoint(scope: scope) != nil { return baseline }
+        let material = try await checkedLegacyRead(enforceMountedFence: false) {
+            try await Self.nativeLegacyMaterial(baseline)
+        }
+        try cloudAuthority.withActive {}
+        guard isCurrent(capture), dataKey == keyBytes,
+              try probe.authenticatedCheckpoint(scope: scope) == nil else { throw VortxNativeError.superseded }
         var candidate = baseline
         let sync = try VortxNativeSession.detachedLegacySync(scope: scope, ownerName: owner.name,
-                                                            material: Self.nativeLegacyMaterial(baseline), abi: VortxCABI())
+                                                            material: material, abi: VortxCABI())
         candidate["nativeSync"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(sync))
         let host = try VortxNativeHostPreferences(scope: scope, actor: nativeHostActor(capture: capture))
         candidate["nativeHostPreferences"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(host.document))
@@ -2284,11 +2338,6 @@ final class VortXSyncManager: ObservableObject {
                 if !openFromCheckpoint {
                     prepared = try await self.prepareNativeLegacyMaterial(document, capture: capture, enforceMountedFence: false,
                                                                          sourcePlaintext: documentBytes, cloudAuthority: cloudAuthority, carriers: carriers)
-                } else if self.nativeLegacyConversionDecision(document, capture: capture).convert {
-                    launchConversion = Task { @MainActor in
-                        try await self.prepareNativeLegacyMaterial(document, capture: capture, enforceMountedFence: false,
-                                                                   sourcePlaintext: documentBytes, cloudAuthority: cloudAuthority, carriers: carriers)
-                    }
                 }
                 stage = "legacy_watchlists"
                 @MainActor func validateRestoreSource() throws {
@@ -2298,6 +2347,16 @@ final class VortXSyncManager: ObservableObject {
                           try probe.readHostPreferences(scope: scope) == preparationHost else { throw VortxNativeError.superseded }
                     try cloudAuthority.withActive {}
                     try prepared?.authority?.withActive {}
+                }
+                let website = try await self.checkedWebsiteEdits(documentBytes, prepared: prepared, enforceMountedFence: false)
+                try validateRestoreSource()
+                // The checkpoint opens immediately. Pass this exact validation to its
+                // deferred conversion instead of processing the same edit queues twice.
+                if openFromCheckpoint && self.nativeLegacyConversionDecision(document, capture: capture).convert {
+                    launchConversion = Task { @MainActor in
+                        try await self.prepareNativeLegacyMaterial(document, capture: capture, enforceMountedFence: false,
+                                                                   sourcePlaintext: documentBytes, cloudAuthority: cloudAuthority, carriers: carriers, validated: website)
+                    }
                 }
                 let watchlists = try await self.nativeLegacyWatchlists(document, validating: validateRestoreSource)
                 let material = prepared?.material
@@ -2369,8 +2428,8 @@ final class VortXSyncManager: ObservableObject {
                 do {
                     stage = "account_merge"
                     let hostRemote = carriers.host
-                    let websiteEvents = try Self.nativeWebsiteEvents(document)
-                    let websiteAddonEvents = try Self.nativeWebsiteAddonEvents(document)
+                    let websiteEvents = website.profiles
+                    let websiteAddonEvents = website.addons
                     if hadCheckpoint || remoteNative != nil || hostRemote != nil || !websiteEvents.isEmpty || !websiteAddonEvents.isEmpty || !watchlists.isEmpty {
                         let action = remoteNative.map { VortxJSON.object(["type": .string("merge_native_sync"), "document": $0]) } ?? .object(["type": .string("get_state")])
                         _ = try await session.dispatch([String(decoding: JSONEncoder().encode(action), as: UTF8.self)], now: UInt64(Date().timeIntervalSince1970), legacyMaterial: material, hostRemote: hostRemote,
@@ -6057,6 +6116,10 @@ final class VortXSyncManager: ObservableObject {
             try cloudAuthority.withActive {}
             let remote = carriers.native
             let hostRemote = carriers.host
+            exportStage = "website_edits"
+            let website = try await checkedWebsiteEdits(originalPlaintext, prepared: prepared)
+            try cloudAuthority.withActive {}
+            guard isCurrent(capture), sourceIsCurrent() else { return nil }
             exportStage = "legacy_watchlists"
             let legacyWatchlists = try await self.nativeLegacyWatchlists(doc) {
                 try cloudAuthority.withActive {}
@@ -6067,10 +6130,8 @@ final class VortXSyncManager: ObservableObject {
             exportedDirtySettings = dirtySettings
             var globalEdits = try nativeGlobalEdits()
             exportedDirtySettings = nativeDirtySettingsForExport(globalEdits, snapshot: exportedDirtySettings)
-            exportStage = "profile_events"
-            let websiteEvents = try Self.nativeWebsiteEvents(doc)
-            exportStage = "addon_events"
-            let websiteAddonEvents = try Self.nativeWebsiteAddonEvents(doc)
+            let websiteEvents = website.profiles
+            let websiteAddonEvents = website.addons
             let hostRemoteRaw = read.slices.host
             exportStage = "native_merge"
             var receipt = try await CoreBridge.shared.mergeNativeAccountDocumentReceipt(remote, hostRemote: hostRemote, capture: capture,
@@ -6284,8 +6345,11 @@ final class VortXSyncManager: ObservableObject {
         if standDownIfSuperseded, nativeDocumentCommitGeneration != commitGeneration { throw VortxNativeError.superseded }
         let remote = carriers.native
         let hostRemote = carriers.host
-        let websiteEvents = try Self.nativeWebsiteEvents(doc)
-        let websiteAddonEvents = try Self.nativeWebsiteAddonEvents(doc)
+        let website = try await checkedWebsiteEdits(originalPlaintext, prepared: prepared)
+        try cloudAuthority.withActive {}
+        try prepared?.authority?.withActive {}
+        let websiteEvents = website.profiles
+        let websiteAddonEvents = website.addons
         let watchlists = try await nativeLegacyWatchlists(doc) {
             try cloudAuthority.withActive {}
             try prepared?.authority?.withActive {}
@@ -8426,8 +8490,11 @@ extension VortXSyncManager {
                 sourcePlaintext: hostBytes, cloudAuthority: cloudAuthority, carriers: nil)
         } else { legacy = nil }
         try read.withActive {}
-        let websiteEvents = try Self.nativeWebsiteEvents(document)
-        let addonEvents = try Self.nativeWebsiteAddonEvents(document)
+        let website = try await checkedWebsiteEdits(hostBytes, prepared: legacy)
+        try read.withActive {}
+        try cloudAuthority.withActive {}
+        let websiteEvents = website.profiles
+        let addonEvents = website.addons
         let watchlists = try await nativeLegacyWatchlists(document) {
             try cloudAuthority.withActive {}
             try legacy?.authority?.withActive {}

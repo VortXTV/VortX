@@ -84,11 +84,7 @@ struct SyncMainActorBudget {
         measure("legacy roster") {
             precondition(MergeBudget.resolveRoster(from: parsed, fullOnly: true)?.profiles.count == profiles.count)
         }
-        try measure("website events") {
-            let profiles = try MergeBudget.nativeWebsiteEvents(parsed)
-            let addons = try MergeBudget.nativeWebsiteAddonEvents(parsed)
-            precondition(profiles.count == 1 && addons.count == 1)
-        }
+        try await checkWebsiteEdits(merge)
         try await checkWatchlists(merge, parsed, profiles, titles)
         print("Sync main-actor budget: \(plaintext.count) byte account file, median of \(runs) runs on this Mac")
         func line(_ name: String, _ milliseconds: Double) {
@@ -100,6 +96,47 @@ struct SyncMainActorBudget {
         precondition(steps.allSatisfy { $0.milliseconds > 0 }, "every step was measured")
         try await checkResponsiveness(plaintext, reference: parsed)
         try await checkArchive(merge, plaintext: plaintext, reference: parsed)
+    }
+
+    @MainActor private static func checkWebsiteEdits(_ merge: MergeBudget) async throws {
+        // A large legacy edit can sit next to tiny modern edits for years.
+        let adds = (0..<4_400).map { ["id": "tt\(1_000_000 + $0)", "name": "Movie \($0)", "type": "movie"] }
+        let document: [String: Any] = [
+            "profileEdits": ["libraryAdds": [UUID().uuidString: adds]],
+            "profileEditEvents": ["schemaVersion": 2, "events": [["eventId": "newer"]]],
+            "webAddonEdits": ["schemaVersion": 1, "events": [["eventId": "addon"]]]
+        ]
+        let bytes = try JSONSerialization.data(withJSONObject: document)
+        let expected = try VortXSyncManager.nativeWebsiteEvents(document)
+        let expectedAddons = try VortXSyncManager.nativeWebsiteAddonEvents(document)
+        let heartbeat = Heartbeat()
+        let ticker = Task { @MainActor in
+            while !Task.isCancelled {
+                heartbeat.sample()
+                try await Task.sleep(for: .milliseconds(8))
+            }
+        }
+        defer { ticker.cancel() }
+        let edits = try await merge.checkedWebsiteEdits(bytes, prepared: nil)
+        heartbeat.sample()
+        ticker.cancel()
+        precondition(heartbeat.samples > 2, "large website edits blocked the main actor")
+        precondition(edits.profiles.count == 2 && edits.profiles == expected && edits.addons == expectedAddons)
+        for invalid in [#"{"profileEditEvents":{"schemaVersion":-1,"events":[]}}"#,
+                        #"{"webAddonEdits":{"schemaVersion":1,"events":[{"eventId":"a"},{"eventId":"a"}]}}"#,
+                        #"{"profileEdits":{"libraryAdds":{"a":[{"authKey":"synthetic"}]}}}"#] {
+            do {
+                _ = try await merge.checkedWebsiteEdits(Data(invalid.utf8), prepared: nil)
+                preconditionFailure("unvalidated edits reached the merge")
+            } catch {}
+        }
+        let changed = Task { @MainActor in merge.nativeDocumentCommitGeneration &+= 1 }
+        do {
+            _ = try await merge.checkedWebsiteEdits(bytes, prepared: nil)
+            preconditionFailure("a stale projection escaped the source fence")
+        } catch VortxNativeError.superseded {}
+        await changed.value
+        print(String(format: "  PASS 4400 library adds and both website queues, %d samples, longest main interval %.1f ms", heartbeat.samples, heartbeat.maxGap))
     }
 
     @MainActor private static func checkArchive(_ merge: MergeBudget, plaintext: Data, reference: [String: Any]) async throws {
@@ -118,7 +155,28 @@ struct SyncMainActorBudget {
         }
         defer { ticker.cancel() }
         let worker = MergeBudget.LegacyArchiveWorker.shared
-        let (capture, document) = try await merge.checkedLegacyRead { try await worker.project(plaintext) }
+        let (capture, document, edits) = try await merge.checkedLegacyRead { try await worker.project(plaintext) }
+        let reused = try await merge.checkedWebsiteEdits(plaintext, prepared: .init(website: edits))
+        precondition(reused.profiles.count == 1 && reused.addons.count == 1)
+        let (_, _, deferred) = try await worker.project(plaintext, validated: reused)
+        precondition(deferred.profiles == edits.profiles && deferred.addons == edits.addons)
+        let other = Data("{}".utf8)
+        do {
+            _ = try await merge.checkedWebsiteEdits(other, prepared: .init(website: edits))
+            preconditionFailure("an unrelated response supplied website edits")
+        } catch VortxNativeError.superseded {}
+        do {
+            _ = try await worker.project(other, validated: reused)
+            preconditionFailure("launch conversion used another response")
+        } catch VortxNativeError.superseded {}
+        let cancelled = Task { @MainActor in
+            withUnsafeCurrentTask { $0?.cancel() }
+            _ = try await merge.checkedWebsiteEdits(plaintext, prepared: .init(website: edits))
+        }
+        do {
+            try await cancelled.value
+            preconditionFailure("a cancelled restore reused website edits")
+        } catch is CancellationError {}
         let result = try await merge.checkedLegacyRead {
             try await worker.encode(capture, material: nil, authenticatedSourceArchive: nil)
         }
@@ -356,6 +414,7 @@ struct SyncMainActorBudget {
 // The worker and publication guards come from the manager. These controllable values are the
 // state the production method observes when the MainActor is free to change owners mid-read.
 @MainActor final class MergeBudget {
+    struct NativeLegacyPreparation { let website: LegacyArchiveWorker.WebsiteEdits }
     @MainActor final class Authority {
         var id = UUID()
         func capture() -> UUID { id }
@@ -383,7 +442,13 @@ struct SyncMainActorBudget {
 @MainActor enum ContinueWatchingPreferences { static var selectionEpoch: UInt64 = 0 }
 enum DiagnosticsLog {
     static func log(_ category: String, _ message: String) {
-        precondition(category == "sync" && message.range(of: #"^operation=native_account_merge stage=watchlists prepareMs=[0-9]+ validateMs=[0-9]+$"#,
-                                                        options: .regularExpression) != nil)
+        if message.contains("stage=website_edits") {
+            precondition(!Thread.isMainThread && category == "sync")
+            precondition(message.range(of: #"^operation=native_account_merge stage=website_edits profilesMs=[0-9]+ addonsMs=[0-9]+$"#,
+                                       options: .regularExpression) != nil)
+        } else {
+            precondition(category == "sync" && message.range(of: #"^operation=native_account_merge stage=watchlists prepareMs=[0-9]+ validateMs=[0-9]+$"#,
+                                                            options: .regularExpression) != nil)
+        }
     }
 }
