@@ -176,17 +176,17 @@ internal fun List<StreamSource>.orderedForUpNext(
         !prior.sameVideo(origin) || prior.sameVideo(target.id)) return this
     if (prior.installation == null || groups.count { LastStreamStore.installationKey(it, profile) == prior.installation } != 1)
         return this
-    val edition = filter { prior.followsEdition(it, groups, profile, target.season, target.episode) }.toSet()
-    val watched = edition.firstOrNull()
+    val hint = prior.withUpNextFormat(this, groups, profile, target.season, target.episode)
     return mapNotNull { row ->
-        val same = row in edition
+        val match = hint.upNextMatch(row, groups, profile, target.season, target.episode)
+        if (match == LastStreamStore.UpNextMatch.CONFLICT) return@mapNotNull null
         val voice = WatchedRelease.upNextAudioRank(row, prior.dialogue, target.title, prefs) ?: return@mapNotNull null
-        // A different team with a fitting or unknown main track is preferable
-        // to spending both attempts on known incompatible copies.
+        // A fitting or unlabelled copy of the saved format comes before the
+        // watched team's other audio. Keep that team as the first fallback.
         row to when {
-            voice == 2 -> if (same) 4 else 6
-            same -> voice
-            watched != null && WatchedRelease.sameUpNextFormat(watched, row) -> 2 + voice
+            voice == 2 -> if (match == LastStreamStore.UpNextMatch.TEAM) 4 else 6
+            match == LastStreamStore.UpNextMatch.TEAM -> voice
+            match == LastStreamStore.UpNextMatch.FORMAT -> 2 + voice
             else -> 5
         }
     }.sortedBy { it.second }.map { it.first }

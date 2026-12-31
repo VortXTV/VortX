@@ -1788,44 +1788,59 @@ internal class WatchedRelease private constructor(
                 .mapNotNull { languageNames[it.value.lowercase()] }.distinct().singleOrNull()
         }
 
-        // A device-only ordering hint for Up Next. Require an independently
-        // numbered, named file with a full edition, never a delivery URL or token.
-        internal fun editionFields(row: StreamSource, season: Int, number: Int): List<String>? {
-            val group = row.bingeGroup?.takeIf(String::isNotBlank) ?: return null
+        // Only a named, numbered member can contribute a device-local ordering hint.
+        // Keep the original filename for episode, delivery and audio checks.
+        internal data class UpNextEdition(
+            val series: String, val country: String?, val years: List<IntRange>, val family: String?,
+            val file: StreamRanking.EpisodeFile, val service: StreamRanking.ServiceProvider,
+            val independent: Boolean, val conflict: Boolean, val originalSeries: String,
+        ) {
+            fun agreesWithYear(year: Int?) = year == null || years.all {
+                year in it || it.first == it.last && kotlin.math.abs(year - it.first) == 1
+            }
+        }
+
+        internal fun editionFields(row: StreamSource, season: Int, number: Int): UpNextEdition? {
             val name = row.filename ?: return null
             if (row.isTorrent || row.isUsenet || row.liveEvidence || row.isMediaServer || row.vortxProvider != null ||
                 row.sourceInstallation == null || row.nativePlaybackToken.isNullOrBlank() ||
                 !name.isVideoMember() || name != row.member() || season <= 0 || number <= 0 ||
                 episodeFileClaim(name, DebridResolver.Episode(season, number)) != true) return null
-            val series = seriesPrefix(name) ?: return null
+            val original = seriesPrefix(name) ?: return null
             val link = row.url?.toHttpUrlOrNull() ?: return null
             val leaf = link.pathSegments.lastOrNull(String::isNotEmpty) ?: return null
             if (!link.episodeLinkAgrees(season, number) || leaf.isVideoMember() && leaf != name ||
-                name.namesClip(series, null) || behindScenes.containsMatchIn(name.episodeTags(null))) return null
-            val edition = StreamRanking.mediaFileTags(name)
-            val family = row.languageGroup()?.family ?: row.fileFamily() ?: group
-            return listOf(row.addon, family, series, (edition.height ?: return null).toString(),
-                (edition.grade ?: return null).toString(), edition.team ?: return null,
-                row.deliveryService(stable = true).name)
-        }
+                name.namesClip(original, null) || behindScenes.containsMatchIn(name.episodeTags(null))) return null
+            val independent = row.independentEdition() != null
+            val family = row.languageGroup()?.family ?: row.fileFamily() ?: row.bingeGroup?.takeIf(String::isNotBlank)
+            if (family == null && !independent) return null
 
-        // Compare only the freshly witnessed release. The saved key never
-        // authorizes a new installation or a different cut on its own.
-        internal fun sameUpNextFormat(watched: StreamSource, row: StreamSource): Boolean {
-            val prior = watched.filename ?: return false
-            val member = row.filename ?: return false
-            if (watched.sourceInstallation !== row.sourceInstallation || watched.addon != row.addon ||
-                watched.deliveryService(true) != row.deliveryService(true) || seriesPrefix(prior) != seriesPrefix(member))
-                return false
-            val before = StreamRanking.mediaFileTags(prior)
-            val after = StreamRanking.mediaFileTags(member)
-            return before.height != null && before.grade != null && before.height == after.height && before.grade == after.grade
+            val file = name.releaseTags()
+            val title = if (name.startsWith('[') && file.team != null)
+                seriesPrefix(name.substringAfter(']').trimStart(' ', '.', '_', '-')) ?: return null else original
+            val series = EpisodeHeadings.base(EpisodeHeadings.edition(title))
+            val versions = (listOf(title) + EpisodeHeadings.labels(row)).filter {
+                EpisodeHeadings.base(EpisodeHeadings.edition(it)) == series
+            }
+            val regions = versions.map { EpisodeHeadings.edition(it) }.filter { it != series }.distinct()
+            val years = versions.mapNotNull { EpisodeHeadings.years(it) }
+            val services = buildSet {
+                add(row.deliveryService(true))
+                for (field in listOfNotNull(row.addon, row.title, row.description, row.quality, name, link.host) + link.pathSegments)
+                    serviceMarker.findAll(field).mapTo(this) { it.serviceClaim() }
+                remove(StreamRanking.ServiceProvider.UNKNOWN)
+            }
+            return UpNextEdition(series, regions.firstOrNull(), years, family, file,
+                services.firstOrNull() ?: StreamRanking.ServiceProvider.UNKNOWN, independent,
+                services.size > 1 || regions.size > 1, original)
         }
 
         internal fun upNextAudioRank(row: StreamSource, heard: String?, caption: String, prefs: SourcePrefsSnapshot): Int? {
             if (!row.groupAllows(prefs)) return null
             val allowed = prefs.audioLanguages.mapNotNull(::playbackAudioLanguage)
-            val wanted = listOfNotNull(heard).ifEmpty { allowed }
+            val wanted = listOfNotNull(heard?.takeIf {
+                !prefs.preferredAudioOnly || allowed.isEmpty() || it in allowed
+            }).ifEmpty { allowed }
             val series = seriesPrefix(row.filename.orEmpty())
             if (series == null) {
                 // A row without a numbered name has no file audio to contradict the viewer.

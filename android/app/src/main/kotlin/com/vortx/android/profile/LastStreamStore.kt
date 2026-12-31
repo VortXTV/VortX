@@ -5,7 +5,9 @@ import android.content.SharedPreferences
 import com.vortx.android.data.ContinueWatchingOwner
 import com.vortx.android.debrid.DebridCoordinator
 import com.vortx.android.debrid.DebridService
+import com.vortx.android.engine.StreamRanking
 import com.vortx.android.engine.WatchedRelease
+import com.vortx.android.engine.WatchedRelease.Companion.UpNextEdition
 import com.vortx.android.model.MediaRef
 import com.vortx.android.player.playbackAudioLanguage
 import com.vortx.android.player.warm.EpisodeLinkQuery
@@ -33,6 +35,15 @@ internal class LastStreamStore(
     private val prefs = context.applicationContext.getSharedPreferences(ProfileStore.PREFS_FILE, Context.MODE_PRIVATE)
     private var lastWriteAtMs = 0L
 
+    // Hints only compare already-admitted rows from this installation. Persist
+    // digests of labels and the technical facts, never a member name or link.
+    data class UpNextFormat(
+        val series: String, val family: String?, val country: String?, val service: String?,
+        val height: Int?, val grade: Int?, val year: Int?, val independent: Boolean,
+    )
+
+    enum class UpNextMatch { TEAM, FORMAT, OTHER, CONFLICT }
+
     data class Record(
         val mediaId: String,
         val mediaType: MediaType,
@@ -54,10 +65,50 @@ internal class LastStreamStore(
         val fileKey: String? = null,
         val editionKey: String? = null,
         val dialogue: String? = null,
+        val format: UpNextFormat? = null,
     ) {
-        fun followsEdition(row: StreamSource, groups: List<StreamGroup>, profile: String, season: Int, episode: Int) =
-            editionKey != null && installation != null && installation == installationFor(groups, row, profile) &&
-                editionKey == editionFor(row, season, episode)
+        // A record from before the format was saved can borrow it only from
+        // a current row that independently reproduces its full-edition digest.
+        fun withUpNextFormat(
+            rows: List<StreamSource>, groups: List<StreamGroup>, profile: String, season: Int, episode: Int,
+        ): Record {
+            if (format != null || editionKey == null || installation == null) return this
+            for (row in rows) {
+                if (installation != installationFor(groups, row, profile)) continue
+                val next = WatchedRelease.editionFields(row, season, episode) ?: continue
+                val file = next.file
+                if (next.conflict || file.team == null || file.grade == null || file.height == null || next.family == null)
+                    continue
+                if (editionKey == digest(row.addon, next.family, next.originalSeries, file.height.toString(),
+                        file.grade.toString(), file.team, next.service.name))
+                    return copy(editionKey = next.teamKey(row.addon), format = next.formatFor(row.addon))
+            }
+            return this
+        }
+
+        fun upNextMatch(
+            row: StreamSource, groups: List<StreamGroup>, profile: String, season: Int, episode: Int,
+        ): UpNextMatch {
+            if (editionKey == null || format == null || installation == null ||
+                installation != installationFor(groups, row, profile)) return UpNextMatch.OTHER
+            val next = WatchedRelease.editionFields(row, season, episode) ?: return UpNextMatch.OTHER
+            if (next.conflict) return UpNextMatch.CONFLICT
+            val candidate = next.formatFor(row.addon)
+            if (candidate.series != format.series) return UpNextMatch.OTHER
+            if (candidate.service != null && format.service != null && candidate.service != format.service ||
+                candidate.country != null && candidate.country != format.country ||
+                !next.agreesWithYear(mediaRef?.year) || !next.agreesWithYear(format.year) ||
+                !next.agreesWithYear(candidate.year)) return UpNextMatch.CONFLICT
+            if (candidate.country != format.country ||
+                format.height != null && candidate.height != null && format.height != candidate.height ||
+                format.grade != null && candidate.grade != null && format.grade != candidate.grade) return UpNextMatch.OTHER
+            val missingGroup = format.family == null || candidate.family == null
+            if (missingGroup && (!format.independent || !candidate.independent)) return UpNextMatch.OTHER
+            if ((missingGroup || format.family == candidate.family) && editionKey == next.teamKey(row.addon))
+                return UpNextMatch.TEAM
+            return if (format.height != null && format.grade != null && format.height == candidate.height &&
+                format.grade == candidate.grade) UpNextMatch.FORMAT else UpNextMatch.OTHER
+        }
 
         fun matches(source: StreamSource): Boolean =
             releaseKey != null && releaseKey == releaseKeyFor(source)
@@ -159,8 +210,12 @@ internal class LastStreamStore(
         val season = context?.season ?: refEpisode?.season
         val episode = context?.episode ?: refEpisode?.episode
         val edition = if (mediaType == MediaType.SERIES && installation != null && video != null &&
-            season != null && episode != null) editionFor(source, season, episode) else null
-        write(saved.copy(editionKey = edition, dialogue = edition?.let { playbackAudioLanguage(dialogue) }), receipt)
+            season != null && episode != null)
+            WatchedRelease.editionFields(source, season, episode)?.takeIf {
+                !it.conflict && it.file.team != null && it.agreesWithYear(it.years.firstOrNull()?.first)
+            } else null
+        write(saved.copy(editionKey = edition?.teamKey(source.addon), format = edition?.formatFor(source.addon),
+            dialogue = edition?.let { playbackAudioLanguage(dialogue) }), receipt)
         latestPosition = receipt
     }
 
@@ -321,6 +376,18 @@ internal class LastStreamStore(
         record.videoKey?.let { put("videoKey", it) }
         record.fileKey?.let { put("fileKey", it) }
         record.editionKey?.let { put("editionKey", it) }
+        record.format?.let { format ->
+            put("format", JSONObject().apply {
+                put("series", format.series)
+                put("family", format.family)
+                put("country", format.country)
+                put("service", format.service)
+                put("height", format.height)
+                put("grade", format.grade)
+                put("year", format.year)
+                put("independent", format.independent)
+            })
+        }
         record.dialogue?.let { put("dialogue", it) }
         record.releaseKey?.let { put("releaseKey", it) }
         put("positionMs", record.positionMs)
@@ -404,6 +471,11 @@ internal class LastStreamStore(
             videoKey = json.digestOrNull("videoKey"),
             fileKey = json.digestOrNull("fileKey"),
             editionKey = json.digestOrNull("editionKey"),
+            format = json.optJSONObject("format")?.let {
+                UpNextFormat(requireNotNull(it.digestOrNull("series")), it.digestOrNull("family"),
+                    it.digestOrNull("country"), it.digestOrNull("service"), it.optIntOrNull("height"),
+                    it.optIntOrNull("grade"), it.optIntOrNull("year"), it.optBoolean("independent"))
+            },
             dialogue = playbackAudioLanguage(json.optStringOrNull("dialogue")),
         ).let { saved ->
             if (saved.releaseKey == null && !json.has("releaseKey")) saved.copy(releaseKey = releaseKeyFor(saved.source))
@@ -465,8 +537,14 @@ internal class LastStreamStore(
         fun installationKey(group: StreamGroup, profile: String): String? =
             installationKey(group.pinOrigin, profile)?.takeIf { group.base.isNotBlank() }
 
-        private fun editionFor(row: StreamSource, season: Int, episode: Int): String? =
-            WatchedRelease.editionFields(row, season, episode)?.let { digest(*it.toTypedArray()) }
+        private fun UpNextEdition.teamKey(addon: String): String? =
+            file.team?.let { digest(addon, series, country, it) }
+
+        private fun UpNextEdition.formatFor(addon: String) = UpNextFormat(
+            digest(addon, series), family?.let { digest(addon, it) }, country?.let { digest(series, it) },
+            service.takeUnless { it == StreamRanking.ServiceProvider.UNKNOWN }
+                ?.let { digest(addon, it.name) }, file.height, file.grade, years.firstOrNull()?.first, independent,
+        )
 
         private fun installationFor(groups: List<StreamGroup>, source: StreamSource, profile: String): String? {
             val instance = source.sourceInstallation ?: return null
