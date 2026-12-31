@@ -1,7 +1,7 @@
 import type { Stream, Video } from "./types";
 import { networkOffline } from "./networkUse";
 import type { StreamGroup } from "./addon";
-import { additionalEpisode, headingLines, seasonBadge, seasonAudio, automaticQualityAllowed, conflictingEpisode, continuityFacts, englishDirectEvidence, episodeFileFacts, episodeGroupLanguage, episodeMemberFacts, isTorrent, linkAvailability, matchesDirectFile, matchesFileQuery,
+import { additionalEpisode, catalogueWords, headingLines, seasonBadge, seasonAudio, automaticQualityAllowed, conflictingEpisode, continuityFacts, englishDirectEvidence, episodeFileFacts, episodeGroupLanguage, episodeMemberFacts, isTorrent, linkAvailability, matchesDirectFile, matchesFileQuery,
   episodeSizeBytes, isPlayable, isWebReady, pickPreferred, pictureMode, playbackFallbacks, providerEpisodeFile, releaseClassScore, resolutionOf, score, sourceExpired, sourceTypeOf, webReadyPool, type PictureMode, type RankedGroup } from "./streamRanking";
 import { directPath } from "./sourceShortlist";
 import { isUsenetDirect, type ReleaseSnapshot } from "./usenetReleaseMemory";
@@ -343,15 +343,20 @@ export function fileNamespace(release: string) {
   return parts.join("|");
 }
 
-// Recognise shorter provider IDs only with an independent, measured
-// named-release match. They must never change renewal or file identity.
-function namedUploadId(group: string, file: string): string | undefined {
+// A namespace can compare independently proven named releases. It does
+// not establish file identity or authorize a renewal on its own.
+export function namedUploadId(group: string, file: string): string | undefined {
   const parts = group.split("|");
   const tail = parts.pop()!;
   if (parts.some(part => !part.trim())) return;
-  if (parts.length && tail === file) return JSON.stringify([...parts, "file"]);
+  if (file && tail === file && mediaSuffix.test(file)) return JSON.stringify([...parts, "file"]);
+  const prefixed = /^([a-z0-9][\w.-]{0,63})-[a-f0-9]{40}$/i.exec(tail);
+  if (prefixed) return JSON.stringify([...parts, prefixed[1], "dash-40"]);
+  if (/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(tail)) return JSON.stringify([...parts, "uuid"]);
   if (uploadId.test(tail) || /^[a-f0-9]{32}$/i.test(tail) ||
-      (parts.length && /^(?=.*\d)[a-f0-9]{4}$/i.test(tail))) return JSON.stringify([...parts, tail.length]);
+      (parts.length && /^(?:(?=.*\d)[a-f0-9]{4}|[a-f0-9]{8}|(?=.*\d)[a-z0-9]{8}|\d{1,19})$/i.test(tail))) {
+    return JSON.stringify([...parts, tail.length]);
+  }
 }
 
 function languageSuffix(before: string, after: string, height: number | null, grade: number) {
@@ -917,10 +922,22 @@ function episodeAddress(row: Stream, episode: Video, incoming: boolean, advance?
     if (/%(?:25|23|3f)/i.test(url.pathname) && (!namedFile || hint !== leaf || /[?#%]/.test(path.slice(0, -leaf.length)))) return;
     // Opaque route IDs and generic file leaves are common. A second spelled-out
     // movie or episode name in the route still contradicts the selected file.
+    const alias = namedHint && fullHint === file && named?.seasonal && named.explicit && publicMediaHost(url) &&
+      !proxy && !headers && !delivery.delivery && !returned &&
+      /^(?:stream|video|watch|play|file|movie|media|episode)[ ._-](s(\d{1,3})e(\d{1,4}))(\.(?:mp4|m4v|mkv|webm|mov))?$/i.exec(leaf);
+    if (alias) {
+      if (+alias[2] !== episode.season || +alias[3] !== episode.episode ||
+          (alias[4] && !file.toLowerCase().endsWith(alias[4].toLowerCase())) ||
+          !episodeTeam(file) || !resolutionOf({name:file}) || releaseClassScore({name:file}) <= 0) return;
+      // Only the generic service word is decoration. Keep the coordinate in
+      // the evidence, and the complete original path for route comparisons.
+      delivery.evidence = directory + alias[1];
+    }
     const short = named && /[ ._-]+s\d+e\d+\.[a-z0-9]{2,5}$/i.test(leaf) && namedEpisode(leaf, episode);
-    if (!delivery.opaqueLeaf && !namedTorbox && returned !== "comet" && leaf !== file && /\.[a-z0-9]{2,5}$/i.test(leaf) && /[. _]/.test(leaf.slice(0, leaf.lastIndexOf("."))) &&
+    if (!alias && !delivery.opaqueLeaf && !namedTorbox && returned !== "comet" && leaf !== file && /\.[a-z0-9]{2,5}$/i.test(leaf) && /[. _]/.test(leaf.slice(0, leaf.lastIndexOf("."))) &&
         normalizedName(leaf) !== normalizedName(file) &&
-        !(short && sameSeries(short.series, named!.series) && leaf.split(".").pop() === file.split(".").pop()) &&
+        !(short && (short.series === named!.series || short.series === withoutEdition(named!.series)) &&
+          leaf.split(".").pop() === file.split(".").pop()) &&
         !(named && /^(?:stream|video)[ ._-](?:v\d+|\d{3,4}p?)\.(?:mp4|m4v|mkv|webm|avi|mov)$/i.test(leaf)) &&
         !(named && /^s\d+e\d+\.\d{3,4}p\.[a-z0-9]{2,5}$/i.test(leaf) && leaf.split(".").pop() === file.split(".").pop())) return;
     let selector: string | undefined, endpoint: string | undefined;
@@ -995,8 +1012,7 @@ function episodeAddress(row: Stream, episode: Video, incoming: boolean, advance?
   } catch { return; }
 }
 
-const seriesName = (text: string) => text.normalize("NFKD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/^\[[^\]]+\][ ._-]+/, "")
-  .replace(/['’]/g, "").replace(/&/g, " and ").replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+const seriesName = (text: string) => catalogueWords(text.replace(/^\[[^\]]+\][ ._-]+/, ""));
 const withoutEdition = (title: string) => title.replace(/(?: (?:19|20)\d\d){1,2}$| (?:us|uk|au|ca|nz)$/, "");
 const sameSeries = (a: string, b: string) => a === b || withoutEdition(a) === b || a === withoutEdition(b) ||
   (/(?:19|20)\d\d$/.test(a) && /(?:19|20)\d\d$/.test(b) && withoutEdition(a) === withoutEdition(b));
@@ -1894,7 +1910,15 @@ function uploadCut(member: EpisodeMember) {
 // Do not use the audio label as an edition identifier. Keep video format,
 // release credit and cut intact even if the provider changes its captions.
 function uploadForm(file: string) {
-  return (file.toLowerCase().match(/(?<![a-z])(?:hevc|av1|avc|[hx][ ._]?26[45]|hdr(?:10(?:plus|\+)?)?|dv|dovi|dolby[ ._-]?vision|hlg|sdr|(?:8|10|12)[ ._-]?bit|extended|uncut|unrated|uncensored|directors?|theatrical|remaster(?:ed)?|imax|commentary)(?![a-z])/g) ?? []).join();
+  const tags = file.toLowerCase().match(/(?<![a-z])(?:hevc|av1|avc|[hx][ ._]?26[45]|hdr(?:10(?:plus|\+)?)?|dv|dovi|dolby[ ._-]?vision|hlg|sdr|(?:8|10|12)[ ._-]?bit|extended|uncut|unrated|uncensored|directors?|theatrical|remaster(?:ed)?|imax|commentary)(?![a-z])/g) ?? [];
+  const canon = tags.map(tag => {
+    if (/^(?:avc|[hx][ ._]?264)$/.test(tag)) return "h264";
+    if (/^(?:hevc|[hx][ ._]?265)$/.test(tag)) return "h265";
+    return tag.replace(/[ ._-]/g, "");
+  });
+  const unique = [...new Set(canon)].sort();
+  return { format: unique.filter(tag => !/^(?:8|10)bit$/.test(tag)).join(),
+    depth: unique.filter(tag => tag.endsWith("bit")).join() };
 }
 
 function sameNamedUpload(a: EpisodeMember, b: EpisodeMember) {
@@ -1904,7 +1928,15 @@ function sameNamedUpload(a: EpisodeMember, b: EpisodeMember) {
     !a.marked && !b.marked && !a.download && !b.download &&
     !!releaseClassScore({ name:a.file }) && releaseClassScore({ name:a.file }) === releaseClassScore({ name:b.file }) &&
     a.file.split(".").pop()?.toLowerCase() === b.file.split(".").pop()?.toLowerCase() &&
-    sourceTypeOf({ name:a.file }) === sourceTypeOf({ name:b.file }) && uploadForm(a.file) === uploadForm(b.file);
+    sourceTypeOf({ name:a.file }) === sourceTypeOf({ name:b.file }) && sameUploadForm(a.file, b.file);
+}
+
+// A missing bit-depth badge can coexist with an explicit 8 or 10 bit
+// declaration. Two conflicting badges still describe different encodes.
+function sameUploadForm(a: string, b: string) {
+  const before = uploadForm(a), after = uploadForm(b);
+  return before.format === after.format && (before.depth === after.depth ||
+    (!before.depth && /^(?:8|10)bit$/.test(after.depth)) || (!after.depth && /^(?:8|10)bit$/.test(before.depth)));
 }
 
 // Some providers assign a new group to every upload, including simple
@@ -2054,11 +2086,17 @@ export function episodeSource(groups: readonly StreamGroup[], stream: Stream, pr
   if (!episodeRequest(from, next, action)) return null;
   // An explicit move during opening can carry the last measured floor through
   // its verified successor. The new file has no picture to report yet.
-  if (!frame && (!previous?.height || !previous.member?.(stream, from) ||
-      !groups.some(group => previous.installedAt(group.transportUrl) && group.streams.includes(stream)))) return null;
+  let carried = false;
+  if (!frame) {
+    if (!previous?.height || !groups.some(group => previous.installedAt(group.transportUrl) && group.streams.includes(stream))) return null;
+    if (!previous.member?.(stream, from)) {
+      if (action === "retry" || !previous.member?.(stream, from, undefined, "advance")) return null;
+      carried = true;
+    }
+  }
   const context = title && seriesName(title);
   const advance = !!frame && !!context && action !== "retry";
-  const repeated = advance ? episodeCopies(groups, from).get(stream.url ?? "") : undefined;
+  const repeated = advance || carried ? episodeCopies(groups, from).get(stream.url ?? "") : undefined;
   if (repeated === null) return null;
   const current = episodeMember(stream, from, false, context, context, advance);
   if (!current || (frame && current.playlist !== !!frame.hls) ||
@@ -2075,12 +2113,15 @@ export function episodeSource(groups: readonly StreamGroup[], stream: Stream, pr
   const floor = minimum.floor === 1088 ? 1080 : minimum.floor;
   const namespace = fileNamespace(minimum.release);
   const upload = namespace && uploadRoute(current, minimum.release);
-  const namedGroup = !namespace && advance && namedUploadId(minimum.release, current.file);
+  const namedGroup = !namespace && (advance || carried) && namedUploadId(minimum.release, current.file);
   const grade = episodeGrade(stream, current.file);
   const titleLabel = (file: string, video: Video) => conflictingEpisode(file, video) && !conflictingEpisode(file, video, true);
   const currentTitle = titleLabel(current.file, from);
   const series = current.named?.series ?? context;
   const proven = !!frame && action !== "retry" && !!context && !!current.named && sameSeries(current.named.series, context);
+  // A handoff can confirm a rotating upload, never a new delivery route
+  // or decoder capability. Those still require a measured picture.
+  const verifiedUpload = proven || (carried && !!context && !!current.named && sameSeries(current.named.series, context));
   const named = proven && namedDelivery(stream, current);
   const proxy = proven && !named && namedDelivery(stream, current, true);
   let verifiedSource: boolean | undefined;
@@ -2101,7 +2142,7 @@ export function episodeSource(groups: readonly StreamGroup[], stream: Stream, pr
     const candidate = episodeMember(row, next, true, series, current.edition, proven && use === "advance");
     if (!candidate) return;
     const rotating = (!!namespace && fileNamespace(group) === namespace) ||
-      (!!namedGroup && use === "advance" && proven && namedGroup === namedUploadId(group, candidate.file) &&
+      (!!namedGroup && use === "advance" && verifiedUpload && namedGroup === namedUploadId(group, candidate.file) &&
         sameNamedUpload(current,candidate));
     const perFile = !group || !minimum.release || rotating;
     const suffix = !perFile ? languageSuffix(minimum.release, group, current.label, grade) : undefined;
@@ -2150,7 +2191,7 @@ export function episodeSource(groups: readonly StreamGroup[], stream: Stream, pr
     const sameUpload = rotating && !sameRelease && !!upload && candidate.named?.series === current.named?.series &&
       current.origin === candidate.origin && current.label === candidate.label && candidate.tier === current.tier &&
       upload === uploadRoute(candidate, group) && !sameMedia(row) && uploadCut(current) === uploadCut(candidate);
-    const sameStyle = use === "advance" && proven && rotating && !sameRelease && !sameMedia(row) &&
+    const sameStyle = use === "advance" && verifiedUpload && rotating && !sameRelease && !sameMedia(row) &&
       (sameUploadStyle(current,candidate) || (!!grade && sameNamedUpload(current,candidate)));
     const mixedTag = use === "advance" && rotating && !!current.team && !!current.label && current.label === candidate.label;
     if (!transfer && !sameStyle && !sameRelease && (!current.named?.series || !candidate.named || !current.named.cut ||

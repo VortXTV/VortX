@@ -10,7 +10,7 @@ import { onDemandVisit } from "../lib/onDemandVisit";
 import { releaseWithheld, stationAllowed } from "../lib/liveMultiviewPolicy";
 import type { LiveStationPanel } from "../lib/liveStation";
 import type { ResumeVisit } from "./homeWatch";
-import { canonicalAddress, cwSource, directFileRecovery, directRelease, playedFile, preferredFile, rememberProvider, resumeProvider, resumeRelease } from "../lib/continueSource";
+import { anotherFilmYear, canonicalAddress, cwSource, directFileRecovery, directRelease, listedResumeFiles, playedFile, preferredFile, rememberProvider, resumeEvidence, resumeProvider, resumeRelease, resumeTier, sameCopy } from "../lib/continueSource";
 import { continueInventoryAvailable, reliableMetadata, rememberContinueEpisodes } from "../lib/continueView";
 import type { MixVisit } from "./seriesMixes";
 import type { FocusedMovie } from "../lib/focusLookup";
@@ -101,7 +101,7 @@ import { openSeasonFiles } from "../lib/seasonFilesView";
 import { seasonSubtitles } from "../lib/seasonSubtitles";
 import { ambiguousEpisodeIds, chartable, SeasonChart, seasonLabel } from "./seasonChart";
 import { playbackQueue, queueLimit, queueTarget, type QueueVisit } from "../lib/playbackQueue";
-import { play, setSkipSegments, currentPlayToken, close as closePlayer, isPlayerOpen, type SourceOutcome } from "../lib/player";
+import { play, setSkipSegments, currentPlayToken, close as closePlayer, isPlayerOpen, type EpisodeRequest, type SourceOutcome } from "../lib/player";
 import { usenetRecovery } from "../lib/usenetRecovery";
 import { hasUsenetLinks, orderUsenetRows, usenetOrders, type UsenetOrder } from "../lib/usenetSort";
 import { browserOnline, countsAgainstLink, EMPTY_RELEASES, isUsenetDirect, webReleaseMemory, type ReleaseSnapshot } from "../lib/usenetReleaseMemory";
@@ -133,7 +133,7 @@ import { admittedGroups, allowAutomaticPlayback, bingePick, coldPick, coldSource
 import { upNextCard, upNextSettings, type UpNext } from "../lib/upNext";
 import { networkOffline, watchOffline } from "../lib/networkUse";
 import { preparedFresh } from "../lib/nextEpisodeTiming";
-import type { HopFacts } from "../lib/sourceStall";
+import { lines, playingFloor, type HopFacts } from "../lib/sourceStall";
 
 // The Detail page: a full-bleed backdrop with a gradient scrim, a logo/title hero, a meta row
 // (rating, year, runtime, genres), a primary Watch button that plays the best ranked source, a
@@ -301,8 +301,8 @@ type PlayHow = "viewer" | "binge";
 type EpisodeRun = {
   current: () => boolean;
   shown: Map<Video, string>;
-  pending?: { token: number; from: Video; target: Video };
-  keep?: () => boolean;
+  pending?: { token: number; from: Video; target: Video; request: EpisodeRequest };
+  keep?: (temporary?: boolean) => boolean;
   pressed?: { target: Video; at: number };
 };
 type PlayPosition = { seconds?: number; start?: "drawer" | "next"; run?: EpisodeRun };
@@ -674,6 +674,10 @@ export async function openDetail(
       const key = !offered?.chooseSource && offered?.entry.resumeId === sourceId && resumeFile(page);
       const resume: ResumeLookup | undefined = key ? { key, ready } : undefined;
       const loaded = await loadStreams(type, sourceId, stillHere, undefined, !!key, key ? undefined : initial, resume);
+      if (loaded && !offered?.chooseSource && !page.groups.some(group => group.streams.length) &&
+          page.groups.some(temporaryListing)) {
+        await retryResumeListing(page, sourceId, () => stillHere() && ready() && page.openEpisode === target.episode, resume);
+      }
       if (state !== page || !page.resuming || !routeHere()) return;
       page.resuming = false;
       if (!metadataCurrent()) {
@@ -689,7 +693,7 @@ export async function openDetail(
       } else if (admitted) {
         const snapshot = releases();
         const eligible = playableGroups(filteredGroups(), snapshot).map(group => ({ ...group,
-          streams: group.streams.filter(row => resumeSource(row, target.episode, snapshot)) }));
+          streams: group.streams.filter(row => resumeSource(row, target.episode, snapshot, page.meta?.name)) }));
         const top = watchPick(eligible, snapshot, "home");
         const groups = page.groups;
         const current = () => metadataCurrent() && resumeCurrent() && !!page.listingCurrent?.() &&
@@ -1044,38 +1048,73 @@ function resumeFile(owner: DetailState) {
   return ordinaryResume(owner) && cwSource(owner.type, owner.id, owner.openEpisode?.id ?? owner.id);
 }
 
-function matchingResumeFile(groups: StreamGroup[], key: string, episode: Video | null,
+// This check belongs to automatic Watch and Resume only. The manual
+// source list keeps its original rows, including other editions.
+function watchFile(owner: DetailState | null | undefined, row: Stream, floor?: number) {
+  if (owner?.type === "movie" && owner.meta && anotherFilmYear(row, owner.meta.name, owner.meta.releaseInfo)) return false;
+  return floor === undefined || (!isTorrent(row) && lines(resolutionOf(row)) >= floor);
+}
+
+function matchingResumeFile(owner: DetailState, groups: StreamGroup[], key: string, episode: Video | null,
   eligible: RankedGroup[], snapshot: ReleaseSnapshot) {
   const { preferredQuality } = getSettings();
-  return preferredFile(groups, key, episode, row => eligible.some(group => group.streams.includes(row)) &&
-    (!preferredQuality || (resolutionOf(row) ?? 0) <= preferredQuality) && resumeSource(row, episode, snapshot));
+  const meta = owner.meta, { named, floor } = resumeEvidence(key);
+  return preferredFile(groups, key, episode, row => {
+    if (!watchFile(owner, row, floor) || !eligible.some(group => group.streams.includes(row)) ||
+        (preferredQuality && (resolutionOf(row) ?? 0) > preferredQuality) || !resumeSource(row, episode, snapshot, meta?.name)) return false;
+    // Even a stable file key cannot overrule a fresh claim of another file.
+    if (!named) return true;
+    const claimed = meta && directRelease(row, episode, meta.name, meta.releaseInfo);
+    return !!claimed && !claimed.unusual;
+  }, "resume", meta?.name);
 }
 
 function watchPick(groups: RankedGroup[], snapshot: ReleaseSnapshot, resume: boolean | "home" = false): Stream | undefined {
   const { preferredQuality, sourceOrder, preferKeywords } = getSettings();
   const owner = state;
-  const eligible = automaticGroups(groups, owner?.openEpisode);
-  if (resume && owner && !owner.streamsLoading && owner.listingCurrent?.() && allowAutomaticPlayback()) {
-    const key = resumeFile(owner);
-    if (key) {
-      const matched = matchingResumeFile(owner.groups, key, owner.openEpisode, eligible, snapshot);
-      if (matched) return matched;
-      const release = key.split(":")[2];
-      if (release && owner.meta) {
-        const installed = resumeProvider(key);
-        for (const group of eligible) {
-          if (!installed?.(group.base)) continue;
-          for (const row of group.streams) {
-            if ((!preferredQuality || (resolutionOf(row) ?? 0) <= preferredQuality) &&
-                resumeSource(row, owner.openEpisode, snapshot) &&
-                resumeRelease(group.base, row, owner.openEpisode, owner.meta.name, owner.meta.releaseInfo) === release &&
-                playedFile(owner.groups, row, owner.openEpisode)) return row;
-          }
+  const key = resume && owner && !owner.streamsLoading && owner.listingCurrent?.() && allowAutomaticPlayback() && resumeFile(owner);
+  const evidence = key ? resumeEvidence(key) : undefined;
+  let eligible = automaticGroups(groups, owner?.openEpisode);
+  if (evidence || owner?.type === "movie") eligible = eligible.map(group => ({ ...group,
+    streams: group.streams.filter(row => watchFile(owner, row, evidence?.floor) &&
+      (!evidence || !preferredQuality || (resolutionOf(row) ?? 0) <= preferredQuality)) }));
+  if (key && owner && evidence) {
+    const matched = matchingResumeFile(owner, owner.groups, key, owner.openEpisode, eligible, snapshot);
+    if (matched) return matched;
+    if (evidence.named && owner.meta) {
+      const installed = resumeProvider(key);
+      if (!installed) return;
+      // Inspect the unfiltered reply. Hidden rows, incomplete identities
+      // and conflicting installations are not an absent provider.
+      const original = owner.groups.filter(group => installed(group.transportUrl));
+      const active = addons.filter(addon => installed(addon.transportUrl));
+      const missing = !active.length && !original.length;
+      const empty = active.length === 1 && original.length === 1 && !original[0].incompleteIdentity &&
+        !original[0].streams.length && (!original[0].issue || original[0].issue === "No sources" || temporaryListing(original[0]));
+      const elsewhere = !!evidence.floor && (missing || empty);
+      const allowed = (base: string) => (elsewhere ? !installed(base) : installed(base)) &&
+        addons.filter(addon => addon.transportUrl === base).length === 1;
+      const strict = getSettings().preferredAudioOnly || sourcePreferences().hideUnknownAudio;
+      const listed = listedResumeFiles(owner.groups, owner.openEpisode, allowed, owner.meta.name);
+      let best = Infinity;
+      const tiers = new Map<Stream, number>();
+      for (const group of eligible) {
+        if (!allowed(group.base)) continue;
+        for (const row of group.streams) {
+          if (!listed.has(row) || !resumeSource(row, owner.openEpisode, snapshot, owner.meta.name)) continue;
+          const tier = resumeTier(key, group.base, row, owner.openEpisode, owner.meta.name, owner.meta.releaseInfo, !strict, elsewhere);
+          if (tier === undefined || tier > best) continue;
+          if (tier === 0) return row;
+          best = tier;
+          tiers.set(row, tier);
         }
-        // Never autoplay a different team's file in a different language.
-        // Details retains its ordinary Play and source choices.
-        if (resume === "home") return;
       }
+      if (tiers.size) {
+        const choices = eligible.map(group => ({ ...group, streams: group.streams.filter(row => tiers.get(row) === best) }));
+        const picked = pickPreferred(choices, preferredQuality, sourceOrder, snapshot, preferKeywords, owner.shortlists);
+        if (picked) return picked;
+      }
+      if (resume === "home" || evidence.floor) return;
     }
   }
   const pick = (choices: RankedGroup[]) => {
@@ -1332,7 +1371,7 @@ function findStreams(owner: DetailState, type: string, id: string, episode: Vide
           !current() || !order.current() || !fastResume.ready() || resumeFile(owner) !== fastResume.key) return;
       const snapshot = releases();
       const eligible = automaticGroups(playableGroups(applyStreamFilters([group], getSettings(), sourcePreferences(), undefined, undefined, episodeContext(episode)), snapshot), episode);
-      const row = matchingResumeFile([group], fastResume.key, episode, eligible, snapshot);
+      const row = matchingResumeFile(owner, [group], fastResume.key, episode, eligible, snapshot);
       if (!row || !current() || !order.current() || !fastResume.ready()) return;
       const groups = order.addons.flatMap(addon => nextReplies.get(addon.transportUrl) ?? []);
       // Even a filtered duplicate in another completed response vetoes a shortcut.
@@ -1475,6 +1514,43 @@ function renderProviderUpdate(): void {
 function retryConnection(offline: boolean): void {
   const status = hostEl?.querySelector<HTMLElement>("[data-provider-connection]");
   if (status) status.textContent = offline ? "Offline. Reconnect, then choose Retry." : "";
+}
+
+const temporaryListing = (group: StreamGroup) => !group.streams.length &&
+  /^(?:HTTP (?:408|429|5\d\d)|Could not reach this add-on|Request timed out)$/.test(group.issue ?? "");
+
+// Keep the original Home press and source list. Re-read only a failed installation,
+// never a successful empty reply, a denied request or the whole add-on roster.
+async function retryResumeListing(page: DetailState, id: string, ready: () => boolean, resume?: ResumeLookup) {
+  const token = streamReqToken, { signal } = page.metadata;
+  const active = () => state === page && token === streamReqToken && !signal.aborted && browserOnline() &&
+    ready() && !!page.listingCurrent?.() && !!page.sourcesCurrent?.() && (!resume || resumeFile(page) === resume.key);
+  const preferred = resume && resumeProvider(resume.key);
+  for (const delay of [1500, 5000]) {
+    if (!active() || page.groups.some(group => group.streams.length)) return;
+    const failed = page.groups.filter(group => temporaryListing(group) && group.issue !== "Request timed out");
+    const selected = failed.filter(group => preferred?.(group.transportUrl));
+    const retry = selected.length ? selected : failed;
+    const installed = addons.filter(addon => retry.some(group => group.transportUrl === addon.transportUrl));
+    if (!installed.length) return;
+    await new Promise<void>(resolve => {
+      const finish = () => {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", finish);
+        resolve();
+      };
+      const timer = setTimeout(finish, delay);
+      signal.addEventListener("abort", finish, { once: true });
+    });
+    if (!active()) return;
+    const results = await fetchStreams(installed, page.type, id, {
+      current: active, refind: true, signal, titleId: page.id, onDemand: page.onDemand ?? page.fromQueue,
+      movieVideoID: movieVideoID(page.type, id, page.meta, page.openEpisode, false),
+    });
+    if (!active()) return;
+    page.groups = page.groups.map(group => retry.includes(group)
+      ? results.find(result => result.transportUrl === group.transportUrl) ?? group : group);
+  }
 }
 
 async function retryProvider(node: HTMLElement): Promise<boolean> {
@@ -2801,8 +2877,8 @@ function privateSource(row: Stream): boolean {
     !hasArchive(row) && !declaresProtection(row) && !isSchedule(row as Parameters<typeof isSchedule>[0]);
 }
 
-function resumeSource(row: Stream, episode: Video | null, snapshot: ReleaseSnapshot): boolean {
-  return privateSource(row) && snapshot.verdict(row) !== "dead" && matchesResumeFile(row, episode);
+function resumeSource(row: Stream, episode: Video | null, snapshot: ReleaseSnapshot, title?: string): boolean {
+  return privateSource(row) && snapshot.verdict(row) !== "dead" && matchesResumeFile(row, episode, title);
 }
 
 // Leave the focused button and the exact source listing mounted, including on a TV.
@@ -4310,13 +4386,13 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
       timingAllowed: () => !scheduledSource && !owner.liveChannel && !isSchedule(item) &&
         (!episode || !owner.ambiguousEpisodes?.has(episode.id) && !owner.liveEpisodes.has(episode)),
       item, episode, current: canBrowse, episodes, changingEpisode,
-      acceptNextPress(repairing) {
+      acceptNextPress() {
         if (!run || !episode || !target) return true;
         if (changingEpisode() && owner.openEpisode === target) return false;
         // A fast answer can replace the controls between the two clicks
-        // of a double press. Do not delay a repair or a different choice.
+        // of a double press, even when the first copy was just replaced.
         const now = Date.now(), last = run.pressed;
-        if (!repairing && last?.target === episode && now >= last.at && now - last.at < 500) return false;
+        if (last?.target === episode && now >= last.at && now - last.at < 500) return false;
         run.pressed = { target, at: now };
         return true;
       },
@@ -4550,6 +4626,7 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
   const frameChecks = memberAtPlay && !owner?.onDemand && !owner?.fromQueue && !privatePlayback && !kids && !liveProgramme
     ? { title: meta?.name, valid: captureSourceChecks() } : null;
   const episodeChecks = !sourcePreferences().hideUnknownAudio ? frameChecks : null;
+  let heard: { row: Stream; language: () => string | undefined } | undefined;
   let frame: { row: Stream; width: number; height: number; language: string; hls?: boolean; current: (explicit?: boolean) => boolean } | undefined;
   let replacing: typeof frame;
   let watched: WatchedSource | null = null;
@@ -4585,7 +4662,7 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
     for (const candidate of playbackFallbacks(chainGroups, settings.sourceOrder, memory, settings.preferKeywords)) {
       if (candidate.url && /^https?:\/\//i.test(candidate.url) && !byUrl.has(candidate.url) &&
           allowedForQueue(candidate) && !declaresProtection(candidate) && (!privatePlayback || privateSource(candidate)) &&
-          (!fromHome || resumeSource(candidate, episode ?? null, memory))) byUrl.set(candidate.url, candidate);
+          (!fromHome || resumeSource(candidate, episode ?? null, memory, meta?.name))) byUrl.set(candidate.url, candidate);
     }
   }
   const fallbacks = [...byUrl.keys()];
@@ -4680,7 +4757,7 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
         const memory = releases(), settings = getSettings();
         return playbackFallbacks(continuityGroups(groups), settings.sourceOrder, memory, settings.preferKeywords)
           .filter(row => !minimum?.sameMedia(row) && allowedForQueue(row) && !declaresProtection(row) && memory.verdict(row) !== "dead" &&
-            (!fromHome || resumeSource(row, episode ?? null, memory)));
+            (!fromHome || resumeSource(row, episode ?? null, memory, meta?.name)));
       },
       refresh: refreshed ? undefined : async (valid, signal) => {
         const providers = addons.filter(addon => anchor.installedAt(addon.transportUrl));
@@ -4703,12 +4780,13 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
       meta.type === owner.type && !owner.liveChannel && (meta.type === "movie" ? !episode : meta.type === "series" && episode) &&
       retry?.permitsRetry() && automatic()) {
     const renewable = (row: Stream) => !isUsenetDirect(row) && privateSource(row) && releases().verdict(row) !== "dead" &&
-      automaticQualityAllowed(row) && matchesDirectFile(row, episode ?? null, "renewal");
+      automaticQualityAllowed(row) && matchesDirectFile(row, episode ?? null, "renewal", undefined, meta.name);
     let stillDeclared: ((address: string) => boolean) | undefined;
     const enroll = (address: string, selected: Stream) => {
       if (!renewable(selected)) return;
       const repair = directFileRecovery({
-        selected, groups: groupsAtPlay, episode: episode ?? null,
+        selected, groups: groupsAtPlay, episode: episode ?? null, title: meta.name,
+        refreshOpening: episodeChain && episodeStart === "next" && !refreshed,
         current: () => current() && token === currentPlayToken() && owner.meta === meta && !!sameListing() && siblingsCurrent() &&
           ordinaryResume(owner) && releaseContext() === originalContext && settingsMatch() && retry.permitsRetry() &&
           (!stillDeclared || stillDeclared(address)),
@@ -4728,7 +4806,8 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
         allowed: (groups, row) => renewable(row) && !minimum?.sameMedia(row) &&
           (!stillDeclared || selected === stream || !exceedsCopySizeLimit(row, getSettings().maxFileSizeGB)) &&
           (!byUrl.has(row.url!) || repairs.get(row.url!)?.selected === selected) &&
-          (!episodeChain || !!episode && !!minimum?.member?.(row, episode)) &&
+          (!episodeChain || !!episode && !!(minimum?.member?.(row, episode) ??
+            minimum?.member?.(row, episode, undefined, "advance"))) &&
           continuityGroups(groups).some(group => group.streams.includes(row)),
         accept: (row, url) => {
           acceptRenewal(row, url);
@@ -4752,13 +4831,14 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
       copies = (width, height, heard) => {
         if (!valid() || !title) return [];
         const opening = !width && !height;
-        const release = directRelease(stream, episode ?? null, title, year);
+        const release = directRelease(stream, episode ?? null, title, year, true);
         if (!release) return [];
         const language = heard || (release.languages.size === 1 ? [...release.languages][0] : audio);
         const proof = episode && (opening ? openingEpisodeCopies(stream, episode, title, language, allowDifferentAudio()) :
           episodeSource(groupsAtPlay, stream, audio, episode, episode,
             { width, height, language }, null, "retry", title, meta.id, allowDifferentAudio()));
         if (episode && !proof?.member) return [];
+        const named = episode && !opening && openingEpisodeCopies(stream, episode, title, language, allowDifferentAudio());
         const settings = getSettings(), memory = releases();
         // Check all declarations before the saved filters can hide a conflict.
         // Compare sorted query fields, but always play the original signed URL.
@@ -4789,14 +4869,17 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
         for (const row of rows) {
           const address = row.url && canonicalAddress(row.url);
           if (!row.url || !address || used.has(address) || !declared.get(address) || !allowedForQueue(row) || !renewable(row) ||
-              (fromHome && !resumeSource(row, episode ?? null, memory)) || exceedsCopySizeLimit(row, settings.maxFileSizeGB)) continue;
-          const candidate = directRelease(row, episode ?? null, title, year);
-          if (candidate?.key !== release.key) continue;
+              (fromHome && !resumeSource(row, episode ?? null, memory, meta?.name)) || exceedsCopySizeLimit(row, settings.maxFileSizeGB)) continue;
+          const candidate = directRelease(row, episode ?? null, title, year, true);
+          if (!candidate || !sameCopy(release, candidate)) continue;
           const originalBytes = stream.behaviorHints?.videoSize, bytes = row.behaviorHints?.videoSize;
           if (originalBytes && bytes && bytes < originalBytes / 4) continue;
           if (opening && stream.behaviorHints?.videoHash && row.behaviorHints?.videoHash &&
               stream.behaviorHints.videoHash !== row.behaviorHints.videoHash) continue;
-          const member = episode && proof?.member?.(row, episode);
+          // A measured retry may have a different per-file group. Require
+          // the full, identical member and the independent opening proof.
+          const member = episode && (proof?.member?.(row, episode) ??
+            (named && release.file === candidate.file ? named.member(row, episode) : undefined));
           if (episode && !member) continue;
           const last = member?.audio === "last" || !!(language && candidate.languages.size && !candidate.languages.has(language));
           if (last && (!allowDifferentAudio() || (episode && !member?.audio))) continue;
@@ -5185,18 +5268,21 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
       return false;
     } : undefined,
     onEpisodeListMiss: owner && episode && run && groupsAtPlay && listingAtPlay ? keep => {
-      run.keep = () => {
+      run.keep = temporary => {
         const pending = run.pending;
-        if (!pending || pending.from !== episode || pending.target !== owner.openEpisode ||
+        const early = pending && owner.openEpisode === episode && owner.groups === groupsAtPlay;
+        if (!pending || pending.from !== episode || (!early && pending.target !== owner.openEpisode) ||
             pending.token !== token || token !== currentPlayToken() || action !== detailActionToken ||
             !run.current() || !owner.sourcesCurrent?.() || !listingAtPlay() || owner.streamsLoading ||
-            !groupsAtPlay.some(group => group.streams.includes(stream)) || !keep()) return false;
+            !groupsAtPlay.some(group => group.streams.includes(stream)) ||
+            !keep(networkOffline() || temporary ? pending.request : undefined)) return false;
+        run.pending = run.pressed = undefined;
+        if (early) return true;
         owner.openEpisode = episode;
         owner.groups = groupsAtPlay;
         owner.listingCurrent = listingAtPlay;
         owner.backups = owner.choosingNext = undefined;
         owner.sourcePage = new SourcePage();
-        run.pending = run.pressed = undefined;
         render();
         return true;
       };
@@ -5338,14 +5424,16 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
       const row = byUrl.get(url);
       if (!row || row.url !== url || !current() || token !== currentPlayToken() || owner.meta !== meta ||
           owner.groups !== groupsAtPlay || !owner.listingCurrent?.() || !ordinaryResume(owner) ||
-          !resumeSource(row, episode ?? null, releases())) return;
+          !resumeSource(row, episode ?? null, releases(), meta.name)) return;
       const repair = repairs.get(url)?.repair;
-      if (repair?.measuredOnly) return;
+      if (repair?.measuredOnly && !repair.rememberable) return;
       const renewed = repair?.confirmed(row);
-      const key = renewed ?? playedFile(groupsAtPlay, row, episode ?? null);
+      const key = renewed ?? playedFile(groupsAtPlay, row, episode ?? null, Date.now(), "resume", meta.name);
       const base = groupsAtPlay.find(group => group.streams.includes(renewed ? repairs.get(url)?.selected ?? stream : row))?.transportUrl;
+      const picture = frame?.row === row && !frame.hls && frame.current() ? frame : undefined;
       return key && base ? rememberProvider(key, base,
-        resumeRelease(base, row, episode ?? null, meta.name, meta.releaseInfo)) : undefined;
+        resumeRelease(row, episode ?? null, meta.name, meta.releaseInfo, heard?.row === row ? heard.language() : undefined),
+        playingFloor(resolutionOf(row), picture?.width ?? 0, picture?.height ?? 0)) : undefined;
     } : undefined,
     onSourceOutcome: privatePlayback ? undefined : (url, outcome, activeAudio) => {
       if (!current() || token !== currentPlayToken()) return;
@@ -5363,6 +5451,7 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
         panel?.confirm();
       }
       if (played && played.url === url && outcome.kind === "played") {
+        heard = activeAudio ? { row: played, language: () => activeAudio.current() ? activeAudio.language : undefined } : undefined;
         if (activeAudio?.current()) markShown();
         confirmQueue(played);
       }
@@ -5601,10 +5690,10 @@ async function playNextPick(owner: DetailState, watched: (() => WatchedSource | 
   action: "drawer" | "next" | "retry", run: EpisodeRun | undefined, cold?: () => ColdSource | null, retryAt?: number): Promise<void> {
   if (state !== owner || !current()) return;
   const episode = owner.openEpisode;
+  if (episode && action !== "retry" && networkOffline() && run?.keep?.()) return;
   let anchor = watched?.() ?? null;
   let top = nextStream(owner.groups, anchor, episode);
-  const unavailable = (group: StreamGroup) => !group.streams.length && anchor?.installedAt(group.transportUrl) &&
-    /^(?:HTTP (?:408|5\d\d)|Could not reach this add-on|Request timed out)$/.test(group.issue ?? "");
+  const unavailable = (group: StreamGroup) => temporaryListing(group) && anchor?.installedAt(group.transportUrl);
   const position = { start: action === "retry" ? undefined : action, run };
   let refound = retryAt !== undefined;
   // Skip the extra await on a warm hit. A miss gets one complete provider re-list for this viewer.
@@ -5645,8 +5734,10 @@ async function playNextPick(owner: DetailState, watched: (() => WatchedSource | 
   }
   if (top && anchor) return playStream(top, refound ? "refound" : "binge",
     anchor.tier === "peer" ? { ...anchor, peerCurrent: current } : anchor, retryAt, undefined, position);
-  if (episode && action !== "retry" && (owner.groups.every(group => !group.streams.length) ||
-      owner.groups.some(unavailable)) && run?.keep?.()) return;
+  // A list of rejected rows is still a miss. Never trade the running
+  // episode for an automatic pick that the current filters rejected.
+  if (episode && action !== "retry" && run?.keep?.(owner.groups.some(unavailable) ||
+      (owner.groups.length > 0 && owner.groups.every(temporaryListing)))) return;
   const rows = desktop.isDesktop() ? displayedGroups(shownReleases()).flatMap(group => group.streams) : [];
   const unresolved = rows.length > 0 && rows.every(row => isTorrent(row) && !desktop.torrentFile(row));
   if (!unresolved && !qualityHeld(rankedFiltered())) useLinkOffer(owner.openEpisode?.id);
@@ -5788,8 +5879,18 @@ async function playEpisodeById(run: EpisodeRun | undefined, episode: Video | "ch
     owner.preparing = null;
   }
   if (run && (fromDrawer || action === "next")) {
-    run.pending = { token, from: previous, target: episode };
+    const settings = sourceRules(getSettings()), quality = getSettings().preferredQuality;
+    const checks = captureSourceChecks();
+    const request: EpisodeRequest = {
+      current: () => selected() && run.current() && owner.openEpisode === previous &&
+        !!owner.sourcesCurrent?.() && !!owner.listingCurrent?.() && !owner.streamsLoading &&
+        settings === sourceRules(getSettings()) && quality === getSettings().preferredQuality && checks() && !!exact?.(),
+      start: () => { void playEpisodeById(run, episode, owner, token, admitted, watched, action, exact, cold); },
+    };
+    run.pending = { token, from: previous, target: episode, request };
     if (fromDrawer) run.pressed = undefined;
+    // Hold the request before it can consume an already prepared listing.
+    if (networkOffline() && run.keep?.()) return;
   }
   // Retire a pending lookup and its backup wave on a policy change. The drawer
   // is a deliberate selection and always retains the unfiltered episode list.

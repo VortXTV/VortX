@@ -315,3 +315,87 @@ test("a width is not a height, a measured number cannot upgrade a release, and r
     assert.equal(ranking.isWebReady({ ...good, behaviorHints }), false);
   }
 });
+
+test("only fixed provider code slots beside an independently identified file can hide random episode fragments", () => {
+  const episode = {id:"tt7:2:1",season:2,episode:1};
+  const filename = "Harbour.S02E01.1080p.WEB-DL.H.264-Crew.mp4";
+  const make = directory => ({name:"[RD+] 1080p",url:"https://media.invalid/" + directory + "/" + filename,
+    behaviorHints:{filename,bingeGroup:"provider",videoSize:2_000_000_000}});
+  const token = (length,word) => "zQ4r" + word + "q8Ta3Bx6m7x9C2bY".repeat(8).slice(0,length-4-word.length);
+  const key = token(43,"a");
+  for (const fragment of ["-e4-","_S4_","_3x07_"]) {
+    const second = token(43,fragment);
+    for (const folder of ["api/v1/debrid/playback/" + second + "/-/" + key + "/" + token(22,"a"),
+      "api/v1/debrid/playback/" + key + "/-/" + second + "/" + token(22,fragment),
+      token(13,fragment),"dl/" + token(16,fragment),"download/" + token(22,fragment),token(32,fragment),token(120,fragment)]) {
+      const row = make(folder);
+      assert.equal(ranking.matchesResumeFile(row,episode),true,folder);
+      assert.equal(ranking.matchesDirectFile(row,episode,"renewal"),true,folder);
+      // A download action is not a signed progressive file route.
+      assert.equal(ranking.matchesResumeFile({...row,url:row.url + "?sig=synthetic"},episode),!folder.startsWith("download/"),folder);
+      assert.equal(ranking.matchesResumeFile(row,{...episode,episode:2}),false);
+      assert.equal(ranking.matchesResumeFile({...row,title:"Harbour S02E04"},episode),false);
+      assert.equal(ranking.matchesResumeFile({...row,url:row.url + "?season=2&episode=4"},episode),false);
+    }
+  }
+  for (const folder of ["Harbour-E4-01","Harbour-S04-Crew","other/" + token(16,"-E4-"),token(32,"_S02E07_"),
+    token(32,"_S04-E01_"),token(32,"-Sample-"),"E04-" + token(28,"a"),token(28,"a") + "_E04","api/v1/debrid/playback/" + key + "/-/S03E01/" + token(22,"a")]) {
+    assert.equal(ranking.matchesResumeFile(make(folder),episode),false,folder);
+  }
+  const row = make(token(16,"_3x07_"));
+  assert.equal(ranking.matchesResumeFile({...row,url:row.url.replace(filename,"another.mp4")},episode),false);
+  assert.equal(ranking.matchesResumeFile({...row,behaviorHints:{...row.behaviorHints,filename:undefined}},episode),false);
+});
+
+test("a collection describes a separately printed numbered or dated member, never a different file", async () => {
+  const {directPath} = await import("./sourceShortlist.ts");
+  const video = {id:"tt7:2:1",season:2,episode:1};
+  const listing = (heading, file) => ({name:"[RD+] 1080p",url:"https://media.invalid/" + file,
+    description:heading + "\n📄 " + file + "\nAudio: French",behaviorHints:{filename:file,bingeGroup:"edition"}});
+  for (const [episode, headings] of [[video,["S01 S02 S03","S02E01-E08 1080p","S02E01-08","S02 Disc 1","1 of 8"]],
+    [null,["Trilogy Pack","Complete Trilogy","Complete Collection 1080p","Collection + Extras"]]]) {
+    const file = "Harbour." + (episode ? "S02E01" : "2022") + ".1080p.WEB-DL.H.264-Crew.mp4";
+    for (const heading of headings) {
+      const row = listing(heading,file);
+      const original = structuredClone(row);
+      const cleaned = ranking.withoutCollectionHeadings(row,episode);
+      assert.equal(cleaned.description,"📄 " + file + "\nAudio: French",heading);
+      assert.equal(ranking.matchesDirectFile(row,episode,"renewal"),true,heading);
+      assert.ok(directPath(row,episode),heading);
+      assert.deepEqual(row,original);
+      assert.equal(cleaned.behaviorHints,row.behaviorHints);
+      for (const bad of [{...row,description:heading},{...row,description:file + "\n" + heading},
+        {...row,description:heading + "\nOther." + file},{...row,url:row.url.replace(file,"Different.mp4")},
+        {...row,url:row.url + "?season=3&episode=4"},{...row,description:heading + " English\n" + file},
+        {...row,description:"Harbour UK " + heading + "\n" + file}]) {
+        assert.equal(ranking.withoutCollectionHeadings(bad,episode),bad);
+      }
+      for (const bad of ["Sample","Bonus","Trailer","S02E03"]) {
+        assert.equal(ranking.matchesDirectFile({...row,title:bad},episode,"renewal"),false,bad);
+      }
+    }
+    for (const heading of episode ? ["S01 S03","S02E02-E08","S03E01-08","S02E08-E01","S02E01-E08 720p",
+      "S02E01-E08-E09","S03 Disc 1","2 of 8","Disc 2","Trilogy Pack"] :
+      ["Complete Collection 720p","Trilogy Pack + Bonus","Trilogy Pack + Featurette","1 of 8","S02E01-E08"]) {
+      const row = listing(heading,file);
+      assert.equal(ranking.withoutCollectionHeadings(row,episode),row,heading);
+      assert.ok(!directPath(row,episode) || !ranking.matchesDirectFile(row,episode,"renewal"),heading);
+    }
+  }
+});
+
+test("movie playback codes cannot override complete coordinates or a real title", () => {
+  const filename = "River.2024.1080p.WEB-DL.H.264-Crew.mp4";
+  const token = word => "zQ4r" + word + "q8Ta3Bx6m7x9C2bY".repeat(4).slice(0,39-word.length);
+  const make = word => ({name:"[RD+] 1080p",url:"https://media.invalid/api/v1/debrid/playback/" +
+    token(word) + "/-/" + token("B") + "/" + token("C").slice(0,22) + "/" + filename,
+    behaviorHints:{filename,bingeGroup:"provider",videoSize:2_000_000_000}});
+  for (const fragment of ["_E4_","-S3-","_3x07_"]) {
+    const row = make(fragment);
+    assert.equal(ranking.matchesResumeFile(row,null),true,fragment);
+    assert.equal(ranking.matchesResumeFile({...row,title:"S01E02"},null),false);
+    assert.equal(ranking.matchesResumeFile({...row,behaviorHints:{filename}},null),false);
+    assert.equal(ranking.matchesResumeFile({...row,url:row.url.replace(filename,"other.mp4")},null),false);
+  }
+  assert.equal(ranking.matchesResumeFile(make("_S02E03_"),null),false);
+});

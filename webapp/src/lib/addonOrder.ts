@@ -1,4 +1,5 @@
 import type { Addon } from "./types";
+import { viewerRefresh } from "./viewerLocal";
 import { LIVE_LOCKS_KEY } from "./liveLocks";
 import { searchChoices, searchStorageChanged } from "./addonSearch";
 import { canonicalJSONHashSync } from "./nativeProfileEvents";
@@ -13,14 +14,11 @@ export function affectsAddonOrder(key: string | null): boolean {
     key.startsWith("vortx.web.addons.v1");
 }
 
-let generation = 0;
+let generation = 0, orderRevision = 0;
+const refresh = viewerRefresh(() => generation++, search => enabled(search ? "search" : undefined), () => orderRevision++);
 if (typeof window !== "undefined") {
-  window.addEventListener?.("vortx:profile-changed", () => generation++);
-  window.addEventListener?.("vortx:addons-changed", event => {
-    // A watch/library-only refresh does not revoke installed add-ons.
-    // Every captured grant still checks the actual viewer and installations.
-    if ((event as CustomEvent<{ libraryOnly?: boolean }>).detail?.libraryOnly !== true) generation++;
-  });
+  window.addEventListener?.("vortx:profile-changed", refresh.changed);
+  window.addEventListener?.("vortx:addons-changed", refresh.changed);
   window.addEventListener?.("storage", ({ key }) => {
     if (affectsAddonOrder(key)) {
       generation++;
@@ -31,6 +29,15 @@ if (typeof window !== "undefined") {
 
 function enabled(task?: AddonTask): string[] {
   return installedUrls(task === "search" ? task : undefined).map(url => url.trim().replace(/^stremio:\/\//i, "https://"));
+}
+
+function retainRoster(urls: string[], retained: (() => boolean) | undefined, task?: AddonTask) {
+  const revision = orderRevision;
+  return () => {
+    const now = enabled(task);
+    if (revision === orderRevision) return now.length === urls.length && urls.every((url, i) => now[i] === url);
+    return (!task || task === "stream") && retained?.() === true && urls.every(url => now.includes(url));
+  };
 }
 
 // Every metadata subscriber shares this generation, even for different providers or titles.
@@ -46,19 +53,21 @@ export function captureMetadataScope() {
   const owns = session ? captureSessionOwnership(session) : () => mode === "guest" && canDisplaySavedPosters(revision);
   if (!owns()) { metadataGrant = undefined; return () => false; }
   if (!profile) { metadataGrant = undefined; return undefined; }
-  const captured = generation;
   const urls = enabled();
-  const stamp = JSON.stringify(urls);
+  const installed = retainRoster(urls, refresh.capture(profile, revision, account, urls));
+  const captured = generation;
   const digest = canonicalJSONHashSync(JSON.stringify([mode, revision, account, profile.id, profile.binding,
-    profile.owner, profile.nativeScope, captured, urls]), "metadata-grant-v1");
+    profile.owner, profile.nativeScope, captured]), "metadata-grant-v1");
   if (metadataGrant?.digest !== digest) metadataGrant = { digest };
   const grant = metadataGrant;
+  let retired = false;
   return (transport?: string) => {
-    if (grant !== metadataGrant || (transport !== undefined && !urls.includes(transport))) return false;
+    if (retired || grant !== metadataGrant || (transport !== undefined && !urls.includes(transport))) return false;
     try {
+      if (!installed()) { retired = true; return false; }
       const active = sourcePreferenceProfile(account);
       if (active?.id === profile.id && active.binding === profile.binding && active.owner === profile.owner &&
-          active.nativeScope === profile.nativeScope && JSON.stringify(enabled()) === stamp &&
+          active.nativeScope === profile.nativeScope &&
           owns() && sessionOwner().revision === revision && generation === captured) return grant === metadataGrant;
     } catch { /* An unreadable grant also retires every subscriber. */ }
     if (grant === metadataGrant) metadataGrant = undefined;
@@ -68,7 +77,7 @@ export function captureMetadataScope() {
 
 /** Backup roles are independent of priority. An unavailable or future record leaves
  *  every enabled installation in the ordinary parallel request. */
-function streamRoles(key: string, addons: Addon[], identity: (addon: Addon) => string, admitted: () => boolean) {
+function streamRoles(key: string, addons: Addon[], identity: (addon: Addon) => string, admitted: () => boolean, editor: number) {
   try {
     const raw = localStorage.getItem(key);
     if (!admitted() || (raw && raw.length > 65536)) return null;
@@ -88,7 +97,7 @@ function streamRoles(key: string, addons: Addon[], identity: (addon: Addon) => s
       return false;
     }
     function save(next: Addon[], needed: number): boolean {
-      if (!current() || ![1, 2, 3].includes(needed) || next.some(row => !addons.includes(row))) return false;
+      if (!current() || editor !== orderRevision || ![1, 2, 3].includes(needed) || next.some(row => !addons.includes(row))) return false;
       try {
         const text = !next.length && needed === 2 ? null : JSON.stringify({ needed, ids: next.map(identity) });
         if (text === null) localStorage.removeItem(key);
@@ -113,7 +122,6 @@ export function addonOrder(input: Addon[], task: AddonTask, surface?: "discover"
     const addons = input.filter(addon => allowed.delete(addon.transportUrl));
     const { session, mode, revision } = sessionOwner();
     if (mode === "blocked") return denied;
-    const captured = generation;
     const owns = session ? captureSessionOwnership(session) : () => mode === "guest" && canDisplaySavedPosters(revision);
     const account = session?.account.id;
     if (!owns()) return denied;
@@ -121,14 +129,17 @@ export function addonOrder(input: Addon[], task: AddonTask, surface?: "discover"
     if (!session && !hasNativeAccountProjection() && localStorage.getItem("vortx.web.profiles.v1") === null &&
         localStorage.getItem("vortx.web.activeProfile.v1") === null) profiles();
     const profile = sourcePreferenceProfile(account);
-    const stamp = JSON.stringify(urls);
+    const retained = profile ? refresh.capture(profile, revision, account, urls, task === "search") : undefined;
+    const captured = generation;
+    const editor = orderRevision;
+    const installed = retainRoster(urls, retained, task);
     function guard(matches: () => boolean) {
       let retired = false;
       return () => {
         if (retired) return false;
         try {
           retired = !matches() || sessionOwner().revision !== revision || generation !== captured ||
-            !owns() || JSON.stringify(enabled(task)) !== stamp;
+            !owns() || !installed();
         } catch { retired = true; }
         return !retired;
       };
@@ -194,7 +205,7 @@ export function addonOrder(input: Addon[], task: AddonTask, surface?: "discover"
       addons.sort((a, b) => rank.get(a)! - rank.get(b)!);
     }
     function save(next: Addon[] | null): boolean {
-      if (!current()) return false;
+      if (!current() || editor !== orderRevision) return false;
       try {
         const value = next && JSON.stringify(next.map(identity));
         if (value === null) localStorage.removeItem(key);
@@ -203,7 +214,7 @@ export function addonOrder(input: Addon[], task: AddonTask, surface?: "discover"
         return localStorage.getItem(key) === value;
       } catch { return false; }
     }
-    const backups = task === "stream" ? streamRoles(key + ".backups." + Number(profile.owner), addons, identity, current) : null;
+    const backups = task === "stream" ? streamRoles(key + ".backups." + Number(profile.owner), addons, identity, current, editor) : null;
     // An unavailable optional preference permits the ordinary search. A changed viewer never does.
     if (task === "stream" && !current()) return denied;
     return { addons, custom, editable: true, bound: true, current, save, backups, search };

@@ -308,3 +308,24 @@ test("cost preferences still keep the same add-on when only its installation is 
   const prefs={...shortlistDefaults(),enabled:true,tiers:[sourceTier("1080p")],preferData:true};
   assert.equal(pickShortlist(shortlistIndex().collect(input),prefs).row.stream,saver);
 });
+
+test("a catalogue title may contain a collection word only before its own year or episode", async () => {
+  const {directPath} = await api();
+  const {matchesResumeFile} = await import("./streamRanking.ts");
+  for (const [title,episode] of [["Wolf Pack",{season:1,episode:2}],["Extras",{season:1,episode:2}],
+    ["Trailer Park Boys",{season:1,episode:2}],["A Complete Unknown",null],["Bonus Track",null],["The Sample",null]]) {
+    const file = title.replaceAll(" ",".") + (episode ? ".S01E02" : ".2024") + ".1080p.WEB-DL.H264-Crew.mp4";
+    const row = filename => ({name:"1080p",url:"https://media.invalid/" + filename,
+      description:filename,behaviorHints:{filename,videoSize:987654321}});
+    assert.ok(directPath(row(file),episode,title),title);
+    assert.equal(matchesResumeFile(row(file),episode,title),true,title);
+    assert.equal(directPath(row(file),episode,"Another"),undefined);
+    for (const suspect of [row(file.replace(".1080p",".Extras.1080p")),row(file.replace(".1080p",".Trailer.1080p")),
+      row(file.replace(episode ? ".S01" : ".2024",episode ? ".Bonus.S01" : ".Bonus.2024"))]) {
+      assert.equal(directPath(suspect,episode,title),undefined);
+      assert.equal(matchesResumeFile(suspect,episode,title),false);
+    }
+    assert.equal(directPath({...row(file),url:"https://media.invalid/Pack/" + file},episode,title),undefined);
+    assert.equal(matchesResumeFile({...row(file),description:file + "\nBonus"},episode,title),false);
+  }
+});

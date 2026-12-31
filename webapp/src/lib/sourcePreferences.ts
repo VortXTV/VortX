@@ -1,4 +1,5 @@
 import { canonicalJSONHashSync } from "./nativeProfileEvents";
+import { viewerRefresh } from "./viewerLocal";
 import { sourcePreferenceProfile } from "./store";
 import { canDisplaySavedPosters, captureSessionOwnership, sessionOwner } from "./vault";
 
@@ -8,9 +9,10 @@ export type SourcePreferences = typeof defaults & { lookUpOnFocus?: boolean };
 
 let generation = 0;
 let observedSlot: string | undefined;
+const refresh = viewerRefresh(() => generation++);
 if (typeof window !== "undefined") {
-  window.addEventListener("vortx:profile-changed", () => generation++);
-  window.addEventListener("storage", ({ key }) => {
+  window.addEventListener?.("vortx:profile-changed", refresh.changed);
+  window.addEventListener?.("storage", ({ key }) => {
     if (key === null || key === "vortx.web.profiles.v1" || key?.startsWith("vortx.web.activeProfile.v1")) generation++;
   });
 }
@@ -43,7 +45,7 @@ function readCurrent(editor: boolean, owns?: () => boolean) {
     }
     const values = { hideUnknownSize: saved.hideUnknownSize === true, hideUnknownAudio: saved.hideUnknownAudio === true,
       guardAutoQuality: saved.guardAutoQuality === true, ...(saved.lookUpOnFocus === true ? { lookUpOnFocus: true } : {}) };
-    return { key, raw, values, revision, generation, id: profile.id };
+    return { key, raw, values, revision, generation, id: profile.id, profile };
   } catch { return null; }
 }
 
@@ -63,13 +65,15 @@ function captureChecks() {
   const initial = read(true);
   if (!initial) return null;
   const { session, mode } = sessionOwner();
+  refresh.capture(initial.profile, initial.revision, session?.account.id);
+  const captured = generation;
   const owns = session ? captureSessionOwnership(session) : () => mode === "guest" && canDisplaySavedPosters(initial.revision);
   let retired = false;
   const current = (write = false) => {
-    if (retired || generation !== initial.generation) return null;
+    if (retired || generation !== captured) return null;
     const now = read(true, write ? owns : undefined);
     if (now && now.key === initial.key && now.revision === initial.revision &&
-        now.generation === initial.generation && now.raw === initial.raw) return now;
+        now.generation === captured && now.raw === initial.raw) return now;
     retired = true;
     return null;
   };

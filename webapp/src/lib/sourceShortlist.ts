@@ -4,7 +4,7 @@ import { sourceQuickFilterFacts } from "./sourceQuickFilters";
 import { decodedFloor } from "./sourceStall";
 import catalogue from "./sourceBadgeCatalogue.json" with { type: "json" };
 import {
-  automaticQualityAllowed, continuityFacts, isWebReady, linkAvailability, matchesDirectFile, rankingFactors,
+  automaticQualityAllowed, catalogueLabels, continuityFacts, isWebReady, linkAvailability, matchesDirectFile, withoutCollectionHeadings, rankingFactors,
   releaseClassScore, resolutionOf, rowFacts, score, type RankedGroup, type SourceRowFacts,
 } from "./streamRanking";
 import { viewerLocal } from "./viewerLocal";
@@ -111,7 +111,7 @@ const hints = new Set(["filename", "bingeGroup", "notWebReady", "videoSize", "vi
 
 // Preserve the player's separate protection and installation gates too. Unknown transport
 // extensions (including alternate routes, headers and licences) stay with the manual rows.
-export function directPath(row: Stream, episode?: Video | null): string | undefined {
+export function directPath(row: Stream, episode?: Video | null, title?: string): string | undefined {
   const url = row.url;
   if (!url || !/^https?:\/\/[^/]/i.test(url) || /[\s\\\p{Cc}]/u.test(url) || hasArchive(row) ||
       Object.keys(row).some(key => !fields.has(key)) || row.behaviorHints?.notWebReady ||
@@ -131,16 +131,19 @@ export function directPath(row: Stream, episode?: Video | null): string | undefi
         (!mediaFile.test(filename) || filename.split(".").pop()?.toLowerCase() !== leaf.split(".").pop()?.toLowerCase())) return;
     // A complete file name decides which episode a link opens. Its heading may
     // still describe the season or collection that holds this one file.
-    const headings = [row.name, row.title, row.description];
-    if (pack.test(path) || (filename && pack.test(filename)) ||
+    const listing = episode === undefined ? row : withoutCollectionHeadings(row, episode);
+    if (listing !== row && !matchesDirectFile(listing, episode ?? null, "renewal", undefined, title)) return;
+    const headings = [listing.name, listing.title, listing.description];
+    const labels = catalogueLabels(row, episode, title);
+    if (pack.test(labels(path)) || (filename && pack.test(labels(filename))) ||
         [path, filename, ...headings].some(text => text && multipart.test(text))) return;
-    if (headings.some(text => text && pack.test(text)) && (!episode || !filename || leaf !== filename ||
-        !/[ ._-]s\d{1,3}e\d{1,4}(?=[ ._])/i.test(filename) || !matchesDirectFile(row, episode, "renewal"))) return;
+    if (headings.some(text => text && pack.test(labels(text))) && (!episode || !filename || leaf !== filename ||
+        !/[ ._-]s\d{1,3}e\d{1,4}(?=[ ._])/i.test(filename) || !matchesDirectFile(row, episode, "renewal", undefined, title))) return;
     // A locator can veto a conflicting label but never supplies missing badges.
     const height = resolutionOf(row);
     for (const name of [leaf, filename]) {
       if (!name) continue;
-      if (name.length > 4096 || supplement.test(name.split(/[\\/]/).pop() ?? "")) return;
+      if (name.length > 4096 || supplement.test(labels(name.split(/[\\/]/).pop() ?? ""))) return;
       const tagged = resolutionOf({ name });
       if (tagged && height !== tagged) return;
     }

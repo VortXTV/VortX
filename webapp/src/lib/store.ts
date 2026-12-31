@@ -1214,11 +1214,13 @@ function sourceMemory(key: string, create = false) {
     session ? Array.from(session.dataKey) : null], "continue-source-viewer-v1");
   const name = "vortx.web.continue-source.v1." + owner;
   const raw = localStorage.getItem(name);
-  if ((!raw && !create) || (raw && raw.length > 12 * 1024)) return;
+  // Forty entries with six digests and a height each fit in 20 KiB.
+  if ((!raw && !create) || (raw && raw.length > 20 * 1024)) return;
   const files: Record<string, string> = JSON.parse(raw ?? "{}");
   const digest = /^[0-9a-f]{64}$/;
-  // Up to 40 rows, each with a digest for the file, installation and optional release.
-  const choice = /^[0-9a-f]{64}(?::[0-9a-f]{64}){0,2}$/;
+  // Retain older one-, two-, three- and six-digest preferences. A new
+  // height can follow the file and provider or the complete named release.
+  const choice = /^[0-9a-f]{64}(?::[0-9a-f]{64}){0,2}$|^[0-9a-f]{64}:[0-9a-f]{64}(?:(?::[0-9a-f]{64}){4})?(?::h(?:2160|1440|1080|720|576|540|480|360|240))?$/;
   if (!files || typeof files !== "object" || Array.isArray(files) ||
     Object.entries(files).some(([id, value]) => !digest.test(id) || typeof value !== "string" || !choice.test(value))) return;
   const stamp = (row: CWEntry) => canonicalJSONHashSync([row.type, row.id, row.resumeId, row.updatedAt,
