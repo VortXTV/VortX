@@ -215,6 +215,23 @@ private enum BingeHandoffWiringTests {
             expect(precedes(declinedStart, busy, "episodeStart = previousStart")
                    && precedes(declinedStart, "episodeStart = previousStart", "return false"),
                    "\(name) rolls back only for a different live request so Retry remembers the refused start")
+            let manual = region(view, from: "private func chooseManualEpisodeSource(", to: "private func episodeEndPreview(")
+            expect(precedes(declinedStart, busy, "if !ownsRelease, advancesEpisode,")
+                   && declinedStart.contains("resolutionBudget.origin == .manual")
+                   && precedes(declinedStart, "return chooseManualEpisodeSource(", "failedEpisodeResolution")
+                   && manual.contains("allowsWholeEpisodeChoices") && manual.contains("episodeHasAired(")
+                   && manual.contains("callbackBelongsToCommittedMedia(owner)") && manual.contains("ticket.manualSourceIndex(")
+                   && manual.contains("ticket.sourceRequest(") && manual.contains("request.admits(")
+                   && precedes(manual, "chooseEpisodeSources?(request) == true", "leavePlayback()")
+                   && !manual.contains("presentTerminalLoadFailure()"),
+                   "\(name) a manual episode without a known release can leave only for its accepted source page")
+            if name != "tvOS" {
+                let unavailable = region(route, from: "resolverRoute != nil else", to: "loadFailed = false")
+                expect(unavailable.contains("!playbackExited, advancesEpisode, !autoAdvance, requestedOrigin == .manual")
+                       && unavailable.contains("episodeResolutionTargetVideoID == nil")
+                       && unavailable.contains("return chooseManualEpisodeSource(videoId)"),
+                       "Missing metadata resolver offers the selected episode only on a manual request")
+            }
             let repick = region(view, from: "private func resumePendingPick(", to: "pendingAdvance?.resumeEpisode = true")
             expect(repick.contains("resumingPendingPick: true")
                    && view.contains("(!pending.issued || resumingPendingPick)")

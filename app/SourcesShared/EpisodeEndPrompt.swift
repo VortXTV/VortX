@@ -102,6 +102,19 @@ struct EpisodeEndTicket<Load: Equatable>: Equatable {
             from: (origin.id, origin.season, origin.episode), to: (video.id, video.season, video.episode))
     }
 
+    /// A saved link can lack release evidence. Find the requested episode by ID
+    /// after a reorder, keeping the launch catalog's restrictions on both rows.
+    func manualSourceIndex<Row: EpisodeEndRow>(playing: FailedEpisodeSourceTarget.Row,
+                                               rows: [Row], launch: [Row]) -> Int? {
+        guard playing.id == current, let origin = rows.first(where: { $0.id == current }),
+              playing.season == nil || playing.season == origin.season,
+              playing.episode == nil || playing.episode == origin.episode,
+              let index = rows.firstIndex(where: { $0.id == video.id }),
+              rows[index].season == video.season, rows[index].episode == video.episode else { return nil }
+        let denied = EpisodeHandoffEvidence.denied(series: series, ordered: rows, launch: launch, refreshed: nil)
+        return denied.contains(current) || denied.contains(video.id) ? nil : index
+    }
+
     /// A provider may replace a row without changing the length of its inventory.
     /// A refresh for another title or an ambiguous episode may never supply details.
     func metadata<Row: EpisodeEndRow>(in rows: [Row], index: Int?,

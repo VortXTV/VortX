@@ -19,5 +19,11 @@ swiftc -parse-as-library -strict-concurrency=complete -warnings-as-errors \
 "$build_dir/trace"
 
 swiftc -parse-as-library -strict-concurrency=complete -warnings-as-errors \
+  app/SourcesShared/SourceIndexContract.swift app/SourcesShared/SourceIndexIdentity.swift \
+  app/SourcesShared/EpisodeReturnIdentityPolicy.swift app/SourcesShared/EpisodeEndPrompt.swift \
+  app/Tests/EpisodeEndPromptTests.swift -o "$build_dir/episode-choice"
+"$build_dir/episode-choice"
+
+swiftc -parse-as-library -strict-concurrency=complete -warnings-as-errors \
   app/Tests/BingeHandoffWiringTests.swift -o "$build_dir/wiring"
 "$build_dir/wiring" "$repo_root"

@@ -15945,6 +15945,34 @@ struct TVPlayerView: View {
         leavePlayback()
     }
 
+    /// Losing a saved link's release evidence does not mean the playing file failed.
+    /// Offer the requested episode's own sources and retire this player only on acceptance.
+    private func chooseManualEpisodeSource(_ row: CoreVideo) -> Bool {
+        guard allowsWholeEpisodeChoices, watchPartyScenePhase == .active, acceptsPlayerCommand(withPanel: true),
+              let current = curMeta, current.type == "series", current.libraryId == meta?.libraryId,
+              let owner = coordinator.player?.activeLoadToken, callbackBelongsToCommittedMedia(owner),
+              episodeHasAired(row.id) else { return false }
+        let ticket = EndTicket(series: current.libraryId, current: current.videoId,
+            video: .init(id: row.id, season: row.season, episode: row.episode),
+            episode: episodeSwitchGeneration, source: sourceSwitchGeneration,
+            epoch: autoSkipCountdown.epoch, load: owner)
+        let rows = allEpisodes
+        guard canChooseNextSource(ticket),
+              let index = ticket.manualSourceIndex(
+                playing: .init(id: current.videoId, season: current.season, episode: current.episode),
+                rows: rows, launch: episodes),
+              let request = ticket.sourceRequest(rows: rows, index: index,
+                refreshed: authoritativeSeriesEpisodes, account: account, viewer: playbackMutationTarget),
+              request.admits(episode: episodeSwitchGeneration, source: sourceSwitchGeneration),
+              chooseEpisodeSources?(request) == true else {
+            showEngineNote("Couldn’t open sources for that episode.")
+            return false
+        }
+        upNextSuppressed = true
+        leavePlayback()
+        return true
+    }
+
     private func episodeEndPreview(_ ticket: EndTicket) -> EpisodeEndPreview {
         var choices = episodeEndPreferences
         choices.autoplay = episodeEndAutoplay && !sleepAtEpisodeEnd
@@ -16615,6 +16643,11 @@ struct TVPlayerView: View {
             if let pending = pendingAdvance, !pending.terminal, pending.meta.videoId != v.id {
                 episodeStart = previousStart
                 return false
+            }
+            if !ownsRelease, advancesEpisode, resolutionBudget.origin == .manual,
+               origin == .manual, !retryingAudio, openingRetry == nil {
+                episodeStart = previousStart
+                return chooseManualEpisodeSource(v)
             }
             failedEpisodeResolutionTarget = v
             DiagnosticsLog.log("binge", "episode advance declined reason=" + (ownsRelease ? "successor" : "release missing=\(missingReleaseEvidence)"))

@@ -12118,6 +12118,34 @@ struct PlayerScreen: View {
         leavePlayback()
     }
 
+    /// Losing a saved link's release evidence does not mean the playing file failed.
+    /// Offer the requested episode's own sources and retire this player only on acceptance.
+    private func chooseManualEpisodeSource(_ id: String) -> Bool {
+        guard allowsWholeEpisodeChoices, watchPartyScenePhase == .active, acceptsPlayerCommand(withPanel: true),
+              let current = curMeta, current.type == "series", current.libraryId == recordMeta?.libraryId,
+              let owner = coordinator.player?.activeLoadToken, callbackBelongsToCommittedMedia(owner),
+              let row = allEpisodeRefs.first(where: { $0.id == id }), episodeHasAired(row.id) else { return false }
+        let ticket = EndTicket(series: current.libraryId, current: current.videoId,
+            video: .init(id: row.id, season: row.season, episode: row.episode),
+            episode: episodeSwitchGeneration, source: sourceSwitchGeneration,
+            epoch: autoSkipCountdown.epoch, load: owner)
+        let rows = allEpisodeRefs
+        guard canChooseNextSource(ticket),
+              let index = ticket.manualSourceIndex(
+                playing: .init(id: current.videoId, season: current.season, episode: current.episode),
+                rows: rows, launch: episodes),
+              let request = ticket.sourceRequest(rows: rows, index: index,
+                refreshed: authoritativeSeriesEpisodes, account: account, viewer: playbackMutationTarget),
+              request.admits(episode: episodeSwitchGeneration, source: sourceSwitchGeneration),
+              chooseEpisodeSources?(request) == true else {
+            showEngineNotice("Couldn’t open sources for that episode.")
+            return false
+        }
+        upNextSuppressed = true
+        leavePlayback()
+        return true
+    }
+
     private func episodeEndPreview(_ ticket: EndTicket) -> EpisodeEndPreview {
         var choices = episodeEndPreferences
         choices.autoplay = episodeEndAutoplay && !sleepAtEpisodeEnd
@@ -13224,6 +13252,12 @@ struct PlayerScreen: View {
             )
         guard !playbackExited, resolverRoute != nil else {
             if !playbackExited { DiagnosticsLog.log("binge", "episode advance declined reason=missing-route") }
+            // A refreshed episode can have no in-player resolver. Never use the old
+            // ID-only resolver for it. An explicit pick can still open its own list.
+            if !playbackExited, advancesEpisode, !autoAdvance, requestedOrigin == .manual,
+               openingRetry == nil, inheritedBudget == nil, episodeResolutionTargetVideoID == nil {
+                return chooseManualEpisodeSource(videoId)
+            }
             return false
         }
         loadFailed = false
@@ -13303,6 +13337,11 @@ struct PlayerScreen: View {
                activeID != videoId, pendingAdvance?.terminal != true {
                 episodeStart = previousStart
                 return false
+            }
+            if !ownsRelease, advancesEpisode, resolutionBudget.origin == .manual,
+               requestedOrigin == .manual, !autoAdvance, openingRetry == nil {
+                episodeStart = previousStart
+                return chooseManualEpisodeSource(videoId)
             }
             failedEpisodeResolutionID = videoId
             DiagnosticsLog.log("binge", "episode advance declined reason=" + (ownsRelease ? "successor" : "release missing=\(missingReleaseEvidence)"))
